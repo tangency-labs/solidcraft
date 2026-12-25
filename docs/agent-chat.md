@@ -266,7 +266,8 @@ messages go as one prompt, in order, when the turn ends normally.
 - **Stop** (the square next to the input, or **Esc** in the input) stops the agent and keeps
   the queue: the bubbles wait for **Send**. With an AI provider (an API connection), a script or
   batch that is running ends too and its steps are undone, which the chat says ("Stopped, 3 steps
-  undone"). If you changed the design in the meantime, the steps stay, and the chat says that. A step
+  undone"). If you changed the design in the meantime, the steps stay, and the chat says that.
+  So do steps in another tab's design when each tab has its own conversation. A step
   already computing finishes first; after 30 seconds the message ends without waiting for it. If an external ACP agent does not finish its cancelled
   prompt within five seconds, SolidCraft disconnects it and stops its process in the background.
   Completed design changes stay undoable, and the queue stays put. Reconnect to start a new agent session.

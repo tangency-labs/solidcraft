@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.agent_chat_stopped_other_tab": "Stopped. Any steps already done in the other tab's design stay in it."
+  },
+  "de": {
+    "ui.agent_chat_stopped_other_tab": "Gestoppt. Bereits ausgeführte Schritte in der Konstruktion des anderen Tabs bleiben dort erhalten."
+  },
+  "es": {
+    "ui.agent_chat_stopped_other_tab": "Detenido. Los pasos ya hechos en el diseño de la otra pestaña se mantienen en él."
+  },
+  "fr": {
+    "ui.agent_chat_stopped_other_tab": "Arrêté. Les étapes déjà effectuées dans la conception de l’autre onglet y restent."
+  },
+  "ar": {
+    "ui.agent_chat_stopped_other_tab": "تم الإيقاف. تبقى أي خطوات منفذة في تصميم علامة التبويب الأخرى فيه."
+  },
+  "he": {
+    "ui.agent_chat_stopped_other_tab": "נעצר. צעדים שכבר בוצעו בתכן שבלשונית האחרת נשארים בו."
+  },
+  "ja": {
+    "ui.agent_chat_stopped_other_tab": "停止しました。もう一方のタブのデザインで実行済みのステップは、そのまま残ります。"
+  },
+  "vi": {
+    "ui.agent_chat_stopped_other_tab": "Đã dừng. Các bước đã thực hiện trong thiết kế ở thẻ kia vẫn được giữ lại."
+  },
+  "zh": {
+    "ui.agent_chat_stopped_other_tab": "已停止。在另一个标签页的设计中已完成的步骤会保留。"
+  }
+}
