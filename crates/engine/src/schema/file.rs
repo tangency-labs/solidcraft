@@ -1279,7 +1279,8 @@ pub struct ExportResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,
     /// STEP: how many moving joints and cable routes between the written parts the file does not
-    /// hold, and what the export's options left out. Left out when there is nothing. The features and sketches of a design are never in a
+    /// hold, and what the export's options left out, with the option's setting in `reasons`. A count
+    /// without a reason is of something a STEP export can't write yet. Left out when there is nothing. The features and sketches of a design are never in a
     /// STEP file, and other things it leaves out (named views, for example) are not counted yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_in_file: Option<NotInFile>,
