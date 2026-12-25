@@ -38018,22 +38018,16 @@ fn open_hole_note(f: &Feature, st: &ModelState) -> Option<String> {
         return None;
     }
     let taken = select_profiles(ss, profiles).ok()?;
-    // Sorted along x, so only ends within the gap of each other are compared.
-    let mut ends: Vec<Vec2> = open.into_iter().filter(|p| taken.iter().any(|r| r.contains(*p))).collect();
-    ends.sort_by(|a, b| a.x.total_cmp(&b.x));
-    let (gap, at) = ends
-        .iter()
-        .enumerate()
-        .flat_map(|(i, &a)| ends.iter().skip(i + 1).take_while(move |b| b.x - a.x <= OPEN_HOLE_GAP).map(move |&b| (a.dist(b), a)))
-        .filter(|(d, _)| *d <= OPEN_HOLE_GAP)
-        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let ends: Vec<Vec2> = open.into_iter().filter(|p| taken.iter().any(|r| r.contains(*p))).collect();
+    let (gap, at) = cad_geom::endpoint_incidence::nearest_pair_within(&ends, OPEN_HOLE_GAP)?;
     let round = |v: f64| (v * 1e5).round() / 1e5 + 0.0;
     Some(format!(
         "{OPEN_HOLE_NOTE}: a gap of {} mm at ({}, {}) in {} (sketch.loose_ends lists the open ends)",
         round(gap),
         round(at.x),
         round(at.y),
-        ss.name
+        // The warning's notes are joined by "; ", which a sketch's name may hold.
+        ss.name.replace(';', ",")
     ))
 }
 
