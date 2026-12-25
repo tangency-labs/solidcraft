@@ -550,16 +550,11 @@ fn low_wall_chamfered(chamfered: bool) -> Session {
     s
 }
 
-/// #39580: a chamfer longer than the wall it is on is cut off level with the wall's top. A hole in
-/// the wall made it run on as if the wall did, and end square to it: 609.430 mm³ instead of
-/// 524.840.
-///
-/// By hand: the section is the triangle of the foot and the chamfer's two contacts, cut off at the
-/// wall's top. Of that times 30 the hole takes its column: from the wall to the chamfer or to the
-/// level of the wall's top, whichever is nearer, summed over the hole in strips across the wall.
-#[test]
-fn a_hole_in_a_low_wall_does_not_change_its_foot_s_chamfer() {
-    let added = volume(&mut low_wall_chamfered(true)) - volume(&mut low_wall_chamfered(false));
+/// What the chamfer of [`low_wall_chamfered`] adds, by hand: the section is the triangle of the foot
+/// and the chamfer's two contacts, cut off at the wall's top. Of that times 30 the hole takes its
+/// column: from the wall to the chamfer or to the level of the wall's top, whichever is nearer,
+/// summed over the hole in strips across the wall.
+fn low_wall_chamfer_adds() -> f64 {
     let (d, top, lean) = (8.354_408_082_430_478_f64, 2.752_345_528_833_103_6, std::f64::consts::FRAC_1_SQRT_2);
     // the triangle's height at the wall's far contact, and what is left of it over the wall's top
     let high = d * lean;
@@ -575,5 +570,33 @@ fn a_hole_in_a_low_wall_does_not_change_its_foot_s_chamfer() {
             long * 2.0 * (radius * a.det_sin()).det_powi(2) * PI / f64::from(strips)
         })
         .sum();
-    assert!((added - (30.0 * section - hole)).abs() < 1e-4, "{added} against {}", 30.0 * section - hole);
+    30.0 * section - hole
+}
+
+/// #39580: a chamfer longer than the wall it is on is cut off level with the wall's top. A hole in
+/// the wall made it run on as if the wall did, and end square to it: 609.430 mm³ instead of
+/// 524.840.
+#[test]
+fn a_hole_in_a_low_wall_does_not_change_its_foot_s_chamfer() {
+    let added = volume(&mut low_wall_chamfered(true)) - volume(&mut low_wall_chamfered(false));
+    assert!((added - low_wall_chamfer_adds()).abs() < 1e-4, "{added} against {}", low_wall_chamfer_adds());
+}
+
+/// The part of [`low_wall_chamfered`] saved by SolidCraft 0.71.0 (`solidcraft-cli run --save`), its
+/// chamfer with the square end. Opened, it is shown as saved, and the rebuild says it came out
+/// differently and keeps the saved one. Undo shows the rebuild: the chamfer level with the wall's top.
+#[test]
+fn a_square_ended_chamfer_0_71_0_left_over_a_hole_in_a_low_wall_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-low-wall-hole-square-end-0.71.0.sc");
+    let drilled = volume(&mut low_wall_chamfered(false));
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - drilled - 609.430).abs() < 1e-3, "as saved: {}", volume(&mut s) - drilled);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - drilled - 609.430).abs() < 1e-3, "kept: {}", volume(&mut s) - drilled);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let added = volume(&mut s) - drilled;
+    assert!((added - low_wall_chamfer_adds()).abs() < 1e-3, "{added} against {}", low_wall_chamfer_adds());
 }
