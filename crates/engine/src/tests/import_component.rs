@@ -1893,9 +1893,8 @@ fn misread_rigs(dir: &std::path::Path) -> Vec<(String, String, String)> {
 /// A design saved with one more part than its file has, or with parts outside their assembly
 /// (#40820), opens as it was saved: this reader numbers the file's bodies otherwise, and each
 /// stored name, component and place stays with its own body. By index the names went to other
-/// parts, and parts were left out. A flattened import has a body for each placement in the file,
-/// so there the extra body goes and one that was missing comes, where the file has it. Saved and
-/// opened again, nothing changes.
+/// parts, and parts were left out. Nested, the extra placement stays too; flattened, the extra
+/// body is gone, as the file has none. Saved and opened again, nothing changes.
 #[test]
 fn a_design_with_an_older_readers_assembly_opens_with_its_parts_in_place() {
     let dir = temp_dir("older-assembly");
@@ -1904,32 +1903,18 @@ fn a_design_with_an_older_readers_assembly_opens_with_its_parts_in_place() {
             let what = format!("{what}, flatten {flatten}");
             let (older, doc) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
             let mut expected = shown_bodies(&older);
-            // The second arm (turned a quarter, at x = 60) holds the second beam and pin, and
-            // the rig a pin of its own.
-            let (beam, pin, rig_pin) =
-                ([56000, 10000, 5000, 60000, 30000, 9000], [57000, 28000, 9000, 59000, 30000, 19000], [90000, 50000, 5000, 92000, 52000, 15000]);
-            let mut added: Vec<[i64; 6]> = Vec::new();
             if flatten && what.starts_with("a deeper name") {
-                let extra = if what.contains("last") { rig_pin } else { [0, 0, 0, 2000, 2000, 10000] };
+                let extra = if what.contains("last") { [90000, 50000, 5000, 92000, 52000, 15000] } else { [0, 0, 0, 2000, 2000, 10000] };
                 let count = expected.len();
                 expected.retain(|(_, at)| *at != extra);
                 assert_eq!(expected.len(), count - 1, "{what}: {expected:?}");
-            } else if flatten && what.starts_with("a quantity of Beam-1") {
-                added = vec![beam];
-            } else if flatten && what.starts_with("documents") {
-                added = vec![beam, pin, rig_pin];
             }
             let opened = Session::opened(doc, None);
             let errors: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.clone()).collect();
             assert!(errors.is_empty(), "{what}: {errors:?}");
-            let shown = shown_bodies(&opened);
-            let (kept, new): (Vec<_>, Vec<_>) = shown.iter().cloned().partition(|body| expected.contains(body));
-            assert_eq!(kept, expected, "{what}: {shown:?}");
-            let mut new: Vec<[i64; 6]> = new.into_iter().map(|(_, at)| at).collect();
-            new.sort();
-            assert_eq!(new, added, "{what}: {shown:?}");
+            assert_eq!(shown_bodies(&opened), expected, "{what}");
             let again = Session::opened((*opened.doc).clone(), None);
-            assert_eq!(shown_bodies(&again), shown, "{what}, opened again");
+            assert_eq!(shown_bodies(&again), expected, "{what}, opened again");
             assert_eq!(again.doc.features, opened.doc.features, "{what}, opened again");
             assert_eq!(again.doc.body_offsets, opened.doc.body_offsets, "{what}, opened again");
         }
@@ -1951,11 +1936,9 @@ fn update_links_gives_an_older_readers_assembly_the_files_own_structure() {
             let mut s = Session::opened(doc, None);
             let before = shown_bodies(&s);
             let reply = run(&mut s, "component.update_links", json!({}));
-            eprintln!("{what} unchanged: {reply}");
             assert_eq!(shown_bodies(&s), before, "{what}: the same file: {reply}");
             std::fs::write(&path, file.replacen("ISO-10303-21;", "ISO-10303-21;\n/* written again */", 1)).unwrap();
             let reply = run(&mut s, "component.update_links", json!({}));
-            eprintln!("{what} changed: {reply}");
             assert_eq!(shown_boxes(&s), file_boxes(&path.to_string_lossy()), "{what}: {reply}");
             if !flatten && what.starts_with("a deeper name") {
                 assert!(reply["warnings"].to_string().contains("no longer has these placements, so they were removed: Pin-3"), "{what}: {reply}");

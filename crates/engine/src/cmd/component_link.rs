@@ -320,10 +320,17 @@ fn step_import_nested(doc: &Document, comp: u64, link: &DesignLink) -> bool {
 /// Whether the linked STEP import of `link` skips no placement, as a flattened import
 /// (`flatten: true`) never does: it builds every body where the file places it, with no
 /// components below it to show a later placement of a part. The stored skip list says so, and
-/// a save without linked bodies keeps it (only the STEP text is left out). A nested import whose
-/// file placed no part twice skips nothing either; [`step_import_nested`] tells it apart.
+/// a save without linked bodies keeps it (only the STEP text is left out). A placement that the
+/// stored tree doesn't have, as an older reader missed it, says nothing about it (#40820). A
+/// nested import whose file placed no part twice skips nothing either; [`step_import_nested`]
+/// tells it apart.
 fn step_import_flat(doc: &Document, link: &DesignLink) -> bool {
-    doc.feature(link.feature).is_some_and(|f| matches!(&f.kind, FeatureKind::Import { skip, .. } if skip.is_empty()))
+    doc.feature(link.feature).is_some_and(|f| match &f.kind {
+        FeatureKind::Import { skip, components, .. } => {
+            skip.is_empty() || (!components.is_empty() && !super::file::import::skips_a_tree_body(components, skip))
+        }
+        _ => false,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
