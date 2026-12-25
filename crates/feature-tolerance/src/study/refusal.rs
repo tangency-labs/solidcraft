@@ -1,5 +1,5 @@
-//! Why a study is refused. Each message names the row, counted from 0 as in the request, and its
-//! name.
+//! Why a study is refused. Each message names the row, counted from 1, or the closing dimension,
+//! which messages call a measure as the commands do.
 
 use thiserror::Error;
 
@@ -13,13 +13,13 @@ pub enum StudyRefusal {
     NoVariables,
     #[error("`variables` accepts at most {MAX_VARIABLES} items")]
     TooManyVariables,
-    #[error("`closing_dimensions` must contain at least 1 closing dimension")]
+    #[error("`measures` must contain at least 1 measure")]
     NoClosingDimensions,
-    #[error("`closing_dimensions` accepts at most {MAX_CLOSING_DIMENSIONS} items")]
+    #[error("`measures` accepts at most {MAX_CLOSING_DIMENSIONS} items")]
     TooManyClosingDimensions,
-    #[error("{}: {why}", row("variables", *.index, .name))]
+    #[error("{}: {why}", row(*.index, .name))]
     Variable { index: usize, name: String, why: VariableRefusal },
-    #[error("{}: {why}", row("closing_dimensions", *.index, .name))]
+    #[error("{}: {why}", measure(*.index, .name))]
     Closing { index: usize, name: String, why: ClosingRefusal },
 }
 
@@ -36,7 +36,7 @@ pub enum NameRefusal {
 pub enum VariableRefusal {
     #[error(transparent)]
     Name(NameRefusal),
-    #[error("variables[{first}] has the same name")]
+    #[error("row {} has the same name", .first + 1)]
     NameTaken { first: usize },
     #[error("`nominal` must be finite")]
     Nominal,
@@ -53,19 +53,19 @@ pub enum VariableRefusal {
 pub enum ClosingRefusal {
     #[error(transparent)]
     Name(NameRefusal),
-    #[error("closing_dimensions[{first}] has the same name")]
+    #[error("measure {} has the same name", .first + 1)]
     NameTaken { first: usize },
     #[error("`requirement`: {0}")]
     Requirement(RequirementRefusal),
-    #[error("`terms` must contain at least 1 term")]
+    #[error("the equation must have at least 1 row")]
     NoTerms,
-    #[error("`terms` accepts at most {MAX_TERMS} items")]
+    #[error("the equation accepts at most {MAX_TERMS} rows")]
     TooManyTerms,
-    #[error("terms[{term}]: the study has no such variable")]
+    #[error("row {}: the variable is not defined in this study", .term + 1)]
     NoSuchVariable { term: usize },
-    #[error("terms[{term}]: `coefficient` must be finite and non-zero")]
+    #[error("row {}: the factor must be finite and non-zero", .term + 1)]
     Coefficient { term: usize },
-    #[error("terms[{term}]: the variable is an angle; a linear equation adds lengths")]
+    #[error("row {}: the variable is an angle, but a sum takes lengths", .term + 1)]
     TermNotLength { term: usize },
     #[error("`steps` must contain at least 1 step")]
     NoSteps,
@@ -73,28 +73,30 @@ pub enum ClosingRefusal {
     TooManySteps,
     #[error("`steps` may use at most {MAX_CHAIN_VARIABLES} different variables")]
     TooManyChainVariables,
-    #[error("steps[{step}]: the study has no such variable")]
+    #[error("step {}: the variable is not defined in this study", .step + 1)]
     NoSuchStepVariable { step: usize },
-    #[error("steps[{step}]: a fixed amount must be finite")]
+    #[error("step {}: a fixed amount must be finite", .step + 1)]
     StepSize { step: usize },
-    #[error("steps[{step}]: `coefficient` must be finite and non-zero")]
+    #[error("step {}: the factor must be finite and non-zero", .step + 1)]
     StepCoefficient { step: usize },
-    #[error("steps[{step}]: a move needs `x`, `y` or `z`")]
+    #[error("step {}: a move needs `x`, `y` or `z`", .step + 1)]
     EmptyMove { step: usize },
-    #[error("steps[{step}]: a move takes a length, but the variable is an angle")]
+    #[error("step {}: a move takes a length, but the variable is an angle", .step + 1)]
     MoveByAngle { step: usize },
-    #[error("steps[{step}]: a turn takes an angle, but the variable is a length")]
+    #[error("step {}: a turn takes an angle, but the variable is a length", .step + 1)]
     TurnByLength { step: usize },
-    #[error("steps[{step}]: a turn must stay between -{MAX_ANGLE} and {MAX_ANGLE} degrees")]
+    #[error("step {}: a turn must stay between -{MAX_ANGLE} and {MAX_ANGLE} degrees", .step + 1)]
     TurnTooFar { step: usize },
-    #[error("steps[{step}]: a move along {axis} leaves the plane {plane}")]
+    #[error("step {}: a move along {axis} leaves the plane {plane}", .step + 1)]
     MoveLeavesPlane { step: usize, axis: Axis, plane: Plane },
-    #[error("steps[{step}]: a turn about {axis} leaves the plane {plane}")]
+    #[error("step {}: a turn about {axis} leaves the plane {plane}", .step + 1)]
     TurnLeavesPlane { step: usize, axis: Axis, plane: Plane },
     #[error("`read`: `along` must be finite and have a length")]
     ReadDirection,
     #[error("`read`: `along` leaves the plane {plane}")]
     ReadLeavesPlane { plane: Plane },
+    #[error("the fixed length must be finite")]
+    Constant,
     #[error("the values overflowed finite double precision")]
     Overflow,
 }
@@ -109,10 +111,17 @@ pub(super) fn name_refusal(name: &str) -> Option<NameRefusal> {
     }
 }
 
-/// A row as messages name it: ``variables[1] (`Insert`)``. A blank name is left out.
+/// A variable's row as messages name it: ``row 2 `Insert` ``. A blank name is left out.
 #[must_use]
-pub fn row(list: &str, index: usize, name: &str) -> String {
-    if name.trim().is_empty() { format!("{list}[{index}]") } else { format!("{list}[{index}] (`{}`)", shown(name)) }
+pub fn row(index: usize, name: &str) -> String {
+    let number = index.saturating_add(1);
+    if name.trim().is_empty() { format!("row {number}") } else { format!("row {number} `{}`", shown(name)) }
+}
+
+/// A closing dimension as messages name it: ``measure `Gap` ``, or by its place without a name.
+#[must_use]
+pub fn measure(index: usize, name: &str) -> String {
+    if name.trim().is_empty() { format!("measure {}", index.saturating_add(1)) } else { format!("measure `{}`", shown(name)) }
 }
 
 /// A name as messages show it: cut short when it is longer than a name may be.

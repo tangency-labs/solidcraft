@@ -3,7 +3,10 @@ use super::*;
 
 fn study(variables: Vec<Variable>, coefficients: &[f64], requirement: Option<Requirement>) -> Study {
     let terms = coefficients.iter().enumerate().map(|(variable, &coefficient)| Term { variable, coefficient }).collect();
-    Study { variables, closing_dimensions: vec![ClosingDimension { name: "Gap".into(), equation: Equation::Linear(Linear { terms }), requirement }] }
+    Study {
+        variables,
+        closing_dimensions: vec![ClosingDimension { name: "Gap".into(), equation: Equation::Linear(Linear { terms, constant: 0.0 }), requirement }],
+    }
 }
 
 fn housing_and_insert(housing: f64, insert: f64) -> Vec<Variable> {
@@ -76,33 +79,55 @@ fn a_refusal_names_the_row() {
     let said = |s: &Study| evaluate(s).unwrap_err().to_string();
     let mut s = study(variables(), &[1.0, -1.0], None);
     s.variables[1].name = "Housing".into();
-    assert_eq!(said(&s), "variables[1] (`Housing`): variables[0] has the same name");
+    assert_eq!(said(&s), "row 2 `Housing`: row 1 has the same name");
     s.variables[1].name = " ".into();
-    assert_eq!(said(&s), "variables[1]: `name` must not be empty");
+    assert_eq!(said(&s), "row 2: `name` must not be empty");
     s.variables[1] = Variable::new("Insert", f64::NAN, Limits::default());
-    assert_eq!(said(&s), "variables[1] (`Insert`): `nominal` must be finite");
+    assert_eq!(said(&s), "row 2 `Insert`: `nominal` must be finite");
     s.variables[1] = Variable::new("Insert", 1.0, Limits { lower: 0.2, upper: 0.1 });
-    assert_eq!(said(&s), "variables[1] (`Insert`): the lower limit (0.2) must be <= the upper limit (0.1)");
+    assert_eq!(said(&s), "row 2 `Insert`: the lower limit (0.2) must be <= the upper limit (0.1)");
     s.variables[1] = Variable::new("Insert", 1.0, Limits { lower: 0.0, upper: f64::INFINITY });
-    assert_eq!(said(&s), "variables[1] (`Insert`): the limits must be finite");
+    assert_eq!(said(&s), "row 2 `Insert`: the limits must be finite");
     s.variables[1] = Variable::new("ä".repeat(MAX_NAME + 1), 1.0, Limits::default());
-    assert!(said(&s).ends_with("…`): `name` must have at most 200 characters"));
+    assert!(said(&s).ends_with("…`: `name` must have at most 200 characters"));
 
-    assert_eq!(said(&study(variables(), &[], None)), "closing_dimensions[0] (`Gap`): `terms` must contain at least 1 term");
-    assert_eq!(said(&study(variables(), &[1.0, 0.0], None)), "closing_dimensions[0] (`Gap`): terms[1]: `coefficient` must be finite and non-zero");
-    assert_eq!(said(&study(variables(), &[1.0, 1.0, 1.0], None)), "closing_dimensions[0] (`Gap`): terms[2]: the study has no such variable");
-    assert_eq!(said(&study(variables(), &[1e308, 1e308], None)), "closing_dimensions[0] (`Gap`): the values overflowed finite double precision");
+    assert_eq!(said(&study(variables(), &[], None)), "measure `Gap`: the equation must have at least 1 row");
+    assert_eq!(said(&study(variables(), &[1.0, 0.0], None)), "measure `Gap`: row 2: the factor must be finite and non-zero");
+    assert_eq!(said(&study(variables(), &[1.0, 1.0, 1.0], None)), "measure `Gap`: row 3: the variable is not defined in this study");
+    assert_eq!(said(&study(variables(), &[1e308, 1e308], None)), "measure `Gap`: the values overflowed finite double precision");
     let crossed = Requirement { min: Some(1.0), max: Some(0.5) };
-    assert_eq!(said(&study(variables(), &[1.0], Some(crossed))), "closing_dimensions[0] (`Gap`): `requirement`: `min` (1) must be <= `max` (0.5)");
+    assert_eq!(
+        said(&study(variables(), &[1.0], Some(crossed))),
+        "measure `Gap`: `requirement`: the lower limit (1) must be <= the upper limit (0.5)"
+    );
     assert_eq!(
         said(&study(variables(), &[1.0], Some(Requirement::default()))),
-        "closing_dimensions[0] (`Gap`): `requirement`: give `min`, `max` or both"
+        "measure `Gap`: `requirement`: give a lower limit, an upper limit or both"
     );
 
     let mut twice = study(variables(), &[1.0], None);
     twice.closing_dimensions.push(twice.closing_dimensions[0].clone());
-    assert_eq!(said(&twice), "closing_dimensions[1] (`Gap`): closing_dimensions[0] has the same name");
+    assert_eq!(said(&twice), "measure `Gap`: measure 1 has the same name");
     assert_eq!(said(&Study::default()), "`variables` must contain at least 1 variable");
+}
+
+/// Margins of the tracker's example against 0 to 1: -0.3 and -0.1. A limit reached has none left,
+/// a limit left open is not checked.
+#[test]
+fn checks_give_signed_margins() {
+    let at = |tolerance: f64, requirement: Requirement| {
+        let variables = vec![Variable::new("Housing", 30.0, Limits::symmetric(0.3)), Variable::new("Insert", 29.6, Limits::symmetric(tolerance))];
+        requirement.checks(&only(&study(variables, &[1.0, -1.0], None)).closing)
+    };
+    let both = Requirement { min: Some(0.0), max: Some(1.0) };
+    let [lower, upper] = at(0.4, both)[..] else { panic!() };
+    assert_eq!((lower.status, upper.status), (Status::Violated, Status::Violated));
+    assert!((lower.margin + 0.3).abs() < 1e-12 && (upper.margin + 0.1).abs() < 1e-12);
+    // ±0.1 on the insert: 0 to 0.8.
+    let [lower, upper] = at(0.1, both)[..] else { panic!() };
+    assert_eq!((lower.status, lower.margin, upper.status), (Status::AtLimit, 0.0, Status::Met));
+    assert!((upper.margin - 0.2).abs() < 1e-12);
+    assert_eq!(at(0.4, Requirement { min: None, max: Some(2.0) }).len(), 1);
 }
 
 fn angle(name: &str, nominal: f64, tolerance: f64) -> Variable {
@@ -228,15 +253,14 @@ fn a_limit_that_is_not_proved_is_undecided() {
         estimate: None,
     };
     let judged = |min: f64, max: f64| {
-        let (violations, undecided) = Requirement { min: Some(min), max: Some(max) }.judge(&closing);
-        let result = ClosingResult { closing: closing.clone(), violations, undecided };
-        (result.violations.len(), result.undecided.len(), result.satisfied())
+        let [lower, upper] = Requirement { min: Some(min), max: Some(max) }.checks(&closing)[..] else { panic!() };
+        [(lower.status, lower.actual, lower.margin), (upper.status, upper.actual, upper.margin)]
     };
-    assert_eq!(judged(-2.0, 2.0), (0, 0, true));
-    assert_eq!(judged(-1.5, 1.0), (0, 2, false));
-    assert_eq!(judged(-0.5, 1.5), (1, 1, false));
-    let (_, open) = Requirement { min: None, max: Some(1.5) }.judge(&closing);
-    assert_eq!(open, [Undecided { limit: Limit::Upper, required: 1.5, found: 1.0, guaranteed: 2.0 }]);
+    assert_eq!(judged(-2.0, 2.5), [(Status::AtLimit, -2.0, 0.0), (Status::Met, 2.0, 0.5)]);
+    assert_eq!(judged(-1.5, 1.0), [(Status::Undecided, -2.0, -0.5), (Status::Undecided, 2.0, -1.0)]);
+    assert_eq!(judged(-0.5, 1.5), [(Status::Violated, -1.0, -0.5), (Status::Undecided, 2.0, -0.5)]);
+    let undecided = ClosingResult { closing: closing.clone(), violations: vec![], undecided: vec![Limit::Upper] };
+    assert!(!undecided.satisfied());
 }
 
 #[test]
@@ -250,26 +274,26 @@ fn a_refused_chain_names_its_step() {
         (vec![], Read::Distance, "`steps` must contain at least 1 step"),
         (vec![arm; MAX_STEPS + 1], Read::Distance, crowded),
         (vec![Step::Move([Some(of(0)), Some(of(0)), None]); MAX_STEPS / 2 + 1], Read::Distance, crowded),
-        (vec![arm, along_x(of(7))], Read::Distance, "steps[1]: the study has no such variable"),
-        (vec![arm, along_x(of(1))], Read::Distance, "steps[1]: a move takes a length, but the variable is an angle"),
-        (vec![about_z(of(0))], Read::Distance, "steps[0]: a turn takes an angle, but the variable is a length"),
-        (vec![arm, Step::Move([None; 3])], Read::Distance, "steps[1]: a move needs `x`, `y` or `z`"),
-        (vec![along_x(Amount::Fixed(f64::NAN))], Read::Distance, "steps[0]: a fixed amount must be finite"),
-        (vec![along_x(times(0, 0.0))], Read::Distance, "steps[0]: `coefficient` must be finite and non-zero"),
-        (vec![about_z(times(1, 8.0))], Read::Distance, "steps[0]: a turn must stay between -720 and 720 degrees"),
-        (vec![about_z(Amount::Fixed(1e9))], Read::Distance, "steps[0]: a turn must stay between -720 and 720 degrees"),
-        (vec![arm, Step::Move([None, None, Some(of(0))])], Read::Distance, "steps[1]: a move along z leaves the plane xy"),
-        (vec![arm, Step::Turn { about: Axis::X, by: of(1) }], Read::Distance, "steps[1]: a turn about x leaves the plane xy"),
+        (vec![arm, along_x(of(7))], Read::Distance, "step 2: the variable is not defined in this study"),
+        (vec![arm, along_x(of(1))], Read::Distance, "step 2: a move takes a length, but the variable is an angle"),
+        (vec![about_z(of(0))], Read::Distance, "step 1: a turn takes an angle, but the variable is a length"),
+        (vec![arm, Step::Move([None; 3])], Read::Distance, "step 2: a move needs `x`, `y` or `z`"),
+        (vec![along_x(Amount::Fixed(f64::NAN))], Read::Distance, "step 1: a fixed amount must be finite"),
+        (vec![along_x(times(0, 0.0))], Read::Distance, "step 1: the factor must be finite and non-zero"),
+        (vec![about_z(times(1, 8.0))], Read::Distance, "step 1: a turn must stay between -720 and 720 degrees"),
+        (vec![about_z(Amount::Fixed(1e9))], Read::Distance, "step 1: a turn must stay between -720 and 720 degrees"),
+        (vec![arm, Step::Move([None, None, Some(of(0))])], Read::Distance, "step 2: a move along z leaves the plane xy"),
+        (vec![arm, Step::Turn { about: Axis::X, by: of(1) }], Read::Distance, "step 2: a turn about x leaves the plane xy"),
         (vec![arm], Read::Along([0.0; 3]), "`read`: `along` must be finite and have a length"),
         (vec![arm], Read::Along([1.0, 0.0, 1.0]), "`read`: `along` leaves the plane xy"),
     ] {
-        assert_eq!(said(steps, read), format!("closing_dimensions[0] (`End`): {why}"));
+        assert_eq!(said(steps, read), format!("measure `End`: {why}"));
     }
     let many = (0..63).map(|i| Variable::new(format!("v{i}"), 1.0, Limits::default())).collect();
     let e = evaluate(&chain(many, (0..63).map(|i| along_x(of(i))).collect(), Read::Distance, None)).unwrap_err().to_string();
     assert!(e.ends_with("`steps` may use at most 62 different variables"), "{e}");
     let e = evaluate(&study(variables(), &[1.0, 1.0], None)).unwrap_err().to_string();
-    assert!(e.ends_with("terms[1]: the variable is an angle; a linear equation adds lengths"), "{e}");
+    assert!(e.ends_with("row 2: the variable is an angle, but a sum takes lengths"), "{e}");
     let e = evaluate(&chain(vec![angle("Bend", 719.5, 1.0)], vec![about_z(of(0))], Read::Distance, None)).unwrap_err().to_string();
     assert!(e.ends_with("an angle must stay between -720 and 720 degrees"), "{e}");
 }

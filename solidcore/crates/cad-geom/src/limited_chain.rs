@@ -288,7 +288,7 @@ fn estimate(nominal: f64, effects: &[f64], inputs: &[Input]) -> Option<Estimate>
             },
         })
         .collect();
-    let sum = linear_range(&limits, &terms)?;
+    let sum = linear_range(0.0, &limits, &terms)?;
     let constant = nominal - sum.nominal;
     Some(Estimate {
         constant: if constant.abs() <= sum.rounding {

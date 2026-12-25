@@ -6,8 +6,8 @@
 //! carry a [`Requirement`]. [`evaluate`] gives each closing dimension's nominal value and worst
 //! case, checks both limits of its requirement and names the variables behind each violated one.
 //!
-//! A limit is met only when that is proved: one that is neither proved kept nor shown passed is
-//! [`Undecided`].
+//! A limit is met only when that is proved; one that is neither proved kept nor shown passed is
+//! [`Status::Undecided`].
 //!
 //! Every length is in mm and every angle in degrees, sensitivities to an angle in mm per radian. Variables are named by their index here; names are for messages.
 //!
@@ -37,8 +37,8 @@ pub use cad_geom::limited_chain::Unit;
 pub use closing::{Closing, ClosingDimension, ClosingResult, Estimate, Influence};
 pub use equation::{Amount, Axis, Chain, Equation, EquationKind, Linear, Plane, Read, Step, Term};
 pub use limits::{Limit, Limits, Place, Range};
-pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, row, shown};
-pub use requirement::{Cause, Requirement, RequirementRefusal, Undecided, Violation};
+pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, measure, row, shown};
+pub use requirement::{Cause, Check, Requirement, RequirementRefusal, Status, Violation};
 pub use variable::{MAX_ANGLE, Variable};
 
 /// Most variables of one study.

@@ -14,12 +14,36 @@ pub struct Requirement {
 /// Why a requirement is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Error)]
 pub enum RequirementRefusal {
-    #[error("give `min`, `max` or both")]
+    #[error("give a lower limit, an upper limit or both")]
     Empty,
-    #[error("`min` and `max` must be finite")]
+    #[error("the limits must be finite")]
     NotFinite,
-    #[error("`min` ({min}) must be <= `max` ({max})")]
+    #[error("the lower limit ({min}) must be <= the upper limit ({max})")]
     Crossed { min: f64, max: f64 },
+}
+
+/// How the worst case stands to one limit of a requirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Met,
+    /// The worst case reaches the limit, which meets it. Also where only rounding could tell on
+    /// which side of the limit it is.
+    AtLimit,
+    Violated,
+    /// The guaranteed worst case is past the limit, but no real sizes were found to pass it. Not met.
+    Undecided,
+}
+
+/// One limit of a requirement against the worst case on its side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Check {
+    pub limit: Limit,
+    pub required: f64,
+    /// The worst value on that side: the guaranteed one, or when violated the one that was found.
+    pub actual: f64,
+    /// How far `actual` keeps inside `required`: below 0 when violated or undecided, 0 at the limit.
+    pub margin: f64,
+    pub status: Status,
 }
 
 /// A limit of the requirement that the worst case passes.
@@ -51,24 +75,6 @@ pub struct Cause {
     pub shift: f64,
 }
 
-/// A limit that is neither proved kept nor shown passed. It is not met.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Undecided {
-    pub limit: Limit,
-    pub required: f64,
-    /// The worst value found on that side; it keeps the limit.
-    pub found: f64,
-    /// The value on that side that is proved not to be passed; it is past the limit.
-    pub guaranteed: f64,
-}
-
-/// What a closing dimension does to one limit.
-enum Judged {
-    Kept,
-    Passed(Violation),
-    Open(Undecided),
-}
-
 impl Requirement {
     pub(super) fn check(self) -> Result<(), RequirementRefusal> {
         if self.min.is_none() && self.max.is_none() {
@@ -83,41 +89,55 @@ impl Requirement {
         }
     }
 
-    /// The limits `closing` passes, and those it is not known to keep or to pass. Reaching a limit
-    /// meets it, also where rounding puts the computed value a hair past it: 30 ±0.2 less 29.6 ±0.2
-    /// leaves 0 on paper and -1.4e-15 in doubles, which meets a minimum of 0.
-    pub(super) fn judge(self, closing: &Closing) -> (Vec<Violation>, Vec<Undecided>) {
-        let (mut violations, mut undecided) = (Vec::new(), Vec::new());
-        for (limit, required) in [(Limit::Lower, self.min), (Limit::Upper, self.max)] {
-            match required.map_or(Judged::Kept, |required| judge(closing, limit, required)) {
-                Judged::Kept => {}
-                Judged::Passed(violation) => violations.push(violation),
-                Judged::Open(open) => undecided.push(open),
-            }
-        }
-        (violations, undecided)
+    /// The limits this requirement has, the lower one first, against `closing`'s worst case.
+    /// Reaching a limit meets it, also where rounding puts the computed value a hair past it:
+    /// 30 ±0.2 less 29.6 ±0.2 leaves 0 on paper and -1.4e-15 in doubles, which meets a minimum of 0.
+    #[must_use]
+    pub fn checks(self, closing: &Closing) -> Vec<Check> {
+        let lower = self.min.map(|required| check(closing, Limit::Lower, required));
+        let upper = self.max.map(|required| check(closing, Limit::Upper, required));
+        lower.into_iter().chain(upper).collect()
+    }
+
+    pub(super) fn violations(self, closing: &Closing) -> Vec<Violation> {
+        self.checks(closing).iter().filter(|c| c.status == Status::Violated).map(|c| violation(closing, c)).collect()
     }
 }
 
-fn judge(closing: &Closing, limit: Limit, required: f64) -> Judged {
-    // How far `value` is past the limit; below 0 inside it.
-    let past = |value: f64| match limit {
-        Limit::Lower => required - value,
-        Limit::Upper => value - required,
-    };
-    let rounding = closing.rounding + required.abs() * f64::EPSILON;
-    let (proved, actual) = match limit {
+/// How far `value` keeps inside the limit; below 0 past it.
+fn margin(limit: Limit, required: f64, value: f64) -> f64 {
+    match limit {
+        Limit::Lower => value - required,
+        Limit::Upper => required - value,
+    }
+}
+
+/// What rounding may have moved in a comparison with `required`.
+fn rounding(closing: &Closing, required: f64) -> f64 {
+    closing.rounding + required.abs() * f64::EPSILON
+}
+
+fn check(closing: &Closing, limit: Limit, required: f64) -> Check {
+    let (guaranteed, found) = match limit {
         Limit::Lower => (closing.range.min, closing.found.min),
         Limit::Upper => (closing.range.max, closing.found.max),
     };
-    if past(proved) <= rounding {
-        return Judged::Kept;
-    }
-    let by = past(actual);
-    // Written so that a value that is no number decides nothing.
-    if !(by > rounding) {
-        return Judged::Open(Undecided { limit, required, found: actual, guaranteed: proved });
-    }
+    let rounding = rounding(closing, required);
+    let (inside, inside_found) = (margin(limit, required, guaranteed), margin(limit, required, found));
+    let (actual, margin, status) = if inside > rounding {
+        (guaranteed, inside, Status::Met)
+    } else if inside >= -rounding {
+        (guaranteed, 0.0, Status::AtLimit)
+    } else if inside_found < -rounding {
+        (found, inside_found, Status::Violated)
+    } else {
+        (guaranteed, inside, Status::Undecided)
+    };
+    Check { limit, required, actual, margin, status }
+}
+
+fn violation(closing: &Closing, check: &Check) -> Violation {
+    let &Check { limit, required, actual, .. } = check;
     let mut causes: Vec<Cause> = closing
         .influences
         .iter()
@@ -130,5 +150,6 @@ fn judge(closing: &Closing, limit: Limit, required: f64) -> Judged {
         })
         .collect();
     causes.sort_by(|a, b| b.shift.abs().total_cmp(&a.shift.abs()));
-    Judged::Passed(Violation { limit, required, actual, by, nominal_outside: past(closing.nominal) > rounding, causes })
+    let nominal_outside = margin(limit, required, closing.nominal) < -rounding(closing, required);
+    Violation { limit, required, actual, by: -check.margin, nominal_outside, causes }
 }

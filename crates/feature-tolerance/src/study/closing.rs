@@ -1,7 +1,7 @@
 //! The dimension a chain of variables closes with.
 
 use super::refusal::name_refusal;
-use super::{ClosingRefusal, Equation, EquationKind, Place, Range, Requirement, Undecided, Variable, Violation};
+use super::{ClosingRefusal, Equation, EquationKind, Limit, Place, Range, Requirement, Status, Variable, Violation};
 
 /// A dimension that results from others, such as a gap.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,7 +67,7 @@ pub struct ClosingResult {
     /// first. Always empty without a requirement.
     pub violations: Vec<Violation>,
     /// The limits neither proved kept nor shown passed, the lower one first.
-    pub undecided: Vec<Undecided>,
+    pub undecided: Vec<Limit>,
 }
 
 impl ClosingResult {
@@ -88,7 +88,9 @@ impl ClosingDimension {
 
     pub(super) fn evaluate(&self, variables: &[Variable]) -> Result<ClosingResult, ClosingRefusal> {
         let closing = self.equation.closing(variables)?;
-        let (violations, undecided) = self.requirement.map_or_else(Default::default, |r| r.judge(&closing));
+        let violations = self.requirement.map_or_else(Vec::new, |r| r.violations(&closing));
+        let checks = self.requirement.map_or_else(Vec::new, |r| r.checks(&closing));
+        let undecided = checks.iter().filter(|c| c.status == Status::Undecided).map(|c| c.limit).collect();
         Ok(ClosingResult { closing, violations, undecided })
     }
 }
