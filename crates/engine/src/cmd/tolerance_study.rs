@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use solidcraft_doc::tolerance_study::{NominalSource, ToleranceStudy};
+use solidcraft_doc::tolerance_study::{NominalSource, StudyCase, ToleranceStudy};
 use solidcraft_feature_tolerance::study::{
     self, Cause, ClosingDimension, ClosingResult, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES, Requirement, Study,
     StudyRefusal, Term, Variable, Violation, equation::MAX_TERMS,
@@ -16,9 +16,10 @@ use solidcraft_feature_tolerance::study::{
 
 use super::CommandSpec;
 use super::tolerance_source::Sources;
+use super::tolerance_study_cases::InCase;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
-    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyLinkedValue, StudyRequirement,
+    StudyCaseReport, StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyLinkedValue, StudyRequirement,
     StudyRequirementLimit, StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -39,8 +40,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "study: id|name (a saved one), or variables: [{name, nominal: mm | parameter: name | drawing_dimension: {drawing, dimension, member?}, tolerance?: ±mm | plus?/minus?: mm with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
-     → study?, name?, linked_values?: [{variable, nominal, parameter?, drawing_dimension?}], satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}]}]",
+    "study: id|name (a saved one), or variables: [{name, nominal: mm | parameter: name | drawing_dimension: {drawing, dimension, member?}, tolerance?: ±mm | plus?/minus?: mm with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64), cases?: [{name, configuration?: row id|name, pose?: [{joint, values}] | {study, step}}] (..=32, other states of the design to check it in). Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
+     → study?, name?, linked_values?: [{variable, nominal, parameter?, drawing_dimension?}], satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}]}], cases?: [{name, configuration?, joints?, errors?, satisfied, linked_values?, closing_dimensions}]",
 )];
 
 fn refused(why: StudyRefusal) -> EngineError {
@@ -202,24 +203,62 @@ fn saved(s: &Session, record: &ToleranceStudy) -> Result<(Study, Vec<StudyLinked
     Ok((study, linked(rows(), &nominals)))
 }
 
-fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
-    let params: ToleranceStudyParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    let (record, (study, linked_values)) = match (&params.study, &params.variables, &params.closing_dimensions) {
-        (Some(key), None, None) => {
-            let record = super::tolerance_study_saved::saved(s, key, CMD)?;
-            (Some(record), saved(s, record)?)
-        }
-        (None, Some(variables), Some(closing)) => (None, given(s, variables, closing)?),
-        _ => return Err(bad(CMD, "give a saved `study`, or `variables` and `closing_dimensions`")),
-    };
+/// The study with the values its sources give in `s`, and what it comes to.
+struct Evaluated {
+    satisfied: bool,
+    linked_values: Vec<StudyLinkedValue>,
+    closing_dimensions: Vec<StudyClosingReport>,
+}
+
+fn evaluated((study, linked_values): (Study, Vec<StudyLinkedValue>)) -> Result<Evaluated> {
     let results = study::evaluate(&study).map_err(refused)?;
+    Ok(Evaluated {
+        satisfied: results.iter().all(|r| r.violations.is_empty()),
+        linked_values,
+        closing_dimensions: study.closing_dimensions.iter().zip(&results).map(|(d, r)| report(d, r, &study.variables)).collect(),
+    })
+}
+
+/// What `read` gives with the design as it is, then in each of `cases`.
+fn reply(s: &Session, record: Option<&ToleranceStudy>, cases: &[StudyCase], read: impl Fn(&Session) -> Result<Evaluated>) -> Result<Value> {
+    let Evaluated { mut satisfied, linked_values, closing_dimensions } = read(s)?;
+    let mut reports = Vec::with_capacity(cases.len());
+    for (i, case) in cases.iter().enumerate() {
+        let (InCase { configuration, joints, errors }, found) = super::tolerance_study_cases::evaluate(s, i, case, CMD, &read)?;
+        satisfied &= found.satisfied;
+        reports.push(StudyCaseReport {
+            name: case.name.clone(),
+            configuration,
+            joints,
+            errors,
+            satisfied: found.satisfied,
+            linked_values: found.linked_values,
+            closing_dimensions: found.closing_dimensions,
+        });
+    }
     let reply = ToleranceStudyReply {
         study: record.map(|r| r.id),
         name: record.map(|r| r.name.clone()),
         linked_values,
-        satisfied: results.iter().all(|r| r.violations.is_empty()),
-        closing_dimensions: study.closing_dimensions.iter().zip(&results).map(|(d, r)| report(d, r, &study.variables)).collect(),
+        satisfied,
+        closing_dimensions,
+        cases: reports,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
+}
+
+fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
+    let params: ToleranceStudyParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
+    match (&params.study, &params.variables, &params.closing_dimensions, &params.cases) {
+        (Some(key), None, None, None) => {
+            let record = super::tolerance_study_saved::saved(s, key, CMD)?;
+            reply(s, Some(record), &record.cases, |s| evaluated(saved(s, record)?))
+        }
+        (None, Some(variables), Some(closing), cases) => {
+            let cases = super::tolerance_study_cases::read(s, cases.as_deref().unwrap_or_default(), CMD)?;
+            reply(s, None, &cases, |s| evaluated(given(s, variables, closing)?))
+        }
+        _ => Err(bad(CMD, "give a saved `study`, or `variables` and `closing_dimensions`")),
+    }
 }

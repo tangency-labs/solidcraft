@@ -26,6 +26,7 @@ fn study(id: u64) -> ToleranceStudy {
             equation: StudyEquation::Linear { terms: vec![term("Housing", 1.0), term("Insert", -1.0), term("Lid", -1.0)] },
             requirement: Some(StudyRequirement { min: Some(0.0), max: None }),
         }],
+        cases: Vec::new(),
     }
 }
 
@@ -155,4 +156,33 @@ fn a_study_change_is_told_apart_from_every_other() {
     let mut counted = before.clone();
     counted.next_id += 1;
     assert!(!counted.differs_only_in_tolerance_studies(&before) && counted != before);
+}
+
+#[test]
+fn cases_are_saved_and_a_study_without_them_writes_none() {
+    let mut d = design();
+    assert!(saved(&d)["tolerance_studies"][0].get("cases").is_none());
+    let pose = Pose::Joints(vec![crate::drawing_view::JointPose { joint: 5, values: vec![1.5] }].into());
+    d.tolerance_studies[0].cases = vec![
+        StudyCase { name: "Long".into(), configuration: Some(7), pose: Pose::Designed },
+        StudyCase { name: "Open".into(), configuration: None, pose },
+    ];
+    let file = saved(&d);
+    assert_eq!(
+        file["tolerance_studies"][0]["cases"],
+        json!([{"name": "Long", "configuration": 7}, {"name": "Open", "pose": {"joints": [{"joint": 5, "values": [1.5]}]}}])
+    );
+    assert_eq!(Document::from_json(&file.to_string()).unwrap().tolerance_studies, d.tolerance_studies);
+    for (cases, why) in [
+        (json!([{"name": "Long", "configuration": 7}, {"name": "Long", "configuration": 8}]), "cases[1] (`Long`): cases[0] has the same name"),
+        (json!([{"name": "Same"}]), "cases[0] (`Same`): give `configuration`"),
+        (json!([{"name": " ", "configuration": 7}]), "cases[0]: `name`"),
+        (json!([{"name": "Open", "pose": {"joints": []}}]), "cases[0] (`Open`): a position sets at least one joint"),
+        (json!((0..33).map(|i| json!({"name": format!("{i}"), "configuration": 7})).collect::<Vec<_>>()), "`cases` accepts at most 32"),
+    ] {
+        let mut file = file.clone();
+        file["tolerance_studies"][0]["cases"] = cases;
+        let error = Document::from_json(&file.to_string()).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
 }

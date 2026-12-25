@@ -18,11 +18,14 @@ use solidcraft_feature_tolerance::study::{
     self, ClosingDimension, Equation, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_VARIABLES, Requirement, Study, Term, Variable,
 };
 
+use crate::drawing_view::Pose;
 use crate::ids::ObjectId;
 use crate::{DocError, Document, Result};
 
 /// Most studies a design holds.
 pub const MAX_STUDIES: usize = 200;
+/// Most cases of one study: each builds a copy of the design to be evaluated.
+pub const MAX_CASES: usize = 32;
 /// Every saved number is below this, as command parameters are.
 pub const MAX_VALUE: f64 = 1e9;
 
@@ -33,6 +36,26 @@ pub struct ToleranceStudy {
     pub name: String,
     pub variables: Vec<StudyVariable>,
     pub closing_dimensions: Vec<StudyClosing>,
+    /// The other states of the design the study is checked in, besides the design as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<StudyCase>,
+}
+
+/// A state of the design: a row of its configuration table, a position of its joints, or both. The
+/// design never changes for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StudyCase {
+    /// Unique in its study.
+    pub name: String,
+    /// The row's id, so that a rename keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_designed")]
+    pub pose: Pose,
+}
+
+fn is_designed(pose: &Pose) -> bool {
+    *pose == Pose::Designed
 }
 
 /// One input dimension.
@@ -148,6 +171,7 @@ impl ToleranceStudy {
     /// among them: a study with a lost source stays, and says so when it is read.
     pub fn validate(&self) -> Result<()> {
         check_name(&self.name)?;
+        check_cases(&self.cases)?;
         for (i, v) in self.variables.iter().take(MAX_VARIABLES).enumerate() {
             let refused = |why: &str| invalid(format!("{}: {why}", study::row("variables", i, &v.name)));
             match &v.nominal {
@@ -198,6 +222,31 @@ impl StudyClosing {
             requirement: self.requirement.map(|r| Requirement { min: r.min, max: r.max }),
         })
     }
+}
+
+/// The rules a study's cases keep. Whether the design still has their rows and joints is not among them.
+pub fn check_cases(cases: &[StudyCase]) -> Result<()> {
+    if cases.len() > MAX_CASES {
+        return Err(invalid(format!("`cases` accepts at most {MAX_CASES} items")));
+    }
+    let mut seen = BTreeMap::new();
+    for (i, case) in cases.iter().enumerate() {
+        let refused = |why: String| invalid(format!("{}: {why}", study::row("cases", i, &case.name)));
+        if case.name.trim().is_empty() || case.name.chars().nth(MAX_NAME).is_some() {
+            return Err(refused(format!("`name` must have 1 to {MAX_NAME} characters")));
+        }
+        if let Some(first) = seen.insert(case.name.as_str(), i) {
+            return Err(refused(format!("cases[{first}] has the same name")));
+        }
+        if case.configuration.is_none() && case.pose == Pose::Designed {
+            return Err(refused("give `configuration`, `pose` or both".into()));
+        }
+        crate::drawing::view::check_pose(&case.pose).map_err(|e| match e {
+            DocError::Invalid(why) => refused(why),
+            other => refused(other.to_string()),
+        })?;
+    }
+    Ok(())
 }
 
 /// A study's name: 1 to [`MAX_NAME`] characters, without control characters.

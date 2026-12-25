@@ -4,8 +4,10 @@
 //! ([`super::tolerance_study`]) takes a saved study by id or name.
 
 use serde_json::Value;
+use solidcraft_doc::drawing_view::Pose;
 use solidcraft_doc::tolerance_study::{
-    MAX_STUDIES, NominalSource, StudyClosing, StudyEquation, StudyRequirement as SavedRequirement, StudyTerm, StudyVariable, ToleranceStudy,
+    MAX_STUDIES, NominalSource, StudyCase, StudyClosing, StudyEquation, StudyRequirement as SavedRequirement, StudyTerm, StudyVariable,
+    ToleranceStudy,
 };
 use solidcraft_feature_tolerance::study::equation::MAX_TERMS;
 use solidcraft_feature_tolerance::study::{self, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES, StudyRefusal};
@@ -16,8 +18,9 @@ use super::tolerance_study::{limits, source};
 use crate::params::{bad, unique_reference};
 use crate::schema::tolerance_study::{StudyClosingInput, StudyEquationInput, StudyRequirement, StudyTermInput, StudyVariableInput};
 use crate::schema::tolerance_study_saved::{
-    StudyClosingShown, StudyEquationShown, StudyLinkState, StudyTermShown, StudyVariableShown, ToleranceStudyCreateParams, ToleranceStudyEditParams,
-    ToleranceStudyInspected, ToleranceStudyKeyParams, ToleranceStudyListParams, ToleranceStudyListed, ToleranceStudyNamed, ToleranceStudySummary,
+    StudyCaseShown, StudyClosingShown, StudyEquationShown, StudyLinkState, StudyTermShown, StudyVariableShown, ToleranceStudyCreateParams,
+    ToleranceStudyEditParams, ToleranceStudyInspected, ToleranceStudyKeyParams, ToleranceStudyListParams, ToleranceStudyListed, ToleranceStudyNamed,
+    ToleranceStudySummary,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -34,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<ToleranceStudyCreateParams>::new())
         .output(output_schema_for::<ToleranceStudyNamed>)
         .params(
-            "name?, variables, closing_dimensions (as `tolerance.study.evaluate` takes them) → study: id, name. The study is saved with the \
+            "name?, variables, closing_dimensions, cases? (as `tolerance.study.evaluate` takes them) → study: id, name. The study is saved with the \
              design. A parameter or drawing dimension stays linked: its value is read each time and never saved. One undo step",
         ),
     CommandSpec::new(EDIT, "Edit Tolerance Study", crate::checked!("tolerance.study.edit", edit))
@@ -42,7 +45,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<ToleranceStudyEditParams>::new())
         .output(output_schema_for::<ToleranceStudyNamed>)
         .params(
-            "study: id|name, name?, variables?, closing_dimensions? (a list that is given replaces the whole list; what is left out stays) \
+            "study: id|name, name?, variables?, closing_dimensions?, cases? (a list that is given replaces the whole list; what is left out stays) \
              → study: id, name. One undo step",
         ),
     CommandSpec::new(LIST, "List Tolerance Studies", crate::checked!("tolerance.study.list", list))
@@ -51,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&TypedContract::<ToleranceStudyListParams>::new())
         .output(output_schema_for::<ToleranceStudyListed>)
-        .params("→ studies: [{study: id, name, variables, closing_dimensions, lost: [names of variables whose source is gone]}]"),
+        .params("→ studies: [{study: id, name, variables, closing_dimensions, cases, lost: [names of variables whose source is gone], lost_cases: [names]}]"),
     CommandSpec::new(INSPECT, "Inspect Tolerance Study", crate::checked!("tolerance.study.inspect", inspect))
         .icon("measure")
         .noundo()
@@ -60,7 +63,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ToleranceStudyInspected>)
         .params(
             "study: id|name → study, name, variables: [{name, state: fixed|linked|lost|unreadable, nominal?: mm now, parameter?, \
-             drawing_dimension?, plus, minus, reason?}], closing_dimensions: [{name, equation, requirement?}]",
+             drawing_dimension?, plus, minus, reason?}], closing_dimensions: [{name, equation, requirement?}], cases?: [{name, state: linked|lost, configuration?, pose?, reason?}]",
         ),
     CommandSpec::new(REMOVE, "Remove Tolerance Study", crate::checked!("tolerance.study.remove", remove))
         .icon("delete")
@@ -172,6 +175,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         name,
         variables: variables(&params.variables, CREATE)?,
         closing_dimensions: closing_dimensions(&params.closing_dimensions, CREATE)?,
+        cases: super::tolerance_study_cases::read(s, params.cases.as_deref().unwrap_or_default(), CREATE)?,
     };
     study.validate().map_err(|e| invalid(CREATE, e))?;
     check_sources(s, &study.variables, &[], CREATE)?;
@@ -194,6 +198,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(given) = &params.closing_dimensions {
         after.closing_dimensions = closing_dimensions(given, EDIT)?;
+    }
+    if let Some(given) = &params.cases {
+        after.cases = super::tolerance_study_cases::read(s, given, EDIT)?;
     }
     after.validate().map_err(|e| invalid(EDIT, e))?;
     check_sources(s, &after.variables, &before.variables, EDIT)?;
@@ -222,6 +229,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         name: t.name.clone(),
         variables: t.variables.len(),
         closing_dimensions: t.closing_dimensions.len(),
+        cases: t.cases.len(),
+        lost_cases: t.cases.iter().filter(|c| super::tolerance_study_cases::lost(s, c).is_some()).map(|c| c.name.clone()).collect(),
         lost: t.variables.iter().filter(|v| !sources.exists(&v.nominal)).map(|v| v.name.clone()).collect(),
     };
     let studies = s.doc.tolerance_studies.iter().map(summary).collect();
@@ -263,6 +272,17 @@ fn shown_closing(c: &StudyClosing) -> StudyClosingShown {
     }
 }
 
+fn shown_case(s: &Session, c: &StudyCase) -> StudyCaseShown {
+    let reason = super::tolerance_study_cases::lost(s, c);
+    StudyCaseShown {
+        name: c.name.clone(),
+        state: if reason.is_some() { StudyLinkState::Lost } else { StudyLinkState::Linked },
+        configuration: c.configuration,
+        pose: (c.pose != Pose::Designed).then(|| super::drawing_view::pose_value(c.pose.clone())),
+        reason,
+    }
+}
+
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let params: ToleranceStudyKeyParams = crate::schema::read(INSPECT, p)?;
     let study = saved(s, &params.study, INSPECT)?;
@@ -272,6 +292,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         name: study.name.clone(),
         variables: study.variables.iter().map(|v| shown_variable(v, &mut sources)).collect(),
         closing_dimensions: study.closing_dimensions.iter().map(shown_closing).collect(),
+        cases: study.cases.iter().map(|c| shown_case(s, c)).collect(),
         param_warnings: Vec::new(),
     };
     reply(INSPECT, shown)

@@ -8,7 +8,7 @@ use serde_json::Value;
 use solidcraft_doc::ids::ObjectId;
 
 use super::tolerance_stack::DrawingDimensionReference;
-use super::tolerance_study::{StudyClosingInput, StudyRequirement, StudyVariableInput, study_schema};
+use super::tolerance_study::{StudyCaseInput, StudyClosingInput, StudyRequirement, StudyVariableInput, study_schema};
 use super::types::present;
 
 /// Save a tolerance study with the design. One undo step.
@@ -23,6 +23,9 @@ pub struct ToleranceStudyCreateParams {
     pub variables: Vec<StudyVariableInput>,
     /// 1 to 64 dimensions that result from them.
     pub closing_dimensions: Vec<StudyClosingInput>,
+    /// Up to 32 other states of the design the study is checked in.
+    #[serde(default)]
+    pub cases: Option<Vec<StudyCaseInput>>,
 }
 
 /// Change a saved study. A list that is given replaces the study's whole list. One undo step.
@@ -45,6 +48,10 @@ pub struct ToleranceStudyEditParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Vec<StudyClosingInput>")]
     pub closing_dimensions: Option<Vec<StudyClosingInput>>,
+    /// Every case of the study; `[]` removes them all.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "Vec<StudyCaseInput>")]
+    pub cases: Option<Vec<StudyCaseInput>>,
 }
 
 /// `tolerance.study.list` takes no parameters.
@@ -95,6 +102,10 @@ pub struct ToleranceStudySummary {
     pub variables: usize,
     /// How many closing dimensions it has.
     pub closing_dimensions: usize,
+    /// How many cases it has.
+    pub cases: usize,
+    /// The cases whose configuration, joints or motion study the design no longer has.
+    pub lost_cases: Vec<String>,
     /// The variables whose parameter or drawing dimension the design no longer has. Lost geometry
     /// behind a dimension is found by `tolerance.study.inspect`, which measures.
     pub lost: Vec<String>,
@@ -163,6 +174,23 @@ pub struct StudyClosingShown {
     pub requirement: Option<StudyRequirement>,
 }
 
+/// A saved case.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyCaseShown {
+    pub name: String,
+    /// `linked` when the design has all it names, else `lost`: `evaluate` then refuses the study.
+    pub state: StudyLinkState,
+    /// The id of its row of the configuration table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<u64>,
+    /// Its position as saved: `{"joints": [...]}` in radians and mm, or `{"study": {"id", "step"}}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pose: Option<Value>,
+    /// What is lost, and what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// `tolerance.study.inspect`'s reply.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceStudyInspected {
@@ -172,6 +200,9 @@ pub struct ToleranceStudyInspected {
     pub name: String,
     pub variables: Vec<StudyVariableShown>,
     pub closing_dimensions: Vec<StudyClosingShown>,
+    /// Its cases. Absent when it has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<StudyCaseShown>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
