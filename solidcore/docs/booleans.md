@@ -232,7 +232,14 @@ gives a flooded face set is checked against the set's other common edges (`clear
 binormals decide says it better than one where they do not. The class is turned over only when no
 sector that decides at its edge gives it, one gives the other, and a point of the face, clear of every
 tolerance band, lies on that other side (`witness`, the test an open intersection loop is refused by,
-§8). A set whose clear sectors disagree keeps the class it had. Where the loop was open and the faces so
+§8). A set whose clear sectors disagree keeps the class it had.
+Where a tool ends flush with a turned block's far side, the block's wall and the tool's part by a few
+1e-6 from one common edge on, and both are misread there: the tool's as outside the block's on the
+block's side of it, and the other way round. The tool's sliver of wall past the block is thinner than the
+step a point needs to be clear of the bands, so its class was refuted without a proof and stayed, while
+the block's was turned over: one wall gone and its partner still there, and the body was not closed. A
+proof for one operand's set at an edge therefore holds for a refuted set of the other operand's at that
+edge too (`Against`). Where the loop was open and the faces so
 classified do not join into a body, the refusal names the open loop.
 
 **Two edges at one place.** An operand can hold two edges between the same two vertices, each with

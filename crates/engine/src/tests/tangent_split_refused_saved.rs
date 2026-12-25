@@ -78,8 +78,9 @@ fn a_kept_cutting_tool_leaves_the_body_it_cuts() {
 /// Boards 0.70.0 saved with the same refused split and later steps: a second split and a mirror of
 /// its pieces, which had nothing to work on then, the whole board joined into a block, the whole board
 /// mirrored, and a pattern of a piece before a pattern of the board. #39054: a pattern of a piece that
-/// is then joined into a block, so the piece is gone, and a join that splits the board, moved and cut
-/// after it. Each opens with the bodies it was saved with, and with nothing the later step makes now
+/// is then joined into a block, so the piece is gone, a join that splits the board, moved and cut
+/// after it, and the board mirrored onto itself, so its pieces lie in both of the kept bodies and must be
+/// taken away once. Each opens with the bodies it was saved with, and with nothing the later step makes now
 /// beside them. Undo shows the rebuild.
 #[test]
 fn a_design_with_a_refused_split_and_later_steps_opens_as_it_was_saved() {
@@ -91,6 +92,7 @@ fn a_design_with_a_refused_split_and_later_steps_opens_as_it_was_saved() {
         ("split-refused-between-patterns-0.70.0.sc", 3),
         ("split-refused-piece-copied-then-joined-0.70.0.sc", 2),
         ("split-refused-joined-then-cut-0.70.0.sc", 2),
+        ("split-refused-then-mirrored-in-place-0.70.0.sc", 2),
     ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -225,4 +227,20 @@ fn a_piece_that_gets_another_name_is_still_moved() {
     };
     is("B (3)", whole - 2.0 * 12627.3569559311, 50.0);
     is("B (2)", whole, -7.0);
+}
+
+/// #39054: the linked board mirrored onto itself. Its pieces lie wholly in the kept mirror image, B (2),
+/// and are still shown: they are the linked board's, which is shown as rebuilt.
+#[test]
+fn pieces_of_a_linked_board_inside_a_kept_copy_are_shown() {
+    let (whole, sliver) = (700.0 * 60.0 * 7.0, 12627.3569559311);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/linked-split-refused-mirrored-in-place-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B (3) (268745.286 mm³) was not in the design"), "{said}");
+    let shown = volumes(&mut s);
+    let want = [sliver, sliver, whole - 2.0 * sliver, whole];
+    assert!(shown.len() == 4 && shown.iter().zip(want).all(|(got, want)| rel(got.0, want) < 1e-7), "{shown:?} against {want:?}");
+    assert_eq!((shown[2].1.as_str(), shown[3].1.as_str()), ("B (3)", "B (2)"));
 }
