@@ -303,6 +303,8 @@ pub use eval::curve_pick_error;
 pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
+pub use eval::edge_path_names;
+pub use eval::edge_path_points;
 pub use eval::edge_refs;
 pub use eval::emboss_apart;
 pub use eval::emboss_box;

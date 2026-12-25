@@ -67,6 +67,30 @@ fn a_command_call_reaches_the_host_with_its_line_and_options() {
     assert_eq!(host.calls.lock().map(|c| c.len()).unwrap_or(0), 4);
 }
 
+/// A number JSON cannot hold (NaN, Infinity) used to go to the command as `null`, which reads as a
+/// parameter left out: a depth that came out as 0 / 0 made a hole of the default depth, and nothing
+/// said so. It is refused at the call, naming the command and the parameter.
+#[test]
+fn a_number_that_is_not_finite_is_refused_not_sent_as_left_out() {
+    let (rt, host) = runtime();
+    let message = |src: &str| match run(&rt, src) {
+        Err(ScriptError::Runtime { message, line, .. }) => (message, line),
+        other => panic!("{src}: {other:?}"),
+    };
+    let (m, line) = message("\nsolid.hole({ position: [1, 2, 3], diameter: 5, depth: 0 / 0 })");
+    assert!(m.contains("solid.hole: `depth` is NaN"), "{m}");
+    assert_eq!(line, Some(2));
+    assert!(message("solid.box({ length: 10, width: 10, height: 1 / 0 })").0.contains("solid.box: `height` is Infinity"));
+    assert!(message("cmd('solid.box', { length: -Infinity })").0.contains("solid.box: `length` is -Infinity"));
+    assert!(message("solid.hole({ position: [NaN, 0, 0], diameter: 5 })").0.contains("solid.hole: item 0 is NaN"));
+    assert!(message("expect({ volume_mm3: NaN })").0.contains("expect: `volume_mm3` is NaN"));
+    assert!(message("solid.box({ length: 10 }, { expect: { tol: NaN } })").0.contains("`tol` is NaN"));
+    assert_eq!(host.calls.lock().map(|c| c.len()).unwrap_or(1), 0, "a refused call never reaches the host");
+    // The script can catch it, and a finite number goes through as it did.
+    assert_eq!(run(&rt, "try { solid.box({ length: NaN }) } catch (e) { 'caught ' + (e as Error).name }"), Ok(json!("caught RangeError")));
+    assert_eq!(run(&rt, "solid.box({ length: 1e21, width: -0.5 }).params"), Ok(json!({"length": 1e21, "width": -0.5})));
+}
+
 #[test]
 fn wrong_calls_say_how_to_write_them() {
     let (rt, _) = runtime();
