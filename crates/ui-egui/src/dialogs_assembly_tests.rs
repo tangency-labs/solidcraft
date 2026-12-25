@@ -4383,7 +4383,7 @@ fn drive_says_which_parts_a_contact_set_stopped() {
     app.run("contact.create", json!({"occurrences": ["A:1", "B:1"]})).unwrap();
     let r = app.run("joint.drive", json!({"joint": "Rail", "value": -20})).unwrap();
     let why = drive_stop(&r).unwrap();
-    assert!(why.starts_with("Stopped at -1") && why.contains("A:1") && why.contains("B:1") && why.contains("would pass through"), "{why}");
+    assert!(why.starts_with("Stopped at −1") && why.contains("A:1") && why.contains("B:1") && why.contains("would pass through"), "{why}");
 }
 
 /// A drive of a joint in error moves nothing and says what is wrong with it, as `joint.drive`

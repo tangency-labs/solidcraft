@@ -233,3 +233,11 @@ fn the_dialog_labels_translate() {
     }
     assert_eq!(solidcraft_ui_text::Locale::for_language("ja").label("not a round face"), "円筒面ではありません");
 }
+
+/// The ratio's readout has a real minus sign, and none when it rounds to zero; the text of a field
+/// keeps the typed hyphen (#40332).
+#[test]
+fn a_ratio_shows_a_minus_sign_and_a_field_keeps_its_hyphen() {
+    assert_eq!((shown_trim(-0.5), trim(-0.5)), ("−0.5".into(), "-0.5".into()));
+    assert_eq!((shown_trim(-0.00001), trim(-0.00001)), ("0".into(), "0".into()));
+}

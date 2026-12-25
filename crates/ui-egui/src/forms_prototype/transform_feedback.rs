@@ -1,6 +1,6 @@
 //! Submitted gesture transforms and acceptance status, never measured shape motion.
 use super::*;
-use solidcraft_display_units::Signed;
+use solidcraft_display_units::{Signed, typed};
 use solidcraft_engine::forms_prototype::validation::Stamp;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,7 +125,8 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
         "basis":snapshot.basis.map(|axis|[axis.x,axis.y,axis.z]),
         "soft":snapshot.soft,
         "phase":match snapshot.phase { Phase::Requested=>"requested",Phase::Fitting=>"fitting",Phase::Accepted=>"accepted" },
-        "text":text(app,snapshot),
+        // A reply writes `-` where the window shows a minus sign.
+        "text":typed(&text(app,snapshot)),
     })
 }
 pub(super) fn paint(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {

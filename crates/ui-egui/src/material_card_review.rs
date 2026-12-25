@@ -432,6 +432,10 @@ mod tests {
                 "expected {unit} for {card}"
             );
             assert!(h.widget("Original illustrative <b>source</b>").is_some(), "source is displayed as literal text");
+            if card["properties"][0]["data"]["kind"] == "thermal_expansion" {
+                // The number's sign and its exponent's are minus signs, and zero has none (#40332).
+                assert!(h.widget("α1, α2, α3: −1e−6, 0e0, 2e−6 K⁻¹").is_some());
+            }
         }
     }
 

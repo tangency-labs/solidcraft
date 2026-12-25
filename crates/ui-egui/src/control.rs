@@ -246,6 +246,12 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
     .collect()
 }
 
+/// The status line as `ui.inspect` and a start report it: a minus sign the window shows is the `-`
+/// every reply writes.
+fn status_state(app: &SolveApp) -> Option<Value> {
+    app.status.as_ref().map(|(text, _, error)| json!({"text": solidcraft_display_units::typed(text), "error": error}))
+}
+
 /// What a start or an edit opened: the tool, the dialog and the windows. `pending` while it
 /// waits for the history to compute first; it opens on a later frame (`ui.inspect` shows it).
 fn started(app: &SolveApp) -> Value {
@@ -254,7 +260,7 @@ fn started(app: &SolveApp) -> Value {
         "dialog": dialog_state(app),
         "windows": open_windows(app),
         "pending": app.pending_feature_edit.is_some() || app.start_after_roll.is_some() || app.sketch_refreshes.contains_key(&app.session.uid),
-        "status": app.status.as_ref().map(|(text, _, error)| json!({"text": text, "error": error})),
+        "status": status_state(app),
     })
 }
 
@@ -1838,7 +1844,7 @@ fn ui_inspect(app: &SolveApp) -> Outcome {
         "tool": app.tool.as_ref().map(|t| t.cmd),
         "dialog": dialog_state(app),
         "windows": open_windows(app),
-        "status": app.status.as_ref().map(|(text, _, error)| json!({"text": text, "error": error})),
+        "status": status_state(app),
         "hover": app.viewport.hover,
         "snap_points": crate::snap_wake::inspect(app),
         "renderer": if app.viewport.gpu.is_some() { "gpu" } else { "cpu" },

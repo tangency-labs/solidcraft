@@ -5319,6 +5319,11 @@ mod tests {
         let sixty = ConstraintKind::Angle { a: 0, b: 1, value: std::f64::consts::FRAC_PI_3, flip: false };
         assert_eq!(label(&sixty, None, false, "mm", 2, 0), "60°");
         assert_eq!(label(&sixty, None, false, "mm", 2, 3), "60.000°");
+        // A negative value has a real minus sign, and none when it rounds to zero (#40332).
+        let length = |value: f64| label(&ConstraintKind::Length { l: 0, value }, None, false, "mm", 2, 1);
+        assert_eq!((length(-5.0), length(-0.001)), ("−5.00 mm".into(), "0.00 mm".into()));
+        let angle = |deg: f64| label(&ConstraintKind::Angle { a: 0, b: 1, value: deg.to_radians(), flip: false }, None, false, "mm", 2, 1);
+        assert_eq!((angle(-30.0), angle(-0.001)), ("−30.0°".into(), "0.0°".into()));
     }
 
     #[test]

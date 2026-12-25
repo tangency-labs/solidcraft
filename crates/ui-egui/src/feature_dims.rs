@@ -764,6 +764,11 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_value_has_a_minus_sign_and_a_rounded_zero_none() {
+        assert_eq!((trimmed(-12.5, 6), trimmed(-0.001, 2), trimmed(-20.0, 0)), ("−12.5".into(), "0".into(), "−20".into()));
+    }
+
+    #[test]
     fn an_edge_name_splits_into_its_two_faces() {
         assert_eq!(edge_faces("F2:top|F4:side"), ["F2:top", "F4:side"]);
         // A face's piece qualifier (`#[…]`, even with a bar in it) goes with the edge's pieces.

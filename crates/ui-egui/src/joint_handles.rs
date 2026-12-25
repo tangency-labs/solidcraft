@@ -1253,6 +1253,12 @@ mod tests {
         let undo = h.app.session.undo.len();
         let camera = h.app.cam;
         pointer(&mut h, from, true);
+        // Dragged back to the lower limit, the distance reads with a real minus sign (#40332).
+        move_to(&mut h, from - (to - from));
+        assert!((drag_data(&h).actual + 5.).abs() < 1e-5, "{:?}", drag_data(&h));
+        h.frames(1);
+        let shows = |text: &str| h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == text));
+        assert!(shows("−5.00 mm") && !shows("-5.00 mm"));
         for k in 1..=12 {
             move_to(&mut h, from + (to - from) * (k as f32 / 12.));
         }

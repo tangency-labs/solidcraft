@@ -1770,7 +1770,7 @@ fn view_angles_readout_shows_only_when_on_and_applies_typed_angles() {
         h.call("ui.view", json!({"view": "right"}));
         h.app.ui.perspective = true;
         h.settle();
-        assert_eq!(lines(&h), ("Pitch 0.0° · Yaw -90.0° · Roll 0.0°".to_string(), "Persp".to_string()));
+        assert_eq!(lines(&h), ("Pitch 0.0° · Yaw −90.0° · Roll 0.0°".to_string(), "Persp".to_string()));
         h.call("ui.view", json!({"view": "top"}));
         h.settle();
         assert_eq!(lines(&h).0, "Pitch 90.0° · Yaw 0.0° · Roll 0.0°");
@@ -1789,7 +1789,7 @@ fn view_angles_readout_shows_only_when_on_and_applies_typed_angles() {
         let a = h.app.cam.view_angles();
         assert!((a.yaw - 30.0).abs() < 1e-9 && (a.pitch - 15.0).abs() < 1e-9 && (a.roll + 10.0).abs() < 1e-9, "{a:?}");
         assert_eq!((h.app.cam.target, h.app.cam.distance), (camera.target, camera.distance), "only the orientation changes");
-        assert_eq!(lines(&h).0, "Pitch 15.0° · Yaw 30.0° · Roll -10.0°");
+        assert_eq!(lines(&h).0, "Pitch 15.0° · Yaw 30.0° · Roll −10.0°");
         // A click elsewhere closes the card; the command turns the readout off again.
         let centre = h.app.viewport.rect.unwrap().center();
         h.call("ui.click", json!({"x": centre.x, "y": centre.y}));
@@ -3994,4 +3994,17 @@ fn corner_toasts_stay_in_the_corner_under_a_window_that_ends_above_it() {
             assert!(toast.is_positive() && !toast.intersects(window) && toast.right() <= window.left(), "{edge:?} {mode:?}: {toast:?} {window:?}");
         }
     }
+}
+
+/// What the view writes over the model has a real minus sign on a negative number, and none on one
+/// that rounds to zero (#40332): the woken point, a direction, a section's angle, the view angles.
+#[test]
+fn numbers_over_the_model_have_a_minus_sign_and_no_signed_zero() {
+    assert_eq!(crate::snap_wake::label(cad_values::Vec3::new(-60.0, 12.5, -0.001)), "(−60.00, 12.50, 0.00) mm");
+    assert_eq!(crate::viewport_status::direction([-0.6, 0.8, -0.001]), "(−0.60, 0.80, 0.00)");
+    assert_eq!(crate::viewport_status::direction([0.0, -1.0, 0.0]), "−Y");
+    assert_eq!(crate::viewport_status::short_angle(-12.5), "−12.5");
+    assert_eq!(crate::viewport_status::short_angle(-0.001), "0");
+    assert_eq!(crate::view_angles::degrees(-90.0, 1), "−90.0°");
+    assert_eq!(crate::view_angles::degrees(-0.001, 1), "0.0°");
 }

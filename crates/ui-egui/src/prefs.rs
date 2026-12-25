@@ -15623,6 +15623,23 @@ mod tests {
         assert_eq!(format_length(25.4, "in", 3), "1.000 in");
     }
 
+    /// Lengths to read have a real minus sign, and none when they round to zero (#40332). The
+    /// texts of a field, a file or a reply keep the hyphen.
+    #[test]
+    fn shown_lengths_have_a_minus_sign_and_stored_ones_a_hyphen() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.length_decimals = 2;
+        assert_eq!(show_mm(&app, -60.0, 1), "−60.00 mm");
+        assert_eq!(show_mm(&app, -0.001, 1), "0.00 mm");
+        assert_eq!(show_mm(&app, -8.0, 3), "−8.00 mm³");
+        assert_eq!(show_mm_bare(&app, -60.0), "−60.00");
+        assert_eq!(show_mm_bare(&app, -0.001), "0.00");
+        assert_eq!(show_measure(&app, -25.4, 1, true), "−25.40 mm [−1.000 in]");
+        assert_eq!(show_measure(&app, -0.001, 1, true), "0.00 mm [0.0000 in]");
+        assert_eq!((shown_length(-5.0, "mm", 2), format_length(-5.0, "mm", 2)), ("−5.00 mm".into(), "-5.00 mm".into()));
+        assert_eq!((shown_length_number(-5.0, "mm", 2), length_number(-5.0, "mm", 2)), ("−5.00".into(), "-5.00".into()));
+    }
+
     /// Projection of new drawings: third angle unless chosen, refused when it is neither when set,
     /// read as third when saved so; a new drawing takes it without an undo step of its own.
     #[test]

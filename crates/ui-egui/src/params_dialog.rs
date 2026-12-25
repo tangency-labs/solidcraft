@@ -3940,6 +3940,21 @@ mod tests {
         let r = rows(&mut app);
         let row = |n: &str| r.iter().find(|x| x.name == n).cloned().unwrap_or_default();
         assert_eq!(show_value(&row("grease")), "0.0500 kg");
+        // A negative value has a real minus sign, and none when it rounds to zero (#40332).
+        app.run("parameters.add", json!({"name": "neg", "expression": "-5 mm"})).unwrap();
+        app.run("parameters.add", json!({"name": "tiny", "expression": "-0.00001 mm"})).unwrap();
+        let signed = rows(&mut app);
+        let value = |n: &str| signed.iter().find(|x| x.name == n).map(show_value);
+        assert_eq!((value("neg"), value("tiny")), (Some("−5.0000 mm".into()), Some("0.0000 mm".into())));
+        assert_eq!(check(&mut app, "neg * 2", "mm"), Ok("−10.0000 mm".to_string()));
+        // What the Value cell copies has the hyphen a spreadsheet reads.
+        let mut d = ParamsDialog::new();
+        let cols = redesign::column_order(&d);
+        let (columns, value_col) = (redesign::columns(120.0, 60.0, cols), cols.iter().position(|c| *c == VALUE).unwrap());
+        let neg = signed.iter().find(|x| x.name == "neg").cloned().unwrap_or_default();
+        let grid =
+            ParamGrid { app: &mut app, d: &mut d, rows: &[&neg], salt: "user", columns: &columns, right: 800.0, live: Default::default(), cols };
+        assert_eq!((grid.shown(&neg).0.as_str(), grid.text(0, value_col).as_ref()), ("−5.0000 mm", "-5.0000 mm"));
         assert_eq!(check(&mut app, "grease * 4", "kg"), Ok("0.2000 kg".to_string()));
         assert_eq!(check(&mut app, "500 ml", "cm³"), Ok("500.0000 cm³".to_string()));
         assert!(check(&mut app, "grease", "mm").is_err());

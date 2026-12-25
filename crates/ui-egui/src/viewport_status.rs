@@ -150,7 +150,7 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
     let setting = match effect.setting {
         StatusSetting::Zebra { stripes } => formatted("ui.viewport_status_stripes", "count", stripes.to_string()),
         StatusSetting::Draft { pull, angle_deg } | StatusSetting::Overhang { direction: pull, angle_deg, .. } => {
-            Text::User(format!("{} · {angle_deg}°", direction(pull)))
+            Text::User(format!("{} · {}°", direction(pull), Signed(angle_deg)))
         }
         StatusSetting::Environment => Text::User(String::new()),
         StatusSetting::Accessibility { direction: from } => formatted("ui.viewport_status_from", "direction", direction(from)),
