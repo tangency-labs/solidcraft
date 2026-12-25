@@ -1,0 +1,58 @@
+{
+  "en": {
+    "dialog.refused_flat_face_axis": "A flat face has no axis. Pick an axis, a sketch line, a straight or circular edge, or a cylinder, cone or torus face.",
+    "dialog.refused_axis": "What you clicked has no axis. Pick an axis, a sketch line, a straight or circular edge, or a cylinder, cone or torus face.",
+    "dialog.refused_direction": "What you clicked gives no direction. Pick an axis, a sketch line or a straight edge.",
+    "dialog.refused_plane": "What you clicked is not a plane or a flat face. Pick one of those.",
+    "dialog.refused_flat_face": "What you clicked is not a flat face. Pick a flat face."
+  },
+  "de": {
+    "dialog.refused_flat_face_axis": "Eine ebene Fläche hat keine Achse. Wählen Sie eine Achse, eine Skizzenlinie, eine gerade oder kreisförmige Kante oder eine Zylinder-, Kegel- oder Torusfläche.",
+    "dialog.refused_axis": "Das angeklickte Element hat keine Achse. Wählen Sie eine Achse, eine Skizzenlinie, eine gerade oder kreisförmige Kante oder eine Zylinder-, Kegel- oder Torusfläche.",
+    "dialog.refused_direction": "Das angeklickte Element gibt keine Richtung vor. Wählen Sie eine Achse, eine Skizzenlinie oder eine gerade Kante.",
+    "dialog.refused_plane": "Das angeklickte Element ist weder eine Ebene noch eine ebene Fläche. Wählen Sie eine davon.",
+    "dialog.refused_flat_face": "Das angeklickte Element ist keine ebene Fläche. Wählen Sie eine ebene Fläche."
+  },
+  "ar": {
+    "dialog.refused_flat_face_axis": "الوجه المستوي ليس له محور. اختر محورًا أو خط رسم أو حافة مستقيمة أو دائرية أو وجه أسطوانة أو مخروط أو طارة.",
+    "dialog.refused_axis": "ما نقرت عليه ليس له محور. اختر محورًا أو خط رسم أو حافة مستقيمة أو دائرية أو وجه أسطوانة أو مخروط أو طارة.",
+    "dialog.refused_direction": "ما نقرت عليه لا يحدد اتجاهًا. اختر محورًا أو خط رسم أو حافة مستقيمة.",
+    "dialog.refused_plane": "ما نقرت عليه ليس مستوى ولا وجهًا مستويًا. اختر أحدهما.",
+    "dialog.refused_flat_face": "ما نقرت عليه ليس وجهًا مستويًا. اختر وجهًا مستويًا."
+  },
+  "he": {
+    "dialog.refused_flat_face_axis": "לפאה שטוחה אין ציר. בחר ציר, קו סקיצה, קצה ישר או מעגלי, או פאת גליל, חרוט או טורוס.",
+    "dialog.refused_axis": "למה שלחצת עליו אין ציר. בחר ציר, קו סקיצה, קצה ישר או מעגלי, או פאת גליל, חרוט או טורוס.",
+    "dialog.refused_direction": "מה שלחצת עליו אינו נותן כיוון. בחר ציר, קו סקיצה או קצה ישר.",
+    "dialog.refused_plane": "מה שלחצת עליו אינו מישור ואינו פאה שטוחה. בחר אחד מהם.",
+    "dialog.refused_flat_face": "מה שלחצת עליו אינו פאה שטוחה. בחר פאה שטוחה."
+  },
+  "ja": {
+    "dialog.refused_flat_face_axis": "平らな面には軸がありません。軸、スケッチの直線、直線または円形のエッジ、円筒面、円錐面、トーラス面のいずれかを選択してください。",
+    "dialog.refused_axis": "クリックしたものには軸がありません。軸、スケッチの直線、直線または円形のエッジ、円筒面、円錐面、トーラス面のいずれかを選択してください。",
+    "dialog.refused_direction": "クリックしたものからは方向が決まりません。軸、スケッチの直線、直線エッジのいずれかを選択してください。",
+    "dialog.refused_plane": "クリックしたものは平面でも平らな面でもありません。平面または平らな面を選択してください。",
+    "dialog.refused_flat_face": "クリックしたものは平らな面ではありません。平らな面を選択してください。"
+  },
+  "ko": {
+    "dialog.refused_flat_face_axis": "평평한 면에는 축이 없습니다. 축, 스케치 선, 직선 또는 원형 모서리, 원통·원뿔·토러스 면 중 하나를 선택하세요.",
+    "dialog.refused_axis": "클릭한 항목에는 축이 없습니다. 축, 스케치 선, 직선 또는 원형 모서리, 원통·원뿔·토러스 면 중 하나를 선택하세요.",
+    "dialog.refused_direction": "클릭한 항목으로는 방향을 정할 수 없습니다. 축, 스케치 선 또는 직선 모서리를 선택하세요.",
+    "dialog.refused_plane": "클릭한 항목은 평면도 평평한 면도 아닙니다. 평면 또는 평평한 면을 선택하세요.",
+    "dialog.refused_flat_face": "클릭한 항목은 평평한 면이 아닙니다. 평평한 면을 선택하세요."
+  },
+  "vi": {
+    "dialog.refused_flat_face_axis": "Mặt phẳng của khối không có trục. Hãy chọn một trục, một đường phác thảo, một cạnh thẳng hoặc tròn, hoặc một mặt trụ, mặt nón hay mặt xuyến.",
+    "dialog.refused_axis": "Đối tượng bạn nhấp không có trục. Hãy chọn một trục, một đường phác thảo, một cạnh thẳng hoặc tròn, hoặc một mặt trụ, mặt nón hay mặt xuyến.",
+    "dialog.refused_direction": "Đối tượng bạn nhấp không cho hướng nào. Hãy chọn một trục, một đường phác thảo hoặc một cạnh thẳng.",
+    "dialog.refused_plane": "Đối tượng bạn nhấp không phải là mặt phẳng tham chiếu hay mặt phẳng của khối. Hãy chọn một trong hai.",
+    "dialog.refused_flat_face": "Đối tượng bạn nhấp không phải là mặt phẳng của khối. Hãy chọn một mặt phẳng của khối."
+  },
+  "zh": {
+    "dialog.refused_flat_face_axis": "平面没有轴。请选择轴、草图直线、直边或圆形边，或者圆柱面、圆锥面或圆环面。",
+    "dialog.refused_axis": "所点击的对象没有轴。请选择轴、草图直线、直边或圆形边，或者圆柱面、圆锥面或圆环面。",
+    "dialog.refused_direction": "所点击的对象无法确定方向。请选择轴、草图直线或直边。",
+    "dialog.refused_plane": "所点击的对象既不是基准面，也不是平面。请选择其中之一。",
+    "dialog.refused_flat_face": "所点击的对象不是平面。请选择一个平面。"
+  }
+}

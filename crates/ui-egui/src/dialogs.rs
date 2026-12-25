@@ -3619,6 +3619,33 @@ impl Dialog {
         true
     }
 
+    /// Why the active input takes nothing of `hits`, the things under a click it refused, as a
+    /// message id (#39317). Told from what the input accepts, so every axis, direction, plane and
+    /// flat face field has it. `None` over empty space (a construction plane's sheet counts as
+    /// that) and for the other inputs, which have only their own [`SelInput::tip`].
+    pub(crate) fn refusal_note(&self, s: &Session, hits: &[Hit]) -> Option<&'static str> {
+        // Plane, Axis and Point build from any pick, and a joint's alignment has its own rules.
+        if (self.auto.is_some() && !self.rows_take_picks()) || crate::dialogs_assembly::alignment_side(&self.kind, self.active).is_some() {
+            return None;
+        }
+        let clicked = hits.iter().find(|h| !matches!(h, Hit::Plane { .. }))?;
+        let accept = self.active_input()?.accept;
+        if accept == AXIS_PICKS {
+            // The Coil's Axis does take flat faces, those it can start from.
+            let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
+            let flat = !coil && matches!(clicked, Hit::Face { body, index, .. } if planar_face(s, body, *index).is_some());
+            Some(if flat { "dialog.refused_flat_face_axis" } else { "dialog.refused_axis" })
+        } else if accept == AXES | EDGES {
+            Some("dialog.refused_direction")
+        } else if accept == PLANES | PLANAR_FACES {
+            Some("dialog.refused_plane")
+        } else if accept == PLANAR_FACES {
+            Some("dialog.refused_flat_face")
+        } else {
+            None
+        }
+    }
+
     /// Esc on a dialog that has accumulated places (Move/Copy's point to point "To", a surface's
     /// "Keep" points): the first press empties those lists and keeps the dialog open, so the
     /// places just picked are cancellable without losing the dialog (#24375); the next press

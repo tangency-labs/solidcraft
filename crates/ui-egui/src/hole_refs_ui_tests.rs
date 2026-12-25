@@ -448,6 +448,54 @@ fn a_pick_field_clicked_into_waits_for_its_pick_and_says_what_it_takes() {
     }
 }
 
+/// A pick field with no tip of its own says why it refuses what was clicked (#39317): a flat face
+/// has no axis for Revolve and gives no direction for a pattern. Empty space leaves no note, and a
+/// good pick takes it away.
+#[test]
+fn a_refused_click_in_an_axis_or_direction_field_says_why() {
+    for (cmd, label, note) in
+        [("solid.revolve", "Axis", "dialog.refused_flat_face_axis"), ("solid.pattern.rectangular", "Direction", "dialog.refused_direction")]
+    {
+        let mut h = plate();
+        h.step(&json!({"start": cmd})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": format!("dialog:{label}")}})).unwrap();
+        h.frames(2);
+        let field = h.app.dialog.as_ref().unwrap().inputs.iter().position(|i| i.label == label).unwrap();
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((d.active, d.awaiting_pick), (field, true), "{cmd}: {label} waits for its pick");
+        let off = screen(&mut h, Vec3::new(-8.0, 20.0, 0.0));
+        h.step(&json!({"click": off})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.dialog.as_ref().unwrap().pick_refused, None, "{cmd}: empty space leaves no note");
+        let face = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
+        h.step(&json!({"click": face})).unwrap();
+        h.frames(3);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(d.inputs[field].items.is_empty(), "{cmd}: a flat face is not taken");
+        assert_eq!(d.pick_refused, Some(note), "{cmd}");
+        assert!(crate::scenario::rect_of("dialog:pick_refused").is_some(), "{cmd}: the note shows under the form");
+        let edge = screen(&mut h, Vec3::new(50.0, 20.0, 10.0));
+        h.step(&json!({"click": edge})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((d.inputs[field].items.len(), d.pick_refused), (1, None), "{cmd}: the straight edge is taken and the note goes");
+    }
+    // The fields that take a plane or a flat face, asked directly: a corner is neither.
+    let mut h = plate();
+    h.step(&json!({"start": "solid.mirror"})).unwrap();
+    h.frames(2);
+    let corner = crate::viewport::Hit::Vertex { body: "Body".into(), point: Vec3::new(0.0, 0.0, 10.0) };
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = 1;
+    assert_eq!(d.refusal_note(&h.app.session, std::slice::from_ref(&corner)), Some("dialog.refused_plane"));
+    assert_eq!(d.refusal_note(&h.app.session, &[]), None, "nothing under the click");
+    for id in ["dialog.refused_flat_face_axis", "dialog.refused_axis", "dialog.refused_direction", "dialog.refused_plane", "dialog.refused_flat_face"]
+    {
+        assert_ne!(solidcraft_ui_text::tr_by_id(id), id, "{id} is in the catalog");
+    }
+}
+
 /// The note a refused click leaves goes once the pick field stops waiting (#10428): when a value
 /// field is clicked into, and when a marquee takes something into the field; a marquee that takes
 /// nothing leaves the field waiting and the note shown. A new note scrolls into view once.
