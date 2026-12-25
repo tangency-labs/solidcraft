@@ -837,6 +837,23 @@ pub fn arc_before_line(spans: &[Vec<H2>], zone: f64) -> bool {
     is_rational(spans) && off_chord(&pts) > zone
 }
 
+/// A run read as a line can still be a shallow arc of a known circle. Require a
+/// rational bend beyond the rounding of both the chord and its controls. A straight
+/// chord could pass the radial bound alone, even when stored with unequal weights.
+pub(super) fn curved_rational_run(
+    run: &Run,
+    frame: &Frame,
+    tol: f64,
+    work: &mut usize,
+) -> Option<bool> {
+    let (spans, error) = controls(spans_of(run, work)?, frame, None, tol)?;
+    Some(
+        spans.iter().all(|span| {
+            span.len() >= 3 && arc_before_line(std::slice::from_ref(span), 2.0 * error)
+        }),
+    )
+}
+
 /// How far the points lie off the chord between the first and the last.
 fn off_chord(pts: &[Point2]) -> f64 {
     let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) else {

@@ -35,7 +35,9 @@ use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use super::profile::{axes, cross2, height, to_local, to_world, Loop2, Region2, Seg2};
-use super::read::{edge_run, planar_pieces, Run};
+use super::read::{
+    circular_boundary, curved_rational_run, edge_run, planar_pieces, PlanarPiece, Run,
+};
 use crate::eval::Frame;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -446,11 +448,14 @@ fn cap_loop(
         .iter()
         .zip(runs.iter().cycle().skip(1))
         .all(|(a, b)| a.ends[1].distance(b.ends[0]) <= 2.0 * tol);
-    let joined = segments
+    (!segments.is_empty() && closed && joined(&segments, tol)).then_some(CapLoop { segments, area })
+}
+
+fn joined(segments: &[Seg2], tol: f64) -> bool {
+    segments
         .iter()
         .zip(segments.iter().cycle().skip(1))
-        .all(|(a, b)| a.end().distance(b.start()) <= 2.0 * tol);
-    (!segments.is_empty() && closed && joined).then_some(CapLoop { segments, area })
+        .all(|(a, b)| a.end().distance(b.start()) <= 2.0 * tol)
 }
 
 /// The common circle of a planar loop in `frame`. The cap reader checks the native spans
@@ -463,8 +468,44 @@ pub(crate) fn loop_circle(
     tol: f64,
 ) -> Option<(Point2, f64)> {
     let mut work = super::sheet::READ_WORK;
-    let lp = cap_loop(k, b, edges, frame, tol, &mut work)?;
-    circle(&lp.segments, tol)
+    let mut segments = cap_loop(k, b, edges, frame, tol, &mut work)?.segments;
+    if segments.iter().all(|s| matches!(s, Seg2::Arc { .. })) {
+        return circle(&segments, tol);
+    }
+    // A closed edge reads as two halves and already takes a full turn by itself.
+    if segments.len() != edges.len() {
+        return None;
+    }
+    // The cap reader may give a shallow rational arc as its chord. Use the widest
+    // resolved arc to propose its circle, never the nearly collinear short arc.
+    let (center, radius, _) = segments
+        .iter()
+        .filter_map(|s| match *s {
+            Seg2::Arc {
+                center,
+                radius,
+                sweep,
+                ..
+            } => Some((center, radius, sweep.abs())),
+            _ => None,
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2))?;
+    for (segment, &(edge, forward)) in segments.iter_mut().zip(edges) {
+        if matches!(segment, Seg2::Line { .. }) {
+            let run = edge_run(b, edge, forward)?;
+            if !curved_rational_run(&run, frame, tol, &mut work)? {
+                return None;
+            }
+            let pieces = circular_boundary(k, &run, frame, center, radius, tol, &mut work)?;
+            let [PlanarPiece::Seg(arc)] = pieces.as_slice() else {
+                return None;
+            };
+            *segment = *arc;
+        }
+    }
+    // Keep the same joins and one-turn test with the certified arcs in place of chords.
+    circle(&segments, tol)?;
+    joined(&segments, tol).then_some((center, radius))
 }
 
 /// Does the wall `surface` carry the cap boundary `cap` (read in the frame at level `level`)

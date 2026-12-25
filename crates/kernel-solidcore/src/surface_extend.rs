@@ -241,7 +241,8 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
     }
     let picked = picked_edges(&record, body.size(), at)?;
     // Resolve the whole rim on the original sheet, before one_face moves any of its arcs.
-    if let (ExtendMode::Natural, ExtendLimit::Distance(d), true) = (opts.mode, opts.limit, opts.neighbours)
+    // At a join both arcs move, so there is no unselected neighbour to lengthen.
+    if let (ExtendMode::Natural, ExtendLimit::Distance(d)) = (opts.mode, opts.limit)
         && whole_outer_rim(&record, &picked)
     {
         let form = body.ops_body_result("extend", || KernelError::Invalid("extend requires a surface body".into()))?;
@@ -3598,30 +3599,39 @@ mod tests {
 
     fn check_circular_rim(r: f64, d: f64, sweeps: &[f64]) {
         let disc = split_disc(r, sweeps, vec![]);
-        assert_eq!(edges(&disc), sweeps.len());
-        let mut picks: Vec<_> = (0..edges(&disc)).map(|e| edge_middle(disc.record(), e).unwrap()).collect();
+        check_rim_extension(&disc, r, d, sweeps);
+    }
+
+    fn check_rim_extension(disc: &Body, r: f64, d: f64, sweeps: &[f64]) {
+        assert_eq!(edges(disc), sweeps.len());
+        let mut picks: Vec<_> = (0..edges(disc)).map(|e| edge_middle(disc.record(), e).unwrap()).collect();
+        assert!(whole_outer_rim(disc.record(), &picked_edges(disc.record(), disc.size(), &picks).unwrap()));
         let radius = r + d;
         // Moving every point radially by d gives the same disc however the rim was split.
         let want = PI * radius * radius;
-        for _ in 0..2 {
-            let out = extend_surface(&disc, &picks, &natural(d)).unwrap();
+        let check = |picks: &[Vec3], neighbours| {
+            let out = extend_surface(disc, picks, &ExtendOptions { neighbours, ..natural(d) }).unwrap();
             let m = measure(&out).unwrap();
-            assert!(rel(m.area, want) < 1e-6, "{sweeps:?}, {picks:?}: {} vs {want}", m.area);
+            assert!(rel(m.area, want) < 1e-6, "{sweeps:?}, {picks:?}, neighbours={neighbours}: {} vs {want}", m.area);
             assert_eq!((m.faces, m.edges), (1, sweeps.len()));
             assert!((m.bbox.min.x + radius).abs() < 1e-6 && (m.bbox.max.x - radius).abs() < 1e-6, "{:?}", m.bbox);
             let history = out.history().unwrap();
             assert_eq!(history.faces[0].change, Change::Modified);
             assert_eq!(history.faces[0].origins, [FaceOrigin::Face { operand: 0, face: 0 }]);
-            for old in 0..edges(&disc) {
+            for old in 0..edges(disc) {
                 // The two halves share both ends. Identify each by a point in its interior.
                 let moved = edge_middle(disc.record(), old).unwrap() * (radius / r);
                 let (_, new) = nearest_record_edge(out.record(), moved, 1e-6).unwrap();
                 assert_eq!(history.edges[new].origins, record::pieces_of(0, [old]));
                 let arc = crate::edge_circle(&out, new).unwrap();
                 assert!(arc.center.dist(Vec3::ZERO) < 1e-6 && (arc.radius - radius).abs() < 1e-6);
-                assert!((arc.angle - crate::edge_circle(&disc, old).unwrap().angle).abs() < 1e-6);
+                assert!((arc.angle - crate::edge_circle(disc, old).unwrap().angle).abs() < 1e-6);
             }
+        };
+        for neighbours in [true, false] {
+            check(&picks, neighbours);
             picks.reverse();
+            check(&picks, neighbours);
         }
     }
 
@@ -3639,6 +3649,39 @@ mod tests {
     #[test]
     fn circular_rim_in_thirds() {
         check_circular_rim(8.0, 3.0, &[2.0 * PI / 3.0; 3]);
+    }
+
+    #[test]
+    fn circular_rim_with_a_shallow_rational_arc() {
+        use solidcore_ops::spline_projection::{PlanarPiece, project_edges};
+
+        // The 0.005 mm arc is 500 patch tolerances long. Its middle control is only
+        // r sin²(s/2) / cos(s/2) ≈ 6.25e-7 mm off the chord, inside the 1e-6 mm read.
+        let short = 0.0005;
+        let sweeps = [short, PI - short, PI];
+        let disc = split_disc(10.0, &sweeps, vec![]);
+        let report = disc.ops_body().unwrap().0.check(solidcore_ops::CheckLevel::Geometry).unwrap();
+        assert!(report.is_valid(), "{report}");
+        let record = disc.record();
+        let edge = (0..edges(&disc)).find(|&i| (crate::edge_circle(&disc, i).unwrap().angle - short).abs() < 1e-6).unwrap();
+        assert!(matches!(record.edges[edge].parameters(), brep::Curve::RationalSpline { .. }));
+        let read = project_edges(record, &Plane::XY, &[edge], 0.1 * record.tolerance);
+        assert!(matches!(read[0].as_deref(), Some([PlanarPiece::Seg(Seg2::Line { .. })])));
+        check_rim_extension(&disc, 10.0, 5.0, &sweeps);
+    }
+
+    #[test]
+    fn circular_rim_excludes_a_short_straight_chord() {
+        // Replace the same short arc by its chord. Even its midpoint is within
+        // the reading tolerance of the circle, but the edge really is straight.
+        let short = 0.0005;
+        let top = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: short, sweep: PI - short };
+        let bottom = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: PI, sweep: PI };
+        let chord = Seg2::Line { a: bottom.end(), b: top.start() };
+        let outer = Loop2 { segs: vec![chord, top, bottom] };
+        let sheet = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+        let form = sheet.ops_body().unwrap();
+        assert!(solidcore_ops::extend::extend_circular_rim_with_history(&form.0, &form.1, 5.0).unwrap().is_none());
     }
 
     #[test]
