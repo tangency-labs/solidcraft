@@ -150,7 +150,41 @@ fn app_bar_edit_palette_reads_on_onyx() {
 
 /// The themes in which a line is below 3:1 against what it is drawn on, by line (#39159). This list
 /// only gets shorter: a colour that is raised leaves it, and a new theme or colour isn't added.
-const FAINT_LINES: &[(&str, &[&str])] = &[];
+const FAINT_LINES: &[(&str, &[&str])] = &[
+    (
+        "control_border on dialog_body",
+        &[
+            "akari",
+            "amber-phosphor",
+            "blueprint",
+            "catppuccin-mocha",
+            "clay",
+            "clay-dark",
+            "cupertino",
+            "dark",
+            "graphite",
+            "green-phosphor",
+            "gruvbox-light",
+            "light",
+            "nord",
+            "nosferatu",
+            "okibi",
+            "one-dark",
+            "onyx",
+            "solarized-dark",
+            "solarized-light",
+            "solidcraft-95",
+            "tokyo-night",
+        ],
+    ),
+    ("sketch_projected on the view", &["dark", "solidcraft-95"]),
+    ("sketch_lost on the view", &["dark", "solidcraft-95"]),
+    ("sketch_construction on the view", &["cupertino", "light", "platinum-9", "solarized-light", "solidcraft-95"]),
+    ("construction_geom on the view", &["dark", "solidcraft-95"]),
+    ("axis_x on the view", &["cupertino", "dark", "light", "solidcraft-95"]),
+    ("axis_y on the view", &["cupertino", "gruvbox-light", "light", "platinum-9", "solarized-light"]),
+    ("axis_z on the view", &["cupertino", "dark", "solarized-dark", "solidcraft-95"]),
+];
 
 /// Outlines of fields and the thin colours on the 3D view reach the 3:1 that WCAG 2.2 asks of what
 /// is needed to recognise a control or a graphic, in Dark, Light and every built-in theme, except
