@@ -90,6 +90,9 @@ pub struct Profile {
     hull: OnceLock<Option<Aabb2>>,
     #[serde(skip)]
     outline: OnceLock<RegionOutline>,
+    /// The outline round this area and all those joined to it.
+    #[serde(skip)]
+    outside: Option<Arc<Outside>>,
 }
 
 impl Profile {
@@ -346,6 +349,32 @@ fn bounds_a_region(area: f64, perimeter: f64) -> bool {
     area > 1e-9 || (area > 0.0 && 2.0 * area / perimeter.max(1e-12) > MERGE_TOL)
 }
 
+/// Whether the walk `hs` goes round the outside of its component (clockwise, by its pieces).
+fn goes_round_outside(edges: &[Edge], hs: &[usize]) -> bool {
+    area_about_start(&hs.iter().filter_map(|h| half_edge(edges, *h)).map(|(s, _, _)| s).collect::<Vec<_>>()) < 0.0
+}
+
+/// The walk `hs` as cycles that pass each node once: parts that meet at a corner only are apart.
+fn simple_cycles(edges: &[Edge], hs: &[usize]) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut way: Vec<(usize, usize)> = Vec::new();
+    // Where in `way` the walk left each node.
+    let mut left: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for &h in hs {
+        let Some((_, from, to)) = half_edge(edges, h) else { continue };
+        left.insert(from, way.len());
+        way.push((h, from));
+        if let Some(&at) = left.get(&to) {
+            let cycle = way.split_off(at);
+            for (_, node) in &cycle {
+                left.remove(node);
+            }
+            out.push(cycle.into_iter().map(|(h, _)| h).collect());
+        }
+    }
+    out
+}
+
 /// The closed walks along the `alive` edges, as half-edges from the one each starts at: at each
 /// node the first clockwise turn ([`first_turn`]), by how the half-edges run there (`course`).
 /// A walk that does not come back to its start bounds nothing and is left out.
@@ -558,6 +587,8 @@ struct Walk {
     alts: Vec<Vec<String>>,
     ptags: Vec<Option<(Piece, bool)>>,
     coverage_tags: Vec<Option<(Piece, bool)>>,
+    /// Round the outside of its component, not round a region.
+    outside: bool,
 }
 
 /// Put exact free-form segments back. A loop that runs over all the pieces of one, in order,
@@ -2086,10 +2117,22 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
 /// One island's closed loops, and whether its search was cut short.
 struct Island {
     loops: Vec<IslandLoop>,
+    /// The outside of each connected component with more than one region.
+    outsides: Vec<(usize, Arc<Outside>)>,
     incomplete: bool,
     /// Whether the walk went round every region its curves enclose ([`walks_every_region`]), with
     /// no sliver dropped.
     whole: bool,
+}
+
+/// The outline round all the regions of one connected component: each curve once, where two
+/// regions side by side each have their own copy of what is between them.
+#[derive(Debug)]
+struct Outside {
+    /// Counter-clockwise, one for each part joined to the others at a corner only.
+    loops: Vec<Loop2>,
+    /// How many regions are inside.
+    regions: usize,
 }
 
 struct IslandLoop {
@@ -3300,8 +3343,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     let curve_end_index = if alive.iter().any(|&a| a) { CurveEndIndex::new(&curve_ends, tol) } else { CurveEndIndex::new(&[], tol) };
     let mut pass = 0;
     let kept = loops.len();
+    let mut outsides: std::collections::BTreeMap<usize, Vec<Loop2>> = std::collections::BTreeMap::new();
     let whole = loop {
         loops.truncate(kept);
+        outsides.clear();
         let mut slivers: Vec<usize> = Vec::new();
         // Half-edges whose twins lobes left out, and each loop kept with its half-edges and
         // whether it is thinner than [`LOBE_WIDTH`].
@@ -3311,7 +3356,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         let walks = closed_walks(n, &edges, &alive, corners, &course);
         let whole = pass == 0 && walks_every_region(n, &edges, &alive, &walks);
         let mut traces: Vec<Walk> = Vec::new();
-        for mut hs in walks {
+        let round_all: Vec<Vec<usize>> = walks.iter().filter(|hs| goes_round_outside(&edges, hs)).flat_map(|hs| simple_cycles(&edges, hs)).collect();
+        let walks = walks.into_iter().map(|hs| (hs, false)).chain(round_all.into_iter().map(|hs| (hs, true)));
+        for (mut hs, outside) in walks {
             let Some(&start) = hs.first() else { continue };
             let mut segs = Vec::new();
             let mut edge_nodes = Vec::new();
@@ -3332,7 +3379,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             }
             let keep = without_lobes_of_no_area(&segs, &edge_nodes, |q| curve_end_index.contains(q));
             // The lobe traced from its other side is a loop of its own: no region either (below).
-            lobe_twins.extend(hs.iter().zip(&keep).filter(|(_, k)| !**k).map(|(h, _)| h ^ 1));
+            if !outside {
+                lobe_twins.extend(hs.iter().zip(&keep).filter(|(_, k)| !**k).map(|(h, _)| h ^ 1));
+            }
             if keep.iter().any(|k| !k) {
                 fn kept<T>(v: &mut Vec<T>, keep: &[bool]) {
                     let mut k = keep.iter();
@@ -3348,7 +3397,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 kept(&mut coverage_tags, &keep);
             }
             let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
-            traces.push(Walk { start, segs, hs, nodes: edge_nodes, ids, alts, ptags, coverage_tags });
+            traces.push(Walk { start, segs, hs, nodes: edge_nodes, ids, alts, ptags, coverage_tags, outside });
         }
         // By pieces, the curves come back in all loops together: a corner where one keeps the
         // chords is one of chords in each that has it, or two regions' copies of a shared edge
@@ -3372,9 +3421,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             by_chords.extend(more);
         }
         for (trace, segs) in traces.into_iter().zip(restored) {
-            let Walk { start, hs, ids, alts, coverage_tags, .. } = trace;
+            let Walk { start, hs, ids, alts, coverage_tags, outside, .. } = trace;
             let lp = Loop2 { segs: close_line_joints(segs, ENDPOINT_JOIN_TOL) };
             let area = lp.signed_area();
+            if outside {
+                if -area > 1e-9
+                    && let Some(e) = edges.get(start / 2)
+                {
+                    outsides.entry(find(&mut comp, e.u)).or_default().push(lp.reversed());
+                }
+                continue;
+            }
             let perimeter: f64 = lp.segs.iter().map(Seg2::length).sum();
             // A sliver a chorded curve's chords leave against an analytic curve where the two
             // only touch: the tangent contact is found as two crossings a few hundredths apart. The
@@ -3431,7 +3488,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         }
         break whole;
     };
-    Island { loops, incomplete, whole }
+    let outsides = outsides
+        .into_iter()
+        .filter_map(|(comp, round)| {
+            let regions = loops.iter().filter(|l| l.comp == comp).count();
+            (regions > 1).then(|| (comp, Arc::new(Outside { loops: round, regions })))
+        })
+        .collect();
+    Island { loops, outsides, incomplete, whole }
 }
 
 /// Prune dangling edges (any alive edge with an endpoint of degree < 2) in O(N + E) via
@@ -3803,6 +3867,7 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
                 complete_holes,
                 hull: OnceLock::new(),
                 outline: OnceLock::new(),
+                outside: all.get(i).and_then(|((k, comp), _)| islands.get(*k)?.outsides.iter().find(|(c, _)| c == comp).map(|(_, o)| o.clone())),
             }
         })
         .collect();
@@ -4791,6 +4856,63 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
         width(r) > APART && !out.iter().any(|o| o.contains(inside))
     };
     if out.is_empty() || (open && regions.iter().any(lost)) { regions.to_vec() } else { out }
+}
+
+/// [`merge_regions`] of `regions`, picked from `profiles`. Where they are all the areas joined to
+/// each other, their union is the outline round them ([`Outside`]). Two areas beside curves a hair
+/// apart can have different copies of what is between them: united, they stay apart, or the
+/// outline runs into the gap and back, which the kernel refuses (#39100). Then the outline round
+/// them all is taken instead.
+pub fn merge_picked(profiles: &[Profile], regions: &[Region2]) -> Vec<Region2> {
+    let merged = merge_regions(regions);
+    let free_form = |s: &Seg2| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. });
+    if regions.len() < 2 || regions.iter().any(|r| !r.holes.is_empty()) || !regions.iter().flat_map(|r| &r.outer.segs).any(free_form) {
+        return merged;
+    }
+    let mut by_area: std::collections::HashMap<u64, Vec<&Profile>> = std::collections::HashMap::new();
+    for p in profiles {
+        by_area.entry(p.area.to_bits()).or_default().push(p);
+    }
+    let mut around: Vec<(&Arc<Outside>, usize)> = Vec::new();
+    for r in regions {
+        let like = by_area.get(&r.area().to_bits());
+        let Some(p) = like.and_then(|ps| ps.iter().find(|p| p.region.outer.segs == r.outer.segs)) else { return merged };
+        let Some(outside) = &p.outside else { return merged };
+        match around.iter_mut().find(|(o, _)| Arc::ptr_eq(o, outside)) {
+            Some((_, n)) => *n += 1,
+            None => around.push((outside, 1)),
+        }
+    }
+    if around.iter().any(|(o, n)| o.regions != *n) {
+        return merged;
+    }
+    // Two curves a hair apart can meet at a corner a little off one of them.
+    let closed = |l: &Loop2| {
+        let mut segs = l.segs.clone();
+        let mut end = segs.last()?.end();
+        for s in &mut segs {
+            let gap = s.start().dist(end);
+            if gap > APART {
+                return None;
+            }
+            if gap > MERGE_TOL {
+                *s = started_at(*s, end);
+            }
+            end = s.end();
+        }
+        Some(Region2 { outer: Loop2 { segs }, holes: Vec::new() })
+    };
+    let Some(whole) = around.iter().flat_map(|(o, _)| &o.loops).map(closed).collect::<Option<Vec<Region2>>>() else { return merged };
+    let length = |rs: &[Region2]| rs.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).map(Seg2::length).sum::<f64>();
+    let area = |rs: &[Region2]| rs.iter().map(Region2::area).sum::<f64>();
+    let (long, wide) = (length(&whole), area(regions));
+    // The outline has to hold what the areas do, but for what is between the drawings.
+    if whole.is_empty() || (area(&whole) - wide).abs() > APART * long {
+        return merged;
+    }
+    let folded = length(&merged) > long + 4.0 * APART;
+    let lost = (area(&merged) - area(&whole)).abs() > 1e-4 * long;
+    if merged.len() != whole.len() || folded || lost { whole } else { merged }
 }
 
 /// How thin a region is a hairline sliver to [`with_slivers_between`]: 5 µm (sketch units are
@@ -5800,6 +5922,7 @@ mod tests {
                     complete_holes,
                     hull: OnceLock::new(),
                     outline: OnceLock::new(),
+                    outside: None,
                 }
             })
             .collect();
@@ -5963,6 +6086,7 @@ mod tests {
             let key = (kind, idx, 0);
             islands.push(Arc::new(Island {
                 loops: vec![IslandLoop::new(lp, vec![cid.clone()], comp, Some(vec![cid.clone()]), key)],
+                outsides: Vec::new(),
                 incomplete: false,
                 whole: true,
             }));
@@ -6016,7 +6140,7 @@ mod tests {
         let mut with_nan = islands.clone();
         let mut nan_loop = IslandLoop::new(rect_loop(500.0, 0.0, 510.0, 10.0), vec!["nan".into()], 0, None, (1, curve_seq, 0));
         nan_loop.area = f64::NAN;
-        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false, whole: true }));
+        with_nan.push(Arc::new(Island { loops: vec![nan_loop], outsides: Vec::new(), incomplete: false, whole: true }));
         assert_same(&assemble(&sk, &with_nan), &assemble_naive(&sk, &with_nan));
     }
 
@@ -6954,7 +7078,7 @@ mod tests {
         fn island_of(weight: usize) -> Arc<Island> {
             let corners: Vec<Vec2> = (0..weight / 2 - 1).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect();
             let lp = IslandLoop::new(Loop2::polygon(&corners), Vec::new(), 0, None, (1, 0, 0));
-            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true })
+            Arc::new(Island { loops: vec![lp], outsides: Vec::new(), incomplete: false, whole: true })
         }
 
         /// A drag over circles of one weight: `held` stay put, `moved` follow the drag. They fit in

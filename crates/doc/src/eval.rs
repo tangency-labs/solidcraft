@@ -15415,7 +15415,7 @@ fn refuse_loft_holes(r: &Region2) -> Result<()> {
 /// far each offset curve runs on (or is trimmed), whether the corner cuts in, or why the rule
 /// refuses it. A dialog offers the other rules where the chosen one is a poor fit.
 pub fn draft_corner_options(ss: &SolvedSketch, sel: &ProfileSel, distance: f64, taper: f64) -> Result<Vec<kernel::CornerReport>> {
-    let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, sel)?);
+    let regions = solidcraft_sketch::merge_picked(&ss.profiles, &select_profiles(ss, sel)?);
     let mut out = Vec::new();
     for r in &regions {
         out.extend(kernel::draft_corners(r, distance, taper)?);
@@ -23111,7 +23111,7 @@ fn revolve_profile(
 ) -> Result<(SolvedSketch, Vec<Region2>, Vec2, Vec2)> {
     let mut ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
     revolve_axis_profiles(&mut ss, sketch, axis);
-    let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
+    let regions = solidcraft_sketch::merge_picked(&ss.profiles, &select_profiles(&ss, profiles)?);
     let (o, d) = revolve_axis(
         Some(doc),
         f.component,
@@ -23842,7 +23842,7 @@ fn feature_tools_with_constructor(
                     SLIVERS.with(|s| s.taken.set(true));
                     solidcraft_sketch::merge_regions(&with)
                 }
-                None => solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?),
+                None => solidcraft_sketch::merge_picked(&ss.profiles, &select_profiles(&ss, profiles)?),
             };
             // A thin wall's sides are named by the curves they run beside.
             let thin_roles = match thin {
