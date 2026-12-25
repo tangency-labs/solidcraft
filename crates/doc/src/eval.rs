@@ -23746,6 +23746,38 @@ struct SliverRetry {
     taken: std::cell::Cell<bool>,
 }
 
+/// Why the kernel could not build an extrude or a revolve, when an arc round one of its profiles
+/// ends off its own circle ([`solidcraft_sketch::arc_ends_off`]). The next curve starts at the
+/// arc's end point and the arc is built on its circle, so the outline has a gap there that a solid
+/// can't have, and the kernel's words name no curve (#33175). Only a sketch whose constraints
+/// don't hold keeps such an arc, as it was before the solve. Only after a failure, so a design
+/// that builds keeps its result. `None` where the failure is not the operation's own or no arc is
+/// off.
+fn arc_off_its_circle(doc: &Document, f: &Feature, st: &ModelState, failure: &DocError) -> Option<DocError> {
+    use kernel::KernelError as K;
+    let (FeatureKind::Extrude { sketch, profiles, .. } | FeatureKind::Revolve { sketch, profiles, .. }) = &f.kind else { return None };
+    if !matches!(failure, DocError::Kernel(K::Failed(_) | K::Wrapper { .. })) || kernel::watch::cancelled() || crate::progress::cancelled() {
+        return None;
+    }
+    let ss = require_sketch(doc, st, sketch.0, "sketch").ok()?;
+    let picked = select_profiles(ss, profiles).ok()?;
+    let arcs: Vec<String> = solidcraft_sketch::arc_ends_off(&ss.sketch, &picked)
+        .into_iter()
+        .filter_map(|(arc, gap)| {
+            // At least one of the last place shown, so a small gap doesn't read 0.
+            ss.sketch.curves.get(arc).map(|c| format!("arc {} ends {:.4} mm off its own circle", c.id, gap.max(1e-4)))
+        })
+        .collect();
+    if arcs.is_empty() {
+        return None;
+    }
+    Some(DocError::Invalid(format!(
+        "the outline in {} has a gap: {}; edit the sketch so that all its constraints hold, or draw the arc again",
+        ss.name,
+        arcs.join(", ")
+    )))
+}
+
 thread_local! {
     static SLIVERS: SliverRetry = const { SliverRetry { wanted: std::cell::Cell::new(false), taken: std::cell::Cell::new(false) } };
 }
@@ -37528,7 +37560,7 @@ fn eval_feature_kind(
                 Ok(tools) => tools,
                 Err(e) => match with_slivers(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
                     Some(tools) => tools?,
-                    None => return Err(e),
+                    None => return Err(arc_off_its_circle(doc, f, st, &e).unwrap_or(e)),
                 },
             };
             // #9969: a cut whose tool lies clear of the body (a profile drawn beside it, a
