@@ -163,8 +163,8 @@ pub struct ValueAtParams {
     #[schemars(length(min = 1))]
     pub values: Vec<SurfaceValue>,
     /// The pull direction `draft` is measured to. Default +Z.
-    #[serde(default, deserialize_with = "super::types::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "super::types::AxisDir")]
+    #[serde(default, deserialize_with = "super::features_more::rib_pull")]
+    #[schemars(with = "Option<super::types::AxisDir>")]
     pub pull: Option<super::types::AxisDir>,
 }
 
