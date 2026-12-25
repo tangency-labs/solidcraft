@@ -14,7 +14,9 @@ use crate::error::{Result, SolidError};
 use crate::geom::certified::{dot, unit, unit_error, Bounded};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
-use crate::sweep::api_brep::{create_linear_sweep, create_taper_extrude_along, TaperExtrude};
+use crate::sweep::api_brep::{
+    create_linear_sweep, create_taper_extrude_matching, EdgeMatching, TaperExtrude,
+};
 
 /// The operation name of every refusal of [`extrude`]'s own checks.
 pub const OP: &str = "sweep::extrude::extrude";
@@ -54,7 +56,7 @@ pub struct ExtrudeTolerances {
 /// `InvalidInput` (operation [`OP`]) for a direction without a usable length, a
 /// distance not finite and positive, a drafted profile not proved one closed loop in
 /// the plane square to the direction, or one whose normal is not proved along it; those of [`create_linear_sweep`],
-/// [`compute_crvs_normal`] and [`create_taper_extrude_along`].
+/// [`compute_crvs_normal`] and [`create_taper_extrude_matching`].
 pub fn extrude(
     k: &mut Kernel,
     curves: &[Curve],
@@ -63,6 +65,34 @@ pub fn extrude(
     draft: Option<Draft>,
     cap: bool,
     tol: &ExtrudeTolerances,
+) -> Result<TaperExtrude> {
+    extrude_matching(
+        k,
+        curves,
+        direction,
+        distance,
+        draft,
+        cap,
+        tol,
+        EdgeMatching::Wide,
+    )
+}
+
+/// [`extrude`] with the way a draft's exact walls are matched as an argument (#32256;
+/// [`EdgeMatching`]). A straight extrusion has none.
+///
+/// # Errors
+///
+/// As [`extrude`].
+pub fn extrude_matching(
+    k: &mut Kernel,
+    curves: &[Curve],
+    direction: Vec3,
+    distance: f64,
+    draft: Option<Draft>,
+    cap: bool,
+    tol: &ExtrudeTolerances,
+    matching: EdgeMatching,
 ) -> Result<TaperExtrude> {
     let Some(dir) = unit(direction) else {
         return Err(SolidError::invalid_input(
@@ -116,7 +146,7 @@ pub fn extrude(
     };
     // The direction is the extrusion's normal, given (#29562): worked out from the curves,
     // upstream's snaps one within about 11.5° of ±Z to ±Z.
-    create_taper_extrude_along(
+    create_taper_extrude_matching(
         k,
         &refs,
         side,
@@ -124,6 +154,7 @@ pub fn extrude(
         draft.angle_deg,
         if cap { 3 } else { 0 },
         draft.corner,
+        matching,
     )
 }
 
@@ -133,6 +164,7 @@ mod tests {
     use crate::curve::line::Line;
     use crate::geom::vector3d::Point3;
     use crate::math::det;
+    use crate::sweep::api_brep::create_taper_extrude_along;
     use crate::topology::brep::p2::is_manifold_solid;
 
     const TOL: ExtrudeTolerances = ExtrudeTolerances {
@@ -669,7 +701,8 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// #32256: a draft that leaves a far cap as narrow as twice the tolerance keeps that cap.
+    /// #32256: a draft that leaves a far cap as narrow as twice the tolerance keeps that cap,
+    /// its walls' edges matched within the tolerance itself ([`EdgeMatching::Exact`]).
     /// The walls' vertices, the cap's sides and the stitches were matched within twice the
     /// tolerance or more, so the sides of a cap 0.00002 across were taken for one another and
     /// the result was not a closed solid. A square and a rectangle lean in by 0.75 per unit of
@@ -728,14 +761,22 @@ mod tests {
                         angle_deg: det::atan(0.75).to_degrees(),
                         corner,
                     };
-                    let mut body =
-                        match extrude(&mut k, &curves, u.cross(v), h, Some(draft), true, &TOL) {
-                            Ok(TaperExtrude::Solid(body)) => body,
-                            other => {
-                                wrong.push(format!("{what}: {:?}", other.map(|_| ())));
-                                continue;
-                            }
-                        };
+                    let mut body = match extrude_matching(
+                        &mut k,
+                        &curves,
+                        u.cross(v),
+                        h,
+                        Some(draft),
+                        true,
+                        &TOL,
+                        EdgeMatching::Exact,
+                    ) {
+                        Ok(TaperExtrude::Solid(body)) => body,
+                        other => {
+                            wrong.push(format!("{what}: {:?}", other.map(|_| ())));
+                            continue;
+                        }
+                    };
                     let counts = (
                         body.face_list().len(),
                         body.edge_list().len(),

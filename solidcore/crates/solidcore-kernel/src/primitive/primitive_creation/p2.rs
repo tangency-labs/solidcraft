@@ -40,6 +40,7 @@ mod taper_walls;
 pub use super::p1::PrimitiveCreation;
 pub use access::PrimitiveCreationAccess;
 pub use skin::points_on_a_line;
+pub use taper::EdgeMatching;
 pub use taper_walls::{CornerRefusal, TaperCornerRefusal};
 
 use crate::curve::curve::Curve;

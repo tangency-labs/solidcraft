@@ -122,11 +122,11 @@ pub trait PrimitiveCreationAccess: PrimitiveAccess {
     /// Make a face on `surface` (over `domain`) from one or more loops of 3D curves
     /// with their UV curves (`SmBrep::MakeFaceWithCurves(NULL, loops, &3d, &uv,
     /// orientations, no points, surface, domain, orientation, ...)`), returning the new
-    /// face. Implementations call `topology::brep::p7::make_face_with_curves_strict` on the
-    /// B-rep with its face identities and notification records: the curves run end to end by
-    /// construction, so an edge longer than the tolerance keeps its two vertices (not
-    /// upstream, #32256: matched within twice the tolerance, a wall's far edge 0.00002 long
-    /// had one vertex at both ends).
+    /// face. Implementations call `topology::brep::p7::make_face_with_curves` on the
+    /// B-rep with its face identities and notification records, or with `exact` (curves that
+    /// run end to end by construction) `make_face_with_curves_strict`: an edge longer than the
+    /// tolerance then keeps its two vertices (not upstream, #32256: matched within twice the
+    /// tolerance, a wall's far edge 0.00002 long had one vertex at both ends).
     fn face_with_curves(
         &mut self,
         brep: BrepId,
@@ -134,6 +134,7 @@ pub trait PrimitiveCreationAccess: PrimitiveAccess {
         surface: Surface,
         domain: Extent2d,
         orientation: OrientType,
+        exact: bool,
     ) -> Result<Option<FaceId>>
     where
         Self: Sized,
@@ -142,7 +143,12 @@ pub trait PrimitiveCreationAccess: PrimitiveAccess {
             // Not the fork (WR-722): the walls' exact pcurves are their edge uses' trims
             // (`pbOptCrvOnSurf`), not projected again later
             let keep = curves.uv_curves.is_some().then_some(true);
-            crate::topology::brep::p7::make_face_with_curves_strict(
+            let make = if exact {
+                crate::topology::brep::p7::make_face_with_curves_strict
+            } else {
+                crate::topology::brep::p7::make_face_with_curves
+            };
+            make(
                 k,
                 b,
                 None,

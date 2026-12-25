@@ -1091,6 +1091,9 @@ pub(super) struct WallsInput<'a> {
     pub side: OffsetDirection,
     /// The B-rep's tolerance.
     pub tol: f64,
+    /// The walls' edges are matched within the tolerance itself
+    /// ([`super::taper::EdgeMatching::Exact`]).
+    pub exact: bool,
 }
 
 /// One profile segment `pc`, run along `sense`, as its wall reads it: an arc of a circle
@@ -3156,7 +3159,7 @@ fn walls_closing_at_apexes(
                     let mut top = high.copy();
                     top.trim(k, &mut Extent1d::from_min_max(tx0, tx1), TrimMode::Notify)?;
                     let on_wall = top.natural_interval();
-                    if !w.arc {
+                    if input.exact && !w.arc {
                         from_its_start(&mut top)?;
                     }
                     let top_now = top.natural_interval();
@@ -3297,7 +3300,14 @@ fn walls_closing_at_apexes(
         };
         // the loop runs clockwise in (u, v): opposite to the surface's normal
         let (curves, surface, domain) = face;
-        a.face_with_curves(target, curves, surface, domain, OrientType::Opposite)?;
+        a.face_with_curves(
+            target,
+            curves,
+            surface,
+            domain,
+            OrientType::Opposite,
+            input.exact,
+        )?;
     }
     Ok(Ok(far_curves))
 }
