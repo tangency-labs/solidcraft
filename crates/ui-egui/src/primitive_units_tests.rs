@@ -1454,6 +1454,7 @@ fn a_round_edge_clicked_in_the_box_sphere_torus_or_wedge_dialog_is_its_centre() 
     // #39319: wherever a rim is clicked, the primitive goes to the centre of its circle, as in the
     // other tools that take a point. Before, it went to one fixed point of the rim.
     use cad_values::Vec3;
+    use solidcraft_engine::geom::prelude::*;
     let mut h = design("mm");
     h.app.preferences.auto_operation = false;
     // The top rim: 12 mm above the base, on the axis.
