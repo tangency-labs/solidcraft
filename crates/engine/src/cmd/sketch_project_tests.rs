@@ -9639,3 +9639,65 @@ fn lids_on_a_slotted_ring_with_a_round_hole_build_in_a_0_18_2_design() {
     let ring = slotted_circle(30.0) - slotted_circle(20.0) - 4.0 * std::f64::consts::PI;
     assert_volumes(lid_and_plug("slotted-ring-hole-outline-0.18.2.sc"), [4.0 * ring, 1600.0 * std::f64::consts::PI]);
 }
+
+/// A spline from (-30, 0) over (0, 14) to (30, 0) in the sketch `Station` on XY.
+fn station(s: &mut Session) -> u64 {
+    let id = run(s, "sketch.create", json!({"plane": "XY", "name": "Station"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.spline.fit_point", json!({"points": [[-30, 0], [0, 14], [30, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    id
+}
+
+/// Gives the station's spline one more fit point, near (-15, 9), and moves all of it by `by`.
+fn refine_and_move(s: &mut Session, station: u64, by: [f64; 2]) {
+    run(s, "sketch.edit", json!({"sketch": station}));
+    run(s, "sketch.spline.insert_point", json!({"curve": "s1", "at": [-15, 9]}));
+    run(s, "sketch.move", json!({"entities": ["s1"], "translate": by}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A feature that names a projected spline keeps it when the spline it came from gains a point.
+/// The loft failed with "unknown curve `s1`" before: the projection had a new curve id. The loft's
+/// first section starts at the station's start, 5 mm further out than (-30, 0), its second at
+/// (-30, 0, 20), so the sheet reaches from x = -35 to x = 30.
+#[test]
+fn a_loft_on_a_projected_spline_follows_a_refined_source() {
+    let mut s = Session::default();
+    let source = station(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": source, "curve": "s1"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Upper"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-30, 0], [0, 14], [30, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "Lower", "curves": ["s1"]}, {"sketch": "Upper", "curves": ["s1"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections}));
+    refine_and_move(&mut s, source, [-5.0, 0.0]);
+    let said: Vec<String> = s.model.results.iter().flat_map(|r| [r.error.as_ref().map(|e| e.to_string()), r.warning.clone()]).flatten().collect();
+    assert_eq!(said, Vec::<String>::new());
+    let bounds = s.model.state().bodies[0].body.exact_bounds().unwrap();
+    assert!((bounds.min.x + 35.0).abs() < 1e-6 && (bounds.max.x - 30.0).abs() < 1e-6, "{bounds:?}");
+}
+
+/// `projected-spline-refined-0.72.0.sc`, saved by the 0.72.0 release with its model: the station
+/// spline of the tests above projected into `Post Sketch`, a circle of radius 5 whose centre is on
+/// the projection and on x = 0, and a post 10 high on it. The station then gained a point and
+/// moved up by 20. 0.72.0 dropped the constraint on the projection, so the post stayed at (0, 14).
+/// The spline passes through its fit points, so the post belongs at (0, 34). The open keeps the
+/// saved post and says that it came out differently; Undo shows it at its place.
+#[test]
+fn a_post_on_a_refined_projected_spline_saved_by_0_72_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-spline-refined-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let post_at = |s: &Session, y: f64, what: &str| {
+        let b = s.model.state().bodies[0].body.exact_bounds().unwrap();
+        assert!((b.min.y - (y - 5.0)).abs() < 1e-6 && (b.max.y - (y + 5.0)).abs() < 1e-6 && (b.max.z - 10.0).abs() < 1e-6, "{what}: {b:?}");
+    };
+    post_at(&opened, 14.0, "shown as saved at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said:?}");
+    post_at(&opened, 14.0, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    post_at(&opened, 34.0, "rebuilt");
+}

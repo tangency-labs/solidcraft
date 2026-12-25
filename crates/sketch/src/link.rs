@@ -2369,7 +2369,7 @@ impl Sketch {
         if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
             return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
         }
-        self.rebuild_link(id, &lay, &points, &curves, None, &[], false, None)?;
+        self.rebuild_link(id, &lay, &points, &curves, None, &[], rebuild::PairedBy::Edge, None)?;
         self.set_link_curve_edges(id, geom, names);
         self.set_link_lost(id, false);
         Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
@@ -3148,7 +3148,21 @@ impl Sketch {
         // Curves that are the same geometry as held ones are those (a junction the reading left
         // open is still made again, #20280), whatever their names say.
         let by_place: Vec<(usize, usize)> = geometric.iter().flat_map(|map| map.iter().copied().enumerate()).collect();
-        let identities = if geometric.is_some() { by_place.as_slice() } else { identities };
+        // A link to one curve of another sketch follows that curve by its id, so its one curve is
+        // the one held before however many points it was given or lost. One of the same number of
+        // points is updated in place above. Where the source was picked anew (Repair Link) the
+        // curve stands for the old one, but nothing says that it runs the same way.
+        let one_curve = one_for_one
+            && curves.len() == 1
+            && lay.curves.len() == 1
+            && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
+        let (identities, by) = if geometric.is_some() {
+            (by_place.as_slice(), rebuild::PairedBy::Edge)
+        } else if one_curve {
+            ([(0, 0)].as_slice(), if picked { rebuild::PairedBy::Edge } else { rebuild::PairedBy::SketchCurve })
+        } else {
+            (identities, if by_face { rebuild::PairedBy::Face } else { rebuild::PairedBy::Edge })
+        };
         // A picked face can have a hole where the old one had its outer side: outer sides only
         // become outer sides. Where the loops of a boundary taken only because it was picked can't
         // be told apart, nothing is matched, and the constraints on it are reported.
@@ -3157,16 +3171,7 @@ impl Sketch {
             loops::depths(cur, &old).zip(loops::depths(&lay.curves, &lay.pts))
         });
         let cur = cur.as_deref().filter(|_| depths.is_some() || !(ambiguous || unmatched));
-        self.rebuild_link(
-            id,
-            &lay,
-            &points,
-            &curves,
-            cur,
-            if one_for_one { identities } else { &[] },
-            by_face && geometric.is_none(),
-            depths.as_ref(),
-        )?;
+        self.rebuild_link(id, &lay, &points, &curves, cur, if one_for_one { identities } else { &[] }, by, depths.as_ref())?;
         // What the rebuild could not move to a matching new entity went: those constraints are
         // reported, so the sketch's warning can name them.
         let kept: std::collections::BTreeSet<&str> = self.constraints.iter().map(|c| c.id.as_str()).collect();

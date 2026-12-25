@@ -402,22 +402,36 @@ pub(super) fn spline_turn(c: &LCurve, pts: &[Vec2]) -> Option<f64> {
     Some(ring.iter().zip(next).map(|(p, q)| p.x * q.y - q.x * p.y).sum())
 }
 
+/// What says which old curve of a link each pair given to a rebuild is ([`Sketch::rebuild_link`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PairedBy {
+    /// The names of the edges the curves were projected from, or their places.
+    Edge,
+    /// The names of the faces an Intersect section cuts ([`face_curve_identities`]).
+    Face,
+    /// The link follows one curve of another sketch, by that curve's id: its reading is that
+    /// curve however many points it has now, and runs from its start to its end as before.
+    SketchCurve,
+}
+
 /// Names have already fixed a one-to-one whole-edge correspondence. Returns
 /// `old_curve_idx -> (fresh_curve_idx, direction)` where `direction` is `Some(reversed)` when
 /// traversal direction is witnessed and `None` when a moved open curve's direction is not yet
 /// established (so offsets never silently assume unchanged orientation; #29086).
-/// Pieces of an Intersect section that exact face names pair (`by_face`) are paired by
-/// [`face_curve_identities`] instead.
+/// Pieces of an Intersect section that exact face names pair are paired by
+/// [`face_curve_identities`] instead. A curve of another sketch keeps its direction, unless its
+/// two ends have changed places: then it was reversed there.
 fn named_curve_identities(
     cur: &[LCurve],
     old: &[Vec2],
     lay: &Layout,
     names: &[(usize, usize)],
-    by_face: bool,
+    by: PairedBy,
 ) -> BTreeMap<usize, (usize, Option<bool>)> {
-    if by_face {
+    if by == PairedBy::Face {
         return face_curve_identities(cur, old, lay, names);
     }
+    let unseen = (by == PairedBy::SketchCurve).then_some(false);
     let old_all = old;
     let ends = |c: &LCurve| match *c {
         LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => Some([a, b]),
@@ -448,7 +462,7 @@ fn named_curve_identities(
                     {
                         return Some((i, (j, Some(was * now < 0.0))));
                     }
-                    return same_shape(a, b).then_some((i, (j, None)));
+                    return same_shape(a, b).then_some((i, (j, unseen)));
                 }
                 let agrees = |points: &[Vec2]| solidcraft_kernel::curves::ordered_nearby_points(&old, points, TOL, 16).unwrap_or(false);
                 match (agrees(&fresh), agrees(&[fresh[1], fresh[0]])) {
@@ -457,7 +471,7 @@ fn named_curve_identities(
                     _ => {}
                 }
             }
-            same_shape(a, b).then_some((i, (j, None)))
+            same_shape(a, b).then_some((i, (j, unseen)))
         })
         .collect()
 }
@@ -491,17 +505,20 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
 }
 
 /// Old layout point -> new layout point in `map`, for the ends and centres of the curves exact face
-/// names pair (`identities`, from [`face_curve_identities`]): a point is where its paired curves
+/// names pair, or the ends of a link's one sketch curve (`identities`, from
+/// [`named_curve_identities`]): a point is where its paired curves
 /// put it when all of them that run through it agree, and no other point goes there. Where the
 /// curves through a point disagree (a corner between a face that moved and one that did not), the
-/// match by place stands, unless the point it found is another's by its faces. A line whose
+/// match by place stands, unless the point it found is another's by its curves. A line whose
 /// direction is not witnessed puts its ends nowhere: the match by place stands for them.
-fn face_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identities: &BTreeMap<usize, (usize, Option<bool>)>) {
+fn paired_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identities: &BTreeMap<usize, (usize, Option<bool>)>) {
     let mut seen: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for (k, (j, reverse)) in identities {
         let pairs: Vec<(usize, usize)> = match (cur.get(*k), lay.curves.get(*j)) {
             (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) if *reverse == Some(true) => vec![(*a0, *b1), (*a1, *b0)],
             (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) if *reverse == Some(false) => vec![(*a0, *b0), (*a1, *b1)],
+            (Some(LCurve::Spline(a0, a1, ..)), Some(LCurve::Spline(b0, b1, ..))) if *reverse == Some(true) => vec![(*a0, *b1), (*a1, *b0)],
+            (Some(LCurve::Spline(a0, a1, ..)), Some(LCurve::Spline(b0, b1, ..))) if *reverse == Some(false) => vec![(*a0, *b0), (*a1, *b1)],
             (Some(LCurve::Circle(a, _)), Some(LCurve::Circle(b, _))) => vec![(*a, *b)],
             (Some(LCurve::Arc(a0, a1, a2)), Some(LCurve::Arc(b0, b1, b2))) => vec![(*a0, *b0), (*a1, *b1), (*a2, *b2)],
             _ => Vec::new(),
@@ -516,16 +533,16 @@ fn face_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identiti
             claims.entry(*new).or_default().push(*old);
         }
     }
-    let by_face: BTreeMap<usize, usize> = claims
+    let by_curve: BTreeMap<usize, usize> = claims
         .into_iter()
         .filter_map(|(new, olds)| match olds.as_slice() {
             [old] => Some((*old, new)),
             _ => None,
         })
         .collect();
-    let taken: BTreeSet<usize> = by_face.values().copied().collect();
+    let taken: BTreeSet<usize> = by_curve.values().copied().collect();
     for (old, slot) in map.iter_mut().enumerate() {
-        if let Some(new) = by_face.get(&old) {
+        if let Some(new) = by_curve.get(&old) {
             *slot = Some(*new);
         } else if slot.is_some_and(|new| taken.contains(&new)) {
             *slot = None;
@@ -550,11 +567,11 @@ impl Sketch {
         curves: &[usize],
         cur: Option<&[LCurve]>,
         named_edges: &[(usize, usize)],
-        by_face: bool,
+        by: PairedBy,
         depths: Option<&Depths>,
     ) -> Result<()> {
         let saved = self.clone();
-        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, by_face, depths);
+        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, by, depths);
         if rebuilt.is_err() {
             *self = saved;
         }
@@ -569,7 +586,7 @@ impl Sketch {
         curves: &[usize],
         cur: Option<&[LCurve]>,
         named_edges: &[(usize, usize)],
-        by_face: bool,
+        by: PairedBy,
         depths: Option<&Depths>,
     ) -> Result<()> {
         let same_loop = |k: usize, j: usize| depths.is_none_or(|(old, new)| old.get(k) == new.get(j));
@@ -588,7 +605,7 @@ impl Sketch {
         let old_curve: BTreeMap<usize, usize> = curves.iter().enumerate().map(|(k, c)| (*c, k)).collect();
         let old_ids: BTreeSet<String> = points.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
         let old_pos: Vec<Vec2> = points.iter().map(|p| self.points.get(*p).map_or(Vec2::ZERO, |q| q.pos)).collect();
-        let mut identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, by_face);
+        let mut identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, by);
         let named_old: BTreeSet<usize> = identities.keys().copied().collect();
         let named_fresh: BTreeSet<usize> = identities.values().map(|(j, _)| *j).collect();
         // What refers to the old entities: the sketch's own curves and its constraints.
@@ -623,8 +640,8 @@ impl Sketch {
                 let mut new_kind = point_kinds(&lay.curves, lay.pts.len(), depths.map(|d| d.1.as_slice()));
                 let held: Vec<usize> = needed.iter().copied().collect();
                 let mut map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
-                if by_face {
-                    face_points(&mut map, cur, lay, &identities);
+                if matches!(by, PairedBy::Face | PairedBy::SketchCurve) {
+                    paired_points(&mut map, cur, lay, &identities);
                 }
                 let needed_geom: BTreeSet<usize> = needed_curves.iter().copied().filter(|k| !named_old.contains(k)).collect();
                 // Past the work bound no point was matched, and no circle is either.
