@@ -36,8 +36,8 @@
 //! are walked one level.
 
 use crate::blend::fillet_exact::class::{
-    arc_section_implicit, circle_chord_implicit, class_surface, classify_supports, BlendSpine,
-    ClassInputs, QuadricKind,
+    arc_section_implicit, circle_as_conic, circle_chord_implicit, class_surface, classify_supports,
+    BlendSpine, ClassInputs, QuadricKind,
 };
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -551,7 +551,11 @@ impl ExactRound {
             return Ok(0.0);
         }
         let [a, b] = &self.supports;
-        let blend = classify_supports(k, [a, b], &self.inputs)?;
+        let mut blend = classify_supports(k, [a, b], &self.inputs)?;
+        // (#39425) a conic all but a circle is held as the conic it was built as
+        if self.class == ExactClass::Conic {
+            blend = circle_as_conic(blend);
+        }
         // (#17875) the chord of the circle class: a line turned about the faces' axis
         if self.class == ExactClass::Chord && blend.spine == BlendSpine::Circle {
             self.circle_chord_distance(k, net, &blend)?;
