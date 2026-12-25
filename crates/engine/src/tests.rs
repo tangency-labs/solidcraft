@@ -8482,12 +8482,13 @@ fn a_split_saved_before_the_largest_piece_kept_the_name_opens_with_its_names() {
 /// #39553: a U cut across its legs is three pieces, two of them on one side of the plane. The base
 /// is 30 x 10 x 10 with legs 4 and 10 wide that end at z = 40 and z = 70: above z = 12 they are
 /// 4 x 10 x 28 = 1120 and 10 x 10 x 58 = 5800 mm³, below it 3000 + 14 x 10 x 2 = 3280 mm³. The wide
-/// leg keeps `U`, and still does cut down to z = 22 (1000 mm³), when it is the smallest.
+/// leg keeps `U`, not the thin one as before, and still does cut down to z = 22 (1000 mm³), when it is the
+/// smallest.
 #[test]
 fn a_leg_of_a_u_split_across_keeps_the_name_when_it_becomes_the_smallest() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "U"}));
-    for (name, x, length, height) in [("Thin", 0, 4, 35), ("Wide", 20, 10, 65)] {
+    for (name, x, length, height) in [("Thin", 26, 4, 35), ("Wide", 0, 10, 65)] {
         let leg = json!({"length": length, "width": 10, "height": height, "corner": [x, 0, 5], "operation": "join", "targets": ["U"], "name": name});
         run(&mut s, "solid.box", leg);
     }
