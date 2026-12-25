@@ -8951,6 +8951,31 @@ fn parts_list_panel_renumber_closes_the_gaps_in_one_step() {
     assert!(table_of(&h, id).id == id && crate::scenario::handle_at("drawing:parts_list:row_height").is_some(), "the card stays open");
 }
 
+/// Source and license adds its columns with Apply, before the column only the editor reads, and
+/// takes them out again: the list is then as it was.
+#[test]
+fn parts_list_panel_source_box_adds_and_removes_its_columns() {
+    use solidcraft_engine::doc::drawing::table::source_columns;
+    let mut h = assembly_sheet();
+    // Room for the three columns the box adds to the card, so that the box stays in sight.
+    h.call("ui.resize", json!({"width": 1400, "height": 1600}));
+    let id = list_with_panel(&mut h);
+    let before = table_of(&h, id);
+    let sources = source_columns().len();
+    assert_eq!(sources, 3);
+    h.step(&json!({"click": {"handle": "drawing:parts_list:sources"}})).unwrap();
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    let with = table_of(&h, id).table.columns;
+    assert_eq!(with.len(), before.table.columns.len() + sources);
+    assert!(source_columns().iter().all(|source| with.iter().any(|column| column.name == source.name)));
+    assert_eq!(with.last().map(|column| &column.name), before.table.columns.last().map(|column| &column.name));
+    h.step(&json!({"click": {"handle": "drawing:parts_list:sources"}})).unwrap();
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(table_of(&h, id), before);
+}
+
 /// A row height or width that isn't a size the list can have, or no column shown, is refused
 /// before anything is sent: the list and the undo steps stay as they were.
 #[test]

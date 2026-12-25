@@ -85,7 +85,6 @@ pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list
                 Field::expr(width, tr!("ui.width"), column.width, tr!("ui.drawing_panel.auto")).with_quantity(Quantity::Length).target(width_at),
             );
         }
-        rows.push(Field::toggle("sources", tr!("bom.sources"), sources).target("drawing:parts_list:sources"));
         let mut list = vec![
             Field::value("model", tr!("ui.drawing_panel.model"), model),
             Field::segments("heading", tr!("ui.drawing_panel.heading"), heading, &sides, &HEADING_TARGETS),
@@ -101,7 +100,8 @@ pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list
         let renumber_row = Field::action("renumber", tr!("ui.drawing_panel.renumber"), true, renumber)
             .with_help(tr!("ui.drawing_parts_list.renumber"))
             .target("drawing:parts_list:renumber");
-        list.push(Field::section("items", tr!("ui.drawing_panel.items"), true, vec![renumber_row]));
+        let sources = Field::toggle("sources", tr!("bom.sources"), sources).target("drawing:parts_list:sources");
+        list.push(Field::section("items", tr!("ui.drawing_panel.items"), true, vec![renumber_row, sources]));
         fields.fields(list);
     })
 }
