@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Isometric View</title>
+  <path d="M8.44 22.4L29.23 34.4L29.23 58.4L8.44 46.4Z" fill="#328bd3"/>
+  <path d="M8.44 22.4L29.23 34.4L29.23 58.4L8.44 46.4Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M55.56 22.4L34.77 34.4L34.77 58.4L55.56 46.4Z" fill="#236ead"/>
+  <path d="M55.56 22.4L34.77 34.4L34.77 58.4L55.56 46.4Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 5.6L52.78 17.6L32 29.6L11.22 17.6Z" fill="#b9ddf8"/>
+  <path d="M32 5.6L52.78 17.6L32 29.6L11.22 17.6Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
