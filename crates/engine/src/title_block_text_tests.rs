@@ -557,7 +557,8 @@ fn tall_letters_touch_neither_their_label_nor_the_line_below() {
 
 /// The Reference cell (#22084) reads the name of the file the drawing is in, without its extension: empty
 /// until the design is saved, the last dot's part alone taken off, following a Save As at once on the
-/// window's sheet as on an export's, and its own drawing file's name while the drawing is kept in one.
+/// window's sheet as on an export's, and its own drawing file's name while the drawing is kept in one. A
+/// design saved to another file then holds the drawing itself (#39388), so there it is that file's name.
 /// The title stays the design's name. Text typed over it wins.
 #[test]
 fn the_reference_is_the_name_of_the_file_the_drawing_is_in() {
@@ -594,20 +595,28 @@ fn the_reference_is_the_name_of_the_file_the_drawing_is_in() {
     }
     assert!(!unsaved(&mut s));
     // Kept in a drawing file of its own, it is that file's name, and stays so when the design is saved.
+    // Saved to another file, the copy holds the drawing, and the drawing file stays the original's.
     run(&mut s, "drawing.save_file", json!({"path": folder.path("Shop print.scdwg")}));
     assert_eq!(read(&mut s), ["Left bracket", "Shop print"]);
     assert_eq!(read(&mut s.scratch_as_shown()), ["Left bracket", "Shop print"]);
     assert_eq!(window(&mut s, "Shop print"), 1);
-    run(&mut s, "file.save_as", json!({"path": folder.path("Elsewhere.sc")}));
+    run(&mut s, "file.save", json!({}));
     assert_eq!(read(&mut s), ["Left bracket", "Shop print"]);
+    run(&mut s, "file.save_as", json!({"path": folder.path("Elsewhere.sc")}));
+    assert_eq!(read(&mut s), ["Left bracket", "Elsewhere"]);
+    assert_eq!(read(&mut s.scratch_as_shown()), ["Left bracket", "Elsewhere"]);
+    assert_eq!(window(&mut s, "Elsewhere"), 1);
     typed(&mut s, json!({"reference": "BR-7"}));
     assert_eq!(read(&mut s), ["Left bracket", "BR-7"]);
-    // Opened again from its own file, it reads that file.
+    // Each opened again, the copy and the drawing file read their own names.
     typed(&mut s, json!({"reference": null}));
     run(&mut s, "file.save", json!({}));
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": folder.path("Shop print.scdwg")}));
     assert_eq!(read(&mut opened), ["Left bracket", "Shop print"]);
+    let mut copy = Session::default();
+    run(&mut copy, "doc.open", json!({"path": folder.path("Elsewhere.sc")}));
+    assert_eq!(read(&mut copy), ["Left bracket", "Elsewhere"]);
 }
 
 /// A note in a view that shows the drawing's file name is read again after a save under another one, which
