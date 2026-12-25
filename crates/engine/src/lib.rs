@@ -2127,6 +2127,9 @@ pub struct Session {
     history_traversals: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
     pub clipboard: Vec<solidcraft_doc::Feature>,
+    /// For each copied revolve and coil, how it saw its profile sketch and where its component
+    /// stood when it was copied: a paste moves its axis as it moves that profile.
+    pub(crate) copied_profiles: std::collections::BTreeMap<u64, cmd::CopiedProfile>,
     /// For each Surface Chamfer in [`Self::clipboard`], the feature that made the surface whose frame
     /// its `up` is in, and the way from that frame to the one the surface was made in (#38421).
     pub(crate) clipboard_ups: std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
@@ -3244,6 +3247,7 @@ impl Session {
             doc_generation: 0,
             history_traversals: 0,
             clipboard: Vec::new(),
+            copied_profiles: Default::default(),
             clipboard_ups: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
@@ -7475,6 +7479,7 @@ impl Session {
             doc_generation: self.doc_generation,
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
+            copied_profiles: self.copied_profiles.clone(),
             clipboard_ups: self.clipboard_ups.clone(),
             clipboard_doc: self.clipboard_doc.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
@@ -7767,6 +7772,7 @@ impl Session {
             doc_generation: self.doc_generation,
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
+            copied_profiles: Default::default(),
             clipboard_ups: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,

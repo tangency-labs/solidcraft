@@ -38,6 +38,30 @@ fn coincident_independent_primitives_keep_their_own_semantic_faces() {
     assert!(!b_names.contains(&format!("F{first}:+z")));
 }
 
+/// A revolve about a line of another sketch, copied with its component, turns about the copy's line:
+/// moving the original's line leaves the copy as it was (#36963).
+#[test]
+fn a_copied_revolve_turns_about_the_copied_sketchs_line() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Axis"}));
+    run(&mut s, "sketch.line", json!({"points":[[-5,-5],[-5,5]],"ids":["middle"],"construction":true}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line":"middle"}));
+    let beside = run(&mut s, "sketch.dimension", json!({"entities":["origin","middle.start"],"type":"horizontal","value":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[20,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":{"sketch":"Axis","curve":"middle"}}));
+    let copied = copy(&mut s, part)["component"].as_u64().unwrap();
+    // A 10 mm square whose centre is 20 mm from the axis, then 25 mm.
+    let ring = |radius: f64| 100.0 * std::f64::consts::TAU * radius;
+    near(volume(&mut s, copied), ring(20.0));
+    run(&mut s, "parameters.change", json!({"name":beside["param"],"expression":"10 mm"}));
+    near(volume(&mut s, part), ring(25.0));
+    near(volume(&mut s, copied), ring(20.0));
+}
+
 #[test]
 fn nested_definition_dag_and_histories_are_independent() {
     let mut s = Session::default();
