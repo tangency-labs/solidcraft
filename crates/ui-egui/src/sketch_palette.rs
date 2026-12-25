@@ -696,6 +696,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
     let mut chosen_surface_along = None;
+    // Project to Surface's Past Edge (#34823): continue a curve that runs past the face's edge
+    // on the face's surface. A mode of the tool, kept for the next time it runs.
+    let surface_past_edge = crate::sketch_tools::surface_past_edge();
+    let mut surface_past_edge_clicked = false;
     let framing = app.preferences.frame_images_in_sketch;
     let mut frame_image = false;
     // The 3-Point Arc's tangent snap (#20719): a mode of that tool, so it is here and not in
@@ -855,6 +859,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
+                surface_past_edge_clicked = crate::ui_kit::checkbox_row_with_help(
+                    ui,
+                    "project_surface_past_edge",
+                    tr!(app, "ui.project_surface_past_edge"),
+                    surface_past_edge,
+                    tr!(app, "ui.project_surface_past_edge_tip"),
+                );
             });
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
@@ -1126,6 +1137,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(along_curves) = chosen_surface_along {
         crate::sketch_tools::set_surface_along_curves(along_curves);
+    }
+    if surface_past_edge_clicked {
+        crate::sketch_tools::set_surface_past_edge(!surface_past_edge);
     }
     if let Some(id) = start {
         app.start(id);

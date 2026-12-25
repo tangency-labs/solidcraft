@@ -248,6 +248,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::crash_ui::open(app);
                 }
             });
+            let accept_failed = setting::accept_failed_features(app, ui);
+            crate::scenario::publish_target("prefs:accept_failed_features", accept_failed.rect);
         });
     });
 }
