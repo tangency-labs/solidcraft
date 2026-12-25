@@ -489,7 +489,7 @@ fn a_flat_face_kept_as_a_b_spline_is_matched_as_a_plane() {
     use solidcraft_kernel::api::record::brep::Surface;
     let size = Vec3::new(10., 4., 2.);
     let solid = solidcraft_kernel::box_solid(Vec3::ZERO, size).unwrap();
-    let mut record = solid.record().clone();
+    let mut record = solid.try_record().unwrap().clone();
     for face in &mut record.faces {
         let (o, u, v) = match &face.surface {
             Surface::Plane { origin, u_axis, v_axis } => (Vec3::from(*origin), Vec3::from(*u_axis), Vec3::from(*v_axis)),
