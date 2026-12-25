@@ -54,7 +54,7 @@
 //!   face's side. Two curved faces require a proved unique physical component
 //!   ([`unique_cone_meeting`]); otherwise they are refused explicitly before SSI.
 //!   Midpoint distance cannot identify a retained curved branch.
-//! - **The crossing an edge had (solidcraft#39008).** As faces move, their edges and corners move
+//! - **The crossing an edge had (solidcraft#39008).** In a local operation, as faces move, their edges and corners move
 //!   with them, and the sense in which two faces cross along an edge (`n1 x n2` against its
 //!   direction), or three at a corner (`n1 x n2 . n3`), changes only where they become tangent,
 //!   where the edge or the corner ends. So a curve, a trim point or an arc of the other sense is
@@ -624,25 +624,18 @@ fn input_edge<O>(geometry: &impl ClassGeometry<O>, h: O) -> Option<EdgeId> {
 
 /// (not upstream, solidcraft#39008) The refusal of `edgeuse`'s edge where the new surfaces of its
 /// faces meet only the other way, or only at other corners ([`crosses_the_other_way`]):
-/// [`OffsetFailure::FacesApart`] at the edge use's face. In a local operation there is nothing after
-/// the mate that would find the edge, so it is passed on ([`mating_result`]); elsewhere the merge
-/// intersects the offsets of an edge that was not mated, and the edge is only left out
-/// ([`OffsetFailure::ExtendedEdgeUntrimmed`]).
+/// [`OffsetFailure::FacesApart`] at the edge use's face. Nothing after a local operation's mate
+/// would find the edge, so it is passed on ([`mating_result`]).
 fn meets_elsewhere<O: ClassObject>(
     brep: &impl OffsetBrep<O>,
-    executive: &impl OffsetExecutive<O>,
     edgeuse: O,
     operation: &'static str,
 ) -> Result<SolidError> {
-    dg_log(&format!("only elsewhere, {operation}, local {}", executive.is_local_operation())); // DIAG
-    if dg_off('d') { return Ok(failed(operation, OffsetFailure::ExtendedEdgeUntrimmed)); } // DIAG
     let face = brep
         .edgeuse_face(edgeuse)?
         .and_then(|face| brep.topology_entity(face));
     Ok(match face {
-        Some((_, EntityRef::Face(face))) if executive.is_local_operation() => {
-            failed(operation, OffsetFailure::FacesApart { face })
-        }
+        Some((_, EntityRef::Face(face))) => failed(operation, OffsetFailure::FacesApart { face }),
         _ => failed(operation, OffsetFailure::ExtendedEdgeUntrimmed),
     })
 }
@@ -1685,8 +1678,6 @@ fn bends_the_other_way<O: ClassObject + Copy>(
     Ok(false)
 }
 
-fn dg_off(c: char) -> bool { std::env::var("SC39008_OFF").is_ok_and(|v| v.contains(c)) } // DIAG
-fn dg_log(m: &str) { if std::env::var("SC39008_LOG").is_ok() { eprintln!("SC39008 {m}"); } } // DIAG
 /// (not upstream, solidcraft#39008) The sign that turns the natural normal of `edgeuse`'s face
 /// into the normal on the side of the face the edge use lies on; `None` without a face use. An
 /// offset edge use lies on the side that corresponds to its original's
@@ -1806,7 +1797,9 @@ fn turned_over(was: f64, now: f64, sine: f64) -> bool {
 /// another curve of the intersection there and both vanish). So a curve crossed the other way is
 /// never the edge moved, however near it lies: it is where the first surface comes out of the
 /// second again. Told at the middles; not told of an edge whose faces cross both ways along it,
-/// or nearly touch, nor where the curve's direction along the edge is not known.
+/// or nearly touch, nor where the curve's direction along the edge is not known. Only a local
+/// operation asks: in a shell or a thickening an edge may have shrunk past nothing, its offsets
+/// crossing on, and the merge that follows takes such loops apart.
 fn crosses_the_other_way<O: ClassObject + SolutionObject>(
     k: &Kernel,
     brep: &mut impl OffsetBrep<O>,
@@ -1817,7 +1810,7 @@ fn crosses_the_other_way<O: ClassObject + SolutionObject>(
     interval: &Extent1d,
     sine: f64,
 ) -> Result<bool> {
-    if brep.edgeuse_radial(uses[0])? != Some(uses[1]) {
+    if !executive.is_local_operation() || brep.edgeuse_radial(uses[0])? != Some(uses[1]) {
         return Ok(false);
     }
     let edge = brep
@@ -1880,7 +1873,6 @@ fn crosses_the_other_way<O: ClassObject + SolutionObject>(
         return Ok(false);
     };
     let now = crossing.dot(new) * along.signum() * along_use;
-    if turned_over(was, now, sine) { dg_log(&format!("curve was {was:.4} now {now:.4}")); if dg_off('a') { return Ok(false); } } // DIAG
     Ok(turned_over(was, now, sine))
 }
 
@@ -7543,7 +7535,8 @@ impl OffsetGeometryCreation {
             // the curve's UV curves on their new surfaces
             let mut corner = match (other_base_edgeuse, uv_curve_base, uv_curve_other_base) {
                 (Some(other), Some(uv), Some(other_uv))
-                    if !off_adj_eus.is_empty()
+                    if executive.is_local_operation()
+                        && !off_adj_eus.is_empty()
                         && brep.edgeuse_radial(base_edgeuse)? == Some(other) =>
                 {
                     let uses = [base_edgeuse, other];
@@ -7691,8 +7684,6 @@ impl OffsetGeometryCreation {
                             let t = sol.start.param(0)?;
                             let now = crossing_on(k, brep, executive, *uses, *uvs, t)?
                                 .map(|crossing| crossing.dot(normal) * side);
-                            if now.is_some_and(|now| turned_over(was, now, sine)) { dg_log(&format!("corner {i} was {was:.4} now {now:?} t {t}")); } // DIAG
-                            let now = if dg_off('b') { None } else { now }; // DIAG
                             if now.is_some_and(|now| turned_over(was, now, sine)) {
                                 turned_away = true;
                                 continue;
@@ -7761,10 +7752,7 @@ impl OffsetGeometryCreation {
             // Not upstream (#39008): a curve whose only cuts are other corners does not reach
             // this one. The vertex's drop onto it is no end either.
             if solutions.is_empty() && other_corner {
-                if executive.is_local_operation() {
-                    return Err(meets_elsewhere(brep, executive, base_edgeuse, OP_TRIM)?);
-                }
-                return Ok(None);
+                return Err(meets_elsewhere(brep, base_edgeuse, OP_TRIM)?);
             }
 
             // Across a collapsed face whose rails are already mated, when the
@@ -8136,8 +8124,6 @@ impl OffsetGeometryCreation {
                     )?,
                     _ => None,
                 };
-                if onward.is_some_and(|o| (o != (ends[0] <= ends[1])) != (distance(out_mid, base_mid) < distance(in_mid, base_mid))) { dg_log(&format!("arc other_arc {other_arc} ends {ends:?} onward {onward:?} period {}", nat_ivl.length())); } // DIAG
-                let onward = if dg_off('c') { None } else { onward }; // DIAG
                 let outside = match onward {
                     Some(onward) => onward != (ends[0] <= ends[1]),
                     None => distance(out_mid, base_mid) < distance(in_mid, base_mid),
@@ -8202,7 +8188,7 @@ impl OffsetGeometryCreation {
         start: f64,
         sine: f64,
     ) -> Result<Option<bool>> {
-        if brep.edgeuse_radial(uses[0])? != Some(uses[1]) {
+        if !executive.is_local_operation() || brep.edgeuse_radial(uses[0])? != Some(uses[1]) {
             return Ok(None);
         }
         let edge = brep
@@ -10399,8 +10385,8 @@ impl OffsetGeometryCreation {
     /// where the only curves that can be trimmed stop at a node short of the edge's end
     /// ([`Self::stops_where_another_goes_on`]) or bend the other way than the edge
     /// ([`bends_the_other_way`]);
-    /// [`OffsetFailure::FacesApart`] where, in a local operation, the new surfaces meet only along
-    /// curves they cross the other way in, or that end only at other corners;
+    /// [`OffsetFailure::FacesApart`] where a local operation's new surfaces meet only along curves
+    /// they cross the other way in, or that end only at other corners;
     /// [`OffsetFailure::PeriodicBranchAmbiguous`] where multiple SSI branches claim
     /// the same periodic boundary event;
     /// when no intersection curve can be trimmed ([`OffsetFailure::TangentEndOffCurve`]
@@ -11027,7 +11013,8 @@ impl OffsetGeometryCreation {
         };
         // (#22792) no branch was cut because a seam end waits for the boundaries at the
         // edge's far corner: the edge is mated again once every other edge is
-        if claim.is_none() && min_curve.is_none() && executive.take_periodic_pending() {
+        let pending = claim.is_none() && min_curve.is_none() && executive.take_periodic_pending();
+        if pending {
             executive.note_pending_periodic_mate(edgeuse, other_edgeuse);
         }
         if let Some(claim) = claim {
@@ -11044,8 +11031,12 @@ impl OffsetGeometryCreation {
             if other_branch {
                 return Err(failed(OP_MATE, OffsetFailure::TangentBranchUncertified));
             }
+            // (an edge that waits is not refused before it is mated again)
+            if pending && (other_way || off_curve.as_ref().is_some_and(is_faces_apart)) {
+                return Err(failed(OP_MATE, OffsetFailure::ExtendedEdgeUntrimmed));
+            }
             if other_way {
-                return Err(meets_elsewhere(brep, executive, edgeuse, OP_MATE)?);
+                return Err(meets_elsewhere(brep, edgeuse, OP_MATE)?);
             }
             return Err(
                 off_curve.unwrap_or_else(|| failed(OP_MATE, OffsetFailure::ExtendedEdgeUntrimmed))
