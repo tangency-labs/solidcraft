@@ -142,84 +142,98 @@ fn a_second_move_never_cuts_a_small_lip_off() {
     }
 }
 
-/// The same with the wall moved after the end: the end's plane meets the wall's circle, now 0.3 mm
-/// wider, on both sides of the lip. The lip stays, or the move is refused. The volume is half the turn
-/// times the integral of the radius squared round that circle from the bottom to the end, both on the
-/// inside of their lips; cut off at the far side of the upper one it would be 3394.925.
+/// Whether a move under a lip is refused or keeps the part's right volume `want`: what is wrong, if
+/// not. Says which of the two it was (`--nocapture`), as a refusal passes too.
+fn built_or_refused(s: &mut Session, case: &str, done: Result<Value, impl std::fmt::Display>, want: f64) -> Option<String> {
+    match done {
+        Ok(_) => {
+            let volume = volume(s);
+            println!("case: {case}: built, {volume} against {want}");
+            ((volume - want).abs() >= 1e-2).then(|| format!("{case}: {volume} against {want}"))
+        }
+        Err(e) => {
+            println!("case: {case}: refused");
+            let e = e.to_string();
+            (!e.contains("one move in place of several")).then(|| format!("{case}: {e}"))
+        }
+    }
+}
+
+/// The bulging part of 219.17 degrees with its end moved in, then its leaning wall moved out 0.3, or the
+/// end, the wall and the bottom moved in together by 3. The end's plane meets the wall's circle on
+/// both sides of the lip. The lip stays, or the move is refused. The volumes are half the turn times
+/// the integral of the radius squared round the moved circle, from the inside of the lips; from the
+/// far side of the upper one they would be 3394.925 and 366.929.
 #[test]
 fn a_leaning_wall_moved_after_the_end_keeps_its_lip() {
     let turn = 219.17_f64;
     let half = turn * std::f64::consts::PI / 360.0;
     let at = |r: f64, z: f64| json!([r * cad_geom::det::cos(half), r * cad_geom::det::sin(half), z]);
-    let mut s = revolved([11.16, 15.879, 10.623, 7.681], turn);
-    run(&mut s, "solid.transform_face", json!({"face": at(3.0, 0.0), "translate": [0, 0, 0.5346]}));
-    match s.execute("solid.offset_face", &json!({"faces": [at(15.879, 3.8405)], "distance": 0.3})) {
-        Ok(_) => {
-            let volume = volume(&mut s);
-            assert!((volume - 3542.5896).abs() < 1e-2, "{volume}");
-        }
-        Err(e) => assert!(e.to_string().contains("one move in place of several"), "{e}"),
+    let (end, wall, bottom) = (at(3.0, 0.5346), at(15.879, 3.8405), at(3.0, 7.681));
+    let moves = [("the wall alone", json!([wall]), 0.3, 3542.590), ("with both ends", json!([end, wall, bottom]), -3.0, 402.890)];
+    let mut wrong = Vec::new();
+    for (case, faces, distance, want) in moves {
+        let mut s = revolved([11.16, 15.879, 10.623, 7.681], turn);
+        run(&mut s, "solid.transform_face", json!({"face": at(3.0, 0.0), "translate": [0, 0, 0.5346]}));
+        let done = s.execute("solid.offset_face", &json!({"faces": faces, "distance": distance}));
+        wrong.extend(built_or_refused(&mut s, case, done, want));
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The same with the end, the wall and the bottom moved in together by 3 mm after the end: the wall's
-/// circle, now of radius 0.98, still stands past both flat ends. The lips stay, or the move is
-/// refused; with the upper one cut off it would be 366.93.
-#[test]
-fn a_leaning_wall_moved_with_its_ends_keeps_its_lips() {
-    let turn = 219.17_f64;
-    let half = turn * std::f64::consts::PI / 360.0;
-    let at = |r: f64, z: f64| json!([r * cad_geom::det::cos(half), r * cad_geom::det::sin(half), z]);
-    let mut s = revolved([11.16, 15.879, 10.623, 7.681], turn);
-    run(&mut s, "solid.transform_face", json!({"face": at(3.0, 0.0), "translate": [0, 0, 0.5346]}));
-    let faces = [at(3.0, 0.5346), at(15.879, 3.8405), at(3.0, 7.681)];
-    match s.execute("solid.offset_face", &json!({"faces": faces, "distance": -3})) {
-        Ok(_) => {
-            let volume = volume(&mut s);
-            assert!((volume - 402.89).abs() < 1e-2, "{volume}");
-        }
-        Err(e) => assert!(e.to_string().contains("one move in place of several"), "{e}"),
-    }
-}
-
-/// A spline wall, no torus, that rises 0.22 mm past the end it leans over: the wall moved, or the end
-/// moved under it. The end's plane meets it on both sides of the lip. The lip stays, or the move is
+/// Spline walls, no tori, that the end's plane can meet more than once, and the wall moved, or the end
+/// moved beside it. The first rises 0.22 mm past the end it leans over; the second falls 0.016 mm from
+/// the end's edge and rises again to a crest 1.27 mm past it. The lip or crest stays, or the move is
 /// refused. The volumes are half the turn times the integral of the radius squared along the spline's
-/// normal offset, run on straight at its ends, from the inside of the lip; from the far side they
-/// would be 2838.217, 2716.724, 2667.784, 2733.597, 2540.313 and 2374.977.
+/// normal offset, run on straight at its ends, from the crossing on the edge's side; from the next one
+/// they would be 2838.217, 2716.724, 2667.784, 2733.597, 2540.313, 2374.977 and 4652.755.
 #[test]
-fn a_leaning_spline_wall_keeps_its_lip() {
+fn a_spline_wall_the_end_meets_twice_keeps_its_lip() {
     let turn = 219.17_f64;
     let half = turn * std::f64::consts::PI / 360.0;
     let at = |r: f64, z: f64| json!([r * cad_geom::det::cos(half), r * cad_geom::det::sin(half), z]);
-    let moves = [
-        ("wall", 0.3, 2890.807),
-        ("wall", 0.05, 2735.620),
-        ("wall", -0.05, 2677.128),
-        ("end", -0.15, 2736.145),
-        ("end", 0.5, 2622.668),
-        ("end", 1.0, 2561.322),
-    ];
-    for (moved, d, want) in moves {
+    let part = |points: [[f64; 2]; 4]| {
+        let [start, _, _, end] = points;
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
-        run(&mut s, "sketch.spline.control_point", json!({"points": [[10, 0], [14, 1.5], [16, -5], [11, -8]], "connect": false}));
-        for line in [[[11, -8], [0, -8]], [[0, -8], [0, 0]], [[0, 0], [10, 0]]] {
+        run(&mut s, "sketch.spline.control_point", json!({"points": points, "connect": false}));
+        for line in [[end, [0.0, end[1]]], [[0.0, end[1]], [0.0, 0.0]], [[0.0, 0.0], start]] {
             run(&mut s, "sketch.line", json!({"points": line}));
         }
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": format!("{turn} deg")}));
-        let done = if moved == "wall" {
-            s.execute("solid.offset_face", &json!({"faces": [at(13.875, 2.3125)], "distance": d}))
+        s
+    };
+    let leaning = [[10.0, 0.0], [14.0, 1.5], [16.0, -5.0], [11.0, -8.0]];
+    let dipping = [[10.0, 0.0], [13.0, -0.4], [13.5, 7.0], [18.0, -10.0]];
+    // (where the wall is picked; none to move the end)
+    let (lean_at, dip_at) = (Some([13.875, 2.3125]), Some([15.970, 3.144]));
+    let moves = [
+        ("leaning, wall", leaning, lean_at, 0.3, 2890.807),
+        ("leaning, wall", leaning, lean_at, 0.05, 2735.620),
+        ("leaning, wall", leaning, lean_at, -0.05, 2677.128),
+        ("leaning, end", leaning, None, -0.15, 2736.145),
+        ("leaning, end", leaning, None, 0.5, 2622.668),
+        ("leaning, end", leaning, None, 1.0, 2561.322),
+        ("dipping, wall", dipping, dip_at, -0.9, 4495.140),
+    ];
+    let mut wrong = Vec::new();
+    for (moved, points, wall, d, want) in moves {
+        let mut s = part(points);
+        let done = if let Some([r, z]) = wall {
+            s.execute("solid.offset_face", &json!({"faces": [at(r, z)], "distance": d}))
         } else {
             s.execute("solid.transform_face", &json!({"face": at(3.0, 0.0), "translate": [0, 0, d]}))
         };
-        match done {
-            Ok(_) => {
-                let volume = volume(&mut s);
-                assert!((volume - want).abs() < 1e-2, "{moved} {d}: {volume} against {want}");
-            }
-            Err(e) => assert!(e.to_string().contains("one move in place of several"), "{moved} {d}: {e}"),
+        wrong.extend(built_or_refused(&mut s, &format!("{moved} by {d}"), done, want));
+    }
+    // moved in past the bottom of the dip, the end meets the wall only beyond the crest, and would cut it away
+    for d in [0.05, 0.5, 2.0] {
+        let done = part(dipping).execute("solid.transform_face", &json!({"face": at(3.0, 0.0), "translate": [0, 0, d]}));
+        println!("case: dipping, end by {d}: {}", if done.is_ok() { "built" } else { "refused" });
+        if done.is_ok() {
+            wrong.push(format!("dipping, end by {d}: built without its crest"));
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

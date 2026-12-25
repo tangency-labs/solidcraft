@@ -85,6 +85,9 @@ use crate::surface::surface::{Surface, SurfaceKind};
 /// every meeting is proved by its Krawczyk box).
 const GUESS_GRID: u32 = 8;
 
+/// The most boxes [`Net::runs_one_way`] cuts a net's parameters into in one direction.
+const ONE_WAY_BOXES: usize = 1024;
+
 /// The most pieces [`rows_coincide`] proves two boundary rows one over before it gives up.
 const ROW_PIECES: usize = 4096;
 
@@ -1440,6 +1443,52 @@ impl Net {
             rho: square.sqrt() + Ivl::new(-dr, dr),
             h: h + Ivl::new(-dh, dh),
         }))
+    }
+
+    /// Whether the net is proved to rise, or to fall, along `normal` all the way in one of its
+    /// parameter directions: each of its lines in that direction then meets a plane across `normal`
+    /// at most once, on the net and on its straight continuation. The partial's sign is enclosed over
+    /// boxes, each halved both ways where it is not decided, at most [`ONE_WAY_BOXES`] of them.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    #[allow(clippy::many_single_char_names)] // a box of the parameters and its middle
+    pub(super) fn runs_one_way(&self, normal: Vec3) -> Result<bool> {
+        let [(u0, u1), (v0, v1)] = self.range;
+        for along_u in [true, false] {
+            let (mut rises, mut falls) = (false, false);
+            let mut boxes = vec![[u0, u1, v0, v1]];
+            let mut seen = 0_usize;
+            let proved = loop {
+                let Some([a, b, c, d]) = boxes.pop() else {
+                    break true;
+                };
+                seen += 1;
+                let (u, v) = (0.5 * (a + b), 0.5 * (c + d));
+                let about = self.at(u, v)?.map(|(p, _, _)| p);
+                let rate = self
+                    .jet_as(Ivl::new(a, b), Ivl::new(c, d), Form::Lines, about)?
+                    .map(|jet| dot(if along_u { jet.su } else { jet.sv }, point(normal)));
+                let (up, down) = rate.map_or((false, false), |r| (r.lo > 0.0, r.hi < 0.0));
+                if up || down {
+                    rises |= up;
+                    falls |= down;
+                    if rises && falls {
+                        break false;
+                    }
+                    continue;
+                }
+                if seen + boxes.len() + 4 > ONE_WAY_BOXES {
+                    break false;
+                }
+                boxes.extend([[a, u, c, v], [u, b, c, v], [a, u, v, d], [u, b, v, d]]);
+            };
+            if proved {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the net is taken offset from its stored control net.
