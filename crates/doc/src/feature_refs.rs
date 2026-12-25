@@ -167,8 +167,17 @@ impl FeatureKind {
     /// deletes the feature.
     pub fn input_sketches(&self) -> Vec<u64> {
         let mut v = Vec::new();
+        // A hole following `point_features` with no static `ids` keeps `sketch` only to preserve
+        // plain face names for that original sketch; deleting it must not delete the whole hole.
+        let skip_hole_sketch = match self {
+            FeatureKind::Hole { points: Some(sp), .. } if sp.ids.is_empty() && !sp.point_features.is_empty() && sp.sketch.0 != 0 => Some(sp.sketch.0),
+            _ => None,
+        };
         self.walk_refs(&mut |r| {
-            if let Ref::Sketch(id) = r {
+            if let Ref::Sketch(id) = r
+                && id.0 != 0
+                && skip_hole_sketch != Some(id.0)
+            {
                 v.push(id.0);
             }
         });

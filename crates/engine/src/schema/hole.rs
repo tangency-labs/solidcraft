@@ -18,7 +18,9 @@ use serde_json::Value;
 
 use super::check::whole;
 use super::features::{ThreadRunoutParam, thread_series};
-use super::types::{AngleExpr, FeatureCommon, HoleToObject, IdOrName, LengthExpr, StringList, feature_common, present, whitespace_class};
+use super::types::{
+    AngleExpr, FeatureCommon, FeatureRefList, HoleToObject, IdOrName, LengthExpr, StringList, feature_common, present, whitespace_class,
+};
 use crate::params;
 
 /// Drill holes: one at a point on a face of a body (`position`), or one at each point of a sketch
@@ -48,6 +50,10 @@ pub struct HoleParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub points: Option<StringList>,
+    /// Upstream sketch features (by id or name) whose live hole-site points (standalone points and
+    /// circle centres) are resolved dynamically on every rebuild alongside `sketch` / `points`.
+    #[serde(default)]
+    pub point_features: Option<FeatureRefList>,
     /// Sketch points: drill to the other side of the sketch. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,

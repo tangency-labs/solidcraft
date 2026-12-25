@@ -9439,6 +9439,14 @@ pub(crate) fn displayed_selection_in(app: &SolveApp, item: &Sel, grouping: &mut 
                             && (inp.items.contains(item) || d.list_hover.as_ref().is_some_and(|(hi, hs)| *hi == idx && hs == item))
                     })
                 });
+                let as_feature_points = !as_feature_bodies
+                    && app.dialog.as_ref().is_some_and(|d| {
+                        d.inputs.iter().enumerate().any(|(idx, inp)| {
+                            inp.accept & crate::selection::POINTS != 0
+                                && inp.accept & crate::selection::FEATURES != 0
+                                && (inp.items.contains(item) || d.list_hover.as_ref().is_some_and(|(hi, hs)| *hi == idx && hs == item))
+                        })
+                    });
                 if as_feature_bodies {
                     let st = crate::open_meshing::shown_world(app);
                     st.feature_body_names(*id)
@@ -9446,6 +9454,16 @@ pub(crate) fn displayed_selection_in(app: &SolveApp, item: &Sel, grouping: &mut 
                         .filter(|name| app.body_visible(name))
                         .map(|name| Sel::Body { name: name.to_string() })
                         .collect()
+                } else if as_feature_points {
+                    let st = crate::open_meshing::shown_world(app);
+                    st.sketch(*id)
+                        .map(|ss| {
+                            solidcraft_engine::doc::sketch_point_feature_hole_ids(&ss.sketch)
+                                .into_iter()
+                                .map(|pid| Sel::SketchPoint { id: format!("{id}:{pid}") })
+                                .collect()
+                        })
+                        .unwrap_or_default()
                 } else {
                     feature_geometry(app, *id)
                 }
@@ -12543,12 +12561,27 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         .as_ref()
         .and_then(|d| d.active_input())
         .is_some_and(|inp| inp.accept & crate::selection::BODIES != 0 && inp.accept & crate::selection::FEATURES != 0);
+    let feature_point_pick = !feature_body_pick
+        && app
+            .dialog
+            .as_ref()
+            .and_then(|d| d.active_input())
+            .is_some_and(|inp| inp.accept & crate::selection::POINTS != 0 && inp.accept & crate::selection::FEATURES != 0);
     let mut hovered = app
         .viewport
         .hover_feature
         .map(|id| {
             if feature_body_pick {
                 st.feature_body_names(id).into_iter().filter(|name| app.body_visible(name)).map(|name| Sel::Body { name: name.to_string() }).collect()
+            } else if feature_point_pick {
+                st.sketch(id)
+                    .map(|ss| {
+                        solidcraft_engine::doc::sketch_point_feature_hole_ids(&ss.sketch)
+                            .into_iter()
+                            .map(|pid| Sel::SketchPoint { id: format!("{id}:{pid}") })
+                            .collect()
+                    })
+                    .unwrap_or_default()
             } else {
                 feature_geometry(app, id)
             }
@@ -16732,7 +16765,7 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         || app.dialog.is_some()
         || app.viewport.text_drag.is_some()
         || !crate::agent_chat::hovered_chip(app).is_empty()
-        || app.session.selection.iter().any(|x| matches!(x, Sel::Vertex { .. } | Sel::PointCloudPoint { .. }));
+        || app.session.selection.iter().any(|x| matches!(x, Sel::Vertex { .. } | Sel::PointCloudPoint { .. } | Sel::SketchPoint { .. }));
     let highlighted = needs_highlighted.then(|| highlighted_cow(app));
     if !points.is_empty() {
         // The feature names the loop below asks for, cached per document Arc (#7313 review).
@@ -16773,6 +16806,49 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         }
     }
     // No dot on a vertex of a body at 0%, which is not drawn.
+    let list_hover = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()).map(|(_, item)| item);
+    let hover_feature_points = app.viewport.hover_feature.filter(|_| {
+        app.dialog
+            .as_ref()
+            .and_then(|d| d.active_input())
+            .is_some_and(|inp| inp.accept & crate::selection::POINTS != 0 && inp.accept & crate::selection::FEATURES != 0)
+    });
+    let st_for_points =
+        (highlighted.is_some() || list_hover.is_some() || hover_feature_points.is_some()).then(|| crate::open_meshing::shown_world(app));
+    let sketch_point_world = |st: &solidcraft_engine::doc::ModelState, id: &str| -> Option<Vec3> {
+        let (sk, pid) = id.split_once(':')?;
+        let ss = st.sketch(sk.parse::<u64>().ok()?)?;
+        let p = ss.sketch.resolve_point(pid).and_then(|i| ss.sketch.point(i))?;
+        Some(ss.plane.to_world(p))
+    };
+    let is_feature_in_points_input = |item: &Sel| -> Option<u64> {
+        let Sel::Feature { id } = item else { return None };
+        let d = app.dialog.as_ref()?;
+        let in_points = d.inputs.iter().enumerate().any(|(idx, inp)| {
+            inp.accept & crate::selection::POINTS != 0
+                && inp.accept & crate::selection::FEATURES != 0
+                && (inp.items.contains(item) || d.list_hover.as_ref().is_some_and(|(hi, hs)| *hi == idx && hs == item))
+        });
+        in_points.then_some(*id)
+    };
+    let draw_sketch_point = |st: &solidcraft_engine::doc::ModelState, id: &str, radius: f32, fill: Color32, stroke: Stroke| {
+        if let Some(point) = sketch_point_world(st, id)
+            && let Some(p) = proj.to_screen(point)
+        {
+            painter.circle(p, radius, fill, stroke);
+        }
+    };
+    let draw_sketch_feature_points = |st: &solidcraft_engine::doc::ModelState, fid: u64, radius: f32, fill: Color32, stroke: Stroke| {
+        if let Some(ss) = st.sketch(fid) {
+            for pid in solidcraft_engine::doc::sketch_point_feature_hole_ids(&ss.sketch) {
+                if let Some(pt) = ss.sketch.resolve_point(&pid).and_then(|i| ss.sketch.point(i))
+                    && let Some(p) = proj.to_screen(ss.plane.to_world(pt))
+                {
+                    painter.circle(p, radius, fill, stroke);
+                }
+            }
+        }
+    };
     if let Some(items) = highlighted.as_deref() {
         let preview_cloud = app.dialog.as_ref().and_then(|d| {
             let crate::dialogs::Kind::ScanAlign(form) = &d.kind else { return None };
@@ -16783,6 +16859,9 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
             }
         });
         for x in items {
+            if list_hover.is_some_and(|h| crate::selection::same_item(h, x)) {
+                continue;
+            }
             let point = match x {
                 Sel::Vertex { body, point } if app.display_opacity(body) > 0.0 => Some(*point),
                 Sel::PointCloudPoint { cloud, index, point } => match &preview_cloud {
@@ -16793,7 +16872,27 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
             };
             if let Some(p) = point.and_then(|point| proj.to_screen(point)) {
                 painter.circle(p, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
+            } else if let Sel::SketchPoint { id } = x
+                && let Some(st) = st_for_points.as_ref()
+            {
+                draw_sketch_point(st, id, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
+            } else if let Some(fid) = is_feature_in_points_input(x)
+                && let Some(st) = st_for_points.as_ref()
+            {
+                draw_sketch_feature_points(st, fid, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
             }
+        }
+    }
+    if let Some(st) = st_for_points.as_ref() {
+        if let Some(item) = list_hover {
+            if let Sel::SketchPoint { id } = item {
+                draw_sketch_point(st, id, 4.5, t.hover_edge_halo, Stroke::new(1.5, t.hover_edge));
+            } else if let Some(fid) = is_feature_in_points_input(item) {
+                draw_sketch_feature_points(st, fid, 4.5, t.hover_edge_halo, Stroke::new(1.5, t.hover_edge));
+            }
+        }
+        if let Some(id) = hover_feature_points {
+            draw_sketch_feature_points(st, id, 4.5, t.hover_edge_halo, Stroke::new(1.5, t.hover_edge));
         }
     }
     if let Some(hit @ (Hit::Vertex { point, .. } | Hit::PointCloudPoint { point, .. })) = &app.viewport.hover
