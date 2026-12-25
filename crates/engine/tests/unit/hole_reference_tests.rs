@@ -2409,7 +2409,9 @@ fn a_feature_on_an_axis_leaves_it_on_the_side_it_was_picked() {
         run(s, "parameters.change", json!({"name": "gap", "expression": format!("{mm} mm")}));
     };
     for (z, down) in [(10.0, -1.0), (0.0, 1.0)] {
-        for (x, first, want) in [(10.0, 0.0, 12.0), (10.0, 12.0, 12.0), (-10.0, 0.0, -12.0), (0.0, 0.0, 12.0), (-5.0, 5.0, -12.0), (5.0, 5.0, 12.0)] {
+        for (x, first, want) in
+            [(10.0, 0.0_f64, 12.0), (10.0, 12.0, 12.0), (-10.0, 0.0, -12.0), (0.0, 0.0, 12.0), (-5.0, 5.0, -12.0), (5.0, 5.0, 12.0)]
+        {
             for (command, mut params) in kinds([x, 8.0, z], down) {
                 let case = format!("{command} picked at x = {x}, z = {z}, gap {first} mm");
                 println!("{case}");
