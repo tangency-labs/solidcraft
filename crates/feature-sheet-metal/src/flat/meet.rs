@@ -161,6 +161,13 @@ pub fn join_stretches(stretches: Vec<[Vec2; 2]>) -> Vec<[Vec2; 2]> {
     loop_lines::join_stretches(stretches, ON_LINE)
 }
 
+/// Parts of a flange side still to cut, in the direction of `side`. An earlier slit (for
+/// instance a tear extending past the bend tangent) can cover all or part of the side.
+#[must_use]
+pub fn uncut_stretches(side: [Vec2; 2], slits: &[[Vec2; 2]]) -> Vec<[Vec2; 2]> {
+    loop_lines::uncut_stretches(side, slits, ON_LINE, SQUARE)
+}
+
 /// Widest mitre gap (mm) that a rip joint closing two straight-sided flanges can take without
 /// cutting either flange back past its existing outline before the corner closed.
 ///

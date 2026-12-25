@@ -14,6 +14,7 @@
 //! | [`circle_marks`] | a whole circle's start, middle and end |
 //! | [`band_beside`] | the rectangle between a stretch of a line and the same stretch moved to one side |
 //! | [`shared_sides`] | the stretches of one set of straight edges that another shares across a direction |
+//! | [`uncut_stretches`] | the parts of a straight side left between existing cuts |
 //! | [`join_stretches`] | stretches on one line that overlap or meet, made one |
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
@@ -257,6 +258,58 @@ pub fn shared_sides(
         }
     }
     out
+}
+
+/// Parts of the straight side from `a` to `b` left after removing existing slits, in side order.
+/// [`shared_sides`] measures across the side's normal using `square`. Both slit ends must be
+/// within `on_line` of the line and the clipped overlap must be strictly longer than `on_line`.
+/// With no such overlap the whole finite, nonzero side survives. Otherwise only gaps longer
+/// than `on_line` survive, including at either end.
+#[must_use]
+pub fn uncut_stretches(
+    [a, b]: [Vec2; 2],
+    slits: &[[Vec2; 2]],
+    on_line: f64,
+    square: f64,
+) -> Vec<[Vec2; 2]> {
+    let side = Seg2::Line { a, b };
+    if !side.length().is_finite() || a == b {
+        return Vec::new();
+    }
+    // Measure across the side's normal so shared_sides clips each collinear slit to
+    // the finite side and returns both ends in the side's direction.
+    let others: Vec<_> = slits
+        .iter()
+        .filter_map(|&[p, q]| (p.is_finite() && q.is_finite()).then_some((p, q)))
+        .collect();
+    let mut covered = shared_sides(
+        &[(a, b)],
+        &others,
+        side.start_tangent().perp(),
+        on_line,
+        square,
+    );
+    if covered.is_empty() {
+        return vec![[a, b]];
+    }
+    // Keep the clipped ends themselves. Seg2Geom::uncovered_by splits curves with a
+    // minimum parameter step, which can lengthen a short gap on a long straight side.
+    covered.sort_by(|[p, _], [q, _]| a.dist(*p).total_cmp(&a.dist(*q)));
+    let mut left = Vec::new();
+    let mut at = a;
+    for [from, to] in covered {
+        let along = a.dist(at);
+        if a.dist(from) > along && at.dist(from) > on_line {
+            left.push([at, from]);
+        }
+        if a.dist(to) > along {
+            at = to;
+        }
+    }
+    if at.dist(b) > on_line {
+        left.push([at, b]);
+    }
+    left
 }
 
 /// `stretches` with those that lie on one line (within `on_line`) and overlap or meet end to end
@@ -507,6 +560,90 @@ mod tests {
             [[p(0.0, 4.0), p(0.0, 10.0)]]
         );
         assert!(shared(&[(p(1.0, 0.0), p(1.0, 10.0)), (p(0.0, 10.0), p(0.0, 12.0))]).is_empty());
+    }
+
+    const ON_LINE: f64 = 1e-7;
+
+    fn remaining(side: [Vec2; 2], slits: &[[Vec2; 2]]) -> Vec<[Vec2; 2]> {
+        uncut_stretches(side, slits, ON_LINE, 0.1)
+    }
+
+    #[test]
+    fn uncut_stretches_follow_the_side_through_overlapping_slits() {
+        let cut = |a, b| [Vec2::new(4.0, a), Vec2::new(4.0, b)];
+        let side = cut(0.0, 10.0);
+        assert!(remaining(side, &[cut(11.0, -1.0)]).is_empty());
+        assert!(remaining(side, &[cut(0.0, 4.0), cut(10.0, 4.0)]).is_empty());
+        assert_eq!(remaining(side, &[cut(3.0, -1.0)]), [cut(3.0, 10.0)]);
+        assert_eq!(remaining(side, &[cut(7.0, 11.0)]), [cut(0.0, 7.0)]);
+        assert_eq!(
+            remaining(side, &[cut(8.0, 2.0)]),
+            [cut(0.0, 2.0), cut(8.0, 10.0)]
+        );
+        let slits = [cut(4.0, 2.0), cut(7.0, 9.0), cut(3.0, 5.0), cut(8.0, 7.0)];
+        assert_eq!(
+            remaining(cut(10.0, 0.0), &slits),
+            [cut(10.0, 9.0), cut(7.0, 5.0), cut(2.0, 0.0)]
+        );
+    }
+
+    #[test]
+    fn uncut_stretches_ignore_crossings_contacts_and_separate_lines() {
+        let p = Vec2::new;
+        let side = [p(0.0, 0.0), p(8.0, 0.0)];
+        let slits = [
+            [p(3.0, -1.0), p(3.0, 1.0)],
+            [p(8.0, 0.0), p(10.0, 0.0)],
+            [p(-4.0, 0.0), p(-2.0, 0.0)],
+            [p(2.0, 2.0 * ON_LINE), p(6.0, 2.0 * ON_LINE)],
+            [p(4.0, 0.0), p(4.0, 0.0)],
+            [p(f64::NAN, 0.0), p(5.0, 0.0)],
+        ];
+        assert_eq!(remaining(side, &slits), [side]);
+        assert!(remaining([p(1.0, 0.0), p(1.0, 0.0)], &[]).is_empty());
+    }
+
+    #[test]
+    fn uncut_stretches_clip_a_reversed_slit_on_a_sloping_side() {
+        let p = Vec2::new;
+        // Two 3-4-5 triangles along the side, the second covered by a longer slit.
+        let left = remaining([p(1.0, 2.0), p(7.0, 10.0)], &[[p(10.0, 14.0), p(4.0, 6.0)]]);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0][0], p(1.0, 2.0));
+        assert!(left[0][1].dist(p(4.0, 6.0)) < ON_LINE);
+    }
+
+    #[test]
+    fn uncut_stretches_keep_short_gaps_on_long_sides() {
+        // A gap five times ON_LINE on a 1 m side is below the curve splitter's 1e-9 parameter step.
+        let tip = Vec2::new(5e-7, 0.0);
+        let end = Vec2::new(1000.0, 0.0);
+        assert_eq!(
+            remaining([Vec2::ZERO, end], &[[end, tip]]),
+            [[Vec2::ZERO, tip]]
+        );
+    }
+
+    #[test]
+    fn uncut_stretches_require_overlap_and_gaps_longer_than_the_tolerance() {
+        let cut = |a, b| [Vec2::new(a, 0.0), Vec2::new(b, 0.0)];
+        let side = cut(0.0, 1.0);
+        // Measure from zero so subtracting nearly equal coordinates cannot shift the boundary.
+        for length in [0.5 * ON_LINE, ON_LINE] {
+            assert_eq!(remaining(side, &[cut(-1.0, length)]), [side]);
+            assert!(remaining(side, &[cut(length, 1.0)]).is_empty());
+        }
+        let longer = ON_LINE.next_up();
+        assert_eq!(remaining(side, &[cut(-1.0, longer)]), [cut(longer, 1.0)]);
+        assert_eq!(remaining(side, &[cut(longer, 1.0)]), [cut(0.0, longer)]);
+    }
+
+    #[test]
+    fn uncut_stretches_include_slits_at_the_line_tolerance() {
+        let side = [Vec2::ZERO, Vec2::new(1.0, 0.0)];
+        let slit = |y| [Vec2::new(0.0, y), Vec2::new(1.0, y)];
+        assert!(remaining(side, &[slit(ON_LINE)]).is_empty());
+        assert_eq!(remaining(side, &[slit(ON_LINE.next_up())]), [side]);
     }
 
     /// Stretches of the x axis that overlap or meet end to end are one; one past a gap, and one
