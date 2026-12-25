@@ -32,7 +32,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 **File → Export GLB…** (`file.export` with a `.glb` path) writes one binary glTF file for web viewers,
 renderers such as Blender, and game engines. Each body is a node named after it, where the design places
 it. Its colour, metallic and roughness become a glTF material, and a face with a look of its own gets that
-look. A body with no colour gets the Render workspace's grey. The file is in metres with Y up, as glTF
+look. A look's glow becomes the material's emission. A body with no colour gets the Render workspace's grey. The file is in metres with Y up, as glTF
 requires, through one root node. A transparent body or face, and a body that a render setup gives an
 image texture or optics, are refused with a message that names the body, since the file would show it
 wrongly; leave such a body out with `bodies`. A refused export leaves a file already at the path as it was.

@@ -351,6 +351,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                     k.color = look.color;
                     k.opacity = look.opacity;
                     k.pbr = look.pbr;
+                    k.emissive = look.emissive;
                     k.look = Some(look.name.clone());
                 }
                 k.component = Some(name);

@@ -14,12 +14,14 @@
 //! A look that is not opaque is alpha blended (#5296). Glass a render setup gives a body is
 //! written with glTF's transmission, IOR and volume extensions, and dispersion and a thin film
 //! where it has them; Glass that scatters light inside it is refused, as glTF has no place for
-//! it. Image textures are refused by the engine, which knows the render setups that bind them.
+//! it. A look's glow is written as glTF's emissive factor. Image textures are refused by the
+//! engine, which knows the render setups that bind them.
 
 use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
+use solidcraft_doc::emissive::Emissive;
 use solidcraft_doc::render_optics::{OpticalBoundary, OpticalMaterial};
 use solidcraft_doc::{Document, Mat, ModelState};
 use solidcraft_geom::Mesh;
@@ -48,7 +50,7 @@ const FLOAT: u32 = 5126;
 const UNSIGNED_INT: u32 = 5125;
 
 /// A glTF material: a look's name, sRGB colour, metallic, roughness, index of refraction and
-/// opacity (`alpha`, 1 for an opaque look), or the Glass a render setup gives a body.
+/// opacity (`alpha`, 1 for an opaque look), or the Glass a render setup gives a body, and its glow.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GlbMaterial {
     pub name: String,
@@ -58,6 +60,7 @@ pub(crate) struct GlbMaterial {
     pub ior: f64,
     pub alpha: f64,
     pub glass: Option<GlbGlass>,
+    pub emissive: Option<Emissive>,
 }
 
 /// Glass as glTF's transmission extensions write it. `tint` is the linear colour light keeps
@@ -79,7 +82,16 @@ impl GlbMaterial {
     fn of_look(look: &solidcraft_doc::appearance::Look) -> GlbMaterial {
         let (metallic, roughness, ior) =
             look.pbr.map_or((PLAIN_METALLIC, PLAIN_ROUGHNESS, DEFAULT_IOR), |p| (p.metallic(), p.roughness(), p.dielectric_ior()));
-        GlbMaterial { name: look.name.clone(), color: look.color, metallic, roughness, ior, alpha: unit(look.opacity), glass: None }
+        GlbMaterial {
+            name: look.name.clone(),
+            color: look.color,
+            metallic,
+            roughness,
+            ior,
+            alpha: unit(look.opacity),
+            glass: None,
+            emissive: look.emissive,
+        }
     }
 
     /// The glass of `optics` on a body named `name` whose mesh is `mesh`. Subsurface scattering
@@ -114,11 +126,12 @@ impl GlbMaterial {
             ior: optics.ior,
             alpha: 1.0,
             glass: Some(GlbGlass { film, ..glass }),
+            emissive: None,
         })
     }
 
     /// The glTF material: linear base colour, metallic and roughness, alpha blending when the
-    /// look is not opaque, and the extensions IOR and glass need.
+    /// look is not opaque, its glow, and the extensions IOR, glass and a glow above 1 need.
     fn json(&self) -> Value {
         let [r, g, b] = match &self.glass {
             Some(glass) => glass.tint.map(unit),
@@ -138,6 +151,15 @@ impl GlbMaterial {
         let mut extensions = serde_json::Map::new();
         if self.writes_ior() {
             extensions.insert("KHR_materials_ior".into(), json!({"ior": self.ior}));
+        }
+        if let Some(glow) = self.emissive {
+            // glTF's factor ends at 1: a stronger glow has the full colour, and its strength in the
+            // extension.
+            let strength = glow.strength();
+            m["emissiveFactor"] = json!(glow.color().map(|c| unit(solidcraft_color::srgb::decode8(c) * strength.min(1.0))));
+            if strength > 1.0 {
+                extensions.insert("KHR_materials_emissive_strength".into(), json!({"emissiveStrength": strength}));
+            }
         }
         if let Some(glass) = &self.glass {
             extensions.insert("KHR_materials_transmission".into(), json!({"transmissionFactor": 1.0}));
@@ -476,6 +498,7 @@ fn export_glb_with(
                             ior: DEFAULT_IOR,
                             alpha,
                             glass: None,
+                            emissive: None,
                         }
                     }
                 };
