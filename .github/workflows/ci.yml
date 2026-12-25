@@ -899,7 +899,8 @@ jobs:
           cargo test -p xtask skills --locked
       # Its tests read every page of docs/book, which select no package (scripts/ci/affected.py).
       - name: Book pages show pictures the book makes
-        run: cargo test -p xtask book:: --locked
+        run: |
+          cargo test -p xtask book:: --locked
       - name: Design format pending changes
         run: bash scripts/test-format-pending.sh
       - name: Kernel result pending changes
