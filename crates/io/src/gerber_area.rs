@@ -416,6 +416,38 @@ impl Area {
         }
     }
 
+    /// Erase a clear shape: what lies under its material goes, and what lies under its holes
+    /// stays, since a hole shows whatever is beneath it.
+    pub fn erase(&mut self, clear: &Island) {
+        let kept: Vec<Island> = clear.holes.iter().flat_map(|h| self.within(h)).collect();
+        self.cut(&clear.outer);
+        for island in kept {
+            self.push(island);
+        }
+    }
+
+    /// The material inside a contour, less the islands' own holes.
+    fn within(&mut self, p: &Pline) -> Vec<Island> {
+        let Some(e) = p.extents() else { return Vec::new() };
+        let bounds = (Vec2::new(e.min_x, e.min_y), Vec2::new(e.max_x, e.max_y));
+        let mut out = Vec::new();
+        for k in self.overlapping(bounds) {
+            let Some(island) = self.islands.get(k) else { continue };
+            let both = island.outer.boolean(p, BooleanOp::And).pos_plines;
+            let mut pieces: Vec<Island> =
+                both.into_iter().map(|q| q.pline).filter(|q| q.area().abs() > MIN_AREA).filter_map(|q| Island::new(q, Vec::new())).collect();
+            for h in &island.holes {
+                let mut left = Vec::new();
+                for piece in pieces {
+                    cut_island(piece, h, &mut self.failed, &mut left);
+                }
+                pieces = left;
+            }
+            out.extend(pieces);
+        }
+        out
+    }
+
     /// The islands as closed contours: each outer contour, then its holes.
     pub fn loops(&self) -> Vec<Vec<Geom2>> {
         let mut out = Vec::new();
@@ -636,7 +668,7 @@ pub(crate) fn build(items: &[Item], apertures: &HashMap<i32, Aperture>, unit: f6
         };
         for island in islands {
             if item.clear {
-                area.cut(&island.outer);
+                area.erase(&island);
             } else {
                 area.add(island);
             }
