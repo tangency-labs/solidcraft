@@ -54,7 +54,7 @@ impl SharedCorner {
     #[must_use]
     pub fn plane(&self) -> Option<Plane> {
         let [a, b] = self.legs;
-        if !(a.cross(b).len() > LEAST_SINE) {
+        if a.cross(b).len() <= LEAST_SINE {
             return None;
         }
         let [x, y, _] = crate::frame::frame(a.into(), b.into())?;
