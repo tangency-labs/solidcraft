@@ -939,3 +939,50 @@ fn right_shells_beside_slots_at_small_angles_are_not_refused() {
         assert!((got - want).abs() < 1e-3, "{part}: {got}, not {want}");
     }
 }
+
+/// #37404: a slot through a block, crossed by a turned blind one, shelled 1 with the top open. As
+/// the wall grows, a corner of the one slot goes through a side of the other: the faces round it
+/// are there above and below the turned slot, and between its floor and its ceiling they are
+/// not. Both shells were refused.
+///
+/// The block is 30 x 24 x 20 and the turned slots stand at 3-4-5 angles, so the volumes are exact:
+/// the block less its slots, less the 28 x 22 x 19 hollow without the slots grown by 1.
+/// - The corner goes in: 14400 - 1200 - 432 + 6.25 = 12774.25 of solid, and a hollow of
+///   11704 - 1824 - 785 = 9095.
+/// - The corner comes out, by 0.1, where the block itself has no corner any more: 13358.9375 of
+///   solid, and a hollow of 9962.8333 with the grown slots whole. The sides of the wall meet
+///   before that corner, which leaves a triangle of 1/96 over the 8 between the floors to the
+///   hollow, 1/12 more.
+#[test]
+fn a_shell_whose_slot_corner_goes_through_another_slot_is_built() {
+    // length, width, angle and centre of a slot, its floor and its height
+    type Slot = ([f64; 2], f64, [f64; 2], f64, f64);
+    let part = |slots: [Slot; 2], open: [f64; 3]| {
+        let mut commands =
+            vec![("solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 24, "height": 20, "operation": "new", "body_name": "A"}))];
+        for ([l, w], angle, [x, y], z, h) in slots {
+            commands.push((
+                "solid.box",
+                json!({"corner": [-l / 2.0, -w / 2.0, z], "length": l, "width": w, "height": h, "operation": "new", "body_name": "T"}),
+            ));
+            commands.push(("solid.move", json!({"bodies": ["T"], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": angle, "translate": [x, y, 0]})));
+            commands.push(("solid.combine", json!({"target": "A", "tools": ["T"], "operation": "cut"})));
+        }
+        commands.push(("solid.shell", json!({"body": "A", "faces": [open], "thickness": 1.0})));
+        commands
+    };
+    let flat = -(3.0f64).atan2(4.0).to_degrees();
+    let steep = (4.0f64).atan2(3.0).to_degrees();
+    let goes_in = part([([10.0, 6.0], 0.0, [20.0, 9.0], -1.0, 22.0), ([9.0, 8.0], flat, [10.0, 8.0], 7.0, 6.0)], [2.0, 22.0, 20.0]);
+    let comes_out = part([([9.0, 5.0], 0.0, [16.0, 8.0], -1.0, 22.0), ([9.0, 4.0], steep, [21.0, 9.0], 6.0, 6.0)], [2.0, 22.0, 20.0]);
+    for (part, commands, want) in [("goes in", goes_in, 3679.25), ("comes out", comes_out, 40752.25 / 12.0)] {
+        let mut s = crate::session();
+        for (command, params) in commands {
+            run(&mut s, command, params);
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{part}: {errors:?}");
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6, "{part}: {got}, not {want}");
+    }
+}

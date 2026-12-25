@@ -3408,7 +3408,7 @@ impl OffsetExecutive {
                         || super::cavity::has_ball_zone(original)?);
             if manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
-                && (along_walls || !left_out.is_empty())
+                && (along_walls || self.region_between_walls || !left_out.is_empty())
                 && brep_is_manifold_solid(original)?
             {
                 let wall = self.offset_distance().abs();
@@ -3440,7 +3440,7 @@ impl OffsetExecutive {
                 }
                 // the cut can also leave a bit of the hollow too many, inside the wall
                 lost = lost
-                    || self.outer_loop_cut
+                    || (self.outer_loop_cut || self.region_between_walls)
                         && !crate::offset::wall_room::wall_kept(
                             kernel, original, &result, open, wall,
                         )?;
@@ -5979,6 +5979,11 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#37404) An inward shell refused after its inset met a region between
+/// walls on the two sides of a face, as where a corner of a slot goes through a side of another
+/// one, is made again with those regions traced (`Kernel::walls_apart`). That none builds leaves
+/// the first refusal.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -5988,10 +5993,34 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.walls_apart.trace(false);
+    let first = shell_trying_short_walls(kernel, original, options, faces);
+    let met = kernel.walls_apart.trace(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.walls_apart.trace(true);
+    let again = shell_trying_short_walls(kernel, original, options, faces);
+    kernel.walls_apart.trace(false);
+    match again {
+        Err(e) if !e.is_cancelled() => Err(refused),
+        r => r,
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the regions between walls of its inset
+/// taken as the kernel says: with its short walls taken out, then left to the merge.
+fn shell_trying_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     kernel.short_walls.leave_alone(false);
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);

@@ -635,6 +635,36 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#37404): how an inset closes a region that a face's loops
+/// wind the other way between walls on the two sides of that face, as where a corner of a slot
+/// goes through a side of another slot. The walls are carried on past the region by the offset,
+/// or, `traced`, the region is kept or the walls carried on until they meet, as the corner asks.
+/// Only a shell asks for the second: one that was refused after such a region was met.
+#[derive(Debug, Default)]
+pub struct WallsApart {
+    traced: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl WallsApart {
+    /// Whether such regions are traced.
+    #[must_use]
+    pub fn traced(&self) -> bool {
+        self.traced.get()
+    }
+
+    /// Notes that one was met.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Traces them from here on, or not. Whether one was met since this was last called.
+    pub fn trace(&self, trace: bool) -> bool {
+        self.traced.set(trace);
+        self.met.replace(false)
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -2958,6 +2988,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// (not upstream, solidcraft#37404) How an inset closes a region between walls on the two
+    /// sides of its face.
+    pub walls_apart: WallsApart,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3174,6 +3207,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            walls_apart: WallsApart::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3320,6 +3354,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            walls_apart: WallsApart::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
