@@ -967,7 +967,10 @@ fn the_sheet_sketch_button_asks_what_to_sketch_on() {
 #[test]
 fn the_options_panel_on_a_sheet_says_what_its_sizes_are() {
     let model = ["Look At", "Slice"];
-    for (place, note) in [(Place::Sheet, "Sizes are the printed ones."), (PLACES[2], "Sizes are the model’s, drawn at the view’s scale.")] {
+    for (place, note) in [
+        (Place::Sheet, "Dimensions here are the sizes printed on paper."),
+        (PLACES[2], "Dimensions here are the model’s real sizes, drawn at the view’s scale."),
+    ] {
         let mut h = sketching(place);
         h.frames(3);
         assert!(h.widget(note).is_some(), "{place:?}: {}", h.call("ui.inspect", json!({})));
