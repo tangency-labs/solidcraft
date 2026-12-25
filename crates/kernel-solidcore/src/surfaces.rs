@@ -675,23 +675,46 @@ fn sketch_loop(parts: &mut Parts, plane: &Plane, segs: &[Seg2]) -> Result<b::Loo
     Ok(b::Loop::Edges { edges })
 }
 
-/// The edge of a body nearest a point (by samples along each edge), within 5% of the body's size:
+/// The edge of a body nearest a point, within 5% of the body's size ([`nearest_record_edge`]):
 /// its index in the body's edge order.
 pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
-    let r = body.record();
-    let mut best: Option<(f64, usize)> = None;
-    for (i, e) in r.edges.iter().enumerate() {
-        let Ok(c) = ExactCurve::read(e.parameters()) else { continue };
-        let [t0, t1] = e.interval;
-        for k in 0..=32 {
-            let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / 32.0) else { continue };
-            let d = q.dist(p);
-            if best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, i));
-            }
+    nearest_record_edge(body.record(), p, body.size() * 0.05 + 1e-6).map(|(_, e)| e)
+}
+
+/// How far the edge of `record` nearest `p` is, within `reach` (a twentieth of the body's size),
+/// and its index. The distance is to each edge's own curve over its interval, ends included. A
+/// point on several edges, as a corner they share is, takes the first of them. Of edges as near a
+/// point off them, one whose nearest point lies inside it comes before one whose nearest point is
+/// an end; else the first.
+pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
+    // As near: within a billionth of the body's size.
+    let on = reach * 2e-8 + 1e-9;
+    let mut best: Option<(f64, bool, usize)> = None;
+    for (i, e) in record.edges.iter().enumerate() {
+        let Some((d, inside)) = edge_from_point(e, p, on) else { continue };
+        if best.is_none_or(|(bd, was, _)| d < bd - on || (d > on && d <= bd + on && inside && !was)) {
+            best = Some((d, inside, i));
         }
     }
-    best.filter(|(d, _)| *d <= body.size() * 0.05 + 1e-6).map(|(_, e)| e)
+    best.filter(|(d, ..)| *d <= reach).map(|(d, _, i)| (d, i))
+}
+
+/// The distance from `p` to edge `e`, and whether the nearest point lies inside the edge, not at
+/// an end (an edge that closes on itself has none): the kernel's closest point, and
+/// for a curve it does not take (a traced intersection) the search of each half of the curve, with the ends.
+fn edge_from_point(e: &b::Edge, p: Vec3, on: f64) -> Option<(f64, bool)> {
+    let [t0, t1] = e.interval;
+    let margin = 1e-9 * (t1 - t0).abs();
+    let closed = e.vertices[0] == e.vertices[1];
+    let inside = |t: f64| closed || (t > t0.min(t1) + margin && t < t0.max(t1) - margin);
+    if let Ok(Some(c)) = solidcore_ops::curve::closest_point_over(e.parameters(), e.interval, p.into(), on) {
+        return Some((c.distance, inside(c.parameter)));
+    }
+    let curve = ExactCurve::read(e.parameters()).ok()?;
+    let middle = 0.5 * (t0 + t1);
+    let ends = [t0, middle, t1].into_iter().filter_map(|t| Some((curve.point(t)?.dist(p), t)));
+    let halves = [[t0, middle], [middle, t1]].into_iter().filter_map(|half| nearest_parameter(&curve, half, p).map(|(t, d)| (d, t)));
+    ends.chain(halves).filter(|(d, _)| d.is_finite()).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(d, t)| (d, inside(t)))
 }
 
 /// A chain of a body's edges: each edge (its index in the body's edge order) and whether the

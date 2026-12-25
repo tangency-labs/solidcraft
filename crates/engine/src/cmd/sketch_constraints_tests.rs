@@ -2262,6 +2262,54 @@ fn a_constraint_that_squeezes_a_side_to_a_hair_is_refused() {
     assert_eq!(sketch(&s), before);
 }
 
+/// An arc length of nothing, or of a hair, is refused as a length or a radius of nothing is: the
+/// solver met it by closing the arc's sweep to about 1e-9 turn, so both its ends sat on one point
+/// while the sketch said solved. The same holds for editing a dimension that is already there.
+#[test]
+fn an_arc_length_of_nothing_is_refused_like_a_radius_of_nothing() {
+    for inch in [false, true] {
+        for value in [json!(0), json!(1e-7)] {
+            let mut s = Session::default();
+            if inch {
+                run(&mut s, "document.units", json!({"units": "in"}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            let made = run(&mut s, "sketch.arc.center_point", json!({"center": [50, 30], "start": [54, 30], "end": [50, 34]}));
+            let arc = ids(&made["curves"])[0].clone();
+            let before = sketch(&s);
+            let undo = s.undo.len();
+            let params = json!({"entities": [&arc], "type": "arc_length", "value": value});
+            let e = s.execute("sketch.dimension", &params).unwrap_err().to_string();
+            assert!(e.contains("shrink") && e.contains("to a point"), "inch={inch} {value}: {e}");
+            assert_eq!(sketch(&s), before, "inch={inch} {value}");
+            assert_eq!(s.undo.len(), undo);
+            // A dimension already there, edited to nothing, is refused the same way.
+            let made = run(&mut s, "sketch.dimension", json!({"entities": [&arc], "type": "arc_length", "value": "6 mm"}));
+            let name = made["param"].as_str().unwrap().to_string();
+            let before = sketch(&s);
+            let e = s.execute("parameters.change", &json!({"name": name, "expression": format!("{value} mm")})).unwrap_err().to_string();
+            assert!(e.contains("shrink") && e.contains("to a point"), "edit, inch={inch} {value}: {e}");
+            assert_eq!(sketch(&s), before, "edit, inch={inch} {value}");
+        }
+    }
+}
+
+/// An arc that is a hair long (0.0004 mm, a radius of 4 mm) still loses its radius to nothing as
+/// any arc does: its radius is judged against its own size before, not against its length.
+#[test]
+fn a_radius_of_nothing_is_refused_on_an_arc_a_hair_long() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let made = run(&mut s, "sketch.arc.center_point", json!({"center": [50, 30], "start": [54, 30], "end": [54.0 - 2e-8, 30.0004]}));
+    let arc = ids(&made["curves"])[0].clone();
+    let before = sketch(&s);
+    let undo = s.undo.len();
+    let e = s.execute("sketch.dimension", &json!({"entities": [&arc], "type": "radius", "value": 1e-7})).unwrap_err().to_string();
+    assert!(e.contains("shrink") && e.contains("to a point"), "{e}");
+    assert_eq!(sketch(&s), before);
+    assert_eq!(s.undo.len(), undo);
+}
+
 /// A sketch as an edit can leave it: the vertical line `l2` is stored 30 mm long, but both its
 /// ends lie on the slanted fixed line `l1`, so it solves (and shows) with no length. `l3` and
 /// `l4` are free lines that nothing ties to it.

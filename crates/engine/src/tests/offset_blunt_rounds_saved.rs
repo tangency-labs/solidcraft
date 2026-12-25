@@ -106,6 +106,72 @@ fn a_prism_with_large_rounds_offset_by_0_69_0_takes_another_height() {
     built(&mut s, 12, reduced, 12);
 }
 
+/// #37821: `shell-beside-opening-0.70.0.sc`, saved by SolidCraft 0.70.0, holds a plate 21.3253
+/// high and 2 x 10.1466 wide that narrows from x = 60 to 2 x 6.0341 wide at x = 63.5278 and runs
+/// on to x = 65.317, shelled 3.7484 with one slanted side open. The flat past the opening can
+/// be built past only at walls under 0.964 or from 1.789 to 2.862; 0.70.0 cut the cavity into the end
+/// wall past it (19 faces).
+///
+/// The plate's section is `120 x 10.1466 + (10.1466 + 6.0341) 3.5278 + 2 x 6.0341 x 1.7892`,
+/// 10 faces with no shell. The design opens as saved, the rebuild says it came out differently
+/// and keeps it, and Undo shows the plate with the Shell refused.
+#[test]
+fn a_shell_beside_a_short_flat_saved_by_0_70_0_is_kept_and_refused_on_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-beside-opening-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let plate = 21.3253 * (120.0 * 10.1466 + (10.1466 + 6.0341) * 3.5278 + 2.0 * 6.0341 * 1.7892);
+    let (saved, faces) = prism(&mut s);
+    assert!(saved < plate - 1000.0 && faces == 19, "shown as saved: {saved}, {faces} faces");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let (kept, faces) = prism(&mut s);
+    assert!(rel(kept, saved) < 1e-9 && faces == 19, "kept as saved: {kept}, {faces} faces");
+    run(&mut s, "edit.undo", json!({}));
+    let refused = s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>().join(" ");
+    assert!(refused.contains("closes to nothing"), "{refused}");
+    let (volume, faces) = prism(&mut s);
+    assert!(rel(volume, plate) < 1e-9 && faces == 10, "rebuilt: {volume}, {faces} faces");
+}
+
+/// #37821: `shell-past-short-flat-0.70.0.sc`, saved by SolidCraft 0.70.0, is that plate shelled 2,
+/// where nothing is left of the flat's inset and the end's inset `x = 63.317` meets the open
+/// plane on the open face. The cavity is 17.3253 deep. With `m = 3.5278 / 4.1125` and
+/// `k = 4.1125 / (sqrt(3.5278² + 4.1125²) + 3.5278)`, its section is `2 x 61.317 x 4.0341`
+/// between `y = -+4.0341`, `(123.5278 - 4 (k + 1)) / 2 x 4.1125` beyond on the closed side, and
+/// on the open side, 4.1125 more, up the open plane for `low = 3.317 / m - 2` from
+/// `x = 60 + 2 m` to 63.317, then on at that x. 0.70.0 ran on up the open plane to
+/// `x = 63.5278 + 2 m`, past the end's inset.
+///
+/// The design opens as saved, the rebuild says it came out differently and keeps it, and Undo
+/// shows the end wall whole.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle
+fn a_shell_past_a_short_flat_saved_by_0_70_0_is_kept_and_mends_on_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-past-short-flat-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let plate = 21.3253 * (120.0 * 10.1466 + (10.1466 + 6.0341) * 3.5278 + 2.0 * 6.0341 * 1.7892);
+    let m = 3.5278 / 4.1125;
+    let k = 4.1125 / (3.5278_f64.hypot(4.1125) + 3.5278);
+    let both = 2.0 * 61.317 * 4.0341 + (123.5278 - 4.0 * (k + 1.0)) / 2.0 * 4.1125;
+    let low = 3.317 / m - 2.0;
+    let whole = low * ((60.0 + 2.0 * m + 63.317) / 2.0 - 2.0) + (4.1125 - low) * 61.317;
+    let past = (123.5278 + 4.0 * (m - 1.0)) / 2.0 * 4.1125;
+    let saved = plate - 17.3253 * (both + past);
+    let (volume, _) = prism(&mut s);
+    assert!(rel(volume, saved) < 1e-8, "shown as saved: {volume} against {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let (volume, _) = prism(&mut s);
+    assert!(rel(volume, saved) < 1e-8, "kept as saved: {volume} against {saved}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let (volume, _) = prism(&mut s);
+    let want = plate - 17.3253 * (both + whole);
+    assert!(rel(volume, want) < 1e-8, "rebuilt: {volume} against {want}");
+}
+
 /// Three arcs of radius about 9.3 that meet at about 6 degrees, turned `turn` degrees about the
 /// origin, extruded 12.
 fn blunt_arcs(s: &mut Session, turn: f64) {
