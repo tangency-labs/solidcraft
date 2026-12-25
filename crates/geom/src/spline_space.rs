@@ -167,6 +167,11 @@ impl Space {
     pub fn eval<T: Linear>(&self, ctrl: &[T], t: f64, der: usize) -> SplineResult<T> {
         self.0.eval_mapped(ctrl, t, der, |p| p.raw_components()).map(value).map_err(failure)
     }
+    /// The control values of one factor of a crown's rise in this space (solidcore's
+    /// `crown_rise`).
+    pub(crate) fn crown_rise(&self, held: usize, reach: solidcore_nurbs::crown_rise::Reach) -> SplineResult<Vec<f64>> {
+        solidcore_nurbs::crown_rise::crown_rise(&self.0, held, reach).map_err(failure)
+    }
     pub fn refined(&self, breaks: &[f64]) -> SplineResult<Self> {
         self.0.refined(breaks).map(Self).map_err(failure)
     }

@@ -44,8 +44,8 @@ fn a_top_round_beside_a_bore_refused_by_0_69_0_builds_when_opened() {
 /// face lying on the frustum's cone (13 faces in the kernel, 2 of them splines). This build caps
 /// it on the cone itself, where it joins the cone face beside it (the blend family's pending
 /// result version, `blend-end-patch-on-its-cone.txt`): 11 faces, none a spline, the same solid
-/// (the volume is the same to the rounding). Opened, the design is shown as saved, the rebuild
-/// says the result came out differently and keeps it, and Undo shows it rebuilt.
+/// (the volume is the same to the rounding). Opened, the design is shown as saved, and then as
+/// rebuilt with nothing said, the shape being the same (#37506).
 #[test]
 fn a_round_run_out_onto_cone_frusta_saved_by_0_67_1_is_rebuilt_on_the_cones() {
     let saved_volume = 13320.657255463751;
@@ -54,9 +54,7 @@ fn a_round_run_out_onto_cone_frusta_saved_by_0_67_1_is_rebuilt_on_the_cones() {
     run(&mut opened, "doc.open", json!({"path": path}));
     assert_eq!(other_faces(&mut opened), (2, 13), "shown as 0.67.1 saved it at first");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    assert_eq!(other_faces(&mut opened), (2, 13), "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(!said.contains("came out differently"), "{said}");
     assert_eq!(other_faces(&mut opened), (0, 11), "rebuilt on the cones");
     assert!(rel(volume(&mut opened), saved_volume) < 1e-12, "the same solid: {}", volume(&mut opened));
 }

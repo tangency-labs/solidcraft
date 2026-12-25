@@ -2017,6 +2017,119 @@ fn four_bar_follows_its_crank() {
     assert!(near(place(&s, "Rocker", q0), rocker_pin(180.0, 60.0, rocker_pin(0.0, 180.0, q0))), "{:?}", place(&s, "Rocker", q0));
 }
 
+/// A five-bar linkage about +Z, which two joints move: ground pivots (0, 0) and (60, 0), cranks of 30
+/// (`Left`, `Right`) and rods of 40 that meet at `Middle`. Returns that pin.
+fn five_bar() -> (Session, Vec3) {
+    let mut s = Session::default();
+    let (left, right) = (Vec3::new(0.0, 30.0, 0.0), Vec3::new(60.0, 30.0, 0.0));
+    let [middle, _] = meet(left, 40.0, right, 40.0);
+    let centres = [
+        ("Ground", Vec3::ZERO),
+        ("Left crank", left),
+        ("Left rod", (left + middle) * 0.5),
+        ("Right rod", (right + middle) * 0.5),
+        ("Right crank", right),
+    ];
+    for (name, c) in centres {
+        part(&mut s, name, [c.x, c.y, -5.0]);
+    }
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    pin(&mut s, "revolute", "Left", "Ground", "Left crank", Vec3::ZERO, Vec3::Z);
+    pin(&mut s, "revolute", "Left pin", "Left crank", "Left rod", left, Vec3::Z);
+    pin(&mut s, "revolute", "Middle", "Left rod", "Right rod", middle, Vec3::Z);
+    pin(&mut s, "revolute", "Right pin", "Right rod", "Right crank", right, Vec3::Z);
+    pin(&mut s, "revolute", "Right", "Ground", "Right crank", Vec3::new(60.0, 0.0, 0.0), Vec3::Z);
+    (s, middle)
+}
+
+/// The value of joint `name` in degrees, as `joint.list` gives it.
+fn degrees_of(s: &mut Session, name: &str) -> f64 {
+    let list = run(s, "joint.list", json!({}));
+    let joint = list["joints"].as_array().unwrap().iter().find(|j| j["name"] == name).unwrap().clone();
+    joint["values"][0]["value"].as_f64().unwrap()
+}
+
+/// Driving one of the two cranks of a five-bar can move the other, which was set before: the reply
+/// names each joint of the loop that moved, with the value it had and the one it has.
+#[test]
+fn a_drive_in_a_closed_loop_says_which_other_joints_moved() {
+    let (mut s, _) = five_bar();
+    let names = ["Left pin", "Middle", "Right pin", "Right"];
+    let before: Vec<f64> = names.iter().map(|n| degrees_of(&mut s, n)).collect();
+    let r = run(&mut s, "joint.drive", json!({"joint": "Left", "value": 10}));
+    assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{r}");
+    let followed = r["followed"].as_array().cloned().unwrap_or_default();
+    assert!(r.get("followed_omitted").is_none(), "{r}");
+    for (name, was) in names.iter().zip(before) {
+        let now = degrees_of(&mut s, name);
+        let said = followed.iter().find(|f| f["joint_name"] == *name);
+        assert!((now - was).abs() > 1e-3, "{name} moves with the loop: {was} -> {now}");
+        let said = said.unwrap_or_else(|| panic!("{name} moved and the reply does not say so: {r}"));
+        assert!((said["from"].as_f64().unwrap() - was).abs() < 1e-6 && (said["to"].as_f64().unwrap() - now).abs() < 1e-6, "{said}, now {now}");
+        assert!(said["unit"] == "deg" && said["name"] == "angle" && said["joint"].is_u64(), "{said}");
+    }
+    assert_eq!(followed.len(), names.len(), "the driven joint is not one that followed: {r}");
+    // A frame of a drag carries no such list, and a joint in no loop has none to give.
+    let frame = run(&mut s, "joint.drive", json!({"joint": "Left", "value": 12, "continuous": true}));
+    assert!(frame.get("followed").is_none(), "{frame}");
+    let (mut s, _) = {
+        let mut s = Session::default();
+        for (name, x) in [("Ground", 0.0), ("Arm", 20.0)] {
+            part(&mut s, name, [x, 0.0, 0.0]);
+        }
+        let g = occ(&s, "Ground");
+        run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+        pin(&mut s, "revolute", "Arm", "Ground", "Arm", Vec3::ZERO, Vec3::Z);
+        (s, g)
+    };
+    let open = run(&mut s, "joint.drive", json!({"joint": "Arm", "value": 25}));
+    assert!(open["moved"] == true && open.get("followed").is_none(), "{open}");
+}
+
+/// `keep` holds the other crank of the five-bar exactly where it was set: each crank is driven once
+/// and both have the values asked for, with the rods meeting where the two circles do.
+#[test]
+fn a_drive_keeps_the_joints_named_where_they_are() {
+    let (mut s, middle) = five_bar();
+    let r = run(&mut s, "joint.drive", json!({"joint": "Left", "value": 10, "keep": ["Right"]}));
+    assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
+    assert!(degrees_of(&mut s, "Right").abs() < 1e-9 && (degrees_of(&mut s, "Left") - 10.0).abs() < 1e-9, "{r}");
+    assert!(r["followed"].as_array().unwrap().iter().all(|f| f["joint_name"] != "Right"), "{r}");
+    let r = run(&mut s, "joint.drive", json!({"joint": "Right", "value": -15, "keep": ["Left"]}));
+    assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
+    assert!((degrees_of(&mut s, "Left") - 10.0).abs() < 1e-9 && (degrees_of(&mut s, "Right") + 15.0).abs() < 1e-9, "{r}");
+    let end = |x: f64, turned: f64| {
+        let a = (90.0 + turned).to_radians();
+        Vec3::new(x + 30.0 * a.det_cos(), 30.0 * a.det_sin(), 0.0)
+    };
+    let [want, _] = meet(end(0.0, 10.0), 40.0, end(60.0, -15.0), 40.0);
+    for rod in ["Left rod", "Right rod"] {
+        assert!(place(&s, rod, middle).dist(want) < 1e-6, "{rod}: {:?} wants {want:?}", place(&s, rod, middle));
+    }
+}
+
+/// What `keep` cannot do is refused, with the reason, and nothing moves: the driven joint, a joint
+/// that is not there, a value a motion link sets, and something that is no list.
+#[test]
+fn a_drive_refuses_to_keep_what_it_cannot() {
+    let (mut s, _) = five_bar();
+    part(&mut s, "Dial", [100.0, 0.0, -5.0]);
+    pin(&mut s, "revolute", "Dial", "Ground", "Dial", Vec3::new(100.0, 0.0, 0.0), Vec3::Z);
+    run(&mut s, "joint.motion_link", json!({"a": "Dial", "b": "Right", "ratio": 1}));
+    let before = s.doc.clone();
+    for (keep, why) in [
+        (json!(["Left"]), "is the joint driven"),
+        (json!(["Nowhere"]), "no joint `Nowhere`"),
+        (json!(["Right"]), "through a motion link"),
+        (json!("Right"), "`keep` must be a list"),
+    ] {
+        let e = s.execute("joint.drive", &json!({"joint": "Left", "value": 10, "keep": keep})).unwrap_err().to_string();
+        assert!(e.contains(why), "{keep}: {e}");
+        assert!(*s.doc == *before, "{keep}: a refused drive changes nothing");
+    }
+}
+
 /// The rocker swings between its toggle positions, where crank and coupler line up (|Q| = 70
 /// and |Q| = 30, about 69.3° and 139.2° from the ground line); driving it further stops where
 /// the loop still closes.

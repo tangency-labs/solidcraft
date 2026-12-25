@@ -606,7 +606,8 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "transform_face" => json!({"origin": p(8.0)}),
         "move" => json!({"rotate_axis": [0.0, 1.0, 0.0]}),
         "split_face" => json!({"wires": ["w1"], "direction": [0.0, 0.6, 0.8]}),
-        "unstitch" | "reverse_normal" => json!({"faces": [p(10.0)]}),
+        "unstitch" => json!({"faces": [p(10.0)], "edges": [p(11.0)]}),
+        "reverse_normal" => json!({"faces": [p(10.0)]}),
         _ => json!({}),
     };
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {

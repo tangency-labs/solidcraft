@@ -372,7 +372,14 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
 
 The 5 and 2 degree thresholds are where interior loops go missing: a small loop between nearly
 tangent surfaces has every seed below them. The port (WR-79) traces such
-seeds on probation and keeps the trace only as a closed crossing loop larger than twice the tolerance.
+seeds on probation and keeps the trace only as a closed crossing loop larger than twice the tolerance,
+or as an arc a domain side cuts such a loop into. A ring in a ball that touches it all round, but for
+the ball's centre a hair off the ring's axis, crosses it in a loop round a sliver half the ring long,
+along the ring's seam, which cuts it into two arcs. The traces of both were dropped as open, and the cut
+came out as if the centres were one. Between two exact surfaces the trace is now proved to be a crossing
+(going out across it, the two sides come to lie clear of the other surface on opposite sides of it) and
+the arc is found over the seam, one root per point, with its ends where the seam itself crosses the
+other surface, so both arcs end at the same points (`adv_surface_intersector/side_arcs.rs`).
 
 In `ssi` (`ssi/src/intersect.rs`, `piece.rs`) completeness is proved instead of seeded:
 1. each B-spline is cut into rational Bézier pieces by knot insertion [12];
@@ -400,14 +407,6 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
-- **Two branches that nearly cross.** Where a step's normals come within 3 degrees of parallel, the
-  trace looks for a point with parallel normals nearby and steps onto it (`compute_point_values_on`,
-  `p2.rs`). It is a branch point only where the surfaces meet there. Where they are apart by more than
-  a contact's gap (`CONTACT_GAP`, a tenth of the tolerance, the same limit up to which the
-  singular-point splits accept a contact), the two branches pass each other like the arms of a
-  hyperbola, and a step onto the point leads through onto the other arm, on a curve that is then not
-  split. Such a step is refused even where its span keeps within the tolerance (`check_next_span`,
-  `p3.rs`), and the trace goes round on its own arm in shorter steps.
 - **A corner on a knot line.** Across a `C0` knot line where a first derivative jumps (a
   degree-1 profile's corner, a degree-1 surface's crease) the curve's direction in that surface's
   parameters jumps, and every step past the line is solved from the wrong side: the trace stalls a

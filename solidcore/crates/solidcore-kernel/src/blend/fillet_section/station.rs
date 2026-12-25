@@ -505,9 +505,22 @@ fn homogeneous_partial<T: GnScalar>(
     h
 }
 
+/// A span this small a part of its knot vector is a sliver, such as the 1e-5 strip a face
+/// extended past a double knot ends in (#35734).
+const SLIVER_SPAN: f64 = 1e-4;
+
+/// Whether the span `k` of the knots `u` is a sliver of them ([`SLIVER_SPAN`]).
+fn is_sliver_span(u: &[f64], k: usize) -> bool {
+    match (u.first(), u.last(), u.get(k), u.get(k + 1)) {
+        (Some(first), Some(last), Some(lo), Some(hi)) => hi - lo < SLIVER_SPAN * (last - first),
+        _ => false,
+    }
+}
+
 /// Shared body of [`nurbs_partials`] operating on caller-supplied scratch slices (`nu` of
-/// length `>= p + 1`, `nv` `>= q + 1`, `net` `>= (p + 1) * (q + 1)` when `lk > 0`, and
-/// `ax`/`ay`/`az`/`w` `>= (lk + 1)^2` when `lk > 0`).
+/// length `>= (lk + 1) * (p + 1)`, `nv` `>= (lk + 1) * (q + 1)`, `net`
+/// `>= (p + 1) * (q + 1)` when `lk > 0`, and `ax`/`ay`/`az`/`w` `>= (lk + 1)^2` when
+/// `lk > 0`).
 #[allow(clippy::too_many_arguments)]
 fn nurbs_partials_with_scratch<T: GnScalar>(
     n: &Nurbs,
@@ -572,19 +585,52 @@ fn nurbs_partials_with_scratch<T: GnScalar>(
         }
         return out;
     }
-    // Homogeneous derivatives are formed from differences of adjacent control
-    // points before multiplication by inverse knot widths. On a short extension
-    // span, the direct derivative-basis sum loses these small differences (#35734).
+    // On a sliver span the direct sum of basis derivatives multiplies nearly equal control
+    // points by about 1e5 and loses their small differences, so there the partials are formed
+    // from the differences themselves (#35734). On any other span the direct sum loses nothing
+    // that counts, and it stays: the last digits of every spline face hang on it (#40024).
     let m_stride = lk + 1;
-    for a in 0..=lk {
-        let m_row = a * m_stride;
-        for b in 0..=(lk - a) {
-            let [sx, sy, sz, sw] = homogeneous_partial(n, ku, kv, u, v, a, b, nu, nv, net);
-            let idx = m_row + b;
-            set(ax, idx, sx);
-            set(ay, idx, sy);
-            set(az, idx, sz);
-            set(w, idx, sw);
+    if is_sliver_span(&n.u, ku) || is_sliver_span(&n.v, kv) || ku < n.p || kv < n.q {
+        for a in 0..=lk {
+            let m_row = a * m_stride;
+            for b in 0..=(lk - a) {
+                let [sx, sy, sz, sw] = homogeneous_partial(n, ku, kv, u, v, a, b, nu, nv, net);
+                let idx = m_row + b;
+                set(ax, idx, sx);
+                set(ay, idx, sy);
+                set(az, idx, sz);
+                set(w, idx, sw);
+            }
+        }
+    } else {
+        ders_basis_into(&n.u, ku, n.p, u, lk, nu);
+        ders_basis_into(&n.v, kv, n.q, v, lk, nv);
+        let u_stride = n.p + 1;
+        let v_stride = n.q + 1;
+        for a in 0..=lk {
+            let nu_row = a * u_stride;
+            let m_row = a * m_stride;
+            for b in 0..=(lk - a) {
+                let nv_row = b * v_stride;
+                let (mut sx, mut sy, mut sz, mut sw) = (zero, zero, zero, zero);
+                for i in 0..=n.p {
+                    let nui = at(nu, nu_row + i);
+                    let u_base = (ku + i - n.p) * n.nv;
+                    for j in 0..=n.q {
+                        let li = 4 * (u_base + (kv + j - n.q));
+                        let c = nui * at(nv, nv_row + j);
+                        sx = sx + c * T::of(n.pw_at(li));
+                        sy = sy + c * T::of(n.pw_at(li + 1));
+                        sz = sz + c * T::of(n.pw_at(li + 2));
+                        sw = sw + c * T::of(n.pw_at(li + 3));
+                    }
+                }
+                let idx = m_row + b;
+                set(ax, idx, sx);
+                set(ay, idx, sy);
+                set(az, idx, sz);
+                set(w, idx, sw);
+            }
         }
     }
     let w00 = at(w, 0);
@@ -664,8 +710,8 @@ pub fn nurbs_partials<T: GnScalar>(
     }
     if lk <= 3 && n.p <= 3 && n.q <= 3 {
         const DIM: usize = 4;
-        let mut nu = [zero; DIM];
-        let mut nv = [zero; DIM];
+        let mut nu = [zero; DIM * DIM];
+        let mut nv = [zero; DIM * DIM];
         let mut net = [[zero; 4]; DIM * DIM];
         let mut ax = [zero; DIM * DIM];
         let mut ay = [zero; DIM * DIM];
@@ -677,8 +723,8 @@ pub fn nurbs_partials<T: GnScalar>(
     }
     if lk <= MAX_STACK_DEG && n.p <= MAX_STACK_DEG && n.q <= MAX_STACK_DEG {
         const DIM: usize = MAX_STACK_DEG + 1;
-        let mut nu = [zero; DIM];
-        let mut nv = [zero; DIM];
+        let mut nu = [zero; DIM * DIM];
+        let mut nv = [zero; DIM * DIM];
         let mut net = [[zero; 4]; DIM * DIM];
         let mut ax = [zero; DIM * DIM];
         let mut ay = [zero; DIM * DIM];
@@ -690,8 +736,8 @@ pub fn nurbs_partials<T: GnScalar>(
     }
     let m_len = if lk == 0 { 0 } else { (lk + 1) * (lk + 1) };
     let net_len = if lk == 0 { 0 } else { (n.p + 1) * (n.q + 1) };
-    let mut nu = vec![zero; n.p + 1];
-    let mut nv = vec![zero; n.q + 1];
+    let mut nu = vec![zero; (lk + 1) * (n.p + 1)];
+    let mut nv = vec![zero; (lk + 1) * (n.q + 1)];
     let mut net = vec![[zero; 4]; net_len];
     let mut ax = vec![zero; m_len];
     let mut ay = vec![zero; m_len];

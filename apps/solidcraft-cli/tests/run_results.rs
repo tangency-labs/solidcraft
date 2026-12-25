@@ -44,7 +44,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 fn json_output(output: Output) -> Value {
@@ -497,7 +497,7 @@ fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
         {
             let source = dir.0.join(format!("experimental-{version}.{extension}"));
             std::fs::write(&source, &bytes).unwrap();
-            let mut session = solidcraft_engine_app::session();
+            let mut session = crate::cli_support::session();
             // It opens, and the reply says what it is.
             let reply = session.execute("doc.open", &json!({"path": source})).unwrap();
             let notice = reply["newer_file"]["notice"].as_str().unwrap().to_string();
@@ -535,7 +535,7 @@ fn the_cli_opens_a_newer_design_and_saving_keeps_what_it_cant_read() {
     use solidcraft_engine::{doc, io};
 
     let dir = Scratch::new();
-    let mut session = solidcraft_engine_app::session();
+    let mut session = crate::cli_support::session();
     session.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     let mut file: Value = serde_json::from_slice(&io::write_design(&session.doc).unwrap()).unwrap();
     let newer = doc::format::format_string(doc::format::FORMAT + 1);
@@ -625,6 +625,28 @@ fn results_still_save_and_export_the_script_once() {
         assert!(std::fs::metadata(exported).unwrap().len() > 0);
         assert_eq!(body_count(exported), 1);
     }
+}
+
+/// #33370: `run --out part.usdz --purpose distribution` writes the package a phone's viewer opens,
+/// meshes alone with Y up; without `--purpose` the file is the one for CAD, as before. Beside it, a
+/// `--out` in another format is written as before.
+#[test]
+fn run_writes_a_usdz_for_viewers() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    let export = |name: &str, extra: &[&str]| {
+        let (usdz, stl) = (dir.0.join(name), dir.0.join(format!("{name}.stl")));
+        let output = cli().arg("run").arg(&script).args(["--quiet", "--out"]).arg(&usdz).arg("--out").arg(&stl).args(extra).output().unwrap();
+        assert!(output.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(stl_triangles(&stl) > 0);
+        assert_eq!(body_count(&usdz), 1);
+        // The package's layer is text, stored uncompressed.
+        String::from_utf8_lossy(&std::fs::read(&usdz).unwrap()).to_string()
+    };
+    let viewer = export("viewer.usdz", &["--purpose", "distribution"]);
+    assert!(viewer.contains("upAxis = \"Y\"") && viewer.contains("def Mesh") && !viewer.contains("BrepArray"), "{viewer}");
+    let cad = export("cad.usdz", &[]);
+    assert!(cad.contains("upAxis = \"Z\"") && cad.contains("BrepArray"), "{cad}");
 }
 
 /// The triangles of a binary STL: the count after its 80-byte header.

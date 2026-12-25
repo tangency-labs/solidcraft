@@ -430,7 +430,7 @@ fn filtered_sign(det: f64, permanent: f64, error: f64) -> Option<i8> {
 
 /// The exact sign of the turn `a b c` seen along coordinate `axis` (`None` past the
 /// exact range, or for a non-finite coordinate).
-pub(super) fn orient2(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Option<i8> {
+pub(crate) fn orient2(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Option<i8> {
     let (x, y) = match axis {
         0 => (1, 2),
         1 => (2, 0),

@@ -1,0 +1,66 @@
+{
+  "en": {
+    "ui.loft_rail_tip": "Optional: a guide rail, its curves picked in order from the first profile to the last. It must touch every profile, and its curves can be in several sketches. When Rail Type is Centerline, this is the one path the loft follows instead, and it need not touch the profiles.",
+    "ui.rail_fit_tip": "How the shape changes size to follow the rails. Scale: evenly in every direction. Stretch: only toward the rail, or between the two rails. With three or more rails this has no effect.",
+    "ui.surface_loft_continuity_tip": "When every section comes from a flat sketch and none is a single straight line, G1 to G3 leave the end square to its sketch's plane. At a body's edges, they continue the body's face there. Any other end leaves toward the section next to it. With guide rails or a centerline, both ends must stay at Position (G0).",
+    "ui.surface_loft_rail_tip": "Optional: a guide rail, its curves picked in order from the first section to the last. It must touch every section, and its curves can be in several sketches. With rails, every section must come from a sketch and both ends must stay at Position (G0). When Rail Type is Centerline, this is the one path the surface follows instead: it need not touch the sections, which must be closed and from flat sketches.",
+    "ui.surface_loft_sections_tip": "Two or more sections, in the order the surface runs through them: sketch profiles, chains of sketch curves, or chains of a body's edges. They must be all open or all closed.",
+    "ui.sweep_rail_tip": "Optional: a guide rail beside the path, its curves picked in order. The profile turns and changes size to follow it. With a rail, Twist and End Scale have no effect."
+  },
+  "de": {
+    "ui.loft_rail_tip": "Optional: eine Leitkurve, deren Kurven der Reihe nach vom ersten bis zum letzten Profil ausgewählt werden. Sie muss jedes Profil berühren, und ihre Kurven können in mehreren Skizzen liegen. Ist als Leitkurventyp die Mittellinie gewählt, ist dies stattdessen der eine Pfad, dem die Erhebung folgt; er muss die Profile nicht berühren.",
+    "ui.rail_fit_tip": "Wie die Form ihre Größe ändert, um den Leitkurven zu folgen. Skalieren: gleichmäßig in alle Richtungen. Strecken: nur zur Leitkurve hin oder zwischen den beiden Leitkurven. Bei drei oder mehr Leitkurven ohne Wirkung.",
+    "ui.surface_loft_continuity_tip": "Stammt jeder Querschnitt aus einer ebenen Skizze und ist keiner eine einzelne gerade Linie, verlässt die Fläche das Ende bei G1 bis G3 senkrecht zur Skizzenebene. An Körperkanten setzt sie die dortige Körperfläche fort. Jedes andere Ende verläuft zum benachbarten Querschnitt hin. Mit Leitkurven oder einer Mittellinie müssen beide Enden auf Position (G0) bleiben.",
+    "ui.surface_loft_rail_tip": "Optional: eine Leitkurve, deren Kurven der Reihe nach vom ersten bis zum letzten Querschnitt ausgewählt werden. Sie muss jeden Querschnitt berühren, und ihre Kurven können in mehreren Skizzen liegen. Mit Leitkurven muss jeder Querschnitt aus einer Skizze stammen, und beide Enden müssen auf Position (G0) bleiben. Ist als Leitkurventyp die Mittellinie gewählt, ist dies stattdessen der eine Pfad, dem die Fläche folgt: Er muss die Querschnitte nicht berühren; diese müssen geschlossen sein und aus ebenen Skizzen stammen.",
+    "ui.surface_loft_sections_tip": "Zwei oder mehr Querschnitte in der Reihenfolge, in der die Fläche sie durchläuft: Skizzenprofile, Ketten von Skizzenkurven oder Ketten von Körperkanten. Alle müssen offen oder alle geschlossen sein.",
+    "ui.sweep_rail_tip": "Optional: eine Leitkurve neben dem Pfad, deren Kurven der Reihe nach ausgewählt werden. Das Profil dreht sich und ändert seine Größe, um ihr zu folgen. Mit einer Leitkurve sind Verdrehung und Endskalierung wirkungslos."
+  },
+  "ar": {
+    "ui.loft_rail_tip": "اختياري: دليل تُحدَّد منحنياته بالترتيب من ملف التعريف الأول إلى الأخير. يجب أن يلامس كل ملف تعريف، ويمكن أن تكون منحنياته في عدة رسومات. عند اختيار خط المركز نوعًا للدليل، يكون هذا هو المسار الوحيد الذي يتبعه التشكيل الانتقالي، ولا يلزم أن يلامس ملفات التعريف.",
+    "ui.rail_fit_tip": "كيف يتغير حجم الشكل ليتبع الأدلة. تحجيم: بالتساوي في كل الاتجاهات. مطّ: باتجاه الدليل فقط، أو بين الدليلين. مع ثلاثة أدلة أو أكثر لا يكون لهذا الخيار تأثير.",
+    "ui.surface_loft_continuity_tip": "عندما يأتي كل مقطع من رسم مستوٍ ولا يكون أي منها خطًا مستقيمًا واحدًا، يخرج السطح عند G1 إلى G3 من الطرف عموديًا على مستوى رسمه. وعند حواف جسم يُكمل وجه الجسم هناك. وأي طرف آخر يخرج باتجاه المقطع المجاور له. مع الأدلة أو خط المركز يجب أن يبقى الطرفان على الموضع (G0).",
+    "ui.surface_loft_rail_tip": "اختياري: دليل تُحدَّد منحنياته بالترتيب من المقطع الأول إلى الأخير. يجب أن يلامس كل مقطع، ويمكن أن تكون منحنياته في عدة رسومات. مع الأدلة يجب أن يأتي كل مقطع من رسم وأن يبقى الطرفان على الموضع (G0). عند اختيار خط المركز نوعًا للدليل، يكون هذا هو المسار الوحيد الذي يتبعه السطح: لا يلزم أن يلامس المقاطع، ويجب أن تكون المقاطع مغلقة ومن رسومات مستوية.",
+    "ui.surface_loft_sections_tip": "مقطعان أو أكثر بالترتيب الذي يمر به السطح: ملفات تعريف من رسومات، أو سلاسل من منحنيات الرسم، أو سلاسل من حواف جسم. يجب أن تكون كلها مفتوحة أو كلها مغلقة.",
+    "ui.sweep_rail_tip": "اختياري: دليل بجانب المسار تُحدَّد منحنياته بالترتيب. يدور ملف التعريف ويتغير حجمه ليتبعه. مع وجود دليل لا يكون للّيّ ومقياس النهاية أي تأثير."
+  },
+  "he": {
+    "ui.loft_rail_tip": "אופציונלי: מסילה שעקומותיה נבחרות לפי הסדר מהפרופיל הראשון עד האחרון. עליה לגעת בכל פרופיל, ועקומותיה יכולות להיות בכמה סקיצות. כאשר סוג המסילה הוא קו מרכז, זהו במקום זאת המסלול היחיד שהלופט עוקב אחריו, והוא אינו חייב לגעת בפרופילים.",
+    "ui.rail_fit_tip": "כיצד הצורה משנה את גודלה כדי לעקוב אחרי המסילות. שינוי קנה מידה: באופן אחיד בכל הכיוונים. מתיחה: רק לעבר המסילה, או בין שתי המסילות. עם שלוש מסילות או יותר אין לכך השפעה.",
+    "ui.surface_loft_continuity_tip": "כאשר כל החתכים באים מסקיצות מישוריות ואף אחד מהם אינו קו ישר יחיד, G1 עד G3 יוצאים מהקצה בניצב למישור הסקיצה שלו. במקצועות של גוף הם ממשיכים את פאת הגוף שם. כל קצה אחר יוצא לעבר החתך הסמוך לו. עם מסילות או קו מרכז, שני הקצוות חייבים להישאר במיקום (G0).",
+    "ui.surface_loft_rail_tip": "אופציונלי: מסילה שעקומותיה נבחרות לפי הסדר מהחתך הראשון עד האחרון. עליה לגעת בכל חתך, ועקומותיה יכולות להיות בכמה סקיצות. עם מסילות, כל חתך חייב לבוא מסקיצה ושני הקצוות חייבים להישאר במיקום (G0). כאשר סוג המסילה הוא קו מרכז, זהו במקום זאת המסלול היחיד שהמשטח עוקב אחריו: הוא אינו חייב לגעת בחתכים, והם חייבים להיות סגורים ולבוא מסקיצות מישוריות.",
+    "ui.surface_loft_sections_tip": "שני חתכים או יותר, לפי הסדר שבו המשטח עובר דרכם: פרופילים של סקיצה, שרשראות של עקומות סקיצה או שרשראות של מקצועות גוף. כולם חייבים להיות פתוחים או כולם סגורים.",
+    "ui.sweep_rail_tip": "אופציונלי: מסילה לצד המסלול, שעקומותיה נבחרות לפי הסדר. הפרופיל מסתובב ומשנה את גודלו כדי לעקוב אחריה. עם מסילה, לפיתול ולקנה המידה בסיום אין השפעה."
+  },
+  "ja": {
+    "ui.loft_rail_tip": "任意: ガイドレール。曲線を最初のプロファイルから最後のプロファイルまで順に選択します。すべてのプロファイルに接触する必要があり、曲線は複数のスケッチにまたがってもかまいません。レールの種類が中心線のときは、代わりにロフトがたどる1本のパスとなり、プロファイルに接触する必要はありません。",
+    "ui.rail_fit_tip": "レールに沿って形状の大きさを変える方法。尺度: すべての方向に均等に変えます。伸縮: レールに向かう方向、または2本のレールの間の方向だけを変えます。レールが3本以上のときは効果がありません。",
+    "ui.surface_loft_continuity_tip": "すべてのセクションが平面スケッチのもので、1本の直線だけのセクションがない場合、G1～G3の端はスケッチ平面に垂直に出ます。ボディのエッジでは、そこにあるボディの面を延長するようにつながります。それ以外の端は隣のセクションに向かって出ます。ガイドレールまたは中心線があるとき、両端は位置 (G0) のままにする必要があります。",
+    "ui.surface_loft_rail_tip": "任意: ガイドレール。曲線を最初のセクションから最後のセクションまで順に選択します。すべてのセクションに接触する必要があり、曲線は複数のスケッチにまたがってもかまいません。レールを使う場合、すべてのセクションはスケッチのものとし、両端は位置 (G0) のままにする必要があります。レールの種類が中心線のときは、代わりにサーフェスがたどる1本のパスとなります。セクションに接触する必要はありませんが、セクションは平面スケッチの閉じたものにする必要があります。",
+    "ui.surface_loft_sections_tip": "サーフェスが通る順に選んだ2つ以上のセクション。スケッチのプロファイル、スケッチ曲線の連なり、またはボディのエッジの連なりを使えます。すべて開いているか、すべて閉じている必要があります。",
+    "ui.sweep_rail_tip": "任意: パスの横を通るガイドレール。曲線を順に選択します。プロファイルはレールに沿うように回転し、大きさが変わります。レールがあるとき、ねじれと終端スケールは効果がありません。"
+  },
+  "ko": {
+    "ui.loft_rail_tip": "선택 사항: 가이드 레일로, 곡선을 첫 프로파일에서 마지막 프로파일까지 순서대로 선택합니다. 모든 프로파일에 닿아야 하며 곡선은 여러 스케치에 있어도 됩니다. 레일 유형이 중심선이면 대신 로프트가 따라가는 하나의 경로가 되며, 프로파일에 닿지 않아도 됩니다.",
+    "ui.rail_fit_tip": "레일을 따라 형상의 크기가 바뀌는 방식입니다. 축척: 모든 방향으로 고르게 바뀝니다. 늘이기: 레일 쪽으로만, 또는 두 레일 사이로만 바뀝니다. 레일이 셋 이상이면 적용되지 않습니다.",
+    "ui.surface_loft_continuity_tip": "모든 단면이 평면 스케치에서 오고 직선 하나로만 된 단면이 없으면, G1~G3은 끝에서 스케치 평면에 수직으로 나갑니다. 바디 모서리에서는 그곳의 바디 면을 이어 갑니다. 그 밖의 끝은 이웃한 단면을 향해 나갑니다. 가이드 레일이나 중심선이 있으면 양 끝을 위치(G0)로 유지해야 합니다.",
+    "ui.surface_loft_rail_tip": "선택 사항: 가이드 레일로, 곡선을 첫 단면에서 마지막 단면까지 순서대로 선택합니다. 모든 단면에 닿아야 하며 곡선은 여러 스케치에 있어도 됩니다. 레일을 사용하면 모든 단면이 스케치에서 와야 하고 양 끝은 위치(G0)로 유지해야 합니다. 레일 유형이 중심선이면 대신 서피스가 따라가는 하나의 경로가 됩니다. 단면에 닿지 않아도 되지만, 단면은 닫혀 있고 평면 스케치에서 와야 합니다.",
+    "ui.surface_loft_sections_tip": "서피스가 지나는 순서대로 선택한 둘 이상의 단면입니다. 스케치 프로파일, 스케치 곡선 체인 또는 바디 모서리 체인을 사용할 수 있습니다. 모두 열려 있거나 모두 닫혀 있어야 합니다.",
+    "ui.sweep_rail_tip": "선택 사항: 경로 옆의 가이드 레일로, 곡선을 순서대로 선택합니다. 프로파일은 레일을 따라 회전하고 크기가 바뀝니다. 레일이 있으면 비틀림과 끝 배율은 적용되지 않습니다."
+  },
+  "vi": {
+    "ui.loft_rail_tip": "Tùy chọn: một đường ray dẫn hướng, chọn các đường cong theo thứ tự từ biên dạng đầu đến biên dạng cuối. Đường ray phải chạm mọi biên dạng, và các đường cong có thể nằm trong nhiều phác thảo. Khi loại đường ray là Đường tâm, đây là đường dẫn duy nhất mà khối vuốt nối đi theo và không cần chạm các biên dạng.",
+    "ui.rail_fit_tip": "Cách hình dạng đổi kích thước để đi theo các đường ray. Thay đổi tỷ lệ: đều theo mọi hướng. Kéo giãn: chỉ về phía đường ray, hoặc giữa hai đường ray. Khi có ba đường ray trở lên, tùy chọn này không có tác dụng.",
+    "ui.surface_loft_continuity_tip": "Khi mọi mặt cắt đều lấy từ phác thảo phẳng và không mặt cắt nào chỉ là một đường thẳng, G1 đến G3 rời đầu đó vuông góc với mặt phẳng phác thảo. Tại các cạnh của thân khối, chúng nối tiếp mặt của thân khối ở đó. Mọi đầu khác hướng về mặt cắt kế bên. Khi có đường ray dẫn hướng hoặc đường tâm, cả hai đầu phải giữ ở Vị trí (G0).",
+    "ui.surface_loft_rail_tip": "Tùy chọn: một đường ray dẫn hướng, chọn các đường cong theo thứ tự từ mặt cắt đầu đến mặt cắt cuối. Đường ray phải chạm mọi mặt cắt, và các đường cong có thể nằm trong nhiều phác thảo. Khi có đường ray, mọi mặt cắt phải lấy từ phác thảo và cả hai đầu phải giữ ở Vị trí (G0). Khi loại đường ray là Đường tâm, đây là đường dẫn duy nhất mà mặt cong đi theo: nó không cần chạm các mặt cắt, và các mặt cắt phải kín và lấy từ phác thảo phẳng.",
+    "ui.surface_loft_sections_tip": "Hai mặt cắt trở lên, theo thứ tự mặt cong đi qua: biên dạng phác thảo, chuỗi đường cong phác thảo hoặc chuỗi cạnh của thân khối. Tất cả phải cùng hở hoặc cùng kín.",
+    "ui.sweep_rail_tip": "Tùy chọn: một đường ray dẫn hướng bên cạnh đường dẫn, chọn các đường cong theo thứ tự. Biên dạng xoay và đổi kích thước để đi theo đường ray. Khi có đường ray, Xoắn và Tỷ lệ đầu cuối không có tác dụng."
+  },
+  "zh": {
+    "ui.loft_rail_tip": "可选：一条导轨，从第一个轮廓到最后一个轮廓依次选择其曲线。它必须接触每个轮廓，其曲线可以位于多个草图中。导轨类型为中心线时，这里改为放样所沿的唯一路径，它不必接触轮廓。",
+    "ui.rail_fit_tip": "形状如何改变大小以跟随导轨。缩放：在所有方向上均匀变化。伸展：仅朝向导轨，或仅在两条导轨之间变化。有三条或更多导轨时，此选项不起作用。",
+    "ui.surface_loft_continuity_tip": "当每个截面都来自平面草图且没有截面是单条直线时，G1 至 G3 使曲面在该端垂直于其草图平面离开。在实体的边处，曲面会延续该处的实体面。其他端则朝相邻截面离开。使用导轨或中心线时，两端必须保持为位置 (G0)。",
+    "ui.surface_loft_rail_tip": "可选：一条导轨，从第一个截面到最后一个截面依次选择其曲线。它必须接触每个截面，其曲线可以位于多个草图中。使用导轨时，每个截面都必须来自草图，并且两端必须保持为位置 (G0)。导轨类型为中心线时，这里改为曲面所沿的唯一路径：它不必接触截面，但截面必须闭合并来自平面草图。",
+    "ui.surface_loft_sections_tip": "两个或更多截面，按曲面经过的顺序选择：草图轮廓、草图曲线链或实体边链。它们必须全部开放或全部闭合。",
+    "ui.sweep_rail_tip": "可选：路径旁的一条导轨，依次选择其曲线。轮廓会旋转并改变大小以跟随导轨。使用导轨时，扭转和末端缩放不起作用。"
+  }
+}

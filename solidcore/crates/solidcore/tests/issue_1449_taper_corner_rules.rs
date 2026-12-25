@@ -975,6 +975,245 @@ fn a_side_that_comes_past_the_centre_of_a_slots_round_end_still_splits_the_plate
     }
 }
 
+/// #39472: a plate whose slot ends in a full round, drafted in past the round's centre, that stopped
+/// with "end angle outside [-360, 360]": from the bottom's touch on, the round's second half ends at
+/// a whole turn give or take a rounding. Three more are the same plate turned and
+/// moved.
+///
+/// The section at d is worked out as in the test above.
+#[test]
+fn a_round_whose_half_ends_at_a_whole_turn_builds() {
+    let mut k = kernel();
+    let (w, h, x0, x1, c) = (60.149_f64, 42.745_f64, 25.267_f64, 33.264_f64, 9.0375_f64);
+    let (height, degrees) = (43.309_f64, 12.1991_f64);
+    let (mid, r0) = (0.5 * (x0 + x1), 0.5 * (x1 - x0));
+    let section = |d: f64| {
+        let (r, under) = (r0 + d, c - d);
+        let strip = 2.0 * r * (h - d - d.max(c));
+        (w - 2.0 * d) * (h - 2.0 * d) - disc_strip(r, under.max(0.0)) - strip
+    };
+    let lean = height * det::tan(degrees.to_radians());
+    let touch = 0.5 * (c - r0);
+    let mut parts = simpson(section, 0.0, touch, 1);
+    parts += simpson(section, touch, c, 20_000);
+    parts += simpson(section, c, lean, 1);
+    let want = height * parts / lean;
+    // the same integral by adaptive quadrature, worked out on its own
+    assert_rel(want, 51_382.850_940, 1e-9);
+    for (turn, dx, dy) in [
+        (0.0_f64, 0.0, 0.0),
+        (90.0, 0.0, 0.0),
+        (180.0, 12.5, -40.25),
+        (37.0, 3.0, 8.0),
+    ] {
+        let turn = turn.to_radians();
+        let (sin, cos) = (det::sin(turn), det::cos(turn));
+        let at = |x: f64, y: f64| p(x * cos - y * sin + dx, x * sin + y * cos + dy);
+        let points = [
+            at(0.0, 0.0),
+            at(w, 0.0),
+            at(w, h),
+            at(x1, h),
+            at(x1, c),
+            at(x0, c),
+            at(x0, h),
+            at(0.0, h),
+        ];
+        let curves = outline(&k, &points, &[(4, at(mid, c - r0))]);
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let corner = OffsetCornerType::CurveExtension;
+        let made = create_taper_extrude_with_corner(&mut k, &refs, height, degrees, 3, corner);
+        let (_, v) = solid(&k, made.unwrap());
+        assert_rel(v, want, 1e-6);
+    }
+}
+
+/// #39691: a slot's round drawn in two arcs that join at its lowest point, just where the bottom
+/// reaches it as the plate is drafted in. The touch at the joint went unseen. The plate of the slot
+/// test above, with the same section.
+#[test]
+fn a_round_in_two_arcs_splits_the_plate_where_they_join() {
+    let mut k = kernel();
+    let points = [
+        p(0.0, 0.0),
+        p(60.0, 0.0),
+        p(60.0, 40.0),
+        p(28.0, 40.0),
+        p(28.0, 7.0),
+        p(25.0, 4.0),
+        p(22.0, 7.0),
+        p(22.0, 40.0),
+        p(0.0, 40.0),
+    ];
+    let half = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    // the second time with one arc's radius off by about 1e-10, as points rounded to nine digits
+    // give it: it touches that much later than the other
+    for off in [0.0, 1e-10] {
+        let arcs = [
+            (4, p(25.0 + half + off, 7.0 - half)),
+            (5, p(25.0 - half, 7.0 - half)),
+        ];
+        let curves = outline(&k, &points, &arcs);
+        for (lean, four) in [(5.0_f64, 62_691.373_534), (8.0, 50_612.908_057)] {
+            let degrees = det::atan2(lean, 10.0).to_degrees();
+            let (_, v) = built(&mut k, &curves, degrees, OffsetCornerType::CurveExtension);
+            assert_rel(v, four / 4.0, 1e-6);
+        }
+    }
+}
+
+/// #39691: a 60 x 40 plate with a slot 6 wide in its top and one in its bottom, their round ends
+/// facing each other 2 apart, each drawn in two arcs: the joints meet at d = 1, and the plate falls
+/// into two pieces there.
+///
+/// The section at d is the rectangle less both slots, 2r wide with r = 3 + d, their half discs
+/// about centres 8 apart; from d = 1 on the lens the discs share is counted once.
+#[test]
+fn two_rounds_in_two_arcs_that_meet_at_their_joints_split_the_plate() {
+    let mut k = kernel();
+    let points = [
+        p(0.0, 0.0),
+        p(27.0, 0.0),
+        p(27.0, 16.0),
+        p(30.0, 19.0),
+        p(33.0, 16.0),
+        p(33.0, 0.0),
+        p(60.0, 0.0),
+        p(60.0, 40.0),
+        p(33.0, 40.0),
+        p(33.0, 24.0),
+        p(30.0, 21.0),
+        p(27.0, 24.0),
+        p(27.0, 40.0),
+        p(0.0, 40.0),
+    ];
+    let half = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let arcs = [
+        (2, p(30.0 - half, 16.0 + half)),
+        (3, p(30.0 + half, 16.0 + half)),
+        (9, p(30.0 + half, 24.0 - half)),
+        (10, p(30.0 - half, 24.0 - half)),
+    ];
+    let curves = outline(&k, &points, &arcs);
+    let section = |d: f64| {
+        let r = 3.0 + d;
+        let slot = 2.0 * r * (16.0 - d) + 0.5 * std::f64::consts::PI * r * r;
+        let lens = if r > 4.0 {
+            2.0 * r * r * det::acos(4.0 / r) - 8.0 * (r * r - 16.0).sqrt()
+        } else {
+            0.0
+        };
+        (60.0 - 2.0 * d) * (40.0 - 2.0 * d) - 2.0 * slot + lens
+    };
+    let want = 10.0 * (simpson(section, 0.0, 1.0, 1) + simpson(section, 1.0, 4.0, 20_000)) / 4.0;
+    let degrees = det::atan2(4.0_f64, 10.0).to_degrees();
+    let (_, v) = built(&mut k, &curves, degrees, OffsetCornerType::CurveExtension);
+    assert_rel(v, want, 1e-6);
+}
+
+/// #39691: two keyhole slots, one in the bottom and one in the top of a plate, whose rounds touch
+/// its right side within a millionth of the same height. The second was cut at the first one's height, where it
+/// had no corner with the side yet, and the plate was refused.
+///
+/// The volume is the outline's distance, up to the lean, summed over the plate on a grid of 0.005
+/// without the kernel.
+#[test]
+fn two_rounds_that_touch_one_side_a_hair_apart_split_the_plate() {
+    let mut k = kernel();
+    let points = [
+        p(0.0, 0.0),
+        p(13.0, 0.0),
+        p(13.0, 10.0),
+        p(15.0, 16.0),
+        p(17.0, 10.0),
+        p(17.0, 0.0),
+        p(22.0, 0.0),
+        p(22.0, 40.0),
+        p(17.0, 40.0),
+        p(17.0, 30.0),
+        p(15.0, 24.0),
+        p(13.0, 30.0),
+        p(13.0, 40.0),
+        p(0.0, 40.0),
+    ];
+    // circles through the slots' corners and tips: 2 r = 6 + 2^2 / 6
+    let r = 10.0 / 3.0;
+    let off = 5.8e-7;
+    let arcs = [
+        (2, p(15.0 - r, 16.0 - r)),
+        (3, p(15.0 + r, 16.0 - r)),
+        (9, p(15.0 + r + off, 24.0 + r)),
+        (10, p(15.0 - r, 24.0 + r)),
+    ];
+    let curves = outline(&k, &points, &arcs);
+    for (lean, want) in [(2.0_f64, 5_512.017), (5.0, 3_466.807)] {
+        let degrees = det::atan2(lean, 10.0).to_degrees();
+        let (_, v) = built(&mut k, &curves, degrees, OffsetCornerType::CurveExtension);
+        assert_rel(v, want, 1e-6);
+    }
+}
+
+/// #39691: two plates with a keyhole slot, its round drawn in two arcs, drafted in until all of
+/// the section has closed. They came out as 5254.55 and 3215.71, the section having run through
+/// itself from the joint on until it was inside out.
+///
+/// Every point of the plate stands as high as the draft takes to reach it from the outline, so the
+/// volumes are the outline's distance summed over the plate, on a grid of 0.005 without the kernel.
+#[test]
+fn a_keyhole_slot_in_two_arcs_closes_to_its_ridges() {
+    let mut k = kernel();
+    let first = [
+        p(0.0, 0.0),
+        p(27.084, 0.0),
+        p(27.084, 35.673),
+        p(11.347, 35.673),
+        p(11.347, 22.260_000_053),
+        p(9.789, 18.391),
+        p(8.231, 22.260_000_053),
+        p(8.231, 35.673),
+        p(0.0, 35.673),
+    ];
+    let second = [
+        p(0.0, 0.0),
+        p(-43.367_525_281, 6.567_556_241),
+        p(-47.979_278_786, -23.885_222_443),
+        p(-26.459_644_758, -27.144_145_009),
+        p(-25.009_670_613, -17.569_534_896),
+        p(-21.784_748_292, -9.654_964_946),
+        p(-21.047_843_204, -18.169_512_049),
+        p(-22.497_817_349, -27.744_122_162),
+        p(-4.611_753_505, -30.452_778_685),
+    ];
+    let plates = [
+        (
+            first,
+            [
+                (4, p(11.874_457_109, 19.799_405_39)),
+                (5, p(7.703_542_891, 19.799_405_39)),
+            ],
+            (17.676, 31.1146),
+            5_286.638,
+        ),
+        (
+            second,
+            [
+                (4, p(-26.513_643_873, -12.342_407_215)),
+                (5, p(-18.063_614_827, -13.622_075_368)),
+            ],
+            (7.415, 54.9855),
+            3_400.494,
+        ),
+    ];
+    for (points, arcs, (height, degrees), want) in plates {
+        let curves = outline(&k, &points, &arcs);
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let corner = OffsetCornerType::CurveExtension;
+        let made = create_taper_extrude_with_corner(&mut k, &refs, height, degrees, 3, corner);
+        let (_, v) = solid(&k, made.unwrap());
+        assert_rel(v, want, 1e-6);
+    }
+}
+
 /// #38852: a block with a slot in its top and one in its bottom, a web 4 thick between their
 /// floors, every inside corner rounded 1, drafted in 20 degrees over 10. The web closes along its
 /// whole length at d = 2, with no wall used up there: refused in the middle of it at 2 / tan 20,

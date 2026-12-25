@@ -529,10 +529,9 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
             split: SplitEnds::No,
         };
         for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
-            for alone in [false, true] {
-                let made = sides_in_turns(&body, asked, BlendOptions::default(), sides, alone);
-                assert!(made.unwrap().is_none());
-            }
+            assert!(sides_in_turns(&body, asked, BlendOptions::default(), sides)
+                .unwrap()
+                .is_none());
         }
     }
     let after = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
