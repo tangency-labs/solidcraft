@@ -41,7 +41,7 @@ fn picture(source: u64, opacity: f64) -> Item {
 /// [`sheet`] with text in the drawing font, a dashed line, and a picture its object's clip cuts.
 fn everything() -> Scene {
     use solidcraft_sketch::{TextStyle, paper_text};
-    let (runs, fonts) = paper_text("Ø12 ±0.1", None, "", p(3.0, 7.5), 1.5, 0.0, &TextStyle::default()).unwrap().unwrap();
+    let (runs, fonts) = paper_text("⌀12 ±0.1", None, "", p(3.0, 7.5), 1.5, 0.0, &TextStyle::default()).unwrap().unwrap();
     let mut items: Vec<Item> = runs.into_iter().map(Item::Text).collect();
     let pattern = Some(Dashes { lengths_mm: vec![1.0, 0.5], phase_mm: 0.0 });
     items.push(Item::Stroke { path: vec![Seg2::Line { a: p(2.0, 9.0), b: p(12.0, 9.0) }], closed: false, width_mm: 0.35, pattern });
@@ -149,6 +149,7 @@ fn every_kind_of_mark_has_its_line_role() {
         (ObjectKind::Balloon, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::FeatureFrame, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::DatumFeature, [Line, Line, Line, Line, Line, Text, Ink]),
+        (ObjectKind::WeldAnnotation, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::ViewLabel, [Ink, Ink, Ink, Ink, Ink, Text, Ink]),
         (ObjectKind::CentreMark, [Centre, Centre, Centre, Centre, Centre, Text, Ink]),
         (ObjectKind::CentreLine, [Centre, Centre, Centre, Centre, Centre, Text, Ink]),

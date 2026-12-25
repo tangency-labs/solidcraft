@@ -1162,6 +1162,22 @@ impl Body {
         self.with_record("brep::to_record", |_, record, order| Ok((record, order)))
     }
 
+    /// [`Body::to_record`] of a sheet made only to read a file's trims from
+    /// ([`crate::pcurve::KernelTrims`]): the trims it builds raise their edges' tolerances by a
+    /// sampled distance, not a proved one ([`Kernel::with_sampled_trim_raise`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::to_record`].
+    pub(crate) fn to_record_sampled(&self) -> Result<(Record, Order)> {
+        with_body("brep::to_record", self, |k, b| {
+            match k.with_sampled_trim_raise(|k| to_record(k, b)) {
+                Ok(made) => Ok(Ok(made)),
+                Err(Unsupported::Kernel(e)) => Err(e),
+                Err(e) => Ok(Err(refused(e))),
+            }
+        })?
+    }
+
     /// `f` on this body's kernel B-rep with its record and [`Order`] ([`Body::to_record`]), in
     /// one call under the body's lock, so the order is the one of the B-rep `f` reads. The body
     /// is edited as [`Body::to_record`] edits it.
@@ -1701,6 +1717,9 @@ fn invalid_as_held(
     let Some(c) = level2(k, b)? else {
         return Ok(None);
     };
+    if !c.is_valid() {
+        crate::session::keep_findings(&c.lines());
+    }
     Ok(if c.is_valid() {
         None
     } else if !c.pointers.is_passed() || c.assert_valid.is_none() {
@@ -1850,6 +1869,20 @@ pub fn make_wedge(
     let o = point(origin)?;
     run("create_wedge", |k| {
         primitives::create_wedge(k, o, size, top_x, top_z)
+    })
+    .map(Body::new)
+}
+
+/// The tetrahedron with its corners at `corners`, in either order round.
+///
+/// # Errors
+/// [`Error::Argument`] for a corner that is not finite; [`Error::Refused`] for corners in one
+/// plane.
+pub fn make_tetrahedron(corners: [[f64; 3]; 4]) -> Result<Body> {
+    let [p, q, r, s] = corners;
+    let corners = [point(p)?, point(q)?, point(r)?, point(s)?];
+    run("create_tetrahedron", |k| {
+        primitives::create_tetrahedron(k, corners)
     })
     .map(Body::new)
 }
