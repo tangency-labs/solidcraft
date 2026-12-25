@@ -12785,7 +12785,7 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
+    or_with_differences(body, || {
         fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
     })
 }
@@ -12965,11 +12965,50 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
+    or_with_differences(body, || {
         fillet_variable_once(
             body, order, edge, start, degree, knots, radii, contract, section,
         )
     })
+}
+
+/// A variable round by `attempt` ([`law_corners_or_as_before`]), and where it is refused once more
+/// with the derivatives of the spline faces beside it from the differences of their control
+/// points ([`crate::session::with_differences`], tangency-labs/solidcraft#40024). The two ways
+/// differ in their last digits, and on a closed edge some rounds build only with the one or the
+/// other. A round that builds the first way is not touched, and where neither builds the first
+/// refusal is the answer. A size only tried to see what fits is tried once.
+///
+/// # Errors
+/// Those of `attempt`; a cancellation, a stop for fuel or a body changed meanwhile at once.
+fn or_with_differences<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
+    let edits = body.edits_now();
+    let refused = match law_corners_or_as_before(body, &attempt) {
+        Err(
+            e @ (Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::Argument
+            | Error::Unsupported(_)),
+        ) => return Err(e),
+        Err(e) if !estimated_sizes() => e,
+        other => return other,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let again = || {
+        crate::body::expecting_unchanged(body, edits, || {
+            crate::session::with_differences(|| law_corners_or_as_before(body, &attempt))
+        })
+    };
+    match crate::attempts::run("ops.blend.with_differences", again) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
 }
 
 /// COMPROMISE: `attempt`, and where it failed after a round was split at a corner of its

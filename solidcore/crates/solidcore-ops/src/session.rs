@@ -362,6 +362,13 @@ fn settling<T>(
     (first, Some(false))
 }
 
+/// Runs `f` with this thread's rounds taking a spline face's derivatives from the differences of
+/// its control points on every span ([`ContactReadings::from_differences`]).
+pub(crate) fn with_differences<T>(f: impl FnOnce() -> T) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    reading_contacts(own.from_differences(), f)
+}
+
 /// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once
 /// more without the plane's crossings that a curve's solve left out ([`AddedCrossings`],
 /// tangency-labs/solidcraft#36862) where it was refused after some were added; what it answers then

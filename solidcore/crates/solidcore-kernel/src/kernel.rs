@@ -179,6 +179,9 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// Whether a round's stations take a spline face's derivatives from the differences of its
+    /// control points on every span ([`Self::from_differences`]).
+    differences: bool,
     crossings: AddedCrossings,
 }
 
@@ -397,6 +400,29 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
+    }
+}
+
+/// How a round's stations take the derivatives of a spline face (not upstream,
+/// tangency-labs/solidcraft#40024).
+impl ContactReadings {
+    /// These readings with those derivatives from the differences of the face's control points on
+    /// every span, and not on a sliver span alone (`blend::fillet_section::station`). The two
+    /// differ in their last digits, and some rounds build only with the one or the other. They
+    /// note into the same record.
+    #[must_use]
+    pub fn from_differences(&self) -> Self {
+        Self {
+            differences: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether those derivatives are from the differences on every span
+    /// ([`Self::from_differences`]).
+    #[must_use]
+    pub const fn differences(&self) -> bool {
+        self.differences
     }
 }
 
