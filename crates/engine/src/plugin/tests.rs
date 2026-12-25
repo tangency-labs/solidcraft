@@ -1121,6 +1121,27 @@ fn panel_actions_resolve_only_the_declared_entry_and_binding() {
 }
 
 #[test]
+fn named_calls_refuse_a_key_outside_the_call_envelope() {
+    let mut session = Session::default();
+    session.plugin_state.packages.insert("sample".into(), "sample-folder".into());
+    // An entry's parameter written beside `approval` never reached the plugin: it ran on defaults.
+    let refused = session.execute("sample.make", &json!({"approval":"reviewed","width":5})).unwrap_err().to_string();
+    assert!(refused.contains("`width`") && refused.contains("`params`"), "{refused}");
+    // Nor do plugin.run's other keys: `preview` here would have run the entry for real.
+    for key in ["param", "preview", "path", "entry", "named"] {
+        let mut call = json!({"approval":"reviewed","params":{}});
+        call[key] = json!(true);
+        let refused = resolve_call(&session, "sample.make", &call).unwrap_err().to_string();
+        assert!(refused.contains(&format!("`{key}`")), "{refused}");
+    }
+    let design = json!({"document_id":"d","revision":"r"});
+    let call = json!({"approval":"reviewed","params":{"width":5},"ui_event":null,"expected_design":design});
+    let call = resolve_call(&session, "sample.make", &call).unwrap().unwrap();
+    assert_eq!(call["params"], json!({"width":5}));
+    assert_eq!(call["expected_design"], design);
+}
+
+#[test]
 fn panel_named_calls_keep_the_explicit_event_envelope_separate_from_entry_params() {
     let mut session = Session::default();
     session.plugin_state.packages.insert("sample".into(), "sample-folder".into());
