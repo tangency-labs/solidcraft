@@ -44,6 +44,14 @@ fn boxes(of: &[([f64; 3], [f64; 3], bool)]) -> TriMesh {
     mesh
 }
 
+/// `mesh` with one facet's corner off the one it shares by a billionth of a millimetre, as a file may
+/// round it: the facets no longer meet to the last digit, and only near corners join them.
+fn rounded_apart(mesh: &TriMesh) -> TriMesh {
+    let mut mesh = mesh.clone();
+    mesh.positions[mesh.triangles[0][0] as usize].x += 1e-9;
+    mesh
+}
+
 fn parts_of(mesh: &TriMesh) -> std::result::Result<Vec<MeshPart>, ReconstructionError> {
     separate_parts(&Kernel::default(), &mesh.positions, &mesh.triangles)
 }
@@ -165,7 +173,9 @@ fn a_corner_no_facet_uses_is_joined_to_none() {
     for corner in mesh.triangles.iter_mut().flatten() {
         *corner += 1;
     }
-    assert_eq!(volumes(&parts_of(&mesh).unwrap()), [vec![1000.], vec![8.]]);
+    for mesh in [&mesh, &rounded_apart(&mesh)] {
+        assert_eq!(volumes(&parts_of(mesh).unwrap()), [vec![1000.], vec![8.]]);
+    }
 }
 
 /// A corner no facet uses and that lies beside one in use does not take its place: the part keeps
@@ -191,24 +201,54 @@ fn a_corner_no_facet_uses_moves_none_beside_it() {
     assert_eq!(low, 0.);
 }
 
-/// A part whose corners are all joined into one, as it is so small beside a mesh of parts far
-/// apart, is refused and not left out: here a box of 0.01 mm beside two of 10 mm a kilometre
-/// apart. So it is in a mesh written inside out. A hollow that small takes nothing away, and a
-/// mesh of one part beside the speck stays whole for its fitter, as before.
+/// A part or a hollow is kept however small it is beside a mesh of parts far apart: here one of
+/// 0.01 mm beside two boxes of 10 mm a kilometre apart, also in a mesh written inside out. Where a
+/// corner of that mesh is rounded apart, near corners have to be joined, a whole 1 mm at that size:
+/// the small one would be gone, so the mesh is refused. A mesh of one part beside the speck, rounded
+/// apart, is told apart as before.
 #[test]
-fn a_part_too_small_beside_the_whole_mesh_is_refused_not_left_out() {
+fn a_part_too_small_beside_the_whole_mesh_is_kept_or_refused_never_left_out() {
     let one = ([0., 0., 0.], [10., 10., 10.], false);
     let far = ([1e6, 0., 0.], [1e6 + 10., 10., 10.], false);
     let speck = ([100., 0., 0.], [100.01, 0.01, 0.01], false);
+    let hollow = ([5., 5., 5.], [5.01, 5.01, 5.01], true);
     let turned = |(lo, hi, hollow): ([f64; 3], [f64; 3], bool)| (lo, hi, !hollow);
-    for mesh in [[one, speck, far], [one, speck, far].map(turned)] {
-        let why = format!("{:?}", parts_of(&boxes(&mesh)).unwrap_err());
-        assert!(why.contains("would be lost"), "{why}");
+    for (small, shells) in [(speck, vec![1, 1, 1]), (hollow, vec![2, 1])] {
+        for mesh in [[one, small, far], [one, small, far].map(turned)] {
+            let mesh = boxes(&mesh);
+            let parts = parts_of(&mesh).unwrap();
+            let count: Vec<usize> = parts.iter().map(|p| p.shells.len()).collect();
+            assert_eq!(count, shells);
+            let corners: usize = parts.iter().map(|p| p.positions.len()).sum();
+            assert_eq!(corners, 24, "every corner is there");
+            let why = format!("{:?}", parts_of(&rounded_apart(&mesh)).unwrap_err());
+            assert!(why.contains("would be lost"), "{why}");
+        }
     }
-    let inside = ([5., 5., 5.], [5.01, 5.01, 5.01], true);
-    let parts = parts_of(&boxes(&[one, inside, far])).unwrap();
-    assert_eq!(volumes(&parts), [vec![1000.], vec![1000.]]);
-    assert!(parts_of(&boxes(&[one, speck])).is_ok());
+    let near = rounded_apart(&boxes(&[one, speck]));
+    assert_eq!(parts_of(&near).unwrap().len(), 2);
+}
+
+/// Joining corners says what belongs together and moves none: a box 0.28 mm from the corner of another
+/// keeps its own corners and its 1000 mm3 beside a third box a kilometre off, where corners within
+/// 1 mm are one. It took the first box's corners, and came back with 1020 mm3.
+#[test]
+fn a_part_keeps_the_corners_it_was_written_with() {
+    let mesh = boxes(&[
+        ([0., 0., 0.], [10., 10., 10.], false),
+        ([10.2, 10.2, 0.], [20.2, 20.2, 10.], false),
+        ([1e6, 0., 0.], [1e6 + 10., 10., 10.], false),
+    ]);
+    for mesh in [&mesh, &rounded_apart(&mesh)] {
+        let parts = parts_of(mesh).unwrap();
+        assert_eq!(volumes(&parts), vec![vec![1000.]; 3]);
+        let low = parts[1]
+            .positions
+            .iter()
+            .map(|p| p.x)
+            .fold(f64::INFINITY, f64::min);
+        assert_eq!(low, 10.2);
+    }
 }
 
 /// A hollow that lies in no part, or crosses the outside of the only part it meets, is refused:
