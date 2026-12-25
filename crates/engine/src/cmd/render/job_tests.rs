@@ -1286,6 +1286,43 @@ fn captured_hdr_input_lights_geometry_after_source_removal_and_preserves_history
 
 // Spatial-AA transport regressions: WRITTEN NOT RUN in this source epoch.
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+/// The end of a bar with a waved section, drawn from above at 62.5 px/mm (#39249). Its length does
+/// not change the section, so a 60 mm and a 600 mm bar have one outline there, each drawn within
+/// half a pixel. Meshed to a thousandth of its length, the long bar's wave was a V up to 13 px off.
+#[test]
+fn a_long_bars_small_waved_section_renders_as_smooth_as_a_short_ones() {
+    let outline = |length: f64| -> Vec<u32> {
+        let (mut s, host) = session();
+        for (id, params) in [
+            ("sketch.create", json!({"plane":"XY"})),
+            ("sketch.spline.fit_point", json!({"points":[[-6,0],[-3,3],[0,1.8],[3,3],[6,0]]})),
+            ("sketch.spline.fit_point", json!({"points":[[-6,0],[0,-2],[6,0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":length})),
+        ] {
+            s.execute(id, &params).unwrap();
+        }
+        let camera = solidcraft_viewport::Camera {
+            target: cad_values::Vec3::new(0.0, 2.4, length),
+            yaw: 0.0,
+            pitch: std::f64::consts::FRAC_PI_2,
+            distance: 6.0,
+            fov: 0.0,
+            ..Default::default()
+        };
+        let params = json!({"settings":{"width":400,"height":300,"camera":camera},"transparent_background":true});
+        let job: JobId = serde_json::from_value(s.execute("render.start", &params).unwrap()["job"].clone()).unwrap();
+        finish(&host);
+        let frame = s.render_job_handle(job).unwrap().frame().unwrap().unwrap();
+        let picture = image::load_from_memory(frame.png()).unwrap().into_rgba8();
+        (0..400).map(|x| (0..300).find(|&y| picture.get_pixel(x, y).0[3] > 127).unwrap_or(300)).collect()
+    };
+    let (short, long) = (outline(60.0), outline(600.0));
+    assert!(short.iter().all(|&y| (1..300).contains(&y)), "the wave crosses the whole picture");
+    let off = short.iter().zip(&long).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(off <= 3, "the long bar's outline is {off} px off");
+}
+
 #[test]
 fn native_spatial_aa_preflight_and_host_forwarding_change_actual_edge_png() {
     let mut s = Session::default();

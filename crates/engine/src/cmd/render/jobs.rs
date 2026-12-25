@@ -29,6 +29,10 @@ const MAX_PROGRESSIVE_CACHE_TEXTURE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_HDR_FILE_CACHE_ENTRIES: usize = 4;
 const MAX_HDR_FILE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Most triangles a scene is meshed finer to for its picture, where the executor admits as many. A
+/// scene that has more already is rendered with the meshes it has.
+const MAX_REFINED_TRIANGLES: u64 = 1_000_000;
+
 #[cfg(test)]
 #[derive(Default)]
 struct CaptureCacheCounters {
@@ -1058,8 +1062,8 @@ pub(crate) fn prepare_with_metadata(
         .as_ref()
         .map_or(Ok(0), |e| e.required_bytes_with_importance(request.raytrace.as_ref().is_some_and(|options| options.environment_importance_sampling)))
         .map_err(|e| bad(command, e.to_string()))?;
-    let mut submission =
-        host.prepare_submission_with_metadata(scene, request, Default::default(), environment, cancel.clone(), retained).map_err(job_error)?;
+    let max_triangles = budget.limits().max_triangles.min(MAX_REFINED_TRIANGLES);
+    let mut submission = submit_refined(s, host, scene, request, Default::default(), environment, max_triangles, cancel, retained)?;
     submission.select_image_mode(settings.mode).map_err(job_error)?;
     let request = submission.request();
     let mut admission = submission.admission();
@@ -1139,6 +1143,54 @@ pub(crate) fn prepare_with_metadata(
         retained_request_bytes,
     });
     Ok(Prepared { replace: input.replace, submission: Some(submission), reply })
+}
+
+/// Submit `scene` with its curved bodies meshed for the picture
+/// ([`crate::product_scene::refined_for_picture`]). A finer scene never costs a render: where the
+/// executor refuses it, or a ray tracing job's estimated work would pass its budget with it, the
+/// scene goes in as it was captured. The live preview renders as captured too, since every camera
+/// move there restarts it, and so do glass bodies and faces with their own anisotropic axes: their
+/// meshes are certified, with limits of their own.
+fn submit_refined(
+    s: &Session,
+    host: &solidcraft_render::job::ImageHost,
+    scene: solidcraft_render::ProductScene,
+    request: ImageRequest,
+    options: solidcraft_render::job::JobOptions,
+    environment: Option<solidcraft_render::lighting::environment_input::EnvironmentInput>,
+    max_triangles: u64,
+    cancel: &solidcraft_render::job::CancelToken,
+    retained: Option<&solidcraft_render::job::RetainedMetadata>,
+) -> Result<solidcraft_render::job::PreparedSubmission> {
+    if !s.render_jobs.live_preview {
+        let picture = crate::product_scene::Picture {
+            camera: request.camera,
+            width: request.width,
+            height: request.height,
+            max_triangles: usize::try_from(max_triangles).unwrap_or(usize::MAX),
+        };
+        let raytrace = request.raytrace.as_ref();
+        let certified = |index: usize| {
+            scene.meshes.get(index).is_some_and(|m| m.transmission.is_some() || m.faces.iter().any(|f| f.transmission.is_some()))
+                || raytrace.is_some_and(|options| {
+                    options.dielectrics.iter().any(|d| d.body_index == index)
+                        || options.anisotropic_faces.iter().flatten().any(|f| f.body_index == index)
+                })
+        };
+        if let Some(finer) = crate::product_scene::refined_for_picture(s, &scene, &picture, certified, cancel)? {
+            let max_work = raytrace.map(|options| options.budget.limits().max_work_units);
+            match host.prepare_submission_with_metadata(finer, request.clone(), options, environment.clone(), cancel.clone(), retained) {
+                Ok(submission) => {
+                    let work = submission.admission().estimated_work_units;
+                    if work.zip(max_work).is_none_or(|(work, most)| work <= most) {
+                        return Ok(submission);
+                    }
+                }
+                Err(error) => log::debug!("the scene meshed for the picture was not admitted, rendering it as captured: {error}"),
+            }
+        }
+    }
+    host.prepare_submission_with_metadata(scene, request, options, environment, cancel.clone(), retained).map_err(job_error)
 }
 
 // The progressive request form selects the native path-tracing machinery.
@@ -1472,7 +1524,7 @@ fn prepare_progressive(
         textures,
     };
     let refraction = input.progressive && scene.has_transmission();
-    let mut submission = host.prepare_submission_with_metadata(scene, request, options, None, cancel.clone(), retained).map_err(job_error)?;
+    let mut submission = submit_refined(s, host, scene, request, options, None, MAX_REFINED_TRIANGLES, cancel, retained)?;
     submission.select_image_mode(settings.mode).map_err(job_error)?;
     let request = submission.request();
     let mut admission = submission.admission();

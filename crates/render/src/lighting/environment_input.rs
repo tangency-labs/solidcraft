@@ -23,7 +23,9 @@ pub enum EnvironmentColorPolicy {
 use super::{DecodedHdr, HdrDecodeTask, HdrTaskPoll};
 use super::{HdrError, HdrErrorCode, HdrSource, Result};
 
-/// Transient captured input, never serialized into status or saved design data.
+/// Transient captured input, never serialized into status or saved design data. A clone shares the
+/// source's bytes.
+#[derive(Clone)]
 pub struct EnvironmentInput {
     source: HdrSource,
     info: EnvironmentInfo,
