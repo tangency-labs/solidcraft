@@ -9601,3 +9601,47 @@ fn a_reach_takes_up_the_layout_the_reach_before_carried_on() {
         assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
     }
 }
+
+/// A layout carried on from a reach is not taken up once the document is written through the
+/// session's own field, which goes through none of its commands: an arm on a hinge at the middle of
+/// a base's top face, whose body is then moved by its offset, in place or in a new document. The
+/// reach after lays the graph out on the document as it is, and the one after that is served.
+#[test]
+fn a_reach_lays_out_again_after_a_write_to_the_document_itself() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0]);
+    part(&mut s, "Arm", [0.0, 0.0, 2.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let (a, b) = (json!({"occurrence": "Base", "face": [1, 1, 2]}), json!({"occurrence": "Arm", "face": [1, 1, 2]}));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": a, "b": b, "flip": true, "name": "Hinge"}));
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("the base's body");
+    let reach = |s: &mut Session, to: [f64; 3]| {
+        super::solve_counts::take_shared();
+        run(s, "joint.reach", json!({"occurrence": "Arm", "at": [2, 1, 3], "point": to}));
+        super::solve_counts::take_shared()
+    };
+    assert!(reach(&mut s, [1.0, 2.0, 3.0]).0 >= 1, "the first reach lays the graph out");
+    let (laid, served) = reach(&mut s, [0.0, 1.0, 3.0]);
+    assert_eq!((laid, served > 0), (0, true), "served the layout carried on");
+    type Write = fn(&mut Session, &str, solidcraft_doc::Mat);
+    let writes: [(&str, Write); 2] = [
+        ("in place", |s, body, offset| {
+            std::sync::Arc::make_mut(&mut s.doc).body_offsets.insert(body.into(), offset);
+        }),
+        ("a new document", |s, body, offset| {
+            let mut doc = (*s.doc).clone();
+            doc.body_offsets.insert(body.into(), offset);
+            s.doc = std::sync::Arc::new(doc);
+        }),
+    ];
+    for (k, (what, write)) in writes.into_iter().enumerate() {
+        let x = 4.0 * (k + 1) as f64;
+        let revision = s.doc_revision();
+        write(&mut s, &body, solidcraft_doc::rigid(Vec3::new(x, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert_eq!(s.doc_revision(), revision, "{what}: the session is not told");
+        assert!(reach(&mut s, [x + 1.0, 2.0, 3.0]).0 >= 1, "{what}: laid out again");
+        let (laid, served) = reach(&mut s, [x, 1.0, 3.0]);
+        assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
+    }
+}

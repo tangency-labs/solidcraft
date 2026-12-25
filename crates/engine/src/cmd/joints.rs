@@ -3904,8 +3904,8 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     // a contact and the solve that ends it place one design, whose joint values and placements
     // alone change in between ([`joints::SharedLayout`] says what a layout reads and checks). The
     // one the reach before this left is taken up where nothing but that reach ran since and the
-    // document has not changed since it ended (every use still checks that it serves the design).
-    let carried = s.carried_layout.take().filter(|(uid, generation, _)| *uid == s.uid && *generation == s.doc_generation).map(|(.., c)| c);
+    // document is the very one it left (every use still checks that it serves the design).
+    let carried = s.carried_layout.take().filter(|(doc, _)| std::ptr::eq(doc.as_ptr(), std::sync::Arc::as_ptr(&s.doc))).map(|(_, c)| c);
     let mut layout = joints::SharedLayout::carried(&st, carried);
     let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone(), scope };
     let r = reach_on(&s.doc, &st, &asked, &mut layout);
@@ -3953,7 +3953,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(test)]
     solve_counts::shared_layout(layout.counts());
     // Carried on to the next reach, which takes it up only if the document is as this one leaves it.
-    s.carried_layout = layout.carry().map(|c| (s.uid, s.doc_generation, c));
+    s.carried_layout = layout.carry().map(|c| (std::sync::Arc::downgrade(&s.doc), c));
     // That solve placed every occurrence for this model: the refresh after the command keeps it.
     s.joints_placed();
     let mut pending = std::mem::take(&mut s.pending_joint_bases);

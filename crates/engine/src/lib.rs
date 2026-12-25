@@ -2125,10 +2125,12 @@ pub struct Session {
     doc_generation: u64,
     /// The joint graph the last `joint.reach` laid out, carried on to the next one with the model
     /// state it was laid out on ([`solidcraft_doc::joints::SharedLayout::carry`]), and the
-    /// document's identity and generation when that reach left it: the steps of a drag lay their
-    /// design out once. Dropped by every other command, by a command that fails and by every change
-    /// to the document; never copied, saved or put in an undo step.
-    pub(crate) carried_layout: Option<(u64, u64, solidcraft_doc::joints::CarriedLayout)>,
+    /// document as that reach left it: the steps of a drag lay their design out once. Taken up
+    /// only on that very document: while a weak handle to it is held, every write through
+    /// [`Session::doc`] puts the document at another address, one that does not go through
+    /// [`Session::doc_mut`] too. Dropped by every other command, by a command that fails and by
+    /// every change made with `doc_mut`; never copied, saved or put in an undo step.
+    pub(crate) carried_layout: Option<(std::sync::Weak<Document>, solidcraft_doc::joints::CarriedLayout)>,
     /// Successful undo and redo steps, including steps that only change visibility.
     history_traversals: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
