@@ -180,6 +180,14 @@ fn an_evaluation_takes_no_notice_of_adjust() {
     assert_eq!(evaluate(&json!({"choices": ["0.2 mm"]})), evaluate(&json!(null)));
 }
 
+/// Agents may run it beside a pending job, and the window answers it on a copy: it changes nothing.
+#[test]
+fn solving_only_reads() {
+    use solidcraft_engine::control_pending::{Effect, command_effect, command_reads_only};
+    assert!(command_reads_only("tolerance.study.solve"));
+    assert_eq!(command_effect("tolerance.study.solve", &shim(0.0, &json!(null), "setting")), Effect::ReadsOnly);
+}
+
 /// The sizes may come from the design's parameters.
 #[test]
 fn choices_are_expressions() {
