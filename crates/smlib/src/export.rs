@@ -44,6 +44,7 @@ use std::collections::{HashMap, HashSet};
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
 
+use crate::core::MAX_VALUE;
 use crate::flat::{self, *};
 use crate::history::{Order, Piece};
 use crate::import::Arrays;
@@ -566,6 +567,20 @@ fn straight_piece(n: &Nurbs, r: [f64; 2], ends: [[f64; 3]; 2]) -> Option<(b::Cur
     Some((b::Curve::Line { start, end }, [on(r[0]), on(r[1])], [scale, -lo * scale]))
 }
 
+/// An edge on an ellipse whose centre or radii pass the size the flat arrays take back
+/// ([`MAX_VALUE`]), as its own arc between its vertices: a plane almost along a cylinder's axis
+/// (leaning less than about 3·10⁻⁷ on a radius of 300 mm) cuts such an ellipse, and as an ellipse
+/// the edge made the body one that could not be imported again. The arc runs from SMLib's start
+/// to its end on [0, 1], whether or not the arrays give the ellipse its NURBS form (SMLib's own
+/// always do). None for any other ellipse, and for an arc that is not a short one.
+fn far_piece(f: &b::Frame, radii: [f64; 2], flat: View, e: usize) -> Res<Option<b::Curve>> {
+    if !radii.iter().chain(&f.origin).any(|x| x.abs() > MAX_VALUE) {
+        return Ok(None);
+    }
+    let arc = cad_geom::forms::conic_piece(&[f.origin, f.x_axis, f.y_axis], radii, edge_ends(flat, e)?);
+    Ok(arc.map(|arc| b::Curve::RationalSpline { knots: arc.knots, homogeneous: arc.homogeneous }))
+}
+
 /// How a UV trim's parameter (SMLib's edge parameter, as the arrays carry it) becomes the edge
 /// record's: t ↦ scale · t + offset, scale > 0. None where the record's parameter is not an
 /// affine image of SMLib's (a circle or ellipse, whose angle is not its NURBS parameter).
@@ -636,12 +651,13 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 );
                 let radii = [at(flat.f(EDGE_ELLIPSE_X_RADIUS), ellipses, "ellipse")?, at(flat.f(EDGE_ELLIPSE_Y_RADIUS), ellipses, "ellipse")?];
                 ellipses += 1;
-                // Like a circle: on its NURBS form, the trims on it carry over as they are.
-                if forms.get(e) == Some(&1) {
-                    let form = next_nurbs()?.record();
-                    (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0]))
-                } else {
-                    (b::Curve::Ellipse { frame: f, radii }, None, r, None)
+                let form = (forms.get(e) == Some(&1)).then(&mut next_nurbs).transpose()?.map(|n| n.record());
+                match (far_piece(&f, radii, flat, e)?, form) {
+                    // its own arc stands for the ellipse and the form
+                    (Some(piece), _) => (piece, None, [0.0, 1.0], None),
+                    // Like a circle: on its NURBS form, the trims on it carry over as they are.
+                    (None, Some(form)) => (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0])),
+                    (None, None) => (b::Curve::Ellipse { frame: f, radii }, None, r, None),
                 }
             }
             CURVE_NURBS => {
@@ -1047,8 +1063,11 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
     {
         return Err(invalid("array lengths"));
     }
+    // How many shells there are is not capped, as in `Brep::validate_built`: these arrays are a body
+    // already in memory, and `b::MAX_SHELLS` bounds a record from outside the kernel. Loose sheets on
+    // their way into a sew are a shell each, thousands for a large Form (#38761).
     let n_shells = flat.i(SHELL_FACEUSE_COUNT).len();
-    if n_shells > 2 * b::MAX_SHELLS || flat.i(SHELL_WIRE_EDGE_COUNT).len() != n_shells || flat.i(SHELL_POINT_TYPE).len() != n_shells {
+    if flat.i(SHELL_WIRE_EDGE_COUNT).len() != n_shells || flat.i(SHELL_POINT_TYPE).len() != n_shells {
         return Err(invalid("shell arrays"));
     }
     if flat.i(SHELL_WIRE_EDGE_COUNT).iter().any(|c| *c != 0) || flat.i(SHELL_POINT_TYPE).iter().any(|c| *c != 0) {
