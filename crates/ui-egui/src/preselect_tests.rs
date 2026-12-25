@@ -5866,6 +5866,42 @@ fn extend_dialog_cards_are_lengths_and_empty_ones_are_not() {
     ok_changes_nothing(&mut h);
 }
 
+/// A feature with distances per edge made Back to Bounds sends none, and is saved with none; the
+/// command takes no list beside `"bounds"`, so no saved feature has both.
+#[test]
+fn extend_dialog_sends_no_distances_per_edge_with_another_extent() {
+    let mut h = sheet_and_wall();
+    let both = json!({"body":"Sheet","edges":[X20, Y20],"distance":["5 mm", "10 mm"],"up_to":"bounds"});
+    assert!(h.app.run("surface.extend", both).is_err());
+    h.app.run("surface.extend", json!({"body":"Sheet","edges":[X20, Y20],"distance":["5 mm", "10 mm"]})).unwrap();
+    h.frames(4);
+    edit_last(&mut h);
+    choose_in(&mut h, "Extent Type", "ui.extend_bounds");
+    let sent = extend_sent(&h);
+    assert!(sent["up_to"] == "bounds" && sent.get("distance").is_none(), "{sent}");
+    choose_in(&mut h, "Extent Type", "ui.to_object");
+    extend_to(&mut h, Sel::Body { name: "Block".into() });
+    assert!(extend_sent(&h).get("distance").is_none());
+    // Distance again: the cards are as they were.
+    choose_in(&mut h, "Extent Type", "ui.distance");
+    assert_eq!(extend_cards(&mut h).len(), 1);
+    assert_eq!(extend_sent(&h)["distance"], "5 mm", "unchanged, the saved distances are kept");
+}
+
+/// Distance per Edge starts folded, and opens for a feature that has a distance in it: Edit Feature
+/// hides none that is in use.
+#[test]
+fn extend_opens_distance_per_edge_for_a_saved_one() {
+    for (distance, opens) in [(json!("5 mm"), false), (json!(["5 mm", "10 mm"]), true)] {
+        let mut h = sheet_and_wall();
+        h.app.run("surface.extend", json!({"body":"Sheet","edges":[X20, Y20],"distance":&distance})).unwrap();
+        h.frames(4);
+        edit_last(&mut h);
+        assert!(section_shown());
+        assert_eq!(crate::scenario::handle_at("dialog:extend_edges:1").is_some(), opens, "{distance}");
+    }
+}
+
 /// Another Extend with remembered values has the last one's Distance, and none of its cards.
 #[test]
 fn extend_dialog_does_not_remember_distances_of_single_edges() {
