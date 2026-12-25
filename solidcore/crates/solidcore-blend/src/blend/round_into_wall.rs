@@ -1120,7 +1120,7 @@ fn half_space_column(
     if both(&kept) == (true, true) && walls.iter().any(|w| w.6.is_some()) {
         // how near the picked edges come to each foot, from points on the edges too: the foot's
         // own points can lie far apart
-        let mut reached = Vec::with_capacity(walls.len());
+        let mut reached = Vec::new();
         for &(a, z, d, .., near) in &walls {
             let mut near = near;
             for &q in picked {
@@ -1129,7 +1129,7 @@ fn half_space_column(
                 }
                 for i in 0..=2 * SAMPLES {
                     let p = edge_point(k, b, q, f64::from(i) / f64::from(2 * SAMPLES))?;
-                    let along = (p - a).dot(d).clamp(0.0, (z - a).length());
+                    let along = (p - a).dot(d).max(0.0).min((z - a).length());
                     near = near.min((p - (a + d * along)).length());
                 }
             }
@@ -1157,7 +1157,7 @@ fn half_space_column(
             let across = up.cross(axis);
             let middle = (origin - a).dot(across);
             for end in [middle - radius, middle + radius] {
-                beside(across * end.clamp(-width, width));
+                beside(across * end.max(-width).min(width));
             }
         } else {
             beside(into * width);
