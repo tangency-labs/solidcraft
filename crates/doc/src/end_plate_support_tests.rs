@@ -158,6 +158,20 @@ fn only_what_no_end_supports_is_removed_and_the_rest_names_its_ends() {
     assert!(near(total(&u.removed), PAST_10) && u.partial.is_empty(), "{u:?}");
 }
 
+/// An end with nothing underneath has no say in what is supported, but its own member stays
+/// covered: turned 45°, its 40 square section reaches 20√2 across the plate, less what its 6 mm
+/// corner radius takes off.
+#[test]
+fn the_plate_is_never_cut_under_the_member_of_an_end_with_nothing_underneath() {
+    let (doc, _) = post_on(&[[500.0, -60.0, 10.0]]);
+    let u = found(&doc, &[(0.0, 45.0), (500.0, 0.0)], plate());
+    let root = std::f64::consts::SQRT_2;
+    let s = 20.0 * root - 6.0 * (root - 1.0);
+    let want = 50.0 * 120.0 - (s - 10.0) * 2.0 * s;
+    // The outline is a polyline, a little inside the corner's arc.
+    assert!((total(&u.removed) - want).abs() < 5.0, "{} {want}", total(&u.removed));
+}
+
 #[test]
 fn a_cut_that_would_split_the_plate_is_refused_with_its_reason() {
     let (doc, _) = post_on(&[[500.0, -60.0, -40.0], [500.0, 40.0, 60.0]]);
