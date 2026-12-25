@@ -15331,7 +15331,11 @@ mod largest_fit_tests {
         let why = "the chamfer is larger than the faces beside its edges allow: one blend runs inside the band another takes off a face they share";
         for scale in [0.6, 13.084681] {
             let e = with_largest_fit(format!("{why}; {}", kernel::scale_fit_note(scale)), "distance", || {
-                Ok(kernel::FitSearch { found: Some((0.42, kernel::box_solid(Vec3::ZERO, Vec3::ONE)?)), smallest_refused: None, tried: 1 })
+                Ok(kernel::FitSearch {
+                    found: Some((0.42, kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0))?)),
+                    smallest_refused: None,
+                    tried: 1,
+                })
             });
             assert_eq!(e, kernel::KernelError::TooLarge(format!("{why}; the largest distance that fits is 0.42 mm")));
         }
