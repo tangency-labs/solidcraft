@@ -234,7 +234,8 @@ pub struct PasteResult {
     pub pasted: Vec<Pasted>,
     /// The pasted features that did not rebuild.
     pub errors: Vec<PasteError>,
-    /// What the paste left out or kept (body transfers, external face attachments).
+    /// What the paste left out or kept (body transfers, external face attachments, the bodies a
+    /// moved copy is held to).
     pub notices: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -333,6 +334,19 @@ pub struct AddParams {
     #[serde(default)]
     #[schemars(with = "StepParams")]
     pub params: Option<StepParams>,
+    /// The design format the feature is written in, as a design file's `format` names it
+    /// (`solidcraft/N`). The format steps between it and this build's run on the feature, as they
+    /// run on a design of that format as it opens, so a feature recorded by an older build keeps
+    /// the result it had there (#34235). A replayed script gives each step that names none its
+    /// `about.format`. A format newer than this build's has no steps to run here, and the feature
+    /// is read as this build reads its own. Default: this build's format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// The pending format changes the feature already has, as a design file's `format_pending`
+    /// lists them (a replayed script's `about.format_pending`); only with `format`. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 1000))]
+    pub format_pending: Option<Vec<String>>,
 }
 
 /// What `timeline.add` returns.
@@ -397,8 +411,13 @@ pub struct ScriptStep {
 pub struct ScriptAbout {
     /// The design's name.
     pub design: String,
-    /// The design file format the `timeline.add` steps hold features in.
+    /// The design file format the `timeline.add` steps hold features in. Replaying the script runs
+    /// the format steps from it to the replaying build's on each of them (#34235).
     pub format: String,
+    /// The pending format changes that format has, as a design file's `format_pending` lists them;
+    /// left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub format_pending: Vec<String>,
     /// How to replay the script.
     pub replay: String,
     /// The version of SolidCraft that wrote it.

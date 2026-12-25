@@ -48,7 +48,7 @@ pub(crate) fn profile_frame(doc: &Document, feature: &crate::Feature, sketch: u6
 /// transfer when `bodies` is empty), and the component the last of them moved into. A pattern
 /// placed after a transfer finds the hole it copies in the carried frame, not at its authored
 /// spot.
-pub(crate) fn carried_between(doc: &Document, source: u64, until: u64, bodies: &[String]) -> (Mat, Option<u64>) {
+pub fn carried_between(doc: &Document, source: u64, until: u64, bodies: &[String]) -> (Mat, Option<u64>) {
     let (Some(from), Some(to)) = (doc.feature_index(source), doc.feature_index(until)) else { return (crate::IDENTITY, None) };
     let mut carried = crate::IDENTITY;
     let mut component = None;
@@ -95,6 +95,7 @@ pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, bodies: &[String], f
         let mut body = ModelBody::new(old.name.clone(), shape, old.feature);
         body.component = to;
         body.transferred = true;
+        body.separated_from = old.separated_from.clone();
         body.source_name = old.source_name.clone();
         body.source_transform = crate::mat_mul(&transform, &old.source_transform).into();
         body.support_frame = old.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&transform, s)));

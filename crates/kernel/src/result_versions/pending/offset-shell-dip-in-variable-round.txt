@@ -1,0 +1,1 @@
+offset: a shell of a part with a dip in a variable round's radius builds where the small ball face between the round's two sides was refused (#35983)

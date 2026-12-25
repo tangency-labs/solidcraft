@@ -32,7 +32,7 @@ use solidcore_kernel::curve::curve::CurveKind;
 use solidcore_kernel::curve::ellipse::Ellipse;
 use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{
-    EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
+    EntityRef, ErrorKind, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
 use solidcore_kernel::geom::axis2_placement::Axis2Placement;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -137,6 +137,10 @@ pub struct SheetPlan {
     pub displacements: BTreeMap<(FaceId, SheetSide), f64>,
     /// True when the spec is a two-sided thicken of a sheet body.
     pub is_thicken: bool,
+    /// A thicken's unmoved copies whose extension failed, so they keep their face's own domain
+    /// (`kept_if_unmoved`): the error's kind and the operation it came from, so a gap S2's
+    /// closedness check then finds on such a sheet names it as its cause (#32027).
+    pub unextended: BTreeMap<(FaceId, SheetSide), (ErrorKind, &'static str)>,
 }
 
 type DisplacementEntry = (FaceId, SheetSide, f64);
@@ -788,10 +792,76 @@ fn unmoved_face_reach(
     Ok(max_reach)
 }
 
+/// The reach of a face's sheet moved by `d`: as far past the face as the neighbours' offsets
+/// meet it ([`reach::extension_reach`], the `unmoved` faces held where they are), plus `|d|`.
+///
+/// # Errors
+///
+/// Those of [`reach::extension_reach`].
+fn moved_face_reach(
+    k: &Kernel,
+    brep: &mut Brep,
+    fu: FaceuseId,
+    d: f64,
+    unmoved: &[FaceId],
+    tangency_tol_rad: f64,
+) -> Result<f64> {
+    let r = reach::extension_reach(k, brep, fu, d, unmoved, tangency_tol_rad)?;
+    Ok(r.unwrap_or(0.0) + d.abs())
+}
+
+/// `extended` (an extension of the sheet's `base`, with what it carries: a general sheet's certified
+/// bound), or `base` itself where the extension, or the certification of its offset, failed
+/// and the sheet is a thicken's unmoved copy (`unmoved_twin`), whose extension is only an aid
+/// to the proof and the trims: then with the failure's kind and operation, which the plan keeps
+/// ([`SheetPlan::unextended`]). Work given up (a cancellation, a spent budget, an unported
+/// call), and any failure for another sheet, stays an error.
+///
+/// # Errors
+///
+/// `extended`'s error, but for an unmoved copy's that is not work given up.
+fn kept_if_unmoved<T>(
+    base: impl FnOnce() -> T,
+    extended: Result<T>,
+    unmoved_twin: bool,
+) -> Result<(T, Option<(ErrorKind, &'static str)>)> {
+    match extended {
+        Ok(extended) => Ok((extended, None)),
+        Err(e) if unmoved_twin && !e.is_unported_or_cancelled() => {
+            Ok((base(), Some((e.kind(), e.operation()))))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The other side of a thicken's sheets.
+const fn side_across(side: SheetSide) -> SheetSide {
+    match side {
+        SheetSide::Forward => SheetSide::Reversed,
+        SheetSide::Reversed => SheetSide::Forward,
+    }
+}
+
+/// How far a sheet with nothing to reach (or a step wall, whose rails are its bounds) is
+/// extended past its boundary edges so each lies inside its surface's domain, not on its
+/// bound: the floor S2 already extends its rails and mitre candidates by (`100 tol`, four times
+/// over). On the bound, the incidence proof (`curve_on_surfaces`) charges the domain clamp's
+/// slack wherever an enclosure of the edge reaches past it, which rounding and interval width
+/// always do; `400 tol` clears that once a segment is halved a few times, and stays far
+/// below any feature of the model. It is an aid to the proof and the trims only: every edge
+/// and face of `Σ` is where it was.
+pub(super) fn boundary_margin(tol: f64) -> f64 {
+    tol * 100.0 * 4.0
+}
+
 /// Extends an exact analytic surface (`Plane`, `Cone`, `Sphere`, `Torus`) along each valid
 /// domain side via [`Surface::continued`] so it keeps its exact analytic kind (`SurfaceKind`),
 /// rather than demoting into a bounded B-spline via `extended_sides_keeping_parameters`.
-fn extend_analytic_surface(k: &Kernel, base: &Surface, reach_dist: f64) -> Result<Surface> {
+pub(super) fn extend_analytic_surface(
+    k: &Kernel,
+    base: &Surface,
+    reach_dist: f64,
+) -> Result<Surface> {
     if !(reach_dist.is_finite() && reach_dist > 0.0) {
         return Ok(base.clone());
     }
@@ -869,12 +939,15 @@ pub fn build_offset_sheets(
         }
     }
 
+    // Each moved sheet's reach, by face and side: a thicken's unmoved twin takes it too.
+    let mut moved_reaches: BTreeMap<(FaceId, SheetSide), f64> = BTreeMap::new();
     let mut plan = SheetPlan {
         sheets: Vec::new(),
         by_face: BTreeMap::new(),
         spine_faces: BTreeSet::new(),
         displacements,
         is_thicken,
+        unextended: BTreeMap::new(),
     };
 
     for (face, side, d) in entries {
@@ -896,19 +969,57 @@ pub fn build_offset_sheets(
         // Derived reach past the face for sharp-edge mitres (§5.2 of offset-and-shell.md).
         let unmoved_slice = unmoved_by_side.get(&side).map_or(&[][..], Vec::as_slice);
         let reach_dist = if d == 0.0 {
-            unmoved_face_reach(
+            let own = unmoved_face_reach(
                 k,
                 brep,
                 fu,
                 side,
                 &plan.displacements,
                 options.tangency_tol_rad,
-            )?
+            )?;
+            // A thicken's unmoved side (`Thicken { d1: 0, d2: d }`, #32027): its neighbours on
+            // that side are unmoved too, so `own` is 0 and the sheet would keep its face's own
+            // domain, every boundary edge on its bound, where the incidence proof's slack is
+            // not 0 (`curve_on_surfaces`' domain clamp). It reaches as far as its own face's
+            // sheet on the other side does (that sheet's |d| and mitre reach), which its step
+            // walls' rails run to.
+            let other = side_across(side);
+            let across = match plan.displacements.get(&(face, other)).copied() {
+                Some(other_d) if plan.is_thicken && other_d != 0.0 => {
+                    if let Some(&r) = moved_reaches.get(&(face, other)) {
+                        r
+                    } else {
+                        let r = moved_face_reach(
+                            k,
+                            brep,
+                            fu,
+                            other_d,
+                            unmoved_by_side.get(&other).map_or(&[][..], Vec::as_slice),
+                            options.tangency_tol_rad,
+                        )?;
+                        moved_reaches.insert((face, other), r);
+                        r
+                    }
+                }
+                _ => 0.0,
+            };
+            let derived = own.max(across);
+            if derived > 0.0 || !plan.is_thicken {
+                derived
+            } else {
+                boundary_margin(tol)
+            }
+        } else if let Some(&r) = moved_reaches.get(&(face, side)) {
+            r
         } else {
-            let r =
-                reach::extension_reach(k, brep, fu, d, unmoved_slice, options.tangency_tol_rad)?;
-            r.unwrap_or(0.0) + d.abs()
+            let r = moved_face_reach(k, brep, fu, d, unmoved_slice, options.tangency_tol_rad)?;
+            moved_reaches.insert((face, side), r);
+            r
         };
+        // A thicken's unmoved copy is extended only as an aid to the proof and the trims: where
+        // its extension fails it keeps its face's own domain, and S2's closedness check says
+        // so if that leaves an edge unproved (the faces then move apart, said).
+        let unmoved_twin = d == 0.0 && plan.is_thicken;
 
         let is_pure_analytic = matches!(
             surface.kind(),
@@ -925,7 +1036,14 @@ pub fn build_offset_sheets(
                 plan.spine_faces.insert((face, side));
                 continue;
             };
-            let extended = extend_analytic_surface(k, &base, reach_dist)?;
+            let (extended, failed) = kept_if_unmoved(
+                || base.clone(),
+                extend_analytic_surface(k, &base, reach_dist),
+                unmoved_twin,
+            )?;
+            if let Some(failed) = failed {
+                plan.unextended.insert((face, side), failed);
+            }
             (base, extended, class, 0.0)
         } else {
             let revolved_exact = match surface.kind() {
@@ -937,7 +1055,14 @@ pub fn build_offset_sheets(
                         }
                         RevolvedOffset::Exact { surface, class } => {
                             let base = *surface;
-                            let extended = extend_analytic_surface(k, &base, reach_dist)?;
+                            let (extended, failed) = kept_if_unmoved(
+                                || base.clone(),
+                                extend_analytic_surface(k, &base, reach_dist),
+                                unmoved_twin,
+                            )?;
+                            if let Some(failed) = failed {
+                                plan.unextended.insert((face, side), failed);
+                            }
                             Some((base, extended, class, 0.0))
                         }
                         RevolvedOffset::NonCircular => None,
@@ -951,17 +1076,23 @@ pub fn build_offset_sheets(
                 let (def_base, total_d) = resolve_general_base(&surface, signed_surf_d)?;
                 let (base, base_bound) = certify_general_offset(k, face, &def_base, total_d, tol)?;
                 // Extend the base surface BEFORE certifying so `extended_surface` preserves a
-                // proved `OffsetDefinition` rather than stripping its certificate.
+                // proved `OffsetDefinition` rather than stripping its certificate. An unmoved
+                // copy whose extension, or the certification of the extension's offset, fails
+                // keeps its face's own domain (`kept_if_unmoved`), the failure kept for the
+                // closedness check to name.
                 let (extended, final_tol) = if reach_dist > 0.0 {
-                    match reach::extended_by_margin(k, &def_base, reach_dist) {
-                        Ok(ext_base) => {
-                            let (ext_off, ext_bound) =
-                                certify_general_offset(k, face, &ext_base, total_d, tol)?;
-                            (ext_off, base_bound.max(ext_bound))
-                        }
-                        Err(SolidError::ExtendRefused { .. }) => (base.clone(), base_bound),
-                        Err(e) => return Err(e),
+                    let extended = match reach::extended_by_margin(k, &def_base, reach_dist) {
+                        Ok(ext_base) => certify_general_offset(k, face, &ext_base, total_d, tol)
+                            .map(|(ext_off, ext_bound)| (ext_off, base_bound.max(ext_bound))),
+                        Err(SolidError::ExtendRefused { .. }) => Ok((base.clone(), base_bound)),
+                        Err(e) => Err(e),
+                    };
+                    let (extended, failed) =
+                        kept_if_unmoved(|| (base.clone(), base_bound), extended, unmoved_twin)?;
+                    if let Some(failed) = failed {
+                        plan.unextended.insert((face, side), failed);
                     }
+                    extended
                 } else {
                     (base.clone(), base_bound)
                 };

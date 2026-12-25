@@ -259,6 +259,13 @@ pub fn circumradius<T: Num>(a: V<T>, b: V<T>, c: V<T>) -> T {
     (b - a).len() * (c - b).len() * (a - c).len() / (T::num(2.0) * (b - a).cross(c - a).len())
 }
 
+/// The length of the arc from `s` through `m` to `e`. The angle at `m` between the two ends is half
+/// a turn less half the arc's sweep, so this holds for arcs of more than half a turn too.
+pub fn arc_length<T: Num>(s: V<T>, m: V<T>, e: V<T>) -> T {
+    let (u, v) = (s - m, m - e);
+    circumradius(s, m, e) * T::num(2.0) * u.cross(v).len().atan2(u.dot(v))
+}
+
 /// The point's vector offset from the infinite line through `a` and `b`.
 /// The denominator is floored at 1e-12, as for a vanishing solver direction.
 pub fn point_on_line<T: Num>(p: V<T>, a: V<T>, b: V<T>) -> [T; 3] {
@@ -642,6 +649,11 @@ pub mod values {
         V::of([p.x, p.y, p.z])
     }
 
+    /// Three coordinate residuals holding a point at a line midpoint.
+    pub fn midpoint<T: Num>(p: V<T>, a: V<T>, b: V<T>) -> [T; 3] {
+        (p - (a + b).scale(T::num(0.5))).xyz()
+    }
+
     /// Point-on-curve residuals: two operands define a line, three a circle.
     /// Malformed operand lists return a nonfinite residual for the solver to reject.
     pub fn point_on_curve<T: Num>(p: V<T>, curve: &[V<T>]) -> Vec<T> {
@@ -733,9 +745,146 @@ pub mod values {
     }
 }
 
+/// Whether a feasible target correction made measurable progress. The positional
+/// threshold is the caller's constraint acceptance tolerance, in the same units.
+pub fn target_progress(
+    points: impl IntoIterator<Item = (V<f64>, V<f64>, V<f64>)>,
+    tolerance: f64,
+) -> bool {
+    let mut movement = 0.0;
+    let mut old_cost = 0.0;
+    let mut new_cost = 0.0;
+    for (before, after, target) in points {
+        let moved = after - before;
+        let old = target - before;
+        let new = target - after;
+        movement += moved.dot(moved);
+        old_cost += old.dot(old);
+        new_cost += new.dot(new);
+    }
+    movement > tolerance * tolerance && new_cost < old_cost
+}
+
+/// Whether every point moves to its target by one shared vector (`moves`: each point with its
+/// target), to `tolerance` (a length).
+#[must_use]
+pub fn one_translation(moves: &[([f64; 3], [f64; 3])], tolerance: f64) -> bool {
+    let shift = |(from, to): &([f64; 3], [f64; 3])| V::<f64>::of(*to) - V::<f64>::of(*from);
+    moves.first().is_none_or(|first| {
+        let d = shift(first);
+        moves.iter().all(|m| (shift(m) - d).len() <= tolerance)
+    })
+}
+
+/// Up to four of `points` that fix a rigid shape through each point's distances to them: the
+/// first, the one farthest from it, the one farthest from their line and the one farthest from
+/// their plane, each only where it lies more than `tolerance` off the ones before (a line's
+/// points give two, a flat shape's three). Indices into `points`.
+#[must_use]
+pub fn rigid_anchors(points: &[[f64; 3]], tolerance: f64) -> Vec<usize> {
+    let Some(&first) = points.first() else {
+        return Vec::new();
+    };
+    let o = V::<f64>::of(first);
+    let farthest = |score: &dyn Fn(V<f64>) -> f64| {
+        points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (score(V::of(*p) - o), i, *p))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .filter(|(d, _, _)| *d > tolerance)
+    };
+    let mut out = vec![0];
+    let Some((d, a, pa)) = farthest(&|q| q.len()) else {
+        return out;
+    };
+    out.push(a);
+    let u = (V::<f64>::of(pa) - o).scale(1.0 / d);
+    let Some((_, b, pb)) = farthest(&|q| (q - u.scale(q.dot(u))).len()) else {
+        return out;
+    };
+    out.push(b);
+    let n = u.cross(V::<f64>::of(pb) - o);
+    let n = n.scale(1.0 / n.len());
+    if let Some((_, c, _)) = farthest(&|q| q.dot(n).abs()) {
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rigid_anchors_take_as_many_points_as_the_shape_spans() {
+        let line = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [4.0, 0.0, 0.0]];
+        assert_eq!(rigid_anchors(&line, 1e-9), vec![0, 2]);
+        let flat = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [2.0, 1.0, 0.0],
+        ];
+        assert_eq!(rigid_anchors(&flat, 1e-9), vec![0, 1, 2]);
+        // The farthest from the origin is (4, 0, 0), which gives the X axis. Off that axis (1, 1, 3)
+        // is sqrt(10) away and (1, 2, 0) only 2, so it comes third; the plane through the three
+        // is normal to (0, -3, 1), and (1, 2, 0) lies 6 off it, so it comes last.
+        let solid = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [1.0, 1.0, 3.0],
+        ];
+        assert_eq!(rigid_anchors(&solid, 1e-9), vec![0, 1, 3, 2]);
+        assert_eq!(rigid_anchors(&[[1.0, 1.0, 1.0]; 3], 1e-9), vec![0]);
+        assert!(rigid_anchors(&[], 1e-9).is_empty());
+    }
+
+    #[test]
+    fn an_arc_length_covers_less_and_more_than_half_a_turn() {
+        // Radius 10 about (1, 2, 3) in a plane square to Y, from 0 to `sweep`.
+        let at = |a: f64| V::<f64>::of([1.0 + 10.0 * det::cos(a), 2.0, 3.0 + 10.0 * det::sin(a)]);
+        for degrees in [1.0_f64, 90.0, 180.0, 270.0, 359.0] {
+            let sweep = degrees.to_radians();
+            for middle in [0.5, 0.2] {
+                let length = arc_length(at(0.0), at(sweep * middle), at(sweep));
+                assert!((length - 10.0 * sweep).abs() < 1e-7, "{degrees}: {length}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_translation_needs_the_same_shift_for_every_point() {
+        let moved = [
+            ([0.0, 0.0, 0.0], [3.0, 4.0, 2.0]),
+            ([0.0, 10.0, 0.0], [3.0, 14.0, 2.0]),
+        ];
+        assert!(one_translation(&moved, 1e-9));
+        let turned = [
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([0.0, 10.0, 0.0], [-10.0, 0.0, 0.0]),
+        ];
+        assert!(!one_translation(&turned, 1e-9));
+        assert!(one_translation(&[], 1e-9));
+    }
+
+    #[test]
+    fn target_progress_accepts_partial_motion_but_rejects_stationary_or_worse_poses() {
+        let before = V::<f64>::of([0.0, 0.0, 0.0]);
+        let target = V::<f64>::of([3.0, 4.0, 0.0]);
+        // Holding X still permits the Y target: squared error falls from 25 to 9.
+        let partial = V::<f64>::of([0.0, 4.0, 0.0]);
+        assert!(target_progress([(before, partial, target)], 1e-6));
+        assert!(!target_progress([(before, before, target)], 1e-6));
+        // Motion alone is insufficient: moving away increases squared error to 100.
+        let away = V::<f64>::of([-3.0, -4.0, 0.0]);
+        assert!(!target_progress([(before, away, target)], 1e-6));
+        // Reaching an already-nearby target below the positional tolerance is noise.
+        let nearby = V::<f64>::of([1e-8, 0.0, 0.0]);
+        assert!(!target_progress([(before, nearby, nearby)], 1e-6));
+        assert!(!target_progress([], 1e-6));
+    }
 
     #[test]
     fn arc_midpoint_vanishes_on_chord_bisector_and_gives_signed_offset() {

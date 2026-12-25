@@ -400,6 +400,14 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
+- **Two branches that nearly cross.** Where a step's normals come within 3 degrees of parallel, the
+  trace looks for a point with parallel normals nearby and steps onto it (`compute_point_values_on`,
+  `p2.rs`). It is a branch point only where the surfaces meet there. Where they are apart by more than
+  a contact's gap (`CONTACT_GAP`, a tenth of the tolerance, the same limit up to which the
+  singular-point splits accept a contact), the two branches pass each other like the arms of a
+  hyperbola, and a step onto the point leads through onto the other arm, on a curve that is then not
+  split. Such a step is refused even where its span keeps within the tolerance (`check_next_span`,
+  `p3.rs`), and the trace goes round on its own arm in shorter steps.
 - **A corner on a knot line.** Across a `C0` knot line where a first derivative jumps (a
   degree-1 profile's corner, a degree-1 surface's crease) the curve's direction in that surface's
   parameters jumps, and every step past the line is solved from the wrong side: the trace stalls a
@@ -425,6 +433,10 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   line's iso-curve with the other surface. When the one-sided unit normals on each surface
   agree to the kernel's numerical zero, the trace tests the arriving span at that point.
   The next span starts at the same point with the derivatives from the departing side.
+  Where the surface itself turns at the line, so that the curve in space would turn by more than
+  the 1 degree the curve check allows at a knot, no corner is made there (`curve_kinks_at`): it
+  would be a kink the check refuses. The trace crosses such a crease in short spans held to the
+  tolerance.
 - **Beside a seam.** The corrector accepts a guess within the tolerance and clamps it to the
   domains, so a step clipped onto a seam can come back as the seam's own point. Where the curve
   runs along the seam there, the solve is run again to rounding, and a root inside the domain is
@@ -451,6 +463,12 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   (locally increasing in `s` near `s = 0`), solves for `s` with safeguarded Newton-bisection,
   computes the exact 3D tangent all the way to `x = 0` (`P*`), inverts onto each surface
   separately, and ends the half-branch cleanly once `P*` is reached (`terminal_contact`).
+- **At a corner with parallel derivatives.** Where a ruling is tangent to one of a ruled patch's
+  curves (the ends of an oloid's patches), `S_u` and `S_v` are parallel. A
+  curve that crosses them there leaves along the one direction in the parameters that holds the
+  point to first order, at a speed without bound: a length `s` takes `sqrt(s)`. The point takes
+  its normal from the second derivatives along that direction, and its UV derivative from the
+  first step's length (`surface_intersector/folded_corner.rs`).
 - **Grazing a domain boundary.** When a curve approaches a domain edge at a higher-order
   tangency (for example, a plane cutting a torus along a boundary tangent to its top circle,
   approaching the edge quartically), `Extent2d::clip_line` can clip the step to zero as soon as

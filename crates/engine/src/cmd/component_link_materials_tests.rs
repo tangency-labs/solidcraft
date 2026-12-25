@@ -68,7 +68,13 @@ fn properties_part(path: &Path, material: &str, density: Option<f64>, color: [u8
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
     if let Some(density) = density {
-        s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: material.into(), density, appearance: None, physical_card: None });
+        s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+            name: material.into(),
+            density,
+            appearance: None,
+            physical_card: None,
+            origin: None,
+        });
     }
     run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": material}));
     s.doc_mut().appearances.bodies.insert("Cube".into(), solidcraft_doc::appearance::Look::custom(color, 0.4));
@@ -86,6 +92,26 @@ fn sources(dir: &Path) -> (Vec<PathBuf>, Vec<Session>) {
         .map(|(i, file)| properties_part(file, "Custom alloy", Some(4.0 + i as f64), [12 * (i as u8 + 1), 34, 56]))
         .collect();
     (sources, parts)
+}
+
+/// A linked design's material under a name the assembly has for another one is numbered within the
+/// 128 bytes a material library carries, and a second link reuses that copy.
+#[test]
+fn a_linked_materials_numbered_name_is_one_a_material_library_carries() {
+    let dir = folder("long-name");
+    // 42 three-byte characters: 126 bytes.
+    let name = "€".repeat(42);
+    let file = dir.join("part.solidcraft");
+    properties_part(&file, &name, Some(2.0), [1, 2, 3]);
+    let mut s = Session::default();
+    run(&mut s, "material.create", json!({"name": name, "density_g_cm3": 3}));
+    for i in 0..2 {
+        run(&mut s, "component.insert_design", json!({"path": file, "translate": [20 * i, 0, 0]}));
+    }
+    let made: Vec<&str> = s.doc.user_materials.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(made, [name.clone(), format!("{} (linked 1)", "€".repeat(37))]);
+    run(&mut s, "library.export", json!({"path": dir.join("materials.json"), "overwrite": true}));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two designs change their material (one more density, one another), one changes only its colour.
@@ -107,6 +133,7 @@ fn shared_material_assembly(sources: &[PathBuf], links: usize) -> (Session, Vec<
         density: 9.0,
         appearance: None,
         physical_card: None,
+        origin: None,
     });
     let comps: Vec<u64> = (0..links)
         .map(|i| {

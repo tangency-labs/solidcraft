@@ -12,7 +12,7 @@
 //! most [`BLEND_MAX_DEPTH`] deep, with an explicit depth refused past it.
 
 use super::bead::BeadFace;
-use super::chamfer::{ChamferDefinition, ChamferSize};
+use super::chamfer::{ChamferDefinition, ChamferSize, StationSize};
 use super::corner::{CornerDefinition, SetbackFill};
 use super::exact::{ExactClass, ExactRound};
 use super::record::{
@@ -84,6 +84,12 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
     let d = pb.definition();
     let [s0, s1] = pb.supports();
     let supports = [support_record(k, s0, depth)?, support_record(k, s1, depth)?];
+    if let Some(StationSize::Angle(_)) = d.chamfer.and_then(ChamferDefinition::station_size) {
+        return Err(SolidError::Unsupported {
+            operation: OP_TO,
+            reason: "a chamfer of a distance and an angle held at every station has no record",
+        });
+    }
     let radius = match &d.law {
         Some(law) => RadiusRecord::Law(curve_record(law)?),
         None if d
@@ -857,8 +863,25 @@ pub fn exact_from_record(k: &Kernel, rec: &ExactRoundRecord) -> Result<Surface> 
         ExactNetKindRecord::Cylinder => analytic(SupportKind::Cylinder, form)?,
         ExactNetKindRecord::Cone => analytic(SupportKind::Cone, form)?,
         ExactNetKindRecord::Sphere => analytic(SupportKind::Sphere, form)?,
-        ExactNetKindRecord::Torus => analytic(SupportKind::Torus, form)?,
-        ExactNetKindRecord::Revolution => AnalyticSupport::derive_revolution(k, &form)?,
+        // A circle's round labelled its torus ([`is_circle_round_torus`]) is the revolved arc it
+        // was made as: read back as that revolution, it is the round a `Revolution` label gives.
+        ExactNetKindRecord::Torus => {
+            let revolved = if rec.class == ExactClassRecord::Circle {
+                match AnalyticSupport::derive_revolution(k, &form) {
+                    Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                        return Err(e)
+                    }
+                    made => made.ok(),
+                }
+            } else {
+                None
+            };
+            match revolved {
+                Some(net) => net,
+                None => analytic(SupportKind::Torus, form)?,
+            }
+        }
+        ExactNetKindRecord::Revolution => AnalyticSupport::derive_labelled_revolution(k, &form)?,
         // (its sphere is the point class's ball, read from the supports below)
         ExactNetKindRecord::BallPatch | ExactNetKindRecord::BSpline => Surface::from(form),
     };
@@ -993,10 +1016,13 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
     ) {
         return Ok(None);
     }
-    let rec = match exact_to_record(k, surface) {
+    let mut rec = match exact_to_record(k, surface) {
         Ok(rec) => rec,
         Err(e) => return unrecorded(e),
     };
+    if is_circle_round_torus(k, &rec, net)? {
+        rec.net.kind = ExactNetKindRecord::Torus;
+    }
     // certified on its face (§7 inv. 1; an exact round's bound is 0), so kept as a reader's proof
     // of the same record would be ([`definition_surface`])
     if let Some(key) = proof_key(k, PROOF_EXACT, &rec) {
@@ -1015,6 +1041,29 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
             net_kind: rec.net.kind,
         },
     ))))
+}
+
+/// Whether `net`, the revolved arc of the circle-class round `rec` records, is a torus: the
+/// torus of its NURBS form is derived and proved on that form ([`labelled`]). A ball rolled
+/// round a circle sweeps one, so the round's record is labelled with it (Tickets #8049). A
+/// chamfer, a conic or curvature-continuous section and a torus the form does not prove (a
+/// sweep of a few degrees, a tube far thinner than its ring) keep the revolution's label.
+///
+/// # Errors
+///
+/// A cancel or out-of-fuel stop of the derivation or the proof.
+fn is_circle_round_torus(k: &Kernel, rec: &ExactRoundRecord, net: &Surface) -> Result<bool> {
+    let SurfaceKind::SurfOfRevolution(revolution) = net.kind() else {
+        return Ok(false);
+    };
+    if rec.class != ExactClassRecord::Circle || rec.order != 1 || rec.chamfer.is_some() {
+        return Ok(false);
+    }
+    match labelled(k, SupportKind::Torus, revolution.base().copy()) {
+        Ok(torus) => Ok(matches!(torus.kind(), SurfaceKind::Torus(_))),
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The surface a face's definition makes on its net `net` (the face's surface as built from its
@@ -1136,10 +1185,12 @@ fn definition_surface_proved(
             let mut definition = OffsetDefinition::from_record(k, d)?;
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
-            // proved past the stored bound is not certified within it
+            // proved past the stored bound is not certified within it, unless the bound is the one
+            // stated for these numbers before the proof counted its rounding (#28777): it takes
+            // the bound proved now
             let proved = proved_offset(k, d, &definition, &sheet)?;
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-            if !(proved <= d.bound) {
+            if !(proved <= d.bound) && !definition.take_proof_of_old_bound(k, &sheet, proved)? {
                 return Ok(Err(proved));
             }
             // As the procedural arm: a fast read marks the stated bound; a certifying read does not.
@@ -1180,7 +1231,8 @@ fn proof_key(k: &Kernel, kind: Proof, record: &dyn std::fmt::Debug) -> Option<Co
 
 /// The proof `prove` gives for `record` (`kind` says what it proves; [`proof_key`]), from the
 /// kernel's certificates when it finished that proof before, else proved now and kept. Only
-/// a proof that finished is kept, never a refusal or a cancel.
+/// a proof that finished is kept, never a refusal or a cancel ([`recertify_remembered`] keeps a
+/// procedural blend's refusal apart).
 fn proved_remembered(
     k: &Kernel,
     kind: Proof,
@@ -1204,16 +1256,32 @@ const PROOF_PROCEDURAL: Proof = Proof::ProceduralBlend;
 /// What it proves for an exact round's record.
 const PROOF_EXACT: Proof = Proof::ExactRound;
 
-/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's the kernel's certificates ([`crate::geom::certificates`]) when it
-/// recertified the same `record` (the one `pb` was made from) before.
+/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's certificates
+/// ([`crate::geom::certificates`]) when it recertified the same `record` (the one `pb` was made
+/// from) before. A record it could not prove is not tried again either (#38239): a blend's result is read once to be judged and once
+/// to be kept, and a proof that fails takes the longest, every frame and every level.
 fn recertify_remembered(
     k: &Kernel,
     pb: &ProceduralBlend,
     record: &ProceduralBlendRecord,
 ) -> Result<f64> {
-    proved_remembered(k, PROOF_PROCEDURAL, record, || {
+    let key = proof_key(k, PROOF_PROCEDURAL, record);
+    let rigor = certificates::Rigor::of(k);
+    // (a kernel with "Certify geometry" off proves nothing, so it neither refuses nor asks)
+    let refusal = key.filter(|_| rigor == certificates::Rigor::Proved);
+    certificates::proved_once(k, key, rigor, || {
+        if refusal.is_some_and(|key| certificates::lock(k).refuses(key)) {
+            return Err(SolidError::invalid_input(
+                OP_ADOPT,
+                "the net was not proved within its bound of its definition before",
+            ));
+        }
         k.work_counters.add_blend_recertified();
-        pb.recertify(k)
+        let proved = pb.recertify(k);
+        if let (Some(key), Err(SolidError::InvalidInput { .. })) = (refusal, &proved) {
+            certificates::lock(k).refuse(key);
+        }
+        proved
     })
 }
 
@@ -1564,6 +1632,7 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
                 convex: fill.convex,
                 containment: fill.containment,
                 certified: fill.certified,
+                spring_lifts: fill.spring_lifts.clone(),
                 patch: to_u32(d.patch)?,
                 net: surface_record(&form)?,
             })
@@ -1704,7 +1773,8 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
                 r.convex,
                 r.containment,
                 r.certified,
-            )?;
+            )?
+            .with_spring_lifts(r.spring_lifts.clone())?;
             let mut net = Surface::from(surface_of(&r.net)?);
             net.set_corner_definition(CornerDefinition::setback(
                 std::sync::Arc::new(fill),

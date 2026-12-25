@@ -418,7 +418,7 @@ fn reloading_a_point_cloud_runs_off_the_window_thread() {
     assert_eq!(points(&h.app), 3);
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Reload Point Cloud done"));
     // The open card folds its edits from here on, so an edit does not take the reload with it.
-    assert_eq!(h.app.tree.cloud_panel.as_ref().map(|p| p.depth), Some(h.app.session.undo.len()));
+    assert!(h.app.tree.cloud_panel.as_ref().is_some_and(|p| p.start.first_step(&h.app.session.undo).is_none()));
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(points(&h.app), 2);
 
@@ -738,6 +738,117 @@ fn a_control_open_with_new_tab_lands_in_a_tab_of_its_own() {
     }
     assert_eq!(w.app.docs.count(), 1, "the blank design was replaced");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Picks two designs in one File > Open dialog, from the start tab `w` has, and waits until
+/// `open` designs with a file are open: the picked paths, and the open ones in tab order.
+fn pick_two_designs(w: &mut Win, dir: &std::path::Path, open: usize) -> (Vec<String>, Vec<String>) {
+    let paths: Vec<String> = [("a", 5), ("b", 6)]
+        .into_iter()
+        .map(|(name, side)| {
+            let mut s = solidcraft_engine_app::session();
+            s.execute("solid.box", &json!({"length": side, "width": side, "height": side})).unwrap();
+            let path = dir.join(format!("{name}.solidcraft")).to_string_lossy().into_owned();
+            s.execute("file.save", &json!({"path": path})).unwrap();
+            path
+        })
+        .collect();
+    let picked = paths.clone();
+    w.app.services.pick_open_many = Some(Box::new(move |_| Box::pin(std::future::ready(picked.clone()))));
+    w.app.pick_open_file();
+    let open_paths = |w: &Win| crate::documents::open_sessions(&w.app).iter().filter_map(|s| s.path.clone()).collect::<Vec<_>>();
+    for _ in 0..100_000 {
+        w.frame(vec![]);
+        if open_paths(w).len() == open {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let opened = open_paths(w);
+    (paths, opened)
+}
+
+/// File > Open with two designs picked in one dialog opens both: the first takes the empty start
+/// tab, as a single pick does, and the second opens in a tab of its own (as dropped files do).
+#[test]
+fn file_open_with_two_designs_picked_opens_each_in_its_own_tab() {
+    let dir = scratch("open-two-picked");
+    let mut w = Win::new();
+    let (paths, opened) = pick_two_designs(&mut w, &dir, 2);
+    assert_eq!(opened, paths, "both picked designs are open, in the order picked");
+    assert_eq!(w.app.docs.count(), 2, "the first took the empty start tab, the second a tab of its own");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The same from a design with work in it: it keeps its tab, and the picked designs follow it in
+/// the order picked.
+#[test]
+fn file_open_with_two_designs_picked_keeps_their_order_after_the_shown_design() {
+    let dir = scratch("open-two-picked-after");
+    let mut w = Win::new();
+    w.app.session.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+    let shown = dir.join("shown.solidcraft").to_string_lossy().into_owned();
+    w.app.session.execute("file.save", &json!({"path": shown})).unwrap();
+    let (paths, opened) = pick_two_designs(&mut w, &dir, 3);
+    assert_eq!(opened, [vec![shown], paths].concat(), "the shown design, then those picked, in order");
+    assert_eq!(w.app.docs.count(), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file dropped on Home answers File > Open itself where the host's dialog takes several files, as
+/// the desktop's does: no dialog shows, and an SVG gets its placement window (#34522).
+#[test]
+fn a_dropped_file_never_shows_the_dialog_for_several_files() {
+    use crate::dialogs::Kind;
+    use crate::scenario::Harness;
+
+    let window = || {
+        let mut h = Harness::new();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (one, many) = (asked.clone(), asked.clone());
+        h.app.services.pick_open = Some(Box::new(move |_| {
+            one.set(one.get() + 1);
+            Box::pin(std::future::ready(None))
+        }));
+        h.app.services.pick_open_many = Some(Box::new(move |_| {
+            many.set(many.get() + 1);
+            Box::pin(std::future::ready(Vec::new()))
+        }));
+        (h, asked)
+    };
+    for home in [true, false] {
+        let (mut h, asked) = window();
+        let path = h.dir.join("plate.svg").to_string_lossy().into_owned();
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#,
+        )
+        .unwrap();
+        h.app.home.open = home;
+        h.app.drop_path(&path);
+        assert_eq!(asked.get(), 0, "Home {home}: no Open dialog");
+        h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
+        assert_eq!(p.path, path);
+        assert!(h.app.dropped_pick.is_none(), "the drop was taken");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        h.app.start("doc.open");
+        assert_eq!(asked.get(), 1, "a later File > Open asks for its files");
+    }
+    // The other kinds of file go in without File > Open: no dialog for them either.
+    for name in ["part.solidcraft", "part.step", "part.stl", "plate.dxf", "scan.xyz", "photo.png", "board.kicad_pcb"] {
+        for home in [true, false] {
+            let (mut h, asked) = window();
+            let path = h.dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(&path, "0 0 0\n").unwrap();
+            h.app.home.open = home;
+            h.app.drop_path(&path);
+            h.frames(2);
+            assert_eq!(asked.get(), 0, "{name}, Home {home}: no Open dialog");
+            assert!(h.app.dropped_pick.is_none(), "{name}, Home {home}");
+        }
+    }
 }
 
 /// A control-channel (MCP) open is answered when the file is in, with the synchronous
@@ -2868,6 +2979,14 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     let (faces_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
     let (sketch_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "sketch.inspect", "params": {}}));
     let (joint_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "joint.inspect", "params": {}}));
+    let (timeline_inspect, _) =
+        crate::control::ControlRequest::new("engine.execute", json!({"command": "timeline.inspect", "params": {"feature": 1}}));
+    let (params_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "parameters.list", "params": {}}));
+    let (material_inspect, _) =
+        crate::control::ControlRequest::new("engine.execute", json!({"command": "material.inspect", "params": {"material": "Steel"}}));
+    let (browser_find, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "browser.find", "params": {"text": "plate"}}));
+    let (body_features, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.body_features", "params": {}}));
+    let (model_threads, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.threads", "params": {}}));
     let (mutate_box, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
     let (open_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": "a.sc"}}));
     let (plugin_cmd, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "acme.gear", "params": {}}));
@@ -2884,6 +3003,16 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     assert!(crate::control_job::is_read_only_request(&faces_req));
     assert!(crate::control_job::is_read_only_request(&sketch_inspect));
     assert!(crate::control_job::is_read_only_request(&joint_inspect));
+    for req in [&timeline_inspect, &params_list, &material_inspect, &browser_find, &body_features, &model_threads] {
+        assert!(crate::control_job::is_read_only_request(req));
+        assert!(crate::control_job::reads_design_contents(req));
+        assert!(!w.app.request_must_hold(req, true, false));
+    }
+    // Commands that mutate session or viewport state stay classified as non-read-only.
+    for cmd in ["inspect.interference", "inspect.thickness", "inspect.draft", "inspect.curvature_comb", "inspect.curvature_map"] {
+        let (req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": cmd, "params": {}}));
+        assert!(!crate::control_job::is_read_only_request(&req), "{cmd}");
+    }
     assert!(!crate::control_job::is_read_only_request(&mutate_box));
     assert!(!crate::control_job::is_read_only_request(&open_req));
     // A plugin command may change the design: it waits for the load like any change.
@@ -3281,6 +3410,36 @@ fn a_window_frame_runs_from_its_logic_to_the_end_of_its_ui() {
     }
 }
 
+/// What ran after the viewport's scene is named in the frame's steps, so a slow frame says whether
+/// it was the view's overlays, the panels or the rest: with a design open (not the start page),
+/// the panels end before the rest of the frame, and the view's overlays before the panels. What
+/// ran before the model is named too (the UI pass before the workspace, the view's pick followed,
+/// the panels' layout, the view's world, its hover pick and its joint glyphs).
+#[test]
+fn a_frame_names_the_view_overlays_and_the_panels() {
+    let mut w = Win::new();
+    w.app.home.open = false;
+    w.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    for _ in 0..3 {
+        w.frame(vec![]);
+    }
+    let names: Vec<&str> = w.app.frame_watch.steps().iter().map(|(n, _)| *n).collect();
+    let at = |name: &str| names.iter().position(|n| *n == name);
+    let (Some(panels), Some(rest)) = (at("panels"), at("the rest of the frame")) else { panic!("{names:?}") };
+    assert!(panels < rest, "{names:?}");
+    if let Some(overlays) = at("viewport overlays") {
+        assert!(overlays < panels, "{names:?}");
+    }
+    // Before the viewport's model: the UI pass before the workspace, the timeline following the
+    // view's pick, the panels' layout, then in the view the world it shows, the pick under the
+    // pointer and the joint glyphs, in that order, so a frame held before the model says which
+    // of them held it.
+    let before = ["before the workspace", "view pick", "panel layout", "world placed", "hover pick", "joint glyphs", "viewport before the model"];
+    let order: Vec<Option<usize>> = before.iter().map(|n| at(n)).collect();
+    assert!(order.iter().all(Option::is_some), "{names:?}");
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{names:?}");
+}
+
 /// Measurement (#29140), run with `--include-ignored`: a frame held past the time is written down
 /// while it is held, by the app's own watcher times; a frame that ends pays the watcher's
 /// bookkeeping only. Alternates frames without and with a watcher, so both sides see the same
@@ -3404,5 +3563,235 @@ fn each_file_kind_opens_at_its_own_starting_point() {
     let w = open(&drawing);
     assert!(crate::drawing_workspace::active(&w.app) && w.app.session.open_drawing.is_some(), "a drawing file starts on its sheet");
     assert!(!w.app.session.assembling());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Switching back to a desktop tab whose bodies are still cold (for example, because opening a
+/// second tab interrupted its initial open meshing) resumes background meshing without resetting
+/// the saved camera or exposing cold bodies to synchronous UI-thread tessellation (#33128).
+#[test]
+fn returning_to_a_tab_with_cold_bodies_resumes_open_meshing_without_resetting_camera() {
+    let ctx = crate::fonts::test_context();
+    let mut s1 = solidcraft_engine_app::session();
+    s1.execute("solid.cylinder", &json!({"base": [0, 0, 0], "radius": 10, "height": 20})).unwrap();
+    s1.execute("solid.cylinder", &json!({"base": [40, 0, 0], "radius": 10, "height": 20, "operation": "new"})).unwrap();
+    let world1 = crate::open_meshing::session_world(&s1);
+    assert_eq!(world1.bodies.len(), 2);
+    // Simulate a tab whose open meshing was interrupted partway: one body ready, one still cold.
+    let _ = world1.bodies[0].mesh_in_place();
+    assert!(world1.bodies[0].reference_ready());
+    assert!(!world1.bodies[1].reference_ready());
+
+    let mut app = SolveApp::new(s1, Default::default());
+    app.cam.yaw += 0.7;
+    app.cam.pitch -= 0.2;
+    let saved_cam = app.cam;
+
+    let mut s2 = solidcraft_engine_app::session();
+    s2.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    crate::documents::open_tab(&mut app, s2).unwrap();
+    crate::open_meshing::without_threads(|| {
+        crate::open_meshing::start(&mut app, None);
+        crate::open_meshing::refresh(&mut app, 1e6);
+        crate::open_meshing::tick(&mut app, &ctx);
+    });
+    assert!(!crate::open_meshing::active(&app), "the second tab finished meshing");
+
+    // Returning to the first tab must resume background meshing for its cold body without reframing.
+    crate::documents::switch(&mut app, 0);
+    let (_, w) = solidcraft_engine::kernel::profile::capture(|| crate::viewport::model_bounds(&app));
+    assert_eq!(w.tessellate_ms, 0.0, "model_bounds after tab switch must not tessellate cold bodies on the window thread");
+    assert!(crate::open_meshing::active(&app), "returning to a tab with cold bodies resumes open_meshing");
+    let shown = crate::open_meshing::shown_world(&app);
+    assert_eq!(shown.bodies.len(), 1, "only already-ready bodies are shown before background meshing finishes");
+    assert_eq!(shown.bodies[0].name, world1.bodies[0].name);
+    assert!(shown.bodies.iter().all(|b| b.reference_ready()));
+    assert_eq!(app.cam, saved_cam, "switching back keeps the tab's saved camera");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut now = 2e6;
+    while crate::open_meshing::active(&app) {
+        assert!(std::time::Instant::now() < deadline, "resumed open_meshing finished");
+        now += 1.0;
+        crate::open_meshing::refresh(&mut app, now);
+        crate::open_meshing::tick(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(world1.bodies.iter().all(|b| b.reference_ready()), "all bodies are now warmed");
+    assert_eq!(crate::open_meshing::shown_world(&app).bodies.len(), 2);
+    assert_eq!(app.cam, saved_cam, "finishing resumed meshing does not refit or reset the saved camera");
+}
+
+/// Update Links installs a fresh evaluated model with cold linked bodies: desktop must start
+/// background open meshing for them while preserving the user's camera (#33128).
+#[test]
+fn update_links_starts_open_meshing_for_cold_bodies_without_resetting_camera() {
+    let dir = scratch("update-links-open-meshing");
+    let part = dir.join("plate.solidcraft");
+    let case = dir.join("case.solidcraft");
+    let save_part = |height: f64| {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 30, "width": 20, "height": height})).unwrap();
+        s.execute("file.save", &json!({"path": part, "cache": false})).unwrap();
+    };
+    save_part(5.0);
+
+    let ctx = crate::fonts::test_context();
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+    app.home.open = false;
+    app.run("component.insert_design", json!({"path": part})).unwrap();
+    app.run("file.save", json!({"path": case})).unwrap();
+    for b in &crate::open_meshing::session_world(&app.session).bodies {
+        let _ = b.mesh_in_place();
+    }
+    app.open_meshing = None;
+    app.cam.yaw += 0.6;
+    app.cam.pitch -= 0.15;
+    let saved_cam = app.cam;
+
+    save_part(15.0);
+    app.start("component.update_links");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !app.file_load.idle() {
+        assert!(std::time::Instant::now() < deadline, "Update Links finished");
+        crate::file_load::tick(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    assert!(crate::open_meshing::active(&app), "Update Links with cold bodies starts open_meshing");
+    let (_, w) = solidcraft_engine::kernel::profile::capture(|| crate::viewport::model_bounds(&app));
+    assert_eq!(w.tessellate_ms, 0.0, "model_bounds after Update Links must not tessellate cold bodies on the window thread");
+    assert!(
+        crate::open_meshing::shown_world(&app).bodies.iter().all(|b| b.reference_ready()),
+        "cold rebuilt bodies are not handed synchronously to the viewport"
+    );
+    assert_eq!(app.cam, saved_cam, "Update Links preserves the camera");
+
+    let mut now = 1e6;
+    while crate::open_meshing::active(&app) {
+        assert!(std::time::Instant::now() < deadline, "Update Links open_meshing finished");
+        now += 1.0;
+        crate::open_meshing::refresh(&mut app, now);
+        crate::open_meshing::tick(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    assert!(!world.bodies.is_empty() && world.bodies.iter().all(|b| b.reference_ready()));
+    assert_eq!(crate::open_meshing::shown_world(&app).bodies.len(), world.bodies.len());
+    assert_eq!(app.cam, saved_cam, "finishing Update Links meshing keeps the camera");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Synthetic before/after benchmark: switching back to a tab with 30 curved bodies at Fine quality
+/// (one body warm, 29 still cold after a second tab interrupted open meshing) and running
+/// `model_bounds` + `build_scene` on the UI thread (#33128).
+#[test]
+#[ignore]
+fn tab_switch_cold_assembly_bench() {
+    use solidcraft_engine::doc::display_quality::DisplayQuality;
+    let ctx = crate::fonts::test_context();
+    let mut s1 = solidcraft_engine_app::session();
+    for k in 0..30 {
+        let x = f64::from(k % 6) * 40.0;
+        let y = f64::from(k / 6) * 40.0;
+        let op = if k == 0 { "join" } else { "new" };
+        s1.execute("solid.cylinder", &json!({"base": [x, y, 0], "radius": 12, "height": 30, "operation": op})).unwrap();
+    }
+    let world1 = crate::open_meshing::session_world(&s1);
+    assert_eq!(world1.bodies.len(), 30);
+    // Warm only body 0 at Fine quality, leaving the other 29 cold as after an interrupted open.
+    crate::open_meshing::warm(&world1.bodies[0], true, true, &std::collections::HashSet::new(), DisplayQuality::Fine);
+
+    let mut app = SolveApp::new(s1, Default::default());
+    let previous = solidcraft_engine::doc::display_quality::current();
+    app.preferences.display_quality = "fine".into();
+    crate::prefs::apply(&mut app, &ctx);
+    solidcraft_engine::doc::display_quality::set_current(previous);
+    app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: None,
+        samples: 1,
+        tess: true,
+        oit: false,
+        edges: false,
+    });
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+
+    let mut s2 = solidcraft_engine_app::session();
+    s2.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    crate::documents::open_tab(&mut app, s2).unwrap();
+    crate::open_meshing::without_threads(|| {
+        crate::open_meshing::start(&mut app, None);
+        crate::open_meshing::refresh(&mut app, 1e6);
+        crate::open_meshing::tick(&mut app, &ctx);
+    });
+
+    let t0 = std::time::Instant::now();
+    let (_, work) = solidcraft_engine::kernel::profile::capture(|| {
+        crate::documents::switch(&mut app, 0);
+        let _ = crate::viewport::model_bounds(&app);
+        let _ = crate::viewport::build_scene(&app);
+    });
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("TABSWITCH_BENCH wall_ms={wall_ms:.2} tessellate_ms={:.2} bodies={}", work.tessellate_ms, world1.bodies.len());
+}
+
+/// Update Links accepted while the open is still meshing keeps that open's Home picture and its
+/// framing on the finished meshes; a switch to another tab drops both (#33128).
+#[test]
+fn reload_while_open_meshing_is_active_keeps_remember_and_tab_switch_does_not_leak_it() {
+    let dir = scratch("reload-open-meshing");
+    let part = dir.join("plate.solidcraft");
+    let case = dir.join("case.solidcraft");
+    let save_part = |height: f64| {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 30, "width": 20, "height": height})).unwrap();
+        s.execute("file.save", &json!({"path": part, "cache": false})).unwrap();
+    };
+    save_part(5.0);
+
+    let ctx = crate::fonts::test_context();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let finish = |app: &mut SolveApp| {
+        let mut now = 1e6;
+        while crate::open_meshing::active(app) {
+            assert!(std::time::Instant::now() < deadline, "open_meshing finished");
+            now += 1.0;
+            crate::open_meshing::refresh(app, now);
+            crate::open_meshing::tick(app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+    app.run("component.insert_design", json!({"path": part})).unwrap();
+    app.run("file.save", json!({"path": case})).unwrap();
+    // Saving drew a Home picture of its own: only the open's is looked at below.
+    app.home = Default::default();
+    app.home.open = false;
+
+    let key = case.to_string_lossy().into_owned();
+    crate::open_meshing::start(&mut app, Some(key.clone()));
+    let outline_cam = app.cam;
+    save_part(60.0);
+    app.start("component.update_links");
+    while !app.file_load.idle() {
+        assert!(std::time::Instant::now() < deadline, "Update Links finished");
+        crate::file_load::tick(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(crate::open_meshing::active(&app), "the reloaded body is cold");
+    finish(&mut app);
+    assert!(crate::home::remembering(&app.home), "the reload keeps the open's Home picture");
+    assert_ne!(app.cam, outline_cam, "the view framed from outlines is framed again on the new meshes");
+
+    // Another tab must not draw its design under the first one's file.
+    app.home = Default::default();
+    app.home.open = false;
+    crate::open_meshing::start(&mut app, Some(key));
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    crate::documents::open_tab(&mut app, other).unwrap();
+    finish(&mut app);
+    assert!(!crate::home::remembering(&app.home), "a tab switch drops the other design's picture");
     let _ = std::fs::remove_dir_all(&dir);
 }

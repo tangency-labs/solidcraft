@@ -159,6 +159,23 @@ pub(crate) fn imported_box() -> Session {
     Session::new(doc)
 }
 
+/// Inserts a 10 × 20 × 30 mm mesh box as body `name` of the active component, from an STL file.
+pub(crate) fn insert_mesh_box(s: &mut Session, name: &str) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-insert-mesh-box-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("box.stl");
+    let mut source = Session::default();
+    source.execute("solid.box", &serde_json::json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    source.execute("file.export", &serde_json::json!({"path": stl.to_string_lossy()})).unwrap();
+    let before: std::collections::BTreeSet<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    s.execute("file.insert_mesh", &serde_json::json!({"path": stl.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let made = s.model.state().bodies.iter().find(|b| b.body.is_mesh() && !before.contains(&b.name)).map(|b| b.name.clone()).unwrap();
+    if made != name {
+        s.execute("body.rename", &serde_json::json!({"body": made, "name": name})).unwrap();
+    }
+}
+
 /// A closed box with planar grids dense enough to have interior collapsible edges.
 pub(crate) fn subdivided_box() -> Session {
     let mut s = imported_box();
@@ -192,4 +209,35 @@ pub(crate) fn subdivided_box() -> Session {
     mesh.triangles = triangles.into();
     s.refresh();
     s
+}
+
+/// A copy of the saved design `path`, written into `dir`, with each feature's result numbers set to
+/// this build's. A file another build saved is evaluated again on open; this copy opens the way
+/// one this build saved does, so only a salt in a feature's fingerprint rebuilds it. A saved-design
+/// test for a salt opens the file as saved and this copy.
+pub(crate) fn retagged(path: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    use std::io::{Read as _, Write as _};
+    let to = dir.join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&to).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+    to
 }

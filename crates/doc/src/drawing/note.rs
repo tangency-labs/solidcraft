@@ -311,7 +311,7 @@ impl End {
 
     fn corner(lookup: &mut Lookup<'_>, point: &ModelPoint, basis: Option<&Plane>) -> End {
         // A note names no crossing ([`ModelPoint::Crossing`]): it reads no section's cut.
-        match lookup.point(point, basis, None) {
+        match lookup.point(point, basis, None, None) {
             Ok(resolved) => End { status: Status::Ok, point: Some(resolved.at), exact: resolved.exact },
             Err(status) => End { status, point: None, exact: false },
         }

@@ -1,1 +1,0 @@
-exchange: STEP RECTANGULAR_TRIMMED_SURFACE honours usense and vsense when orienting face normals and offsets (#33643)

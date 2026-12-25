@@ -188,9 +188,9 @@ impl Shots {
 
 /// `image` in the format `path`'s extension names (a PNG for `.png`).
 pub fn encode(image: &ColorImage, path: &str) -> Result<Vec<u8>, String> {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let mut buf = Vec::with_capacity(w * h * 4);
-    for c in &image.pixels {
+    for c in image.pixels() {
         buf.extend_from_slice(&c.to_array());
     }
     let img = image::RgbaImage::from_raw(w as u32, h as u32, buf).ok_or("bad image")?;
@@ -225,7 +225,7 @@ mod tests {
         shots.queued.clear();
         let _ = shots.tx.send((1, pixel_image()));
         let _ = shots.tx.send((2, pixel_image()));
-        let save = |image: &ColorImage, path: Option<&str>| json!({"ok": true, "result": {"path": path, "width": image.size[0]}});
+        let save = |image: &ColorImage, path: Option<&str>| json!({"ok": true, "result": {"path": path, "width": image.resolution()[0]}});
         let back = shots.collect(&ctx, 1.0, true, save);
         assert_eq!(back.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(answer.try_recv().ok(), Some(json!({"ok": true, "result": {"path": "a.png", "width": 4}})));

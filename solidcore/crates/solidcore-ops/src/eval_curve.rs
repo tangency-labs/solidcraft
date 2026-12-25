@@ -73,6 +73,18 @@ impl ExactCurve {
         self.0.derivs(t).map(solidcore_convert::record_pair)
     }
 
+    /// The parameters inside `range` where the curve, seen along `direction`, turns back on
+    /// itself ([`solidcore::query::curve_folds::folds_along`]): where a curve projected along
+    /// `direction` onto a surface crosses the surface's outline, from its near side to its far
+    /// side. Ascending; `None` when they could not all be isolated.
+    pub fn folds_along(&self, range: [f64; 2], direction: Vec3) -> Option<Vec<f64>> {
+        solidcore::query::curve_folds::folds_along(
+            &self.0,
+            range,
+            solidcore_convert::vec3(direction),
+        )
+    }
+
     /// The point, unit tangent and curvature vector at `t` ([`CurveEval::jet`]).
     pub fn jet(&self, t: f64) -> Option<CurveJet> {
         self.0.jet(t).map(|j| CurveJet {
@@ -80,5 +92,16 @@ impl ExactCurve {
             tangent: record_vec3(j.tangent),
             curvature: record_vec3(j.curvature),
         })
+    }
+
+    /// The point and the derivatives up to `order` at `t` in the record parameter (element `k`
+    /// the `k`-th, [`CurveEval::derivatives`]); `None` past what the curve gives (a traced
+    /// intersection's first derivative, the fourth for any curve) or a value that is not finite.
+    /// At a spline's knot, `below` takes the span that ends there, else the one that starts there.
+    #[must_use]
+    pub fn derivatives(&self, t: f64, order: usize, below: bool) -> Option<Vec<Vec3>> {
+        self.0
+            .derivatives(t, order, below)
+            .map(|d| d.into_iter().map(record_vec3).collect())
     }
 }

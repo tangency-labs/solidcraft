@@ -1009,7 +1009,7 @@ impl Menu {
                 let current = levels(items, &state.path);
                 if let (Some(rows), Some(cursor)) = (current.last(), state.cursor.last_mut()) {
                     let enabled: Vec<_> = rows.iter().take(MAX_ROWS).map(|item| item.enabled && !item.is_sep() && !item.is_heading()).collect();
-                    if cursor.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::ArrowRight)) {
+                    if cursor.is_none() && ctx.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
                         *cursor = enabled.iter().position(|enabled| *enabled);
                     }
                     let used = ctx.input(|input| {

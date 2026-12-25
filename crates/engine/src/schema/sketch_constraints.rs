@@ -123,7 +123,9 @@ pub struct ClickPoint(pub solidcraft_kernel::api::record::Vec2);
 
 impl<'de> Deserialize<'de> for ClickPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(ClickPoint).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(ClickPoint)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 

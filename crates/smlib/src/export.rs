@@ -901,6 +901,16 @@ fn mapped(
     })
 }
 
+/// Whether `trim`, as the arrays carry it, stays within `reach` on its face's `surface` from the
+/// edge record's parameter `t`, the edge's start or end, to its own end past it
+/// ([`solidcore_ops::pcurve::trim_overhang_within`]): `t` taken back through the [`TrimMap`] and,
+/// on a use against its edge (`same` false), through t ↦ −t, where the edge's start is the trim's
+/// last end.
+fn overhang_within(trim: &b::Curve2, surface: &b::Surface, same: bool, [scale, offset]: [f64; 2], start: bool, t: f64, reach: f64) -> bool {
+    let at = (t - offset) / scale;
+    solidcore_ops::pcurve::trim_overhang_within(trim, surface, start == same, if same { at } else { -at }, reach)
+}
+
 /// Whether `trim`, on the edge's interval, lies along the edge: at its ends and four interior
 /// parameters, evenly spaced, the face's `surface` at the trim's point is the edge `curve`'s point
 /// at the same parameter, within `reach` (the edge's tolerance). False where any of them cannot be
@@ -1037,8 +1047,11 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
     {
         return Err(invalid("array lengths"));
     }
+    // How many shells there are is not capped, as in `Brep::validate_built`: these arrays are a body
+    // already in memory, and `b::MAX_SHELLS` bounds a record from outside the kernel. Loose sheets on
+    // their way into a sew are a shell each, thousands for a large Form (#38761).
     let n_shells = flat.i(SHELL_FACEUSE_COUNT).len();
-    if n_shells > 2 * b::MAX_SHELLS || flat.i(SHELL_WIRE_EDGE_COUNT).len() != n_shells || flat.i(SHELL_POINT_TYPE).len() != n_shells {
+    if flat.i(SHELL_WIRE_EDGE_COUNT).len() != n_shells || flat.i(SHELL_POINT_TYPE).len() != n_shells {
         return Err(invalid("shell arrays"));
     }
     if flat.i(SHELL_WIRE_EDGE_COUNT).iter().any(|c| *c != 0) || flat.i(SHELL_POINT_TYPE).iter().any(|c| *c != 0) {
@@ -1127,8 +1140,11 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                         // The curve is the reduced one: within the edge's tolerance grown by the reduction.
                         let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance) + edge.grown;
                         let evaluator = solidcore_ops::pcurve::EdgePointEval::new(curve);
-                        let on_edge = |s: f64, t: f64| match evaluator.as_ref().and_then(|c| Some((c.point(s)?, c.point(t)?))) {
-                            Some((p, q)) => (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt() <= reach,
+                        let on_edge = |s: f64, t: f64| match evaluator.as_ref().map(|c| (c.point(s), c.point(t))) {
+                            Some((Some(p), Some(q))) => (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt() <= reach,
+                            // The trim runs past the end of the edge's spline, which has no point there: the
+                            // same distance, on the face along the trim, which has both.
+                            Some((None, Some(_))) => overhang_within(trim, params, same, map, t == edge.interval[0], t, reach),
                             _ => false,
                         };
                         let carried_along_edge = |carried: &b::Curve2| along_edge(carried, params, evaluator.as_ref(), edge.interval, reach);
@@ -1225,7 +1241,7 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
             let at = match groups.iter().position(|g| g.side == key) {
                 Some(at) => at,
                 None => {
-                    groups.push(Group { side: key, empty: Vec::new(), faces: Vec::new() });
+                    groups.push(Group { side: key, empty: Vec::new(), faces: Vec::new(), from: Vec::new() });
                     groups.len() - 1
                 }
             };
@@ -1234,9 +1250,18 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                 group.empty.push(s);
             }
             group.faces.push((index(f)?, same == agrees));
+            group.from.push(s);
         }
     }
-    let mut regions = record_regions(&region_shells, &region_of, &groups, material)?;
+    let mut regions = match record_regions(&region_shells, &region_of, &groups, material) {
+        Err(refused @ ExportError::Unsupported(_)) => {
+            if !part_pockets(&mut groups, &region_of, &faces)? {
+                return Err(refused);
+            }
+            record_regions(&region_shells, &region_of, &groups, material)?
+        }
+        other => other?,
+    };
     let shells: Vec<Vec<(u32, bool)>> = groups.into_iter().map(|g| g.faces).collect();
     // Shells renumbered in first appearance walking the regions.
     let mut order: Vec<u32> = Vec::new();
@@ -1292,6 +1317,59 @@ struct Group {
     side: Side,
     empty: Vec<usize>,
     faces: Vec<(u32, bool)>,
+    /// The empty runtime shell each of `faces` is used from.
+    from: Vec<usize>,
+}
+
+/// Closed pockets of empty space that one boundary of material faces together (two cavities
+/// that share an edge: the material keeps one shell round both, each pocket its own), given a
+/// record shell each: every group facing bounded regions only, whose faces from each region
+/// close up by themselves (each edge used an even number of times), is parted by region.
+/// Whether any was.
+fn part_pockets(groups: &mut Vec<Group>, region_of: &[usize], faces: &[Face]) -> Res<bool> {
+    let mut parted = Vec::new();
+    let mut any = false;
+    for g in groups.drain(..) {
+        let mut parts: Vec<(usize, Group)> = Vec::new();
+        for (&face, &s) in g.faces.iter().zip(&g.from) {
+            let region = *region_of.get(s).ok_or_else(|| invalid("shell region"))?;
+            let slot = if let Some(slot) = parts.iter().position(|p| p.0 == region) {
+                slot
+            } else {
+                parts.push((region, Group { side: g.side, empty: Vec::new(), faces: Vec::new(), from: Vec::new() }));
+                parts.len().checked_sub(1).ok_or_else(|| invalid("shell"))?
+            };
+            let part = &mut parts.get_mut(slot).ok_or_else(|| invalid("shell"))?.1;
+            if !part.empty.contains(&s) {
+                part.empty.push(s);
+            }
+            part.faces.push(face);
+            part.from.push(s);
+        }
+        let mut closed = parts.len() > 1 && parts.iter().all(|p| p.0 != 0);
+        for (_, part) in &parts {
+            let mut odd = HashSet::new();
+            for &(f, _) in &part.faces {
+                for l in &faces.get(f as usize).ok_or_else(|| invalid("face"))?.loops {
+                    let Loop::Edges(uses) = l else { continue };
+                    for &(e, _) in uses {
+                        if !odd.remove(&e) {
+                            odd.insert(e);
+                        }
+                    }
+                }
+            }
+            closed &= odd.is_empty();
+        }
+        if closed {
+            any = true;
+            parted.extend(parts.into_iter().map(|p| p.1));
+        } else {
+            parted.push(g);
+        }
+    }
+    *groups = parted;
+    Ok(any)
 }
 
 /// The record's regions, each listing its record shells (`groups` by index), outer first.

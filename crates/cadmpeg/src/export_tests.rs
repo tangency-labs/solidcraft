@@ -431,6 +431,70 @@ fn rhino_model(bytes: &[u8]) -> cadmpeg_ir::document::CadIr {
     decoded.into_parts().0
 }
 
+/// The bodies of an OpenUSD file as each reader names them: as B-rep records and as meshes.
+fn names_read(bytes: &[u8]) -> [Vec<String>; 2] {
+    let read = crate::import(bytes, Format::Usd, &crate::ImportOptions { meshes: true, ..crate::ImportOptions::new("design.usda") }).unwrap();
+    let meshes = read.meshes.unwrap().unwrap().meshes.into_iter().map(|m| m.name).collect();
+    [read.records.bodies.iter().map(|b| b.name.clone()).collect(), meshes].map(|mut names: Vec<String>| {
+        names.sort();
+        names
+    })
+}
+
+/// The prims of an OpenUSD text file that are not a part of another's shape or look, in order.
+fn prims(usda: &str) -> Vec<&str> {
+    let named =
+        |l: &str| ["def Xform \"", "def Mesh \""].iter().any(|kind| l.starts_with(kind)) && l != "def Mesh \"Mesh\"" && l != "def Mesh \"Mesh\" (";
+    usda.lines().map(str::trim).filter(|l| named(l)).filter_map(|l| l.split('"').nth(1)).collect()
+}
+
+/// A body's whole name reaches an OpenUSD file and comes back, for a solid and for a mesh, in the
+/// design itself: as the display name of the prim, whose own name is letters, digits and
+/// underscores. A body whose name is a prim name as it is has no display name.
+#[test]
+fn a_body_keeps_its_whole_name_through_open_usd() {
+    let solid = block(Vec3::new(0.0, 0.0, 0.0));
+    let made = mesh_of(&solid).unwrap();
+    let mesh = solidcraft_kernel::mesh_body(&made.positions, &made.triangles).unwrap();
+    let names = ["My Box", "Box (2)", "2nd-Größe", "My_Box", "plain", "Scan 1"];
+    let bodies = names.iter().map(|n| shown(body(n, if *n == "Scan 1" { &mesh } else { &solid }))).collect();
+    let usda = String::from_utf8(export(&flat("Design", bodies), Format::Usd, &options("design.usda")).unwrap().bytes).unwrap();
+    // The prims a body has, in the design's order, not one more.
+    assert_eq!(prims(&usda), ["Design", "My_Box", "Box__2_", "_2nd_Gr__e", "My_Box_1", "plain", "Scan_1"], "{usda}");
+    assert!(usda.contains("displayName = \"My Box\"") && !usda.contains("displayName = \"plain\""), "{usda}");
+    let mut want = names.map(String::from).to_vec();
+    want.sort();
+    assert_eq!(names_read(usda.as_bytes()), [want.clone(), want]);
+
+    let plain = flat("Design", vec![shown(body("plain", &solid)), shown(body("other", &solid))]);
+    let usda = String::from_utf8(export(&plain, Format::Usd, &options("design.usda")).unwrap().bytes).unwrap();
+    assert!(!usda.contains("displayName"), "{usda}");
+}
+
+/// The bodies of components keep their whole names too: several in one component, and the body of
+/// a part placed twice, which both placements show.
+#[test]
+fn component_bodies_keep_their_whole_names_through_open_usd() {
+    let solid = block(Vec3::new(0.0, 0.0, 0.0));
+    let mut model = galvanometer(&solid, &solid, &[], 0);
+    let structure = model.structure.as_mut().unwrap();
+    structure.parts[0].body = body("Frame, left", &solid);
+    let second = Part { body: body("Frame, right", &solid), frame_error: None, component: FRAME, hidden_in: 0, mass: None };
+    structure.parts.insert(1, second);
+    structure.parts[2].body = body("Needle tip", &solid);
+    let usda = export(&model, Format::Usd, &options("design.usda")).unwrap().bytes;
+    let [solids, meshes] = names_read(&usda);
+    let text = String::from_utf8(usda).unwrap();
+    assert_eq!(solids, ["Frame, left", "Frame, right", "Needle tip", "Needle tip"], "{text}");
+    assert_eq!(meshes, ["Frame, left", "Frame, right", "Needle tip"], "{text}");
+}
+
+/// The prim name made from a name, as cadmpeg writes it.
+#[test]
+fn a_prim_name_is_letters_digits_and_underscores() {
+    assert_eq!(["My Part", "2 (b)", "", "a_1"].map(crate::usd_names::prim_name), ["My_Part", "_2__b_", "_", "a_1"]);
+}
+
 /// A body exports to Rhino as an exact solid named after the body.
 #[test]
 fn a_box_exports_to_rhino_named_after_the_body() {

@@ -334,7 +334,7 @@ fn on_core(op: &Op) -> crate::Result<Body> {
         Op::Extrude(p, d, dist, draft, corner, cap) => extrude(p, *d, *dist, *draft, *corner, *cap),
         Op::Revolve(p, o, a, angle, cap) => revolve(p, *o, *a, *angle, *cap),
         Op::Sweep(p, path, frame, cap) => sweep_placed(p, path, *frame, *cap).map(|(b, _)| b),
-        Op::Loft(s, d, cap) => loft(s, *d, *cap),
+        Op::Loft(s, d, cap) => loft(s, *d, *cap, Default::default()),
         Op::LoftToPoint(s, apex) => loft_to_point(s, *apex),
         Op::Stations(p, s, e) => sweep_stations(p, s, *e),
         Op::Screw(p, o, a, pitch, turns, tol) => screw_sweep(p, *o, *a, *pitch, *turns, None, *tol, false),
@@ -588,7 +588,7 @@ fn square_frustum() -> Vec<Vec<Curve>> {
 #[test]
 fn a_lofted_wall_section_is_the_line_across_it() {
     let got = timed("section", || {
-        let b = loft(&square_frustum(), 1, true).unwrap();
+        let b = loft(&square_frustum(), 1, true, Default::default()).unwrap();
         face_section(&b, [5.0, 1.0, 5.0], 0.01, [0.0, 0.0, 5.0], [0.0, 0.0, 1.0], 1e-6)
     })
     .unwrap();
@@ -656,8 +656,8 @@ fn hostile_arguments_are_refused() {
     assert_eq!(revolve(&sq, [0.0; 3], Z, 0.0, true).err(), Some(Error::Argument), "no angle");
     assert_eq!(revolve(&sq, [0.0; 3], Z, 7.0, true).err(), Some(Error::Argument), "more than a turn");
     assert_eq!(revolve(&sq, [f64::INFINITY; 3], Z, 1.0, true).err(), Some(Error::Argument));
-    assert_eq!(loft(std::slice::from_ref(&sq), 1, true).err(), Some(Error::Argument), "one section");
-    assert_eq!(loft(&[sq.clone(), sq.clone()], 4, true).err(), Some(Error::Argument), "degree 4");
+    assert_eq!(loft(std::slice::from_ref(&sq), 1, true, Default::default()).err(), Some(Error::Argument), "one section");
+    assert_eq!(loft(&[sq.clone(), sq.clone()], 4, true, Default::default()).err(), Some(Error::Argument), "degree 4");
     assert_eq!(loft_to_point(&sq, [0.5, 0.5, 0.0]).err(), Some(Error::Argument), "apex in the base's plane");
     // A circle lofts to a point above it: the cone, pi r^2 h / 3 (#11216); in its plane it is refused.
     let cone = loft_to_point(&[circle([0.0; 3], Z, [1.0, 0.0, 0.0], 1.0)], Z).unwrap_or_else(|e| panic!("circle base: {e:?}"));

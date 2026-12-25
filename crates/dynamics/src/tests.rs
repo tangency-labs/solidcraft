@@ -871,6 +871,10 @@ fn profiles_give_consistent_derivatives() {
         Profile::Linear { value: 1.0, rate: -3.0 },
         Profile::Ramp { from: 0.5, to: 2.0, start: 0.2, duration: 0.6 },
         Profile::Harmonic { offset: 1.0, amplitude: 0.3, frequency: 2.0, phase: 0.4 },
+        Profile::Eased {
+            points: vec![(0.005, 1.0), (0.41, 3.0), (0.83, 0.0), (1.21, 2.0)],
+            blends: vec![[0.0, 3.0, -2.0], [0.0, 1.0, 0.0], [2.0, -1.0, 0.0]],
+        },
     ];
     let h = 1e-5;
     for p in &profiles {

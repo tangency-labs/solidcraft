@@ -1,0 +1,1 @@
+make: a Loft through a flat loop of a 3D sketch (a section's `profiles_3d`, or a sketch's only flat 3D loop where it has no profile of its own plane) builds through the loop's own curves in its own plane, with the loops inside it as holes, instead of being refused (#32026)

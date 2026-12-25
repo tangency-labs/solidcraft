@@ -351,6 +351,23 @@ pub enum CornerStep {
     /// rounds' convexity: of the other, or smooth (the test is of the sign alone).
     /// Unsupported.
     EndFaceMitreSideEdgeOtherConvexity,
+    /// A chamfer that runs on along its edge into the planar face it ends against (the
+    /// earlier chamfer's face) meets that face off the face's edge on the wall, past its ends
+    /// or away from its line by more than the body's tolerance: there is no corner on that
+    /// edge to end the cap in. Unsupported.
+    EndFaceRunIntoMeetsOffEdge,
+    /// A chamfer that runs on along its edge into the face it ends against never meets that
+    /// face ahead of its end: the face's plane lies behind the run. Unsupported.
+    EndFaceRunIntoNeverMeets,
+    /// The blended edge has no direction at the vertex (a zero tangent), so the chamfer's
+    /// run on into the face it ends against has no direction. Degenerate.
+    EndFaceRunIntoNoDirection,
+    /// The face a chamfer runs on into, along its edge, is not a plane: the cap across the
+    /// chamfer's end is built only against a planar face. Unsupported.
+    EndFaceRunIntoNotPlane,
+    /// A chamfer runs on along its edge parallel to the face it ends against, so the run
+    /// never meets that face. Unsupported.
+    EndFaceRunIntoParallel,
     /// The side edge's far end does not drop onto the base surface of the fillet's offset
     /// on the side face, where the End's ball is sized. Not found.
     EndPointOffBaseSurface,
@@ -503,6 +520,11 @@ impl CornerStep {
             Self::EndFaceMitreRailsDoNotCrossAhead => ErrorKind::Unsupported,
             Self::EndFaceMitreRailsRunOn => ErrorKind::Unsupported,
             Self::EndFaceMitreSideEdgeOtherConvexity => ErrorKind::Unsupported,
+            Self::EndFaceRunIntoMeetsOffEdge => ErrorKind::Unsupported,
+            Self::EndFaceRunIntoNeverMeets => ErrorKind::Unsupported,
+            Self::EndFaceRunIntoNoDirection => ErrorKind::Degenerate,
+            Self::EndFaceRunIntoNotPlane => ErrorKind::Unsupported,
+            Self::EndFaceRunIntoParallel => ErrorKind::Unsupported,
             Self::EndPointOffBaseSurface => ErrorKind::NotFound,
             Self::EndRailNotPastSideEdge => ErrorKind::NotWithinTolerance,
             Self::EndSideEdgeChainBroken => ErrorKind::NotFound,
@@ -571,6 +593,11 @@ impl CornerStep {
             Self::EndFaceMitreRailsDoNotCrossAhead => "the rails of two rounds at a vertex of four edges do not cross on the face the rounds share beside the vertex, ahead of it along both rounded edges (each rail taken as its edge's circle of curvature at the vertex, moved in by its round): there is no crossing there to mitre the rounds on (no size is named: whether other sizes would cross there is not decided)",
             Self::EndFaceMitreRailsRunOn => "two rounds side by side round a vertex of four edges would meet in a step there, a corner that is not built yet; round only one of the two edges",
             Self::EndFaceMitreSideEdgeOtherConvexity => "two rounds sharing a face at a vertex of four edges where a side edge is not of the rounds' convexity (it is of the other, or smooth): the mitre that ends on the face between the side edges is built only where the four edges are of one convexity (at any size)",
+            Self::EndFaceRunIntoMeetsOffEdge => "a chamfer running on into the face it ends against meets that face off the face's edge on the wall, so there is no corner there to end it in",
+            Self::EndFaceRunIntoNeverMeets => "a chamfer running on into the face it ends against never meets that face ahead of its end",
+            Self::EndFaceRunIntoNoDirection => "a chamfer running on into the face it ends against has no direction to run in: its edge has no tangent at the vertex",
+            Self::EndFaceRunIntoNotPlane => "a chamfer running on into the face it ends against ends square only against a planar face, and that face is curved",
+            Self::EndFaceRunIntoParallel => "a chamfer running on into the face it ends against runs parallel to that face and never meets it",
             Self::EndPointOffBaseSurface => "the side edge's far end does not drop onto the fillet's base surface on the side face",
             Self::EndRailNotPastSideEdge => "the End's rail at the round's radius does not run past its side edge's far end",
             Self::EndSideEdgeChainBroken => "the End's side edge chain has no continuation towards the corner's vertex",

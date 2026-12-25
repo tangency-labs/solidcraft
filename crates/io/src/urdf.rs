@@ -10,6 +10,7 @@
 //! negated, so each URDF value still equals SolidCraft's).
 
 use cad_geom::det::DetMath;
+use cad_geom::simple_shape::{SimpleShape, best_fit};
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -69,6 +70,9 @@ pub struct UrdfOptions {
     /// `decal_images`) to give as the visual's texture (SDF). False: a COLLADA mesh that names its
     /// image itself.
     pub decal_obj: bool,
+    /// Give each closed body whose collision shape is Automatic the box, cylinder or sphere that
+    /// fits it best as its collision, instead of its mesh (SDF, #35273). False: its mesh.
+    pub simple_collisions: bool,
 }
 
 /// The joint values a robot file starts from.
@@ -564,7 +568,11 @@ pub(crate) type BodyMass = solidcraft_geom::inertia::BodyMass;
 
 /// Use the same mass properties as the assembly report. Export tessellation only affects
 /// visual and collision geometry.
+/// `None` for a body that is not a closed solid, or one left out of the mass (`body.mass`).
 pub(crate) fn measured_body_mass(doc: &Document, state: &ModelState, b: &solidcraft_doc::ModelBody) -> Result<Option<BodyMass>> {
+    if !doc.adds_mass(&b.name) {
+        return Ok(None);
+    }
     let at = doc.model_body_offset(b).unwrap_or(&IDENTITY);
     weigh_body(state, b, at, doc.density(&b.name))
 }
@@ -755,11 +763,15 @@ fn parts(
                     false
                 }
             };
-            let shape = match doc.collision_shape(&b.name) {
+            let set = doc.collision_shape(&b.name);
+            // Asked for, a closed body left Automatic collides as the box, cylinder or sphere that
+            // fits its mesh best (#35273), in the frame of its drawn mesh (its offset applied).
+            let simple = if options.simple_collisions && set == CollisionShape::Auto && closed { best_fit(&welded) } else { None };
+            let shape = match set {
                 CollisionShape::Auto => CollisionShape::Mesh,
                 shape => shape,
             };
-            shared &= !has_facets || (shape == CollisionShape::Mesh && closed);
+            shared &= !has_facets || (shape == CollisionShape::Mesh && closed && simple.is_none());
             if !has_facets {
                 out.warnings.push(format!("body `{}` has no triangles at 32-bit float precision: left out of mesh export", b.name));
             } else if !b.is_closed() {
@@ -773,7 +785,10 @@ fn parts(
                 out.warnings.push(format!("body `{}` has no {what} to collide with: it has no collision", b.name))
             };
             match shape {
-                CollisionShape::Mesh if closed => append(&mut collision, &stl_mesh),
+                CollisionShape::Mesh if closed => match simple {
+                    Some(fit) => fitted.push(simple_collision(&fit.shape)),
+                    None => append(&mut collision, &stl_mesh),
+                },
                 CollisionShape::Auto | CollisionShape::Mesh | CollisionShape::None => {}
                 CollisionShape::Box | CollisionShape::Cylinder | CollisionShape::Sphere => {
                     // The shape is set in the body's exact bounding box (the kernel's), in the
@@ -2502,6 +2517,17 @@ fn bounded_shape(shape: CollisionShape, lo: Vec3, hi: Vec3) -> Option<CollisionG
         }
         _ => CollisionGeom::Sphere { origin: at(Vec3::X, Vec3::Y, Vec3::Z), radius: (size.x.max(size.y).max(size.z) / 2.0).max(MIN_SHAPE) },
     })
+}
+
+/// The collision of a simple shape fitted to a body's mesh, in the frame the mesh is in (mm).
+fn simple_collision(shape: &SimpleShape) -> CollisionGeom {
+    let origin = shape.frame();
+    let at_least = |x: f64| x.max(MIN_SHAPE);
+    match *shape {
+        SimpleShape::Box { size: [a, b, c], .. } => CollisionGeom::Box { origin, size: Vec3::new(at_least(a), at_least(b), at_least(c)) },
+        SimpleShape::Cylinder { radius, length, .. } => CollisionGeom::Cylinder { origin, radius: at_least(radius), length: at_least(length) },
+        SimpleShape::Sphere { radius, .. } => CollisionGeom::Sphere { origin, radius: at_least(radius) },
+    }
 }
 
 /// Whether a component has a closed body to work a mass out from.

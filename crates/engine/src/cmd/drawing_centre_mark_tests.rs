@@ -137,6 +137,127 @@ fn centre_mark_follows_a_rim_split_into_pieces_on_the_same_circle() {
     assert!((resolved["radius_mm"].as_f64().unwrap() - 6.0).abs() < 1e-6);
 }
 
+/// The slot removes the middle of the left semicircle. Each remaining arc still belongs to
+/// the cylinder at (30, 0, 20), even when its projection is only part of an ellipse.
+fn split_arc_plate() -> (Session, [usize; 2], usize, usize) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Plate"}));
+    for x in [30, 50, 70] {
+        let cut = json!({"radius": 6, "height": 52, "base": [x, -1, 20], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
+        run(&mut s, "solid.cylinder", cut);
+    }
+    let slot = json!({"corner": [29, -1, 12], "length": 2, "width": 52, "height": 10, "operation": "cut", "targets": ["Plate"]});
+    run(&mut s, "solid.box", slot);
+    let state = s.model.state();
+    let plate = &state.body("Plate").unwrap().body;
+    let centre = |x| Vec3::new(x, 0.0, 20.0);
+    let rims = |x| {
+        (0..plate.edge_count())
+            .filter(|&i| solidcraft_kernel::edge_circle(plate, i).is_some_and(|arc| arc.center.dist(centre(x)) < 1e-7))
+            .collect::<Vec<_>>()
+    };
+    let split = rims(30.0).try_into().unwrap();
+    let (middle, right) = (rims(50.0)[0], rims(70.0)[0]);
+    run(&mut s, "drawing.create", json!({}));
+    (s, split, middle, right)
+}
+
+#[test]
+fn coincident_split_arc_centres_keep_distinct_picks_and_explain_the_refusal() {
+    use solidcraft_doc::drawing::centre_circle::HoleFit;
+    let (mut s, split, _, _) = split_arc_plate();
+    for name in ["front", "iso"] {
+        let reply = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": name, "scale": "1:1"}));
+        let view = ids::decode(reply["view"].as_str().unwrap()).unwrap();
+        let edges = split.map(|index| {
+            let pick = solidcraft_doc::drawing::dimension::EdgePick::Index { body: "Plate".into(), index };
+            s.doc.edge_reference(&s.model, &pick, &[]).unwrap()
+        });
+        let fit = s.doc.hole_centres_fit(&s.model, s.drawing("test").unwrap(), view, &edges);
+        let Some(HoleFit::Line(ends)) = fit else { panic!("{name}: {fit:?}") };
+        // The projection may put the second point first. Either direction
+        // must carry both distinct references all the way to the command.
+        assert!(matches!(ends, [0, 1] | [1, 0]), "{name}: lost a picked edge: {ends:?}");
+        for order in [ends, [ends[1], ends[0]]] {
+            let params = circle_params(view, &order.map(|i| split[i]));
+            refused_without_change(&mut s, FROM_HOLES, params, "the centre-line endpoints coincide in the view");
+        }
+    }
+}
+
+#[test]
+fn oblique_centre_marks_extend_from_the_projected_rim_after_rotation_and_scale() {
+    let (mut s, split, middle, right) = split_arc_plate();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1", "view":"iso", "scale":"1:2"}))["view"].clone();
+    let id = ids::decode(view.as_str().unwrap()).unwrap();
+    let single = run(&mut s, ADD, json!({"view":view,"edge":{"body":"Plate","index":split[0]},"overshoot_mm":2.0}));
+    let pair = run(&mut s, FROM_HOLES, circle_params(id, &[middle, right]));
+    let marks = [&single["mark"], &pair["marks"][0], &pair["marks"][1]].map(|m| ids::decode(m.as_str().unwrap()).unwrap());
+    // A Y-axis circle in this isometric view has squared direction cosines
+    // (1/2, 1/6, 1/3). Its unscaled 6 mm radius is 3 mm at half scale.
+    let (x, y) = (3.0 * cad_geom::det::sqrt(2.0 / 5.0), 3.0 * cad_geom::det::sqrt(2.0 / 3.0));
+    for (rotation, radii) in [(0, [x, y]), (90, [y, x])] {
+        if rotation != 0 {
+            run(&mut s, "drawing.view.edit", json!({"view":view,"set":{"rotation":rotation}}));
+        }
+        let drawing = s.drawing("test").unwrap().clone();
+        let sheet = drawing.sheets[0].id;
+        let once = crate::drawing_scene::build(&s, &drawing, sheet).unwrap();
+        crate::drawing_scene::extract(&mut s, sheet).unwrap();
+        crate::drawing_scene::settle(&mut s, &drawing);
+        let cached = crate::drawing_scene::extract(&mut s, sheet).unwrap();
+        for object in marks {
+            let mark = once.centres.iter().find(|m| m.object == object).unwrap();
+            assert_eq!(Some(mark), cached.centres.iter().find(|m| m.object == object));
+            assert_eq!(mark.ends.len(), 4);
+            for (end, radius) in mark.ends.iter().zip(radii.into_iter().cycle()) {
+                let half = end.end_mm.dist(end.from_mm) / 2.0;
+                assert!((half - radius - 2.0).abs() < 1e-7, "{rotation}: {end:?} has half-length {half}");
+            }
+        }
+    }
+}
+
+#[test]
+fn centre_marks_and_lines_use_split_arc_centres_but_radial_dimensions_stay_face_on() {
+    let (mut s, split, middle, right) = split_arc_plate();
+    let centre = |x| Vec3::new(x, 0.0, 20.0);
+    let mut view = |name: &str| {
+        let reply = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": name, "scale": "1:1"}));
+        ids::decode(reply["view"].as_str().unwrap()).unwrap()
+    };
+    let (front, iso, top) = (view("front"), view("iso"), view("top"));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(iso), "set": {"rotation": 37}}));
+    let point = |p: &Value| Vec3::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap());
+    for left in split {
+        let picked = json!({"body": "Plate", "index": left});
+        let pair = run(&mut s, FROM_HOLES, circle_params(iso, &[left, right]));
+        let mark = run(&mut s, INSPECT, json!({"mark": pair["marks"][0]}));
+        assert!(point(&mark["centre"]).dist(centre(30.0)) < 1e-7, "{mark}");
+        assert!((mark["radius_mm"].as_f64().unwrap() - 6.0).abs() < 1e-7, "{mark}");
+        let line = run(&mut s, "drawing.center_line.inspect", json!({"line": pair["lines"][0]}));
+        for (i, x) in [30.0, 70.0].into_iter().enumerate() {
+            assert!(point(&line["points"][i]).dist(centre(x)) < 1e-7, "{line}");
+        }
+        let drawing = s.drawing("test").unwrap();
+        let markable = |id| s.doc.can_mark_open_arc(&s.model, "Plate", left, &[], &drawing.resolve_view(id).unwrap().basis);
+        assert!(markable(front) && markable(iso) && !markable(top));
+        let edges = [left, middle, right].map(|index| {
+            let pick = solidcraft_doc::drawing::dimension::EdgePick::Index { body: "Plate".into(), index };
+            s.doc.edge_reference(&s.model, &pick, &[]).unwrap()
+        });
+        let fit = s.doc.hole_centres_fit(&s.model, drawing, iso, &edges);
+        assert!(matches!(fit, Some(solidcraft_doc::drawing::centre_circle::HoleFit::Line([0, 2] | [2, 0]))));
+        let radial = |id| json!({"view": ids::encode(id), "kind": {"radial": {"edge": picked, "diameter": false}}});
+        let measured = run(&mut s, "drawing.dimension.add", radial(front));
+        assert!((measured["value"].as_f64().unwrap() - 6.0).abs() < 1e-7, "{measured}");
+        let before = s.undo.len();
+        assert!(s.execute("drawing.dimension.add", &radial(iso)).is_err());
+        assert!(s.execute(ADD, &json!({"view": ids::encode(top), "edge": picked, "overshoot_mm": 2.0})).is_err());
+        assert_eq!(s.undo.len(), before);
+    }
+}
+
 #[test]
 fn refuses_straight_edge_and_invalid_overshoot_without_mutation() {
     let (mut s, view, edge) = fixture();
@@ -732,6 +853,17 @@ fn copying_a_view_copies_its_pitch_circle() {
     assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": original["circle"]}))["status"], "ok");
 }
 
+/// A pitch circle keeps its holes when their body is renamed, as a centre mark does.
+#[test]
+fn renaming_the_body_keeps_its_pitch_circle() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 15.0));
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    crate::drawing_scene::tests::in_the_model(&mut s, "body.rename", json!({"body": "Plate", "name": "Base"}));
+    let renamed = run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}));
+    assert_eq!(renamed["status"], "ok", "{renamed}");
+    assert!(renamed["record"]["holes"].as_array().unwrap().iter().all(|hole| hole["body"] == "Base"), "{renamed}");
+}
+
 const FROM_HOLES: &str = "drawing.center_marks.from_holes";
 
 /// Adding, inspecting and making pitch circles read the model, so a stale one is brought up to date
@@ -824,4 +956,60 @@ fn picked_holes_are_refused_with_nothing_changed() {
     assert!(s.execute(FROM_HOLES, &circle_params(view, &[straight])).is_err());
     assert!(s.execute(FROM_HOLES, &circle_params(view, &[rims[0], straight])).is_err());
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), before);
+}
+
+/// A drag on one end of a centre mark or centre line runs one edit with `end`: only that end changes,
+/// in one undo step, and the same length again changes nothing. Evened out again, the drawing saves as
+/// it did before. Without `end`, every end takes the one length. A length that is no number, negative
+/// or longer than a sheet, and an end the record doesn't have, are refused with nothing changed.
+#[test]
+fn one_end_of_a_mark_or_line_edits_in_one_undo_step() {
+    const LINE_EDIT: &str = "drawing.center_line.edit";
+    let (mut s, view, edge) = fixture();
+    let mark = run(&mut s, ADD, json!({"view": ids::encode(view), "edge": {"body": "Box", "index": edge}, "overshoot_mm": 2.0}))["mark"].clone();
+    let line =
+        run(&mut s, "drawing.center_line.add", json!({"view": ids::encode(view), "a": [0, 0, 0], "b": [80, 0, 0], "overshoot_mm": 2.0}))["line"]
+            .clone();
+    let saved = |s: &Session| s.drawing("test").unwrap().to_json().unwrap();
+    let mark_record = |s: &mut Session| run(s, INSPECT, json!({"mark": mark}))["record"].clone();
+    let even = saved(&s);
+    assert!(!even.contains("end_overshoot_mm"), "{even}");
+
+    let steps = s.undo.len();
+    assert_eq!(run(&mut s, EDIT, json!({"mark": mark, "overshoot_mm": 9.0, "end": "+x"}))["changed"], json!(["end_overshoot_mm"]));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let record = mark_record(&mut s);
+    assert_eq!((&record["overshoot_mm"], &record["end_overshoot_mm"]), (&json!(2.0), &json!([9.0, 2.0, 2.0, 2.0])), "only +x");
+    assert_eq!(run(&mut s, EDIT, json!({"mark": mark, "overshoot_mm": 9.0, "end": "+x"}))["changed"], json!([]));
+    assert_eq!(s.undo.len(), steps + 1, "the same length again adds no step");
+    let uneven = saved(&s);
+
+    assert_eq!(run(&mut s, EDIT, json!({"mark": mark, "overshoot_mm": 2.0, "end": "+x"}))["changed"], json!(["end_overshoot_mm"]));
+    assert_eq!(saved(&s), even, "even again: saved as before, with no ends of their own");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(saved(&s), uneven, "undo puts the uneven arms back");
+
+    assert_eq!(run(&mut s, EDIT, json!({"mark": mark, "overshoot_mm": 3.0}))["changed"], json!(["overshoot_mm", "end_overshoot_mm"]));
+    let record = mark_record(&mut s);
+    assert_eq!((&record["overshoot_mm"], record.get("end_overshoot_mm")), (&json!(3.0), None), "without `end` every arm takes it");
+
+    let steps = s.undo.len();
+    assert_eq!(run(&mut s, LINE_EDIT, json!({"line": line, "overshoot_mm": 7.0, "end": "b"}))["changed"], json!(["end_overshoot_mm"]));
+    assert_eq!(s.undo.len(), steps + 1);
+    let record = run(&mut s, "drawing.center_line.inspect", json!({"line": line}))["record"].clone();
+    assert_eq!((&record["overshoot_mm"], &record["end_overshoot_mm"]), (&json!(2.0), &json!([2.0, 7.0])), "only past b");
+
+    for (cmd, params, why) in [
+        (EDIT, json!({"mark": mark, "overshoot_mm": null, "end": "+y"}), "overshoot_mm"),
+        (EDIT, json!({"mark": mark, "overshoot_mm": -1.0, "end": "+y"}), "overshoot"),
+        (EDIT, json!({"mark": mark, "overshoot_mm": 1e9, "end": "-y"}), "overshoot"),
+        (EDIT, json!({"mark": mark, "overshoot_mm": 4.0, "end": "up"}), "`end` must be one of +x, +y, -x, -y"),
+        (EDIT, json!({"mark": mark, "overshoot_mm": 4.0, "end": "a"}), "`end` must be one of +x, +y, -x, -y"),
+        (LINE_EDIT, json!({"line": line, "overshoot_mm": null, "end": "a"}), "overshoot_mm"),
+        (LINE_EDIT, json!({"line": line, "overshoot_mm": -1.0, "end": "a"}), "overshoot"),
+        (LINE_EDIT, json!({"line": line, "overshoot_mm": 1e9, "end": "b"}), "overshoot"),
+        (LINE_EDIT, json!({"line": line, "overshoot_mm": 4.0, "end": "+x"}), "`end` must be one of a, b"),
+    ] {
+        refused_without_change(&mut s, cmd, params, why);
+    }
 }

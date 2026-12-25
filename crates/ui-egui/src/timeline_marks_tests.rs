@@ -141,7 +141,7 @@ fn fresh_frame(h: &mut crate::scenario::Harness) -> (Vec<egui::epaint::ClippedSh
         });
         for (id, delta) in out.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |d| (id, d))) {
             let egui::ImageData::Color(image) = &delta.image;
-            let mut colours: Vec<[u8; 4]> = image.pixels.iter().filter(|p| p.a() == 255).map(|p| p.to_array()).collect();
+            let mut colours: Vec<[u8; 4]> = image.pixels().iter().filter(|p| p.a() == 255).map(|p| p.to_array()).collect();
             colours.sort_unstable();
             colours.dedup();
             textures.insert(*id, colours);

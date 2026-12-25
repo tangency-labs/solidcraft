@@ -191,7 +191,7 @@ fn same_definition(a: &Surface, b: &Surface) -> bool {
 /// use on the void side where material is on one side only; for a sheet (material on
 /// neither side) its primary use, the upward one; `None` with material on both sides or a
 /// use missing.
-fn outward_orientation(b: &Brep, f: FaceId) -> Result<Option<OrientType>> {
+pub(crate) fn outward_orientation(b: &Brep, f: FaceId) -> Result<Option<OrientType>> {
     let (Some(x), Some(y)) = faceuses(b, f)? else {
         return Ok(None);
     };

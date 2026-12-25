@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::Controls;
 use solidcraft_feature_drawing::gdt_leader::{datum_box_point, datum_triangle, foot_on_dimension, foot_on_line};
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -72,7 +73,8 @@ pub(super) type DimensionLines = BTreeMap<u64, Vec<Vec<Vec2>>>;
 /// Where the leader of `controls` ends on view `view`'s paper, view-local: on a straight edge the
 /// point of it nearest `toward` (the box's centre), so the leader drops square to it; on a curved
 /// edge its middle; an outline's saved place; on a dimension with `dimension` lines the point of
-/// them nearest `toward`; none for a dimension without them or a lost reference.
+/// them nearest `toward`; an axis as the rim or outline it was picked by, while it is still a whole
+/// round hole's or boss's; none for a dimension without them or a lost reference.
 fn leader_end(s: &Session, drawing: &Drawing, frame: &ViewFrame, controls: &Controls, toward: Vec2, dimension: Option<&[Vec<Vec2>]>) -> Option<Vec2> {
     let point = |c: &Controls| s.doc.resolve_controls(&s.model, drawing, c).1.map(|p| frame.to_paper(p));
     match controls {
@@ -84,6 +86,13 @@ fn leader_end(s: &Session, drawing: &Drawing, frame: &ViewFrame, controls: &Cont
             Some(at(0.0).zip(at(1.0)).and_then(|(a, b)| foot_on_line(a, b, middle, toward, 0.05)).unwrap_or(middle))
         }
         Controls::Dimension(_) => foot_on_dimension(dimension?, toward),
+        // An axis whose hole or boss is no longer whole points at nothing (#35507).
+        Controls::Axis(_) => {
+            if !matches!(s.doc.resolve_controls(&s.model, drawing, controls).0, Status::Ok) {
+                return None;
+            }
+            leader_end(s, drawing, frame, &controls.surface(), toward, dimension)
+        }
         _ => point(controls),
     }
 }
@@ -110,6 +119,8 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
     for f in drawing.feature_frames.iter().filter(|f| frames.contains_key(&f.view)) {
         let Some((view, at)) = frames.get(&f.view) else { continue };
         let result = (|| -> std::result::Result<Vec<Item>, String> {
+            // The drawing's rules, an axis's included, before the frame's own.
+            f.check(standard)?;
             let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
             let corner = Vec2::new(f.at[0], f.at[1]) + *at;
             let mut items = shifted(layout.items, corner);
@@ -148,8 +159,8 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
 
 fn mark(object: u64, view: u64, kind: ObjectKind, result: std::result::Result<Vec<Item>, String>) -> Mark {
     match result {
-        Ok(items) => Mark { object, view, kind, group: Some(Group { object, kind, items }), why: None },
-        Err(why) => Mark { object, view, kind, group: None, why: Some(why) },
+        Ok(items) => Mark { object, view, kind, group: Some(Group { object, kind, items }), why: None, rim: None },
+        Err(why) => Mark { object, view, kind, group: None, why: Some(why), rim: None },
     }
 }
 

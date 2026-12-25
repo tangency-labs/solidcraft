@@ -306,6 +306,9 @@ impl BackingTooltipExt for egui::Response {
         self
     }
     fn backing_on_disabled_hover_text(self, text: impl Into<WidgetText>) -> Self {
+        // A screen reader is told what the tip says, as for an enabled widget's tip.
+        let text = text.into();
+        describe_for_accessibility(&self, text.text());
         self.backing_on_disabled_hover_ui(|ui| {
             ui.set_max_width(ui.spacing().tooltip_width);
             ui.label(text);

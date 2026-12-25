@@ -475,6 +475,37 @@ mod tests {
         }
     }
 
+    /// The issue #29712 commands: a 1 → 2 → 1 mm round must fit the notched Ø40 rim.
+    #[test]
+    fn variable_radius_on_a_notched_cylinder_rim() {
+        use crate::{BoolOp, boolean, cylinder};
+
+        let cylinder = cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 20.0, 60.0).unwrap();
+        let notch = box_solid(Vec3::new(-2.4, 17.6, 40.0), Vec3::new(2.4, 22.4, 60.0)).unwrap();
+        let body = boolean(&cylinder, &notch, BoolOp::Cut).unwrap().unwrap();
+        let at = Vec3::new(0.0, -20.0, 60.0);
+        let start = Vec3::new(2.4, 19.8555, 60.0);
+        // Only the circular rim is selected; the notch's three top edges stay sharp.
+        // Both constant limiting radii fit, as does the monotone law in the report.
+        for radius in [1.0, 2.0] {
+            crate::fillet(&body, &[at], radius).unwrap();
+        }
+        let monotone = fillet_variable(&body, at, start, 1.0, 2.0).unwrap();
+        let cornered = fillet_variable_points(&body, at, start, &[(0.0, 1.0), (0.5, 2.0), (1.0, 1.0)], false).unwrap();
+        // The notch takes from the disc, over |x| <= a, the strip between y = y0 and the circle:
+        // cap = a sqrt(R² - a²) + R² asin(a / R) - 2 a y0, over a depth of 20. A round of radius
+        // at most 2 removes material only in the top ring 18 <= rho <= 20, 58 <= z <= 60.
+        let a = 2.4_f64;
+        let cap = a * (400.0 - a * a).sqrt() + 400.0 * (a / 20.0).det_asin() - 2.0 * a * 17.6;
+        let original = std::f64::consts::PI * 400.0 * 60.0 - 20.0 * cap;
+        let ring = std::f64::consts::PI * (400.0 - 324.0) * 2.0;
+        for rounded in [monotone, cornered] {
+            let volume = measure(&rounded).unwrap().volume;
+            assert!(volume > original - ring && volume < original, "{volume}");
+            assert_eq!(rounded.unmeshed_faces(), 0);
+        }
+    }
+
     /// A radius through a middle point, smooth: the removed volume is the balls' union.
     #[test]
     fn variable_radius_through_a_middle_point() {

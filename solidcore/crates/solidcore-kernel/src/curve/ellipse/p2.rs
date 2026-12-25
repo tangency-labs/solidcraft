@@ -1601,35 +1601,37 @@ impl Ellipse {
         let in_arc = c.contained;
         angular_param = c.periodic_value;
 
-        // Get 3d tolerance [B630] (no edge)
-        let mut z_tol = 0.0;
-        if zone_tol != 0.0 {
-            z_tol = zone_tol;
-        }
-        if z_tol == 0.0 {
-            // Because sometimes an edge has 0.0 tol
-            z_tol = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
-        }
-        let approx_tol = z_tol / 100.;
-
-        // Calculate end point on Ellipse
-        let angle_rad = self.anal_domain.max() * PI / 180.0;
-        let cos_u = det::cos(angle_rad);
-        let sin_u = det::sin(angle_rad);
-        let end = self.position.origin()
-            + self.radius_x * cos_u * self.position.x_axis()
-            + self.radius_y * sin_u * self.position.y_axis();
-
         // return min seam values for closed ellipses (only when min and max actually coincide
         // in 3D, not on an open near-full arc such as [0, 359.9999] deg where the slit is
-        // wider than scaled zero, #30054)
-        let scale =
-            self.position.origin().max_dimension() + max2(self.radius_x.abs(), self.radius_y.abs());
-        if is_zero_to_tol(end.distance(point), approx_tol)
-            && are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG)
-            && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
-        {
-            angular_param = self.anal_domain.min();
+        // wider than scaled zero, #30054). Test the cheap angle condition first so interior
+        // points skip the seam endpoint `cos`/`sin` and context tolerance lookup.
+        if are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG) {
+            // Get 3d tolerance [B630] (no edge)
+            let mut z_tol = 0.0;
+            if zone_tol != 0.0 {
+                z_tol = zone_tol;
+            }
+            if z_tol == 0.0 {
+                // Because sometimes an edge has 0.0 tol
+                z_tol = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
+            }
+            let approx_tol = z_tol / 100.;
+
+            // Calculate end point on Ellipse
+            let angle_rad = self.anal_domain.max() * PI / 180.0;
+            let cos_u = det::cos(angle_rad);
+            let sin_u = det::sin(angle_rad);
+            let end = self.position.origin()
+                + self.radius_x * cos_u * self.position.x_axis()
+                + self.radius_y * sin_u * self.position.y_axis();
+
+            let scale = self.position.origin().max_dimension()
+                + max2(self.radius_x.abs(), self.radius_y.abs());
+            if is_zero_to_tol(end.distance(point), approx_tol)
+                && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
+            {
+                angular_param = self.anal_domain.min();
+            }
         }
 
         // when asked - classify the point
@@ -2690,6 +2692,20 @@ pub(crate) fn set_up_polar_conversion(
     e: &mut Ellipse,
     k: &Kernel,
 ) -> Result<()> {
+    set_up_polar_conversion_to_scale(pc, e, k, 0.0)
+}
+
+/// [`set_up_polar_conversion`], a measured end and a STEP end being one point to the scaled
+/// zero of coordinates as large as `scale` where that is more than the end's own (not upstream,
+/// #32353): a surface of revolution holds its circle's ends to its sweep interval by the centre
+/// and the radius ([`same_point_angles`]), and an end nearer the origin than the centre, held
+/// more tightly here, was measured apart again from the end the surface had just taken.
+pub(crate) fn set_up_polar_conversion_to_scale(
+    pc: &mut PolarConversion,
+    e: &mut Ellipse,
+    k: &Kernel,
+    scale: f64,
+) -> Result<()> {
     charge_query(k, Some(64), OP_SET_UP)?;
     // init state
     pc.possible = false;
@@ -2853,7 +2869,12 @@ pub(crate) fn set_up_polar_conversion(
                         <= EFF_ZERO * 10.0 * (1.0 + pnt.max_dimension());
                 within_angle
                     || !whole_turn
-                        && same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
+                        && same_point_angles(
+                            e,
+                            measured_deg,
+                            step_deg,
+                            max2(pnt.max_dimension(), scale),
+                        )
             };
             if same_end(lowest_deg, anal_ivl.min(), pnt1) {
                 lowest_deg = anal_ivl.min();
@@ -3922,6 +3943,37 @@ mod tests {
             crate::error::upstream_status(&err),
             Some(crate::error::SM_ERR)
         );
+    }
+
+    /// A quarter circle whose start lies nearer the origin than its centre, its NURB
+    /// 1.51e-9 degrees past its STEP start (#32353): one point to the scaled zero of the centre
+    /// and the radius (388 mm: 1.56e-9 degrees), not to that of the start itself (359 mm:
+    /// 1.45e-9). The table keeps the STEP start where it is told the first scale.
+    #[test]
+    fn a_table_set_up_to_a_scale_keeps_an_end_within_it() {
+        let k = kernel();
+        let (centre, r, off) = (Vec3::new(-373.07, 25.76, 33.56), 14.21, 1.51e-9);
+        let set_up = |scale: f64| {
+            let mut arc = Ellipse::new_circle(
+                &k,
+                centre,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(off, 90.0),
+                r,
+                &EllipseOptions::default(),
+            )
+            .unwrap();
+            arc.set_step_interval(Extent1d::from_min_max(0.0, 90.0));
+            let mut table = PolarConversion::default();
+            set_up_polar_conversion_to_scale(&mut table, &mut arc, &k, scale).unwrap();
+            (arc.step_interval(), table.angles)
+        };
+        let (kept, angles) = set_up(centre.max_dimension() + r);
+        assert_eq!((kept.min(), kept.max()), (0.0, 90.0));
+        assert_eq!(angles.first().copied(), Some(0.0));
+        let (measured, _) = set_up(0.0);
+        assert!((measured.min() - off).abs() < 1e-11, "{}", measured.min());
     }
 
     #[test]

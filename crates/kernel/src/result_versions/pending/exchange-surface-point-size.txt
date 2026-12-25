@@ -1,1 +1,0 @@
-exchange: STEP import and Repair Part can keep small faces that used to trigger healing as degenerate points (#32257)

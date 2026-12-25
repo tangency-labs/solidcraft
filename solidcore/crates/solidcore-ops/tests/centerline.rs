@@ -73,7 +73,7 @@ fn last(h: f64) -> RailSection {
 /// lose (`h = pi / 180`).
 #[test]
 fn squares_lofted_along_a_quarter_circle_have_the_pappus_volume() {
-    let body = loft_centerline(&[first(1.0), last(2.0)], &quarter(), true).unwrap();
+    let body = loft_centerline(&[first(1.0), last(2.0)], &quarter(), true, false).unwrap();
     let v = body.volume(1e-10).unwrap();
     let want = R * FRAC_PI_2 * 28.0 / 3.0;
     let h = PI / 180.0;
@@ -83,7 +83,7 @@ fn squares_lofted_along_a_quarter_circle_have_the_pappus_volume() {
 /// The same sections given from the far end build the same solid.
 #[test]
 fn the_sections_may_run_against_the_centerline() {
-    let body = loft_centerline(&[last(2.0), first(1.0)], &quarter(), true).unwrap();
+    let body = loft_centerline(&[last(2.0), first(1.0)], &quarter(), true, false).unwrap();
     let v = body.volume(1e-10).unwrap();
     let want = R * FRAC_PI_2 * 28.0 / 3.0;
     let h = PI / 180.0;
@@ -133,7 +133,7 @@ fn a_centerline_that_cannot_carry_the_sections_is_refused() {
         start: [R, 0.0, 0.0],
         angle: 1.0,
     }];
-    match loft_centerline(&[first(1.0), last(2.0)], &short, true) {
+    match loft_centerline(&[first(1.0), last(2.0)], &short, true, false) {
         Err(Error::Refused { reason, .. }) => {
             assert!(
                 reason.contains("does not reach a section's plane"),
@@ -152,14 +152,14 @@ fn a_centerline_that_cannot_carry_the_sections_is_refused() {
             b: [0.0, R, 0.0],
         },
     ];
-    match loft_centerline(&[first(1.0), last(2.0)], &cornered, true) {
+    match loft_centerline(&[first(1.0), last(2.0)], &cornered, true, false) {
         Err(Error::Unsupported(reason)) => {
             assert!(reason.contains("a centerline with a corner"), "{reason}");
         }
         other => panic!("{other:?}"),
     }
     assert_eq!(
-        loft_centerline(&[first(1.0), last(2.0)], &[], true).err(),
+        loft_centerline(&[first(1.0), last(2.0)], &[], true, false).err(),
         Some(Error::Argument)
     );
 }

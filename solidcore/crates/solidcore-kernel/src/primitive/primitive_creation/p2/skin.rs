@@ -210,8 +210,9 @@ impl PrimitiveCreation {
     /// # Errors
     ///
     /// Those of [`PrimitiveCreation::create_skin_primitive`]; for a [`SkinEnd::Square`] end,
-    /// `InvalidInput` for profiles that are not closed planar loops and for an end with no
-    /// side to leave to ([`crate::sweep::skin_ends::end_tangents_of`]). `starts` says where each
+    /// `InvalidInput` for an end section or its neighbour that does not span a unique plane
+    /// (non-planar curves or straight lines) and for an end with no side to leave to
+    /// ([`crate::sweep::skin_ends::end_tangents_of`]). `starts` says where each
     /// closed profile starts ([`SkinStarts`]; with `starts.matched` each is kept as given,
     /// [`PrimitiveCreation::create_skin_from_faces_traced`]).
     #[allow(clippy::too_many_arguments)] // upstream's arguments, the ends and the trace

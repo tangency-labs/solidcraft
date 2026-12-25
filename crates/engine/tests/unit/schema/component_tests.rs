@@ -25,12 +25,15 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<OccurrenceAlignParams>(),
         &[
+            "angle",
             "capture",
             "coaxial",
             "flip",
             "from",
             "from_face",
+            "from_frame",
             "from_plane",
+            "match_axes",
             "move_grounded",
             "occurrence",
             "occurrences",
@@ -38,6 +41,7 @@ fn schemas_and_the_key_check_agree() {
             "paths",
             "to",
             "to_face",
+            "to_frame",
             "to_plane",
         ],
     );
@@ -628,6 +632,7 @@ fn replies_match_the_output_schema() {
     let required: Vec<&str> = schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     assert!(!required.contains(&"param_warnings"));
     assert!(!required.contains(&"shared"), "`shared` is left out when nothing shared moved");
+    assert!(!required.contains(&"reverted") && !required.contains(&"warning"), "`reverted` and `warning` are left out when nothing was put back");
 
     let mut s = crate::session();
     let comp = s.execute("component.create", &json!({"name": "Extrusion"})).unwrap_or_else(|e| panic!("{e}"));

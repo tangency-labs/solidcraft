@@ -1,1 +1,0 @@
-exchange: a B-rep or part file whose cavity shell is inside out reads with the cavity a cavity, so its volume no longer counts the cavity as material (#33612)

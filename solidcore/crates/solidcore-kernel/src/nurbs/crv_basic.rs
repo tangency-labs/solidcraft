@@ -190,7 +190,7 @@ impl PartialEq for KnotStorage {
 ///
 /// The control point and knot storage are shared copy-on-write (`Arc`, written
 /// through [`Arc::make_mut`]): a clone shares them until one side writes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Curve {
     /// Control point storage, at least `n + 1` entries.
     pw: Arc<Vec<CPoint>>,
@@ -199,9 +199,54 @@ pub struct Curve {
     /// Knot storage, at least `m + 1` entries.
     u: Arc<KnotStorage>,
     m: usize,
+    /// The curve's content digest, worked out once and shared by its clones ([`DigestMemo`]).
+    digest: DigestMemo,
+}
+
+/// Not upstream: the content digest of a curve ([`crate::geom::content`]), kept once worked
+/// out. Checks key each edge by its curve's digest, and a body carried from operation to
+/// operation brings the same curves (clones sharing their storage) to every check: about 88%
+/// of the control points hashed opening a design were a curve hashed before (T-7072, 1.1
+/// million points). Shared by clones, as the storage is, and dropped by every write to the
+/// curve ([`Curve::written`]), so a digest is never a curve's from before a write. Not part of
+/// what the curve is: equal curves are equal whatever either has worked out.
+#[derive(Debug, Clone, Default)]
+struct DigestMemo(Arc<OnceLock<Option<crate::geom::content::ContentId>>>);
+
+/// The curve as it is, without what it has worked out ([`DigestMemo`]): two equal curves read
+/// alike whether or not either has been digested (structural snapshots compare these).
+impl std::fmt::Debug for Curve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            pw,
+            n,
+            p,
+            u,
+            m,
+            digest: _,
+        } = self;
+        f.debug_struct("Curve")
+            .field("pw", pw)
+            .field("n", n)
+            .field("p", p)
+            .field("u", u)
+            .field("m", m)
+            .finish()
+    }
+}
+
+impl PartialEq for DigestMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Curve {
+    /// Drops the curve's digest ([`DigestMemo`]) ahead of a write: its clones keep theirs.
+    fn written(&mut self) {
+        self.digest = DigestMemo::default();
+    }
+
     /// Curve over whole arrays (`n = pw.len() - 1`, `m = u.len() - 1`).
     ///
     /// # Errors
@@ -223,6 +268,7 @@ impl Curve {
             p,
             u: Arc::new(KnotStorage::new(u)),
             m,
+            digest: DigestMemo::default(),
         })
     }
 
@@ -252,6 +298,7 @@ impl Curve {
             p,
             u: Arc::new(KnotStorage::new(u)),
             m,
+            digest: DigestMemo::default(),
         })
     }
 
@@ -268,6 +315,7 @@ impl Curve {
                 limits::try_filled(nk, 0.0).ok_or_else(mem)?,
             )),
             m,
+            digest: DigestMemo::default(),
         })
     }
 
@@ -316,6 +364,7 @@ impl Curve {
 
     /// Mutable control points in use, `Pw[0..=n]`.
     pub fn cpts_mut(&mut self) -> &mut [CPoint] {
+        self.written();
         Arc::make_mut(&mut self.pw)
             .get_mut(..=self.n)
             .unwrap_or(&mut [])
@@ -329,6 +378,7 @@ impl Curve {
 
     /// Mutable knots in use, `U[0..=m]`.
     pub fn knots_mut(&mut self) -> &mut [f64] {
+        self.written();
         Arc::make_mut(&mut self.u)
             .knots_mut()
             .get_mut(..=self.m)
@@ -432,6 +482,7 @@ impl Curve {
     /// `InvalidInput` (and changes nothing) when the new storage does not
     /// hold the current indices.
     pub fn set_cpts_and_knots(&mut self, pw: Vec<CPoint>, u: Vec<f64>) -> Result<()> {
+        self.written();
         if pw.len() <= self.n || u.len() <= self.m {
             return Err(invalid(
                 "nurbs::crv_basic::Curve::set_cpts_and_knots",
@@ -460,6 +511,7 @@ impl Curve {
     /// `InvalidInput` (and changes nothing) when the storage does not hold
     /// the new indices (upstream would index past its arrays later).
     pub fn set_size_indices(&mut self, n: usize, p: usize, m: usize) -> Result<()> {
+        self.written();
         if self.pw.len() <= n || self.u.knots.len() <= m {
             return Err(invalid(
                 "nurbs::crv_basic::Curve::set_size_indices",
@@ -474,6 +526,7 @@ impl Curve {
 
     /// Shrinks the storage to exactly the indices in use (`N_CrvCompress`).
     pub fn compress(&mut self) {
+        self.written();
         if self.pw.len() == self.n.saturating_add(1)
             && self.u.knots.len() == self.m.saturating_add(1)
         {
@@ -966,6 +1019,7 @@ impl Curve {
 
     /// Sets every `z` to [`NOZ`] (`N_Crv3dTo2d`).
     pub fn to_2d(&mut self) {
+        self.written();
         for pw in self.cpts_mut() {
             pw.z = NOZ;
         }
@@ -973,6 +1027,7 @@ impl Curve {
 
     /// Sets every `z` to `0.0` (`N_Crv2dTo3d`).
     pub fn to_3d(&mut self) {
+        self.written();
         for pw in self.cpts_mut() {
             pw.z = 0.0;
         }
@@ -980,6 +1035,7 @@ impl Curve {
 
     /// Sets every weight to [`NOW`] without dividing (`N_CrvRatToNonRat`).
     pub fn rat_to_non_rat(&mut self) {
+        self.written();
         for pw in self.cpts_mut() {
             pw.w = NOW;
         }
@@ -988,6 +1044,7 @@ impl Curve {
     /// Sets every weight to `1.0` (`N_CrvNonRatToRat`); the other coordinates are
     /// kept as they are.
     pub fn non_rat_to_rat(&mut self) {
+        self.written();
         for pw in self.cpts_mut() {
             pw.w = 1.0;
         }
@@ -996,6 +1053,7 @@ impl Curve {
     /// Maps every control point to its Euclidean image `(x, y, z, NOW)`
     /// (`N_CrvMakeNonRat`).
     pub fn make_non_rat(&mut self) {
+        self.written();
         for pw in self.cpts_mut() {
             *pw = pw.unweighted();
         }
@@ -1004,6 +1062,7 @@ impl Curve {
     /// Converts a rational curve with equal weights to non-rational form and, when
     /// `to_2d_if_flat`, a curve in the `z = 0` plane to 2D (`N_CrvPruneRat`).
     pub fn prune_rat(&mut self, to_2d_if_flat: bool) {
+        self.written();
         if self.is_rational() && self.are_weights_equal() {
             self.make_non_rat();
         }
@@ -1022,6 +1081,7 @@ impl Curve {
     /// `InvalidInput` (changing nothing) when `m < p` and the knots would
     /// be rescaled, where upstream writes outside the array.
     pub fn reparam_to_interval(&mut self, interval: Interval) -> Result<()> {
+        self.written();
         let oob = || {
             invalid(
                 "nurbs::crv_basic::Curve::reparam_to_interval",
@@ -1522,13 +1582,28 @@ pub fn cross_bound_deriv_crv_non_rat_srf(
 /// degree and the knots, the storage beyond the indices in use too.
 impl crate::geom::content::Content for Curve {
     fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
-        let Self { pw, n, p, u, m } = self;
-        d.tag(0xC0);
-        pw.as_slice().content(d)?;
-        d.usize(*n);
-        d.usize(*p);
-        d.f64s(&u.knots);
-        d.usize(*m);
+        let Self {
+            pw,
+            n,
+            p,
+            u,
+            m,
+            digest,
+        } = self;
+        let own = digest.0.get_or_init(|| {
+            let mut own = crate::geom::content::Digest::new();
+            own.tag(0xC0);
+            pw.as_slice().content(&mut own)?;
+            own.usize(*n);
+            own.usize(*p);
+            own.f64s(&u.knots);
+            own.usize(*m);
+            Some(own.finish())
+        });
+        // The curve's own digest stands for its fields: the same content gives the same digest.
+        d.tag(0xC1);
+        d.u64(*own.as_ref()? as u64);
+        d.u64((*own.as_ref()? >> 64) as u64);
         Some(())
     }
 }
@@ -1551,6 +1626,54 @@ mod tests {
         assert!(!Arc::ptr_eq(&a.pw, &b.pw));
         assert_eq!(a, line2());
         assert_ne!(a, b);
+    }
+
+    /// A curve's digest is worked out once and kept with it ([`DigestMemo`]), and every write
+    /// drops it: a written curve gets the digest of its new content (the digest a fresh curve
+    /// of that content gets), while a clone taken before the write keeps the old one, as it
+    /// keeps the old storage. Each writing method drops it, not only the storage's.
+    #[test]
+    fn a_written_curve_is_digested_anew_and_its_clone_keeps_its_digest() {
+        use crate::geom::content::content_id;
+        let fresh = |c: &Curve| {
+            content_id(&Curve::new(c.cpts().to_vec(), c.degree(), c.knots().to_vec()).unwrap())
+        };
+        let a = arc();
+        let before = content_id(&a).unwrap();
+        assert_eq!(content_id(&a), Some(before), "the kept digest");
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{:?}", arc()),
+            "the memo shows in Debug"
+        );
+        assert_eq!(a, arc(), "the memo counts in equality");
+        let mut b = a.clone();
+        assert_eq!(content_id(&b), Some(before));
+        b.cpts_mut()[1].z = 0.5;
+        assert_ne!(
+            content_id(&b),
+            Some(before),
+            "a written curve kept its old digest"
+        );
+        assert_eq!(content_id(&b), fresh(&b));
+        assert_eq!(content_id(&a), Some(before), "the clone lost its digest");
+        let mut c = a.clone();
+        c.knots_mut()[3] = 0.9;
+        assert_ne!(content_id(&c), Some(before));
+        assert_eq!(content_id(&c), fresh(&c));
+        let mut d = a.clone();
+        d.reparam_to_interval(Interval::new(0.0, 2.0)).unwrap();
+        assert_ne!(content_id(&d), Some(before));
+        assert_eq!(content_id(&d), fresh(&d));
+        let mut e = a.clone();
+        e.rat_to_non_rat();
+        assert_ne!(content_id(&e), Some(before));
+        assert_eq!(content_id(&e), fresh(&e));
+        assert_eq!(
+            content_id(&arc()),
+            Some(before),
+            "equal content, equal digest"
+        );
     }
 
     fn line2() -> Curve {
@@ -1709,7 +1832,7 @@ mod tests {
                 "nurbs::crv_basic::Curve::counts_are_valid: degree {p} is above the largest degree, {MAX_DEGREE}"
             )
         );
-        assert_eq!(e.kind(), ErrorKind::Failed);
+        assert_eq!(e.kind(), ErrorKind::InvalidInput);
         assert_eq!(e.sm_status(), Some(crate::error::SM_ERR));
 
         // a rational curve with a weight outside [WEIGHT_MIN, WEIGHT_MAX]

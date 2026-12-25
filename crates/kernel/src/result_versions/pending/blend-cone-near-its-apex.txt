@@ -1,1 +1,0 @@
-blend: a cone that ends near its apex takes its x-axis and angles from its far end circle where the near one's rounding would carry past the check's tolerance, so blends on it start from the same exact cone wherever it sits (#33133)

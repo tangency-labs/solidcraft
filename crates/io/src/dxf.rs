@@ -48,7 +48,7 @@ impl ParsedDxf {
 fn parse_pairs(text: &str) -> ParsedDxf {
     let mut out = Vec::new();
     let mut malformed_groups = false;
-    let mut lines = text.lines();
+    let mut lines = crate::text_lines(text);
     while let Some(c) = lines.next() {
         let Some(v) = lines.next() else {
             malformed_groups = true;
@@ -1474,6 +1474,35 @@ pub fn read_dxf(text: &str) -> Result<Vec<Geom2>> {
     read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?.sketch_geometry()
 }
 
+/// [`read_dxf`], and the entities it left out: their DXF type names (`HATCH`, `SOLID`,
+/// `DIMENSION`, ...) with how many of each, sorted by name. Entities in paper space, and ones whose
+/// fields the reader needs and lacks, are left out too. Only those at the top of the drawing are
+/// counted, not those inside a block.
+pub fn read_dxf_counting(text: &str) -> Result<(Vec<Geom2>, Vec<(String, usize)>)> {
+    let file = read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?;
+    Ok((file.sketch_geometry()?, left_out(&file)))
+}
+
+/// [`read_dxf_counting`], with a SPLINE past the sketch's point cap thinned to the cap instead of
+/// split (how Insert DXF read it before #10875): what a drawing falls back to when its split
+/// splines would not fit the sketch's size limit.
+pub fn read_dxf_thinned(text: &str) -> Result<(Vec<Geom2>, Vec<(String, usize)>)> {
+    let file = read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?;
+    Ok((file.sketch_geometry_thinned()?, left_out(&file)))
+}
+
+/// The entities at the top of `file` that a sketch does not take, by DXF type name, with how many
+/// of each.
+fn left_out(file: &DxfFile<DxfShape>) -> Vec<(String, usize)> {
+    let mut left_out: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for entity in file.entities() {
+        if let DxfShape::SourceOmitted { kind } = entity.geometry() {
+            *left_out.entry(kind.clone()).or_insert(0) += 1;
+        }
+    }
+    left_out.into_iter().collect()
+}
+
 /// The DXF file's bytes as text for [`read_dxf`] and [`read_dxf_file`]: a binary DXF read into
 /// its ASCII groups, any other file as text.
 pub use binary::dxf_text_from_bytes;
@@ -2722,6 +2751,8 @@ mod tests {
             texts("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d"),
             vec!["Hello x/y\n50\u{b0}".to_string(), "{\\fArial|b1;Hello} \\Sx^y;\n50%%d".to_string()]
         );
+        assert_eq!(texts(r"%%c6 %%C8 \U+2300 Ø ∅"), ["⌀6 ⌀8 ⌀ Ø ∅", "⌀6 ⌀8 ⌀ Ø ∅"]);
+        assert_eq!(texts(r"%%%c %%d\P%%c6")[1], "%%%c %%d\n⌀6");
         // A code the decoder does not take is left as it was read before.
         assert_eq!(texts("\\Hbad\\Pnext")[0], "\\Hbad\nnext");
         // The layered reader reads the same text.
@@ -3590,7 +3621,7 @@ mod tests {
                 at: Vec2::new(2., 3.),
                 height: 1.,
                 angle_deg: 0.,
-                text: "  ° ± ∅ 中  ".into(),
+                text: "  ° ± ⌀ 中  ".into(),
                 horizontal: crate::DxfTextHorizontalAlignment::Left,
                 vertical: crate::DxfTextVerticalAlignment::Baseline,
             }
@@ -4662,5 +4693,26 @@ mod tests {
             assert!(read_dxf_file(&text).is_err(), "{text}");
             assert_eq!(read_dxf(&text).unwrap(), expected);
         }
+    }
+
+    /// An old Mac program ends each line with a carriage return alone.
+    #[test]
+    fn lines_that_end_in_a_carriage_return_alone_read_like_line_feeds() {
+        let lf =
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n10\n1\n20\n2\n40\n2\n0\nENDSEC\n0\nEOF\n";
+        let circle = vec![Geom2::Circle(Vec2::new(25.4, 50.8), 50.8)];
+        assert_eq!(read_dxf(lf).unwrap(), circle);
+        let mac = lf.replace('\n', "\r");
+        assert_eq!(read_dxf(&mac).unwrap(), circle);
+        // Some tools add a line feed at the end of a file they copy.
+        assert_eq!(read_dxf(&format!("{mac}\n")).unwrap(), circle);
+        assert_eq!(read_dxf(&lf.replace('\n', "\r\n")).unwrap(), circle);
+        // In a classic Mac file, a later CR and LF is one line end, and an empty value before one
+        // is still a value.
+        let mixed = pairs("0\rTEXT\r\n1\r\r\n0\rEOF\r");
+        assert_eq!(mixed, [(0, "TEXT".into()), (1, "".into()), (0, "EOF".into())]);
+        // In a file with line feeds, a carriage return inside a value is part of the value.
+        let stray = pairs("0\nTEXT\n1\na\rb\n0\nEOF\n");
+        assert_eq!(stray, [(0, "TEXT".into()), (1, "a\rb".into()), (0, "EOF".into())]);
     }
 }

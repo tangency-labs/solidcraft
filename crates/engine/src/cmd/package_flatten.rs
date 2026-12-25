@@ -241,10 +241,12 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.collision_shapes.retain(|b, _| keep(b));
     flat.edgeless_bodies.retain(keep);
     flat.triangle_edge_bodies.retain(keep);
+    flat.massless_bodies.retain(keep);
     flat.appearances.bodies.retain(|b, _| keep(b));
     flat.appearances.faces.retain(|f| keep(&f.body));
     let v = &mut flat.visibility;
     v.hidden_sketches.clear();
+    v.hidden_sketch_copies.clear();
     v.shown_sketches.clear();
     v.hidden_profiles.clear();
     v.shown_dimensions.clear();
@@ -262,7 +264,12 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     if !doc.welds.is_empty() {
         left_out.push(format!("{} weld symbols", doc.welds.len()));
         flat.welds.clear();
+        flat.weld_sequence.clear();
     }
+    if !doc.design_notes.entries.is_empty() {
+        left_out.push("the Assistant's saved notes: they are about the history".into());
+    }
+    flat.design_notes = Default::default();
     if !doc.plugin_data.is_empty() {
         let plugins: BTreeSet<&str> = doc.plugin_data.keys().filter_map(|k| k.split('/').next()).collect();
         left_out.push(format!("plugin data ({})", plugins.into_iter().collect::<Vec<_>>().join(", ")));

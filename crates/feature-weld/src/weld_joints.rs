@@ -53,6 +53,112 @@ use crate::weld_tab_slot::tab_in_slot;
 /// opening (D1.1:2025 7.21.1; 2000: 5.22.1), the widest gap the weld tolerances build.
 pub const DEFAULT_REACH_MM: f64 = 5.0;
 
+/// The widest gap a weld may bridge between its parts, and the standard that allows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GapLimit {
+    /// The gap, mm.
+    pub mm: f64,
+    /// Where it comes from: standard, edition, table or clause, and row.
+    pub source: &'static str,
+}
+
+/// The widest gap (root opening) the welding standards allow for the weld `settings` describe,
+/// between parts the thinner of which is `thickness` mm thick where known: the larger of ISO 9692
+/// (-1:2004, -2:2023 FDIS) and AWS D1.1:2000, whatever the process (Alexander, 14 Dec 2026). A
+/// fillet's or a tack's comes from its own standard at level D ([`crate::weld_tolerance`]), as
+/// its builder refuses past it. `None` for a weld with no gap between parts: spot and seam (their
+/// own fit-up notices), stud, surfacing.
+// shortcut: thickness picks rows only where the gap changes with it (square); the other rows'
+// thickness ranges are not checked, so a 2 mm V plate takes the V row
+pub fn max_gap(settings: &WeldSettings, thickness: Option<f64>) -> Option<GapLimit> {
+    use crate::weld::{BACKING_ROOTS, FLARE_GROOVES};
+    use crate::weld_tolerance::{Band, Deviation, Joint, Level, Sizes};
+    let limit = |mm: f64, source: &'static str| Some(GapLimit { mm, source });
+    match settings.weld_type.as_str() {
+        // ISO 5817 / ISO 10042 row 3.2 at level D for the weld's throat, or AWS D1.1's 5 mm. ISO
+        // 9692-1:2004 Tables 3 and 4 recommend 2 mm at most
+        "fillet" => {
+            let a = settings.size.get("a").copied().or(settings.size.get("z").map(|z| z / std::f64::consts::SQRT_2));
+            let sizes = Sizes { t: thickness.unwrap_or(f64::INFINITY), a, ..Sizes::default() };
+            match settings.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::D) {
+                Some(Band { refused_past: Some(mm), source, .. }) if a.is_some() => limit(mm, source),
+                _ => limit(DEFAULT_REACH_MM, "AWS D1.1:2000 5.22.1, fillet weld assembly"),
+            }
+        }
+        // a tack has no throat to read ISO 5817 row 3.2 at: AWS's
+        "tack" => limit(DEFAULT_REACH_MM, "AWS D1.1:2000 5.22.1, fillet weld assembly"),
+        // ISO 9692-1:2004 Table 1 ref. 1.1 (raised edges) gives no gap: Alexander's 8 mm
+        "edge" => limit(8.0, "no standard gives an edge weld's gap: Alexander, 14 Dec 2026"),
+        "plug" => limit(2.0, "AWS D1.1:2000 5.22.1.1, faying surfaces of plug and slot welds"),
+        // R = 0 as detailed, +3 as fit-up (SMAW, GMAW, FCAW; SAW +2)
+        "butt" if settings.groove == "flare_bevel" => limit(3.0, "AWS D1.1:2000 Figure 3.3, BTC-P10, root opening as fit-up"),
+        // no flare-V joint in D1.1:2000: the flare bevel's, Alexander, 14 Dec 2026
+        "butt" if FLARE_GROOVES.contains(&settings.groove.as_str()) => {
+            limit(3.0, "AWS D1.1:2000 Figure 3.3, BTC-P10 (flare bevel; no flare-V joint given), root opening as fit-up")
+        }
+        "butt" => {
+            let groove = butt_gap(settings.groove.as_str(), settings.both_sides, BACKING_ROOTS.contains(&settings.root.as_str()), thickness);
+            // a partial penetration groove: AWS's root opening where it is wider
+            if settings.penetration == "partial" && groove.mm < 5.0 {
+                return limit(5.0, "AWS D1.1:2000 5.22.2, partial joint penetration groove weld assembly");
+            }
+            Some(groove)
+        }
+        _ => None,
+    }
+}
+
+/// The widest root gap for a full penetration groove `groove` (an X or a K is welded from both
+/// sides), on a backing strip or spacer (`backing`), between plates the thinner of which is
+/// `thickness`: the larger of ISO 9692-1:2004 Tables 1 and 2 (ISO/FDIS 9692-2:2023 Table 1 where
+/// wider) and AWS D1.1:2000 Figure 3.4, read as its largest root opening R plus its as-fit-up
+/// tolerance (3.13.1). AWS prequalifies no open root welded from one side only, so there ISO's.
+fn butt_gap(groove: &str, both_sides: bool, backing: bool, thickness: Option<f64>) -> GapLimit {
+    let g = |mm: f64, source: &'static str| GapLimit { mm, source };
+    let upto = |t: f64| thickness.is_none_or(|th| th <= t);
+    if backing {
+        match groove {
+            "v" => return g(22.0, "AWS D1.1:2000 Figure 3.4, B-U2-S (R = 16, as fit-up +6)"),
+            "x" => return g(22.0, "AWS D1.1:2000 Figure 3.4, B-U3a-S on a spacer (R = 16, as fit-up +6)"),
+            "bevel" | "hy" => return g(16.0, "AWS D1.1:2000 Figure 3.4, B-U4a(-S) (R = 10, as fit-up +6)"),
+            "k" => return g(16.0, "AWS D1.1:2000 Figure 3.4, TC-U5a on a spacer (R = 10, as fit-up +6)"),
+            "square" if upto(10.0) => return g(thickness.map_or(16.0, |t| t + 6.0), "AWS D1.1:2000 Figure 3.4, B-L1a(-GF) (R = t, as fit-up +6)"),
+            _ => {}
+        }
+    }
+    if both_sides || matches!(groove, "x" | "k" | "uu" | "jj") {
+        return match groove {
+            "square" if upto(10.0) => g(5.0, "AWS D1.1:2000 Figure 3.4, B-L1b-GF (R = 0 to 3, as fit-up +2)"),
+            "square" if upto(16.0) => g(2.0, "AWS D1.1:2000 Figure 3.4, B-L1a-S (R = 0, as fit-up +2)"),
+            "square" => g(0.0, "ISO 9692-1:2004, Table 2, ref. 2.1; AWS D1.1:2000 Figure 3.4 (none over 16 mm thick)"),
+            "v" | "y" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U2(-GF) (R = 0 to 3, as fit-up +2)"),
+            "u" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U6 (R = 0 to 3, as fit-up +2)"),
+            "j" => g(6.0, "AWS D1.1:2000 Figure 3.4, B-U8-S (R = 0, as fit-up +6)"),
+            "x" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U3b (R = 0 to 3, as fit-up +2)"),
+            "k" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U5a (R = 0 to 3, as fit-up +2)"),
+            "uu" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U7 (R = 0 to 3, as fit-up +2)"),
+            "jj" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U9 (R = 0 to 3, as fit-up +2)"),
+            // bevel, half-Y
+            _ => g(6.0, "AWS D1.1:2000 Figure 3.4, B-U4b-S (R = 0, as fit-up +6)"),
+        };
+    }
+    match groove {
+        "square" => match thickness {
+            Some(t) if t <= 3.0 => g(t, "ISO 9692-1:2004, Table 1, ref. 1.2.1 (b ≈ t)"),
+            Some(t) if t <= 8.0 => g(8.0, "ISO 9692-1:2004, Table 1, ref. 1.2.2"),
+            Some(t) if backing && t <= 12.0 => g((t / 2.0).min(5.0), "ISO/FDIS 9692-2:2023, Table 1, ref. 1.1 (b ≤ t/2, at most 5)"),
+            Some(_) => g(1.0, "ISO 9692-1:2004, Table 1, ref. 1.2.2 (over 8 mm thick)"),
+            None => g(8.0, "ISO 9692-1:2004, Table 1, ref. 1.2.2"),
+        },
+        "v" => g(4.0, "ISO 9692-1:2004, Table 1, ref. 1.3"),
+        "y" => g(4.0, "ISO 9692-1:2004, Table 1, ref. 1.5"),
+        "u" => g(4.0, "ISO 9692-1:2004, Table 1, ref. 1.8"),
+        "j" => g(4.0, "ISO 9692-1:2004, Table 1, ref. 1.11"),
+        // bevel, half-Y
+        _ => g(4.0, "ISO 9692-1:2004, Table 1, ref. 1.9"),
+    }
+}
+
 /// What a found joint is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JointKind {
@@ -128,6 +234,14 @@ pub enum NotApplied {
     SameSlot,
     /// The joint's run goes round a bend: welds are made along straight runs only so far.
     RoundABend,
+    /// A fillet's joint shorter than the fillet's leg: a sliver of a run (a tube's rounded corner
+    /// beside a mitre, a 0.4 mm end of a cut run), where the bead would be a lump no longer than
+    /// it is wide, and whose faces are too narrow for the leg.
+    ShorterThanALeg,
+    /// An inside corner whose weld space is already inside one of the parts: an edge buried in
+    /// the other part, like a mitred tube wall's end lying against the next tube's wall in its
+    /// own plane (Test_Frame), where no bead can be laid.
+    InsideAPart,
 }
 
 /// The welds the current settings make on the picked joints (T265: weld all found joints).
@@ -179,6 +293,21 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             out.not_applied.push((i, NotApplied::RoundABend));
             continue;
         }
+        let [a, b] = picked.joint.path;
+        let run = [0, 1, 2].map(|k| b[k] - a[k]);
+        // shortcut: the leg at a right angle (a·√2 from a throat); an acute corner's leg is
+        // shorter, so a run a little longer than its own leg there is skipped too. Upgrade with the
+        // corner's angle if such joints are wanted
+        let leg = template.size.get("z").copied().or_else(|| template.size.get("a").map(|a| a * std::f64::consts::SQRT_2));
+        if template.weld_type == "fillet" && leg.is_some_and(|leg| dot(run, run).sqrt() < leg) {
+            out.not_applied.push((i, NotApplied::ShorterThanALeg));
+            continue;
+        }
+        let middle = [0, 1, 2].map(|k| 0.5 * (a[k] + b[k]));
+        if picked.joint.kind == JointKind::InsideCorner && in_a_part(picked, parts, middle, leg) {
+            out.not_applied.push((i, NotApplied::InsideAPart));
+            continue;
+        }
         let mut faces = picked.joint.faces;
         faces.sort_by_key(|f| f.part);
         let named = picked.parts.map(|at| parts.get(at).zip(names.get(at)));
@@ -191,7 +320,10 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             .iter()
             .map(|face| {
                 let (part, name) = if face.part == 0 { first } else { second };
-                let point = point_beside(part, face.face, &picked.joint, tol)?;
+                let beside = point_beside(part, face.face, &picked.joint, tol)?;
+                // set off the corner's line into its own face, where that stays on the face
+                let inset = into_face(part, face.face, beside, &picked.joint);
+                let point = part.point_lies_on_face(face.face, Vec3::from(inset), tol).ok().flatten().map_or(beside, Into::into);
                 Some(WeldPick {
                     point: None,
                     edge: None,
@@ -273,9 +405,16 @@ pub fn joint_of(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Resul
         return Ok(None);
     };
     if let Some(stretch) = settings.stretch {
-        (joint.path, joint.gap) = run::cut(joint.path, joint.gap, stretch);
+        joint = cut(&joint, stretch);
     }
     Ok(Some(joint))
+}
+
+/// `joint` cut to the stretch `[s, e]` of its path (fractions from its first end), the gap at the
+/// cut ends read along the run's.
+pub fn cut(joint: &FoundJoint, stretch: [f64; 2]) -> FoundJoint {
+    let (path, gap) = run::cut(joint.path, joint.gap, stretch);
+    FoundJoint { path, gap, ..joint.clone() }
 }
 
 /// A point of face `face` of `part` across from the middle of `joint`'s run, inside the face's
@@ -293,6 +432,55 @@ fn point_beside(part: &Body, face: usize, joint: &FoundJoint, tol: f64) -> Optio
     })
 }
 
+/// How far into its own face an inside corner's pick is set off the corner's line (mm): clear of
+/// the other part's faces at the weld builder's reach (0.05 mm), within the narrowest face a leg
+/// lands on.
+const PICK_INSET: f64 = 0.5;
+
+/// `p`, a point on the line of inside corner `joint` lying on planar face `face` of `part`, moved
+/// [`PICK_INSET`] into that face, across the line toward the corner's air. On the line a point lies
+/// on both parts, and the weld builder finds each pick's part from its point alone: both picks on
+/// one part named that part's own outside edge (Test_Frame's tube ends sitting flat on a tube).
+/// `p` itself for a flush joint or a face that is not planar.
+fn into_face(part: &Body, face: usize, p: [f64; 3], joint: &FoundJoint) -> [f64; 3] {
+    let Some(plane) = part.planar_face(face).filter(|_| joint.kind == JointKind::InsideCorner) else {
+        return p;
+    };
+    let unit = |v: [f64; 3]| {
+        let l = dot(v, v).sqrt();
+        (l.is_finite() && l > 1e-9).then(|| v.map(|c| c / l))
+    };
+    let (x, y): ([f64; 3], [f64; 3]) = (plane.x.into(), plane.y.into());
+    let [a, b] = joint.path;
+    let (Some(n), Some(e)) =
+        (unit([x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]), unit([0, 1, 2].map(|k| b[k] - a[k])))
+    else {
+        return p;
+    };
+    // the air in the face's plane, square to the line: from the line into the face
+    let (along_n, along_e) = (dot(joint.air, n), dot(joint.air, e));
+    let Some(d) = unit([0, 1, 2].map(|k| joint.air[k] - along_n * n[k] - along_e * e[k])) else {
+        return p;
+    };
+    [0, 1, 2].map(|k| p[k] + PICK_INSET * d[k])
+}
+
+/// Whether the middle of the bead `picked`'s corner would hold lies inside either part: a
+/// right-angled fillet's centroid, `leg`·√2/3 from the corner's line along its air. A small
+/// overlap (a plate modelled 0.3 mm into its base) leaves that point in the open; an edge buried
+/// a wall deep does not. A point the kernel cannot classify counts as open: the build decides.
+fn in_a_part(picked: &PickedJoint, parts: &[&Body], middle: [f64; 3], leg: Option<f64>) -> bool {
+    // shortcut: a weld with no leg (a tack) looks 1 mm in; use the tack's own size if tacks on
+    // buried edges between 1 mm and a wall deep turn up
+    let depth = leg.map_or(1.0, |leg| leg * std::f64::consts::SQRT_2 / 3.0);
+    let at = [0, 1, 2].map(|k| middle[k] + depth * picked.joint.air[k]);
+    picked.parts.iter().filter_map(|&p| parts.get(p)).any(|part| matches!(part.classify_point(at.into()), Ok(solidcraft_kernel::PointClass::Inside)))
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 /// The joints between `parts[0]` and `parts[1]`, as placed, no farther apart than `reach` mm.
 /// Inside corners first (part 0's edges, then part 1's), then flush joints, then flush joints
 /// round a bend (with their [`FoundJoint::arc`]). A corner found along an edge of each part (two
@@ -303,6 +491,7 @@ fn point_beside(part: &Body, face: usize, joint: &FoundJoint, tol: f64) -> Optio
 /// # Errors
 /// The kernel's failure reading a face or an edge.
 pub fn find_joints(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
+    let _span = solidcraft_profile::span("weld", "find_joints");
     let mut found = Vec::new();
     if !(reach.is_finite() && reach >= 0.0) || parts.iter().any(|p| p.is_mesh()) {
         return Ok(found);

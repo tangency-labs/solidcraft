@@ -67,6 +67,12 @@ pub struct RailLoft {
     pub max_wires: usize,
     /// Whether the loft is capped into a solid (the sections closed).
     pub cap: bool,
+    /// Whether stations warped along three or more rails lean, as in lofts made before that was
+    /// mended ([`RailLoftOptions::leaning_warp`]).
+    pub leaning_warp: bool,
+    /// Whether the sections and stations are spaced as before tangency-labs/solidcraft#33625
+    /// ([`super::LoftOptions::homogeneous_spacing`]).
+    pub homogeneous_spacing: bool,
 }
 
 impl RailLoft {
@@ -79,6 +85,8 @@ impl RailLoft {
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
             cap: true,
+            leaning_warp: false,
+            homogeneous_spacing: false,
         }
     }
 
@@ -145,6 +153,8 @@ pub fn loft_rails(sections: &[RailSection], rails: &[Curve], how: &RailLoft) -> 
             cap: how.cap,
             tolerance: how.tolerance,
             max_wires: how.max_wires,
+            leaning_warp: how.leaning_warp,
+            homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -215,6 +225,8 @@ pub fn loft_rails_space(
             cap: how.cap,
             tolerance: how.tolerance,
             max_wires: how.max_wires,
+            leaning_warp: how.leaning_warp,
+            homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails_space(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -250,7 +262,8 @@ pub fn refine_for_rails(
 /// them, as the kernel's railed loft warps its own stations
 /// ([`solidcore::sweep::loft_rails::warp_rail_station`]): `pairs` holds each guided point, at
 /// wire parameter `gs` (a curve's index plus the fraction of its parameter range), with its
-/// rail's point; `normal` is the station's plane's normal and `size` the loft's size.
+/// rail's point; `normal` is the station's plane's normal, `size` the loft's size and `leaning`
+/// [`RailLoft::leaning_warp`].
 ///
 /// # Errors
 /// [`Error::Refused`] in the kernel's words: counts that disagree, a value not finite, rails
@@ -261,10 +274,11 @@ pub fn warp_rail_station(
     pairs: &[([f64; 3], [f64; 3])],
     normal: [f64; 3],
     size: f64,
+    leaning: bool,
 ) -> Result<Vec<super::LoftCurve>> {
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
     let pairs: Vec<(Vec3, Vec3)> = pairs.iter().map(|(p, q)| (v(*p), v(*q))).collect();
-    solidcore::sweep::loft_rails::warp_rail_station(station, gs, &pairs, v(normal), size)
+    solidcore::sweep::loft_rails::warp_rail_station(station, gs, &pairs, v(normal), size, leaning)
         .map_err(refused)
 }
 
@@ -350,6 +364,37 @@ pub fn move_rail_station(
         &planes,
     )
     .map_err(refused)
+}
+
+/// The unit normal along which a railed loft's span advances from one section's plane to the
+/// next's, each a point and unit normal of the plane
+/// ([`solidcore::sweep::loft_rails::span_normal`]): `None` where the planes are not parallel or
+/// are one plane within `tol`.
+#[must_use]
+pub fn loft_span_normal(
+    from: ([f64; 3], [f64; 3]),
+    to: ([f64; 3], [f64; 3]),
+    tol: f64,
+) -> Option<[f64; 3]> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let plane = |(p, n): ([f64; 3], [f64; 3])| (v(p), v(n));
+    solidcore::sweep::loft_rails::span_normal(plane(from), plane(to), tol).map(|n| [n.x, n.y, n.z])
+}
+
+pub use solidcore::sweep::loft_rails::Fold as LoftFold;
+
+/// Whether a span's sections and stations (`rows`, in order) go back along `normal` anywhere by
+/// more than `tol`, as far as it is proven ([`solidcore::sweep::loft_rails::folds_back`]).
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words for a curve not valid.
+pub fn loft_stations_fold_back(
+    rows: &[Vec<super::LoftCurve>],
+    normal: [f64; 3],
+    tol: f64,
+) -> Result<LoftFold> {
+    let normal = Vec3::new(normal[0], normal[1], normal[2]);
+    solidcore::sweep::loft_rails::folds_back(rows, normal, tol).map_err(refused)
 }
 
 /// A guide rail through `points` in order: solidcore's [`polyline`] (a degree-1 curve through

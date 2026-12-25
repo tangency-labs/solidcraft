@@ -43,7 +43,8 @@ fn a_drawing_profile_is_set_and_inspected_as_an_independent_copy() {
     own["length_decimals"] = json!(4);
     let own_reply = run(&mut s, "drawing.set", json!({"profile":own}));
     assert_eq!(own_reply["profile"], own);
-    assert_eq!(own_reply["profile_differs_from_library"], json!({"saved_version":7,"library_version":1}));
+    // The built-in ASME profile is at version 2 since it gives the border's zones.
+    assert_eq!(own_reply["profile_differs_from_library"], json!({"saved_version":7,"library_version":2}));
     run(&mut s, "drawing.open", json!({"drawing":second_id}));
     assert_eq!(run(&mut s, "drawing.inspect", json!({}))["profile"], second["profile"]);
     assert_eq!(s.evaluations, evaluations);

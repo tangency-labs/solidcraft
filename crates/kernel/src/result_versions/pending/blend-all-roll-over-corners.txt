@@ -1,1 +1,0 @@
-blend: check every corner before splitting a roll-over into convex and concave passes, refusing unclassified corners and notches without a smooth end arc

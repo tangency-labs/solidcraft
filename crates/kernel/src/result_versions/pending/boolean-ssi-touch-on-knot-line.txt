@@ -1,0 +1,1 @@
+boolean: a trace that touches a surface's side at a C0 knot line runs to its end, and stops there once (#36906)

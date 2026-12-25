@@ -2,8 +2,7 @@
 //! surface-kind, curvature-comb and split-face modules, unchanged.
 
 use solidcore_record::Vec3;
-use solidcraft_geom::Mesh;
-use solidcraft_kernel_api::picks::{CylinderFace, EdgeCircle, FacePicks, PieceSides};
+use solidcraft_kernel_api::picks::{CylinderFace, EdgeBeside, EdgeCircle, FacePicks, PieceSides};
 
 use super::Solidcore;
 use crate::Result;
@@ -26,8 +25,8 @@ impl FacePicks for Solidcore {
         crate::topo::cylinder_face_at(body, p)
     }
 
-    fn cylinder_face(&self, body: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace> {
-        crate::topo::cylinder_face(body, mesh, face)
+    fn cylinder_face(&self, body: &Body, face: usize) -> Option<CylinderFace> {
+        crate::topo::cylinder_face(body, face)
     }
 
     fn exact_cylinder_face(&self, body: &Body, face: usize) -> Option<CylinderFace> {
@@ -36,6 +35,10 @@ impl FacePicks for Solidcore {
 
     fn cone_face(&self, body: &Body, face: usize) -> Option<(CylinderFace, f64)> {
         crate::topo::cone_face(body, face)
+    }
+
+    fn end_opening(&self, body: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) -> Option<solidcraft_kernel_api::EndOpening> {
+        crate::topo::end_opening(body, centre, axis, radius, bore)
     }
 
     fn cylinder_end_at(&self, body: &Body, p: Vec3) -> Option<CylinderFace> {
@@ -56,6 +59,10 @@ impl FacePicks for Solidcore {
 
     fn edge_distance(&self, body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> {
         crate::curvature_comb::edge_distance(body, edge, at)
+    }
+
+    fn edge_beside(&self, body: &Body, edge: usize, at: Vec3) -> Result<Option<EdgeBeside>> {
+        crate::curvature_comb::edge_beside(body, edge, at)
     }
 
     fn edge_middle(&self, body: &Body, edge: usize) -> Result<Option<Vec3>> {

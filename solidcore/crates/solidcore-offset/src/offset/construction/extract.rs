@@ -234,6 +234,21 @@ pub(super) fn extract_material(
     arrangement: &Arrangement,
     labelled: &LabelledArrangement,
 ) -> Result<Brep> {
+    extract_material_mapped(k, arrangement, labelled).map(|(brep, _)| brep)
+}
+
+/// [`extract_material`] with the map from the copy's entities back to the complex's: the
+/// joined sheet offset's `extract_sheet` (tangency-labs/solidcraft#32027) reads its pieces
+/// through it.
+///
+/// # Errors
+///
+/// As [`extract_material`].
+pub(super) fn extract_material_mapped(
+    k: &mut Kernel,
+    arrangement: &Arrangement,
+    labelled: &LabelledArrangement,
+) -> Result<(Brep, CopyBrepMap<EntityRef>)> {
     k.check_cancelled(OP)?;
 
     let mut material_orig_regions = BTreeSet::new();
@@ -284,7 +299,7 @@ pub(super) fn extract_material(
     }
 
     bp5::make_manifold(k, &mut brep, Some(&material_copy_regions), false)?;
-    Ok(brep)
+    Ok((brep, copy_map))
 }
 
 /// Resets the unbounded infinite region and assigns alternating void flags for sealed voids.

@@ -233,8 +233,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "only PLY, PCD, E57, XYZ, PTS and ASC files (.ply, .pcd, .e57, .xyz, .pts, .asc) can be inserted as point clouds"));
     }
     // An E57 file is always in metres; the others say nothing, so millimetres unless told.
-    let default_units = if path.to_ascii_lowercase().ends_with(".e57") { ("m", 1000.0) } else { ("mm", 1.0) };
-    let (units, scale) = units_of(p, cmd)?.unwrap_or(default_units);
+    let (units, scale) = units_of(p, cmd)?.unwrap_or(solidcraft_io::formats::default_unit(path));
     let max_points = match p.get("max_points") {
         None | Some(Value::Null) => solidcraft_io::DEFAULT_MAX_POINTS,
         Some(v) => v

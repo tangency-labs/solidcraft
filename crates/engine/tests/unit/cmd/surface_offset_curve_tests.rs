@@ -101,6 +101,82 @@ fn offset_curve_on_a_plate_from_an_edge_and_from_a_sketch_line() {
     assert!(wire_points(&s, &r, 4)[0].iter().all(|q| (q.x - 15.0).abs() < 1e-9));
 }
 
+/// The curves drawn in a 3D sketch (#37155), each offset along the plate they lie on: a 3D Line,
+/// a 3D Arc to either side, and 3D Splines through fit points. The spline leaves an end straight
+/// towards the next fit point, and with three points placed evenly it is level at the middle one,
+/// so its offset's points there are known.
+#[test]
+fn offset_curve_on_a_plate_from_the_curves_of_a_3d_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Rect", "body_name": "Plate"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Drawn"}));
+    let mut draw = |id: &str, p: Value| run(&mut s, id, p)["curves"][0].as_str().unwrap().to_string();
+    let line = draw("sketch.line3d", json!({"points": [[20, 4, 0], [20, 26, 0]]}));
+    let above = draw("sketch.line3d", json!({"points": [[20, 4, 2], [20, 26, 2]]}));
+    let arc = draw("sketch.arc3d", json!({"start": [30, 15, 0], "through": [20, 25, 0], "end": [10, 15, 0]}));
+    let even = draw("sketch.spline3d", json!({"points": [[10, 10, 0], [20, 14, 0], [30, 10, 0]]}));
+    let uneven = draw("sketch.spline3d", json!({"points": [[4, 10, 0], [13, 12, 0], [29, 9, 0], [36, 20, 0]]}));
+    let point = run(&mut s, "sketch.point3d", json!({"point": [5, 25, 0]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let drawn = s.doc.features.iter().find(|f| f.name == "Drawn").unwrap().id;
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Offsets"}));
+    let call = |curve: &str, face: [f64; 3], d: f64, tol: f64| json!({"face": face, "body": "Plate", "from": {"sketch": "Drawn", "curve": curve}, "distance": d, "tolerance": tol});
+
+    // The line x = 20, 5 towards x = 30: x = 25, as long as the line (22).
+    let r = run(&mut s, "surface.offset_curve", call(&line, [30.0, 15.0, 0.0], 5.0, 0.01));
+    assert_eq!(r["clipped"], false, "{r}");
+    let p = wire_points(&s, &r, 4).concat();
+    assert!(p.iter().all(|q| (q.x - 25.0).abs() < 1e-9 && q.z.abs() < 1e-9), "{p:?}");
+    assert!((length(&p) - 22.0).abs() < 1e-9);
+
+    // The half circle of radius 10 about (20, 15), 4 outwards and 4 inwards: radius 14 and 6.
+    let centre = Vec3::new(20.0, 15.0, 0.0);
+    for (face, radius) in [([20.0, 29.0, 0.0], 14.0), ([20.0, 18.0, 0.0], 6.0)] {
+        let r = run(&mut s, "surface.offset_curve", call(&arc, face, 4.0, 1e-4));
+        let p = wire_points(&s, &r, 400).concat();
+        assert!(p.iter().all(|q| (q.dist(centre) - radius).abs() < 5e-4 && q.y > 15.0 - 5e-4 && q.z.abs() < 1e-9), "{p:?}");
+        assert!((length(&p) - std::f64::consts::PI * radius).abs() < 1e-3, "{}", length(&p));
+    }
+
+    // Left of the direction (a, b) lies (-b, a) / |(a, b)|. The even spline leaves (10, 10) along
+    // (10, 4), is level at (20, 14) and arrives at (30, 10) along (10, -4); the uneven one leaves
+    // (4, 10) along (9, 2) and arrives at (36, 20) along (7, 11).
+    let left = |[x, y]: [f64; 2], [a, b]: [f64; 2], d: f64| {
+        let l = (a * a + b * b).sqrt();
+        Vec3::new(x - d * b / l, y + d * a / l, 0.0)
+    };
+    let cases = [
+        (&even, 5.0, vec![left([10.0, 10.0], [10.0, 4.0], 5.0), Vec3::new(20.0, 19.0, 0.0), left([30.0, 10.0], [10.0, -4.0], 5.0)]),
+        (&uneven, 3.0, vec![left([4.0, 10.0], [9.0, 2.0], 3.0), left([36.0, 20.0], [7.0, 11.0], 3.0)]),
+    ];
+    for (curve, d, through) in cases {
+        let r = run(&mut s, "surface.offset_curve", call(curve, [20.0, 28.0, 0.0], d, 0.01));
+        assert!(r["deviation"].as_f64().unwrap() <= 0.01, "{r}");
+        let p = wire_points(&s, &r, 400).concat();
+        let st = s.model.state();
+        let sk = &st.sketch(drawn).unwrap().sketch;
+        let source = &sk.wires[sk.wire_index(curve).unwrap()].pts;
+        let nearest = |q: Vec3, of: &[Vec3]| of.iter().map(|o| o.dist(q)).fold(f64::INFINITY, f64::min);
+        // At the distance from the source all along: 0.01 from the fit, and up to 0.03 from
+        // measuring to the source's samples (at most 0.8 apart), not to the curve between them.
+        assert!(p.iter().all(|q| (nearest(*q, source) - d).abs() < 0.05 && q.z.abs() < 1e-9), "{p:?}");
+        // The ends are the offset's own; the middle is within the fit and half a step (0.07).
+        for (k, q) in through.iter().enumerate() {
+            let within = if k == 0 || k + 1 == through.len() { 1e-6 } else { 0.07 };
+            assert!(nearest(*q, &p) < within, "{q:?} is not on the offset");
+        }
+    }
+
+    // A 3D point has no curve to offset, and a 3D Line 2 above the plate is not on it.
+    let e = s.execute("surface.offset_curve", &call(&point, [30.0, 15.0, 0.0], 5.0, 0.01)).unwrap_err().to_string();
+    assert!(e.contains("no exact form"), "{e}");
+    let e = s.execute("surface.offset_curve", &call(&above, [30.0, 15.0, 0.0], 5.0, 0.01)).unwrap_err().to_string();
+    assert!(e.contains("not on the face"), "{e}");
+}
+
 #[test]
 fn offset_curve_in_an_earlier_sketch_reports_the_model_before_it() {
     let mut s = crate::session();

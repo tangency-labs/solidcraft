@@ -1,10 +1,11 @@
 //! The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 //! from it.
 
-use cad_values::{Plane, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use crate::aabb2::Aabb2;
-use crate::vec_geom::Vec3Geom;
+use crate::rigid::{Rigid2, Rigid3};
+use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 /// from it.
@@ -26,6 +27,9 @@ pub trait PlaneGeom {
     fn dir_to_world(&self, d: Vec2) -> Vec3;
     /// The sketch point under `p`, projected along the normal.
     fn to_local(&self, p: Vec3) -> Vec2;
+    /// The sketch direction of space direction `d`, projected along the normal: its parts along
+    /// the plane's two axes ([`dir_to_world`](Self::dir_to_world) the other way).
+    fn dir_to_local(&self, d: Vec3) -> Vec2;
     /// Signed distance of `p` above the plane (along the normal).
     fn height(&self, p: Vec3) -> f64;
     /// Whether a planar face point and unit normal agree with this oriented plane.
@@ -84,7 +88,9 @@ impl PlaneGeom for Plane {
         crate::sketch::plane_dir_to_world(self, d)
     }
     fn to_local(&self, p: Vec3) -> Vec2 {
-        let d = p - self.origin;
+        self.dir_to_local(p - self.origin)
+    }
+    fn dir_to_local(&self, d: Vec3) -> Vec2 {
         Vec2::new(d.dot(self.x), d.dot(self.y))
     }
     fn height(&self, p: Vec3) -> f64 {
@@ -121,6 +127,36 @@ impl PlaneGeom for Plane {
         }
         let t = (self.origin - o).dot(n) / den;
         t.is_finite().then(|| o + dir * t)
+    }
+}
+
+/// World points comparing a run across a sketch plane at a curve's tip and just in from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeRunProbes {
+    /// The end of the curve.
+    pub tip: Vec3,
+    /// A point a short way along the curve from the tip.
+    pub inset: Vec3,
+    /// The end of the run from the tip.
+    pub tip_end: Vec3,
+    /// The end of the same run from the inset point.
+    pub inset_end: Vec3,
+    /// The first step away from the tip along the run.
+    pub first_step: Vec3,
+}
+
+impl EdgeRunProbes {
+    /// The two parallel runs of length `reach` along the unit direction `across`,
+    /// and a first step of length `step` from the tip, all in `plane`.
+    #[must_use]
+    pub fn new(plane: &Plane, tip: Vec2, inset: Vec2, across: Vec2, reach: f64, step: f64) -> Self {
+        Self {
+            tip: plane.to_world(tip),
+            inset: plane.to_world(inset),
+            tip_end: plane.to_world(tip + across * reach),
+            inset_end: plane.to_world(inset + across * reach),
+            first_step: plane.to_world(tip + across * step),
+        }
     }
 }
 
@@ -240,7 +276,8 @@ pub fn flush_gap(
 /// them reaches both sides of the plane or has a corner on it, else the height of the nearest
 /// corner. Pieces on opposite sides that never meet the plane are not a crossing. Returns the
 /// distance, the point on the plane and the point on the shape (the two are one where a triangle
-/// crosses). `None` for no triangles or a corner that isn't finite.
+/// crosses). `None` for no triangles, a corner that isn't finite, or a point on the plane that
+/// isn't (corners near the largest double).
 pub fn gap_to_plane(
     point: Vec3,
     normal: Vec3,
@@ -261,15 +298,63 @@ pub fn gap_to_plane(
         let sides = [((a, ha), (b, hb)), ((b, hb), (c, hc)), ((c, hc), (a, ha))];
         for ((p, hp), (q, hq)) in sides {
             if crossing.is_none() && ((hp < 0.0 && hq > 0.0) || (hp > 0.0 && hq < 0.0)) {
-                crossing = Some(p + (q - p) * (hp / (hp - hq)));
+                // Heights of opposite signs near the largest double can overflow their
+                // difference; halved, it can't.
+                let span = hp - hq;
+                let t = if span.is_finite() {
+                    hp / span
+                } else {
+                    (hp * 0.5) / (hp * 0.5 - hq * 0.5)
+                };
+                crossing = Some(p + (q - p) * t);
             }
         }
     }
     let (h, v) = nearest?;
     if let Some(x) = crossing {
-        return Some((0.0, x, x));
+        return x.is_finite().then_some((0.0, x, x));
     }
-    Some((h.abs(), v - normal * h, v))
+    let on_plane = v - normal * h;
+    on_plane.is_finite().then_some((h.abs(), on_plane, v))
+}
+
+/// How deep the two faces of a flat slab lie along the normal of `plane`, each plane a point on it
+/// and its unit normal: first the slab's own plane, then the face `thickness` on along its normal.
+/// `None` where the slab leans from the plane by more than 1e-9 (the sine of the angle).
+#[must_use]
+pub fn slab_depths(plane: (Vec3, Vec3), slab: (Vec3, Vec3), thickness: f64) -> Option<[f64; 2]> {
+    let (at, normal) = plane;
+    let (on, along) = slab;
+    if normal.cross(along).len() > 1e-9 {
+        return None;
+    }
+    let near = (on - at).dot(normal);
+    Some([near, near + thickness * along.dot(normal)])
+}
+
+/// Whether a flat shape on its way from the hull of `from` to the hull of `to` may pass through
+/// `plane`, or come to lie on it along a line or an area. `false` only where every point of both
+/// is on one side, within `tol`, and the points of `to` on the plane are all one place: the
+/// hull of the whole way is then on that side too, and the shape touches the plane at a corner
+/// at most where it ends. `true` where either is empty or a height is not finite.
+#[must_use]
+pub fn swept_through(plane: &Plane, from: &[Vec3], to: &[Vec3], tol: f64) -> bool {
+    if from.is_empty() || to.is_empty() {
+        return true;
+    }
+    let on_side = |sign: f64| {
+        from.iter()
+            .chain(to)
+            .all(|&p| plane.height(p).is_finite() && plane.height(p) * sign >= -tol)
+    };
+    if !on_side(1.0) && !on_side(-1.0) {
+        return true;
+    }
+    let mut touching = to.iter().filter(|&&p| plane.height(p).abs() <= tol);
+    let Some(&first) = touching.next() else {
+        return false;
+    };
+    touching.any(|&p| (p - first).len() > tol)
 }
 
 /// Whether two cutting planes, each a point on it and its unit normal, are one cut as stored: the
@@ -285,7 +370,10 @@ pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
 /// that runs on for ever (through `point`, facing the unit `normal`), on either side. Returns the
 /// distance, the point on the plane and the point on the shape. `None` for no points or one that
-/// isn't finite.
+/// isn't finite, a distance past the largest double, or a point on the plane past it (a finite
+/// distance from a point near the largest double can still put its foot there). A point whose
+/// coordinates differ from the plane's point by more than the largest double still gives its
+/// distance where that is a double ([`height_above`]).
 pub fn farthest_from_plane(
     point: Vec3,
     normal: Vec3,
@@ -293,7 +381,7 @@ pub fn farthest_from_plane(
 ) -> Option<(f64, Vec3, Vec3)> {
     let mut farthest: Option<(f64, Vec3)> = None;
     for v in points {
-        let h = (v - point).dot(normal);
+        let h = height_above(point, normal, v);
         if !h.is_finite() {
             return None;
         }
@@ -301,7 +389,25 @@ pub fn farthest_from_plane(
             farthest = Some((h, v));
         }
     }
-    farthest.map(|(h, v)| (h.abs(), v - normal * h, v))
+    let (h, v) = farthest?;
+    let on_plane = v - normal * h;
+    on_plane.is_finite().then_some((h.abs(), on_plane, v))
+}
+
+/// The height of `v` above the plane through `point` facing the unit `normal`, `(v - point) .
+/// normal`, worked on quarters: each `v / 4 - point / 4` is at most half the largest double `M`
+/// for any two finite points (where `v - point` can pass `M`), and with a unit normal
+/// (`|n_x| + |n_y| + |n_z| <= sqrt 3`) every partial sum of the products is at most
+/// `sqrt 3 / 2 M < M`, so nothing overflows before the last product by 4. Quartering and the
+/// product by 4 are exact, so the height is the plain one's bit for bit wherever that is finite
+/// and nothing in it is subnormal. Not finite only for a height past `M`, or a point that is not
+/// finite.
+fn height_above(point: Vec3, normal: Vec3, v: Vec3) -> f64 {
+    let quarter = |a: f64, b: f64| a * 0.25 - b * 0.25;
+    let h = quarter(v.x, point.x) * normal.x
+        + quarter(v.y, point.y) * normal.y
+        + quarter(v.z, point.z) * normal.z;
+    h * 4.0
 }
 
 /// [`farthest_from_plane`] of a surface inside the box `min`..`max` that reaches from level `low`
@@ -476,6 +582,186 @@ pub fn face_onto_plane(at: Vec3, normal: Vec3, target: &Plane) -> Option<FaceOnt
         angle,
         translate: to * (target.origin - at).dot(to),
     })
+}
+
+/// Where the line through `origin` along the unit `direction` meets a plane,
+/// measured along the line. Negative distances are behind the origin.
+fn cut_station(plane: &Plane, origin: Vec3, direction: Vec3) -> Option<f64> {
+    let point = plane.intersect_ray(origin, direction)?;
+    Some(crate::affine::distance_along(
+        origin.into(),
+        direction.into(),
+        point.into(),
+    ))
+}
+
+/// Two rectangular masks in the local xy plane of a slab from z = 0 to
+/// `depth` in `frame`, and the width between the masks. Intersect a footprint
+/// with each mask to keep just the columns that lie wholly on that side of
+/// `plane`, positive side first. The signed height is affine along a column,
+/// so the intercepts on the two skins give the exact limits.
+///
+/// `extent` supplies the footprint's minimum and maximum along a local unit
+/// direction. Returns None for a plane parallel to the slab, missing extents
+/// or a cut leaving no full depth on either side.
+#[must_use]
+pub fn slab_clip_masks(
+    frame: &Rigid3,
+    depth: f64,
+    plane: &Plane,
+    extent: impl Fn(Vec2) -> Option<(f64, f64)>,
+) -> Option<([Region2; 2], f64)> {
+    let local = frame.inverse().vector(plane.normal());
+    let u = crate::sketch::line_direction(Vec2::ZERO, Vec2::new(local.x, local.y))?;
+    let (left, right) = extent(u)?;
+    let (bottom, top) = extent(u.perp())?;
+    let direction = frame.vector(u.extend(0.0));
+    let intercept = |z| cut_station(plane, frame.point(Vec3::new(0.0, 0.0, z)), direction);
+    let (a, b) = (intercept(0.0)?, intercept(depth)?);
+    if !(left < a.min(b) && a.max(b) < right) {
+        return None;
+    }
+    // Place the other three sides strictly beyond the footprint's bounds.
+    let axes = Rigid2::along_unit(u, Vec2::ZERO);
+    let point = |x, y| axes.point(Vec2::new(x, y));
+    let strip = |lo, hi| Region2 {
+        outer: Loop2::polygon(&[
+            point(lo, bottom - 1.0),
+            point(hi, bottom - 1.0),
+            point(hi, top + 1.0),
+            point(lo, top + 1.0),
+        ]),
+        holes: Vec::new(),
+    };
+    Some((
+        [strip(a.max(b), right + 1.0), strip(left - 1.0, a.min(b))],
+        (a - b).abs(),
+    ))
+}
+
+/// A plane perpendicular to a directed segment cuts it into two lengths.
+#[derive(Clone, Copy, Debug)]
+pub struct TransverseCut {
+    /// Distance from the segment's start to the plane.
+    pub before: f64,
+    /// Distance from the plane to the segment's end.
+    pub after: f64,
+    /// Whether the plane's positive side contains the start.
+    pub start_positive: bool,
+}
+
+impl TransverseCut {
+    /// Split an interval measured along the segment, measuring the second
+    /// part from the cut. None if the plane does not cross its interior.
+    #[must_use]
+    pub fn split_span(self, (lo, hi): (f64, f64)) -> Option<[(f64, f64); 2]> {
+        (lo < self.before && self.before < hi)
+            .then_some([(lo, self.before), (0.0, hi - self.before)])
+    }
+
+    /// The cut point in another chart of the same segment, starting at
+    /// `origin` along unit `direction`.
+    #[must_use]
+    pub fn point_on(self, origin: Vec2, direction: Vec2) -> Vec2 {
+        Rigid2::along_unit(direction, origin).point(Vec2::new(self.before, 0.0))
+    }
+}
+
+/// Cut a segment drawn in the local xy plane of `frame`, from `origin` along
+/// unit `direction`. None unless `plane` is perpendicular to the segment and
+/// crosses its interior. Parallel offsets of the segment have the same cut.
+#[must_use]
+pub fn transverse_cut(
+    frame: &Rigid3,
+    origin: Vec2,
+    direction: Vec2,
+    length: f64,
+    plane: &Plane,
+) -> Option<TransverseCut> {
+    let axis = frame.vector(direction.extend(0.0));
+    // For unit directions this distance is the sine of the angular error.
+    if crate::vec_geom::line_point_distance(Vec3::ZERO, axis, plane.normal()) > 1e-12 {
+        return None;
+    }
+    let start = frame.point(origin.extend(0.0));
+    let before = cut_station(plane, start, axis)?;
+    (0.0 < before && before < length).then_some(TransverseCut {
+        before,
+        after: length - before,
+        start_positive: plane.height(start) >= 0.0,
+    })
+}
+
+#[cfg(test)]
+mod plane_cut_tests {
+    use super::*;
+    use crate::profile::Seg2Geom;
+
+    #[test]
+    fn the_two_skin_limits_reverse_with_the_plane() {
+        let frame = Rigid3 {
+            shift: Vec3::new(25.0, 0.0, 0.0),
+            ..Rigid3::IDENTITY
+        };
+        // A 100 by 40 rectangle centred on the slab origin.
+        let extent = |u: Vec2| {
+            let reach = 50.0 * u.x.abs() + 20.0 * u.y.abs();
+            Some((-reach, reach))
+        };
+        let bounds = |mask: &Region2| {
+            let mut b = Aabb2::EMPTY;
+            for s in &mask.outer.segs {
+                b.add(s.start());
+            }
+            assert!(b.min.y < -20.0 && b.max.y > 20.0);
+            b
+        };
+        // x + z = 40 crosses the skins at local x = 15 and x = 12.5.
+        let through = Vec3::new(40.0, 0.0, 0.0);
+        let tool = Plane::from_normal(through, Vec3::X + Vec3::Z).expect("plane");
+        let ([right, left], gap) = slab_clip_masks(&frame, 2.5, &tool, extent).expect("cut");
+        assert!((bounds(&right).min.x - 15.0).abs() < 1e-12);
+        assert!((bounds(&left).max.x - 12.5).abs() < 1e-12);
+        assert!((gap - 2.5).abs() < 1e-12);
+        let (reversed, width) =
+            slab_clip_masks(&frame, 2.5, &tool.flipped(false), extent).expect("cut");
+        let [first, second] = reversed;
+        assert_eq!(bounds(&first), bounds(&left));
+        assert_eq!(bounds(&second), bounds(&right));
+        assert_eq!(width, gap);
+    }
+
+    #[test]
+    fn a_square_cut_loses_no_width_and_both_sides_need_full_depth() {
+        let frame = Rigid3::IDENTITY;
+        let extent = |_| Some((0.0, 100.0));
+        let at = Vec3::new(5.0, 0.0, 0.0);
+        let tool = Plane::from_normal(at, Vec3::X).expect("plane");
+        let (_, gap) = slab_clip_masks(&frame, 5.0, &tool, extent).expect("cut");
+        assert_eq!(gap, 0.0);
+        assert!(slab_clip_masks(&frame, 5.0, &Plane::XY, extent).is_none());
+        let slanted = Plane::from_normal(at, Vec3::X + Vec3::Z).expect("plane");
+        assert!(slab_clip_masks(&frame, 6.0, &slanted, extent).is_none());
+    }
+
+    #[test]
+    fn a_transverse_cut_rebases_both_charts_and_trimmed_spans() {
+        let frame = Rigid3::frame(Vec3::ZERO, Vec3::Y, -Vec3::X).expect("frame");
+        let tool = Plane::from_normal(Vec3::new(0.0, 17.0, 0.0), -Vec3::Y).expect("plane");
+        let origin = Vec2::new(5.0, 4.0);
+        let cut = transverse_cut(&frame, origin, Vec2::X, 30.0, &tool).expect("cut");
+        assert!(cut.start_positive);
+        assert_eq!((cut.before, cut.after), (12.0, 18.0));
+        assert_eq!(cut.point_on(origin, Vec2::X), Vec2::new(17.0, 4.0));
+        assert_eq!(cut.point_on(Vec2::Y, -Vec2::Y), Vec2::new(0.0, -11.0));
+        assert_eq!(
+            cut.split_span((1.0, 28.0)),
+            Some([(1.0, 12.0), (0.0, 16.0)])
+        );
+        assert!(cut.split_span((12.0, 29.0)).is_none());
+        assert!(transverse_cut(&frame, origin, Vec2::X, 12.0, &tool).is_none());
+        assert!(transverse_cut(&frame, origin, Vec2::Y, 30.0, &tool).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -737,6 +1023,38 @@ mod gap_to_plane_tests {
         assert!(
             farthest_from_plane(Vec3::ZERO, Vec3::Z, [Vec3::new(0.0, 0.0, f64::NAN)]).is_none()
         );
+        // coordinates the largest double apart along x, 1 apart along the normal y: 1 off
+        let wide = farthest_from_plane(
+            Vec3::new(-f64::MAX, 0.0, 0.0),
+            Vec3::Y,
+            [Vec3::new(f64::MAX, 1.0, 0.0)],
+        );
+        assert_eq!(wide.map(|(d, _, _)| d), Some(1.0));
+        // the largest double apart on every axis, the normal (1, 1, -1.2) made unit: the first
+        // two products alone pass the largest double, the third brings the height back under it
+        // (2 M (2 - 1.2) / sqrt(3.44) = 0.8627 M). Its point on the plane is past the largest
+        // double (z = M + 0.647 * 0.8627 M), so there is no answer (#35917).
+        let m = f64::MAX;
+        let n = Vec3::new(1.0, 1.0, -1.2).normalized().expect("a direction");
+        let d = height_above(Vec3::new(-m, -m, -m), n, Vec3::new(m, m, m));
+        assert!((d / m - 1.6 / 3.44f64.sqrt()).abs() < 1e-12, "{}", d / m);
+        assert!(farthest_from_plane(Vec3::new(-m, -m, -m), n, [Vec3::new(m, m, m)]).is_none());
+        // A finite height from a point near the largest double whose point on the plane is past
+        // it (#35917): y is M + 0.447 M * 0.447.
+        let tilted = Vec3::new(1.0, -0.5, 0.0).normalized().expect("unit");
+        let far = Vec3::new(m, m, 0.0);
+        assert!(height_above(Vec3::ZERO, tilted, far).is_finite());
+        assert!(farthest_from_plane(Vec3::ZERO, tilted, [far]).is_none());
+        assert!(gap_to_plane(Vec3::ZERO, tilted, [[far, far, far]]).is_none());
+        // a height past the largest double
+        assert!(
+            farthest_from_plane(
+                Vec3::new(-f64::MAX, 0.0, 0.0),
+                Vec3::X,
+                [Vec3::new(f64::MAX, 0.0, 0.0)]
+            )
+            .is_none()
+        );
         // A ball of radius 5 about (0, 0, -20), and one farther off than the search's step.
         for (centre, want) in [
             (Vec3::new(0.0, 0.0, -20.0), 25.0),
@@ -796,6 +1114,13 @@ mod gap_to_plane_tests {
         assert_eq!(d, 0.0);
         assert_eq!(a, b);
         assert_eq!(a, Vec3::new(30.0, 40.0, 0.0));
+        // Heights near the largest double whose difference overflows still cross in the
+        // middle, not at a corner.
+        let big = Vec3::new(0.45 * f64::MAX, 0.45 * f64::MAX, 0.0);
+        let tilted = Vec3::new(1.0, 1.0, 0.0).normalized().expect("unit");
+        assert!(!(big.dot(tilted) - (-big).dot(tilted)).is_finite());
+        let (d, a, _) = gap_to_plane(Vec3::ZERO, tilted, [[big, -big, -big]]).expect("gap");
+        assert_eq!((d, a), (0.0, Vec3::ZERO));
         // A corner on the plane and the rest above it: touching.
         let touching = points([Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 4.0)]);
         assert_eq!(
@@ -871,6 +1196,51 @@ mod gap_to_plane_tests {
 }
 
 #[cfg(test)]
+mod dir_to_local_tests {
+    use super::*;
+
+    #[test]
+    fn edge_run_probes_follow_the_plane_axes_and_origin() {
+        let plane = Plane {
+            origin: Vec3::new(10.0, 20.0, 30.0),
+            ..Plane::YZ
+        };
+        let p = EdgeRunProbes::new(&plane, Vec2::ZERO, Vec2::X, Vec2::Y, 2.0, 0.25);
+        assert_eq!(p.tip, plane.origin);
+        assert_eq!(p.inset, Vec3::new(10.0, 21.0, 30.0));
+        assert_eq!(p.tip_end, Vec3::new(10.0, 20.0, 32.0));
+        assert_eq!(p.inset_end, Vec3::new(10.0, 21.0, 32.0));
+        assert_eq!(p.first_step, Vec3::new(10.0, 20.0, 30.25));
+    }
+
+    /// A direction's sketch parts don't depend on where the plane is: on a level plane far from the
+    /// origin they are its x and y; on a tilted plane they undo `dir_to_world`, match the
+    /// difference of two points' `to_local`, and drop the part along the normal.
+    #[test]
+    fn a_directions_sketch_parts_are_its_parts_along_the_axes() {
+        let level = Plane::from_normal(Vec3::new(5.0, 6.0, 7.0), Vec3::Z).expect("plane");
+        assert_eq!(
+            level.dir_to_local(Vec3::new(3.0, 4.0, 9.0)),
+            Vec2::new(3.0, 4.0)
+        );
+        let tilted = Plane::new(Vec3::new(-2.0, 1.0, 4.0), Vec3::X, Vec3::new(0.0, 1.0, 1.0))
+            .expect("plane");
+        let near = |a: Vec2, b: Vec2| (a.x - b.x).abs() <= 1e-12 && (a.y - b.y).abs() <= 1e-12;
+        let v = Vec2::new(7.5, -3.25);
+        assert!(near(tilted.dir_to_local(tilted.dir_to_world(v)), v));
+        let (a, b) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(-4.0, 8.0, 0.5));
+        assert!(near(
+            tilted.dir_to_local(b - a),
+            tilted.to_local(b) - tilted.to_local(a)
+        ));
+        assert!(near(
+            tilted.dir_to_local(tilted.normal() * 9.0),
+            Vec2::new(0.0, 0.0)
+        ));
+    }
+}
+
+#[cfg(test)]
 mod same_cut_tests {
     use super::*;
 
@@ -883,5 +1253,90 @@ mod same_cut_tests {
         assert!(!same_cut(cut, (Vec3::new(20.001, 0.0, 0.0), cut.1)));
         assert!(!same_cut(cut, (cut.0, Vec3::new(-1.0, 0.0, 0.0))));
         assert!(!same_cut(cut, (Vec3::new(20.0, 5.0, 0.0), cut.1)));
+    }
+}
+
+/// Whether two unit normals point in the same direction within a cosine deficit.
+pub fn normals_aligned(a: Vec3, b: Vec3, cosine_deficit: f64) -> bool {
+    a.dot(b) >= 1.0 - cosine_deficit
+}
+
+#[cfg(test)]
+mod normal_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn mesh_facet_normal_alignment_respects_direction() {
+        assert!(normals_aligned(Vec3::Z, Vec3::Z, 1e-6));
+        assert!(!normals_aligned(Vec3::Z, -Vec3::Z, 1e-6));
+        assert!(!normals_aligned(Vec3::Z, Vec3::X, 1e-6));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slab_depths_of_a_slab_on_a_plane_turned_and_leaning() {
+        let floor = (Vec3::new(5.0, -3.0, 2.0), Vec3::Z);
+        // 2 mm above the plane, 1.5 mm on along its normal, wherever the points lie
+        let on = Vec3::new(40.0, 7.0, 4.0);
+        assert_eq!(slab_depths(floor, (on, Vec3::Z), 1.5), Some([2.0, 3.5]));
+        // turned over, its thickness runs back towards the plane
+        assert_eq!(slab_depths(floor, (on, -Vec3::Z), 1.5), Some([2.0, 0.5]));
+        assert_eq!(slab_depths(floor, (on, Vec3::X), 1.5), None);
+    }
+}
+
+#[cfg(test)]
+mod swept_through_tests {
+    use super::*;
+
+    /// The plane x = 0, and a strip 2 wide that leans 45 degrees between two such planes, moved
+    /// down its normal: its top corner slides up the plane from z 2 to z 3 and no more of it comes
+    /// there. Reaching over the plane, ending on it along an edge, or with nothing to tell from,
+    /// it may pass.
+    #[test]
+    fn a_corner_that_slides_along_a_plane_does_not_pass_it() {
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::Y,
+            y: Vec3::Z,
+        };
+        let v = Vec3::new;
+        let from = [
+            v(0.0, 0.0, 2.0),
+            v(9.0, 0.0, 2.0),
+            v(7.0, 2.0, 0.0),
+            v(2.0, 2.0, 0.0),
+        ];
+        let to = [
+            v(0.0, 0.0, 3.0),
+            v(9.0, 0.0, 3.0),
+            v(6.0, 3.0, 0.0),
+            v(3.0, 3.0, 0.0),
+        ];
+        let tol = 1e-6;
+        assert!(!swept_through(&plane, &from, &to, tol));
+        assert!(!swept_through(&plane.flipped(false), &from, &to, tol));
+        // the corner counted once for each edge that ends there
+        let twice: Vec<Vec3> = to.iter().chain(&to).copied().collect();
+        assert!(!swept_through(&plane, &from, &twice, tol));
+        // clear of the plane
+        assert!(!swept_through(&plane.offset(-1.0), &from, &to, tol));
+        // the plane x = 1 cuts it
+        assert!(swept_through(&plane.offset(1.0), &from, &to, tol));
+        // an edge of it, or all of it, ends on the plane
+        let edge = [v(0.0, 0.0, 3.0), v(0.0, 3.0, 0.0), v(6.0, 3.0, 0.0)];
+        assert!(swept_through(&plane, &from, &edge, tol));
+        assert!(swept_through(
+            &plane,
+            &from,
+            &[v(0.0, 1.0, 1.0), v(0.0, 2.0, 1.0), v(0.0, 1.0, 5.0)],
+            tol
+        ));
+        assert!(swept_through(&plane, &[], &to, tol) && swept_through(&plane, &from, &[], tol));
+        assert!(swept_through(&plane, &from, &[v(f64::NAN, 0.0, 0.0)], tol));
     }
 }

@@ -53,7 +53,7 @@ fn swatch_picker_filters_titles_and_selects_original_option_indices() {
     let ctx = context();
     let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(137, 61, 23)), Default::default());
     let titles = vec!["Oak".into(), "Walnut".into(), "White oak".into()];
-    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); 3];
+    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.resolution_vec2())); 3];
     let mut chosen = None;
     let mut draw = |ui: &mut Ui| {
         row(ui, "Finish", |ui| {
@@ -91,7 +91,7 @@ fn swatch_picker_preview_keeps_the_tiles_in_place_when_an_option_is_highlighted(
     let ctx = context();
     let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(20, 90, 160)), Default::default());
     let titles = vec!["Elbow".into(), "Tee".into(), "Cap".into()];
-    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); 3];
+    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.resolution_vec2())); 3];
     let mut chosen = None;
     let mut draw = |ui: &mut Ui| {
         row(ui, "Part", |ui| {
@@ -132,7 +132,7 @@ fn swatch_picker_search_shows_results_under_the_search_box_and_label_ends() {
     let titles: Vec<String> = ["Coude 90° à coller d25", "Vanne à bille FIP VEEIV d25", "Vanne à bille FIP VEEIV d32", "Vanne à bille FIP VEEIV d40"]
         .map(String::from)
         .to_vec();
-    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); titles.len()];
+    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.resolution_vec2())); titles.len()];
     let mut chosen = None;
     let mut draw = |ui: &mut Ui| {
         row(ui, "Piece", |ui| {

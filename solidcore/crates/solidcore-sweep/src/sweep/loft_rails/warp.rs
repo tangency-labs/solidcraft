@@ -30,13 +30,16 @@ fn at_wires(plains: &[Plain], gs: &[f64]) -> Result<Vec<Point3>> {
 
 /// `station` moved so that its points guided by three or more rails (`pairs`: each guided
 /// point, at wire parameter `gs`, with its rail's point) land on the rails. `normal` is the
-/// station's plane's unit normal and `size` the loft's size (module docs).
+/// station's plane's unit normal and `size` the loft's size (module docs). `leaning` counts each
+/// guided point's part along the normal twice, as it was before that was mended, for a caller
+/// that keeps an older loft's shape.
 pub(super) fn warp_station(
     station: &[Plain],
     gs: &[f64],
     pairs: &[(Point3, Point3)],
     normal: Vec3,
     size: f64,
+    leaning: bool,
 ) -> Result<Vec<Plain>> {
     let n = pairs.len() as f64;
     let (a_sum, q_sum) = pairs
@@ -53,7 +56,10 @@ pub(super) fn warp_station(
         .unitize()
         .map_err(|_| invalid("a station's plane"))?;
     let e2 = normal.cross(e1);
-    // Least squares for the images U, V of e1, e2: q - q_mid ~ s U + t V.
+    // Least squares for the images U, V of e1, e2: q - q_mid - normal (d . normal) ~ s U + t V.
+    // `affine` keeps each point's part along the normal, so the fit leaves it out: fitted too, it
+    // was counted twice where the guided points lean across the normal (a 3D section's normal is
+    // the loft's direction there), and a station beside a section was leant off it.
     let (mut ss, mut st, mut tt) = (0.0, 0.0, 0.0);
     let (mut bs, mut bt) = (Vec3::ZERO, Vec3::ZERO);
     for (p, q) in pairs {
@@ -62,8 +68,13 @@ pub(super) fn warp_station(
         ss += s * s;
         st += s * t;
         tt += t * t;
-        bs += (*q - q_mid) * s;
-        bt += (*q - q_mid) * t;
+        let across = if leaning {
+            *q - q_mid
+        } else {
+            *q - q_mid - normal * d.dot(normal)
+        };
+        bs += across * s;
+        bt += across * t;
     }
     let det = ss * tt - st * st;
     if det <= 1e-10 * det::powi(ss + tt, 2).max(1e-300) {
@@ -433,7 +444,7 @@ mod tests {
         let at = at_wires(&station, &gs).unwrap();
         let targets = [at[0], at[1] + Vec3::new(0.0, 3.0, 0.0), at[2], at[3]];
         let pairs: Vec<(Point3, Point3)> = at.iter().copied().zip(targets).collect();
-        let warped = warp_station(&station, &gs, &pairs, Vec3::Z, 20.0).unwrap();
+        let warped = warp_station(&station, &gs, &pairs, Vec3::Z, 20.0, false).unwrap();
         for (got, want) in at_wires(&warped, &gs).unwrap().iter().zip(targets) {
             assert!(got.distance(want) < 1e-9, "{got:?} against {want:?}");
         }
@@ -474,6 +485,25 @@ mod tests {
             sine < 1e-9 && n > 3,
             "the joint where the circle closes: sine {sine}"
         );
+    }
+
+    /// A station whose guided points are already on their rails stays where it is, whichever way
+    /// the station's normal leans: here the circle in the XY plane with a normal 30° off Z, as a
+    /// loft's direction leans at a section drawn in a 3D sketch. Moving every rail's point by one
+    /// step moves the whole station by that step.
+    #[test]
+    fn a_station_on_its_rails_stays_there_whichever_way_its_normal_leans() {
+        let station = refine_column(&[circle()], WARP_SPANS).unwrap();
+        let gs = [0.0, 0.2, 0.5, 0.7];
+        let at = at_wires(&station, &gs).unwrap();
+        let normal = Vec3::new(0.0, 0.5, 0.75f64.sqrt());
+        for step in [Vec3::ZERO, Vec3::new(1.0, -2.0, 3.0)] {
+            let pairs: Vec<(Point3, Point3)> = at.iter().map(|p| (*p, *p + step)).collect();
+            let warped = warp_station(&station, &gs, &pairs, normal, 20.0, false).unwrap();
+            for (got, from) in warped[0].points.iter().zip(&station[0].points) {
+                assert!(got.distance(*from + step) < 1e-12, "{got:?} from {from:?}");
+            }
+        }
     }
 
     /// The straight line from (0, 0, 0) to (10, 0, 0) with `weights` (`None` a polynomial line).

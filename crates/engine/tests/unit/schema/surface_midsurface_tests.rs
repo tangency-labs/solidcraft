@@ -291,6 +291,91 @@ fn joints_of(reply: &Value, kind: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// A 100 x 40 wall, 3 thick, stands on a 100 x 60 x 4 plate (its front at y = 31.5), with `change`
+/// made to it by a box: the area of the default mid-surface and the reply's warning.
+fn wall_on_a_plate(change: Value) -> (f64, String) {
+    wall_on_a_plate_with("solid.box", change)
+}
+
+/// [`wall_on_a_plate`] with `change` made by `command`.
+fn wall_on_a_plate_with(command: &str, change: Value) -> (f64, String) {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [0, 28.5, 4], "length": 100, "width": 3, "height": 40, "operation": "join", "targets": ["Part"]})),
+        (command, change),
+    ]);
+    let reply = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+    let warning = reply.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap_or_else(|| panic!("no midsurface: {reply}"));
+    (solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area, warning)
+}
+
+/// A 10 x 10 pad or shallow recess covers 100 of the wall's 4000 mm², a fortieth: the wall is
+/// built from its own two faces and the patch is left for a decision. The plate's sheet at z = 2
+/// is 100 x 60 = 6000 mm², and the wall's at y = 30 runs from z = 2 to 44: 100 x 42 = 4200.
+#[test]
+fn a_small_pad_or_recess_leaves_the_wall_built() {
+    let pad = |d: f64| json!({"corner": [45, 31.5, 20], "length": 10, "width": d, "height": 10, "operation": "join", "targets": ["Part"]});
+    let recess = json!({"corner": [45, 30.5, 20], "length": 10, "width": 1, "height": 10, "operation": "cut", "targets": ["Part"]});
+    for change in [pad(0.5), pad(1.0), pad(2.0), recess] {
+        let (area, warning) = wall_on_a_plate(change.clone());
+        assert!((area - 10_200.0).abs() < 1e-6, "{change}: {area}, {warning}");
+    }
+    // A round one of radius 5 covers 25 pi, 78.5 mm², a fiftieth.
+    for (y, height, operation) in [(31.0, 1.5, "join"), (31.0, 1.0, "join"), (30.5, 1.0, "cut")] {
+        let round = json!({"base": [50, y, 25], "axis": "Y", "radius": 5, "height": height, "operation": operation, "targets": ["Part"]});
+        let (area, warning) = wall_on_a_plate_with("solid.cylinder", round.clone());
+        assert!((area - 10_200.0).abs() < 1e-6, "{round}: {area}, {warning}");
+    }
+    // The pad whose pair is within the thickness limit is said to be left.
+    let (_, warning) = wall_on_a_plate(pad(1.0));
+    assert!(warning.contains("need a decision"), "{warning}");
+}
+
+/// A pad 80 x 25 covers half of the wall: the wall is as much 4 thick as 3, and which to build
+/// stays a decision. Only the plate's two halves beside the wall are built, 100 x 28.5 each.
+#[test]
+fn a_wall_half_covered_by_a_pad_is_left_for_a_decision() {
+    let (area, warning) =
+        wall_on_a_plate(json!({"corner": [10, 31.5, 12], "length": 80, "width": 1, "height": 25, "operation": "join", "targets": ["Part"]}));
+    assert!((area - 5_700.0).abs() < 1e-6, "{area}");
+    assert!(warning.contains("2 pairs need a decision"), "{warning}");
+}
+
+/// A bore of radius 0.33 runs along a whole wall 125.78 x 34.47, 2.43 thick, on a 125.78 x 67.71 x
+/// 3.86 plate: the wall is left for a decision, also where the bore breaks into a small recess. Only
+/// the plate's sheet beside the wall is built: 125.78 (67.71 - 2.43) = 8210.9184.
+#[test]
+fn a_bore_along_a_wall_is_seen_where_it_breaks_into_a_recess() {
+    let recess = (
+        "solid.box",
+        json!({"corner": [85.65, 31.64, 27.66], "length": 6.69, "width": 2.41, "height": 6.48, "operation": "cut", "targets": ["Part"]}),
+    );
+    let bore = (
+        "solid.cylinder",
+        json!({"base": [-1, 33.855, 33.25], "axis": "X", "radius": 0.33, "height": 127.78, "operation": "cut", "targets": ["Part"]}),
+    );
+    for changes in [vec![bore.clone()], vec![recess, bore]] {
+        let mut commands = vec![
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 125.78, "width": 67.71, "height": 3.86, "body_name": "Part"})),
+            (
+                "solid.box",
+                json!({"corner": [0, 32.64, 3.86], "length": 125.78, "width": 2.43, "height": 34.47, "operation": "join", "targets": ["Part"]}),
+            ),
+        ];
+        commands.extend(changes);
+        let mut s = design(&commands);
+        let reply = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+        let warning = reply.get("warning").and_then(Value::as_str).unwrap_or_default();
+        assert!(warning.contains("a decision"), "{warning}");
+        let state = s.model.state();
+        let mid = state.body("Mid").unwrap_or_else(|| panic!("no midsurface: {reply}"));
+        let area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+        assert!((area - 8_210.918_4).abs() < 1e-6, "{area}, {warning}");
+    }
+}
+
 /// A tube of radii 8 and 10 standing on a plate 60 x 60 x 4, its bore on through the plate: the
 /// tube's sheet (radius 9) runs down to the plate's halfway plane z = 2, and the plate's sheet
 /// reaches in to radius 9. 3600 - 81 pi + 2 pi 9 (40 - 2) = 3600 + 603 pi.
@@ -412,6 +497,86 @@ fn crossing_ribs_on_a_floor_list_two_tees_and_a_cross() {
     let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
     assert!((area - 14400.0).abs() < 1e-6, "{area}");
     assert!(!warning.contains("a joint"), "{warning}");
+}
+
+/// A plate 100 x 60 x 4 with `ribs` on top, each (x, y, length along x, length along y), 20 tall.
+fn ribbed_plate(ribs: &[[f64; 4]]) -> Session {
+    let mut commands = vec![("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"}))];
+    for [x, y, l, w] in ribs {
+        commands.push(("solid.box", json!({"corner": [x, y, 4], "length": l, "width": w, "height": 20, "operation": "join", "targets": ["Part"]})));
+    }
+    design(&commands)
+}
+
+/// #37954: a rib 3 thick that starts at the plate's edge and stops short was refused ("Face has
+/// Coincident Edges"): both edges of its foot are moved onto its halfway plane, a slit in the
+/// plate's outline. The plate's sheet is whole under it, 100 x 60 at z = 2, and the rib's is its
+/// length by 22 (z = 2 to 24), each checked face by face. The rib that starts at no edge, and the
+/// one from edge to edge, are as they were. So are the plate and rib as bodies of their own.
+#[test]
+fn a_rib_that_starts_at_the_plates_edge_and_stops_short_builds() {
+    let rib = |y0: f64, y1: f64| [48.5, y0, 3.0, y1 - y0];
+    // A rib along x from the end of one along y: its sheet starts at x = 50, and the first one's
+    // ends at its halfway plane, y = 38.5.
+    let bent = [rib(0.0, 40.0), [51.5, 37.0, 27.0, 3.0]];
+    let cases: [(&str, &[[f64; 4]], f64, bool); 7] = [
+        ("from y = 0", &[rib(0.0, 40.0)], 40.0 * 22.0, true),
+        ("from y = 60", &[rib(20.0, 60.0)], 40.0 * 22.0, true),
+        ("one from each side", &[rib(0.0, 20.0), rib(40.0, 60.0)], 40.0 * 22.0, true),
+        ("two from one side", &[[28.5, 0.0, 3.0, 40.0], [58.5, 0.0, 3.0, 30.0]], 70.0 * 22.0, true),
+        ("bent", &bent, (38.5 + 28.5) * 22.0, true),
+        ("from no edge", &[rib(10.0, 50.0)], 40.0 * 22.0, false),
+        ("edge to edge", &[rib(0.0, 60.0)], 60.0 * 22.0, false),
+    ];
+    for (what, ribs, standing, slit) in cases {
+        for stitch in [true, false] {
+            let mut s = ribbed_plate(ribs);
+            let p = json!({"body": "Part", "max_thickness": 7, "body_name": "Mid", "stitch": stitch});
+            let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{what}, stitch {stitch}: {e}"));
+            let state = s.model.state();
+            let (mut flat, mut upright) = (0.0, 0.0);
+            for b in state.bodies.iter().filter(|b| b.name.starts_with("Mid")) {
+                assert_eq!(solidcraft_kernel::failing_check(&b.body), Ok(solidcraft_kernel::Checked::Passed), "{what}, stitch {stitch}, {}", b.name);
+                let area = solidcraft_kernel::measure(&b.body).unwrap_or_else(|e| panic!("{e}")).area;
+                let boxes = b.body.face_boxes().unwrap_or_else(|| panic!("{what}: {} has no boxes", b.name));
+                let level: f64 = boxes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| x.max.z - x.min.z < 1e-3)
+                    .filter_map(|(f, _)| b.body.face_area(f).unwrap_or_else(|e| panic!("{e}")))
+                    .sum();
+                flat += level;
+                upright += area - level;
+            }
+            assert!((flat - 6000.0).abs() < 1e-6, "{what}, stitch {stitch}: the plate's sheet is {flat}");
+            assert!((upright - standing).abs() < 1e-6, "{what}, stitch {stitch}: the ribs' sheets are {upright}, not {standing}");
+            let warning = reply.get("warning").and_then(Value::as_str).unwrap_or_default();
+            assert_eq!(warning.contains("stops inside it: the two lie together there, but are not sewn"), slit, "{what}: {warning}");
+        }
+    }
+}
+
+/// The plate's side is one edge again where the rib starts on it: extending it by 5 beside the rib
+/// moves all of it, 100 x 5 more, as on the plate whose rib touches no edge.
+#[test]
+fn a_plates_side_extends_whole_past_the_rib_that_starts_on_it() {
+    for ribs in [[48.5, 0.0, 3.0, 40.0], [48.5, 10.0, 3.0, 40.0]] {
+        for x in [25.0, 90.0] {
+            let mut s = ribbed_plate(&[ribs]);
+            let p = json!({"body": "Part", "max_thickness": 7, "body_name": "Mid", "stitch": false});
+            s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+            let areas = |s: &Session| -> Vec<(String, f64)> {
+                let state = s.model.state();
+                let area = |b: &solidcraft_kernel::Body| solidcraft_kernel::measure(b).unwrap_or_else(|e| panic!("{e}")).area;
+                state.bodies.iter().filter(|b| b.name.starts_with("Mid")).map(|b| (b.name.clone(), area(&b.body))).collect()
+            };
+            let plate = areas(&s).into_iter().find(|(_, a)| (a - 6000.0).abs() < 1e-6).map(|(name, _)| name);
+            let plate = plate.unwrap_or_else(|| panic!("no sheet of 6000: {:?}", areas(&s)));
+            s.execute("surface.extend", &json!({"body": plate, "edges": [[x, 0, 2]], "distance": 5})).unwrap_or_else(|e| panic!("{e}"));
+            let after = areas(&s);
+            assert!(after.iter().any(|(name, a)| *name == plate && (a - 6500.0).abs() < 1e-6), "{ribs:?}, picked at {x}: {after:?}");
+        }
+    }
 }
 
 /// A floor 100 x 100 x 4 with its four outer corners rounded (radius 5) and a rib 3 thick and 20
@@ -949,4 +1114,409 @@ fn the_tolerance_is_checked_and_stored() {
         _ => None,
     });
     assert_eq!(stored, Some(Some("0.001 mm".to_string())));
+}
+
+/// #24285, the issue's own script: a floor 100 x 100 x 4 and two ribs 3 thick crossing, each
+/// leaning 15 degrees, their sections drawn through the points the script gives (to ten digits).
+/// Each rib's halfway plane runs through the middles of its section's bottom and top, at z = 2
+/// and z = 24, rising m across it per mm up: its sheet is 100 long and 22 sqrt(1 + m^2) up its
+/// slope, from the floor's halfway plane z = 2 to its top z = 24, whichever half of it the other
+/// rib's crossing leaves. With the floor's, 10000 + 4400 sqrt(1 + m^2) = 14555.2151938. The
+/// crossing is an X, each rib's foot a T, and no joint is left unmade.
+#[test]
+fn the_issue_24285_crossing_leaning_ribs_are_joined() {
+    let (bottom, top) = ISSUE_24285_SECTION;
+    let section = |swap: bool| {
+        let p = |u: f64, z: f64| if swap { json!([z, u]) } else { json!([u, z]) };
+        json!([p(bottom[0], 2.0), p(bottom[1], 2.0), p(top[1], 24.0), p(top[0], 24.0), p(bottom[0], 2.0)])
+    };
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 100, "height": 4, "corner": [-50, -50, 0], "body_name": "Part"})),
+        ("sketch.create", json!({"plane": {"origin": [-50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "SRibX"})),
+        ("sketch.line", json!({"points": section(false)})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SRibX", "distance": 100, "operation": "new", "body_name": "RibX"})),
+        ("sketch.create", json!({"plane": {"origin": [0, -50, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}, "name": "SRibY"})),
+        ("sketch.line", json!({"points": section(true)})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SRibY", "distance": 100, "operation": "new", "body_name": "RibY"})),
+        ("solid.combine", json!({"target": "Part", "tools": ["RibX", "RibY"], "operation": "join"})),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(joints_of(&analysis, "x").len(), 1, "{analysis}");
+    assert_eq!(joints_of(&analysis, "t").len(), 2, "{analysis}");
+    assert!(joints_of(&analysis, "not_joined").is_empty(), "{analysis}");
+    let want = issue_24285_area();
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - want).abs() < want * 1e-9, "{area} against {want}");
+    assert!(!warning.contains("a joint") && !warning.contains("was not moved"), "{warning}");
+}
+
+/// The section of each of #24285's ribs: its bottom corners at z = 2 and its top ones at z = 24,
+/// across the rib, as the issue's script gives them (to ten digits).
+const ISSUE_24285_SECTION: ([f64; 2], [f64; 2]) = ([-2.0888126555, 1.0170158857], [3.806069578, 6.9118981192]);
+
+/// The midsurface area of #24285's part, 10000 + 4400 sqrt(1 + m^2) = 14555.2151938 mm², derived
+/// at [`the_issue_24285_crossing_leaning_ribs_are_joined`]: m is the rise of a rib's halfway plane
+/// per mm up, from the middle of its section's bottom (z = 2) to the middle of its top (z = 24).
+fn issue_24285_area() -> f64 {
+    let (bottom, top) = ISSUE_24285_SECTION;
+    let m = (0.5 * (top[0] + top[1]) - 0.5 * (bottom[0] + bottom[1])) / 22.0;
+    10000.0 + 4400.0 * (1.0 + m * m).sqrt()
+}
+
+/// Opens the design saved at `fixture` (in `src/tests/fixtures/`) as a window does: the rebuild
+/// runs beside it and is taken by `settle_recheck`.
+fn open_saved(fixture: &str) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap_or_else(|e| panic!("{e}"));
+    opened
+}
+
+/// The area of body `Mid`, from the kernel's measure, and the warning of the feature that made it,
+/// `Midsurface1` (empty when it has none).
+fn saved_mid(s: &Session) -> (f64, String) {
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap_or_else(|| panic!("no body Mid"));
+    let area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+    let id = s.doc.find_feature("Midsurface1").map(|f| f.id).unwrap_or_else(|| panic!("no feature Midsurface1"));
+    (area, s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default())
+}
+
+/// `midsurface-leaning-ribs-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI from the
+/// issue's own script (#24285: the floor, the two crossing ribs leaning 15 degrees, and
+/// `surface.midsurface` with its defaults). 0.67.0 left the ribs' sheets short of the floor's
+/// sheet, the crossing and the tops: 14086.418020966352 mm², with "was not made" joints in the
+/// warning. This build makes every joint (the make family's pending result version,
+/// `make-midsurface-closing-lines.txt`), so the saved sheets are not this build's: opened, they are
+/// shown as saved, the rebuild says the midsurface came out differently and keeps them, and Undo
+/// shows them rebuilt, [`issue_24285_area`] to 1e-9 relative with no joint left unmade, as the
+/// design built fresh here.
+#[test]
+fn the_issue_24285_part_saved_by_0_67_0_says_its_midsurface_came_out_differently() {
+    let saved = 14086.418020966352;
+    let mut opened = open_saved("midsurface-leaning-ribs-0.67.0.sc");
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - saved).abs() < 1e-6, "shown as 0.67.0 saved it at first: {area}");
+    assert!(warning.contains("was not made"), "the saved warning: {warning}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - saved).abs() < 1e-6, "kept as saved: {area}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, warning) = saved_mid(&opened);
+    let want = issue_24285_area();
+    assert!((area - want).abs() < want * 1e-9, "rebuilt as built here: {area} against {want}");
+    assert!(!warning.contains("a joint") && !warning.contains("was not moved"), "{warning}");
+}
+
+/// `midsurface-square-tee-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI: a floor
+/// 100 x 80 x 4 and a rib 3 thick, drawn square from z = 2 to 24 through y = 0 along x and joined
+/// to it, with `surface.midsurface` at its defaults. Every face closing a wall is square to its halfway
+/// plane, so this build makes the same sheets on the same edges: the floor's 100 x 80 at z = 2
+/// and the rib's 100 x 22 from z = 2 to 24, 10200 mm², with no note. The pending result version
+/// rebuilds it on open, and the rebuild matches what was saved: nothing comes out differently,
+/// and the body is still 10200 mm².
+#[test]
+fn a_square_tee_saved_by_0_67_0_reopens_unchanged() {
+    let mut opened = open_saved("midsurface-square-tee-0.67.0.sc");
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - 10200.0).abs() < 1e-9, "shown as saved: {area}");
+    assert!(warning.is_empty(), "{warning}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - 10200.0).abs() < 1e-9, "after the rebuild: {area}");
+    assert!(warning.is_empty(), "{warning}");
+}
+
+/// A 3 mm wall, 20 high, on a 120 x 80 x 4 floor is 10 thick and 50 high over its middle 40 mm,
+/// flush on either side or centred. The floor's sheet at z = 2 is 120 x 80 = 9600 mm², covered
+/// once: on each side of the wall it steps with the wall's halfway plane. The thin ends' sheets
+/// run from z = 2 to 24, 2 x 40 x 22 = 1760 mm², and the thick part's from z = 2 to 54,
+/// 40 x 52 = 2080: 13440 mm² together.
+#[test]
+fn a_floor_beside_a_wall_that_thickens_is_covered_once() {
+    for y in [-1.5, -8.5, -5.0] {
+        let mut s = design(&[
+            ("solid.box", json!({"corner": [0, -40, 0], "length": 120, "width": 80, "height": 4, "body_name": "Part"})),
+            ("solid.box", json!({"corner": [0, -1.5, 4], "length": 120, "width": 3, "height": 20, "operation": "join", "targets": ["Part"]})),
+            ("solid.box", json!({"corner": [40, y, 4], "length": 40, "width": 10, "height": 50, "operation": "join", "targets": ["Part"]})),
+        ]);
+        let p = json!({"body": "Part", "body_name": "Mid", "max_thickness": "11 mm", "include_review_pairs": true});
+        let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+        let state = s.model.state();
+        let mid = state.body("Mid").unwrap_or_else(|| panic!("no midsurface: {reply}"));
+        let area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+        assert!((area - 13_440.0).abs() < 1e-6, "thick from y = {y}: {area}, {reply}");
+    }
+}
+
+/// The midsurface of body `P` built unstitched with `extra` parameters: the areas of its level
+/// sheets (each face lying in a plane of constant z), smallest first, the area of all its upright
+/// ones together, and the reply's warning. Every body passes the kernel's check.
+fn level_and_upright(s: &mut Session, extra: Value) -> (Vec<f64>, f64, String) {
+    let mut p = json!({"body": "P", "body_name": "Mid", "stitch": false});
+    if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+        p.extend(extra.clone());
+    }
+    let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+    let state = s.model.state();
+    let (mut level, mut upright) = (Vec::new(), 0.0);
+    for b in state.bodies.iter().filter(|b| b.name.starts_with("Mid")) {
+        assert_eq!(solidcraft_kernel::failing_check(&b.body), Ok(solidcraft_kernel::Checked::Passed), "{}", b.name);
+        let boxes = b.body.face_boxes().unwrap_or_else(|| panic!("{} has no boxes", b.name));
+        for (f, x) in boxes.iter().enumerate() {
+            let area = b.body.face_area(f).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("{}: face {f} has no area", b.name));
+            if x.max.z - x.min.z < 1e-3 {
+                level.push(area);
+            } else {
+                upright += area;
+            }
+        }
+    }
+    level.sort_by(f64::total_cmp);
+    (level, upright, reply.get("warning").and_then(Value::as_str).unwrap_or_default().to_string())
+}
+
+/// A floor 200 x 100 x 3 and a wall flush at y = -0.49, 3 thick and 30 high, but 10 thick and 45
+/// high from x = 60 to 124, with a rib 3 thick and 30 high from the flush side out to y = -25.49,
+/// from x = `rib`.
+fn ribbed_stepped_wall(rib: f64) -> Session {
+    design(&[
+        ("solid.box", json!({"corner": [0, -50, 0], "length": 200, "width": 100, "height": 3, "body_name": "P"})),
+        ("solid.box", json!({"corner": [0, -0.49, 3], "length": 60, "width": 3, "height": 30, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [60, -0.49, 3], "length": 64, "width": 10, "height": 45, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [124, -0.49, 3], "length": 76, "width": 3, "height": 30, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [rib, -25.49, 3], "length": 3, "width": 25, "height": 30, "operation": "join", "targets": ["P"]})),
+    ])
+}
+
+/// A rib on the flush side of a stepped wall leaves a slit in the floor's sheet, both sides of its
+/// foot on its halfway plane. The floor's two sheets at z = 1.5 cover its 200 x 100 = 20000 mm²
+/// once, whole under the rib, which the warning says. With the rib at x = 184 the sheets standing
+/// on it are the thin lengths', z = 1.5 to 33, (60 + 76) x 31.5 = 4284 mm², the thick one's, z = 1.5
+/// to 48, 64 x 46.5 = 2976, and the rib's, from y = -25.49 to the thin wall's halfway plane at
+/// y = 1.01, 26.5 x 31.5 = 834.75: 28094.75 mm² with the floor's. The floor is covered once too
+/// with the rib beside the thick length (x = 110, whose parts either side of the rib are thick for
+/// their size and so built as review pairs), and centred on either end of it (58.5, 122.5), where
+/// the slit's two sides end on different halfway planes.
+#[test]
+fn a_rib_on_the_flush_side_of_a_stepped_wall_builds() {
+    for (rib, review, total) in [(184.0, false, Some(28_094.75)), (110.0, true, None), (58.5, false, None), (122.5, false, None)] {
+        let limits = json!({"max_thickness": 11.5, "include_review_pairs": review});
+        let (level, upright, warning) = level_and_upright(&mut ribbed_stepped_wall(rib), limits);
+        let floor: f64 = level.iter().sum();
+        assert_eq!(level.len(), 2, "rib at {rib}: {level:?}");
+        assert!((floor - 20_000.0).abs() < 1e-6, "rib at {rib}: {level:?}");
+        assert!(warning.contains("stops inside it: the two lie together there, but are not sewn"), "rib at {rib}: {warning}");
+        if let Some(total) = total {
+            assert!((floor + upright - total).abs() < 1e-6, "rib at {rib}: {level:?}, {upright}");
+        }
+    }
+}
+
+/// The same with a rib lower than the wall, sewn (the default): a floor 120 x 80 x 4, a wall 30
+/// high and 4 thick (y = 3.16 to 7.16) that is 10 thick from x = 36 to 74.4 (y = -2.84 to 7.16),
+/// and on the flush side at x = 110.4 a rib 2 thick, 20 long and 18 high. The sheets cut at the
+/// steps could not be sewn (status 1005), which failed the command: they are then built uncut.
+///
+/// The floor's two sheets are 120 x 80 = 9600 mm², the wall's, z = 2 to 34, 120 x 32 = 3840, and
+/// the rib's, y = 5.16 to 27.16 and z = 2 to 22, 440: 13880 together. Uncut, a floor sheet ends on
+/// one of the wall's halfway planes, y = 5.16 or 2.16, along all its length, so the area may be off
+/// by up to the 3 mm between them along 120 mm, 360 mm².
+#[test]
+fn a_stepped_wall_with_a_low_rib_is_sewn() {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, -40, 0], "length": 120, "width": 80, "height": 4, "body_name": "P"})),
+        ("solid.box", json!({"corner": [0, 3.16, 4], "length": 36, "width": 4, "height": 30, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [36, -2.84, 4], "length": 38.4, "width": 10, "height": 30, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [74.4, 3.16, 4], "length": 45.6, "width": 4, "height": 30, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [110.4, 7.16, 4], "length": 2, "width": 20, "height": 18, "operation": "join", "targets": ["P"]})),
+    ]);
+    let p = json!({"body": "P", "body_name": "Mid", "max_thickness": 11.5, "min_aspect": 0});
+    let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+    let state = s.model.state();
+    let mids: Vec<_> = state.bodies.iter().filter(|b| b.name.starts_with("Mid")).collect();
+    let [mid] = mids.as_slice() else { panic!("{} bodies: {reply}", mids.len()) };
+    assert_eq!(solidcraft_kernel::failing_check(&mid.body), Ok(solidcraft_kernel::Checked::Passed));
+    let area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+    assert!((area - 13_880.0).abs() < 360.0 + 1e-6, "{area}, {reply}");
+}
+
+/// A floor 120 x 80 x 4 (y from -40) and a wall 31 high in 24 mm lengths, 3 thick from y = 0.07,
+/// but 8 thick in some of them, from y = 0.07 or from y = -4.93: flush on opposite sides. Its
+/// halfway plane is at y = 1.57 in a thin length, 4.07 or -0.93 in a thick one, and the floor's
+/// sheet on each side ends there in every length. The -y sheet is 40 deep and that much more, the
+/// +y one that much less: with the second length thick toward +y and the fourth toward -y, 24 x
+/// (200 + 1.57 + 4.07 + 1.57 - 0.93 + 1.57) = 4988.4 mm² and 9600 - 4988.4 = 4611.6. With three
+/// thick lengths, the second and the fifth toward +y and the third toward -y, it is 24 x (200 +
+/// 1.57 + 4.07 - 0.93 + 1.57 + 4.07) = 5048.4 and 4551.6. The wall's sheets run from z = 2 to 35,
+/// 120 x 33 = 3960 mm².
+#[test]
+fn a_wall_thick_on_opposite_sides_in_turn_has_the_floor_covered_once() {
+    for (starts, plus, minus) in [
+        ([(0.07, 3), (0.07, 8), (0.07, 3), (-4.93, 8), (0.07, 3)], 4_611.6, 4_988.4),
+        ([(0.07, 3), (0.07, 8), (-4.93, 8), (0.07, 3), (0.07, 8)], 4_551.6, 5_048.4),
+    ] {
+        let mut commands = vec![("solid.box", json!({"corner": [0, -40, 0], "length": 120, "width": 80, "height": 4, "body_name": "P"}))];
+        for (n, (y, t)) in starts.iter().enumerate() {
+            let x = 24 * n;
+            commands.push(("solid.box", json!({"corner": [x, y, 4], "length": 24, "width": t, "height": 31, "operation": "join", "targets": ["P"]})));
+        }
+        let (level, upright, _) = level_and_upright(&mut design(&commands), json!({"max_thickness": 9.5, "include_review_pairs": true}));
+        let [a, b] = level.as_slice() else { panic!("{starts:?}: {level:?}") };
+        assert!((a - plus).abs() < 1e-6 && (b - minus).abs() < 1e-6, "{starts:?}: {level:?}");
+        assert!((upright - 3_960.0).abs() < 1e-6, "{starts:?}: {upright}");
+    }
+}
+
+/// `midsurface-stepped-wall-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI from the
+/// script of #38552 (the wall above, flush at y = -1.5, with `include_review_pairs`): its two
+/// floor sheets lie over each other beside the thin ends, 13720 mm². The pending result version
+/// rebuilds it on open; the rebuild says the midsurface came out differently and keeps it, and
+/// Undo shows it rebuilt, 13440 mm².
+#[test]
+fn a_stepped_wall_saved_by_0_69_0_says_its_midsurface_came_out_differently() {
+    let mut opened = open_saved("midsurface-stepped-wall-0.69.0.sc");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - 13_720.0).abs() < 1e-6, "shown as 0.69.0 saved it at first: {area}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, _) = saved_mid(&opened);
+    assert!((area - 13_440.0).abs() < 1e-6, "rebuilt: {area}");
+}
+
+/// `midsurface-short-rib-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a plate
+/// 100 x 60 x 4 and a rib 3 thick and 20 tall from its edge y = 0 to y = 40, with
+/// `surface.midsurface` at `stitch` off, which 0.69.0 built with a slit in the plate's sheet
+/// (#37954). It opens as it was saved; the plate rebuilt here is the same 6000 mm² without the
+/// slit, and passes the kernel's check.
+#[test]
+fn a_plate_saved_by_0_69_0_with_a_slit_under_its_rib_rebuilds_whole() {
+    let mut opened = open_saved("midsurface-short-rib-0.69.0.sc");
+    let check = |s: &Session| solidcraft_kernel::failing_check(&s.model.state().body("Mid").unwrap_or_else(|| panic!("no body Mid")).body);
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - 6000.0).abs() < 1e-6 && warning.is_empty(), "shown as saved: {area}, {warning}");
+    assert!(matches!(check(&opened), Ok(solidcraft_kernel::Checked::Failed(_))), "the saved plate has the slit");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - 6000.0).abs() < 1e-6, "rebuilt: {area}");
+    assert!(warning.contains("stops inside it"), "{warning}");
+    assert_eq!(check(&opened), Ok(solidcraft_kernel::Checked::Passed));
+}
+
+/// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20
+/// degrees outward, shelled 3 inward with its top open. Each wall's halfway plane stands
+/// 1.5 / cos 20 in from its outer face, c + z tan 20 from the axis (c = 30 - 1.5 / cos 20); the
+/// floor's is z = 1.5. Every wall meets its neighbours and the floor at a slant, and ends at the
+/// rim z = 30, which is not square to it either. The floor's sheet (2 (c + 1.5 tan 20))^2, each
+/// wall's the trapezium between the floor's line and the rim, 2 / cos 20 times the integral of
+/// c + z tan 20 from 1.5 to 30. Before #24285 the joints were made but each wall stopped short of
+/// the rim by 1.5 tan 20 up its slope.
+#[test]
+fn a_hopper_of_leaning_walls_closes_on_its_halfway_planes_and_its_rim() {
+    let mut s = design(&[
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "SB"})),
+        ("sketch.line", json!({"points": [[-30, -30], [30, -30], [30, 30], [-30, 30], [-30, -30]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SB", "distance": 30, "operation": "new", "body_name": "Part", "taper": 20})),
+        ("solid.shell", json!({"faces": [[0, 0, 30]], "thickness": 3, "direction": "inside", "body": "Part"})),
+    ]);
+    let (tan, cos) = (20.0_f64.to_radians().det_tan(), 20.0_f64.to_radians().det_cos());
+    let c = 30.0 - 1.5 / cos;
+    let side = 2.0 * (c + 1.5 * tan);
+    let floor = side * side;
+    let wall = 2.0 / cos * (c * 28.5 + tan * (900.0 - 2.25) / 2.0);
+    let want = floor + 4.0 * wall;
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({"include_review_pairs": true}));
+    assert!((area - want).abs() < want * 1e-9, "{area} against {want}");
+    assert!(!warning.contains("a joint") && !warning.contains("was not moved"), "{warning}");
+}
+
+/// The R2 corners of this ribbed floor contain ball patches that the exact ray can intersect.
+/// The four opposite rib-face pairs, 3 mm apart, must remain high confidence, and the default
+/// build must produce the floor and all four rib half-sheets despite those local patches.
+#[test]
+fn a_filleted_ribbed_floors_rib_pairs_build_despite_local_sphere_patches() {
+    let mut s = Session::default();
+    let script = json!({"commands": [
+        {"command": "solid.box", "params": {"length": 100, "width": 100, "height": 4, "corner": [-50, -50, 0], "body_name": "Part"}},
+        {"command": "solid.box", "params": {"length": 100, "width": 3, "height": 20, "corner": [-50, -1.5, 4], "body_name": "RibX"}},
+        {"command": "solid.box", "params": {"length": 3, "width": 100, "height": 20, "corner": [-1.5, -50, 4], "body_name": "RibY"}},
+        {"command": "solid.combine", "params": {"target": "Part", "tools": ["RibX", "RibY"], "operation": "join"}},
+        {"command": "solid.fillet", "params": {"body": "Part", "radius": 2, "edges": [[1.5, 1.5, 14], [-1.5, 1.5, 14], [1.5, -1.5, 14], [-1.5, -1.5, 14], [25, 1.5, 4], [25, -1.5, 4], [-25, 1.5, 4], [-25, -1.5, 4], [1.5, 25, 4], [-1.5, 25, 4], [1.5, -25, 4], [-1.5, -25, 4]]}},
+    ]});
+    s.run_script(&script).unwrap_or_else(|e| panic!("{e}"));
+    assert!(s.model.state().body("Part").is_some_and(|b| b.is_closed()));
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    let pairs = analysis.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{analysis}"));
+    // The crossing splits each rib into two walls: four pairs, between x = +/-1.5 or
+    // y = +/-1.5. The floor is 4 thick, so the 3 mm pairs identify just these rib walls.
+    let ribs: Vec<&Value> = pairs.iter().filter(|p| p.get("thickness").and_then(Value::as_f64).is_some_and(|t| (t - 3.0).abs() < 1e-9)).collect();
+    assert_eq!(ribs.len(), 4, "{analysis}");
+    for rib in ribs {
+        assert_eq!(rib.get("confidence").and_then(Value::as_str), Some("high"), "{analysis}");
+    }
+    // No pairs remain review in this reproduction (the four floor pairs are high too).
+    // Ball patches 30..33 remain uncovered, not paired: they are neither planes nor
+    // cylinders. The exact ray can intersect them; their presence must not stop the rib sheets.
+    let built = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+    let bodies = built.get("created_bodies").and_then(Value::as_array).unwrap_or_else(|| panic!("{built}"));
+    assert_eq!(bodies.len(), 1, "{built}");
+    let name = bodies[0].as_str().unwrap_or_else(|| panic!("{built}"));
+    assert!(s.model.state().body(name).is_some_and(|b| b.body.is_surface()), "{built}");
+    let listed = s.execute("model.faces", &json!({"body": name})).unwrap_or_else(|e| panic!("{e}"));
+    let faces = listed["faces"].as_array().unwrap_or_else(|| panic!("{listed}"));
+    let component = |f: &Value, key: &str, axis: usize| f[key][axis].as_f64().unwrap_or_else(|| panic!("{listed}"));
+    let on_plane = |f: &Value, axis: usize, offset: f64| {
+        f["plane_normal"].is_array()
+            && (component(f, "plane_normal", axis).abs() - 1.0).abs() < 1e-6
+            && (component(f, "centroid", axis) - offset).abs() < 1e-6
+    };
+    let area = |f: &Value| f["area"].as_f64().unwrap_or_else(|| panic!("{listed}"));
+    // The 4 mm floor gives z = 2; the 3 mm ribs give x = 0 and y = 0.
+    // Outside half-width 1.5 + R2 = 3.5, four 46.5-square floor regions survive.
+    // Each of the four rib halves contains a 46.5 x 18 rectangle (along 3.5..50,
+    // z = 6..24), clear of both R2 blends. These are lower bounds, not fitted areas.
+    let floor_area: f64 = faces.iter().filter(|f| on_plane(f, 2, 2.0)).map(area).sum();
+    assert!(floor_area >= 4.0 * 46.5 * 46.5 - 1e-3, "{listed}");
+    for (axis, along) in [(0, 1), (1, 0)] {
+        for sign in [-1.0, 1.0] {
+            let rib_area: f64 = faces.iter().filter(|f| on_plane(f, axis, 0.0) && sign * component(f, "centroid", along) > 0.0).map(area).sum();
+            assert!(rib_area >= 46.5 * 18.0 - 1e-3, "missing rib half on axis {axis}, sign {sign}: {listed}");
+        }
+    }
+}
+
+/// A 100 x 60 x 4 plate with its corners rounded 2 mm and then its top edge 1 mm (#24333). The
+/// rounds along the corners' arcs are blend faces, which the kernel's exact ray left untested
+/// wherever it went: the plate's one pair was left for review, the suggested limit was 23.3 mm
+/// and the default build refused. Bounded by their parameter nets, they are passed over where the
+/// ray runs clear of them: the pair is `high`, the suggested limit is the wall's 4 mm and half
+/// again, 6 mm, and the default build makes the mid-surface.
+#[test]
+fn a_plate_rounded_at_its_corners_and_then_along_its_top_edge_builds_by_default() {
+    let sides = json!([[0, 0, 1.5], [100, 0, 1.5], [0, 60, 1.5], [100, 60, 1.5]]);
+    let top = json!([[50, 0, 4], [50, 60, 4], [0, 30, 4], [100, 30, 4]]);
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 60, "height": 4, "body_name": "Plate"})),
+        ("solid.fillet", json!({"body": "Plate", "radius": 2, "edges": sides})),
+        ("solid.fillet", json!({"body": "Plate", "radius": 1, "edges": top})),
+    ]);
+    assert!(s.model.state().body("Plate").is_some_and(|b| b.is_closed()));
+    let a = s.execute("surface.midsurface_analyze", &json!({"body": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
+    let pairs = a.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
+    assert_eq!(pairs.len(), 1, "{a}");
+    assert_eq!(pairs[0].get("confidence").and_then(Value::as_str), Some("high"), "{a}");
+    assert!(pairs[0].get("notes").and_then(Value::as_array).is_some_and(Vec::is_empty), "{a}");
+    let limit = a.get("max_thickness").and_then(Value::as_f64).unwrap_or_else(|| panic!("{a}"));
+    assert!((limit - 6.0).abs() < 1e-9, "{a}");
+    let built = s.execute("surface.midsurface", &json!({"body": "Plate", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(s.model.state().body("Mid").is_some(), "{built}");
 }

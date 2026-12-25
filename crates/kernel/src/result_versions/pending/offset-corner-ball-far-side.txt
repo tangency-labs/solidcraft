@@ -1,1 +1,0 @@
-offset: a sharp corner's ball (three arcs whose far side passes a quarter turn, as on a regular tetrahedron grown) is revolved far enough to hold the side opposite its pole, so its trims stay on it and its edges keep their tolerance

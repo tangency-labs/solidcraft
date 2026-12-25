@@ -1,0 +1,1 @@
+offset: a cylinder face whose form SMLib's test does not find far from the origin (a wall of radius 0.00002 at 200000) is read as the cylinder written where the kernel proves it and its B-spline form fails the face check's seam tests and its edges lie on the cylinder (#32254)

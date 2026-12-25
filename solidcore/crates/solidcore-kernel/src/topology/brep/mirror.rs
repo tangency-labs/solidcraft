@@ -72,8 +72,8 @@ use crate::topology::brep::p1::{
 use crate::topology::brep::p5::{
     brep_faces, brep_regions, brep_vertices, find_and_set_infinite_region, notify_edge_pre_edit,
     notify_face_pre_edit, notify_pre_edit, notify_vertex_pre_edit, plain_edit, replace_surface,
-    set_edge_curve_owner, set_joined_edge_curve, set_vertex_point, transform_owner_key,
-    transform_with_notifications, with_notifications, EditNotifyEnv,
+    set_edge_curve_owner, set_joined_edge_curve, set_vertex_point, transform_ahead_of_mirror,
+    transform_owner_key, transform_with_notifications, with_notifications, EditNotifyEnv,
 };
 use crate::topology::brep::validation::{check_brep_with_keys, CheckLevel};
 use crate::topology::Brep;
@@ -760,8 +760,18 @@ fn transform_matrix_svd(
 
     // Transform the brep, applying the mirrors as necessary. Note that the translation
     // comes at the very end.
-    fold_status(
-        &mut worst,
+    // (#34228: a step a mirror follows does not prove its trims, which the mirror makes again:
+    // [`transform_ahead_of_mirror`])
+    let first = if mirror_v || mirror_ut {
+        transform_ahead_of_mirror(
+            k,
+            b,
+            &transform_v,
+            Some(scale_v),
+            scale_tolerances,
+            notifications.as_deref_mut(),
+        )
+    } else {
         transform_with_notifications(
             k,
             b,
@@ -769,8 +779,9 @@ fn transform_matrix_svd(
             Some(scale_v),
             scale_tolerances,
             notifications.as_deref_mut(),
-        ),
-    )?;
+        )
+    };
+    fold_status(&mut worst, first)?;
     if mirror_v {
         fold_status(
             &mut worst,
@@ -782,7 +793,7 @@ fn transform_matrix_svd(
         transform_ut.set_canonical(origin, utx / utx_len, uty / uty_len)?;
         fold_status(
             &mut worst,
-            transform_with_notifications(
+            transform_ahead_of_mirror(
                 k,
                 b,
                 &transform_ut,
@@ -867,6 +878,58 @@ mod tests {
         for (&v, p) in vertices.iter().zip(&before) {
             assert!((b.vertex(v).unwrap().point - *p).length() < 1e-12);
         }
+    }
+
+    /// A reflection proves its trims once, on the move after its last mirror
+    /// (tangency-labs/solidcraft#34228). `SmBrep::Transform` takes the reflection in y = 5
+    /// (diag(1, −1, 1), translated by 10 along y) apart into a rigid turn, a mirror and a
+    /// rigid move. Each rigid move proves every trim it moves covered again
+    /// (`cover_moved_trims`), but the mirror removes and makes again every face's UV trims,
+    /// so the turn's proof was of trims about to be dropped: every trim was proved twice, and
+    /// on an imported part of many curved faces that took most of the seconds the mirror took.
+    /// Now only the last move proves them: at most once per trim the box has, and at least
+    /// one (the move after the mirror still proves the trims the mirror made).
+    #[test]
+    fn a_reflection_proves_each_trim_once_after_its_mirror() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::new(1.0, 2.0, 3.0), 2.0, 3.0, 4.0).unwrap();
+        // a mirror in x = 2 (the box's own middle) gives every edge use a UV trim
+        let middle = Axis2Placement::new(Vec3::new(2.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
+        mirror(&mut k, &mut b, &middle).unwrap();
+        let trims = |b: &Brep| -> u64 {
+            let mut n = 0;
+            for e in p1::edges(b, None).unwrap() {
+                for &eu in &b.edge(e).unwrap().edgeuses {
+                    n += u64::from(b.edgeuse(eu).unwrap().uv_trim_curve.is_some());
+                }
+            }
+            n
+        };
+        assert_eq!(trims(&b), 24, "a box's 12 edges, two uses each");
+        let vertices = p1::vertices(&b, None).unwrap();
+        let before: Vec<Vec3> = vertices
+            .iter()
+            .map(|&v| b.vertex(v).unwrap().point)
+            .collect();
+        let matrix = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 10.0, 0.0, 1.0],
+        ];
+        let proved = k.work_counters.moved_trims_proved();
+        transform_matrix(&mut k, &mut b, &matrix, true).unwrap();
+        let proved = k.work_counters.moved_trims_proved() - proved;
+        assert!(proved > 0 && proved <= trims(&b), "{proved} trim proofs");
+        // and the box is its mirror image, valid
+        for (&v, p) in vertices.iter().zip(&before) {
+            let q = b.vertex(v).unwrap().point;
+            assert!(
+                (q - Vec3::new(p.x, 10.0 - p.y, p.z)).length() < 1e-12,
+                "{q:?} {p:?}"
+            );
+        }
+        assert!(level2_valid(&mut k, &mut b));
     }
 
     /// A reflection keeps each face's UV domain, as a rotation does. A box (x 6 to 8, y ±0.25,

@@ -1,0 +1,1 @@
+blend: a round or chamfer built in turns, with a turn whose overflowing rounds go first, rounds every picked edge; some were left sharp or the blend refused, by the order of the picks.

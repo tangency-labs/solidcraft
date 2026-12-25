@@ -143,22 +143,100 @@ fn a_parabola_and_its_degree_elevated_cubic_have_the_closed_form_length() {
         // int_0^0.5 of the same speed: t = s / 2
         0.5 * quadratic_root_integral(a * 0.25, b * 0.5, c)
     };
-    // asked 1e-9 wide: below the floor its rounding allows over the pieces it needs
-    // (a few 1e-9), so refused, naming that floor
-    match split.length_bound(&k, &Extent1d::from_min_max(0.0, 0.5), 1e-9) {
-        Err(SolidError::Failed(f)) => match f.reason {
-            Reason::Curve(CurveFailure::LengthBelowFloor { asked, floor, .. }) => {
-                assert_eq!(asked, 1e-9);
-                assert!(floor > 1e-9 && floor < 1e-8, "{floor}");
-            }
-            other => panic!("another reason: {other:?}"),
-        },
-        other => panic!("not refused: {other:?}"),
+    // asked 1e-9 wide: the cubic's pieces are enclosed by Simpson's rule as the parabola's
+    // are, so it needs as few, each carrying its rounding: the floor is the parabola's, a few
+    // 1e-11 over the whole curve (`a_bracket_asked_below_its_floor_is_refused_naming_it`), and
+    // the bracket reaches 1e-9 (the tangent cone alone needed so many pieces that their
+    // rounding, a few 1e-9, refused it)
+    let narrow = split
+        .length_bound(&k, &Extent1d::from_min_max(0.0, 0.5), 1e-9)
+        .unwrap();
+    assert!(narrow.upper - narrow.lower <= 1e-9, "{narrow:?}");
+    for bracket in [first_half, narrow] {
+        assert!(
+            bracket.lower <= half && half <= bracket.upper,
+            "{half} {bracket:?}"
+        );
     }
-    assert!(
-        first_half.lower <= half && half <= first_half.upper,
-        "{half} {first_half:?}"
-    );
+}
+
+/// A quarter circle of radius `r` as the rational quadratic `H0 = (r, 0, 0; 1)`, `H1 = (r s, r s,
+/// 0; s)`, `H2 = (0, r, 0; 1)` (`s = cos 45°`, homogeneous), raised to a rational cubic by
+/// elevating its homogeneous points (`Q1 = (H0 + 2 H1) / 3`, `Q2 = (2 H1 + H2) / 3`): the same
+/// curve, so its length is still `π r / 2`, now enclosed through the cubic's speed.
+#[test]
+fn a_quarter_circle_raised_to_a_rational_cubic_is_its_radius_times_its_angle() {
+    let k = Kernel::default();
+    let r = 7.5;
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    for centre in [[0.0, 0.0, 0.0], [100.0, -50.0, 20.0]] {
+        let at =
+            |x: f64, y: f64, w: f64| [w * (centre[0] + x), w * (centre[1] + y), w * centre[2], w];
+        let (h0, h1, h2) = (at(r, 0.0, 1.0), at(r, r, s), at(0.0, r, 1.0));
+        let third = |a: [f64; 4], b: [f64; 4]| [0, 1, 2, 3].map(|i| (a[i] + 2.0 * b[i]) / 3.0);
+        let cpts = [h0, third(h0, h1), third(h2, h1), h2]
+            .iter()
+            .map(|q| CPoint::new(q[0], q[1], q[2], q[3]))
+            .collect();
+        let nurb = Nurb::new(cpts, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        let c = Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
+        let exact = 0.5 * std::f64::consts::PI * r;
+        assert_holds(
+            &format!("rational cubic arc at {centre:?}"),
+            &c,
+            &k,
+            exact,
+            1e-8,
+        );
+    }
+}
+
+/// A helix of radius 10 rising 40 over 10 turns, as the kernel's cubic B-spline: its bracket
+/// narrows to the model's tolerance, 1e-5, where Plane Along Path places a plane by arc length.
+/// Halved by the tangent cone alone (each halving narrowing its bracket only 4 times) it reached
+/// 1e-4 at the piece cap and was refused. Its fitted length has no closed form, so the bracket is
+/// checked against an inscribed polyline of its own points, which is no longer than the curve.
+/// The longest helix the kernel makes, 124 turns, narrows the same way.
+#[test]
+fn a_helix_of_many_turns_narrows_to_the_model_tolerance() {
+    let k = Kernel::default();
+    for turns in [10.0, 124.0] {
+        let helix = curves::create_helix(&curves::HelixParams {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            height: 40.0,
+            radius_start: 10.0,
+            radius_end: 10.0,
+            num_turns: turns,
+            right_handed: true,
+            tolerance: 40.0 * 1e-6,
+        })
+        .unwrap();
+        let c = Curve::from(helix);
+        let ivl = c.natural_interval();
+        let b = c.length_bound(&k, &ivl, 1e-5).unwrap();
+        println!(
+            "LEN helix {turns} turns {b:?} width={:e}",
+            b.upper - b.lower
+        );
+        assert!(b.upper - b.lower <= 1e-5, "{turns}: {b:?}");
+        let n = 20_000;
+        let (lo, hi) = (ivl.min(), ivl.max());
+        let points: Vec<Point3> = (0..=n)
+            .map(|i| {
+                c.evaluate_point(&k, lo + (hi - lo) * f64::from(i) / f64::from(n))
+                    .unwrap()
+            })
+            .collect();
+        let polyline: f64 = points.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+        // (the polyline's own rounding, a few ulps of each of its n segments, far below 1e-9)
+        assert!(polyline <= b.upper + 1e-9, "{turns}: {polyline} past {b:?}");
+        // the true helix's length, which the fit is within 4e-5 of, as a coarse cross-check
+        let helix_length = turns * det::hypot(2.0 * std::f64::consts::PI * 10.0, 40.0 / turns);
+        assert!(
+            (b.lower - helix_length).abs() < 1e-3 * helix_length,
+            "{turns}: {helix_length} {b:?}"
+        );
+    }
 }
 
 /// The floor a refusal names: asked for a bracket 0 wide, a curve is halved until its widest

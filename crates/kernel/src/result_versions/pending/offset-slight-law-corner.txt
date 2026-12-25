@@ -1,0 +1,1 @@
+offset: a variable fillet whose radius turns only slightly at a middle point is split there and keeps its own radii, where it was smoothed over

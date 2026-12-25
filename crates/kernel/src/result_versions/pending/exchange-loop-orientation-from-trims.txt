@@ -1,1 +1,0 @@
-exchange: an imported face split by a new edge reads its loops' orientations from their UV trims before walking them in 3D, which can decide a loop the walk left unknown; the p9 path is reached through p5.rs:2621/2697 and curve_class/p6.rs:1238 (#33736)

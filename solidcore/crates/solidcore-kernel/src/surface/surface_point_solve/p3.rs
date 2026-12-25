@@ -51,7 +51,7 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::local_solve_nd::TerminationReason;
 use crate::geom::solution_array::{Solution, SolutionArray, SolutionObject, SolutionType};
 use crate::geom::vector2d::Point2;
-use crate::geom::vector3d::Point3;
+use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT};
@@ -61,10 +61,196 @@ use crate::surface::surface::p2::MAX_GEOMETRY_NESTING;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceKind};
 
-/// The steps of [`SurfPtSolveStepper::leave_saddle`]'s golden-section search: each keeps
+/// The steps of [`leave_saddle_along`]'s golden-section search: each keeps
 /// the golden ratio's 0.618 of the bracket, and 0.618^80 < 2e-17, so the bracket ends below
 /// the rounding of a parameter as large as the line's length.
 const GOLDEN_STEPS: usize = 80;
+
+/// A surface's partials at a point and its gap `S - P` to the point the distance is taken
+/// from: what [`leave_saddle_along`] reads the distance's Hessian from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SaddlePartials {
+    /// `S - P`.
+    pub gap: Vec3,
+    /// `Su`.
+    pub su: Vec3,
+    /// `Sv`.
+    pub sv: Vec3,
+    /// `Suu`.
+    pub suu: Vec3,
+    /// `Suv`.
+    pub suv: Vec3,
+    /// `Svv`.
+    pub svv: Vec3,
+}
+
+/// Not upstream (tangency-labs/solidcore#3446): where a point a minimize converged to is a
+/// saddle (or a maximum) of the distance, the point it moves to off it. The Newton
+/// step solves for a zero of the distance's gradient, so it converges to a saddle as
+/// readily as to a minimum (Nocedal and Wright, *Numerical Optimization*, 2nd ed., §3.4).
+/// Where the Hessian of `|S - P|² / 2`,
+/// `[[Su·Su + g·Suu, Su·Sv + g·Suv], [Su·Sv + g·Suv, Sv·Sv + g·Svv]]` with `g = S - P`,
+/// has a negative eigenvalue `λ`, the distance falls along its eigenvector `e`, a
+/// direction of negative curvature (Moré and Sorensen, *Math. Programming* 16 (1979)
+/// 1–20), unless the domain's boundary stops it (a point the boundary search converged
+/// to). The point moves to the least distance along the line `uv + s e`, in whichever
+/// direction is lower: a golden-section search over `s` inside the domain, its window
+/// ending where the line's tangent image `|Su e_u + Sv e_v| s` reaches twice the
+/// distance, and, as that search loses a fall close to the point where the distance
+/// rises again beyond it, a second search between the neighbours of the lowest of the
+/// points `0.618^k` of the window toward the point when that one is lower still. Where
+/// the Hessian is a multiple of the identity, `e` is the `u` direction. It moves only when that point is nearer by more than the solve's tight
+/// tolerance taken at the scale of the surface point too, `EFF_ZERO (1 + |P| + |S - P|)`
+/// (`|S| <= |P| + |S - P|`), so the rounding of the distances compared is no fall and a
+/// minimum never moves (a point on the axis of a cylinder of radius 1e5 has its nearest
+/// points on a whole circle, 1e5 away, whose distances differ by an ulp, 1.5e-11, where
+/// `EFF_ZERO (1 + |P|)` is 1e-12); and a direction is searched only where the
+/// quadratic model, a fall of `|λ| s² / 2` in `|S - P|² / 2` over the window, can give
+/// that much (so a degenerate minimum, on a surface of revolution's axis, costs no
+/// search). A distance whose evaluation fails is no candidate. The iso-direction tests
+/// of [`SurfPtGlobalSolver::is_local_max`] miss a saddle whose descent runs across the
+/// parameter lines: a coil's wall where the profile circle runs almost along the screw
+/// motion (its partials 3° apart), a saddle 0.0137 from a point on the wall's start
+/// station.
+///
+/// `uv` is the point, in `surface`'s parameters within `domain`, `target` the point the
+/// distance is taken from, `at` the surface's partials and gap there, and `tight` the solve's
+/// tight tolerance. The point it moves to, `None` where it stays.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] from the evaluation.
+pub fn leave_saddle_along(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    target: Point3,
+    uv: Point2,
+    tight: f64,
+    at: &SaddlePartials,
+) -> Result<Option<Point2>> {
+    let distance = at.gap.length();
+    if distance.is_nan() || distance <= tight {
+        return Ok(None);
+    }
+    // the least fall a move must show
+    let fall = tight.max(EFF_ZERO * (1.0 + target.max_dimension() + distance));
+    let g = at.gap;
+    let (su, sv) = (at.su, at.sv);
+    let (suu, suv, svv) = (at.suu, at.suv, at.svv);
+    let a = su.dot(su) + g.dot(suu);
+    let b = su.dot(sv) + g.dot(suv);
+    let c = sv.dot(sv) + g.dot(svv);
+    // the smaller eigenvalue of [[a, b], [b, c]] and its eigenvector, the longer of the
+    // two rows of the matrix less it, turned a quarter
+    let low = 0.5 * (a + c) - det::hypot(0.5 * (a - c), b);
+    if low.is_nan() || low >= 0.0 {
+        return Ok(None);
+    }
+    let (e1, e2) = (Point2::new(b, low - a), Point2::new(low - c, b));
+    let e = if det::hypot(e1.x, e1.y) >= det::hypot(e2.x, e2.y) {
+        e1
+    } else {
+        e2
+    };
+    let len = det::hypot(e.x, e.y);
+    if len.is_nan() {
+        return Ok(None);
+    }
+    // both rows vanish only where the matrix is `low` times the identity (`b = 0`,
+    // `a = c = low`), where every direction is an eigenvector
+    let e = if len > 0.0 {
+        Point2::new(e.x / len, e.y / len)
+    } else {
+        Point2::new(1.0, 0.0)
+    };
+    let reach = (su * e.x + sv * e.y).length();
+    if reach.is_nan() || reach <= 0.0 {
+        return Ok(None);
+    }
+    let domain = *domain;
+    // the distance at a parameter of the line; a failed evaluation is no candidate
+    let value = |at: Point2| -> Result<f64> {
+        match surface.evaluate_point(k, at) {
+            Ok(q) => Ok((q - target).length()),
+            Err(error) if error.is_unported_or_cancelled() => Err(error),
+            Err(_) => Ok(f64::INFINITY),
+        }
+    };
+    let mut best: Option<(f64, Point2)> = None;
+    for sign in [1.0, -1.0] {
+        let d = Point2::new(sign * e.x, sign * e.y);
+        // the line's last parameter in the domain, and in the window
+        let mut far = 2.0 * distance / reach;
+        for (x, step, lo, hi) in [
+            (uv.x, d.x, domain.min().x, domain.max().x),
+            (uv.y, d.y, domain.min().y, domain.max().y),
+        ] {
+            if step > 0.0 {
+                far = far.min((hi - x) / step);
+            } else if step < 0.0 {
+                far = far.min((lo - x) / step);
+            }
+        }
+        // the model's fall in |S - P|² / 2 over the window, against the least fall a
+        // move needs there, (distance - (distance - fall))(2 distance) / 2
+        if far.is_nan() || -low * far * far <= 2.0 * fall * distance {
+            continue;
+        }
+        let at = |s: f64| domain.clamp_point(Point2::new(uv.x + s * d.x, uv.y + s * d.y));
+        let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+        // golden-section search on [lo, hi], each step a fixed fraction of the bracket,
+        // until the bracket is below the rounding of its ends: the lower of its last two
+        // points
+        let search = |mut lo: f64, mut hi: f64| -> Result<(f64, f64)> {
+            let mut x1 = hi - ratio * (hi - lo);
+            let mut x2 = lo + ratio * (hi - lo);
+            let mut f1 = value(at(x1))?;
+            let mut f2 = value(at(x2))?;
+            for _ in 0..GOLDEN_STEPS {
+                if f1 <= f2 {
+                    hi = x2;
+                    (x2, f2) = (x1, f1);
+                    x1 = hi - ratio * (hi - lo);
+                    f1 = value(at(x1))?;
+                } else {
+                    lo = x1;
+                    (x1, f1) = (x2, f2);
+                    x2 = lo + ratio * (hi - lo);
+                    f2 = value(at(x2))?;
+                }
+            }
+            Ok(if f1 <= f2 { (x1, f1) } else { (x2, f2) })
+        };
+        let (mut s, mut f) = search(0.0, far)?;
+        // the search keeps one part of its window at each step, so it loses a fall
+        // close to the point where the distance rises again beyond it; the points
+        // `far 0.618^k` toward the point, down to where the model's fall is below the
+        // least fall, show such a fall, and one lower by the least fall than the
+        // search's answer brackets a search between its neighbours
+        let least = (2.0 * fall * distance / -low).sqrt();
+        let mut lowest: Option<(f64, f64)> = None;
+        let mut probe = far * ratio;
+        for _ in 0..GOLDEN_STEPS {
+            if probe.is_nan() || probe <= least {
+                break;
+            }
+            let at_probe = value(at(probe))?;
+            if at_probe < f - fall && lowest.is_none_or(|(_, b)| at_probe < b) {
+                lowest = Some((probe, at_probe));
+            }
+            probe *= ratio;
+        }
+        if let Some((p, at_p)) = lowest {
+            let (q, at_q) = search(p * ratio, (p / ratio).min(far))?;
+            (s, f) = if at_q <= at_p { (q, at_q) } else { (p, at_p) };
+        }
+        if f < distance - fall && best.is_none_or(|(b, _)| f < b) {
+            best = Some((f, at(s)));
+        }
+    }
+    Ok(best.map(|(_, to)| to))
+}
 
 /// Whether the iteration's step failed, and its termination reason (`FindNextStep`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,33 +442,8 @@ impl SurfPtSolveStepper<'_> {
     }
 
     /// Not upstream (tangency-labs/solidcore#3446): moves a point the minimize converged to
-    /// off a saddle (or a maximum) of the distance and returns whether it moved. The Newton
-    /// step solves for a zero of the distance's gradient, so it converges to a saddle as
-    /// readily as to a minimum (Nocedal and Wright, *Numerical Optimization*, 2nd ed., §3.4).
-    /// Where the Hessian of `|S - P|² / 2`,
-    /// `[[Su·Su + g·Suu, Su·Sv + g·Suv], [Su·Sv + g·Suv, Sv·Sv + g·Svv]]` with `g = S - P`,
-    /// has a negative eigenvalue `λ`, the distance falls along its eigenvector `e`, a
-    /// direction of negative curvature (Moré and Sorensen, *Math. Programming* 16 (1979)
-    /// 1–20), unless the domain's boundary stops it (a point the boundary search converged
-    /// to). The point moves to the least distance along the line `uv + s e`, in whichever
-    /// direction is lower: a golden-section search over `s` inside the domain, its window
-    /// ending where the line's tangent image `|Su e_u + Sv e_v| s` reaches twice the
-    /// distance, and, as that search loses a fall close to the point where the distance
-    /// rises again beyond it, a second search between the neighbours of the lowest of the
-    /// points `0.618^k` of the window toward the point when that one is lower still. Where
-    /// the Hessian is a multiple of the identity, `e` is the `u` direction. It moves only when that point is nearer by more than the solve's tight
-    /// tolerance taken at the scale of the surface point too, `EFF_ZERO (1 + |P| + |S - P|)`
-    /// (`|S| <= |P| + |S - P|`), so the rounding of the distances compared is no fall and a
-    /// minimum never moves (a point on the axis of a cylinder of radius 1e5 has its nearest
-    /// points on a whole circle, 1e5 away, whose distances differ by an ulp, 1.5e-11, where
-    /// `EFF_ZERO (1 + |P|)` is 1e-12); and a direction is searched only where the
-    /// quadratic model, a fall of `|λ| s² / 2` in `|S - P|² / 2` over the window, can give
-    /// that much (so a degenerate minimum, on a surface of revolution's axis, costs no
-    /// search). A distance whose evaluation fails is no candidate. The iso-direction tests
-    /// of [`SurfPtGlobalSolver::is_local_max`] miss a saddle whose descent runs across the
-    /// parameter lines: a coil's wall where the profile circle runs almost along the screw
-    /// motion (its partials 3° apart), a saddle 0.0137 from a point on the wall's start
-    /// station.
+    /// off a saddle (or a maximum) of the distance, to the point [`leave_saddle_along`] finds,
+    /// and returns whether it moved.
     ///
     /// # Errors
     ///
@@ -293,127 +454,27 @@ impl SurfPtSolveStepper<'_> {
         if distance.is_nan() || distance <= tight {
             return Ok(false);
         }
-        let target = self.base.test_point();
-        // the least fall a move must show
-        let fall = tight.max(EFF_ZERO * (1.0 + target.max_dimension() + distance));
-        let g = self.gap()?;
-        let (su, sv) = (self.su()?, self.sv()?);
-        let (suu, suv, svv) = (self.suu()?, self.suv()?, self.svv()?);
-        let a = su.dot(su) + g.dot(suu);
-        let b = su.dot(sv) + g.dot(suv);
-        let c = sv.dot(sv) + g.dot(svv);
-        // the smaller eigenvalue of [[a, b], [b, c]] and its eigenvector, the longer of the
-        // two rows of the matrix less it, turned a quarter
-        let low = 0.5 * (a + c) - det::hypot(0.5 * (a - c), b);
-        if low.is_nan() || low >= 0.0 {
-            return Ok(false);
-        }
-        let (e1, e2) = (Point2::new(b, low - a), Point2::new(low - c, b));
-        let e = if det::hypot(e1.x, e1.y) >= det::hypot(e2.x, e2.y) {
-            e1
-        } else {
-            e2
+        let at = SaddlePartials {
+            gap: self.gap()?,
+            su: self.su()?,
+            sv: self.sv()?,
+            suu: self.suu()?,
+            suv: self.suv()?,
+            svv: self.svv()?,
         };
-        let len = det::hypot(e.x, e.y);
-        if len.is_nan() {
-            return Ok(false);
-        }
-        // both rows vanish only where the matrix is `low` times the identity (`b = 0`,
-        // `a = c = low`), where every direction is an eigenvector
-        let e = if len > 0.0 {
-            Point2::new(e.x / len, e.y / len)
-        } else {
-            Point2::new(1.0, 0.0)
-        };
-        let reach = (su * e.x + sv * e.y).length();
-        if reach.is_nan() || reach <= 0.0 {
-            return Ok(false);
-        }
-        let domain = *self.base.domain();
         let uv = self.uv();
-        let surface = self.base.surface();
-        // the distance at a parameter of the line; a failed evaluation is no candidate
-        let value = |at: Point2| -> Result<f64> {
-            match surface.evaluate_point(k, at) {
-                Ok(q) => Ok((q - target).length()),
-                Err(error) if error.is_unported_or_cancelled() => Err(error),
-                Err(_) => Ok(f64::INFINITY),
-            }
-        };
-        let mut best: Option<(f64, Point2)> = None;
-        for sign in [1.0, -1.0] {
-            let d = Point2::new(sign * e.x, sign * e.y);
-            // the line's last parameter in the domain, and in the window
-            let mut far = 2.0 * distance / reach;
-            for (x, step, lo, hi) in [
-                (uv.x, d.x, domain.min().x, domain.max().x),
-                (uv.y, d.y, domain.min().y, domain.max().y),
-            ] {
-                if step > 0.0 {
-                    far = far.min((hi - x) / step);
-                } else if step < 0.0 {
-                    far = far.min((lo - x) / step);
-                }
-            }
-            // the model's fall in |S - P|² / 2 over the window, against the least fall a
-            // move needs there, (distance - (distance - fall))(2 distance) / 2
-            if far.is_nan() || -low * far * far <= 2.0 * fall * distance {
-                continue;
-            }
-            let at = |s: f64| domain.clamp_point(Point2::new(uv.x + s * d.x, uv.y + s * d.y));
-            let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
-            // golden-section search on [lo, hi], each step a fixed fraction of the bracket,
-            // until the bracket is below the rounding of its ends: the lower of its last two
-            // points
-            let search = |mut lo: f64, mut hi: f64| -> Result<(f64, f64)> {
-                let mut x1 = hi - ratio * (hi - lo);
-                let mut x2 = lo + ratio * (hi - lo);
-                let mut f1 = value(at(x1))?;
-                let mut f2 = value(at(x2))?;
-                for _ in 0..GOLDEN_STEPS {
-                    if f1 <= f2 {
-                        hi = x2;
-                        (x2, f2) = (x1, f1);
-                        x1 = hi - ratio * (hi - lo);
-                        f1 = value(at(x1))?;
-                    } else {
-                        lo = x1;
-                        (x1, f1) = (x2, f2);
-                        x2 = lo + ratio * (hi - lo);
-                        f2 = value(at(x2))?;
-                    }
-                }
-                Ok(if f1 <= f2 { (x1, f1) } else { (x2, f2) })
-            };
-            let (mut s, mut f) = search(0.0, far)?;
-            // the search keeps one part of its window at each step, so it loses a fall
-            // close to the point where the distance rises again beyond it; the points
-            // `far 0.618^k` toward the point, down to where the model's fall is below the
-            // least fall, show such a fall, and one lower by the least fall than the
-            // search's answer brackets a search between its neighbours
-            let least = (2.0 * fall * distance / -low).sqrt();
-            let mut lowest: Option<(f64, f64)> = None;
-            let mut probe = far * ratio;
-            for _ in 0..GOLDEN_STEPS {
-                if probe.is_nan() || probe <= least {
-                    break;
-                }
-                let at_probe = value(at(probe))?;
-                if at_probe < f - fall && lowest.is_none_or(|(_, b)| at_probe < b) {
-                    lowest = Some((probe, at_probe));
-                }
-                probe *= ratio;
-            }
-            if let Some((p, at_p)) = lowest {
-                let (q, at_q) = search(p * ratio, (p / ratio).min(far))?;
-                (s, f) = if at_q <= at_p { (q, at_q) } else { (p, at_p) };
-            }
-            if f < distance - fall && best.is_none_or(|(b, _)| f < b) {
-                best = Some((f, at(s)));
-            }
-        }
-        Ok(match best {
-            Some((_, to)) => {
+        let base = &self.base;
+        let to = leave_saddle_along(
+            k,
+            base.surface(),
+            base.domain(),
+            base.test_point(),
+            uv,
+            tight,
+            &at,
+        )?;
+        Ok(match to {
+            Some(to) => {
                 self.set_uv(to);
                 true
             }

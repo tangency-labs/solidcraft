@@ -596,6 +596,36 @@ fn a_thread_root_band_running_out_through_an_end_face_lies_on_its_surface() {
     }
 }
 
+/// #33086: a ball screw's groove flank (`ball_screw_flank`, tests/step-regressions), as the
+/// viewport draws it: one helicoidal band 0.45 mm wide (radius 7.55 to 8 mm) winding 120 turns
+/// of 5 mm, at the display tolerance of its size (a 0.6 mm chord, 20 degrees). The band has more
+/// boundary nodes than a face may have at 20 degrees, so its two helices were sampled again at a
+/// coarser angle, their chords sagged up to the 0.6 mm chord, past the band's other side, and its
+/// triangles turned over onto each other (stacked, shaded the wrong way, flickering): 1023 of
+/// its 2052 triangles faced against the surface. Every triangle must face the way the surface
+/// does on average at its corners (the sum of its corners' normals): near the band's run-out,
+/// where its surface has a pole, the normal turns by more than a right angle within one triangle,
+/// so one corner's normal alone does not tell a turned triangle. The band's inner helix leads the outer by 11.25 degrees, so the nodes of
+/// its two sides fall at different angles, as on a real screw's lands.
+#[test]
+fn a_long_narrow_thread_band_s_display_triangles_all_face_the_surface_s_way() {
+    let imp = ok(crate::step_import(include_str!("../../../tests/step-regressions/ball_screw_flank.step")));
+    let body = &imp.bodies[0].body;
+    let m = ok(body.mesh(&crate::display_tolerance(body.size())));
+    // A flank that lost its triangles would have none turned: it must be drawn at all.
+    assert!(!m.triangles.is_empty(), "the flank has no display triangles");
+    let turned = m
+        .triangles
+        .iter()
+        .filter(|t| {
+            let [a, b, c] = t.map(|i| m.positions[i as usize]);
+            let n = t.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, &i| s + m.normals[i as usize]);
+            (b - a).cross(c - a).dot(n) < 0.0
+        })
+        .count();
+    assert_eq!(turned, 0, "{turned} of {} triangles face against the surface", m.triangles.len());
+}
+
 /// #793: a coil (a 1 mm wire at 20 mm, six turns of pitch 4) cut in two across its axis. Its
 /// halves go to the display plan for their mesh; at the measuring tolerance a half's wall wants
 /// more cells than a grid may have, and its cut grid gave up for an under-refined Delaunay (the
@@ -862,10 +892,17 @@ fn a_ring_touching_itself_at_a_vertex_meshes_strictly() {
     };
     let stepped =
         ok(crate::boolean(&prism(Vec2::ZERO, 20.0, 0.0, 5.0), &prism(Vec2::new(10.0, 0.0), 10.0, 5.0, 15.0), crate::BoolOp::Union)).unwrap();
-    let (_, stats) = ok(plan(&record(&stepped), 1e-4, None));
+    let (plan, stats) = ok(plan(&record(&stepped), 1e-4, None));
     assert!(stats.lenient.is_empty(), "{:?}", stats.lenient.iter().map(|r| &r.reason).collect::<Vec<_>>());
-    let ring = ok(stepped.faces(1e-4)).into_iter().find(|f| (f.centroid.z - 5.0).abs() < 1e-6).unwrap();
-    assert!((ring.area - 300.0 * PI).abs() < 0.05, "ring area {}", ring.area);
+    let mesh = plan.evaluate_mesh();
+    let area: f64 = mesh
+        .triangles
+        .iter()
+        .filter_map(|t| mesh.tri(t))
+        .filter(|corners| corners.iter().all(|p| (p.z - 5.0).abs() < 1e-6))
+        .map(|[a, b, c]| (b - a).cross(c - a).len() * 0.5)
+        .sum();
+    assert!((area - 300.0 * PI).abs() < 0.05, "ring area {area}");
 }
 
 /// `rod_doubled_edge` (tests/step-regressions): one of its edges runs twice round its loop, and
@@ -1180,5 +1217,42 @@ fn a_sphere_meeting_a_plate_at_a_shallow_angle_exports_without_needles_or_folds(
             assert!(n.dot(out) > 0.0, "{name}: folded facet {a:?} {b:?} {c:?}");
         }
         assert!(smallest > 20.0, "{name}: a needle of {smallest:.3}°");
+    }
+}
+
+/// Two pipes of one diameter in a T, the cross pipe's seam through a corner of the hole the
+/// other pipe makes in it, an end rounded (T-7752): the hole's loop and the seam's other side
+/// pass that corner twice, once from each of the hole's edges, their pcurves a hair apart there.
+/// Both passes are one point of the face's (u, v), not two whose constraints cross (the face was
+/// filled leniently, with holes, and refused on export).
+#[test]
+fn hole_touching_a_seam_twice_is_watertight() {
+    let pipe = |from: Vec3, to: Vec3, x: Vec3, y: Vec3| {
+        let plane = Plane { origin: from, x, y };
+        let region = Region2 { outer: Loop2::circle(Vec2::ZERO, 12.5), holes: Vec::new() };
+        ok(crate::sweep(&plane, &region, &[crate::PathSeg::Line { a: from, b: to }]))
+    };
+    // The cross pipe's seam (its circle's start) at +Y, through the T's corner at (0, 12.5, 0).
+    let cross = pipe(Vec3::new(-50.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
+    let stem = pipe(Vec3::ZERO, Vec3::new(0.0, 0.0, 50.0), Vec3::X, Vec3::Y);
+    let tee = match crate::boolean(&cross, &stem, BoolOp::Union) {
+        Ok(Some(b)) => b,
+        other => panic!("union: {other:?}"),
+    };
+    // The cross pipe's end at x = -50 rounded, alone and with one of the T's edges.
+    for (name, edges) in
+        [("end", vec![Vec3::new(-50.0, 0.0, 12.5)]), ("end and T edge", vec![Vec3::new(-50.0, 0.0, 12.5), Vec3::new(-12.5, 0.0, 12.5)])]
+    {
+        let body = ok(crate::fillet(&tee, &edges, 5.0));
+        let size = body.size();
+        let (m, _) = plan_body(&body, size * 1e-3);
+        assert_watertight(&m, name);
+        let exported = body.export_mesh(&crate::MeshSpec::chord(size * 2e-4));
+        let Ok((e, _)) = exported else { panic!("{name}: export: {exported:?}") };
+        assert_watertight(&e, name);
+        // Short of the body's volume by at most about its area times the chord.
+        let (volume, chord) = (ok(crate::measure(&body)).volume, size * 2e-4);
+        let (got, area) = (e.measure().volume, e.measure().area);
+        assert!((got - volume).abs() <= area * chord * 1.5, "{name}: {got} vs {volume}");
     }
 }

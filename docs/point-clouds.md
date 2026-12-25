@@ -201,7 +201,14 @@ gives each point-cloud hit `sketch_point`, where it projects onto that sketch in
 coordinates (mm), and `off_plane`, its signed distance from the plane along the normal (mm),
 computed as the snap computes them for its sample. The sample can differ: between two clouds
 `view.pick` ranks hits by depth, nearest the eye first, while the snap takes the sample nearer the
-cursor on screen. The headless engine and the running app answer `view.pick` the same way.
+cursor on screen.
+
+## Align Scan
+
+In **Align Scan**, pick points for the primary plane, direction and **Origin**. Once the live
+preview moves the point cloud, click the points where the preview shows them to add or remove
+origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
+Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
 
 ## Commands
 

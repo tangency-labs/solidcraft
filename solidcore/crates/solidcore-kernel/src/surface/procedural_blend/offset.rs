@@ -361,15 +361,18 @@ pub fn exact_offset(
     // offset stays the offset surface of the net, which is S (an exact round's bound is 0),
     // keeping no definition, as a round on a B-spline support does (#3424: a shell refused
     // every wall).
+    // A support's collapse removes the rolling-ball description, not the offset of
+    // the round itself. This applies to analytic kinds as well as rational nets.
+    for (support, o) in round.supports.iter().zip(round.inputs().offsets) {
+        let side = if o >= 0.0 { 1.0 } else { -1.0 };
+        if support.offset_collapses(k, -tau * side * distance, tol)? {
+            return Ok(BlendOffset::Round(Box::new(offset)));
+        }
+    }
     let mut canal = false;
     if as_b_spline(k, &offset)?.is_none() {
-        let mut defined = true;
-        for (support, o) in round.supports.iter().zip(round.inputs().offsets) {
-            let side = if o >= 0.0 { 1.0 } else { -1.0 };
-            defined &= !support.offset_collapses(k, -tau * side * distance, tol)?;
-        }
         let net = match (round.leader(), as_b_spline(k, surface)?) {
-            (Some(leader), Some(form)) if defined => {
+            (Some(leader), Some(form)) => {
                 canal_of_radius(&form, leader, round.leader_map(), r, moved)?
             }
             _ => None,

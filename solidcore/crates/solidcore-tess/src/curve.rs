@@ -7,7 +7,7 @@ use solidcore::Vec3;
 use solidcore::eval::CurveEval;
 use solidcore_record::brep::{Brep, Curve};
 
-use crate::mesher::edges::{bisect, sample_edge};
+use crate::mesher::edges::{Between, bisect, sample_edge, strays};
 use crate::mesher::size::Rules;
 use crate::tolerance::ToleranceRules;
 use crate::vec::VecExt as _;
@@ -70,7 +70,21 @@ pub fn curve_points(
     let ends = [at(t0)?, at(t1)?];
     let [front, back] = ends;
     let initial = if front.dist(back) <= tol { 4 } else { 1 };
-    let nodes = bisect(&at, interval, ends, initial, &rules, f64::INFINITY)?;
+    let direction = |t: f64| eval.derivs(t).map(|d| d.1).filter(|d| d.is_finite());
+    let strays = |ts: [f64; 2], chord: [Vec3; 2]| strays(&eval, ts, chord, tol);
+    let between = Between {
+        direction: &direction,
+        strays: &strays,
+    };
+    let nodes = bisect(
+        &at,
+        &between,
+        interval,
+        ends,
+        initial,
+        &rules,
+        f64::INFINITY,
+    )?;
     Ok(nodes.points.iter().map(|p| [p.x, p.y, p.z]).collect())
 }
 
@@ -211,7 +225,13 @@ mod tests {
                     turn,
                 };
                 let ends = [at(0.0).unwrap(), at(1.0).unwrap()];
-                let nodes = bisect(&at, [0.0, 1.0], ends, 4, &rules, f64::INFINITY).unwrap();
+                let direction = |t: f64| eval.derivs(t).map(|d| d.1).filter(|d| d.is_finite());
+                let between = Between {
+                    direction: &direction,
+                    strays: &|_, _| false,
+                };
+                let nodes =
+                    bisect(&at, &between, [0.0, 1.0], ends, 4, &rules, f64::INFINITY).unwrap();
                 let mesher: Vec<[f64; 3]> = nodes.points.iter().map(|p| [p.x, p.y, p.z]).collect();
                 assert_eq!(mesher, pts, "degree {degree}");
                 assert!(nodes.capped.is_none(), "degree {degree}");

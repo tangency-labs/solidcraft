@@ -13,7 +13,7 @@ use solidcraft_doc::Mat;
 use solidcraft_doc::drawing::thread_lines::ThreadStroke;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
-use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_RECORDS, ObjectKind};
+use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, MAX_SIDE_MM, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
@@ -34,6 +34,48 @@ pub const CHORD_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0;
 /// The finest chord the mesh is asked for, in model millimetres: the view DXF's floor. There is no
 /// coarsest, so a small-scale view (below 1:100) keeps its chord on paper.
 pub const MIN_MODEL_CHORD_MM: f64 = 0.0001;
+/// Largest coordinate and radius a view-local paper arc may have so it still passes
+/// [`solidcraft_geom::paper::check_path`] once placed anywhere on a sheet (`±MAX_SIDE_MM`).
+const MAX_VIEW_ARC_MM: f64 = MAX_COORDINATE_MM - MAX_SIDE_MM;
+
+/// Whether `seg` is a circular arc whose centre and radius fit inside the paper scene's coordinate
+/// bound at every valid sheet placement (non-arc segments always return true). An arc past this
+/// (such as a shallow ellipse from an off-axis section cut, or a large-radius arc magnified in a
+/// detail view) is drawn as chords instead (#34580).
+pub(crate) fn paper_arc_fits(seg: &Seg2) -> bool {
+    !matches!(seg, Seg2::Arc { .. }) || seg.check(MAX_VIEW_ARC_MM).is_ok()
+}
+
+/// Deepest halving when flattening an oversized paper arc into chords (4096 chords max).
+const MAX_ARC_HALVINGS: u32 = 12;
+
+/// Chords of `seg` added to `path`, each within `chord` mm of the arc without raising the
+/// tolerance to `radius * 1e-6` as [`Seg2Geom::polyline`] does. Returns `true` when every chord
+/// meets `chord` mm within [`MAX_ARC_HALVINGS`].
+pub(crate) fn flatten_paper_arc(seg: Seg2, chord: f64, path: &mut Vec<Seg2>) -> bool {
+    flatten_paper_arc_depth(seg, chord, 0, path)
+}
+
+fn flatten_paper_arc_depth(seg: Seg2, chord: f64, depth: u32, path: &mut Vec<Seg2>) -> bool {
+    let Seg2::Arc { sweep, .. } = seg else {
+        path.push(seg);
+        return true;
+    };
+    let (a, b) = (seg.start(), seg.end());
+    let mid = seg.point_at(0.5);
+    let sag = mid.dist(a.lerp(b, 0.5));
+    if sweep.abs() <= std::f64::consts::PI && sag <= chord {
+        path.push(Seg2::Line { a, b });
+        return true;
+    }
+    if depth >= MAX_ARC_HALVINGS {
+        path.push(Seg2::Line { a, b });
+        return false;
+    }
+    let (first, second) = seg.split_half();
+    let one = flatten_paper_arc_depth(first, chord, depth + 1, path);
+    flatten_paper_arc_depth(second, chord, depth + 1, path) && one
+}
 
 /// One source's lines in a view: a placed body's edge or silhouette.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +116,8 @@ pub struct Lines {
 /// from the mesh.
 #[derive(Clone, Debug, Default)]
 pub struct Made {
+    /// Omitted hidden edges of exact bodies, for picking only.
+    pub(crate) covered_edges: Vec<(usize, Source, Seg2)>,
     pub exact: usize,
     pub from_mesh: BTreeMap<Fallback, usize>,
     /// Edges of the bodies drawn exact that came from the mesh: splits between two faces of one
@@ -179,6 +223,9 @@ fn lines_with(
         occlusion_ms: drawn.occlusion_ms,
         ..Stats::default()
     };
+    // A later refusal can have sent an entire body to the mesh projection.
+    made.covered_edges = drawn.covered_edges;
+    made.covered_edges.retain(|(i, _, _)| drawn.drawn.get(*i).is_some_and(|lines| lines.is_ok()));
     let mut covered = drawn.covered;
     let mut out = Vec::new();
     let mut from_mesh = vec![false; placed.len()];
@@ -311,10 +358,12 @@ fn meshed(
         let only = runs.len() == 1;
         let piece = |(is_hidden, points): &(bool, Vec<Vec2>)| {
             let visibility = if *is_hidden { Visibility::Hidden } else { Visibility::Visible };
-            match arc.and_then(|a| on_arc(a, points, only, near, join)) {
-                Some((part, whole)) => {
-                    Piece { visibility, path: vec![frame.seg_to_paper(&part)], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } }
-                }
+            match arc
+                .and_then(|a| on_arc(a, points, only, near, join))
+                .map(|(part, whole)| (frame.seg_to_paper(&part), whole))
+                .filter(|(seg, _)| paper_arc_fits(seg))
+            {
+                Some((seg, whole)) => Piece { visibility, path: vec![seg], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } },
                 None => Piece {
                     visibility,
                     path: points.windows(2).filter_map(|w| Some(frame.seg_to_paper(&Seg2::Line { a: *w.first()?, b: *w.get(1)? }))).collect(),
@@ -792,6 +841,34 @@ mod tests {
         assert!(scene.validate().is_ok());
     }
 
+    #[test]
+    fn paper_arc_fits_rejects_arcs_past_sheet_coordinate_limit() {
+        let ok = Seg2::Arc { center: Vec2::new(-MAX_VIEW_ARC_MM, 0.0), radius: MAX_VIEW_ARC_MM, start: 0.0, sweep: 1e-4 };
+        assert!(paper_arc_fits(&ok));
+        // Still valid after moving to the farthest allowed sheet placement.
+        let placed = ok.mapped(|p| p + Vec2::new(-MAX_SIDE_MM, MAX_SIDE_MM), solidcraft_geom::ArcMap::turn(0.0, false));
+        assert!(solidcraft_geom::paper::check_path(&[placed], false).is_ok());
+
+        let too_big = Seg2::Arc { center: Vec2::new(-200_000.0, 0.0), radius: 200_000.0, start: 0.0, sweep: 1e-4 };
+        assert!(!paper_arc_fits(&too_big));
+        let off_edge = Seg2::Arc { center: Vec2::new(-(MAX_VIEW_ARC_MM + 1.0), 0.0), radius: 100.0, start: 0.0, sweep: 0.5 };
+        assert!(!paper_arc_fits(&off_edge));
+        assert!(paper_arc_fits(&Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }));
+
+        // Flattening a rejected 98,000 mm arc preserves the requested 0.01 mm chord tolerance.
+        let near_limit = Seg2::Arc { center: Vec2::new(-98_000.0, 0.0), radius: 98_000.0, start: -0.01, sweep: 0.02 };
+        assert!(!paper_arc_fits(&near_limit));
+        let mut chords = Vec::new();
+        assert!(flatten_paper_arc(near_limit, 0.01, &mut chords));
+        assert!(chords.len() >= 16, "expected fine chords, got {}", chords.len());
+        for seg in &chords {
+            let Seg2::Line { a, b } = *seg else { panic!("{seg:?}") };
+            let mid = a.lerp(b, 0.5);
+            let radial_err = (mid.dist(Vec2::new(-98_000.0, 0.0)) - 98_000.0).abs();
+            assert!(radial_err <= 0.01, "chord sag {radial_err} > 0.01");
+        }
+    }
+
     /// Reference lines come first, whatever order the lines are in, so the model's paint over them,
     /// and each role has its width.
     #[test]
@@ -1103,6 +1180,7 @@ mod tests {
             closed: None,
             cut: Default::default(),
             section_edges: Default::default(),
+            part_names: Default::default(),
         };
         let mut prepared = PreparedBodies::default();
         let drawn = |set: &ShownSet, prepared: &mut PreparedBodies| lines(&s, set, &frame, &request, prepared, "test").unwrap();

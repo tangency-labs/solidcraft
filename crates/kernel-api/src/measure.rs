@@ -87,6 +87,18 @@ pub trait Measures: Backend {
     /// The faces of `body` that meet face `face` along an edge they aren't tangent to it along (a
     /// crease), each once, in face order: smooth edges decided as a blend decides them.
     fn crease_neighbours(&self, body: &Self::Form, face: usize) -> Result<Vec<usize>, Self::Error>;
+    /// Whether each face of `body` in `faces` (its face order) has an outward normal that turns
+    /// more than `angle` (radians) from `pull`'s direction anywhere on it, in order
+    /// ([`crate::pull_side::NormalsPast`]). Exact, from the faces' surfaces; never a mesh.
+    /// Refused for a pull with no direction, an angle outside a half turn and a face the body
+    /// doesn't have.
+    fn normals_past(
+        &self,
+        body: &Self::Form,
+        faces: &[usize],
+        pull: &crate::pull_side::Pull,
+        angle: f64,
+    ) -> Result<Vec<crate::pull_side::NormalsPast>, Self::Error>;
 }
 
 /// Why a turn about an axis cannot make a side parallel to a line (`turn_to_parallel`).

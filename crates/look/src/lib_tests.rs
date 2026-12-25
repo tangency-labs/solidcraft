@@ -40,6 +40,42 @@ fn install_gives_the_kit_solidcrafts_icons_glyphs_fonts_and_themes() {
     assert_eq!(heading, type_face::semibold(1.0).family);
 }
 
+#[test]
+fn highlighting_a_menu_command_keeps_its_artwork_and_readable_text() {
+    let ctx = egui::Context::default();
+    install(&ctx);
+    let builtins = theme_files::read_builtin(themes::BUILTIN).unwrap();
+    let defaults = [solidcraft_theme::Tokens::dark(), solidcraft_theme::Tokens::light()];
+    for t in defaults.into_iter().chain(builtins.iter().map(theme_files::resolve)) {
+        let _theme = solidcraft_theme::scoped_tokens(t);
+        let [normal, highlighted] = [false, true].map(|highlighted| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut row = solidcraft_ui_kit::MenuItem::new("solid.extrude", "Extrude", "extrude");
+                row.shortcut = "E";
+                row.highlighted = highlighted;
+                row.show(ui);
+            });
+            output.textures_delta.clear();
+            let mut icon = None;
+            let mut text = Vec::new();
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Mesh(mesh) => icon = Some(mesh.texture_id),
+                    egui::Shape::Text(label) => text.push(label.galley.job.sections[0].format.color),
+                    _ => {}
+                }
+            }
+            if highlighted {
+                let fill = solidcraft_theme::composite(t.accent_soft, t.dialog_body);
+                assert_eq!(text.len(), 2, "label and shortcut");
+                assert!(text.iter().all(|ink| solidcraft_theme::contrast_ratio(*ink, fill) >= 4.5));
+            }
+            icon.expect("command icon")
+        });
+        assert_eq!(normal, highlighted, "the highlight must keep the original icon texture");
+    }
+}
+
 /// Under a host whose tab table has none of SolidCraft's tabs, every built-in theme loads, Onyx
 /// without the per-tab surfaces it keys by SolidCraft's tab names.
 #[test]

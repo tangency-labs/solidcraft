@@ -102,6 +102,22 @@ pub struct FaceRef {
     pub face: usize,
 }
 
+/// A face the undercut test did not judge: only planes and cylinders are judged, so a face on
+/// any other surface is neither reached nor an undercut.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnjudgedFace {
+    /// The body's name.
+    pub body: String,
+    /// The face's index in the body.
+    pub face: usize,
+    /// The kind of its surface: `cone`, `sphere`, `torus`, `spline`, `revolution`, `blend` or
+    /// `sweep` (`plane` or `cylinder` for one with no shell side or boundary to read).
+    pub surface: String,
+    /// A point on the face's boundary, near its middle (left out for a face with no boundary).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<[f64; 3]>,
+}
+
 /// One finding.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Issue {
@@ -213,8 +229,11 @@ pub struct Summary {
     pub narrow_gaps: usize,
     /// `no_matching_tool` findings.
     pub no_matching_tools: usize,
-    /// Whether every face is reached from at least one setup (no undercut).
+    /// Whether every judged face is reached from at least one setup (no undercut). Only planes
+    /// and cylinders are judged: see `unjudged_faces`.
     pub machinable_in_setups: bool,
+    /// The faces not judged for undercuts (the length of `unjudged_faces`).
+    pub unjudged_faces: usize,
 }
 
 /// `inspect.machinability`'s reply.
@@ -242,6 +261,12 @@ pub struct Machinability {
     pub internal_radii: Vec<RadiusGroup>,
     /// The cutters the radii ask for.
     pub tool_rationalization: ToolRationalization,
+    /// The faces the undercut test did not judge, bodies in order: only planes and cylinders are
+    /// judged, so a cone, sphere, torus or spline face is listed here and never reported as an
+    /// undercut, whatever `summary.machinable_in_setups` says.
+    pub unjudged_faces: Vec<UnjudgedFace>,
+    /// Cautions about what the check could not see: one line when `unjudged_faces` is not empty.
+    pub warnings: Vec<String>,
     /// The findings counted.
     pub summary: Summary,
 }

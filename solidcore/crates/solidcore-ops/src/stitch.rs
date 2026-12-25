@@ -43,7 +43,7 @@ use solidcore::topology::brep::p3::{
     brep_copy, delete_face, merge_brep, notify_serial, orient_trimmed_surfaces, topology_ref,
     with_kernel_callbacks, DeleteFaceOptions,
 };
-use solidcore::topology::brep::p4::stitch_faces;
+use solidcore::topology::brep::p4::{stitch_faces, stitch_faces_at_requested_tolerance};
 use solidcore::topology::brep::p5::{
     find_and_set_infinite_region, remove_topological_edges_and_vertices,
     remove_topological_joins_between_curves,
@@ -78,7 +78,15 @@ type Out<T> = std::result::Result<T, Error>;
 // The body is consumed: its B-rep is taken out under the kernel's lock.
 #[allow(clippy::needless_pass_by_value)]
 pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_with(body, tolerance, true)
+    stitch_with(body, tolerance, true, false)
+}
+
+/// Sew a body with the requested tolerance as a hard pairing distance.
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_at_requested_tolerance(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_with(body, tolerance, true, true)
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
@@ -89,12 +97,13 @@ pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
 /// Those of [`stitch`].
 #[allow(clippy::needless_pass_by_value)]
 pub fn stitch_uncovered(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_with(body, tolerance, false)
+    stitch_with(body, tolerance, false, false)
 }
 
 /// [`stitch`], raising the body's tolerance over its widest item when `cover`.
+/// Explicit Sew (`requested`) uses the gap limit rather than entity uncertainty in both passes.
 #[allow(clippy::needless_pass_by_value)]
-fn stitch_with(body: Body, tolerance: f64, cover: bool) -> Result<(Body, bool)> {
+fn stitch_with(body: Body, tolerance: f64, cover: bool, requested: bool) -> Result<(Body, bool)> {
     if !positive(tolerance) {
         return Err(Error::Argument);
     }
@@ -105,12 +114,17 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool) -> Result<(Body, bool)> 
     }
     run_taking("SmBrep::StitchFaces", &[("body", &body)], |k| {
         let mut b = std::mem::replace(&mut *body.lock(), Brep::new());
-        let mut lamina = match stitch_faces(k, &mut b, tolerance, None, false) {
+        let outcome = if requested {
+            stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
+        } else {
+            stitch_faces(k, &mut b, tolerance, None, false)
+        };
+        let mut lamina = match outcome {
             Ok(o) => o.lamina_edges,
             Err(e) => return Ok(Err(status(e))),
         };
         if lamina != 0 {
-            b = match close_onto_shared_edges(k, b, tolerance, &mut lamina)? {
+            b = match close_onto_shared_edges(k, b, tolerance, &mut lamina, requested)? {
                 Ok(b) => b,
                 Err(e) => return Ok(Err(e)),
             };
@@ -374,12 +388,18 @@ fn close_onto_shared_edges(
     b: Brep,
     tolerance: f64,
     lamina: &mut u32,
+    requested: bool,
 ) -> solidcore::Result<Out<Brep>> {
     let mut c = brep_copy(k, &b)?;
     let sides = material_sides(&c)?;
     let partitions = faces_between_material(&c)?;
     let spines = spine_edges(&c)?;
-    let outcome = match stitch_faces(k, &mut c, tolerance, None, true) {
+    let stitched = if requested {
+        stitch_faces_at_requested_tolerance(k, &mut c, tolerance, true)
+    } else {
+        stitch_faces(k, &mut c, tolerance, None, true)
+    };
+    let outcome = match stitched {
         Ok(o) => o,
         Err(e) => return Ok(Err(status(e))),
     };

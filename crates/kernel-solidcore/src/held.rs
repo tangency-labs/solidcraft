@@ -551,6 +551,87 @@ mod tests {
         }
     }
 
+    /// A held body's probe is its kernel's: a kernel that gives no probe session refuses it as
+    /// not supported, naming itself, without reading the body back as a record (no solidcore
+    /// form is made to answer for it) and without running the caller's session.
+    #[test]
+    fn a_probe_of_a_held_body_its_kernel_gives_no_session_for_is_refused_naming_it() {
+        use solidcraft_kernel_api::Probes;
+        let (_, held) = held_box();
+        let mut ran = false;
+        let e = crate::backend::Solidcore
+            .probe(&held, "wall scan", |p| {
+                ran = true;
+                p.zone_tolerance()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not supported") && e.contains("wall scan") && e.contains("loopback"), "{e}");
+        assert!(!ran, "the session ran on another kernel's form");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "the probe read the record: {:?}", record_reads().sites);
+        assert!(!held.holds_kernel_form(), "the probe made a solidcore form of the body");
+    }
+
+    /// A kernel that gives a probe session answers the caller's session with its own answers,
+    /// and its body is still never read back as a record.
+    #[test]
+    fn a_probe_of_a_held_body_is_answered_by_its_kernels_session() {
+        use solidcraft_kernel_api::{BodyProbe, PointMaterial, ProbeHit, Probes, WallQuery, WallScan};
+        struct Session;
+        struct Solid;
+        impl PointMaterial for Solid {
+            fn material_at(&mut self, _p: [f64; 3], _tolerance: f64) -> Option<bool> {
+                Some(true)
+            }
+        }
+        impl BodyProbe for Session {
+            fn zone_tolerance(&mut self) -> f64 {
+                0.125
+            }
+            fn ray_hits(&mut self, _origin: [f64; 3], _direction: [f64; 3]) -> Option<Vec<ProbeHit>> {
+                Some(vec![ProbeHit { face: Some(3), point: [1.0, 2.0, 3.0], distance: 4.0 }])
+            }
+            fn outward_normal(&mut self, _face: usize, _p: [f64; 3]) -> Option<[f64; 3]> {
+                None
+            }
+            fn lies_on_face(&mut self, _face: usize, _p: [f64; 3], _tolerance: f64) -> bool {
+                false
+            }
+            fn classifier(&mut self) -> Box<dyn PointMaterial + '_> {
+                Box::new(Solid)
+            }
+            fn wall_scan(&mut self, _q: &WallQuery) -> Option<WallScan> {
+                None
+            }
+        }
+        #[derive(Debug)]
+        struct Prober(Brep);
+        impl HeldBody for Prober {
+            fn backend(&self) -> BackendId {
+                BackendId("prober")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn probe(&self, _call: &'static str, f: &mut dyn FnMut(&mut dyn BodyProbe)) -> Option<Result<(), BackendError>> {
+                f(&mut Session);
+                Some(Ok(()))
+            }
+        }
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = Body::held(Arc::new(Prober(solid.record().clone())));
+        let (tolerance, hits, inside) = crate::backend::Solidcore
+            .probe(&held, "wall scan", |p| (p.zone_tolerance(), p.ray_hits([0.0; 3], [0.0, 0.0, 1.0]), p.classifier().material_at([0.0; 3], 0.0)))
+            .unwrap();
+        assert_eq!(tolerance, 0.125);
+        assert_eq!(hits, Some(vec![ProbeHit { face: Some(3), point: [1.0, 2.0, 3.0], distance: 4.0 }]));
+        assert_eq!(inside, Some(true));
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "the probe read the record: {:?}", record_reads().sites);
+    }
+
     fn held_box() -> (Body, Body) {
         let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let held = Body::held(Arc::new(Loopback(solid.record().clone())));
@@ -604,6 +685,15 @@ mod tests {
         let (a, b) = (crate::measure_mass(&solid).unwrap(), crate::measure_mass(&held).unwrap());
         assert_eq!(a.volume.to_bits(), b.volume.to_bits());
         assert!(held.held_record_reads().is_some_and(|(made, _)| made));
+        let expected = solid.faces(0.01).unwrap();
+        let received = held.faces(0.01).unwrap();
+        assert_eq!((received.len(), held.edge_count(), held.vertex_count()), (6, 12, 8));
+        for (index, (got, want)) in received.iter().zip(&expected).enumerate() {
+            assert_eq!(got.index, index);
+            assert!((got.area - want.area).abs() < 1e-8, "{got:?} vs {want:?}");
+            assert!(got.centroid.dist(want.centroid) < 1e-8, "{got:?} vs {want:?}");
+            assert_eq!(got.plane_normal, want.plane_normal, "face {index}");
+        }
     }
 
     #[test]
@@ -632,6 +722,8 @@ mod tests {
             }
         }
         let held = Body::held(Arc::new(Refuses));
+        let faces = held.faces(0.01);
+        assert!(faces.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{faces:?}");
         // Deriving the contact reach needs a size. An unavailable record must
         // be reported on the first attempt as well as on later calls.
         for _ in 0..2 {

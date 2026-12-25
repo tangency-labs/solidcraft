@@ -57,7 +57,7 @@ use crate::nurbs::bezier::{
 };
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::geom::dist_cpt_cpt_homo;
-use crate::nurbs::knots::{KnotVector, Side, MAX_DEGREE};
+use crate::nurbs::knots::{KnotVector, Side, BEZIER_POLL_MASK, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
 
@@ -302,7 +302,16 @@ impl Curve {
     /// Errors with `InvalidInput` for a curve without a non-zero-length span or with
     /// a malformed (e.g. unclamped) knot vector.
     pub fn decompose_bez(&self) -> Result<Vec<Curve>> {
+        self.decompose_bez_with_poll(|| Ok(()))
+    }
+
+    /// Also spends caller work or stops for cancellation while extracting spans.
+    pub(crate) fn decompose_bez_with_poll(
+        &self,
+        poll: impl Fn() -> Result<()>,
+    ) -> Result<Vec<Curve>> {
         const OP: &str = "nurbs::crv_tool::p1::Curve::decompose_bez";
+        let poll_mask = BEZIER_POLL_MASK as isize;
         let pw = self.cpts();
         let up = self.knots();
         let pu = self.degree();
@@ -312,12 +321,13 @@ impl Curve {
         let knt = self.knot_vector()?;
 
         // Get number of segments and allocate memory.
-        let nsp = sx(knt.span_count(pu), OP)?;
+        let nsp = sx(knt.span_count_with_poll(pu, &poll)?, OP)?;
         if nsp < 1 {
             return Err(oob(OP));
         }
         let mut segs: Vec<(Vec<CPoint>, Vec<f64>)> = Vec::new();
         for _ in 0..nsp {
+            poll()?;
             segs.push((storage(p, OP)?, storage(2 * p + 1, OP)?));
         }
         let mut alfs: Vec<f64> = storage(p, OP)?;
@@ -330,6 +340,9 @@ impl Curve {
 
         // Skip over first knot over-multiplicity (bad data correction).
         while ie < m && get(up, ie - 1, OP)? == get(up, ie, OP)? {
+            if (ie - p) & poll_mask == 0 {
+                poll()?;
+            }
             is += 1;
             ie += 1;
         }
@@ -347,6 +360,7 @@ impl Curve {
 
         // Loop through the knot vector and extract each segment.
         while ie < m {
+            poll()?;
             iq += 1;
             if iq >= nsp {
                 // Upstream NL_QUIT without an error number.
@@ -361,6 +375,9 @@ impl Curve {
             let i0 = ie;
             while ie < m && get(up, ie, OP)? == get(up, ie + 1, OP)? {
                 ie += 1;
+                if (ie - i0) & poll_mask == 0 {
+                    poll()?;
+                }
             }
             let mlt = ie - i0 + 1;
             let mut r = p - mlt;
@@ -427,7 +444,10 @@ impl Curve {
         }
 
         segs.into_iter()
-            .map(|(qw, uq)| curve(qw, pu, uq, OP))
+            .map(|(qw, uq)| {
+                poll()?;
+                curve(qw, pu, uq, OP)
+            })
             .collect()
     }
 

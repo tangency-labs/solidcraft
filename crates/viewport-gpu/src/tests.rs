@@ -26,6 +26,22 @@ fn ok<T, E: std::fmt::Debug>(r: std::result::Result<T, E>) -> T {
     }
 }
 
+/// wgpu creates an empty layout while opening a device. Older Intel Vulkan drivers crashed
+/// when its descriptor pool had no sizes (#10670, gfx-rs/wgpu#9845). Set WGPU_BACKEND=vulkan,
+/// VIEWPORT_TEST_GPU=hardware and VIEWPORT_TEST_REQUIRE_GPU=1 to require hardware Vulkan.
+#[test]
+fn a_headless_device_can_allocate_an_empty_bind_group() {
+    let (_, device, _queue) = match open_headless(test_env::policy()) {
+        Ok(opened) => opened,
+        Err(e) if test_env::skip_unless_required(test_env::required(), &e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let scopes = error_scopes(&device);
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
+    let _group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &[] });
+    assert_eq!(caught(scopes), None);
+}
+
 /// Several scopes catch errors: running out of memory is reported in preference to the validation
 /// errors a refused buffer causes (#4791), and `buffer_init` pads like `create_buffer_init`.
 #[test]
@@ -303,4 +319,19 @@ fn the_window_device_request_fits_the_adapter_and_opens() {
         assert_eq!(depth, wgpu::TextureFormat::Depth32FloatStencil8);
         assert!(view::reversed_depth(Some(depth)));
     }
+}
+
+/// Metal's slope-scaled depth bias is weaker than the other backends' (an edge on a face turned
+/// 60° lost half its width on an Apple GPU), so a Metal pipeline takes twice the slope; the
+/// others, and the bias's constant steps and clamp, stay as written.
+#[test]
+fn a_metal_pipeline_takes_twice_the_slope_scale_and_no_other_backend_does() {
+    let bias = view::FACE_BIAS;
+    for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Dx12, wgpu::Backend::Gl, wgpu::Backend::BrowserWebGpu, wgpu::Backend::Noop] {
+        let same = view::with_slope_gain(bias, view::slope_gain(backend));
+        assert_eq!((same.constant, same.slope_scale, same.clamp), (bias.constant, bias.slope_scale, bias.clamp), "{backend:?}");
+    }
+    let metal = view::with_slope_gain(bias, view::slope_gain(wgpu::Backend::Metal));
+    assert_eq!(metal.slope_scale, 2.0 * bias.slope_scale);
+    assert_eq!((metal.constant, metal.clamp), (bias.constant, bias.clamp));
 }

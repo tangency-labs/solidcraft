@@ -4,11 +4,27 @@
 //! closest point, distance and middle; which side of a split tool the pieces of a split face lie.
 
 use cad_geom::UnitVec3;
-use cad_mesh::Mesh;
 use cad_values::Vec3;
 
 use crate::Backend;
 use crate::modelling::SplitTool;
+
+/// The cone a thread's end already runs out into (a hole's countersink, a shaft's chamfer made by
+/// another feature), found from the end's crest circle ([`FacePicks::end_opening`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndOpening {
+    /// How far out along the axis from the end's plane the cone's outer rim lies.
+    pub rise: f64,
+    /// The outer rim's radius.
+    pub rim_radius: f64,
+    /// How fast the cone's radius changes along the axis: the tangent of its angle to it.
+    pub slope: f64,
+    /// Where the outer rim lies on a flat face square to the axis with air beyond it: the radius
+    /// that face stays flat out to, by its coaxial circles beyond the rim only (a straight edge or
+    /// a step wall nearer the axis is not seen; `f64::INFINITY` for a free end). `None` where it does not (the
+    /// part goes on past the rim, the face is slanted or curved, or another cone follows).
+    pub flat_to: Option<f64>,
+}
 
 /// A cylindrical face of a body: where its axis is, which way, its radius, the extent of the face
 /// along the axis (from the axis point), and whether it is a hole (the material outside the
@@ -57,6 +73,30 @@ pub struct EdgeCircle {
     pub angle: f64,
 }
 
+/// How an edge runs beside a point ([`FacePicks::edge_beside`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeBeside {
+    /// The unit direction the edge runs in where it is nearest the point, either way along it.
+    pub direction: Vec3,
+    /// How far the point is from the edge's line or circle, continued past the edge's ends; from
+    /// the edge itself for any other curve.
+    pub across: f64,
+    /// How far past the edge's end the point lies along that line or circle: 0 beside the edge,
+    /// and for any other curve.
+    pub past: f64,
+    /// How far the point is from the farther end of the edge; `None` for a closed edge.
+    pub to_end: Option<f64>,
+}
+
+/// An edge to blend, by the edge it is a copy of (`blend_edges_along`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeSought {
+    /// Where the middle of the copied edge is.
+    pub at: Vec3,
+    /// How the copied edge runs there, moved with it; `None` where that is not known.
+    pub along: Option<EdgeBeside>,
+}
+
 /// What one field of a split tool is, which says what its two sides are called.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldKind {
@@ -91,13 +131,18 @@ pub trait FacePicks: Backend {
     fn cylinder_between_rims(&self, body: &Self::Form, face: usize) -> Option<CylinderFace>;
     /// The cylindrical face nearest `p`, when `p` lies on one.
     fn cylinder_face_at(&self, body: &Self::Form, p: Vec3) -> Option<CylinderFace>;
-    /// Face `face` as a cylinder, its extent and side read from `mesh` (the body's tessellation).
-    fn cylinder_face(&self, body: &Self::Form, mesh: &Mesh, face: usize) -> Option<CylinderFace>;
+    /// Face `face` as a cylinder in its surface frame, with its boundary extent and side.
+    fn cylinder_face(&self, body: &Self::Form, face: usize) -> Option<CylinderFace>;
     /// A cylinder from its exact boundary curves and oriented surface.
     fn exact_cylinder_face(&self, body: &Self::Form, face: usize) -> Option<CylinderFace>;
     /// Face `face` as a cone: apex as `axis_point`, axis into the cone, extent, larger-end radius
     /// and side, with its half-angle in radians.
     fn cone_face(&self, body: &Self::Form, face: usize) -> Option<(CylinderFace, f64)>;
+    /// The cone the end of a thread's crest, the circle of `radius` about the axis through `axis`
+    /// (the way out of the part) at `centre`, runs out into: a cone about the same axis with one
+    /// rim that circle and the other further out, wider in a `bore`, narrower on a shaft. `None`
+    /// where there is none.
+    fn end_opening(&self, body: &Self::Form, centre: Vec3, axis: Vec3, radius: f64, bore: bool) -> Option<EndOpening>;
     /// The cylindrical face one of whose end circles is centred at `p`, the nearest when several
     /// are.
     fn cylinder_end_at(&self, body: &Self::Form, p: Vec3) -> Option<CylinderFace>;
@@ -112,6 +157,9 @@ pub trait FacePicks: Backend {
     /// The exact distance from `at` to edge `edge`'s own curve over its interval. `None` for a
     /// periodic face's own seam, a pole, or an edge that is not there.
     fn edge_distance(&self, body: &Self::Form, edge: usize, at: Vec3) -> Result<Option<f64>, Self::Error>;
+    /// How edge `edge` runs beside `at`. `None` for an edge that is not there or has no direction
+    /// where it is nearest `at`.
+    fn edge_beside(&self, body: &Self::Form, edge: usize, at: Vec3) -> Result<Option<EdgeBeside>, Self::Error>;
     /// The point of edge `edge` at the middle of its parameter interval, on its own curve.
     fn edge_middle(&self, body: &Self::Form, edge: usize) -> Result<Option<Vec3>, Self::Error>;
     /// How far the middle of edge `edge` of `body` lies from `other`'s nearest face.

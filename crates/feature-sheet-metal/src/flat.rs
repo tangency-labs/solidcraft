@@ -59,6 +59,7 @@
 //! | [`tear_slit`]                | `crates/doc`'s `tear_slits`          |
 //! | [`inside_corner_slit`]       | `crates/doc`'s `slit_inside_corners` |
 //! | [`inside_corner_depth`]      | `crates/doc`'s `sheet_eval`          |
+//! | [`corner_spread`]            | `crates/doc`'s `sheet_eval`          |
 //! | [`stretch_through`]          | `crates/doc`'s `slit_edge`           |
 //! | [`opening_corner_slit`]      | `crates/doc`'s `cut_opening_corners` |
 //! | [`opening_corner_apart`]     | `crates/doc`'s `cut_opening_corners` |
@@ -69,6 +70,8 @@
 //! | [`cut_holes`]                | none (`cut: model`, #732)            |
 //! | [`overlap_across`]           | `crates/doc`'s `meeting`             |
 //! | [`shared_edge_ways`]         | `crates/doc`'s `meeting`             |
+//! | [`shared_sides`]             | `crates/doc`'s `refuse_overlaps`     |
+//! | [`join_stretches`]           | `crates/doc`'s `refuse_overlaps`     |
 //! | [`zone_middle`]              | `crates/doc`'s `refuse_overlaps`     |
 //! | [`zones_cross`]              | `crates/doc`'s `refuse_overlaps`     |
 //!
@@ -114,14 +117,14 @@ pub use flange_profile::{ProfileFrame, anchor_past_outer_sharp, edge_fractions, 
 pub use fold::{Bent, Fold, fold, round_axis, same_axis};
 pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
-pub use meet::{overlap_across, rip_gap_limit, shared_edge_ways, zone_middle, zones_cross};
+pub use meet::{join_stretches, overlap_across, rip_gap_limit, shared_edge_ways, shared_sides, zone_middle, zones_cross};
 pub use perforation::{HoleBend, HoleRefusal, cut_holes, flat_hole_masses, hole_masses};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use solidcraft_math::{Rigid2, Rigid3};
 
 pub use slit::{
-    ApartCorner, inside_corner_depth, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across, stretch_through, tear_slit,
-    wall_beyond_slit, wall_to_corner,
+    ApartCorner, corner_spread, inside_corner_depth, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across,
+    stretch_through, tear_slit, wall_beyond_slit, wall_to_corner,
 };
 
 /// The most panels one development takes: a work limit, never a truncation.

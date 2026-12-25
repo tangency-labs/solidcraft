@@ -1,0 +1,1 @@
+make: a surface sweep whose curves are drawn part way along the path follows the whole path, as a sweep does, instead of running off its end (#2816)

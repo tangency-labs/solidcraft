@@ -362,6 +362,23 @@ pub struct ValidationReply {
     /// With `prove`: what proving the faces built with Certify Geometry off gave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proved: Option<FacesProved>,
+    /// With `prove`: each body two of whose faces cross (an edge runs through the inside of a
+    /// face), the first such edge found in each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossings: Option<Vec<BodyCrossing>>,
+}
+
+/// A body two of whose faces cross: an edge of it runs through the inside of one of its faces.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyCrossing {
+    /// The body, by name.
+    pub body: String,
+    /// The edge's index in the body (`None` where the body's record does not name it).
+    pub edge: Option<usize>,
+    /// The face's index in the body (`None` where the body's record does not name it).
+    pub face: Option<usize>,
+    /// A point where the edge passes through the face, in mm.
+    pub at: [f64; 3],
 }
 
 /// What proving the faces built with Certify Geometry off gave, over every body of the design.

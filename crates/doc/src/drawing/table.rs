@@ -243,8 +243,8 @@ impl MassFormat {
 }
 
 impl Kind {
-    /// The definition a new table of this kind starts with: headings on top, rows of 7 mm, each
-    /// column as wide as its text. A parts list's last column says how many balloons point at each
+    /// The definition a new table of this kind starts with: headings on top, rows of 7 mm; a parts
+    /// list's columns as wide as their text, a revision table's at set widths. A parts list's last column says how many balloons point at each
     /// row, for its editor alone: it isn't printed.
     pub fn default_table(&self) -> Table {
         let columns = match self {
@@ -257,12 +257,14 @@ impl Kind {
                 column("mass", "MASS", HAlign::Right),
                 Column { printed: false, ..column(BALLOONED, "BALLOONED", HAlign::Centre) },
             ],
+            // Set widths, 196 mm in all, so the table keeps its size as rows are added: room for a
+            // sentence of description, the names and dates centred under their headings.
             Kind::Revision => vec![
-                column("revision", "REV", HAlign::Centre),
-                column("description", "DESCRIPTION", HAlign::Left),
-                column("designer", "DRAWN", HAlign::Left),
-                column("checker", "CHECKED", HAlign::Left),
-                column("date", "DATE", HAlign::Left),
+                sized(column("revision", "REV", HAlign::Centre), 12.0),
+                sized(column("description", "DESCRIPTION", HAlign::Left), 100.0),
+                sized(column("designer", "DRAWN", HAlign::Centre), 28.0),
+                sized(column("checker", "CHECKED", HAlign::Centre), 28.0),
+                sized(column("date", "DATE", HAlign::Centre), 28.0),
             ],
         };
         Table {
@@ -286,6 +288,10 @@ impl Kind {
         };
         Place::Anchor { corner, offset_mm: [0.0, 0.0] }
     }
+}
+
+fn sized(column: Column, width_mm: f64) -> Column {
+    Column { width_mm: Some(width_mm), ..column }
 }
 
 fn column(key: &str, heading: &str, align: HAlign) -> Column {

@@ -77,6 +77,13 @@ pub(crate) fn active_id(app: &SolveApp) -> Option<&str> {
     app.plugin_workspaces.active.as_ref().map(|workspace| workspace.id.as_str())
 }
 
+/// The name of the tab its own ribbon shows, while a plugin workspace is shown.
+pub(crate) fn ribbon_tab(app: &SolveApp) -> Option<&str> {
+    let workspace = app.plugin_workspaces.active.as_ref()?;
+    let index = app.plugin_workspaces.tabs.get(&workspace.id).copied().unwrap_or_default();
+    workspace.spec.ribbon.get(index).map(|tab| tab.name.as_str())
+}
+
 pub(crate) fn previous_layout_id(app: &SolveApp) -> Option<&WorkspaceId> {
     app.plugin_workspaces.previous.as_ref().map(|(_, layout)| layout)
 }
@@ -445,7 +452,7 @@ fn groups(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, workspace: &W
     use crate::ribbon;
     use crate::ui_kit::BackingTooltipExt as _;
     let t = solidcraft_theme::Tokens::get();
-    let labels = app.preferences.ribbon_labels;
+    let labels = crate::toolbar::labels(app);
     let built: Vec<(String, Vec<EntryButton>)> = tab
         .groups
         .iter()

@@ -2,7 +2,7 @@
 use super::tool_body::{ToolBody, render};
 use super::{Dialog, Kind, plane_sel, plane_value, sels};
 use crate::SolveApp;
-use crate::selection::{AXES, BODIES, CURVES, FACES, PLANES, SelInput};
+use crate::selection::{AXES, BODIES, CURVES, FACES, FEATURES, PLANES, SelInput};
 use crate::tool_form::Field;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{PlaneRef, PlaneTrim, PlaneTrimPiece};
@@ -22,7 +22,11 @@ pub(super) struct Draft {
 
 /// Outside trim mode a whole surface body is a tool too, picked in the browser or with the body filter.
 pub(super) fn plane_input(trim: bool) -> SelInput {
-    if trim { SelInput::new(PLANES_LABEL, PLANES, true) } else { SelInput::new(SPLITTING_TOOL, PLANES | FACES | BODIES | AXES | CURVES, false) }
+    if trim {
+        SelInput::new(PLANES_LABEL, PLANES, true)
+    } else {
+        SelInput::new(SPLITTING_TOOL, PLANES | FACES | BODIES | AXES | CURVES | FEATURES, false)
+    }
 }
 
 /// Preselection and the add modifier can turn one plane into a list.

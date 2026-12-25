@@ -167,7 +167,7 @@ impl Scene {
         for (i, b) in st.bodies.iter().enumerate() {
             if !s.doc.parts.contains_key(&s.doc.model_body_component(b)) {
                 solids.push(i);
-                bodies.push(&b.body);
+                bodies.push(b);
             }
         }
         let o = solidcraft_feature_holes::hole_stacks_data::Options {
@@ -176,7 +176,7 @@ impl Scene {
             slots: true,
             diameters: Vec::new(),
         };
-        let out = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&bodies, &o).map_err(|e| bad(cmd, e.to_string()))?;
+        let out = crate::cmd::holes::stacks_of(&s.doc, &st, &bodies, &o).map_err(|e| bad(cmd, e.to_string()))?;
         let mut runs = Vec::new();
         for stack in &out.stacks {
             let mut layers: Vec<Layer> =

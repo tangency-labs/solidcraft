@@ -191,6 +191,13 @@ fn up(x: f64, n: usize) -> f64 {
     x * (1.0 + gamma(n))
 }
 
+/// At least `num / (den den)`, for a non-negative `num` and a positive `den`: the square, the
+/// quotient and the multiplication in [`up`] are three roundings. The denominator is never
+/// rounded up on its own, as that would shrink the quotient below the exact one (#35678).
+fn over_square(num: f64, den: f64) -> f64 {
+    up(num / (den * den), 3)
+}
+
 /// At least the curvature of a rail offset `reach` in the plane from an edge whose
 /// curvature is at most `curvature`: `curvature / (1 - reach curvature)`, rounded up. `None`
 /// where `reach curvature >= 1` (the offset may fold: no bound), or for a non-finite or
@@ -408,7 +415,7 @@ fn spline_curvature(
         most = most.max(up(r.length(), 5) + e);
     }
     let far = if at_start { hi } else { lo };
-    Ok(Some((up(most / up(lead * lead, 1), 1), far)))
+    Ok(Some((over_square(most, lead), far)))
 }
 
 /// The edge `curve`'s [`EdgeBend`] next to its end at `param` (`at_start`: its interval's
@@ -430,7 +437,7 @@ fn edge_bend(
             if !above(small, EFF_ZERO) {
                 return Ok(None);
             }
-            (up(big / up(small * small, 1), 1), other)
+            (over_square(big, small), other)
         }
         CurveKind::BSpline(c) => {
             let Some((curvature, end)) = spline_curvature(c, param, at_start, tangent)? else {
@@ -850,6 +857,27 @@ mod tests {
         };
         let gap = overlap_gap([wide, exact(1.0)], c, s, [straight(1.0); 2]).unwrap();
         assert!(gap.bound >= 1e-12, "{gap:?}");
+    }
+
+    #[test]
+    fn a_curvature_over_a_square_is_bounded_from_above() {
+        // `fma` rounds once, so its sign is the sign of the exact `r den^2 - num`: with `den^2`
+        // exact (an integer below 2^26), it proves `r >= num / den^2` exactly.
+        for den in 1..=200_u32 {
+            let den = f64::from(den);
+            for num in [1.0, 2.0, 3.0, 7.0, 10.0, 0.1, 1e-3, 123.456, 1e9] {
+                let r = over_square(num, den);
+                assert!(r.mul_add(den * den, -num) >= 0.0, "{num} / {den}^2 <= {r}");
+                assert!(
+                    r <= num / (den * den) * (1.0 + 1e-14),
+                    "{num} / {den}^2: {r}"
+                );
+            }
+        }
+        // the old form rounded the square up, which made the quotient smaller than the exact
+        // one: 1 / 5^2 came out below 1 / 25
+        let old = up(1.0 / up(25.0, 1), 1);
+        assert!(old.mul_add(25.0, -1.0) < 0.0, "{old}");
     }
 
     #[test]

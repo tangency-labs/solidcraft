@@ -3,7 +3,7 @@
 //! app through the page instead.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -24,9 +24,6 @@ const OPTIONS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the app may take to answer `document.revision` when observing design changes.
 const REVISION_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// How long connecting a `control.subscribe` stream may take (matches `solidcraft_control::client`).
-const SUBSCRIBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Default `assistant.wait` duration when `timeout_ms` is omitted.
 const DEFAULT_ASSISTANT_WAIT_MS: u64 = 30_000;
@@ -69,6 +66,10 @@ pub struct Remote {
 struct OptionalCapabilities {
     plugin_tools: bool,
     body_labels: bool,
+    /// `ui.render` takes `isolate`, `hide` and `opacity` for that one picture.
+    picture_shown: bool,
+    /// `ui.render` takes `transparent`.
+    transparent: bool,
 }
 
 /// Whether `method` with `params` is a lightweight metadata/status read-only query that may run on
@@ -144,6 +145,12 @@ impl Remote {
         self.conn.set_waits(waits);
     }
 
+    /// Look the app's address up with `resolve` (tests: a remapped `localhost`).
+    #[cfg(test)]
+    pub(crate) fn set_resolver(&mut self, resolve: fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>) {
+        self.conn.set_resolver(resolve);
+    }
+
     /// Shorter progress interval for tests verifying `control.pending` progress notifications.
     #[cfg(test)]
     pub(crate) fn set_progress_interval(&mut self, interval: Duration) {
@@ -198,6 +205,16 @@ impl Remote {
         if body_labels && !self.optional_capabilities()?.body_labels {
             return Err(CallError::Refused(super::BODY_LABELS_NOT_ADVERTISED.into()));
         }
+        // An older app ignores them and would draw what the design shows.
+        let picture_shown = method == "ui.render" && solidcraft_engine::view::picture_shown_asked(&params);
+        if picture_shown && !self.optional_capabilities()?.picture_shown {
+            return Err(CallError::Refused(super::PICTURE_SHOWN_NOT_ADVERTISED.into()));
+        }
+        // An older app ignores it and would answer with a background.
+        let transparent = method == "ui.render" && params.get("transparent") == Some(&Value::Bool(true));
+        if transparent && !self.optional_capabilities()?.transparent {
+            return Err(CallError::Refused(super::TRANSPARENT_NOT_ADVERTISED.into()));
+        }
         let read_timeout = (method == "assistant.wait").then(|| {
             let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
             Duration::from_millis(wait_ms.saturating_add(ASSISTANT_WAIT_MARGIN_MS))
@@ -220,7 +237,8 @@ impl Remote {
             read_only,
             params: Self::scoped(params),
         };
-        let reply = if body_labels {
+        // Sent on the connection whose app said it takes them, never on a new one to another app.
+        let reply = if body_labels || picture_shown || transparent {
             self.conn.exchange_on_current(request, retry_busy)?
         } else {
             self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?
@@ -380,6 +398,10 @@ impl Remote {
             Ok(c) => OptionalCapabilities {
                 plugin_tools: c["plugin_tools"] == true,
                 body_labels: c["screenshot_labels"].as_array().is_some_and(|labels| labels.iter().any(|label| label == "bodies")),
+                picture_shown: c["screenshot_shown"]
+                    .as_array()
+                    .is_some_and(|keys| solidcraft_engine::view::PICTURE_SHOWN_KEYS.iter().all(|k| keys.iter().any(|key| key == k))),
+                transparent: c["screenshot_transparent"] == true,
             },
             Err(CallError::Refused(e)) if e.starts_with("unknown method") => OptionalCapabilities::default(),
             Err(e) => return Err(e),
@@ -502,21 +524,6 @@ impl Drop for SubscriptionGuard {
     }
 }
 
-fn connect_control_stream(addr: &str) -> std::io::Result<TcpStream> {
-    let not_connected = |e: std::io::Error| std::io::Error::new(std::io::ErrorKind::NotConnected, e);
-    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {addr}"));
-    for sa in addr.to_socket_addrs().map_err(not_connected)? {
-        match TcpStream::connect_timeout(&sa, SUBSCRIBE_CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Err(e) => last = e,
-        }
-    }
-    Err(not_connected(last))
-}
-
 fn parse_subscription_event(msg: &Value) -> Option<ChangeEvent> {
     let event = msg.get("event").and_then(Value::as_str)?;
     match event {
@@ -576,7 +583,7 @@ fn format_idle_seconds(secs: u64) -> String {
 /// Open a dedicated `control.subscribe` push connection alongside `conn` so idle MCP servers wait
 /// on kernel socket I/O instead of waking the app every 500 ms with `document.revision` polls.
 fn subscribe_control_stream(conn: &Connection, mut on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
-    let Ok(mut stream) = connect_control_stream(conn.addr()) else {
+    let Ok(mut stream) = conn.open_stream() else {
         return SubscribeOutcome::Unavailable;
     };
     let _ = stream.set_read_timeout(Some(REVISION_TIMEOUT));
@@ -739,8 +746,8 @@ impl Auto {
         self.remote = Some(remote);
     }
 
-    /// The bridged app stopped listening: when the app now reports another port (`current.port`,
-    /// as found at the first bridge), bridge there instead (#24255). True when it moved.
+    /// The bridged app stopped listening: when the app is now found on another port (from each
+    /// app's own files, as at the first bridge), bridge there instead (#24255). True when it moved.
     fn follow_app(&mut self) -> bool {
         let Some(old) = self.remote.as_ref().map(Remote::port) else { return false };
         match (self.discover)() {
@@ -918,6 +925,27 @@ impl Backend for Auto {
     fn disconnect(&mut self) {
         if let Some(r) = &mut self.remote {
             r.disconnect();
+        }
+    }
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.take_internal_checkpoint(),
+            (None, Some(h)) => h.take_internal_checkpoint(),
+            (None, None) => None,
+        }
+    }
+    fn save_camera(&mut self) -> Option<Value> {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.save_camera(),
+            (None, Some(h)) => h.save_camera(),
+            (None, None) => None,
+        }
+    }
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.restore_camera(saved),
+            (None, Some(h)) => h.restore_camera(saved),
+            (None, None) => {}
         }
     }
     fn notice(&self) -> Option<String> {

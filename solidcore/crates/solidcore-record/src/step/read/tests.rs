@@ -753,6 +753,15 @@ fn analytic_surfaces() {
         *surface("#10=CONICAL_SURFACE('',#4,0.,0.5);", 10, MM),
         Surface::Cone { radius, .. } if radius == 0.0
     ));
+    // A zero semi-angle is the cylinder the same formula gives, read as written (#33823).
+    assert_eq!(
+        *surface("#10=CONICAL_SURFACE('',#4,5.,0.);", 10, MM),
+        Surface::Cone {
+            position: WORLD,
+            radius: 5.0,
+            semi_angle: 0.0
+        }
+    );
     assert_eq!(
         *surface("#10=SPHERICAL_SURFACE('',#4,3.);", 10, MM),
         Surface::Sphere {
@@ -1165,15 +1174,11 @@ fn surface_refusals_say_why() {
         ),
         (
             "#10=CONICAL_SURFACE('',#4,1.,2.);",
-            "cone with a negative radius or a semi angle outside (0, 90°)",
+            "cone with a negative radius or a semi angle outside (-90°, 90°)",
         ),
         (
             "#10=CONICAL_SURFACE('',#4,-1.,0.5);",
-            "cone with a negative radius or a semi angle outside (0, 90°)",
-        ),
-        (
-            "#10=CONICAL_SURFACE('',#4,1.,0.);",
-            "cone with a negative radius or a semi angle outside (0, 90°)",
+            "cone with a negative radius or a semi angle outside (-90°, 90°)",
         ),
         (
             "#10=TOROIDAL_SURFACE('',#4,1.,-2.);",

@@ -4,7 +4,9 @@
 //!
 //! A library folder holds `<Library name>.sclibrary.json` (the library's id, name and provenance)
 //! and one JSON file per entry in `materials/` and `appearances/`, each in the catalog's entry
-//! shape ([`Entry`]). A file's name is only a label: an entry is known by the id inside it.
+//! shape ([`Entry`]). A file in `materials/` can instead hold a material card alone ([`CardFile`]),
+//! the shape the built-in cards are written in; its entry is made when it is read. A file's name is
+//! only a label: an entry is known by the id inside it.
 //! `textures/` is not read yet.
 //!
 //! Nothing is dropped quietly. A place that can't be read stays listed with its reason, a library
@@ -12,7 +14,7 @@
 //! stays in its library's list as refused with its reason.
 use crate::catalog::{Definition, Entry, LibraryLook, LibraryMaterial, Provenance, identifier, text};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::ErrorKind;
 use std::sync::Arc;
 
@@ -23,6 +25,8 @@ pub const FORMAT: &str = "solidcraft-library-folder/1";
 const FORMAT_FAMILY: &str = "solidcraft-library-folder/";
 /// The id of the built-in library.
 pub const BUILT_IN_ID: &str = "solidcraft.builtin";
+/// Where the built-in library's 14 old materials come from: doc's `MATERIALS` table.
+const OLD_MATERIALS: &str = "crates/doc/embedded/assets/materials/library.rs";
 
 /// How much one scan reads, at most. A limit reached is a [`Reason::OverLimit`], never a
 /// shorter list.
@@ -63,6 +67,38 @@ pub enum Place {
 
 /// The most places a user's list holds, My Library apart.
 pub const MAX_PLACES: usize = 64;
+
+/// The most material entries a user stars, and the most copies kept as recent: the Render
+/// library's own caps for its favourites and recents.
+pub const MAX_FAVORITES: usize = 256;
+pub const MAX_RECENT: usize = 32;
+
+/// The user's library picks (#12982), by qualified entry id, across every library: the material
+/// entries starred, and the entries copied into a design (either kind), newest first. The app
+/// keeps them in its preferences and gives every session this value; without the app there are
+/// none. A starred appearance entry is one of the Render library's favourites instead, by its look,
+/// so the Appearance panel and the Render library show one list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picks {
+    pub favorites: BTreeSet<String>,
+    pub recent: VecDeque<String>,
+}
+
+impl Picks {
+    /// Whether `id` can be kept as a pick: a qualified entry id, `<library id>/<entry id>`. An entry
+    /// that can't be read today stays kept: its place may only be offline.
+    pub fn keeps(id: &str) -> bool {
+        solidcraft_doc::library_origin::entry_parts(id).is_some()
+    }
+    /// `id` was copied into a design just now: it goes first, once, and the oldest past the cap go.
+    pub fn copied(recent: &mut VecDeque<String>, id: &str) {
+        if Self::keeps(id) {
+            recent.retain(|old| old != id);
+            recent.push_front(id.to_string());
+            recent.truncate(MAX_RECENT);
+        }
+    }
+}
 
 /// Why `path` can't be a place's folder, from its text alone: a place is a whole folder path, on
 /// this computer or a network share, never empty, relative (read from wherever SolidCraft started)
@@ -243,7 +279,8 @@ impl Kind {
             Self::Appearance => "appearances",
         }
     }
-    fn of(definition: &Definition) -> Self {
+    /// The kind of an entry with `definition`.
+    pub fn of(definition: &Definition) -> Self {
         match definition {
             Definition::Material(_) => Self::Material,
             Definition::Appearance(_) => Self::Appearance,
@@ -580,6 +617,27 @@ fn read_header(bytes: &[u8]) -> Result<Header, Reason> {
     Ok(header)
 }
 
+/// What an entry file holds: an entry, or a card whose entry is made once the library's
+/// appearances are read ([`CardFile::entry`]).
+enum EntryFile {
+    Entry(Entry),
+    Card(CardFile),
+}
+
+/// An entry file as read: its label, its kind folder, what it holds and the id it names.
+type ReadFile = (String, Kind, Result<EntryFile, Reason>, Option<String>);
+
+fn read_entry_file(bytes: &[u8], kind: Kind, library_id: &str) -> Result<EntryFile, Reason> {
+    #[derive(Deserialize)]
+    struct Shape {
+        card: Option<serde::de::IgnoredAny>,
+    }
+    if serde_json::from_slice::<Shape>(bytes).is_ok_and(|shape| shape.card.is_some()) {
+        return if kind == Kind::Material { decode(bytes).map(EntryFile::Card) } else { Err(Reason::WrongKind) };
+    }
+    read_entry(bytes, kind, library_id).map(EntryFile::Entry)
+}
+
 fn read_entry(bytes: &[u8], kind: Kind, library_id: &str) -> Result<Entry, Reason> {
     let entry: Entry = decode(bytes)?;
     if Kind::of(&entry.definition) != kind {
@@ -608,7 +666,7 @@ fn read_library(dir: &str, listing: Listing, limits: &Limits, seen: &mut Seen) -
         Ok(header) => header,
         Err(reason) => return unavailable(reason),
     };
-    let mut entries = Vec::new();
+    let mut read: Vec<ReadFile> = Vec::new();
     for kind in [Kind::Material, Kind::Appearance] {
         // Only a real folder (`vfs::dirs_in` lists no other): a link named `materials` is not one, so
         // a library can't reach outside. The writes keep the same rule (`write::real_folders`).
@@ -621,19 +679,42 @@ fn read_library(dir: &str, listing: Listing, limits: &Limits, seen: &mut Seen) -
             let state = match read_capped(path, Cap::EntryBytes, limits.entry_bytes) {
                 Ok(bytes) => {
                     used = used.saturating_add(bytes.len() as u64);
-                    let state = read_entry(&bytes, kind, &header.id);
-                    let named = state.as_ref().map_or_else(|_| named_id(&bytes), |entry| Some(entry.id.clone()));
-                    (state, named)
+                    (read_entry_file(&bytes, kind, &header.id), named_id(&bytes, &header.id))
                 }
                 Err(reason) => (Err(reason), None),
             };
             if used > limits.library_bytes {
                 return unavailable(Reason::OverLimit { cap: Cap::LibraryBytes, limit: limits.library_bytes });
             }
-            entries.push(Listed { label: file_label(path), kind, state: state.0, named: state.1 });
+            read.push((file_label(path), kind, state.0, state.1));
         }
     }
+    let looks = Looks::of(&header.id, &read);
+    // The library's own appearance each card uses, by its place in the list.
+    let mut uses = Vec::new();
+    let mut entries: Vec<Listed> = Vec::with_capacity(read.len());
+    for (label, kind, file, named) in read {
+        let state = file.and_then(|file| match file {
+            EntryFile::Entry(entry) => Ok(entry),
+            EntryFile::Card(card) => {
+                if let Some(look) = card.look.as_deref().filter(|look| looks.own.contains_key(*look)) {
+                    uses.push((entries.len(), look.to_string()));
+                }
+                card.entry(&header.id, header.provenance.clone(), |look| looks.get(look))
+            }
+        });
+        entries.push(Listed { label, kind, state, named });
+    }
     refuse_duplicate_entries(&mut entries);
+    // An appearance refused as a duplicate just now takes the cards that name it along.
+    for (at, look) in uses {
+        let id = format!("{}/{look}", header.id);
+        if !entries.iter().any(|l| l.kind == Kind::Appearance && l.entry().is_ok_and(|e| e.id == id))
+            && let Some(card) = entries.get_mut(at).filter(|l| l.state.is_ok())
+        {
+            card.state = Err(unusable_look(&look));
+        }
+    }
     Library { folder: Some(dir.to_string()), header: Some(header), status: Status::Available, read_only: None, entries, bytes: used }
 }
 
@@ -650,13 +731,51 @@ fn read_capped(path: &str, cap: Cap, limit: u64) -> Result<Vec<u8>, Reason> {
     checked::read(path, usize::try_from(limit).unwrap_or(usize::MAX)).map_err(reason)
 }
 
-/// The `id` of an entry file this version refuses, when it is JSON that names one.
-fn named_id(bytes: &[u8]) -> Option<String> {
+/// The appearances a library's cards can name by their id within the library: its own first, so an
+/// appearance SolidCraft adds later never changes a library's cards, then the built-in ones.
+struct Looks {
+    /// `None` for one that can't be used: a card that names it is refused, never given a built-in
+    /// appearance of the same id.
+    own: BTreeMap<String, Option<LibraryLook>>,
+    built_in: std::cell::OnceCell<Vec<Listed>>,
+}
+impl Looks {
+    fn of(library_id: &str, read: &[ReadFile]) -> Self {
+        let mut own: BTreeMap<String, Option<LibraryLook>> = BTreeMap::new();
+        for (_, kind, file, named) in read {
+            let Some((library, local)) = named.as_deref().and_then(|id| id.split_once('/')) else { continue };
+            if *kind != Kind::Appearance || library != library_id {
+                continue;
+            }
+            let look = match file {
+                Ok(EntryFile::Entry(Entry { definition: Definition::Appearance(look), .. })) => Some(look.clone()),
+                _ => None,
+            };
+            own.entry(local.to_string()).and_modify(|twice| *twice = None).or_insert(look);
+        }
+        Self { own, built_in: std::cell::OnceCell::new() }
+    }
+    fn get(&self, local: &str) -> Result<LibraryLook, Reason> {
+        match self.own.get(local) {
+            Some(look) => look.clone().ok_or_else(|| unusable_look(local)),
+            None => built_in_look(self.built_in.get_or_init(built_in_appearances), local)
+                .map_err(|_| Reason::Invalid(format!("no appearance {local}, in this library or built in"))),
+        }
+    }
+}
+
+fn unusable_look(local: &str) -> Reason {
+    Reason::Invalid(format!("this library's appearance {local} can't be used"))
+}
+
+/// The id an entry file names, usable or not, when it is JSON that names one. A card file's id has
+/// no library in it.
+fn named_id(bytes: &[u8], library_id: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Named {
         id: String,
     }
-    serde_json::from_slice::<Named>(bytes).ok().map(|n| n.id)
+    serde_json::from_slice::<Named>(bytes).ok().map(|n| if n.id.contains('/') { n.id } else { format!("{library_id}/{}", n.id) })
 }
 
 /// Two files with one entry id: neither is used, and each names the others by kind folder and file name
@@ -729,6 +848,30 @@ impl Set {
     }
 }
 
+/// The name of one of the 14 materials SolidCraft has always had (doc's `MATERIALS`, Steel, ABS
+/// Plastic, ...), when `entry` is its built-in library entry. A design names those materials and
+/// never copies them, so they keep their meaning in every design.
+pub fn built_in_material(entry: &Entry) -> Option<&str> {
+    let built_in = entry.id.split_once('/').is_some_and(|(library, _)| library == BUILT_IN_ID);
+    match &entry.definition {
+        Definition::Material(material) if built_in && entry.provenance.source_url.as_deref() == Some(OLD_MATERIALS) => Some(&material.name),
+        _ => None,
+    }
+}
+
+/// Where an entry id stands in a session's libraries: what `library.entry.status` and
+/// `library.entry.picks` report. Nothing is guessed: while a place that might hold the library
+/// can't be read, the library is unavailable, not missing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Located<'a> {
+    Usable(&'a Entry),
+    /// Its library is used but has no usable entry of that id, and why, when the library has
+    /// entries that can't be read (one of them may be it).
+    EntryMissing(Option<String>),
+    LibraryUnavailable(String),
+    LibraryNotListed,
+}
+
 /// What the libraries of a session come from: the built-in library, My Library and the user's
 /// places in their order, how far each place's scan has got, and the set merged from the scans.
 /// Only real scans enter the set: a place still scanning is listed, not made up.
@@ -790,6 +933,52 @@ impl Libraries {
     pub fn set(&self) -> &Set {
         &self.set
     }
+    /// Where the entry `id` (`<library id>/<entry id>`) stands ([`Located`]).
+    pub fn locate(&self, id: &str) -> Located<'_> {
+        let Some((library_id, _)) = id.split_once('/') else { return Located::LibraryNotListed };
+        let mut unavailable = None;
+        for (library, status) in self.set.libraries().filter(|(l, _)| l.id() == Some(library_id)) {
+            match status {
+                Status::Available => {
+                    let usable = library.entries.iter().find_map(|l| l.state.as_ref().ok().filter(|e| e.id == id));
+                    let refused = library.entries.iter().filter(|l| l.state.is_err()).count();
+                    return match usable {
+                        Some(entry) => Located::Usable(entry),
+                        None => Located::EntryMissing(
+                            (refused > 0).then(|| format!("{refused} entries of {} can't be read; it may be one of them", library.shown_at())),
+                        ),
+                    };
+                }
+                Status::Unavailable(why) => {
+                    unavailable.get_or_insert_with(|| format!("the library at {} {why}", library.shown_at()));
+                }
+            }
+        }
+        if let Some(why) = unavailable {
+            return Located::LibraryUnavailable(why);
+        }
+        // Not found: a place or a library that couldn't be read may still hold it.
+        let mut statuses = self.set.libraries().map(|(_, status)| status);
+        for scan in self.set.places() {
+            if let Status::Unavailable(why) = scan.status() {
+                return Located::LibraryUnavailable(format!("{} {why}", scan.place().path().unwrap_or("the built-in library")));
+            }
+            for library in scan.libraries() {
+                if let (None, Some(Status::Unavailable(why))) = (library.id(), statuses.next()) {
+                    return Located::LibraryUnavailable(format!("the library at {} {why}", library.shown_at()));
+                }
+            }
+        }
+        for (row, state) in self.places() {
+            let path = row.place.path().unwrap_or_default();
+            match state {
+                RowState::Scanned => {}
+                RowState::Scanning => return Located::LibraryUnavailable(format!("{path} is still being read")),
+                RowState::NotScanned(why) => return Located::LibraryUnavailable(format!("{path} couldn't be read: {why}")),
+            }
+        }
+        Located::LibraryNotListed
+    }
     /// The place listed at `path`, My Library included, however the folder is spelled.
     pub fn listed(&self, path: &str) -> Option<&PlaceRow> {
         self.my_library.iter().chain(&self.rows).find(|r| r.place.path().is_some_and(|p| place_key(p) == place_key(path)))
@@ -832,45 +1021,25 @@ impl Libraries {
 /// made once from their names (the starter presets keep their own ids). A test pins every id.
 /// Each entry's provenance names the table it comes from, as ATTRIBUTION.md lists it.
 fn built_in() -> Library {
-    use solidcraft_doc::{MATERIALS, appearance, appearance_pack::STARTER_PACK};
-    const LICENSE: &str = "MIT OR Apache-2.0";
-    const AUTHOR: &str = "SolidCraft contributors";
-    // A path in SolidCraft's source, as the starter pack's own provenance gives it.
-    let from = |source: &str| Provenance { license: LICENSE.into(), author: Some(AUTHOR.into()), source_url: Some(source.into()) };
-    let listed = |label: &str, kind: Kind, local: String, definition: crate::Result<Definition>, provenance: Provenance| {
-        let state = definition.and_then(|d| Entry::with_id(BUILT_IN_ID, &local, d, provenance)).map_err(|e| Reason::Invalid(e.to_string()));
-        Listed { label: label.to_string(), kind, named: state.as_ref().ok().map(|e| e.id.clone()), state }
-    };
+    use solidcraft_doc::{MATERIALS, appearance};
     let mut entries: Vec<Listed> = MATERIALS
         .iter()
         .map(|&(name, density, _)| {
             let definition = appearance::material_look(name).as_ref().map(LibraryLook::from_look).transpose().map(|appearance| {
                 Definition::Material(LibraryMaterial { name: name.to_string(), density_g_cm3: density, appearance, physical_card: None })
             });
-            listed(name, Kind::Material, format!("material-{}", slug(name)), definition, from("crates/doc/embedded/assets/materials/library.rs"))
+            built_in_listed(name, Kind::Material, format!("material-{}", slug(name)), definition, built_in_provenance(OLD_MATERIALS))
         })
         .collect();
-    let looks = appearance::LIBRARY
+    entries.extend(built_in_appearances());
+    // After the tables, so every id above keeps its place.
+    let curated: Vec<Listed> = curated::CURATED
         .iter()
-        .map(|(name, ..)| (*name, "crates/doc/embedded/assets/appearances/library.rs"))
-        .chain(appearance::OPAQUE_FINISHES.iter().map(|(name, ..)| (*name, "crates/doc/embedded/assets/appearances/opaque_finishes.rs")));
-    entries.extend(looks.map(|(name, source)| {
-        let definition = appearance::library(name)
-            .ok_or_else(|| crate::IoError::Invalid(format!("no built-in appearance {name}")))
-            .and_then(|look| LibraryLook::from_look(&look))
-            .map(Definition::Appearance);
-        listed(name, Kind::Appearance, format!("appearance-{}", slug(name)), definition, from(source))
-    }));
-    entries.extend(STARTER_PACK.iter().map(|preset| match preset.opaque_look() {
-        Ok(look) => {
-            let p = preset.provenance;
-            let provenance = Provenance { license: p.license.into(), author: Some(p.author.into()), source_url: Some(p.source.into()) };
-            listed(preset.name, Kind::Appearance, preset.id.to_string(), LibraryLook::from_look(&look).map(Definition::Appearance), provenance)
-        }
-        Err(e) => Listed { label: preset.name.to_string(), kind: Kind::Appearance, state: Err(Reason::Unsupported(e.to_string())), named: None },
-    }));
+        .map(|(file, json)| curated_entry(file, json, &entries, built_in_provenance(&format!("crates/io/inputs/assets/materials/curated/{file}"))))
+        .collect();
+    entries.extend(curated);
     refuse_duplicate_entries(&mut entries);
-    let provenance = Provenance { license: LICENSE.into(), author: Some(AUTHOR.into()), source_url: None };
+    let provenance = Provenance { license: BUILT_IN_LICENSE.into(), author: Some(BUILT_IN_AUTHOR.into()), source_url: None };
     Library {
         folder: None,
         header: Some(Header { format: FORMAT.into(), id: BUILT_IN_ID.into(), name: "SolidCraft".into(), provenance }),
@@ -879,6 +1048,99 @@ fn built_in() -> Library {
         entries,
         bytes: 0,
     }
+}
+
+const BUILT_IN_LICENSE: &str = "MIT OR Apache-2.0";
+const BUILT_IN_AUTHOR: &str = "SolidCraft contributors";
+
+/// The provenance of a built-in entry: a path in SolidCraft's source, as the starter pack's own
+/// provenance gives it.
+fn built_in_provenance(source: &str) -> Provenance {
+    Provenance { license: BUILT_IN_LICENSE.into(), author: Some(BUILT_IN_AUTHOR.into()), source_url: Some(source.into()) }
+}
+
+fn built_in_listed(label: &str, kind: Kind, local: String, definition: crate::Result<Definition>, provenance: Provenance) -> Listed {
+    let state = definition.and_then(|d| Entry::with_id(BUILT_IN_ID, &local, d, provenance)).map_err(|e| Reason::Invalid(e.to_string()));
+    Listed { label: label.to_string(), kind, named: state.as_ref().ok().map(|e| e.id.clone()), state }
+}
+
+/// The built-in library's appearances, finishes and starter presets, in its order.
+fn built_in_appearances() -> Vec<Listed> {
+    use solidcraft_doc::{appearance, appearance_pack::STARTER_PACK};
+    let looks = appearance::LIBRARY
+        .iter()
+        .map(|(name, ..)| (*name, "crates/doc/embedded/assets/appearances/library.rs"))
+        .chain(appearance::OPAQUE_FINISHES.iter().map(|(name, ..)| (*name, "crates/doc/embedded/assets/appearances/opaque_finishes.rs")));
+    let looks = looks.map(|(name, source)| {
+        let definition = appearance::library(name)
+            .ok_or_else(|| crate::IoError::Invalid(format!("no built-in appearance {name}")))
+            .and_then(|look| LibraryLook::from_look(&look))
+            .map(Definition::Appearance);
+        built_in_listed(name, Kind::Appearance, format!("appearance-{}", slug(name)), definition, built_in_provenance(source))
+    });
+    let starters = STARTER_PACK.iter().map(|preset| match preset.opaque_look() {
+        Ok(look) => {
+            let p = preset.provenance;
+            let provenance = Provenance { license: p.license.into(), author: Some(p.author.into()), source_url: Some(p.source.into()) };
+            let definition = LibraryLook::from_look(&look).map(Definition::Appearance);
+            built_in_listed(preset.name, Kind::Appearance, preset.id.to_string(), definition, provenance)
+        }
+        Err(e) => Listed { label: preset.name.to_string(), kind: Kind::Appearance, state: Err(Reason::Unsupported(e.to_string())), named: None },
+    });
+    looks.chain(starters).collect()
+}
+
+#[path = "../inputs/assets/materials/curated.rs"]
+mod curated;
+
+/// A file that holds a material card alone: the entry's id within its library, the id of the
+/// appearance it looks like, and the card. Each value is written once, in the card.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CardFile {
+    id: String,
+    look: Option<String>,
+    card: solidcraft_doc::physical_material::ValidatedCard,
+}
+impl CardFile {
+    /// The entry the file makes in the library `library_id`: its name is the card's designation, its
+    /// density the card's, and its provenance the library's. `look` finds an appearance by its id.
+    fn entry(self, library_id: &str, provenance: Provenance, look: impl Fn(&str) -> Result<LibraryLook, Reason>) -> Result<Entry, Reason> {
+        use solidcraft_doc::physical_material::PropertyData;
+        let card = self.card.card();
+        let name = card.designation.clone();
+        let density = card
+            .properties
+            .iter()
+            .find_map(|p| match p.data {
+                PropertyData::Density { kg_m3 } => Some(kg_m3 / 1000.0),
+                _ => None,
+            })
+            .ok_or_else(|| Reason::Invalid("a material card in a library needs a density".into()))?;
+        let appearance = self.look.as_deref().map(look).transpose()?;
+        let definition = Definition::Material(LibraryMaterial { name, density_g_cm3: density, appearance, physical_card: Some(self.card) });
+        Entry::with_id(library_id, &self.id, definition, provenance).map_err(|e| Reason::Invalid(e.to_string()))
+    }
+}
+
+/// The entry a curated file makes. Its look is a built-in appearance's.
+fn curated_entry(file: &str, json: &str, built_in: &[Listed], provenance: Provenance) -> Listed {
+    let state = serde_json::from_str::<CardFile>(json)
+        .map_err(|e| Reason::Invalid(e.to_string()))
+        .and_then(|card| card.entry(BUILT_IN_ID, provenance, |look| built_in_look(built_in, look)));
+    Listed { label: file.to_string(), kind: Kind::Material, named: state.as_ref().ok().map(|e| e.id.clone()), state }
+}
+
+/// The built-in appearance `local` (its id within the built-in library).
+fn built_in_look(built_in: &[Listed], local: &str) -> Result<LibraryLook, Reason> {
+    let id = format!("{BUILT_IN_ID}/{local}");
+    built_in
+        .iter()
+        .find_map(|listed| match listed.entry() {
+            Ok(Entry { id: found, definition: Definition::Appearance(look), .. }) if *found == id => Some(look.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| Reason::Invalid(format!("no built-in appearance {local}")))
 }
 
 /// An id part from a name: lowercase letters and digits, anything else one `-`.

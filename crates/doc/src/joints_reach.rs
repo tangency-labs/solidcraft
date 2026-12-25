@@ -168,7 +168,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     };
     let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
     let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
-    let held_contents = doc.rigid_group_joints();
+    let held_contents = doc.held_joints(st);
     // As the solve takes them: two occurrences several joints lock together are one rigid joint,
     // which adds no values to the chain or its loops.
     let collapsed = super::rigid_pairs::collapse(doc, asm, st, &Held::new(), &held_contents);

@@ -13,6 +13,47 @@ pub(crate) use solidcore::eval::uv::{Starts, unwrap};
 /// Why a record cannot be evaluated: it does not convert (too deep), or the kernel refuses it.
 pub(crate) type Error = String;
 
+/// Certified upper bounds on the distance between a spline record's two boundary curves along u
+/// and along v, over the whole of the other parameter, rounding counted
+/// ([`solidcore::nurbs::b_spline_surface::BSplineSurface::boundary_gap_bound`], docs/
+/// definitions-and-certificates.md §4.2, §4.4): `None` in a direction where the net certifies
+/// nothing (a weight not a positive normal number), for a record that is not a spline, is not
+/// clamped exactly both ways, or does not make the kernel's surface.
+pub(crate) fn boundary_gaps(surface: &Surface) -> [Option<f64>; 2] {
+    use solidcore::nurbs::b_spline_surface::SurfParamType;
+    use solidcore::surface::surface::SurfaceKind;
+    let none = [None; 2];
+    let (counts, u_knots, v_knots) = match surface {
+        Surface::Spline { u_knots, v_knots, points } => ((points.len(), points.first().map_or(0, Vec::len)), u_knots, v_knots),
+        Surface::RationalSpline { u_knots, v_knots, homogeneous } => ((homogeneous.len(), homogeneous.first().map_or(0, Vec::len)), u_knots, v_knots),
+        _ => return none,
+    };
+    // Only a net clamped exactly both ways is the kernel's net as it is (a periodic one would be
+    // converted by knot insertion, whose rounding the bound does not count).
+    if !(clamped_exactly(u_knots, counts.0) && clamped_exactly(v_knots, counts.1)) {
+        return none;
+    }
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (u_knots.first(), u_knots.last(), v_knots.first(), v_knots.last()) else { return none };
+    let Ok(record) = c::surface(surface) else { return none };
+    let kernel = solidcore::kernel::Kernel::default();
+    let Ok((made, _)) = solidcore::surface::from_parameters::from_parameters(&kernel, &record, [[u0, u1], [v0, v1]]) else { return none };
+    let SurfaceKind::BSpline(net) = made.kind() else { return none };
+    // (an error is a net the bound refuses: it certifies nothing, and the flag stays unknown)
+    [SurfParamType::U, SurfParamType::V].map(|d| net.boundary_gap_bound(d).ok().flatten())
+}
+
+/// Whether full `knots` over `count` control points start and end with exactly `degree + 1` equal
+/// knots (`degree = knots.len() - count - 1`).
+fn clamped_exactly(knots: &[f64], count: usize) -> bool {
+    let Some(degree) = knots.len().checked_sub(count + 1) else { return false };
+    let ends = |k: &[f64]| match (k.first(), k.get(degree), k.get(degree + 1)) {
+        (Some(a), Some(b), Some(c)) => a == b && b != c,
+        _ => false,
+    };
+    let reversed: Vec<f64> = knots.iter().rev().copied().collect();
+    ends(knots) && ends(&reversed)
+}
+
 /// The kernel's geometric radial order of the faces leaving an edge. Record uses
 /// are returned as a permutation, with their side flags unchanged.
 pub(crate) fn radial_order(curve: &Curve, interval: [f64; 2], faces: &[(&Surface, &Curve2, bool)]) -> Result<Vec<usize>, Error> {
@@ -83,6 +124,39 @@ pub(crate) fn curve_axis_range(curve: &Curve, interval: [f64; 2], origin: Vec3, 
     };
     range.is_finite().then_some(range)
 }
+
+/// Whether every curve of `a` is proved to keep clear of every curve of `b` by more than their
+/// reaches together ([`solidcore::curve::curve::Curve::proved_apart`], on enclosing hulls, never
+/// samples). Each is a curve, its interval and its reach (how far round it counts as on it).
+/// `false` where a pair is not proved, a curve cannot be made, or there are more than
+/// [`MAX_APART_PAIRS`] pairs.
+pub(crate) fn curves_apart(a: &[(&Curve, [f64; 2], f64)], b: &[(&Curve, [f64; 2], f64)]) -> Result<bool, Error> {
+    if a.len().saturating_mul(b.len()) > MAX_APART_PAIRS {
+        return Ok(false);
+    }
+    let mut kernel = solidcore::kernel::Kernel::default();
+    if let Some(token) = solidcore_ops::cancel::current() {
+        kernel.set_cancel_token(token);
+    }
+    let made = |curves: &[(&Curve, [f64; 2], f64)]| {
+        curves
+            .iter()
+            .map(|&(curve, on, reach)| Some((solidcore::curve::from_parameters::from_parameters(&kernel, &c::curve(curve).ok()?, on).ok()?, reach)))
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(a), Some(b)) = (made(a), made(b)) else { return Ok(false) };
+    for (p, p_reach) in &a {
+        for (q, q_reach) in &b {
+            if !p.curve.proved_apart(&kernel, p.interval, &q.curve, q.interval, p_reach + q_reach).map_err(|e| e.to_string())? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Most pairs of curves [`curves_apart`] looks at.
+const MAX_APART_PAIRS: usize = 10_000;
 
 /// A record curve over an interval of its parameter, made the kernel's once to drop points onto
 /// ([`Self::nearest`]).
@@ -197,6 +271,12 @@ impl SurfaceEval {
     }
     pub(crate) fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
         self.0.point(uv).map(c::record_vec3)
+    }
+    /// A certified bound on how far the surface moves when a point of the strip `along` × `across`
+    /// moves along `d` by at most `o` within it, on each knot span the strip meets by itself
+    /// ([`k::SurfaceEval::piece_shift_bound`]); refused where it is not decided.
+    pub(crate) fn piece_shift_bound(&self, d: usize, along: [f64; 2], across: [f64; 2], o: f64) -> Result<f64, String> {
+        self.0.piece_shift_bound(d, along, across, o).map_err(|e| e.to_string())
     }
     pub(crate) fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
         self.0.derivs(u, v).map(|(p, su, sv)| (c::record_vec3(p), c::record_vec3(su), c::record_vec3(sv)))
@@ -879,9 +959,11 @@ pub(crate) mod form {
     }
     /// The parameter box of a face on `label` over its boundary ([`k::form::extent`] through
     /// [`solidcore_ops::eval_surface::extent`]), a boundary point on a pole where the label is
-    /// collapsed there within `reach` mm (the face's tolerance).
-    pub(crate) fn extent(label: &Surface, loops: &[Vec<(&Curve, [f64; 2], bool)>], reach: f64) -> Option<[[f64; 2]; 2]> {
-        solidcore_ops::eval_surface::extent(label, loops, reach).ok().flatten()
+    /// collapsed there within `reach` mm (the face's tolerance). With `sided`, of a face whose
+    /// loops are known to run the right way round ([`k::form::extent_by_side`]).
+    pub(crate) fn extent(label: &Surface, loops: &[Vec<(&Curve, [f64; 2], bool)>], reach: f64, sided: bool) -> Option<[[f64; 2]; 2]> {
+        let of = if sided { solidcore_ops::eval_surface::extent_by_side } else { solidcore_ops::eval_surface::extent };
+        of(label, loops, reach).ok().flatten()
     }
 }
 
@@ -922,4 +1004,42 @@ pub(crate) fn recognise_revolved_bspline(mapped: &Surface) -> Result<Option<(Sur
         return Ok(None);
     };
     Ok(Some((rec, flip)))
+}
+
+/// Runs `f` on a kernel under the caller's active cancel token, as [`recognise_revolved_bspline`]
+/// does: cancellation, a fuel stop and an unported path are passed on, any other refusal is `None`.
+fn on_kernel<T>(what: &'static str, f: impl FnOnce(&solidcore::kernel::Kernel) -> solidcore::Result<Option<T>>) -> Result<Option<T>, String> {
+    let mut kernel = solidcore::kernel::Kernel::default();
+    if let Some(token) = solidcore_ops::cancel::current() {
+        token.check(what).map_err(|e| e.to_string())?;
+        kernel.set_cancel_token(token);
+    }
+    match f(&kernel) {
+        Ok(found) => Ok(found),
+        Err(e @ (solidcore::SolidError::Cancelled { .. } | solidcore::SolidError::OutOfFuel { .. } | solidcore::SolidError::Unported { .. })) => {
+            Err(e.to_string())
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Where a spline record over `domain` is below tangent continuity
+/// ([`solidcore::surface::face_surface::spline_creases`]); `None` for any other surface and where
+/// the kernel cannot read it. Errors as [`on_kernel`].
+pub(crate) fn spline_creases(surface: &Surface, domain: [[f64; 2]; 2]) -> Result<Option<solidcore::surface::face_surface::Creases>, String> {
+    let Ok(label) = c::surface(surface) else {
+        return Ok(None);
+    };
+    on_kernel("STEP spline creases", |k| solidcore::surface::face_surface::spline_creases(k, &label, domain))
+}
+
+/// A spline record over `domain` kept to `piece` ([`solidcore::surface::face_surface::spline_piece`]):
+/// the same points and parameters. `None` where the kernel cannot make it or would not keep the
+/// piece as asked (a bound with a second knot beside it). Errors as [`on_kernel`].
+pub(crate) fn spline_piece(surface: &Surface, domain: [[f64; 2]; 2], piece: [[f64; 2]; 2]) -> Result<Option<Surface>, String> {
+    let Ok(label) = c::surface(surface) else {
+        return Ok(None);
+    };
+    let made = on_kernel("STEP spline piece", |k| solidcore::surface::face_surface::spline_piece(k, &label, domain, piece))?;
+    Ok(made.and_then(|piece| c::record_surface(piece).ok()))
 }

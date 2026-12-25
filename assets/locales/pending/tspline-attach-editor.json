@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.tspline.attach_side": "Attach Side",
+    "ui.tspline.continuity": "Continuity",
+    "ui.tspline.detach_side": "Detach Side",
+    "ui.tspline.flip_automatic": "Automatic",
+    "ui.tspline.pick_edges": "Pick the edges to attach this side to, then press Enter. Esc goes back."
+  },
+  "ja": {
+    "ui.tspline.attach_side": "辺を接続",
+    "ui.tspline.continuity": "連続性",
+    "ui.tspline.detach_side": "辺の接続を解除",
+    "ui.tspline.flip_automatic": "自動",
+    "ui.tspline.pick_edges": "この辺を接続するエッジを選択し、Enter キーを押してください。Esc で戻ります。"
+  },
+  "zh": {
+    "ui.tspline.attach_side": "连接边界",
+    "ui.tspline.continuity": "连续性",
+    "ui.tspline.detach_side": "断开边界",
+    "ui.tspline.flip_automatic": "自动",
+    "ui.tspline.pick_edges": "选择要将此边界连接到的边，然后按 Enter。按 Esc 返回。"
+  },
+  "de": {
+    "ui.tspline.attach_side": "Seite anbinden",
+    "ui.tspline.continuity": "Stetigkeit",
+    "ui.tspline.detach_side": "Seite lösen",
+    "ui.tspline.flip_automatic": "Automatisch",
+    "ui.tspline.pick_edges": "Wählen Sie die Kanten, an die diese Seite angebunden wird, und drücken Sie dann die Eingabetaste. Esc geht zurück."
+  },
+  "ko": {
+    "ui.tspline.attach_side": "변 연결",
+    "ui.tspline.continuity": "연속성",
+    "ui.tspline.detach_side": "변 연결 해제",
+    "ui.tspline.flip_automatic": "자동",
+    "ui.tspline.pick_edges": "이 변을 연결할 모서리를 선택한 다음 Enter 키를 누르세요. Esc를 누르면 돌아갑니다."
+  },
+  "ar": {
+    "ui.tspline.attach_side": "ربط الجانب",
+    "ui.tspline.continuity": "الاستمرارية",
+    "ui.tspline.detach_side": "فصل الجانب",
+    "ui.tspline.flip_automatic": "تلقائي",
+    "ui.tspline.pick_edges": "اختر الحواف التي يُربط بها هذا الجانب، ثم اضغط Enter. يعيدك Esc إلى الخطوة السابقة."
+  },
+  "he": {
+    "ui.tspline.attach_side": "חיבור צד",
+    "ui.tspline.continuity": "רציפות",
+    "ui.tspline.detach_side": "ניתוק צד",
+    "ui.tspline.flip_automatic": "אוטומטי",
+    "ui.tspline.pick_edges": "בחרו את המקצועות שאליהם יחובר הצד הזה, ואז הקישו Enter. מקש Esc חוזר אחורה."
+  },
+  "vi": {
+    "ui.tspline.attach_side": "Gắn biên",
+    "ui.tspline.continuity": "Độ liên tục",
+    "ui.tspline.detach_side": "Tháo biên",
+    "ui.tspline.flip_automatic": "Tự động",
+    "ui.tspline.pick_edges": "Chọn các cạnh để gắn biên này vào, rồi nhấn Enter. Nhấn Esc để quay lại."
+  }
+}

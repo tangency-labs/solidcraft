@@ -1,1 +1,0 @@
-split: a separating cut reads its loops' orientations from their UV trims before walking them in 3D, which can decide a loop the walk left unknown

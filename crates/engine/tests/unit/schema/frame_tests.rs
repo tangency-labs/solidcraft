@@ -61,6 +61,7 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "names",
             "next_pair",
+            "offset",
             "pairs",
             "participants",
             "profile",
@@ -508,7 +509,7 @@ fn a_corner_entry_reads_both_shapes() {
 
 #[test]
 fn the_multi_trim_schema_takes_what_the_handler_reads() {
-    assert_keys(input_schema_for::<MultiTrimParams>(), &["feature", "flip", "gap", "kind", "members", "remove"]);
+    assert_keys(input_schema_for::<MultiTrimParams>(), &["coped", "feature", "flip", "gap", "kind", "members", "remove"]);
     let schema = input_schema_for::<MultiTrimParams>();
     let schema = schema.as_value();
     for (p, takes) in [
@@ -516,6 +517,8 @@ fn the_multi_trim_schema_takes_what_the_handler_reads() {
         (json!({"feature": 3, "members": ["l2", {"line": "l1"}], "kind": "butt", "flip": true}), true),
         (json!({"feature": "F", "members": [{"feature": "F", "line": "l1"}, "l2"], "remove": true}), true),
         (json!({"feature": "F", "members": ["l1", "l2"], "gap": 2}), true),
+        (json!({"feature": "F", "members": ["l1", "l2"], "kind": "butt", "coped": true}), true),
+        (json!({"feature": "F", "members": ["l1", "l2"], "coped": "yes"}), false),
         (json!({"feature": "F", "members": ["l1"]}), false),
         (json!({"feature": "F", "members": ["l1", 2]}), false),
         (json!({"feature": "F", "members": ["l1", "l2"], "kind": "coped_butt"}), false),
@@ -943,4 +946,38 @@ fn cope_contracts_and_physical_dxf_reply_conform() {
     let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     let err = s.execute("frame.export_cope_dxf", &json!({"member":"Rail", "end":"start", "typo":true})).unwrap_err();
     assert!(err.to_string().contains("typo"));
+}
+
+#[test]
+fn a_feature_key_of_the_wrong_kind_is_refused_by_its_name_not_as_a_bracketed_pair() {
+    // Frame plates, caps, gussets and joint plates, a rotated member, a cable's body and a T-spline
+    // surface take a feature's own keys with their other parameters. A `name`, `body_name`,
+    // `body_names` or `participants` of the wrong kind came back as a control character and
+    // `["body_name","invalid type: integer `42`, expected a string"]`: the parser's pair, not a sentence.
+    let face = json!({"body": "A", "face": [10, 10, 10], "index": 1});
+    let calls = [
+        ("frame.plate", json!({"face": [10, 10, 10], "thickness": 10})),
+        ("frame.end_cap", json!({"faces": [face.clone()], "thickness": 10})),
+        ("frame.end_plate", json!({"faces": [face.clone()]})),
+        ("frame.gusset", json!({"supports": [face.clone(), face.clone()], "leg1": 10, "leg2": 10, "thickness": 10})),
+        ("frame.joint_plate", json!({"joints": [{"face": face.clone(), "members": [{"body": "A"}, {"body": "A"}]}], "reach": 10, "thickness": 10})),
+        ("frame.rotate_member", json!({"face": face})),
+        ("route.body", json!({"route": 10})),
+        ("surface.tspline", json!({"size": [10, 10]})),
+    ];
+    let mut wrong = Vec::new();
+    for (command, base) in calls {
+        for (key, value) in [("name", json!(42)), ("body_name", json!(42)), ("body_names", json!(42)), ("participants", json!(true))] {
+            let mut params = base.clone();
+            params[key] = value;
+            let message = Session::default().execute(command, &params).unwrap_err().to_string();
+            if !message.starts_with(&format!("invalid parameters for `{command}`: `{key}`")) || message.contains('\u{2}') || message.contains("[\"") {
+                wrong.push(format!("{command} {params}: {message:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "refusals that do not name the key in words:\n{}", wrong.join("\n"));
+    // A route key that is not an id or a name already says so by its key: the key is not put in front twice.
+    let message = Session::default().execute("route.body", &json!({"route": null})).unwrap_err().to_string();
+    assert_eq!(message, "invalid parameters for `route.body`: `route` must be an id or a name");
 }

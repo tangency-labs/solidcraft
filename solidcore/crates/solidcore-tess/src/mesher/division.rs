@@ -9,6 +9,7 @@ use super::{MAX_LINES, grid, poles, size, uv};
 
 /// Most lines of one direction with which the grid is never thinned, however many the other has:
 /// a division has at most one line more than the [`MAX_LINES`] it is made to.
+#[cfg(test)]
 const NEVER_THINNED: usize = grid::MAX_FACE_GRID / (MAX_LINES + 1);
 
 /// The lines along u and v of one face's grid.
@@ -40,13 +41,20 @@ impl<'a> Division<'a> {
     /// more; that bound, where it does. `boundary`: the face's nodes, which say which direction
     /// to divide first: few enough lines there and the grid is within the bound, however the
     /// other divides.
+    #[cfg(test)]
     pub(crate) fn thin(&mut self, boundary: &[[f64; 2]]) -> Option<crate::Cap> {
-        if self.lines(self.coarser(boundary)).len() <= NEVER_THINNED {
+        self.thin_to(boundary, grid::MAX_FACE_GRID)
+    }
+
+    /// Thin the grid of the two directions' lines to `cap` points, where it has more.
+    pub(crate) fn thin_to(&mut self, boundary: &[[f64; 2]], cap: usize) -> Option<crate::Cap> {
+        let never_thinned = cap / (MAX_LINES + 1);
+        if self.lines(self.coarser(boundary)).len() <= never_thinned {
             return None;
         }
         let (mut us, mut vs) = (self.lines(0).to_vec(), self.lines(1).to_vec());
         let asked = [us.len(), vs.len()];
-        grid::thin(&mut us, &mut vs, grid::MAX_FACE_GRID);
+        grid::thin(&mut us, &mut vs, cap);
         let kept = [us.len(), vs.len()];
         if kept == asked {
             return None;

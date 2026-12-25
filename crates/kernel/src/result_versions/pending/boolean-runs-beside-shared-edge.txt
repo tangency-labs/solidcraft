@@ -1,0 +1,1 @@
+boolean: two bodies that share an edge whose walls cross at a shallow angle no longer keep slivers beside that edge, so a half joins to its mirror image (#36677)

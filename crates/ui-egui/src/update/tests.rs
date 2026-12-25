@@ -1696,7 +1696,7 @@ fn an_installer_completing_during_graphics_restart_owns_the_pending_launch() {
     poll_install(&mut h.app);
     assert!(!take_graphics_restart(&mut h.app), "the installer must not receive graphics restart options or design paths");
     #[cfg(windows)]
-    let expected = install::relaunch_after(&installer, &arguments, &program);
+    let expected = install::relaunch_after(&installer, &arguments, &program, &install::install_result_file(&program));
     #[cfg(not(windows))]
     let expected = (installer, arguments);
     assert_eq!(take_launch(&mut h.app), Some(expected));
@@ -1846,4 +1846,554 @@ fn every_other_build_keeps_the_updater() {
     let ctx = h.ctx.clone();
     check_now(&mut h.app, &ctx);
     assert!(h.app.updater.open, "Check now shows the update window");
+}
+
+// ---- release notes in the interface language (#7575) ------------------------------------------
+
+const NOTES_BASE: &str = "https://github.com/tangency-labs/solidcraft/releases/download/v999.0.0/";
+
+/// A release whose notes are English, with translated notes for the languages in `translated`.
+fn release_with_translated_notes(translated: &[&str]) -> Release {
+    let assets: Vec<Value> = translated
+        .iter()
+        .map(|language| {
+            let name = format!("release-notes.{language}.md");
+            json!({"name": name, "size": 40, "browser_download_url": format!("{NOTES_BASE}{name}")})
+        })
+        .collect();
+    let body = json!({"tag_name": "v999.0.0", "body": "- Faster rebuilds.", "assets": assets});
+    Release::parse(body.to_string().as_bytes()).unwrap()
+}
+
+/// A network that serves each `release-notes.<lang>.md` as `Notes in <lang>.` and records what it was asked.
+fn notes_server(asked: Arc<std::sync::Mutex<Vec<String>>>) -> HttpGet {
+    Arc::new(move |url: &str| {
+        asked.lock().unwrap().push(url.to_string());
+        let language = url.strip_prefix(NOTES_BASE).and_then(|n| n.strip_prefix("release-notes.")).and_then(|n| n.strip_suffix(".md"));
+        match language {
+            Some(language) => Ok(format!("- Notes in {language}.").into_bytes()),
+            None => Err(FetchError::Failed(format!("unexpected {url}"))),
+        }
+    })
+}
+
+#[test]
+fn translated_notes_are_looked_for_in_the_language_then_its_base_language_and_never_for_english() {
+    assert_eq!(translated_notes_assets("de"), ["release-notes.de.md"]);
+    assert_eq!(translated_notes_assets("pt-BR"), ["release-notes.pt-BR.md", "release-notes.pt.md"]);
+    assert_eq!(translated_notes_assets("zh-TW"), ["release-notes.zh-TW.md", "release-notes.zh.md"]);
+    for none in ["en", "en-GB", "", "../x", "de/../../y", "de-", "a b"] {
+        assert!(translated_notes_assets(none).is_empty(), "{none:?} looks for no asset");
+    }
+}
+
+#[test]
+fn a_check_fetches_the_notes_in_the_interface_language_only_when_the_release_has_them() {
+    for (language, translated, asked_for, notes) in [
+        ("de", &["de", "fr"][..], Some("de"), Some("- Notes in de.")),
+        ("pt-BR", &["pt"][..], Some("pt"), Some("- Notes in pt.")),
+        ("pt-BR", &["pt", "pt-BR"][..], Some("pt-BR"), Some("- Notes in pt-BR.")),
+        ("ja", &["de"][..], None, None),
+        ("en", &["de", "en"][..], None, None),
+    ] {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut release = release_with_translated_notes(translated);
+        release.fetch_translated_notes(language, &notes_server(asked.clone()));
+        let expected: Vec<String> = asked_for.iter().map(|l| format!("{NOTES_BASE}release-notes.{l}.md")).collect();
+        assert_eq!(*asked.lock().unwrap(), expected, "{language} with {translated:?}: one request, only for a listed asset");
+        assert_eq!(release.translated_notes.as_ref().map(|t| t.notes.as_str()), notes, "{language} with {translated:?}");
+        let (shown, english_only) = release.notes_in(language);
+        assert_eq!(shown, notes.unwrap_or("- Faster rebuilds."), "{language}");
+        assert_eq!(english_only, notes.is_none() && language != "en", "{language}: the English-only line");
+    }
+}
+
+#[test]
+fn notes_that_fail_to_download_or_are_empty_leave_the_english_notes() {
+    for answer in [Err(FetchError::Failed("HTTP 404".into())), Ok(Vec::new()), Ok(b"  \n".to_vec()), Ok(vec![0xff, 0xfe])] {
+        let mut release = release_with_translated_notes(&["de"]);
+        let get: HttpGet = Arc::new(move |_| answer.clone());
+        release.fetch_translated_notes("de", &get);
+        assert!(release.translated_notes.is_none());
+        assert_eq!(release.notes_in("de"), ("- Faster rebuilds.", true));
+    }
+}
+
+#[test]
+fn a_rate_limited_notes_download_keeps_the_release_and_holds_the_next_request() {
+    let mut release = release_with_translated_notes(&["de"]);
+    let get: HttpGet = Arc::new(|_| Err(FetchError::RateLimited { retry_after_s: 1800 }));
+    release.fetch_translated_notes("de", &get);
+    assert_eq!(release.notes_retry_after_s, Some(1800));
+    assert_eq!(release.notes_in("de"), ("- Faster rebuilds.", true), "the English notes, said so");
+    let mut memo = Memo::default();
+    memo.checked_every(1000.0, &Ok(release.clone()), CHECK_INTERVAL_S);
+    assert_eq!(memo.rate_limited_until, 1000.0 + 1800.0, "no request before GitHub's wait is over");
+    assert_eq!(memo.next_check, 1000.0 + CHECK_INTERVAL_S);
+    // A policy interval shorter than the wait still waits.
+    memo.checked_every(1000.0, &Ok(release), 600.0);
+    assert_eq!(memo.next_check, 1000.0 + 1800.0);
+    // Without a rate limit nothing is held, as before.
+    let mut memo = Memo::default();
+    memo.checked_every(1000.0, &Ok(release_with_translated_notes(&[])), CHECK_INTERVAL_S);
+    assert_eq!(memo.rate_limited_until, 0.0);
+}
+
+#[test]
+fn translated_notes_show_only_in_the_language_they_were_fetched_for() {
+    let mut release = release_with_translated_notes(&["de"]);
+    release.fetch_translated_notes("de", &notes_server(Arc::default()));
+    assert_eq!(release.notes_in("de"), ("- Notes in de.", false));
+    assert_eq!(release.notes_in("fr"), ("- Faster rebuilds.", true), "switched to French after the check: English, said so");
+    assert_eq!(release.notes_in("en"), ("- Faster rebuilds.", false));
+    assert_eq!(release.notes_in("en-GB"), ("- Faster rebuilds.", false));
+    // A release without notes says so (update.no_notes), not that its notes are English.
+    let empty = Release::parse(br#"{"tag_name":"v999.0.0","body":"","assets":[]}"#).unwrap();
+    assert_eq!(empty.notes_in("de"), ("", false));
+}
+
+#[test]
+fn the_update_window_says_when_its_notes_are_only_in_english() {
+    let english_only = "Die Hinweise zu diesem Release gibt es nur auf Englisch.";
+    let mut h = windows_update_offer("- Faster rebuilds.");
+    h.call("ui.prefs", json!({"language": "de"}));
+    h.frames(3);
+    assert!(h.widget(english_only).is_some(), "a German window says the notes are English");
+    assert!(h.widget("Faster rebuilds.").is_some(), "and still shows them");
+    h.call("ui.prefs", json!({"language": "en"}));
+    h.frames(3);
+    assert!(h.widget("These release notes are only available in English.").is_none(), "English needs no such line");
+    assert!(h.widget("Faster rebuilds.").is_some());
+}
+
+#[test]
+fn the_update_window_shows_notes_in_the_interface_language_from_the_check() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let latest = json!({
+        "tag_name": "v999.0.0", "body": "- Faster rebuilds.",
+        "assets": [{"name": "release-notes.de.md", "size": 40, "browser_download_url": format!("{NOTES_BASE}release-notes.de.md")}],
+    });
+    let notes = notes_server(asked.clone());
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    // Only the check this test starts, no automatic one beside it.
+    h.app.preferences.check_updates = false;
+    h.app.updater.kind = Some(InstallKind::WindowsMsi);
+    h.app.updater.managed = Some(None);
+    h.app.services.http_get = Some(Arc::new(move |url: &str| if url == LATEST_API { Ok(latest.to_string().into_bytes()) } else { notes(url) }));
+    h.call("ui.prefs", json!({"language": "de"}));
+    let ctx = h.ctx.clone();
+    start(&mut h.app, &ctx, true);
+    wait_for_check(&mut h);
+    assert_eq!(*asked.lock().unwrap(), [format!("{NOTES_BASE}release-notes.de.md")]);
+    h.app.updater.open = true;
+    h.frames(3);
+    assert!(h.widget("Notes in de.").is_some(), "the German notes show");
+    assert!(h.widget("Faster rebuilds.").is_none(), "instead of the English ones");
+    assert!(h.widget("Die Hinweise zu diesem Release gibt es nur auf Englisch.").is_none());
+}
+
+#[test]
+fn update_max_version_caps_offers_and_ignores_invalid_policy() {
+    let mut h = crate::scenario::Harness::new();
+    let current = parse_version(current_version()).unwrap();
+    let cap = semver::Version::new(current.major + 1, 0, 0);
+    let below = semver::Version::new(current.major, current.minor + 1, 0);
+    let above = semver::Version::new(cap.major + 1, 0, 0);
+    for (policy, tag, expected) in [
+        (cap.to_string(), below.to_string(), true),
+        (cap.to_string(), cap.to_string(), true),
+        (cap.to_string(), above.to_string(), false),
+        ("invalid".into(), above.to_string(), true),
+        ("0.0.1".into(), "0.0.1".into(), false),
+    ] {
+        h.app.policy = crate::policy::Policy::from_json(&json!({"UpdateMaxVersion": policy}).to_string());
+        for from_feed in [false, true] {
+            let mut release = Release::parse(json!({"tag_name": tag, "assets": []}).to_string().as_bytes()).unwrap();
+            release.from_feed = from_feed;
+            h.app.updater.release = Some(release);
+            assert_eq!(offered(&h.app).is_some(), expected, "policy={policy}, tag={tag}, feed={from_feed}");
+        }
+    }
+}
+
+#[test]
+fn update_max_version_fetches_approved_tag_only_for_github() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = asked.clone();
+    let get: HttpGet = Arc::new(move |url| {
+        calls.lock().unwrap().push(url.to_string());
+        let tag = if url == LATEST_API { "v9.0.0" } else { "v2.0.0" };
+        Ok(json!({"tag_name": tag, "assets": []}).to_string().into_bytes())
+    });
+    let cap = semver::Version::new(2, 0, 0);
+    assert_eq!(fetch_approved(None, Some(&get), None, Some(&cap)).unwrap().tag, "v2.0.0");
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    let get = fetcher(Ok(feed_json(true)), Vec::new(), asked.clone());
+    let release = fetch_approved(None, Some(&get), Some(FEED), Some(&semver::Version::new(0, 0, 1))).unwrap();
+    assert!(!approved(&release, Some(&semver::Version::new(0, 0, 1))));
+    assert_eq!(asked.lock().unwrap().last().unwrap(), FEED);
+}
+
+#[test]
+fn update_max_version_bar_paints_approval_notice() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+    let mut latest = release();
+    latest.tag = "v9.0.0".into();
+    h.app.updater.release = Some(latest);
+    h.call("ui.resize", json!({"width": 2200, "height": 900}));
+    h.frames(3);
+    let notice = tr!("update.approved_up_to", version = "2.0.0");
+    assert!(crate::scenario::rect_of("titlebar:update").is_some());
+    assert!(h.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Text(text) if text.galley.job.text == notice)));
+}
+
+#[test]
+fn update_max_version_check_keeps_status_alongside_approval() {
+    let cases: [fn() -> (Status, String); 3] = [
+        || (Status::Checking, tr!("update.checking").to_string()),
+        || (Status::UpToDate, tr!("update.up_to_date").to_string()),
+        || (Status::Failed("rate limited".into()), tr!("update.failed", error = "rate limited")),
+    ];
+    for case in cases {
+        let mut h = crate::scenario::Harness::new();
+        // The harness installs the message catalog. Resolve expectations afterwards,
+        // just as the status renderer does, rather than retaining pre-install keys.
+        let (status, expected) = case();
+        h.app.preferences.check_updates = false;
+        h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+        h.app.services.http_get = Some(Arc::new(|_| Err(FetchError::Failed("unused".into()))));
+        let mut latest = release();
+        latest.tag = "v9.0.0".into();
+        h.app.updater.release = Some(latest);
+        h.app.updater.feed = Some(PathBuf::from("unused-feed"));
+        let failed = matches!(&status, Status::Failed(_));
+        h.app.updater.status = status;
+        assert_eq!(check_status_message(&mut h.app), (expected.clone(), failed));
+        h.app.updater.open = true;
+        h.frames(3);
+        for label in [expected, tr!("update.approved_up_to", version = "2.0.0")] {
+            assert!(
+                h.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == label)),
+                "missing {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn update_max_version_poll_replaces_unapproved_cached_release() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+    let mut latest = release();
+    latest.tag = "v9.0.0".into();
+    h.app.updater.release = Some(latest);
+    let mut approved = release();
+    approved.tag = "v2.0.0".into();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.updater.rx = Some((rx, false));
+    tx.send(Ok(approved)).unwrap();
+    poll(&mut h.app);
+    assert_eq!(offered(&h.app).unwrap().tag, "v2.0.0");
+}
+
+// ---- other SolidCraft programs at the hand-off (#33082, #30745, #22835) -----------------------
+
+fn process(pid: u32, parent: Option<u32>, exe: &str, args: &[&str], name: &str) -> solidcraft_io::processes::Process {
+    solidcraft_io::processes::Process {
+        pid,
+        parent,
+        exe: Some(PathBuf::from(exe)),
+        args: args.iter().map(std::ffi::OsString::from).collect(),
+        name: name.into(),
+    }
+}
+
+/// What a Windows machine with the reports' setup lists: this window (watched by its crash
+/// supervisor), two MCP servers that Claude started (launcher + app each), one from Codex, another
+/// window, and programs that are not ours or not from this installation.
+fn windows_machine() -> Vec<solidcraft_io::processes::Process> {
+    let app = r"C:\Program Files\SolidCraft\solidcraft.exe";
+    let cli = r"C:\Program Files\SolidCraft\solidcraft-cli.exe";
+    vec![
+        process(1, None, r"C:\Windows\explorer.exe", &["explorer.exe"], "explorer.exe"),
+        // This window and the supervisor that started it.
+        process(10, Some(1), app, &[app], "solidcraft.exe"),
+        process(11, Some(10), app, &[app], "solidcraft.exe"),
+        process(12, Some(11), app, &[app, "--gpu-probe", "dx12"], "solidcraft.exe"),
+        // Claude's two servers and Codex's one.
+        process(20, Some(1), r"C:\Users\u\AppData\Local\AnthropicClaude\claude.exe", &["claude.exe"], "claude.exe"),
+        process(21, Some(20), cli, &[cli, "mcp"], "solidcraft-cli.exe"),
+        process(22, Some(21), app, &[app, "--cli", "mcp"], "solidcraft.exe"),
+        process(23, Some(20), cli, &[cli, "mcp"], "solidcraft-cli.exe"),
+        process(24, Some(23), app, &[app, "--cli", "mcp"], "solidcraft.exe"),
+        process(30, Some(1), r"C:\Users\u\AppData\Local\codex\codex.exe", &["codex.exe"], "codex.exe"),
+        process(31, Some(30), cli, &[cli, "mcp"], "solidcraft-cli.exe"),
+        process(32, Some(31), app, &[app, "--cli", "mcp"], "solidcraft.exe"),
+        // Another window, with its supervisor.
+        process(40, Some(1), app, &[app, "--new-instance"], "solidcraft.exe"),
+        process(41, Some(40), app, &[app, "--new-instance"], "solidcraft.exe"),
+        // Not ours: another program with a similar name, and a SolidCraft from another folder.
+        process(50, Some(1), r"C:\Program Files\SolidCraftTools\solidcraft.exe", &["x", "--cli"], "solidcraft.exe"),
+        process(51, Some(1), r"D:\Portable\SolidCraft\solidcraft.exe", &["x", "--cli", "mcp"], "solidcraft.exe"),
+        process(52, Some(1), r"C:\Program Files\SolidCraft\uninstall-helper.exe", &["x"], "uninstall-helper.exe"),
+    ]
+}
+
+#[test]
+fn the_update_finds_the_mcp_servers_ai_apps_left_running_and_other_windows_but_not_itself() {
+    crate::i18n::install();
+    use others::Role::*;
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let mut summary: Vec<_> = found.iter().map(|o| (o.pid, o.role, o.counted, o.launcher, o.started_by.as_deref())).collect();
+    summary.sort_by_key(|s| s.0);
+    assert_eq!(
+        summary,
+        vec![
+            (21, Background, true, true, Some("claude")),
+            (22, Background, false, false, None),
+            (23, Background, true, true, Some("claude")),
+            (24, Background, false, false, None),
+            (31, Background, true, true, Some("codex")),
+            (32, Background, false, false, None),
+            (40, Window, false, false, None),
+            (41, Window, true, false, None),
+        ],
+        "this window (11), its supervisor (10) and its graphics test (12) are never counted"
+    );
+    assert_eq!(others::describe(&found), "3 MCP servers (started by claude, codex), 1 SolidCraft window");
+}
+
+#[test]
+fn a_macos_bundle_counts_the_cli_the_app_runs_as_an_mcp_server() {
+    crate::i18n::install();
+    // On macOS the launcher replaces itself with the app (`SolidCraft --cli mcp`), so Activity
+    // Monitor shows it as SolidCraft (#22835).
+    let app = "/Applications/SolidCraft.app/Contents/MacOS/SolidCraft";
+    let list = vec![
+        process(5, Some(1), app, &[app], "SolidCraft"),
+        process(6, Some(5), app, &[app, "--crash-watch"], "SolidCraft"),
+        process(7, Some(1), "/usr/local/bin/claude", &["claude"], "claude"),
+        process(8, Some(7), app, &["/usr/local/bin/solidcraft-cli", "--cli", "mcp"], "SolidCraft"),
+        process(9, Some(1), "/Applications/SolidCraft Old.app/Contents/MacOS/SolidCraft", &["x", "--cli", "mcp"], "SolidCraft"),
+    ];
+    let found = others::find(&list, 5, Path::new("/Applications/SolidCraft.app"));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].pid, found[0].role, found[0].counted), (8, others::Role::Background, true));
+    assert_eq!(others::describe(&found), "1 MCP server (started by claude)");
+    assert_eq!(others::installation(&install::Method::Dmg, Path::new(app)), Some(PathBuf::from("/Applications/SolidCraft.app")));
+    assert_eq!(others::installation(&install::Method::AppImage("/x.AppImage".into()), Path::new("/tmp/.mount_x/usr/bin/solidcraft")), None);
+}
+
+/// A fake system for [`others::close`]: who was asked, who was ended, who still runs.
+struct FakeSystem {
+    running: std::cell::RefCell<Vec<u32>>,
+    log: std::cell::RefCell<Vec<String>>,
+    /// Programs that end when asked; the others ignore it (an old CLI, a window that keeps a prompt).
+    answers: Vec<u32>,
+    /// Programs that can't be asked at all.
+    unaskable: Vec<u32>,
+}
+
+impl FakeSystem {
+    fn close(&self, others: &[others::Other], windows: bool) -> Vec<u32> {
+        self.close_asking(others, windows, true)
+    }
+
+    fn close_asking(&self, others: &[others::Other], windows: bool, ask_windows: bool) -> Vec<u32> {
+        let ask = |pid: u32| {
+            self.log.borrow_mut().push(format!("ask {pid}"));
+            if self.unaskable.contains(&pid) {
+                return false;
+            }
+            if self.answers.contains(&pid) {
+                self.running.borrow_mut().retain(|p| *p != pid);
+            }
+            true
+        };
+        let end = |pid: u32| {
+            self.log.borrow_mut().push(format!("end {pid}"));
+            self.running.borrow_mut().retain(|p| *p != pid);
+            true
+        };
+        let running = |pid: u32| self.running.borrow().contains(&pid);
+        // Waiting takes no time: the fake clock jumps past every grace period.
+        let sleep = |_: std::time::Duration| {};
+        let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
+        let left = others::close_asking(others, windows, ask_windows, &how);
+        left.iter().map(|o| o.pid).collect()
+    }
+}
+
+#[test]
+fn mcp_servers_are_asked_to_close_then_ended_but_a_window_is_never_ended() {
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
+    // Claude's servers answer the request; Codex's (an older CLI) can't be asked. The other
+    // window keeps a save prompt open.
+    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    // The launchers end with their apps; here they don't, so they are ended after the grace.
+    let left = fake.close(&found, false);
+    assert_eq!(left, vec![40, 41], "only the window stays: the user decides about it");
+    let log = fake.log.borrow().clone();
+    assert!(log.contains(&"ask 22".into()) && log.contains(&"ask 24".into()) && log.contains(&"ask 32".into()));
+    assert!(log.contains(&"end 32".into()), "a server that can't be asked is ended: {log:?}");
+    if cfg!(windows) {
+        assert!(!log.iter().any(|l| l == "ask 21" || l == "ask 23" || l == "ask 31"), "launchers have nothing to ask: {log:?}");
+    }
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "windows are not touched before the user says so: {log:?}");
+
+    // Close them and update, where windows are asked (Windows: the close button's request): the
+    // window is asked, never ended; it keeps its prompt open.
+    fake.log.borrow_mut().clear();
+    let left = fake.close(&found, true);
+    assert_eq!(left, vec![40, 41]);
+    let log = fake.log.borrow().clone();
+    assert!(log.contains(&"ask 41".into()), "{log:?}");
+    assert!(!log.contains(&"ask 40".into()), "the window is asked, not the copy that watches it: {log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("end 4")), "a window is never ended: {log:?}");
+}
+
+/// On macOS and Linux a window answers SIGTERM by quitting without asking about unsaved designs
+/// (system_quit.rs), so the update never signals one: with the windows included it ends the MCP
+/// servers as always, sends nothing to the window, and waits for the user to close it. A window
+/// closed within the wait lets the update go on; one still open is what is left.
+#[test]
+fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_close_it() {
+    assert_eq!(others::ASKS_WINDOWS, !cfg!(unix));
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
+    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    let left = fake.close_asking(&found, true, false);
+    assert_eq!(left, vec![40, 41], "the window stays until the user closes it");
+    let log = fake.log.borrow().clone();
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "a window is never signalled: {log:?}");
+    assert!(log.contains(&"ask 22".into()) && log.contains(&"end 32".into()), "the MCP servers are still closed: {log:?}");
+
+    // The user closes the window while the update waits: nothing is left, and still nothing was
+    // sent to it.
+    let user = FakeSystem { running: std::cell::RefCell::new(all), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    let waited = std::cell::Cell::new(0u32);
+    let ask = |pid: u32| {
+        user.log.borrow_mut().push(format!("ask {pid}"));
+        if user.answers.contains(&pid) {
+            user.running.borrow_mut().retain(|p| *p != pid);
+        }
+        !user.unaskable.contains(&pid)
+    };
+    let end = |pid: u32| {
+        user.log.borrow_mut().push(format!("end {pid}"));
+        user.running.borrow_mut().retain(|p| *p != pid);
+        true
+    };
+    let running = |pid: u32| user.running.borrow().contains(&pid);
+    // Ten seconds into the wait, the user closes the window (and the copy that watches it).
+    let sleep = |step: std::time::Duration| {
+        waited.set(waited.get() + u32::try_from(step.as_millis()).unwrap_or(u32::MAX));
+        if waited.get() >= 10_000 {
+            user.running.borrow_mut().retain(|p| *p != 40 && *p != 41);
+        }
+    };
+    let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
+    assert!(others::close_asking(&found, true, false, &how).is_empty());
+    let log = user.log.borrow().clone();
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "{log:?}");
+}
+
+/// Real programs that look like SolidCraft's: copies of a sleeper named `solidcraft-cli` (a CLI,
+/// as an MCP client starts it) and `solidcraft` (a window), in a folder that stands for the
+/// installation. The update finds both, closes the CLI and leaves the window running.
+#[cfg(unix)]
+#[test]
+fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_alone() {
+    let install = scratch();
+    let build = scratch();
+    // A program of our own that only sleeps, built here (whoever runs this has rustc). A copy of the
+    // system's `sleep` does not run everywhere: macOS kills it at launch, and on Ubuntu 26.04 it is
+    // one program for many commands, which goes by its own name and so ends at once when renamed.
+    let source = build.0.join("sleeper.rs");
+    std::fs::write(&source, "fn main() { let s = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(0); std::thread::sleep(std::time::Duration::from_secs(s)); }").unwrap();
+    let sleep = build.0.join("sleeper");
+    let out = std::process::Command::new("rustc").arg("-o").arg(&sleep).arg(&source).output().unwrap();
+    assert!(out.status.success(), "rustc: {}", String::from_utf8_lossy(&out.stderr));
+    for name in ["solidcraft-cli", "solidcraft"] {
+        std::fs::copy(&sleep, install.0.join(name)).unwrap();
+    }
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = Kill(std::process::Command::new(install.0.join("solidcraft-cli")).arg("600").spawn().unwrap());
+    let window = Kill(std::process::Command::new(install.0.join("solidcraft")).arg("601").spawn().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let found = loop {
+        let found = others::find(&solidcraft_io::processes::list(), std::process::id(), &install.0);
+        if found.len() >= 2 || std::time::Instant::now() > deadline {
+            break found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let role = |pid: u32| found.iter().find(|o| o.pid == pid).map(|o| o.role);
+    assert_eq!(role(server.0.id()), Some(others::Role::Background), "{found:?}");
+    assert_eq!(role(window.0.id()), Some(others::Role::Window), "{found:?}");
+    let left = others::close(&found, false, &others::system());
+    assert_eq!(left.iter().map(|o| o.pid).collect::<Vec<_>>(), vec![window.0.id()]);
+    let status = server.0.wait().unwrap();
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(status.signal(), Some(15), "asked with SIGTERM, not killed: {status:?}");
+}
+
+/// The Update window names what still runs, and Close them and update goes on with the update.
+#[test]
+fn a_blocked_update_names_what_runs_and_close_them_and_update_goes_on() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.updater.started = true;
+    h.app.updater.managed = Some(None);
+    h.app.updater.release = Some(release());
+    h.app.updater.open = true;
+    let installer = (PathBuf::from("msiexec"), vec!["/i".to_string()]);
+    h.app.updater.installed = Some(Ok(install::Outcome::Installer(installer.0.clone(), installer.1.clone())));
+    h.app.updater.pending = Some(installer.clone());
+    h.app.updater.blocked = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"))
+        .into_iter()
+        .filter(|o| o.role == others::Role::Window)
+        .collect();
+    h.frames(3);
+    assert!(h.app.updater.launch.is_none() && !h.app.quit_requested, "a blocked update does not quit");
+    // Where windows are asked (Windows), the button asks them; on macOS and Linux the user
+    // closes them, and the button waits for that.
+    let (message, label) = if others::ASKS_WINDOWS {
+        (
+            "Still running from this installation: 1 SolidCraft window. The update can't replace SolidCraft while they run. Close them and update asks them to close; a SolidCraft window asks about unsaved designs first.",
+            "Close them and update",
+        )
+    } else {
+        (
+            "Still running from this installation: 1 SolidCraft window. The update can't replace SolidCraft while they run. Close those SolidCraft windows yourself, so each can ask about its unsaved designs; Update when they're closed ends the MCP servers and waits up to a minute for the windows.",
+            "Update when they're closed",
+        )
+    };
+    assert!(h.widget(message).is_some(), "{message}");
+    let button = h.widget(label).unwrap();
+    h.call("ui.click", json!({"x":button[0],"y":button[1]}));
+    // The test program is no installer-replaced installation (see others::installation), so the
+    // hand-off goes on without waiting; a frame or two at most.
+    for _ in 0..50 {
+        if h.app.updater.launch.is_some() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(h.app.updater.blocked.is_empty());
+    assert_eq!(take_launch(&mut h.app), Some(installer));
+    assert!(h.app.quit_requested);
 }

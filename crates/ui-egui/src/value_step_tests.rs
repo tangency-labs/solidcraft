@@ -315,6 +315,129 @@ fn flange_height_and_bend_radius_step_with_arrows_and_wheel() {
     assert_eq!((height.as_str(), radius.as_deref()), ("17 mm", Some("3 mm")));
 }
 
+/// #6477: with stepping on, a value field holding a number shows up and down arrows at its right
+/// edge, and a click steps it as Up and Down do: one, ten with Shift; an empty field ("from the
+/// rule") shows none, and with stepping off no field does. OK makes the stepped flange.
+#[test]
+fn value_field_arrows_step_the_number_on_a_click() {
+    for on in [false, true] {
+        let mut h = edge_flange(on);
+        h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
+        h.frames_after_preview(2);
+        let up = json!({"handle": "dialog:Bend Radius up"});
+        assert!(h.at(&up).is_err(), "an empty field shows no arrows (stepping {on})");
+        h.step(&json!({"click": {"handle": "dialog:Bend Radius"}})).unwrap();
+        h.step(&json!({"text": "2 mm"})).unwrap();
+        h.frames_after_preview(2);
+        if !on {
+            assert!(h.at(&up).is_err(), "stepping off: no arrows");
+            continue;
+        }
+        // The dialog settles first (its height eases for a moment after a value changes its
+        // rows), and the pointer rests on the field, so its arrows are drawn where they are now.
+        let settle = |h: &mut crate::scenario::Harness| {
+            h.frames_at_rest(0.5, 0.016);
+            h.step(&json!({"move": {"handle": "dialog:Bend Radius"}})).unwrap();
+            h.frames(2);
+        };
+        settle(&mut h);
+        h.step(&json!({"click": up})).unwrap();
+        h.frames_after_preview(2);
+        assert_eq!(flange(&h).2, "3 mm", "up one");
+        settle(&mut h);
+        h.step(&json!({"click": up, "shift": true})).unwrap();
+        h.frames_after_preview(2);
+        assert_eq!(flange(&h).2, "13 mm", "up ten with Shift");
+        settle(&mut h);
+        h.step(&json!({"click": {"handle": "dialog:Bend Radius down"}, "shift": true})).unwrap();
+        h.frames_after_preview(2);
+        assert_eq!(flange(&h).2, "3 mm", "down ten with Shift");
+        // Two clicks in quick succession each step, as a spinner is clicked. The pause lets the
+        // dialog's place settle (on a new value it drops by its preview's rows and slides back
+        // over about 0.12 s, Findings); with the harness's settle frames the second press comes
+        // about 0.37 s after the first, outside egui's 0.3 s double-click time, so this checks
+        // two separate clicks, not a double click.
+        settle(&mut h);
+        h.step(&json!({"click": up})).unwrap();
+        h.frames_at_rest(0.25, 0.016);
+        h.step(&json!({"move": {"handle": "dialog:Bend Radius"}})).unwrap();
+        h.frames(1);
+        h.step(&json!({"click": up})).unwrap();
+        h.frames_after_preview(2);
+        assert_eq!(flange(&h).2, "5 mm", "two quick clicks up");
+        // OK once the dialog is back in its place, as above.
+        h.frames_at_rest(0.5, 0.016);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let f = h.app.session.doc.features.last().unwrap();
+        let solidcraft_engine::doc::FeatureKind::SheetFlange { radius, .. } = &f.kind else {
+            panic!(
+                "flange feature: {:?}, preview error {:?}, dialog error {:?}",
+                f.kind,
+                h.app.preview.error,
+                h.app.dialog.as_ref().map(|d| &d.error)
+            )
+        };
+        assert_eq!(radius.as_deref(), Some("5 mm"));
+    }
+}
+
+/// Pointing at a value field shows its arrows and moves nothing: every part of the dialog stands
+/// where it stood with the pointer away.
+#[test]
+fn the_arrows_move_nothing_in_the_dialog() {
+    let mut h = edge_flange(true);
+    h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
+    h.frames_after_preview(2);
+    h.step(&json!({"click": {"handle": "dialog:Bend Radius"}})).unwrap();
+    h.step(&json!({"text": "2 mm"})).unwrap();
+    h.frames_after_preview(2);
+    h.ctx.memory_mut(|m| m.stop_text_input());
+    let up = json!({"handle": "dialog:Bend Radius up"});
+    let parts = |h: &mut Harness| {
+        h.frames_at_rest(0.5, 0.016);
+        solidcraft_ui_registry::rects("dialog:")
+    };
+    h.step(&json!({"move": [5.0, 5.0]})).unwrap();
+    let away = parts(&mut h);
+    assert!(h.at(&up).is_err(), "no arrows with the pointer away");
+    assert!(away.len() > 10, "the dialog's parts are published: {}", away.len());
+    h.step(&json!({"move": {"handle": "dialog:Bend Radius"}})).unwrap();
+    let over = parts(&mut h);
+    assert!(h.at(&up).is_ok(), "the arrows show under the pointer");
+    for (name, before) in &away {
+        let now = over.iter().find(|(n, _)| n == name).map(|(_, r)| *r);
+        assert_eq!(now, Some(*before), "{name}");
+    }
+}
+
+/// #6477 review: a click on an arrow with modifiers that give Up and Down no step (Ctrl here)
+/// leaves the value, as Ctrl+Up does, where it used to step by one; a plain click on the same
+/// arrow after it still steps, so the arrow was reached.
+#[test]
+fn value_field_arrows_leave_the_value_with_ctrl_as_the_up_key_does() {
+    let mut h = edge_flange(true);
+    h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
+    h.frames_after_preview(2);
+    h.step(&json!({"click": {"handle": "dialog:Bend Radius"}})).unwrap();
+    h.step(&json!({"text": "2 mm"})).unwrap();
+    h.frames_after_preview(2);
+    let up = json!({"handle": "dialog:Bend Radius up"});
+    let settle = |h: &mut crate::scenario::Harness| {
+        h.frames_at_rest(0.5, 0.016);
+        h.step(&json!({"move": {"handle": "dialog:Bend Radius"}})).unwrap();
+        h.frames(2);
+    };
+    settle(&mut h);
+    h.step(&json!({"click": up, "ctrl": true})).unwrap();
+    h.frames_after_preview(2);
+    assert_eq!(flange(&h).2, "2 mm", "Ctrl+click: no step");
+    settle(&mut h);
+    h.step(&json!({"click": up})).unwrap();
+    h.frames_after_preview(2);
+    assert_eq!(flange(&h).2, "3 mm", "a plain click on the same arrow steps");
+}
+
 /// The Parameters window's expression boxes step too; Enter applies the stepped expression.
 #[test]
 fn parameter_expressions_step_and_apply() {

@@ -558,7 +558,9 @@ fn mark(body: &Body, rec: &Brep, later: &BTreeSet<usize>, f: usize) -> Option<Ve
 /// it, and differ where the round runs farther (to a sharp edge it now meets). Compared exactly.
 fn same_round(a: &solidcore_record::brep::Face, b: &solidcore_record::brep::Face, tol: f64) -> bool {
     use solidcore_record::brep::Surface;
-    use solidcore_record::brep::blend::BlendDefinition;
+    use solidcore_record::brep::blend::{BlendDefinition, ExactNetKindRecord};
+    // a circle's round is labelled a torus, and by 0.69.0 and before a revolution
+    let revolved = |k: ExactNetKindRecord| matches!(k, ExactNetKindRecord::Torus | ExactNetKindRecord::Revolution);
     if crate::surface_kind::same_face_record_surface(a, b, tol) {
         return true;
     }
@@ -574,7 +576,7 @@ fn same_round(a: &solidcore_record::brep::Face, b: &solidcore_record::brep::Face
                     && x.order == y.order
                     && x.inputs == y.inputs
                     && x.chamfer == y.chamfer
-                    && x.net_kind == y.net_kind
+                    && (x.net_kind == y.net_kind || (revolved(x.net_kind) && revolved(y.net_kind)))
             }
             _ => false,
         },

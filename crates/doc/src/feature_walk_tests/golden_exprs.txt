@@ -74,6 +74,10 @@ form
   inputs:
     Fit tolerance = form.tolerance (Length)
   expressions: form.tolerance
+surface_tspline
+surface_tspline_curves
+surface_tspline_fill
+surface_tspline_replace
 dogbone
   inputs:
     Bit Diameter = dogbone.diameter (Length)
@@ -441,6 +445,12 @@ pipe
     Wall = pipe.wall (Length)
   expressions: pipe.diameter, pipe.wall
 cable_body
+solid_sweep
+  inputs:
+    Distance = solid_sweep.distance (Length)
+    Angle = solid_sweep.angle (Angle)
+    Pitch = solid_sweep.pitch (Length)
+  expressions: solid_sweep.distance, solid_sweep.angle, solid_sweep.pitch, solid_sweep.ax, 0, 1, solid_sweep.x, solid_sweep.y, solid_sweep.z
 frame_member
   inputs:
     Height = 40 (Length)
@@ -707,6 +717,13 @@ surface_rebuild
   inputs:
     Tolerance = srebuild.tolerance (Length)
   expressions: srebuild.tolerance
+surface_from_net
+edit_face
+  inputs:
+    X offset = eface.x (Length)
+    Y offset = eface.y (Length)
+    Z offset = eface.z (Length)
+  expressions: eface.x, eface.y, eface.z
 surface_morph
   inputs:
     Scale factor = smorph.scale (Unitless)
@@ -754,6 +771,10 @@ surface_trim_mutual
     Angle = trim.angle (Angle)
     Offset = trim.offset (Length)
   expressions: trim.angle, trim.offset, 0, 0, 0
+surface_inset
+  inputs:
+    Distance = inset.distance (Length)
+  expressions: inset.distance
 move
   inputs:
     X distance = move.x (Length)

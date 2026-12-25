@@ -1,1 +1,0 @@
-offset: Offset Face moving a whole torus (one face) past its hole builds the solid's offset trimmed at its axis instead of being refused

@@ -671,7 +671,7 @@ fn pick_folder(app: &mut SolveApp, ui: &egui::Ui, folder: ObjectId, keyed: bool)
         }
         return;
     }
-    app.tree.picked_joints.clear();
+    crate::browser::let_go_of_picks(app);
     app.tree.picked_timeline_groups.clear();
     app.tree.picked_timeline_groups.push(folder);
     let _ = app.run("select.clear", json!({}));
@@ -818,7 +818,7 @@ fn feature_row(
     let (has_bodies, visible, hiding) = if is_sketch {
         // The open sketch is drawn even in a hidden folder.
         let drawn_open = solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path);
-        (false, crate::browser::sketch_visible(app, id), item_folder("sketches").filter(|_| !drawn_open))
+        (false, super::sketch_visible_at(app, id, Some(path)), item_folder("sketches").filter(|_| !drawn_open))
     } else if is_construction {
         (false, !app.session.visibility.hidden_origin.contains(&label), item_folder("construction"))
     } else {

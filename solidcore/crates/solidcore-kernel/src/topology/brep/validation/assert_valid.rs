@@ -501,7 +501,7 @@ pub fn check_brep_local(
         }
     }
     let mut reports = AssertArray::new();
-    let index = base::Index::new(b);
+    let index = base::Index::for_local(b, &face_list, &edge_list, &vertex_list);
     let mut cx = Cx {
         rep: Rep {
             array: Some(&mut reports),
@@ -513,6 +513,7 @@ pub fn check_brep_local(
         index,
         edge_sets: edge::EdgeSets::default(),
         net_gaps: NetGapCache::default(),
+        face_surfaces: FaceSurfaceCache::default(),
     };
     // the tolerance pass on the edges' uses, where the whole check runs it: before the walk
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
@@ -578,6 +579,7 @@ pub(crate) fn edges_read_in_radial_order(
         index,
         edge_sets: edge::EdgeSets::default(),
         net_gaps: NetGapCache::default(),
+        face_surfaces: FaceSurfaceCache::default(),
     };
     let mut ok = true;
     for &e in edges {
@@ -952,6 +954,7 @@ fn assert_valid_with(
         index,
         edge_sets: edge::EdgeSets::default(),
         net_gaps: NetGapCache::default(),
+        face_surfaces: FaceSurfaceCache::default(),
     };
     brep::brep(k, b, &mut cx, walk, pointers)
 }
@@ -1071,14 +1074,71 @@ pub fn curve_assert_valid(
 /// exact procedural definitions `S` need not be solved when the net triangle inequality
 /// already bounds the check.
 ///
-/// `certified_vertex_face` holds exact single-point proofs (`|V - N(uv)| + bound`).
+/// `certified_vertex_face` holds exact single-point proofs (`|V - N(uv)| + bound`) keyed per
+/// vertex use so one use's certificate never masks another use's cached or uncached gap on
+/// the same `(vertex, face)`.
 /// `sampled_edge_face` holds sampled measurements over the same 20 sample parameters as
 /// `GapFunction::crv_srf_gap`, bounded per sample via `N` + `bound` — it is NOT a full-span
 /// curve-to-surface certificate (`docs/validity-and-tolerances.md` §10).
 #[derive(Default)]
 pub(super) struct NetGapCache {
     pub(super) sampled_edge_face: BTreeMap<crate::topology::EdgeuseId, f64>,
-    pub(super) certified_vertex_face: BTreeMap<(crate::topology::VertexId, FaceId), f64>,
+    pub(super) certified_vertex_face: BTreeMap<crate::topology::VertexuseId, f64>,
+    pub(super) certified_vertex_edge:
+        BTreeMap<(crate::topology::VertexId, crate::topology::EdgeId), f64>,
+}
+
+/// Per-face `(natural_uv_domain, closed_u, closed_v)` cached for one `AssertValid` run
+/// while the B-rep's face arena is untouched (`Brep::faces_write_stamp`).
+#[derive(Default)]
+pub(super) struct FaceSurfaceCache {
+    origin: Option<crate::topology::stamped::Origin>,
+    faces_writes: u64,
+    entries: BTreeMap<FaceId, (crate::geom::extent2d::Extent2d, bool, bool)>,
+}
+
+impl FaceSurfaceCache {
+    pub(super) fn get_or_compute(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        f: FaceId,
+    ) -> Result<Option<(crate::geom::extent2d::Extent2d, bool, bool)>> {
+        let (cur_origin, cur_writes) = b.faces_write_stamp();
+        if self.origin.as_ref() != Some(cur_origin) || self.faces_writes != cur_writes {
+            self.entries.clear();
+            self.origin = Some(cur_origin.clone());
+            self.faces_writes = cur_writes;
+        }
+        if let Some(&cached) = self.entries.get(&f) {
+            return Ok(Some(cached));
+        }
+        let Some(s) = b.face(f)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let domain = s.natural_uv_domain_with_nurb(k)?;
+        let closed_u = s
+            .is_closed(
+                k,
+                &domain,
+                crate::nurbs::b_spline_surface::SurfParamType::U,
+                None,
+                false,
+            )?
+            .0;
+        let closed_v = s
+            .is_closed(
+                k,
+                &domain,
+                crate::nurbs::b_spline_surface::SurfParamType::V,
+                None,
+                false,
+            )?
+            .0;
+        let val = (domain, closed_u, closed_v);
+        self.entries.insert(f, val);
+        Ok(Some(val))
+    }
 }
 
 /// The state of one `AssertValid` run: the reports, the requested level, the geometry
@@ -1092,6 +1152,7 @@ struct Cx<'a> {
     index: base::Index,
     edge_sets: edge::EdgeSets,
     net_gaps: NetGapCache,
+    face_surfaces: FaceSurfaceCache,
 }
 
 impl Cx<'_> {
@@ -1121,15 +1182,31 @@ fn uv_trim_reporter(edge_use: crate::topology::EdgeuseId) -> ObjectKey {
 }
 
 impl BrepCheck {
-    /// Locate a sole tight-but-nonzero UV spline radius refusal in the same B-rep
-    /// this check inspected. Return the edge of that trim, not an arena index
-    /// from the diagnostic text. Other findings are left unnamed.
+    /// Locate a tight-but-nonzero UV spline radius refusal in the same B-rep this
+    /// check inspected. Return the edge of that trim, not an arena index from the
+    /// diagnostic text. An edge's trims on its two faces draw one curve, so both may
+    /// be refused: they name their one edge. Other findings are left unnamed.
     #[must_use]
     pub fn tight_uv_trim_edge(&self, brep: &Brep) -> Option<crate::topology::EdgeId> {
-        if !self.pointers.is_passed() || self.assert_valid.is_none() || self.failure_count() != 1 {
+        // (a count past the reports: a check that failed without one)
+        if !self.pointers.is_passed()
+            || self.assert_valid.is_none()
+            || self.failure_count() != self.failures().count()
+        {
             return None;
         }
-        let failure = self.failures().next()?;
+        let mut edges = self
+            .failures()
+            .map(|failure| Self::tight_uv_trim_edge_of(failure, brep));
+        let edge = edges.next()??;
+        edges.all(|other| other == Some(edge)).then_some(edge)
+    }
+
+    /// The edge of the UV trim whose tight radius `failure` reports.
+    fn tight_uv_trim_edge_of(
+        failure: &AssertReport,
+        brep: &Brep,
+    ) -> Option<crate::topology::EdgeId> {
         if failure.test_index != 13
             || obj_type_string(failure.reporting_type) != "SmBSplineCurve"
             || failure.name != "Bad CurveCusp"
@@ -2169,5 +2246,320 @@ mod tests {
         for key in other_keys {
             assert_eq!(edge_of_report_key(&b, key), None, "{key:?}");
         }
+    }
+
+    /// Step 6 validation fast paths (planar Test 12, planar vertexuse Test 5, lazy `edge_ends`,
+    /// borrowed UV-trim length, `FaceSurfaceCache`, skip `is_tangent_sector`, certified polyline
+    /// loop orientation, indexed face37/face38) must match `check_brep_full` (`memoize_curve_caches = false`)
+    /// bit-for-bit on valid bodies, tangent edges, multi-hole faces, and invalid bodies alike.
+    #[test]
+    fn check_brep_fast_paths_match_check_brep_full_parity() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+
+        let mut bodies: Vec<(&str, Brep)> = Vec::new();
+
+        // 1. Valid box with a through-cylinder hole (planar + cylindrical faces, circles + lines).
+        {
+            let mut k = Kernel::default();
+            let a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            let c = create_cylinder(&mut k, Point3::new(5.0, 5.0, -1.0), 2.0, 12.0).unwrap();
+            bodies.push(("box_minus_cyl", boolean_difference(&mut k, a, c).unwrap()));
+        }
+
+        // 2. WR-540 tangent cylinder resting on box face (exercises tangent sectors + WR-668).
+        {
+            let mut k = Kernel::default();
+            let block = create_box(&mut k, Point3::new(20.0, 5.0, 5.0), 15.0, 15.0, 27.5).unwrap();
+            let pin = create_cylinder(&mut k, Point3::new(25.0, 12.5, 22.5), 5.0, 25.0).unwrap();
+            bodies.push((
+                "wr_540_tangent",
+                boolean_difference(&mut k, block, pin).unwrap(),
+            ));
+        }
+
+        // 3. Invalid box: vertex displaced well off its faces (exercises failing Test 12 & tolerances).
+        {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            let v = b.vertex_list()[0];
+            let p = b.vertex(v).unwrap().point;
+            b.vertex_mut(v).unwrap().point = Point3::new(p.x + 0.5, p.y + 0.5, p.z + 0.5);
+            bodies.push(("displaced_vertex_box", b));
+        }
+
+        // 4. Small-scale tolerances (< VERTEXUSE_ZONE_TOL_3D = 1e-5) with vertex displaced
+        //    between `face_tol` and `0.5 * VERTEXUSE_ZONE_TOL_3D` -> Test 12 must NOT falsely pass.
+        {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+            crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+            b.set_tolerance(1e-7);
+            for f in b.face_list().to_vec() {
+                b.face_mut(f).unwrap().tolerance = 1e-7;
+            }
+            for e in b.edge_list().to_vec() {
+                b.edge_mut(e).unwrap().tolerance = 1e-7;
+            }
+            for v in b.vertex_list().to_vec() {
+                b.vertex_mut(v).unwrap().tolerance = 1e-7;
+            }
+            let v = b.vertex_list()[0];
+            let p = b.vertex(v).unwrap().point;
+            b.vertex_mut(v).unwrap().point = Point3::new(p.x + 3e-6, p.y + 3e-6, p.z + 3e-6);
+            bodies.push(("small_tol_displaced_vertex", b));
+        }
+
+        // 5. Planar face with shrunk UV domain excluding a corner vertex -> Test 12 parity.
+        {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+            let f = b.face_list()[0];
+            let d = b.face(f).unwrap().uv_domain;
+            let shrunk = crate::geom::extent2d::Extent2d::from_bounds(
+                d.min().x + 2.0,
+                d.min().y + 2.0,
+                d.max().x - 2.0,
+                d.max().y - 2.0,
+            );
+            b.face_mut(f).unwrap().uv_domain = shrunk;
+            bodies.push(("shrunk_uv_domain_box", b));
+        }
+
+        // 6. Box with circular through-hole (exercises Plane + Ellipse gap certification
+        //    and degree-2 rational Bezier loop orientation parity).
+        {
+            let mut k = Kernel::default();
+            let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 10.0).unwrap();
+            let hole = create_cylinder(&mut k, Point3::new(10.0, 10.0, -2.0), 3.0, 14.0).unwrap();
+            bodies.push((
+                "box_with_cyl_hole",
+                boolean_difference(&mut k, block, hole).unwrap(),
+            ));
+        }
+
+        // 7. Invalid box: edge curve displaced off its planar faces -> must NOT falsely pass
+        //    Plane + Line edge-face gap certification.
+        {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+            let e = b.edge_list()[0];
+            let ivl = b.edge(e).unwrap().interval;
+            let p0 = b
+                .edge(e)
+                .unwrap()
+                .curve
+                .as_ref()
+                .unwrap()
+                .evaluate_point(&k, ivl.min())
+                .unwrap();
+            let p1 = b
+                .edge(e)
+                .unwrap()
+                .curve
+                .as_ref()
+                .unwrap()
+                .evaluate_point(&k, ivl.max())
+                .unwrap();
+            let shift = Vec3::new(0.25, 0.25, 0.25);
+            let shifted =
+                crate::primitive::api_curves::create_line_segment(p0 + shift, p1 + shift).unwrap();
+            b.edge_mut(e).unwrap().interval = shifted.natural_interval();
+            b.edge_mut(e).unwrap().curve = Some(Curve::from(shifted));
+            bodies.push(("displaced_edge_curve_box", b));
+        }
+
+        // 8. Box with a stale bad cached vertex_face_gap on one sibling vertexuse (must
+        //    match check_brep_full whether visited before or after its uncached sibling).
+        {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+            let vu = b.vertexuses().ids().next().unwrap();
+            b.vertexuse_mut(vu).unwrap().vertex_face_gap.vertexuse = Some(vu);
+            b.vertexuse_mut(vu).unwrap().vertex_face_gap.gap_3d = 1.0;
+            bodies.push(("stale_cached_vfg_box", b));
+        }
+
+        // 9. Out-of-bounds plane whose `face.uv_domain` is wider than its surface's
+        //    `natural_uv_domain`: edge outside the surface's natural domain must NOT be
+        //    falsely certified against `face.uv_domain`.
+        {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+            let f = b.face_list()[0];
+            if let Some(surf) = b.face_mut(f).unwrap().surface.as_mut() {
+                if let crate::surface::surface::SurfaceKind::Plane(plane) = surf.kind_mut() {
+                    let nat = plane.step_uv_domain();
+                    let shrunk = crate::geom::extent2d::Extent2d::from_bounds(
+                        nat.min().x + 2.0,
+                        nat.min().y + 2.0,
+                        nat.max().x - 2.0,
+                        nat.max().y - 2.0,
+                    );
+                    *plane.out_of_bounds_enabled_mut() = true;
+                    plane.adjust_step_uv_domain(&shrunk).unwrap();
+                }
+            }
+            bodies.push(("oob_plane_shrunk_natural_domain", b));
+        }
+
+        // 10. Cylinder closed edge (`start_v == end_v && start_vu != end_vu`) with stale
+        //     cached gaps on `start_vu` while `end_vu` is uncached -> `end_vu` must fall
+        //     back so sibling overwrite/reset on `start_vu` matches `check_brep_full`.
+        {
+            let mut k = Kernel::default();
+            let mut b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+            crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+            let mut seeded = false;
+            for &f in &b.face_list().to_vec() {
+                let fu = crate::topology::face::p2::upward_faceuse(&b, f)
+                    .unwrap()
+                    .unwrap();
+                for eu in
+                    crate::topology::edgeuse::p1::faceuse_edgeuses(&b, fu, false, None).unwrap()
+                {
+                    let Some(mate) = crate::topology::edgeuse::p1::mate(&b, eu).unwrap() else {
+                        continue;
+                    };
+                    let start_vu = crate::topology::edgeuse::p1::vertexuse(&b, eu)
+                        .unwrap()
+                        .unwrap();
+                    let end_vu = crate::topology::edgeuse::p1::vertexuse(&b, mate)
+                        .unwrap()
+                        .unwrap();
+                    let start_v = crate::topology::vertexuse::vertex(&b, start_vu).unwrap();
+                    let end_v = crate::topology::vertexuse::vertex(&b, end_vu).unwrap();
+                    if start_v == end_v && start_vu != end_vu {
+                        b.vertexuse_mut(start_vu).unwrap().vertex_edge_gap.vertexuse =
+                            Some(start_vu);
+                        b.vertexuse_mut(start_vu).unwrap().vertex_edge_gap.gap_3d = 1.0;
+                        b.vertexuse_mut(start_vu).unwrap().vertex_face_gap.vertexuse =
+                            Some(start_vu);
+                        b.vertexuse_mut(start_vu).unwrap().vertex_face_gap.gap_3d = 1.0;
+                        seeded = true;
+                        break;
+                    }
+                }
+                if seeded {
+                    break;
+                }
+            }
+            assert!(seeded, "cylinder should have a closed circular edge");
+            bodies.push(("closed_edge_stale_start_vu_cyl", b));
+        }
+
+        for (label, b) in bodies {
+            let mut k_fast = Kernel::default();
+            let mut b_fast = b.clone_standing_for_self().unwrap();
+            let fast = check_brep_scoped(
+                &mut k_fast,
+                &mut b_fast,
+                CheckLevel::Level2,
+                ValidityScope::Body,
+            )
+            .unwrap();
+
+            let mut k_full = Kernel::default();
+            let mut b_full = b.clone_standing_for_self().unwrap();
+            let full = check_brep_full(
+                &mut k_full,
+                &mut b_full,
+                CheckLevel::Level2,
+                ValidityScope::Body,
+            )
+            .unwrap();
+
+            assert_eq!(fast.is_valid(), full.is_valid(), "{label} is_valid");
+            assert_eq!(fast.lines(), full.lines(), "{label} lines");
+            assert_eq!(
+                fast.pointer_reports.len(),
+                full.pointer_reports.len(),
+                "{label} pointer_reports"
+            );
+            assert_eq!(fast.reports.len(), full.reports.len(), "{label} reports");
+        }
+    }
+
+    #[test]
+    fn valid_planar_box_check_once_leaves_write_stamps_unchanged() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p2::create_missing_uv_trim_curves;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        create_missing_uv_trim_curves(&k, &mut b).unwrap();
+        // Ensure edge/trim NURBs are materialized (as on freshly built boolean bodies).
+        for e in b.edge_list().to_vec() {
+            if let Some(c) = b.edge_mut(e).unwrap().curve.as_mut() {
+                if let crate::curve::curve::CurveKind::Line(l) = c.kind_mut() {
+                    l.ensure_nurb_for_assert().unwrap();
+                }
+            }
+        }
+        let before = b.write_stamps();
+        let naming = b.naming();
+        let keys = |e: EntityRef| crate::topology::scheme_owner_identity(naming, e);
+        let (check, _, _) = check_once(
+            &mut k,
+            &mut b,
+            CheckLevel::Level2,
+            &keys,
+            ValidityScope::Body,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(check.is_valid(), "lines: {:?}", check.lines());
+        assert_eq!(
+            b.write_stamps(),
+            before,
+            "Plane gap certification + read-only curve check must keep write_stamps unchanged so check_with_keys_counted skips the second Stars::of"
+        );
+    }
+
+    #[test]
+    fn closed_edge_bad_start_preserves_end_report_parity_with_full_check() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::edge;
+
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+        // Find a closed circular edge (same start and end vertex) and shorten its interval
+        // min so the start endpoint moves past `vertex.tolerance / 2` while the end stays at
+        // the vertex. Neither vertexuse carries a cached vertex_edge_gap.
+        let closed_e = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                let (v0, v1) = edge::start_end_vertices(&b, e).unwrap();
+                v0.is_some() && v0 == v1
+            })
+            .expect("cylinder should have a closed circular edge");
+        let ivl = b.edge(closed_e).unwrap().interval;
+        b.edge_mut(closed_e).unwrap().interval =
+            Extent1d::from_min_max(ivl.min() + 0.05, ivl.max());
+        for eu in b.edge(closed_e).unwrap().edgeuses.clone() {
+            if let Some(vu) = b.edgeuse(eu).unwrap().vertexuse {
+                b.vertexuse_mut(vu).unwrap().vertex_edge_gap.reset();
+                b.vertexuse_mut(vu).unwrap().vertex_face_gap.reset();
+            }
+        }
+        let mut b_fast = b.clone_standing_for_self().unwrap();
+        let mut b_full = b;
+        let fast = check_brep_scoped(&mut k, &mut b_fast, CheckLevel::Level2, ValidityScope::Body)
+            .unwrap();
+        let full =
+            check_brep_full(&mut k, &mut b_full, CheckLevel::Level2, ValidityScope::Body).unwrap();
+        assert!(!fast.is_valid());
+        assert_eq!(fast.is_valid(), full.is_valid());
+        assert_eq!(fast.lines(), full.lines());
+        assert_eq!(fast.reports.len(), full.reports.len());
     }
 }

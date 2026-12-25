@@ -1,1 +1,0 @@
-offset: a face pick that no longer lies on its face moves to the face's nearest point clear of its exact edges, not of its display mesh's, so a Transform Face pivot on a moved face can move (#33408)

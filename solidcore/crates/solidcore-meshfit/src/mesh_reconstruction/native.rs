@@ -26,7 +26,7 @@ use solidcore_kernel::prism::sheet::sheet_regions;
 use solidcore_kernel::surface::cone::Cone;
 use solidcore_kernel::surface::plane::Plane;
 use solidcore_kernel::surface::surface::Surface;
-use solidcore_kernel::topology::brep::is_outward_solid;
+use solidcore_kernel::topology::brep::{is_outward_solid, is_outward_touching_solids};
 use solidcore_kernel::{Brep, Result, SolidError};
 
 const PROFILE_TOLERANCE: f64 = 1e-7;
@@ -345,4 +345,11 @@ pub(super) fn volume(k: &mut Kernel, body: &mut Brep) -> Result<Option<f64>> {
 pub(super) fn is_valid(k: &mut Kernel, body: &mut Brep) -> Result<bool> {
     k.check_cancelled("reconstruct mesh")?;
     Ok(certificate(is_outward_solid(k, body))?.unwrap_or(false))
+}
+
+/// As [`is_valid`], the body allowed to be solids that touch along edges, which a union of
+/// solids may be.
+pub(super) fn is_valid_union(k: &mut Kernel, body: &mut Brep) -> Result<bool> {
+    k.check_cancelled("reconstruct mesh")?;
+    Ok(certificate(is_outward_touching_solids(k, body))?.unwrap_or(false))
 }

@@ -44,8 +44,11 @@ struct Retained {
 }
 
 impl PartialEq for Retained {
+    /// The same record when it holds the same value. Its text, kept only when it reads as that value
+    /// ([`Retained::new`]), decides how it is written: a record an upgrade rewrote keeps none until
+    /// it is saved, then reads back with the saved text, and is still the same record.
     fn eq(&self, other: &Self) -> bool {
-        self.value == other.value && self.raw.as_deref().map(RawValue::get) == other.raw.as_deref().map(RawValue::get)
+        self.value == other.value
     }
 }
 

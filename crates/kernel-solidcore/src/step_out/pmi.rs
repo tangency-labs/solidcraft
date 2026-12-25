@@ -33,7 +33,7 @@
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
 //!   named `dimensional note` with that word in its value's representation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use solidcore_record::brep::Brep;
@@ -250,6 +250,34 @@ fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
             _ => {}
         }
     }
+}
+
+/// The edges `pmi` is on, by body and record edge: those it names, and those ending at a vertex it
+/// names. The export writes each of them even where it is a whole sphere's seam, which it
+/// otherwise leaves out, so the PMI has its EDGE_CURVE or VERTEX_POINT to refer to.
+pub(super) fn edges_named(records: &[&Brep], pmi: &StepPmi) -> BTreeSet<(usize, usize)> {
+    let measured = pmi.dimensions.iter().flat_map(|d| -> Vec<&PmiItem> {
+        match &d.measured {
+            PmiMeasured::Size { items, .. } => items.iter().collect(),
+            PmiMeasured::PatternSize { features, .. } => features.iter().flatten().collect(),
+            PmiMeasured::Distance { from, to } | PmiMeasured::Angle { from, to } => from.iter().chain(to).collect(),
+        }
+    });
+    let items = pmi.datums.iter().flat_map(|d| &d.items).chain(pmi.tolerances.iter().flat_map(|t| &t.items)).chain(measured);
+    let mut out = BTreeSet::new();
+    for item in items {
+        match item {
+            PmiItem::Edge(e) => {
+                out.insert((e.body, e.edge));
+            }
+            PmiItem::Vertex(v) => {
+                let edges = records.get(v.body).map_or(&[][..], |b| &b.edges);
+                out.extend(edges.iter().enumerate().filter(|(_, e)| e.vertices.iter().any(|x| *x as usize == v.vertex)).map(|(i, _)| (v.body, i)));
+            }
+            PmiItem::Face(_) | PmiItem::Centre(_) => {}
+        }
+    }
+    out
 }
 
 /// The STEP text of a single-part export of `records` with `pmi` written into its DATA section

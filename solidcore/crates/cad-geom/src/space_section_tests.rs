@@ -10,8 +10,9 @@ use crate::path::{PathSpan, rotate_about};
 use crate::profile::Seg2Geom;
 use crate::sketch::plane_normal;
 use crate::space_section::{
-    FrameRefusal, frame_section, frame_spans, one_curve_runs, section_frame, span_beziers,
-    span_in_frame, span_part, span_parts, vector_area, vector_area_and_rounding,
+    FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, has_rational,
+    one_curve_runs, points_on_one_line, section_frame, section_in_frame, short_segment,
+    span_beziers, span_in_frame, span_part, span_parts, vector_area, vector_area_and_rounding,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -288,6 +289,125 @@ fn a_framed_section_says_why_it_has_no_frame() {
         line([5.0, 8.0, 0.0], [0.0, 0.0, 0.0]),
     ];
     assert_eq!(frame_section(&lost), Err(FrameRefusal::NotFinite));
+}
+
+/// A flat loop is measured against a plane by its control points, an arc's as its conics', and
+/// another loop is put in that plane as [`frame_section`] puts a section in its own frame: a
+/// square's frame holds a circle inside it, which stays a circle there.
+#[test]
+fn a_loop_is_framed_in_another_loops_plane() {
+    let square = [
+        line([-10.0, -10.0, 3.0], [10.0, -10.0, 3.0]),
+        line([10.0, -10.0, 3.0], [10.0, 10.0, 3.0]),
+        line([10.0, 10.0, 3.0], [-10.0, 10.0, 3.0]),
+        line([-10.0, 10.0, 3.0], [-10.0, -10.0, 3.0]),
+    ];
+    let frame = section_frame(&square).unwrap();
+    assert!(farthest_off(&square, &frame, 1e-5).unwrap() < 1e-12);
+    // The circle of radius 5 about the z axis, in z = 3 and, leaning, through z = 3 at its ends.
+    let circle = |axis: Vec3| {
+        [PathSpan::Arc {
+            a: Vec3::new(5.0, 0.0, 3.0),
+            center: Vec3::new(0.0, 0.0, 3.0),
+            axis,
+            angle: TAU,
+        }]
+    };
+    let flat = circle(Vec3::new(0.0, 0.0, 1.0));
+    assert!(farthest_off(&flat, &frame, 1e-5).unwrap() < 1e-12);
+    let f = section_in_frame(&flat, &frame).unwrap();
+    assert!(f.of.iter().all(|k| *k == 0), "{:?}", f.of);
+    let area: f64 = f.segs.iter().map(Seg2Geom::area_term).sum();
+    assert!((area.abs() - 25.0 * PI).abs() < 1e-9, "area {area}");
+    for (seg, span) in f.segs.iter().zip(&f.spans) {
+        for t in [0.0, 0.3, 1.0] {
+            let p = in_frame(&frame, at(span, t));
+            assert!((p.len() - 5.0).abs() < 1e-9, "on the circle: {p:?}");
+            let q = seg.point_at(t);
+            assert!(
+                (q - p).len() < 1e-9,
+                "projected on its own parameter: {q:?} vs {p:?}"
+            );
+        }
+    }
+    // Tipped about the x axis by 0.1 rad, the circle rises 5·sin 0.1 off the plane.
+    let leaning = circle(Vec3::new(
+        0.0,
+        -0.099_833_416_646_828_15,
+        0.995_004_165_278_025_8,
+    ));
+    let off = farthest_off(&leaning, &frame, 1e-5).unwrap();
+    assert!(off > 0.49, "{off}");
+    let nan = [line([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0])];
+    assert!(farthest_off(&nan, &frame, 1e-5).is_none());
+    assert!(matches!(
+        section_in_frame(&nan, &frame),
+        Err(FrameRefusal::NotFinite)
+    ));
+}
+
+/// Joints of a closed loop no wider than the given distance are closed by the control point of
+/// the segment after (of the one before when that is an arc); a wider one, or one between two
+/// arcs, is left open.
+#[test]
+fn a_loops_joints_close_within_a_distance() {
+    let l = |a: [f64; 2], b: [f64; 2]| Seg2::Line {
+        a: Vec2::new(a[0], a[1]),
+        b: Vec2::new(b[0], b[1]),
+    };
+    let mut square = [
+        l([0.0, 0.0], [10.0, 0.0]),
+        l([10.0, 1e-5], [10.0, 10.0]),
+        l([10.0, 10.0], [0.0, 10.0]),
+        l([0.0, 10.0], [0.0, -1e-5]),
+    ];
+    assert!(close_joints(&mut square, 2e-5));
+    for (i, s) in square.iter().enumerate() {
+        assert_eq!(s.end(), square[(i + 1) % 4].start(), "joint {i}");
+    }
+    assert_eq!(
+        square[1].end(),
+        Vec2::new(10.0, 10.0),
+        "only the end at the gap moves"
+    );
+    let mut wide = [l([0.0, 0.0], [10.0, 0.0]), l([10.0, 1e-4], [0.0, 0.0])];
+    assert!(!close_joints(&mut wide, 2e-5));
+    // A half circle after a line: the line's end moves to the arc's start.
+    let half = Seg2::Arc {
+        center: Vec2::ZERO,
+        radius: 5.0,
+        start: 0.0,
+        sweep: PI,
+    };
+    let mut d = [l([-5.0, 0.0], [5.0, 1e-6]), half];
+    assert!(close_joints(&mut d, 2e-5));
+    assert_eq!(d[0].end(), half.start());
+    assert_eq!(d[1], half);
+    // Two arcs can move neither end: a gap of rounding between them stays, a wider one is open.
+    let arcs = |dy: f64| {
+        [
+            half,
+            Seg2::Arc {
+                center: Vec2::new(0.0, dy),
+                radius: 5.0,
+                start: PI,
+                sweep: PI,
+            },
+        ]
+    };
+    let mut near = arcs(1e-9);
+    assert!(close_joints(&mut near, 2e-5), "a gap of rounding");
+    assert_eq!(near, arcs(1e-9), "the arcs stay as they are");
+    assert!(!close_joints(&mut arcs(1e-5), 2e-5), "two arcs cannot meet");
+    // A full circle from an angle whose turn does not come back to the same bits.
+    let circle = Seg2::Arc {
+        center: Vec2::new(3.0, -2.0),
+        radius: 7.0,
+        start: 0.1,
+        sweep: TAU,
+    };
+    assert!(circle.end().dist(circle.start()) < 1e-12);
+    assert!(close_joints(&mut [circle], 2e-5), "its own seam");
 }
 
 /// A span whose projection touches itself: the cubic (0,0)(7,7)(0,−7)(3,0) passes (3,0) at
@@ -636,6 +756,104 @@ fn a_part_of_no_length_on_a_closed_span_is_refused() {
         matches!(whole, PathSpan::Arc { angle, .. } if (angle - TAU).abs() < 1e-12),
         "{whole:?}"
     );
+}
+
+/// How far a loop lies from a plane is the curve's distance, not its control points': a
+/// quarter circle as a rational quadratic, its corner control point lifted h = 2e-5 off the
+/// plane, rises (√2 − 1)h ≈ 8.28e-6 at its middle, within 1e-5, though the corner is 2e-5 off.
+/// A curve whose control points lie in the plane is 0.
+#[test]
+fn how_far_a_loop_lies_off_a_plane_is_the_curves_not_its_control_points() {
+    let h = 2e-5;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = PathSpan::Bezier(
+        SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(5.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(5.0, 5.0, h), w),
+            HPoint::weighted(Vec3::new(0.0, 5.0, 0.0), 1.0),
+        ])
+        .unwrap(),
+    );
+    let xy = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let rise = (std::f64::consts::SQRT_2 - 1.0) * h;
+    let off = farthest_off(&[quarter], &xy, 1e-5).unwrap();
+    assert!(
+        off >= rise - 1e-15 && off <= rise * 1.002,
+        "{off} vs {rise}"
+    );
+    assert!(off < 1e-5);
+    let flat = PathSpan::Arc {
+        a: Vec3::new(5.0, 0.0, 0.0),
+        center: Vec3::new(0.0, 0.0, 0.0),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        angle: TAU,
+    };
+    // Its rounding only (γ(172) of 5 for the circle's conics), counted.
+    let flat_off = farthest_off(&[flat, line([0.0, 0.0, 0.0], [3.0, 4.0, 0.0])], &xy, 1e-5);
+    assert!(
+        flat_off.is_some_and(|o| (0.0..1e-12).contains(&o)),
+        "{flat_off:?}"
+    );
+}
+
+/// A curve within a hair of the limit is decided by the curve, not its hull (from the review of
+/// #33026): a quadratic whose control points rise 0, 1.7499125e-5 and 4.37478125e-6 off the
+/// plane rises at most 9.9995e-6 (at t = 4/7), within 1e-5, though its hull halved until it
+/// agrees with its ends to a thousandth still reached 1.00056e-5. The same curve 1.0001 times
+/// as high rises 1.00005e-5: past.
+#[test]
+fn a_curve_a_hair_within_the_limit_is_within_it() {
+    let rising = |k: f64| {
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+                HPoint::weighted(Vec3::new(5.0, 0.0, 1.749_912_5e-5 * k), 1.0),
+                HPoint::weighted(Vec3::new(10.0, 0.0, 4.374_781_25e-6 * k), 1.0),
+            ])
+            .unwrap(),
+        )
+    };
+    let top = 9.9995e-6;
+    let off = farthest_off(&[rising(1.0)], &xy(), 1e-5).unwrap();
+    assert!(off <= 1e-5 && off >= top * (1.0 - 1e-12), "{off}");
+    let off = farthest_off(&[rising(1.0001)], &xy(), 1e-5).unwrap();
+    assert!(off > 1e-5, "{off}");
+}
+
+/// The answer counts its rounding (from the review of #33026): a line from (0, 0, z) to
+/// (10, 0, z) has rounding γ(92) · 10 ≈ 1.02e-13 here; at z = 1e-5 − 1e-12, within the limit
+/// by more than that, it is within (z plus its rounding), and at z = 1e-5 − 1e-14, within by
+/// less, it can't be told from past and counts as past.
+#[test]
+fn how_far_a_curve_lies_off_counts_its_rounding() {
+    let at = |z: f64| farthest_off(&[line([0.0, 0.0, z], [10.0, 0.0, z])], &xy(), 1e-5).unwrap();
+    let z = 1e-5 - 1e-12;
+    let off = at(z);
+    assert!(off <= 1e-5 && off > z && off - z < 2e-13, "{off}");
+    let off = at(1e-5 - 1e-14);
+    assert!(off > 1e-5, "{off}");
+}
+
+/// Nor by how its weights crowd its parameter (from the review of #33026): weights 1, 1e-30,
+/// 1e-60 and control points rising 0, 1.5e-5 and 0 are, in standard form (middle weight
+/// 1e-30 / √1e-60 = 1), the parabola that rises 1.5e-5 / 2 = 7.5e-6 at its middle: within
+/// 1e-5, where its own halves' hulls stayed near 1.5e-5.
+#[test]
+fn a_curve_is_within_the_limit_however_its_weights_crowd_it() {
+    let span = PathSpan::Bezier(
+        SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(5.0, 0.0, 1.5e-5), 1e-30),
+            HPoint::weighted(Vec3::new(10.0, 0.0, 0.0), 1e-60),
+        ])
+        .unwrap(),
+    );
+    let off = farthest_off(&[span], &xy(), 1e-5).unwrap();
+    assert!((7.5e-6 * (1.0 - 1e-12)..=1e-5).contains(&off), "{off}");
 }
 
 /// The area a section encloses does not hang on how its spans are weighted: a 10 × 10 square of
@@ -1026,6 +1244,53 @@ fn a_conics_weights_scaled_together_are_the_same_conic() {
     }
 }
 
+/// A rational span of degree three or more is told by its kind, before its area is asked: a
+/// cubic with weights 1, 2, 2, 1 closing a 10 × 10 corner is refused as `Rational` (not as no
+/// area, though its area has no rounding bound), while a conic of weight 2 and a polynomial
+/// cubic are not rational spans in this sense.
+#[test]
+fn a_rational_cubic_is_told_by_its_kind() {
+    let cubic = |w: [f64; 4]| {
+        let pts = [
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(10.0, 10.0, 0.0),
+            Vec3::new(5.0, 10.0, 0.0),
+            Vec3::new(0.0, 10.0, 0.0),
+        ];
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(pts[0], w[0]),
+                HPoint::weighted(pts[1], w[1]),
+                HPoint::weighted(pts[2], w[2]),
+                HPoint::weighted(pts[3], w[3]),
+            ])
+            .unwrap(),
+        )
+    };
+    let closing = |c: PathSpan| {
+        [
+            line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            c,
+            line([0.0, 10.0, 0.0], [0.0, 0.0, 0.0]),
+        ]
+    };
+    let rational = closing(cubic([1.0, 2.0, 2.0, 1.0]));
+    assert!(has_rational(&rational));
+    assert_eq!(frame_section(&rational).err(), Some(FrameRefusal::Rational));
+    let plain = closing(cubic([1.0; 4]));
+    assert!(!has_rational(&plain));
+    assert!(frame_section(&plain).is_ok());
+    let conic = PathSpan::Bezier(
+        SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(10.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(10.0, 10.0, 0.0), 2.0),
+            HPoint::weighted(Vec3::new(0.0, 10.0, 0.0), 1.0),
+        ])
+        .unwrap(),
+    );
+    assert!(!has_rational(&closing(conic)));
+}
+
 fn xy() -> Plane {
     Plane {
         origin: Vec3::ZERO,
@@ -1190,4 +1455,66 @@ fn an_arc_turning_back_is_the_arc_about_its_axis_turned_over() {
             .dist(Vec3::new(0.0, -5.0, 0.0))
             < 1e-12
     );
+}
+
+/// A curve known only as points stands for its chords where its points lie on one line (#32026):
+/// a straight run of points and a two-point line do; a bent run, points all in one place, a
+/// point that is not a number, and no points do not.
+#[test]
+fn points_lie_on_one_line_only_where_their_chords_are_it() {
+    let p = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    assert!(points_on_one_line(&[
+        p(0.0, 0.0, 0.0),
+        p(1.0, 1.0, 1.0),
+        p(2.0, 2.0, 2.0),
+        p(5.0, 5.0, 5.0)
+    ]));
+    assert!(points_on_one_line(&[p(0.0, 0.0, 0.0), p(3.0, 4.0, 0.0)]));
+    assert!(!points_on_one_line(&[
+        p(0.0, 0.0, 0.0),
+        p(1.0, 0.1, 0.0),
+        p(2.0, 0.0, 0.0)
+    ]));
+    assert!(!points_on_one_line(&[p(1.0, 1.0, 1.0), p(1.0, 1.0, 1.0)]));
+    assert!(!points_on_one_line(&[
+        p(0.0, 0.0, 0.0),
+        p(f64::NAN, 0.0, 0.0),
+        p(2.0, 0.0, 0.0)
+    ]));
+    assert!(!points_on_one_line(&[]));
+}
+
+/// Closing a joint by moving a short line's start onto its end leaves it no length, and that is
+/// found (from the review of #33026): a line 1e-5 long that starts 1e-5 past where the line before it
+/// ends is drawn back to nothing; one 1e-3 long keeps its length.
+#[test]
+fn a_short_line_a_joint_draws_to_nothing_is_found() {
+    let ring = |left: f64| {
+        let end = Vec2::new(10.0 - left, 0.0);
+        vec![
+            Seg2::Line {
+                a: Vec2::new(0.0, 0.0),
+                b: end,
+            },
+            Seg2::Line {
+                a: end + Vec2::new(1e-5, 0.0),
+                b: Vec2::new(10.0, 0.0),
+            },
+            Seg2::Line {
+                a: Vec2::new(10.0, 0.0),
+                b: Vec2::new(10.0, 10.0),
+            },
+            Seg2::Line {
+                a: Vec2::new(10.0, 10.0),
+                b: Vec2::new(0.0, 0.0),
+            },
+        ]
+    };
+    let mut gone = ring(0.0);
+    assert_eq!(short_segment(&gone), None);
+    assert!(close_joints(&mut gone, 2e-5));
+    assert_eq!(short_segment(&gone), Some(1));
+    let mut kept = ring(1e-3);
+    assert!(close_joints(&mut kept, 2e-5));
+    assert_eq!(short_segment(&kept), None);
 }

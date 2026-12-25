@@ -17,11 +17,14 @@ pub mod bom;
 mod browser_tree;
 pub mod newer_file;
 pub mod pbr_appearance;
+pub use body_transfer::carried_between;
 pub use body_transfer::valid_transfer_matrix;
 pub use body_transfer::validate_body_transfer;
 pub mod canvas;
 mod clipboard;
 pub use clipboard::ClonePlacements;
+pub use clipboard::FaceMap;
+pub use clipboard::FrozenFaces;
 pub use clipboard::clone_expression;
 pub use clipboard::plane_expressions;
 pub use clipboard::remap_plane_clone;
@@ -34,6 +37,7 @@ mod component_start;
 pub mod config;
 pub mod construct;
 pub mod csv;
+pub mod design_notes;
 pub mod display_opacity;
 pub mod display_quality;
 pub mod display_units;
@@ -50,9 +54,11 @@ mod envelope;
 mod eval;
 pub mod expr;
 pub mod face_anchor;
+pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
 mod flush_join;
+pub use face_anchor::After;
 pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
 pub use face_anchor::feature_face_anchor_bodies;
@@ -66,6 +72,7 @@ pub mod frame_corners;
 pub mod frame_layout;
 mod frame_multi_trim;
 mod frame_plate;
+mod frame_source;
 pub mod gpu_plan;
 pub mod gusset;
 pub mod hardware_catalog;
@@ -78,12 +85,15 @@ pub use format_offsets::linked_faces_selection_from_value;
 pub use format_offsets::sided_curves_selection_from_value;
 pub use format_offsets::text_regions_selection_from_value;
 pub use format_offsets::whole_profile_selection_from_value;
+pub use frame_source::FrameSource;
+pub use frame_source::{fill_frame_after_edit, fill_frame_after_move, fill_tools, frame_source};
 pub use inline_params::Defined;
 pub mod joint_plate;
 pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
 pub mod kernel_stamp;
+pub mod library_origin;
 mod lineage;
 pub mod markup_image;
 mod mesh_reconstruct;
@@ -94,13 +104,17 @@ pub use metadata::Metadata;
 pub mod motion;
 pub mod notes;
 pub use notes::Note;
+pub mod bump_note;
 mod name_lookup;
 mod names;
 pub mod naming;
 pub mod occurrence_mirror;
 mod occurrence_tree;
+pub mod old_cap_names;
 mod params;
 pub mod parting_draft;
+mod pattern_pieces;
+pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
 pub mod persistent_name;
 pub mod physical_material;
 mod piece_names;
@@ -121,13 +135,16 @@ pub use thread_forms::series_sizes;
 pub use thread_forms::tapped_thread;
 pub use thread_forms::thread_series;
 mod walk;
+pub use profile_refs::MAX_SIDED_PROFILES;
 pub use profile_refs::WHOLE_PROFILE_TOO_MANY_CURVES;
 pub use profile_refs::crossing_loop_notes;
 pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
+pub use profile_refs::{capture_patch_loops, patch_loops};
 pub use profile_refs::{capture_profile_selection, picked_sides};
 pub use profile_refs::{default_profile_selection, material_profiles};
+pub use saved_radii::SavedRadii;
 pub mod plastic;
 mod plugin_screen;
 pub use plugin_screen::PluginScreen;
@@ -143,6 +160,7 @@ pub mod render_resources;
 pub mod render_settings;
 pub mod render_surface;
 pub mod render_texture_resources;
+pub mod saved_radii;
 pub mod saved_sections;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
@@ -157,9 +175,11 @@ mod sheet_surface_cuts;
 mod sheet_surface_features;
 mod sheet_surface_fold;
 mod sheet_surface_jog;
+mod sheet_surface_junction;
 mod sheet_surface_perforation;
 mod sheet_surface_profile;
 mod sheet_surface_shadow;
+mod sheet_surface_split;
 mod sheet_surface_tab;
 pub mod sketch_equation;
 pub use sheet_plain_threads::plain_threaded_holes;
@@ -176,6 +196,7 @@ pub use sheet_surface_convert::SurfaceConversion;
 pub use sheet_surface_convert::SurfaceSheet;
 pub use sheet_surface_convert::convert_surfaces;
 pub use sheet_surface_convert::measure_sheet_body;
+pub use sheet_surface_convert::measure_sheet_to_recognize;
 pub use sheet_surface_convert::recognized_gap;
 pub use sheet_surface_cuts::Countersink;
 pub use sheet_surface_cuts::Loose;
@@ -186,19 +207,23 @@ pub use sheet_surface_profile::PROFILE_OFF_PLANE;
 pub use surface_sheets::SurfaceSheets;
 mod surface_sheets;
 mod symmetric_thicken_skin_names;
+mod tangent_draft;
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
+pub mod tspline_surface;
 pub mod weld_beads;
+pub mod weld_copy;
 pub mod weld_follow;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
 pub use solidcraft_feature_weld::{
-    weld, weld_build, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
+    weld, weld_build, weld_contact, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
     weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projection, weld_seam, weld_spot, weld_stake, weld_stud,
-    weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance,
+    weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance, weld_touch,
 };
 pub mod weld_import;
 pub mod weld_import_place;
+pub mod weld_path;
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;
@@ -222,6 +247,7 @@ pub use assembly::capture_sketch_plane_placement;
 pub use assembly::eval_captured_joint;
 pub use assembly::exact_placement;
 pub use assembly::is_composed_placement;
+pub use assembly::is_direction;
 pub use assembly::is_identity;
 pub use assembly::is_placement;
 pub use assembly::map_dir_expr;
@@ -269,6 +295,7 @@ pub use eval::ThreadInfo;
 pub use eval::align_motion;
 pub use eval::blend_edge_by_name;
 pub use eval::blend_target;
+pub use eval::bodies_centre;
 pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
@@ -277,17 +304,18 @@ pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
 pub use eval::edge_refs;
+pub use eval::emboss_apart;
 pub use eval::emboss_box;
 pub use eval::emboss_middle;
 pub use eval::emboss_placement;
 pub use eval::face_point_names;
 pub use eval::face_point_state;
 pub use eval::feature_pattern_matrices;
+pub use eval::followed_turn_point;
 pub use eval::from_slope_height;
 pub use eval::hole_direction_at;
 pub use eval::hole_on_surface;
 pub use eval::hole_start;
-pub use eval::hole_through_recess_check;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
@@ -300,13 +328,12 @@ pub use eval::loft_shape::{
 pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
-#[doc(hidden)]
-pub use eval::mirror_torus_salt;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
+pub use eval::pattern_row_shown;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
 pub use eval::resolve_sketch_pattern_rows;
@@ -326,6 +353,7 @@ pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;
 pub use eval::suggested_thread;
 pub use eval::suggested_thread_in;
+pub use eval::surface_edge_names;
 pub use eval::swept_cable_body;
 pub use eval::tab_slot::TabSlotJoint;
 pub use eval::tab_slot::TabSlotLeftOut;
@@ -347,12 +375,17 @@ pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
-pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
+#[doc(hidden)]
+pub use eval::{SpoiledImports, with_spoiled_imports};
+#[doc(hidden)]
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt, tapped_wall_probe_salt};
+pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
+pub use lineage::SplitBody;
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;
@@ -485,7 +518,7 @@ pub enum RefusedWhy {
     NotManifold,
     /// The kernel refused the face for a reason it doesn't name.
     Other,
-    /// Part of the face leans back toward the parting plane (an undercut).
+    /// Part of the face has negative draft: it leans back toward the parting plane (an undercut).
     Undercut,
     /// Kept undrafted, but tangent to a drafted wall: it can't stay as drawn.
     KeptTangent,
@@ -495,6 +528,9 @@ pub enum RefusedWhy {
     DraftedLess,
     /// A wall almost square to the pull, but not exactly.
     NearlySquare,
+    /// A freeform face (a spline: a loft's, a sweep's or a Form's side) with less than the angle
+    /// somewhere: Parting Draft tilts only planes, cylinders and cones.
+    FreeformLess,
     /// A round with less than the angle somewhere that can't follow the drafted walls.
     TooLittle,
     /// A full round that can't follow the drafted walls because a hole through its top is wider
@@ -609,9 +645,18 @@ impl DocError {
     }
 }
 
+/// How the edge a round or chamfer beside a patch asks for is named in an upgraded design, before the
+/// patches' names and a `)` (`format/v99/patch-3d-loop-arc-names.rs`).
+pub(crate) const LOST_CHAIN: &str = "lost-tangent-chain(";
+
 /// What a feature that lost a reference says ([`DocError::Reselect`]).
 fn reselect_message(feature: &str, reference: &str) -> String {
     let feature = if feature.is_empty() { "this feature" } else { feature };
+    if let Some(patches) = reference.split_once(LOST_CHAIN).and_then(|(_, rest)| rest.strip_suffix(')')) {
+        return format!(
+            "{feature}: it was saved with a side of `{patches}` and with other edges it followed round their outlines, and can't keep both; edit it and select the rest of those outlines"
+        );
+    }
     format!("{feature}: the reference `{reference}` no longer exists as it was picked; reselect it")
 }
 

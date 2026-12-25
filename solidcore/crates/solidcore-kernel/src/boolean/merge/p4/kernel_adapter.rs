@@ -1023,6 +1023,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         })?
     }
 
+    fn take_dropped_definition(&mut self) -> Option<SolidError> {
+        self.intersector.take_dropped_definition()
+    }
+
     fn remove_relationship(&mut self, face: FaceId, other_face: FaceId) -> Result<()> {
         self.merge.intersector.with_intersector(
             &mut self.intersector,
@@ -1323,6 +1327,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         self.merge.intersector.faces.other(face)
     }
 
+    fn other_face_mate(&self, face: FaceId) -> Option<FaceId> {
+        self.merge.intersector.faces.primary(face)
+    }
+
     fn relate_faces(
         &mut self,
         _primary: &mut Brep,
@@ -1371,7 +1379,8 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                     .into_iter()
                     .map(|oe| (oe, edges.primary(oe)))
                     .collect();
-            if crate::boolean::merge::coincident_edges::relate_coincident_edges(
+            if crate::boolean::merge::coincident_edges::relate_coincident_edges_with_kernel(
+                kernels.primary,
                 primary,
                 other,
                 face,

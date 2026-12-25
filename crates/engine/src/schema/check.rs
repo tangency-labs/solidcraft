@@ -345,7 +345,7 @@ fn typo_distance(a: &str, b: &str) -> usize {
 
 /// The command `cmd`'s parameters `p` as its contract type `P`, refused in the words the contract
 /// check uses, so the handler and the check say the same thing about the same mistake.
-pub(crate) fn read<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
+pub fn read<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
     serde_path_to_error::deserialize(p).map_err(|e| bad(cmd, parse_issue(&e).message))
 }
 
@@ -371,6 +371,9 @@ pub(crate) fn parse_issue(e: &serde_path_to_error::Error<serde_json::Error>) -> 
         let at = if path.is_empty() { field.to_string() } else { format!("{path}.{field}") };
         return Issue { path: at.clone(), message: truncate(&format!("`{at}` is required"), MAX_MESSAGE_LEN), suggestion: None };
     } else if path.is_empty() {
+        inner
+    } else if inner.starts_with(&format!("`{path}` ")) {
+        // A message that already names the key (a handler's `` `route` must be an id or a name ``).
         inner
     } else if inner.starts_with("must ") {
         format!("`{path}` {inner}")

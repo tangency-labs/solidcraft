@@ -206,6 +206,143 @@ fn an_outline_inside_a_dog_bone_rounds_each_notch() {
     check(&reopened);
 }
 
+/// #38542: a rounded outline whose corners miss tangency by 8.6e-6 and 1.2e-7 rad. At some
+/// distances rounding hides where a line's copy meets the next arc's, and the offset got a round
+/// there, a whole circle about the corner, or could not be changed to that distance.
+#[test]
+fn a_rounded_outline_with_almost_tangent_corners_offsets_without_an_extra_circle() {
+    // Where each side starts and ends, anticlockwise, and a point of the arc after it.
+    let sides = [
+        ([290.45411856878735, -174.9642316011789], [191.09026260255817, 115.23335454722366], [188.2793421011108, 121.33838784824276]),
+        ([184.29420879106337, 126.7505425183496], [153.67341891414037, 160.5363169762364], [150.63413635766892, 163.19651464015408]),
+        ([147.06643686957747, 165.09003264425553], [-190.1004772354415, 296.8042041620677], [-210.03488222180994, 294.186823749459]),
+        ([-218.49474705856835, 275.9478032349512], [-191.44479073723184, -117.31747554700054], [-186.4867792729376, -129.40145741950835]),
+        ([-175.28439030013607, -136.11792798649694], [241.93615665787405, -229.16150371101477], [282.07362418275613, -216.27745404740193]),
+    ];
+    // The outline's area (its ends' polygon and the five segments) and length. An offset of a
+    // convex outline takes the distance times the length off and adds a circle of the distance:
+    // the corners' own errors change that by less than 1e-7 mm².
+    let (area, length) = (176655.42202, 1714.46499482);
+    let expected = |inward: f64| area - inward * length + std::f64::consts::PI * inward * inward;
+    let draw = || {
+        let mut session = crate::session();
+        run(&mut session, "sketch.create", json!({"plane":"XY","name":"Outline"}));
+        for (i, (start, end, through)) in sides.iter().enumerate() {
+            let next = sides[(i + 1) % sides.len()].0;
+            run(&mut session, "sketch.line", json!({"points":[start,end],"closed":false}));
+            run(&mut session, "sketch.arc.three_point", json!({"start":end,"through":through,"end":next}));
+        }
+        let sketch = session.active_sketch.unwrap();
+        (session, sketch)
+    };
+    let check = |session: &Session, sketch: u64, inward: f64| {
+        let state = session.model.state();
+        let mut sk = state.sketch(sketch).unwrap().sketch.clone();
+        let outputs = sk.offsets.last().unwrap().outputs.clone();
+        assert_eq!(outputs.len(), 10, "{inward} mm inside");
+        sk.constraints.clear();
+        sk.offsets.clear();
+        sk.curves.retain(|curve| outputs.contains(&curve.id));
+        let profiles = solidcraft_sketch::find_profiles(&sk);
+        assert_eq!(profiles.len(), 1, "{inward} mm inside");
+        let (found, expected) = (profiles[0].area, expected(inward));
+        assert!((found - expected).abs() < 1e-4, "{inward} mm inside: area {found}, not {expected}");
+    };
+    let distance = 15.76887660697481;
+    for inward in [5.0, distance, 16.0, -30.0] {
+        let (mut session, sketch) = draw();
+        let side = if inward > 0.0 { [0, 0] } else { [1000, 1000] };
+        run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":f64::abs(inward),"side":side}));
+        check(&session, sketch, inward);
+    }
+    // One offset, changed from distance to distance.
+    let (mut session, sketch) = draw();
+    let offset = run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":"5 mm","side":[0,0]}));
+    let param = offset["param"].as_str().unwrap().to_string();
+    for inward in [16.0, 10.0, distance] {
+        run(&mut session, "parameters.change", json!({"name":param,"expression":format!("{inward} mm")}));
+        check(&session, sketch, inward);
+    }
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
+    assert!(reopened.model.results.iter().all(|result| result.error.is_none()));
+    check(&reopened, sketch, distance);
+    // Inside the outline the offset only divides the solid: it stays the outline's own.
+    run(&mut session, "sketch.finish", json!({}));
+    run(&mut session, "solid.extrude", json!({"sketch":sketch,"profiles":"all","distance":1,"operation":"new"}));
+    let volume = run(&mut session, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - area).abs() < 1e-4, "volume {volume}, not {area}");
+}
+
+/// #38542: a long line and the arc after it, turned off tangent by a little either way: their
+/// copies always meet. Two arcs touching at a notch part instead, however near, and keep a round.
+#[test]
+fn an_almost_tangent_line_and_arc_offset_without_a_round_and_a_notch_with_one() {
+    use solidcraft_kernel::api::record::Vec2;
+    use solidcraft_sketch::CurveKind;
+    let (corner, radius, distance) = (Vec2::new(12.0, -45.0), 5.0, 3.0);
+    for angle in [0.3, 2.5, 4.0] {
+        for size in [1e-7, 3e-7, 1e-6, 3e-6, 1e-5] {
+            for (turn, inward) in [(size, true), (size, false), (-size, true), (-size, false)] {
+                let what = format!("a line at {angle} rad, turned by {turn}, offset inward: {inward}");
+                let (along, onward) = (Vec2::from_angle(angle), Vec2::from_angle(angle + turn));
+                let start = corner - along * 2000.0;
+                let centre = corner + onward.perp() * radius;
+                let end = centre + onward * radius;
+                let side = if inward { centre } else { corner - onward.perp() * radius };
+                let mut session = crate::session();
+                run(&mut session, "sketch.create", json!({"plane":"XY","name":"Chain"}));
+                let sketch = session.active_sketch.unwrap();
+                run(&mut session, "sketch.line", json!({"points":[[start.x,start.y],[corner.x,corner.y]]}));
+                run(&mut session, "sketch.arc.center_point", json!({"center":[centre.x,centre.y],"start":[corner.x,corner.y],"end":[end.x,end.y]}));
+                run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":distance,"side":[side.x,side.y]}));
+                let state = session.model.state();
+                let sk = &state.sketch(sketch).unwrap().sketch;
+                let kinds: Vec<_> = sk.offsets.last().unwrap().outputs.iter().map(|id| sk.curves[sk.curve_index(id).unwrap()].kind.clone()).collect();
+                let [CurveKind::Line { a: p, b: q }, CurveKind::Arc { a, b, .. }] = kinds[..] else { panic!("{what}: {kinds:?}") };
+                let joint = [p, q].into_iter().find(|point| [a, b].contains(point)).unwrap_or_else(|| panic!("{what}: the copies share no end"));
+                let joint = sk.points[joint].pos;
+                // On both copies, and at most 12 turns from the line copy's end: the crossing lies
+                // within r + √(r r') turns of it, for radii of 5 and 2 or 8 mm.
+                let left = if inward { distance } else { -distance };
+                let at = joint - corner;
+                assert!((at.dot(along.perp()) - left).abs() < 1e-6, "{what}: {joint:?} is off the line's copy");
+                assert!((joint.dist(centre) - (radius - left)).abs() < 1e-6, "{what}: {joint:?} is off the arc's copy");
+                assert!(at.dot(along).abs() < 1e-3, "{what}: {joint:?} is away from the corner");
+            }
+        }
+    }
+    // The copies of the two arcs part by twice the distance.
+    for distance in [2.0, 1e-3, 1e-5] {
+        let mut session = crate::session();
+        run(&mut session, "sketch.create", json!({"plane":"XY","name":"Notch"}));
+        let sketch = session.active_sketch.unwrap();
+        run(&mut session, "sketch.arc.center_point", json!({"center":[20,-10],"start":[10,-10],"end":[20,0]}));
+        run(&mut session, "sketch.arc.center_point", json!({"center":[20,10],"start":[20,0],"end":[10,10]}));
+        run(&mut session, "sketch.offset", json!({"curves":["a1"],"distance":distance,"side":[20,-10]}));
+        let state = session.model.state();
+        assert_eq!(state.sketch(sketch).unwrap().sketch.offsets.last().unwrap().outputs.len(), 3, "{distance} mm");
+    }
+    // Two short arcs that turn back on themselves: their copies part by 0.001 mm at the corner and
+    // come within 5e-7 of touching 0.1 mm past the arcs' ends, which is not where they join.
+    let mut session = crate::session();
+    run(&mut session, "sketch.create", json!({"plane":"XY","name":"Cusp"}));
+    let sketch = session.active_sketch.unwrap();
+    let (first, second) = ([0.009999998333333416, -0.000004999999582366854], [0.009998098393657636, -0.0001949876339857326]);
+    run(&mut session, "sketch.arc.center_point", json!({"center":[0,-10],"start":first,"end":[0,0]}));
+    run(&mut session, "sketch.arc.center_point", json!({"center":[0.1999866669333308, 9.998000066665778],"start":[0,0],"end":second}));
+    run(&mut session, "sketch.offset", json!({"curves":["a1"],"distance":0.0005002458333478105,"side":[-1,0]}));
+    let state = session.model.state();
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    let outputs = &sk.offsets.last().unwrap().outputs;
+    assert_eq!(outputs.len(), 3, "a round joins the copies");
+    for output in outputs {
+        let CurveKind::Arc { a, b, .. } = sk.curves[sk.curve_index(output).unwrap()].kind else { panic!("{output} is no arc") };
+        for point in [a, b] {
+            assert!(sk.points[point].pos.dist(Vec2::ZERO) < 0.011, "{output} ends away from the arcs: {:?}", sk.points[point].pos);
+        }
+    }
+}
+
 /// A curve drawn from a corner of an offset of lines and arcs gets a point of its own there,
 /// coincident with the corner, which stays the offset's alone (#24687).
 #[test]

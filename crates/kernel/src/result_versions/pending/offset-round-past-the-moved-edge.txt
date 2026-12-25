@@ -1,0 +1,1 @@
+offset: a face moved in so that its edge would cross the rail of a round beside it is refused where the round was left whole, thinning to nothing over a sliver of the face it rolls on; a ball or cylinder with such a round is refused again as in 0.70.0 (#38858)

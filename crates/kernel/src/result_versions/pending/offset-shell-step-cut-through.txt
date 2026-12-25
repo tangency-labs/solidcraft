@@ -1,1 +1,0 @@
-offset: an inset shell's step up to an open face that a face's offset runs on through (a notch through a rounded rim under an opening) is cut by that offset, which is carried up to the opening; the step was left whole and the wall beside the notch thinner than asked (#33621)

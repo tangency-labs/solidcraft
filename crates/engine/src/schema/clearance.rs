@@ -324,6 +324,40 @@ pub struct ThreadEngagement {
     pub engagement_length_mm: f64,
 }
 
+/// A threaded part in a plain hole no thread is declared on, read as tapped because the hole is
+/// the tap-drill diameter of the screw's thread: a guess (`thread_from_drill`), not a thread
+/// the design records. Shared with `inspect.interference`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AssumedThreadEngagement {
+    /// The body with the external thread (the screw).
+    pub a: String,
+    /// The body with the plain hole.
+    pub b: String,
+    /// The thread the hole is taken to be tapped to: the screw's designation (`M6`).
+    pub assumed_thread: String,
+    /// The diameter of the hole as read from its cylindrical face (mm).
+    pub hole_diameter_mm: f64,
+    /// How far the bore and the screw's threaded stretch overlap along the axis (mm).
+    pub engagement_length_mm: f64,
+    /// The volume the two share (mm³): at most the thread's ring over `engagement_length_mm`.
+    pub volume_mm3: f64,
+    /// Says this is an assumption: no thread is declared on `b` here, and gives the hole read and
+    /// the range of diameters the thread's drill allows.
+    pub assumption: String,
+}
+
+/// What `thread_from_drill` says when it is neither true nor false.
+pub(crate) const THREAD_FROM_DRILL_MESSAGE: &str = "`thread_from_drill` must be true or false";
+
+/// `thread_from_drill`: true or false, `null` as left out.
+pub(super) fn thread_from_drill_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(THREAD_FROM_DRILL_MESSAGE))),
+    }
+}
+
 /// A threaded part on the axis of a tapped hole of its size and pitch but of the other hand,
 /// such as a right-hand screw in a hole of a mirrored body (a body mirror makes a right-hand
 /// thread left-hand). Still a collision: it stays in the findings, `ignore_thread_engagement`

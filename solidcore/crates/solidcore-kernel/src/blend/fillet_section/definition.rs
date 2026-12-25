@@ -565,8 +565,8 @@ pub fn evaluate_definition(
     let mut r = def.offsets;
     let rule = def
         .chamfer
-        .and_then(crate::surface::procedural_blend::chamfer::ChamferDefinition::station_setbacks)
-        .map(StationRule::EqualSetback)
+        .and_then(crate::surface::procedural_blend::chamfer::ChamferDefinition::station_size)
+        .map(StationRule::from)
         .or_else(|| def.shared.map(StationRule::SharedProfile));
     let mut law_ser = Ser::constant(0.0_f64);
     let mut law: Option<&Ser<f64>> = None;

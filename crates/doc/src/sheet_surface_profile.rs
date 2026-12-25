@@ -123,8 +123,10 @@ impl SurfaceSheet {
         // The plain flange on the whole edge, in a copy of the sheet: the profile is read in its
         // panel's chart, which neither the flange's height nor its stretch of the edge moves
         // (but along the edge).
+        // The bend that flange would make may overlap one before it where the profile's own does
+        // not: only the flange made below is refused for that.
         let mut probe = self.clone();
-        let (made, _) = probe.flanges_on(
+        let (made, _) = probe.flanges_on_checked(
             edge,
             &[(WHOLE_EDGE.0, WHOLE_EDGE.1, band + 1.0, angle, flip)],
             radius,
@@ -132,6 +134,7 @@ impl SurfaceSheet {
             0.0,
             crate::sheet_surface_features::FlangeEnds::default(),
             from,
+            false,
         )?;
         let Some(Joint { a: pa, b: pb, kind: JointKind::Bend(pbend) }) = made.first().and_then(|&j| probe.sheet.joints.get(j)).cloned() else {
             return err("the flange has no bend");

@@ -12,7 +12,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use super::filter::{Row, RowFilter, contents_groups, omit};
-use super::{active_joint_values, joint_id, link_info, named_value_list, reply};
+use super::{active_joint_values, joint_id, link_info, named_value_list, placed_assembly, reply, solved_joints};
 use crate::schema::joints::{
     EdgeReference, FaceReference, InspectJointResult, InspectedJoint, JointLink, JointSide, LinkRole, MadeBy, Omitted, Reference, ReferenceRole,
     Referent, SketchPointReference, SweptFrom, WorldFrame,
@@ -22,6 +22,7 @@ use crate::{Result, Session};
 pub(super) fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.inspect";
     let mut omitted = Omitted::default();
+    let solved = solved_joints(&placed_assembly(&s.doc));
     let ids: Vec<u64> = match p.get("joint") {
         None | Some(Value::Null) => {
             let rows = RowFilter::read(s, p, cmd)?;
@@ -29,7 +30,7 @@ pub(super) fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             let mut ids = Vec::new();
             for j in &s.doc.assembly.joints {
                 let ends = super::filter::ends(j);
-                if rows.keeps(&Row { kind: j.kind, suppressed: j.suppressed, ends: &ends, holds_contents: groups.contains_key(&j.id) }) {
+                if rows.keeps(&Row { kind: j.kind, suppressed: !solved.contains(&j.id), ends: &ends, holds_contents: groups.contains_key(&j.id) }) {
                     ids.push(j.id);
                 } else {
                     omit(&mut omitted, j.kind);
@@ -52,7 +53,7 @@ pub(super) fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         .filter_map(|id| joints_by_id.get(id).copied())
         .map(|j| {
             let q = vals.get(&j.id).map(Vec::as_slice).unwrap_or(&j.values);
-            joint_json(s, &found, &sol, j, q)
+            joint_json(s, &found, &sol, j, q, !j.suppressed && !solved.contains(&j.id))
         })
         .collect();
     reply(cmd, InspectJointResult { joints: out, omitted: omitted.some(), param_warnings: Vec::new() })
@@ -106,7 +107,7 @@ impl<'a> Lookup<'a> {
     }
 }
 
-fn joint_json(s: &Session, found: &Lookup, sol: &joints::Solution, j: &Joint, q: &[f64]) -> InspectedJoint {
+fn joint_json(s: &Session, found: &Lookup, sol: &joints::Solution, j: &Joint, q: &[f64], inactive: bool) -> InspectedJoint {
     let st = found.st;
     let links: Vec<JointLink> = s
         .doc
@@ -126,12 +127,13 @@ fn joint_json(s: &Session, found: &Lookup, sol: &joints::Solution, j: &Joint, q:
         name: j.name.clone(),
         kind: j.kind,
         suppressed: j.suppressed,
+        inactive,
         visible: s.joint_visible(j.id),
         flip: j.flip,
         offset: j.offset,
         offset_xy: j.offset_xy,
         offset_axis_world,
-        angle: j.angle.to_degrees(),
+        angle: solidcraft_doc::expr::round_reported(j.angle.to_degrees()),
         values: named_value_list(j, q),
         dofs: j.kind.dofs().iter().map(|d| (*d).to_string()).collect(),
         a,

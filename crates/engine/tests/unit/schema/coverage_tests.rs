@@ -243,6 +243,29 @@ fn every_built_command_has_a_description() {
     );
 }
 
+/// A program reads a command's description as it is, so a description is one run of plain text: a
+/// line break, a tab or two spaces in a row there is a joined source line's indentation, not text.
+#[test]
+fn every_built_command_description_holds_no_line_break_tab_or_double_space() {
+    let spaced: Vec<String> = command_specs()
+        .into_iter()
+        .filter(|c| c.planned.is_none())
+        .filter_map(|c| {
+            let breaks = c.params.matches(['\n', '\r']).count();
+            let tabs = c.params.matches('\t').count();
+            let runs = c.params.split(|ch: char| ch != ' ').filter(|run| run.len() > 1).count();
+            (breaks + tabs + runs > 0).then(|| format!("{} ({breaks} line breaks, {tabs} tabs, {runs} runs of spaces)", c.id))
+        })
+        .collect();
+    assert!(
+        spaced.is_empty(),
+        "{} built command description(s) hold a line break, a tab or two spaces in a row: write each `.params(\"…\")` \
+         as one line of text, ending a source line with `\\` and no `\\n`: {}",
+        spaced.len(),
+        spaced.join(", ")
+    );
+}
+
 /// Whether a schema describes the property `key` at any depth: a reply type that flattens or nests
 /// another result type describes it there.
 fn describes_property(schema: &Value, key: &str, depth: usize) -> bool {

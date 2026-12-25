@@ -237,6 +237,8 @@ fn component_pattern(comps: usize, count: usize) -> Document {
     let mut doc = Document::new("pattern");
     let ids: Vec<u64> = (0..comps).map(|k| doc.add_component(Some(&format!("C{k}")), 0).unwrap_or_else(|e| panic!("{e}"))).collect();
     let kind = FeatureKind::Pattern {
+        faces: Vec::new(),
+        faces_body: None,
         body_name_template: None,
         body_name_start: None,
         features: Vec::new(),
@@ -293,6 +295,42 @@ fn a_pattern_of_components_past_the_most_placements_is_refused_before_placing() 
     assert_eq!(doc.occurrences.len(), 2 * 3);
 }
 
+/// A pattern whose spacing no longer works out is named with its reason and keeps its copies, and
+/// so does the pattern that copies it. A pattern that needs neither is placed.
+#[test]
+fn a_failed_pattern_of_components_keeps_its_copies_and_the_others_are_placed() {
+    let place = |doc: &mut Document| crate::reconcile_component_patterns(doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+    let mut doc = component_pattern(1, 3);
+    let first = doc.features[0].id;
+    let copier = |doc: &Document, from: Vec<FeatureId>, of: Vec<u64>| {
+        let mut kind = doc.features[0].kind.clone();
+        if let FeatureKind::Pattern { features, components, occurrences, .. } = &mut kind {
+            (*features, *components, *occurrences) = (from, of, Vec::new());
+        }
+        kind
+    };
+    let again = copier(&doc, vec![FeatureId(first)], Vec::new());
+    doc.add_feature(again, Some("Again")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(place(&mut doc).is_empty());
+    // The component and its two copies, and two copies of each of those three.
+    assert_eq!(doc.occurrences.len(), 3 + 3 * 2);
+
+    let before = doc.occurrences.clone();
+    if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { spacing1, .. }, .. } = &mut doc.features[0].kind {
+        *spacing1 = "no_such_parameter".into();
+    }
+    let other = doc.add_component(Some("Other"), 0).unwrap_or_else(|e| panic!("{e}"));
+    let mut sound = copier(&doc, Vec::new(), vec![other]);
+    if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { spacing1, .. }, .. } = &mut sound {
+        *spacing1 = "10".into();
+    }
+    doc.add_feature(sound, Some("Sound")).unwrap_or_else(|e| panic!("{e}"));
+    let failed = place(&mut doc);
+    assert_eq!(failed.iter().map(|(id, _)| id.0).collect::<Vec<_>>(), [first], "{failed:?}");
+    assert_eq!(doc.occurrences[..before.len()], before[..], "the copies of both stay");
+    assert_eq!(doc.occurrences.iter().filter(|o| o.component == other).count(), 3);
+}
+
 /// The first placing of a pattern of nine components, each 10,000 times, looks through the design
 /// once, not once for each of its 89,991 new copies (60 s on the code before, on an M-series Mac).
 /// The copies get the ids, names and places that placing them one by one gave.
@@ -326,6 +364,8 @@ fn an_inactive_pattern_placement_does_not_count() {
         doc.occurrences.push(occurrence(copy, a, b, "A:2"));
         doc.next_id = copy + 1;
         let kind = FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             body_name_template: None,
             body_name_start: None,
             features: Vec::new(),
@@ -463,6 +503,8 @@ fn placed_pattern(comps: usize, count: usize) -> Document {
         spacing_list2: Vec::new(),
     };
     let kind = FeatureKind::Pattern {
+        faces: Vec::new(),
+        faces_body: None,
         body_name_template: None,
         body_name_start: None,
         features: Vec::new(),

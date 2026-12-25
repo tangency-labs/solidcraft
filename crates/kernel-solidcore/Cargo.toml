@@ -52,9 +52,9 @@ solidcraft-kernel-probe = { workspace = true }
 # Form cages the subdivision chart tests fit (tspline.rs).
 solidcraft-feature-forms = { workspace = true, features = ["solidcore"] }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
-proptest = { version = "1", default-features = false, features = ["std"] }
+proptest = { workspace = true, default-features = false, features = ["std"] }
 # Heap counts of a kept STEP import read back (tests/kept_import_reads_in_place.rs).
-dhat = "0.3.3"
+dhat = { workspace = true }
 
 [features]
 # Solidcore's own profiler, written as JSON Lines through `write_kernel_profiles`.
