@@ -512,6 +512,50 @@ fn a_sketch_on_a_side_whose_lines_a_change_leaves_off_straight_is_not_put_on_ano
     }
 }
 
+/// #35622: a side drawn as three lines, exactly straight or meeting 3.8e-8 mm off straight, is painted on one of them, and
+/// then its right or its left corner moves up by 3, which parts it. The paint is on the piece it was put on, also when
+/// the design was saved and opened before the change.
+#[test]
+fn paint_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
+    let right = ("l1.start", [45, -41]);
+    let left = ("l3.end", [-45, -41]);
+    for off in [0.0, 3.8e-8] {
+        for (x, (corner, to), want) in [
+            (30.0, right, [30.0, -42.5, 3.0]),
+            (2.0, right, [-15.0, -44.0, 3.0]),
+            (-30.0, right, [-15.0, -44.0, 3.0]),
+            (30.0, left, [15.0, -44.0, 3.0]),
+            (2.0, left, [15.0, -44.0, 3.0]),
+            (-30.0, left, [-30.0, -42.5, 3.0]),
+        ] {
+            for saved in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+                let y = -44.0 - off;
+                let outline = json!([[45, -44], [15, y], [-15, y], [-45, -44], [-45, 24], [-15, 24], [15, 24], [45, 24]]);
+                run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+                run(&mut s, "sketch.line", json!({"points": [[15, y], [15, 24]]}));
+                run(&mut s, "sketch.line", json!({"points": [[-15, y], [-15, 24]]}));
+                run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
+                run(&mut s, "appearance.assign", json!({"body": "Body1", "faces": [[x, y, 3]], "color": "#ff0000"}));
+                if saved {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("plate.sc");
+                    run(&mut s, "file.save", json!({"path": path}));
+                    s = Session::default();
+                    run(&mut s, "doc.open", json!({"path": path}));
+                }
+                run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": to}));
+                let state = s.model.state();
+                let body = state.body("Body1").unwrap();
+                let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(face, _)| face).collect();
+                let piece = solidcraft_doc::appearance::face_index_at(body, cad_values::Vec3::new(want[0], want[1], want[2])).unwrap();
+                assert_eq!(painted, [piece], "off {off}, painted at {x}, {corner} moved, saved {saved}");
+            }
+        }
+    }
+}
+
 /// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 0, 3.8e-8 mm off straight. A slot
 /// from x = -22 to -18, 10 deep, splits that side, and then its right corner moves up by 3, which parts it at x = 0:
 /// `6 * (90 * 68 - 4 * 10 - 45 * 3 / 2)` = 36075. A pick left of the slot is on the second line only, and one between

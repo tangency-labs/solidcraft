@@ -245,8 +245,10 @@ impl Document {
     /// The name of face `index` of `body`, a body of `state`, picked at `p` in the body's own
     /// coordinates: [`named_by_line_at`].
     pub fn picked_face_name(&self, state: &ModelState, body: &ModelBody, index: usize, p: Vec3) -> Result<Option<String>> {
-        let Some(name) = crate::naming::face_names(body).get(index).cloned() else { return Ok(None) };
-        if !name.contains(":side:") {
+        let names = crate::naming::names(body);
+        let Some(name) = names.faces.get(index).cloned() else { return Ok(None) };
+        // Only a side made from several lines has other names, one for each of them.
+        if !name.contains(":side:") || names.info.get(index).is_none_or(|info| info.synonyms.is_empty()) {
             return Ok(Some(name));
         }
         let own = crate::eval::state_in_frame(self, state, self.model_body_component(body))?;
