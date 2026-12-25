@@ -61,6 +61,7 @@ pub mod interval;
 pub mod junction;
 pub mod label_place;
 pub mod lean_geom;
+pub mod limited_chain;
 pub mod linear_range;
 pub mod loop_close;
 pub mod loop_corner;
