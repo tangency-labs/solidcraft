@@ -2790,6 +2790,97 @@ fn a_kept_dimension_goes_back_to_the_edge_of_its_name_and_not_to_one_in_its_plac
     }
 }
 
+/// #36558: a slot cut into a hole leaves an arc of its rim, and without the slot that is a whole circle
+/// again. What measures the whole circle, as a diameter does, reads on either: 10 on a hole of radius 5,
+/// and 20 once it has radius 10. The arc's length and a distance to one of its ends need an arc with
+/// ends, so they stay kept. The slot is 6 wide, from the centre up: at radius 5 it meets the rim 3 to
+/// either side and 4 up. One right across leaves two arcs, and only on the same circle is either the rim.
+/// Each time the hole is gone in between, or changes at once.
+#[test]
+fn a_kept_diameter_goes_from_a_circle_to_an_arc_and_back_and_what_needs_the_arcs_ends_stays() {
+    use crate::NameNow::Pieces;
+    let side = LinkGeom::Line(Vec2::new(-20.0, 0.0), Vec2::new(-20.0, 30.0));
+    let whole = |x: f64, size: f64| LinkGeom::Circle(Vec2::new(x, 0.0), 5.0 * size);
+    // The arc about (x, 0) that runs counter-clockwise between two points given from there.
+    let arc = |x: f64, size: f64, from: [f64; 2], to: [f64; 2]| {
+        let at = |[dx, dy]: [f64; 2]| Vec2::new(x + dx * size, dy * size);
+        LinkGeom::Arc { c: at([0.0, 0.0]), a: at(from), b: at(to) }
+    };
+    let slotted = |x: f64, size: f64| arc(x, size, [-3.0, 4.0], [3.0, 4.0]);
+    let halves = |x: f64| vec![("rim#a", arc(x, 1.0, [3.0, -4.0], [3.0, 4.0])), ("rim#b", arc(x, 1.0, [-3.0, 4.0], [-3.0, -4.0]))];
+    let read = |sk: &mut Sketch, link: &str, rim: &[(&str, LinkGeom)]| {
+        let geom: Vec<LinkGeom> = std::iter::once(side.clone()).chain(rim.iter().map(|(_, geom)| geom.clone())).collect();
+        let names: Vec<String> = std::iter::once("side").chain(rim.iter().map(|(name, _)| *name)).map(str::to_owned).collect();
+        sk.update_link_named(link, &geom, &names).unwrap();
+    };
+    let measuring = |sk: &Sketch, what: &str| {
+        let c = sk.curves.iter().position(|c| matches!(c.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. })).unwrap();
+        let at = |x: f64, y: f64| sk.points.iter().position(|p| p.link.is_some() && p.pos.dist(Vec2::new(x, y)) < 1e-9).unwrap();
+        match what {
+            "diameter" => ConstraintKind::Diameter { c, value: 10.0 },
+            "radius" => ConstraintKind::Radius { c, value: 5.0 },
+            "centre" => ConstraintKind::Distance { p: at(10.0, 0.0), q: at(-20.0, 0.0), value: 30.0 },
+            "end" => ConstraintKind::DistanceX { p: at(13.0, 4.0), q: at(-20.0, 0.0), value: 33.0 },
+            "length" => ConstraintKind::ArcLength { c, value: 25.0 },
+            _ => panic!("{what}"),
+        }
+    };
+    // What the dimension measures, and whether that is kept beside the projection.
+    let reading = |sk: &Sketch| {
+        let kind = &sk.constraints.first()?.kind;
+        let (points, curves) = kind.indices();
+        let mut links = points.iter().map(|p| &sk.points[*p].link).chain(curves.iter().map(|c| &sk.curves[*c].link));
+        let kept = links.any(|link| link.as_deref().unwrap().ends_with(".kept"));
+        Some((crate::measure_dimension(sk, kind).unwrap(), kept))
+    };
+    let reads = |sk: &Sketch, wanted: Option<(f64, bool)>| match (reading(sk), wanted) {
+        (Some((value, kept)), Some((wanted, there))) => (value - wanted).abs() < 1e-9 && kept == there,
+        (read, wanted) => read == wanted,
+    };
+    let one = |geom: LinkGeom| vec![("rim", geom)];
+    let rows = [
+        ("diameter", whole(10.0, 1.0), one(slotted(10.0, 1.0)), Some(10.0)),
+        ("diameter", whole(10.0, 1.0), one(slotted(40.0, 2.0)), Some(20.0)),
+        ("diameter", slotted(10.0, 1.0), one(whole(10.0, 1.0)), Some(10.0)),
+        ("diameter", slotted(10.0, 1.0), one(whole(40.0, 2.0)), Some(20.0)),
+        ("radius", whole(10.0, 1.0), one(slotted(40.0, 2.0)), Some(10.0)),
+        // From x -20 to the centre, now at x 40.
+        ("centre", whole(10.0, 1.0), one(slotted(40.0, 2.0)), Some(60.0)),
+        ("centre", slotted(10.0, 1.0), one(whole(40.0, 2.0)), Some(60.0)),
+        ("diameter", whole(10.0, 1.0), halves(10.0), Some(10.0)),
+        ("diameter", whole(10.0, 1.0), halves(40.0), None),
+        ("length", slotted(10.0, 1.0), one(whole(10.0, 1.0)), None),
+        ("end", slotted(10.0, 1.0), one(whole(10.0, 1.0)), None),
+    ];
+    for (what, from, to, wanted) in &rows {
+        for gone in [true, false] {
+            let row = format!("{what} from {from:?} to {to:?}, gone in between: {gone}");
+            let mut sk = Sketch::new();
+            let geom = [side.clone(), from.clone()];
+            let link = sk.add_link(LinkKind::Project, LinkSource::Body { body: "Plate".into() }, &geom).unwrap();
+            read(&mut sk, &link, &one(from.clone()));
+            let kind = measuring(&sk, what);
+            sk.add_constraint(kind, None).unwrap();
+            sk.constraints[0].driven = true;
+            let (was, _) = reading(&sk).unwrap();
+            if gone {
+                let saved = sk.clone();
+                read(&mut sk, &link, &[]);
+                sk.keep_dimensions(&saved);
+                assert!(reads(&sk, Some((was, true))), "{row}: {:?}", reading(&sk));
+            }
+            let saved = sk.clone();
+            read(&mut sk, &link, to);
+            sk.keep_dimensions(&saved);
+            // The model says of a name the projection doesn't have what has its edge now.
+            sk.find_kept_dimensions(|_, name| (name == "rim").then(|| Pieces(vec!["rim#a".into(), "rim#b".into()])));
+            assert!(reads(&sk, wanted.map(|value| (value, false))), "{row}: {:?}", reading(&sk));
+            sk.keep_dimensions(&saved);
+            assert!(reads(&sk, Some(wanted.map_or((was, true), |value| (value, false)))), "{row}: {:?}", reading(&sk));
+        }
+    }
+}
+
 /// #36558: a kept point on no curve is a projected vertex wherever that is now. The one point a face
 /// has left may be another of its points: it is the kept one only in its place. From the centre of a
 /// hole at (0, 15) to a point at (30, 15) are 30, and 40 once that is at (40, 15).

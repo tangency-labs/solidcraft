@@ -382,7 +382,7 @@ fn needs_whole_line(k: &ConstraintKind, c: usize) -> bool {
 
 /// Does `k` depend on where arc `c` ends, not only on the circle it lies on? It cannot move to
 /// that whole circle then.
-fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
+pub(super) fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
     use ConstraintKind::*;
     match *k {
         Midpoint { l, .. } => l == c,

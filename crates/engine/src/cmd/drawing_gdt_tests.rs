@@ -2098,6 +2098,40 @@ fn a_lost_diameter_is_found_again_on_its_hole_moved_and_cut_in_two() {
     assert_eq!(listed(&mut s), before);
 }
 
+/// #36558: a slot cut into a dimensioned hole leaves an arc of its rim, and the diameter reads on that,
+/// before the plane is edited and after. Without the slot the rim is a whole circle again, and the
+/// diameter is on it. The slot is 4 wide, from the hole's axis up through the top of the box, and
+/// leaves the rest of the rim, where the wall still has a radius of 6.
+#[test]
+fn a_diameter_stays_on_its_hole_when_a_slot_is_cut_into_it_and_when_that_goes() {
+    use solidcraft_sketch::{ConstraintKind, CurveKind};
+    let (mut s, plane, _) = two_diameters_on_a_face_projected_whole();
+    let before = listed(&mut s);
+    // An edit of the plane saves what is on it as it is then. Whether k1 is on a whole circle there.
+    let edit = |s: &mut Session, x: i32| {
+        run(s, "sketch.line", json!({"sketch": plane, "points": [[x, -20], [x, 50]], "construction": true}));
+        let sketch = &s.doc.annotations.planes[0].sketch;
+        assert!(sketch.links.iter().all(|l| l.kept_from().is_none()), "{:?}", sketch.links);
+        let k1 = sketch.constraints.iter().find(|c| c.id == "k1").unwrap();
+        let ConstraintKind::Diameter { c, .. } = k1.kind else { panic!("{k1:?}") };
+        match sketch.curves[c].kind {
+            CurveKind::Circle { .. } => true,
+            CurveKind::Arc { .. } => false,
+            _ => panic!("{:?}", sketch.curves[c]),
+        }
+    };
+    assert!(edit(&mut s, -20));
+    let slot = json!({"corner": [18, -1, 15], "length": 4, "width": 42, "height": 16, "operation": "cut", "targets": ["Box"], "name": "Slot"});
+    run(&mut s, "solid.box", slot);
+    assert_eq!(listed(&mut s), before, "with the slot");
+    assert!(!edit(&mut s, -30));
+    assert_eq!(listed(&mut s), before, "with the slot, edited");
+    run(&mut s, "timeline.suppress", json!({"features": ["Slot"], "suppressed": true}));
+    assert_eq!(listed(&mut s), before, "without the slot");
+    assert!(edit(&mut s, -40));
+    assert_eq!(listed(&mut s), before, "without the slot, edited");
+}
+
 /// #36558: deleting one edge of the projected face breaks the rest of the projection off, and a
 /// diameter that was lost by then stays all the same, lost, with its frame, until it is deleted.
 #[test]
