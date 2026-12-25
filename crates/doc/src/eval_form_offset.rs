@@ -156,6 +156,7 @@ mod tests {
             copy_frames: vec![],
             carry: vec![],
             leave: vec![],
+            follows_bodies: None,
         }
     }
 
@@ -251,6 +252,7 @@ mod tests {
             about: None,
             factor: "1.001".into(),
             factors: None,
+            turn: None,
             keeps_thread_records: false,
         }
     }

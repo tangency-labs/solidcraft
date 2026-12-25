@@ -126,6 +126,16 @@ fn ambiguous_pick(point: cad_values::Vec3, first: &str, second: &str) -> String 
     }
 }
 
+/// The refusal of a pick at `at` whose face index `requested` is not a face holding the point:
+/// the faces that do hold it, each with its body, so the index isn't read as a lost face. A pick
+/// by its point alone drops `body` too: the two go together.
+fn wrong_index(requested: usize, at: String, holding: &[(String, usize)]) -> String {
+    let faces = holding.iter().map(|(body, index)| format!("face {index} of {body}")).collect::<Vec<_>>().join(", ");
+    format!(
+        "face index {requested} is not the face at {at}, which is on {faces}; give that body and index, or, where the command takes a point alone, leave out both `body` and `index`"
+    )
+}
+
 fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode, centred: bool) -> Result<PlaneRef> {
     let NoSuchFace(refused) = match capture_impl(s, value, cmd, internal, true, centred)? {
         Ok(plane) => return Ok(plane),
@@ -196,6 +206,9 @@ fn capture_impl(
     let mut needs_fixed: Option<String> = None;
     // A mesh body holds the picked point (or was named explicitly): it has no exact planar faces.
     let mut mesh_body: Option<String> = None;
+    // The faces holding the point whose index isn't the one asked for, with their body's world
+    // name: a pick whose index names another face is told which face the point is on.
+    let mut elsewhere: Vec<(String, usize)> = Vec::new();
     let mut work = state.bodies.len().saturating_add(doc.occurrences.len());
     for (component, path, placement) in placements {
         let Some(bodies) = by_component.get(&component) else {
@@ -251,6 +264,7 @@ fn capture_impl(
             work = work.saturating_add(holding.len());
             for (index, _) in holding {
                 if requested_index.is_some_and(|requested| requested != index) {
+                    elsewhere.push((doc.world_body_name(&state, &body.name, component, &path), index));
                     continue;
                 }
                 let known = if fixed {
@@ -337,6 +351,7 @@ fn capture_impl(
         // A pick by its point alone that no face holds was picked off every face, not lost.
         let at = format!("[{}, {}, {}]", point.x, point.y, point.z);
         let missing = match (requested_index, requested_body) {
+            (Some(requested), _) if !elsewhere.is_empty() => wrong_index(requested, at, &elsewhere),
             (Some(_), _) => NO_SUCH_FACE.to_string(),
             (None, Some(body)) => format!("no face of {body} is at {at}; pick a point on one of its flat faces, or a plane"),
             (None, None) => format!("no face of a body is at {at}; pick a point on a flat face, or a plane"),
