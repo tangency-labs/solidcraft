@@ -5976,14 +5976,20 @@ struct OffsetOptions {
     distance2: Option<f64>,
 }
 
-/// The curves a chain from `first` may walk: every eligible curve of its kind (drawn or
-/// construction) when the chain follows, else only the picks.
+/// With Chain on, follow eligible curves of the same kind (drawn or construction).
+/// A fit spline's tangent lines double back at its ends, so only include them when picked.
 fn offset_pool(sk: &Sketch, first: usize, sel: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Vec<usize> {
     if !use_chain {
         return sel.to_vec();
     }
     let construction = sk.curves.get(first).is_some_and(|f| f.construction);
-    (0..sk.curves.len()).filter(|i| sk.curves.get(*i).is_some_and(|c| eligible.contains(&c.id) && c.construction == construction)).collect()
+    sk.curves
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            (c.construction == construction && eligible.contains(&c.id) && (c.spline_handle_of.is_none() || sel.contains(&i))).then_some(i)
+        })
+        .collect()
 }
 
 /// Whether Offset would leave the curve `id` out if it were picked next, after `picks` (curve

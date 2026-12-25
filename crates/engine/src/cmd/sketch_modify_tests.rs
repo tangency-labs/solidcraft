@@ -187,6 +187,26 @@ fn offset_keeps_a_picked_construction_line_that_ends_on_a_corner_of_a_closed_sha
     assert_eq!(chains, [(4, true), (1, false)], "{r}");
 }
 
+#[test]
+fn offset_chain_follows_construction_lines_but_skips_unpicked_tangent_handles() {
+    let mut s = new_sketch();
+    let points = json!([[12.5, -3.25], [22.5, 0], [32.5, -3.25]]);
+    run(&mut s, "sketch.spline.fit_point", json!({"points": points, "construction": true}));
+    run(&mut s, "sketch.spline.handles", json!({"curve": "s1"}));
+    let offset = |s: &Session, chain: bool| {
+        let mut trial = s.scratch();
+        run(&mut trial, "sketch.offset", json!({"curves": ["s1"], "distance": 0.5, "chain": chain}));
+        sketch(&trial)
+    };
+    assert_eq!(offset(&s, true), offset(&s, false));
+    // Picking the first handle explicitly still asks for a chain that reverses at p1.
+    let error = s.execute("sketch.offset", &json!({"curves": ["s1", "h1"], "distance": 0.5})).unwrap_err();
+    assert!(error.to_string().contains("turns back on itself"), "{error}");
+
+    run(&mut s, "sketch.line", json!({"points": ["p3", [42.5, -6.5]], "construction": true, "ids": ["tail"], "infer": false}));
+    assert_eq!(offset(&s, true).freeform_chain_offsets[0].sources, [("s1".to_string(), true), ("tail".to_string(), true)]);
+}
+
 /// #37106: Chain passes over a construction line that ends where the picked construction spline ends
 /// and also crosses it. Picked too, the line is part of the chain as before. A construction line
 /// that only goes on from the spline's end is still taken along.
