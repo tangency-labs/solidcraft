@@ -24,7 +24,7 @@
 //!   (#2983).
 //! - **Panics:** a panic inside a call is caught; the call's kernel, which it may have left
 //!   half-updated, is dropped, and the call fails with [`Error::Internal`]. So is the kernel of a
-//!   call cancelled part way. A call that only reads a body never leaves it unusable: it reads it
+//!   call cancelled part way or out of memory. A call that only reads a body never leaves it unusable: it reads it
 //!   under its own guard ([`read_body`]) or measures a copy ([`measure_body`]). A call that edits
 //!   a body and panics puts it back as it came in ([`with_body`]).
 //! - **Failures:** an application may install a callback ([`set_failure_hook`]) that is handed a
@@ -1524,7 +1524,11 @@ fn run_work(
             });
             (Err(e), false)
         }
-        Ok(Ok(())) => (Ok(()), true),
+        // (a refusal the answer carries, typed inside the call, can be out of memory too)
+        Ok(Ok(())) => (
+            Ok(()),
+            !work.refusal().is_some_and(|e| e.is_out_of_memory()),
+        ),
         Ok(Err(e)) => {
             DETAIL.with(|d| d.replace(Some(e.to_string())));
             kernel_code = Some(e.failure_code(call));

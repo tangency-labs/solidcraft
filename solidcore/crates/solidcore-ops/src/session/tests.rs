@@ -582,6 +582,45 @@ fn a_kernel_that_panicked_is_never_handed_to_another_call() {
     );
 }
 
+/// A kernel that ran out of memory is not kept either, with all it holds (#39650): whether the
+/// call failed with the kernel's error or its answer refuses with it as ops typed it. Any other
+/// refusal keeps its kernel.
+#[test]
+fn a_kernel_out_of_memory_is_not_kept() {
+    in_own_process("session::tests::a_kernel_out_of_memory_is_not_kept", || {
+        const MARK: &str = "pool marker";
+        all_fixes();
+        let idle_marked = || {
+            let idle = IDLE.lock().unwrap();
+            idle.iter()
+                .filter(|k| k.upstream_ub_passed.contains(&MARK))
+                .count()
+        };
+        let refused = |reason| SolidError::invalid_input("the routine", reason);
+
+        let r: Result<()> = run("fails", |k| {
+            k.upstream_ub_passed.push(MARK);
+            Err(refused(crate::error::OUT_OF_MEMORY))
+        });
+        assert!(r.unwrap_err().is_out_of_memory());
+        assert_eq!(idle_marked(), 0, "failed with the kernel's error");
+
+        let r: Result<Result<()>> = run("refuses", |k| {
+            k.upstream_ub_passed.push(MARK);
+            Ok(Err(status(refused(crate::error::OUT_OF_MEMORY))))
+        });
+        assert!(r.unwrap().unwrap_err().is_out_of_memory());
+        assert_eq!(idle_marked(), 0, "refused in its answer");
+
+        let r: Result<Result<()>> = run("refuses otherwise", |k| {
+            k.upstream_ub_passed.push(MARK);
+            Ok(Err(status(refused("what was wrong"))))
+        });
+        assert!(!r.unwrap().unwrap_err().is_out_of_memory());
+        assert_eq!(idle_marked(), 1, "another refusal's kernel is idle again");
+    });
+}
+
 fn in_own_process(test: &str, f: impl FnOnce()) {
     const CHILD: &str = "SOLIDCORE_SESSION_TEST_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(test) {

@@ -97,7 +97,10 @@ pub fn reconstruct_repaired_mesh(
         let native = native_points(given.0);
         match reconstruct_with_diagnostics(k, &native, given.1, tolerance) {
             Ok(fitted) => Ok(Ok((fitted, ConvertedMesh::Given))),
-            Err(ReconstructionError::Kernel(stopped @ SolidError::Cancelled { .. })) => {
+            // stopped, or out of memory: neither says anything about the mesh
+            Err(ReconstructionError::Kernel(stopped))
+                if stopped.is_cancelled() || stopped.is_out_of_memory() =>
+            {
                 Err(stopped)
             }
             Err(_) => Err(refusal),
