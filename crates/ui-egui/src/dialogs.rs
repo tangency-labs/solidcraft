@@ -1518,7 +1518,8 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchPoint { .. } => a & selection::EXTERNAL_POINTS != 0,
         // A point on another copy of a part: a joint's origin there.
         Sel::PlacedSketchPoint { .. } => a & selection::SNAP_POINTS != 0,
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } | Sel::JointOrigin { .. } => false,
+        Sel::JointOrigin { .. } => a & selection::JOINT_ORIGINS != 0,
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } => false,
     }
 }
 
@@ -6033,7 +6034,7 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     let matching = crate::dialogs_align::frames::enabled(d);
     if matching
         && paths.is_empty()
-        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::pick_frame::owner(app, pick))
         && !path.is_empty()
     {
         paths.push(path);
@@ -6050,7 +6051,7 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
     }
     if matching
-        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::pick_frame::owner(app, pick))
         && paths.iter().any(|m| path.starts_with(m))
     {
         return Err(tr!("ui.align_faces_same_part").into());
