@@ -3049,7 +3049,7 @@ fn rails_cross_beside_a_closing_face(
     solver_eus: &[EdgeuseId],
     ang_tol_deg: f64,
 ) -> Result<bool> {
-    let along = det::cos(ang_tol_deg.to_radians());
+    let along = crate::math::det::cos(ang_tol_deg.to_radians());
     let mut blended = Vec::with_capacity(solver_eus.len());
     for &eu in solver_eus {
         let e = eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))?;
