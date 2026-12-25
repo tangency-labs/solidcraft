@@ -63,13 +63,16 @@ pub(crate) enum Operand {
 /// makes the face (`None`: the feature being named); `ordinal` its place, from 1, in the order the
 /// faces made for one part start along its definition (a hole's wall's pieces along its sketch
 /// curve), which numbers the faces of one name nothing around them tells apart (#7990, change 4):
-/// a rank, never a measure.
-#[derive(Clone, Debug, PartialEq)]
+/// a rank, never a measure. `edge`: the faces of the body whose edge the panel the face is on was
+/// bent up from, where the name does not say so (a flange on a converted sheet): they tell the
+/// panels of one feature apart where nothing else does (#38345).
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GrownFace {
     pub role: String,
     pub feature: Option<u64>,
     pub on: Vec<usize>,
     pub across: Vec<usize>,
+    pub edge: Vec<usize>,
     pub ordinal: Option<usize>,
 }
 
@@ -695,8 +698,17 @@ impl ChainRoles<'_> {
 /// the section with the most segments (the one each side spans exactly one segment of) and
 /// answering to the others; its caps `start` and `end`.
 pub(crate) struct SectionRoles<'a> {
-    /// Each section's sketch and loops (outer, then holes), in the order given.
-    pub sections: Vec<(&'a SolvedSketch, Vec<&'a cad_values::Loop2>)>,
+    /// Each section's curves and loops (outer, then holes), in the order given.
+    pub sections: Vec<(SectionCurves<'a>, Vec<&'a cad_values::Loop2>)>,
+}
+
+/// The curves a loft section's segments are named by.
+pub(crate) enum SectionCurves<'a> {
+    /// The sketch's curves each segment lies along, found there.
+    Sketch(&'a SolvedSketch),
+    /// The curve id of each segment, loop after loop: a 3D sketch loop's, whose segments lie in
+    /// the loop's plane rather than the sketch's (#32026).
+    Ids(Vec<String>),
 }
 
 impl SectionRoles<'_> {
@@ -709,11 +721,15 @@ impl SectionRoles<'_> {
     fn of(&self, history: &History) -> Vec<Vec<String>> {
         // Each profile segment (numbered through the sections in order): its section and role.
         let mut segments: Vec<(usize, Option<String>)> = Vec::new();
-        for (k, (sketch, loops)) in self.sections.iter().enumerate() {
-            let curves = crate::config::ExactSketchCurves::new(sketch);
-            for seg in loops.iter().flat_map(|lp| &lp.segs) {
-                let role = curves.find_along(seg).map(|id| if k == 0 { format!("side:{id}") } else { format!("side:s{k}.{id}") });
-                segments.push((k, role));
+        for (k, (curves, loops)) in self.sections.iter().enumerate() {
+            let named = |id: String| if k == 0 { format!("side:{id}") } else { format!("side:s{k}.{id}") };
+            let segs = loops.iter().flat_map(|lp| &lp.segs);
+            match curves {
+                SectionCurves::Sketch(sketch) => {
+                    let curves = crate::config::ExactSketchCurves::new(sketch);
+                    segments.extend(segs.map(|seg| (k, curves.find_along(seg).map(named))));
+                }
+                SectionCurves::Ids(ids) => segments.extend(segs.enumerate().map(|(i, _)| (k, ids.get(i).cloned().map(named)))),
             }
         }
         let lead = self
@@ -1241,6 +1257,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     };
     for (i, slot) in grown.iter_mut().enumerate() {
         let Some(g) = slot else { continue };
+        g.edge = found(g.edge.as_slice());
         let (on, across) = (found(g.on.as_slice()), found(g.across.as_slice()));
         // After an edge only where both its sides are found. A converted rim with missing
         // source faces must not become an unqualified, apparently exact generated role.
@@ -1323,7 +1340,7 @@ fn sheet_role(
         let cap = SheetPart::Cap { panel: key.to_string(), surface: true };
         if !on(&cap).is_empty() {
             let faces = from.map(|f| on(&f)).filter(|f| !f.is_empty()).unwrap_or_else(|| on(&cap));
-            return Some(GrownFace { role, feature: None, on: faces, across: Vec::new(), ordinal: place });
+            return Some(GrownFace { role, feature: None, on: faces, ordinal: place, ..GrownFace::default() });
         }
         let m = recipe(key)?;
         let (role, faces) = match m {
@@ -1334,7 +1351,11 @@ fn sheet_role(
             PanelMade::Converted { face, .. } if converting => (role, vec![*face]),
             PanelMade::Converted { .. } => (role, on(&SheetPart::Cap { panel: key.to_string(), surface: true })),
         };
-        Some(GrownFace { role, feature: Some(m.feature()), on: faces, across: Vec::new(), ordinal: place })
+        let edge = match m {
+            PanelMade::Bend { edge: Some(rim), .. } => on(rim),
+            _ => Vec::new(),
+        };
+        Some(GrownFace { role, feature: Some(m.feature()), on: faces, edge, ordinal: place, ..GrownFace::default() })
     };
     let side = |surface: bool| if surface { "top" } else { "bottom" };
     match part {
@@ -1345,7 +1366,14 @@ fn sheet_role(
                 // Later builds find the exact prior SheetFace before asking for a new role.
                 if converting {
                     let made = recipe(panel)?;
-                    return Some(GrownFace { role: edge.role(), feature: Some(made.feature()), on: vec![*x], across: vec![*y], ordinal: place });
+                    return Some(GrownFace {
+                        role: edge.role(),
+                        feature: Some(made.feature()),
+                        on: vec![*x],
+                        across: vec![*y],
+                        ordinal: place,
+                        ..GrownFace::default()
+                    });
                 }
                 return None;
             }
@@ -1420,19 +1448,17 @@ fn sheet_role(
                 (true, true) => (Vec::new(), Vec::new()),
             };
             let (a, b) = if a.is_empty() || b.is_empty() { (Vec::new(), Vec::new()) } else { (a, b) };
-            Some(GrownFace { role: "relief".into(), feature: None, on: a, across: b, ordinal: place })
+            Some(GrownFace { role: "relief".into(), feature: None, on: a, across: b, ordinal: place, ..GrownFace::default() })
         }
         SheetPart::Hole { feature, curve } => {
-            Some(GrownFace { role: format!("side:{curve}"), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
+            Some(GrownFace { role: format!("side:{curve}"), feature: Some(*feature), ordinal: place, ..GrownFace::default() })
         }
-        SheetPart::Drill { feature, role } => {
-            Some(GrownFace { role: role.clone(), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
-        }
+        SheetPart::Drill { feature, role } => Some(GrownFace { role: role.clone(), feature: Some(*feature), ordinal: place, ..GrownFace::default() }),
         SheetPart::Bead { feature, curve, face } => {
-            Some(GrownFace { role: format!("{face}:{curve}"), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
+            Some(GrownFace { role: format!("{face}:{curve}"), feature: Some(*feature), ordinal: place, ..GrownFace::default() })
         }
         SheetPart::Perforation { feature } => {
-            Some(GrownFace { role: "perforation".into(), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
+            Some(GrownFace { role: "perforation".into(), feature: Some(*feature), ordinal: place, ..GrownFace::default() })
         }
     }
 }
@@ -1628,7 +1654,7 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
                 m.triangles
                     .iter()
                     .filter_map(|t| m.tri(t))
-                    .map(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(*p, a, b, c).dist(*p))
+                    .map(|[a, b, c]| cad_geom::simplify::closest_on_triangle(*p, a, b, c).dist(*p))
                     .fold(f64::INFINITY, f64::min)
             })
             .fold(0.0, f64::max)
@@ -2010,6 +2036,45 @@ impl crate::ModelState {
             });
         }
         out
+    }
+}
+
+impl crate::ModelState {
+    /// For each body the joins of `feature` split ([`Self::bodies_split_by_join`]), the record that
+    /// keeps its name on the piece that has it: the body's feature and a face only that piece holds.
+    pub(crate) fn first_pieces(&self, feature: u64) -> Vec<(u64, String)> {
+        let mut record: Vec<(u64, String)> = Vec::new();
+        for split in self.bodies_split_by_join(feature) {
+            let Some(face) = split.pieces.into_iter().next().and_then(|(_, face)| face) else { continue };
+            record.retain(|(source, _)| *source != split.source);
+            record.push((split.source, face));
+        }
+        record
+    }
+
+    /// Whether every body here, and every one the features before made it from, was evaluated with the
+    /// history of its faces: none was taken from a cache or a saved model, which keep only their names.
+    pub fn has_face_history(&self) -> bool {
+        let mut seen: std::collections::HashSet<*const crate::ModelState> = std::collections::HashSet::new();
+        let mut open: Vec<&crate::ModelBody> = self.bodies.iter().collect();
+        while let Some(body) = open.pop() {
+            if body.names.is_saved() {
+                return false;
+            }
+            if let Some(before) = body.names.origin_before().filter(|before| seen.insert(Arc::as_ptr(before))) {
+                open.extend(&before.bodies);
+            }
+            open.extend(body.names.copy_source().map(Arc::as_ref));
+        }
+        true
+    }
+
+    /// The names of the pieces each body the joins of `feature` split is in, its own first, whether or
+    /// not the state still has the history of their faces.
+    pub fn pieces_kept_apart(&self, feature: u64) -> Vec<Vec<String>> {
+        let mut families = Vec::new();
+        gather_separated(&self.bodies, feature, &mut families);
+        families.iter().map(|members| members.iter().filter_map(|i| self.bodies.get(*i)).map(|b| b.name.clone()).collect()).collect()
     }
 }
 

@@ -42,16 +42,15 @@ pub enum KernelError {
     #[error("the operation failed: {detail}")]
     GrazingCut { detail: String, target_id: usize, face: usize },
     /// A call of the solidcore wrapper that failed, with the wrapper's error kept as the
-    /// interface's data (the adapter's `call_error`: its words and the status it stands for): `call` names
+    /// interface's data (the adapter's `call_error`: its words and its cause): `call` names
     /// the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note` is what
     /// a caller said after it (the tangent chain a blend cannot end at, a hint), empty where none
     /// did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so a caller
-    /// reads the cause from `error`'s status and never from the words.
+    /// reads the cause from `error`'s fields and never from the words.
     #[error("the operation failed: {}", wrapper_words(.call, .error, .note))]
     Wrapper { call: String, error: CallError, note: String },
-    /// A blend or other size too large for the geometry around it (a smaller size may work);
-    /// shown like any feature that isn't supported yet.
-    #[error("the operation failed: not supported yet: {0}")]
+    /// A blend or other size too large for the geometry around it (a smaller size may work).
+    #[error("the operation failed: {0}")]
     TooLarge(String),
     /// A sheet loft whose strip between curve `curve` of section `section` and the same curve of
     /// the section after it has no area: the two lie on one straight line, so the skin through
@@ -202,12 +201,11 @@ impl KernelError {
         }
     }
 
-    /// The status a failed call of the solidcore wrapper ([`KernelError::Wrapper`]) stands for,
-    /// as the adapter's `call_error` read it from the wrapper's error. `None` for a wrapper error that names
-    /// none, and for every other error.
-    pub fn wrapper_status(&self) -> Option<i32> {
-        let KernelError::Wrapper { error, .. } = self else { return None };
-        error.status
+    /// Whether this is a call of the solidcore wrapper ([`KernelError::Wrapper`]) whose operation
+    /// failed without a size or input to change ([`CallError::operation_failed`]), as the
+    /// adapter's `call_error` read it from the wrapper's error.
+    pub fn wrapper_operation_failed(&self) -> bool {
+        matches!(self, KernelError::Wrapper { error, .. } if error.operation_failed)
     }
 
     /// The largest fitting size in mm named by a [`KernelError::TooLarge`] refusal, if any.
@@ -297,7 +295,7 @@ mod tests {
     /// here: what a user reads, and what a stored failing feature keeps.
     #[test]
     fn every_kind_keeps_its_words() {
-        let call = CallError { words: "SMLib status 1001".into(), status: Some(1001), offset: None, face: None };
+        let call = CallError { words: "SMLib status 1001".into(), operation_failed: true, offset: None, face: None };
         let words = |e: KernelError| e.to_string();
         assert_eq!(words(KernelError::Invalid("an open profile".into())), "invalid input: an open profile");
         assert_eq!(words(KernelError::CoordinateCeiling), "invalid input: portable B-rep: non-finite or excessive coordinate");
@@ -308,10 +306,7 @@ mod tests {
         assert_eq!(words(KernelError::Stopped("walls: cancelled".into())), "the operation failed: walls: cancelled");
         let wrapper = KernelError::Wrapper { call: "SMLib chamfer: operation".into(), error: call.clone(), note: "; try a smaller size".into() };
         assert_eq!(words(wrapper.clone()), "the operation failed: SMLib chamfer: operation: SMLib status 1001; try a smaller size");
-        assert_eq!(
-            words(KernelError::TooLarge("the round leaves the face".into())),
-            "the operation failed: not supported yet: the round leaves the face"
-        );
+        assert_eq!(words(KernelError::TooLarge("the round leaves the face".into())), "the operation failed: the round leaves the face");
         assert_eq!(words(KernelError::Internal("index out of bounds".into())), "kernel internal error: index out of bounds");
         assert_eq!(
             words(LipRefusal::BandFillsRim.into()),
@@ -341,7 +336,7 @@ mod tests {
 
         // The readers.
         assert_eq!(wrapper.failed_words().as_deref(), Some("SMLib chamfer: operation: SMLib status 1001; try a smaller size"));
-        assert_eq!(wrapper.wrapper_status(), Some(1001));
+        assert!(wrapper.wrapper_operation_failed());
         assert_eq!(KernelError::Failed("a".into()).failed_and("b"), KernelError::Failed("ab".into()));
         let stop = KernelError::Stopped("walls: cancelled".into());
         assert_eq!(stop.failed_words().as_deref(), Some("walls: cancelled"));
@@ -361,7 +356,7 @@ mod tests {
         let sized = KernelError::TooLarge(format!("too wide; {}", largest_fit_note("radius", 3.0)));
         assert_eq!(
             BackendError::from(sized.clone()),
-            BackendError::TooLarge { why: sized.to_string()["the operation failed: not supported yet: ".len()..].to_owned(), largest: Some(3.0) }
+            BackendError::TooLarge { why: sized.to_string()["the operation failed: ".len()..].to_owned(), largest: Some(3.0) }
         );
         assert_eq!(KernelError::from(BackendError::from(sized.clone())), sized);
         let bare = BackendError::TooLarge { why: "too wide".into(), largest: Some(2.0) };
