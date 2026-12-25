@@ -19143,7 +19143,8 @@ fn a_cavity_offsets_the_other_way() {
 /// 20 x 10 x 2 plate shrunk by 1.5 came back as a solid of 17 x 7 x 1, its two large faces passed
 /// through each other, by 1.0001 as one 0.0002 thick, and by 2, where each has reached the other's
 /// place, as one of 16 x 6 x 2; so for the plate standing on either edge, and for a disc. Just
-/// under half the plate shrinks to what is left, (20 - 2d)(10 - 2d)(2 - 2d), down to 0.00002 thick.
+/// under half the plate shrinks to what is left, (20 - 2d)(10 - 2d)(2 - 2d), down to 0.0001 thick
+/// (at 0.00002, twice the body's tolerance, rounding decides whether its faces are still apart).
 /// A 20 x 2 x 2 rod's faces pass each other across two of its sizes, a 2 mm cube's across all
 /// three: by 1.1 they came back as 17.8 x 0.2 x 0.2 and 0.2 x 0.2 x 0.2.
 #[test]
@@ -19153,7 +19154,7 @@ fn a_solid_shrunk_past_its_middle_leaves_nothing() {
     for size in plates {
         let plate = || make_box([0.0; 3], size).unwrap();
         for round in [true, false] {
-            for d in [0.9, 0.999, 0.999_99] {
+            for d in [0.9, 0.999, 0.999_95] {
                 let x = plate();
                 offset_solid(&x, -d, round).unwrap_or_else(|e| panic!("{size:?} {d}: {e:?}"));
                 let want: f64 = size.iter().map(|s| s - 2.0 * d).product();
