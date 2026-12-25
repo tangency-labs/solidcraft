@@ -168,7 +168,7 @@ fn curves_are_checked() {
     let curve = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 11], [40, 0, 11]]}))["curves"][0].clone();
     run(&mut s, "sketch.finish", json!({}));
     let sketch = s.doc.find_feature("S").expect("the sketch").id;
-    let (edge, line) = (json!({"edge": [20, 0, 10], "body": "A"}), json!({"sketch": sketch, "curve": curve}));
+    let (edge, line) = (json!({"edge": [20.0, 0.0, 10.0], "body": "A"}), json!({"sketch": sketch, "curve": curve}));
     for p in [
         json!({"a": edge.clone(), "b": line.clone()}),
         json!({"a": line.clone(), "b": edge.clone(), "map": true}),
