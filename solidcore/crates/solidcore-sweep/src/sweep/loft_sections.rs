@@ -50,15 +50,15 @@
 //! split at the shares of the section's perimeter instead. In a loft of these two sections alone,
 //! in parallel planes and without rails, those walls are judged before they are made: where they
 //! fold ([`folds`]) or two of them are proved to cross ([`crossing`]), the circle is split by the
-//! section's convex hull ([`hull_turn`]) if the walls are then proved apart, and otherwise the loft
-//! is refused. Where they only seem to cross ([`crossing::Walls::Near`]), the split by the hull is
-//! taken if it is apart, and otherwise the loft is made as it was.
+//! section's convex hull ([`hull_turn`]) if the walls are then proved apart. So it is where they only
+//! seem to cross ([`crossing::Walls::Near`]). Otherwise the split stays: walls that cross are made
+//! as they were, and walls that fold are refused (see **Folds**).
 //!
 //! **Ellipses.** A full ellipse is paired as any smooth section is. In a loft of an outline of
 //! corners and an ellipse alone, in parallel planes and without rails, the walls are judged as a
 //! circle's are: where they fold or two of them are proved to cross, and no connector is given, the
-//! pairing by the outline's hull is taken if its walls are proved apart ([`ellipse`]), and
-//! otherwise the loft is refused.
+//! pairing by the outline's hull is taken if its walls are proved apart ([`ellipse`]). Otherwise
+//! the pairing stays, as for a circle.
 //!
 //! **Runs of one curve.** A loft's result depends on the curves as they were drawn, not on how a
 //! curve is stored: the segments of one drawn curve (a spline's spans) are one curve for the
@@ -75,8 +75,7 @@
 //!
 //! **Folds.** Two sections in parallel planes whose ruled walls, paired as matched, would fold
 //! through themselves are refused ([`SweepFailure::LoftWallsFold`]): the skin would build a wall
-//! that passes through itself. So is a circle on a section whose directions turn back, where two
-//! walls pass through each other (see **Circles**).
+//! that passes through itself.
 //!
 //! **Connectors and rails.** A connector is a point on every section the walls must join: each
 //! point is a vertex of its section, and the vertices between two connectors pair as they would
@@ -4490,8 +4489,8 @@ fn match_runs(
                 crossing::Walls::Unsure
             };
             if matches!(found, crossing::Walls::Cross | crossing::Walls::Near) {
-                // A break by the hull that cannot be made (a connector leaves it no room) is no
-                // way out either.
+                // Without a break by the hull that keeps the walls apart (or can be made: a
+                // connector may leave it no room) the circle stays as it is broken.
                 let by_hull = hull_turn(&local, &along, &shares)
                     .and_then(|run| {
                         let aims: Vec<Vec2> = run.iter().map(|a| from_angle(sign * a)).collect();
@@ -4500,11 +4499,6 @@ fn match_runs(
                     .filter(|c| judged(c) == crossing::Walls::Apart);
                 if let Some(c) = by_hull {
                     r = c;
-                } else if found == crossing::Walls::Cross {
-                    return Err(SolidError::sweep(
-                        OP,
-                        SweepFailure::LoftWallsFold { section: fi.min(k) },
-                    ));
                 }
             }
         }
@@ -4561,12 +4555,14 @@ fn match_runs(
                     .map(|d| ew.frame.undir(ow.frame.dir(d)));
                 Some(on.matched(&o.1, axes, &e.1, &joins))
             };
-            let found = if folds::walls_fold(&first.1, &pa, &second.1, &pb, &joins) {
-                crossing::Walls::Cross
-            } else {
-                crosses().unwrap_or(crossing::Walls::Unsure)
+            let folded = folds::walls_fold(&first.1, &pa, &second.1, &pb, &joins);
+            let crossed = || {
+                matches!(
+                    crosses(),
+                    Some(crossing::Walls::Cross | crossing::Walls::Near)
+                )
             };
-            if matches!(found, crossing::Walls::Cross | crossing::Walls::Near) {
+            if folded || crossed() {
                 // The pairing by the hull, made as connectors make one. (With connectors given,
                 // theirs is the pairing asked for.)
                 let by_hull = || -> Option<LoftMatch> {
@@ -4599,7 +4595,7 @@ fn match_runs(
                 if let Some(m) = by_hull() {
                     return Ok(m);
                 }
-                if found == crossing::Walls::Cross {
+                if folded {
                     return Err(SolidError::sweep(
                         OP,
                         SweepFailure::LoftWallsFold {
@@ -5990,13 +5986,15 @@ mod tests {
         }]
     }
 
-    /// Outlines whose walls to a circle pass through each other however the circle is broken are
-    /// refused, whichever is first: a hook (a slot that turns back round a corner), which was
-    /// refused already, and a T-slot, which was built with crossed walls. Under the T-slot's lips
-    /// the outline runs back over its mouth, against the way the circle runs there, so on the way
-    /// up the lip's edge shrinks and turns round between two walls that stay side by side.
+    /// Outlines whose walls to a circle pass through each other however the circle is broken stay as
+    /// they were. A hook (a slot that turns back round a corner) folds a wall and is refused,
+    /// whichever section is first. A T-slot folds none and is made: under its lips the outline runs
+    /// back over its mouth, against the way the circle runs there, so the walls cross, by the hull
+    /// too. It keeps the breaks at the shares of its perimeter, 172 round, from the first corner's
+    /// direction from the centroid (20, 349 / 37) (800 less a mouth 8 by 6 at 17 up and a slot 20 by
+    /// 8 at 10 up): the corners after 40 and 152 are at 40 / 172 and 152 / 172 of a turn.
     #[test]
-    fn an_outline_that_crosses_its_walls_to_a_circle_however_it_pairs_is_refused() {
+    fn an_outline_that_crosses_its_walls_to_a_circle_however_it_pairs_stays_as_it_was() {
         let hook = [
             (0.0, 0.0),
             (40.0, 0.0),
@@ -6027,15 +6025,20 @@ mod tests {
             (16.0, 20.0),
             (0.0, 20.0),
         ];
-        for outline in [&hook[..], &t_slot[..]] {
-            let (outline, circle) = (poly(outline), circle_over_a_slot());
-            for given in [
-                [at(0.0, outline.clone()), at(40.0, circle.clone())],
-                [at(0.0, circle.clone()), at(40.0, outline.clone())],
-            ] {
-                let said = match_loft_sections(&given, 100).unwrap_err().to_string();
-                assert!(said.contains("fold through themselves"), "{said}");
-            }
+        let circle = circle_over_a_slot();
+        for given in [
+            [at(0.0, poly(&hook)), at(40.0, circle.clone())],
+            [at(0.0, circle.clone()), at(40.0, poly(&hook))],
+        ] {
+            let said = match_loft_sections(&given, 100).unwrap_err().to_string();
+            assert!(said.contains("fold through themselves"), "{said}");
+        }
+        let given = [at(0.0, poly(&t_slot)), at(40.0, circle)];
+        let m = match_loft_sections(&given, 100).unwrap();
+        let first = angle(p(-20.0, -349.0 / 37.0));
+        for (q, round) in [((0.0, 0.0), 0.0), ((40.0, 0.0), 40.0), ((0.0, 20.0), 152.0)] {
+            let on = angle(partner(&m, q) - p(20.0, 15.0));
+            assert!(apart(on, first + 2.0 * PI * round / 172.0) < 1e-9, "{q:?}");
         }
     }
 
@@ -6231,12 +6234,12 @@ mod tests {
         sound(&m.sections);
     }
 
-    /// A T-slot's walls to an ellipse cross however it is paired: refused, where it was built. A
-    /// rectangle to a long ellipse, whose walls stay apart, keeps the pairing it had: its corners
-    /// at their shares of the length round from the first, 40 : 10 : 40 : 10, so opposite corners
-    /// run to opposite points.
+    /// A T-slot's walls to an ellipse cross however it is paired: it is made as it was (no wall
+    /// folds), its corners on the ellipse at their shares of the 172 round it. A rectangle to a long
+    /// ellipse, whose walls stay apart, keeps the pairing it had: its corners at their shares of the
+    /// length round from the first, 40 : 10 : 40 : 10, so opposite corners run to opposite points.
     #[test]
-    fn an_ellipse_refuses_a_t_slot_and_keeps_a_rectangle() {
+    fn a_t_slot_and_a_rectangle_keep_their_pairing_with_an_ellipse() {
         let round = ellipse_quarters(p(20.0, 9.0), p(12.0, 0.0), p(0.0, 5.0));
         let t_slot = poly(&[
             (0.0, 0.0),
@@ -6255,10 +6258,20 @@ mod tests {
         let of_one = vec![true; 4];
         let given = [at(0.0, t_slot), at(40.0, round.clone())];
         let joins = [vec![false; 12], of_one.clone()];
-        let said = match_loft_section_runs(&given, &joins, &[], &[], 100)
-            .unwrap_err()
-            .to_string();
-        assert!(said.contains("fold through themselves"), "{said}");
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 100).unwrap();
+        sound(&m.sections);
+        // The ellipse's length from the first corner's point to another's, as a share of all.
+        let vertex = |q: (f64, f64)| starts(&m.sections[0]).iter().position(|v| near(*v, q));
+        let first = vertex((0.0, 0.0)).unwrap();
+        let cut = &m.sections[1].segs;
+        let whole: f64 = cut.iter().map(length).sum();
+        for (q, share) in [((40.0, 0.0), 40.0 / 172.0), ((0.0, 20.0), 152.0 / 172.0)] {
+            let count = (vertex(q).unwrap() + cut.len() - first) % cut.len();
+            let to: f64 = (0..count)
+                .map(|k| length(&cut[(first + k) % cut.len()]))
+                .sum();
+            assert!((to / whole - share).abs() < 1e-6, "{q:?}: {}", to / whole);
+        }
         let rectangle = poly(&[(0.0, 4.0), (40.0, 4.0), (40.0, 14.0), (0.0, 14.0)]);
         let given = [at(0.0, rectangle), at(40.0, round)];
         let joins = [vec![false; 4], of_one];

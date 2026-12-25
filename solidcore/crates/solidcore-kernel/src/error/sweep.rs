@@ -318,8 +318,7 @@ pub enum SweepFailure {
     /// Loft sections whose walls, paired as matched, would fold through themselves between
     /// section `section` and the next: the angle between the walls' normals at the two sections
     /// reaches half a turn, where the two outlines run opposite ways at paired points, and no
-    /// start of a smooth section pairs them without it; or two walls between a circle and an
-    /// outline whose corners turn back pass through each other
+    /// start of a smooth section pairs them without it
     /// ([`crate::sweep::loft_sections`]). [`ErrorKind::InvalidInput`].
     LoftWallsFold {
         /// The first of the two sections (from 0, in loft order).
