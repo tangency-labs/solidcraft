@@ -34,7 +34,7 @@ use crate::{Result, Session};
 #[path = "sketch_pattern.rs"]
 mod pattern;
 #[path = "sketch_spatial_move.rs"]
-mod spatial_move;
+pub(super) mod spatial_move;
 #[path = "sketch_support.rs"]
 pub(super) mod support;
 
@@ -7278,7 +7278,7 @@ fn drawn_copy_selection(s: &Session, p: &Value, ids: Vec<String>) -> Result<(Vec
             planar.push(entity);
             continue;
         };
-        if wire.link.is_some() || wire.fit.is_empty() {
+        if wire.link.is_some() || (wire.fit.is_empty() && wire.exact.is_empty()) {
             return Err(bad(cmd, "Copy supports drawn 3D curves; reference wires cannot be copied"));
         }
         if drawn.iter().any(|(w, _)| w.id == entity) {
@@ -7431,7 +7431,17 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
             // returned apart from the plane ids (which lift turns into drawn curves).
             let mut drawn_ids = Vec::new();
             for (wire, plane) in &drawn {
-                let fit: Vec<_> = wire.fit.iter().map(|&q| plane.to_world(f(plane.to_local(q))) + plane.normal() * (plane.height(q) + z)).collect();
+                let carry = |q: cad_values::Vec3| plane.to_world(f(plane.to_local(q))) + plane.normal() * (plane.height(q) + z);
+                if wire.fit.is_empty() {
+                    // An exact curve (a circle taken off the plane) is copied exact, with an id of its own.
+                    let mut copy = wire.clone();
+                    copy.id = sk.fresh("w")?;
+                    super::sketch_3d::carry_exact(&mut copy, cmd, carry)?;
+                    drawn_ids.push(copy.id.clone());
+                    sk.wires.push(copy);
+                    continue;
+                }
+                let fit: Vec<_> = wire.fit.iter().map(|&q| carry(q)).collect();
                 let id = match (wire.arc, wire.control) {
                     (Some(_), _) => sk.add_drawn_arc_in(&fit, wire.space)?,
                     (None, Some(control)) => sk.add_drawn_control_in(&fit, control.degree, wire.space)?,
