@@ -22,7 +22,8 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion: [`ray_crossings`], [`near`] and
 //! [`bezier_axial_extent`] halve on explicit stacks, at most [`MAX_HALVINGS`] deep and
-//! [`MAX_PIECES`] in all.
+//! [`MAX_PIECES`] in all; [`segment_clears_net`] halves patches at most [`MAX_PATCH_HALVINGS`]
+//! deep and [`MAX_PATCH_PIECES`] in all.
 
 // A comparison that is not true takes the refusing branch, so a NaN is refused too.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -53,6 +54,12 @@ const MAX_DEGREE: usize = super::spline::MAX_SPLINE_DEGREE;
 /// The most knots of a spline whose pieces are read, its clamping included. A record spline of
 /// `131_072` controls has at most degree 16, so at most `131_089` knots; `262_144` covers that.
 const MAX_KNOTS: usize = 1 << 18;
+/// Most halvings of one Bézier patch of a face's net while [`segment_clears_net`] decides.
+const MAX_PATCH_HALVINGS: u32 = 24;
+/// Most patches [`segment_clears_net`] halves for one ray.
+const MAX_PATCH_PIECES: usize = 1 << 10;
+/// Most steps along one ray while [`segment_clears_torus`] decides.
+const MAX_TORUS_STEPS: usize = 64;
 /// Furthest a control point may be from the origin along any axis (mm) for its spline's pieces
 /// to be read.
 const MAX_COORDINATE: f64 = 1e12;
@@ -101,6 +108,19 @@ type Pieces = Vec<Vec<Hom>>;
 /// A curve's Bézier pieces, each with the span of the parameter it covers and its homogeneous
 /// control points `[x w, y w, z w, w]`.
 pub(crate) type Spans = Vec<([f64; 2], Vec<[f64; 4]>)>;
+
+/// A Bézier patch: rows of homogeneous control points, their weights above 0.
+type Patch = Vec<Vec<Hom>>;
+
+/// A spline surface's Bézier patches ([`net_patches`]).
+#[derive(Debug)]
+struct NetPatches {
+    /// Each patch with the box of its control points.
+    patches: Vec<(Patch, (Vec3, Vec3))>,
+    /// What rounding can put a control point of a patch off by (mm): 1e-12 of the net's largest
+    /// coordinate, far above the units in the last place that knot insertion and halving lose.
+    slack: f64,
+}
 
 /// An edge of a [`Record`]: the curve its interval is on (`None` where it could not be read), its
 /// interval, and the faces it bounds, once for each time a loop uses it.
@@ -175,6 +195,9 @@ pub struct Query {
     forms: Vec<OnceCell<Option<Pieces>>>,
     /// Each face's box in space ([`Query::may_lie_on`]), read when first asked for.
     boxes: Vec<OnceCell<Option<(Vec3, Vec3)>>>,
+    /// Each freeform face's Bézier patches ([`Query::segment_clears_face`]), read when first asked
+    /// for.
+    patches: Vec<OnceCell<Option<NetPatches>>>,
     /// How many faces [`Query::faces_at`] has projected a point onto.
     #[cfg(test)]
     projected: std::cell::Cell<usize>,
@@ -197,6 +220,7 @@ impl Query {
         let trims = record.faces.iter().map(|_| OnceCell::new()).collect();
         let forms = record.edges.iter().map(|_| OnceCell::new()).collect();
         let boxes = record.faces.iter().map(|_| OnceCell::new()).collect();
+        let patches = record.faces.iter().map(|_| OnceCell::new()).collect();
         Query {
             record,
             curves,
@@ -204,6 +228,7 @@ impl Query {
             trims,
             forms,
             boxes,
+            patches,
             #[cfg(test)]
             projected: std::cell::Cell::new(0),
         }
@@ -566,11 +591,14 @@ impl Query {
         accept: f64,
         reach: f64,
     ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
-        self.ray_known_with_enclosure(o, d, accept, reach, |_| None)
+        self.ray_known_unless_clear(o, d, accept, reach, |_| false)
     }
 
-    /// Partial ray answer for a local wall segment. Unreadable definitions are
-    /// excluded only by their certified parameter-net enclosure.
+    /// [`Query::ray_known`] for a short segment inside or beside a wall. One box round a whole
+    /// freeform face says little there (a wall standing on a lofted plate lies in the plate's box
+    /// from end to end), so a face the ray is not met on exactly is also ruled out where the
+    /// segment is proved clear of the surface itself ([`Query::segment_clears_face`]).
+    /// Unreadable definitions are excluded only by their certified parameter-net enclosure.
     #[must_use]
     pub fn ray_known_in_segment(
         &self,
@@ -579,16 +607,66 @@ impl Query {
         accept: f64,
         reach: f64,
     ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
-        self.ray_known_with_enclosure(o, d, accept, reach, |f| self.face_box(f))
+        self.ray_known_unless_clear(o, d, accept, reach, |f| {
+            self.segment_clears_face(f, o, d, accept, reach)
+        })
     }
 
-    fn ray_known_with_enclosure(
+    /// Whether the ray from `o` along `d` is proved to meet no point of face `f`'s surface within
+    /// `reach`, for a face it is not met on exactly: a torus by its distance
+    /// ([`segment_clears_torus`]), a spline by the hulls of its Bézier patches
+    /// ([`segment_clears_net`]), and a face with no readable surface by its parameter net's, as far
+    /// off as the net may lie from the definition ([`Query::face_box`]). `false` says nothing.
+    fn segment_clears_face(&self, f: usize, o: Vec3, d: Vec3, accept: f64, reach: f64) -> bool {
+        let (Some(face), Some(d)) = (self.record.faces.get(f), d.normalized()) else {
+            return false;
+        };
+        let (net, deviation) = match (&face.surface, &face.parameters) {
+            (
+                Some(Surface::Torus {
+                    frame,
+                    major_radius,
+                    minor_radius,
+                    ..
+                }),
+                _,
+            ) => {
+                return segment_clears_torus(
+                    frame,
+                    [*major_radius, *minor_radius],
+                    o,
+                    d,
+                    accept,
+                    reach,
+                );
+            }
+            (Some(s @ (Surface::Spline { .. } | Surface::RationalSpline { .. })), _) => (s, 0.0),
+            (None, Some(net)) => {
+                let (Some((lo, hi)), Some(deviation)) = (self.face_box(f), face.deviation) else {
+                    return false;
+                };
+                if !ray_reaches_box(o, d, lo, hi, accept, reach) {
+                    return true;
+                }
+                (net, deviation)
+            }
+            _ => return false,
+        };
+        self.patches
+            .get(f)
+            .and_then(|cell| cell.get_or_init(|| net_patches(net)).as_ref())
+            .is_some_and(|net| segment_clears_net(net, o, d, accept + deviation, reach))
+    }
+
+    /// [`Query::ray_known`], with a face the ray can neither meet exactly nor rule out by its box
+    /// left out where `clear` proves the ray meets no point of it.
+    fn ray_known_unless_clear(
         &self,
         o: Vec3,
         d: Vec3,
         accept: f64,
         reach: f64,
-        enclosure: impl Fn(usize) -> Option<(Vec3, Vec3)>,
+        clear: impl Fn(usize) -> bool,
     ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let Some(d) = d.normalized() else {
             return (Vec::new(), None);
@@ -601,8 +679,7 @@ impl Query {
         let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
             let Some(surface) = face.surface.as_ref() else {
-                if enclosure(f).is_none_or(|(lo, hi)| ray_reaches_box(o, d, lo, hi, accept, reach))
-                {
+                if !clear(f) {
                     untested = untested.or(Some(f));
                 }
                 continue;
@@ -612,6 +689,7 @@ impl Query {
                 // of is not met at all; any other is left untested.
                 match enclosing_box(surface) {
                     Some((lo, hi)) if !ray_reaches_box(o, d, lo, hi, accept, reach) => {}
+                    _ if clear(f) => {}
                     _ => untested = untested.or(Some(f)),
                 }
                 continue;
@@ -2194,25 +2272,8 @@ fn near(ctrl: &[Hom], p: Vec3, reach: f64) -> bool {
 /// `None` for a revolution, for a NURBS surface with a weight that is not positive, and for any
 /// coordinate that is not finite: the ray is then refused, as before.
 fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
-    fn of(points: impl Iterator<Item = [f64; 3]>) -> Option<(Vec3, Vec3)> {
-        let mut bounds: Option<(Vec3, Vec3)> = None;
-        for p in points {
-            if !p.iter().all(|c| c.is_finite()) {
-                return None;
-            }
-            let v = v3(p);
-            bounds = Some(match bounds {
-                None => (v, v),
-                Some((lo, hi)) => (
-                    Vec3::new(lo.x.min(v.x), lo.y.min(v.y), lo.z.min(v.z)),
-                    Vec3::new(hi.x.max(v.x), hi.y.max(v.y), hi.z.max(v.z)),
-                ),
-            });
-        }
-        bounds
-    }
     match surface {
-        Surface::Spline { points, .. } => of(points.iter().flatten().copied()),
+        Surface::Spline { points, .. } => box_of(points.iter().flatten().copied()),
         Surface::RationalSpline { homogeneous, .. } => {
             if !homogeneous
                 .iter()
@@ -2221,10 +2282,12 @@ fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
             {
                 return None;
             }
-            of(homogeneous
-                .iter()
-                .flatten()
-                .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]))
+            box_of(
+                homogeneous
+                    .iter()
+                    .flatten()
+                    .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]),
+            )
         }
         Surface::Torus {
             frame,
@@ -2234,14 +2297,212 @@ fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
         } => {
             let reach = major_radius.abs() + minor_radius.abs();
             let c = frame.origin;
-            of([
-                [c[0] - reach, c[1] - reach, c[2] - reach],
-                [c[0] + reach, c[1] + reach, c[2] + reach],
-            ]
-            .into_iter())
+            box_of(
+                [
+                    [c[0] - reach, c[1] - reach, c[2] - reach],
+                    [c[0] + reach, c[1] + reach, c[2] + reach],
+                ]
+                .into_iter(),
+            )
         }
         _ => None,
     }
+}
+
+/// The box `(min, max)` of `points`; `None` with none, or one that is not finite.
+fn box_of(points: impl Iterator<Item = [f64; 3]>) -> Option<(Vec3, Vec3)> {
+    let mut bounds: Option<(Vec3, Vec3)> = None;
+    for p in points {
+        if !p.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let v = v3(p);
+        bounds = Some(match bounds {
+            None => (v, v),
+            Some((lo, hi)) => (
+                Vec3::new(lo.x.min(v.x), lo.y.min(v.y), lo.z.min(v.z)),
+                Vec3::new(hi.x.max(v.x), hi.y.max(v.y), hi.z.max(v.z)),
+            ),
+        });
+    }
+    bounds
+}
+
+/// The box of the control points of `patch`, which its surface lies in (its weights are above 0).
+fn patch_box(patch: &[Vec<Hom>]) -> Option<(Vec3, Vec3)> {
+    box_of(
+        patch
+            .iter()
+            .flatten()
+            .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]),
+    )
+}
+
+/// The Bézier patches of a B-spline or NURBS surface: each row of its net in its pieces along v
+/// ([`bezier_pieces`]), then each column of those along u. `None` for any other surface and for a
+/// net whose pieces cannot be read ([`spline_shape`]).
+fn net_patches(surface: &Surface) -> Option<NetPatches> {
+    let (u_knots, v_knots, net): (_, _, Patch) = match surface {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => (
+            u_knots,
+            v_knots,
+            points
+                .iter()
+                .map(|row| row.iter().map(|q| [q[0], q[1], q[2], 1.0]).collect())
+                .collect(),
+        ),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => (u_knots, v_knots, homogeneous.clone()),
+        _ => return None,
+    };
+    let whole = [f64::NEG_INFINITY, f64::INFINITY];
+    let rows = net
+        .iter()
+        .map(|row| bezier_pieces(v_knots, row, whole))
+        .collect::<Option<Vec<Pieces>>>()?;
+    let mut patches = Vec::new();
+    for along_v in 0..rows.first()?.len() {
+        let strip = rows
+            .iter()
+            .map(|row| row.get(along_v))
+            .collect::<Option<Vec<&Vec<Hom>>>>()?;
+        let columns = (0..strip.first()?.len())
+            .map(|j| {
+                let column = strip
+                    .iter()
+                    .map(|row| row.get(j).copied())
+                    .collect::<Option<Vec<Hom>>>()?;
+                bezier_pieces(u_knots, &column, whole)
+            })
+            .collect::<Option<Vec<Pieces>>>()?;
+        for along_u in 0..columns.first()?.len() {
+            let patch = columns
+                .iter()
+                .map(|column| column.get(along_u).cloned())
+                .collect::<Option<Patch>>()?;
+            let bounds = patch_box(&patch)?;
+            patches.push((patch, bounds));
+        }
+    }
+    let (lo, hi) = enclosing_box(surface)?;
+    let largest = [lo, hi]
+        .iter()
+        .flat_map(|v| [v.x, v.y, v.z])
+        .fold(0.0_f64, |m, c| m.max(c.abs()));
+    (!patches.is_empty()).then_some(NetPatches {
+        patches,
+        slack: largest * 1e-12,
+    })
+}
+
+/// `patch` with its rows and columns changed over: the same surface.
+fn turned(patch: &[Vec<Hom>]) -> Patch {
+    let columns = patch.first().map_or(0, Vec::len);
+    (0..columns)
+        .map(|j| patch.iter().filter_map(|row| row.get(j).copied()).collect())
+        .collect()
+}
+
+/// `patch` halved (de Casteljau, [`halves`]) across its longer way: the one with the widest step
+/// between two neighbouring control points.
+fn halved(patch: Patch) -> [Patch; 2] {
+    let widest = |rows: &Patch| {
+        rows.iter()
+            .flat_map(|row| row.iter().zip(row.iter().skip(1)))
+            .filter_map(|(a, b)| Some(point_of(*a)?.dist(point_of(*b)?)))
+            .fold(0.0_f64, f64::max)
+    };
+    let across = turned(&patch);
+    let rows = if widest(&patch) >= widest(&across) {
+        patch
+    } else {
+        across
+    };
+    let (first, second): (Patch, Patch) = rows.iter().map(|row| halves(row)).unzip();
+    [first, second]
+}
+
+/// Whether the ray from `o` along unit `d` is proved to meet no point within `accept` of the
+/// surface `net` holds, no further than `reach` along it. A patch lies in the box of its control
+/// points, so one whose box the ray passes clear of is not met; any other is halved, and `true` is
+/// said when no piece is left. `false` past [`MAX_PATCH_HALVINGS`] of one patch (the ray meets it,
+/// or all but touches it) or [`MAX_PATCH_PIECES`] in all.
+fn segment_clears_net(net: &NetPatches, o: Vec3, d: Vec3, accept: f64, reach: f64) -> bool {
+    let grown = accept + net.slack;
+    let reaches = |(lo, hi): (Vec3, Vec3)| ray_reaches_box(o, d, lo, hi, grown, reach);
+    let mut todo: Vec<(Patch, u32)> = net
+        .patches
+        .iter()
+        .filter(|(_, bounds)| reaches(*bounds))
+        .map(|(patch, _)| (patch.clone(), 0))
+        .collect();
+    let mut count = 0usize;
+    while let Some((patch, depth)) = todo.pop() {
+        if depth >= MAX_PATCH_HALVINGS || count >= MAX_PATCH_PIECES {
+            return false;
+        }
+        count += 1;
+        for half in halved(patch) {
+            let Some(bounds) = patch_box(&half) else {
+                return false;
+            };
+            if reaches(bounds) {
+                todo.push((half, depth + 1));
+            }
+        }
+    }
+    true
+}
+
+/// Whether the ray from `o` along unit `d` is proved to meet no point within `accept` of the torus
+/// of radii `[major, minor]` on `frame`, no further than `reach` along it. A point of the torus lies
+/// `minor` from its centre circle's nearest or (on the inside of one that crosses itself) furthest
+/// point, so a point is at least the least difference of those two distances from `minor` off the
+/// surface: the ray is clear that far on, and is read again from there. `false` where it comes
+/// within `accept` and rounding, or past [`MAX_TORUS_STEPS`].
+fn segment_clears_torus(
+    frame: &Frame,
+    [major, minor]: [f64; 2],
+    o: Vec3,
+    d: Vec3,
+    accept: f64,
+    reach: f64,
+) -> bool {
+    let centre = v3(frame.origin);
+    let Some(axis) = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized() else {
+        return false;
+    };
+    let (major, minor) = (major.abs(), minor.abs());
+    let pad = accept.abs() + (centre.len() + o.len() + major + minor + reach) * 1e-8;
+    if !pad.is_finite() {
+        return false;
+    }
+    let mut along = 0.0;
+    for _ in 0..MAX_TORUS_STEPS {
+        let from = o + d * along - centre;
+        let up = from.dot(axis);
+        let out = (from - axis * up).len();
+        let gap = [out - major, out + major]
+            .map(|w| ((w * w + up * up).sqrt() - minor).abs())
+            .into_iter()
+            .fold(f64::INFINITY, f64::min)
+            - pad;
+        if !(gap > 0.0) {
+            return false;
+        }
+        along += gap;
+        if along >= reach {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `p` lies outside the box `lo`..`hi` grown by `accept`, 1e-8 of the box's size and 1e-12
@@ -2875,6 +3136,117 @@ mod tests {
             q.ray_known_in_segment(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 0.5),
             (Vec::new(), None)
         );
+    }
+
+    /// One face alone, on the whole of `surface` (named, or its parameters only).
+    fn one_face(surface: Surface, named: bool, deviation: f64) -> Query {
+        Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                deviation: Some(deviation),
+                parameters: Some(surface.clone()),
+                surface: named.then_some(surface),
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        })
+    }
+
+    /// #38592: an arch over x = 0 to 20, 10 wide in y: the parabola on (0, 0), (10, 20), (20, 0) in
+    /// x and z, 10 high in the middle, cut in two spans there (its control points are then at the
+    /// middles of the two legs). Its control points' box runs to z = 10 and holds the space under
+    /// it, and one round the parabola's own three to z = 20 the space above it too. A segment there
+    /// is clear of the arch, and is proved so on its patches; one that meets it is not. The same
+    /// arch with a middle weight of 1/2 is (2 · 1/2 · 20 / 4) / (3 / 4) = 20/3 high.
+    #[test]
+    fn a_segment_under_or_over_a_curved_face_is_clear_of_it() {
+        let row = |x: f64, z: f64| vec![[x, 0., z], [x, 10., z]];
+        let spans = Surface::Spline {
+            u_knots: vec![0., 0., 0., 0.5, 1., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![row(0., 0.), row(5., 10.), row(15., 10.), row(20., 0.)],
+        };
+        let weighted =
+            |x: f64, z: f64, w: f64| vec![[x * w, 0., z * w, w], [x * w, 10. * w, z * w, w]];
+        let arch = |w: f64| Surface::RationalSpline {
+            u_knots: vec![0., 0., 0., 1., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            homogeneous: vec![
+                weighted(0., 0., 1.),
+                weighted(10., 20., w),
+                weighted(20., 0., 1.),
+            ],
+        };
+        let clear = (Vec::new(), None);
+        let unknown = (Vec::new(), Some(0));
+        for (surface, top) in [(spans, 10.), (arch(1.), 10.), (arch(0.5), 20. / 3.)] {
+            for named in [true, false] {
+                let q = one_face(surface.clone(), named, 0.);
+                let up = |from: f64, reach: f64| {
+                    q.ray_known_in_segment(Vec3::new(10., 5., from), Vec3::Z, 1e-9, reach)
+                };
+                assert_eq!(up(2., 3.), clear, "{top} {named}");
+                assert_eq!(up(top - 0.5, 0.4), clear, "{top} {named}");
+                assert_eq!(up(top + 0.5, 4.), clear, "{top} {named}");
+                assert_eq!(up(2., top), unknown, "{top} {named}");
+                // along the arch's own ruling, on it
+                let on = Vec3::new(10., 1., top);
+                let ruling = q.ray_known_in_segment(on, Vec3::Y, 1e-9, 4.);
+                assert_eq!(ruling, unknown, "{top} {named}");
+                // the general query says nothing past the box
+                let general = q.ray_known(Vec3::new(10., 5., 2.), Vec3::Z, 1e-9, 3.);
+                assert_eq!(general, unknown, "{top} {named}");
+            }
+            // The definition may lie 1 off its net: 2 below it is clear, 0.5 below is not.
+            let q = one_face(surface, false, 1.);
+            let up =
+                |from: f64| q.ray_known_in_segment(Vec3::new(10., 5., from), Vec3::Z, 1e-9, 0.1);
+            assert_eq!(up(top - 2.), clear, "{top}");
+            assert_eq!(up(top - 0.5), unknown, "{top}");
+        }
+    }
+
+    /// #38602: a flat wall beside a bend's torus round, in the sphere round the whole torus. The
+    /// torus of radii 28 and 5 about z: over its ring at height 10 it is 5 below, and its hole is
+    /// open. One of radii 1 and 3 crosses itself: from its centre its inner sheet is 3 - 1 = 2 away
+    /// across the axis and √(3² - 1²) = 2.83 along it.
+    #[test]
+    fn a_segment_beside_or_through_a_torus_is_clear_of_it() {
+        let torus = |major_radius: f64, minor_radius: f64| {
+            let surface = Surface::Torus {
+                frame: Frame {
+                    origin: [0., 0., 0.],
+                    x_axis: [1., 0., 0.],
+                    y_axis: [0., 1., 0.],
+                },
+                major_radius,
+                minor_radius,
+                tube_start: 0.,
+            };
+            one_face(surface, true, 0.)
+        };
+        let untested = |q: &Query, from: Vec3, d: Vec3, reach: f64| {
+            let (hits, untested) = q.ray_known_in_segment(from, d, 1e-9, reach);
+            assert_eq!(hits, Vec::new());
+            untested.is_some()
+        };
+        let ring = torus(28., 5.);
+        let over = Vec3::new(28., 0., 10.);
+        assert!(!untested(&ring, over, Vec3::X, 3.));
+        assert!(!untested(&ring, over, -Vec3::Z, 4.9));
+        assert!(untested(&ring, over, -Vec3::Z, 5.1));
+        assert!(!untested(&ring, Vec3::new(0., 0., -10.), Vec3::Z, 20.));
+        // inside the tube, up to its wall and past it
+        let inside = Vec3::new(28., 0., 0.);
+        assert!(!untested(&ring, inside, Vec3::Z, 4.9));
+        assert!(untested(&ring, inside, Vec3::Z, 5.1));
+        let crossed = torus(1., 3.);
+        let centre = Vec3::new(0., 0., 0.);
+        for (d, wall) in [(Vec3::X, 2.), (Vec3::Z, 8.0_f64.sqrt())] {
+            assert!(!untested(&crossed, centre, d, wall - 0.05), "{d:?}");
+            assert!(untested(&crossed, centre, d, wall + 0.05), "{d:?}");
+        }
     }
 
     #[test]

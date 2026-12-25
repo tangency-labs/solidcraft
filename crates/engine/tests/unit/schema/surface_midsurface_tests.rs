@@ -1015,6 +1015,139 @@ fn a_thickened_spline_loft_gives_its_mid_sheet() {
     assert!(warning.contains("freeform wall"), "{warning}");
 }
 
+/// A solid ring round z (tube radius 5 about a circle of radius 28) with a wall 54 x 2 x 40 across
+/// its opening, from z = -10 to 30, and with `hole` a 10 mm hole through the wall at z = 20.
+fn wall_in_a_ring(hole: bool) -> Session {
+    let mut commands = vec![
+        ("sketch.create", json!({"plane": "XZ", "offset": 0, "name": "Tube"})),
+        ("sketch.circle.center", json!({"center": [28, 0], "radius": 5})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "Tube", "axis": "Z", "body_name": "Part"})),
+        ("solid.box", json!({"corner": [-27, -1, -10], "length": 54, "width": 2, "height": 40, "operation": "join", "targets": ["Part"]})),
+    ];
+    if hole {
+        commands.push(("solid.hole", json!({"position": [0, -1, 20], "diameter": 10, "body": "Part", "direction": [0, 1, 0]})));
+    }
+    design(&commands)
+}
+
+/// The analysis' one flat pair of `body` is sure, with nothing filled over and no note.
+fn assert_sure_flat_wall(s: &mut Session, body: &str) {
+    let (pairs, a) = analysed(s, body, json!({}));
+    let flat: Vec<&Value> = pairs.iter().filter(|p| p.get("wall").and_then(Value::as_str) == Some("flat")).collect();
+    let [wall] = flat.as_slice() else { panic!("{a}") };
+    assert_eq!(wall.get("confidence").and_then(Value::as_str), Some("high"), "{wall}");
+    assert_eq!(num(wall, "filled_over"), 0.0, "{wall}");
+    assert_eq!(wall.get("notes").and_then(Value::as_array).map(Vec::len), Some(0), "{wall}");
+}
+
+/// #38592: a wall inside a ring lies in the box round the whole ring, 23 mm and more from its tube.
+/// The wall is sure with the default limits, and its hole is cut out of its sheet: 25 pi mm² less
+/// than without it. It was left for a decision, and built with the hole filled over.
+#[test]
+fn a_hole_in_a_wall_inside_a_ring_is_cut_out_of_its_sheet() {
+    let mut whole = wall_in_a_ring(false);
+    assert_sure_flat_wall(&mut whole, "Part");
+    let (without, _) = midsurface_area(&mut whole, "Part", json!({}));
+    let mut drilled = wall_in_a_ring(true);
+    assert_sure_flat_wall(&mut drilled, "Part");
+    let (with, warning) = midsurface_area(&mut drilled, "Part", json!({}));
+    assert!((without - with - 25.0 * std::f64::consts::PI).abs() < 1e-4, "{without} less {with}");
+    assert!(!warning.contains("filled over") && !warning.contains("could not be tested"), "{warning}");
+}
+
+/// `midsurface-hole-inside-a-ring-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: the
+/// drilled wall in a ring above, with `include_review_pairs`, its hole filled over, 2100.9169 mm².
+/// The pending result version rebuilds it on open; the rebuild says the midsurface came out
+/// differently and keeps it, and Undo shows it rebuilt with its hole, 25 pi mm² less.
+#[test]
+fn a_filled_over_hole_saved_by_0_72_0_says_its_midsurface_came_out_differently() {
+    let saved = 2_100.916_911_054_763;
+    let mut opened = open_saved("midsurface-hole-inside-a-ring-0.72.0.sc");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - saved).abs() < 1e-6, "shown as 0.72.0 saved it at first: {area}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - (saved - 25.0 * std::f64::consts::PI)).abs() < 1e-4, "rebuilt: {area}");
+    assert!(!warning.contains("filled over"), "{warning}");
+}
+
+/// The part of #38592: a plate 3 mm thick between a lofted surface and its offset, 240 x 160, and a
+/// wall 2 mm thick (x = 179 to 181) under it down to the surface's offset by 28. A 10 mm hole goes
+/// through the wall 5 mm and more from the plate's three freeform faces, whose boxes hold it. The
+/// wall's sheet is sure, and 25 pi mm² smaller with the hole than without.
+#[test]
+fn a_hole_through_a_wall_under_a_lofted_plate_is_cut_out_of_its_sheet() {
+    // The height the sketch plane gives each section's points (its y runs down), at x = -40, 20, ... 440.
+    let sections: [[f64; 9]; 6] = [
+        [-113.9424, -119.9767, -123.3731, -122.7795, -116.8434, -104.2127, -83.5349, -53.4579, -12.6293],
+        [-104.1827, -110.7909, -114.9603, -115.4408, -110.9820, -100.3339, -82.2460, -55.4683, -18.7504],
+        [-96.3492, -103.5297, -108.4706, -110.0236, -107.0406, -98.3735, -82.8740, -59.3940, -26.7852],
+        [-90.4376, -98.1900, -103.9018, -106.5269, -105.0192, -98.3327, -85.4210, -65.2383, -36.7382],
+        [-86.4434, -94.7683, -101.2517, -104.9496, -104.9179, -100.2125, -89.8894, -73.0045, -48.6138],
+        [-84.3622, -93.2614, -100.5182, -105.2905, -106.7365, -104.0140, -96.2812, -82.6960, -62.4164],
+    ];
+    let mut commands = Vec::new();
+    for (i, (z, y)) in sections.iter().zip([-60, 20, 100, 180, 260, 340]).enumerate() {
+        let points: Vec<Value> = z.iter().zip(0..).map(|(z, k)| json!([-40 + 60 * k, z])).collect();
+        commands.push(("sketch.create", json!({"plane": "XZ", "offset": y, "name": format!("Section {i}")})));
+        commands.push(("sketch.spline.fit_point", json!({"points": points})));
+        commands.push(("sketch.finish", json!({})));
+    }
+    let loft: Vec<Value> = (0..sections.len()).map(|i| json!({"sketch": format!("Section {i}"), "curves": ["s1"]})).collect();
+    commands.push(("surface.loft", json!({"sections": loft, "name": "Skin Surface", "body_name": "Skin"})));
+    let on_skin = json!([200, 100, 107.0406]);
+    for (distance, name) in [(-3, "T3"), (-28, "T28")] {
+        commands.push(("surface.offset", json!({"faces": [on_skin], "body": "Skin", "distance": distance, "body_name": name})));
+    }
+    // A block from `low` to `high` cut by a sheet, the piece at `keep` kept.
+    let block = |name: &str, low: [f64; 2], high: [f64; 2]| {
+        let sketch = format!("{name} S");
+        vec![
+            ("sketch.create", json!({"plane": "XY", "offset": 0, "name": sketch})),
+            ("sketch.rectangle.two_point", json!({"p0": low, "p1": high})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": sketch, "distance": 200, "operation": "new", "body_name": name})),
+        ]
+    };
+    let cut = |name: &str, tool: &str, at: Value, keep: Value| {
+        let rest = format!("{name}{tool}");
+        vec![
+            (
+                "solid.split_body",
+                json!({"body": name, "tool": {"body": tool, "point": at}, "tool_sheet": "body", "keep_name_at": keep, "body_names": [rest]}),
+            ),
+            ("solid.remove", json!({"bodies": [rest]})),
+        ]
+    };
+    let on_t3 = json!([199.71974, 99.88876, 104.05583]);
+    let on_t28 = json!([197.38425, 98.9618, 79.18242]);
+    let in_wall = json!([180, 100, 94.6]);
+    commands.extend(block("Plate", [60.0, 20.0], [300.0, 180.0]));
+    commands.extend(cut("Plate", "Skin", on_skin, in_wall.clone()));
+    commands.extend(cut("Plate", "T28", on_t28, in_wall));
+    for (name, low, high, keep) in
+        [("K1", [50.0, 10.0], [179.0, 190.0], json!([114.5, 100, 91.8])), ("K2", [181.0, 10.0], [310.0, 190.0], json!([245.5, 100, 82.8]))]
+    {
+        commands.extend(block(name, low, high));
+        commands.extend(cut(name, "T3", on_t3.clone(), keep));
+        commands.push(("solid.combine", json!({"target": "Plate", "tools": [name], "operation": "cut"})));
+    }
+    commands.push(("solid.remove", json!({"bodies": ["Skin", "T3", "T28"]})));
+    let mut s = design(&commands);
+    assert_sure_flat_wall(&mut s, "Plate");
+    let (without, _) = midsurface_area(&mut s, "Plate", json!({}));
+    s.execute("solid.remove", &json!({"bodies": ["Mid"]})).unwrap_or_else(|e| panic!("{e}"));
+    let hole = json!({"position": [181, 100, 94.5], "diameter": 10, "body": "Plate", "direction": [-1, 0, 0]});
+    s.execute("solid.hole", &hole).unwrap_or_else(|e| panic!("{e}"));
+    assert_sure_flat_wall(&mut s, "Plate");
+    let (with, warning) = midsurface_area(&mut s, "Plate", json!({}));
+    assert!((without - with - 25.0 * std::f64::consts::PI).abs() < 1e-4, "{without} less {with}");
+    assert!(!warning.contains("filled over"), "{warning}");
+}
+
 /// The loft of one spline to the same spline 20 higher is an extruded spline wall: developable,
 /// its Gauss curvature 0, so the sheet halfway has exactly the mean of the two faces' areas.
 #[test]
