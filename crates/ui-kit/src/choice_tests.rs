@@ -595,3 +595,34 @@ fn proportional_segments_that_do_not_fit_become_a_dropdown() {
         });
     }
 }
+
+/// #9083: a keyboard choice in that dropdown closes it and gives the focus back to its field.
+#[test]
+fn a_keyboard_choice_closes_the_dropdown_in_place_of_segments() {
+    let ctx = crate::test_support::context();
+    let mut selected = 0;
+    let mut picks = 0;
+    let mut step = |events: Vec<egui::Event>| {
+        frame(&ctx, events, |ui| {
+            let bounds = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(120.0, 120.0));
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            let config = Segments { proportional: true, targets: &["test:one", "test:two", "test:both"], ..Default::default() };
+            picks += usize::from(segmented(&mut row, &mut selected, &["One Side", "Two Sides", "Symmetric"], config));
+        });
+        (selected, picks, registry::rect_of("test:two").is_some(), ctx.memory(|m| m.focused()))
+    };
+    step(vec![]);
+    let (.., open, trigger) = step(key(egui::Key::Tab));
+    assert!(!open && trigger.is_some(), "Tab reaches the field");
+    step(key(egui::Key::Enter));
+    let (.., open, _) = step(vec![]);
+    assert!(open, "Enter opens the list");
+    for _ in 0..2 {
+        step(key(egui::Key::Tab));
+    }
+    step(key(egui::Key::Enter));
+    for _ in 0..30 {
+        step(vec![]);
+    }
+    assert_eq!(step(vec![]), (1, 1, false, trigger), "the choice is made once, the list closed, the field focused");
+}
