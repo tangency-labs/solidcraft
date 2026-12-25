@@ -983,7 +983,11 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let r = self.row(row)?;
         // A model parameter's unit is the dimension's: shown, not chosen.
         // A driven dimension's expression is measured, not edited (#14426).
-        ((col == UNIT && r.source != "user") || (col == EXPRESSION && r.read_only)).then_some(ui_kit::CellKind::ReadOnly)
+        if (col == UNIT && r.source != "user") || (col == EXPRESSION && r.read_only) {
+            return Some(ui_kit::CellKind::ReadOnly);
+        }
+        // A text parameter's expression is words, which stay as typed.
+        (col == EXPRESSION && is_text_param(r)).then_some(ui_kit::CellKind::Text)
     }
 
     fn message(&self, row: usize, col: usize) -> Option<(std::borrow::Cow<'_, str>, bool)> {
@@ -1103,7 +1107,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                     (Some(Ok(value)), _) => (value.clone(), false),
                     (None, None) => (show_value(&r), false),
                 };
-                let response = ui_kit::wide_cell_editor(ui, id, text, "Expression", error, self.right, (&shown, error));
+                let response = ui_kit::wide_cell_editor(ui, id, text, "Expression", error, self.right, (&shown, error), is_text_param(&r));
                 let taken = complete(ui, &response, text);
                 // Held edits (#9279) preview nothing: the preview is a rebuild too.
                 if self.app.preferences.parameters_apply_live && response.has_focus() {
@@ -1975,7 +1979,8 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                         Err(e) => (e, true),
                     };
                     if col == EXPRESSION {
-                        let response = ui_kit::wide_cell_editor(ui, expr_id, &mut d.new_expr, "Expression", invalid, right, (&value, invalid));
+                        let words = unit.eq_ignore_ascii_case("text");
+                        let response = ui_kit::wide_cell_editor(ui, expr_id, &mut d.new_expr, "Expression", invalid, right, (&value, invalid), words);
                         crate::scenario::publish_handle("param:new:expression", response.rect.center());
                         let completed = complete(ui, &response, &mut d.new_expr);
                         submit = !completed && enter_for(ui, focused_id.is_some());

@@ -12,6 +12,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::split_curve::{self, ArcPiece, JoinedArcs};
+use solidcraft_display_units::typed;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
@@ -1350,7 +1351,7 @@ fn resolve_uncached(
                         // Along a direction: the face cut by the plane through the point that
                         // holds the face's normal there and the direction.
                         other => {
-                            let v: Vec<f64> = other.split([',', ' ']).filter_map(|x| x.trim().parse().ok()).collect();
+                            let v: Vec<f64> = other.split([',', ' ']).filter_map(|x| typed(x.trim()).parse().ok()).collect();
                             let [x, y, z] = v[..] else { return Err(DocError::Invalid(format!("iso direction `{dir}`"))) };
                             crate::kernel::face_section_along(&target.body, face, q, Vec3::new(x, y, z))?
                         }

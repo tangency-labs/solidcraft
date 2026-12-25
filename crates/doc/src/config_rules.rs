@@ -4,6 +4,7 @@ use super::Column;
 use crate::{DocError, Document, Result, expr};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use solidcraft_display_units::typed;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Most configuration rules a design keeps. A rule drives one feature's suppression, so an
@@ -432,10 +433,11 @@ impl ConfigRule {
         let units: BTreeMap<&str, &str> =
             features.iter().map(|p| (p.as_str(), own.as_str())).chain(kept.iter().map(|p| (p.as_str(), unit))).collect();
         fn annotate(parameter: &str, expression: &mut String, unit_of: &BTreeMap<&str, &str>) {
+            let number = typed(expression.trim());
             if let Some(unit) = unit_of.get(parameter)
-                && expression.trim().parse::<f64>().is_ok()
+                && number.parse::<f64>().is_ok()
             {
-                *expression = format!("{} {unit}", expression.trim());
+                *expression = format!("{number} {unit}");
             }
         }
         fn walk(condition: &mut RuleCondition, unit_of: &BTreeMap<&str, &str>) {

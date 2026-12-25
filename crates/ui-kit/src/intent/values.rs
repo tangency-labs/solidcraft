@@ -4,6 +4,7 @@ use super::text::{reason, resolve};
 use super::{Presenter, widget_id};
 use crate::BackingTooltipExt as _;
 use egui::{Response, Ui, accesskit::Role};
+use solidcraft_display_units::typed;
 
 fn value_row<R>(ui: &mut Ui, id: egui::Id, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     crate::row(ui, title, |ui| ui.scope_builder(egui::UiBuilder::new().scope_id(id.with("value")), add).inner)
@@ -39,7 +40,7 @@ pub(super) fn parse(ctx: &egui::Context, v: &ValueNode, text: &str) -> Option<Va
     match &v.ty {
         ValueType::Number { min, max, .. } => real().filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m)).map(ValueData::Number),
         ValueType::Integer { min, max } => {
-            let digits: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+            let digits: String = typed(text).chars().filter(|c| !c.is_whitespace()).collect();
             digits.parse().ok().filter(|x| min.is_none_or(|m| *x >= m) && max.is_none_or(|m| *x <= m)).map(ValueData::Integer)
         }
         ValueType::Length => match crate::fields::expressions(ctx) {

@@ -145,13 +145,18 @@ pub fn shown(text: &str) -> Cow<'_, str> {
 fn rewritten(text: &str, with: impl Fn(&[char], usize, char) -> char) -> Cow<'_, str> {
     let cs: Vec<char> = text.chars().collect();
     let mut closes: Option<&[char]> = None;
+    let mut doubled = false;
     let out = cs
         .iter()
         .enumerate()
         .map(|(i, &c)| match closes {
             Some(marks) => {
-                if marks.contains(&c) {
-                    closes = None;
+                if doubled {
+                    doubled = false;
+                } else if marks.contains(&c) {
+                    // A straight mark written twice is that mark inside the text (`'it''s'`).
+                    doubled = matches!(c, '\'' | '"') && cs.get(i + 1) == Some(&c);
+                    closes = closes.filter(|_| doubled);
                 }
                 c
             }
@@ -303,6 +308,8 @@ mod tests {
             // Text in quotes stays as typed.
             ("'a–b' + '−5'", "'a–b' + '−5'"),
             ("'STRIP−' + (−k)", "'STRIP−' + (-k)"),
+            ("'it''s −5' + −k", "'it''s −5' + -k"),
+            ("'' + −k", "'' + -k"),
             ("'−", "'−"),
             ("5' − 3\"", "5' - 3\""),
             ("", ""),

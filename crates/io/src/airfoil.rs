@@ -15,6 +15,7 @@
 //! The points come back in Selig order, so the sketch gets one loop whatever the file's layout.
 
 use cad_values::Vec2;
+use solidcraft_display_units::typed;
 use solidcraft_geom::prelude::*;
 
 use crate::{IoError, Result};
@@ -236,9 +237,10 @@ fn normalized_points(pairs: &[(usize, Vec2)]) -> Result<Vec<Vec2>> {
 /// A strictly written number: digits with an optional sign, point and exponent, nothing else, so
 /// a placeholder such as `......` or `(0.5)` is never read as a value.
 fn number(token: &str, line: usize) -> Result<f64> {
-    let digits = token.chars().filter(char::is_ascii_digit).count();
-    let shape = token.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E'));
-    let value = if digits > 0 && shape { token.parse::<f64>().ok().filter(|v| v.is_finite()) } else { None };
+    let read = typed(token);
+    let digits = read.chars().filter(char::is_ascii_digit).count();
+    let shape = read.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E'));
+    let value = if digits > 0 && shape { read.parse::<f64>().ok().filter(|v| v.is_finite()) } else { None };
     value.ok_or_else(|| IoError::Invalid(format!("line {line}: not a number: `{token}`")))
 }
 

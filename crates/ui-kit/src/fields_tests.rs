@@ -124,7 +124,7 @@ fn wide_cell_editor_has_one_inside_ring_around_the_editor_and_note() {
             last = raw_frame(&ctx, egui::RawInput::default(), |ui| {
                 scope(ui, |ui| {
                     ui.set_width(100.0);
-                    wide_cell_editor(ui, id, &mut value, "", invalid, 460.0, ("Live value", false));
+                    wide_cell_editor(ui, id, &mut value, "", invalid, 460.0, ("Live value", false), false);
                 });
             });
         }
