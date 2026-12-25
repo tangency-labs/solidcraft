@@ -3914,3 +3914,29 @@ fn a_barrels_side_gives_no_construction_axis_or_centre_as_before_it_was_a_torus(
     assert!(centre.is_err(), "{centre:?}");
     eprintln!("barrel side: axis {:?}; centre {:?}", axis.err().map(|e| e.to_string()), centre.err().map(|e| e.to_string()));
 }
+
+/// A pattern in the root whose source stands in a moved component, ending To Object on the
+/// plate's far edge: the copies are spaced from where the source is shown, as they are with the
+/// component left where it was made (#40322). Plate 80 x 40 x 10 with a boss at (15, 20); the
+/// three copies lie 15, 47.5 and 80 along the plate, so the boss count and place are those.
+#[test]
+fn a_to_object_pattern_measures_a_moved_source_where_it_is_shown() {
+    for shift in [0.0, 100.0] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "P", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [15, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "C"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "P:1", "translate": [shift, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let v0 = body_volume(&s, "Plate");
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["C"], "dir1": [1, 0, 0], "count1": 3, "name": "Pat", "reference1": {"edge": [80.0 + shift, 20, 10]}}),
+        );
+        // The last copy ends at x = 80 along the plate: half of its boss stands over the edge.
+        let (_, max) = world_bbox(&s, "Plate");
+        assert!((max.x - (82.0 + shift)).abs() < 1e-2, "shift {shift}: {max:?}");
+        assert!(body_volume(&s, "Plate") > v0, "shift {shift}");
+    }
+}

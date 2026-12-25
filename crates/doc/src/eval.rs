@@ -28825,6 +28825,14 @@ fn pattern_seed_center(
                 Some(carry) => seed.image_bounds(|p| crate::apply_point(&carry, p)),
                 None => seed,
             };
+            // A source in a component placed elsewhere is measured in its own frame: bring it to
+            // the pattern's, where the end it is spaced to was picked (#40322). One placed by
+            // references is found in the pattern's frame already (#34880).
+            let at = if hole_references(src).is_empty() { kept_in(doc, st, component, src) } else { None };
+            let seed = match at {
+                Some(at) => seed.image_bounds(|p| crate::apply_point(&at, p)),
+                None => seed,
+            };
             bounds = bounds.union(&seed);
         }
     }
