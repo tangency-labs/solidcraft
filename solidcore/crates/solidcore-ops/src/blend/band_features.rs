@@ -14,6 +14,9 @@
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
 //! reaches. The round is made as before; a probe that changed side means the island was lost.
 //!
+//! An island on a face the round's faces run on into smoothly, as far as its band reaches, is
+//! watched too: the round rolls on over that face ([`islands_rolled_onto`], solidcraft#38739).
+//!
 //! A round of concave edges watches a solid boss by more probes round its far face's own rim, on
 //! it and a little inside, since it can cover the middle of a short boss and not its far side
 //! (solidcraft#36825). Such a round only adds material, so where one of those reads outside
@@ -24,7 +27,9 @@
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
 //! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band};
+use solidcore::blend::band_islands::{
+    chord_radius, holds_more, islands_in_band, islands_rolled_onto, may_roll_onto_islands,
+};
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::query::api_queries::face_get_boundary_loops;
@@ -42,6 +47,19 @@ pub enum BandFeatureKind {
     Hole,
     /// A boss or rib: material standing on the face.
     Boss,
+}
+
+thread_local! {
+    /// What [`band_features_lost`] gives.
+    static LOST: std::cell::RefCell<Vec<[f64; 3]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where the holes and bosses stand (the middle of each one's rim) that the last round of this
+/// thread refused with [`Error::BandFeatureLost`] would have removed: all of them, where the
+/// error names one.
+#[must_use]
+pub fn band_features_lost() -> Vec<[f64; 3]> {
+    LOST.with(|l| l.borrow().clone())
 }
 
 /// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
@@ -81,7 +99,7 @@ pub(super) fn round_over(
                 faces
                     .iter()
                     .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
-            })
+            }) || may_roll_onto_islands(b, e).unwrap_or(false)
         })
     });
     if !inner {
@@ -121,7 +139,8 @@ pub(super) fn round_over(
         let concave = picked
             .iter()
             .all(|&(e, _)| is_concave_edge(k, b, e).unwrap_or(false));
-        let found = islands_in_band(k, b, &picked)?;
+        let mut found = islands_in_band(k, b, &picked)?;
+        found.extend(islands_rolled_onto(k, b, &picked, &found)?);
         Ok((!found.is_empty()).then_some((found, concave)))
     });
     let (islands, concave) = match islands {
@@ -203,11 +222,20 @@ pub(super) fn round_over(
         }
         Ok(lost)
     };
-    let refused = |kind, at: Point3| Error::BandFeatureLost {
-        kind,
-        at: [at.x, at.y, at.z],
-    };
     let gone = lost(&plain)?;
+    let refused = |kind, at: Point3| {
+        LOST.with(|l| {
+            l.replace(
+                gone.iter()
+                    .map(|&(_, at, _)| [at.x, at.y, at.z])
+                    .collect::<Vec<_>>(),
+            )
+        });
+        Error::BandFeatureLost {
+            kind,
+            at: [at.x, at.y, at.z],
+        }
+    };
     if let Some(&(kind, at, _)) = gone.iter().find(|&&(_, _, first)| first) {
         return Err(refused(kind, at));
     }

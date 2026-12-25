@@ -89,6 +89,10 @@ pub struct CarriedFace {
     /// plane (a round of the wall's top edge): how far from the edge's line the first such face
     /// starts, and how far behind the plane the furthest of them reaches.
     pub other_turns: Option<[f64; 2]>,
+    /// Whether the round's contact line on the other face, were it to run on flat, lies past where
+    /// `other_turns` starts by more than [`TURN_PAST`]: the round then rolls on over the face that turns back, and one built
+    /// with the other face carried on instead is cut off where that face ends.
+    pub past_turn: bool,
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -167,6 +171,22 @@ pub fn slab_outline(
     }
     let [low, high] = sides;
     Ok(Some(band(length, [start, end], -low, high)))
+}
+
+/// Whether any of `points` lies off the plane through `origin` along `along` and `across`, by more
+/// than a billionth of `reach` (at least 1e-6): a hole's or pin's place, told from one on the
+/// carried face.
+#[must_use]
+pub fn any_off_plane(
+    points: &[Point3],
+    origin: Point3,
+    along: Vec3,
+    across: Vec3,
+    reach: f64,
+) -> bool {
+    let normal = along.cross(across);
+    let tol = (reach * 1e-9).max(1e-6);
+    points.iter().any(|&p| (p - origin).dot(normal).abs() > tol)
 }
 
 /// The outline of the region past the edge's line on the other face's side of it, for a
@@ -381,7 +401,29 @@ fn end_trace(
 
 /// How far from 1 the cosine between two faces' normals may be for one to run on smoothly into
 /// the other: half the kernel's angle tolerance (0.25 degrees).
-const SMOOTH: f64 = 1e-5;
+pub(crate) const SMOOTH: f64 = 1e-5;
+
+/// How far past the start of a round, as a share of its distance from the edge, a contact line may
+/// lie and the blend still end there as good as smoothly: cut off a share `s` short of its contact
+/// line, a round of radius `r` stands `r s² / 2` proud of the face, 0.002 for a radius of 4.
+const TURN_PAST: f64 = 0.03;
+
+/// Whether a contact line `contact` from the edge lies past where `turns`
+/// ([`CarriedFace::other_turns`]) starts, by more than [`TURN_PAST`].
+fn past_turn(turns: Option<[f64; 2]>, contact: f64) -> bool {
+    turns.is_some_and(|[from, _]| from < contact * (1.0 - TURN_PAST))
+}
+
+/// [`CarriedFace::past_turn`] of a round `chord` wide from contact to contact, between the carried
+/// face and `other` ([`CarriedFace::other`]). The contact lines of a round lie equally far from the
+/// edge, `chord / (2 cos(a / 2))` for normals an angle `a` apart.
+#[must_use]
+pub fn chord_past_turn(turns: Option<[f64; 2]>, other: Option<[f64; 2]>, chord: f64) -> bool {
+    other.is_some_and(|[_, cos]| {
+        let apart = (2.0 * (1.0 + cos)).max(f64::MIN_POSITIVE).sqrt();
+        past_turn(turns, chord / apart)
+    })
+}
 
 /// Where the flat face `face` of the edge `e` runs on smoothly into faces that turn back behind
 /// its plane ([`CarriedFace::other_turns`]): `normal` is its outward unit normal, `off` the unit
@@ -552,6 +594,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
+            past_turn: past_turn(other_turns, radius * half_tan),
         });
     }
     Ok(out)

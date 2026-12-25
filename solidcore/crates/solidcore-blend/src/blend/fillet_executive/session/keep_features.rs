@@ -942,7 +942,10 @@ fn unwatched(
     let Some(&start) = faces_across(b, support, rim)?.first() else {
         return Ok(false);
     };
-    Ok(crate::blend::band_islands::island(b, support, start, rolled_on)?.is_none())
+    Ok(
+        crate::blend::band_islands::island(b, &BTreeSet::from([support]), start, rolled_on)?
+            .is_none(),
+    )
 }
 
 /// Not the fork's: a tube's faces that can cut a round over its foot, and the mouths of the holes

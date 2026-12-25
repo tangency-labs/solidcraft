@@ -9,7 +9,7 @@
 //! itself; this module holds the order of the steps and what each keeps. It computes no
 //! geometry of its own.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use cad_geom::Aabb3;
 use solidcore::blend::carried_face::BehindOther;
@@ -35,6 +35,11 @@ pub trait CarryOnOps {
     type Body;
     /// The application's error.
     type Error;
+    /// Whether `refused`, a blend's error, refuses it for a hole or pin the blend would remove.
+    fn loses_a_feature(&self, refused: &Self::Error) -> bool;
+    /// Whether the blend is of a kind that builds where it rolls on over a round
+    /// ([`CarriedFace::past_turn`]), so that any refusal there is of this part, not of all such.
+    fn builds_past_turn(&self) -> bool;
     /// The solids `regions` in `plane` sweep from `from` to `to` along its normal.
     ///
     /// # Errors
@@ -358,7 +363,15 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// loses the carried face, or whose blend adds material behind the other face
 /// ([`fills_behind_other`]), gives way to the next. After that last kind, the next face's blend is
 /// taken only where it has all of the blend that the one before it has in front of its other face,
-/// but for what stands over the open bores of that face ([`lacks_blend_of`]). `Ok(None)` where no face builds and none failed at a later step.
+/// but for what stands over the open bores of that face ([`lacks_blend_of`]). And where a face's
+/// blend would have rolled on over a round the other face runs into ([`CarriedFace::past_turn`])
+/// and is refused, the other face isn't tried: its blend would be cut off at that round's edge, a
+/// flat ledge between the two. A blend of a kind that never builds there
+/// ([`CarryOnOps::builds_past_turn`]) keeps that ledge, unless the refusal is for a hole or pin. Nor
+/// does a refusal end the search that is only for holes or pins it would remove
+/// ([`CarryOnOps::loses_a_feature`]) that stand on the carried face itself
+/// ([`CarriedFace::rolls_on_over`]): the other face's blend keeps those
+/// (solidcraft#38739). `Ok(None)` where no face builds and none failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -370,6 +383,7 @@ pub fn carry_on<O: CarryOnOps>(
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
     let filled = RefCell::new(None::<FilledBehind<O::Body>>);
+    let rolls_on = Cell::new(false);
     // `Err(None)`: the face does not apply.
     let carry = |c: &CarriedFace| -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
         let plane = Plane {
@@ -395,7 +409,14 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| None)?;
+        let rounded = blend(&carried).map_err(|refused| {
+            // a hole or pin on the carried face alone is in no way of the other face's round
+            let on_carried =
+                ops.loses_a_feature(&refused) && !c.rolls_on_over(&super::band_features_lost());
+            let stands = ops.builds_past_turn() || ops.loses_a_feature(&refused);
+            rolls_on.set(rolls_on.get() || c.past_turn && stands && !on_carried);
+            None
+        })?;
         let rolled_onto_other = ops
             .rolled_off_other_face(c, &carried, &rounded)
             .map_err(failed("checking the rolled face"))?;
@@ -529,6 +550,9 @@ pub fn carry_on<O: CarryOnOps>(
     };
     let mut first = None;
     for c in found {
+        if rolls_on.get() {
+            break;
+        }
         match carry(c) {
             Ok(b) => return Ok(Some(b)),
             Err(None) => {}
