@@ -35,10 +35,10 @@
 //!
 //! **How large.** Two walls that pass through each other cut a loop off the outline at that height,
 //! and the loop's width says how much of the part is wrong: four times its area over its
-//! length round, which of a narrow wedge is its height at the wide end. It is measured on the outline as sampled
-//! ([`loop_width`]): that they cross is proved, how far is not. Walls whose widest loop is wider
-//! than [`SLIVER_SHARE`] of the skin's size spoil the part, and the loft is refused. A narrower one
-//! is a sliver: the loft is made, and the sliver noted for the caller to say ([`take_loft_sliver`]).
+//! length round, which of a narrow wedge is its height at the wide end. It is measured on the
+//! outline as sampled ([`loop_width`]): that they cross is proved, how far is not. Walls whose
+//! widest loop is wider than [`SLIVER_SHARE`] of the skin's size spoil the part, and the loft is
+//! refused. A narrower one is a sliver: the loft is made, and the sliver noted for the caller to say ([`take_loft_sliver`]).
 
 use crate::error::Result;
 use crate::geom::extent2d::Extent2d;

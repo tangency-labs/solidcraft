@@ -207,7 +207,8 @@ fn a_loft_whose_walls_cross_slightly_is_made_and_says_so() {
             run(&mut s, command, curve.clone());
             run(&mut s, "sketch.finish", json!({}));
         }
-        let made = run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "operation": "new"}));
+        let made =
+            run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "operation": "new"}));
         (s, made)
     };
     let (s, made) = loft("sketch.circle.center", json!({"center": [3.5, 0], "radius": 12}));
