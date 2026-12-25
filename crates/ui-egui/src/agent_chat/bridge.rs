@@ -648,7 +648,7 @@ pub(crate) fn send_now(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend
     let shared_owner = shared_owner_tab(app, &tabs);
     let tab = resolve(&tabs, q.document.as_ref())?;
     own_chat(&tabs, tab, shared_owner, "assistant.send_now")?;
-    let state = with_chat(app, tab, shared, |chat, _| {
+    let state = with_chat(app, tab, shared, |chat, _| -> Result<State, String> {
         if chat.pending.is_empty() {
             return Err("assistant.send_now: no queued messages are waiting in that Assistant".into());
         }
