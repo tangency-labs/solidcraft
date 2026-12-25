@@ -1343,12 +1343,31 @@ fn strip_runs_back(strip: &Body, body: &Body) -> Result<bool> {
     if matches!(crate::face_surface(body, 0), Some(Cylinder { .. } | Cone { .. } | Sphere { .. })) {
         return Ok(false);
     }
-    for f in 0..strip.face_count() {
-        if crosses_the_face(&crate::surfaces::taken(strip, strip.record(), &[(f, false)])?, body)? {
-            return Ok(true);
+    any_strip_face_crosses((0..strip.face_count()).map(|f| crosses_the_face(&crate::surfaces::taken(strip, strip.record(), &[(f, false)])?, body)))
+}
+
+/// What the `reads` of a strip's faces say together, whatever their order: work that was stopped
+/// ([`was_stopped`]) ends there; else a crossing in any face is one, whatever became of the
+/// others; else the failure of a face that could not be read, a call out of its allowance
+/// ([`KernelError::Stopped`]) before the kernel failing inside ([`KernelError::Internal`]), and
+/// that before a refusal. The same rule as #39760's `crossing_in_any`, which replaces this once
+/// both are in.
+fn any_strip_face_crosses(reads: impl IntoIterator<Item = Result<bool>>) -> Result<bool> {
+    let mut unread = Vec::new();
+    for read in reads {
+        match read {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) if was_stopped(&e) => return Err(e),
+            Err(e) => unread.push(e),
         }
     }
-    Ok(false)
+    let first = unread.into_iter().min_by_key(|e| match e {
+        KernelError::Stopped(_) => 0,
+        KernelError::Internal(_) => 1,
+        _ => 2,
+    });
+    first.map_or(Ok(false), Err)
 }
 
 /// Points along each meeting curve [`crosses_the_face`] reads, besides its ends.
@@ -3871,6 +3890,36 @@ mod tests {
             assert_eq!(out.face_count(), 1, "{mode:?}");
             assert!(notes.is_empty(), "{mode:?}: {notes:?}");
         }
+    }
+
+    /// A flat strip's faces are read one by one: a crossing in one is refused though a face before
+    /// it could not be read (the check stopped there, and the strip was built with a note), and
+    /// with none, the gravest failure is told in either order. A cancel ends the work with no
+    /// further face read.
+    #[test]
+    fn a_strip_that_runs_back_is_found_past_a_face_that_cannot_be_read() {
+        let refused = || Err(KernelError::Failed("split: refused".into()));
+        let internal = || Err(KernelError::Internal("panic".into()));
+        let spent = || Err(KernelError::Stopped("split: out of fuel".into()));
+        for (one, other, together) in [
+            (refused(), Ok(true), Ok(true)),
+            (internal(), Ok(true), Ok(true)),
+            (spent(), Ok(true), Ok(true)),
+            (Ok(false), refused(), refused()),
+            (refused(), internal(), internal()),
+            (refused(), spent(), spent()),
+            (internal(), spent(), spent()),
+            (Ok(false), Ok(false), Ok(false)),
+        ] {
+            assert_eq!(any_strip_face_crosses([one.clone(), other.clone()]), together, "{one:?}, {other:?}");
+            assert_eq!(any_strip_face_crosses([other.clone(), one.clone()]), together, "{other:?}, {one:?}");
+        }
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let mut read = 0;
+        let faces = [refused(), Ok(true)].into_iter().inspect(|_| read += 1);
+        assert_eq!(stop.within(|| any_strip_face_crosses(faces)), refused());
+        assert_eq!(read, 1);
     }
 
     /// Curved sheets whose extensions run away from their faces, a guard on the self-crossing
