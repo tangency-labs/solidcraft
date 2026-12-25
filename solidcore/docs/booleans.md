@@ -584,7 +584,11 @@ rim's edge within the tolerance of its end splits nothing there and takes the ve
 the one made nearer to it stays. With three definitions or more, the first one takes
 over the vertices that stay, and each still counts as what it was, the operand's own or made by the
 imprint (`own_final_vertices`). The two operands' vertices become one vertex of the
-result, so it ends on the seam whichever definition came first. A shell opened at the end of a loft
+result, so it ends on the seam whichever definition came first. The other operand's vertex counts only
+where it lies on the seam of a closed surface (`ends_edge_on_seam`, `topology/vertex.rs`): until a face
+is split, it has every curve drawn into it from a corner twice, as it has a seam, and at a corner of a
+bar no vertex has to stay. The one farther from the edges that end there could, with a tolerance that
+reached the next vertex. A shell opened at the end of a loft
 needs this: the cavity's closed rim is a curve whose own ends lie beside the wall's seam by up to
 the rim's tolerance, and its vertex is on the seam.
 
