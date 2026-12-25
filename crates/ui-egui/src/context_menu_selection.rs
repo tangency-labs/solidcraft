@@ -179,6 +179,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
             }
         }
         "ui.tangentChain" => tangent_chain(app),
+        "ui.reviewSelection" => crate::review_pins::mark_selection(app, serde_json::from_value(p["primary"].clone()).ok()),
         "ui.clear" => drop(app.run("select.clear", json!({}))),
         // One command for the whole selection: all fixed unless all already are.
         "ui.fix" => drop(app.run("sketch.constraint.fix", json!({ "entities": strs(p, "entities") }))),
