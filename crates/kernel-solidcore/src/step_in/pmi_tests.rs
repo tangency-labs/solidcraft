@@ -382,6 +382,12 @@ fn a_tolerance_with_a_condition_solidcraft_cannot_keep_is_listed_and_not_read_wi
             &format!("{two}free state on datum A, a modifier with a value on datum A"),
         ),
         ("#230=DATUM_SYSTEM('','',#17,.F.,(#229));", "#230=DATUM_SYSTEM('','',#17,.F.,());".into(), "F2", "a datum system with no datums"),
+        (
+            "#230=DATUM_SYSTEM('','',#17,.F.,(#229));",
+            "#230=DATUM_SYSTEM('','',#17,.F.,(#229,#229,#229,#229));".into(),
+            "F2",
+            &format!("{one}more than 3 datums"),
+        ),
         ("(#230));", "(#230,#245));".into(), "F2", "it does not name one datum system"),
     ];
     for (line, by, name, why) in cases {
@@ -391,6 +397,10 @@ fn a_tolerance_with_a_condition_solidcraft_cannot_keep_is_listed_and_not_read_wi
         let [listed] = read.not_read.as_slice() else { panic!("one line for `{by}`: {:?}", read.not_read) };
         assert!(listed.starts_with(&format!("tolerance `{name}` (#")) && listed.ends_with(&format!("): {why}")), "{by}: {listed}");
     }
+    // Three datums are the most a frame names. Many tolerances can share one system, so a longer one
+    // is not looked through (Codex on #38945).
+    let three = edited(&[("#230=DATUM_SYSTEM('','',#17,.F.,(#229));", "#230=DATUM_SYSTEM('','',#17,.F.,(#229,#229,#229));")]);
+    assert_eq!((three.not_read.len(), three.pmi.tolerances[1].datums.len()), (0, 3));
     // A zone's definition with no boundaries is no condition.
     assert_eq!(edited(&[(END, &after("#300=TOLERANCE_ZONE_DEFINITION(#240,());"))]), sample);
     // Both rows of a composite frame: either alone is another frame.

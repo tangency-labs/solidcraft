@@ -574,6 +574,9 @@ fn zone_of(form: &str) -> Option<PmiZone> {
 /// The most modifiers read on one tolerance or datum. STEP has them in a set, and fewer kinds of them.
 const MODIFIER_LIMIT: usize = 64;
 
+/// The most datums a tolerance is read with: SolidCraft's frames name no more.
+const DATUM_LIMIT: usize = 3;
+
 /// The Ⓜ or Ⓛ among modifiers, and the others, which SolidCraft has no place for, in plain words.
 /// Files write them in a list, or one alone without it.
 fn modifiers(params: &[Param]) -> (Option<PmiMaterial>, Vec<String>) {
@@ -841,6 +844,14 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, items: &Items) ->
     if !lost.is_empty() {
         return Err(cannot_keep(&lost));
     }
+    let name = gt.first().and_then(Param::as_str).unwrap_or("").to_owned();
+    let magnitude = gt.get(2).and_then(Param::as_ref_id).ok_or("no magnitude")?;
+    let (value_mm, _, is_angle) = measure(ex, magnitude)?;
+    if is_angle {
+        return Err("its magnitude is not a length".into());
+    }
+    let aspect = gt.get(3).and_then(Param::as_ref_id).ok_or("no toleranced feature")?;
+    let toleranced = items(aspect)?;
     // The datum system: a simple instance of a kind with datums carries it after the inherited
     // attributes; a complex one in its datum reference record.
     let systems = match e.record("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE") {
@@ -854,6 +865,10 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, items: &Items) ->
         let system = system.as_ref_id().and_then(|s| ex.get(s)).filter(|s| s.name() == "DATUM_SYSTEM");
         let system = system.ok_or("a datum reference that is not a datum system")?;
         let compartments = system.params().get(4).and_then(Param::as_list).filter(|c| !c.is_empty()).ok_or("a datum system with no datums")?;
+        // Many tolerances can share one system, so none of them reads a list of megabytes.
+        if compartments.len() > DATUM_LIMIT {
+            return Err(cannot_keep(&[format!("more than {DATUM_LIMIT} datums")]));
+        }
         for compartment in compartments {
             let c = compartment.as_ref_id().and_then(|c| ex.get(c)).ok_or("a missing datum compartment")?;
             let label = c
@@ -874,14 +889,7 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, items: &Items) ->
             datums.push(PmiDatumRef { label: label.to_owned(), material });
         }
     }
-    let name = gt.first().and_then(Param::as_str).unwrap_or("").to_owned();
-    let magnitude = gt.get(2).and_then(Param::as_ref_id).ok_or("no magnitude")?;
-    let (value_mm, _, is_angle) = measure(ex, magnitude)?;
-    if is_angle {
-        return Err("its magnitude is not a length".into());
-    }
-    let aspect = gt.get(3).and_then(Param::as_ref_id).ok_or("no toleranced feature")?;
-    Ok(PmiTolerance { kind, name, value_mm, zone: zone.unwrap_or(PmiZone::Width), material, datums, items: items(aspect)? })
+    Ok(PmiTolerance { kind, name, value_mm, zone: zone.unwrap_or(PmiZone::Width), material, datums, items: toleranced })
 }
 
 #[cfg(test)]
