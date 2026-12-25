@@ -3154,8 +3154,8 @@ fn list_finds_parameters_by_name_and_refuses_an_unknown_filter() {
 
     let e = err(&mut s, "parameters.list", json!({"filter": "tip"}));
     assert!(e.contains("unknown `filter` `tip`") && e.contains("favorites") && e.contains("`name`"), "{e}");
-    // Every value the filter takes, in any case, still lists.
-    for filter in ["all", "USER", "sketch", "driven", "feature", "model", "favorites", "Favourites", "favorite"] {
+    // Every value the filter takes, in any case and with a space beside it, still lists.
+    for filter in ["all", "ALL ", "USER", " user", "sketch", "driven", "feature", "model", "favorites", "Favourites", "favorite"] {
         run(&mut s, "parameters.list", json!({"filter": filter}));
     }
     // `favorites: true` doesn't read `filter`, as before.
