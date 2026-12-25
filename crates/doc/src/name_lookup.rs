@@ -3711,7 +3711,8 @@ pub(crate) fn several_bodies_have_face(st: &ModelState, name: &str) -> bool {
 /// The body and the face of it called `name`, read from the names and the exact faces, never from the
 /// drawn triangles that [`locate_face`] measures to: on the body `on` alone where one is given. The one
 /// body with such a face has it wherever `p` is now. Of several ([`several_bodies_have_face`]) it is the
-/// one that `p` lies on, within [`pick_reach`], and is nearest to. `None` when no body has the name, `p`
+/// one that `p` lies on, within [`pick_reach`], and is nearest to. Where none has it, it is the face that
+/// the name still identifies by the faces around it ([`resuffixed_face`]). `None` when there is none, `p`
 /// is on none of several, or a body that has the name can't say which face of it is meant.
 pub(crate) fn named_face_at<'a>(st: &'a ModelState, on: Option<&str>, name: &str, p: Vec3) -> Option<(&'a ModelBody, usize)> {
     use solidcraft_kernel::{Members, point_closest};
@@ -3720,6 +3721,9 @@ pub(crate) fn named_face_at<'a>(st: &'a ModelState, on: Option<&str>, name: &str
     }
     let with: Vec<&ModelBody> =
         st.bodies.iter().filter(|b| !b.body.is_mesh() && on.is_none_or(|on| b.name == on) && body_has_exact_face_named(b, name)).collect();
+    if with.is_empty() {
+        return resuffixed_named_face(st, on, name, p);
+    }
     if let [only] = *with.as_slice() {
         return named_face_on(only, name, p).map(|face| (only, face));
     }
@@ -3732,6 +3736,25 @@ pub(crate) fn named_face_at<'a>(st: &'a ModelState, on: Option<&str>, name: &str
         }
     }
     nearest.map(|(b, face, _)| (b, face))
+}
+
+/// [`named_face_at`] for a name that no face has now: the face [`locate_in`] finds by the faces left
+/// around it, taken without a point of it, which would come from the drawn triangles.
+fn resuffixed_named_face<'a>(st: &'a ModelState, on: Option<&str>, name: &str, p: Vec3) -> Option<(&'a ModelBody, usize)> {
+    let bodies = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && on.is_none_or(|on| b.name == on));
+    if !name.contains("#[") || face_named_as_both_caps(bodies.clone().map(|(_, b)| b), name, Some(p)).is_some() {
+        return None;
+    }
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    let mut stem: Vec<(usize, &ModelBody, usize)> = Vec::new();
+    for (bi, b) in bodies {
+        let names = naming::names(b);
+        let level = |face: usize| crate::history_names::matches_read(&names, face, name, wanted.as_ref());
+        stem.extend((0..names.faces.len()).filter(|&face| level(face) == Some(Match::Stem)).map(|face| (bi, b, face)));
+    }
+    let taken = |(body, _, face): (usize, &ModelBody, usize)| Some(FaceHit { body, face, point: p, verified: false, on_point: false });
+    let hit = resuffixed_face(&stem, name, Some(p), taken)?;
+    Some((st.bodies.get(hit.body)?, hit.face))
 }
 
 /// The face of `b` called `name`, its pieces told apart as [`locate_face`] tells them. `None` when
@@ -4910,6 +4933,39 @@ mod tests {
             assert!((origin.x - x).abs() < 1e-9, "{on:?} at {at}: {origin}");
         }
         assert!(one.bodies.iter().chain(&two.bodies).all(|b| b.cached_mesh().is_none()), "a body was meshed");
+    }
+
+    /// #10998: a piece of a round face saved with the faces around it (`F5:side:l1`, `F5:side:l2`) is
+    /// still that piece where an edit put another face in the place of one of them: its axis is found,
+    /// without the display mesh, wherever the point is now, and also where the body it was saved on
+    /// is gone. With neither of the two around it, a point off the face finds nothing.
+    #[test]
+    fn a_measured_face_is_found_by_the_faces_left_around_it_without_the_display_mesh() {
+        use crate::construct::{GeoRef, measured_axis};
+        use crate::history_names::FaceInfo;
+        use solidcraft_kernel::{FaceSurface, face_surface};
+        let solid = solidcraft_kernel::cylinder(Vec3::new(7.0, 0.0, 0.0), Vec3::Z, 5.0, 20.0).unwrap();
+        let wall = (0..solid.face_count()).find(|&k| matches!(face_surface(&solid, k), Some(FaceSurface::Cylinder { .. }))).unwrap();
+        let mut faces = Names::default();
+        faces.faces = Arc::new(
+            (0..solid.face_count()).map(|k| if k == wall { "F1:side#[F5:side:l1,F6:side:l1]".into() } else { format!("F1:face:{k}") }).collect(),
+        );
+        faces.info = (0..solid.face_count()).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }).collect();
+        faces.info[wall].bounds = ["F5:side:l1", "F6:side:l1"].map(String::from).into();
+        let mut body = ModelBody::new("Pin".into(), solid, 1);
+        body.names = NameCell::saved(Arc::new(faces), None);
+        let st = ModelState::default().with_bodies(vec![body]);
+        let doc = crate::Document::new("Pins");
+        let axis = |name: &str, x: f64, on: Option<&str>| {
+            let body = on.map(|on| crate::BodyName(on.into()));
+            measured_axis(&doc, &st, &GeoRef::Face { at: Vec3::new(x, 0.0, 10.0), name: Some(name.into()), body })
+        };
+        for (x, on) in [(12.0, None), (60.0, None), (12.0, Some("Pin")), (12.0, Some("Gone"))] {
+            let (origin, _) = axis("F1:side#[F5:side:l1,F5:side:l2]", x, on).unwrap();
+            assert!((origin.x - 7.0).abs() < 1e-9, "{on:?} at {x}: {origin}");
+        }
+        assert!(st.bodies.iter().all(|b| b.cached_mesh().is_none()), "a body was meshed");
+        assert!(axis("F1:side#[F8:side:l1,F8:side:l2]", 60.0, None).is_err());
     }
 
     #[test]
