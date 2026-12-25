@@ -411,6 +411,40 @@ fn a_join_refused_with_a_walls_crossing_keeps_those_of_its_edges() {
     });
 }
 
+/// #39346: a plate whose degree 5 side touches the flat of a bar and crosses it close behind, joined to
+/// the bar and to a block on its far side in one go. The join is refused with the crossing added
+/// to the side, and is right without. With the side's area above the flat, 0.032950, the
+/// integral over the three bodies is 8321.914739.
+#[test]
+fn a_join_of_three_refused_with_a_walls_crossing_is_made_without() {
+    let (long, high) = (52.974_576_267_858_694, 8.576_221_621_492_913);
+    let points = json!([
+        [0.0, -0.020_029_969_037_852_185],
+        [10.594_915_253_571_74, 0.051_482_975_140_996_74],
+        [21.189_830_507_143_48, -0.060_408_337_029_940_07],
+        [31.784_745_760_715_218, 0.017_241_897_834_558_945],
+        [42.379_661_014_286_96, 0.124_378_473_010_234_15],
+        [long, -0.432_054_828_336_655_5]
+    ]);
+    let plane = |down: f64| json!({"origin": [46.367_468_150_455_835, 41.938_505_381_830_44, -38.702_394_109_477_37 - down], "x_dir": [0.602_529_572_048_563_2, -0.798_096_557_320_588_5, 0], "y_dir": [0.798_096_557_320_588_5, 0.602_529_572_048_563_2, 0]});
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": plane(0.0), "name": "A"}));
+    run(&mut s, "sketch.spline.control_point_5", json!({"points": points}));
+    run(&mut s, "sketch.line", json!({"points": [points[5], [long, 6], [0, 6], points[0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": high, "operation": "new", "body_name": "P"}));
+    let block = (15.892_372_880_357_609, 37.082_203_387_501_09);
+    for (name, down, (from, to), (low, top)) in [("T", 1.0, (-1.0, long + 1.0), (-9, 0)), ("U", 0.0, block, (5, 8))] {
+        run(&mut s, "sketch.create", json!({"plane": plane(down), "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[from, low], [to, low], [to, top], [from, top]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": name, "distance": high + 2.0 * down, "operation": "new", "body_name": name}));
+    }
+    crate::kernel::rigor::following_designs(|| run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T", "U"], "operation": "join"})));
+    let got = measured(&mut s).0;
+    assert!((got - 8_321.914_739).abs() < 2e-3, "{got}");
+}
+
 /// #39245: `near-touch-cut-0.70.0.sc`, saved by SolidCraft 0.70.0, is the plate cut in
 /// [`a_crossing_past_a_side_that_all_but_touches_the_flat_is_kept`]. It was saved with the gap below the
 /// flat still on it, at 382.700579. The boolean family's pending result version
