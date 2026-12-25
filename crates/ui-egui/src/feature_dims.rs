@@ -17,7 +17,7 @@
 //! expression has no handle to drag, so a drag never replaces what it reads.
 //!
 //! A hole's depth is a dimension line along the hole too. A picked face that a value moves (an
-//! extrude's end face, a face of a hole) carries a 3D arrow square to it: pulling the arrow drags
+//! extrude's end face, a face of a hole) carries an arrow square to it: pulling the arrow drags
 //! that value, as its dimension's arrowhead does. The arrow, not the face, is the handle: a drag on
 //! the face itself still starts an Extrude (`crate::drag_extrude`). The dimensions of the
 //! feature's sketch that Edit Dimensions shows (`crate::browser::sketch_dims`) drag by their
@@ -48,12 +48,8 @@ const ARROW_PX: f32 = 9.0;
 const STANDOFF_PX: f32 = 26.0;
 /// The least a handle stands off where its distance starts, so a short one still has one to grab.
 const STUB_PX: f32 = 30.0;
-/// A face's 3D arrow: its shaft and head lengths and its head's radius (screen points).
-const SHAFT_PX: f64 = 34.0;
-const HEAD_PX: f64 = 16.0;
-const HEAD_RADIUS_PX: f64 = 6.5;
-/// How many sides the 3D arrow's head is drawn with.
-const HEAD_SIDES: usize = 16;
+/// How long a face's arrow is (screen points).
+const PULL_PX: f64 = 50.0;
 /// The radius of an angle's arc (screen points).
 const ARC_PX: f64 = 40.0;
 /// The values without a dimension line: how far left of their face or edge the list ends (the
@@ -133,7 +129,7 @@ pub(crate) struct Grip {
     pub toward: egui::Vec2,
 }
 
-/// A face's 3D arrow, square to a face the value moves: pulling it drags the value.
+/// A face's arrow, square to a face the value moves: pulling it drags the value.
 #[derive(Clone, Debug)]
 struct Pull {
     input: Input,
@@ -224,7 +220,7 @@ struct Drawn {
 enum Hit {
     /// A feature value, and whether on its arrowhead.
     Value(Shown, bool),
-    /// A face's 3D arrow.
+    /// A face's arrow.
     Pull(Pull),
     /// A sketch dimension's arrowhead.
     Sketch(Grip),
@@ -739,7 +735,7 @@ fn arc_end(arc: &Arc, degrees: f64) -> Vec3 {
     arc.center + vec3(cad_geom::dimension::turned(arr(arc.from), arr(arc.axis), degrees.to_radians())) * arc.radius
 }
 
-/// The 3D arrows on the picked faces of feature `id` that a value moves: an extrude's end face
+/// The arrows on the picked faces of feature `id` that a value moves: an extrude's end face
 /// (its Distance, or Distance 2 for the start face of a two-sided one) and, for a hole, its depth
 /// at the bottom of the hole. Each stands where the face was picked (a hole's at its bottom),
 /// square to the face, pointing the way that grows the value. `values` hold the dragged value
@@ -799,7 +795,7 @@ fn pulls(app: &SolveApp, proj: &Proj, id: u64, values: &[Input], lines: &[(&'sta
             continue;
         }
         let mut pull = Pull { input: v.clone(), at, dir, per, foot: Pos2::ZERO, tip: Pos2::ZERO, sketch: false, onto: fillet };
-        let (tail, head) = pull.ends((SHAFT_PX + HEAD_PX) * px);
+        let (tail, head) = pull.ends(PULL_PX * px);
         let (Some(foot), Some(tip)) = (proj.to_screen(tail), proj.to_screen(head)) else { continue };
         (pull.foot, pull.tip) = (foot, tip);
         out.push(pull);
@@ -861,7 +857,7 @@ fn face_moves(app: &SolveApp, sketch: u64, name: &str, origin: [f64; 3], normal:
         .any(|(p, m)| m && cad_geom::vector::distance_along(arr(ss.plane.to_world(p.pos)), origin, normal).abs() <= 1e-5)
 }
 
-/// The 3D arrows on the picked side faces of extrude `id`, the faces its sketch's curves made:
+/// The arrows on the picked side faces of extrude `id`, the faces its sketch's curves made:
 /// each drags the sketch dimension that fixes where the face is, as that dimension's arrowhead
 /// does ([`Grip`], last drawn by `crate::browser::sketch_dims`). A flat face takes the length
 /// dimension that measures square to it, from an arrowhead on the face; a round face the radius
@@ -919,7 +915,7 @@ fn side_pulls(app: &SolveApp, proj: &Proj, id: u64, taken: &[Pull]) -> Vec<Pull>
         // The face moves on with the drag.
         let at = *point + dir * ((live(&g.name).unwrap_or(g.value) - g.value) / per);
         let Some(px) = mm_per_px(proj, at, dir) else { continue };
-        let (Some(foot), Some(tip)) = (proj.to_screen(at), proj.to_screen(at + dir * ((SHAFT_PX + HEAD_PX) * px))) else { continue };
+        let (Some(foot), Some(tip)) = (proj.to_screen(at), proj.to_screen(at + dir * (PULL_PX * px))) else { continue };
         let input = Input { name: g.name.clone(), label: "", expression: g.expression.clone(), value: g.value, kind: g.kind };
         out.push(Pull { input, at, dir, per, foot, tip, sketch: true, onto: false });
     }
@@ -1082,7 +1078,7 @@ fn grip(tip: Pos2, toward: egui::Vec2) -> Pos2 {
 }
 
 /// What was drawn last frame under `pos`: a feature value (and whether its arrowhead), a face's
-/// 3D arrow, or a shown sketch dimension's arrowhead.
+/// arrow, or a shown sketch dimension's arrowhead.
 fn hit(pos: Pos2) -> Option<Hit> {
     let own = DRAWN.with(|d| {
         let d = d.borrow();
@@ -1124,7 +1120,7 @@ pub(crate) fn at(pos: Pos2) -> bool {
 }
 
 /// A drag starting on a handle (true: it took the drag): a feature value's arrowhead, a face's
-/// 3D arrow or a shown sketch dimension's arrowhead. A value that is an expression, other than a
+/// arrow or a shown sketch dimension's arrowhead. A value that is an expression, other than a
 /// bare parameter name, has no handle to drag ([`drag_target`]).
 pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     if busy(app) || (target(app).is_none() && app.viewport.edit_dimensions.is_none()) {
@@ -1434,7 +1430,7 @@ pub(crate) fn set_text(text: &str) {
     });
 }
 
-/// The feature's values, their dimension lines and arrowheads, the 3D arrows on its picked
+/// The feature's values, their dimension lines and arrowheads, the arrows on its picked
 /// faces, and the box a click opened.
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj, hover: Option<Pos2>) {
     let (view, frame) = (painter.clip_rect(), ui.ctx().cumulative_frame_nr());
@@ -1508,64 +1504,16 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
         solidcraft_ui_registry::publish_handle(&format!("feature_value_text:{}", s.input.name), s.text.center());
     }
     for p in &pulls {
-        let colour = if lit(&p.input.name) { Tokens::get().accent } else { crate::prefs::dimension_colour(&app.preferences, false) };
-        pull_arrow(painter, proj, p, colour);
+        // The arrow and colours of every other handle that sets a distance (Extrude, Fillet), so
+        // a new look for those is this one's too (#33761).
+        let tk = Tokens::get();
+        crate::canvas::arrow_wide(painter, p.foot, p.tip, if lit(&p.input.name) { tk.accent } else { tk.manipulator }, 2.0);
         solidcraft_ui_registry::publish_handle(&format!("feature_pull:{}", p.input.name), p.foot + (p.tip - p.foot) * 0.5);
     }
     if dragging() || handle {
         ui.ctx().set_cursor_icon(if dragging() { CursorIcon::Grabbing } else { CursorIcon::Grab });
     }
     edit_box(app, ui, feature);
-}
-
-/// A face's 3D arrow: a shaft from the face and a cone for its head, the cone's sides shaded by
-/// how squarely they face the viewer, its hidden sides left out.
-fn pull_arrow(painter: &Painter, proj: &Proj, p: &Pull, colour: Color32) {
-    let Some(px) = mm_per_px(proj, p.at, p.dir) else { return };
-    let (tail, tip) = p.ends((SHAFT_PX + HEAD_PX) * px);
-    let Some((base, ring)) = cad_geom::dimension::cone(arr(tip), arr(p.dir), HEAD_PX * px, HEAD_RADIUS_PX * px, HEAD_SIDES) else { return };
-    let base = Vec3::new(base[0], base[1], base[2]);
-    if let (Some(a), Some(b)) = (proj.to_screen(tail), proj.to_screen(base)) {
-        painter.line_segment([a, b], Stroke::new(2.5, colour));
-    }
-    let view = proj.ray(p.tip).1;
-    // Inside the cone, for which way each side faces.
-    let inside = arr(base + (tip - base) * 0.25);
-    // A side facing away is blended towards the view's background, a theme token, so the cone
-    // reads round in either theme without a colour of its own.
-    let background = Tokens::get().viewport_top;
-    let shade = |cos: f64| colour.lerp_to_gamma(background, (0.45 * (1.0 - cos.clamp(0.0, 1.0))) as f32);
-    // One mesh for the whole head, so the sides meet without the soft rims separate shapes get
-    // at their edges, which read as lines across the cone.
-    let mut mesh = egui::epaint::Mesh::default();
-    let mut triangle = |points: [Pos2; 3], colour: Color32| {
-        let at = mesh.vertices.len() as u32;
-        for p in points {
-            mesh.colored_vertex(p, colour);
-        }
-        mesh.add_triangle(at, at + 1, at + 2);
-    };
-    // The base, when it faces the viewer: a fan from its centre.
-    if let (Some(r0), Some(r1), Some(r2)) = (ring.first(), ring.get(1), ring.get(2))
-        && let Some(cos) = cad_geom::dimension::facing(*r0, *r1, *r2, inside, arr(view)).filter(|c| *c > 0.0)
-        && let Some(centre) = proj.to_screen(base)
-    {
-        for i in 0..ring.len() {
-            if let (Some(a), Some(b)) =
-                (ring.get(i).and_then(|q| proj.on_screen_at(*q)), ring.get((i + 1) % ring.len()).and_then(|q| proj.on_screen_at(*q)))
-            {
-                triangle([centre, a, b], shade(cos));
-            }
-        }
-    }
-    let Some(apex) = proj.to_screen(tip) else { return };
-    for i in 0..ring.len() {
-        let (Some(r0), Some(r1)) = (ring.get(i), ring.get((i + 1) % ring.len())) else { continue };
-        let Some(cos) = cad_geom::dimension::facing(arr(tip), *r0, *r1, inside, arr(view)).filter(|c| *c > 0.0) else { continue };
-        let (Some(a), Some(b)) = (proj.on_screen_at(*r0), proj.on_screen_at(*r1)) else { continue };
-        triangle([apex, a, b], shade(cos));
-    }
-    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// The box a click opened: Enter changes the value, Escape or a click elsewhere closes it.

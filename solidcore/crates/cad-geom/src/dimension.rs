@@ -3,7 +3,6 @@
 
 use crate::vector::{
     EFF_ZERO_SQ, add, cross, dot, non_negative_sqrt, scaled, signed_unit_angle, sub, unit,
-    unit_ortho_vectors,
 };
 
 /// The unit direction from `inner` out to `outer`, across the plane whose normal is `normal`
@@ -131,52 +130,6 @@ pub fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
         0.0
     };
     screen_distance(p, [a[0] + ab[0] * t, a[1] + ab[1] * t])
-}
-
-/// A 3D arrow's cone: the tip at `tip`, pointing along `dir`, `length` long with a base of
-/// `radius`. Its base centre and `n` (at least 3) points round the base, in order. `None` for a
-/// direction of no length or sizes that are not positive.
-#[must_use]
-pub fn cone(
-    tip: [f64; 3],
-    dir: [f64; 3],
-    length: f64,
-    radius: f64,
-    n: usize,
-) -> Option<([f64; 3], Vec<[f64; 3]>)> {
-    if !(length > 0.0 && radius > 0.0 && length.is_finite() && radius.is_finite()) {
-        return None;
-    }
-    let [x, y, z] = unit_ortho_vectors(dir, None).ok()?;
-    let base = sub(tip, scaled(x, length));
-    let n = n.max(3);
-    let ring = (0..n)
-        .map(|i| {
-            let (s, c) = crate::det::sin_cos(core::f64::consts::TAU * i as f64 / n as f64);
-            add(base, add(scaled(y, c * radius), scaled(z, s * radius)))
-        })
-        .collect();
-    Some((base, ring))
-}
-
-/// How squarely the triangle `a`, `b`, `c` of a closed convex shape around `inside` faces a
-/// viewer looking along the unit `view`: the cosine between its outward normal and the way back to
-/// the viewer, above 0 when it is in sight. `None` for a triangle of no area.
-#[must_use]
-pub fn facing(
-    a: [f64; 3],
-    b: [f64; 3],
-    c: [f64; 3],
-    inside: [f64; 3],
-    view: [f64; 3],
-) -> Option<f64> {
-    let n = unit(cross(sub(b, a), sub(c, a)))?;
-    let n = if dot(n, sub(a, inside)) < 0.0 {
-        scaled(n, -1.0)
-    } else {
-        n
-    };
-    Some(-dot(n, view))
 }
 
 /// The unit direction, square to the unit `axis`, from `center` to where the ray from `origin`
@@ -312,18 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cone_and_its_faces_toward_the_viewer() {
-        let (base, ring) = cone([0.0, 0.0, 10.0], [0.0, 0.0, 1.0], 4.0, 1.0, 8).unwrap();
-        assert_eq!(base, [0.0, 0.0, 6.0]);
-        assert_eq!(ring.len(), 8);
-        assert!(ring.iter().all(|p| (p[2] - 6.0).abs() < 1e-12));
-        assert!(cone([0.0; 3], [0.0; 3], 4.0, 1.0, 8).is_none());
-        // Seen from above (looking down -z) the base, whose outward side faces -z, is hidden.
-        let inside = [0.0, 0.0, 7.0];
-        let down = [0.0, 0.0, -1.0];
-        assert!(facing(ring[0], ring[2], ring[4], inside, down).unwrap() < -0.99);
-        assert!(facing(ring[0], ring[2], ring[4], inside, [0.0, 0.0, 1.0]).unwrap() > 0.99);
-        assert!(facing(ring[0], ring[0], ring[4], inside, down).is_none());
+    fn the_distance_to_a_segment_is_to_its_nearest_point() {
         assert!((segment_distance([5.0, 3.0], [0.0, 0.0], [10.0, 0.0]) - 3.0).abs() < 1e-12);
         assert!((segment_distance([-4.0, 3.0], [0.0, 0.0], [10.0, 0.0]) - 5.0).abs() < 1e-12);
     }

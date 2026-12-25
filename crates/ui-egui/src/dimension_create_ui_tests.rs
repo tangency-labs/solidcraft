@@ -4452,7 +4452,7 @@ fn a_drag_on_a_unitless_parameter_writes_a_bare_number() {
     assert_eq!(depth.trim().parse::<f64>().ok(), Some(raised), "a bare number, as it was: {depth}");
 }
 
-/// The top face picked carries a 3D arrow square to it (#6642): pulling the arrow up raises the
+/// The top face picked carries an arrow square to it (#6642): pulling the arrow up raises the
 /// plate, as the Distance's arrowhead does, one undo step. A drag on the face itself still starts
 /// an Extrude.
 #[test]
