@@ -125,6 +125,14 @@ const PB_SAMPLE_COUNT: usize = crate::surface::surface_cache::p1::PB_SAMPLE_COUN
 /// up with `SM_ERR` (upstream has no bound; it needs a handful).
 pub const MAX_GAP_SAMPLES: usize = 2000;
 
+/// The most degrees between a tangent end of a domain and the curve that leaves it for the end
+/// to run along the curve, so that the gap's samples are read against the end
+/// ([`SurfaceIntersector::is_gap_open`]). An end counts as tangent where the sine of its angle to
+/// the curve times the sine of the surfaces' own angle is at most 6.1e-4
+/// ([`SurfaceIntersector::boundary_tangency`]), so every tangent end is within this of the curve
+/// where the surfaces cross at 2 degrees or more.
+const END_ALONG_CURVE_DEG: f64 = 1.0;
+
 /// `SM_DEG2RAD(deg)`.
 fn deg2rad(deg: f64) -> f64 {
     deg * (PI / 180.0)
@@ -1647,11 +1655,14 @@ impl SurfaceIntersector<'_> {
         };
 
         // Not upstream (#35332): where the surfaces cross at more than the angle a boundary is
-        // read along the other surface by, a tangent end of a domain runs along the curve, and
-        // the samples are read against it ([`SurfaceIntersector::is_gap_open`]). Where they
-        // cross at less, every boundary is tangent and the curve may cross it square on (wr579,
-        // wr580); across a seam the surface goes on, and there is nothing behind it (#19692,
-        // #22813): there the samples are read against themselves, as upstream
+        // read along the other surface by, and a tangent end of a domain runs along the curve
+        // ([`END_ALONG_CURVE_DEG`]), the samples are read against that end
+        // ([`SurfaceIntersector::is_gap_open`]). Where they cross at less, every boundary is
+        // tangent and the curve may cross it square on (wr579, wr580). Where they cross at
+        // little more, the curve can still leave the end at a wide angle: two rounds that leave
+        // the same wall side by side cross at 8e-4 rad there, the curve 20 degrees off the end.
+        // Across a seam the surface goes on, and there is nothing behind it (#19692, #22813).
+        // In all of these the samples are read against themselves, as upstream
         let crossing = !point
             .srf_norm(SrfIndex::First)
             .is_parallel_to(point.srf_norm(SrfIndex::Second), deg2rad(2.0));
@@ -1698,7 +1709,10 @@ impl SurfaceIntersector<'_> {
                     k,
                     point,
                     s,
-                    (crossing && !seam).then_some(b.tangent_u()),
+                    (crossing
+                        && !seam
+                        && tangent.is_parallel_to(point.crv_deriv(), END_ALONG_CURVE_DEG))
+                    .then_some(b.tangent_u()),
                     bi_norm,
                     tangent,
                     delta,
