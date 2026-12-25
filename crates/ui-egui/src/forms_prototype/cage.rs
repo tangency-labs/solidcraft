@@ -25,6 +25,63 @@ pub(super) fn on(app: &SolveApp) -> bool {
     app.ui.forms_cage && app.session.forms_prototype.as_ref().is_some_and(|form| unavailable(form).is_none())
 }
 
+/// Whether the Form is drawn as its cage's faces ([`mesh`]), as `UiState::forms_cage_only` says.
+pub(super) fn draws_cage(app: &SolveApp) -> bool {
+    app.ui.forms_cage_only && on(app) && !tools::active(app) && !tool_panel::active(app) && extrusion::preview(app).is_none()
+}
+
+/// The cage as drawn ([`mesh`]) and the index that finds what it hides.
+pub(super) type Drawn = (Mesh, solidcraft_engine::geom::MeshIndex);
+
+/// The cage as drawn while [`draws_cage`], made again only when the cage changed shape.
+pub(super) fn drawn(app: &SolveApp) -> Option<Arc<Drawn>> {
+    use std::hash::{Hash, Hasher};
+    let form = app.session.forms_prototype.as_ref().filter(|_| draws_cage(app))?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    form.revision.hash(&mut hash);
+    form.logical.faces.len().hash(&mut hash);
+    for p in form.control_positions() {
+        [p.x, p.y, p.z].map(f64::to_bits).hash(&mut hash);
+    }
+    let key = hash.finish();
+    let mut slot = app.forms_prototype.cage_mesh.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((made, drawn)) = slot.as_ref()
+        && *made == key
+    {
+        return Some(drawn.clone());
+    }
+    let mesh = mesh(form);
+    let index = solidcraft_engine::geom::MeshIndex::triangles_only(&mesh);
+    let drawn = Arc::new((mesh, index));
+    *slot = Some((key, drawn.clone()));
+    Some(drawn)
+}
+
+/// The cage's faces as the cage editor picks them ([`CageEditor::cage`]'s squares): each face as
+/// the triangles round its middle, lit flat with the face's normal, `tri_face` the face.
+pub(super) fn mesh(form: &solidcraft_engine::forms_prototype::Form) -> Mesh {
+    let points = form.control_positions();
+    let mut mesh = Mesh::default();
+    for (k, face) in form.logical.faces.iter().enumerate() {
+        let corners: Vec<Vec3> = face.iter().filter_map(|&id| points.get(id).copied()).collect();
+        if corners.len() != face.len() || corners.len() < 3 {
+            continue;
+        }
+        let middle = corners.iter().fold(Vec3::ZERO, |a, p| a + *p) / corners.len() as f64;
+        // A face with no area is drawn unlit (a zero normal).
+        let normal = cad_geom::loop_flatten::newell_plane(&corners).map_or(Vec3::ZERO, |(_, normal)| normal);
+        let first = mesh.positions.len() as u32;
+        mesh.positions.push(middle);
+        mesh.positions.extend(&corners);
+        mesh.normals.resize(mesh.positions.len(), normal);
+        let n = corners.len() as u32;
+        for i in 0..n {
+            mesh.push_triangle([first, first + 1 + i, first + 1 + (i + 1) % n], k as u32);
+        }
+    }
+    mesh
+}
+
 /// Where the points the editor picks and moves stand, by logical ID: control points or points on
 /// the surface.
 pub(super) fn positions(app: &SolveApp) -> Cow<'_, [Vec3]> {
@@ -85,12 +142,18 @@ impl CageEditor for FormCage {
         let lines: Vec<[usize; 2]> = form.surface.boundaries.iter().map(|(edge, _)| *edge).collect();
         let squares: Vec<&[usize]> = form.logical.faces.iter().map(|face| face.as_slice()).collect();
         let pick = app.forms_prototype.pick;
+        // Behind what is drawn: the cage's faces, or the surface.
+        let drawn = drawn(app);
+        let visible = |proj: &Proj, p: Vec3| match drawn.as_deref() {
+            Some((mesh, index)) => surface::visible_on(app, proj, p, mesh, index),
+            None => surface::visible(app, proj, p),
+        };
         Some(with(&Cage {
             points: &points,
             shown: &|id| form.selectable_control(id),
             locked: &|id| form.frozen.contains(&id),
             pick_locked: true,
-            behind: &|proj, id| points.get(id).is_some_and(|p| !surface::visible(app, proj, *p)),
+            behind: &|proj, id| points.get(id).is_some_and(|p| !visible(proj, *p)),
             pickable: Kinds {
                 points: matches!(pick, Pick::All | Pick::Vertex),
                 lines: matches!(pick, Pick::All | Pick::Edge),

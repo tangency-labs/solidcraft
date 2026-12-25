@@ -20,6 +20,11 @@ impl Element {
 }
 pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let Some(form) = &app.session.forms_prototype else { return false };
+    let (mesh, index) = live_cad::occlusion(app).unwrap_or((&form.surface.mesh, &form.surface.index));
+    visible_on(app, proj, point, mesh, index)
+}
+/// [`visible`] in front of `mesh`, the Form as drawn.
+pub(super) fn visible_on(app: &SolveApp, proj: &Proj, point: Vec3, mesh: &Mesh, index: &solidcraft_engine::geom::MeshIndex) -> bool {
     let Some(p) = proj.to_screen(point) else { return false };
     let (o, d) = proj.ray(p);
     // The CAD tessellation and exact limit samples differ by their display/fit tolerances.
@@ -29,11 +34,7 @@ pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let Some(visibility) = solidcraft_kernel::form_maths::visibility(point, o, d, near, fit, proj.cam.fov > 0.0) else {
         return false;
     };
-    let hit = if let Some((mesh, index)) = live_cad::occlusion(app) {
-        index.face_hit(mesh, o, d)
-    } else {
-        form.surface.index.face_hit(&form.surface.mesh, o, d)
-    };
+    let hit = index.face_hit(mesh, o, d);
     // Test the exact world point rather than a ray quantized through f32 screen
     // coordinates: a touching support rim must not become a false nearer wall.
     let (context_origin, context_direction, context_depth) = visibility.context_ray();
