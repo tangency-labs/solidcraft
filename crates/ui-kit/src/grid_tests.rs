@@ -318,6 +318,13 @@ fn a_minus_in_a_value_cell_is_written_as_typed_and_words_keep_theirs() {
         }
         press(&ctx, &mut sheet, Key::Enter, Modifiers::NONE);
         assert_eq!(sheet.cell(1, 1), pasted);
+        // Pasted past the last row, into a row the paste adds.
+        sheet.grows = true;
+        frame(&ctx, &mut sheet, vec![]);
+        click(&ctx, &mut sheet, centre("r2", "name"), Modifiers::NONE);
+        let (out, _) = run(&ctx, &mut sheet, vec![Event::Paste("a\t1\nA−B\t−5 mm".into())], Modifiers::NONE);
+        let added: Vec<_> = out.edits.iter().filter(|e| matches!(e.row(), RowRef::New(0))).map(|e| (e.col(), e.text())).collect();
+        assert_eq!(added, [(0, "A−B"), (1, pasted)]);
     }
 }
 

@@ -310,12 +310,15 @@ fn a_table_number_with_a_real_minus_is_a_number() {
     use super::csv_table::Table;
     let cells = |minus: &str| {
         let t = Table::parse(&format!("key,offset,scale,name\n{minus}5,{minus}2,{minus}1.5e{minus}3,A\n")).unwrap();
+        // A script finds the row with either.
+        assert_eq!(t.row("−5"), t.row("-5"));
         t.row("-5").unwrap().into_iter().map(|(_, v)| v.clone()).collect::<Vec<_>>()
     };
     assert_eq!(cells("−"), cells("-"));
     assert_eq!(cells("−")[..3], [json!(-5), json!(-2), json!(-0.0015)]);
     let names = Table::parse("key,name\nA−5,10–20\n").unwrap();
     assert_eq!(names.row("A−5").unwrap()[1].1, &json!("10–20"));
+    assert!(names.row("A-5").is_none(), "another name");
 }
 
 #[test]
