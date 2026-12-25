@@ -6445,8 +6445,8 @@ mod touch_gap_tests {
                 let from = Vec2::new(90.0 * (1.7 * k).det_sin(), 70.0 * (2.9 * k).det_cos());
                 let to = from + Vec2::new((0.37 * k).det_cos(), (0.37 * k).det_sin()) * 20.0;
                 for other in [Partner::Line(from, to), Partner::Round(from, 0.5 + 0.3 * k)] {
-                    let skipping = turning_gap(segs.len(), &at, &|i| piece_reach(&segs[i]), other).unwrap();
-                    let whole = turning_gap(segs.len(), &at, &|_| f64::INFINITY, other).unwrap();
+                    let skipping = turning_gap(segs.len(), &at, &|i| piece_reach(&segs[i]), other).unwrap().turn.unwrap();
+                    let whole = turning_gap(segs.len(), &at, &|_| f64::INFINITY, other).unwrap().turn.unwrap();
                     assert!((skipping.abs() - whole.abs()).abs() < 1e-12, "periodic {periodic}, {k}: {skipping} {whole}");
                 }
             }
