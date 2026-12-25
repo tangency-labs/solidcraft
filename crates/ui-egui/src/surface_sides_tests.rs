@@ -80,6 +80,15 @@ fn extent(h: &Harness) -> Extent {
     }
 }
 
+/// What the surface extrude's rows save. Its profiles are left out: a whole sketch comes back from
+/// the window as the profiles picked in it.
+fn values(h: &Harness) -> (Extent, bool, bool) {
+    match saved(h) {
+        FeatureKind::SurfaceExtrude { extent, to_next, whole_curves, .. } => (extent, to_next, whole_curves),
+        other => panic!("surface extrude: {other:?}"),
+    }
+}
+
 /// The surface revolve's second angle and whether it is symmetric.
 fn turn(h: &Harness) -> (Option<String>, bool) {
     match saved(h) {
@@ -183,7 +192,7 @@ fn surface_extrude_opened_and_closed_keeps_every_saved_value() {
         (json!({"to_next":true,"taper":"0 deg"}), 0),
     ] {
         let mut h = walls(params.clone());
-        let before = saved(&h);
+        let before = values(&h);
         open(&mut h);
         assert_eq!(direction(&h), side, "{params}");
         assert_eq!(shown(&mut h, "Distance 2"), params.get("distance2").is_some(), "{params}");
@@ -192,7 +201,7 @@ fn surface_extrude_opened_and_closed_keeps_every_saved_value() {
         let leans = params.get("taper").is_some_and(|t| t != "0 deg");
         assert_eq!(shown(&mut h, "Corners"), leans || params.get("corner").is_some(), "{params}");
         ok(&mut h);
-        assert_eq!(saved(&h), before, "{params}");
+        assert_eq!(values(&h), before, "{params}");
     }
 }
 
