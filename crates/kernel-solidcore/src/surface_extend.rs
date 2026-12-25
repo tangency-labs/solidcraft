@@ -1642,7 +1642,7 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode, measure: 
 /// positive extension grows by (on a plane its in-plane offset, on a curved surface its geodesic
 /// offset), the face trimmed along it, its neighbouring edges cut where they meet it (solidcore's
 /// `trim_extend::shrink`, through SMLib's `shrink_sheet`). The face is the face it was, bounded
-/// differently. Refused: a law extension (it builds a strip off the edges, which has no inside to
+/// differently. Refused: an Angle extension (it builds a strip off the edges, which has no inside to
 /// pull back into), the usual picks ([`picked_edges`]: an edge between two faces, an edge of a
 /// hole), a sheet of several faces and an edge that ends at an inner corner of the face (neither
 /// supported yet), and a distance that reaches the face's
