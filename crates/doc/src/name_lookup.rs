@@ -161,7 +161,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         let point = if on { Some(near) } else { lookup.middle(i) };
         point.map(|point| EdgeHit { edge: i, point, verified: verified(i), on_point: on }).ok_or_else(|| "edge".into())
     };
-    if let Some(i) = edges.find_exact(name) {
+    if let Some(i) = edges.find_exact(name).or_else(|| naming::legacy_rim_edge(b, name)) {
         return exact(i, on_edge(i)?);
     }
     // By the faces it separates: the best way any edge matches.

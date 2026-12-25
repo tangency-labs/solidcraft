@@ -1714,6 +1714,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             extend_target,
             // `frames` put the picks on their bodies (its `surface.extend` row).
             picks_on_bodies: true,
+            numbered_edges: false,
         },
     )
 }
@@ -5125,6 +5126,83 @@ mod tests {
     }
 
     #[test]
+    fn extend_keeps_the_left_edge_when_patch_corners_swap_x_order() {
+        for (shear, legacy) in [(-1, false), (1, false), (-1, true)] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "Shift", "expression": format!("{shear} mm")}));
+            run(&mut s, "sketch.create", json!({"name": "R", "plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], ["100 mm + Shift", 60], ["Shift", 60]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "R", "body_name": "S"}));
+            run(&mut s, "surface.extend", json!({"body": "S", "edges": [[f64::from(shear) / 2., 30, 0]], "distance": 10}));
+            let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+            let mut s = if legacy {
+                // At -1 the old X-first loop began at the top left and ran down the left edge.
+                let pick = &mut doc.features.last_mut().unwrap().edge_names[0];
+                *pick = format!("{}#[rim:4]~1", pick.split_once("#[rim:").unwrap().0);
+                Session::new(doc)
+            } else {
+                let saved = s.model.saved(&s.doc).unwrap();
+                let adopted = solidcraft_doc::Model::adopt(&doc, &saved).unwrap();
+                let f = doc.features.last().unwrap();
+                let before = adopted.state_before(f.id);
+                assert_eq!(solidcraft_doc::surface_edge_names(&doc, &before, f.component, &f.kind), f.edge_names);
+                Session::with_model(doc.into(), Default::default(), adopted)
+            };
+            assert!(s.doc.features.last().unwrap().edge_names[0].contains("#[rim:4:l1]"));
+            resize_sheet(&mut s, "Shift", -shear);
+            let bb = bbox(&s, "S");
+            // Only the left boundary moves. Both horizontal edges stay at y = 0 and 60.
+            assert!(bb.min.x < -9. && (bb.max.x - f64::from(100 + (-shear).max(0))).abs() < 1e-6, "{bb:?}");
+            assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 60.).abs() < 1e-6, "{bb:?}");
+        }
+    }
+
+    #[test]
+    fn extend_keeps_the_start_of_an_angled_wall_when_ends_swap_x_order() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Shift", "expression": "-1 mm"}));
+        run(&mut s, "sketch.create", json!({"name": "Foot", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], ["Shift", 100]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Foot", "distance": 60, "curves": ["l1"], "body_name": "S"}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[0, 0, 30]], "distance": 10}));
+        for shear in [1, -1] {
+            resize_sheet(&mut s, "Shift", shear);
+            let bb = bbox(&s, "S");
+            assert!(bb.min.y < -9. && (bb.max.y - 100.).abs() < 1e-6, "{bb:?}");
+            assert!(bb.min.z.abs() < 1e-6 && (bb.max.z - 60.).abs() < 1e-6, "{bb:?}");
+        }
+    }
+
+    #[test]
+    fn extend_on_a_cylinder_allows_final_only_cache_adoption() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "T", "distance": 10, "body_name": "Tube"}));
+        run(&mut s, "surface.extend", json!({"body": "Tube", "edges": [[0, 5, 10]], "distance": 3}));
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let pick = &doc.features.last().unwrap().edge_names[0];
+        assert!(pick.contains('~') && !pick.contains("#[rim:"));
+        // A cylinder from before the format change settles once, keeping the same pick.
+        let mut old = doc.clone();
+        let FeatureKind::SurfaceExtend { numbered_edges, .. } = &mut old.features.last_mut().unwrap().kind else { panic!() };
+        *numbered_edges = false;
+        let reopened = Session::new(old);
+        assert_eq!(&reopened.doc.features.last().unwrap().edge_names[0], pick);
+        assert!(reopened.doc.with_settled_sheet_picks(&reopened.model).is_none());
+        let saved = s.model.saved(&s.doc).unwrap();
+        let pieces: Vec<_> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (thinned, _, _) = saved.thinned(&pieces, 0).unwrap();
+        assert_eq!(thinned.records["states"].as_array().unwrap().len(), 1);
+        let adopted = solidcraft_doc::Model::adopt_final_only(&doc, &thinned).unwrap();
+        assert!(adopted.has_unkept(), "a seam has no simple rim to settle");
+        assert!(doc.with_settled_sheet_picks(&adopted).is_none());
+    }
+
+    #[test]
     fn extend_keeps_the_far_side_of_a_deeper_patch() {
         let mut s = Session::default();
         run(&mut s, "parameters.add", json!({"name": "H", "expression": "60 mm"}));
@@ -5151,8 +5229,9 @@ mod tests {
         resize_sheet(&mut s, "Step", 55);
         // The front strip stays 100 × 30. Only the back strip grows from 55 to 60.
         let got = area(&s, "S");
+        let bb = bbox(&s, "S");
         assert!((got - (100. + 60.) * 30.).abs() < 1e-6, "{got}");
-        assert!(bbox(&s, "S").min.y.abs() < 1e-6);
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.x - 100.).abs() < 1e-6, "{bb:?}");
     }
 
     /// Walls extruded to a parameter's height and their top rim patched (#33103). The patch kept
