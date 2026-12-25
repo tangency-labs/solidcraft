@@ -269,10 +269,12 @@ fn a_plate_side_moves_along_the_disc_it_ends_on() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// The second of two moves: it starts from a side that is already 3 in, whose wall leaves less than
-/// a quarter turn open, and makes the body that one move from the start makes.
+/// A side drawn 3 in already, whose wall leaves less than a quarter turn open, moves on and makes
+/// the body that one move from the start makes. That is what the second of two moves in SolidCraft
+/// starts from: it reads the wall the first one leaves back as a cylinder. No moves are chained
+/// here, as the kernel by itself keeps that wall as a spline.
 #[test]
-fn a_plate_side_moves_along_the_disc_in_steps() {
+fn a_plate_side_drawn_further_in_moves_along_the_disc() {
     let mut failed = Vec::new();
     for d in [-1.0, -3.0, -5.9] {
         let b = plate_moved_in(9.0, 1.0, 0.0, [0.0, 3.0]);
@@ -286,8 +288,9 @@ fn a_plate_side_moves_along_the_disc_in_steps() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// Moved by the disc's radius, the side leaves the plate touching the disc along one line, which
-/// is no solid; past it the side has no wall to end on. Refused, not a body without the disc.
+/// Moved by the disc's radius, the side leaves the plate touching the disc, drawn in one outline
+/// with it, along one line, which the move does not build; past it the side has no wall to end on.
+/// Refused, not a body without the disc.
 #[test]
 fn a_plate_side_moved_off_the_disc_is_refused() {
     for r in [4.0, 9.0, 9.3] {
