@@ -23,7 +23,6 @@ use std::sync::Arc;
 use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
-use solidcraft_display_units::typed;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_engine::sketch::{
@@ -3016,13 +3015,10 @@ pub fn edit_param(app: &SolveApp, param: &str) {
 }
 
 /// A lone value such as `10`, `-3`, `12.5`, `2,5`, `10 mm` or `45 deg`: a number, optionally
-/// followed by a unit, with no operator or name.
+/// followed by a unit, with no operator or name. A number times a parameter (`2 gap`) is an
+/// expression.
 fn is_plain_value(text: &str) -> bool {
-    let t = &*typed(text.trim());
-    let t = t.strip_prefix(['-', '+']).unwrap_or(t);
-    let digits = t.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).unwrap_or(t.len());
-    let (number, unit) = t.split_at(digits);
-    number.chars().any(|c| c.is_ascii_digit()) && unit.trim().chars().all(|c| c.is_alphabetic() || matches!(c, '°' | '"' | '\''))
+    solidcraft_engine::doc::expr::is_literal(text)
 }
 
 /// Insert a reference into the expression, using character offsets (not bytes). The rule:
@@ -4598,7 +4594,7 @@ mod tests {
         for t in ["10", " 10 mm ", "12.5", "2,5", "-3", "−3 mm", "–3", "+4", "45 deg", "45°", "1in"] {
             assert!(is_plain_value(t), "{t:?}");
         }
-        for t in ["", "10 + ", "2 * (", "Width - ", "width", "d1", "10 mm + d2", "10–20 mm", "(10)", "mm", "-"] {
+        for t in ["", "10 + ", "2 * (", "Width - ", "width", "d1", "10 mm + d2", "10–20 mm", "(10)", "mm", "-", "2 gap", "-2 gap", "−2 gap"] {
             assert!(!is_plain_value(t), "{t:?}");
         }
     }

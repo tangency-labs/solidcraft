@@ -147,7 +147,8 @@ impl GridColumn {
 }
 
 /// The row an edit is for: one the source has (by its key), or the `n`th new row a paste below
-/// the last row asks for (only when [`GridSource::add_row`] offers rows).
+/// the last row asks for (only when [`GridSource::add_row`] offers rows). A new row's texts are as
+/// pasted: a source with values in it reads their minus signs with `solidcraft_display_units::typed`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowRef {
     Existing(String),
@@ -1094,14 +1095,17 @@ fn commit<S: GridSource>(state: &mut State, source: &mut S, shown: &Shown, key: 
         state.pending_all = Some(edit.text);
         return;
     }
-    if edit.text == source.text(source_row, col) {
+    // The text that opened the cell has not been through its editor when Enter comes right after it.
+    let value = kind_of(source, &source.columns(), source_row, col).is_value();
+    let text = if value { typed(&edit.text).into_owned() } else { edit.text };
+    if text == source.text(source_row, col) {
         state.edit = None;
     } else {
-        match source.set_cell(source_row, col, &edit.text) {
+        match source.set_cell(source_row, col, &text) {
             Ok(()) => {
                 state.refused.retain(|(k, c, _)| !(*k == row_key && *c == col));
-                state.last = Some((edit.at.clone(), edit.text.clone(), by_key));
-                out.edits = vec![Edit::Set { row: RowRef::Existing(row_key), col, text: edit.text.clone() }];
+                state.last = Some((edit.at.clone(), text.clone(), by_key));
+                out.edits = vec![Edit::Set { row: RowRef::Existing(row_key), col, text }];
                 out.gesture = Some(Gesture::Commit);
                 out.by_key = by_key;
                 state.edit = None;
@@ -1484,9 +1488,10 @@ fn paste_block<S: GridSource>(
                 }
                 if row < rows {
                     write(state, source, shown, columns, row, col, value, false, &mut edits, out);
-                } else if grows && let Some(kind) = columns.get(col).map(|c| &c.kind).filter(|kind| kind.writable()) {
-                    let text = if kind.is_value() { typed(value).into_owned() } else { value.clone() };
-                    edits.push(Edit::Set { row: RowRef::New(row - rows), col, text });
+                } else if grows && columns.get(col).is_some_and(|c| c.kind.writable()) {
+                    // As pasted: a new row has no kind of its own yet, and its other cells may say
+                    // that this one holds words (a parameter with the unit `text`).
+                    edits.push(Edit::Set { row: RowRef::New(row - rows), col, text: value.clone() });
                 }
             }
             if row >= rows && !grows {

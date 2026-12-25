@@ -1553,6 +1553,9 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
         }
         let unit = if unit_text.trim().is_empty() { Ok(unit) } else { unit_from(&unit_text) };
         let unit = unit.unwrap_or("mm");
+        // The grid hands a new row over as pasted; only here its unit is known. A text keeps its
+        // characters, a value gets the typed `-`.
+        let expression = if unit == "text" { expression } else { solidcraft_display_units::typed(&expression).into_owned() };
         let group = group_id(salt);
         let name = draft_name(app, group, name.trim());
         add_steps(&mut all, group, &name, &expression, unit, &comment);
@@ -3388,8 +3391,13 @@ mod tests {
         h.frames(3);
         paste(&mut h, "params:key:width", "−7 mm");
         assert_eq!(h.app.session.doc.param("width").unwrap().expr, "-7 mm");
+        assert!(crate::scenario::rect_of("params:key:slider:width").is_some());
         paste(&mut h, "params:key:label", "STRIP−9");
         assert_eq!(h.app.session.doc.text_param("label").unwrap().text, "STRIP−9");
+        // A text that reads as a number has no slider, which would write a number over it.
+        paste(&mut h, "params:key:label", "−5");
+        assert_eq!(h.app.session.doc.text_param("label").unwrap().text, "−5");
+        assert!(crate::scenario::rect_of("params:key:slider:label").is_none());
     }
 
     #[test]
@@ -5202,6 +5210,17 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.doc.param("pitch").is_none());
         assert_eq!(h.app.session.doc.user_parameter_groups.membership("tag"), Some(id));
+        // Rows pasted below the last: a value's minus sign is the typed one, a text's stays (#40331).
+        let rows = [["shift", "mm", "−5 mm"], ["mark", "text", "STRIP−4"]];
+        let edits = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(n, cells)| [NAME, UNIT, EXPRESSION].into_iter().zip(cells).map(move |(col, text)| (n, col, *text)))
+            .map(|(n, col, text)| ui_kit::Edit::Set { row: ui_kit::RowRef::New(n), col, text: text.into() })
+            .collect();
+        apply_grid(&mut h.app, &h.ctx, &mut d, &[], &format!("user-group:{id}"), ui_kit::GridOutput { edits, ..Default::default() });
+        assert_eq!(h.app.session.doc.param("shift").unwrap().expr, "-5 mm");
+        assert_eq!(h.app.session.doc.text_param("mark").unwrap().text, "STRIP−4");
     }
 
     #[test]

@@ -318,13 +318,27 @@ fn a_minus_in_a_value_cell_is_written_as_typed_and_words_keep_theirs() {
         }
         press(&ctx, &mut sheet, Key::Enter, Modifiers::NONE);
         assert_eq!(sheet.cell(1, 1), pasted);
-        // Pasted past the last row, into a row the paste adds.
+        // The text that opens the cell, with Enter right after it: over one cell, then over two.
+        let opened = if pasted.starts_with('-') { "-7" } else { "−7" };
+        for (modifiers, rows) in [(Modifiers::NONE, 0..1), (COMMAND, 0..2)] {
+            for row in 0..2 {
+                sheet.cells[row][1] = "1".into();
+            }
+            click(&ctx, &mut sheet, centre("r0", "value"), Modifiers::NONE);
+            if modifiers == COMMAND {
+                press(&ctx, &mut sheet, Key::ArrowDown, Modifiers::SHIFT);
+            }
+            frame(&ctx, &mut sheet, vec![Event::Text("−7".into())]);
+            press(&ctx, &mut sheet, Key::Enter, modifiers);
+            assert!((0..2).all(|row| sheet.cell(row, 1) == if rows.contains(&row) { opened } else { "1" }), "{:?}", sheet.cells);
+        }
+        // Pasted past the last row, into a row the paste adds: as pasted, for the source to read.
         sheet.grows = true;
         frame(&ctx, &mut sheet, vec![]);
         click(&ctx, &mut sheet, centre("r2", "name"), Modifiers::NONE);
         let (out, _) = run(&ctx, &mut sheet, vec![Event::Paste("a\t1\nA−B\t−5 mm".into())], Modifiers::NONE);
         let added: Vec<_> = out.edits.iter().filter(|e| matches!(e.row(), RowRef::New(0))).map(|e| (e.col(), e.text())).collect();
-        assert_eq!(added, [(0, "A−B"), (1, pasted)]);
+        assert_eq!(added, [(0, "A−B"), (1, "−5 mm")]);
     }
 }
 
