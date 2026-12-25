@@ -901,9 +901,7 @@ impl SolveApp {
     /// Quitting that waits for an export holds it either way: the app then closes without
     /// asking about unsaved changes again, so an edit made meanwhile would be lost.
     pub fn file_load_holds(&self) -> bool {
-        self.insert_design_options.is_some()
-            || (self.preferences.file_operations_wait && self.file_load.busy())
-            || self.quit_waits_for_export()
+        self.insert_design_options.is_some() || (self.preferences.file_operations_wait && self.file_load.busy()) || self.quit_waits_for_export()
     }
 }
 
