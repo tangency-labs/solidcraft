@@ -1969,7 +1969,6 @@
     "ui.spline_degree_tip": "درجهٔ رسم اسپلاین نقاط کنترلی، از 1 تا 9. 3 یعنی درجهٔ سه.",
     "ui.split_body.tool_body_itself": "بدنهٔ مورد تقسیم نمی‌تواند ابزار تقسیم خودش باشد.",
     "ui.split_body.tool_body_no_face": "وجهی از {body} پیدا نشد. یکی از وجه‌های آن را به‌عنوان ابزار تقسیم انتخاب کنید.",
-    "ui.split_body.tool_body_solid": "{body} توپر است. بدنهٔ سطحی یا وجه جسم توپر را به‌عنوان ابزار تقسیم انتخاب کنید.",
     "ui.split_body.trim.body_required": "بدنهٔ مورد برش را انتخاب کنید.",
     "ui.split_body.trim.fixed_plane": "صفحهٔ ثابت {number}",
     "ui.split_body.trim.keep_all": "حفظ همهٔ تکه‌ها",
