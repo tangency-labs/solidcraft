@@ -247,6 +247,7 @@ mod tests {
     use super::{
         closed_mesh_mass_properties, closed_surface_volume, weighted_center, weighted_inertia,
     };
+    use crate::vec_geom::Vec3Geom as _;
     use cad_values::Vec3;
 
     /// Two 20 mm cubes 80 mm apart: midway at one density, (10·1 + 90·2)/3 = 63.333 with the far
@@ -261,9 +262,9 @@ mod tests {
             ])
             .unwrap()
         };
-        assert!(at(7.85, 7.85).dist(Vec3::new(50.0, 10.0, 10.0)) < 1e-12);
-        assert!(at(2.7, 5.4).dist(Vec3::new(190.0 / 3.0, 10.0, 10.0)) < 1e-12);
-        assert!(at(1e-307, 2e-307).dist(Vec3::new(190.0 / 3.0, 10.0, 10.0)) < 1e-9);
+        assert!((at(7.85, 7.85) - Vec3::new(50.0, 10.0, 10.0)).len() < 1e-12);
+        assert!((at(2.7, 5.4) - Vec3::new(190.0 / 3.0, 10.0, 10.0)).len() < 1e-12);
+        assert!((at(1e-307, 2e-307) - Vec3::new(190.0 / 3.0, 10.0, 10.0)).len() < 1e-9);
         assert_eq!(weighted_center(&[]), None);
         assert_eq!(weighted_center(&[(0.0, 7.85, Vec3::X)]), None);
         assert_eq!(
@@ -294,7 +295,7 @@ mod tests {
                 (4000.0, density, at(30.0), half),
             ])
             .unwrap();
-            assert!(center.dist(at(20.0)) < 1e-12);
+            assert!((center - at(20.0)).len() < 1e-12);
             let whole = own(40.0, 20.0, 10.0);
             for (row, want) in sum.iter().zip(whole) {
                 for (x, w) in row.iter().zip(want) {
@@ -305,7 +306,7 @@ mod tests {
         let (center, sum) =
             weighted_inertia(&[(4000.0, 2.0, at(10.0), half), (4000.0, 4.0, at(30.0), half)])
                 .unwrap();
-        assert!(center.dist(at(70.0 / 3.0)) < 1e-12);
+        assert!((center - at(70.0 / 3.0)).len() < 1e-12);
         assert!((sum[0][0] - 1.5 * half[0][0]).abs() < 1e-6, "{sum:?}");
         let far = 2000.0 * (40.0f64 / 3.0).powi(2) + 4000.0 * (20.0f64 / 3.0).powi(2);
         assert!((sum[1][1] - 1.5 * half[1][1] - far).abs() < 1e-6, "{sum:?}");
