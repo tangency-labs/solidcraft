@@ -4,7 +4,7 @@ use super::{
     Kind,
     batch_payload::{self, Payload},
 };
-use crate::{EngineError, Result, Session};
+use crate::{EngineError, Result, Session, cmd::BesideRender};
 use serde_json::{Value, json};
 use solidcraft_io::vfs::PathScope;
 use solidcraft_render::job::{CancelToken, Phase, RetainedMetadata};
@@ -217,12 +217,14 @@ fn first(claim: Claim, out: &mut Prepared) -> Result<()> {
     let common = crate::cmd::batch_request(&claim.source, input)?;
     let (name, camera) = claim.source.doc.render.setups.iter().next().map(|(n, s)| (n.clone(), s.camera)).ok_or_else(|| bad("no saved shots"))?;
     let params = shot_params(common.clone(), camera)?;
-    let mut inner = super::prepare(claim.source, Kind::Start, params, claim.cancel.clone())?;
+    // The plan is reserved after the shot, so the shot is prepared to leave room for it.
+    let counts = batch_payload::count(&common, &claim.cancel)?;
+    let bytes = plan_bytes(&claim.source, counts, claim.scope.as_ref())?;
+    let beside = BesideRender { held: None, planned: bytes };
+    let mut inner = super::prepare_with_metadata(claim.source, Kind::Start, params, claim.cancel.clone(), beside)?;
     inner.shot = Some(name);
     out.inner = Some(inner);
-    let counts = batch_payload::count(&common, &claim.cancel)?;
     let source = &out.inner.as_ref().ok_or_else(|| bad("missing first prepared owner"))?.source;
-    let bytes = plan_bytes(source, counts, claim.scope.as_ref())?;
     let lease = super::submission(&out.inner.as_ref().ok_or_else(|| bad("missing first preparation"))?.capture)?
         .reserve_retained_metadata(bytes)
         .map_err(crate::render_jobs::job_error)?;
@@ -258,7 +260,8 @@ fn next(mut claim: Claim, out: &mut Prepared) -> Result<()> {
     let plan = out.plan.as_ref().ok_or_else(|| bad("missing next-shot plan"))?;
     let row = plan.rows.get(claim.front).ok_or_else(|| bad("batch camera row missing"))?;
     let params = shot_params(plan.payload.value(&claim.cancel)?, row.camera)?;
-    let mut inner = super::prepare_with_metadata(claim.source, Kind::Start, params, claim.cancel.clone(), Some(&plan.lease))?;
+    let beside = BesideRender { held: Some(&plan.lease), planned: 0 };
+    let mut inner = super::prepare_with_metadata(claim.source, Kind::Start, params, claim.cancel.clone(), beside)?;
     inner.shot = Some(row.name.clone());
     out.inner = Some(inner);
     Ok(())

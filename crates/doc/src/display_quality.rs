@@ -158,6 +158,14 @@ pub fn picture_refinement(size: f64, px_per_mm: f64) -> u8 {
     (0..=MAX_PICTURE_STEP).find(within).unwrap_or(MAX_PICTURE_STEP)
 }
 
+/// Most times the triangles of its reference mesh a body of `size` has at `step` of
+/// [`picture_step`]: on a surface curved both ways they grow as the chord tolerance shrinks, and
+/// slower on one curved one way.
+pub fn picture_growth(size: f64, step: u8) -> f64 {
+    let (q, k) = picture_step(step);
+    DisplayQuality::Normal.refined_chord(size, 0) / q.refined_chord(size, k)
+}
+
 static CURRENT: AtomicU8 = AtomicU8::new(1);
 
 /// The level the viewport draws at (process-wide; set from the preferences).
@@ -213,6 +221,10 @@ mod tests {
             assert!(next.0 < now.0 && next.1 < now.1, "step {step}: {now:?} then {next:?}");
         }
         assert_eq!(picture_step(MAX_PICTURE_STEP), (DisplayQuality::Ultra, MAX_REFINE), "the finest the viewport draws");
+        // The step from Normal's finest to Ultra's first is a fifth of a chord, not half of one.
+        for (step, times) in (0..=MAX_PICTURE_STEP).zip([1.0, 2.0, 4.0, 8.0, 16.0, 20.0, 40.0, 80.0, 160.0]) {
+            assert!((picture_growth(600.0, step) - times).abs() < 1e-9 * times, "step {step}");
+        }
     }
 
     /// Normal quality, and the reference mesh, plan at exactly the kernel's display tolerance: an

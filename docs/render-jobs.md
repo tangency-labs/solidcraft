@@ -26,7 +26,8 @@ Before a job is admitted, the captured bodies whose facets would show in the pic
 finer for its camera and size, to about half a pixel, within 1,000,000 triangles for the scene or
 the executor's own limit where that is lower. Flat bodies, mesh bodies, bodies out of the picture,
 glass bodies and the live preview keep the meshes they have, and so does the whole scene when the
-finer one would not be admitted.
+finer one would not be admitted, would leave no room for the plan of a shot queue it starts, or
+would pass a ray tracing job's work budget.
 Preflight validates capabilities and estimates admission, but does not reserve a queue
 slot or the host memory pool. Start checks those resources again.
 

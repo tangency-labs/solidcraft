@@ -417,6 +417,7 @@ mod plastic;
 mod print_face;
 mod remove_history;
 mod render;
+pub(crate) use render::BesideRender;
 pub(crate) use render::PreparedCapture;
 pub(crate) use render::prepare_capture_with_metadata;
 pub(crate) use render::read_render_request;

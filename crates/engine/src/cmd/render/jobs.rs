@@ -657,15 +657,24 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
     Ok(Some(Normalized { params: lowered, hdr, surfaces, optics }))
 }
 
+/// Memory a caller keeps beside a render, under the same limits as the render's own.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Beside<'a> {
+    /// What it holds already.
+    pub(crate) held: Option<&'a solidcraft_render::job::RetainedMetadata>,
+    /// The bytes it reserves once the render is prepared.
+    pub(crate) planned: u64,
+}
+
 pub(crate) fn prepare(s: &Session, params: &Value, command: &str, cancel: &solidcraft_render::job::CancelToken) -> Result<Prepared> {
-    prepare_with_metadata(s, params, command, cancel, None)
+    prepare_with_metadata(s, params, command, cancel, Beside::default())
 }
 pub(crate) fn prepare_with_metadata(
     s: &Session,
     params: &Value,
     command: &str,
     cancel: &solidcraft_render::job::CancelToken,
-    retained: Option<&solidcraft_render::job::RetainedMetadata>,
+    beside: Beside<'_>,
 ) -> Result<Prepared> {
     cancel.check().map_err(job_error)?;
     let normalized = normalize_saved_job(s, params, command)?;
@@ -688,7 +697,7 @@ pub(crate) fn prepare_with_metadata(
             normalized.as_ref().map(|n| &n.surfaces),
             normalized.as_ref().map(|n| &n.optics),
             cancel,
-            retained,
+            beside,
         );
     }
     if let Some(message) = form_refusal(params, false) {
@@ -731,7 +740,7 @@ pub(crate) fn prepare_with_metadata(
         return Err(bad(command, "studio_weights apply to raster or the implicit GPU studio; use explicit CPU light intensities"));
     }
     if input.progressive {
-        return prepare_progressive(s, params, command, false, None, None, None, cancel, retained);
+        return prepare_progressive(s, params, command, false, None, None, None, cancel, beside);
     }
     if input.denoise {
         return Err(bad(command, "denoise requires GPU progressive rendering"));
@@ -1063,7 +1072,7 @@ pub(crate) fn prepare_with_metadata(
         .map_or(Ok(0), |e| e.required_bytes_with_importance(request.raytrace.as_ref().is_some_and(|options| options.environment_importance_sampling)))
         .map_err(|e| bad(command, e.to_string()))?;
     let max_triangles = budget.limits().max_triangles.min(MAX_REFINED_TRIANGLES);
-    let mut submission = submit_refined(s, host, scene, request, Default::default(), environment, max_triangles, cancel, retained)?;
+    let mut submission = submit_refined(s, host, scene, request, Default::default(), environment, max_triangles, cancel, beside)?;
     submission.select_image_mode(settings.mode).map_err(job_error)?;
     let request = submission.request();
     let mut admission = submission.admission();
@@ -1147,10 +1156,11 @@ pub(crate) fn prepare_with_metadata(
 
 /// Submit `scene` with its curved bodies meshed for the picture
 /// ([`crate::product_scene::refined_for_picture`]). A finer scene never costs a render: where the
-/// executor refuses it, or a ray tracing job's estimated work would pass its budget with it, the
-/// scene goes in as it was captured. The live preview renders as captured too, since every camera
-/// move there restarts it, and so do glass bodies and faces with their own anisotropic axes: their
-/// meshes are certified, with limits of their own.
+/// executor refuses it, where what the caller reserves next would not fit beside it, or where a ray
+/// tracing job's estimated work would pass its budget with it, the scene goes in as it was captured.
+/// The live preview renders as captured too, since every camera move there restarts it, and so do
+/// glass bodies and faces with their own anisotropic axes: their meshes are certified, with limits of
+/// their own.
 fn submit_refined(
     s: &Session,
     host: &solidcraft_render::job::ImageHost,
@@ -1160,7 +1170,7 @@ fn submit_refined(
     environment: Option<solidcraft_render::lighting::environment_input::EnvironmentInput>,
     max_triangles: u64,
     cancel: &solidcraft_render::job::CancelToken,
-    retained: Option<&solidcraft_render::job::RetainedMetadata>,
+    beside: Beside<'_>,
 ) -> Result<solidcraft_render::job::PreparedSubmission> {
     if !s.render_jobs.live_preview {
         let picture = crate::product_scene::Picture {
@@ -1178,11 +1188,12 @@ fn submit_refined(
                 })
         };
         if let Some(finer) = crate::product_scene::refined_for_picture(s, &scene, &picture, certified, cancel)? {
-            let max_work = raytrace.map(|options| options.budget.limits().max_work_units);
-            match host.prepare_submission_with_metadata(finer, request.clone(), options, environment.clone(), cancel.clone(), retained) {
+            let max_work = (request.integrator == Integrator::Raytrace).then(|| request.cpu_budget().limits().max_work_units);
+            match host.prepare_submission_with_metadata(finer, request.clone(), options, environment.clone(), cancel.clone(), beside.held) {
                 Ok(submission) => {
+                    let fits = beside.planned == 0 || submission.reserve_retained_metadata(beside.planned).is_ok();
                     let work = submission.admission().estimated_work_units;
-                    if work.zip(max_work).is_none_or(|(work, most)| work <= most) {
+                    if fits && work.zip(max_work).is_none_or(|(work, most)| work <= most) {
                         return Ok(submission);
                     }
                 }
@@ -1190,7 +1201,7 @@ fn submit_refined(
             }
         }
     }
-    host.prepare_submission_with_metadata(scene, request, options, environment, cancel.clone(), retained).map_err(job_error)
+    host.prepare_submission_with_metadata(scene, request, options, environment, cancel.clone(), beside.held).map_err(job_error)
 }
 
 // The progressive request form selects the native path-tracing machinery.
@@ -1221,7 +1232,7 @@ fn prepare_progressive(
     saved_surfaces: Option<&solidcraft_doc::render_surface::SurfaceBindings>,
     saved_optics: Option<&solidcraft_doc::render_optics::OpticalBindings>,
     cancel: &solidcraft_render::job::CancelToken,
-    retained: Option<&solidcraft_render::job::RetainedMetadata>,
+    beside: Beside<'_>,
 ) -> Result<Prepared> {
     if let Some(message) = form_refusal(params, true) {
         return Err(bad(command, message));
@@ -1524,7 +1535,7 @@ fn prepare_progressive(
         textures,
     };
     let refraction = input.progressive && scene.has_transmission();
-    let mut submission = submit_refined(s, host, scene, request, options, None, MAX_REFINED_TRIANGLES, cancel, retained)?;
+    let mut submission = submit_refined(s, host, scene, request, options, None, MAX_REFINED_TRIANGLES, cancel, beside)?;
     submission.select_image_mode(settings.mode).map_err(job_error)?;
     let request = submission.request();
     let mut admission = submission.admission();

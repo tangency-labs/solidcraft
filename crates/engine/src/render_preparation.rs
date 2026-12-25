@@ -3,7 +3,10 @@
 pub mod batch;
 pub(crate) mod batch_payload;
 
-use crate::{Result, Session, cmd::PreparedCapture};
+use crate::{
+    Result, Session,
+    cmd::{BesideRender, PreparedCapture},
+};
 use serde_json::Value;
 use solidcraft_render::job::CancelToken;
 use std::{collections::BTreeMap, sync::Arc};
@@ -42,21 +45,15 @@ impl Prepared {
 /// Consumes Session::scratch, not the live window Session. The caller carries its
 /// VFS scope and cancellation token onto its native preparation worker.
 pub fn prepare(snapshot: Session, kind: Kind, params: Value, cancel: CancelToken) -> Result<Prepared> {
-    prepare_with_metadata(snapshot, kind, params, cancel, None)
+    prepare_with_metadata(snapshot, kind, params, cancel, BesideRender::default())
 }
-fn prepare_with_metadata(
-    snapshot: Session,
-    kind: Kind,
-    params: Value,
-    cancel: CancelToken,
-    retained: Option<&solidcraft_render::job::RetainedMetadata>,
-) -> Result<Prepared> {
+fn prepare_with_metadata(snapshot: Session, kind: Kind, params: Value, cancel: CancelToken, beside: BesideRender<'_>) -> Result<Prepared> {
     cancel.check().map_err(crate::render_jobs::job_error)?;
     let params = if params.is_null() { Value::Object(Default::default()) } else { params };
     validate_command(&snapshot, kind, &params)?;
     let shot = params.get("setup").and_then(Value::as_str).map(str::to_owned);
     let capture = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::cmd::prepare_capture_with_metadata(&snapshot, &params, kind.command(), &cancel, retained)
+        crate::cmd::prepare_capture_with_metadata(&snapshot, &params, kind.command(), &cancel, beside)
     })) {
         Ok(result) => result?,
         Err(cause) => {
