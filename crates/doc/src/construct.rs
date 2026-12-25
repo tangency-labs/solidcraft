@@ -1039,19 +1039,28 @@ pub(crate) fn scale_point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     }
 }
 
-/// [`scale_point`] for a Scale that takes a construction point from where it is placed: `bodies` is
-/// the frame the scaled bodies stand in, in the design. Any other reference is found in the
-/// bodies' own frame already.
+/// [`scale_point`] for a Scale that takes a construction point or the middle of an edge from where
+/// its part is placed: `bodies` is the frame the scaled bodies stand in, in the design. Any other
+/// reference is read as the bodies' own.
 pub(crate) fn placed_scale_point(ctx: &Ctx, g: &GeoRef, bodies: &crate::Mat) -> Result<Vec3> {
     let p = scale_point(ctx, g)?;
-    let owner = match g {
-        GeoRef::ConstructPoint { feature } => construct_owner(ctx, feature.0),
+    let from = match g {
+        GeoRef::ConstructPoint { feature } => ctx.doc.component_transform(construct_owner(ctx, feature.0)),
         // A component's origin point, which is found as this feature's component sees it.
-        GeoRef::Datum { .. } => ctx.component,
-        _ => return Ok(p),
+        GeoRef::Datum { .. } => ctx.doc.component_transform(ctx.component),
+        _ => match snapped_edge_body(ctx.st, g) {
+            Some(body) => crate::eval::body_world(ctx.doc, body),
+            None => return Ok(p),
+        },
     };
-    let from = ctx.doc.component_transform(owner);
     if from == *bodies { Ok(p) } else { point_between(&from, bodies, p) }
+}
+
+/// The body with the edge that `g` is a point of, such as its middle; `None` for any other reference.
+pub(crate) fn snapped_edge_body<'a>(st: &'a ModelState, g: &GeoRef) -> Option<&'a ModelBody> {
+    let GeoRef::Snap { of, .. } = g else { return None };
+    let GeoRef::Edge { at, name } = &**of else { return None };
+    edge_pick(st, *at, name).ok().map(|(body, ..)| body)
 }
 
 /// The point `p` of the frame `from`, as the frame `to` has it.

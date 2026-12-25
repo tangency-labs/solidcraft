@@ -5292,7 +5292,7 @@ fn keep_scale_thread_records(before: &Feature, after: &mut Feature) {
     }
 }
 
-/// A Scale saved before it took a construction point from where its part is placed keeps reading it
+/// A Scale saved before it took a point from where its part is placed keeps reading it
 /// as it did through an edit or a redefine that keeps the point; another point is a new pick.
 fn keep_scale_point_reading(before: &Feature, after: &mut Feature) {
     use solidcraft_doc::ScaleAbout::Pick;

@@ -3672,13 +3672,15 @@ fn block_and_pin() -> Session {
     s
 }
 
-/// A block scaled about a construction point of another part grows about the point where it is
-/// shown (#39319), follows it as either part moves, and does so after saving and opening.
+/// A block scaled about a construction point or the middle of an edge of another part grows about
+/// the point where it is shown (#39319), follows it as either part moves, and does so after saving
+/// and opening.
 ///
 /// Doubled about x = 190 of its own frame, the block runs from 2 * 0 - 190 to 2 * 40 - 190. The
-/// point's own coordinates (0, 0, 0) would leave it at 0 to 80.
+/// point's own coordinates (0, 0, 0) would leave it at 0 to 80. The middle of the post's 5 mm edge
+/// along x is 2.5 mm further, at x = 192.5.
 #[test]
-fn scale_about_a_construction_point_of_another_part_is_about_the_point_shown() {
+fn scale_about_a_point_of_another_part_is_about_the_point_shown() {
     let along = |s: &Session| {
         let (low, high) = own_bounds(s, "Block");
         assert!(low.y.abs() < 1e-6 && low.z.abs() < 1e-6 && (high.y - 60.0).abs() < 1e-6 && (high.z - 20.0).abs() < 1e-6, "{low:?} {high:?}");
@@ -3687,21 +3689,23 @@ fn scale_about_a_construction_point_of_another_part_is_about_the_point_shown() {
     let is = |got: (f64, f64), low: f64, what: &str| {
         assert!((got.0 - low).abs() < 1e-6 && (got.1 - low - 80.0).abs() < 1e-6, "{what}: {got:?}, want {low} to {}", low + 80.0);
     };
-    for active in ["root", "PartBlock", "PartPost"] {
+    let points = [(json!({"construct_point": "Pin"}), 0.0), (json!({"edge": [202.5, 0, 0], "snap": "middle"}), 2.5)];
+    for (active, (about, on)) in ["root", "PartBlock", "PartPost"].into_iter().flat_map(|active| points.iter().map(move |point| (active, point))) {
+        let what = format!("{about}, {active} active");
         let mut s = block_and_pin();
         run(&mut s, "component.activate", json!({"component": active}));
-        run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": {"construct_point": "Pin"}}));
-        is(along(&s), -190.0, active);
+        run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": about}));
+        is(along(&s), -190.0 - on, &what);
         run(&mut s, "component.activate", json!({"component": "root"}));
         // The post 30 mm further away, then the block 5 mm nearer to it.
         run(&mut s, "occurrence.move", json!({"occurrence": "PartPost:1", "translate": [30, 0, 0], "capture": true}));
-        is(along(&s), -220.0, active);
+        is(along(&s), -220.0 - on, &what);
         run(&mut s, "occurrence.move", json!({"occurrence": "PartBlock:1", "translate": [5, 0, 0], "capture": true}));
-        is(along(&s), -215.0, active);
+        is(along(&s), -215.0 - on, &what);
         let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-        is(along(&opened), -215.0, active);
+        is(along(&opened), -215.0 - on, &what);
         run(&mut opened, "occurrence.move", json!({"occurrence": "PartPost:1", "translate": [-30, 0, 0], "capture": true}));
-        is(along(&opened), -185.0, active);
+        is(along(&opened), -185.0 - on, &what);
     }
 }
 

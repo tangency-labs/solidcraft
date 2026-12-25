@@ -10715,8 +10715,12 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(body) => super::construct::geo_on_body(s, Some(v), cmd, "about", &body)?,
                 None => super::construct::geo(s, Some(v), cmd, "about")?,
             };
-            // A point of the design, not of a body: it is taken from where its part is placed.
-            let placed = matches!(at, GeoRef::ConstructPoint { .. } | GeoRef::Datum { .. });
+            // Taken from where its part is placed, which can be another one than the bodies'.
+            let placed = match &at {
+                GeoRef::ConstructPoint { .. } | GeoRef::Datum { .. } => true,
+                GeoRef::Snap { of, .. } => matches!(**of, GeoRef::Edge { .. }),
+                _ => false,
+            };
             Some(solidcraft_doc::ScaleAbout::Pick { at, placed })
         }
     };

@@ -10825,9 +10825,15 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         reads.paths.push(anchor.path.clone());
         reads.paths.push(anchor.author_path.clone());
     }
-    // A Scale about a construction point takes it into its bodies' part: it reads where both are
-    // placed, the point's part above.
-    if let FeatureKind::Scale { bodies, body_features, about: Some(ScaleAbout::Pick { placed: true, .. }), .. } = &f.kind {
+    // A Scale about a construction point or the middle of an edge takes it into its bodies' part: it
+    // reads where both are placed, a construction point's part above.
+    if let FeatureKind::Scale { bodies, body_features, about: Some(ScaleAbout::Pick { at, placed: true }), .. } = &f.kind {
+        if matches!(at, crate::construct::GeoRef::Snap { .. }) {
+            match st.and_then(|st| crate::construct::snapped_edge_body(st, at)) {
+                Some(body) => reads.placed_body(st, &body.name),
+                None => reads.all = true,
+            }
+        }
         for body in bodies {
             reads.placed_body(st, body);
         }
@@ -40674,7 +40680,7 @@ fn tab_slot_stopped(e: &DocError) -> bool {
         || crate::progress::cancelled()
 }
 
-fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
+pub(crate) fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
     let m = doc.component_transform(doc.model_body_component(mb));
     doc.model_body_offset(mb).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
 }
