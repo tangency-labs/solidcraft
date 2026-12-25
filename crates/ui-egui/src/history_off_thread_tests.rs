@@ -2346,6 +2346,36 @@ fn design_notifications_preserve_a_newer_pending_token_when_a_worker_disconnects
     assert_eq!(app.plugins.events.take_due(0.221), Some(Some(latest)), "a newer invalidation keeps its token and deadline");
 }
 
+/// Finishing a sketch right after drawing in it changes no geometry, so a panel that follows the
+/// design was not told until the next edit.
+#[test]
+fn design_notifications_fire_when_a_sketch_is_opened_or_finished() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    app.run("sketch.line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    crate::plugin_events::observe(&mut app);
+    app.plugins.events.take_due(0.11);
+    let open = app.session.active_sketch;
+    assert!(open.is_some(), "drawing in it");
+    app.now = 1.0;
+    crate::plugin_events::observe(&mut app);
+    assert!(app.plugins.events.take_due(1.11).is_none(), "nothing changed");
+    // Only which sketch is open changes, so only that can be what notifies.
+    for (time, sketch) in [(2.0, None), (3.0, open)] {
+        app.session.active_sketch = sketch;
+        app.now = time;
+        crate::plugin_events::observe(&mut app);
+        let token = app.session.design_token();
+        assert_eq!(app.plugins.events.take_due(time + 0.11), Some(Some(token)), "{sketch:?}");
+        crate::plugin_events::observe(&mut app);
+        assert!(app.plugins.events.take_due(time + 0.5).is_none(), "once for {sketch:?}");
+    }
+    app.now = 4.0;
+    app.run("sketch.finish", json!({})).unwrap();
+    crate::plugin_events::observe(&mut app);
+    assert!(app.plugins.events.take_due(4.11).is_some(), "Finish Sketch notifies");
+}
+
 #[test]
 fn design_notifications_fire_after_visibility_undo_redo_but_not_failed_history_actions() {
     let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());

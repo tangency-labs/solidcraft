@@ -5566,6 +5566,85 @@ fn shown_routes_draw_the_rounded_centreline_of_the_pose() {
     assert_eq!(s.shown_routes()[0].0, "Route1");
 }
 
+/// The Cable routes folder's eyes: a route hidden by its own eye or by the folder's is not
+/// drawn, while its Cable body stays; each is an undo step, saved with the design, and a deleted
+/// route leaves no hide behind.
+#[test]
+fn a_hidden_route_draws_no_centreline_and_keeps_its_cable_body() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "First", "od": 2, "anchors": [{"occurrence": "A", "point": [0, 0, 0]}, {"occurrence": "B", "point": [0, 20, 0]}]}),
+    );
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Second", "anchors": [{"occurrence": "A", "point": [5, 0, 0]}, {"occurrence": "B", "point": [5, 20, 0]}]}),
+    );
+    run(&mut s, "route.body", json!({"route": "First", "body_name": "Cable"}));
+    let names = |s: &Session| s.shown_routes().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["First", "Second"]);
+    let hid = run(&mut s, "browser.visibility", json!({"routes": ["First"], "visible": false}));
+    assert_eq!(hid["changed"], 1, "{hid}");
+    assert_eq!(names(&s), ["Second"], "the hidden route's centreline is not drawn");
+    assert!(s.model.state().body("Cable").is_some(), "its Cable body stays");
+    // Saved with the design, and hidden again when it is opened.
+    let first = s.doc.cable_routes[0].id;
+    assert_eq!(s.visibility.hidden_routes, [first]);
+    let dir = std::env::temp_dir().join(format!("sc-hidden-routes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("design.json").to_string_lossy().to_string();
+    run(&mut s, "file.save", json!({"path": path}));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["visibility"]["hidden_routes"], json!([first]), "{}", saved["visibility"]);
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    assert_eq!(names(&reopened), ["Second"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    // An undo step of its own.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["First", "Second"]);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(names(&s), ["Second"]);
+    // The folder's eye hides them all and keeps each route's own eye.
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/routes"], "visible": false}));
+    assert!(names(&s).is_empty());
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/routes"], "visible": true}));
+    assert_eq!(names(&s), ["Second"], "the folder shown again, the hidden route stays hidden");
+    // Showing the whole kind shows every route.
+    run(&mut s, "browser.visibility", json!({"folder": "routes", "visible": true}));
+    assert_eq!(names(&s), ["First", "Second"]);
+    // A deleted route takes its hide with it.
+    run(&mut s, "browser.visibility", json!({"routes": ["Second"], "visible": false}));
+    run(&mut s, "route.delete", json!({"route": "Second"}));
+    assert!(s.visibility.hidden_routes.is_empty(), "{:?}", s.visibility.hidden_routes);
+    let e = s.execute("browser.visibility", &json!({"routes": ["Nope"], "visible": false})).unwrap_err().to_string();
+    assert!(e.contains("no route `Nope`"), "{e}");
+    // A folder or items given as null is no other target.
+    run(&mut s, "browser.visibility", json!({"routes": ["First"], "folder": null, "items": null, "visible": false}));
+    assert!(names(&s).is_empty());
+    let e = s.execute("browser.visibility", &json!({"routes": ["First"], "folder": "routes", "visible": true})).unwrap_err().to_string();
+    assert!(e.contains("not several"), "{e}");
+    // A route hidden meanwhile stays hidden when a computation's steps are undone, and undoing
+    // its second step keeps what its first hid.
+    run(&mut s, "browser.visibility", json!({"routes": ["First"], "visible": true}));
+    for (name, x) in [("Third", 10), ("Fourth", 15)] {
+        let anchors = json!([{"occurrence": "A", "point": [x, 0, 0]}, {"occurrence": "B", "point": [x, 20, 0]}]);
+        run(&mut s, "route.create", json!({"name": name, "anchors": anchors}));
+    }
+    let mut computed = s.scratch();
+    run(&mut computed, "browser.visibility", json!({"routes": ["First"], "visible": false}));
+    run(&mut computed, "browser.visibility", json!({"routes": ["Third"], "visible": false}));
+    run(&mut s, "browser.visibility", json!({"routes": ["Fourth"], "visible": false}));
+    s.accept_computed(computed).unwrap();
+    assert!(names(&s).is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["Third"], "undoing the second step keeps the first and the hide meanwhile");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["First", "Third"], "undoing the first step keeps the hide meanwhile");
+}
+
 /// A grounded base and a lid on a hinge along x through the origin, opening 0…120°: a cable
 /// crossing the hinge between a tie on the lid and a tie on the base (part of #3719).
 fn lid() -> Session {
