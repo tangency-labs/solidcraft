@@ -5407,6 +5407,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "sheet-cut-beside-bend-end-37295".hash(&mut h);
         // And flanges put on beside such a strip, cut before them.
         "sheet-bend-end-beside-a-cut-37295".hash(&mut h);
+        // And where that cut's inner corner is rounded by about the bend's size.
+        "sheet-bend-end-beside-a-rounded-cut-38093".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
