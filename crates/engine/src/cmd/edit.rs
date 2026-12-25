@@ -1097,7 +1097,7 @@ fn group_tree(doc: &solidcraft_doc::Document, roots: &[ObjectId]) -> (std::colle
     (visited, features)
 }
 
-fn sort_group_features(doc: &mut solidcraft_doc::Document) {
+pub(super) fn sort_group_features(doc: &mut solidcraft_doc::Document) {
     sort_folder_features(&doc.features, &mut doc.timeline_groups);
 }
 
