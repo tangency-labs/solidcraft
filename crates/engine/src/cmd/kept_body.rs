@@ -495,6 +495,7 @@ fn names_from_the_file(s: &mut Session, again: &[KeptBody]) {
         if f.body_names == then.body_names {
             f.body_names.clone_from(&was.body_names);
             f.pattern_names_by_place = was.pattern_names_by_place;
+            f.pattern_name_origins.clone_from(&was.pattern_name_origins);
             f.pattern_names_in_order = was.pattern_names_in_order;
         } else if f.body_names.len() == then.body_names.len() && then.body_names.len() == was.body_names.len() {
             // Of several bodies, the ones not renamed get theirs back.

@@ -583,3 +583,70 @@ fn moves_stay_with_their_copies_whichever_command_changes_the_pattern() {
         assert_eq!((up(&mut s), lost(&s)), (apart, vec![]), "{command}: apart again");
     }
 }
+
+/// #36866: five 40 x 40 x 5 plates 100 apart, copy 3 skipped, moved together until copies 4 and 5
+/// are one piece, which is moved up by 50. Then copy 2 is skipped in place of copy 3, so the piece
+/// also gets copy 3 as its first. Apart again, the move is on copy 4, one of the two it was made on,
+/// and stays there when the skip goes back to copy 3. It used to go to copy 3, and was lost with it.
+/// The same with the design saved and opened again while the piece starts with copy 3.
+#[test]
+fn a_move_goes_back_to_a_copy_it_was_made_on_when_the_copies_come_apart() {
+    let row = |skip: u32, spacing: u32, join: bool| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 5, "spacing1": spacing, "join": join, "skip": [skip], "name": "Row"});
+    // Every body: name, both ends along x, and height.
+    let bodies = |s: &mut Session| -> Vec<(String, i64, i64, i64)> {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let m = run(s, "inspect.measure", json!({}));
+        let at = |b: &Value, end: &str, axis: usize| b["bbox"][end][axis].as_f64().unwrap().round() as i64;
+        let of = |b: &Value| (b["name"].as_str().unwrap().to_string(), at(b, "min", 0), at(b, "max", 0), at(b, "min", 2));
+        let mut all: Vec<_> = m["bodies"].as_array().unwrap().iter().map(of).collect();
+        all.sort_by_key(|b| b.1);
+        all
+    };
+    let is = |all: &[(&str, i64, i64, i64)]| -> Vec<(String, i64, i64, i64)> {
+        all.iter().map(|(name, from, to, height)| (name.to_string(), *from, *to, *height)).collect()
+    };
+    let edit = |s: &mut Session, row: Value| {
+        run(s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row}));
+    };
+    let origins = |s: &Session| s.doc.features.iter().find(|f| f.name == "Row").unwrap().pattern_name_origins.clone();
+    for saved in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+        run(&mut s, "solid.pattern.rectangular", row(3, 100, true));
+        edit(&mut s, row(3, 40, true));
+        assert_eq!(bodies(&mut s), is(&[("Plate", 0, 80, 0), ("Plate (3)", 120, 200, 0)]), "copies 4 and 5 are one piece");
+        run(&mut s, "solid.move", json!({"bodies": ["Plate (3)"], "translate": [0, 0, 50], "name": "Lift"}));
+        assert!(origins(&s).is_empty(), "every name is on its own copy");
+        edit(&mut s, row(2, 40, true));
+        let touching = is(&[("Plate", 0, 40, 0), ("Plate (3)", 80, 200, 50)]);
+        assert_eq!(bodies(&mut s), touching, "copies 3 to 5 are one piece");
+        // Places count from copy 2: the name of copy 4 is on copy 3, and was made on copies 4 and 5.
+        let kept = [solidcraft_doc::PatternNameOrigin { at: 1, own: 2, made_on: vec![2, 3] }];
+        assert_eq!(origins(&s), kept);
+        if saved {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("row.sc");
+            run(&mut s, "file.save", json!({"path": path}));
+            s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            s.settle_recheck(true);
+            assert_eq!(bodies(&mut s), touching, "opened again");
+            assert_eq!(origins(&s), kept, "opened again");
+        }
+        edit(&mut s, row(2, 100, true));
+        let apart = is(&[("Plate", 0, 40, 0), ("Plate (5)", 200, 240, 0), ("Plate (3)", 300, 340, 50), ("Plate (4)", 400, 440, 0)]);
+        assert_eq!(bodies(&mut s), apart, "apart, saved: {saved}");
+        assert!(origins(&s).is_empty(), "back on its own copy");
+        edit(&mut s, row(3, 100, true));
+        let back = is(&[("Plate", 0, 40, 0), ("Plate (2)", 100, 140, 0), ("Plate (3)", 300, 340, 50), ("Plate (4)", 400, 440, 0)]);
+        assert_eq!(bodies(&mut s), back, "copy 3 skipped again, saved: {saved}");
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(bodies(&mut s), touching, "undone");
+        assert_eq!(origins(&s), kept, "undone");
+        // Without Join each copy is a body of its own, and a step made on one stays on it.
+        edit(&mut s, row(2, 100, false));
+        assert!(origins(&s).is_empty(), "Join off");
+    }
+}

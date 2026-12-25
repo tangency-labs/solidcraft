@@ -3096,6 +3096,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
             nf.keep_pattern_names_with_sources(old);
         }
+        // Other names, or copies that are each a body of their own now: a name is on its copy.
+        if set.get("body_names").is_some() || !solidcraft_doc::names_follow_copies(&nf) {
+            nf.pattern_name_origins.clear();
+        }
     }
     // Before the names: a point that keeps or loses its reference names a face or not.
     keep_object_refs(
@@ -6656,6 +6660,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                     slot.body_names = pattern_pinned;
                 }
                 slot.keep_pattern_names_with_sources(old_bodies);
+            }
+            // As in `edit_feature`.
+            if params.get("body_name").is_some() || params.get("body_names").is_some() || !solidcraft_doc::names_follow_copies(slot) {
+                slot.pattern_name_origins.clear();
             }
         }
         slot.edge_refs = new.edge_refs;
