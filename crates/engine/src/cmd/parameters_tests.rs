@@ -2954,3 +2954,17 @@ fn foreign_sketch_paste_copies_unreferenced_driven_dimension_tags_without_stored
     assert!(clashing_target.doc.param("measured_2").is_none(), "remapped driven dimension must stay read-only");
     assert!(clashing_target.doc.is_driven_param("measured_2"));
 }
+
+#[test]
+fn tags_only_parameters_change_skips_value_settlement() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "W", "width": 10, "height": 5}));
+    let expr_change = run(&mut s, "parameters.change", json!({"name": "W", "expression": "25 mm"}));
+    assert!(expr_change["recomputed"].as_u64().unwrap_or(0) > 0);
+
+    let tags_only = run(&mut s, "parameters.change", json!({"name": "W", "tags": ["Critical"]}));
+    assert_eq!(tags_only["recomputed"], json!(0));
+    assert_eq!(tags_only["restored"], json!(0));
+    assert_eq!(s.doc.parameter_tags.get("W"), &["Critical"]);
+}

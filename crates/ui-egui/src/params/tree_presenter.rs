@@ -223,7 +223,10 @@ pub(in crate::params_dialog) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d
     d.workbench.search_filters.retain(|f| !matches!(f, SearchFilter::GroupId(id) if !d.group_paths.contains_key(id)));
     let counts = d.workbench.index.tab_counts();
     let mut selected = tab(d);
-    if header_row(app, ui, d, all, &counts, &mut selected) && redesign::finish_view_edit(app, ui.ctx(), d, all) {
+    if header_row(app, ui, d, all, &counts, &mut selected)
+        && redesign::finish_view_edit(app, ui.ctx(), d, all)
+        && inspector::flush_live_drafts(app, ui.ctx(), d, all)
+    {
         d.redesign.view = if selected == 2 { redesign::View::Dimensions } else { redesign::View::Named };
         d.workbench.favorites = selected == 0;
         d.redesign.compact = None;
@@ -319,7 +322,7 @@ fn show_io_dropdown(app: &mut SolveApp, ui: &mut egui::Ui, labelled: bool) {
     }
 }
 
-fn show_inspector_toggle(ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row]) {
+fn show_inspector_toggle(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row]) {
     let t = Tokens::get();
     let active = d.workbench.inspector_enabled;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
@@ -329,6 +332,9 @@ fn show_inspector_toggle(ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row]) {
     let btn = ui_kit::icon_button_at(ui, rect, "list", tr!("parameters.inspector.toggle"));
     crate::scenario::publish_target("params:wb:inspector_toggle", btn.rect);
     if btn.clicked() {
+        if d.workbench.inspector_enabled && !inspector::flush_live_drafts(app, ui.ctx(), d, all) {
+            return;
+        }
         d.workbench.inspector_enabled = !d.workbench.inspector_enabled;
         layout::remember_inspector_pref(ui.ctx(), d.workbench.inspector_enabled);
         if !d.workbench.inspector_enabled {
@@ -503,7 +509,7 @@ fn header_row(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = t.space_4;
                 show_overflow_menu(app, ui, d, all, narrow_tier);
-                show_inspector_toggle(ui, d, all);
+                show_inspector_toggle(app, ui, d, all);
                 if !narrow_tier {
                     show_io_dropdown(app, ui, io_labelled);
                 }

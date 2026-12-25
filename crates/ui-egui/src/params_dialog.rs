@@ -7385,7 +7385,7 @@ mod tests {
             d.workbench.inspected = Some("span".into());
             d.workbench.tag_input = "Unfinished".into();
             d.workbench.tag_input_for = Some("span".into());
-            params::actions::navigate_to_parameter(d, &all, "wide");
+            params::actions::navigate_to_parameter(d, &all, &h.app.session.doc.components, "wide");
             assert_eq!(d.workbench.inspected.as_deref(), Some("wide"));
             assert!(d.workbench.tag_input.is_empty(), "chip navigation must clear previous parameter's tag draft");
             d.workbench.tag_input = "DupDraft".into();
@@ -7447,14 +7447,84 @@ mod tests {
         h.app.params.as_mut().unwrap().workbench.manage_tags_open = true;
         h.frames(4);
         assert!(h.app.params.as_ref().unwrap().workbench.manage_tags_open);
-        if let Some(modal) = crate::scenario::rect_of("dialog:confirm") {
-            assert!(
-                modal.height() <= h.ctx.content_rect().height(),
-                "scrollable Tag Manager modal must stay within viewport: {modal:?} vs {:?}",
-                h.ctx.content_rect()
-            );
-        }
+        let modal = crate::scenario::rect_of("dialog:window").expect("Tag Manager modal must publish dialog:window");
+        assert!(
+            modal.height() <= h.ctx.content_rect().height(),
+            "scrollable Tag Manager modal must stay within viewport: {modal:?} vs {:?}",
+            h.ctx.content_rect()
+        );
         h.app.params.as_mut().unwrap().workbench.manage_tags_open = false;
+    }
+
+    #[test]
+    fn gen3_1_1_component_nav_tag_whitespace_and_inspector_live_flush() {
+        let mut h = gen3_sheet();
+        h.app.run("parameters.tags.set", json!({"name": "wide", "tags": ["High Priority"]})).unwrap();
+        h.frames(4);
+
+        // Tags-mode search collapses internal whitespace so `High   Priority` matches `High Priority`.
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.search_mode = params::SearchMode::Tags;
+            d.filter = "  High   Priority  ".into();
+        }
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:Filter"}})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(3);
+        assert!(
+            h.app.params.as_ref().unwrap().workbench.tag_filters.contains("high priority"),
+            "Tags-mode Enter must normalize internal whitespace: {:?}",
+            h.app.params.as_ref().unwrap().workbench.tag_filters
+        );
+        h.app.params.as_mut().unwrap().workbench.tag_filters.clear();
+        h.frames(3);
+
+        // Navigating to a dimension inside a collapsed nested component expands its ancestor chain.
+        let parent_comp = h.app.run("component.create", json!({"name": "Base"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component": parent_comp})).unwrap();
+        let child_comp = h.app.run("component.create", json!({"name": "Sub"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component": child_comp})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        h.frames(4);
+        let all = rows(&mut h.app);
+        let comp_dim = all.iter().find(|r| r.component == child_comp && !redesign::named(r)).expect("child component dimension");
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.bands.insert(format!("component:{parent_comp}"), false);
+            d.bands.insert(format!("component:{child_comp}"), false);
+            d.bands.insert(format!("model:{}", comp_dim.group), false);
+            params::actions::navigate_to_parameter(d, &all, &h.app.session.doc.components, &comp_dim.name);
+            assert_eq!(d.bands.get(&format!("component:{parent_comp}")), Some(&true));
+            assert_eq!(d.bands.get(&format!("component:{child_comp}")), Some(&true));
+            assert_eq!(d.bands.get(&format!("model:{}", comp_dim.group)), Some(&true));
+        }
+
+        // Hiding the Inspector in live mode flushes uncommitted Inspector drafts; held mode keeps them held.
+        h.step(&json!({"click": {"handle": "params:view:groups"}})).unwrap();
+        h.frames(4);
+        h.app.preferences.parameters_apply_live = true;
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.inspector_enabled = true;
+            d.workbench.inspected = Some("wide".into());
+            d.editing.insert("wide".into(), "33 mm".into());
+        }
+        h.step(&json!({"click": {"handle": "params:wb:inspector_toggle"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.param("wide").unwrap().expr, "33 mm", "hiding Inspector in live mode must flush draft");
+
+        h.app.preferences.parameters_apply_live = false;
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.inspector_enabled = true;
+            d.workbench.inspected = Some("wide".into());
+            d.editing.insert("wide".into(), "44 mm".into());
+        }
+        h.step(&json!({"click": {"handle": "params:wb:inspector_toggle"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.param("wide").unwrap().expr, "33 mm", "held mode must keep Inspector draft held until Apply/OK");
+        assert_eq!(h.app.params.as_ref().unwrap().editing.get("wide").map(String::as_str), Some("44 mm"));
     }
 
     #[test]

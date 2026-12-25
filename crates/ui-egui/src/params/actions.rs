@@ -195,8 +195,13 @@ pub(in crate::params_dialog) fn duplicate_parameter(app: &mut SolveApp, d: &mut 
 
 /// Navigate directly to a parameter clicked from `Reads` or `Used by` chips in the inspector:
 /// switch tab if needed, clear conflicting scope/filters so the row is reachable, auto-expand
-/// its ancestor group chain, select & inspect it, and queue scroll reveal.
-pub(in crate::params_dialog) fn navigate_to_parameter(d: &mut ParamsDialog, all: &[Row], target: &str) {
+/// its ancestor group or component chain, select & inspect it, and queue scroll reveal.
+pub(in crate::params_dialog) fn navigate_to_parameter(
+    d: &mut ParamsDialog,
+    all: &[Row],
+    components: &[solidcraft_engine::doc::Component],
+    target: &str,
+) {
     let Some(row) = all.iter().find(|r| r.name == target) else { return };
     let is_named = redesign::named(row);
     if is_named {
@@ -223,8 +228,16 @@ pub(in crate::params_dialog) fn navigate_to_parameter(d: &mut ParamsDialog, all:
         } else {
             d.bands.insert("named-dimensions".into(), true);
         }
-    } else if !row.group.is_empty() {
-        d.bands.insert(format!("model:{}", row.group), true);
+    } else {
+        if !row.group.is_empty() {
+            d.bands.insert(format!("model:{}", row.group), true);
+        }
+        let mut component = row.component;
+        for _ in 0..components.len() {
+            let Some(parent) = components.iter().find(|c| c.id == component && c.id != 0) else { break };
+            d.bands.insert(format!("component:{}", parent.id), true);
+            component = parent.parent;
+        }
     }
     d.redesign.selected.clear();
     d.redesign.selected.insert(row.name.clone());

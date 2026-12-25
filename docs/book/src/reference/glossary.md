@@ -331,7 +331,7 @@ They are listed together in the browser's *Construction* folder.
 
 The docked detail pane inside the Parameters dialog that inspects and edits the selected parameter.
 
-It docks on the right on wide windows or below the table on narrower windows, and can be shown or hidden with the header's **Inspector** toggle. It displays the parameter's full qualified path, expression editor with autocomplete, evaluated result, live numeric scrubber for literal values, clickable **Dependencies** and **Used by** chips, parameter tags, and comment.
+It docks on the right on wide windows or below the table on narrower windows, and can be shown or hidden with the header's **Inspector** toggle. It displays the parameter's full qualified path, expression editor with autocomplete, evaluated result, live numeric scrubber for literal user parameters using dot-decimal numbers (not sketch dimensions or comma-decimal literals), clickable **Dependencies** and **Used by** chips, parameter tags, and comment.
 
 - **In SolidCraft:** the **Inspector** toggle in the Parameters dialog header.
 - **Don't use:** parameter sidebar, properties flyout.

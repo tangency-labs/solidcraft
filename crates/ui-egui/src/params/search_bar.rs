@@ -348,26 +348,32 @@ pub(in crate::params_dialog) fn interactive_popup_list(
     None
 }
 
+fn normalize_tag_query(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
 fn suggestions_for(d: &ParamsDialog) -> Vec<SearchSuggestion> {
     let query = d.filter.trim().to_lowercase();
     let mode = d.workbench.search_mode;
     match mode {
-        SearchMode::Tags => d
-            .workbench
-            .index
-            .doc_tags()
-            .iter()
-            .filter(|(name, _)| {
-                let lower = name.to_lowercase();
-                !d.workbench.tag_filters.contains(&lower) && (query.is_empty() || lower.contains(&query))
-            })
-            .map(|(name, count)| SearchSuggestion {
-                value: name.clone(),
-                detail: count.to_string(),
-                kind: tr!("parameters.tags.filter"),
-                target: SuggestionTarget::Text(name.clone()),
-            })
-            .collect(),
+        SearchMode::Tags => {
+            let tag_query = normalize_tag_query(&d.filter);
+            d.workbench
+                .index
+                .doc_tags()
+                .iter()
+                .filter(|(name, _)| {
+                    let lower = name.to_lowercase();
+                    !d.workbench.tag_filters.contains(&lower) && (tag_query.is_empty() || lower.contains(&tag_query))
+                })
+                .map(|(name, count)| SearchSuggestion {
+                    value: name.clone(),
+                    detail: count.to_string(),
+                    kind: tr!("parameters.tags.filter"),
+                    target: SuggestionTarget::Text(name.clone()),
+                })
+                .collect()
+        }
         SearchMode::Group => {
             let mut out = Vec::new();
             if tab(d) == 2 {
@@ -514,7 +520,10 @@ fn commit_mode_chip(d: &mut ParamsDialog, mode: SearchMode, raw: &str) -> bool {
     }
     match mode {
         SearchMode::Tags => {
-            let canonical = trimmed.to_lowercase();
+            let canonical = normalize_tag_query(trimmed);
+            if canonical.is_empty() {
+                return false;
+            }
             let matched =
                 d.workbench.index.doc_tags().iter().find(|(t, _)| t.to_lowercase() == canonical).map(|(t, _)| t.to_lowercase()).unwrap_or(canonical);
             d.workbench.tag_filters.insert(matched);

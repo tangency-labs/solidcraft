@@ -88,7 +88,7 @@ pub(in crate::params_dialog) fn show(
                         ui.spacing_mut().item_spacing.x = t.space_2;
                         let close = ui_kit::compact_button(ui, "×", tr!("ui.close"), true, false);
                         crate::scenario::publish_target("params:wb:close", close.rect);
-                        if close.clicked() {
+                        if close.clicked() && flush_live_drafts(app, ui.ctx(), d, all) {
                             d.workbench.clear_tag_draft();
                             d.workbench.inspected = None;
                             d.redesign.selected.clear();
@@ -134,12 +134,53 @@ pub(in crate::params_dialog) fn show(
     crate::scenario::publish_rect("params:wb:inspector", card.inner.response.rect);
 
     if let Some(target) = navigate_target {
-        actions::navigate_to_parameter(d, all, &target);
+        if flush_live_drafts(app, ui.ctx(), d, all) {
+            actions::navigate_to_parameter(d, all, &app.session.doc.components, &target);
+        }
     } else if let Some(feature_name) = select_feature_name
         && let Some(id) = app.session.doc.features.iter().find(|f| f.name == feature_name).map(|f| f.id)
     {
         let _ = app.run("select.set", json!({"items": [{"type": "feature", "id": id}]}));
     }
+}
+
+/// Commit any uncommitted Inspector comment or live-mode expression draft for the currently
+/// inspected parameter before hiding/closing the Inspector, navigating chips, or switching tabs.
+/// Mirrors `redesign::finish_view_edit`: held-mode (`!parameters_apply_live`) expression drafts
+/// stay held until Apply/OK, while invalid live expressions block the transition and show an error.
+pub(in crate::params_dialog) fn flush_live_drafts(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, all: &[Row]) -> bool {
+    let Some(name) = d.workbench.inspected.clone() else { return true };
+    let Some(row) = all.iter().find(|r| r.name == name) else { return true };
+    if row.read_only {
+        return true;
+    }
+    if let Some(comment) = d.comments.get(&name).cloned()
+        && row.unnamed.is_none()
+        && comment != row.comment
+    {
+        redesign::edit_cell(app, ctx, d, row, "inspector", COMMENT, comment);
+        if d.error.is_some() {
+            return false;
+        }
+    }
+    if !app.preferences.parameters_apply_live {
+        return true;
+    }
+    let Some(expr) = d.editing.get(&name).cloned() else { return true };
+    if !is_text_param(row) && expr.trim().is_empty() {
+        d.editing.remove(&name);
+        d.error = None;
+        return true;
+    }
+    if expr == row.expression {
+        return true;
+    }
+    if let Err(error) = check_cached(app, d, &expr, &row.unit) {
+        d.error = Some(error);
+        return false;
+    }
+    redesign::edit_cell(app, ctx, d, row, "inspector", EXPRESSION, expr);
+    d.error.is_none()
 }
 
 #[allow(clippy::too_many_arguments)]

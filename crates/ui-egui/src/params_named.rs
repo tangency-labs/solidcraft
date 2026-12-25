@@ -575,7 +575,7 @@ pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
                 select_features(app, &[id]);
             } else if app.session.doc.param(reader).is_some() || app.session.doc.text_param(reader).is_some() {
                 let all_rows = d.listed.as_ref().map(|(_, rows)| rows.clone()).unwrap_or_default();
-                params::actions::navigate_to_parameter(d, &all_rows, reader);
+                params::actions::navigate_to_parameter(d, &all_rows, &app.session.doc.components, reader);
             }
         }
     }

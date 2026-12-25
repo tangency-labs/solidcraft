@@ -441,7 +441,10 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     if e.is_some() {
         keep_dimension_start(s, &name);
     }
-    s.settle_value_edit(&solved)?;
+    let settled = e.is_some() || renamed.is_some();
+    if settled {
+        s.settle_value_edit(&solved)?;
+    }
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     // Only a new expression is refused for a text it can't make; a comment or a rename alone
@@ -457,8 +460,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         text,
         value: vals.get(&name).map(|v| expr::round_reported(expr::reported_value(*v))),
         display_value: s.doc.param_display_value(&vals, &name).map(expr::round_reported),
-        recomputed: s.model.last_recomputed,
-        restored: s.model.last_restored,
+        recomputed: if settled { s.model.last_recomputed } else { 0 },
+        restored: if settled { s.model.last_restored } else { 0 },
         errors: failing(s),
         warnings: WarnedFeature::changed(&warned, &s.model.results),
         name,
