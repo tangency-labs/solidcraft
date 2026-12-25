@@ -928,7 +928,7 @@ fn creased_inside(
     // the knots that `range` lies between
     let from = knots.iter().rposition(|&t| t <= range.min()).unwrap_or(0);
     let to = knots.iter().position(|&t| range.max() <= t);
-    let to = to.unwrap_or(knots.len().saturating_sub(1));
+    let to = to.unwrap_or_else(|| knots.len().saturating_sub(1));
     let (Some(&before), Some(&after)) = (knots.get(from), knots.get(to)) else {
         return Ok(true);
     };
