@@ -147,7 +147,8 @@ pub struct StudyVariableInput {
     /// What the drawing allows. There is no default, so that a forgotten tolerance is not taken for a
     /// perfect part: a size without variation is `"exact"`.
     pub limits: StudyLimitsInput,
-    /// How its production spreads. Default: the study's `default_process`.
+    /// How its production spreads. Default: the study's `default_process`, except for an `exact`
+    /// size, which does not vary.
     #[serde(default)]
     pub process: Option<StudyProcessInput>,
     /// Which random values `tolerance.study.simulate` draws for this variable. Default: made from its
@@ -495,8 +496,8 @@ pub struct StudyPrediction {
     /// The statistical range, no wider than bounded processes allow.
     pub range: StudyRange,
     /// Whether every variable has a normal process with a fixed mean, which makes `expected_outside`
-    /// exact. If not, it is an estimate that takes other shapes as normal, or with `limits_only`
-    /// variables or drift an upper bound.
+    /// exact. If not, it is an upper bound when all variables but those in `limits_only` are normal,
+    /// and otherwise an estimate that takes other shapes as normal.
     pub all_normal: bool,
     /// The ids of the variables of which only the limits are known.
     pub limits_only: Vec<String>,
@@ -508,8 +509,8 @@ pub struct StudyPrediction {
     /// varies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_count: Option<f64>,
-    /// Expected failures. With `limits_only` variables or drift each number is the most there can be
-    /// on its own. Absent when no limit is given.
+    /// Expected failures. With `limits_only` variables or drift each number is taken at the worst
+    /// mean for it. Absent when no limit is given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_outside: Option<StudyExpectedOutside>,
 }

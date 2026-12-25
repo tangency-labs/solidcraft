@@ -4,7 +4,8 @@
 //! exact. The probabilities take the sum as normally distributed, which is exact when every varying
 //! part is normal and an approximation otherwise (the central limit theorem). A part known only by
 //! its limits has no distribution: it moves the mean between two ends, and each side's probability
-//! is the one at the worse end.
+//! is the one at the worse end. That is an upper bound when every varying part is normal, and an
+//! estimate otherwise.
 
 use crate::normal_tail::Normal;
 
@@ -129,21 +130,24 @@ impl SpreadSum {
         (squares > 0.0).then(|| 1.0 / squares)
     }
 
-    /// The probability of a sum below `limit`, at most, whatever the parts known only by their
-    /// limits do. NaN for a NaN limit.
+    /// The probability of a sum below `limit` at the lowest mean. When every varying part is normal
+    /// it is the most there can be, whatever the parts known only by their limits do. NaN for a NaN
+    /// limit.
     #[must_use]
     pub fn below(&self, limit: f64) -> f64 {
         self.below_at(self.mean_min, limit)
     }
 
-    /// The probability of a sum above `limit`, at most, whatever the parts known only by their
-    /// limits do. NaN for a NaN limit.
+    /// The probability of a sum above `limit` at the highest mean. When every varying part is normal
+    /// it is the most there can be, whatever the parts known only by their limits do. NaN for a NaN
+    /// limit.
     #[must_use]
     pub fn above(&self, limit: f64) -> f64 {
         self.above_at(self.mean_max, limit)
     }
 
-    /// The probability of a sum below `lower` or above `upper`, at most; a side left out is open.
+    /// The probability of a sum below `lower` or above `upper` at the worst mean, an upper bound as
+    /// in [`below`](Self::below); a side left out is open.
     /// Less than [`below`](Self::below) and [`above`](Self::above) together when the mean can move:
     /// it is not at both ends at once. With the mean `m` between the limits both tails are convex in
     /// `m`, and beyond them the nearer one outweighs the other, so the worst `m` is one of the ends.

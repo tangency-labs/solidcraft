@@ -25,8 +25,9 @@ pub struct ClosingSpread {
     /// let the dimension get.
     pub range: Range,
     /// Every variable has a normal process with a fixed mean, so that the failure rates are exact for
-    /// a sum. Otherwise they take other shapes as normal, or are the most that variables known only
-    /// by their limits and drifting means allow.
+    /// a sum. Otherwise they are the most that drifting means and variables known only by their
+    /// limits allow when all others are normal, and an estimate when another shape takes part, which
+    /// they take as normal.
     pub all_normal: bool,
     /// The variables without a process.
     pub limits_only: Vec<usize>,
@@ -62,7 +63,7 @@ pub struct EffectShare {
 }
 
 /// The expected shares of assemblies outside the requirement, 0 to 1. With variables known only by
-/// their limits, or drifting means, each is the most there can be on its own.
+/// their limits, or drifting means, each is taken at the worst mean for it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FailureRates {
     /// Below the requirement's minimum; 0 without one.
