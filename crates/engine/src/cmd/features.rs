@@ -1628,6 +1628,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
                 solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges)),
             )
         }
+        // A path along a body's edges follows each edge by name, as a blend does (#35212).
+        kind if kind.edge_path().is_some() => (Vec::new(), solidcraft_doc::edge_path_names(&s.doc, &s.model.state(), s.active_component, kind)),
         // Sheet metal edges are named by the sheet model.
         FeatureKind::SheetFlange { edges, body, .. } => {
             let points: Vec<_> = edges.iter().map(|e| e.point).collect();
@@ -4582,7 +4584,10 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         let list = list.as_array().ok_or_else(|| bad(cmd, "`setbacks` is a list of {vertex: [x,y,z], distance: expr}"))?;
         for item in list {
             let vertex = item.get("vertex").and_then(vec3).ok_or_else(|| bad(cmd, "each setback needs `vertex`: [x,y,z] at the corner"))?;
-            let distance = expr(item, "distance").ok_or_else(|| bad(cmd, "each setback needs `distance`: a length"))?;
+            let distance = expr(item, "distance").ok_or_else(|| match item.get("distance") {
+                None | Some(Value::Null) => bad(cmd, "each setback needs `distance`: a length"),
+                given => bad(cmd, format!("a setback's `distance` {}", expr_problem(given))),
+            })?;
             check_expr(s, &distance, Kind::Length, cmd, "setback distance")?;
             setbacks.push(solidcraft_doc::CornerSetback { vertex: Position(vertex), distance });
         }
@@ -6124,12 +6129,13 @@ fn finish_pattern(
     // them (#22942): a timeline feature that keeps its name and places its copies from the
     // placements picked (its `seeds` name those that are not their component's first, and every
     // pick of a component picked twice), so they follow them when a joint moves them (#29369). A body or feature pattern redefined into one does too (#22942); an
-    // edited pattern of components keeps what it is given. So does a pattern made with a component
-    // placed moved or turned active: its feature goes into that component's frame, while the
-    // placements it copies are at the root.
+    // edited pattern of components, given placements (as the Pattern window sends an edit of one
+    // that copies from placements it names), copies from those, wherever the feature is (#34928).
+    // A new pattern made with a component placed moved or turned active keeps no feature: it would
+    // go into that component's frame, while the placements it copies are at the root.
     let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
     let edits_components = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
-    let picked = if comps.is_empty() && !edits_components && at_root() { root_placements(&s.doc, &paths) } else { None };
+    let picked = if comps.is_empty() && (edits_components || at_root()) { root_placements(&s.doc, &paths) } else { None };
     if comps.is_empty() {
         // A placement a linked subassembly keeps is that design's to place, picked by its path too.
         if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
@@ -6141,7 +6147,9 @@ fn finish_pattern(
         // Picked placements past the most a design holds are refused before the feature is added,
         // as when they were placed once (each listing is placed once per copy): a pattern of them
         // was refused before, and a feature added would place nothing and only warn.
+        // An edit places its copies in place of the ones the pattern has.
         if let Some((listed, _)) = &picked
+            && !edits_components
             && let Ok(mats) = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), &pattern)
             && s.doc.occurrences.len().saturating_add(listed.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES
         {

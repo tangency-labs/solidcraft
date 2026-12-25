@@ -2123,7 +2123,8 @@ fn turn_mirrored_lines(n: usize) -> std::time::Duration {
             *value = 60f64.to_radians();
         }
     }
-    let t = std::time::Instant::now();
+    // CPU time: other tests running beside this one stretch wall-clock time, not this.
+    let t = solidcraft_testkit::CpuClock::start();
     let rep = solve_after_value_edit(&mut sk, &old);
     let took = t.elapsed();
     assert!(rep.ok(), "{rep:?}");
@@ -2138,10 +2139,11 @@ fn turn_mirrored_lines(n: usize) -> std::time::Duration {
 }
 
 /// Turning many mirrored sources at once costs about the same per symmetry at any count: eight
-/// times the symmetries take well under 32 times as long.
+/// times the symmetries take well under 32 times as long. The best of ten: beside the whole suite's
+/// other tests the best of three was once 33 times, on a machine where it is 8 times.
 #[test]
 fn many_line_symmetries_solve_in_linear_time() {
-    let best = |n: usize| (0..3).map(|_| turn_mirrored_lines(n)).min().unwrap_or_default();
+    let best = |n: usize| (0..10).map(|_| turn_mirrored_lines(n)).min().unwrap_or_default();
     let small = best(40).max(std::time::Duration::from_millis(1));
     let large = best(320);
     eprintln!("line symmetries: 40 in {small:?}, 320 in {large:?}");

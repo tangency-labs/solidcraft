@@ -1046,7 +1046,7 @@ In addition to tools, the MCP server exposes read-only resources, resource templ
   - `check-parameters` (`parameters?`, `ranges?`) — sweep driving parameters without mutating the saved design.
   - `diagnose-feature` (`feature?`) — inspect failing or warning timeline features and apply a minimal fix.
   - `assembly-clearance` (`occurrences?`, `joint?`) — verify grounding, static clearances, and motion interference.
-- **Autocompletion** (`completion/complete`): completes template variables (body names, sketch names, feature ids/names, command ids, skill names and files) and prompt arguments (including prioritizing failing or warning features first for `diagnose-feature`).
+- **Autocompletion** (`completion/complete`): completes template variables (body names, sketch names, feature ids/names, command ids, skill names and files; `file` lists only the chosen skill's files when the client names it in `context.arguments`) and prompt arguments (including prioritizing failing or warning features first for `diagnose-feature`).
 
 #### Resource subscriptions
 

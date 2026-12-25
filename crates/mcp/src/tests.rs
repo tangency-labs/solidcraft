@@ -8099,6 +8099,21 @@ fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args(
     let scoped_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/solidcraft-checking/{file}"}), "file", "ref");
     assert_eq!(scoped_files, ["reference/check-loop.md", "reference/porting.md"]);
 
+    // A client names the skill it has chosen in `context.arguments` (MCP 2025-06-18).
+    let files_of = |s: &mut Server, chosen: Value| {
+        let template = json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"});
+        let params = json!({"ref": template, "argument": {"name": "file", "value": ""}, "context": {"arguments": chosen}});
+        call(s, 1, "completion/complete", params)["result"]["completion"]["values"].clone()
+    };
+    assert_eq!(files_of(&mut s, json!({"skill": "solidcraft-checking"})), json!(["SKILL.md", "reference/check-loop.md", "reference/porting.md"]));
+    assert_eq!(files_of(&mut s, json!({"skill": "no-such-skill"})), json!([]));
+    // A `/` in the value stays part of the skill's name.
+    assert_eq!(files_of(&mut s, json!({"skill": "solidcraft-checking/no-such"})), json!([]));
+    // Nothing usable chosen: every skill's files, as without `context`.
+    for chosen in [json!({"skill": 5}), json!({"skill": ""}), json!({"file": "SKILL.md"})] {
+        assert_eq!(files_of(&mut s, chosen.clone()), json!(all_files), "{chosen}");
+    }
+
     // ref/prompt argument completions
     let edit_targets = complete(&mut s, json!({"type": "ref/prompt", "name": "edit-design"}), "target", "Br");
     assert_eq!(edit_targets, ["Bracket"]);

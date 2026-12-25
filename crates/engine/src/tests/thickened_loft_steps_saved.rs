@@ -218,12 +218,12 @@ fn a_loft_face_turned_by_hand_and_thickened_in_0_70_0_opens_as_saved_and_builds_
 /// A thickened loft split down the middle and one half cut by the other's mirror image, saved by
 /// 0.70.0 (#36677). The halves only touch, so the cut leaves its target as it was: the 11 faces the
 /// split gave it. 0.70.0 also left slivers beside the edge the halves share: 15 faces in the kernel,
-/// which Measure counts as 12 (0.70.0 itself counted 13). Opened, the half is shown as saved; the
-/// rebuild says that it came out differently and keeps it, and Undo shows it without the slivers,
+/// which Measure counts as 12 (0.70.0 itself counted 13). Opened, the half is shown as saved; its
+/// rebuild has the same shape without the slivers, so that is shown and nothing is said (#37506),
 /// with the volume it had: the edges fitted on its walls differ by the build that fitted them (see
 /// `last_body`), which moves 13142 mm³ by 0.00005 mm³, 4e-9 of it.
 #[test]
-fn a_half_cut_by_its_mirror_image_in_0_70_0_loses_its_slivers_after_undo() {
+fn a_half_cut_by_its_mirror_image_in_0_70_0_opens_without_its_slivers() {
     let half = |s: &mut Session| {
         let m = run(s, "inspect.measure", json!({"bodies": ["Body2"]}));
         let b = &m["bodies"][0];
@@ -234,9 +234,7 @@ fn a_half_cut_by_its_mirror_image_in_0_70_0_loses_its_slivers_after_undo() {
     let (saved, faces) = half(&mut s);
     assert_eq!(faces, 12, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Body2 came out differently") && said.contains("15 faces saved, 11 rebuilt"), "{said}");
-    assert_eq!(half(&mut s), (saved, 12), "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.is_empty(), "{said}");
     let (volume, faces) = half(&mut s);
     assert!(rel(volume, saved) < 1e-7 && faces == 11, "rebuilt: {volume} with {faces} faces, against {saved}");
 }

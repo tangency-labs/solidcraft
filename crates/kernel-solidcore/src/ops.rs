@@ -39,6 +39,17 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     })
 }
 
+/// `body` cut by `tools` one after the other: what each left, up to the first that left nothing
+/// (`None`). Each cut is made by `cut`, which is [`boolean`] or a call that ends in it, and the
+/// answers are those of calling it for one tool at a time; the checks between the cuts of a part
+/// with a ball face run beside each other.
+///
+/// # Errors
+/// The first cut that fails.
+pub fn cut_in_turn(body: &Body, tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Vec<Option<Body>>> {
+    crate::smlib_boolean::cut_in_turn(body, tools, cut)
+}
+
 /// A boolean's result with each edge cut where its crease turns over
 /// ([`crate::blend::split_crease_flips`]: two tubes mitred, tangent at two points of the mitre),
 /// its history over `[a, b]`; the result as it is where no edge turns over or the cut fails
