@@ -118,7 +118,7 @@ Modules change the model only through `cx.run(id, params)`. Command *state* (`ch
 ### D7. Canvas is the only escape hatch, and it is fenced
 Inherently drawn things (horizontal timeline strip, motion plot, material spheres, navigator/compass, preference figures, hole/weld figures, sketch dimension boxes in model space) become `Canvas { kind, data, fallback }`: a closed `CanvasKind` with typed serde data, a mandatory semantic `fallback` node (the timeline strip falls back to a `Collection`), and `canvas-kinds.txt` that grows only by amendment. The ~40 single-tool `Accessory` variants are collapsed into `Value` types, `Group`s and a few canvas kinds.
 
-#### Viewport controls and dimensions (proposal for D8 review)
+#### Viewport controls and dimensions
 
 The [viewport inventory](viewport-controls.json) records the existing paths for
 [85 interactions](https://github.com/tangency-labs/solidcraft/issues/33761).
@@ -145,17 +145,25 @@ belongs to ViewportOverlay only when the tool has no matching binding. Deduplica
 by semantic owner and binding key. Presenters share one accessible target and
 one edit lock for overlapping write sets.
 
-**Proposed schema.** Keep the 18 node kinds. Consider a versioned
+**Schema.** The 18 node kinds include Canvas. Its eleventh kind is
 `CanvasKind::ManipulationSet` with closed operations referencing canonical
-fields. Bindings carry authority, units, domain, availability and revision.
-Operations specify the datum, frame, permitted motion and snap constraints.
-Reuse `SketchDimension` for existing sketch content. Measurements may reveal
-a driver. Moving their labels changes placement alone.
+fields. See [the canvas inventory](../../crates/ui-intent/canvas-kinds.txt). Version 1
+supports Span (one length), Turn (one angle), and Translate (two independent
+lengths). Each operation names its evaluated datum and frame. The module
+resolves the reference and checks feasibility. Fallback fields carry the value,
+revision, availability and commit policy. Bindings declare millimetres or
+radians, limits and write authority. Linked and result fields remain disabled.
+A linked chain ends at an independent driver. A field has at most one spatial
+writer in this version. Keep formulas outside that write set.
 
-**Compatibility.** Negotiate support before serialization. Send older clients
-the semantic fallback before they encounter an unknown enum. A Group contains
-the canonical fields or actions that reveal and focus existing fields, including
-collapsed ones. Stage compound values together and validate the tuple on apply.
+**Compatibility.** Validate the snapshot before projecting it. The wire host
+calls `Node::for_manipulation_version` before serialization with the negotiated
+version, or `None` if absent. An unsupported canvas becomes an unlabelled
+section around its fallback. The section keeps the canvas ID and hints so the
+module root, reveal and pulse targets and split defaults remain addressable.
+The fallback and its fields retain their own IDs. Version 1 requires directly contained,
+labelled Value nodes. Use `manipulation_schema()` for the canvas data schema
+and `ManipulationSet::decode` for field and operation integrity checks.
 Report fallback-only support separately from direct interaction.
 
 **Editing.** Queue exact input on the original node. Direct input uses D2 phases
@@ -169,11 +177,10 @@ draft and only Apply records document history. Direct document edits retain
 their existing command and undo boundary. Verify live contact behavior
 separately from scratch previews (case 45).
 
-This proposal adds no wire variant. Before adoption, review the ownership,
-schema and fallback with the [interface owners](https://github.com/tangency-labs/solidcraft/issues/26803)
-and the [panel adapter](https://github.com/tangency-labs/solidcraft/pull/31874).
-The introducing PR must update the inventory of canvas kinds and this document
-under D8, with the vocabulary label and owner review.
+The [panel adapter](https://github.com/tangency-labs/solidcraft/pull/31874)
+must preserve the same field IDs. Connect capability negotiation and projection
+to each wire host before exposing a production tool. Keep new operation and
+intent variants subject to D8.
 
 ### D8. Vocabulary governance
 Node kinds, value types, hints, roles, presenter variants and canvas kinds change only by amending this document in the same PR (label `vocabulary`, owner review). The counts are stated here (18 node kinds; their purpose sub-enums count as vocabulary too) so drift is visible.
