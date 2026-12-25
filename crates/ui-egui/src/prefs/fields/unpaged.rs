@@ -153,6 +153,9 @@ macro_rules! unpaged_preferences {
             /// in any design and across restarts, so a name is typed once. Set by the window; no
             /// Preferences page shows or resets it. Empty until a row is added with one.
             revision_drawn_last: String = String::new();
+            /// Save as mesh: how flat faces were last meshed (`shaped`, the default, or `compact`: each
+            /// flat face from its boundary alone, so a solid converted from a mesh keeps its triangle count).
+            save_mesh_flat_faces: String = "shaped".into();
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
