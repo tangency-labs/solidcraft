@@ -115,3 +115,25 @@ fn nested_rings_level_with_each_other_do_not_meet() {
     assert!(!inner.meets(&outer, 0.035).unwrap());
     assert!(!outer.meets(&inner, 0.035).unwrap());
 }
+
+#[test]
+fn a_pin_inside_a_through_bore_only_meets_the_ring_within_reach() {
+    use solidcore_ops::{boolean::boolean, make_cylinder, BooleanOp};
+
+    all_fixes();
+    let outer = make_cylinder([0.0; 3], 6.0, 4.5).unwrap();
+    let cutter = make_cylinder([0.0, 0.0, -1.0], 4.25, 7.0).unwrap();
+    let ring = boolean(outer, cutter, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let pin = make_cylinder([0.0, 0.0, 1.5], 4.0, 3.0).unwrap();
+
+    // The top faces share a plane, but the rims are 4.25 - 4.0 = 0.25 apart.
+    assert!(!ring.meets(&pin, 0.003).unwrap());
+    assert!(!pin.meets(&ring, 0.003).unwrap());
+    assert!(ring.meets(&pin, 0.26).unwrap());
+
+    // A pin shifted by the clearance touches the wall.
+    let tangent = make_cylinder([0.25, 0.0, 1.5], 4.0, 3.0).unwrap();
+    assert!(ring.meets(&tangent, 0.003).unwrap());
+}
