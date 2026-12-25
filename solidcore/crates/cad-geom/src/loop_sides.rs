@@ -4,6 +4,7 @@
 
 use cad_values::{Loop2, Plane, Vec3};
 
+use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
 use crate::profile::Seg2Geom;
 use crate::vec_geom::Vec3Geom;
@@ -11,9 +12,9 @@ use crate::vec_geom::Vec3Geom;
 /// The side of a curve that a loop lies on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoopSide {
-    /// Toward the centre of a circle or an arc.
+    /// Toward the centre of a circle or an arc, or on the inner side of a closed curve.
     Inside,
-    /// Away from the centre of a circle or an arc.
+    /// Away from the centre of a circle or an arc, or on the outer side of a closed curve.
     Outside,
     /// Left of the curve as it runs, seen against the loop's plane normal.
     Left,
@@ -61,8 +62,37 @@ impl RunCurve<'_> {
         let off = (p.dist(centre) - first.dist(centre)).abs();
         Some((if past { away } else { away.min(off) }, run))
     }
+
+    /// The normal about which it turns counter-clockwise, `up` or its opposite: its circle's, or
+    /// that of a closed curve in a plane with the normal `up`, by the way it turns in going round
+    /// once. It turns over with the curve, so a side told by it holds however the figure is turned.
+    /// `None` for an open curve, and for one that turns as far one way as the other (an eight).
+    fn turns_about(&self, up: Vec3) -> Option<Vec3> {
+        if let Some((_, normal)) = self.circle {
+            return Some(normal);
+        }
+        let (first, last) = (self.points.first()?, self.points.last()?);
+        let off = |p: &Vec3| (*p - *first).dot(up).abs() > CLOSED;
+        if first.dist(*last) > CLOSED || self.points.iter().any(off) {
+            return None;
+        }
+        let pairs = self.points.iter().zip(self.points.iter().skip(1));
+        let runs: Vec<Vec3> = pairs
+            .map(|(a, b)| *b - *a)
+            .filter(|run| run.len() > CLOSED)
+            .collect();
+        let turned: f64 = runs
+            .iter()
+            .zip(runs.iter().cycle().skip(1))
+            .map(|(a, b)| a.cross(*b).dot(up).det_atan2(a.dot(*b)))
+            .sum();
+        let rounds = (turned / std::f64::consts::TAU).round();
+        (rounds.abs() >= 1.0).then(|| up * rounds.signum())
+    }
 }
 
+/// How far (mm) apart the ends of a closed curve may lie, and its points from its plane.
+const CLOSED: f64 = 1e-5;
 /// Where along a piece it is looked at, the first place that lies on one curve alone taken.
 const LOOKS: [f64; 3] = [0.5, 0.25, 0.75];
 /// Half the stretch of a piece whose chord is its direction there: symmetric, so an arc's is its
@@ -81,6 +111,7 @@ pub fn loop_sides(
     tol: f64,
 ) -> Option<Vec<LoopSide>> {
     let up = plane.normal();
+    let turns: Vec<Option<Vec3>> = curves.iter().map(|c| c.turns_about(up)).collect();
     let mut sides: Vec<Option<LoopSide>> = vec![None; curves.len()];
     for piece in &outer.segs {
         let look = |t: f64| {
@@ -89,16 +120,16 @@ pub fn loop_sides(
                 plane.dir_to_world(piece.point_at(t + STRETCH) - piece.point_at(t - STRETCH));
             let mut on = curves.iter().enumerate().filter_map(|(k, curve)| {
                 let (away, run) = curve.nearest(p)?;
-                (away <= tol).then(|| (k, curve.circle, ahead.dot(run)))
+                (away <= tol).then(|| (k, ahead.dot(run)))
             });
-            let (k, circle, along) = on.next()?;
+            let (k, along) = on.next()?;
             if on.next().is_some() || along.is_nan() || along == 0.0 {
                 return None;
             }
-            // The loop lies on the left of its pieces. An arc has its centre on its left, seen
-            // against its own normal.
-            let side = match circle {
-                Some((_, normal)) if (along > 0.0) == (normal.dot(up) > 0.0) => LoopSide::Inside,
+            // The loop lies on the left of its pieces. An arc has its centre on its left, and a
+            // closed curve its inside, seen against its own normal.
+            let side = match turns.get(k).copied().flatten() {
+                Some(normal) if (along > 0.0) == (normal.dot(up) > 0.0) => LoopSide::Inside,
                 Some(_) => LoopSide::Outside,
                 None if along > 0.0 => LoopSide::Left,
                 None => LoopSide::Right,
@@ -149,7 +180,8 @@ mod tests {
             .collect()
     }
 
-    /// The circles of radius 10 about 0 and 12 cross at (6, ±8): each region's sides, from arcs.
+    /// The circles of radius 10 about 0 and 12 cross at (6, ±8): each region's sides, from arcs, the
+    /// curves known as circles or only by their points.
     #[test]
     fn a_lens_and_its_crescents_lie_on_their_own_sides() {
         use LoopSide::{Inside, Outside};
@@ -175,16 +207,16 @@ mod tests {
             arc(12.0, half - pi, turn - 2.0 * half),
             arc(0.0, half, -2.0 * half),
         ];
-        for up in [1.0, -1.0] {
+        for (up, known) in [(1.0, true), (-1.0, true), (1.0, false), (-1.0, false)] {
             let (a, b) = (ring(0.0, 300, 1.0), ring(12.0, 300, up));
             let curves = [
                 RunCurve {
                     points: &a,
-                    circle: Some((Vec3::ZERO, Vec3::Z)),
+                    circle: known.then_some((Vec3::ZERO, Vec3::Z)),
                 },
                 RunCurve {
                     points: &b,
-                    circle: Some((Vec3::new(12.0, 0.0, 0.0), Vec3::Z * up)),
+                    circle: known.then_some((Vec3::new(12.0, 0.0, 0.0), Vec3::Z * up)),
                 },
             ];
             for (segs, want) in [
@@ -196,7 +228,7 @@ mod tests {
                 assert_eq!(
                     loop_sides(&Plane::XY, &outer, &curves, TOL),
                     Some(want.to_vec()),
-                    "up {up}"
+                    "up {up}, circles {known}"
                 );
             }
         }

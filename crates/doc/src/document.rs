@@ -375,9 +375,10 @@ pub struct Loop3d {
     /// it (`w` → 4 for `w1` to `w4`): a curve numbered higher was drawn after.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub last: std::collections::BTreeMap<String, u64>,
-    /// The side of each of `curves` the loop lies on, where other loops of the sketch are bounded by
-    /// the same curves: two circles that cross make a lens and two crescents, whose order changes
-    /// with their sizes (#39730). Empty where no other is, or where the sides can't be told.
+    /// The side of each of `curves` the loop lies on, what tells it from other loops bounded by the
+    /// same curves, there already or made later: two circles that cross make a lens and two
+    /// crescents, whose order changes with their sizes (#39730). Empty where the loop runs along the
+    /// whole of its curves, or where the sides can't be told.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sides: Vec<SidedCurve>,
     /// The normal of the loop's plane that left and right in `sides` are seen against: the plane
@@ -413,7 +414,7 @@ impl ProfileSel {
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
-/// centre or away from it), left or right of a line seen from its start to its end, or both
+/// centre or away from it) or, for a planar 3D loop, any closed curve, left or right of a line seen from its start to its end, or both
 /// sides, where the region's outline runs along the curve on one side and on the other (a ring
 /// a line cuts open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

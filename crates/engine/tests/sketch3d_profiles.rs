@@ -676,6 +676,40 @@ fn patches_on_two_crossing_3d_circles_keep_their_regions() {
     }
 }
 
+/// The circles of #39730 as its steps make them, a circle moved off the sketch's plane and a copy of
+/// it 8 mm along: a patch on each region stays there when the figure is stood up and turned over.
+#[test]
+fn patches_on_two_moved_circles_keep_their_regions_when_turned() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({ "plane": "XY", "name": "A" }));
+    run(&mut s, "sketch.circle.center", json!({ "center": [0, 0], "radius": 10 }));
+    run(&mut s, "sketch.move", json!({ "entities": ["c1"], "spatial": { "translate": [0, 0, 20] } }));
+    run(&mut s, "sketch.move", json!({ "entities": ["c1"], "copy": true, "spatial": { "translate": [8, 0, 0] } }));
+    run(&mut s, "sketch.finish", json!({}));
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    let mut found: Vec<(f64, usize)> =
+        si["profiles_3d"].as_array().unwrap().iter().enumerate().map(|(k, p)| (p["centroid"][0].as_f64().unwrap(), k)).collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(found.len(), 3, "{si}");
+    for ((_, index), name) in found.iter().zip(["Left", "Lens", "Right"]) {
+        run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [index], "body_name": name }));
+    }
+    for turned in [0, 90, 180] {
+        if turned > 0 {
+            run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+            run(&mut s, "sketch.move", json!({ "entities": ["c1", "w1"], "spatial": { "rotation": [90, 0, 0], "center": [0, 0, 20] } }));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        // Along X, which it is turned about: a crescent reaches the far side of its own circle, the
+        // lens the near sides of both. The circles are traced from points, so to 0.01 mm.
+        for (name, end, want) in [("Left", "min", -10.0), ("Lens", "min", -2.0), ("Lens", "max", 10.0), ("Right", "max", 18.0)] {
+            let m = run(&mut s, "inspect.measure", json!({ "bodies": [name] }));
+            let at = m["bodies"][0]["bbox"][end][0].as_f64().unwrap_or_else(|| panic!("{turned}, {name}: {m}"));
+            assert!((at - want).abs() < 0.01, "{turned}, {name}: {end} {at}, not {want}");
+        }
+    }
+}
+
 /// A patch whose own loop is deleted says so, and does not take the loop that is left (#36913).
 #[test]
 fn a_patch_whose_3d_loop_is_deleted_asks_for_its_boundary() {

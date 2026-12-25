@@ -284,8 +284,7 @@ pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> 
     }
     let named = indices.iter().map(|&i| {
         let curves = now.get(i)?;
-        let (sides, facing) =
-            if now.iter().enumerate().any(|(k, other)| k != i && other == curves) { sides_of_3d_loop(ss, i) } else { Default::default() };
+        let (sides, facing) = sides_of_3d_loop(ss, i);
         let nth = now.iter().enumerate().take(i).filter(|(k, other)| *other == curves && lies_on_sides(ss, *k, &sides, facing)).count();
         let exact = now.iter().enumerate().any(|(k, other)| k != i && within(other, curves));
         let curves = curves.iter().map(|id| id.to_string()).collect();
@@ -343,8 +342,8 @@ fn lies_on_sides(ss: &SolvedSketch, index: usize, sides: &[SidedCurve], facing: 
 /// for a loop that is gone. `saved` names the loops by their curves; an index it has no curves for
 /// (a design saved or edited by a release before them) stands.
 ///
-/// A loop bounded by exactly the saved curves is it: of several, the one that lies on the saved
-/// sides of them (`Loop3d::sides`), and none where none does. With no such loop, the only one that
+/// A loop bounded by exactly the saved curves is it: of several, now or when it was saved, the one
+/// that lies on the saved sides of them (`Loop3d::sides`), and none where none does. With no such loop, the only one that
 /// has all of them and more (a corner was rounded), or only curves among them (the rounding was
 /// taken out), unless such a loop was there beside it from the start (`Loop3d::exact`). Failing that
 /// too, the only one [`drawn_again`] with new sides. Anything less could be a neighbour that shares
@@ -360,9 +359,12 @@ pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Ve
         if curves.is_empty() {
             return None;
         }
-        let mut same = now.iter().enumerate().filter(|(_, l)| **l == curves).map(|(i, _)| i).peekable();
-        if same.peek().is_some() {
-            return same.filter(|&i| lies_on_sides(ss, i, &want.sides, want.facing)).nth(want.nth);
+        let same: Vec<usize> = now.iter().enumerate().filter(|(_, l)| **l == curves).map(|(i, _)| i).collect();
+        match same.as_slice() {
+            [] => {}
+            // The only one then and now: it, though an arc's centre may have crossed over.
+            [one] if !want.exact => return Some(*one),
+            _ => return same.into_iter().filter(|&i| lies_on_sides(ss, i, &want.sides, want.facing)).nth(want.nth),
         }
         let near = if want.exact { (None, false) } else { only(&|l| within(l, &curves)) };
         let left = curves_left(ss, &curves);
@@ -2220,9 +2222,14 @@ mod tests {
 
     /// Circles in one plane, each its middle on X and its radius, as two arcs.
     fn circles_3d(up: Vec3, circles: &[[f64; 2]]) -> SolvedSketch {
+        circles_about(up, &circles.iter().map(|&[x, r]| [x, 0., r]).collect::<Vec<_>>())
+    }
+
+    /// Circles in one plane, each its middle and its radius, as two arcs that meet level with it.
+    fn circles_about(up: Vec3, circles: &[[f64; 3]]) -> SolvedSketch {
         drawn_3d(up, |sketch, at| {
-            for &[x, r] in circles {
-                for [from, over, to] in [[at(x + r, 0.), at(x, r), at(x - r, 0.)], [at(x - r, 0.), at(x, -r), at(x + r, 0.)]] {
+            for &[x, y, r] in circles {
+                for [from, over, to] in [[at(x + r, y), at(x, y + r), at(x - r, y)], [at(x - r, y), at(x, y - r), at(x + r, y)]] {
                     sketch.add_drawn_arc_in(&[from, over, to], solidcraft_sketch::WireSpace::Component).unwrap();
                 }
             }
@@ -2284,6 +2291,41 @@ mod tests {
         assert_eq!(sides, [[Inside, Inside, Outside, Outside], [Inside; 4], [Outside, Outside, Inside, Inside]]);
         assert!(saved.iter().all(|l| l.nth == 0 && l.facing.is_none()));
         assert_eq!(serde_json::from_str::<Vec<Loop3d>>(&serde_json::to_string(&saved).unwrap()).unwrap(), saved);
+    }
+
+    /// #39730: closed curves without a circle of their own (a circle moved off the sketch's plane is
+    /// one) have an inside too: the lens and both crescents are found when the figure is stood up or
+    /// turned over, where the normal of its plane doesn't turn with it.
+    #[test]
+    fn a_patchs_loop_keeps_its_side_of_closed_curves_turned_over() {
+        let rings = |up: Vec3| {
+            drawn_3d(up, |sketch, at| {
+                for x in [0., 8.] {
+                    let ring = [[10., 0.], [7., 7.], [0., 10.], [-7., 7.], [-10., 0.], [-7., -7.], [0., -10.], [7., -7.], [10., 0.]];
+                    sketch.add_drawn_wire_in(&ring.map(|[u, v]| at(x + u, v)), solidcraft_sketch::WireSpace::Component).unwrap();
+                }
+            })
+        };
+        let drawn = [rings(FLAT), rings(Vec3::Z), rings(-FLAT), rings(LEANT[0]), rings(LEANT[1])];
+        for (n, was) in drawn.iter().enumerate() {
+            assert_eq!(left_to_right(was, 2).len(), 3, "{n}");
+            for (k, is) in drawn.iter().enumerate() {
+                let own: Vec<Option<usize>> = left_to_right(is, 2).into_iter().map(Some).collect();
+                assert_eq!(followed(was, is, 2), own, "saved in {n}, found in {k}");
+            }
+        }
+    }
+
+    /// #39730: a crescent that alone had its four arcs when it was saved is still it once the circles
+    /// have moved so that the lens, now listed first, and the other crescent have them too.
+    #[test]
+    fn a_patchs_loop_keeps_its_side_when_others_come_to_share_its_curves() {
+        let was = circles_about(FLAT, &[[0., 0., 10.], [2.05, 5.64, 9.]]);
+        let is = circles_about(FLAT, &[[0., 0., 10.], [6., 0., 9.]]);
+        let (alone, now) = (left_to_right(&was, 4), left_to_right(&is, 4));
+        assert_eq!((alone.len(), now.len()), (1, 3));
+        assert!(now[1] < now[0], "the lens is listed first");
+        assert_eq!(patch_loops(&is, &alone, &capture_patch_loops(&was, &alone)), [Some(now[0])]);
     }
 
     /// The lobes of a figure eight lie left of one spline and right of the other: each is found on
