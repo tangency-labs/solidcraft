@@ -3396,7 +3396,9 @@ fn split_face_own_name(n: &str) -> String {
 /// clear of the piece's edges nearest the saved pick `p`. `None` for a piece name, a face that is
 /// whole, or pieces on several bodies. The pieces are looked for on `body` first, the feature's
 /// own, as they were when the list was named: a cut's tool that is kept has faces of the same name.
-/// Then on every body, for a wall that an edit left on another part of a split body.
+/// Then on every body, for a wall that an edit left on another part of a split body. Where one
+/// face of `body` answers to the name alone, that face may be the pick (a piece can keep the
+/// face's own name), so only the search on every body counts.
 pub(crate) fn whole_split_face_points(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<Vec<(usize, usize, Vec3)>> {
     if split_face_own_name(name) != name {
         return None;
@@ -3405,6 +3407,7 @@ pub(crate) fn whole_split_face_points(st: &ModelState, body: Option<&str>, name:
         let one = ModelState { bodies: std::iter::once(b.clone()).collect(), ..ModelState::default() };
         Some((i, split_face_pieces(&one, name)?.1))
     });
+    let own = own.filter(|(i, _)| !face_resolved_on_body(st, *i, name, p));
     let (bi, pieces) = own.or_else(|| split_face_pieces(st, name))?;
     let b = st.bodies.get(bi)?;
     let names = naming::names(b);

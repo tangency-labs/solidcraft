@@ -2724,3 +2724,22 @@ fn offset_face_on_a_hole_follows_its_wall_onto_a_part_that_is_split_off() {
     let total = total_volume(&mut s);
     assert!((total - 8800.0 - holed).abs() < 1e-6, "{total}");
 }
+
+/// A pocket cut by a block that is kept, with a ring groove round the middle of its floor: the
+/// island inside the groove keeps the floor's own name. Offset Face on the island lowers it alone,
+/// not the floor outside the groove.
+#[test]
+fn offset_face_on_an_island_in_a_pocket_leaves_the_floor_round_it_beside_the_kept_tool() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 10], "length": 40, "width": 40, "height": 10, "operation": "new", "body_name": "Tool"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "keep_tools": true}));
+    run(&mut s, "solid.torus", json!({"center": [0, 0, 10], "major": 10, "minor": 2, "operation": "cut", "into": "Block"}));
+    let before = body_volume(&mut s, "Block");
+    run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": [[1, 1, 10]], "distance": -1}));
+    // The island's top disc, r 8, goes down 1 mm, out to the groove's wall: r(z) = 10 - sqrt(4 - z^2).
+    let taken = before - body_volume(&mut s, "Block");
+    let root = std::f64::consts::PI / 3.0 + 3f64.sqrt() / 2.0;
+    let by_hand = std::f64::consts::PI * (100.0 - 20.0 * root + 4.0 - 1.0 / 3.0);
+    assert!((taken - by_hand).abs() < 1e-3, "{taken}, by hand {by_hand}");
+}
