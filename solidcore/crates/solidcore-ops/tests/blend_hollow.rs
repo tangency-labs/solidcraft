@@ -936,3 +936,94 @@ fn a_stopped_round_into_a_void_is_a_stop() {
     }
     assert_eq!(b.volume(1e-12).unwrap().to_bits(), before);
 }
+
+/// A plate 60 x 45 x 5 with a rim 6 wide along x = 0 and y = 0, up to z = 17: the rim's outer
+/// corner is the upright edge at the origin, its inner corner stands at (6, 6).
+fn rimmed_plate() -> Body {
+    box_less_box(
+        [0.0, 0.0, 0.0],
+        [60.0, 45.0, 17.0],
+        [6.0, 6.0, 5.0],
+        [61.0, 46.0, 18.0],
+    )
+}
+
+/// [`rimmed_plate`]'s volume: the plate, and the rim's 60 x 6 + 39 x 6 above it, 12 high.
+const RIMMED_PLATE: f64 = 60.0 * 45.0 * 5.0 + (60.0 * 6.0 + 39.0 * 6.0) * 12.0;
+
+/// What an equal chamfer `d` of its outer corner takes: the corner's triangle, less above the
+/// plate the smaller one past the inner corner, its legs d - 12.
+fn off_the_corner(d: f64) -> f64 {
+    let past = (d - 12.0).max(0.0);
+    0.5 * d * d * 17.0 - 0.5 * past * past * 12.0
+}
+
+/// The upright outer corner of a rim on a plate, chamfered past the rim's inner corner: the corner
+/// goes, the rim is left as two walls on the plate, and the chamfer's face is one with a notch
+/// down to the plate. Both ways of asking for an equal chamfer take the same. Up to the inner
+/// corner (12) the chamfer is the blend executives' as before.
+#[test]
+fn a_chamfer_past_a_rims_inner_corner_leaves_two_walls() {
+    all_fixes();
+    for d in [11.0, 13.0, 18.0, 30.0] {
+        let want = RIMMED_PLATE - off_the_corner(d);
+        for sides in [false, true] {
+            let b = rimmed_plate();
+            close(volume(&b), RIMMED_PLATE);
+            let e = edge_at(&b, [0.0, 0.0, 8.5]);
+            if sides {
+                let [(face, _), _] = edge_faces_along(&b, e, [1.0, 0.0, 0.0]).unwrap();
+                chamfer_sides(&b, &[e], &[face], d, ChamferSecond::Distance(d)).unwrap();
+            } else {
+                let made = blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled).unwrap();
+                assert_eq!(made.made.len(), 1, "{d}: {:?}", made.made);
+            }
+            close(volume(&b), want);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{d}");
+        }
+    }
+}
+
+/// Four upright corners of a frame on a plate, chamfered in one go past its inner corners.
+#[test]
+fn a_frames_four_corners_chamfered_past_its_inner_corners_leave_four_walls() {
+    all_fixes();
+    let b = box_less_box(
+        [0.0, 0.0, 0.0],
+        [80.0, 70.0, 17.0],
+        [6.0, 6.0, 5.0],
+        [74.0, 64.0, 18.0],
+    );
+    let whole = 80.0 * 70.0 * 17.0 - 68.0 * 58.0 * 12.0;
+    close(volume(&b), whole);
+    let corners = [[0.0, 0.0], [80.0, 0.0], [80.0, 70.0], [0.0, 70.0]];
+    let edges = corners.map(|[x, y]| edge_at(&b, [x, y, 8.5]));
+    let made = blend(&b, Blend::Chamfer, &edges, &[18.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.made.len(), 4, "{:?}", made.made);
+    close(volume(&b), whole - 4.0 * off_the_corner(18.0));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The rim alone would fall in two, so that chamfer is refused still, the body as it was, and
+/// so is a round of the rimmed plate's corner past the inner one.
+#[test]
+fn a_rim_that_would_fall_in_two_keeps_its_corner() {
+    all_fixes();
+    let rim = box_less_box(
+        [0.0, 0.0, 0.0],
+        [60.0, 45.0, 17.0],
+        [6.0, 6.0, -1.0],
+        [61.0, 46.0, 18.0],
+    );
+    let before = volume(&rim);
+    let e = edge_at(&rim, [0.0, 0.0, 8.5]);
+    let r = blend(&rim, Blend::Chamfer, &[e], &[18.0], &[], Corners::Filled);
+    assert!(matches!(r, Err(Error::TooLarge { .. })), "{r:?}");
+    close(volume(&rim), before);
+    let plate = rimmed_plate();
+    let e = edge_at(&plate, [0.0, 0.0, 8.5]);
+    let r = blend(&plate, Blend::Round, &[e], &[30.0], &[], Corners::Filled);
+    assert!(matches!(r, Err(Error::TooLarge { .. })), "{r:?}");
+    close(volume(&plate), RIMMED_PLATE);
+}

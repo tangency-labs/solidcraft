@@ -3274,6 +3274,56 @@ pub fn plan_to_square_ends(
     edges: &[EdgeId],
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
+    let planned = between_square_ends(k, b, edges, each, RunOutKind::Round)?;
+    Ok(planned.and_then(|(plans, missed)| missed.then_some(plans)))
+}
+
+/// The run-outs of equal chamfers (distances `each`) of convex `edges` that end on planes square
+/// to them, for chamfers refused because their plane breaks through a wall into the open air
+/// behind it (the corner of a rim standing on a plate, chamfered past the rim's inner corner);
+/// `None` where that is not the case.
+///
+/// The chamfer itself is plain there: between its ends' planes it takes off the part's material
+/// between its plane and the edge, and nothing past them. Where its plane meets the hollow there
+/// is nothing to take, and its face is left in as many pieces as the walls it cuts. A plan is made
+/// only where the edges are as [`plan_to_square_ends`] takes them. [`RunOut::inside`] lies close
+/// to the edge ([`NEAR_EDGE`]): the middle of the section may be in the hollow.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_chamfer_through_walls(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    let Some((mut plans, _)) = between_square_ends(k, b, edges, each, RunOutKind::Chamfer)? else {
+        return Ok(None);
+    };
+    for p in &mut plans {
+        let middle = p.origin + p.x.cross(p.y) * (0.5 * (p.from + p.to));
+        p.inside = middle + (p.inside - middle) * NEAR_EDGE;
+    }
+    Ok(Some(plans))
+}
+
+/// How near the edge [`plan_chamfer_through_walls`] looks for the material its chamfer takes, of the
+/// way [`RunOut::inside`] otherwise lies in: within any wall a hundredth of the chamfer thick.
+const NEAR_EDGE: f64 = 0.02;
+
+/// The prisms of blends of `kind` and sizes `each` on convex `edges`, each from one end of its
+/// edge to the other, and whether at some end the faces there miss a contact point of the blend:
+/// [`plan_to_square_ends`]'s conditions but that one. `None` where one of them does not hold.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+fn between_square_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    kind: RunOutKind,
+) -> Result<Option<(Vec<RunOut>, bool)>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
     }
@@ -3295,10 +3345,10 @@ pub fn plan_to_square_ends(
         if w.concave {
             return Ok(None);
         }
-        let Some(mut p) = one(&w, RunOutKind::Round, r, size, tolerance) else {
+        let Some(mut p) = one(&w, kind, r, size, tolerance) else {
             return Ok(None);
         };
-        // faces so nearly level that the round leaves the edge where it is, to the zone tolerance
+        // faces so nearly level that the blend leaves the edge where it is, to the zone tolerance
         let depth = (p.face_point - (w.start + w.end) * 0.5).length();
         if depth.is_nan() || depth <= zone || p.reach <= zone {
             return Ok(None);
@@ -3319,10 +3369,10 @@ pub fn plan_to_square_ends(
         wedges.push(w);
         plans.push(p);
     }
-    if !missed || !clear_of_each_other(&wedges, &plans, each, tolerance) {
+    if !clear_of_each_other(&wedges, &plans, each, tolerance) {
         return Ok(None);
     }
-    Ok(Some(plans))
+    Ok(Some((plans, missed)))
 }
 
 /// Whether every face at `w`'s ends but its own two is flat and square to it, to the tolerance

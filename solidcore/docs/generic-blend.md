@@ -1256,6 +1256,13 @@ between the planes at its edge's ends (`blend::run_out::plan_to_square_ends`). E
 ends is square to the edge, and nothing else of the part meets the round's band. Test:
 `blend_room.rs` `a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it`.
 
+An equal chamfer whose plane breaks through a wall into the open air behind it (the corner of a
+rim on a plate, chamfered past the rim's inner corner) is cut in the same way, after everything
+else refused it (`blend::run_out::plan_chamfer_through_walls`): its face is left on the walls it
+cuts, and it is refused still where the part would fall in two. A round there is refused. Tests:
+`blend_hollow.rs` `a_chamfer_past_a_rims_inner_corner_leaves_two_walls`,
+`a_rim_that_would_fall_in_two_keeps_its_corner`.
+
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far
