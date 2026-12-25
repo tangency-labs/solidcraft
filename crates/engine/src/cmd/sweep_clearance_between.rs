@@ -34,16 +34,18 @@ use cad_geom::triangle_parts::{TrianglePart, triangle_parts};
 use serde_json::Value;
 use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Mat, ModelBody, mat_inverse};
-use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
+use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet, box_gap};
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{Body, CurvedFaces, DisplayShare, FaceModes, MeshSpec, PlanStats, PlanarFaces, PointClass, placed_mesh};
 
+use super::super::interference::Declared;
 use super::{
-    BoxKind, CMD, Gap, MAX_CLEARANCE, MAX_MEASUREMENTS, MAX_PAIRS, Motion, PairState, Seen, Sweep, Tried, clearances, declared_apart, key, point,
-    pose, rows, seen_in, sweep_boxes, text,
+    BoxKind, CMD, Gap, MAX_CLEARANCE, MAX_MEASUREMENTS, MAX_PAIRS, Motion, PairState, Seen, Sweep, Tried, clearances, key, point, pose, rows,
+    seen_in, sweep_boxes, text,
 };
 use crate::params::bad;
+use crate::schema::motion_analysis::DeclaredPair;
 use crate::schema::sweep_clearance::UncheckedPair;
 use crate::{Result, Session};
 
@@ -73,9 +75,14 @@ const CROSSINGS_TRIED: usize = 8;
 /// The pairs of triangles of two bodies that are looked at for where they cross. Two meshes that
 /// lie on each other, or hold the same triangle many times, have far more that may.
 pub(super) const TRIANGLE_PAIRS_TRIED: usize = 1 << 20;
-/// How many of those are looked at between two looks at the time and at whether the call was
-/// cancelled.
+/// How many pairs of triangles are looked at between two looks at the time and at whether the call
+/// was cancelled.
 pub(super) const PAIRS_BETWEEN_LOOKS: usize = 1 << 12;
+/// The pairs of triangles of two bodies that are looked at for the nearest two, about 20 seconds'
+/// worth; past them the pair counts as not measured. Two flat faces of a million triangles each,
+/// straight over each other, take 45 million: every triangle is as near as the nearest there. Two
+/// spheres side by side take some hundred.
+const NEAREST_PAIRS_TRIED: usize = 1 << 26;
 /// Where the probe that tells the moving parts from the others is taken, as a share of the sweep:
 /// not a simple fraction, so that it falls on no position of an even step.
 const PROBE: f64 = 0.381_966_011_250_105;
@@ -98,6 +105,8 @@ pub(super) struct Between {
     pub uncertain: Option<&'static str>,
     /// Every gap was measured on exact faces.
     pub exact: bool,
+    /// A position could not be measured: the pair is in [`Gaps::unchecked`].
+    pub missed: bool,
 }
 
 /// Every pair's gap over the sweep, in the order of the pairs.
@@ -116,10 +125,11 @@ impl Gaps {
     /// Takes that pair `i`, of the bodies `a` and `b`, could not be measured at `x`, where its
     /// first contact was looked for: like any position not measured, it leaves the pair unsettled.
     pub(super) fn missed(&mut self, i: usize, [a, b]: [&str; 2], x: f64) {
-        if let Some(pair) = self.pairs.get_mut(i) {
+        let told = self.pairs.get_mut(i).is_some_and(|pair| {
             pair.uncertain.get_or_insert(NOT_MEASURED);
-        }
-        if !self.unchecked.iter().any(|u| u.a == a && u.b == b) {
+            std::mem::replace(&mut pair.missed, true)
+        });
+        if !told {
             let reason = format!("could not be measured at {x}, where its first contact was looked for");
             self.unchecked.push(UncheckedPair { a: a.to_string(), b: b.to_string(), reason });
         }
@@ -265,12 +275,11 @@ impl Course {
         (grown <= MOST_GROWN && !over_a.may_penetrate(&over_b, grown + SLACK)).then_some(0.0)
     }
 
-    /// Takes the exact boxes of the bodies `names` that so far have a larger one. True when there
-    /// were any.
-    fn refine<'n>(&mut self, first: &Session, names: impl Iterator<Item = &'n str>) -> Result<bool> {
-        let names: HashSet<&str> = names.filter(|n| self.bodies.get(*n).is_some_and(|b| b.enclosing)).collect();
+    /// Takes the exact boxes of the bodies `names` that so far have a larger one.
+    fn refine<'a>(&mut self, first: &Session, names: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let names: HashSet<&str> = names.into_iter().filter(|n| self.bodies.get(*n).is_some_and(|b| b.enclosing)).collect();
         if names.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         for b in first.world_state()?.bodies.iter().filter(|b| names.contains(b.name.as_str())) {
             stop_if_cancelled()?;
@@ -281,7 +290,7 @@ impl Course {
                 }
             }
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -307,39 +316,47 @@ fn may_leave_the_course(s: &Session, sweep: &Sweep) -> bool {
     let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
     // A slide moves its occurrence even when it is grounded.
     let slid = |o: u64| matches!(sweep.motion, Motion::Slide { occurrence, .. } if occurrence == o);
-    let grounded = |o: u64| o == 0 || (!slid(o) && doc.occurrences.iter().any(|x| x.id == o && x.grounded));
+    let fixed: HashSet<u64> = doc.occurrences.iter().filter(|x| x.grounded).map(|x| x.id).collect();
+    let grounded = |o: u64| o == 0 || (!slid(o) && fixed.contains(&o));
     // Parts a rigid joint holds together are one.
     let mut held: HashMap<u64, u64> = HashMap::new();
     let ends = |j: &solidcraft_doc::joints::Joint| [j.a.occurrence, j.b.occurrence].map(|o| if grounded(o) { 0 } else { o });
-    fn root(held: &HashMap<u64, u64>, mut o: u64) -> u64 {
+    fn root(held: &mut HashMap<u64, u64>, mut o: u64) -> u64 {
         while let Some(&up) = held.get(&o) {
+            // The way up is made shorter for the next one.
+            if let Some(&above) = held.get(&up) {
+                held.insert(o, above);
+            }
             o = up;
         }
         o
     }
     for j in joints.iter().filter(|j| j.kind == JointKind::Rigid) {
-        let [a, b] = ends(j).map(|o| root(&held, o));
+        let [a, b] = ends(j).map(|o| root(&mut held, o));
         // The ground, 0, stays a root.
         if a != b {
             held.insert(a.max(b), a.min(b));
         }
     }
-    let moving: Vec<_> = joints.iter().filter(|j| j.kind != JointKind::Rigid).map(|j| (j.id, ends(j).map(|o| root(&held, o)))).collect();
+    let moving: Vec<_> = joints.iter().filter(|j| j.kind != JointKind::Rigid).map(|j| (j.id, ends(j).map(|o| root(&mut held, o)))).collect();
     let mut parts: HashSet<u64> = match &sweep.motion {
-        Motion::Slide { occurrence, .. } => [root(&held, *occurrence)].into(),
+        Motion::Slide { occurrence, .. } => [root(&mut held, *occurrence)].into(),
         Motion::Joint { id } => moving.iter().filter(|(j, _)| j == id).flat_map(|(_, ends)| *ends).collect(),
     };
     parts.remove(&0);
+    let mut joined: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    for (id, [a, b]) in &moving {
+        joined.entry(*a).or_default().push((*id, *b));
+        joined.entry(*b).or_default().push((*id, *a));
+    }
     let mut own: HashSet<u64> = HashSet::new();
-    loop {
-        let before = own.len();
-        for (id, ends) in &moving {
-            if ends.iter().any(|o| parts.contains(o)) && own.insert(*id) {
-                parts.extend(ends.iter().filter(|o| **o != 0));
+    let mut next: Vec<u64> = parts.iter().copied().collect();
+    while let Some(o) = next.pop() {
+        for (id, other) in joined.get(&o).into_iter().flatten() {
+            own.insert(*id);
+            if *other != 0 && parts.insert(*other) {
+                next.push(*other);
             }
-        }
-        if own.len() == before {
-            break;
         }
     }
     let on_ground = moving.iter().any(|(id, ends)| own.contains(id) && ends.contains(&0));
@@ -626,6 +643,7 @@ impl Track {
             too_close,
             uncertain,
             exact,
+            missed: self.points.iter().any(|p| matches!(p.seen, Some(Seen::Unchecked))),
         }
     }
 }
@@ -766,7 +784,8 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
     // The least gap may be of a pair farther apart than the clearance, so the pairs tested are
     // those whose boxes come within the clearance or within a gap that some pair is known to have.
     let mut reach = sweep.threshold;
-    for (gap, a, b) in nearest(s, sweep, &search.course, from, to) {
+    let declared = Declared::new(s);
+    for (gap, a, b) in nearest(&declared, sweep, &search.course, [from, to])? {
         reach = reach.max(gap);
         let nearest_at = sweep.positions.iter().copied().min_by(|x, y| {
             let at = |x: f64| search.course.apart(a, b, x, x).unwrap_or(0.0);
@@ -780,27 +799,29 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
             break;
         }
     }
-    let within = |course: &Course| -> Result<Vec<(String, String)>> {
-        let candidates: Vec<(&String, Option<Aabb3>)> = sweep.candidates.iter().map(|b| (b, course.bounds_over(b, from, to))).collect();
-        let mut near = Vec::new();
-        for a in &sweep.moving {
-            stop_if_cancelled()?;
-            let bounds = course.bounds_over(a, from, to);
-            near.extend(candidates.iter().filter(|(_, c)| apart(bounds, *c) <= reach + 2.0 * SLACK).map(|(b, _)| (a.clone(), (*b).clone())));
+    // The bodies to box exactly are noted without keeping the pairs of the larger boxes: there can be
+    // far more of them than the exact boxes leave.
+    let mut wide: HashSet<&str> = HashSet::new();
+    each_near(sweep, &search.course, [from, to], reach, |a, b| {
+        wide.extend([a, b]);
+        Ok(())
+    })?;
+    if let Some((_, first)) = search.kept.iter().find(|(x, _)| *x == from) {
+        search.course.refine(first, wide)?;
+    }
+    let (mut tested, mut intended) = (Vec::new(), Vec::new());
+    let most = most_pairs();
+    each_near(sweep, &search.course, [from, to], reach, |a, b| {
+        match declared.reason(a, b) {
+            Some(reason) => intended.push(DeclaredPair { a: a.to_string(), b: b.to_string(), reason: reason.to_string() }),
+            None if tested.len() == most => {
+                return Err(bad(CMD, format!("more than {most} pairs to test: narrow `against` or `bodies`")));
+            }
+            None => tested.push((a.to_string(), b.to_string())),
         }
-        Ok(near)
-    };
-    let mut tested = within(&search.course)?;
-    if let Some((_, first)) = search.kept.iter().find(|(x, _)| *x == from)
-        && search.course.refine(first, tested.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]))?
-    {
-        tested = within(&search.course)?;
-    }
-    let pairs_culled = (sweep.moving.len() * sweep.candidates.len()).saturating_sub(tested.len());
-    let intended = declared_apart(s, &mut tested);
-    if tested.len() > MAX_PAIRS {
-        return Err(bad(CMD, format!("{} pairs to test, at most {MAX_PAIRS}: narrow `against` or `bodies`", tested.len())));
-    }
+        Ok(())
+    })?;
+    let pairs_culled = (sweep.moving.len() * sweep.candidates.len()).saturating_sub(tested.len() + intended.len());
     if tested.len().saturating_mul(sweep.positions.len()) > MAX_MEASUREMENTS {
         return Err(bad(
             CMD,
@@ -831,6 +852,7 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
     let deadline = web_time::Instant::now() + std::time::Duration::from_secs_f64(SEARCH_S);
     search.meshes.deadline = Some(deadline);
     'search: loop {
+        stop_if_cancelled()?;
         let mut wanted: Vec<(Halve, f64, usize)> = Vec::new();
         for (i, track) in tracks.iter_mut().enumerate() {
             if track.rate.is_some() {
@@ -871,8 +893,8 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
         track.rate = track.rate.and(search.course.rate(&track.a, &track.b)).filter(|_| out.uncertain.is_none());
         let mut between = track.result(&search.course, aim);
         between.uncertain = out.uncertain.or(between.uncertain);
-        let (missed, all) = (track.points.iter().filter(|p| matches!(p.seen, Some(Seen::Unchecked))).count(), track.points.len());
-        if missed > 0 {
+        if between.missed {
+            let (missed, all) = (track.points.iter().filter(|p| matches!(p.seen, Some(Seen::Unchecked))).count(), track.points.len());
             let reason = format!("could not be measured at {missed} of {all} positions");
             out.unchecked.push(UncheckedPair { a: track.a.clone(), b: track.b.clone(), reason });
         }
@@ -906,13 +928,37 @@ fn most_measurements() -> usize {
     MAX_MEASUREMENTS
 }
 
+/// Most pairs of bodies one call follows.
+fn most_pairs() -> usize {
+    #[cfg(test)]
+    if let Some(most) = super::pose_counts::size_limits().1 {
+        return most;
+    }
+    MAX_PAIRS
+}
+
+/// Calls `f` with every pair whose boxes come within `reach` of each other between the positions
+/// `over`, until it fails.
+fn each_near<'a>(sweep: &'a Sweep, course: &Course, over: [f64; 2], reach: f64, mut f: impl FnMut(&'a str, &'a str) -> Result<()>) -> Result<()> {
+    let [from, to] = over;
+    let candidates: Vec<(&str, Option<Aabb3>)> = sweep.candidates.iter().map(|b| (b.as_str(), course.bounds_over(b, from, to))).collect();
+    for a in &sweep.moving {
+        stop_if_cancelled()?;
+        let bounds = course.bounds_over(a, from, to);
+        for (b, _) in candidates.iter().filter(|(_, other)| apart(bounds, *other) <= reach + 2.0 * SLACK) {
+            f(a, b)?;
+        }
+    }
+    Ok(())
+}
+
 /// The pairs whose boxes come nearest over the sweep, the nearest first, with how far apart they
 /// are at least. A pair declared intended is not among them: it is not tested.
-fn nearest<'a>(s: &Session, sweep: &'a Sweep, course: &Course, from: f64, to: f64) -> Vec<(f64, &'a str, &'a str)> {
-    let declared = super::super::interference::Declared::new(s);
+fn nearest<'a>(declared: &Declared<'_>, sweep: &'a Sweep, course: &Course, [from, to]: [f64; 2]) -> Result<Vec<(f64, &'a str, &'a str)>> {
     let candidates: Vec<(&str, Option<Aabb3>)> = sweep.candidates.iter().map(|b| (b.as_str(), course.bounds_over(b, from, to))).collect();
     let mut out: Vec<(f64, &str, &str)> = Vec::new();
     for a in &sweep.moving {
+        stop_if_cancelled()?;
         let bounds = course.bounds_over(a, from, to);
         for (b, other) in &candidates {
             let gap = apart(bounds, *other);
@@ -925,7 +971,7 @@ fn nearest<'a>(s: &Session, sweep: &'a Sweep, course: &Course, from: f64, to: f6
             out.insert(at, (gap, a, b));
         }
     }
-    out
+    Ok(out)
 }
 
 /// The triangles of the bodies measured with a mesh body, kept for as long as a body stays where
@@ -972,15 +1018,17 @@ impl MeshSides {
     /// which is a sure one where a point inside both bodies is found.
     fn measure(&mut self, a: &ModelBody, b: &ModelBody) -> Seen {
         let (Some(of_a), Some(of_b)) = (self.side(a), self.side(b)) else { return Seen::Unchecked };
-        let Some(d) = of_a.set.closest(&of_b.set, f64::INFINITY) else { return Seen::Unchecked };
+        let deadline = self.deadline;
+        let ended = move || solidcraft_kernel::watch::cancelled() || deadline.is_some_and(|end| web_time::Instant::now() >= end);
+        let Some(d) = closest_triangles(&of_a.set, &of_b.set, Effort::new(NEAREST_PAIRS_TRIED, ended)) else { return Seen::Unchecked };
         let off = gap_error(of_a.off, of_b.off);
         if d.distance <= SLACK {
             // Bodies `off` apart are too close all the same with a larger clearance.
-            let sure = self.aim.threshold <= gap_error(off, SLACK) && share_room([a, b], [&of_a, &of_b], self.deadline);
+            let sure = self.aim.threshold <= gap_error(off, SLACK) && share_room([a, b], [&of_a, &of_b], ended);
             return Seen::MeshOverlap { off, sure };
         }
         for (outer, bounds, inner) in [(a, &of_a, &of_b), (b, &of_b, &of_a)] {
-            match holds(outer, bounds, inner, d.distance > off) {
+            match holds(outer, bounds, inner, d.distance > off, ended) {
                 Some(true) => return Seen::MeshOverlap { off, sure: d.distance > off },
                 Some(false) => {}
                 None => return Seen::Unchecked,
@@ -1053,14 +1101,58 @@ pub(super) fn stands_off(report: &PlanStats, chord: f64) -> Option<f64> {
     whole.then_some(off)
 }
 
+/// What one piece of work on triangles may take, counted in pairs of them. A point held against a
+/// triangle of a mesh takes about as long as a pair.
+pub(super) struct Effort<E> {
+    left: usize,
+    /// What is left before the next look at whether it has `ended`.
+    before_look: usize,
+    ended: E,
+}
+
+impl<E: FnMut() -> bool> Effort<E> {
+    /// `most` pairs at most, and none once `ended` says so.
+    pub(super) fn new(most: usize, ended: E) -> Self {
+        Effort { left: most, before_look: PAIRS_BETWEEN_LOOKS, ended }
+    }
+
+    /// Takes as much as `pairs` do. False: the work ends here.
+    fn take(&mut self, pairs: usize) -> bool {
+        let Some(left) = self.left.checked_sub(pairs) else { return false };
+        if self.before_look == 0 {
+            if (self.ended)() {
+                return false;
+            }
+            self.before_look = PAIRS_BETWEEN_LOOKS;
+        }
+        self.left = left;
+        self.before_look = self.before_look.saturating_sub(pairs);
+        true
+    }
+}
+
+/// The nearest points of the triangles of `a` and `b`. `None` too where `effort` ends before they
+/// are known for certain.
+pub(super) fn closest_triangles(a: &TriangleSet, b: &TriangleSet, mut effort: Effort<impl FnMut() -> bool>) -> Option<MeshClosest> {
+    match a.closest_until(b, f64::INFINITY, || !effort.take(1)) {
+        ControlFlow::Continue(closest) => closest,
+        ControlFlow::Break(()) => None,
+    }
+}
+
 /// Whether the body `outer`, whose triangles `bounds` are clear of `inner`'s, holds any of them;
-/// `far`: by more than the two sets stand off the faces. `None`: it cannot be told.
-fn holds(outer: &ModelBody, bounds: &Side, inner: &Side, far: bool) -> Option<bool> {
+/// `far`: by more than the two sets stand off the faces. `None`: it cannot be told, or not before
+/// `ended` says so.
+fn holds(outer: &ModelBody, bounds: &Side, inner: &Side, far: bool, ended: impl FnMut() -> bool) -> Option<bool> {
     let out = bounds.set.bounds();
     if !out.meets(&inner.set.bounds()) {
         return Some(false);
     }
-    holds_part(outer, inner.parts().iter().filter(|part| part.within(&out)), far)
+    // A point is held against every triangle of a mesh. Against the faces of a solid it takes
+    // longer than one: there is a look at the time after each.
+    let each = if outer.body.is_mesh() { bounds.set.len() } else { PAIRS_BETWEEN_LOOKS };
+    let effort = Effort::new(NEAREST_PAIRS_TRIED, ended);
+    holds_part(outer, inner.parts().iter().filter(|part| part.within(&out)), far, each, effort)
 }
 
 /// Whether the body `outer` holds one of `parts`, connected parts that its own triangles are clear
@@ -1069,15 +1161,25 @@ fn holds(outer: &ModelBody, bounds: &Side, inner: &Side, far: bool) -> Option<bo
 /// one is asked. One outside tells only a part that is `far` from the triangles: nearer to them it
 /// may lie between a face and its triangles, with the rest of the part inside, so the others are
 /// asked too. `None`: it cannot be told, since all the corners asked are that near the faces, an
-/// open body has no inside, or the call was cancelled.
-pub(super) fn holds_part<'a>(outer: &ModelBody, parts: impl Iterator<Item = &'a TrianglePart>, far: bool) -> Option<bool> {
+/// open body has no inside, or `effort` ends first, of which each corner takes `each`.
+pub(super) fn holds_part<'a>(
+    outer: &ModelBody,
+    parts: impl Iterator<Item = &'a TrianglePart>,
+    far: bool,
+    each: usize,
+    mut effort: Effort<impl FnMut() -> bool>,
+) -> Option<bool> {
     let mut told = true;
     for part in parts {
-        if !outer.is_closed() || solidcraft_kernel::watch::cancelled() {
+        // Worked out once for a body.
+        if !outer.is_closed() {
             return None;
         }
         let mut outside = false;
         for corner in part.corners {
+            if !effort.take(each) {
+                return None;
+            }
             match outer.body.classify_point(corner) {
                 Ok(PointClass::Inside) => return Some(true),
                 Ok(PointClass::Outside) => outside = true,
@@ -1104,13 +1206,12 @@ pub(super) fn seen_on_triangles(a: &ModelBody, b: &ModelBody, tolerance: f64, de
 /// Whether two bodies whose triangles meet overlap, however far the triangles stand off the faces:
 /// a point inside both is found, just behind the faces of both where the triangles cross. False
 /// also where none is found, as for bodies that only touch, for one that is open and so has no
-/// inside, and where the pairs of triangles looked at up to `deadline` showed none.
-fn share_room(bodies: [&ModelBody; 2], [a, b]: [&Side; 2], deadline: Option<web_time::Instant>) -> bool {
-    if !bodies.iter().all(|b| b.is_closed()) {
+/// inside, and where the pairs of triangles looked at before `ended` says so showed none.
+fn share_room(bodies: [&ModelBody; 2], [a, b]: [&Side; 2], mut ended: impl FnMut() -> bool) -> bool {
+    if ended() || !bodies.iter().all(|b| b.is_closed()) {
         return false;
     }
     let known = bodies.map(|b| known(&b.body));
-    let ended = || solidcraft_kernel::watch::cancelled() || deadline.is_some_and(|end| web_time::Instant::now() >= end);
     longest_crossings(&a.set, &b.set, ended).iter().any(|crossing| {
         let p = crossing.behind_faces([a.off, b.off], known);
         !solidcraft_kernel::watch::cancelled() && bodies.iter().all(|b| matches!(b.body.classify_point(p), Ok(PointClass::Inside)))
@@ -1119,15 +1220,14 @@ fn share_room(bodies: [&ModelBody; 2], [a, b]: [&Side; 2], deadline: Option<web_
 
 /// The [`CROSSINGS_TRIED`] longest crossings of the triangles of `a` and `b`, the longest first,
 /// among the first [`TRIANGLE_PAIRS_TRIED`] pairs that may meet; fewer pairs where `ended` says so.
-pub(super) fn longest_crossings(a: &TriangleSet, b: &TriangleSet, mut ended: impl FnMut() -> bool) -> Vec<TriangleCrossing> {
+pub(super) fn longest_crossings(a: &TriangleSet, b: &TriangleSet, ended: impl FnMut() -> bool) -> Vec<TriangleCrossing> {
     let mut longest: Vec<TriangleCrossing> = Vec::with_capacity(CROSSINGS_TRIED);
-    let mut tried = 0;
+    let mut effort = Effort::new(TRIANGLE_PAIRS_TRIED, ended);
     // Broken off or not, the ones found are what there is to look at.
     let _whole = a.may_meet(b, |x, y| {
-        if tried == TRIANGLE_PAIRS_TRIED || (tried % PAIRS_BETWEEN_LOOKS == 0 && ended()) {
+        if !effort.take(1) {
             return ControlFlow::Break(());
         }
-        tried += 1;
         if let Some(crossing) = triangle_crossing(x, y) {
             let at = longest.partition_point(|c| c.length >= crossing.length);
             if at < CROSSINGS_TRIED {

@@ -104,23 +104,38 @@ impl TriangleSet {
     /// they meet. Of pairs at the same distance the first one met is kept, so the walk stops at
     /// the first pair at distance 0: no later pair can replace it.
     pub fn closest(&self, other: &TriangleSet, limit: f64) -> Option<MeshClosest> {
+        match self.closest_until(other, limit, || false) {
+            ControlFlow::Continue(best) => best,
+            ControlFlow::Break(()) => None,
+        }
+    }
+
+    /// [`TriangleSet::closest`], which breaks, without an answer, at the pair of triangles where
+    /// `stop` says so: it is asked before each. Triangles that all lie as near to each other as the
+    /// nearest two leave nothing out, and are looked at each with each.
+    pub fn closest_until(&self, other: &TriangleSet, limit: f64, mut stop: impl FnMut() -> bool) -> ControlFlow<(), Option<MeshClosest>> {
         let mut best: Option<MeshClosest> = None;
         let bound = std::cell::Cell::new(if limit.is_nan() { f64::INFINITY } else { limit });
-        let met = std::cell::Cell::new(false);
-        let mut found = |i: u32, j: u32| {
-            if met.get() {
-                return;
+        let mut stopped = false;
+        let found = |i: u32, j: u32| {
+            if stop() {
+                stopped = true;
+                return ControlFlow::Break(());
             }
-            let (Some(x), Some(y)) = (self.tris.get(i as usize), other.tris.get(j as usize)) else { return };
+            let (Some(x), Some(y)) = (self.tris.get(i as usize), other.tris.get(j as usize)) else { return ControlFlow::Continue(()) };
             let (d, a, b) = triangle_distance(x, y);
             if d <= bound.get() && best.is_none_or(|m| d < m.distance) {
                 best = Some(MeshClosest { distance: d, a, b, tri_a: i, tri_b: j });
                 bound.set(d);
-                met.set(d <= 0.0);
+                if d <= 0.0 {
+                    return ControlFlow::Break(());
+                }
             }
+            ControlFlow::Continue(())
         };
-        self.bvh.visit_pairs(&other.bvh, |x, y| !met.get() && box_gap(x, y) <= bound.get(), &mut found);
-        best
+        // It ends early at distance 0 too, with the answer.
+        let _whole = self.bvh.visit_pairs_until(&other.bvh, |x, y| box_gap(x, y) <= bound.get(), found);
+        if stopped { ControlFlow::Break(()) } else { ControlFlow::Continue(best) }
     }
 
     /// Calls `f` with every pair of triangles, one from this set and one from `other`, that come
@@ -340,6 +355,34 @@ mod tests {
             });
             assert!(cut.is_break() && some == 7, "{some}");
         }
+    }
+
+    /// Told to stop at some pair of triangles, the nearest is not known; told to only after the last,
+    /// it is what `closest` gives. Thirty triangles in one place, 2 mm over thirty others, are looked
+    /// at each with each: 900 pairs.
+    #[test]
+    fn a_search_for_the_nearest_ends_where_told_without_one() {
+        let mut same = [Mesh::default(), Mesh::default()];
+        same[0].positions = tri([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]).to_vec();
+        same[1].positions = tri([0.0, 0.0, 2.0], [10.0, 0.0, 2.0], [0.0, 10.0, 2.0]).to_vec();
+        for m in &mut same {
+            m.triangles = vec![[0, 1, 2]; 30];
+        }
+        let [a, b] = same.map(|m| TriangleSet::new(&m));
+        let after = |pairs: usize| {
+            let mut asked = 0;
+            let end = a.closest_until(&b, f64::INFINITY, || {
+                asked += 1;
+                asked > pairs
+            });
+            (end.map_continue(|c| c.map(|c| c.distance)), asked)
+        };
+        assert_eq!(after(usize::MAX), (ControlFlow::Continue(Some(2.0)), 900));
+        assert_eq!(after(899), (ControlFlow::Break(()), 900));
+        assert_eq!(after(0), (ControlFlow::Break(()), 1));
+        assert_eq!(a.closest(&b, f64::INFINITY).map(|c| c.distance), Some(2.0));
+        // Too far apart for the limit: no pair is near enough to look at.
+        assert_eq!(a.closest_until(&b, 1.0, || true), ControlFlow::Continue(None));
     }
 
     #[test]

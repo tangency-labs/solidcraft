@@ -200,9 +200,27 @@ fn a_part_near_the_triangles_is_not_told_by_one_corner_outside() {
     let part = |corners: [Vec3; 7]| TrianglePart { bounds: Aabb3 { min: stock, max: void }, corners };
     let through = part([void, stock, void, void, void, void, void]);
     let beside = part([void; 7]);
-    let held = |part: TrianglePart, far: bool| between::holds_part(&frame, [part].iter(), far);
-    assert_eq!([held(through, false), held(through, true)], [Some(true), Some(false)]);
-    assert_eq!([held(beside, false), held(beside, true)], [Some(false), Some(false)]);
+    let held = |parts: &[TrianglePart], far: bool, corners: usize| {
+        let effort = between::Effort::new(10 * corners, || false);
+        between::holds_part(&frame, parts.iter(), far, 10, effort)
+    };
+    assert_eq!([held(&[through], false, 7), held(&[through], true, 7)], [Some(true), Some(false)]);
+    assert_eq!([held(&[beside], false, 7), held(&[beside], true, 7)], [Some(false), Some(false)]);
+    // Fifty parts far off take a corner each. With fewer than that to ask, it is not told.
+    assert_eq!([held(&[beside; 50], true, 50), held(&[beside; 50], true, 49)], [Some(false), None]);
+}
+
+/// A floor that looks up, from the origin 10 mm along x and y.
+const FLOOR: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+
+/// The triangle of `corners` `n` times, each `apart` from the one before.
+fn sheets(corners: [[f64; 3]; 3], n: u32, apart: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let of = |i: u32| corners.map(|[x, y, z]| Vec3::new(x, y, z) + apart * f64::from(i));
+    ((0..n).flat_map(of).collect(), (0..n).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect())
+}
+
+fn triangle_set((positions, triangles): (Vec<Vec3>, Vec<[u32; 3]>)) -> solidcraft_geom::mesh_distance::TriangleSet {
+    solidcraft_geom::mesh_distance::TriangleSet::new(&solidcraft_geom::Mesh { positions, triangles, ..Default::default() })
 }
 
 /// Two sheets of 10 000 triangles, each through all of the other's, make 100 million crossings. A
@@ -211,18 +229,9 @@ fn a_part_near_the_triangles_is_not_told_by_one_corner_outside() {
 /// 3: 2 mm. All in one place they are one leaf of their set; 0.0000001 mm apart they are many.
 #[test]
 fn many_triangles_through_each_other_are_looked_at_in_part() {
-    use solidcraft_geom::mesh_distance::TriangleSet;
-    let sheet = |corners: [[f64; 3]; 3], apart: Vec3| {
-        let mut mesh = solidcraft_geom::Mesh::default();
-        for i in 0..10_000_u32 {
-            mesh.positions.extend(corners.map(|[x, y, z]| Vec3::new(x, y, z) + apart * f64::from(i)));
-            mesh.triangles.push([3 * i, 3 * i + 1, 3 * i + 2]);
-        }
-        TriangleSet::new(&mesh)
-    };
     for apart in [0.0, 1e-7] {
-        let floors = sheet([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]], Vec3::Z * apart);
-        let walls = sheet([[2.0, 1.0, -3.0], [2.0, 5.0, -3.0], [2.0, 1.0, 3.0]], Vec3::X * apart);
+        let floors = triangle_set(sheets(FLOOR, 10_000, Vec3::Z * apart));
+        let walls = triangle_set(sheets([[2.0, 1.0, -3.0], [2.0, 5.0, -3.0], [2.0, 1.0, 3.0]], 10_000, Vec3::X * apart));
         let found = |looks: usize| {
             let mut looked = 0;
             let crossings = between::longest_crossings(&floors, &walls, || {
@@ -233,11 +242,96 @@ fn many_triangles_through_each_other_are_looked_at_in_part() {
             assert!(crossings.iter().all(|c| (c.length - 2.0).abs() < 0.01), "{crossings:?}");
             (looked, crossings.len())
         };
-        // Told to end at the first look, it has none; at the second, those of the pairs before.
-        assert_eq!((found(0), found(1)), ((1, 0), (2, 8)));
-        // Never told, it ends by itself after a million pairs: one look each 4096.
-        assert_eq!(found(usize::MAX), (between::TRIANGLE_PAIRS_TRIED / between::PAIRS_BETWEEN_LOOKS, 8));
+        // Told to end at the first look or the second, it has those of the pairs before.
+        assert_eq!((found(0), found(1)), ((1, 8), (2, 8)));
+        // Never told, it ends by itself after a million pairs, with a look between each 4096.
+        assert_eq!(found(usize::MAX), (between::TRIANGLE_PAIRS_TRIED / between::PAIRS_BETWEEN_LOOKS - 1, 8));
     }
+}
+
+/// Two sheets of 100 triangles, all of one 5 mm over all of the other: 10 000 pairs, none nearer
+/// than another, and every one is looked at. With one pair fewer to look at, or told to end before
+/// the last, there is no distance.
+#[test]
+fn many_triangles_as_near_as_each_other_are_measured_to_the_end_or_not_at_all() {
+    let above = FLOOR.map(|[x, y, z]| [x, y, z + 5.0]);
+    for apart in [0.0, 1e-7] {
+        let [a, b] = [FLOOR, above].map(|corners| triangle_set(sheets(corners, 100, Vec3::X * apart)));
+        let measured = |most: usize, looks: usize| {
+            let mut looked = 0;
+            let effort = between::Effort::new(most, || {
+                looked += 1;
+                looked > looks
+            });
+            between::closest_triangles(&a, &b, effort).map(|d| d.distance)
+        };
+        assert_eq!([10_000, 9_999].map(|most| measured(most, usize::MAX)), [Some(5.0), None]);
+        // A look between each 4096 pairs: two.
+        assert_eq!([2, 1, 0].map(|looks| measured(10_000, looks)), [Some(5.0), None, None]);
+    }
+}
+
+/// A pair of meshes whose search is broken off is not measured, whether the time is over or the
+/// call is cancelled before there is a time: it has no distance.
+#[test]
+fn a_search_for_the_nearest_triangles_broken_off_is_no_distance() {
+    struct Stopped;
+    impl solidcraft_kernel::watch::Watch for Stopped {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let mut s = Session::default();
+    block(&mut s, "Scans", "Block", 0.0);
+    let block = s.world_state().unwrap().body("Block").unwrap().clone();
+    let scan = |name: &str, z: f64| {
+        let mut b = block.clone();
+        let (corners, triangles) = sheets(FLOOR.map(|[x, y, _]| [x, y, z]), 100, Vec3::X * 0.01);
+        (b.name, b.body) = (name.into(), solidcraft_kernel::mesh_body(&corners, &triangles).unwrap());
+        b
+    };
+    let (a, b) = (scan("A", 0.0), scan("B", 5.0));
+    let seen = |deadline| between::seen_on_triangles(&a, &b, 0.1, deadline);
+    assert!(matches!(seen(None), Seen::Gap(g) if g.distance == 5.0));
+    assert!(matches!(seen(Some(web_time::Instant::now())), Seen::Unchecked));
+    let stopped = solidcraft_kernel::watch::watching(Arc::new(Stopped), || seen(None));
+    assert!(matches!(stopped, Seen::Unchecked));
+}
+
+/// The bodies a sweep takes in are counted with its meshes where it measures them, and its pairs
+/// are counted while they are gathered, without those declared intended.
+#[test]
+fn a_sweep_counts_its_meshes_and_stops_at_its_most_pairs() {
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    let dir = std::env::temp_dir().join(format!("solidcraft-sweep-count-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("floor.stl");
+    let corners: String = FLOOR.iter().map(|[x, y, z]| format!("vertex {x} {y} {z}\n")).collect();
+    std::fs::write(&path, format!("solid floor\nfacet normal 0 0 1\nouter loop\n{corners}endloop\nendfacet\nendsolid floor\n")).unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Scan"}));
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+    // Three solids, and the mesh.
+    let sampled = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 60, "step": 30, "against": ["BA", "BC"]});
+    let mut followed = sampled.clone();
+    followed["gap_tolerance"] = json!(0.1);
+    let limit = pose_counts::SizeLimitGuard::set(Some(3), None);
+    run(&mut s, SWEEP, sampled.clone());
+    let refused = s.execute(SWEEP, &followed).unwrap_err().to_string();
+    assert!(refused.contains("at most 3 bodies"), "{refused}");
+    drop(limit);
+    let limit = pose_counts::SizeLimitGuard::set(Some(4), Some(1));
+    run(&mut s, SWEEP, sampled);
+    let refused = s.execute(SWEEP, &followed).unwrap_err().to_string();
+    assert!(refused.contains("more than 1 pairs to test"), "{refused}");
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "BB", "b": "BC", "reason": "a stop"}));
+    let r = run(&mut s, SWEEP, followed);
+    assert_eq!((r["pairs"].as_array().unwrap().len(), r["intended"].as_array().unwrap().len()), (1, 1), "{r}");
+    drop(limit);
 }
 
 /// Two mesh cubes of 10 mm, one 5 mm along x, y and z from the other, overlap for sure: a point

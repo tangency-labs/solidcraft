@@ -511,6 +511,15 @@ fn state_row(
     row
 }
 
+/// Most bodies a sweep takes in.
+fn most_bodies() -> usize {
+    #[cfg(test)]
+    if let Some(most) = pose_counts::size_limits().0 {
+        return most;
+    }
+    MAX_BODIES
+}
+
 /// The design's solid bodies in world placement, and the occurrences each sits in: what a sweep
 /// moves and what it checks against.
 struct Scene {
@@ -521,12 +530,14 @@ struct Scene {
 }
 
 impl Scene {
-    fn of(s: &Session, cmd: &str) -> Result<Self> {
+    /// `meshes`: with the mesh bodies.
+    fn of(s: &Session, cmd: &str, meshes: bool) -> Result<Self> {
         let world = s.world_state()?;
         let paths = s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
-        let scene = Scene { world, paths, meshes: false };
-        if scene.solid().count() > MAX_BODIES {
-            return Err(bad(cmd, format!("at most {MAX_BODIES} bodies")));
+        let scene = Scene { world, paths, meshes };
+        let most = most_bodies();
+        if scene.solid().count() > most {
+            return Err(bad(cmd, format!("at most {most} bodies")));
         }
         Ok(scene)
     }
@@ -693,9 +704,8 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let unfollowed = gap_tolerance.is_some() && motion.turns(s);
     let gap_tolerance = gap_tolerance.filter(|_| !unfollowed);
 
-    let mut scene = Scene::of(s, CMD)?;
     // Without `gap_tolerance` mesh bodies are left out, as they always were.
-    scene.meshes = gap_tolerance.is_some();
+    let scene = Scene::of(s, CMD, gap_tolerance.is_some())?;
     let whole = scene.under(occurrence);
     if whole.is_empty() {
         return Err(bad(CMD, "the occurrence holds no solid body to sweep"));
@@ -1323,7 +1333,7 @@ pub(super) fn seat(
     tolerance: f64,
     cmd: &str,
 ) -> Result<Seat> {
-    let scene = Scene::of(s, cmd)?;
+    let scene = Scene::of(s, cmd, false)?;
     let at_path = |name: &str| scene.paths.get(name).is_some_and(|p| p.starts_with(path));
     let moving: Vec<&solidcraft_doc::ModelBody> = scene.solid().filter(|b| at_path(&b.name)).collect();
     if moving.is_empty() {
@@ -1496,6 +1506,7 @@ mod pose_counts {
         static DESIGN_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
         static DISPLAY_PAST: Cell<Option<f64>> = const { Cell::new(None) };
         static REPLIES_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+        static SIZE_LIMITS: Cell<(Option<usize>, Option<usize>)> = const { Cell::new((None, None)) };
     }
 
     pub(super) fn record() {
@@ -1515,6 +1526,26 @@ mod pose_counts {
 
     pub(super) fn measurement_limit() -> Option<usize> {
         MEASUREMENT_LIMIT.with(Cell::get)
+    }
+
+    /// Most bodies, and most pairs of them followed between the positions of a sweep.
+    pub(super) fn size_limits() -> (Option<usize>, Option<usize>) {
+        SIZE_LIMITS.with(Cell::get)
+    }
+
+    /// Lowers [`size_limits`], until it is dropped.
+    pub(super) struct SizeLimitGuard((Option<usize>, Option<usize>));
+
+    impl SizeLimitGuard {
+        pub(super) fn set(bodies: Option<usize>, pairs: Option<usize>) -> Self {
+            Self(SIZE_LIMITS.with(|c| c.replace((bodies, pairs))))
+        }
+    }
+
+    impl Drop for SizeLimitGuard {
+        fn drop(&mut self) {
+            SIZE_LIMITS.with(|c| c.set(self.0));
+        }
     }
 
     /// Lowers the measurements a call may make between the positions of its sweep.
