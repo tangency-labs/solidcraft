@@ -2245,6 +2245,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         own2.contains(&b2v2) && ends_seam(&*brep, b2v2)?,
                     ],
                 ];
+                // and whether it is on the seam of a closed surface (#40580): the curves that
+                // the imprint drew into a face from a corner look like seams until the face is
+                // split, and the other B-rep's corner is no place for this one's vertex
+                let mut closed = seams;
+                for (at_def, vertices) in closed.iter_mut().zip([[b1v1, b2v1], [b1v2, b2v2]]) {
+                    for (at_seam, v) in at_def.iter_mut().zip(vertices) {
+                        *at_seam = *at_seam && on_own_seam(k, &*brep, v)?;
+                    }
+                }
                 // whether the second definition's vertex in B-rep 1 (B-rep 2) is the nearer one
                 // to the vertex of the other B-rep that both definitions have
                 let second_nearer = [
@@ -2304,14 +2313,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     // imprint split nothing there and took the vertex. Then the nearer of the
                     // two vertices to it stays.
                     let [first, second] = seams;
+                    let [first_closed, second_closed] = closed;
                     let (own, other) = if which == 1 { (0, 1) } else { (1, 0) };
                     let own_vertices = if which == 1 { &own1 } else { &own2 };
                     let at = |ends: [bool; 2], side: usize| ends.get(side) == Some(&true);
                     let keep_second = if at(first, own) || at(second, own) {
                         !at(first, own)
                     } else {
-                        at(second, other)
-                            && (!at(first, other) || at(second_nearer, own))
+                        at(second_closed, other)
+                            && (!at(first_closed, other) || at(second_nearer, own))
                             && !own_vertices.contains(&v1)
                             && !own_vertices.contains(&v2)
                     };
@@ -3244,6 +3254,20 @@ fn vertex_distance<O: Copy>(brep: &impl ProtoBrep<O>, v1: O, v2: O) -> Result<f6
 fn ends_seam<O: Copy>(brep: &impl ClassGeometry<O>, v: O) -> Result<bool> {
     match brep.topology_entity(v) {
         Some((b, EntityRef::Vertex(id))) => crate::topology::vertex::ends_seam_edge(b, id),
+        _ => Ok(false),
+    }
+}
+
+/// Whether vertex `v` is on the seam of a closed surface and ends an edge there
+/// ([`crate::topology::vertex::ends_edge_on_seam`]); `false` for a handle the adapter
+/// cannot resolve.
+///
+/// # Errors
+///
+/// Those of [`crate::topology::vertex::ends_edge_on_seam`].
+fn on_own_seam<O: Copy>(k: &Kernel, brep: &impl ClassGeometry<O>, v: O) -> Result<bool> {
+    match brep.topology_entity(v) {
+        Some((b, EntityRef::Vertex(id))) => crate::topology::vertex::ends_edge_on_seam(k, b, id),
         _ => Ok(false),
     }
 }

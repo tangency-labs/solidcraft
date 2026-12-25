@@ -498,6 +498,43 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
     assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
 }
 
+/// #40580: a plate with a wavy side cut by a bar whose flat side runs 0.02 mm beside the waves. The
+/// curves of the cut end twice near a corner of the bar, and the corner was taken for the seam of a
+/// closed surface, though the bar has only flat sides: the intersect was refused. The side is one
+/// curve of degree 5 whose control points are evenly spaced along the plate, so its height is a
+/// polynomial of the length. What is left is the area above both it and the bar's side, by the
+/// midpoint rule at 2,000,000 points, times 4.665 mm.
+#[test]
+fn a_wavy_plate_intersected_along_its_waves_builds() {
+    let mut s = crate::session();
+    let plane = |z: f64| json!({"origin": [29.284, 11.035, z], "x_dir": [-0.024488564676513228, 0.999700110133076, 0], "y_dir": [-0.999700110133076, -0.024488564676513228, 0]});
+    let waves = json!([
+        [0.0, -0.17941946215482293],
+        [11.0778, 0.028488801888907483],
+        [22.1556, 0.020829552651642075],
+        [33.2334, 0.04177653527269623],
+        [44.3112, -0.15063652961014837],
+        [55.388999999999996, 0.07366233611139869]
+    ]);
+    let steps = json!([
+        {"command": "sketch.create", "params": {"plane": plane(0.0), "name": "A"}},
+        {"command": "sketch.spline.control_point_5", "params": {"points": waves}},
+        {"command": "sketch.line", "params": {"points": [[55.388999999999996, 0.07366233611139869], [55.389, 6.268], [0, 6.268], [0.0, -0.17941946215482293]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "A", "distance": 9.229, "operation": "new", "body_name": "P"}},
+        {"command": "sketch.create", "params": {"plane": plane(4.564), "name": "B"}},
+        {"command": "sketch.line", "params": {"points": [[-1.0, 0.0], [56.389, 0.0], [56.389, 7.768], [-1.0, 7.768]], "closed": true}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "B", "distance": 8.724, "operation": "new", "body_name": "T"}},
+        {"command": "solid.combine", "params": {"target": "P", "tools": ["T"], "operation": "intersect"}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
+    let v = volume(&s, &only.name);
+    assert!((v - 1618.809697).abs() < 1e-3, "{v}");
+}
+
 /// #38841: a ball round a ring that touches it from inside all round, but for the ball's centre,
 /// 0.01 to 0.1 mm off the ring's axis. On the far side a sliver of the ring, 1 to 6 mm high and as
 /// thin as the offset, stands out of the ball. Its crossing was missed: a cut and an intersect gave
