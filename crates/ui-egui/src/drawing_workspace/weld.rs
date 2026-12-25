@@ -24,7 +24,7 @@ use solidcraft_theme::Tokens;
 use super::close_panel;
 use crate::{
     SolveApp,
-    drawing_sheet_page::{Marks, OnScreen},
+    drawing_sheet_page::{Marks, OnScreen, active_sheet},
     ui_kit::{self, Button},
 };
 
@@ -74,18 +74,32 @@ fn kind_label(kind: Kind) -> &'static str {
         Kind::SquareButt => tr!("ui.drawing_manual_weld.kind_square_butt"),
         Kind::SingleVButt => tr!("ui.drawing_manual_weld.kind_single_v_butt"),
         Kind::SingleBevelButt => tr!("ui.drawing_manual_weld.kind_single_bevel_butt"),
+        Kind::VBroadRootButt => "single-V butt (broad root)",
+        Kind::BevelBroadRootButt => "single-bevel butt (broad root)",
         Kind::SingleUButt => tr!("ui.drawing_manual_weld.kind_single_u_butt"),
         Kind::SingleJButt => tr!("ui.drawing_manual_weld.kind_single_j_butt"),
+        Kind::FlareVButt => "flare-V butt",
+        Kind::FlareBevelButt => "flare-bevel butt",
         Kind::Edge => tr!("ui.drawing_manual_weld.kind_edge"),
         Kind::Plug => tr!("ui.drawing_manual_weld.kind_plug"),
         Kind::Spot => tr!("ui.drawing_manual_weld.kind_spot"),
+        Kind::ResistanceSpot => "resistance spot",
         Kind::Seam => tr!("ui.drawing_manual_weld.kind_seam"),
+        Kind::ResistanceSeam => "resistance seam",
+        Kind::Stake => "stake",
         Kind::Stud => tr!("ui.drawing_manual_weld.kind_stud"),
         Kind::Surfacing => tr!("ui.drawing_manual_weld.kind_surfacing"),
         Kind::BackingRun => tr!("ui.drawing_manual_weld.kind_backing_run"),
         Kind::BackingStrip => tr!("ui.drawing_manual_weld.kind_backing_strip"),
-        _ => tr!("ui.drawing_manual_weld.kind_fillet"),
     }
+}
+
+fn kind_choices(current: Kind) -> Vec<Kind> {
+    let mut choices = KINDS.to_vec();
+    if !choices.contains(&current) {
+        choices.push(current);
+    }
+    choices
 }
 
 /// Contour choices offered in the manual weld panel.
@@ -126,7 +140,10 @@ struct LoadedSides {
 #[derive(Clone, Debug)]
 pub struct Draft {
     editing: Option<u64>,
+    /// Sheet that owns `view` / `picked` / `at`. Cleared or rejected when the active sheet changes.
+    sheet: Option<u64>,
     view: Option<u64>,
+    controls: Option<Controls>,
     picked: Option<Picked>,
     /// Elbow position, in millimetres of paper from the view's centre.
     at: Option<[f64; 2]>,
@@ -157,7 +174,9 @@ impl Draft {
     pub(crate) fn new() -> Self {
         Self {
             editing: None,
+            sheet: None,
             view: None,
+            controls: None,
             picked: None,
             at: None,
             repick: false,
@@ -212,36 +231,70 @@ impl Draft {
         Ok(Some(size))
     }
 
+    fn update_size_for(&self, original: Option<Size>) -> Result<Option<Size>, String> {
+        let Some(mm) = Self::parse_optional_mm(&self.size_mm)? else {
+            return Ok(None);
+        };
+        let size = if self.kind == Kind::Fillet {
+            if self.size_is_throat {
+                match original {
+                    Some(Size::DeepPenetrationThroat { nominal_mm, .. }) => Size::DeepPenetrationThroat { total_mm: mm, nominal_mm },
+                    _ => Size::Throat(mm),
+                }
+            } else {
+                match original {
+                    Some(Size::UnequalLegs { second_mm, .. }) => Size::UnequalLegs { first_mm: mm, second_mm },
+                    _ => Size::Leg(mm),
+                }
+            }
+        } else if is_groove(self.kind) {
+            Size::ButtPenetration(mm)
+        } else {
+            Size::Nominal(mm)
+        };
+        Ok(Some(size))
+    }
+
     fn build_side(&self, original: Option<&WeldSide>) -> Result<WeldSide, String> {
-        let side_fields_unchanged = self.loaded.as_ref().is_some_and(|l| {
-            l.kind == self.kind
-                && l.size_mm == self.size_mm
-                && l.size_is_throat == self.size_is_throat
-                && l.length_mm == self.length_mm
-                && l.contour == self.contour
-        });
-        if side_fields_unchanged && let Some(orig) = original {
+        let Some(orig) = original else {
+            return Ok(WeldSide {
+                kind: self.kind,
+                size: self.build_size()?,
+                length_mm: Self::parse_optional_mm(&self.length_mm)?,
+                intermittent: None,
+                contour: self.contour,
+                gap_mm: None,
+                angle_deg: None,
+            });
+        };
+        let Some(loaded) = self.loaded.as_ref() else {
+            return Ok(orig.clone());
+        };
+        let kind_changed = loaded.kind != self.kind;
+        let size_changed = loaded.size_mm != self.size_mm || loaded.size_is_throat != self.size_is_throat;
+        let length_changed = loaded.length_mm != self.length_mm;
+        let contour_changed = loaded.contour != self.contour;
+        if !kind_changed && !size_changed && !length_changed && !contour_changed {
             return Ok(orig.clone());
         }
-        let size_unchanged =
-            self.loaded.as_ref().is_some_and(|l| l.kind == self.kind && l.size_mm == self.size_mm && l.size_is_throat == self.size_is_throat);
-        let size = if size_unchanged
-            && let Some(orig) = original
-            && orig.kind == self.kind
-        {
-            orig.size
-        } else {
+        let kind = if kind_changed { self.kind } else { orig.kind };
+        let size = if kind_changed {
             self.build_size()?
+        } else if size_changed && orig.kind == loaded.kind {
+            self.update_size_for(orig.size)?
+        } else {
+            orig.size
         };
-        let length_mm = Self::parse_optional_mm(&self.length_mm)?;
+        let length_mm = if length_changed { Self::parse_optional_mm(&self.length_mm)? } else { orig.length_mm };
+        let contour = if contour_changed { self.contour } else { orig.contour };
         Ok(WeldSide {
-            kind: self.kind,
+            kind,
             size,
             length_mm,
-            intermittent: original.and_then(|o| o.intermittent),
-            contour: self.contour,
-            gap_mm: if is_groove(self.kind) { original.and_then(|o| o.gap_mm) } else { None },
-            angle_deg: if is_groove(self.kind) { original.and_then(|o| o.angle_deg) } else { None },
+            intermittent: orig.intermittent,
+            contour,
+            gap_mm: if is_groove(kind) { orig.gap_mm } else { None },
+            angle_deg: if is_groove(kind) { orig.angle_deg } else { None },
         })
     }
 
@@ -317,12 +370,15 @@ impl Draft {
 /// Starts the manual weld tool, or reopens it on placed weld annotation `editing`.
 pub(super) fn start(app: &mut SolveApp, editing: Option<u64>) {
     let mut draft = Draft::new();
+    draft.sheet = active_sheet(app);
     if let Some(id) = editing
         && let Ok(d) = app.session.drawing("drawing.inspect")
         && let Some(annotation) = d.weld_annotation(id)
     {
         draft.editing = Some(id);
         draft.view = Some(annotation.view);
+        draft.sheet = d.view(annotation.view).map(|v| v.sheet);
+        draft.controls = Some(annotation.controls.clone());
         draft.at = Some(annotation.at);
         draft.system_b = annotation.system_b;
         draft.load_from_weld(&annotation.weld);
@@ -358,16 +414,37 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option
 /// Handles clicks and draws the live preview on the sheet.
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Option<Vec2>, band: f64, clicked: bool) {
     let Some(draft) = app.drawing_workspace.weld.as_ref() else { return };
+    if draft.sheet.is_some_and(|owner| owner != sheet) {
+        if draft.editing.is_none()
+            && let Some(draft) = app.drawing_workspace.weld.as_mut()
+        {
+            draft.sheet = Some(sheet);
+            draft.view = None;
+            draft.controls = None;
+            draft.picked = None;
+            draft.at = None;
+            draft.repick = false;
+            draft.moving = false;
+            draft.refused = None;
+        }
+        return;
+    }
     if draft.picking() {
         if clicked && let Some(point) = point {
             let picked = pick(app, sheet, point, band);
             if let Some(draft) = app.drawing_workspace.weld.as_mut() {
                 match picked {
                     Ok(Some(picked)) => {
-                        draft.view = Some(picked.view);
-                        draft.picked = Some(picked);
-                        draft.repick = false;
-                        draft.refused = None;
+                        if draft.editing.is_some() && draft.view.is_some_and(|saved| saved != picked.view) {
+                            draft.refused = Some(tr!("ui.drawing_manual_weld.nothing_there").to_owned());
+                        } else {
+                            draft.sheet = Some(sheet);
+                            draft.view = Some(picked.view);
+                            draft.controls = serde_json::from_value(picked.controls.clone()).ok();
+                            draft.picked = Some(picked);
+                            draft.repick = false;
+                            draft.refused = None;
+                        }
                     }
                     Ok(None) => draft.refused = Some(tr!("ui.drawing_manual_weld.nothing_there").to_owned()),
                     Err(why) => draft.refused = Some(why),
@@ -409,15 +486,21 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                     other => other.clone(),
                 })
                 .collect();
+            let mut used_fonts = Vec::new();
             for text in &drawn.text {
-                if let Some((runs, _, _)) = measured.get(&(text.text.clone(), text.height_mm.to_bits())) {
+                if let Some((runs, fonts, _)) = measured.get(&(text.text.clone(), text.height_mm.to_bits())) {
                     let shift = elbow + text.baseline;
                     for run in runs {
                         items.push(Item::Text(TextRun { origin: run.origin + shift, ..run.clone() }));
                     }
+                    used_fonts.extend(fonts.iter().cloned());
                 }
             }
-            if let Some(end) = draft.picked.as_ref().and_then(|p| p.end)
+            let leader_end = match draft.controls.as_ref() {
+                Some(controls) => drawing_scene::manual_weld::leader_end(&app.session, drawing, view, controls, local).map(|e| view_centre + e),
+                None => draft.picked.as_ref().and_then(|p| p.end),
+            };
+            if let Some(end) = leader_end
                 && elbow.dist(end) > ARROW_MM
             {
                 let terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: ARROW_MM, angle: ARROW_ANGLE };
@@ -426,7 +509,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 }
             }
             let group = Group { object: 0, kind: ObjectKind::WeldAnnotation, items };
-            let scene = Scene { size_mm: Vec2::new(5000.0, 5000.0), groups: vec![group], fonts: Vec::new(), clips: Vec::new() };
+            let mut scene = Scene { size_mm: Vec2::new(5000.0, 5000.0), groups: vec![group], fonts: Vec::new(), clips: Vec::new() };
+            scene.add_fonts(used_fonts);
             at.paint_preview(painter, &Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM), Vec2::ZERO, Tokens::get().accent);
         }
     }
@@ -472,6 +556,11 @@ fn footer(ui: &mut egui::Ui, editing: bool, ready: bool) -> Option<FooterAction>
 
 fn commit(app: &mut SolveApp) -> bool {
     let Some(draft) = app.drawing_workspace.weld.as_ref() else { return false };
+    if let Some(owner) = draft.sheet
+        && active_sheet(app) != Some(owner)
+    {
+        return false;
+    }
     let (Some(view), Some(at)) = (draft.view, draft.at) else { return false };
     let weld = match draft.build_weld() {
         Ok(weld) => weld,
@@ -573,11 +662,14 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ui.checkbox(&mut draft.other_side, tr!("ui.drawing_manual_weld.other_side"));
             });
         });
-        let kind_index = KINDS.iter().position(|k| *k == draft.kind).unwrap_or(0);
-        let kind_labels: Vec<&'static str> = KINDS.iter().map(|k| kind_label(*k)).collect();
+        let choices = kind_choices(draft.kind);
+        let kind_index = choices.iter().position(|k| *k == draft.kind).unwrap_or(0);
+        let kind_labels: Vec<&'static str> = choices.iter().map(|k| kind_label(*k)).collect();
         let mut chosen_kind = kind_index;
         ui_kit::choice_row(ui, tr!("ui.drawing_manual_weld.kind"), "drawing_manual_weld_kind", &mut chosen_kind, &kind_labels);
-        if let Some(kind) = KINDS.get(chosen_kind) {
+        if chosen_kind != kind_index
+            && let Some(kind) = choices.get(chosen_kind)
+        {
             draft.kind = *kind;
         }
         let size_before = draft.size_mm.clone();
@@ -724,12 +816,63 @@ mod tests {
         assert_eq!(updated.other_side, original.other_side);
         assert_eq!(updated.tail.as_deref(), Some("TIG"));
         assert!(updated.all_round);
-        // Editing length still preserves unexposed size variant on arrow_side.
+        // Editing length preserves arrow_side's unexposed size variant AND other_side's distinct definition.
         draft.length_mm = "50".into();
         let updated_len = draft.build_weld().unwrap();
         let arrow = updated_len.arrow_side.unwrap();
         assert_eq!(arrow.size, Some(Size::UnequalLegs { first_mm: 5.0, second_mm: 8.0 }));
         assert_eq!(arrow.length_mm, Some(50.0));
+        let other = updated_len.other_side.unwrap();
+        assert_eq!(other.kind, Kind::SquareButt);
+        assert_eq!(other.size, Some(Size::ButtPenetration(3.0)));
+        assert_eq!(other.gap_mm, Some(1.5));
+        // Editing the displayed first leg keeps UnequalLegs' unexposed second leg.
+        draft.size_mm = "6".into();
+        let updated_size = draft.build_weld().unwrap();
+        assert_eq!(updated_size.arrow_side.unwrap().size, Some(Size::UnequalLegs { first_mm: 6.0, second_mm: 8.0 }));
+        // Editing a deep-penetration throat keeps its unexposed nominal_mm.
+        let deep = Weld {
+            arrow_side: Some(WeldSide {
+                kind: Kind::Fillet,
+                size: Some(Size::DeepPenetrationThroat { total_mm: 8.0, nominal_mm: 5.0 }),
+                length_mm: None,
+                intermittent: None,
+                contour: None,
+                gap_mm: None,
+                angle_deg: None,
+            }),
+            other_side: None,
+            all_round: false,
+            field: false,
+            tail: None,
+        };
+        let mut deep_draft = Draft::new();
+        deep_draft.load_from_weld(&deep);
+        deep_draft.size_mm = "9".into();
+        assert_eq!(deep_draft.build_weld().unwrap().arrow_side.unwrap().size, Some(Size::DeepPenetrationThroat { total_mm: 9.0, nominal_mm: 5.0 }));
+        // Unlisted saved kinds remain present in the choices and survive tail-only edits.
+        for unlisted in [Kind::FlareVButt, Kind::ResistanceSpot, Kind::Stake] {
+            let weld = Weld {
+                arrow_side: Some(WeldSide {
+                    kind: unlisted,
+                    size: None,
+                    length_mm: None,
+                    intermittent: None,
+                    contour: None,
+                    gap_mm: None,
+                    angle_deg: None,
+                }),
+                other_side: None,
+                all_round: false,
+                field: false,
+                tail: None,
+            };
+            let mut unlisted_draft = Draft::new();
+            unlisted_draft.load_from_weld(&weld);
+            assert!(kind_choices(unlisted_draft.kind).contains(&unlisted));
+            unlisted_draft.tail = "WPS-2".into();
+            assert_eq!(unlisted_draft.build_weld().unwrap().arrow_side.unwrap().kind, unlisted);
+        }
         // A groove weld preserves gap_mm and angle_deg across length edits too.
         let groove = Weld {
             arrow_side: Some(WeldSide {

@@ -59,7 +59,7 @@
   "ar": {
     "help.drawing.manual_weld.add": "أضف رمز لحام يدوي إلى مسقط الرسم. اختر حافة أو محيط وجه منحني، وضع الكوع، وحدد حقول اللحام.",
     "help.drawing.manual_weld.edit": "حرّر هدف رمز اللحام اليدوي الموضوع وموضع الكوع وحقول اللحام أو خيار ISO 2553 نظام B.",
-    "help.drawing_manual_weld.inspect": "اقرأ السجل المحفوظ لرمز اللحام اليدوي والاصطلاح المرسوم والنص الدلالي وحالة المرجع.",
+    "help.drawing.manual_weld.inspect": "اقرأ السجل المحفوظ لرمز اللحام اليدوي والاصطلاح المرسوم والنص الدلالي وحالة المرجع.",
     "help.drawing.manual_weld.remove": "أزل رمز اللحام اليدوي من مسقط الرسم.",
     "ui.drawing_manual_weld.all_around": "حول المحيط بالكامل",
     "ui.drawing_manual_weld.arrow_side": "جانب السهم",

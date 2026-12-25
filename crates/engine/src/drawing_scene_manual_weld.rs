@@ -111,6 +111,17 @@ pub fn draw_symbol(
     Ok((drawn, measured))
 }
 
+/// Resolves a weld leader's endpoint relative to the view centre using the view's cached frame
+/// and the same [`super::gdt::leader_end`] path as committed rendering.
+pub fn leader_end(s: &Session, drawing: &Drawing, view: u64, controls: &solidcraft_doc::drawing::gdt::Controls, toward: Vec2) -> Option<Vec2> {
+    let cache = &s.drawing_scenes;
+    if cache.drawing != Some(drawing.id) {
+        return None;
+    }
+    let frame = cache.views.get(&view)?.drawn.frame?;
+    super::gdt::leader_end(s, drawing, &frame, controls, toward, None)
+}
+
 fn draw(s: &Session, drawing: &Drawing, annotation: &WeldAnnotation, &(frame, at): &(ViewFrame, Vec2), wait: bool) -> Mark {
     let (object, kind) = (annotation.id, ObjectKind::WeldAnnotation);
     let failed = |why: String, pending: bool| Mark {
