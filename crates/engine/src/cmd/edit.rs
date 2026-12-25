@@ -3081,7 +3081,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(id), position.0, &edges(a));
+                nf.edge_names = solidcraft_doc::hole_reference::resent_reference_edge_names(
+                    &s.model.state_before(id),
+                    position.0,
+                    &edges(a),
+                    &edges(b),
+                    &f.edge_names,
+                );
             }
         }
     }
@@ -3098,7 +3104,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(id), base, a);
+                let at = solidcraft_doc::hole_reference::base_point(base);
+                nf.edge_names =
+                    solidcraft_doc::hole_reference::resent_reference_edge_names(&s.model.state_before(id), at, &edges(a), &edges(b), &f.edge_names);
             }
         }
     }
