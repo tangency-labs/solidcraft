@@ -813,7 +813,7 @@ fn a_centre_of_an_edge_round_in_the_view_though_not_in_the_model_is_measured_fro
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
     let (mut s, view) = drawn_from(s, NamedView::Front);
     let rim = json!([3.0, -(91f64).sqrt(), 15.0]);
-    reads(&add(&mut s, view, json!({"radial": {"edge": rim, "diameter": true}})), 6.0, "Ø6.00");
+    reads(&add(&mut s, view, json!({"radial": {"edge": rim, "diameter": true}})), 6.0, "⌀6.00");
     let foot = json!({"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 0.0], 10.0)}});
     let up = add(&mut s, view, json!({"linear": {"a": foot, "b": {"centre": rim}, "direction": "vertical"}}));
     reads(&up, 15.0, "15.00");
@@ -835,7 +835,7 @@ fn a_slanted_cuts_edge_seen_along_the_post_is_measured_from_the_posts_axis() {
     let (mut s, top) = drawn_from(s, NamedView::Top);
     // Where the cut edge crosses y = 0 (off the +X seam): z = 20 / cos 30°.
     let slant = json!([-10.0, 0.0, 20.0 / 30f64.to_radians().det_cos()]);
-    reads(&add(&mut s, top, json!({"radial": {"edge": slant, "diameter": true}})), 20.0, "Ø20.00");
+    reads(&add(&mut s, top, json!({"radial": {"edge": slant, "diameter": true}})), 20.0, "⌀20.00");
     let pin = json!({"centre": [23.0, 7.0, 40.0]});
     let across = add(&mut s, top, json!({"linear": {"a": {"centre": slant}, "b": pin, "direction": "horizontal"}}));
     reads_about(&across, 25.0);
