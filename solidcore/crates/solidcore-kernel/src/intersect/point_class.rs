@@ -1955,8 +1955,7 @@ impl<O: ClassObject> PointClassification<O> {
         } else if self.src_on_seam
             && !matches!(target, EntityRef::Vertex(_))
             && !is_one_point_on_seam(point, src_point)
-            && !(covers(v_tol, self.src_zone_tol_3d(), point.distance(src_point))
-                && k.contact_readings().keeps_on_loose_edge())
+            && goes_to_seam(k, v_tol, self.src_zone_tol_3d(), point.distance(src_point))
         {
             // Not upstream: the source point is the vertex definition's position, which its
             // resolution put on a seam edge of the other object (`onto_seam`). A vertex this
@@ -2314,6 +2313,13 @@ fn merge_vertex_neighborhood(
         zone_tol_3d,
         exact,
     }
+}
+
+/// Whether a split point at `zone_tol_3d`, `gap` away from a seam point at `src_zone_tol_3d`, is
+/// moved to the seam: always, except where its own tolerance covers the seam point's neighbourhood
+/// and the operation leaves such vertices on their edges (`ContactReadings::on_loose_edges`).
+fn goes_to_seam(k: &Kernel, zone_tol_3d: f64, src_zone_tol_3d: f64, gap: f64) -> bool {
+    !covers(zone_tol_3d, src_zone_tol_3d, gap) || !k.contact_readings().keeps_on_loose_edge()
 }
 
 /// Whether a neighbourhood of radius `zone_tol_3d` holds one of radius `other_zone_tol_3d` whose
