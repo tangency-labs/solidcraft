@@ -30,7 +30,6 @@ use solidcore::curve::curve::CurveKind;
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
-use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::{
     carry_edge_attributes, construct_offset_sheet,
@@ -2226,10 +2225,7 @@ pub fn drafted_plane(
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     let normal = unit_direction(v(normal)).map_err(|_| Error::Argument)?;
     let d = plane_draft(v(origin), normal, &the_draft).map_err(draft_refused)?;
-    let mut turn = Axis2Placement::IDENTITY;
-    turn.rotate_about_axis_at_point(d.turn, d.hinge, d.axis);
-    let n = turn.transform_vector(normal);
-    Ok([[d.hinge.x, d.hinge.y, d.hinge.z], [n.x, n.y, n.z]])
+    Ok([d.hinge, d.normal].map(|p| [p.x, p.y, p.z]))
 }
 
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's
