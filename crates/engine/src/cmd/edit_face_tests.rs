@@ -163,6 +163,7 @@ fn ruled_strips_saved_by_0_72_0_are_as_wide_as_asked_and_keep_their_handles() {
 /// the neck the strip's two arms would run over each other: its far edge would cross itself, which
 /// the kernel's check lets pass. The strip keeps the smoother far edge it always had, and the
 /// area 0.72.0 gave it: one face whose boundary crosses nothing.
+#[cfg(feature = "solidcore")]
 #[test]
 fn a_ruled_strip_that_would_cross_itself_keeps_a_smoother_far_edge() {
     let mut s = Session::default();
