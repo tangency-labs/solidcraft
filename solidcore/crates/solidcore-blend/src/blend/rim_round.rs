@@ -291,6 +291,32 @@ impl RimRound {
         on_plane == on_wall || on_plane.min(on_wall) > sharpest * on_plane.max(on_wall)
     }
 
+    /// The share of a boss's room ([`RimRound::has_room`]) a chamfer is made in. Next under all of
+    /// it the chamfer's line on the wall turns ever tighter and takes ever longer to follow, from
+    /// about 4 seconds at 0.98 to over a minute at 0.998, for a chamfer that is then refused.
+    const ROOM: f64 = 0.98;
+
+    /// Whether the wall has room for the distances `on_plane` along the plane and `on_wall` along
+    /// it all round the rim. The point the chamfer is measured from, square to the plane above one
+    /// of its lines and to the wall above the other, lies `(p - w cos t) / sin t` from the wall for
+    /// the distances p and w and the angle t between the faces. In a boss it may not come to the
+    /// axis. That is deepest where t is widest, a right angle and the plane's slope. Round a hole
+    /// it lies outside the wall, which bounds nothing.
+    #[must_use]
+    pub fn has_room(&self, [on_plane, on_wall]: [f64; 2]) -> bool {
+        let up = self.axis.dot(self.normal);
+        let sharpest = det::sqrt((1.0 - up * up).max(0.0));
+        self.hole || on_plane + on_wall * sharpest < Self::ROOM * self.radius * up
+    }
+
+    /// The equal distance a boss's room ends at ([`RimRound::has_room`]); `None` for a hole's rim.
+    #[must_use]
+    pub fn widest_equal(&self) -> Option<f64> {
+        let up = self.axis.dot(self.normal);
+        let sharpest = det::sqrt((1.0 - up * up).max(0.0));
+        (!self.hole).then(|| Self::ROOM * self.radius * up / (1.0 + sharpest))
+    }
+
     /// The ring to chamfer the whole rim on by `on_plane` along the plane and `on_wall` along the
     /// wall: the material beside the rim, with room for the chamfer and as much again, so the
     /// ring's own ends are clear of it. `None` where the seam's direction is the plane's normal.

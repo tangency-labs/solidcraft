@@ -5019,6 +5019,29 @@ mod tests {
         assert_eq!(chamfer_estimate(&block, &[Vec3::new(0.5, 0.0, 1.0)]), None);
     }
 
+    /// #38749: a post of radius 2.06 whose top slants 45 degrees, a flat top cutting the slant's rim
+    /// short, the rim chamfered 0.882. The chamfer measures from `2.06 / tan(67.5 deg)` = 0.85328 at
+    /// most, and 0.98 of that is made: 0.836 of the sizes asked for by thousandths. The search finds
+    /// it in two chamfers, where it took 20, most of them next to the bound and minutes in all.
+    #[test]
+    fn the_largest_chamfer_round_a_slanted_post_s_rim_is_found_in_a_few_chamfers() {
+        let (at, slant) = (Vec3::new(4.7944, 25.591, 0.0), 22.117 - 6.29);
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(44.064, 44.642, 22.117)).unwrap();
+        let block = super::chamfer(&block, &[Vec3::new(0.0, 22.321, 22.117)], 6.29).unwrap();
+        let post = crate::cylinder(at - Vec3::Z * 39.0, Vec3::Z, 2.06, 120.0).unwrap();
+        let body = crate::boolean(&block, &post, crate::BoolOp::Intersect).unwrap().unwrap();
+        let (x, y) = (2.876477, 24.83922);
+        let rim = [Vec3::new(x, y, slant + x)];
+        let bound = 2.06 * (2.0_f64.sqrt() - 1.0);
+        let estimate = chamfer_estimate(&body, &rim).expect("a slanted rim on a post");
+        assert!((estimate - 0.98 * bound).abs() < 1e-6, "{estimate}");
+        let search = chamfer_max_why(&body, &rim, 0.882, None).unwrap();
+        let (size, made) = search.found.unwrap();
+        assert!((size - 0.836).abs() < 1e-9, "{size}");
+        assert_eq!(search.tried, 2);
+        crate::validation::check_kept(&made).unwrap();
+    }
+
     /// A refusal names its estimate as the largest size that fits, and only then.
     #[test]
     fn a_refusal_names_its_estimate() {

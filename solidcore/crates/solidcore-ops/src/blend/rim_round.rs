@@ -95,11 +95,33 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
     Ok(marked.then_some(taken))
 }
 
+/// The largest equal distance [`chamfer_round_the_rim`] tries on `body`'s edges `edges` (through
+/// `order`): `None` where the rim is a hole's, or there is no plan.
+///
+/// # Errors
+/// The kernel's errors from the copy and the plan.
+pub(super) fn widest_equal(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+) -> Result<Option<f64>> {
+    let (snapshot, order, _) = body.copy_counted_with_order(order)?;
+    with_body("rim_round", &snapshot, |k, b| {
+        let picked: Option<Vec<_>> = edges.iter().map(|&i| order.edges.get(i).copied()).collect();
+        let Some(picked) = picked.filter(|p| p.iter().all(|e| b.edge_list().contains(e))) else {
+            return Ok(Ok(None));
+        };
+        let rim = plan(k, b, &picked)?;
+        Ok(Ok::<_, Error>(rim.and_then(|rim| rim.widest_equal())))
+    })?
+}
+
 /// The chamfer of `body`'s edges `edges` (through `order`, or the body's own edge order) of
 /// `sizes`, as what the chamfer of the whole rim they lie on takes off ([`plan`]). The faces made
 /// are returned by index in `body`'s native face list. `None`, `body` untouched, where that is
 /// not the chamfer asked for: there is no plan; the rim is too sharp somewhere to hold both
-/// distances ([`RimRound::held_all_round`]); the ring's chamfer takes two separate pieces off
+/// distances ([`RimRound::held_all_round`]), or the boss too thin for them
+/// ([`RimRound::has_room`]); the ring's chamfer takes two separate pieces off
 /// the part, or none; the part has material standing past an end of the rim, which the chamfer
 /// would run in under ([`RimRound::turned_over`]); the part comes apart, or a hollow in it opens.
 ///
@@ -161,7 +183,7 @@ pub(super) fn chamfer_round_the_rim(
             }
             Sizes::Sides { .. } => return Ok(Ok(None)),
         };
-        if !rim.held_all_round(on) {
+        if !rim.held_all_round(on) || !rim.has_room(on) {
             return Ok(Ok(None));
         }
         let expect = blend_expect(k, b, contract)?.judged_by(judge);
