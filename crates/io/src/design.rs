@@ -6700,6 +6700,116 @@ mod tests {
         }
     }
 
+    /// Whatever a newer build's point cloud holds (numbers, names, segments, triangles, none or all
+    /// of them), nothing this build reads is named, each field it doesn't know is named where it is,
+    /// and saving puts each back there once, also after an edit that empties the cloud's `complex`.
+    /// Numbers of one name on the points and on the triangles stay apart, as the PLY reader makes
+    /// them of a file with a `quality` on both.
+    #[test]
+    fn a_newer_builds_point_cloud_of_any_shape_saves_back_whole() {
+        use solidcraft_doc::point_cloud::{Column, Complex, Filter, Floats, Keep, Names, On};
+        let newer = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1);
+        let record_of = |file: &[u8]| -> Value {
+            let saved: Value = serde_json::from_slice(&parts(file)["document.json"]).unwrap();
+            assert_eq!(saved["point_clouds"].as_array().unwrap().len(), 1);
+            saved["point_clouds"][0].clone()
+        };
+        let said = |doc: &Document| {
+            let mut said = doc.newer_file.as_ref().unwrap().not_understood.clone();
+            said.sort();
+            said
+        };
+        let Complex { segments, triangles, .. } = triangle_scan(7, 1.0).complex;
+        let quality = |on: On, count: usize| Column { name: "quality".into(), on, integer: false, values: Floats(vec![2.0; count].into()) };
+        let names = vec![Names { property: "role".into(), values: vec![(0, "wall".into())] }];
+        let on_all = vec![quality(On::Point, 3), quality(On::Segment, 1), quality(On::Triangle, 1), quality(On::Triangle, 1)];
+        for (shape, complex, columns) in [
+            ("nothing", Complex::default(), vec![]),
+            ("segments", Complex { segments: segments.clone(), ..Default::default() }, vec![]),
+            ("triangles", Complex { triangles: triangles.clone(), ..Default::default() }, vec![]),
+            ("numbers", Complex { columns: vec![quality(On::Point, 3)], ..Default::default() }, vec!["point"]),
+            ("names", Complex { names: names.clone(), ..Default::default() }, vec![]),
+            ("all", Complex { segments, triangles, columns: on_all, names }, vec!["point", "segment", "triangle", "triangle, 2"]),
+        ] {
+            let mut doc = Document::new("Scan");
+            let mut cloud = triangle_scan(7, 1.0);
+            cloud.complex = complex;
+            cloud.filters = vec![Filter { property: "x".into(), keep: Keep::Range { range: [0.0, 5.0] } }];
+            doc.point_clouds.push(cloud);
+            let mut entries = parts(&write_design_container(&doc).unwrap());
+            let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+            metadata["format"] = json!(newer);
+            entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+            // Nothing unknown: nothing is named, and it saves back as it was.
+            let opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.point_clouds, doc.point_clouds, "{shape}");
+            assert!(said(&opened).is_empty(), "{shape}: {:?}", said(&opened));
+            assert_eq!(record_of(&write_design_container(&opened).unwrap()), metadata["point_clouds"][0], "{shape}");
+
+            // A field this build doesn't know at every level.
+            let record = &mut metadata["point_clouds"][0];
+            record["license"] = json!("free");
+            record["filters"][0]["invert"] = json!(true);
+            record["complex"]["curvature"] = json!([0.5, 0.25]);
+            let mut named = vec!["license".to_string(), "filters[0].invert".into(), "complex.curvature".into()];
+            for (i, on) in columns.iter().enumerate() {
+                record["complex"]["columns"][i]["unit"] = json!(format!("unit {i}"));
+                named.push(format!("complex.columns[quality ({on})].unit"));
+            }
+            if record["complex"].get("names").is_some() {
+                record["complex"]["names"][0]["language"] = json!("en");
+                named.push("complex.names[0].language".into());
+            }
+            let mut named: Vec<String> = named.iter().map(|path| format!("field `point_clouds[Scan].{path}`")).collect();
+            named.sort();
+            let mut record = record.clone();
+            entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+            let mut opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.point_clouds, doc.point_clouds, "{shape}");
+            assert_eq!(said(&opened), named, "{shape}");
+            opened.point_clouds[0].visible = false;
+            record["visible"] = json!(false);
+            assert!(solidcraft_doc::newer_file::not_kept(&opened).is_empty(), "{shape}");
+            let resaved = write_design_container(&opened).unwrap();
+            assert_eq!(record_of(&resaved), record, "{shape}");
+            // Again from the saved file.
+            let mut twice = crate::read_design(&resaved).unwrap();
+            assert_eq!(twice.point_clouds, opened.point_clouds, "{shape}");
+            assert_eq!(said(&twice), named, "{shape}");
+            assert_eq!(record_of(&write_design_container(&twice).unwrap()), record, "{shape}");
+
+            // Read again from a file that has only points: the cloud's own unknown fields stay.
+            twice.point_clouds[0].complex = Complex::default();
+            assert!(solidcraft_doc::newer_file::not_kept(&twice).is_empty(), "{shape}");
+            let emptied = write_design_container(&twice).unwrap();
+            assert_eq!(record_of(&emptied)["complex"]["curvature"], record["complex"]["curvature"], "{shape}");
+            assert_eq!(crate::read_design(&emptied).unwrap().point_clouds, twice.point_clouds, "{shape}");
+        }
+    }
+
+    /// The numbers' names go back as they were, brackets and all, on a cloud this build reads and
+    /// on one it leaves out.
+    #[test]
+    fn a_newer_builds_point_cloud_numbers_keep_names_with_brackets() {
+        let mut doc = Document::new("Scans");
+        for id in [7, 8] {
+            let mut cloud = triangle_scan(id, 1.0);
+            cloud.complex.columns[0].name = "speed (mm/s)".into();
+            doc.point_clouds.push(cloud);
+        }
+        let mut entries = parts(&write_design_container(&doc).unwrap());
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        metadata["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        metadata["point_clouds"][1]["units"] = json!("a later unit");
+        entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let opened = crate::read_design(&package(&entries)).unwrap();
+        assert_eq!(opened.point_clouds, doc.point_clouds[..1]);
+        let again: Value = serde_json::from_slice(&parts(&write_design_container(&opened).unwrap())["document.json"]).unwrap();
+        assert_eq!(again["point_clouds"], metadata["point_clouds"]);
+    }
+
     /// A cloud of a newer build's design that this build can't read is left out by itself (#39386),
     /// whether its record or one of its parts doesn't read. The others open, each with its own
     /// points, and saving keeps the one left out even after another cloud was added, though all of

@@ -92,7 +92,7 @@ pub(crate) fn read(
     let mut upgraded = read_as;
     // Compared with what was read, the file's own shape after the same upgrade.
     format::upgrade(&mut upgraded, version, applied_names)?;
-    let known = serde_json::to_value(&doc).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    let mut known = serde_json::to_value(&doc).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
     // Repairs are understood edits, not fields to restore from the newer file.
     // Keep unknown fields on surviving curves while aligning only repair-owned data.
     if let (Some(raw_features), Some(known_features)) =
@@ -144,6 +144,8 @@ pub(crate) fn read(
         object.remove("plugin_data");
     }
     leave_read_parts(&mut upgraded);
+    open_complexes(&mut upgraded);
+    open_complexes(&mut known);
     file.compare(&upgraded, &known, FOREIGN_TAG, &CONTAINER_ONLY);
     if newer.format > newer.reads_up_to {
         // The file's own number and list: it still holds what that build wrote.
@@ -171,6 +173,51 @@ fn leave_read_parts(upgraded: &mut Value) {
     };
     leave("features", "records_blob", |feature| feature.get("type").and_then(Value::as_str) == Some("import"));
     leave("point_clouds", "complex_blob", |_| true);
+}
+
+/// Make each point cloud's `complex` in `design`, a design's JSON, one that fields can be kept in and
+/// put back into one by one; [`close_complexes`] undoes it. Returns how many clouds there are.
+/// - It is there even when empty, which a writer leaves out: a container's reader fills in the
+///   segments and triangles only after the comparison, and an edit can empty it.
+/// - Its columns are told apart by name, and a name may be on the points, the segments and the
+///   triangles at once, so each is named with what it is on (`quality (triangle)`), and by its
+///   number too when even that repeats.
+fn open_complexes(design: &mut Value) -> usize {
+    let mut count = 0;
+    for cloud in design.get_mut("point_clouds").and_then(Value::as_array_mut).into_iter().flatten() {
+        count += 1;
+        let Some(cloud) = cloud.as_object_mut() else { continue };
+        let complex = cloud.entry("complex").or_insert_with(|| json!({}));
+        let mut repeats: BTreeMap<String, usize> = BTreeMap::new();
+        for column in complex.get_mut("columns").and_then(Value::as_array_mut).into_iter().flatten() {
+            let Some(name) = column.get("name").and_then(Value::as_str) else { continue };
+            let on = column.get("on").and_then(Value::as_str).unwrap_or("point");
+            let first = format!("{name} ({on})");
+            let repeat = repeats.entry(first.clone()).or_insert(0);
+            *repeat += 1;
+            let told_apart = if *repeat == 1 { first } else { format!("{name} ({on}, {repeat})") };
+            column["name"] = told_apart.into();
+        }
+    }
+    count
+}
+
+/// Undo [`open_complexes`] on the first `count` point clouds of `design`: those after them were put
+/// back as the file has them.
+fn close_complexes(design: &mut Value, count: usize) {
+    for cloud in design.get_mut("point_clouds").and_then(Value::as_array_mut).into_iter().flatten().take(count) {
+        let Some(cloud) = cloud.as_object_mut() else { continue };
+        let columns = cloud.get_mut("complex").and_then(|complex| complex.get_mut("columns")).and_then(Value::as_array_mut);
+        for column in columns.into_iter().flatten() {
+            let name = column.get("name").and_then(Value::as_str).and_then(|name| name.rsplit_once(" (")).map(|(name, _)| name.to_owned());
+            if let Some(name) = name {
+                column["name"] = name.into();
+            }
+        }
+        if cloud.get("complex").and_then(Value::as_object).is_some_and(Map::is_empty) {
+            cloud.remove("complex");
+        }
+    }
 }
 
 /// Why a design a newer build saved can't be read at all, with the hint to update.
@@ -316,7 +363,10 @@ pub fn restore(doc: &Document, value: &mut Value) -> Vec<String> {
             unwrapped(feature);
         }
     }
-    file.restore_into(value)
+    let clouds = open_complexes(value);
+    let lost = file.restore_into(value);
+    close_complexes(value, clouds);
+    lost
 }
 
 /// What of the file a newer build saved the next save can't keep, because the design was changed
