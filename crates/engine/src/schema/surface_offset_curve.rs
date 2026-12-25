@@ -66,8 +66,9 @@ impl JsonSchema for OffsetFrom {
 pub struct OffsetCurveParams {
     /// A point [x, y, z] in mm on the face: it picks the face (the body's face nearest it). From a
     /// sketch curve it also picks the side: the offset goes toward the side of the curve that the
-    /// point is on, and a point on the curve itself is refused. From an edge the point does not pick
-    /// the side: the offset always goes into the face.
+    /// point is on, and a point on the curve itself is refused. The offset stays on that side when
+    /// the curve moves past the point later. From an edge the point does not pick the side: the
+    /// offset always goes into the face.
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     pub face: Option<Point3>,
     /// The face's body, by name. Default: the body nearest the `face` point. A name no body has is
@@ -86,6 +87,15 @@ pub struct OffsetCurveParams {
     /// straight; a circular one is a spline within the tolerance.
     #[serde(default)]
     pub tolerance: Option<f64>,
+    /// From a curve lying on the face: offset to the other side of it than the face point.
+    /// Default: false. Refused from an edge, whose offset always goes into the face.
+    #[serde(default)]
+    pub flip: Option<bool>,
+    /// The id of an offset curve's link in the active sketch: change that offset curve to these
+    /// values (one undo step; the link and its 3D curves keep their ids) instead of adding one.
+    /// With the same `face` point and the same sketch curve it also stays on the side it is on.
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 fn required(schema: &mut Schema) {

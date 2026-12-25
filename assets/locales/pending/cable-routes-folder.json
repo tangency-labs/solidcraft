@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.cable_routes": "Cable routes"
+  },
+  "ar": {
+    "ui.cable_routes": "مسارات الكابلات"
+  },
+  "de": {
+    "ui.cable_routes": "Kabelwege"
+  },
+  "he": {
+    "ui.cable_routes": "מסלולי כבלים"
+  },
+  "ja": {
+    "ui.cable_routes": "ケーブル経路"
+  },
+  "ko": {
+    "ui.cable_routes": "케이블 경로"
+  },
+  "vi": {
+    "ui.cable_routes": "Đường đi cáp"
+  },
+  "zh": {
+    "ui.cable_routes": "线缆路径"
+  }
+}

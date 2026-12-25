@@ -1,5 +1,5 @@
 //! Finding things in the browser by name (#1413): every placement of a component, and the
-//! bodies, sketches, construction planes, axes and points, joints, canvases, features and groups,
+//! bodies, sketches, construction planes, axes and points, joints, named joint origins, canvases, features and groups,
 //! as the browser lists them. The browser's search field and the `browser.find` command both use
 //! it, so they always agree.
 
@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use schemars::JsonSchema;
 use serde::Serialize;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Feature, FeatureKind};
 
 use crate::occurrences::OccurrencePlacement;
@@ -165,14 +166,16 @@ pub struct Found {
     /// The name it is listed under.
     pub name: String,
     /// The browser's key for it: a body's name in its component, a sketch's or construction
-    /// feature's id, a placement's occurrence id, a joint's id, or a canvas's id.
+    /// feature's id, a placement's occurrence id, a joint's id, `joint-origin:<name>` for a named
+    /// joint origin, or a canvas's id.
     pub key: String,
     /// The placement it is listed in, or a component's own placement (empty: the design itself).
     pub path: Vec<u64>,
     /// The browser groups it is listed inside, outermost first (omitted when in none).
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<u64>,
-    /// What `select.set` takes for it (none for a joint or a canvas).
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
+    /// What `select.set` takes for it (named joint origins have an item, joints and canvases do not).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub item: Option<Sel>,
@@ -180,7 +183,7 @@ pub struct Found {
 
 /// The groups `found` is listed inside, outermost first. `held` maps its component's grouped
 /// items, by folder and key, to the group each is in.
-fn holding_groups(s: &Session, held: &HashMap<(&str, &str), u64>, found: &Found) -> Vec<u64> {
+fn holding_groups(s: &Session, held: &HashMap<(&str, &str), ObjectId>, found: &Found) -> Vec<ObjectId> {
     let folder = match found.kind {
         Kind::Body => "bodies",
         Kind::Sketch => "sketches",
@@ -189,11 +192,12 @@ fn holding_groups(s: &Session, held: &HashMap<(&str, &str), u64>, found: &Found)
         _ => return Vec::new(),
     };
     let holder = if found.kind == Kind::Group {
-        found.key.parse().ok().and_then(|id| s.doc.browser_group(id)).and_then(|g| g.parent)
+        // A group's key is its id as text.
+        found.key.parse().ok().and_then(|id| s.doc.browser_group(ObjectId::numbered(id))).and_then(|g| g.parent)
     } else {
         held.get(&(folder, found.key.as_str())).copied()
     };
-    let mut ids: Vec<u64> =
+    let mut ids: Vec<ObjectId> =
         std::iter::successors(holder, |id| s.doc.browser_group(*id).and_then(|g| g.parent)).take(solidcraft_doc::MAX_GROUP_NESTING + 1).collect();
     ids.reverse();
     ids
@@ -243,6 +247,10 @@ pub(crate) fn find_within(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind]
     walk.folders(0, &[], None);
     for j in &s.doc.assembly.joints {
         walk.hit(Kind::Joint, &j.name, || (j.id.to_string(), None), &[]);
+    }
+    for origin in &s.doc.assembly.origins {
+        let name = &origin.name;
+        walk.hit(Kind::Joint, name, || (format!("joint-origin:{name}"), Some(Sel::JointOrigin { name: name.clone() })), &[]);
     }
     walk.placements(&[], 0);
     walk.out
@@ -323,8 +331,11 @@ impl Walk<'_> {
                 self.hit(Kind::Feature, &f.name, || (f.id.to_string(), Some(Sel::Feature { id: f.id })), path);
             }
         }
-        for g in
-            s.doc.browser_groups.iter().filter(|g| g.component == component && matches!(g.folder.as_str(), "bodies" | "sketches" | "construction"))
+        for g in s
+            .doc
+            .browser_groups
+            .iter()
+            .filter(|g| g.component == component && matches!(g.folder.as_str(), "bodies" | "sketches" | "construction" | "components"))
         {
             self.hit(Kind::Group, &g.name, || (g.id.to_string(), None), path);
         }
@@ -332,7 +343,7 @@ impl Walk<'_> {
             return;
         }
         // Which group holds each item, read once however many items are listed.
-        let mut held: HashMap<(&str, &str), u64> = HashMap::new();
+        let mut held: HashMap<(&str, &str), ObjectId> = HashMap::new();
         for g in s.doc.browser_groups.iter().filter(|g| g.component == component) {
             for key in g.item_keys() {
                 held.entry((g.folder.as_str(), key)).or_insert(g.id);

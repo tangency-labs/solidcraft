@@ -448,3 +448,187 @@ fn a_tab_slot_refuses_a_relief_that_does_not_add_up() {
     let e = s.execute("timeline.edit", &json!({"feature": "Joints", "set": {"bit_diameter": "3"}})).expect_err("diameter alone").to_string();
     assert!(e.contains("`bit_diameter` needs a relief style"), "{e}");
 }
+
+/// #24937: Base 80 x 40 x 4 and a 4 thick, 30 high Wall standing on it, flush with Base's edge
+/// at one end or both. Each stretch runs the Wall's length L: W = 3 x 4 = 12, end distance 12,
+/// U = L - 24, N = round((U + 36) / 48) = 2 for L = 80 and 70, so two 12 x 4 tabs 4 deep (192
+/// each) on the Wall and two 12.2 x 4.2 slots through the 4 thick Base (204.96 each).
+#[test]
+fn a_wall_flush_with_the_slot_plates_edge_gets_its_tabs() {
+    for (length, x) in [(80.0, 0.0), (70.0, 0.0), (70.0, 10.0)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 40, "height": 4, "body_name": "Base", "operation": "new"}));
+        run(&mut s, "solid.box", json!({"corner": [x, 18, 4], "length": length, "width": 4, "height": 30, "body_name": "Wall", "operation": "new"}));
+        let reply =
+            s.execute("solid.tab_slot", &json!({"tab_plates": ["Wall"], "slot_plates": ["Base"]})).unwrap_or_else(|e| panic!("{length} at {x}: {e}"));
+        assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{length} at {x}: {reply}");
+        let wall = length * 4.0 * 30.0 + 2.0 * 192.0;
+        assert!((volume(&s, "Wall") - wall).abs() < 1e-3, "{length} at {x}: {}", volume(&s, "Wall"));
+        assert!((volume(&s, "Base") - (12_800.0 - 2.0 * 204.96)).abs() < 1e-3, "{length} at {x}: {}", volume(&s, "Base"));
+    }
+}
+
+/// #24937 (cyppe's comment): an end panel as tall as the side it slots into, flush with the
+/// side's top and bottom. The stretch is the 40 high contact: W = 12, U = 16, N = 1, one tab
+/// 12 x 4 x 4 centred (192) and one 12.2 x 4.2 slot through the 4 thick side (204.96).
+#[test]
+fn a_tab_plate_as_tall_as_its_slot_plate_gets_its_tab() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 4, "height": 40, "body_name": "Side", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [40, 4, 0], "length": 4, "width": 50, "height": 40, "body_name": "End", "operation": "new"}));
+    let reply = s.execute("solid.tab_slot", &json!({"tab_plates": ["End"], "slot_plates": ["Side"]})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(1), Some(1)), "{reply}");
+    assert!((volume(&s, "End") - (8_000.0 + 192.0)).abs() < 1e-3, "{}", volume(&s, "End"));
+    assert!((volume(&s, "Side") - (16_000.0 - 204.96)).abs() < 1e-3, "{}", volume(&s, "Side"));
+}
+
+/// #25109: a tool caddy whose divider (with a rounded-over hand-hole) is tabbed into ends that
+/// already carry tip-chamfered tabs. The issue's script, step for step.
+#[test]
+fn a_divider_with_a_rounded_hole_tabs_into_chamfer_tabbed_ends() {
+    let mut s = crate::session();
+    for (name, corner, size) in [
+        ("Side A", [10, 10, 12], [280, 12, 120]),
+        ("Side B", [10, 178, 12], [280, 12, 120]),
+        ("End A", [25, 22, 12], [12, 156, 110]),
+        ("End B", [263, 22, 12], [12, 156, 110]),
+        ("Divider", [37, 94, 12], [226, 12, 180]),
+    ] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": name, "body_name": name, "corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "new_body"}),
+        );
+    }
+    run(
+        &mut s,
+        "solid.box",
+        json!({"name": "Hole middle", "corner": [111, 93, 140], "length": 78, "width": 14, "height": 32, "operation": "cut", "participants": ["Divider"]}),
+    );
+    for (name, x) in [("Hole end A", 111), ("Hole end B", 189)] {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"name": name, "radius": 16, "height": 14, "axis": "Y", "base": [x, 93, 156], "operation": "cut", "participants": ["Divider"]}),
+        );
+    }
+    run(&mut s, "solid.fillet", json!({"name": "Round-over", "body": "Divider", "edges": [[150, 94, 140], [150, 106, 140]], "radius": 3}));
+    run(
+        &mut s,
+        "solid.tab_slot",
+        json!({"name": "Ends into sides", "tab_plates": ["End A", "End B"], "slot_plates": ["Side A", "Side B"], "count": 2, "tab_width": 18, "end_distance": 12, "clearance": 0.1, "tip_chamfer": 1}),
+    );
+    let reply = run(
+        &mut s,
+        "solid.tab_slot",
+        json!({"name": "Divider into ends", "tab_plates": ["Divider"], "slot_plates": ["End A", "End B"], "count": 1, "tab_width": 24, "clearance": 0.1, "tip_chamfer": 1}),
+    );
+    assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{reply}");
+}
+
+/// #24937 (cyppe): two 12 mm walls overlapping at a corner, each ending inside the other's
+/// thickness (A along X, B along Y, sharing the 12 x 12 corner column). A slot would open the
+/// slot plate's edge either way, so Tab and Slot says so and points to Finger Joint, both ways.
+#[test]
+fn two_walls_overlapping_at_a_corner_point_to_finger_joint() {
+    for (t, sl) in [("B", "A"), ("A", "B")] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 200, "width": 12, "height": 100, "body_name": "A", "operation": "new"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 12, "width": 150, "height": 100, "body_name": "B", "operation": "new"}));
+        let n = s.doc.features.len();
+        let e = s.execute("solid.tab_slot", &json!({"tab_plates": [t], "slot_plates": [sl]})).expect_err(&format!("{t} → {sl}")).to_string();
+        assert!(e.contains("edge to edge at a corner") && e.contains("Finger Joint"), "{t} → {sl}: {e}");
+        assert!(!e.contains("face to face"), "{t} → {sl}: {e}");
+        assert_eq!(s.doc.features.len(), n, "{t} → {sl}: a refused tab and slot was added");
+    }
+}
+
+/// #33756: a 30 thick wall, 120 x 80 x 30 in a part of its own, turned upright about y and moved
+/// to stand on a 100 x 100 x 30 floor in another part, as the box 30 x 80 x 120 at (12, 10, 30)
+/// stands on it built in place. Its plates are judged where the assembly shows them, so it gets
+/// the same 2 tabs and both plates lose and gain what the plates built in place do; the plates
+/// used to be compared each in its own part's frame (the wall lying on the floor) and refused.
+#[test]
+fn a_wall_turned_and_moved_into_place_by_its_part_gets_the_tabs_it_gets_in_place() {
+    let params = json!({"tab_plates": ["Body2"], "slot_plates": ["Body1"], "tab_width": "20 mm", "end_distance": "10 mm"});
+    let mut built = crate::session();
+    run(&mut built, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 30, "operation": "new"}));
+    run(&mut built, "solid.box", json!({"corner": [12, 10, 30], "length": 30, "width": 80, "height": 120, "operation": "new"}));
+    let in_place = run(&mut built, "solid.tab_slot", params.clone());
+    assert_eq!(in_place["tabs"], 2, "{in_place}");
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 30, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 120, "width": 80, "height": 30, "operation": "new"}));
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Body1"]}));
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Body2"]}));
+    let wall = s.doc.occurrence_of(made["components"][0]["component"].as_u64().unwrap()).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": wall, "axis": [0, 1, 0], "angle": "-90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": wall, "space": "world", "translate": ["42 mm", "10 mm", "30 mm"]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let reply = run(&mut s, "solid.tab_slot", params);
+    assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{reply}");
+    for name in ["Body1", "Body2"] {
+        let (a, b) = (volume(&s, name), volume(&built, name));
+        assert!((a - b).abs() < 1e-3, "{name}: {a} moved, {b} in place");
+    }
+}
+
+/// #33756 review: a wall standing on a floor, each made a part where it stands, joined by Tab and
+/// Slot (2 tabs), and then the wall's part moved 300 mm aside (say, to lay the parts out for
+/// cutting) and its position captured. The plates are no longer where the joint was found, so
+/// the joint is found again in the parts' own frames, as 0.69.0 did: the feature keeps building
+/// and both plates keep their tabs and slots (0.69.0: 263397.6 and 324000 mm³).
+#[test]
+fn a_joint_keeps_its_tabs_when_its_wall_is_moved_aside_afterwards() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 30, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [12, 10, 30], "length": 30, "width": 80, "height": 120, "operation": "new"}));
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Body1"]}));
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Body2"]}));
+    let wall = s.doc.occurrence_of(made["components"][0]["component"].as_u64().unwrap()).unwrap().id;
+    let params = json!({"tab_plates": ["Body2"], "slot_plates": ["Body1"], "tab_width": "20 mm", "end_distance": "10 mm"});
+    let reply = run(&mut s, "solid.tab_slot", params);
+    assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{reply}");
+    let joined = [volume(&s, "Body1"), volume(&s, "Body2")];
+    assert!((joined[0] - 263_397.6).abs() < 0.1 && (joined[1] - 324_000.0).abs() < 0.1, "{joined:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": wall, "space": "world", "translate": ["300 mm", "0 mm", "0 mm"]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let errors: Vec<(&str, &str)> = s.model.results.iter().filter_map(|r| Some((r.name.as_str(), r.error.as_deref()?))).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    for (name, was) in ["Body1", "Body2"].into_iter().zip(joined) {
+        let now = volume(&s, name);
+        assert!((now - was).abs() <= 1e-9 * was, "{name}: {now} after the move, {was} before");
+    }
+}
+
+/// #33756, three plates: a base and two walls, each its own part, both joints made, then one wall
+/// moved aside. Where the assembly shows them only the other wall meets the base; in the parts'
+/// own frames both do, and both joints stay, as 0.69.0 keeps them.
+#[test]
+fn both_joints_stay_when_one_of_two_walls_is_moved_aside_afterwards() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 30, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [12, 10, 30], "length": 30, "width": 80, "height": 120, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [58, 10, 30], "length": 30, "width": 80, "height": 120, "operation": "new"}));
+    for body in ["Body1", "Body2"] {
+        run(&mut s, "component.from_bodies", json!({"bodies": [body]}));
+    }
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Body3"]}));
+    let wall = s.doc.occurrence_of(made["components"][0]["component"].as_u64().unwrap()).unwrap().id;
+    let params = json!({"tab_plates": ["Body2", "Body3"], "slot_plates": ["Body1"], "tab_width": "20 mm", "end_distance": "10 mm"});
+    run(&mut s, "solid.tab_slot", params);
+    let joined = [volume(&s, "Body1"), volume(&s, "Body2"), volume(&s, "Body3")];
+    // Both joints made: the base lost both walls' slots, each wall gained its tabs (from the
+    // plain 300 000 and 288 000 mm³); 0.69.0 makes the same volumes.
+    for (now, want) in joined.iter().zip([226_795.2, 324_000.0, 324_000.0]) {
+        assert!((now - want).abs() < 0.1, "{joined:?}");
+    }
+    run(&mut s, "occurrence.move", json!({"occurrence": wall, "space": "world", "translate": ["300 mm", "0 mm", "0 mm"]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let errors: Vec<(&str, &str)> = s.model.results.iter().filter_map(|r| Some((r.name.as_str(), r.error.as_deref()?))).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    for (name, was) in ["Body1", "Body2", "Body3"].into_iter().zip(joined) {
+        let now = volume(&s, name);
+        assert!((now - was).abs() <= 1e-9 * was, "{name}: {now} after the move, {was} before");
+    }
+}

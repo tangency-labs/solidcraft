@@ -151,7 +151,7 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
     result["timing"]["observed_s"] = json!(app.now);
     result
 }
-/// Inverse surface edits and matched edits only queue pointer input.
+/// Inverse surface edits, matched edits and edits of the cage itself only queue pointer input.
 pub(super) fn command(app: &mut SolveApp, mut parameters: serde_json::Value, axis: Option<Vec3>) -> bool {
     if app.forms_prototype.extrusion.gesture.as_ref().is_some_and(|gesture| !same_topology(&gesture.parameters, &parameters)) {
         stale(app);
@@ -159,6 +159,7 @@ pub(super) fn command(app: &mut SolveApp, mut parameters: serde_json::Value, axi
     }
     if parameters.get("surface").and_then(serde_json::Value::as_bool) != Some(true)
         && app.session.forms_prototype.as_ref().is_none_or(|f| f.matching.is_none())
+        && !cage::on(app)
     {
         return run(app, "form.prototype.extrude_drag", parameters);
     }
@@ -930,7 +931,7 @@ mod tests {
         *h.app = app;
         selection::sync(&mut h.app);
         h.app.home.open = false;
-        h.frames(3);
+        crate::forms_prototype::settle(&mut h);
         let source = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let document = h.app.session.doc.clone();
         let recovery = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();

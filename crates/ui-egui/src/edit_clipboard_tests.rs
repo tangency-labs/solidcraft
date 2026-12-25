@@ -2,6 +2,7 @@
 
 use cad_values::Vec2;
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
     Sel,
@@ -58,6 +59,38 @@ fn clipboard_frame(h: &mut Harness, ctx: &egui::Context, events: Vec<egui::Event
     })
     .textures_delta
     .clear();
+}
+
+/// Text highlighted in a menu or panel label is copied as text; the model is not copied (#32953).
+#[test]
+fn ctrl_c_with_label_text_highlighted_copies_the_text_not_the_sketch_selection() {
+    let (mut h, _) = rectangle();
+    let ctx = egui::Context::default();
+    let at = |x: f32| egui::pos2(x, 5.0);
+    let button = |x: f32, pressed: bool| egui::Event::PointerButton {
+        pos: at(x),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let frame = |ctx: &egui::Context, h: &mut Harness, events: Vec<egui::Event>| {
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            ui.add(egui::Label::new("Highlighted text").selectable(true));
+            let _ = super::handle(&mut h.app, ui.ctx());
+        });
+        output.textures_delta.clear();
+        output.platform_output.commands
+    };
+    frame(&ctx, &mut h, vec![]);
+    frame(&ctx, &mut h, vec![egui::Event::PointerMoved(at(1.0)), button(1.0, true)]);
+    frame(&ctx, &mut h, vec![egui::Event::PointerMoved(at(80.0))]);
+    frame(&ctx, &mut h, vec![button(80.0, false)]);
+    assert!(ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "the label text is highlighted");
+    let commands = frame(&ctx, &mut h, vec![egui::Event::Copy]);
+    assert!(h.app.session.sketch_clipboard.is_none(), "copying highlighted text must not copy the sketch selection");
+    let copied: Vec<&str> =
+        commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.as_str()) } else { None }).collect();
+    assert!(copied.iter().any(|text| !text.is_empty()), "egui copies the highlighted text: {commands:?}");
 }
 
 fn middle_button(pressed: bool) -> egui::Event {
@@ -138,6 +171,74 @@ fn keyboard_paste_still_works_with_and_without_middle_button() {
         clipboard_frame(&mut h, &ctx, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Paste("keyboard clipboard".into())]);
         assert_eq!(curves(&h).len(), before + 8, "keyboard paste events work after navigation ends");
     }
+}
+
+/// The macOS menu bar's Edit menu greys what would do nothing: the sketch's selection cuts and
+/// copies, Paste waits for a copy, nothing selected cuts nothing; a text field with the keyboard
+/// takes them for its own selection, and pastes clipboard text.
+#[test]
+fn the_edit_menu_offers_what_would_act() {
+    let (mut h, _) = rectangle();
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(menu.cut && menu.copy && !menu.paste && !menu.paste_text && menu.select_all, "{menu:?}");
+    assert!(super::copy(&mut h.app));
+    assert!(super::edit_menu(&h.app, &h.ctx).paste, "a copy pastes");
+    h.app.run("select.clear", json!({})).unwrap();
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(!menu.cut && !menu.copy && menu.paste, "{menu:?}");
+
+    let field = egui::Id::unique("edit menu field");
+    egui::text_edit::TextEditState::default().store(&h.ctx, field);
+    h.ctx.memory_mut(|m| m.request_focus(field));
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert_eq!(menu, super::EditMenu { cut: false, copy: false, paste: false, paste_text: true, select_all: true }, "no text selected");
+    let mut state = egui::text_edit::TextEditState::default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(3))));
+    state.store(&h.ctx, field);
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(menu.cut && menu.copy && menu.paste_text && !menu.paste, "{menu:?}");
+
+    // A button with the keyboard (reached with Tab) takes none of them.
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("edit menu button")));
+    assert_eq!(super::edit_menu(&h.app, &h.ctx), super::EditMenu::default());
+}
+
+/// An Edit menu item chosen with the mouse does what its key does, with no key press made up where
+/// there is another way: Cut, Copy and Paste are egui's requests for them, Undo and Select All run
+/// the design's own actions, and only a text field with the keyboard gets its Undo shortcut.
+#[test]
+fn an_edit_menu_item_does_what_its_key_does() {
+    use super::MenuEdit;
+    let (mut h, _) = rectangle();
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    for edit in [MenuEdit::Cut, MenuEdit::Copy, MenuEdit::Paste] {
+        super::menu_edit(&mut h.app, &ctx, &mut raw, edit);
+    }
+    let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+    out.textures_delta.clear();
+    use egui::ViewportCommand::{RequestCopy, RequestCut, RequestPaste};
+    let mut requests = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default();
+    requests.retain(|c| matches!(c, RequestCut | RequestCopy | RequestPaste));
+    assert_eq!(requests, vec![RequestCut, RequestCopy, RequestPaste]);
+
+    let done = h.app.session.undo.len();
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Undo);
+    assert_eq!(h.app.session.undo.len(), done - 1, "the design's undo runs");
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Redo);
+    assert_eq!(h.app.session.undo.len(), done, "and its redo");
+    h.app.run("select.clear", json!({})).unwrap();
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::SelectAll);
+    assert!(!h.app.session.selection.is_empty(), "Select All selects");
+    assert!(raw.events.is_empty(), "no key press is made up: {:?}", raw.events);
+
+    let field = egui::Id::unique("menu edit field");
+    egui::text_edit::TextEditState::default().store(&ctx, field);
+    ctx.memory_mut(|m| m.request_focus(field));
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Undo);
+    assert_eq!(h.app.session.undo.len(), done, "the design is not undone");
+    let undo_key = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Z, modifiers, .. } if modifiers.command && !modifiers.shift);
+    assert!(raw.events.len() == 2 && raw.events.iter().all(undo_key), "the text field's own Undo: {:?}", raw.events);
 }
 
 #[test]
@@ -302,7 +403,7 @@ fn copied_sketch_survives_source_close_and_pastes_from_a_sketch_group_menu() {
     crate::documents::close(&mut h.app, 0, true);
     assert!(super::can_paste(&h.app) && super::pasting_features(&h.app));
     assert!(!super::pasting_bodies(&h.app) && !super::pasting_components(&h.app));
-    let group = h.app.run("browser.group", json!({"folder":"sketches","name":"Copied"})).unwrap()["group"].as_u64().unwrap();
+    let group = ObjectId::from_json(&h.app.run("browser.group", json!({"folder":"sketches","name":"Copied"})).unwrap()["group"]).unwrap();
     let item = items(&h.app, &Target::Group { id: group, scope: "c0".into() }).into_iter().find(|i| i.id == "ui.paste").unwrap();
     assert!(item.enabled);
     run_item(&mut h.app, &item, egui::Pos2::ZERO);
@@ -953,14 +1054,14 @@ fn pasting_on_a_group_puts_the_copy_in_it() {
     app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
     app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
-    let bodies = app.run("browser.group", json!({"folder": "bodies", "name": "Kept"})).unwrap()["group"].as_u64().unwrap();
-    let sketches = app.run("browser.group", json!({"folder": "sketches", "name": "Drawn"})).unwrap()["group"].as_u64().unwrap();
-    let paste_on = |app: &mut crate::SolveApp, group: u64| {
+    let bodies = ObjectId::from_json(&app.run("browser.group", json!({"folder": "bodies", "name": "Kept"})).unwrap()["group"]).unwrap();
+    let sketches = ObjectId::from_json(&app.run("browser.group", json!({"folder": "sketches", "name": "Drawn"})).unwrap()["group"]).unwrap();
+    let paste_on = |app: &mut crate::SolveApp, group: ObjectId| {
         let item = items(app, &Target::Group { id: group, scope: "c0".into() }).into_iter().find(|i| i.id == "ui.paste").unwrap();
         assert!(item.enabled);
         run_item(app, &item, egui::Pos2::ZERO);
     };
-    let holds = |app: &crate::SolveApp, group: u64, key: &str| app.session.doc.browser_groups.iter().any(|g| g.id == group && g.has_item(key));
+    let holds = |app: &crate::SolveApp, group: ObjectId, key: &str| app.session.doc.browser_groups.iter().any(|g| g.id == group && g.has_item(key));
     select(&mut app, json!({"type": "body", "name": "Cube"}));
     assert!(super::copy(&mut app));
     paste_on(&mut app, bodies);
@@ -1297,6 +1398,8 @@ fn logic_passes_do_not_replay_shortcuts_or_dropped_files_between_painted_frames(
 #[test]
 fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
     let (mut h, _) = rectangle();
+    // Only with the double-Esc preference on (off by default) could two Escapes finish it.
+    h.app.preferences.escape_twice_finishes_sketch = true;
     crate::install_logic_input_guard(&h.ctx);
     assert!(super::copy(&mut h.app));
     h.app.run("select.clear", json!({})).unwrap();

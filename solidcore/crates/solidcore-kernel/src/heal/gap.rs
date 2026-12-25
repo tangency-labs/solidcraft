@@ -1933,6 +1933,9 @@ fn surface_point_partials(k: &Kernel, surface: &Surface, uv: Point2) -> Result<[
         only_upper_half: true,
         non_zero_tangents: true,
     };
+    if let Some(partials) = ignored(surface.plane_first_partials(k, uv))?.flatten() {
+        return Ok(partials);
+    }
     let d = ignored(surface.evaluate(k, uv, 1, 1, flags))?.unwrap_or_default();
     let get = |i: usize, j: usize| {
         d.get(i)

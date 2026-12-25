@@ -60,7 +60,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<SelectionListResult>)
-        .doc_only(),
+        .doc_only()
+        .params(
+            "no parameters → selections: [{name, items: [as select.set takes them], generated?}], the design's named selections in the order they were made. Read-only",
+        ),
 ];
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
@@ -91,7 +94,35 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
         held_by_a_file(it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
     }
     let items = items.into_iter().map(|it| completed(s, it, cmd)).collect::<Result<Vec<_>>>()?;
+    for (k, it) in items.iter().enumerate() {
+        selectable(s, it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
+    }
     Ok(with_references(s, items))
+}
+
+/// An item is kept only when `select.set` would take it now, so applying the selection later does
+/// not skip it for what was wrong when it was saved: a type that is no item, a body that is not
+/// there, a placement that is not there, a drawing object that is not in the drawing open. An
+/// item an earlier apply marked `gone` is kept as it is.
+fn selectable(s: &Session, item: &Value) -> std::result::Result<(), String> {
+    if item.get("gone").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let mut probe = item.clone();
+    if let Some(o) = probe.as_object_mut() {
+        o.remove("made_by");
+        o.remove("gone");
+    }
+    match super::edit::selection_item(s, probe).map_err(|e| e.to_string())? {
+        Sel::Occurrence { path } => s.occurrence_bodies(&path, true).map(|_| ()).map_err(|e| e.to_string()),
+        // Only an object of the drawing open is one `select.set` takes.
+        Sel::Drawing { drawing, object } if s.selectable_in_drawing(drawing, object) => Ok(()),
+        Sel::Drawing { .. } => Err("an object of a drawing that is not open, or one that drawing does not have".to_string()),
+        other => match other.body_name() {
+            Some(name) if s.world_state().map_err(|e| e.to_string())?.body(name).is_none() => Err(format!("no body `{name}`")),
+            _ => Ok(()),
+        },
+    }
 }
 
 /// How deep an item's values may nest: a selection item nests 3 deep, and a design file holds
@@ -197,12 +228,68 @@ fn found(state: &solidcraft_doc::ModelState, mut it: Value) -> Option<Value> {
     };
     let near: solidcraft_kernel::api::record::Vec3 = serde_json::from_value(it.get("point")?.clone()).ok()?;
     if kind == "face" {
-        let (index, point) = solidcraft_doc::naming::face_on_body(b, name, near)?;
+        // A point that picks this face again: once the face has moved off the saved point, its
+        // nearest point is on an edge, which the face beside it shares.
+        let (index, point) = solidcraft_doc::naming::face_pick_on_body(state, &body_name, name, near)?;
         Some(json!({"type": "face", "body": body_name, "index": index, "point": point}))
     } else {
         let point = solidcraft_doc::naming::find_edge(b, name, near).ok()?;
         Some(json!({"type": "edge", "body": body_name, "point": point}))
     }
+}
+
+/// Whether a saved item names a timeline feature (a feature, or a construction plane, point or
+/// axis picked with its feature id) that is no longer in the design.
+fn feature_is_gone(s: &Session, it: &Value) -> bool {
+    let id = match it.get("type").and_then(Value::as_str) {
+        Some("feature") => it.get("id"),
+        Some("plane" | "construction_point" | "axis") => it.get("feature"),
+        _ => None,
+    };
+    id.and_then(Value::as_u64).is_some_and(|id| s.doc.feature(id).is_none())
+}
+
+impl Session {
+    /// Selections that can name STEP faces. A mixed selection is never exported in part.
+    pub fn named_face_selections(&self) -> impl Iterator<Item = &solidcraft_doc::NamedSelection> {
+        self.doc
+            .named_selections
+            .iter()
+            .filter(|group| !group.items.is_empty() && group.items.iter().all(|item| item.get("type").and_then(Value::as_str) == Some("face")))
+    }
+}
+
+/// Resolve the same references as Apply, without changing the live selection. Read the
+/// current persistent name after resolution: a rebuild may have renumbered the faces.
+pub(super) fn step_face_names(s: &Session, bodies: &[String], names: &mut solidcraft_io::StepFaceNames) -> Result<()> {
+    let cmd = "file.export_step";
+    let state = s.world_state()?;
+    let mut any = false;
+    for group in s.named_face_selections() {
+        for item in &group.items {
+            let missing = || bad(cmd, format!("a face in named selection `{}` is missing or is not a solid face. Update the selection", group.name));
+            let body = item.get("body").and_then(Value::as_str).ok_or_else(missing)?;
+            if !bodies.is_empty() && !bodies.iter().any(|b| b == body) {
+                continue;
+            }
+            let placed = state.body(body).filter(|b| !b.body.is_mesh()).ok_or_else(missing)?;
+            let face = found(&state, item.clone()).ok_or_else(missing)?;
+            let index = face.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(missing)?;
+            let refs = solidcraft_doc::naming::face_names(placed);
+            let reference = refs.get(index).ok_or_else(missing)?;
+            let by_face = names.entry(body.to_owned()).or_default();
+            if let Some(other) = by_face.insert(reference.clone(), group.name.clone())
+                && other != group.name
+            {
+                return Err(bad(cmd, format!("face {reference} on {body} has two STEP names, `{other}` and `{}`. Choose one name", group.name)));
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return Err(bad(cmd, "no named selection of faces on the bodies to export"));
+    }
+    Ok(())
 }
 
 /// What the items are, in words: "3 components, 2 bodies, 1 face".
@@ -286,13 +373,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "named_selection.apply";
     let name = p.get("selection").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`selection` must be a name"))?;
     let items = s.doc.named_selections.get(index_of(s, name, cmd)?).map(|x| x.items.clone()).unwrap_or_default();
-    s.selection.clear();
+    s.clear_selection();
     // One item at a time, so an item that is gone (a deleted body or placement, a face an edit
     // removed) is skipped and the rest are still selected.
     let state = s.world_state()?;
     let mut skipped = 0;
     for it in items {
-        let picked = found(&state, it).map(|it| super::edit::select_set(s, &json!({"items": [it], "add": true})));
+        let picked = (if feature_is_gone(s, &it) { None } else { found(&state, it) })
+            .map(|it| super::edit::select_set(s, &json!({"items": [it], "add": true})));
         if !matches!(picked, Some(Ok(_))) {
             skipped += 1;
         }

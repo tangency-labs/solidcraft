@@ -48,7 +48,8 @@ use crate::sweep::{coord_ok, CURVE_MAX_POINTS};
 use crate::{Error, Result};
 
 pub use solidcore_record::curve_query::{
-    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, PlanePart, PlaneSection,
+    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget,
+    PlanePart, PlaneSection,
 };
 
 impl crate::session::Answer for solidcore::curve::hermite_curve::CubicStanding {}
@@ -455,6 +456,56 @@ pub fn circle(centre: [f64; 3], normal: [f64; 3], x_dir: [f64; 3], radius: f64) 
     on_unit(&made)
 }
 
+/// The most turns [`helix`] takes: the kernel's helix constructor's bound.
+pub const HELIX_MAX_TURNS: f64 = 124.0;
+
+/// The helix of `turns` turns rising `height` about `+z` from `(radius_start, 0, 0)`, its radius
+/// going linearly to `radius_end` (a conical helix where they differ), anticlockwise about `+z`
+/// when `right_handed` ([`solidcore::primitive::api_curves::create_helix`]: a cubic B-spline
+/// within a millionth of the helix's size of the exact helix, at least 1e-6), then carried by the
+/// row-vector map `matrix` ([`transform`]). Where it starts and ends, and the map, are the
+/// caller's (`cad_geom::helix::place_helix` places one on a round face).
+///
+/// # Errors
+/// [`Error::Argument`] for a number not finite or past the coordinate bound, a height or radius
+/// not above the kernel's least (1e-7), turns not above 1e-7 or past [`HELIX_MAX_TURNS`], and
+/// a map [`transform`] refuses; [`Error::Record`] for a curve the record cannot hold; the
+/// kernel's status otherwise.
+pub fn helix(
+    matrix: &[[f64; 4]; 4],
+    height: f64,
+    radius_start: f64,
+    radius_end: f64,
+    turns: f64,
+    right_handed: bool,
+) -> Result<Curve> {
+    if !coord_ok(&[height, radius_start, radius_end, turns]) || turns > HELIX_MAX_TURNS {
+        return Err(Error::Argument);
+    }
+    let tolerance = cad_geom::helix::helix_tolerance(height, radius_start, radius_end);
+    let params = solidcore::primitive::api_curves::HelixParams {
+        origin: Point3::new(0.0, 0.0, 0.0),
+        height,
+        radius_start,
+        radius_end,
+        num_turns: turns,
+        right_handed,
+        tolerance,
+    };
+    let made = run(
+        "curve::helix",
+        |_| match solidcore::primitive::api_curves::create_helix(&params) {
+            Ok(curve) => Ok(match curve.gw_nurb() {
+                Some(nurb) => record_of(nurb),
+                None => Err(Error::Argument),
+            }),
+            Err(SolidError::InvalidInput { .. }) => Ok(Err(Error::Argument)),
+            Err(e) => Err(e),
+        },
+    )??;
+    transform(&made, matrix)
+}
+
 /// The arc about `centre`, right-handed about `normal`, from `start` to the direction of `end`
 /// (the kernel's [`ArcDefinition::from_points`]: its radius `start`'s distance from the axis, its
 /// sweep the anticlockwise angle to `end`'s direction in `(0, 2 pi]`, a full turn where `end` is in
@@ -847,6 +898,27 @@ pub fn closest_point_over(
     {
         return Err(Error::Argument);
     }
+    // A non-circular ellipse: cad-geom's certified method (Eberly's root where the range holds
+    // its foot, else a certified branch-and-bound over the range), global where the kernel's
+    // drop solves locally on each piece of its curve cache.
+    let non_circular = matches!(curve, Curve::Ellipse { radii, .. } if radii[0] != radii[1]);
+    if let Some(e) = geom_ellipse(curve).filter(|_| non_circular) {
+        use cad_geom::ellipse_distance::{closest_over, Cancelled, Target};
+        return match closest_over(
+            &e,
+            range,
+            &Target::Point(p.into()),
+            &crate::cancel::is_cancelled,
+        ) {
+            Ok(Some(c)) => Ok(Some(CurvePoint {
+                parameter: c.parameter,
+                point: c.on_ellipse.into(),
+                distance: c.distance,
+            })),
+            Ok(None) => Ok(None),
+            Err(Cancelled) => Err(Error::Cancelled),
+        };
+    }
     let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
     run("curve::closest_point", |k| {
         let made = match from_parameters(k, &record, range) {
@@ -877,6 +949,98 @@ pub fn closest_point_over(
             distance: dropped.distance,
         })))
     })?
+}
+
+/// An ellipse or circle record as cad-geom's ellipse, `origin + radii[0] cos t x + radii[1] sin t
+/// y`: the same parameter. `None` for another curve or one the record's checks refuse.
+fn geom_ellipse(curve: &Curve) -> Option<cad_geom::ellipse_distance::Ellipse> {
+    if check_curve(curve, &mut Budget::input()).is_err() {
+        return None;
+    }
+    let (frame, a, b) = match curve {
+        Curve::Ellipse { frame, radii } => (frame, radii[0], radii[1]),
+        Curve::Circle { frame, radius } => (frame, *radius, *radius),
+        _ => return None,
+    };
+    Some(cad_geom::ellipse_distance::Ellipse::from_frame(
+        frame.origin.into(),
+        frame.x_axis.into(),
+        frame.y_axis.into(),
+        a,
+        b,
+    ))
+}
+
+/// The closest points of `ellipse` (an ellipse or circle record) over `range` of its parameter
+/// (an edge interval, at most one turn) and `target`, with whether they are proved closest
+/// ([`EllipseClosest::certified`], [`EllipseClosest::gap`]): cad-geom's certified method
+/// (`cad_geom::ellipse_distance`). Eberly's root for a point and a closed form for a plane where
+/// the range holds where they come nearest; else a certified Lipschitz branch-and-bound over the
+/// range, the target's nearest point to each point of the ellipse a closed form (a segment, a
+/// circle or arc) or Eberly's (another ellipse). The search asks `cancelled`, and the token over
+/// this thread's ops calls ([`crate::cancel`]), every
+/// [`CANCEL_POLL`](cad_geom::ellipse_distance::CANCEL_POLL) splits.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid ellipse or circle record, a range that is
+/// not an edge interval of it, or a target that is not finite or has no direction where it needs
+/// one (an arc's `angle` outside `(0, 2π]`, its `start` along its normal); [`Error::Cancelled`]
+/// once either says to stop.
+pub fn ellipse_closest(
+    ellipse: &Curve,
+    range: [f64; 2],
+    target: &EllipseTarget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<EllipseClosest> {
+    use cad_geom::ellipse_distance::{closest_over, Cancelled, Target};
+    use cad_geom::UnitVec3;
+    let e = geom_ellipse(ellipse).ok_or(Error::Argument)?;
+    if check_interval(&range, Natural::Periodic).is_err() {
+        return Err(Error::Argument);
+    }
+    let finite = |v: &[f64; 3]| coord_ok(v);
+    let unit = |v: [f64; 3]| UnitVec3::from_unit(v.into()).ok_or(Error::Argument);
+    let target = match target {
+        EllipseTarget::Point { point } if finite(point) => Target::Point((*point).into()),
+        EllipseTarget::Segment { start, end } if finite(start) && finite(end) => {
+            Target::Segment((*start).into(), (*end).into())
+        }
+        EllipseTarget::Arc {
+            center,
+            normal,
+            start,
+            radius,
+            angle,
+        } if finite(center) && finite(start) => Target::arc(
+            (*center).into(),
+            unit(*normal)?,
+            (*start).into(),
+            *radius,
+            *angle,
+        )
+        .ok_or(Error::Argument)?,
+        EllipseTarget::Plane { point, normal } if finite(point) => Target::Plane {
+            point: (*point).into(),
+            normal: unit(*normal)?,
+        },
+        EllipseTarget::Ellipse { curve } => {
+            Target::Ellipse(geom_ellipse(curve).ok_or(Error::Argument)?)
+        }
+        _ => return Err(Error::Argument),
+    };
+    let stop = || cancelled() || crate::cancel::is_cancelled();
+    match closest_over(&e, range, &target, &stop) {
+        Ok(Some(c)) => Ok(EllipseClosest {
+            parameter: c.parameter,
+            on_ellipse: c.on_ellipse.into(),
+            on_target: c.on_target.into(),
+            distance: c.distance,
+            certified: c.certified,
+            gap: c.gap,
+        }),
+        Ok(None) => Err(Error::Argument),
+        Err(Cancelled) => Err(Error::Cancelled),
+    }
 }
 
 /// Point and unit tangent sampled along a free curve at a given arc length
@@ -926,6 +1090,33 @@ pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64> {
     })?
 }
 
+/// Exact length of the whole ellipse about `center` that lies in the plane of unit `normal`, its
+/// major axis running to `major_end` and its minor radius `minor_radius`: the frame is
+/// [`cad_geom::frame::ellipse_axes`]'s and the radii its major radius and `minor_radius`,
+/// measured as [`arc_length`] measures an ellipse record over a full turn.
+///
+/// # Errors
+/// [`Error::Argument`] for a `major_end` on `center` (no major direction), a `normal` with no
+/// length, or an ellipse [`arc_length`] refuses.
+pub fn ellipse_length_in_plane(
+    center: [f64; 3],
+    major_end: [f64; 3],
+    normal: [f64; 3],
+    minor_radius: f64,
+) -> Result<f64> {
+    let (x_axis, y_axis, major) =
+        cad_geom::frame::ellipse_axes(center, major_end, normal).ok_or(Error::Argument)?;
+    let ellipse = Curve::Ellipse {
+        frame: solidcore_record::brep::Frame {
+            origin: center,
+            x_axis,
+            y_axis,
+        },
+        radii: [major, minor_radius],
+    };
+    arc_length(&ellipse, Some([0.0, std::f64::consts::TAU]))
+}
+
 /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length from
 /// its start (or from its end when `from_end` is `true`), via
 /// [`solidcore::query::api_queries::curve_point_at_arc_length`].
@@ -967,6 +1158,31 @@ pub fn point_at_arc_length(
             past_end: s.past_end,
         }))
     })?
+}
+
+/// `curve`'s arc length over `interval` (or its natural range when `None`) and the point
+/// halfway along it, via [`solidcore::query::api_queries::curve_length_and_midpoint`]: what
+/// [`arc_length`], then [`point_at_arc_length`] at half that length give. `None` where either
+/// refuses, the length is not finite and positive, or the point is not finite.
+pub fn length_and_midpoint(curve: &Curve, interval: Option<[f64; 2]>) -> Option<(f64, [f64; 3])> {
+    let range = checked_interval(curve, interval).ok()?;
+    let record = solidcore_convert::curve(curve).ok()?;
+    let found =
+        run("curve::length_and_midpoint", |k| {
+            let made = match from_parameters(k, &record, range) {
+                Ok(made) => made,
+                Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+                Err(e) => return Err(e),
+            };
+            Ok(solidcore::query::api_queries::curve_length_and_midpoint(
+                k,
+                &made.curve,
+                &made.interval,
+            )
+            .map_err(crate::error::status))
+        });
+    let (length, mid) = found.ok()?.ok()??;
+    Some((length, [mid.x, mid.y, mid.z]))
 }
 
 /// Measure `curve`'s total arc length over `interval` (or its natural range when `None`) and
@@ -1349,6 +1565,81 @@ pub fn stretch_cvs(
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iges_closed_direction_ignores_knot_spacing() {
+        let points = vec![
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [-1., 0., 0.],
+            [0., -1., 0.],
+            [1., 0., 0.],
+        ];
+        let a = Curve::Spline {
+            knots: vec![0., 0., 0.7, 0.8, 0.9, 1., 1.],
+            points: points.clone(),
+        };
+        let b = Curve::Spline {
+            knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+            points: points.clone(),
+        };
+        assert!(closed_runs_forward(&a, [0., 1.], &b, [0., 1.]).unwrap());
+        let mut reversed = points;
+        reversed.reverse();
+        let c = Curve::Spline {
+            knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+            points: reversed,
+        };
+        assert!(!closed_runs_forward(&a, [0., 1.], &c, [0., 1.]).unwrap());
+    }
+
+    #[test]
+    fn iges_edge_samples_use_vertices_inside_longer_curves() {
+        let a = Curve::Line {
+            start: [-1., 0., 0.],
+            end: [11., 0., 0.],
+        };
+        let ends = [[0., 0., 0.], [10., 0., 0.]];
+        let samples = edge_vertex_samples(&a, [0., 1.], ends, 1e-6, &[0., 0.5, 1.]).unwrap();
+        // The bounded line is x=10t, hence its midpoint is x=5.
+        for (sample, want) in samples.iter().zip([ends[0], [5., 0., 0.], ends[1]]) {
+            for (got, expected) in sample.point.iter().zip(want) {
+                assert!((got - expected).abs() < 1e-6);
+            }
+        }
+    }
+
+    /// An ellipse in the XY plane, found from its centre, the end of its major axis and the
+    /// plane's normal, is as long as the record ellipse with that frame; equal radii make a
+    /// circle, and a major end on the centre or a normal of no length are refused.
+    #[test]
+    fn an_ellipse_in_a_plane_is_as_long_as_its_record_ellipse() {
+        let (center, normal) = ([1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+        let len = ellipse_length_in_plane(center, [1.0, 9.0, 3.0], normal, 3.0).unwrap();
+        let record = Curve::Ellipse {
+            frame: solidcore_record::brep::Frame {
+                origin: center,
+                x_axis: [0.0, 1.0, 0.0],
+                y_axis: [-1.0, 0.0, 0.0],
+            },
+            radii: [7.0, 3.0],
+        };
+        let want = arc_length(&record, Some([0.0, std::f64::consts::TAU])).unwrap();
+        assert_eq!(len, want);
+        let circle = ellipse_length_in_plane(center, [6.0, 2.0, 3.0], normal, 5.0).unwrap();
+        assert!(
+            (circle - 10.0 * std::f64::consts::PI).abs() < 1e-9,
+            "{circle}"
+        );
+        assert_eq!(
+            ellipse_length_in_plane(center, center, normal, 3.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            ellipse_length_in_plane(center, [6.0, 2.0, 3.0], [0.0; 3], 3.0),
+            Err(Error::Argument)
+        );
+    }
 
     /// A line and an arc lying in Z = 0 lie in it over their whole record intervals (the
     /// arc's in radians). The same line tilted out of the plane crosses it once, at its
@@ -2408,6 +2699,96 @@ mod tests {
         assert!(dist(at(&c, 0.0), [8.0, 7.0, 0.5]) < 1e-12 * 20.0);
     }
 
+    /// A helix of radius 10 rising 20 mm in 2 turns, placed with its frame's x along world Y, its
+    /// y along world -X and its base at (1, 2, 5): it starts at (1, 12, 5), ends above it at
+    /// (1, 12, 25), keeps 10 from the axis through (1, 2) and turns first toward the frame's y
+    /// (world -X) when right-handed, toward its -y when left-handed.
+    #[test]
+    fn a_placed_helix_starts_on_its_frame_and_winds_on_its_cylinder() {
+        let matrix = [
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 2.0, 5.0, 1.0],
+        ];
+        for right_handed in [true, false] {
+            let c = helix(&matrix, 20.0, 10.0, 10.0, 2.0, right_handed).unwrap();
+            let Curve::Spline { knots, .. } = &c else {
+                panic!("a spline: {c:?}")
+            };
+            let (t0, t1) = (knots[0], knots[knots.len() - 1]);
+            assert!(
+                dist(at(&c, t0), [1.0, 12.0, 5.0]) < 1e-6,
+                "{:?}",
+                at(&c, t0)
+            );
+            assert!(
+                dist(at(&c, t1), [1.0, 12.0, 25.0]) < 1e-6,
+                "{:?}",
+                at(&c, t1)
+            );
+            // Within the tolerance `helix` asks for: max(20, 10) * 1e-6.
+            let tol = 20.0 * 1e-6;
+            for i in 0..=200 {
+                let p = at(&c, t0 + (t1 - t0) * f64::from(i) / 200.0);
+                let r = ((p[0] - 1.0).powi(2) + (p[1] - 2.0).powi(2)).sqrt();
+                assert!((r - 10.0).abs() < tol, "{i}: radius {r}");
+                assert!(p[2] > 5.0 - tol && p[2] < 25.0 + tol, "{i}: {p:?}");
+            }
+            let early = at(&c, t0 + (t1 - t0) * 0.02);
+            assert_eq!(early[0] < 1.0, right_handed, "{early:?}");
+        }
+    }
+
+    /// A conical helix keeps its radius linear in its height.
+    #[test]
+    fn a_conical_helix_widens_with_its_height() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let c = helix(&identity, 10.0, 5.0, 15.0, 3.0, true).unwrap();
+        let Curve::Spline { knots, .. } = &c else {
+            panic!("a spline: {c:?}")
+        };
+        let (t0, t1) = (knots[0], knots[knots.len() - 1]);
+        for i in 0..=100 {
+            let p = at(&c, t0 + (t1 - t0) * f64::from(i) / 100.0);
+            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            assert!((r - (5.0 + p[2])).abs() < 1e-4, "{i}: radius {r} at {p:?}");
+        }
+    }
+
+    #[test]
+    fn a_helix_with_bad_numbers_is_refused() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (h, r0, r1, t) in [
+            (0.0, 1.0, 1.0, 1.0),
+            (1.0, 0.0, 1.0, 1.0),
+            (1.0, 1.0, -1.0, 1.0),
+            (1.0, 1.0, 1.0, 0.0),
+            (1.0, 1.0, 1.0, 500.0),
+            (f64::NAN, 1.0, 1.0, 1.0),
+            (1.0, 1.0, 1.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                helix(&identity, h, r0, r1, t, true),
+                Err(Error::Argument),
+                "{h} {r0} {r1} {t}"
+            );
+        }
+        let mut flat = identity;
+        flat[2] = [0.0; 4];
+        assert_eq!(helix(&flat, 1.0, 1.0, 1.0, 1.0, true), Err(Error::Argument));
+    }
+
     #[test]
     fn a_circle_with_a_bad_radius_or_frame_is_refused() {
         let (o, z, x) = ([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
@@ -2657,6 +3038,48 @@ mod tests {
             extend_curve(&line, CurveEndAt::End, 1.0, CurveExtension::Linear),
             Err(Error::Argument)
         );
+    }
+
+    /// `length_and_midpoint` is `arc_length`, then `point_at_arc_length` at half that length, to
+    /// the bit, and `None` where either refuses or the length is not positive.
+    #[test]
+    fn length_and_midpoint_is_the_two_queries_in_turn() {
+        let arc = Curve::Circle {
+            frame: solidcore_record::brep::Frame {
+                origin: [5.0, 0.0, 2.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 10.0,
+        };
+        let line = Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [40.0, 3.0, 1.0],
+        };
+        let bits =
+            |found: Option<(f64, [f64; 3])>| found.map(|(l, m)| (l.to_bits(), m.map(f64::to_bits)));
+        for (curve, interval) in [
+            (&arc, Some([0.3, std::f64::consts::PI])),
+            (&arc, None),
+            (&line, Some([0.0, 1.0])),
+        ] {
+            let length = arc_length(curve, interval);
+            assert!(length.is_ok(), "{length:?}");
+            let expected = length.ok().and_then(|l| {
+                Some((
+                    l,
+                    point_at_arc_length(curve, interval, false, l * 0.5)
+                        .ok()?
+                        .point,
+                ))
+            });
+            let found = length_and_midpoint(curve, interval);
+            assert!(found.is_some());
+            assert_eq!(bits(found), bits(expected));
+        }
+        assert_eq!(arc_length(&arc, Some([1.0, 0.5])), Err(Error::Argument));
+        assert_eq!(length_and_midpoint(&arc, Some([1.0, 0.5])), None);
+        assert_eq!(length_and_midpoint(&line, Some([0.5, 0.5])), None);
     }
 }
 
@@ -2991,7 +3414,8 @@ pub fn offset_on_surface_over(
             tolerance,
         ) {
             Ok(o) => o,
-            Err(e) => return Ok(Err(crate::error::status(e))),
+            // an overrun reads as the kernel's refusal it always was
+            Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),
         };
         if offset.worst > tolerance {
             return Ok(Err(Error::OffsetPastTolerance {
@@ -3012,4 +3436,322 @@ pub fn offset_on_surface_over(
             Err(Invalid(why)) => Err(Error::Record(why.to_owned())),
         })
     })?
+}
+
+/// The ends of [`offset_on_surface_over`]'s offset over `range`, each the end of its own geodesic,
+/// settled to a tenth of `tolerance`, with no curve fitted between them: whether the geodesics
+/// there stay on the surface, however short the range is. (The offset of a very short range has
+/// its stations nearer each other than they are settled, and can read as folding over itself.)
+///
+/// # Errors
+/// As [`offset_on_surface_over`]'s for one station.
+pub fn offset_ends_on_surface_over(
+    curve: &Curve,
+    range: [f64; 2],
+    sheet: &solidcore_record::brep::Brep,
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+) -> Result<[[f64; 3]; 2]> {
+    use solidcore::curve::geodesic_offset::{geodesic_end, Side};
+    let positive = |x: f64| x.is_finite() && x > 0.0;
+    if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) {
+        return Err(Error::Argument);
+    }
+    if matches!(curve, Curve::SurfaceIntersection { .. })
+        || check_curve(curve, &mut Budget::input()).is_err()
+        || check_interval(&range, curve.natural()).is_err()
+    {
+        return Err(Error::Argument);
+    }
+    let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+    let side = match side {
+        OffsetSide::Left => Side::Left,
+        OffsetSide::Right => Side::Right,
+    };
+    let (body, _) = crate::Body::from_record(sheet, true)?;
+    crate::session::read_body("curve::offset_ends_on_surface", &body, |k, b| {
+        let [f] = b.face_list() else {
+            return Ok(Err(Error::Argument));
+        };
+        let face = b.face(*f)?;
+        let Some(surface) = face.surface.as_ref() else {
+            return Ok(Err(Error::Argument));
+        };
+        let made = match from_parameters(k, &record, range) {
+            Ok(made) => made,
+            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+            Err(e) => return Err(e),
+        };
+        let mut ends = [[0.0; 3]; 2];
+        for (end, t) in ends
+            .iter_mut()
+            .zip([made.interval.min(), made.interval.max()])
+        {
+            match geodesic_end(
+                k,
+                surface,
+                &face.uv_domain,
+                &made.curve,
+                t,
+                distance,
+                side,
+                tolerance,
+            ) {
+                Ok((p, _)) => *end = [p.x, p.y, p.z],
+                Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),
+            }
+        }
+        Ok(Ok(ends))
+    })?
+}
+
+/// The arc of radius `radius` about `center` along the one-face `sheet`'s surface: every point
+/// the end of the geodesic of that length leaving the centre, its direction turning from `from`
+/// to `to` (each taken into the tangent plane there) the short way round (the kernel's
+/// [`solidcore::curve::geodesic_offset::geodesic_arc`], its stations doubled until its measured
+/// deviation is within `tolerance`), as a cubic spline on the angle turned from 0. On a plane the
+/// circle's arc. Refused when the measured deviation is still past `tolerance` at the kernel's
+/// most stations.
+///
+/// # Errors
+/// [`Error::Argument`] for a radius or a tolerance not finite and positive, a coordinate past the
+/// bound, or a sheet that is not one face with a surface; [`Error::OffsetPastTolerance`] for an
+/// arc whose measured deviation strays past `tolerance`; [`Error::Record`] for an arc the record
+/// cannot hold; the kernel's refusals otherwise (directions with no short way round, a geodesic
+/// leaving the surface, a centre off it, a singular surface); those of
+/// [`crate::Body::from_record`].
+pub fn geodesic_arc_on(
+    sheet: &solidcore_record::brep::Brep,
+    center: [f64; 3],
+    from: [f64; 3],
+    to: [f64; 3],
+    radius: f64,
+    tolerance: f64,
+) -> Result<SurfaceOffset> {
+    use solidcore::curve::geodesic_offset::geodesic_arc;
+    let positive = |x: f64| x.is_finite() && x > 0.0;
+    if !positive(radius)
+        || !positive(tolerance)
+        || !coord_ok(&[radius])
+        || !coord_ok(&center)
+        || !coord_ok(&from)
+        || !coord_ok(&to)
+    {
+        return Err(Error::Argument);
+    }
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let (body, _) = crate::Body::from_record(sheet, true)?;
+    crate::session::read_body("curve::geodesic_arc", &body, |k, b| {
+        let [f] = b.face_list() else {
+            return Ok(Err(Error::Argument));
+        };
+        let face = b.face(*f)?;
+        let Some(surface) = face.surface.as_ref() else {
+            return Ok(Err(Error::Argument));
+        };
+        let arc = match geodesic_arc(
+            k,
+            surface,
+            &face.uv_domain,
+            v(center),
+            v(from),
+            v(to),
+            radius,
+            tolerance,
+        ) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),
+        };
+        if arc.worst > tolerance {
+            return Ok(Err(Error::OffsetPastTolerance {
+                tolerance,
+                worst: arc.worst,
+            }));
+        }
+        let held = solidcore::curve::from_parameters::record_of(
+            k,
+            &arc.curve,
+            &arc.curve.natural_interval(),
+        )?;
+        Ok(match solidcore_convert::record_curve(held.curve) {
+            Ok(c) => Ok(SurfaceOffset {
+                curve: c,
+                deviation: arc.worst,
+            }),
+            Err(Invalid(why)) => Err(Error::Record(why.to_owned())),
+        })
+    })?
+}
+
+/// The geodesic that leaves `from` on the one-face `sheet` toward `toward` (the direction to it
+/// taken into the tangent plane at `from`), `length` long or up to the side of the surface it
+/// runs out at, as a cubic spline on its own arc length from 0 (the kernel's
+/// [`solidcore::curve::geodesic_offset::geodesic_from`]): the parameter of a point of it is how
+/// far that point lies from `from` along the sheet. Refused when the measured deviation is still
+/// past `tolerance` at the kernel's most stations.
+///
+/// # Errors
+/// As [`geodesic_arc_on`]'s, for a length and points.
+pub fn geodesic_toward(
+    sheet: &solidcore_record::brep::Brep,
+    from: [f64; 3],
+    toward: [f64; 3],
+    length: f64,
+    tolerance: f64,
+) -> Result<SurfaceOffset> {
+    use solidcore::curve::geodesic_offset::geodesic_from;
+    let positive = |x: f64| x.is_finite() && x > 0.0;
+    if !positive(length)
+        || !positive(tolerance)
+        || !coord_ok(&[length])
+        || !coord_ok(&from)
+        || !coord_ok(&toward)
+    {
+        return Err(Error::Argument);
+    }
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let (body, _) = crate::Body::from_record(sheet, true)?;
+    crate::session::read_body("curve::geodesic_toward", &body, |k, b| {
+        let [f] = b.face_list() else {
+            return Ok(Err(Error::Argument));
+        };
+        let face = b.face(*f)?;
+        let Some(surface) = face.surface.as_ref() else {
+            return Ok(Err(Error::Argument));
+        };
+        let line = match geodesic_from(
+            k,
+            surface,
+            &face.uv_domain,
+            v(from),
+            v(toward) - v(from),
+            length,
+            tolerance,
+        ) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),
+        };
+        if line.worst > tolerance {
+            return Ok(Err(Error::OffsetPastTolerance {
+                tolerance,
+                worst: line.worst,
+            }));
+        }
+        let held = solidcore::curve::from_parameters::record_of(
+            k,
+            &line.curve,
+            &line.curve.natural_interval(),
+        )?;
+        Ok(match solidcore_convert::record_curve(held.curve) {
+            Ok(c) => Ok(SurfaceOffset {
+                curve: c,
+                deviation: line.worst,
+            }),
+            Err(Invalid(why)) => Err(Error::Record(why.to_owned())),
+        })
+    })?
+}
+
+/// How a face's boundary turns where one edge meets the next, for rounding an inset of it about
+/// the corner: the normal it turns about, the directions square to each edge into the face (each
+/// edge's inset leaves its end along these), and the angle between them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CornerTurn {
+    /// The unit normal the face's loop turns about (the face lies to its left about it).
+    pub normal: [f64; 3],
+    /// Unit, square to the incoming edge into the face.
+    pub from: [f64; 3],
+    /// Unit, square to the outgoing edge into the face.
+    pub to: [f64; 3],
+    /// Unit, square to `from` and `normal`, the way `from` turns to `to`: at angle t of the turn
+    /// the direction is `cos t * from + sin t * toward`.
+    pub toward: [f64; 3],
+    /// The angle from `from` to `to`, turning right about `normal`, in (0, π].
+    pub sweep: f64,
+}
+
+/// The turn at a corner where the face turns in (re-entrant), or `None` where it turns out, runs
+/// straight on within `smooth` radians, or the inputs are degenerate. `incoming` and `outgoing`
+/// are the loop's unit directions into and out of `corner`; `inward` is any point off `corner`
+/// on the face's side of the incoming edge (the end of its inset there), which fixes the normal:
+/// the face lies to the left of its loop about it. Turning right about it the face turns in.
+#[must_use]
+pub fn reentrant_corner_turn(
+    corner: [f64; 3],
+    inward: [f64; 3],
+    incoming: [f64; 3],
+    outgoing: [f64; 3],
+    smooth: f64,
+) -> Option<CornerTurn> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let a = |p: Vec3| [p.x, p.y, p.z];
+    let t = solidcore::curve::geodesic_offset::reentrant_corner_turn(
+        v(corner),
+        v(inward),
+        v(incoming),
+        v(outgoing),
+        smooth,
+    )?;
+    Some(CornerTurn {
+        normal: a(t.normal),
+        from: a(t.from),
+        to: a(t.to),
+        toward: a(t.toward),
+        sweep: t.sweep,
+    })
+}
+
+/// Whether a path running along unit direction `a` and on along unit direction `b` runs
+/// straight on within `angle` radians.
+#[must_use]
+pub fn runs_straight_on(a: [f64; 3], b: [f64; 3], angle: f64) -> bool {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    solidcore::curve::geodesic_offset::runs_straight_on(v(a), v(b), angle)
+}
+
+/// Whether two closed curve runs with the same start traverse in the same direction.
+/// Equal arc-length stations avoid dependence on knot spacing.
+///
+/// # Errors
+/// As [`samples_at_fractions`].
+pub fn closed_runs_forward(a: &Curve, ar: [f64; 2], b: &Curve, br: [f64; 2]) -> Result<bool> {
+    let (_, ap) = samples_at_fractions(a, Some(ar), &[0.25, 0.75])?;
+    let (_, bp) = samples_at_fractions(b, Some(br), &[0.25])?;
+    let (Some(first), Some(last), Some(candidate)) = (ap.first(), ap.last(), bp.first()) else {
+        return Err(Error::Argument);
+    };
+    let first_distance = crate::measure::point_distance(first.point, candidate.point)?;
+    let last_distance = crate::measure::point_distance(last.point, candidate.point)?;
+    Ok(first_distance.value < last_distance.value)
+}
+
+/// Samples only the portion between an edge's vertices, in vertex order.
+/// Closed edges retain their supplied interval.
+///
+/// # Errors
+/// As [`closest_point_over`]; also when a vertex is off the curve.
+pub fn edge_vertex_samples(
+    curve: &Curve,
+    range: [f64; 2],
+    ends: [[f64; 3]; 2],
+    tolerance: f64,
+    fractions: &[f64],
+) -> Result<Vec<CurveSample>> {
+    let a = closest_point_over(curve, range, ends[0], tolerance)?.ok_or(Error::Argument)?;
+    let b = closest_point_over(curve, range, ends[1], tolerance)?.ok_or(Error::Argument)?;
+    if a.distance > tolerance || b.distance > tolerance {
+        return Err(Error::Argument);
+    }
+    let closed = ends[0] == ends[1];
+    let interval = if closed {
+        range
+    } else {
+        [a.parameter.min(b.parameter), a.parameter.max(b.parameter)]
+    };
+    let (_, mut samples) = samples_at_fractions(curve, Some(interval), fractions)?;
+    if !closed && a.parameter > b.parameter {
+        samples.reverse();
+    }
+    Ok(samples)
 }

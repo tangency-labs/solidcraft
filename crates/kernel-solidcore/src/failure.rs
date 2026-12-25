@@ -33,6 +33,13 @@ pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
     code.kind == solidcore_ops::FailureCode::CORNER_EDGES_NOT_COMPUTED
 }
 
+/// A round refused because it would remove a pin or fill a hole beside its edge
+/// ([`solidcore_ops::Error::BandFeatureLost`]), told by the refusal's name, never its words.
+#[must_use]
+pub fn round_loses_a_feature(code: &ErrorCode) -> bool {
+    code.kind == solidcore_ops::FailureCode::OPS && code.operation == "BandFeatureLost"
+}
+
 /// Forgets the last failed call on this thread: before the work whose failure [`code_in`] is
 /// asked about.
 pub fn clear() {
@@ -68,6 +75,15 @@ pub fn code_for(error: &crate::KernelError) -> Option<ErrorCode> {
 pub(crate) fn remember(error: crate::KernelError, code: Option<ErrorCode>) -> crate::KernelError {
     let _ = TRANSLATED.try_with(|entry| entry.replace(code.map(|code| (error.clone(), code))));
     error
+}
+
+/// `error` kept with `code` ([`code_for`] then gives `code` for `error`): a code read before the
+/// application reworded the error and before more kernel calls failed after it, so the reworded
+/// error keeps the code of the failure it tells of. With no code, no error keeps one by
+/// association (one error per thread keeps a code this way: the last one given).
+#[must_use]
+pub fn with_code(error: crate::KernelError, code: Option<ErrorCode>) -> crate::KernelError {
+    remember(error, code)
 }
 
 /// `error` with `words` said after its own: [`KernelError::failed_and`] for a refusal of the input or

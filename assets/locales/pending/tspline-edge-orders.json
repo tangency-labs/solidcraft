@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.surface.tspline.edge_order": "Set T-spline Edge Continuity",
+    "ui.tspline.edge_continuity": "Edge Continuity",
+    "ui.tspline.edge_tip": "This edge: {order}. Right-click to set its continuity."
+  },
+  "ja": {
+    "cmd.surface.tspline.edge_order": "Tスプラインのエッジ連続性を設定",
+    "ui.tspline.edge_continuity": "エッジの連続性",
+    "ui.tspline.edge_tip": "このエッジ: {order}。右クリックで連続性を設定します。"
+  },
+  "zh": {
+    "cmd.surface.tspline.edge_order": "设置 T 样条边连续性",
+    "ui.tspline.edge_continuity": "边连续性",
+    "ui.tspline.edge_tip": "此边：{order}。右键单击可设置其连续性。"
+  },
+  "de": {
+    "cmd.surface.tspline.edge_order": "T-Spline-Kantenstetigkeit festlegen",
+    "ui.tspline.edge_continuity": "Kantenstetigkeit",
+    "ui.tspline.edge_tip": "Diese Kante: {order}. Rechtsklick, um ihre Stetigkeit festzulegen."
+  },
+  "ko": {
+    "cmd.surface.tspline.edge_order": "T-스플라인 모서리 연속성 설정",
+    "ui.tspline.edge_continuity": "모서리 연속성",
+    "ui.tspline.edge_tip": "이 모서리: {order}. 마우스 오른쪽 버튼을 클릭해 연속성을 설정합니다."
+  },
+  "ar": {
+    "cmd.surface.tspline.edge_order": "تعيين استمرارية حافة T-spline",
+    "ui.tspline.edge_continuity": "استمرارية الحافة",
+    "ui.tspline.edge_tip": "هذه الحافة: {order}. انقر بزر الماوس الأيمن لتعيين استمراريتها."
+  },
+  "he": {
+    "cmd.surface.tspline.edge_order": "הגדרת רציפות קצה T-spline",
+    "ui.tspline.edge_continuity": "רציפות הקצה",
+    "ui.tspline.edge_tip": "קצה זה: {order}. לחצו לחיצה ימנית כדי להגדיר את הרציפות שלו."
+  },
+  "vi": {
+    "cmd.surface.tspline.edge_order": "Đặt độ liên tục cạnh T-spline",
+    "ui.tspline.edge_continuity": "Độ liên tục của cạnh",
+    "ui.tspline.edge_tip": "Cạnh này: {order}. Nhấp chuột phải để đặt độ liên tục của nó."
+  }
+}

@@ -3,7 +3,8 @@ Repeat a hole, a boss or a whole body around an axis: the bolt circle on a flang
 #### Before you start
 
 - Make one of the thing you want to repeat first, such as one hole on the bolt circle. On a round face there are no straight edges to locate a hole from, so sketch a point where the hole goes and use Hole with Placement set to Multiple.
-- Choose what to copy with Object Type. Bodies copies whole solid bodies. Features repeats a step from the History, such as a Hole or a cut Extrude, on the same body. Components places a whole component again, such as a part in an assembly.
+- Choose what to copy with Object Type. Bodies copies whole solid bodies. Features repeats a step from the History, such as a Hole or a cut Extrude, on the same body. Components places a whole component again, such as a part in an assembly. Faces repeats a pocket, hole or boss from its faces, when it is not a step of its own.
+- Copies of a feature that made a new body are named after that body: a feature that made `mount` gives `mount (2)`, `mount (3)`, and so on.
 - A sketch is neither. To repeat sketch curves, use the sketch's own Circular Pattern, or extrude the sketch first.
 - You need an axis to turn about: an origin axis, a sketch line, a straight or circular edge, or a cylinder face such as the bore of the part.
 
@@ -12,7 +13,7 @@ Repeat a hole, a boss or a whole body around an axis: the bolt circle on a flang
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
 | Type | Rectangular, Circular or Path. The same dialog makes all three patterns. | Circular for a bolt circle. |
-| Object Type | Bodies copies whole bodies. Features repeats History steps. Components places whole components again. If the bodies you pick make up a whole component, the dialog says so and offers a Pattern Components button that switches to Components for you. | Features for holes in one part. Bodies for separate parts, such as loose spokes. Components for parts in an assembly, such as a row of clamps on a fixture plate. |
+| Object Type | Bodies copies whole bodies. Features repeats History steps. Components places whole components again. Faces copies what the picked faces close in, a pocket, hole or boss: pick all its faces (where they don't close, the rest is taken too and you are told). Each copy is cut from or joined to the same body, keeps the picked shape, and can't be patterned or mirrored again. Instances to skip does not apply to Faces. If the bodies you pick make up a whole component, the dialog says so and offers a Pattern Components button that switches to Components for you. | Features for holes in one part. Bodies for separate parts, such as loose spokes. Components for parts in an assembly, such as a row of clamps on a fixture plate. |
 | Objects or Features | What to repeat. With Features, pick the step in the History. | The Hole feature for one bolt hole. |
 | Axis | The line the copies turn about. Clicking a round edge or a cylinder face uses its centre line. | The Z axis, or the face of the centre bore. |
 | Quantity | How many in total, counting the original. | 6 for a 6-hole bolt circle. |

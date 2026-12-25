@@ -42,6 +42,31 @@ pub(crate) fn path_tracer(app: &SolveApp) -> bool {
     !app.safe_graphics
 }
 
+/// How long the text cursor keeps blinking on the software renderer after the last input, in
+/// seconds ([`steady_cursor`]).
+pub(crate) const CURSOR_BLINK_SECONDS: f64 = 10.0;
+
+/// On the software renderer the text cursor blinks while there is input, and stays lit once
+/// nothing has come in for [`CURSOR_BLINK_SECONDS`] (#27502). A blinking cursor in a focused field
+/// asks for a frame every half second, and on WARP one frame of the window costs seconds of CPU on
+/// every core, so an idle window kept the machine busy for as long as it was left. On a GPU the
+/// cursor blinks as before. Checked each frame, as a lost device can move the session onto the
+/// software renderer, and a theme change sets the style afresh.
+pub(crate) fn steady_cursor(app: &SolveApp, ctx: &egui::Context) {
+    let id = egui::Id::unique("safe_graphics::last_input");
+    let (now, input) = ctx.input(|i| (i.time, !i.events.is_empty()));
+    let last = if input {
+        ctx.data_mut(|d| d.insert_temp(id, now));
+        now
+    } else {
+        ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now))
+    };
+    let blink = !app.graphics.software || now - last < CURSOR_BLINK_SECONDS;
+    if ctx.global_style().visuals.text_cursor.blink != blink {
+        ctx.global_style_mut(|style| style.visuals.text_cursor.blink = blink);
+    }
+}
+
 /// What the line over the view shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Line {
@@ -66,12 +91,18 @@ pub(crate) fn line(app: &SolveApp) -> Option<Line> {
 }
 
 /// The line's text and its one button (none when the host cannot restart).
-pub(crate) fn line_text(app: &SolveApp, line: Line) -> (&'static str, Option<&'static str>) {
+pub(crate) fn line_keys(app: &SolveApp, line: Line) -> (&'static str, Option<&'static str>) {
     match line {
-        Line::ProbeFailed => (tr!("graphics.probe_failed"), app.services.graphics_restart.is_some().then(|| tr!("graphics.probe_try_again"))),
-        Line::Started => (tr!("graphics.safe_mode_started"), Some(tr!("graphics.safe_mode_try_full"))),
-        Line::FullNext => (tr!("graphics.safe_mode_full_next"), app.services.graphics_restart.is_some().then(|| tr!("graphics.safe_mode_restart"))),
+        Line::ProbeFailed => ("graphics.probe_failed", app.services.graphics_restart.is_some().then_some("graphics.probe_try_again")),
+        Line::Started => ("graphics.safe_mode_started", Some("graphics.safe_mode_try_full")),
+        Line::FullNext => ("graphics.safe_mode_full_next", app.services.graphics_restart.is_some().then_some("graphics.safe_mode_restart")),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn line_text(app: &SolveApp, line: Line) -> (&'static str, Option<&'static str>) {
+    let (text, button) = line_keys(app, line);
+    (solidcraft_ui_text::tr_by_id(text), button.map(solidcraft_ui_text::tr_by_id))
 }
 
 /// The line's button was clicked.
@@ -135,4 +166,41 @@ fn edit(app: &SolveApp, change: impl FnOnce(&mut serde_json::Map<String, serde_j
     change(&mut record);
     object.insert(KEY.into(), serde_json::Value::Object(record));
     solidcraft_engine::io::safe_write::write_atomic(path, graphics.to_string().as_bytes(), false).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    /// An idle window with a text field in focus (#27502): the open command search, left alone.
+    /// On a GPU its cursor blinks, a frame every half second, for as long as it is left. On the
+    /// software renderer, where a frame of the window cost seconds of CPU on every core, it blinks
+    /// for `CURSOR_BLINK_SECONDS` after the last input, then stays lit and the window rests; a key
+    /// starts the blinking again.
+    #[test]
+    fn an_idle_text_field_stops_blinking_on_the_software_renderer() {
+        let mut drawn = Vec::new();
+        for software in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.graphics.software = software;
+            h.call("ui.palette", json!({}));
+            h.frames(2);
+            assert!(h.app.ui.palette_open, "the search is open");
+            let blinking = h.frames_at_rest(super::CURSOR_BLINK_SECONDS - 2.0, 0.0);
+            h.frames_at_rest(5.0, 0.0);
+            let rest = h.frames_at_rest(10.0, 0.0);
+            assert_eq!(h.ctx.global_style().visuals.text_cursor.blink, !software);
+            h.step(&json!({"text": "a"})).unwrap();
+            assert!(h.ctx.global_style().visuals.text_cursor.blink, "a key starts the blinking again");
+            let again = h.frames_at_rest(5.0, 0.0);
+            drawn.push((blinking, rest, again));
+        }
+        assert_eq!(drawn.len(), 2);
+        let ((gpu_blink, gpu_rest, _), (sw_blink, sw_rest, sw_again)) = (drawn[0], drawn[1]);
+        assert!(gpu_blink >= 14 && gpu_rest >= 18, "the cursor blinks on a GPU: {drawn:?}");
+        assert!(sw_blink >= 14, "it blinks on the software renderer while there is input: {drawn:?}");
+        assert!(sw_rest <= 4, "then the window rests: {drawn:?} frames");
+        assert!(sw_again >= 8, "a key starts it again: {drawn:?}");
+    }
 }

@@ -29,7 +29,7 @@ use solidcore::eval as k;
 use solidcore::topology::brep::p3::brep_copy;
 use solidcore::topology::{EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel};
-use solidcore_convert::brep::{to_kernel, to_record, Unsupported};
+use solidcore_convert::brep::{to_kernel_with_bare_uses, to_record, Unsupported};
 use solidcore_convert::{record_curve, record_curve2, record_surface};
 use solidcore_record::brep::{self as r, Curve2, Loop, OrientedEdge, OrientedFace, Shell};
 
@@ -48,17 +48,20 @@ pub(crate) struct Rounded {
     pub made: Vec<u32>,
     /// What each face of `made` is, its definition's inputs.
     pub made_as: Vec<Made>,
+    /// The uses (each `(face, loop, position)`, sorted) whose pcurves the kernel makes.
+    pub bare: Vec<(u32, u32, u32)>,
 }
 
 /// What a face the rounds made is.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Made {
-    /// A round of `radius` on the input faces `supports` (side 0's, side 1's), its axis
-    /// through `centre`.
+    /// A round of `radius` on the input faces `supports` (side 0's, side 1's), its spine
+    /// through `centre`: a line, or with `arc` a circle about the supports' common axis.
     Round {
         supports: [u32; 2],
         radius: f64,
         centre: x::V3,
+        arc: bool,
     },
     /// A corner's patch on the ball of `radius` about `centre`.
     Corner { centre: x::V3, radius: f64 },
@@ -166,7 +169,7 @@ pub(crate) fn round(k: &Kernel, rec: &r::Brep, picked: &[u32], radii: &[f64]) ->
     }
     let input = read(rec)?;
     let (mut rounds, round_of) = picked_rounds(&input, picked, radii)?;
-    let (endings, ending_at) = endings(&input, &mut rounds, &round_of)?;
+    let (endings, ending_at) = endings(&input, &mut rounds, &round_of, false)?;
     if !clear(&input, &rounds, &endings, &ending_at) {
         return None;
     }
@@ -244,7 +247,9 @@ pub(crate) fn full_round_shorts(
     }
     let input = read(rec)?;
     let (mut rounds, round_of) = picked_rounds(&input, picked, radii)?;
-    let (endings, ending_at) = endings(&input, &mut rounds, &round_of)?;
+    // only the corners at the shorts' ends are read: the turns are the fillet sessions', so
+    // a vertex [`round`] does not build (two rounds and a sharp edge, #30470) is theirs too
+    let (endings, ending_at) = endings(&input, &mut rounds, &round_of, true)?;
     // a ridge's round is not a picked edge's: not the plate's full round
     if rounds.len() != picked.len() {
         return None;
@@ -394,10 +399,12 @@ fn read(rec: &r::Brep) -> Option<Input<'_>> {
 
 /// How the rounds end at each of their vertices, and each vertex's ending (the first of a
 /// ridge's). A ridge ([`apex`]) adds its own round to `rounds`.
+/// With `skip`, a vertex whose ending is not read here has none, instead of `None` for all.
 fn endings(
     input: &Input<'_>,
     rounds: &mut Vec<Picked>,
     round_of: &[Option<usize>],
+    skip: bool,
 ) -> Option<(Vec<Ending>, Vec<Option<usize>>)> {
     let mut endings: Vec<Ending> = Vec::new();
     let mut ending_at: Vec<Option<usize>> = vec![None; input.rec.vertices.len()];
@@ -418,10 +425,17 @@ fn endings(
                 .filter_map(|e| round_of.get(*e as usize).copied().flatten())
                 .collect();
             let made = match (here.len(), rounded.as_slice()) {
-                (3, [only]) if *only == ri - 1 => vec![open_end(input, &rd, here, v, ri - 1)?],
-                (3, [a, b, c]) => vec![corner(input, rounds, [*a, *b, *c], v)?],
-                (n, all) if n > 3 && all.len() == n => apex(input, rounds, all, v)?,
-                _ => return None,
+                (3, [only]) if *only == ri - 1 => {
+                    open_end(input, &rd, here, v, ri - 1).map(|e| vec![e])
+                }
+                (3, [a, b, c]) => corner(input, rounds, [*a, *b, *c], v).map(|e| vec![e]),
+                (n, all) if n > 3 && all.len() == n => apex(input, rounds, all, v),
+                _ => None,
+            };
+            let made = match made {
+                Some(made) => made,
+                None if skip => continue,
+                None => return None,
             };
             *ending_at.get_mut(v as usize)? = Some(endings.len());
             endings.extend(made.into_iter().map(|end| Ending { vertex: v, end }));
@@ -1154,6 +1168,7 @@ fn build(
             supports: [rd.uses[0].face, rd.uses[1].face],
             radius: rd.round.radius(),
             centre: ends.get(ri)?[0].centre,
+            arc: false,
         });
     }
     // each corner's patch: the ball's triangle between its three contacts, bounded by the three
@@ -1306,6 +1321,7 @@ fn build(
         made,
         made_as,
         record: part.brep,
+        bare: Vec::new(),
     })
 }
 
@@ -1520,11 +1536,28 @@ pub(super) fn round_on(
     let Some(rounded) = round(k, &rec, &at, radii) else {
         return Ok(None);
     };
-    let (mut out, made_order) = match to_kernel(k, &rounded.record, true) {
-        Ok(x) => x,
-        Err(Unsupported::Kernel(e)) if e.is_cancelled() => return Err(e),
-        Err(_) => return Ok(None),
-    };
+    on_kernel(k, &copy, &order, &rounded)
+}
+
+/// `rounded` (built on the record of `copy`, whose entities `order` lists) as the kernel's
+/// body: every entity it keeps from the input carrying `copy`'s attributes, each round and
+/// corner its definition; and the faces the rounds made. `None` where the kernel does not take
+/// the record or a definition.
+///
+/// # Errors
+/// A cancellation, and the kernel's failures putting attributes on the result.
+fn on_kernel(
+    k: &mut Kernel,
+    copy: &Brep,
+    order: &solidcore_convert::brep::Order,
+    rounded: &Rounded,
+) -> solidcore::Result<Option<(Brep, Vec<FaceId>)>> {
+    let (mut out, made_order) =
+        match to_kernel_with_bare_uses(k, &rounded.record, true, &rounded.bare) {
+            Ok(x) => x,
+            Err(Unsupported::Kernel(e)) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
     let pairs = |sources: &[Option<u32>], from: &[EntityRef], to: &[EntityRef]| {
         sources
             .iter()
@@ -1575,6 +1608,7 @@ pub(super) fn round_on(
                 supports: [s0, s1],
                 radius,
                 centre,
+                arc,
             } => {
                 let (Some(a), Some(b)) = (result_face(s0), result_face(s1)) else {
                     return Ok(None);
@@ -1584,6 +1618,7 @@ pub(super) fn round_on(
                     supports: [a, b],
                     radius,
                     centre,
+                    arc,
                 });
             }
             Made::Corner { centre, radius } => kept_corners.push(KeptCorner {
@@ -1601,5 +1636,6 @@ pub(super) fn round_on(
     Ok(Some((out, made)))
 }
 
+pub(crate) mod chain;
 #[cfg(test)]
 mod tests;

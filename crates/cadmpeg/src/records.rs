@@ -4,6 +4,7 @@
 
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::report::decode::DecodeReport;
+use cadmpeg_ir::tessellation::Meshed;
 
 use crate::validation::Origin;
 use crate::{ExchangeError, Refused, assembly, decode};
@@ -14,7 +15,7 @@ pub(crate) type Read = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refus
 /// A model cadmpeg's codec `codec` decoded from `bytes` (the contents of file `name`), read into
 /// records written by the program `system` names, with what cadmpeg could not bring over: the
 /// body members FreeCAD shows only through its body hidden, the model validated, its bodies traced
-/// ([`traced_records`], with `colours` and `shown`), and the figures the file states for its parts
+/// ([`traced_records_with`], with `colours`, `shown` and `externals`), and the figures the file states for its parts
 /// checked against them ([`crate::validation::check`]). `limit` is the size limit the decode caps
 /// were scaled with.
 #[allow(clippy::too_many_arguments)]
@@ -28,17 +29,27 @@ pub(crate) fn records_of(
     system: &dyn Fn(&CadIr) -> String,
     colours: bool,
     shown: bool,
+    externals: Option<&crate::creo::Externals>,
 ) -> Result<Read, ExchangeError> {
-    decode::hide_body_members(&mut ir);
-    if !report.geometry_transferred() {
+    decode::hide_binders(&mut ir);
+    decode::fold_freecad_bodies(&mut ir);
+    // A Creo assembly holds no geometry of its own: its parts are in the files it places.
+    let placed_files = externals.is_some() && crate::creo::places_files(&ir);
+    if !report.geometry_transferred() && !placed_files {
         return Err(ExchangeError::NothingToImport(format!("{name}: no geometry could be read from this {codec} file")));
     }
-    let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
+    let mut warnings: Vec<String> = report
+        .losses
+        .iter()
+        .map(|l| (l.code.to_string(), l))
+        .filter(|(code, _)| externals.is_none() || code != crate::creo::NOT_OPENED)
+        .map(|(code, l)| format!("{code}: {}", l.message))
+        .collect();
     decode::validated(name, codec, &mut ir, bytes, limit, &mut warnings).map_err(ExchangeError::Unreadable)?;
 
-    let product = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+    let product = crate::creo::stem(name).unwrap_or_else(|| name.to_string());
     let system = system(&ir);
-    let (mut records, origins, mut refused) = traced_records(&ir, &product, &system, colours, shown);
+    let (mut records, origins, mut refused) = traced_records_with(&ir, &product, &system, colours, shown, externals);
     if records.bodies.is_empty() {
         let why = records.warnings.first().map(|w| format!(" ({w})")).unwrap_or_default();
         return Err(ExchangeError::NothingToImport(format!("{name}: this {codec} file has no solids that can be imported{why}")));
@@ -61,6 +72,18 @@ pub(crate) fn records_of(
     Ok((records, warnings, refused))
 }
 
+/// [`traced_records_with`], with no Creo assembly's files to read.
+#[cfg(test)]
+pub(crate) fn traced_records(
+    ir: &CadIr,
+    product: &str,
+    system: &str,
+    colours: bool,
+    shown: bool,
+) -> (solidcraft_kernel::ImportRecords, Vec<Origin>, Vec<Refused>) {
+    traced_records_with(ir, product, system, colours, shown, None)
+}
+
 /// `ir`'s bodies as an import kept as records, written by `system`: each body region assembled
 /// into a record by [`solidcore_cadir::read_bodies`], its pcurves without a closed form made as a STEP import's
 /// are ([`solidcraft_kernel::import_trims`]). Nothing passes through STEP text. CADIR's bodies
@@ -72,18 +95,20 @@ pub(crate) fn records_of(
 /// warnings, each naming its body; with `shown`, a body whose B-rep cannot be read comes in as the
 /// mesh the file shows it with, where it has one. Also returns where each record body came from
 /// ([`Origin`]), for checking the file's own figures ([`crate::validation::check`]), and the bodies
-/// whose B-rep was not read, with the reason.
-pub(crate) fn traced_records(
+/// whose B-rep was not read, with the reason. A Creo assembly's parts, files of their own, are
+/// read through `externals` and placed as it places them ([`crate::creo`]).
+pub(crate) fn traced_records_with(
     ir: &CadIr,
     product: &str,
     system: &str,
     colours: bool,
     shown: bool,
+    externals: Option<&crate::creo::Externals>,
 ) -> (solidcraft_kernel::ImportRecords, Vec<Origin>, Vec<Refused>) {
     use solidcraft_kernel::{ImportRecords, RecordBody, StepNode};
     let _span = solidcraft_profile::span("import", "cadir.records");
     let read = crate::cadir::read_bodies(ir, Some(solidcraft_kernel::import_trims()));
-    let by_id: std::collections::HashMap<&str, &cadmpeg_ir::topology::Body> = ir.model.bodies.iter().map(|b| (b.id.as_str(), b)).collect();
+    let by_id: std::collections::HashMap<&str, &cadmpeg_ir::topology::Body> = ir.geometry.bodies.iter().map(|b| (b.id.as_str(), b)).collect();
     let label = |id: &str| by_id.get(id).and_then(|b| b.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| id.to_string());
     let mut warnings = Vec::new();
     let mut unplaced = Vec::with_capacity(read.read.len());
@@ -92,8 +117,7 @@ pub(crate) fn traced_records(
     // With `shown`, a B-rep that cannot be read comes in as the mesh the file shows it with (an
     // OpenUSD `BrepArray`'s fallback mesh, a tessellation of its body), rather than not at all,
     // and rather than as an open surface of the faces that read: the mesh is all of the body.
-    let has_triangles =
-        |id: &str| ir.model.tessellations.iter().any(|t| t.body.as_ref().is_some_and(|b| b.as_str() == id) && !t.triangles().is_empty());
+    let has_triangles = |id: &str| ir.model.tessellations.iter().any(|t| t.of.body().is_some_and(|b| b.as_str() == id) && !t.triangles().is_empty());
     let mut opened: Vec<(String, String)> = Vec::new();
     let mut refused = Vec::new();
     for r in read.read {
@@ -148,28 +172,22 @@ pub(crate) fn traced_records(
     // Parts the file gives as triangles alone (AP242 tessellated parts): a mesh body each, placed
     // as any other part. A tessellation of a body that has a B-rep is how the file shows that
     // body, not a part of its own: it is read only in place of a B-rep that could not be.
+    let bodied: std::collections::HashSet<&str> = ir.geometry.regions.iter().map(|r| r.body.as_str()).collect();
     for t in &ir.model.tessellations {
-        // A tessellation the model ties to no body (cadmpeg reads a part given as triangles alone
-        // so) is a part of its own, where the file defines it, under the root of bodies no
-        // occurrence reaches; in an assembly that is not where the assembly puts it, which the
-        // warning says.
-        let (id, body) = match t.body.as_ref().map(|b| b.as_str()) {
-            Some(id) => match by_id.get(id) {
-                Some(body) if body.regions.is_empty() || fallen.contains(id) => (id, Some(*body)),
+        // A mesh that is itself a part's geometry (cadmpeg reads a part given as triangles alone
+        // so) is a part of its own, placed wherever its part is ([`assembly::placed`]); a mesh
+        // whose role the reader did not establish is one too, where the file defines it.
+        let (id, body, own_name) = match &t.of {
+            Meshed::Body { body: id, .. } => match by_id.get(id.as_str()) {
+                Some(body) if !bodied.contains(id.as_str()) || fallen.contains(id.as_str()) => (id.as_str(), Some(*body), None),
                 _ => continue,
             },
-            None => (t.id.as_str(), None),
+            Meshed::Definition { name, .. } => (t.id.as_str(), None, name.as_ref().map(|n| n.as_str().to_string())),
+            Meshed::Unresolved => (t.id.as_str(), None, None),
+            Meshed::Display { .. } | Meshed::Presentation { .. } => continue,
         };
-        let name = body
-            .and_then(|b| b.name.clone())
-            .or_else(|| t.source_object.as_ref().and_then(|s| s.name.clone()))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if body.is_none() && !ir.model.occurrences.is_empty() {
-            let named = if name.trim().is_empty() { format!("triangles {id}") } else { name.clone() };
-            warnings.push(format!("{named}: a part given as triangles comes in where the file defines it, not placed in the assembly: the file's reader does not say which part it is"));
-        }
+        let name = body.and_then(|b| b.name.clone()).or(own_name).unwrap_or_default().trim().to_string();
+        let shown_hidden = matches!(&t.of, Meshed::Definition { visible: Some(false), .. });
         let placement = match body.and_then(|b| b.transform) {
             None => None,
             Some(m) if m.is_proper_rigid() => Some(assembly::column_major(&m)),
@@ -178,7 +196,15 @@ pub(crate) fn traced_records(
                 continue;
             }
         };
-        let (color, paint) = looks.as_ref().map_or((None, None), |l| l.paint_of(ir, id, &[]));
+        let (mut color, mut paint) = looks.as_ref().map_or((None, None), |l| l.paint_of(ir, id, &[]));
+        // A mesh the file colours itself (an OpenUSD mesh's displayColor), with no material bound:
+        // that colour, where colours are taken.
+        if let (Some(_), None, Meshed::Definition { color: Some(c), .. }) = (&looks, color, &t.of) {
+            color = Some([c.r() as f32, c.g() as f32, c.b() as f32]);
+            paint = Some(solidcraft_kernel::Paint { opacity: c.a() as f32, faces: Vec::new(), name: None, layer: None });
+        }
+        // Its product on a hidden layer hides it, as it hides the product's bodies.
+        let owner_hidden = matches!(&t.of, Meshed::Definition { definition, .. } if layers.definitions.contains(definition.as_str()));
         let record = RecordBody {
             name,
             path: vec![product.to_string()],
@@ -186,7 +212,11 @@ pub(crate) fn traced_records(
             color,
             paint,
             // On a hidden layer: its body, or the tessellation itself (a layer names it by its id).
-            hidden: body.is_some_and(|b| b.visible == Some(false)) || layers.bodies.contains(id) || layers.bodies.contains(t.id.as_str()),
+            hidden: body.is_some_and(|b| b.visible == Some(false))
+                || shown_hidden
+                || owner_hidden
+                || layers.bodies.contains(id)
+                || layers.bodies.contains(t.id.as_str()),
             placement,
             brep: None,
             face_origin: Vec::new(),
@@ -216,7 +246,7 @@ pub(crate) fn traced_records(
         }];
         (bodies, tree, origins)
     } else {
-        assembly::placed(ir, product, unplaced, &layers, &mut warnings)
+        assembly::placed(ir, product, unplaced, &layers, externals, &mut warnings)
     };
     (ImportRecords::new(bodies, tree, warnings, system.to_string()), origins, refused)
 }
@@ -247,7 +277,7 @@ pub(crate) fn meshes_for_refused(
         if r.copy_of.is_some() || r.brep.is_none() {
             continue;
         }
-        let Some(t) = ir.model.tessellations.iter().find(|t| t.body.as_ref().is_some_and(|b| b.as_str() == origin.body)) else { continue };
+        let Some(t) = ir.model.tessellations.iter().find(|t| t.of.body().is_some_and(|b| b.as_str() == origin.body)) else { continue };
         let triangles = t.triangles();
         if triangles.is_empty() {
             continue;
@@ -259,7 +289,7 @@ pub(crate) fn meshes_for_refused(
         r.sheet = false;
         r.paint = r.paint.take().map(|p| solidcraft_kernel::Paint { faces: Vec::new(), ..p });
         records.warnings.push(format!("{why}; it came in as the mesh the file shows it with"));
-        let body = ir.model.bodies.iter().find(|b| b.id.as_str() == origin.body).and_then(|b| b.name.clone()).filter(|n| !n.trim().is_empty());
+        let body = ir.geometry.bodies.iter().find(|b| b.id.as_str() == origin.body).and_then(|b| b.name.clone()).filter(|n| !n.trim().is_empty());
         refused_bodies.push(Refused { body: body.unwrap_or_else(|| origin.body.clone()), reason: why, as_mesh: true });
         changed = true;
     }
@@ -284,13 +314,14 @@ impl HiddenLayers {
         use cadmpeg_ir::presentation::PresentationItem;
         let mut out = HiddenLayers::default();
         for layer in ir.model.presentation_layers.iter().filter(|l| l.visible == Some(false)) {
-            for item in &layer.items {
+            // A layer's item in one placed instance is not taken: it hides that placement alone.
+            for item in layer.items.iter().filter(|i| i.path.is_none()).map(|i| &i.entity) {
                 match item {
                     PresentationItem::Body { body } => {
                         out.bodies.insert(body.as_str().to_string());
                     }
                     PresentationItem::Tessellation { tessellation } => {
-                        out.bodies.insert(tessellation.clone());
+                        out.bodies.insert(tessellation.as_str().to_string());
                     }
                     PresentationItem::Occurrence { occurrence } => {
                         out.occurrences.insert(occurrence.as_str().to_string());
@@ -324,11 +355,12 @@ impl<'a> Looks<'a> {
         // A look bound to a body's triangles (an OpenUSD mesh's material) is the body's, unless
         // the body has one of its own; triangles of no body are a part of their own, by their id.
         let shown: std::collections::HashMap<&str, &str> =
-            ir.model.tessellations.iter().map(|t| (t.id.as_str(), t.body.as_ref().map_or(t.id.as_str(), |b| b.as_str()))).collect();
+            ir.model.tessellations.iter().map(|t| (t.id.as_str(), t.of.body().map_or(t.id.as_str(), |b| b.as_str()))).collect();
         let mut by_triangles = Vec::new();
-        for b in &ir.model.appearance_bindings {
+        // A binding to one placed instance is not taken: its look is that placement's alone.
+        for b in ir.model.appearance_bindings.iter().filter(|b| b.target.path.is_none()) {
             let Some(look) = by_id.get(b.appearance.as_str()).copied().filter(|a| a.base_color.is_some()) else { continue };
-            match &b.target {
+            match &b.target.entity {
                 AppearanceTarget::Body(id) => {
                     bodies.insert(id.as_str(), look);
                 }
@@ -353,8 +385,8 @@ impl<'a> Looks<'a> {
     /// `face_origin`, indices into the model's faces, with a colour of its own), as a STEP import
     /// paints a solid: `None` for both where the file colours neither the body nor its faces.
     fn paint_of(&self, ir: &CadIr, body: &str, face_origin: &[u64]) -> (Option<[f32; 3]>, Option<solidcraft_kernel::Paint>) {
-        let rgb = |a: &cadmpeg_ir::appearance::Appearance| a.base_color.map(|c| [c.r(), c.g(), c.b()]);
-        let opacity = |a: &cadmpeg_ir::appearance::Appearance| a.base_color.map_or(1.0, |c| c.a());
+        let rgb = |a: &cadmpeg_ir::appearance::Appearance| a.base_color.map(|c| [c.r() as f32, c.g() as f32, c.b() as f32]);
+        let opacity = |a: &cadmpeg_ir::appearance::Appearance| a.base_color.map_or(1.0, |c| c.a() as f32);
         let named = |a: &cadmpeg_ir::appearance::Appearance| {
             a.name.clone().filter(|n| !n.trim().is_empty()).map(|n| n.chars().take(solidcraft_kernel::COLOUR_NAME_MAX).collect())
         };
@@ -362,7 +394,7 @@ impl<'a> Looks<'a> {
         let faces: Vec<solidcraft_kernel::FacePaint> = face_origin
             .iter()
             .filter_map(|&f| {
-                let face = ir.model.faces.get(usize::try_from(f).ok()?)?;
+                let face = ir.geometry.faces.get(usize::try_from(f).ok()?)?;
                 let look = self.faces.get(face.id.as_str()).copied()?;
                 Some(solidcraft_kernel::FacePaint { face: usize::try_from(f).ok()?, color: rgb(look)?, opacity: opacity(look), name: named(look) })
             })
