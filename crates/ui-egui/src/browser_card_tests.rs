@@ -1552,6 +1552,47 @@ fn eye_drag_sets_every_eye_it_passes_in_one_undo_step() {
     }
 }
 
+/// #37132: with the undo history full, which drops its oldest step for each new one, a drag over the
+/// eyes is still one undo step.
+#[test]
+fn eye_drag_is_one_undo_step_with_a_full_history() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    h.fill_undo_history();
+    let last = h.app.session.undo.last().unwrap().doc.clone();
+    h.step(&json!({"drag":[{"handle":"eye:One"},{"handle":"eye:Three"}],"steps":40})).unwrap();
+    h.settle();
+    for name in ["One", "Two", "Three"] {
+        assert!(body_hidden(&h, name), "{name} is hidden by the drag");
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    for name in ["One", "Two", "Three"] {
+        assert!(!body_hidden(&h, name), "one undo shows {name} again");
+    }
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.undo.last().unwrap().doc, &last), "the step under the drag is the one made before it");
+}
+
+/// #37132: the same when a step of the drag goes back to what the step before the drag went back to:
+/// the hide of One before it and the drag's show of Two both go back to One shown, Two and Three not.
+#[test]
+fn eye_drag_with_a_full_history_leaves_an_equal_earlier_step_alone() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    h.fill_undo_history();
+    for name in ["Two", "Three", "One"] {
+        h.app.run("browser.visibility", json!({"items":[name],"visible":false})).unwrap();
+    }
+    h.settle();
+    h.step(&json!({"drag":[{"handle":"eye:One"},{"handle":"eye:Three"}],"steps":40})).unwrap();
+    h.settle();
+    let hidden = |h: &Harness| ["One", "Two", "Three"].map(|name| body_hidden(h, name));
+    assert_eq!(hidden(&h), [false; 3], "the drag shows all three");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(hidden(&h), [true; 3], "one undo takes back the whole drag");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(hidden(&h), [false, true, true], "the hide before the drag is its own step");
+}
+
 /// #9680: an eye already in the target state stays as it is: a drag from a shown eye over a hidden
 /// one hides both, and undo brings back the hidden one as it was.
 #[test]
