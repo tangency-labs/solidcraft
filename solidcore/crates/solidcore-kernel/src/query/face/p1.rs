@@ -58,6 +58,7 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::point_class::{ClassGeometry, PointClassType, PointClassification};
 use crate::kernel::Kernel;
+use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -823,6 +824,135 @@ pub fn linear_face_surface_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option
         return Ok(None);
     }
     surface_box(k, surface, &fp2::uv_domain(b, f)?, fp2::tolerance(b, f)?).map(Some)
+}
+
+/// Not upstream (tangency-labs/solidcraft#40376): the box of the surface of a face that can lie
+/// outside [`calculate_bounding_box`]'s loose box, which boxes a face linear in one direction by its
+/// edges alone; `None` for every other face, whose loose box holds it.
+///
+/// Such a face runs straight from edge to edge, so its edges hold it, unless the surface has a
+/// crease ([`creased_inside`]) in that direction inside the face: there it can bulge. One straight
+/// in either direction does not. A plane, a cone or cylinder and an extruded surface are straight
+/// whatever their knots, and are answered by their kind; any other face costs its two degrees, and
+/// one with a knot inside its linear direction a look at its control points.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a face without surface; those of the surface's degree, knots
+/// and box, and of the face's UV domain.
+pub(crate) fn crease_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "face without surface"))?;
+    if matches!(
+        surface.kind(),
+        SurfaceKind::Plane(_) | SurfaceKind::Cone(_) | SurfaceKind::SurfOfExtrusion(_)
+    ) {
+        return Ok(None);
+    }
+    let domain = fp2::uv_domain(b, f)?;
+    let mut creased = false;
+    for (param, range) in [
+        (SurfParamType::U, domain.u_interval()),
+        (SurfParamType::V, domain.v_interval()),
+    ] {
+        if surface.degree_with_nurb(k, param)? != 1 {
+            continue;
+        }
+        if !creased_inside(k, surface, param, &range)? {
+            return Ok(None);
+        }
+        creased = true;
+    }
+    if !creased {
+        return Ok(None);
+    }
+    surface_box(k, surface, &domain, fp2::tolerance(b, f)?).map(Some)
+}
+
+/// Whether `surface`, linear in `param`, has a crease in that direction inside `range`: a knot
+/// there that cannot be taken out, the control points at it off the straight lines between their
+/// neighbours' (a knot inserted in a straight stretch leaves them on those lines). A surface with
+/// no control net to read, or whose knots do not pair with its control points, is creased at
+/// every knot.
+///
+/// # Errors
+///
+/// Those of the surface's knots and control net.
+fn creased_inside(
+    k: &Kernel,
+    surface: &Surface,
+    param: SurfParamType,
+    range: &Extent1d,
+) -> Result<bool> {
+    let (knots, _) = surface.knots_with_nurb(k, param, None)?;
+    let inside = |t: f64| range.min() < t && t < range.max();
+    if !knots.iter().any(|&t| inside(t)) {
+        return Ok(false);
+    }
+    let Some(net) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+        return Ok(true);
+    };
+    let (u_count, v_count, points) = net.control_points()?;
+    let (along, across) = if param == SurfParamType::U {
+        (u_count, v_count)
+    } else {
+        (v_count, u_count)
+    };
+    if knots.len() != along {
+        return Ok(true);
+    }
+    // row by row, one row per u
+    let point = |i: usize, j: usize| {
+        points.get(if param == SurfParamType::U {
+            i * v_count + j
+        } else {
+            j * v_count + i
+        })
+    };
+    for (i, at) in knots.windows(3).enumerate() {
+        let &[before, knot, after] = at else {
+            continue;
+        };
+        if !inside(knot) {
+            continue;
+        }
+        let share = (knot - before) / (after - before);
+        for j in 0..across {
+            let (Some(p), Some(q), Some(r)) = (point(i, j), point(i + 1, j), point(i + 2, j))
+            else {
+                return Ok(true);
+            };
+            let straight = [
+                (p.x, q.x, r.x),
+                (p.y, q.y, r.y),
+                (p.z, q.z, r.z),
+                (p.w, q.w, r.w),
+            ]
+            .into_iter()
+            .all(|(p, q, r)| {
+                let size = 1.0 + p.abs().max(r.abs());
+                (q - (p + (r - p) * share)).abs() <= EFF_ZERO * size
+            });
+            if !straight {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Not upstream (#40376): `loose`, the loose box of `f` ([`calculate_bounding_box`]), with the
+/// face's [`crease_box`] where it has one, so that it holds the whole face. Where that box cannot
+/// be made, `loose` as it is.
+///
+/// # Errors
+///
+/// A cancellation.
+pub(crate) fn with_creases(k: &Kernel, b: &Brep, f: FaceId, loose: Extent3d) -> Result<Extent3d> {
+    Ok(match probe(crease_box(k, b, f))?.flatten() {
+        Some(crease) => loose.union(&crease),
+        None => loose,
+    })
 }
 
 /// (not upstream) The value of a step of a proof that is only ever a saving (a box that rules a
@@ -2029,6 +2159,217 @@ pub fn edge_curve_on_classify(
 mod tests {
     use super::*;
     use crate::curve::line::Line;
+
+    /// A sheet face on the net `at(i, j)`, `counts` control points of degrees `degrees` over
+    /// `knots`, spanning `domain` (u and v from, u and v to), put in `b`.
+    fn net_face(
+        k: &mut Kernel,
+        b: &mut Brep,
+        counts: [u32; 2],
+        at: &dyn Fn(u32, u32) -> Point3,
+        degrees: [usize; 2],
+        knots: [&[f64]; 2],
+        domain: [f64; 4],
+    ) -> FaceId {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+        let rows: Vec<Vec<CPoint>> = (0..counts[0])
+            .map(|i| {
+                (0..counts[1])
+                    .map(|j| {
+                        let p = at(i, j);
+                        CPoint::new(p.x, p.y, p.z, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            degrees[0],
+            degrees[1],
+            knots[0].to_vec(),
+            knots[1].to_vec(),
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut state = ArenaNotifyState::new(b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let keys = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &keys,
+        };
+        let [u0, v0, u1, v1] = domain;
+        let domain = Extent2d::from_bounds(u0, v0, u1, v1);
+        create_face_from_surface(k, b, Some(surface), &domain, &mut fenv).unwrap()
+    }
+
+    const BEZIER_2: [f64; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    const CREASED_1: [f64; 5] = [0.0, 0.0, 0.5, 1.0, 1.0];
+    const BEZIER_1: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
+
+    /// tangency-labs/solidcraft#40376: a face over the unit square, quadratic one way and linear
+    /// the other with a crease half way, its net flat at z = 0 but for the middle point at `2 h`.
+    /// It reaches z = h at the middle (the quadratic weight 1/2 there, the crease's own 1) while
+    /// its four edges stay at z = 0. Beside it a twisted sheet from -1 to 2 in x and y and from
+    /// -1 to 0.5 in z, whose box holds the creased face's edges, so by them the face was passed
+    /// over and the body's box ended at the sheet's 0.5. By hand the body's box runs from -1 to 2
+    /// in x and y and in z from -1 to 1 for h = 1, from -3 to 0.5 for h = -3; with the axes turned
+    /// round and moved, the same box turned and moved. The face's reach box holds the bulge and a
+    /// point on it is found within reach.
+    #[test]
+    fn a_face_that_bulges_at_a_crease_is_in_its_body_s_box() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::query::api_queries::{
+            brep_bounding_box, face_reach_box, faces_closest_distances_within,
+        };
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::BrepId;
+        type Place = fn(Point3) -> Point3;
+        let places: [Place; 4] = [
+            |p| p,
+            |p| Point3::new(p.z + 100.0, p.x - 2000.0, p.y + 500.0),
+            |p| Point3::new(p.y, p.z, p.x),
+            |p| Point3::new(-p.x, p.y + 7.0, -p.z),
+        ];
+        for place in places {
+            for (h, low, high) in [(1.0, -1.0, 1.0), (-3.0, -3.0, 0.5)] {
+                for linear_in_u in [false, true] {
+                    let mut k = Kernel::default();
+                    let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+                    let z = |i: u32, j: u32| if i == 1 && j == 1 { 2.0 * h } else { 0.0 };
+                    let at = |i: u32, j: u32| {
+                        place(Point3::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z(i, j)))
+                    };
+                    let (degrees, knots): ([usize; 2], [&[f64]; 2]) = if linear_in_u {
+                        ([1, 2], [&CREASED_1, &BEZIER_2])
+                    } else {
+                        ([2, 1], [&BEZIER_2, &CREASED_1])
+                    };
+                    let whole = [0.0, 0.0, 1.0, 1.0];
+                    let face = net_face(&mut k, &mut b, [3, 3], &at, degrees, knots, whole);
+                    let sheet = |i: u32, j: u32| {
+                        let z = if i == 1 && j == 1 { 0.5 } else { -1.0 };
+                        place(Point3::new(
+                            3.0 * f64::from(i) - 1.0,
+                            3.0 * f64::from(j) - 1.0,
+                            z,
+                        ))
+                    };
+                    let linear: [&[f64]; 2] = [&BEZIER_1, &BEZIER_1];
+                    net_face(&mut k, &mut b, [2, 2], &sheet, [1, 1], linear, whole);
+                    let what = format!("h {h}, linear in u {linear_in_u}");
+
+                    let (p, q) = (
+                        place(Point3::new(-1.0, -1.0, low)),
+                        place(Point3::new(2.0, 2.0, high)),
+                    );
+                    let want = Extent3d::from_points(
+                        Point3::new(p.x.min(q.x), p.y.min(q.y), p.z.min(q.z)),
+                        Point3::new(p.x.max(q.x), p.y.max(q.y), p.z.max(q.z)),
+                    );
+                    let got = brep_bounding_box(&k, &b, true).unwrap();
+                    assert!(
+                        got.is_contained_by(&want, 1e-6) && want.is_contained_by(&got, 1e-6),
+                        "{what}: {got:?} for {want:?}"
+                    );
+
+                    let top = place(Point3::new(0.5, 0.5, h));
+                    let reach = face_reach_box(&k, &b, face).unwrap();
+                    assert!(reach.contains_point(top, 0.0), "{what}: {reach:?}");
+                    let id = BrepId::from_index(0);
+                    let near =
+                        faces_closest_distances_within(&mut k, &mut b, id, &[face], &[top], 0.1)
+                            .unwrap();
+                    assert!(
+                        near[0][0].is_some_and(|d| d < 1e-6),
+                        "{what}: {near:?} from the bulge"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #40376: every face without a crease inside it keeps its box to the last digit: a face
+    /// quadratic both ways, a ruled one of one span, one whose knot leaves it straight (put in at
+    /// 0.25 with its control points a quarter of the way), a creased one cut off before the crease,
+    /// and one creased one way but of one span the other, which runs straight from edge to edge.
+    #[test]
+    fn a_face_without_a_crease_inside_keeps_its_box() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::query::api_queries::{face_reach_box, face_reach_tolerance};
+        use crate::topology::brep::p3::new_brep;
+        let bent = |i: u32, j: u32| {
+            let (x, y) = (f64::from(i) / 2.0, f64::from(j) / 2.0);
+            Point3::new(x, y, if i == 1 && j == 1 { 2.0 } else { x * y })
+        };
+        // linear in v from (x, 0, x) to (x, 4, 3 - x)
+        let straight = |i: u32, share: f64| {
+            let x = f64::from(i);
+            Point3::new(x, 4.0 * share, x + (3.0 - 2.0 * x) * share)
+        };
+        let ruled = |i: u32, j: u32| straight(i, f64::from(j));
+        let split = |i: u32, j: u32| straight(i, [0.0, 0.25, 1.0][j as usize]);
+        let split_knots = [0.0, 0.0, 0.25, 1.0, 1.0];
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let faces = [
+            net_face(&mut k, &mut b, [3, 3], &bent, [2, 2], [&BEZIER_2; 2], whole),
+            net_face(
+                &mut k,
+                &mut b,
+                [3, 2],
+                &ruled,
+                [2, 1],
+                [&BEZIER_2, &BEZIER_1],
+                whole,
+            ),
+            net_face(
+                &mut k,
+                &mut b,
+                [3, 3],
+                &split,
+                [2, 1],
+                [&BEZIER_2, &split_knots],
+                whole,
+            ),
+            net_face(
+                &mut k,
+                &mut b,
+                [3, 3],
+                &bent,
+                [2, 1],
+                [&BEZIER_2, &CREASED_1],
+                [0.0, 0.0, 1.0, 0.4],
+            ),
+            net_face(
+                &mut k,
+                &mut b,
+                [3, 2],
+                &bent,
+                [1, 1],
+                [&CREASED_1, &BEZIER_1],
+                whole,
+            ),
+        ];
+        for (i, f) in faces.into_iter().enumerate() {
+            assert!(crease_box(&k, &b, f).unwrap().is_none(), "face {i}");
+            let mut loose = calculate_bounding_box(&k, &b, f, false).unwrap();
+            loose.expand_absolute(face_reach_tolerance(&b, f).unwrap());
+            let reach = face_reach_box(&k, &b, f).unwrap();
+            assert!(
+                reach.min() == loose.min() && reach.max() == loose.max(),
+                "face {i}: {reach:?} for {loose:?}"
+            );
+        }
+    }
 
     /// #30729 review: a face quadratic in U and linear in V with an interior V knot at 0.5, its
     /// 3 x 3 net flat at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5)

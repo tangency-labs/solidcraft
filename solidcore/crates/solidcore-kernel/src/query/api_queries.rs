@@ -922,7 +922,8 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
     crate::query::face::p1::calculate_bounding_box(k, brep, face, false)
 }
 
-/// The loose box of `face` ([`face_bounding_box`]) grown by the face's tolerance, and at least
+/// The loose box of `face` ([`face_bounding_box`]), with the surface's where the face can bulge out
+/// of its edges at a crease inside it (#40376), grown by the face's tolerance, and at least
 /// [`crate::geom::tol::ZONE_TOL_3D`], the zone tolerance the closest-point solve works to (not
 /// upstream). A point further than `r` from this box is further than `r` from the face by any
 /// distance [`closest_to_members`] measures to it, so the box can rule a face out of a nearest
@@ -932,7 +933,8 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
 ///
 /// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
 pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
-    let mut x = face_bounding_box(k, brep, face, false)?;
+    let loose = face_bounding_box(k, brep, face, false)?;
+    let mut x = crate::query::face::p1::with_creases(k, brep, face, loose)?;
     x.expand_absolute(face_reach_tolerance(brep, face)?);
     Ok(x)
 }
@@ -1818,8 +1820,8 @@ fn status_is_no_answer<T>(r: Result<T>) -> Result<Option<T>> {
 /// failure of the pass), and `None` where no point of face `f` comes within `reach` of that
 /// point. A cancellation, an unported stage and every other error fail the whole call.
 ///
-/// Not upstream. A face lies inside its own box ([`face_bounding_box`]), so a point that box does
-/// not hold within `reach` is further than `reach` from the face, and the face is not solved on.
+/// Not upstream. A face lies inside its own box ([`face_bounding_box`], with the surface's where
+/// the face can bulge out of its edges at a crease, #40376), so a point that box does not hold within `reach` is further than `reach` from the face, and the face is not solved on.
 /// A caller that keeps only distances within `reach` therefore reads what
 /// [`face_closest_point_in_shape`] gives face by face, including the nearest face to each point
 /// whenever that distance is within `reach`. The box is the kernel's own, never an approximation
@@ -1847,7 +1849,8 @@ pub fn faces_closest_distances_within(
     // the solver's objects below hold it for the rest of the pass.
     let mut work = Vec::new();
     for (fi, face) in faces.iter().enumerate() {
-        let box3 = face_bounding_box(&*k, brep, *face, false)?;
+        let loose = face_bounding_box(&*k, brep, *face, false)?;
+        let box3 = crate::query::face::p1::with_creases(&*k, brep, *face, loose)?;
         let near: Vec<usize> = points
             .iter()
             .enumerate()

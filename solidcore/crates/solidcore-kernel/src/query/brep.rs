@@ -470,7 +470,11 @@ fn faces_ahead(
         let mut face_bbox =
             qf1::calculate_bounding_box_with_edges(wk, b, f, inputs.edge_boxes).ok()?;
         if grown.holds(&face_bbox) {
-            return None;
+            // (#40376: as in the pass below)
+            face_bbox = qf1::with_creases(wk, b, f, face_bbox).ok()?;
+            if grown.holds(&face_bbox) {
+                return None;
+            }
         }
         // (the work above is the pass's own: only the answers' work is counted)
         wk.work_counters.reset();
@@ -622,7 +626,13 @@ pub fn calculate_tight_bounding_box<'a>(
         }
         let mut face_bbox = qf1::calculate_bounding_box_with_edges(k, lb.get(), f, &edge_boxes)?;
         if face_bbox.is_contained_by(&brep_bbox, 0.0) {
-            continue;
+            // Not upstream (tangency-labs/solidcraft#40376): a face linear in one direction is
+            // boxed by its edges alone, and can bulge out of them at a crease inside it. Passed
+            // over then, it left the body's box short of the bulge.
+            face_bbox = qf1::with_creases(k, lb.get(), f, face_bbox)?;
+            if face_bbox.is_contained_by(&brep_bbox, 0.0) {
+                continue;
+            }
         }
         // Not upstream: a cone, cylinder or sphere face adds to the box only its analytic
         // candidate points that classify inside it; its edges' boxes are in the box already,
