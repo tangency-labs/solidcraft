@@ -1072,9 +1072,18 @@ impl<'a> TrimmedFace<'a> {
     /// the middles of the pieces keep half a piece from the edges, where two faces meet, and the
     /// vertices.
     ///
+    /// The points of the strips from the `from`th on, until there are `about` of them or more (a
+    /// strip is not split), with the strip to go on from; the trims' come with the last strip's,
+    /// and then there is none to go on from.
+    ///
     /// # Errors
     /// Counts of zero, or failure to classify a line, sample a trim or evaluate the surface.
-    pub fn area_samples(&mut self, counts: [u32; 2]) -> Result<Vec<(Point3, f64)>> {
+    pub fn area_samples(
+        &mut self,
+        counts: [u32; 2],
+        from: u32,
+        about: usize,
+    ) -> Result<AreaStrips> {
         let [nu, nv] = counts;
         if nu == 0 || nv == 0 {
             return Err(null("cut the face into at least one piece each way"));
@@ -1083,7 +1092,10 @@ impl<'a> TrimmedFace<'a> {
         let du = (u1 - u0) / f64::from(nu);
         let longest = (v1 - v0) / f64::from(nv);
         let mut out = Vec::new();
-        for i in 0..nu {
+        for i in from..nu {
+            if out.len() >= about.max(1) {
+                return Ok((out, Some(i)));
+            }
             let u = u0 + (f64::from(i) + 0.5) * du;
             for [a, b] in self.v_spans(u)? {
                 let pieces = ((b - a) / longest).ceil().max(1.0).min(f64::from(nv));
@@ -1108,9 +1120,13 @@ impl<'a> TrimmedFace<'a> {
             let uv = self.natural.clamp_point(Point2::new(u, v));
             out.push((surface.evaluate_point(self.kernel, uv)?, 0.0));
         }
-        Ok(out)
+        Ok((out, None))
     }
 }
+
+/// Points of a face, each with the area it stands for, and the strip the rest start at, if any
+/// ([`TrimmedFace::area_samples`]).
+pub type AreaStrips = (Vec<(Point3, f64)>, Option<u32>);
 
 /// Points a side of [`TrimmedFace::parameter_lengths`]' grid has: the corners and middle of
 /// the box and the quarters between, so a surface whose derivative peaks inside the box (a

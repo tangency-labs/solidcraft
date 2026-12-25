@@ -1281,7 +1281,7 @@ impl Body {
     ///
     /// # Errors
     /// Always: the stub's refusal.
-    pub fn area_samples(&self, _spacing: f64, _max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+    pub fn area_samples(&self, _spacing: f64, _max: usize, _part: solidcraft_kernel_api::AreaPart) -> Result<solidcraft_kernel_api::AreaSamples> {
         refused("Body::area_samples")
     }
 

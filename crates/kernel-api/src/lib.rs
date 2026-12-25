@@ -149,8 +149,8 @@ pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{
-    AreaSample, AreaSamples, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries, QueryRefused, SurfacePoint,
-    TrimmedFace, WallLimits, WallRelation, WallSide,
+    AreaPart, AreaPlace, AreaSample, AreaSamples, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries, QueryRefused,
+    SurfacePoint, TrimmedFace, WallLimits, WallRelation, WallSide,
 };
 pub use refusals::{
     CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, OffsetCause, RepairRefusal,

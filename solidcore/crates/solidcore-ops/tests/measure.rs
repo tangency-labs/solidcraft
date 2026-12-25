@@ -5,6 +5,7 @@
 use std::f64::consts::PI;
 
 use solidcore_ops::face_surface::FaceSurface;
+use solidcore_ops::measure::AreaPart;
 use solidcore_ops::session;
 use solidcore_ops::surface::ruled;
 use solidcore_ops::sweep::{planar_faces, Curve as SweepCurve};
@@ -714,8 +715,14 @@ fn area_samples_of_a_read_body_are_those_of_the_made_one() {
     let made = make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
     let (record, order) = made.to_record().unwrap();
     let (read, read_order) = Body::from_record(&record, true).unwrap();
-    let of_made = made.area_samples(&order, 0.5, 100_000).unwrap().points;
-    let of_read = read.area_samples(&read_order, 0.5, 100_000).unwrap().points;
+    let of_made = made
+        .area_samples(&order, 0.5, 100_000, AreaPart::ALL)
+        .unwrap()
+        .points;
+    let of_read = read
+        .area_samples(&read_order, 0.5, 100_000, AreaPart::ALL)
+        .unwrap()
+        .points;
     assert_eq!(of_made.len(), of_read.len());
     for (x, y) in of_made.iter().zip(&of_read) {
         let same = (0..3).all(|i| (x.point[i] - y.point[i]).abs() < 1e-9);

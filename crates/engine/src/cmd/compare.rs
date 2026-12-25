@@ -243,7 +243,7 @@ impl Surface<'_> {
     fn samples(&self, spacing: f64, max: usize) -> Result<Option<SurfaceRead>> {
         match &self.mesh_body {
             None => {
-                let made = self.body.area_samples(spacing, max)?;
+                let made = self.body.area_samples(spacing, max, solidcraft_kernel::api::AreaPart::ALL)?;
                 let samples = made
                     .points
                     .iter()

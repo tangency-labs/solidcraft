@@ -26,7 +26,7 @@
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
 //! | [`material_points`] | not upstream: points strictly inside a solid's material, one under each of its faces (a hollow body's too) |
-//! | [`area_samples`], [`AreaSamples`] | not upstream: points on every trimmed face about a spacing apart, each with the area it stands for |
+//! | [`area_samples`], [`AreaSamples`], [`AreaPart`] | not upstream: points on every trimmed face about a spacing apart, each with the area it stands for, all at once or in parts |
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
 //! | [`farthest_from_plane`], [`farthest_from_box`] | not upstream: the farthest of some points from a plane or a box, the least an extension from them runs to reach it |
 //! | [`mirrored_vertex_off_boundary`] | not upstream: rules a mirror plane out without mirroring the body |
@@ -1172,6 +1172,35 @@ pub struct AreaSamples {
     /// The faces that gave no point: a face without an oriented use or a finite parameter box,
     /// or one a line or a point of which the kernel could not classify or evaluate.
     pub unsampled: Vec<FaceId>,
+    /// Where the next part starts; `None` after the last one.
+    pub next: Option<AreaPlace>,
+}
+
+/// A place among the points of [`area_samples`]: a strip of a face.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AreaPlace {
+    /// The face, by its place in the body's face order.
+    pub face: usize,
+    /// The strip of the face.
+    pub strip: u32,
+}
+
+/// The part of a body's points [`area_samples`] gives in one call, so that a caller need not hold
+/// millions of them at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AreaPart {
+    /// Where it starts: at the first face, or at the last part's [`AreaSamples::next`].
+    pub from: AreaPlace,
+    /// It ends at the first strip after this many points (at least one).
+    pub about: usize,
+}
+
+impl AreaPart {
+    /// All the points in one part.
+    pub const ALL: Self = Self {
+        from: AreaPlace { face: 0, strip: 0 },
+        about: usize::MAX,
+    };
 }
 
 /// The most times [`area_samples`] coarsens its spacing to keep within the points asked for.
@@ -1194,13 +1223,23 @@ const AREA_SPACING_ROUNDS: usize = 40;
 /// evaluated at its parameters, not a point of a mesh. A face that cannot be opened, cut or
 /// evaluated gives none and is listed in [`AreaSamples::unsampled`].
 ///
+/// The points of `part` of the body, with where the next part starts: the parts of one `spacing`
+/// and `max` together give the points [`AreaPart::ALL`] gives, in the same order. (A face that
+/// fails in a later part than its first is listed there, its points of the parts before given.)
+///
 /// # Errors
 ///
 /// [`QueryFailure::BrepWithoutFaces`]; unported dependencies, cancellation, preparation requests
 /// and port defects ([`crate::error::native_failure`]). A spacing that is not a length above zero
 /// is read as the longest face's length, and a `max` of zero as room for one piece a face: the
 /// callers refuse both first (solidcore-ops' `Body::area_samples`).
-pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Result<AreaSamples> {
+pub fn area_samples(
+    k: &Kernel,
+    brep: &mut Brep,
+    spacing: f64,
+    max: usize,
+    part: AreaPart,
+) -> Result<AreaSamples> {
     use crate::topology::face::p4::TrimmedFace;
     let faces = get_faces(brep)?;
     // Each face's lengths across u and v, none for a face that cannot be opened or evaluated.
@@ -1250,32 +1289,48 @@ pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Re
         }
         h = (h * (n / most).sqrt() * 1.02).min(longest);
     }
-    let mut points = Vec::new();
-    let mut unsampled = Vec::new();
-    for (&f, measured) in faces.iter().zip(&lengths) {
+    let (mut points, mut unsampled, mut next) = (Vec::new(), Vec::new(), None);
+    let about = part.about.max(1);
+    for (at, (&f, measured)) in faces.iter().zip(&lengths).enumerate().skip(part.from.face) {
         k.check_cancelled(OP)?;
+        if points.len() >= about {
+            next = Some(AreaPlace { face: at, strip: 0 });
+            break;
+        }
+        let first = if at == part.from.face {
+            part.from.strip
+        } else {
+            0
+        };
+        let room = about - points.len();
         let made = match (measured, face::upward_faceuse(brep, f)?) {
             (Some([lu, lv]), Some(fu)) => {
                 let counts = [pieces(*lu, h) as u32, pieces(*lv, h) as u32];
                 unsampled_or(
                     TrimmedFace::new(k, brep, f, fu)
                         .and_then(TrimmedFace::with_rectangle)
-                        .and_then(|mut face| face.area_samples(counts)),
+                        .and_then(|mut face| face.area_samples(counts, first, room)),
                 )?
             }
             _ => None,
         };
         match made {
-            Some(made) if !made.is_empty() => {
+            // (past its first strip the face has given points in the part before)
+            Some((made, strip)) if first > 0 || !made.is_empty() => {
                 points.extend(made.into_iter().map(|(p, area)| (f, p, area)));
+                next = strip.map(|strip| AreaPlace { face: at, strip });
             }
             _ => unsampled.push(f),
+        }
+        if next.is_some() {
+            break;
         }
     }
     Ok(AreaSamples {
         spacing: h,
         points,
         unsampled,
+        next,
     })
 }
 

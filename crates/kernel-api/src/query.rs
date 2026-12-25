@@ -96,10 +96,37 @@ pub struct AreaSamples {
     /// about as many points with an area as asked for at most (the points of the trims come on
     /// top).
     pub spacing: f64,
-    /// The points, face by face.
+    /// The points, a part's face by face.
     pub points: Vec<AreaSample>,
     /// The faces that gave no point: the kernel could not open, cut or evaluate them.
     pub unsampled: Vec<usize>,
+    /// Where the next part starts ([`AreaPart::from`]); `None` after the last one.
+    pub next: Option<AreaPlace>,
+}
+
+/// A place among the points of the router's `Body::area_samples`: a strip of a face, both by the
+/// kernel's own count, to hand back as it came ([`AreaPart::from`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AreaPlace {
+    /// The face.
+    pub face: usize,
+    /// The strip of the face.
+    pub strip: u32,
+}
+
+/// The part of a body's points the router's `Body::area_samples` gives in one call, so that a
+/// caller need not hold millions of them at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AreaPart {
+    /// Where it starts: at the start, or at the last part's [`AreaSamples::next`].
+    pub from: AreaPlace,
+    /// It ends soon after this many points (at least one).
+    pub about: usize,
+}
+
+impl AreaPart {
+    /// All the points in one part.
+    pub const ALL: AreaPart = AreaPart { from: AreaPlace { face: 0, strip: 0 }, about: usize::MAX };
 }
 
 /// Where a ray meets a face of a body (the router's `Body::face_hits_by_ray`).

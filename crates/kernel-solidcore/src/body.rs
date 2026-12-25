@@ -6112,25 +6112,29 @@ impl Body {
     /// trims, with none, come on top; [`solidcore_ops::Body::area_samples`]): points of the faces'
     /// own surfaces inside their trims, exact, no mesh. The areas are the midpoint rule's, an
     /// estimate on any one face. A face the kernel cannot open, cut or evaluate gives none and is
-    /// listed as unsampled. Stops with the work over this thread.
+    /// listed as unsampled. The points of `part` of the body, with where the next part starts.
+    /// Stops with the work over this thread.
     ///
     /// # Errors
     /// [`KernelError::Invalid`] for a spacing that is not a length above zero or a `max` of
     /// zero; [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body, a
     /// record the kernel refuses and the kernel's failure.
-    pub fn area_samples(&self, spacing: f64, max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+    pub fn area_samples(&self, spacing: f64, max: usize, part: solidcraft_kernel_api::AreaPart) -> Result<solidcraft_kernel_api::AreaSamples> {
         if !(spacing.is_finite() && spacing > 0.0) || max == 0 {
             return Err(KernelError::Invalid(format!("area samples: a spacing of {spacing} mm and at most {max} points")));
         }
         let form = self.exact_form("area samples")?;
         let (body, order) = &*form;
+        let from = solidcore_ops::measure::AreaPlace { face: part.from.face, strip: part.from.strip };
+        let part = solidcore_ops::measure::AreaPart { from, about: part.about };
         let made = guard("area samples", || {
-            crate::watch::under_stop(|| body.area_samples(order, spacing, max)).map_err(|e| ops_failure("area samples", e))
+            crate::watch::under_stop(|| body.area_samples(order, spacing, max, part)).map_err(|e| ops_failure("area samples", e))
         })?;
         Ok(solidcraft_kernel_api::AreaSamples {
             spacing: made.spacing,
             points: made.points.into_iter().map(|p| solidcraft_kernel_api::AreaSample { face: p.face, point: p.point, area: p.area }).collect(),
             unsampled: made.unsampled,
+            next: made.next.map(|n| solidcraft_kernel_api::AreaPlace { face: n.face, strip: n.strip }),
         })
     }
 
@@ -7349,10 +7353,11 @@ mod section_tests {
     #[test]
     fn area_samples_stop_with_the_work_over_the_thread() {
         let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
-        assert!(!body.area_samples(0.5, 1000).unwrap().points.is_empty());
+        let all = solidcraft_kernel_api::AreaPart::ALL;
+        assert!(!body.area_samples(0.5, 1000, all).unwrap().points.is_empty());
         let stop = solidcraft_smlib::stop::Stop::new();
         stop.stop();
-        let made = stop.within(|| body.area_samples(0.5, 1000));
+        let made = stop.within(|| body.area_samples(0.5, 1000, all));
         assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
     }
 
