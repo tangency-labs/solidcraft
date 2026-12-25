@@ -2008,6 +2008,8 @@ fn run_waits_for_the_dialog_hooks_answer() {
         let hook = dialog.hook.as_mut().unwrap();
         hook.submitted = Some(hook.generation);
         hook.pending = Some((hook.generation, receive));
+        // Never "still computing": that line, due after 500 ms, moves the buttons.
+        hook.changed_at = f64::INFINITY;
         h.frames(2);
         h.step(&json!({"click":{"handle":"plugin_dialog:run"}})).unwrap();
         h.frames(2);
@@ -2035,6 +2037,32 @@ fn run_waits_for_the_dialog_hooks_answer() {
         run_settled(&mut h.app);
         assert!(h.app.control_held.is_empty(), "it runs once");
     }
+}
+
+/// The line that says a slow hook is still computing comes in 500 ms after the last change and moves
+/// the buttons down. When that is between finding Cancel and pressing it, the press is still on Cancel.
+#[test]
+fn cancel_is_pressed_where_the_waiting_line_moved_it() {
+    let mut h = hook_dialog_harness();
+    let (_send, receive) = std::sync::mpsc::channel();
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.submitted = Some(hook.generation);
+    hook.pending = Some((hook.generation, receive));
+    hook.changed_at = f64::INFINITY;
+    h.frames(3);
+    let before = crate::scenario::handle_at("plugin_dialog:cancel").unwrap();
+    // Due from the next frame on.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap().changed_at = crate::now_ms() - 500.0;
+    h.step(&json!({"move":{"handle":"plugin_dialog:cancel"}})).unwrap();
+    let after = crate::scenario::handle_at("plugin_dialog:cancel").unwrap();
+    assert!(after.y > before.y + 10.0, "the line moves the buttons: {before:?} {after:?}");
+    // The same with a click.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap().changed_at = f64::INFINITY;
+    h.frames(3);
+    assert_eq!(crate::scenario::handle_at("plugin_dialog:cancel"), Some(before));
+    h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap().changed_at = crate::now_ms() - 500.0;
+    h.step(&json!({"click":{"handle":"plugin_dialog:cancel"}})).unwrap();
+    assert!(h.app.plugin_menu.dialogs.is_empty(), "Cancel closes the form");
 }
 
 /// The values the hook gives are checked in the background before they can run: a waiting Run waits

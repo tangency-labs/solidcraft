@@ -2369,6 +2369,42 @@ fn a_fuselage_loft_whose_offset_net_is_past_the_old_cap_thickens_inward_by_its_e
     fuselage_thickens_inward_by_its_exact_offset(300, 240);
 }
 
+/// solidcraft#36969: a quarter turn of a cone reaching its tip on the sheet's rim thickens,
+/// one face ruled from the arc the tip opens into closing the wall there. The slant from the
+/// origin to (5, 5√3) about y has length L = 10 and half angle h = 30°. By Pappus the volume
+/// is L × t × r × π/2, with r the distance from the axis of the middle of the L × t section,
+/// (L/2) sin h + (t/2) cos h = 2.5 + √3/4 for t = 1: 5π (2.5 + √3/4) = 46.0716. The faces
+/// are the two skins, the walls on the two straight rim edges and on the rim arc, and the
+/// face at the tip: 6.
+#[test]
+fn a_quarter_cone_with_its_tip_on_the_rim_thickens() {
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::thicken;
+    use solidcore_ops::sweep::{revolve, Curve};
+    all_fixes();
+    let slant = Curve::Line {
+        start: [0.0; 3],
+        end: [5.0, 5.0 * 3.0_f64.sqrt(), 0.0],
+    };
+    let sheet = revolve(&[slant], [0.0; 3], [0.0, 1.0, 0.0], PI / 2.0, false).unwrap();
+    // thicken away from the axis, where the apex moves off the face: that side's normal
+    // has -sin h along y
+    let at = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let normal = sheet
+        .face_normal_at_point(&sheet.own_order(), 0, [at, 2.5 * 3.0_f64.sqrt(), -at])
+        .unwrap()
+        .unwrap()
+        .value;
+    let t = if normal[1] < 0.0 { 1.0 } else { -1.0 };
+    thicken(&sheet, t, false).unwrap();
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(sheet.to_record().unwrap().0.faces.len(), 6);
+    let want = 5.0 * PI * (2.5 + 3.0_f64.sqrt() / 4.0);
+    let got = sheet.volume(1e-8).unwrap();
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
 /// #34632: a block with its four upright edges rounded `d = 0.0001` larger than the shell wall
 /// must shell to 19 faces (keeping the four `d`-radius inner rounds) at large scale (60 m at the
 /// origin) and far from the origin (60 mm at `(100000, -200000, 50000)`), just as it does at

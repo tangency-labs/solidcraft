@@ -166,6 +166,33 @@ fn a_split_thickened_loft_saved_by_0_70_0_opens_as_saved_and_takes_the_chamfer()
     });
 }
 
+/// `loft-face-reversed-then-thickened-0.70.0.sc`: the loft between two waves (61 and 25 points) of
+/// #36364, which 0.70.0 built with one of its three faces facing the other way, that face turned
+/// with Reverse Normal as its message suggested, and the sheet thickened by 1 mm. A loft's faces
+/// all face one way now, so the step turns one away from the others and Thicken1 can't be rebuilt.
+/// The design opens with the body as 0.70.0 saved it, and says so. Without the Reverse Normal step
+/// nothing fails any more, and the rebuilt body, once asked for, is what a new design gives (the
+/// loft's faces face the other side than in 0.70.0, so the volume differs).
+#[test]
+fn a_loft_face_turned_by_hand_and_thickened_in_0_70_0_opens_as_saved_and_builds_without_that_step() {
+    let mut s = open("loft-face-reversed-then-thickened-0.70.0.sc");
+    let slab = |s: &mut Session, want: f64, when: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        let slabs: Vec<f64> =
+            m["bodies"].as_array().unwrap().iter().filter(|b| b["name"] == "Slab").map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+        assert!(matches!(slabs.as_slice(), [v] if rel(*v, want) < 2e-6), "{when}: {slabs:?}, not {want}: {:?}", s.model.results);
+    };
+    slab(&mut s, 2421.87292099807, "shown as it was saved at first");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Thicken1 can't be rebuilt in this version (") && said.contains("face different ways"), "{said}");
+    slab(&mut s, 2421.87292099807, "kept as saved");
+    run(&mut s, "timeline.delete", json!({"feature": "ReverseNormal1"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    slab(&mut s, 2421.87292099807, "still kept as saved");
+    run(&mut s, "timeline.use_rebuilt", json!({"bodies": ["Slab"]}));
+    slab(&mut s, 2410.565, "built again");
+}
+
 /// A thickened loft split down the middle and one half cut by the other's mirror image, saved by
 /// 0.70.0 (#36677). The halves only touch, so the cut leaves its target as it was: the 11 faces the
 /// split gave it. 0.70.0 also left slivers beside the edge the halves share: 15 faces in the kernel,

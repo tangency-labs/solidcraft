@@ -923,7 +923,8 @@ impl Document {
         // start share their role), the face by another name of its own (`F7:cap:low`), made by the
         // same feature. Only a name that finds this face, with its pieces, on one plane is taken.
         if let Some(info) = names.info.get(index) {
-            candidates.extend(info.synonyms.iter().map(String::as_str).filter(|name| crate::persistent_name::made_by(name) == Some(origin)));
+            let own = |name: &&str| crate::persistent_name::made_by(name) == Some(origin) && !name.contains(crate::eval::SHARED_CAP_ROLE);
+            candidates.extend(info.synonyms.iter().map(String::as_str).filter(own));
         }
         candidates.into_iter().find_map(|name| {
             let target = crate::config::ConfigFaceTarget {

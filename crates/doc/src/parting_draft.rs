@@ -1608,7 +1608,7 @@ mod tests {
         use kernel::OffsetCause as Cause;
         let refused = |cause: Option<Cause>| kernel::KernelError::Wrapper {
             call: "SMLib draft: operation".into(),
-            error: kernel::api::CallError { words: "refused".into(), status: None, offset: cause, face: None },
+            error: kernel::api::CallError { words: "refused".into(), operation_failed: false, offset: cause, face: None },
             note: String::new(),
         };
         let says = |cause, method, kept: &str| match refusal(refused(Some(cause)), method, "Part", kept, 3f64.to_radians()) {

@@ -344,23 +344,19 @@ fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, 
     })
 }
 
-/// The capi's statuses for a draft corner whose continued curves do not meet, and for a wall that
-/// closes before the far end.
-const ERR_CORNER_APART: i32 = -1108;
-const ERR_WALL_CLOSES: i32 = -1109;
-
 /// A refused draft corner of the kernel's drafted extrusion, as [`corner_refused`] words it.
 fn refused(r: CornerRefusal) -> Error {
     corner_refused(r.reason, Some([r.corner.x, r.corner.y, r.corner.z]))
 }
 
 /// A refused draft corner, `why` at `at`, as the capi reports it: [`Error::Corner`] where the
-/// point is finite, else the reason's own error.
+/// point is finite, else the reason without the place.
 fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>) -> Error {
     use solidcore_ops::sweep::CornerRefusal as TaperCornerRefusal;
+    let rejected = |reason| Error::Rejected { operation: "smlib_extrude", reason };
     let (why, otherwise) = match why {
-        TaperCornerRefusal::Apart => (crate::sweeps::CornerRefusal::Apart, Error::Status(ERR_CORNER_APART)),
-        TaperCornerRefusal::WallCloses => (crate::sweeps::CornerRefusal::WallCloses, Error::Status(ERR_WALL_CLOSES)),
+        TaperCornerRefusal::Apart => (crate::sweeps::CornerRefusal::Apart, rejected("the draft's continued curves do not meet at a corner")),
+        TaperCornerRefusal::WallCloses => (crate::sweeps::CornerRefusal::WallCloses, rejected("the draft closes a wall before the far end")),
         TaperCornerRefusal::NotExact => (crate::sweeps::CornerRefusal::NotExact, Error::NotExact),
     };
     match at {
@@ -870,7 +866,7 @@ fn maps_ok(stations: &[Affine]) -> bool {
 fn placed(c: &BSplineCurve, s: &Affine) -> Out<Curve> {
     let can = called(c.canonical())?;
     if can.dim != 3 {
-        return Err(Error::Status(1001));
+        return Err(Error::Rejected { operation: "smlib_sweep_stations", reason: "the profile's curve is not three-dimensional" });
     }
     let m = &s.m;
     let points: Vec<Point3> = can

@@ -1032,9 +1032,10 @@ fn a_coil_with_a_straight_side_along_the_rod_is_no_single_touch() {
 ///
 /// Every layout of the walls is cut right, at every length: half-turn faces at 1 and 3 turns,
 /// joined walls at a quarter, a half, three quarters of a turn, 1, 3, 6 and 22 turns, and at a
-/// half, three quarters, 1 and 3 turns with the annulus turned a radian about the axis (its
-/// seams elsewhere; on main a radian left the bodies with sliver faces the check refuses). A
-/// quarter turn spun a radian is still refused by name, as on main (below). The flank's
+/// quarter, a half, three quarters, 1 and 3 turns with the annulus turned a radian about the axis
+/// (its seams elsewhere; before, a radian left the bodies with sliver faces the check refuses). A
+/// quarter turn is a half-turn piece's size, so it keeps the general intersection; spun a radian,
+/// its cut was refused with "keeps faces that bound no material" until #37598. The flank's
 /// walls meet the bore along the vertex's own helix (the screw section of a profile end on the
 /// cylinder, `surface::procedural_sweep::cylinder_section`); the general intersection traced
 /// helices about 5e-5 off it, and the merge then read the long joined flank as coincident with
@@ -1126,6 +1127,7 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
         ("fine", &fine, fine_turn, 0.75, ScrewWalls::Joined, 1.0),
         ("fine", &fine, fine_turn, 0.5, ScrewWalls::Joined, 1.0),
         ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 0.0),
+        ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 1.0),
         (
             "straight",
             &straight,
@@ -1151,16 +1153,6 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
             "{name} {turns} turns {walls:?} spun {spin}: removed {removed}, want {want}"
         );
     }
-    // A quarter turn spun a radian: a wall that short is a half-turn piece's size, so it keeps
-    // the general intersection (saved designs' face names), and that is refused by name, as on
-    // main; the closed form for it is a follow-up
-    assert!(
-        matches!(
-            cut(&fine, 0.25, ScrewWalls::Joined, 1.0),
-            Err(Error::ResultBoundsNoMaterial)
-        ),
-        "a quarter turn spun a radian: refused by name, not built"
-    );
 }
 
 /// A box and a short bar screwed about a rod's axis, everything they pass through

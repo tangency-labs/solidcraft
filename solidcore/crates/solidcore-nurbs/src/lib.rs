@@ -29,6 +29,7 @@
 // Moved from the plan evaluator unchanged; rustfmt skips them there (`eval::plan`) and here.
 #[rustfmt::skip]
 pub mod basis;
+pub mod carry;
 #[rustfmt::skip]
 mod span;
 

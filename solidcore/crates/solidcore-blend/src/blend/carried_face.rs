@@ -567,6 +567,9 @@ pub struct Raised {
     pub feet: Vec<Region2>,
     /// The bores that run down through it past the face, in that frame, each an outline of its own.
     pub bores: Vec<Region2>,
+    /// The bores that open on the face itself, clear of its feet, and run square into it, in that
+    /// frame: a blend that covers one is open over its outline.
+    pub open: Vec<Region2>,
 }
 
 /// How far below the face, as a share of the round's reach, a bore must run to count as one of the
@@ -602,7 +605,7 @@ const FOOT_SAMPLES: usize = 32;
 /// ([`BORE_BELOW`]): that is a hole in the face as any other, and stays open. One that ends higher
 /// is a pocket in the pin, covered where the round covers its mouth. Nothing where a hole in the face
 /// runs at an angle to it ([`BORE_ASIDE`]): the opening straight over it would leave out some of
-/// the round.
+/// the round. And the bores that open on the face itself, those at an angle left out.
 ///
 /// # Errors
 /// Those of [`face_get_boundary_loops`], [`is_concave_edge`] and [`plane_section_regions`].
@@ -612,6 +615,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     let mut uses = loops.edges.into_iter().zip(loops.orientations);
     let mut out = Raised::default();
     let mut feet: Vec<Loop2> = Vec::new();
+    let mut mouths: Vec<Loop2> = Vec::new();
     // the first loop is the face's outer one
     for (i, &count) in loops.edge_counts.iter().enumerate() {
         let rim: Vec<(EdgeId, OrientType)> = uses.by_ref().take(count).collect();
@@ -625,9 +629,11 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         if rises {
             feet.push(foot_outline(k, b, c, &rim)?);
             out.rims.extend(rim.into_iter().map(|(e, _)| e));
+        } else {
+            mouths.push(foot_outline(k, b, c, &rim)?);
         }
     }
-    if feet.is_empty() {
+    if feet.is_empty() && mouths.is_empty() {
         return Ok(out);
     }
     let tol = b.tolerance().max(MIN_SECTION_TOL);
@@ -663,12 +669,21 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         let (a, b) = (middle(a), middle(b));
         crate::math::det::hypot(a.x - b.x, a.y - b.y) <= BORE_ASIDE * depth
     };
-    if deep.iter().any(|h| !half.iter().any(|o| still(h, o))) {
+    let square = |hole: &Loop2| half.iter().any(|o| still(hole, o));
+    if !feet.is_empty() && !deep.iter().all(square) {
         return Ok(Raised::default());
     }
     for hole in deep {
         if in_a_foot(&hole) {
             out.bores.push(Region2 {
+                outer: hole.reversed(),
+                holes: Vec::new(),
+            });
+            continue;
+        }
+        let at = middle(&hole);
+        if square(&hole) && mouths.iter().any(|m| m.holds(at) == Some(true)) {
+            out.open.push(Region2 {
                 outer: hole.reversed(),
                 holes: Vec::new(),
             });

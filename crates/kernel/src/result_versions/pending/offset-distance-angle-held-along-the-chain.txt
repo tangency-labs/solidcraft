@@ -1,0 +1,1 @@
+offset: the stations of a chamfer held to a distance and an angle (blend-distance-angle-held-along-the-chain); no shell or offset makes one, the crate is shared

@@ -259,7 +259,12 @@ fn analysis(app: &mut SolveApp, cmd: &str, p: Value) {
     if let Some(m) = mark {
         MARKS.with(|k| k.borrow_mut().push(m));
     } else if cmd == "inspect.minimum_radius" {
-        app.set_status("Minimum radius: it is straight (no curvature)", false);
+        // A refused reading is not a straight face (#36576).
+        if v["unmeasured"].as_u64().is_some_and(|n| n > 0) {
+            app.set_status(tr!(app, "ui.minimum_radius_unmeasured").to_string(), true);
+        } else {
+            app.set_status("Minimum radius: it is straight (no curvature)", false);
+        }
     }
 }
 

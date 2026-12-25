@@ -793,10 +793,11 @@ pub trait ControlNets: Backend {
     }
 
     /// `body` with face `face` (its index in the body's record) displaced in place by `field`
-    /// over the face's own parameter box (Edit Face): the same faces, edges, vertices and loops in
-    /// the same order. The face must be on a B-spline surface of its own and be that surface's
-    /// whole box; an analytic face is refused (not supported yet). A side the field does not move
-    /// keeps its edge exactly; a side it moves is followed by the face across it.
+    /// over the face's own parameter box (Edit Face): the same faces, edges, vertices and loops,
+    /// faces and edges in the same order (vertices are numbered as the record lists them). The
+    /// face must be on a B-spline surface of its own and be that surface's whole box; an analytic
+    /// face is refused (not supported yet). A side the field does not move keeps its edge exactly;
+    /// a side it moves is followed by the face across it.
     ///
     /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
     ///

@@ -444,6 +444,32 @@ pub(crate) fn trim_dropped_curves(
     })
 }
 
+/// `body` with each face cut along its own `chains` (the face, in `body`'s order, and curves on it
+/// that meet end to end), keeping the regions the faces nearest `points` lie in
+/// (`trim_faces_by_curves`): as [`trim_dropped_curves`], whose lines cut every face they drop onto.
+pub(crate) fn trim_faces_by_curves(
+    name: &str,
+    body: &Body,
+    chains: &[(usize, Vec<solidcraft_smlib::sweeps::Curve>)],
+    points: &[Vec3],
+    refusal: fn(solidcraft_smlib::Error) -> KernelError,
+) -> Result<Body> {
+    let points: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    crate::guard(name, || {
+        let (target, order) = crate::splitface::tagged(name, body)?;
+        let named = |face: usize| if order.faces.is_empty() { Some(face) } else { order.faces.iter().position(|&f| f == face) };
+        let chains = chains
+            .iter()
+            .map(|(face, c)| named(*face).map(|f| (f, c.clone())).ok_or_else(|| KernelError::Invalid(format!("{name}: the body has no face {face}"))))
+            .collect::<Result<Vec<_>>>()?;
+        let result = target.trim_faces_by_curves(&chains, &points, crate::smlib_sweeps::curve_tolerance(body)).map_err(refusal)?;
+        let (mut out, history) = crate::splitface::brought_back(name, body, &order, &result)?;
+        // An authored boundary: later rebuilds keep it.
+        out.regularization_protected = true;
+        Ok(out.with_checked_history(Some(history), &crate::record::counts(&[body])))
+    })
+}
+
 /// A dropped-curve trim's refusal in the user's words: curves that divide no face, and what
 /// solidcore refuses with a reason of its own (a curve that lands on no face, a point to keep
 /// on a cut line); anything else as SMLib's failure.

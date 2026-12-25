@@ -1409,7 +1409,17 @@ impl<O: ClassObject> CurveClassification<O> {
                 // which touch at one point (docs/booleans.md §6), and the heuristic still
                 // shortens it towards that point. And the vertex must stay a vertex of its own
                 // (`run_vertex_is_crowded`): where the curve's next point on either side of it
-                // lies within the imprint's combine radius, the heuristic removes the run.
+                // lies within the imprint's combine radius, the heuristic removes the run. And the
+                // curve must go on past the vertex: a run the curve ends with has no neighbour
+                // there to be joined to and take the class of, and the heuristic removes it as
+                // before (a block's bottom plane over the end of a curvature-continuous round of
+                // a slab's top edge: the whole curve is such a run, 5e-4 to 8e-3 long, and with
+                // it kept the union merged a solid into the outside).
+                let ends_at_vertex = if ii < 2 {
+                    index.checked_add(1).is_none_or(|next| next >= self.size())
+                } else {
+                    index == 0
+                };
                 if !rtn
                     && tgt_end.point_class() == PointClassType::Vertex
                     && near_vertex
@@ -1418,6 +1428,7 @@ impl<O: ClassObject> CurveClassification<O> {
                         || cm_len < total_cc_len / 10.0
                         || cm_len < EFF_ZERO_SQRT)
                     && (on_surface
+                        || ends_at_vertex
                         || mate_mid.point_class() != PointClassType::Face
                         || tgt_class.run_vertex_is_crowded(
                             k,

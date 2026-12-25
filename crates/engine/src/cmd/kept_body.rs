@@ -235,6 +235,12 @@ impl Session {
                 built.push((k.base, k.rebuilt));
             }
         }
+        self.hide_rebuilt(built);
+    }
+
+    /// Give each saved body (its base feature, and the name of the rebuilt body in its place) a
+    /// Remove feature for the rebuilt one, as [`super::open_saved_model`] adds it.
+    fn hide_rebuilt(&mut self, built: Vec<(u64, String)>) {
         if built.is_empty() {
             return;
         }
@@ -339,6 +345,174 @@ impl Session {
         }
         changed
     }
+}
+
+/// The bodies `doc` keeps as they were saved because the version that saved it last (`saved`, its
+/// model) could not build them, and that `model` builds again: a newer version's feature an older
+/// one can't read (#38762). Both would stand in one place. Only a body whose own feature did not
+/// build there counts: with two bodies in the saved model, both are meant.
+pub(super) fn built_again(doc: &Document, model: &solidcraft_doc::Model, saved: &solidcraft_doc::SavedModel) -> Vec<KeptBody> {
+    let mut kept = kept_as_saved(doc);
+    kept.retain(|k| k.remove.is_none() && model.result(k.base).is_some_and(|r| !r.skipped && r.error.is_none()));
+    if kept.is_empty() {
+        return kept;
+    }
+    let built = saved.built_features();
+    kept.retain(|k| model.state_before(k.base).body(&k.rebuilt).is_some_and(|body| !built.contains(&body.feature)));
+    kept
+}
+
+/// Whether `model`, one kept for the design `doc` when it was opened here before, holds a body kept
+/// as saved beside the same body built again. A build that did not leave one of them out may have
+/// kept it: the design is compared with its file's own model again ([`built_again`]).
+pub(super) fn holds_both(doc: &Document, model: &solidcraft_doc::SavedModel) -> bool {
+    let kept = kept_as_saved(doc);
+    if kept.iter().all(|k| k.remove.is_some()) {
+        return false;
+    }
+    let built = model.built_features();
+    kept.iter().filter(|k| k.remove.is_none() && built.contains(&k.base)).any(|k| {
+        let before = doc.features.iter().take_while(|f| f.id != k.base);
+        before.filter(|f| built.contains(&f.id)).any(|f| f.body_names.contains(&k.rebuilt))
+    })
+}
+
+/// What the saved body `k` was called when the design was saved. Opened with the rebuilt body in
+/// its place, it got another name (`Block (2)`), as the rebuilt one had taken its own.
+fn name_before_the_clash(k: &KeptBody, saved: &solidcraft_doc::SavedModel) -> String {
+    let state = saved.final_state().ok();
+    let then = state.as_ref().and_then(|s| s.bodies.iter().find(|b| b.feature == k.base && b.split_from.is_none()));
+    // One a later feature used up is not in the saved model.
+    let numbered = || k.body.strip_prefix(k.rebuilt.as_str()).is_some_and(|rest| rest.starts_with(" ("));
+    then.map(|b| b.name.clone()).unwrap_or_else(|| if numbered() { k.rebuilt.clone() } else { k.body.clone() })
+}
+
+/// Give the features after the first of the bodies `again` the body names their file has. Opened with
+/// both bodies there, a later one whose name the kept body had taken was pinned under another: the
+/// copy a pattern called `Block (2)` as `Block (2) (2)`, and what was done to `Block (2)` failed.
+fn names_from_the_file(s: &mut Session, again: &[KeptBody]) {
+    let Some((file, pinned)) = s.names_in_file.take() else { return };
+    let Some(first) = again.iter().filter_map(|k| s.doc.feature_index(k.base)).min() else { return };
+    let later: Vec<u64> = s.doc.features.iter().skip(first).map(|f| f.id).collect();
+    let doc = s.doc_mut();
+    for id in later {
+        let (Some(f), Some(was), Some(then)) = (doc.feature_mut(id), file.feature(id), pinned.feature(id)) else { continue };
+        // A name given since stays.
+        if f.body_names == then.body_names {
+            f.body_names.clone_from(&was.body_names);
+            f.pattern_names_by_place = was.pattern_names_by_place;
+            f.pattern_names_in_order = was.pattern_names_in_order;
+        } else if f.body_names.len() == then.body_names.len() && then.body_names.len() == was.body_names.len() {
+            // Of several bodies, the ones not renamed get theirs back.
+            for ((name, then), was) in f.body_names.iter_mut().zip(&then.body_names).zip(&was.body_names) {
+                if name == then {
+                    name.clone_from(was);
+                }
+            }
+        }
+        if f.kept_names == then.kept_names {
+            f.kept_names.clone_from(&was.kept_names);
+        }
+    }
+    if doc.reserved_body_names == pinned.reserved_body_names {
+        doc.reserved_body_names.clone_from(&file.reserved_body_names);
+    }
+}
+
+/// Whether anything in `doc`, its drawings included, still names the feature `id`, which is gone: a
+/// drawing's dimension on an edge of the body it made ([`use_rebuilt`] moves none of those).
+fn still_named(doc: &Document, id: u64) -> bool {
+    let Ok(text) = serde_json::to_string(doc) else { return true };
+    let after = |mark: &str, ends: fn(char) -> bool| text.split(mark).skip(1).any(|rest| rest.starts_with(ends));
+    after(&format!("F{id}"), |c| c == ':')
+        || ["origin_feature", "feature"].iter().any(|key| after(&format!("\"{key}\":{id}"), |c| !c.is_ascii_digit()))
+}
+
+/// Leave one body of each pair [`built_again`] finds in the design `s`, rebuilt since it opened as
+/// `opened`. A rebuilt body of the same shape as the saved one is used, and what was put on the saved
+/// one since moves to it. Where the shapes differ, or later work would fail on the rebuilt one or lose
+/// what it is on (a drawing's dimension, a configuration that suppresses the copy), the saved body
+/// stays and hides it, as for any body that came out differently. Undo gives both back. Returns what
+/// to say.
+pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedModel, opened: &Document) -> Vec<String> {
+    let again = built_again(&s.doc, &s.model, saved);
+    if again.is_empty() {
+        return Vec::new();
+    }
+    let clean = !s.document_differs();
+    let before = crate::Snapshot::of(s, "Leave Out Doubled Bodies");
+    // What each is called before the features that kept it go.
+    let named: Vec<(KeptBody, String, String)> = again
+        .into_iter()
+        .map(|mut k| {
+            // A name given since the design opened stays.
+            let names = |doc: &Document| doc.feature(k.base).map(|f| f.body_names.clone());
+            if names(&s.doc) == names(opened) {
+                k.body = name_before_the_clash(&k, saved);
+            }
+            let by = s.model.state_before(k.base).body(&k.rebuilt).map(|b| b.feature);
+            let name = |id: u64| s.doc.feature(id).map_or_else(|| format!("F{id}"), |f| f.name.clone());
+            let (by, base) = (by.map(name).unwrap_or_default(), name(k.base));
+            (k, by, base)
+        })
+        .collect();
+    names_from_the_file(s, &named.iter().map(|(k, _, _)| k.clone()).collect::<Vec<_>>());
+    for (k, _, _) in &named {
+        if let Some(f) = s.doc_mut().feature_mut(k.base) {
+            f.body_names = vec![k.body.clone()];
+        }
+    }
+    s.hide_rebuilt(named.iter().map(|(k, _, _)| (k.base, k.rebuilt.clone())).collect());
+    // A configuration that suppresses the copy leaves the design without the body: the rebuilt one
+    // has no such column, and the Remove feature takes it away in every configuration.
+    let configured = s.doc.configuration_suppression_targets();
+    let mut said = Vec::new();
+    for (k, by, base) in named {
+        let rebuilt = s.model.state_before(k.base);
+        let hidden = kept_as_saved(&s.doc).into_iter().find(|now| now.base == k.base);
+        let was = hidden.as_ref().and_then(|now| now.remove).map(|remove| s.model.state_before(remove)).unwrap_or(rebuilt);
+        let same = s
+            .model
+            .result(k.base)
+            .and_then(|r| r.state.body(&k.body))
+            .is_some_and(|body| was.body(&k.rebuilt).is_some() && difference(body, was.body(&k.rebuilt)).is_none());
+        if same && !configured.contains(&k.base) {
+            let (doc, kept) = (s.doc.clone(), s.kept_as_saved());
+            let shown = shown_name(&kept, &k).to_string();
+            let used = use_rebuilt(s, &json!({ "bodies": [shown] }));
+            if used.is_ok_and(|reply| reply.get("failing").is_none_or(Value::is_null)) && !still_named(&s.doc, k.base) {
+                said.push(format!(
+                    "{by} builds {} again, which the version that saved this design last could not: the copy it kept, {base}, is left out",
+                    k.body
+                ));
+                continue;
+            }
+            s.set_doc((*doc).clone());
+            s.refresh();
+        }
+        said.push(format!(
+            "{by} builds {} again, which the version that saved this design last could not. The body as it was saved is kept, as the base feature {base}, and hides the rebuilt one; {CMD} shows the rebuilt one instead",
+            k.body
+        ));
+    }
+    if s.read_only && clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
+    s.undo.push(before);
+    s.trim_undo_history();
+    said
+}
+
+/// [`settle_built_again`] for a design linked into another one, just opened from its file's `bytes`:
+/// the assembly gets the body once, as the design has it when it is opened itself. The file is not
+/// changed. Returns what to say.
+pub(super) fn settle_linked(part: &mut Session, bytes: &[u8]) -> Vec<String> {
+    if kept_as_saved(&part.doc).iter().all(|k| k.remove.is_some()) {
+        return Vec::new();
+    }
+    let saved = solidcraft_io::read_stale_model(bytes).filter(|model| !model.is_unchecked());
+    saved.map(|saved| part.leave_out_doubled(&saved)).unwrap_or_default()
 }
 
 /// Whether two bodies have as many faces and edges and the same volume, wherever they are.

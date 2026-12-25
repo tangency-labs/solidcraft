@@ -58,6 +58,18 @@ enum Closing {
     Retrying,
     /// Two loops whose extensions cross ([`solidcore_ops::trim::remove_feature_with_crossing_patches`]).
     CrossingPair,
+    /// Two loops neither of which closes alone, the neighbours along one meeting those along the
+    /// other ([`solidcore_ops::trim::remove_ring_extending_neighbours`]).
+    Ring,
+}
+
+/// solidcore's tries at closing a gap, beside each other, each under the token of its own try,
+/// which one closing before it stops.
+fn tries_beside(places: &[usize], attempt: &solidcore_ops::trim::ExtensionTry<'_>) -> Option<(solidcore_ops::Body, solidcore_ops::history::History)> {
+    crate::par::first_beside(places, |place| match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, || attempt(place)),
+        None => attempt(place),
+    })
 }
 
 /// Extend the supports of a recognized feature. Carry the original face and edge names into the repaired body.
@@ -69,13 +81,8 @@ fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BT
     let heal = || -> solidcore_ops::Result<_> {
         let removed = match closing {
             Closing::OneLoop => solidcore_ops::trim::remove_extending_neighbours(operand, order, &picks)?,
-            Closing::Retrying => solidcore_ops::trim::remove_extending_neighbours_retrying(operand, order, &picks, |places, attempt| {
-                // (each under the token of its own try, which one closing before it stops)
-                crate::par::first_beside(places, |place| match solidcraft_smlib::stop::token() {
-                    Some(token) => solidcore_ops::cancel::within(&token, || attempt(place)),
-                    None => attempt(place),
-                })
-            })?,
+            Closing::Retrying => solidcore_ops::trim::remove_extending_neighbours_retrying(operand, order, &picks, tries_beside)?,
+            Closing::Ring => solidcore_ops::trim::remove_ring_extending_neighbours(operand, order, &picks, tries_beside)?,
             Closing::CrossingPair => solidcore_ops::trim::remove_feature_with_crossing_patches(operand, order, &picks)?,
         };
         let Some((healed, history)) = removed else {
@@ -1023,7 +1030,72 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
 /// [`heal_selection`], the cone run on of a flat pick (`cone`) asked first or left out: the plain
 /// heals alone are what main had.
 fn heal_selection_with(body: &Body, faces: &[usize], cone: bool) -> Result<Body> {
-    heal_selection_joining(body, faces, cone, &crate::body::planar_regularize::merge_edges)
+    match heal_selection_joining(body, faces, cone, &crate::body::planar_regularize::merge_edges) {
+        // Only a refusal asks for the ring, so no selection healed before changes.
+        Err(refused) if !stopped() && !matches!(refused, KernelError::Internal(_)) => match guard("delete face", || heal_ring_of_rounds(body, faces))
+        {
+            Ok(Some(healed)) => Ok(healed),
+            Err(e) if stopped() || matches!(e, KernelError::Internal(_)) => Err(e),
+            Ok(None) | Err(_) => Err(refused),
+        },
+        outcome => outcome,
+    }
+}
+
+/// The rounds all the way round a pocket's floor or a wall's foot, one of whose neighbours is
+/// curved (#38594). They meet in mitres at the walls' corners, so they are no tangent chain, and
+/// the planes alone do not close the gap: walls and floor extend, each on its own surface, until
+/// they meet. Only where each face of the pick runs smoothly into both sides, the walls and the
+/// floor, as a round does: a chamfer or a hole's wall is no round, and its refusal stands. A round
+/// may also have an edge that is not smooth, where it runs past a corner onto the next wall.
+fn heal_ring_of_rounds(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
+    let rec = crate::native::brep_record(body)?;
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    if del.iter().any(|&f| f >= rec.faces.len()) || !round_chain(&rec, &del) || curved_neighbour(&rec, &del, |_| false).is_none() {
+        return Ok(None);
+    }
+    let around: Vec<usize> = (0..rec.edges.len())
+        .filter(|&e| {
+            let sides = rec.edges.get(e).map(faces_of).unwrap_or_default();
+            sides.iter().any(|f| del.contains(f)) && sides.iter().any(|f| !del.contains(f))
+        })
+        .collect();
+    // (the loops first: the proof that an edge is smooth can take long)
+    let loops = loops_of(&rec, &around);
+    if loops.len() != 2 {
+        return Ok(None);
+    }
+    let smooth = crate::blend::smooth_joins(body, &around)?;
+    let runs_into = |f: usize, side: &BTreeSet<u32>| {
+        around.iter().zip(&smooth).any(|(&e, &smooth)| {
+            smooth && rec.edges.get(e).is_some_and(|edge| faces_of(edge).contains(&f) && edge.vertices.iter().any(|v| side.contains(v)))
+        })
+    };
+    if !del.iter().all(|&f| loops.iter().all(|side| runs_into(f, side))) {
+        return Ok(None);
+    }
+    match heal_extending(body, &rec, &del, Closing::Ring)? {
+        Some(healed) => without_slits(body, healed),
+        None => Ok(None),
+    }
+}
+
+/// The groups `edges` of `rec` fall into, edges with a vertex in common in one group: the vertices
+/// of each.
+fn loops_of(rec: &Brep, edges: &[usize]) -> Vec<BTreeSet<u32>> {
+    let mut groups: Vec<BTreeSet<u32>> = Vec::new();
+    for edge in edges.iter().filter_map(|&e| rec.edges.get(e)) {
+        let mut group: BTreeSet<u32> = edge.vertices.into_iter().collect();
+        groups.retain(|other| {
+            let apart = other.is_disjoint(&group);
+            if !apart {
+                group.extend(other);
+            }
+            apart
+        });
+        groups.push(group);
+    }
+    groups
 }
 
 /// The join of a body's faces across some of its record edges, as
@@ -1960,13 +2032,21 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
 /// stands; a stop is passed on.
 fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Option<Body>> {
     let del = &with_faces_left_without_area(body, del)?;
+    // solidcore tries shorter distances and caps a round that runs on past its end itself
+    heal_extending(body, rec, del, Closing::Retrying)
+}
+
+/// The gap `del` leaves closed by its neighbours, extended as `closing` says, where every face
+/// that was not picked is still in the result ([`heal_extending_curved`]).
+fn heal_extending(body: &Body, rec: &Brep, del: &BTreeSet<usize>, closing: Closing) -> Result<Option<Body>> {
     let neighbours: BTreeSet<usize> =
         rec.edges.iter().map(faces_of).filter(|fs| fs.iter().any(|f| del.contains(f))).flatten().filter(|f| !del.contains(f)).collect();
-    // solidcore tries shorter distances and caps a round that runs on past its end itself
-    let healed = match heal_from_extensions(body, del, &neighbours, Closing::Retrying) {
+    let ring = matches!(closing, Closing::Ring);
+    let healed = match heal_from_extensions(body, del, &neighbours, closing) {
         Ok(Some(healed)) => healed,
         Ok(None) => return Ok(None),
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        Err(e @ KernelError::Internal(_)) if ring => return Err(e),
         Err(e) => {
             log::debug!("delete_faces: extending the curved neighbours failed: {e}");
             return Ok(None);

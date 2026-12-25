@@ -1546,6 +1546,14 @@ trait QueryBrep: FaceBrep + Sized {
         cc: &mut CurveClassification<UvLineHandle>,
     ) -> Result<()>;
 
+    /// The box of face `f`'s UV trim curves within its surface's domain
+    /// ([`calculate_uv_domain_from_uv_trim_curves`]).
+    fn trimmed_uv_domain(
+        k: &Kernel,
+        f: FaceId,
+        objects: &mut UvLineObjects<Self>,
+    ) -> Result<Extent2d>;
+
     /// [`classify_curve_on_face`] of face `f`.
     #[allow(clippy::too_many_arguments)] // upstream's constructor arguments
     fn classify_curve(
@@ -1571,6 +1579,16 @@ impl QueryBrep for &Brep {
     ) -> Result<()> {
         let b = objects.b;
         qf3::face_classify_uv_line(k, b, f, objects, start, end, src_zone_tol_3d, cc)
+    }
+
+    fn trimmed_uv_domain(
+        k: &Kernel,
+        f: FaceId,
+        objects: &mut UvLineObjects<Self>,
+    ) -> Result<Extent2d> {
+        // the UV trim curves the call makes stay on a copy, as the classification's do
+        let mut copy = objects.b.clone_sharing_surface_caches();
+        calculate_uv_domain_from_uv_trim_curves(k, &mut copy, f)
     }
 
     fn classify_curve(
@@ -1599,6 +1617,14 @@ impl QueryBrep for &mut Brep {
         qf3::face_classify_uv_line_mut(k, f, objects, start, end, src_zone_tol_3d, cc)
     }
 
+    fn trimmed_uv_domain(
+        k: &Kernel,
+        f: FaceId,
+        objects: &mut UvLineObjects<Self>,
+    ) -> Result<Extent2d> {
+        calculate_uv_domain_from_uv_trim_curves(k, objects.b, f)
+    }
+
     fn classify_curve(
         &mut self,
         k: &Kernel,
@@ -1622,7 +1648,9 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
 
 /// Points inside face `f`, one in every interior interval of `CalculateAnInternalPoint`'s
 /// 20 constant-V then 20 constant-U UV lines, each at the fraction `at` of its interval: the
-/// first only when `first_only` (that routine's point). A face no line meets inside gives none.
+/// first only when `first_only` (that routine's point). When no line over the face's UV domain
+/// meets it inside, the lines are spread over the box of its trim curves instead (not upstream).
+/// A face no line meets inside then gives none.
 ///
 /// # Errors
 ///
@@ -1642,10 +1670,6 @@ fn interior_line_points<B: QueryBrep>(
     // locals
     let face = b.brep().face(f)?;
     let uv_dom = face.uv_domain;
-    let u_min = uv_dom.u_min();
-    let u_max = uv_dom.u_max();
-    let v_min = uv_dom.v_min();
-    let v_max = uv_dom.v_max();
     // SmTol::GetZoneTol3d(this): the face's tolerance (SM_USE_OLDTOL)
     let src_zone_tol_3d = face.tolerance;
 
@@ -1670,6 +1694,56 @@ fn interior_line_points<B: QueryBrep>(
 
     let mut classification: CurveClassification<UvLineHandle> = CurveClassification::new(k);
     let mut uv_objects = UvLineObjects::new(b, f);
+
+    let points = points_on_uv_lines(
+        k,
+        f,
+        &mut uv_objects,
+        &mut classification,
+        &uv_dom,
+        &uv_dom,
+        (src_zone_tol_3d, at, first_only),
+    )?;
+    if !points.is_empty() {
+        return Ok(points);
+    }
+
+    // Not upstream (solidcraft#36950): a face can keep the UV domain of the face it was cut
+    // from, and a small piece of that face can lie between the lines spread over it. Spread
+    // over the box of the face's own trim curves, every constant-V line strictly inside the box
+    // crosses the face: the face is connected, so its V values fill the box's V range.
+    let trimmed = match B::trimmed_uv_domain(k, f, &mut uv_objects) {
+        Ok(trimmed) => trimmed,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(points),
+    };
+    if trimmed == uv_dom {
+        return Ok(points);
+    }
+    points_on_uv_lines(
+        k,
+        f,
+        &mut uv_objects,
+        &mut classification,
+        &uv_dom,
+        &trimmed,
+        (src_zone_tol_3d, at, first_only),
+    )
+}
+
+/// The points [`interior_line_points`] asks for, from 20 constant-V then 20 constant-U lines:
+/// each runs across the whole of `uv_dom`, and their constant parameters are spread over
+/// `spread`. The last argument is the zone tolerance, the fraction of an interval a point is
+/// taken at, and whether the first point is enough.
+fn points_on_uv_lines<B: QueryBrep>(
+    k: &Kernel,
+    f: FaceId,
+    uv_objects: &mut UvLineObjects<B>,
+    classification: &mut CurveClassification<UvLineHandle>,
+    uv_dom: &Extent2d,
+    spread: &Extent2d,
+    (src_zone_tol_3d, at, first_only): (f64, f64, bool),
+) -> Result<Vec<Point3>> {
     let mut points = Vec::new();
 
     // first for constant U then V isoparameter lines
@@ -1678,12 +1752,18 @@ fn interior_line_points<B: QueryBrep>(
             let param = f64::from(jj) / 21.0;
             let (start, end) = if ii == 0 {
                 // constant V
-                let v = (1.0 - param) * v_min + (param) * v_max;
-                (Point2::new(u_min, v), Point2::new(u_max, v))
+                let v = (1.0 - param) * spread.v_min() + (param) * spread.v_max();
+                (
+                    Point2::new(uv_dom.u_min(), v),
+                    Point2::new(uv_dom.u_max(), v),
+                )
             } else {
                 // constant U
-                let u = (1.0 - param) * u_min + (param) * u_max;
-                (Point2::new(u, v_min), Point2::new(u, v_max))
+                let u = (1.0 - param) * spread.u_min() + (param) * spread.u_max();
+                (
+                    Point2::new(u, uv_dom.v_min()),
+                    Point2::new(u, uv_dom.v_max()),
+                )
             };
 
             // classify the target UVLine (status ignored upstream; passed on as the fork,
@@ -1692,11 +1772,11 @@ fn interior_line_points<B: QueryBrep>(
             if let Err(e) = B::classify_uv_line(
                 k,
                 f,
-                &mut uv_objects,
+                uv_objects,
                 start,
                 end,
                 src_zone_tol_3d,
-                &mut classification,
+                classification,
             ) {
                 if e.is_unported_or_cancelled()
                     || !uv_line_collapses(k, uv_objects.brep(), f, start, end, src_zone_tol_3d)
@@ -1712,7 +1792,7 @@ fn interior_line_points<B: QueryBrep>(
                     // Found an interior point (on the classification's UV line).
                     let Some(uv_crv) = classification
                         .curve()
-                        .and_then(|h| ClassGeometry::curve(&uv_objects, h))
+                        .and_then(|h| ClassGeometry::curve(&*uv_objects, h))
                     else {
                         continue;
                     };
@@ -6272,6 +6352,49 @@ mod tests {
         let samples = interior_line_samples(&k, &mut b, f, 0.5).unwrap();
         assert!(
             !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
+            "{samples:?}"
+        );
+    }
+
+    /// A face that keeps the UV domain of a larger one it was cut from (solidcraft#36950): the
+    /// 50 square top of a block, its domain 42 times as wide and as high, so that the lines
+    /// spread over the domain are 100 apart and the square lies between two of them each way.
+    /// The point and samples come from lines spread over its own trim curves, in place and on
+    /// the snapshot.
+    #[test]
+    fn an_internal_point_of_a_face_between_the_lines_over_its_domain() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
+        let f = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                crate::topology::face::p4::vertices(&b, f, None, false, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| (b.vertex(v).unwrap().point.z - 50.0).abs() < 1e-9)
+            })
+            .unwrap();
+        let own = calculate_uv_domain_from_uv_trim_curves(&k, &mut b, f).unwrap();
+        let wide = |lo: f64, hi: f64| {
+            let w = hi - lo;
+            (lo - 20.5 * w, lo + 21.5 * w)
+        };
+        let (u0, u1) = wide(own.u_min(), own.u_max());
+        let (v0, v1) = wide(own.v_min(), own.v_max());
+        b.face_mut(f).unwrap().uv_domain = Extent2d::from_bounds(u0, v0, u1, v1);
+
+        let inside = |p: Point3| {
+            (p.z - 50.0).abs() < 1e-9 && p.x > 0.0 && p.x < 50.0 && p.y > 0.0 && p.y < 50.0
+        };
+        let snap = calculate_an_internal_point_snapshot(&k, &b, f).unwrap();
+        assert!(inside(snap), "{snap:?}");
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        assert!(inside(p), "{p:?}");
+        let samples = interior_line_samples(&k, &mut b, f, 0.5).unwrap();
+        assert!(
+            !samples.is_empty() && samples.iter().all(|&q| inside(q)),
             "{samples:?}"
         );
     }

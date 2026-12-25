@@ -863,6 +863,26 @@ pub(crate) mod seeded {
     }
 }
 
+/// How often [`restore_decoded_attributes`] has gone through a B-rep's attributes, for the
+/// tests of the callers that must not do it for each edit they make. Counted as [`seeded`] is.
+#[cfg(test)]
+pub(crate) mod restored {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The calls on this thread since the last [`take`].
+    pub(crate) fn take() -> u64 {
+        CALLS.with(|c| c.replace(0))
+    }
+}
+
 impl NotifyArg {
     fn object_ref(self, env: &NotifyEnv<'_>) -> ObjectRef {
         match self {
@@ -1149,10 +1169,23 @@ impl ArenaNotifyState {
     /// ([`reseed_records`](crate::topology::brep::p3::reseed_records)). `serial` is `b`'s
     /// serial in the context the edit notifies through, if it has one.
     pub(crate) fn reusing(
-        mut records: crate::topology::topology::NotifyRecords,
+        records: crate::topology::topology::NotifyRecords,
         b: &mut Brep,
         serial: Option<u64>,
     ) -> Self {
+        let mut state = Self {
+            records,
+            attributes: AttributeStore::default(),
+        };
+        state.ready_for_next_edit(b, serial);
+        state
+    }
+
+    /// Makes the records those [`Self::new`] makes for `b` as it now is, visiting only what
+    /// changed ([`Self::reusing`]), and leaves the attributes held: for a run of edits of `b`
+    /// under one state, which gives `b` its attributes back once
+    /// ([`Self::restore_attributes`] looks at every attributed object).
+    pub(crate) fn ready_for_next_edit(&mut self, b: &mut Brep, serial: Option<u64>) {
         use crate::topology::loopuse::{entity_of_notify_key, notify_ref};
         let scheme = crate::topology::brep::p3::KeyScheme {
             key_of: &notify_ref,
@@ -1160,11 +1193,7 @@ impl ArenaNotifyState {
             brep_key: notify_ref(EntityRef::Brep(BrepId::from_index(0))).key,
             serial,
         };
-        crate::topology::brep::p3::reseed_records(&mut records, b, &scheme);
-        Self {
-            records,
-            attributes: AttributeStore::default(),
-        }
+        crate::topology::brep::p3::reseed_records(&mut self.records, b, &scheme);
     }
 
     /// The records, for [`Self::with_attributes_of_reusing`].
@@ -1403,6 +1432,8 @@ pub(crate) fn restore_decoded_attributes(
     decode: &dyn Fn(ObjectKey) -> Option<EntityRef>,
 ) -> Result<()> {
     if !store.attributed_objects().is_empty() {
+        #[cfg(test)]
+        restored::note();
         let live = &*b;
         let listed = ListedFlags::of(live);
         store.retain_rekeyed(&|key| {

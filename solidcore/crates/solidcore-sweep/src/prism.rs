@@ -22,6 +22,7 @@ pub mod arc_conversion;
 pub mod bounds;
 pub mod bridge;
 pub mod circles;
+pub mod end_move;
 pub mod extrude;
 pub mod fill;
 pub mod fit;

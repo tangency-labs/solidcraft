@@ -7805,7 +7805,7 @@
   "ui.spline": "Splini",
   "ui.split_body": "Jaa kappale",
   "ui.split_body.cut_with": "Leikkaa kohteella",
-  "ui.split_body.cut_with.body": "Koko pintakappale",
+  "ui.split_body.cut_with.body": "Koko kappale",
   "ui.split_body.cut_with.extended": "Pinta, jatkettuna",
   "ui.split_body.cut_with.faces": "Valitut pinnat",
   "ui.split_body.tool_faces": "Muut työkalupinnat",

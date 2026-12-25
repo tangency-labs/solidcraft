@@ -557,7 +557,8 @@ fn face_index_drafts_and_offsets_match_point_picks() {
     assert_eq!(by_idx.classify_point([0.5, 10.0, 19.5]).unwrap(), Inside);
 
     let by_pt = c.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, 3.0).unwrap();
-    let by_idx = c.offset_faces_by_index(&[top], 3.0).unwrap();
+    let (by_idx, extended_rounds) = c.offset_faces_by_index(&[top], 3.0).unwrap();
+    assert!(extended_rounds.is_empty(), "a cube has no round");
     assert_close(volume(&by_pt), 9200.0, 1e-9, "offset_faces");
     assert_close(volume(&by_idx), 9200.0, 1e-9, "offset_faces_by_index");
     assert_eq!(by_idx.classify_point([10.0, 10.0, 22.5]).unwrap(), Inside);

@@ -2980,6 +2980,100 @@ fn cuts_reaching_sheet_edge_across_bend_succeed_and_refold() {
     }
 }
 
+/// A 100 x 60 plate of 1 mm sheet with a 30 high flange on y = 0, bent R 2 (K 0.44): the bend is
+/// the quarter ring between radius 2 and 3 about y = z = 3.
+fn thin_bend() -> Session {
+    bend_of(1.0, 0.44, 2.0)
+}
+
+/// [`thin_bend`]'s plate and flange, of sheet `t` thick, bent `radius` with K-factor `k`.
+fn bend_of(t: f64, k: f64, radius: f64) -> Session {
+    let mut s = session();
+    rule(&mut s, "Q", t, k, radius, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t]], "height": 30}));
+    s
+}
+
+/// #38758: two 6 mm holes straight down through a bend, 4.5 apart, took the whole bend without a
+/// message. The part keeps the bend: the second hole is refused, as 0.70.0 refused it, or cut
+/// right, at 8486.63 mm³ (integrated apart from the kernel). Boxes that really take the bend,
+/// both sides of a 10 mm stretch and then the stretch, still do: they leave 5700 - 90·3 - 10·2 mm³
+/// of the plate and 2700 - 90·3 - 10·2 of the flange.
+#[test]
+fn overlapping_holes_through_a_bend_never_take_the_whole_bend() {
+    let hole = |x: f64| json!({"radius": 3, "height": 43, "base": [x, 3, -10], "axis": "Z", "operation": "cut"});
+    let whole = 100.0 * 57.0 + 100.0 * 27.0 + 100.0 * PI / 4.0 * 5.0;
+    let mut s = thin_bend();
+    assert!((exact_volume(&s) - whole).abs() < 1e-6 * whole);
+    run(&mut s, "solid.cylinder", hole(40.0));
+    let one = exact_volume(&s);
+    match s.execute("solid.cylinder", &hole(44.5)) {
+        Ok(_) => assert!((exact_volume(&s) - 8486.63).abs() < 0.05, "{}", exact_volume(&s)),
+        Err(e) => {
+            assert!(e.to_string().contains("would take bend 1"), "{e}");
+            assert!((exact_volume(&s) - one).abs() < 1e-9 * one, "the part stays as it was");
+        }
+    }
+
+    let mut s = thin_bend();
+    for (x, length, to) in [(-5.0, 45.0, 6.0), (50.0, 55.0, 6.0), (38.0, 14.0, 5.0)] {
+        run(&mut s, "solid.box", json!({"corner": [x, -5, -5], "length": length, "width": to + 5.0, "height": to + 5.0, "operation": "cut"}));
+    }
+    assert!((exact_volume(&s) - 7820.0).abs() < 1e-6 * 7820.0, "{}", exact_volume(&s));
+}
+
+/// Small holes straight down through a bend, each with its outline a hair from a point where the
+/// bend is looked at for being lost (#38758): they are cut as before. The volumes are worked out
+/// apart from the kernel.
+#[test]
+fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
+    for (t, k, radius, r, at, want) in
+        [(1.0, 0.44, 2.0, 0.2, [70.893751, 2.24054487], 8792.425), (3.0, 0.5, 10.0, 0.4, [64.45375, 3.0628779], 24558.625)]
+    {
+        let mut s = bend_of(t, k, radius);
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": r, "height": radius + t + 40.0, "base": [at[0], at[1], -10], "axis": "Z", "operation": "cut"}),
+        );
+        assert!((exact_volume(&s) - want).abs() < 0.01, "{} vs {want}", exact_volume(&s));
+    }
+}
+
+/// #38758: two holes inside a bend of radius 10, whose outlines are right but which lost the whole
+/// bend as they were cut from the flat, in 0.70.0 too. Refused, or cut right, at 8319.935 mm³
+/// (integrated apart from the kernel). `sheet-cut-loses-a-bend-0.70.0.sc` is that part saved by the
+/// 0.70.0 release, in three pieces: it opens as saved, says that it came out differently, and Undo
+/// shows it with its bend.
+#[test]
+fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
+    let mut s = bend_of(1.0, 0.33, 10.0);
+    let hole = |x: f64, r: f64| json!({"radius": r, "height": 51, "base": [x, 3.441, -10], "axis": "Z", "operation": "cut"});
+    run(&mut s, "solid.cylinder", hole(30.0, 2.19));
+    let one = exact_volume(&s);
+    let rebuilt = match s.execute("solid.cylinder", &hole(34.945, 2.76)) {
+        Ok(_) => 8319.935,
+        Err(e) => {
+            assert!(e.to_string().contains("would take bend 1"), "{e}");
+            one
+        }
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-loses-a-bend-0.70.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 6751.0534;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
+}
+
 /// A 100 x 60 plate of `t` mm sheet, a flange `high` high along y = 0 (R 2, K 0.44), and the
 /// lengths of its flat across the bend: the plate past the bend, the bend, the flange past it.
 fn flanged(t: f64, high: f64) -> (Session, [f64; 3]) {
@@ -3070,8 +3164,8 @@ fn a_chamfer_on_a_moved_end_stays_on_the_body() {
 }
 
 /// `sheet-side-moved-0.70.0.sc`, saved by 0.70.0: [`flanged`]'s 2 mm plate with its end moved out
-/// 10 mm and a hole of radius 3 through it, which left no flat pattern. It opens as saved, says that
-/// it came out differently, and Undo shows the rebuilt one: the same solid, with its flat pattern.
+/// 10 mm and a hole of radius 3 through it, which left no flat pattern. It opens as saved, and computed
+/// again it is the same solid, with its flat pattern.
 #[test]
 fn a_moved_side_saved_by_0_70_0_opens_as_saved() {
     let (_, [plate, bend, flange]) = flanged(2.0, 30.0);
@@ -3082,9 +3176,9 @@ fn a_moved_side_saved_by_0_70_0_opens_as_saved() {
     let right = |s: &Session| assert!((exact_volume(s) - want).abs() < 1e-6 * want, "{} of {want}", exact_volume(s));
     right(&s);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!(!said.contains("came out differently"), "{said:?}");
     right(&s);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.compute_all", json!({}));
     right(&s);
     let got = flat_sides(&mut s);
     assert!((got[0] - (plate + bend + flange)).abs() < 1e-5 && (got[1] - 110.0).abs() < 1e-5, "{got:?}");
@@ -3177,4 +3271,72 @@ fn a_slanted_split_saved_by_0_70_0_opens_as_saved() {
     run(&mut s, "edit.undo", json!({}));
     let got = piece_sizes(&mut s);
     assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "{got:?} of {want:?}");
+}
+
+/// How many faces of the plate's body lie square to X at `x`.
+fn faces_at_x(s: &Session, x: f64) -> usize {
+    let state = s.model.state();
+    let b = &state.bodies.iter().find(|b| b.name == "Plate").unwrap().body;
+    (0..b.face_count())
+        .filter(|&f| match solidcraft_kernel::face_surface(b, f) {
+            Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) => normal.vec().x.abs() > 0.999 && (point.x - x).abs() < 1e-6,
+            _ => false,
+        })
+        .count()
+}
+
+/// The end the plate, the bend and the flange share stays one face on the body when Offset Face moves
+/// it, and after a hole, so that a later step still picks it whole, while the flat pattern follows
+/// both. All its edges round by 0.4: (1 - pi / 4) r^2 along each, twice the strip's middle line and
+/// twice its thickness, which the flat pattern can't show.
+#[test]
+fn a_moved_end_stays_one_face_and_has_its_flat_pattern() {
+    for by in [-1.0, 10.0] {
+        let (mut s, [plate, bend, flange]) = flanged(2.0, 30.0);
+        let end = 100.0 + by;
+        run(&mut s, "solid.offset_face", json!({"faces": [[100, 30, 1]], "distance": by}));
+        assert_eq!(faces_at_x(&s, end), 1, "moved by {by}");
+        run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [90, 30, -4], "axis": "Z", "operation": "cut"}));
+        assert_eq!(faces_at_x(&s, end), 1, "moved by {by}, with a hole");
+        let got = flat_sides(&mut s);
+        assert!((got[0] - (plate + bend + flange)).abs() < 1e-5 && (got[1] - end).abs() < 1e-5, "{by}: {got:?}");
+        let whole = exact_volume(&s);
+        run(&mut s, "solid.fillet", json!({"faces": [[end, 30, 1]], "radius": 0.4, "name": "Soft"}));
+        let middle = plate + flange + std::f64::consts::FRAC_PI_2 * 3.0;
+        let want = (1.0 - std::f64::consts::FRAC_PI_4) * 0.16 * 2.0 * (middle + 2.0);
+        let off = whole - exact_volume(&s);
+        assert!((off - want).abs() < 0.05 * want, "{by}: the rounds take {off}, not {want}");
+        let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("can't include Soft"), "{e}");
+    }
+}
+
+/// Two sides that share a corner, moved in one Offset Face or one after the other: the sheet's faces
+/// have the same names once a flange builds the body from it again.
+#[test]
+fn two_sides_moved_together_keep_the_names_they_get_moved_apart() {
+    let names = |moves: &[Value]| {
+        let mut s = session();
+        rule(&mut s, "Q", 2.0, 0.44, 2.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        for faces in moves {
+            run(&mut s, "solid.offset_face", json!({"faces": faces, "distance": 1}));
+        }
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20}));
+        let state = s.model.state();
+        // The flange's own faces are named by its number, which counts the moves before it.
+        let flange = format!("F{}:", 3 + moves.len());
+        let mut names: Vec<String> = solidcraft_doc::naming::face_names(state.bodies.iter().find(|b| b.name == "Plate").unwrap())
+            .iter()
+            .map(|n| n.replace(&flange, "flange:"))
+            .collect();
+        names.sort();
+        names
+    };
+    let apart = names(&[json!([[100, 30, 1]]), json!([[50, 60, 1]])]);
+    assert_eq!(names(&[json!([[100, 30, 1], [50, 60, 1]])]), apart);
+    assert_eq!(names(&[]), apart, "as if they had not moved");
 }

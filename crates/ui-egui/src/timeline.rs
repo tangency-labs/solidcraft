@@ -646,7 +646,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         // A law extension (a strip at an angle to the surface) has its own drawing.
         FeatureKind::SurfaceExtend { mode: solidcraft_engine::doc::ExtendMode::Law, .. } => "surface_extend_law",
         FeatureKind::SurfaceExtend { .. } => "surface_extend",
-        FeatureKind::SurfaceTrim { .. } => "surface_trim",
+        FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceInset { .. } => "surface_trim",
         FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => "surface_fillet",
         other => crate::workspace::feature_icon(other).unwrap_or("feature"),
     }

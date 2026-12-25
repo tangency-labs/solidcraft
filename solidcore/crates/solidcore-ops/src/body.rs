@@ -1717,6 +1717,9 @@ fn invalid_as_held(
     let Some(c) = level2(k, b)? else {
         return Ok(None);
     };
+    if !c.is_valid() {
+        crate::session::keep_findings(&c.lines());
+    }
     Ok(if c.is_valid() {
         None
     } else if !c.pointers.is_passed() || c.assert_valid.is_none() {

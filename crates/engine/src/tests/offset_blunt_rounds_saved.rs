@@ -1,5 +1,5 @@
-//! Offset Face on the end of a prism whose upright rounds meet each other at a very blunt edge
-//! (#36673).
+//! Offset Face on the end of a prism whose upright rounds or arcs meet each other at a very blunt
+//! edge (#36673, #37012).
 
 use super::*;
 use cad_geom::det::DetMath;
@@ -104,4 +104,60 @@ fn a_prism_with_large_rounds_offset_by_0_69_0_takes_another_height() {
     }
     run(&mut s, "timeline.edit", json!({"feature": "E", "set": {"extent": extent(12)}}));
     built(&mut s, 12, reduced, 12);
+}
+
+/// Three arcs of radius about 9.3 that meet at about 6 degrees, turned `turn` degrees about the
+/// origin, extruded 12.
+fn blunt_arcs(s: &mut Session, turn: f64) {
+    let t = turn * PI / 180.0;
+    let at = |[x, y]: [f64; 2]| [x * t.det_cos() - y * t.det_sin(), x * t.det_sin() + y * t.det_cos()];
+    let (a, b, c) = ([8.598, 2.66], [-6.602, 6.116], [-1.996, -8.776]);
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    for (start, through, end) in [(a, [1.936, 8.515], b), (b, [-8.342, -2.58], c), (c, [6.406, -5.934], a)] {
+        run(s, "sketch.arc.three_point", json!({"start": at(start), "end": at(end), "through": at(through)}));
+    }
+    run(s, "solid.extrude", json!({"distance": 12}));
+}
+
+/// The area those arcs enclose: the triangle of their ends, 105.220032 by the shoelace sum, and
+/// each arc's segment `r^2 (t - sin t) / 2` (`r` the circle through its three points, `t` twice
+/// the angle the chord leaves of a half turn at the middle point): 46.475387, 46.470453 and
+/// 46.478657.
+const BLUNT_AREA: f64 = 244.644_528_96;
+
+/// The end moved is the same outline at the new height. Each upright edge was found again where two
+/// arcs' walls cross at about 6 degrees, too poorly for the check, so small moves were refused at
+/// some turns of the outline.
+#[test]
+fn an_end_of_a_prism_of_bluntly_meeting_arcs_is_offset_both_ways() {
+    for turn in [0.0, 10.0, 90.0, 180.0] {
+        for distance in [1.0, -1.0, 0.1, -0.1] {
+            let mut s = Session::default();
+            blunt_arcs(&mut s, turn);
+            run(&mut s, "solid.offset_face", json!({"faces": [[0, 0, 12]], "distance": distance}));
+            let (volume, faces) = prism(&mut s);
+            let want = BLUNT_AREA * (12.0 + distance);
+            assert!(rel(volume, want) < 1e-6 && faces == 5, "turned {turn}, moved {distance}: {volume} with {faces} faces, against {want}");
+        }
+    }
+}
+
+/// `offset-prism-blunt-arcs-0.69.0.sc`, saved by SolidCraft 0.69.0: that prism with its end moved
+/// out 1, which 0.69.0 refused, so the file holds the prism 12 high and the step's error. Opened, it
+/// is shown as saved, the rebuild says the body came out differently and keeps it, and Undo shows
+/// it 13 high.
+#[test]
+fn a_blunt_arc_prism_offset_that_0_69_0_refused_builds_after_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-prism-blunt-arcs-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (volume, _) = prism(&mut s);
+    assert!(rel(volume, BLUNT_AREA * 12.0) < 1e-6, "shown as saved: {volume}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1") && said.contains("came out differently"), "{said}");
+    let (volume, _) = prism(&mut s);
+    assert!(rel(volume, BLUNT_AREA * 12.0) < 1e-6, "kept as saved: {volume}");
+    run(&mut s, "edit.undo", json!({}));
+    let (volume, faces) = prism(&mut s);
+    assert!(rel(volume, BLUNT_AREA * 13.0) < 1e-6 && faces == 5, "rebuilt: {volume} with {faces} faces");
 }
