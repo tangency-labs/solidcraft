@@ -616,6 +616,7 @@ fn the_reference_is_the_name_of_the_file_the_drawing_is_in() {
     assert_eq!(read(&mut opened), ["Left bracket", "Shop print"]);
     let mut copy = Session::default();
     run(&mut copy, "doc.open", json!({"path": folder.path("Elsewhere.sc")}));
+    run(&mut copy, "drawing.open", json!({"drawing": solidcraft_doc::ids::encode(s.drawing("test").unwrap().id)}));
     assert_eq!(read(&mut copy), ["Left bracket", "Elsewhere"]);
 }
 
