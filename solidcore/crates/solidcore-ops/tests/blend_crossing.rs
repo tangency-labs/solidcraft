@@ -2506,3 +2506,172 @@ fn a_slot_boss_with_a_pin_beside_its_foot_is_not_rounded_in_part() {
         assert!(got > whole - 1e-3 && got < whole + pin + 1e-3, "{got}");
     }
 }
+
+/// #40039: a low step (30 x 20 x 10 with a step from y = 9.052, z = 10..16.77, height h = 6.77)
+/// with a small hole in its wall, rounded at the foot first with r = 7.085 > h (edge-contact
+/// cliff overflow onto the top edge (9.052, 16.77)) and then at the top edge with r = 5.559.
+///
+/// The foot round's wall-side rail moves onto the top edge, so the wall face was absent from
+/// `keep_features_in_bands`'s support list and holes in it were left to the caller's wall-extension
+/// fallback (which shifts the foot cylinder from `y_c = 1.974006` to `1.967000`, adding 1.420 mm³).
+/// With the blended edge's faces included as supports, holes on cliff-overflowed concave rounds
+/// kept directly, and planar end caps merged back into the coplanar end faces, both blind and
+/// through holes stay open and match the rounds-first-then-hole reference to 1e-7.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn low_step_with_wall_hole_keeps_hole_across_foot_then_top_rounds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp, PointClass::Outside};
+    all_fixes();
+
+    let make_step = || {
+        boolean(
+            make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap(),
+            make_box([0.0, 9.052, 10.0], [30.0, 20.0 - 9.052, 6.77]).unwrap(),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let make_wall_hole = |r: f64, z: f64, h: f64| {
+        let cyl = make_cylinder([0.0, 0.0, 0.0], r, h).unwrap();
+        cyl.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [10.159, -20.0, z, 1.0],
+        ])
+        .unwrap();
+        cyl
+    };
+
+    // Exact closed-form volume of the step after foot r1 = 7.085 (edge-contact through
+    // (9.052, 16.77)) and before cutting any hole:
+    //   base + step = 30 * (20 * 10 + 10.948 * 6.77) = 8223.5388 mm³
+    //   foot center: z_c = 10 + r1 = 17.085, y_c = 9.052 - sqrt(r1^2 - (r1 - h)^2)
+    //   foot adds 30 * (r1 * u - 0.5 * (u * (r1 - h) + r1^2 * asin(u / r1))), u = 9.052 - y_c
+    let (h, r1) = (6.77_f64, 7.085_f64);
+    let u = (r1 * r1 - (r1 - h) * (r1 - h)).sqrt();
+    let foot_area = r1 * u - 0.5 * (u * (r1 - h) + r1 * r1 * (u / r1).asin());
+    let step_after_foot = 30.0 * (200.0 + (20.0 - 9.052) * h + foot_area);
+
+    // Build unholed references once for Step 1 and Step 2.
+    let ref1_no_hole = make_step();
+    let f_ref = edge_at(&ref1_no_hole, [3.0, 9.052, 10.0]);
+    blend(
+        &ref1_no_hole,
+        Blend::Round,
+        &[f_ref],
+        &[7.085],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(
+        rel(volume(&ref1_no_hole), step_after_foot) < 1e-7,
+        "step_after_foot: {} vs {step_after_foot}",
+        volume(&ref1_no_hole)
+    );
+    let ref2_no_hole = ref1_no_hole.copy().unwrap();
+    let t_ref = edge_at(&ref2_no_hole, [3.0, 9.052, 16.77]);
+    blend(
+        &ref2_no_hole,
+        Blend::Round,
+        &[t_ref],
+        &[5.559],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    // Cases:
+    // - blind hole r = 0.336 at z = 13.565 (#40039 primary repro: straddles z_meet = 13.7935)
+    // - through hole r = 0.175 at z = 13.565 (#40039 through-hole variant)
+    // - lower blind hole r = 0.336 at z = 11.5 (wholly in foot round)
+    // - higher blind hole r = 0.336 at z = 15.0 (wholly in Step 2 top round)
+    for (name, r_hole, z_hole, h_hole, probe_y) in [
+        ("blind_straddling", 0.336, 13.565, 36.908, 12.0),
+        ("through_0175", 0.175, 13.565, 50.0, 15.0),
+        ("blind_lower", 0.336, 11.5, 36.908, 12.0),
+        ("blind_higher", 0.336, 15.0, 36.908, 12.0),
+    ] {
+        let hole = make_wall_hole(r_hole, z_hole, h_hole);
+        let ref1 = boolean(
+            ref1_no_hole.copy().unwrap(),
+            hole.copy().unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let ref2 = boolean(
+            ref2_no_hole.copy().unwrap(),
+            hole.copy().unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+
+        let b = boolean(make_step(), hole, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let f = edge_at(&b, [3.0, 9.052, 10.0]);
+        blend(&b, Blend::Round, &[f], &[7.085], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name} step 1: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{name} step 1"
+        );
+        assert!(
+            rel(volume(&b), volume(&ref1)) < 1e-7,
+            "{name} step 1: {} vs {}",
+            volume(&b),
+            volume(&ref1)
+        );
+        assert_eq!(
+            b.classify_point([10.159, probe_y, z_hole]).unwrap(),
+            Outside,
+            "{name} step 1 hole closed"
+        );
+
+        let t = edge_at(&b, [3.0, 9.052, 16.77]);
+        blend(&b, Blend::Round, &[t], &[5.559], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name} step 2: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{name} step 2"
+        );
+        assert!(
+            rel(volume(&b), volume(&ref2)) < 1e-7,
+            "{name} step 2: {} vs {}",
+            volume(&b),
+            volume(&ref2)
+        );
+        assert_eq!(
+            b.classify_point([10.159, probe_y, z_hole]).unwrap(),
+            Outside,
+            "{name} step 2 hole closed"
+        );
+    }
+
+    // Also a hole in the floor (z = 10) inside the cliff-overflowed foot round's band.
+    let floor_hole = make_cylinder([15.0, 5.0, 5.0], 0.4, 8.0).unwrap();
+    let ref_floor = boolean(
+        ref1_no_hole.copy().unwrap(),
+        floor_hole.copy().unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let b_floor = boolean(make_step(), floor_hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let f = edge_at(&b_floor, [3.0, 9.052, 10.0]);
+    blend(&b_floor, Blend::Round, &[f], &[7.085], &[], Corners::Filled).unwrap();
+    assert!(b_floor.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        rel(volume(&b_floor), volume(&ref_floor)) < 1e-7,
+        "floor hole: {} vs {}",
+        volume(&b_floor),
+        volume(&ref_floor)
+    );
+    assert_eq!(b_floor.classify_point([15.0, 5.0, 9.0]).unwrap(), Outside);
+}

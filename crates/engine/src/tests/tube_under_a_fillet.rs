@@ -409,3 +409,41 @@ fn a_leaning_wall_s_round_over_a_bore_saved_by_0_71_0_is_rebuilt_the_same() {
     assert!((volume(&mut s) - saved).abs() < 1e-4, "the rebuild: {}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// #40039: a low step (30 x 20 x 10 with a step from y = 9.052, z = 10..16.77) with a small hole
+/// in its wall, rounded at the foot first with r = 7.085 > 6.77 and then at the top edge with
+/// r = 5.559. Both the blind hole (r = 0.336) and the through hole (r = 0.175) stay open and match
+/// the rounds-first-then-hole reference (8,462.439 mm³ for the blind hole, 8,464.413 mm³ for the
+/// through hole), instead of falling back to wall extension (+1.420 mm³).
+#[test]
+fn a_low_step_with_a_wall_hole_matches_rounds_first_when_foot_is_rounded_first() {
+    let build_step = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 16.77], [9.052, 16.77], [9.052, 10], [0, 10], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
+    };
+    let foot = json!({"edges": [[3, 9.052, 10]], "radius": 7.085, "body": "P"});
+    let top = json!({"edges": [[3, 9.052, 16.77]], "radius": 5.559, "body": "P"});
+
+    for (name, radius, height, want) in [("blind_0336", 0.336_f64, 36.908_f64, 8_462.438_556_f64), ("through_0175", 0.175, 50.0, 8_464.412_708)] {
+        let hole =
+            json!({"base": [10.159, -20, 13.565], "radius": radius, "height": height, "axis": [0, 1, 0], "operation": "cut", "targets": ["P"]});
+
+        let mut reference = Session::default();
+        build_step(&mut reference);
+        run(&mut reference, "solid.fillet", foot.clone());
+        run(&mut reference, "solid.fillet", top.clone());
+        run(&mut reference, "solid.cylinder", hole.clone());
+        let ref_vol = volume(&mut reference);
+        assert!((ref_vol - want).abs() < 1e-4, "{name} ref: {ref_vol} vs {want}");
+
+        let mut s = Session::default();
+        build_step(&mut s);
+        run(&mut s, "solid.cylinder", hole);
+        run(&mut s, "solid.fillet", foot.clone());
+        run(&mut s, "solid.fillet", top.clone());
+        let got = volume(&mut s);
+        assert!((got - ref_vol).abs() < 1e-4, "{name}: {got} vs {ref_vol}");
+    }
+}
