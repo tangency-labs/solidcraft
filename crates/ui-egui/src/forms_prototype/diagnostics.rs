@@ -198,13 +198,12 @@ pub(super) fn prepare(app: &mut SolveApp, ctx: &egui::Context) {
                 return;
             }
         };
-        let (tx, done) = std::sync::mpsc::channel();
         let wake = ctx.clone();
-        match std::thread::Builder::new().name("form-check-source".into()).spawn(move || {
+        match crate::control_job::spawn_worker("form-check-source", app.services.worker_wake.as_ref(), move |tx| {
             let _ = tx.send(Arc::new(context.with_source(definition)));
             wake.request_repaint();
         }) {
-            Ok(_) => {
+            Ok(done) => {
                 app.forms_prototype.diagnostics.source_error = None;
                 app.forms_prototype.diagnostics.source_pending = Some(SourcePending { stamp: current, done });
             }

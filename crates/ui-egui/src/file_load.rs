@@ -1724,8 +1724,8 @@ fn start(app: &mut SolveApp) {
     let worker_gate = app.file_load.worker_gate.take();
     // A plugin's failure is worded on the worker, in the window's language.
     let language = app.preferences.language.clone();
-    let wake = request.reply.as_ref().and(app.services.worker_wake.as_ref());
-    let spawned = crate::control_job::spawn_worker("file-load", wake, move |tx| {
+    // A person's Open can hold up a control request even though it has no reply of its own.
+    let spawned = crate::control_job::spawn_worker("file-load", app.services.worker_wake.as_ref(), move |tx| {
         let _language = solidcraft_ui_text::scope(&language);
         #[cfg(test)]
         if let Some((started, release)) = worker_gate {

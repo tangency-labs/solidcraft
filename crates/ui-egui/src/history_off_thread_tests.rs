@@ -1433,6 +1433,49 @@ mod worker_completion {
         answer
     }
 
+    // Keep the first worker inside its wake until the window has had exactly one logic pass
+    // to consume its result and launch the next worker. A send after the wake would be too late.
+    fn start_next_on_wake(app: &mut SolveApp, ctx: &egui::Context, reply: &Receiver<Value>, start: impl FnOnce(&mut SolveApp)) -> Receiver<()> {
+        let limit = Duration::from_secs(30);
+        let (notify, notified) = mpsc::channel();
+        app.services.worker_wake = Some(std::sync::Arc::new(move || {
+            let (release, wait) = mpsc::channel();
+            notify.send(release).unwrap();
+            wait.recv_timeout(limit).unwrap();
+        }));
+        start(app);
+        app.services.worker_wake = None;
+        let release = notified.recv_timeout(limit).expect("first worker did not wake the window");
+        assert_eq!(reply.try_recv(), Err(TryRecvError::Empty));
+        let next = start_worker_pass(app, ctx);
+        release.send(()).unwrap();
+        assert!(matches!(notified.recv_timeout(limit), Err(RecvTimeoutError::Disconnected)));
+        next
+    }
+
+    #[test]
+    fn form_source_wakes_the_waiting_validation() {
+        let (mut h, input) = super::form_validation_harness(false);
+        let reply =
+            super::request_form_validation(&mut h, "engine.execute", json!({"command":"form.prototype.validate","params":{"tolerance":0.01}}));
+        let validation = start_next_on_wake(&mut h.app, &h.ctx, &reply, |app| {
+            logic(app, &h.ctx);
+            let (stamp, source) = crate::forms_prototype::validation_prepared(app);
+            assert!(stamp.is_some() && source.is_none());
+            assert_eq!(app.control_form_validation.len(), 1);
+            assert!(app.control_answering.is_empty());
+            assert_eq!(reply.try_recv(), Err(TryRecvError::Empty));
+        });
+        assert!(crate::forms_prototype::validation_prepared(&h.app).1.is_some());
+        assert!(h.app.control_form_validation.is_empty());
+        assert_eq!(h.app.control_answering.len(), 1);
+        let answer = finish(&mut h.app, &h.ctx, validation, &reply);
+        assert_eq!(answer["ok"], true, "{answer}");
+        let expected = input.check(&solidcraft_engine::schema::forms_prototype::Validate { tolerance: Some(0.01) }).unwrap();
+        assert_eq!(answer["result"], json!(expected));
+        assert!(h.app.control_answering.is_empty());
+    }
+
     #[test]
     fn interference_on_the_shown_and_background_design() {
         let (mut app, ctx) = window();
@@ -1516,6 +1559,40 @@ mod worker_completion {
         source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
         source.execute("file.save_as", &json!({"path":path})).unwrap();
         path
+    }
+
+    #[test]
+    fn user_open_wakes_the_queued_control_open() {
+        let (mut app, ctx) = window();
+        let user = saved_part("user");
+        let queued = saved_part("queued");
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command":"doc.open","params":{"path":queued,"new_tab":true}}));
+        let open = start_next_on_wake(&mut app, &ctx, &reply, |app| {
+            let (started, running) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            app.file_load.worker_gate = Some((started, gate));
+            app.open_path_async(user.to_str().unwrap());
+            running.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(app.file_load.current_request().unwrap().reply.is_none());
+            // Dispatch into the file queue itself, past the control channel's separate hold queue.
+            app.dispatch_control_request(&ctx, req, crate::control_job::JobTarget::App);
+            let waiting = app.file_load.queued_requests();
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[0].path, queued.to_str().unwrap());
+            assert!(waiting[0].reply.is_some());
+            assert_eq!(reply.try_recv(), Err(TryRecvError::Empty));
+            release.send(()).unwrap();
+        });
+        assert_eq!(app.session.path.as_deref(), user.to_str());
+        assert!(app.file_load.queued_requests().is_empty());
+        assert_eq!(app.file_load.current_request().unwrap().path, queued.to_str().unwrap());
+        let answer = finish(&mut app, &ctx, open, &reply);
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(app.session.path.as_deref(), queued.to_str());
+        assert!(app.file_load.idle());
+        drop(app);
+        std::fs::remove_file(user).unwrap();
+        std::fs::remove_file(queued).unwrap();
     }
 
     #[test]
