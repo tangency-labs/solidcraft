@@ -563,7 +563,8 @@ pub(super) fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_bas
             #[cfg(test)]
             solve_counts::copied();
             let before = s.doc.occurrences.iter().map(|o| (o.id, o.transform));
-            let (moved, follow) = moved_by_solution(&mut next.occurrences, before, adjust_base, s);
+            let carried = if adjust_base { Default::default() } else { carried_along(&s.doc, sol) };
+            let (moved, follow) = moved_by_solution(&mut next.occurrences, before, &carried, adjust_base, s);
             // Stored as is: `doc_mut` would first copy the shared design (its undo step holds it) to overwrite the copy.
             s.set_doc(next);
             after_solution_moved(s, &moved, follow);
@@ -582,12 +583,20 @@ pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
     if !doc.apply_joint_solution(sol) {
         return;
     }
+    // Asked before the occurrences are taken out of the design.
+    let carried = carried_along(doc, sol);
     let mut occurrences = std::mem::take(&mut doc.occurrences);
-    let (moved, follow) = moved_by_solution(&mut occurrences, before.into_iter(), false, s);
+    let (moved, follow) = moved_by_solution(&mut occurrences, before.into_iter(), &carried, false, s);
     // Held by the session alone: no copy, and the design's caches are let go as `apply_solution`
     // lets them go.
     s.doc_mut().occurrences = occurrences;
     after_solution_moved(s, &moved, follow);
+}
+
+/// The parts the joints carry along with a captured one ([`solidcraft_doc::Document::carried_by_captures`]).
+/// Looked for only when the solution has a group nothing fixed reaches: a drag solves many times.
+fn carried_along(doc: &solidcraft_doc::Document, sol: &joints::Solution) -> std::collections::HashSet<u64> {
+    if sol.ungrounded.is_empty() { Default::default() } else { doc.carried_by_captures() }
 }
 
 /// A move of an exploded view that follows a part the joints moved: the part, its shown placement,
@@ -595,10 +604,11 @@ pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
 type Follow = (u64, solidcraft_doc::Mat, solidcraft_doc::Mat, solidcraft_doc::Mat);
 
 /// The occurrences a solution moved (`next`, against where they were `before`), and the moves of
-/// an exploded view that follow them.
+/// an exploded view that follow them. `carried`: the parts [`carried_along`] gives.
 fn moved_by_solution(
     next: &mut [solidcraft_doc::Occurrence],
     before: impl Iterator<Item = (u64, solidcraft_doc::Mat)>,
+    carried: &std::collections::HashSet<u64>,
     adjust_base: bool,
     s: &Session,
 ) -> (BTreeSet<u64>, Vec<Follow>) {
@@ -613,6 +623,10 @@ fn moved_by_solution(
             if adjust_base {
                 let next_transform = n.transform;
                 n.adjust_base_for_direct_move(&transform, &next_transform);
+            } else if carried.contains(&n.id) {
+                // Moved without its captured start, it keeps where it stood: that is all the
+                // timeline's Capture Positions have to start it from (#32931).
+                n.base_transform.get_or_insert(transform);
             }
             moved.insert(n.id);
             if let Some(m) = s.exploded.get(&n.id).filter(|m| s.pending_moves.get(&n.id) == Some(m)) {
