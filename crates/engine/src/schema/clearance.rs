@@ -135,6 +135,13 @@ impl JsonSchema for PairList {
     }
 }
 
+/// What `key` says when it is not a number from 0 to `max`, here and in `inspect.clearance`.
+/// `params::num` refuses a size of 1e9 or more, so a `max` at or past it is stated as that
+/// limit, "below 1e9", not as the unreachable `max` itself.
+pub(crate) fn up_to_message(key: &str, max: f64) -> String {
+    if max >= 1e9 { format!("`{key}` must be a number from 0 to below 1e9") } else { format!("`{key}` must be a number from 0 to {max}") }
+}
+
 /// A number from 0 to `max`, read as the handler reads it (`params::num`: finite, under 1e9 in
 /// size), with its message; `null` is the default.
 macro_rules! up_to {
@@ -147,7 +154,7 @@ macro_rules! up_to {
                     .and_then(params::finite)
                     .filter(|x| (0.0..=$max).contains(x))
                     .map(Some)
-                    .ok_or_else(|| D::Error::custom(whole(format!("`{}` must be a number from 0 to {}", $key, $max)))),
+                    .ok_or_else(|| D::Error::custom(whole(up_to_message($key, $max)))),
             }
         }
 

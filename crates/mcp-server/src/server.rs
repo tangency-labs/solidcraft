@@ -588,6 +588,11 @@ impl<T: Tools> Server<T> {
                 else {
                     return Err((INVALID_PARAMS, "`argument` must have a `name` and a `value`, both strings".into()));
                 };
+                let filled = match reference {
+                    Reference::Resource(uri) => self.filled_template(uri, argument, params.get("context")),
+                    Reference::Prompt(_) => None,
+                };
+                let reference = filled.as_deref().map_or(reference, Reference::Resource);
                 let mut values = self.tools.complete(reference, argument, value);
                 let total = values.len();
                 values.truncate(MAX_COMPLETIONS);
@@ -595,6 +600,35 @@ impl<T: Tools> Server<T> {
             }
             _ => Err((METHOD_NOT_FOUND, format!("method `{method}` not found"))),
         }
+    }
+
+    /// Resource template `uri` with the values the client has already chosen for its other
+    /// variables (`context.arguments`, MCP 2025-06-18), so `completing` is answered for that
+    /// choice. Only a listed template is filled: another URI could name a variable many times
+    /// and grow without limit.
+    fn filled_template(&self, uri: &str, completing: &str, context: Option<&Value>) -> Option<String> {
+        let chosen = context?.get("arguments")?.as_object()?;
+        if !self.tools.resource_templates().iter().any(|t| t["uriTemplate"] == uri) {
+            return None;
+        }
+        let mut filled = String::new();
+        let mut rest = uri;
+        while let Some((head, tail)) = rest.split_once('{') {
+            let Some((name, after)) = tail.split_once('}') else { break };
+            filled.push_str(head);
+            match chosen.get(name).and_then(Value::as_str).filter(|v| name != completing && !v.is_empty()) {
+                // One URI component: a `/` in it must not start the next one.
+                Some(value) => filled.push_str(&value.replace('%', "%25").replace('/', "%2F")),
+                None => {
+                    filled.push('{');
+                    filled.push_str(name);
+                    filled.push('}');
+                }
+            }
+            rest = after;
+        }
+        filled.push_str(rest);
+        Some(filled)
     }
 
     /// What the server tells a client at `initialize` that it serves: the tools always, and the

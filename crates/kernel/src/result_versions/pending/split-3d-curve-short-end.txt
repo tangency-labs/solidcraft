@@ -1,0 +1,1 @@
+split: a 3D split curve that stops within 0.01 mm of the face edge is lengthened to it along itself, with no short edge (#37174)
