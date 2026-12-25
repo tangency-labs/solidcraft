@@ -30,13 +30,13 @@ use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{FaceId, RegionId};
 use solidcore::{Brep, Result as KernelResult};
 
-use super::{boolean_as_one, finished, result, BooleanOp};
+use super::{boolean_as_one, finished, result, BooleanOp, Done};
 use crate::body::{Body, Contract, Expect};
 use crate::session::{read_body, read_locked, run};
 use crate::{Error, Result};
 
 /// The faces of each solid of `b`, in the order of its faces. `None` where a face lies between
-/// two solids, which are then not bodies of their own.
+/// two solids, which are then not bodies of their own, or one of several solids has a hollow.
 fn faces_of_solids(b: &Brep) -> KernelResult<Option<Vec<Vec<FaceId>>>> {
     let mut solids: BTreeMap<RegionId, usize> = BTreeMap::new();
     let mut faces: Vec<Vec<FaceId>> = Vec::new();
@@ -63,7 +63,22 @@ fn faces_of_solids(b: &Brep) -> KernelResult<Option<Vec<Vec<FaceId>>>> {
             list.push(f);
         }
     }
+    // (#39345) a body read from a file can have a solid's shell filed as a hollow of the solid it
+    // touches: its volume then counts against the other's. Beside other solids, one with a
+    // second shell is not taken out
+    if solids.len() > 1 {
+        for &solid in solids.keys() {
+            if b.region(solid)?.get_shells(None, |_, _| Ok(true))?.len() != 1 {
+                return Ok(None);
+            }
+        }
+    }
     Ok(Some(faces))
+}
+
+/// How many regions of material `b` has.
+fn solids_in(b: &Brep) -> usize {
+    b.regions().iter().filter(|(_, r)| r.is_void() == 0).count()
 }
 
 /// `b` without the faces `others`.
@@ -171,8 +186,9 @@ impl Solids {
         sets
     }
 
-    /// Each of `sets` of these solids of `body` as a body.
-    fn bodies(&self, body: &Body, sets: &[Vec<usize>]) -> Result<Vec<Body>> {
+    /// Each of `sets` of these solids of `body` as a body. `None` where one does not come out as
+    /// that many solids.
+    fn bodies(&self, body: &Body, sets: &[Vec<usize>]) -> Result<Option<Vec<Body>>> {
         let breps = read_body("touching_solids", body, |k, b| {
             let mut breps: Vec<Brep> = Vec::new();
             for set in sets {
@@ -186,12 +202,14 @@ impl Solids {
                     .collect();
                 let mut one = brep_copy(k, b)?;
                 without(k, &mut one, &others)?;
+                if solids_in(&one) != set.len() {
+                    return Ok(None);
+                }
                 breps.push(one);
             }
             Ok(Some(breps))
         })?;
-        let breps = breps.unwrap_or_default();
-        Ok(breps.into_iter().map(|b| Body::held(b, None)).collect())
+        Ok(breps.map(|breps| breps.into_iter().map(|b| Body::held(b, None)).collect()))
     }
 }
 
@@ -207,13 +225,7 @@ pub(super) fn few_at_a_time(
     contract: Contract,
 ) -> Result<Option<Option<Body>>> {
     // every boolean asks this first, so it only counts the regions of material
-    let several = |body: &Body| {
-        !body.is_poisoned()
-            && read_locked(body, |b| {
-                let solids = b.regions().iter().filter(|(_, r)| r.is_void() == 0);
-                solids.take(2).count() > 1
-            })
-    };
+    let several = |body: &Body| !body.is_poisoned() && read_locked(body, |b| solids_in(b) > 1);
     if !several(a) && !several(b) {
         return Ok(None);
     }
@@ -237,22 +249,36 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
     }
     let mut left: Vec<Body> = Vec::new();
     if op != BooleanOp::Intersect && !clear_a.is_empty() {
-        left.extend(of_a.bodies(a, &[clear_a])?);
+        let Some(clear) = of_a.bodies(a, &[clear_a])? else {
+            return Ok(None);
+        };
+        left.extend(clear);
     }
     if op == BooleanOp::Union {
         if !clear_b.is_empty() {
-            left.extend(of_b.bodies(b, &[clear_b])?);
+            let Some(clear) = of_b.bodies(b, &[clear_b])? else {
+                return Ok(None);
+            };
+            left.extend(clear);
         }
         let singly = |met: Vec<usize>| met.into_iter().map(|i| vec![i]).collect::<Vec<_>>();
-        let ours = of_a.bodies(a, &singly(met_a))?;
-        let theirs = of_b.bodies(b, &singly(met_b))?;
+        let (Some(ours), Some(theirs)) = (
+            of_a.bodies(a, &singly(met_a))?,
+            of_b.bodies(b, &singly(met_b))?,
+        ) else {
+            return Ok(None);
+        };
         let Some(joined) = united(ours, theirs, contract)? else {
             return Ok(None);
         };
         left.extend(joined);
     } else {
-        let ours = of_a.bodies(a, &of_a.apart(&met_a))?;
-        let theirs = of_b.bodies(b, &of_b.apart(&met_b))?;
+        let (Some(ours), Some(theirs)) = (
+            of_a.bodies(a, &of_a.apart(&met_a))?,
+            of_b.bodies(b, &of_b.apart(&met_b))?,
+        ) else {
+            return Ok(None);
+        };
         for one in ours {
             if op == BooleanOp::Subtract {
                 let mut rest = Some(one);
@@ -272,8 +298,13 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
         return Ok(Some(left.pop()));
     }
     let done = run("touching_solids", |k| {
-        let breps = left.iter().map(|b| b.take_held().0).collect();
+        let breps: Vec<Brep> = left.iter().map(|b| b.take_held().0).collect();
+        let solids: usize = breps.iter().map(solids_in).sum();
         let r = sm::combine_disjoint_breps(k, breps)?;
+        // set side by side, one can be taken for a hollow of another it touches
+        if solids_in(&r) != solids {
+            return Ok(Done::Refused(Error::NotSolid));
+        }
         finished(k, r, Expect::SOLID, contract)
     })?;
     result(done, Ok(None)).map(Some)
