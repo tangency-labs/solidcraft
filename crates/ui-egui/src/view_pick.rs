@@ -307,9 +307,10 @@ pub(crate) fn brush_face(
     let bounds = crate::viewport::body_bounds(app, world);
     let active = crate::viewport::active_body_names(app);
     let replaced = app.preview.effective_replaced();
+    let kept = crate::viewport::section_show::kept(app, section);
     let hit = face_candidates(app, world, &bounds, &input, &active, replaced, false, Some(ctx))?
         .into_iter()
-        .filter(|hit| section_keeps(section, o + d * hit.t))
+        .filter(|hit| kept(o + d * hit.t))
         .min_by(|a, b| a.t.total_cmp(&b.t));
     Some(hit.map(|hit| crate::viewport::Hit::Face { body: hit.body, index: hit.face, point: o + d * hit.t }))
 }

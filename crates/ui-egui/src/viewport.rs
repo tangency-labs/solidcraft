@@ -9003,7 +9003,7 @@ impl SectionPreview {
 /// Slice (Sketch Palette): the plane of the sketch being edited, when Slice is on in it. It
 /// stands in for a Section Analysis until it is turned off or the sketch closes: with the
 /// section first, turning Slice on did nothing (#10705).
-fn slice_plane(app: &SolveApp) -> Option<(Vec3, Vec3)> {
+pub(crate) fn slice_plane(app: &SolveApp) -> Option<(Vec3, Vec3)> {
     let id = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(id).filter(|ss| ss.sketch.view.slice)?;
@@ -9898,6 +9898,7 @@ fn trim_preview_covered(app: &SolveApp, (o, d): (Vec3, Vec3), depth: f64, feedba
     let bounds = body_bounds(app, &st);
     let active = active_body_names(app);
     let section = section_planes(app);
+    let kept = section_show::kept(app, &section);
     let replaced = app.preview.effective_replaced();
     let step = 1e-6 * (1.0 + scene_radius(app));
     let limit = depth - step;
@@ -9920,7 +9921,7 @@ fn trim_preview_covered(app: &SolveApp, (o, d): (Vec3, Vec3), depth: f64, feedba
         }
         let hit = first_kept_mesh_face(&mesh, index.as_deref(), &place, (o, d), limit, step, |t, ti| {
             let class = mesh.tri_face.get(ti).and_then(|face| classes.get(*face as usize)).copied().unwrap_or(TriClass::Opaque);
-            class == TriClass::Opaque && crate::view_pick::section_keeps(&section, o + d * t)
+            class == TriClass::Opaque && kept(o + d * t)
         });
         if hit.is_some() {
             return true;
@@ -24044,6 +24045,12 @@ mod tests {
         app.run("browser.opacity", json!({"percent":30,"bodies":["Front"]})).unwrap();
         assert!(!covered(app), "the preview shows through a translucent model face");
         app.run("browser.opacity", json!({"percent":100,"bodies":["Front"]})).unwrap();
+        app.run("inspect.section", json!({"plane":{"origin":[0,8,0],"normal":[0,1,0]}})).unwrap();
+        assert!(covered(app), "the section keeps the front face there");
+        app.run("inspect.section", json!({"show_as":"face"})).unwrap();
+        assert!(!covered(app), "a model hidden behind its cut faces covers nothing");
+        app.run("inspect.section", json!({"show_as":"model"})).unwrap();
+        assert!(covered(app));
         app.run("browser.visibility", json!({"items":["Back"],"visible":true,"isolate":true})).unwrap();
         use solidcraft_engine::schema::view_navigation::IsolateShow;
         for show in [IsolateShow::Hidden, IsolateShow::Transparent, IsolateShow::Wireframe] {
