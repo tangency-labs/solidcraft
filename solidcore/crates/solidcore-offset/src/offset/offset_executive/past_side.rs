@@ -51,6 +51,7 @@ use crate::error::{EntityRef, Result};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
+use crate::mass::integrator::properties::brep_volume_default;
 use crate::math::{Point3, Vec3};
 use crate::primitive::api_primitives::{create_box, create_cylinder_on};
 use crate::topology::brep::p2::is_manifold_solid;
@@ -351,9 +352,14 @@ fn carried(a: &Attribute) -> Attribute {
     }
 }
 
-/// How many faces and edges `b` has.
-fn size(b: &Brep) -> Result<[usize; 2]> {
-    Ok([bp1::faces(b, None)?.len(), bp1::edges(b, None)?.len()])
+/// The least share of the cavity's volume a piece of a hole's wall takes out of it. A cut that
+/// takes less only divides the cavity's faces and edges.
+const LEAST_TAKEN: f64 = 1e-8;
+
+/// The volume `b` holds.
+fn volume(k: &Kernel, b: &Brep) -> Result<f64> {
+    let mut own = b.clone_standing_for_self_keeping_definitions()?;
+    Ok(brep_volume_default(k, &mut own, 0.1 * LEAST_TAKEN)?.abs())
 }
 
 /// The private cavity of `source` (`open` kept) with `pieces` taken out of it, not yet
@@ -389,9 +395,9 @@ pub(super) fn cavity(
         for piece in pieces {
             k.check_cancelled(OP)?;
             cavity.refresh_cached_topology();
-            let before = size(&cavity)?;
+            let before = volume(k, &cavity)?;
             cavity = privately(k, |k| boolean_difference(k, cavity, piece.prism))?;
-            if size(&cavity)? == before {
+            if volume(k, &cavity)? >= before * (1.0 - LEAST_TAKEN) {
                 return Ok(None);
             }
             holes.push(piece.grown);
