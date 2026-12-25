@@ -5,6 +5,10 @@
 //! faces of the two versions by their exact geometry, so each face that is still there keeps its
 //! number wherever it now stands in the file, and a face that is new gets a number no face had.
 
+use std::collections::HashMap;
+
+use cad_geom::prelude::*;
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel::{Body, FaceSurface};
 
@@ -140,8 +144,8 @@ struct Met {
     by_old: Vec<Vec<(usize, bool)>>,
     /// For each new face, the old faces it meets, the same way.
     by_new: Vec<Vec<(usize, bool)>>,
-    /// A point inside each old face, and inside each new one.
-    inside: [Vec<cad_values::Vec3>; 2],
+    /// A point inside each old face, and inside each new one, that is not simply the same face.
+    inside: [HashMap<usize, Vec3>; 2],
 }
 
 impl Met {
@@ -149,11 +153,34 @@ impl Met {
     fn of(old: &Body, new: &Body) -> Option<Self> {
         // Measured once and kept: `one_surface` asks for it with each pair.
         new.exact_bounds().ok()?;
-        let inside = [points_inside(old)?, points_inside(new)?];
-        let [in_old, in_new] = &inside;
-        let on_new = new.faces_within_each(in_old, SAME_FACE).ok()?;
-        let on_old = old.faces_within_each(in_new, SAME_FACE).ok()?;
-        let mut met = Self { by_old: vec![Vec::new(); old.face_count()], by_new: vec![Vec::new(); new.face_count()], inside };
+        let mut met = Self { by_old: vec![Vec::new(); old.face_count()], by_new: vec![Vec::new(); new.face_count()], inside: Default::default() };
+        // Most faces of a new version are as they were: those need no measuring, and no face of
+        // either solid lies over them besides.
+        for (o, n) in unchanged_faces(old, new) {
+            if let (Some(by_old), Some(by_new)) = (met.by_old.get_mut(o), met.by_new.get_mut(n)) {
+                by_old.push((n, true));
+                by_new.push((o, true));
+            }
+        }
+        let left =
+            |rows: &[Vec<(usize, bool)>]| -> Vec<usize> { rows.iter().enumerate().filter(|(_, row)| row.is_empty()).map(|(k, _)| k).collect() };
+        let (left_old, left_new) = (left(&met.by_old), left(&met.by_new));
+        if left_old.is_empty() || left_new.is_empty() {
+            return Some(met);
+        }
+        let (in_old, in_new) = (points_inside(old, &left_old)?, points_inside(new, &left_new)?);
+        let by_face = |count: usize, faces: &[usize], found: Vec<Vec<usize>>| -> Vec<Vec<usize>> {
+            let mut rows = vec![Vec::new(); count];
+            for (face, row) in faces.iter().zip(found) {
+                if let Some(slot) = rows.get_mut(*face) {
+                    *slot = row;
+                }
+            }
+            rows
+        };
+        let on_new = by_face(old.face_count(), &left_old, new.faces_within_each(&in_old, &left_new, SAME_FACE).ok()?);
+        let on_old = by_face(new.face_count(), &left_new, old.faces_within_each(&in_new, &left_old, SAME_FACE).ok()?);
+        met.inside = [left_old.into_iter().zip(in_old).collect(), left_new.into_iter().zip(in_new).collect()];
         let holds = |rows: &[Vec<usize>], face: usize, other: usize| rows.get(face).is_some_and(|row| row.contains(&other));
         let mut pairs: Vec<(usize, usize)> = on_new.iter().enumerate().flat_map(|(o, row)| row.iter().map(move |n| (o, *n))).collect();
         pairs.extend(on_old.iter().enumerate().flat_map(|(n, row)| row.iter().map(move |o| (*o, n))));
@@ -207,7 +234,7 @@ impl Met {
             (None, None) => {
                 let kind = |b: &Body, face| b.face_exact(face).map(|exact| std::mem::discriminant(&exact.surface));
                 let [in_old, in_new] = &self.inside;
-                let normal = |b: &Body, face, points: &[cad_values::Vec3]| b.face_normal_at(face, *points.get(face)?).ok().flatten();
+                let normal = |b: &Body, face, points: &HashMap<usize, Vec3>| b.face_normal_at(face, *points.get(&face)?).ok().flatten();
                 kind(old, o).is_some_and(|was| kind(new, n) == Some(was))
                     && normal(old, o, in_old).zip(normal(new, n, in_new)).is_some_and(|(a, b)| aligned(a, b, false))
             }
@@ -222,12 +249,96 @@ fn only(row: &[(usize, bool)]) -> Option<usize> {
     both.next().filter(|_| both.next().is_none())
 }
 
-/// A point inside each face of `body`; `None` when there is none for one of them.
-fn points_inside(body: &Body) -> Option<Vec<cad_values::Vec3>> {
-    body.points_inside_faces().ok().or_else(|| {
+/// The faces, `(old, new)`, that are the same in both bodies to the digits a file keeps: one
+/// plane, cylinder or cone within the same edges. Those edges bound one region of such a surface
+/// and no other. Each is the only such face for the other.
+fn unchanged_faces(old: &Body, new: &Body) -> Vec<(usize, usize)> {
+    let (rims_old, rims_new) = (rims(old), rims(new));
+    let mut middles: Vec<(Vec3, usize)> = rims_new.iter().enumerate().filter_map(|(n, rim)| Some((middle(rim)?, n))).collect();
+    middles.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for (o, rim) in rims_old.iter().enumerate() {
+        let Some(at) = middle(rim) else { continue };
+        let same = |n: &usize| rims_new.get(*n).is_some_and(|other| same_points(rim, other)) && one_surface(old, o, new, *n);
+        let mut faces = near(&middles, at).filter(same);
+        if let (Some(n), None) = (faces.next(), faces.next()) {
+            found.push((o, n));
+        }
+    }
+    let mut times = vec![0usize; new.face_count()];
+    for (_, n) in &found {
+        if let Some(times) = times.get_mut(*n) {
+            *times += 1;
+        }
+    }
+    found.retain(|(_, n)| times.get(*n) == Some(&1));
+    found
+}
+
+/// Points of the edges of each face of `body` (a quarter, half and three quarters along each),
+/// by their x. None for a face that is not a plane, a cylinder or a cone, or has an edge with no
+/// curve.
+fn rims(body: &Body) -> Vec<Vec<(Vec3, usize)>> {
+    let mut rims: Vec<Vec<(Vec3, usize)>> = vec![Vec::new(); body.face_count()];
+    if body.is_mesh() {
+        return rims;
+    }
+    let mut unread = vec![false; body.face_count()];
+    let query = solidcraft_kernel::query::Query::of(body);
+    for edge in 0..body.edge_count() {
+        let points: Vec<(Vec3, usize)> = body.edge_curve(edge).map_or_else(Vec::new, |curve| {
+            let [start, end] = curve.interval();
+            [0.25, 0.5, 0.75]
+                .into_iter()
+                .filter_map(|t| curve.point(start + t * (end - start)))
+                .filter(|p| p.is_finite())
+                .map(|p| (p, edge))
+                .collect()
+        });
+        for face in query.edge_faces(edge) {
+            if let (Some(rim), Some(unread)) = (rims.get_mut(face), unread.get_mut(face)) {
+                rim.extend_from_slice(&points);
+                *unread |= points.len() != 3;
+            }
+        }
+    }
+    for (face, (rim, unread)) in rims.iter_mut().zip(unread).enumerate() {
+        let bounded = matches!(
+            solidcraft_kernel::face_surface(body, face),
+            Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. })
+        );
+        if unread || !bounded {
+            rim.clear();
+        }
+        rim.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    }
+    rims
+}
+
+/// The mean of the points of `rim`.
+fn middle(rim: &[(Vec3, usize)]) -> Option<Vec3> {
+    (!rim.is_empty()).then(|| rim.iter().fold(Vec3::ZERO, |sum, (p, _)| sum + *p) * (1.0 / rim.len() as f64))
+}
+
+/// Those of `sorted` (by x) within [`SAME_FACE`] of `p`.
+fn near(sorted: &[(Vec3, usize)], p: Vec3) -> impl Iterator<Item = usize> + '_ {
+    let from = sorted.partition_point(|(q, _)| q.x < p.x - SAME_FACE);
+    sorted.iter().skip(from).take_while(move |(q, _)| q.x <= p.x + SAME_FACE).filter(move |(q, _)| q.dist(p) <= SAME_FACE).map(|(_, k)| *k)
+}
+
+/// Whether each point of `a` is one of `b` and the other way round, as many of both.
+fn same_points(a: &[(Vec3, usize)], b: &[(Vec3, usize)]) -> bool {
+    let within = |from: &[(Vec3, usize)], to: &[(Vec3, usize)]| from.iter().all(|(p, _)| near(to, *p).next().is_some());
+    a.len() == b.len() && within(a, b) && within(b, a)
+}
+
+/// A point inside each of `faces` of `body`; `None` when there is none for one of them.
+fn points_inside(body: &Body, faces: &[usize]) -> Option<Vec<Vec3>> {
+    body.points_inside_faces(faces).ok().or_else(|| {
         // A face the kernel places no point in: every point from the triangles instead.
         let shown = crate::ModelBody::new(String::new(), body.clone(), 0);
-        crate::naming::face_spots(&shown).into_iter().map(|spot| spot.map(|spot| spot.point)).collect()
+        let spots = crate::naming::face_spots(&shown);
+        faces.iter().map(|face| spots.get(*face)?.as_ref().map(|spot| spot.point)).collect()
     })
 }
 
@@ -250,7 +361,7 @@ pub(crate) fn one_surface(old: &Body, o: usize, new: &Body, n: usize) -> bool {
 
 /// Whether `a` and `b` run along one direction (within [`cad_geom::affine::PARALLEL_ANGLE`]),
 /// either way along when `unsigned`.
-fn aligned(a: cad_values::Vec3, b: cad_values::Vec3, unsigned: bool) -> bool {
+fn aligned(a: Vec3, b: Vec3, unsigned: bool) -> bool {
     cad_geom::vector::directions_aligned(a.into(), b.into(), cad_geom::det::cos(cad_geom::affine::PARALLEL_ANGLE), unsigned)
 }
 
@@ -258,7 +369,7 @@ fn aligned(a: cad_values::Vec3, b: cad_values::Vec3, unsigned: bool) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use cad_values::Vec3;
+    use cad_values::Vec2;
 
     fn block(min: [f64; 3], max: [f64; 3]) -> Body {
         solidcraft_kernel::box_solid(min.into(), max.into()).unwrap()
@@ -316,7 +427,7 @@ mod tests {
 
     /// A block of 20 x 10 x 5 mm whose third wall is a freeform bulge, each outline point through
     /// `to`.
-    fn bulged(to: impl Fn(f64, f64) -> cad_values::Vec2) -> Body {
+    fn bulged(to: impl Fn(f64, f64) -> Vec2) -> Body {
         use cad_values::{Loop2, Plane, Region2, Seg2};
         let segs = vec![
             Seg2::Line { a: to(0.0, 0.0), b: to(20.0, 0.0) },
@@ -333,7 +444,7 @@ mod tests {
     #[test]
     fn a_freeform_wall_that_moved_is_followed_only_when_it_faces_the_same_way() {
         let freeform = |b: &Body| (0..b.face_count()).find(|k| solidcraft_kernel::face_surface(b, *k).is_none()).unwrap();
-        let old = bulged(cad_values::Vec2::new);
+        let old = bulged(Vec2::new);
         let wall = freeform(&old);
         // The number of the freeform wall of `new`, which stands where the old one did in the file.
         let number = |new: &Body| {
@@ -345,8 +456,8 @@ mod tests {
             assert!(carried.changed.contains(&wall));
             carried.numbers.of(at)
         };
-        assert_eq!(number(&bulged(|x, y| cad_values::Vec2::new(x + 100.0, y))), wall, "the same wall further on");
-        let turned = bulged(|x, y| cad_values::Vec2::new(60.0 - x, -20.0 - y));
+        assert_eq!(number(&bulged(|x, y| Vec2::new(x + 100.0, y))), wall, "the same wall further on");
+        let turned = bulged(|x, y| Vec2::new(60.0 - x, -20.0 - y));
         assert!(number(&turned) >= old.face_count(), "the wall faces the other way");
         // Not moved, only listed again: the same one.
         let same = carry(&old, &FaceNumbers::default(), &numbered(&old), &cut(&old, &block([1.0, 1.0, 4.0], [2.0, 2.0, 6.0]))).unwrap();
@@ -356,10 +467,30 @@ mod tests {
     /// Faces the kernel can't measure are not "gone": there is no answer.
     #[test]
     fn a_body_whose_faces_cannot_be_measured_gives_no_answer() {
-        use cad_values::Vec3 as V;
-        let mesh = solidcraft_kernel::mesh_body(&[V::ZERO, V::X, V::Y, V::Z], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+        let mesh = solidcraft_kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
         let old = block([0.0; 3], [40.0, 24.0, 10.0]);
         assert_eq!(carry(&old, &FaceNumbers::default(), &numbered(&old), &mesh), None);
+    }
+
+    /// The faces told from their edges alone: all of a body that is the same, none of a dome that
+    /// is a bowl now, whose edges and sphere are the same.
+    #[test]
+    fn faces_within_the_same_edges_are_unchanged_when_the_edges_leave_no_choice() {
+        let drilled =
+            cut(&block([0.0; 3], [40.0, 24.0, 10.0]), &solidcraft_kernel::cylinder(Vec3::new(20.0, 12.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap());
+        let same: Vec<_> = (0..drilled.face_count()).map(|k| (k, k)).collect();
+        assert_eq!(unchanged_faces(&drilled, &drilled), same);
+        // Without the hole, the top and the bottom have other edges.
+        let mut plain: Vec<_> = unchanged_faces(&drilled, &block([0.0; 3], [40.0, 24.0, 10.0])).into_iter().map(|(o, _)| o).collect();
+        plain.sort_unstable();
+        let sides = [[0.0, 12.0, 5.0], [40.0, 12.0, 5.0], [20.0, 0.0, 5.0], [20.0, 24.0, 5.0]].map(|p| face_at(&drilled, p));
+        assert!(plain.len() == 4 && sides.iter().all(|k| plain.contains(k)), "{plain:?}");
+        let ball = solidcraft_kernel::sphere(Vec3::ZERO, 10.0).unwrap();
+        let dome = cut(&ball, &block([-20.0, -20.0, -20.0], [20.0, 20.0, 0.0]));
+        let bowl = cut(&ball, &block([-20.0, -20.0, 0.0], [20.0, 20.0, 20.0]));
+        assert_eq!(unchanged_faces(&dome, &bowl), []);
+        let round = face_at(&dome, [0.0, 0.0, 10.0]);
+        assert!(carry(&dome, &FaceNumbers::default(), &numbered(&dome), &bowl).unwrap().changed.contains(&round));
     }
 
     #[test]

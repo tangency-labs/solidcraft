@@ -2841,16 +2841,28 @@ impl Body {
     /// For each of `points`, in order, the faces within `reach` of it by the exact distance to the
     /// trimmed face, in face order: [`Body::faces_within`] for many points at once. Only a face
     /// whose box ([`Body::face_boxes`]) comes within reach of a point is measured from it, all of
-    /// them in one kernel call.
+    /// them in one kernel call. Only the faces `among` are looked at.
     ///
     /// # Errors
     /// For a mesh body or one the kernel can't take, and when a distance can't be measured.
-    pub fn faces_within_each(&self, points: &[Vec3], reach: f64) -> Result<Vec<Vec<usize>>> {
+    pub fn faces_within_each(&self, points: &[Vec3], among: &[usize], reach: f64) -> Result<Vec<Vec<usize>>> {
+        let mut wanted = vec![false; self.face_count()];
+        for face in among {
+            if let Some(slot) = wanted.get_mut(*face) {
+                *slot = true;
+            }
+        }
+        let is_wanted = |face: usize| wanted.get(face) == Some(&true);
         if self.held_body().is_some() {
-            return points.iter().map(|p| Ok(self.faces_within(*p, reach)?.into_iter().map(|(face, _)| face).collect())).collect();
+            return points
+                .iter()
+                .map(|p| Ok(self.faces_within(*p, reach)?.into_iter().map(|(face, _)| face).filter(|face| is_wanted(*face)).collect()))
+                .collect();
         }
         let boxes = self.face_boxes().ok_or_else(|| KernelError::Invalid("faces near points: no exact faces".into()))?;
-        let near = |p: &Vec3| -> Vec<usize> { boxes.iter().enumerate().filter(|(_, b)| b.distance_to(*p) <= reach).map(|(face, _)| face).collect() };
+        let near = |p: &Vec3| -> Vec<usize> {
+            boxes.iter().enumerate().filter(|(face, b)| is_wanted(*face) && b.distance_to(*p) <= reach).map(|(face, _)| face).collect()
+        };
         let mut found: Vec<Vec<usize>> = points.iter().map(near).collect();
         let pairs: Vec<(usize, [f64; 3])> =
             points.iter().zip(&found).flat_map(|(p, faces)| faces.iter().map(|face| (*face, [p.x, p.y, p.z]))).collect();
@@ -3032,15 +3044,24 @@ impl Body {
         crate::surface_untrim::face_point(self, face)
     }
 
-    /// [`Body::point_inside_face`] for every face of the body, in face order, read once for all.
+    /// [`Body::point_inside_face`] for each of `faces`, in order, in one kernel call.
     ///
     /// # Errors
     /// For a mesh body, and when the kernel can't place a point in one of the faces.
-    pub fn points_inside_faces(&self) -> Result<Vec<Vec3>> {
+    pub fn points_inside_faces(&self, faces: &[usize]) -> Result<Vec<Vec3>> {
         if self.is_mesh() {
             return Err(KernelError::Invalid("points inside faces: a mesh body".into()));
         }
-        crate::surface_untrim::face_points(self)
+        if self.held_body().is_some() {
+            return faces.iter().map(|face| self.point_inside_face(*face)).collect();
+        }
+        let form = self.ops_body().ok_or_else(|| KernelError::Invalid("points inside faces: no exact faces".into()))?;
+        let (body, order) = &*form;
+        let kernel_face =
+            |face: &usize| order.faces.get(*face).copied().ok_or_else(|| KernelError::Invalid("points inside faces: no such face".into()));
+        let picked = solidcore_ops::Order { faces: faces.iter().map(kernel_face).collect::<Result<_>>()?, ..Default::default() };
+        let points = body.face_internal_points(&picked).map_err(|e| KernelError::Failed(format!("points inside faces: {e}")))?;
+        Ok(points.into_iter().map(v3).collect())
     }
 
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.

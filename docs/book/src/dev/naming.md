@@ -81,7 +81,8 @@ their face by place; Update Links warns about joints that do.
 
 A linked STEP file has no such names, so its faces stay `F<import>:face:<k>`. A new version of the
 file may list the same faces in another order, so Update Links matches the faces of the two versions
-by their exact geometry (one surface, and a point inside one face lies on the other) and the Import
+by their exact geometry (one plane, cylinder or cone within the same edges; else one surface, and a
+point inside one face lies on the other) and the Import
 feature keeps the number each face goes by (`Feature::link_face_numbers`): `<k>` is the face's place
 in the file only until the order changes. The numbers are saved with the digest of the file and are
 ignored beside any other. A body the new file renames is known by the faces it shares with the old

@@ -11417,7 +11417,7 @@ mod tests {
     }
 
     /// #39268: two bodies, both renamed and listed the other way round. Each is known by where its
-    /// faces are. Bodies somewhere else get numbers no face had, and the reply names the round.
+    /// faces are. Bodies somewhere else get numbers no face had.
     #[test]
     fn renamed_linked_step_bodies_are_told_apart_by_their_faces() {
         let (dir, step) = step_dir("two-renamed");
@@ -11444,11 +11444,12 @@ mod tests {
         write_step(&step, &blocks(["Right B", "Left B"], [right, left]));
         let text = std::fs::read_to_string(&step).unwrap();
         std::fs::write(&step, faces_in_order(&text, &[5, 4, 3, 2, 1, 0])).unwrap();
-        run(&mut s, "component.update_links", json!({}));
-        assert_eq!(on.map(|at| named(&s, at)), before);
-        write_step(&step, &blocks(["Left C", "Right C"], [[500.0, 0.0, 0.0], [500.0, 60.0, 0.0]]));
         let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(on.map(|at| named(&s, at)), before);
+        // The round names its body, which is gone by that name: it fails and is named.
         assert!(update["warnings"].to_string().contains("OnRight"), "{update}");
+        write_step(&step, &blocks(["Left C", "Right C"], [[500.0, 0.0, 0.0], [500.0, 60.0, 0.0]]));
+        run(&mut s, "component.update_links", json!({}));
         for at in on {
             let now = named(&s, [at[0] + 500.0, at[1], at[2]]);
             assert!(!before.contains(&now), "{now}");
