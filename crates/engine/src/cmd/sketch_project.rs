@@ -1506,7 +1506,7 @@ const NO_VIEW: &str = "not supported yet: model projection in a sheet sketch: sk
 
 /// Project works in the sketch being edited, but not in a sheet's own, which has no model to
 /// project from.
-fn projects_here(s: &Session) -> std::result::Result<(), String> {
+pub(super) fn projects_here(s: &Session) -> std::result::Result<(), String> {
     in_sketch(s)?;
     let own = s.sheet_sketching() && s.active_sheet_sketch.as_ref().is_some_and(|entry| entry.owner.view().is_none());
     if own { Err(NO_VIEW.into()) } else { Ok(()) }

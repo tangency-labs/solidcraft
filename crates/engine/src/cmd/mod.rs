@@ -177,8 +177,8 @@ pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
-pub(crate) use drawing_sketch::{ViewSketchNote, follow_view_links};
 pub(crate) use drawing_sketch::refuse_outside_drawing;
+pub(crate) use drawing_sketch::{ViewSketchNote, follow_view_links};
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
 pub(crate) use edit::pick_mode;
 pub(crate) use face::FaceRefForm;
@@ -810,7 +810,7 @@ impl CommandSpec {
         if names_sketch
             && self.part != Part::Drawing
             && !s.sheet_sketching()
-            && std::ptr::fn_addr_eq(self.enabled, in_sketch as Enabled)
+            && [in_sketch as Enabled, sketch_project::projects_here].iter().any(|open| std::ptr::fn_addr_eq(self.enabled, *open))
             && self.contract.is_some_and(|c| c.allowed_keys().contains("sketch"))
         {
             return Ok(());

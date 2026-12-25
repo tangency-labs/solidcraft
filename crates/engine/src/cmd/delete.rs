@@ -1719,7 +1719,8 @@ mod tests {
     }
 
     /// A finished sketch of the sheet is selected and deleted like a note, with its fill, in one undo
-    /// step that brings both back. It isn't deleted while it is being edited.
+    /// step that brings both back. While it is being edited a dry run, which leaves it open, says to finish
+    /// it first; the delete itself finishes it, as every command does that isn't the sketch's own.
     #[test]
     fn a_selected_sheet_sketch_is_deleted_with_its_fill_in_one_undo_step() {
         let (mut s, [front, ..], _, _, drawing) = sheet_objects();
@@ -1743,7 +1744,7 @@ mod tests {
         run(&mut s, "select.set", json!({"items": [item(drawing, sketch)]}));
 
         run(&mut s, "drawing.sketch.edit", json!({"sketch": ids::encode(sketch)}));
-        let refused = s.execute("selection.delete", &json!({"items": [item(drawing, sketch)]})).unwrap_err().to_string();
+        let refused = s.execute("selection.delete", &json!({"items": [item(drawing, sketch)], "dry_run": true})).unwrap_err().to_string();
         assert!(refused.contains("finish or cancel the sketch"), "{refused}");
         run(&mut s, "sketch.finish", json!({}));
 
