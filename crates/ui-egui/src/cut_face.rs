@@ -34,6 +34,9 @@ pub struct Finder {
     gave_up: Option<Sought>,
     /// The cut faces the pointer was on: their edges and corners can be picked, too.
     found: Vec<Sel>,
+    /// The session last seen and what its section cut with, to let go of what an open window has
+    /// picked of a cut that moved.
+    cuts: Option<(u64, Vec<SectionPlane>)>,
 }
 
 impl Finder {
@@ -126,6 +129,11 @@ fn known(s: &Session, sel: &Sel) -> Option<(Arc<CutFace>, Arc<Mesh>)> {
     Some((face, mesh))
 }
 
+/// Whether `sel` is picked of a cut and known not to be there any more.
+pub(crate) fn missing(s: &Session, sel: &Sel) -> bool {
+    sel.cut().is_some() && matches!(s.cut_face_ready(sel), Some(Err(_)))
+}
+
 /// Whether the face of `sel` is still to be found, or to be meshed: a measurement can find a face
 /// without drawing it. An error is an answer too: there is no such face.
 fn unknown(s: &Session, sel: &Sel) -> bool {
@@ -171,6 +179,7 @@ fn picked(app: &SolveApp) -> impl Iterator<Item = &Sel> {
 /// Each frame: look for the exact faces of the cut faces hovered and picked, and let go of picks
 /// that are no cut face any more (the section moved, the body changed there).
 pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
+    let_go_moved(app);
     if let Some((sought, job)) = &app.cut_faces.job {
         match job.try_recv() {
             Err(TryRecvError::Empty) => {
@@ -189,12 +198,13 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     }
     drop_gone(app);
     offer_borders(app);
-    app.session.keep_cut_faces(picked(app).count() + app.cut_faces.found.len());
+    let chips = &app.agent_chat.gone.cuts;
+    app.session.keep_cut_faces(picked(app).count() + app.cut_faces.found.len() + chips.len());
     let sought = |sel: &Sel| {
         let (body, plane, _) = sel.cut()?;
         Some(Sought { uid: app.session.uid, revision: app.session.revision, body: body.to_string(), plane })
     };
-    let next = hovered(app).iter().chain(picked(app)).find_map(|sel| {
+    let next = hovered(app).iter().chain(picked(app)).chain(chips).find_map(|sel| {
         let what = sought(sel).filter(|w| app.cut_faces.gave_up.as_ref() != Some(w))?;
         unknown(&app.session, sel).then_some(())?;
         Some((what, app.session.cut_face_work(sel).ok()?))
@@ -240,6 +250,19 @@ fn offer_borders(app: &mut SolveApp) {
 /// be cut on the window thread.
 pub(crate) fn awaited(app: &SolveApp, items: &[Sel]) -> bool {
     app.cut_faces.gave_up.is_none() && items.iter().any(|x| app.session.cut_face_ready(x).is_none())
+}
+
+/// Let go of what the open window has picked of a cut whose plane moved or went, as the session
+/// does with the selection.
+fn let_go_moved(app: &mut SolveApp) {
+    let now = app.session.section_cuts();
+    let Some((uid, before)) = app.cut_faces.cuts.replace((app.session.uid, now.clone())) else { return };
+    if uid != app.session.uid || before == now {
+        return;
+    }
+    for input in app.dialog.iter_mut().flat_map(|d| &mut d.inputs) {
+        input.items.retain(|x| !solidcraft_engine::cut_face::let_go(x, &before, &now));
+    }
 }
 
 fn drop_gone(app: &mut SolveApp) {

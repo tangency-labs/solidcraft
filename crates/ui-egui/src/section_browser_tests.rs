@@ -1611,3 +1611,67 @@ fn a_found_cut_face_lights_up_once_it_is_meshed() {
     wait(&mut h, "it lights up", |h| crate::cut_face::lit(&h.app, &sel) != 0);
     assert!(meshed());
 }
+
+/// What Measure has picked of a cut goes with the section's plane as the selection does, also when
+/// the plane that takes its place runs through the picked point (#6620).
+#[test]
+fn measure_lets_go_of_a_cut_face_whose_plane_turned() {
+    let mut h = block_cut_through_its_hole();
+    h.app.start("inspect.measure");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
+    let picks = |h: &Harness| h.app.dialog.as_ref().map(|d| d.inputs[0].items.len());
+    assert_eq!(picks(&h), Some(1));
+    // Another plane beside it leaves it.
+    h.app.run("inspect.section", json!({"plane": "YZ", "at": 10, "add": true})).unwrap();
+    h.frames(2);
+    assert_eq!(picks(&h), Some(1));
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 5, "replace": 1})).unwrap();
+    h.frames(2);
+    assert_eq!(picks(&h), Some(0));
+}
+
+/// Over a cut face the right-click menu offers Select Other, for what lies beneath it, beside the
+/// section's own entries, and leaves the selection as it is (#6620).
+#[test]
+fn the_menu_of_a_cut_face_offers_select_other() {
+    let mut h = block_cut_through_its_hole();
+    h.step(&json!({"click": {"world": [5, 20, 5]}, "button": "right"})).unwrap();
+    let menu = h.call("ui.menu", json!({}))["result"].clone();
+    let items: Vec<&str> = menu["items"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()).collect();
+    assert!(items.contains(&"ui.selectOther") && items.contains(&"ui.editSectionView"), "{items:?}");
+    assert!(h.app.session.selection.is_empty());
+}
+
+/// A cut face attached in the chat is struck through once the design has none there any more
+/// (#6620): that is found in the background, as nobody else asks for it. The block's cut reaches
+/// Z = 25, then only Z = 10.
+#[test]
+fn a_chats_cut_face_is_missing_once_the_body_ends_below_it() {
+    let mut h = harness();
+    h.app.run("parameters.add", json!({"name": "tall", "expression": "25 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": "tall", "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 20})).unwrap();
+    let sel = solidcraft_engine::Sel::CutFace { body: "Block".into(), plane: 1, point: cad_values::Vec3::new(5.0, 20.0, 20.0) };
+    let context = solidcraft_engine::selection_context::describe(&mut h.app.session, &[sel]);
+    h.app.agent_chat.pills.push(crate::agent_chat::Pill { id: 1, label: "Cut face".into(), context });
+    // As the open chat asks each frame.
+    let missing = |h: &mut Harness| {
+        crate::agent_chat::refresh_gone(&mut h.app);
+        h.app.agent_chat.gone.pills.clone()
+    };
+    for _ in 0..60 {
+        assert_eq!(missing(&mut h), [false]);
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.app.run("parameters.change", json!({"name": "tall", "expression": "10 mm"})).unwrap();
+    for _ in 0..400 {
+        if missing(&mut h) == [true] {
+            return;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("still there: {:?}", h.app.agent_chat.gone.pills);
+}

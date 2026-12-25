@@ -357,9 +357,8 @@ pub fn is_gone(session: &Session, entry: &Entry, names: &mut NameCache) -> bool 
         Sel::Body { name } => state.body(name).is_none(),
         Sel::Feature { id } => session.doc.feature(*id).is_none(),
         Sel::JointOrigin { name } => !session.doc.assembly.origins.iter().any(|origin| &origin.name == name),
-        Sel::CutFace { body, plane, point } | Sel::CutEdge { body, plane, point } | Sel::CutVertex { body, plane, point } => {
-            state.body(body).is_none() || session.check_cut_face(*plane, *point).is_err()
-        }
+        // Known once somebody looked for it in the design as it is: finding it can take a while.
+        Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => matches!(session.cut_face_ready(sel), Some(Err(_))),
         Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
             let Some(model_body) = state.body(body) else { return true };
             if entry.names.is_empty() {
