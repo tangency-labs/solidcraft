@@ -64,7 +64,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 /// Paths for a complete and a partial import, and the exact warning for the missing box.
@@ -217,6 +217,7 @@ fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
 
     // The reader has no warning for the block: its reply alone lets the import through.
     let mut session = solidcraft_engine::Session::default();
+    session.set_answers_import_checks(false);
     let opened = session.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
     assert_eq!(opened["warnings"], json!([]), "{opened}");
     assert_eq!(opened["bodies"], json!(["GapVertex_b01"]), "{opened}");
@@ -259,6 +260,80 @@ fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
     }
 }
 
+/// Without the font next to the design, changing the text parameter changes the outlines.
+#[test]
+fn missing_sketch_font_warns_and_can_stop_an_export() {
+    let dir = Scratch::new();
+    let font = dir.0.join("Label.ttf");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf"), &font).unwrap();
+    let script = json!({"commands": [
+        {"command":"parameters.add","params":{"name":"rev","expression":"R0","unit":"text"}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"Label"}},
+        {"command":"sketch.text","params":{"text_expression":"rev","at":[0,0],"height":10,"font":"Label.ttf"}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"solid.extrude","params":{"sketch":"Label","distance":1}}
+    ]});
+    std::fs::write(dir.0.join("label.json"), script.to_string()).unwrap();
+    let saved = cli().current_dir(&dir.0).args(["run", "label.json", "--save", "label.sc"]).output().unwrap();
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+    let check = |mode: &str, extra: &[&str]| {
+        let mut cmd = cli();
+        cmd.current_dir(&dir.0).arg(mode).args(extra);
+        if mode == "run" {
+            cmd.args(["--in", "label.sc", "--param", "rev=R1"]);
+        } else {
+            cmd.arg("label.sc");
+        }
+        cmd.output().unwrap()
+    };
+    for mode in ["eval", "run"] {
+        let clean = check(mode, &["--fail-on-missing-fonts"]);
+        assert!(clean.status.success(), "{mode}: {}", String::from_utf8_lossy(&clean.stderr));
+        assert!(!String::from_utf8_lossy(&clean.stderr).contains("Label.ttf"));
+    }
+    std::fs::remove_file(font).unwrap();
+    for mode in ["eval", "run"] {
+        let normal = check(mode, if mode == "run" { &["--out", "normal.stl"] } else { &[] });
+        let stderr = String::from_utf8_lossy(&normal.stderr);
+        assert!(normal.status.success(), "{mode}: {stderr}");
+        assert!(stderr.contains("Label.ttf") && stderr.contains("built-in font"), "{mode}: {stderr}");
+        assert_eq!(stderr.matches("warning:").count(), 1, "{mode}: {stderr}");
+        if mode == "eval" {
+            let report: Value = serde_json::from_slice(&normal.stdout).unwrap();
+            let warning = report["timeline"][0]["warning"].as_str().unwrap();
+            assert!(stderr.contains(warning), "{stderr} omits {warning}");
+        }
+        let mut strict = vec!["--fail-on-missing-fonts", "--allow-errors", "--quiet"];
+        if mode == "run" {
+            strict.extend(["--out", "strict.stl", "--save", "strict.sc"]);
+        }
+        let stopped = check(mode, &strict);
+        let stderr = String::from_utf8_lossy(&stopped.stderr);
+        assert_eq!(stopped.status.code(), Some(1), "{mode}: {stderr}");
+        assert!(stderr.contains("Label.ttf") && stderr.contains("--fail-on-missing-fonts"), "{mode}: {stderr}");
+    }
+    assert!(dir.0.join("normal.stl").metadata().unwrap().len() > 0);
+    assert!(!dir.0.join("strict.stl").exists() && !dir.0.join("strict.sc").exists());
+}
+
+#[test]
+fn missing_sketch_font_check_ignores_a_missing_glyph_in_an_available_font() {
+    let dir = Scratch::new();
+    let script = json!({"commands": [
+        {"command":"parameters.add","params":{"name":"label","expression":"AB","unit":"text"}},
+        {"command":"sketch.create","params":{"plane":"XY"}},
+        {"command":"sketch.text","params":{"text_expression":"label","at":[0,0],"height":10}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"parameters.change","params":{"name":"label","expression":"A Ⅱ B"}}
+    ]});
+    let path = dir.0.join("glyph.json");
+    std::fs::write(&path, script.to_string()).unwrap();
+    let out = cli().args(["eval", "--fail-on-missing-fonts"]).arg(path).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["timeline"][0]["warning"].as_str().unwrap().contains("no glyph"), "{report}");
+}
+
 #[test]
 fn a_failing_feature_fails_the_run_and_writes_nothing() {
     let dir = Scratch::new();
@@ -298,6 +373,72 @@ fn allow_errors_writes_anyway_and_a_saved_design_keeps_failing() {
     assert_eq!(output.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(report["timeline"].as_array().unwrap().iter().any(|f| f["error"].is_string()), "{}", report["timeline"]);
+}
+
+/// #39372: a picture can be useful even with a failed feature. Keep the successful write
+/// and tell both the person reading stderr and the script reading stdout what failed.
+#[test]
+fn snapshot_and_render_warn_about_failed_features_and_keep_the_picture() {
+    let dir = Scratch::new();
+    let broken = dir.0.join("broken.sc");
+    let healthy = dir.0.join("healthy.sc");
+    let script = dir.0.join("pictures.json");
+    std::fs::write(&script, json!({"commands": [
+        {"command": "parameters.add", "params": {"name": "r", "expression": "2 mm"}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "operation": "new", "body_name": "First"}},
+        {"command": "solid.fillet", "params": {"edges": [[10, 0, 10]], "radius": "r"}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Second"}},
+        {"command": "solid.fillet", "params": {"edges": [[50, 0, 10]], "radius": "r"}},
+        {"command": "parameters.change", "params": {"name": "r", "expression": "50 mm"}},
+    ]}).to_string()).unwrap();
+    let saved = cli().arg("run").arg(&script).args(["--allow-errors", "--save"]).arg(&broken).output().unwrap();
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+    let repaired = cli().args(["run", "--in"]).arg(&broken).args(["--param", "r=2mm", "--save"]).arg(&healthy).output().unwrap();
+    assert!(repaired.status.success(), "{}", String::from_utf8_lossy(&repaired.stderr));
+
+    // Check the saved timeline independently of either picture command and use its exact error.
+    let eval = cli().arg("eval").arg(&broken).output().unwrap();
+    assert_eq!(eval.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&eval.stdout).unwrap();
+    let failures: Vec<_> = report["timeline"].as_array().unwrap().iter().filter(|f| f["error"].is_string()).collect();
+    assert_eq!(failures.iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Fillet1", "Fillet2"], "{report}");
+    let expected: Vec<_> = failures.iter().map(|f| json!({"id": f["id"], "name": f["name"], "error": f["error"]})).collect();
+    assert!(failures.iter().all(|f| !f["error"].as_str().unwrap().is_empty()));
+
+    for mode in ["snapshot", "render"] {
+        for design in [&broken, &healthy] {
+            let path = design.with_extension(format!("{mode}.png"));
+            let output = cli()
+                .env("SOLIDCRAFT_GPU", "cpu")
+                .arg(mode)
+                .arg(design)
+                .args(["--width", "64", "--height", "64", "--out"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{mode}: {stderr}");
+            assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if mode == "snapshot" {
+                assert_eq!(reply["renderer"], "cpu");
+                assert_eq!(reply["warning"], solidcraft_engine::capture::CPU_WARNING);
+            } else {
+                assert!(reply["preflight"].is_object() && reply["export"]["bytes"].as_u64().unwrap() > 0, "{reply}");
+            }
+            if design == &broken {
+                for feature in &failures {
+                    let name = feature["name"].as_str().unwrap();
+                    let error = feature["error"].as_str().unwrap();
+                    assert!(stderr.contains(&format!("warning: timeline feature failed: {name}: {error}")), "{mode}: {stderr}");
+                }
+                assert_eq!(reply["failed_features"], json!(expected), "{mode}");
+            } else {
+                assert!(!stderr.contains("timeline feature failed"), "{mode}: {stderr}");
+                assert!(reply.get("failed_features").is_none(), "{mode}: {reply}");
+            }
+        }
+    }
 }
 
 /// #11225: a parameter change that breaks a feature made `eval` exit 0 where `run` exits 1, so
@@ -534,22 +675,30 @@ fn eval_names_a_failing_feature_and_what_the_measurement_left_out() {
     }
 }
 
-/// Replays the grazing cylinder cut from #27977 through the actual CLI diagnostic producer.
+/// Replays the grazing cylinder cut from #27977 through the actual CLI diagnostic producer. The
+/// section's bottom edge runs from y = -(7.55 - rise) to y = -(7.55 + rise) over 4.7862, so a
+/// Ø15.10 cylinder leaves a slit on it that ends in a tip of radius 7.55 * 2 rise / 4.7862, half
+/// way along the edge. The kernel holds the radius to a ten-thousandth of the slit's size, 2.394.
+/// With a rise of 0.0001 the tip is 3.15e-4, over 2.39e-4: the cut is made (#29630), and what is
+/// left is the prism's 910.03472 less the integral of 2 sqrt(r^2 - y^2) over the section, in closed
+/// form 846.063239004. With a rise of 0.00005 the tip is 1.58e-4, and the refusal names the face.
 #[test]
 fn grazing_cut_names_the_original_selectable_face() {
     let cases = [
-        (15.10, false, Some("F2:side:l2"), 0.0),
-        (15.10, true, Some("F2:side:l1"), 0.0),
-        (15.09, false, None, 846.3059867290938),
-        (15.11, false, None, 845.8286778246106),
+        (15.10, 0.00005, false, Some("F2:side:l2"), 0.0),
+        (15.10, 0.00005, true, Some("F2:side:l1"), 0.0),
+        (15.10, 0.0001, false, None, 846.063239004219),
+        (15.10, 0.0001, true, None, 846.063239004219),
+        (15.09, 0.0001, false, None, 846.3059867290938),
+        (15.11, 0.0001, false, None, 845.8286778246106),
     ];
     let hint_prefix = "Near-tangent cut at face `";
     let mut missing_hints = Vec::new();
     for mode in ["each_step", "each_feature"] {
-        for (diameter, reordered, face, volume) in cases {
+        for (diameter, rise, reordered, face, volume) in cases {
             let dir = Scratch::new();
             // Rotate the DXF entity order without changing the section geometry.
-            let (a, b, c) = ((8.2373, -3.7476), (-2.3934, -7.5499), (2.3928, -7.5501));
+            let (a, b, c) = ((8.2373, -3.7476), (-2.3934, -(7.55 - rise)), (2.3928, -(7.55 + rise)));
             let mut edges = [(a, b), (b, c), (c, a)];
             if reordered {
                 edges.rotate_left(1);
@@ -557,7 +706,7 @@ fn grazing_cut_names_the_original_selectable_face() {
             let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
             for ((x0, y0), (x1, y1)) in edges {
                 use std::fmt::Write as _;
-                writeln!(dxf, "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0").unwrap();
+                writeln!(dxf, "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0:.5}\n30\n0\n11\n{x1}\n21\n{y1:.5}\n31\n0").unwrap();
             }
             dxf.push_str("0\nENDSEC\n0\nEOF\n");
             std::fs::write(dir.0.join("section.dxf"), dxf).unwrap();
@@ -575,7 +724,7 @@ fn grazing_cut_names_the_original_selectable_face() {
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let label = format!("{mode}, diameter {diameter}, reordered={reordered}");
+            let label = format!("{mode}, diameter {diameter}, rise {rise}, reordered={reordered}");
             if let Some(face) = face {
                 assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
                 assert!(stderr.contains("Bad CurveCusp"), "{label}: {stderr}");

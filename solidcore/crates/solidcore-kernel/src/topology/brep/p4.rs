@@ -113,12 +113,13 @@ use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType};
 use crate::heal::stitch::p1::{DefaultStitchCallback, Stitch, StitchCallback};
 use crate::heal::stitch::p2::{ClosedGap, MinGapRequest};
 use crate::kernel::Kernel;
-use crate::math::{Point2, Vec3, EFF_ZERO};
+use crate::math::{Point2, Vec3, EFF_ZERO, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::face::p2 as query_face2;
+use crate::surface::cone::Cone;
 use crate::surface::surface::assert_valid::{
     fails_internal_pole_test, fails_net_fold_test, opposite_boundaries_coincide, surface_approx_tol,
 };
@@ -384,14 +385,28 @@ fn region_shells(b: &Brep, r: RegionId) -> Result<Vec<ShellId>> {
 /// with the shell's face-use list after a `Remove` / `PostInsert` (upstream relinks
 /// the neighbours); lists whose members derive their links from the list are left so.
 fn sync_faceuse_links(b: &mut Brep, s: ShellId) -> Result<()> {
-    let members = b.shell(s)?.get_faceuses()?;
-    let mut literal = false;
-    for &fu in &members {
-        literal |= b.faceuse(fu)?.sibling_links.is_some();
+    let sh = b.shell(s)?;
+    if !sh.is_faceuse_shell() {
+        return Ok(());
     }
+    let literal = match &sh.members {
+        ShellMembers::Empty => return Ok(()),
+        ShellMembers::Faceuses(ids) => {
+            let mut lit = false;
+            for &fu in ids {
+                lit |= b.faceuse(fu)?.sibling_links.is_some();
+            }
+            lit
+        }
+        _ => {
+            let _ = sh.get_faceuses()?;
+            return Ok(());
+        }
+    };
     if !literal {
         return Ok(());
     }
+    let members = b.shell(s)?.get_faceuses()?;
     let mut previous = members.last().copied();
     for (&member, &next) in members.iter().zip(members.iter().cycle().skip(1)) {
         b.faceuse_mut(member)?.sibling_links = Some((Some(next), previous));
@@ -1655,17 +1670,13 @@ fn wire_split_shell(
     let head_deleted =
         head == Some(EntityRef::Edgeuse(eu)) || head == Some(EntityRef::Edgeuse(eu_mate));
 
-    let mut indexed = body.is_none().then(Marks::default);
-    let mut marks = match indexed.as_mut() {
-        Some(marks) => super::p3::DeletionMarks::Indexed(marks),
-        None => super::p3::DeletionMarks::Retained,
-    };
-
-    // Fast path when marks are call-local (`body.is_none()`) and the shell head is not
-    // the deleted edge: a bidirectional BFS between `v1` and `v2` settles connectivity in
-    // O(local_hops) when they stay connected, or O(min(|C(v1)|, |C(v2)|)) when split,
-    // instead of traversing the entire shell on every wire deletion.
-    if body.is_none() && !head_deleted {
+    // Fast path when the shell head is not the deleted edge: a bidirectional BFS between `v1`
+    // and `v2` settles connectivity in O(local_hops) when they stay connected, or
+    // O(min(|C(v1)|, |C(v2)|)) when split, instead of traversing the entire shell on every wire
+    // deletion (a blend deletes each edge it replaces, so a plate's shell was walked once an
+    // edge). It leaves no marks, in the caller's records either: this deletion took the mark
+    // type for its own walk and frees it, and a later walk advances the mark before it reads one.
+    if !head_deleted {
         match topology_traverser::shell_wire_split_check(k, b, v1, v2, shell, lock)? {
             topology_traverser::WireSplitCheck::Connected => {
                 delete_edgeuse(k, b, env, eu)?;
@@ -1677,6 +1688,8 @@ fn wire_split_shell(
                 v1_has_faceuse,
                 v1_first_edgeuse,
             } => {
+                let mut walked = Marks::default();
+                let mut marks = super::p3::DeletionMarks::Indexed(&mut walked);
                 transfer_wire_split_component(k, b, env, &mut marks, lock, shell, v2)?;
                 let shell_keeps_faceuses = v1_has_faceuse
                     || (!v1_exhausted
@@ -1716,6 +1729,11 @@ fn wire_split_shell(
         }
     }
 
+    let mut indexed = body.is_none().then(Marks::default);
+    let mut marks = match indexed.as_mut() {
+        Some(marks) => super::p3::DeletionMarks::Indexed(marks),
+        None => super::p3::DeletionMarks::Retained,
+    };
     let mut edgeuses1 = Vec::new();
     let mut faceuses1 = Vec::new();
     marks.with_marks(env.records, env.key_of, |marks| {
@@ -2040,15 +2058,19 @@ pub(crate) fn stitch_faces_with_identity(
     stitch_faces_with_context(k, b, xsect_tol_3d, faces, allow_spine_edges, identity, None)
 }
 
-/// Pass-1 stitch for linear sweeps whose walls and caps are built from identical profile curves:
+/// Pass-1 stitch for sweeps whose walls and caps are built from identical profile curves:
 /// matches vertices and edges strictly within `xsect_tol_3d` (no widening to `v1.tol + v2.tol`),
-/// without squeezing small profile edges, removing narrow walls, or splitting edges at nearby
-/// vertices. Keeps valid edges and parallel-wall gaps in `(tol, 2 * tol]` intact.
-pub(crate) fn stitch_faces_exact_sweep(
+/// without squeezing small profile edges or removing narrow walls. When
+/// `split_edges_with_vertices` is false, nearby vertices do not split edges either; set it to true
+/// when joined multi-turn walls meet segmented cylinder pieces along shared helix curves. Keeps
+/// valid edges and parallel-wall gaps in `(tol, 2 * tol]` intact.
+pub(crate) fn stitch_faces_exact_sweep_with(
     k: &mut Kernel,
     b: &mut Brep,
     xsect_tol_3d: f64,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
+    split_edges_with_vertices: bool,
+    remove_laminar_slivers: bool,
 ) -> Result<StitchOutcome> {
     let mut lockit = LockBrepBox::new(k, b)?;
     let b = lockit.brep();
@@ -2058,9 +2080,9 @@ pub(crate) fn stitch_faces_exact_sweep(
     stitch.fast_edge_compare = true;
     stitch.ignore_problems = true;
     stitch.squeeze_small_edges = false;
-    stitch.split_edges_with_vertices = false;
+    stitch.split_edges_with_vertices = split_edges_with_vertices;
     stitch.making_manifold_solid = true;
-    stitch.remove_laminar_slivers = true;
+    stitch.remove_laminar_slivers = remove_laminar_slivers;
     stitch.strict_tolerance = true;
     do_stitching(k, b, &mut stitch, None, None)
 }
@@ -2353,7 +2375,8 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
         // internal pole (`SmBSplineSurface` test #2: the span left past the knot so thin that
         // its control points coincide, as a tangent rail's trims straying by rounding past
         // the surface it was extended from leave it), runs on to the snapping tolerance past
-        // the knot. Strays the trim's own knot snapping takes care of are left alone. The
+        // the knot, and further where that still leaves the pole ([`run_on_past_a_pole`]).
+        // Strays the trim's own knot snapping takes care of are left alone. The
         // face only gains surface; its trims stay as they are.
         let surface = deref(face2::surface(b, f)?, OP_SHRINK)?;
         // each bound within the snapping tolerance past an interior knot: (direction, low
@@ -2400,38 +2423,33 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
             };
             if poled(Extent2d::from_points(min, max))? {
                 for (param, low, knot) in near {
-                    let (mut a, mut z) = (surf_domain.min(), surf_domain.max());
-                    let (end, run_on) = match (param, low) {
-                        (SurfParamType::U, true) => {
-                            (&mut a.x, (knot - tol).max(surf_domain.min().x))
-                        }
-                        (SurfParamType::U, false) => {
-                            (&mut z.x, (knot + tol).min(surf_domain.max().x))
-                        }
-                        (_, true) => (&mut a.y, (knot - tol).max(surf_domain.min().y)),
-                        (_, false) => (&mut z.y, (knot + tol).min(surf_domain.max().y)),
+                    // the surface's own domain with this one bound at `end`
+                    let with_end = |end: f64| {
+                        let (mut a, mut z) = (surf_domain.min(), surf_domain.max());
+                        *match (param, low) {
+                            (SurfParamType::U, true) => &mut a.x,
+                            (SurfParamType::U, false) => &mut z.x,
+                            (_, true) => &mut a.y,
+                            (_, false) => &mut z.y,
+                        } = end;
+                        Extent2d::from_points(a, z)
                     };
-                    *end = match (param, low) {
-                        (SurfParamType::U, true) => min.x,
-                        (SurfParamType::U, false) => max.x,
-                        (_, true) => min.y,
-                        (_, false) => max.y,
+                    let (bound, limit) = match (param, low) {
+                        (SurfParamType::U, true) => (&mut min.x, surf_domain.min().x),
+                        (SurfParamType::U, false) => (&mut max.x, surf_domain.max().x),
+                        (_, true) => (&mut min.y, surf_domain.min().y),
+                        (_, false) => (&mut max.y, surf_domain.max().y),
                     };
-                    if poled(Extent2d::from_points(a, z))? {
-                        match (param, low) {
-                            (SurfParamType::U, true) => min.x = min.x.min(run_on),
-                            (SurfParamType::U, false) => max.x = max.x.max(run_on),
-                            (_, true) => min.y = min.y.min(run_on),
-                            (_, false) => max.y = max.y.max(run_on),
-                        }
+                    if poled(with_end(*bound))? {
+                        *bound =
+                            run_on_past_a_pole(knot, tol, low, limit, |end| poled(with_end(end)))?;
                     }
                 }
             }
         }
-        if keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)? {
-            // (not upstream, #32125) a plane given back its bounds both ways is not trimmed
-            // below, so nothing else tells the face its domain is no longer its trims'
-            // rectangle: the notice `remove_uv_trim_curves` sends first
+        if keep_shrink_bounds(k, surface, &surf_domain, &mut min, &mut max)? {
+            // The domain now extends past the trims, even if the surface trim below
+            // has nothing to do. Invalidate the cached rectangular-trim flag.
             loopuse::face_notify_edit(b, f, NotifyOperation::PreEdit)?;
         }
         let new_domain = Extent2d::from_points(min, max);
@@ -2469,6 +2487,72 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
     Ok(())
 }
 
+/// (not upstream) Where a surface trimmed a hair past its interior `knot` ends instead: `tol`
+/// past the knot, or, while the surface ending there still has an internal pole, twice as far
+/// each time, up to its own end `limit`. A span's length in space goes with the length of the
+/// iso lines across it, so `tol` alone is too short on a small one: a torus whose tube all but
+/// reaches its axis (the corner between three rounds of nearly one radius) ends in a circle of
+/// some 1e-4, on which a thousandth of a turn is 1e-7. Where no end up to `limit` helps, the
+/// surface ends `tol` past the knot. `low`: the bound is the domain's low end.
+///
+/// # Errors
+///
+/// Those of `poled`.
+fn run_on_past_a_pole(
+    knot: f64,
+    tol: f64,
+    low: bool,
+    limit: f64,
+    poled: impl Fn(f64) -> Result<bool>,
+) -> Result<f64> {
+    let at = |step: f64| {
+        if low {
+            (knot - step).max(limit)
+        } else {
+            (knot + step).min(limit)
+        }
+    };
+    let mut step = tol;
+    // ten doublings: a thousandth of the face's domain grown to all of it
+    for _ in 0..=10 {
+        let end = at(step);
+        if !poled(end)? {
+            return Ok(end);
+        }
+        if end == limit {
+            break;
+        }
+        step *= 2.0;
+    }
+    Ok(at(tol))
+}
+
+/// Keep support bounds when trimming them to the face would invalidate the support.
+/// Returns whether any bounds were kept, so the caller can invalidate rectangular trim.
+///
+/// # Errors
+/// A cancellation while inspecting the proposed trim.
+pub(crate) fn keep_shrink_bounds(
+    k: &Kernel,
+    surface: &Surface,
+    surf_domain: &Extent2d,
+    min: &mut Point2,
+    max: &mut Point2,
+) -> Result<bool> {
+    let asked = (*min, *max);
+    let result = match surface.kind() {
+        SurfaceKind::Plane(_) => plane_strip_bounds_kept(k, surface, surf_domain, min, max),
+        SurfaceKind::Cone(cone) => cone_strip_bounds_kept(k, cone, surf_domain, min, max),
+        _ => return Ok(false),
+    };
+    if let Err(e) = result {
+        if std::iter::successors(Some(&e), |e| e.cause()).any(SolidError::is_cancelled) {
+            return Err(e);
+        }
+    }
+    Ok((*min, *max) != asked)
+}
+
 /// (not upstream, solidcraft#32125) A plane that [`shrink_geometry`] would trim to a face
 /// narrower than the intersection tolerance in one direction keeps its own bounds in that
 /// direction. Trimmed to such a face, its opposite natural boundaries are two parallel
@@ -2481,36 +2565,11 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
 /// is tested as the check tests it, when it is narrow enough to fail it
 /// ([`is_narrow_plane_strip`]); a direction it fails in where the untrimmed plane passes is
 /// given back the plane's bounds from `surf_domain`. The face only gains surface; its trims
-/// stay as they are. Other kinds of surface are left as upstream trims them.
+/// stay as they are.
 ///
 /// The B-rep's shrink and the single face's ([`face1::shrink_geometry`]) both ask it. The rule
 /// only gives a plane more surface, so where it cannot decide (an error of the copy, the
 /// trim or the test) the plane is trimmed as upstream trims it.
-///
-/// Returns whether it gave a bound back. The face's domain is then no longer the rectangle
-/// of its trims, so the caller resets the face's rectangular-trim flag, which the shrink
-/// otherwise resets only when it trims the surface.
-///
-/// # Errors
-///
-/// A cancel ([`SolidError::is_cancelled`]) anywhere in the test's error.
-pub(crate) fn keep_plane_strip_boundaries_apart(
-    k: &Kernel,
-    surface: &Surface,
-    surf_domain: &Extent2d,
-    min: &mut Point2,
-    max: &mut Point2,
-) -> Result<bool> {
-    let asked = (*min, *max);
-    if let Err(e) = plane_strip_bounds_kept(k, surface, surf_domain, min, max) {
-        if std::iter::successors(Some(&e), |e| e.cause()).any(SolidError::is_cancelled) {
-            return Err(e);
-        }
-    }
-    Ok((*min, *max) != asked)
-}
-
-/// [`keep_plane_strip_boundaries_apart`] with every error passed on.
 ///
 /// # Errors
 ///
@@ -2522,9 +2581,6 @@ fn plane_strip_bounds_kept(
     min: &mut Point2,
     max: &mut Point2,
 ) -> Result<()> {
-    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
-        return Ok(());
-    }
     // A direction given back lengthens the other direction's iso lines, which the test may
     // have passed only as too short to compare: after one, the other is tested again.
     let (mut kept_u, mut kept_v) = (false, false);
@@ -2563,8 +2619,45 @@ fn plane_strip_bounds_kept(
     Ok(())
 }
 
+/// A cone's meridian is a line. Keep its original generator interval if the proposed
+/// axial shrink would make that line fail the revolution check (test #15). The angular
+/// trim can still shrink, and the face's rim curves still bound the same part of the cone.
+fn cone_strip_bounds_kept(
+    k: &Kernel,
+    cone: &Cone,
+    surf_domain: &Extent2d,
+    min: &mut Point2,
+    max: &mut Point2,
+) -> Result<()> {
+    let domain = surf_domain.intersect(&Extent2d::from_points(*min, *max))?;
+    if surf_domain.is_contained_by(&domain, EFF_ZERO_PARAM) {
+        return Ok(());
+    }
+    let (natural, axial) = if cone.rev().swap_uv() {
+        (surf_domain.u_interval(), domain.u_interval())
+    } else {
+        (surf_domain.v_interval(), domain.v_interval())
+    };
+    if axial.are_equal(&natural, EFF_ZERO) {
+        return Ok(());
+    }
+
+    let step = cone.step_height_interval(&axial)?;
+    if cone
+        .rev()
+        .straight_generator_trim_degenerates(k, &step, &axial)?
+    {
+        if cone.rev().swap_uv() {
+            (min.x, max.x) = (natural.min(), natural.max());
+        } else {
+            (min.y, max.y) = (natural.min(), natural.max());
+        }
+    }
+    Ok(())
+}
+
 /// How many times test #6's tolerance for two iso lines a plane strip may be wide and still
-/// be checked by [`keep_plane_strip_boundaries_apart`]; wider strips cannot fail the test.
+/// be checked by [`plane_strip_bounds_kept`]; wider strips cannot fail the test.
 const PLANE_STRIP_CHECK_FACTOR: f64 = 10.0;
 
 /// Whether `plane` over `domain` has its opposite iso lines in either direction within
@@ -2775,6 +2868,25 @@ mod tests {
             let kept = face2::surface(&b, face).unwrap().unwrap();
             assert!(!fails_internal_pole_test(&k, kept).unwrap(), "{hair}");
             assert_eq!(shrunk.min().y, 0.0);
+        }
+    }
+
+    /// (not upstream, solidcraft#38397) A bound runs on past its knot until the pole is gone: with
+    /// the pole up to 0.01 past the knot 1 and a snapping tolerance of 0.001, to 0.016 (four
+    /// doublings), at a low end the same way down; never past the surface's own end; and where
+    /// the pole stays all the way, or the first step already clears it, the tolerance past it.
+    #[test]
+    fn a_bound_runs_on_past_its_knot_until_the_pole_is_gone() {
+        let short = |clear: f64| move |end: f64| Ok((end - 1.0).abs() < clear);
+        for (low, limit, clear, want) in [
+            (false, 2.0, 0.01, 1.016),
+            (true, 0.0, 0.01, 0.984),
+            (false, 1.012, 0.01, 1.012),
+            (false, 1.005, 0.01, 1.001),
+            (false, 2.0, 0.0005, 1.001),
+        ] {
+            let end = run_on_past_a_pole(1.0, 0.001, low, limit, short(clear)).unwrap();
+            assert!((end - want).abs() < 1e-12, "{low} {limit} {clear}: {end}");
         }
     }
 

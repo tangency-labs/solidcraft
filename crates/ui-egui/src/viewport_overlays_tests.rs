@@ -3911,6 +3911,22 @@ fn viewport_overlay_describes_the_anchored_status_fixture_and_render_message() {
     assert_eq!(preparing["hints"]["anchor"], json!({"viewport":"centre"}));
 }
 
+/// #29997 review: two windows share one egui context, and the agent's chip with its Stop button
+/// is kept per window. A chip drawn in a narrow window at the place where a wider window has a
+/// dimension's value takes no press of the wider window, and still takes those of its own.
+#[test]
+fn the_agent_chip_takes_presses_only_in_the_window_it_was_drawn_in() {
+    let ctx = egui::Context::default();
+    let (wide, narrow) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("narrow window"));
+    let chip = Rect::from_min_size(pos2(380.0, 20.0), vec2(120.0, 28.0));
+    remember_agent_chip(&ctx, narrow, chip);
+    let p = chip.center();
+    assert!(agent_chip_at(&ctx, narrow, p), "its own window's press is the chip's");
+    assert!(!agent_chip_at(&ctx, wide, p), "the other window's press stays the value's");
+    remember_agent_chip(&ctx, wide, Rect::from_min_size(pos2(900.0, 20.0), vec2(120.0, 28.0)));
+    assert!(agent_chip_at(&ctx, narrow, p), "a chip drawn in the other window leaves this one's");
+}
+
 /// #7961: an edge's highlight looked up the normals beside it with one pass over every vertex of
 /// the body's mesh per edge (a thread's edge of 296 pieces held a hover 7.6 s). With the mesh's
 /// lookup kept ([`edge_normals_of`]), every edge of a box costs no further pass, and each gets

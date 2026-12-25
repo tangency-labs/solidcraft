@@ -37,6 +37,10 @@ runs the app as the CLI, `SolidCraft --cli`). The places it looks: `/Application
 `/usr/bin`, `/usr/local/bin`, `/snap/bin/solidcraft.cli`, `~/.local/bin` (the AppImage's
 wrapper) and `~/.nix-profile/bin` on Linux and FreeBSD; `Program Files\SolidCraft` and
 `%LocalAppData%\Programs\SolidCraft` on Windows. `SOLIDCRAFT_CLI` overrides all of them.
+To always run this package's own `solidcraft-cli` version instead of a newer installed one, set
+`SOLIDCRAFT_CLI=package` (or `SOLIDCRAFT_CLI=pinned`), pass `cli="pinned"` to `sc.headless()` or
+`sc.connect()`, or call `sc.find_cli(pinned=True)` to get its file path (`sc.find_cli()` uses the
+default lookup order and returns a bare `SOLIDCRAFT_CLI` command name as set).
 Offline: `solidcraft install-cli --from <archive>` puts a
 downloaded archive in the cache; `SOLIDCRAFT_NO_DOWNLOAD=1` turns the download off.
 `solidcraft install-cli` also copies the CLI to `~/.local/bin` (it never edits `PATH`).

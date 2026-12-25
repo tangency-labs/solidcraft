@@ -16,6 +16,7 @@
 //! | `station_map` (private) | (none; SolidCraft's `station_map`) |
 //! | [`side_planes()`]    | (none) |
 //! | [`move_rail_station`] | (none; SolidCraft's `station_map` applied) |
+//! | [`span_normal`], [`folds_back`], [`Fold`] | (none) |
 //! | `warp` (private)     | (none; SolidCraft's `warp_station`/`refine`, PR #12188) |
 //! | [`certificate`]      | (none) |
 //!
@@ -106,9 +107,11 @@
 //! almost in line along the loft land on both. No recursion: the refinement is a loop.
 
 pub mod centerline;
+mod fold;
 pub mod side_planes;
 mod warp;
 
+pub use fold::{folds_back, span_normal, Fold};
 use side_planes::{directions, kept_map, side_planes, SidePlane};
 use warp::{refine_column, warp_station, WARP_SPANS};
 
@@ -129,7 +132,9 @@ use crate::query::distance_bound::BezierPatches;
 use crate::sweep::api_surfaces::{create_skin_primitive_with_ends, SkinPrimitive};
 use crate::sweep::loft_sections::runs::SectionCurve;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
-use crate::sweep::stations::{apply, rail_crossing, rail_frame, Map, RailFit};
+use crate::sweep::stations::{
+    apply, rail_crossing_in, rail_crossings_all, rail_frame, Map, RailFit,
+};
 
 const OP: &str = "sweep::loft_rails";
 
@@ -209,6 +214,7 @@ impl Tolerance {
 }
 
 /// How a railed loft is built.
+#[allow(clippy::struct_excessive_bools)] // independent settings, not exclusive states
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RailLoftOptions {
     /// How the rails size a station.
@@ -227,9 +233,12 @@ pub struct RailLoftOptions {
     pub max_wires: usize,
     /// Whether stations warped along three or more rails lean where their guided points lie
     /// across the loft's direction, as they did before that was mended (the walls beside such a
-    /// section then tilt off it): for a caller that keeps the shape of a loft it made then. Off,
-    /// every station's guided points land on the rails.
+    /// section then tilt off it): for a caller that keeps the shape of a loft it made
+    /// then. Off, every station's guided points land on the rails.
     pub leaning_warp: bool,
+    /// Whether the wires are spaced as before #33625 ([`SkinStarts::homogeneous_spacing`]): for
+    /// a caller that keeps the shape of a loft it made then.
+    pub homogeneous_spacing: bool,
 }
 
 impl RailLoftOptions {
@@ -245,6 +254,7 @@ impl RailLoftOptions {
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
             leaning_warp: false,
+            homogeneous_spacing: false,
         }
     }
 
@@ -1270,6 +1280,29 @@ struct Anchor {
     hit: Point3,
 }
 
+/// Rejects two guide rails whose physical on-section anchor points (`hit + nudge`) coincide
+/// on any section.
+fn check_distinct_anchors(anchors: &[Vec<Anchor>], size: f64) -> Result<()> {
+    let two = anchors.len() == 2;
+    let same_point = 1e-12 * size.max(1e-9);
+    for (r, a) in anchors.iter().enumerate() {
+        for b in anchors.iter().skip(r + 1) {
+            for (p, q) in a.iter().zip(b) {
+                let on_p = p.hit + p.nudge;
+                let on_q = q.hit + q.nudge;
+                if on_p.distance(on_q) <= same_point {
+                    return Err(invalid(if two {
+                        "the two guide rails meet a section at the same point"
+                    } else {
+                        "the guide rails meet a section at the same point"
+                    }));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The loft's sections as plain curves and the construction of its stations.
 struct Loft<'a> {
     sections: Vec<Vec<(Plain, NurbCurve)>>,
@@ -1344,14 +1377,28 @@ impl<'a> Loft<'a> {
                 let mut hits = Vec::new();
                 for source in sources {
                     let hit = if let Some((origin, normal)) = source.plane {
-                        let (t, hit) = rail_crossing(k, rail, origin, normal)?;
-                        let (_, _, distance) = closest_on_section(k, &source.curves, None, hit)?;
-                        if distance > reach {
-                            return Err(invalid(
-                            "a guide rail crosses a section's plane away from its curves: a rail has to pass through every section",
-                        ));
+                        let crossings = rail_crossings_all(k, rail, origin, normal)?;
+                        let mut matches = Vec::new();
+                        for (t, hit) in crossings {
+                            let (_, _, distance) =
+                                closest_on_section(k, &source.curves, None, hit)?;
+                            if distance <= reach {
+                                matches.push((t, hit));
+                            }
                         }
-                        Some((t, hit))
+                        match matches.as_slice() {
+                            [] => {
+                                return Err(invalid(
+                                    "a guide rail crosses a section's plane away from its curves: a rail has to pass through every section",
+                                ));
+                            }
+                            [(t, hit)] => Some((*t, *hit)),
+                            _ => {
+                                return Err(invalid(
+                                    "a guide rail that crosses a station's plane more than once",
+                                ));
+                            }
+                        }
                     } else {
                         None
                     };
@@ -1542,7 +1589,7 @@ impl<'a> Loft<'a> {
                     });
                 }
             }
-            if any_space && anchors.len() >= 2 {
+            if anchors.len() >= 2 {
                 let inc = anchors.windows(2).all(|w| match *w {
                     [a, b] => a.t < b.t,
                     _ => true,
@@ -1559,20 +1606,7 @@ impl<'a> Loft<'a> {
             }
             out.push(anchors);
         }
-        let two = out.len() == 2;
-        for (r, a) in out.iter().enumerate() {
-            for b in out.iter().skip(r + 1) {
-                for (p, q) in a.iter().zip(b) {
-                    if (p.g - q.g).abs() <= 0.0 {
-                        return Err(invalid(if two {
-                            "the two guide rails meet a section at the same point"
-                        } else {
-                            "the guide rails meet a section at the same point"
-                        }));
-                    }
-                }
-            }
-        }
+        check_distinct_anchors(&out, self.size)?;
         Ok(out)
     }
 
@@ -1614,6 +1648,7 @@ impl<'a> Loft<'a> {
         let mut pairs = Vec::new();
         let mut gs = Vec::new();
         let mut hits = Vec::new();
+        let reach = k.tolerances.zone_tol_3d.max(self.tolerance);
         for (rail, anchors) in self.rails.iter().zip(&self.anchors) {
             let (Some(a0), Some(a1)) = (anchors.get(i), anchors.get(i + 1)) else {
                 return Err(invalid("a rail's anchors"));
@@ -1621,7 +1656,7 @@ impl<'a> Loft<'a> {
             let g = interpolate_g(a0.g, a1.g, f, n, self.opts.closed);
             let anchor = wire_point(&station, g)?;
             gs.push(g);
-            let (t, hit) = rail_crossing(k, rail, anchor, normal)?;
+            let (t, hit) = rail_crossing_in(k, rail, anchor, normal, (a0.t, a1.t), reach)?;
             let target = hit + a0.nudge * (1.0 - f) + a1.nudge * f;
             pairs.push((anchor, target));
             hits.push((t, hit));
@@ -2324,6 +2359,10 @@ fn skin_of(
     } else {
         SkinStarts::default()
     };
+    let starts = SkinStarts {
+        homogeneous_spacing: opts.homogeneous_spacing,
+        ..starts
+    };
     skin_through(k, &curves, opts.degree, opts.cap, starts)
 }
 
@@ -2601,5 +2640,277 @@ mod tests {
         assert!(arc_nurbs(Point3::new(1.0, 0.0, 0.0), Point3::ZERO, Vec3::ZERO, 1.0).is_err());
         assert!(arc_nurbs(Point3::new(1.0, 0.0, 0.0), Point3::ZERO, Vec3::X, 1.0).is_err());
         assert!(arc_nurbs(Point3::new(1.0, 0.0, 0.0), Point3::ZERO, Vec3::Z, 0.0).is_err());
+    }
+
+    fn line_curve(a: Point3, b: Point3) -> Curve {
+        Plain {
+            degree: 1,
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![a, b],
+            weights: None,
+        }
+        .curve()
+        .unwrap()
+    }
+
+    fn arc_curve(start: Point3, center: Point3, axis: Vec3, sweep: f64) -> Curve {
+        let (knots, ctrl) = arc_nurbs(start, center, axis, sweep).unwrap();
+        let (points, weights): (Vec<Point3>, Vec<f64>) = ctrl
+            .into_iter()
+            .map(|h| (Point3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]), h[3]))
+            .unzip();
+        Plain {
+            degree: 2,
+            knots,
+            points,
+            weights: Some(weights),
+        }
+        .curve()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_rail_that_only_touches_a_plane_does_not_cross_it_there() {
+        let k = Kernel::default();
+        // touches z = 0 at x = 1, crosses it at x = 2.5
+        let rail = Plain {
+            degree: 1,
+            knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0],
+            points: vec![
+                Point3::new(0.0, 0.0, 1.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(2.0, 0.0, 1.0),
+                Point3::new(3.0, 0.0, -1.0),
+            ],
+            weights: None,
+        }
+        .curve()
+        .unwrap();
+        let hits = rail_crossings_all(&k, &rail, Point3::ZERO, Vec3::Z).unwrap();
+        assert!(
+            matches!(hits.as_slice(), [(t, p)] if (t - 2.5).abs() < 1e-12 && (p.x - 2.5).abs() < 1e-12),
+            "{hits:?}"
+        );
+        let in_span = |span| rail_crossing_in(&k, &rail, Point3::ZERO, Vec3::Z, span, 1e-3);
+        assert!(
+            in_span((0.5, 1.5)).is_err(),
+            "only the touch is in the span"
+        );
+        assert!((in_span((0.5, 3.0)).unwrap().0 - 2.5).abs() < 1e-12);
+
+        // the rail's own end in the plane is a crossing: a rail may start on its first section
+        let start = Point3::new(0.0, 0.0, 1.0);
+        let hits = rail_crossings_all(&k, &rail, start, Vec3::Z).unwrap();
+        assert!(
+            matches!(hits.as_slice(), [(t, _)] if *t == 0.0),
+            "the start crosses, the touch at x = 2 does not: {hits:?}"
+        );
+
+        // a section on the touch is refused, though the rail crosses its plane elsewhere
+        let on_touch = line_curve(Point3::new(0.9, 0.0, 0.0), Point3::new(1.1, 0.0, 0.0));
+        let below = line_curve(Point3::new(2.65, 0.0, -0.5), Point3::new(2.85, 0.0, -0.5));
+        let section = |z: f64, x: f64, curve| RailSection {
+            origin: Point3::new(x, 0.0, z),
+            normal: Vec3::Z,
+            curves: vec![curve],
+        };
+        let err = loft_rails(
+            &mut Kernel::default(),
+            &[section(0.0, 1.0, &on_touch), section(-0.5, 2.75, &below)],
+            &[&rail],
+            &RailLoftOptions::new(1e-3),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("a rail has to pass through every section"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_rails_only_crossing_counts_only_in_its_span() {
+        let k = Kernel::default();
+        let rail = line_curve(Point3::ZERO, Point3::new(0.0, 0.0, 10.0));
+        let at = Point3::new(0.0, 0.0, 5.0);
+        let in_span = |span| rail_crossing_in(&k, &rail, at, Vec3::Z, span, 1e-3);
+        assert!((in_span((0.4, 0.6)).unwrap().0 - 0.5).abs() < 1e-12);
+        assert!((in_span((0.6, 0.4)).unwrap().0 - 0.5).abs() < 1e-12);
+        // 1 mm past the span's end, and 0.0005 mm past it, within the loft's tolerance
+        assert!(in_span((0.0, 0.4)).is_err());
+        assert!((in_span((0.0, 0.49995)).unwrap().0 - 0.5).abs() < 1e-12);
+
+        // a rail that goes 1 mm away and comes back within the tolerance of the span's start:
+        // its crossing there is not the span's
+        let looping = Plain {
+            degree: 1,
+            knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+            points: vec![
+                Point3::new(0.0, 0.0, 1e-4),
+                Point3::new(0.0, 0.0, 1.0),
+                Point3::new(1.0, 0.0, 1.0),
+                Point3::new(5e-4, 0.0, -1e-4),
+                Point3::new(10.0, 0.0, 1.0),
+            ],
+            weights: None,
+        }
+        .curve()
+        .unwrap();
+        let low = Point3::new(0.0, 0.0, 6e-5);
+        assert_eq!(
+            rail_crossings_all(&k, &looping, low, Vec3::Z)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(rail_crossing_in(&k, &looping, low, Vec3::Z, (0.0, 1.0), 1e-3).is_err());
+    }
+
+    #[test]
+    fn a_u_bend_railed_loft_brackets_crossings_to_each_span() {
+        let mut k = Kernel::default();
+        let l0 = line_curve(Point3::new(9.0, 0.0, 0.0), Point3::new(11.0, 0.0, 0.0));
+        let l1 = line_curve(Point3::new(0.0, 0.0, 9.0), Point3::new(0.0, 0.0, 11.0));
+        let l2 = line_curve(Point3::new(-9.0, 0.0, 0.0), Point3::new(-11.0, 0.0, 0.0));
+        let rail = arc_curve(
+            Point3::new(11.0, 0.0, 0.0),
+            Point3::ZERO,
+            Vec3::new(0.0, -1.0, 0.0),
+            std::f64::consts::PI,
+        );
+        let s0 = RailSection {
+            origin: Point3::new(10.0, 0.0, 0.0),
+            normal: Vec3::Z,
+            curves: vec![&l0],
+        };
+        let s1 = RailSection {
+            origin: Point3::new(0.0, 0.0, 10.0),
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+            curves: vec![&l1],
+        };
+        let s2 = RailSection {
+            origin: Point3::new(-10.0, 0.0, 0.0),
+            normal: Vec3::new(0.0, 0.0, -1.0),
+            curves: vec![&l2],
+        };
+        let opts = RailLoftOptions::new(1e-3);
+        let loft = loft_rails(
+            &mut k,
+            &[s0.clone(), s1.clone(), s2.clone()],
+            &[&rail],
+            &opts,
+        )
+        .expect("U-bend railed loft must bracket crossings to each span");
+        assert!(loft.bounds[0] <= 1e-3, "{:?}", loft.bounds);
+
+        // Non-monotonic planar section order must be rejected.
+        let err = loft_rails(&mut k, &[s0, s2, s1], &[&rail], &opts).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("a guide rail turns back between sections"),
+            "unexpected error for non-monotonic planar order: {err}"
+        );
+
+        // Two rails meeting at a closed section's seam (g = 0 vs g = n) must be rejected.
+        let a0 = arc_curve(
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::ZERO,
+            Vec3::Z,
+            std::f64::consts::PI,
+        );
+        let a1 = arc_curve(
+            Point3::new(-10.0, 0.0, 0.0),
+            Point3::ZERO,
+            Vec3::Z,
+            std::f64::consts::PI,
+        );
+        let b0 = arc_curve(
+            Point3::new(10.0, 0.0, 10.0),
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::Z,
+            std::f64::consts::PI,
+        );
+        let b1 = arc_curve(
+            Point3::new(-10.0, 0.0, 10.0),
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::Z,
+            std::f64::consts::PI,
+        );
+        let r_plus = line_curve(
+            Point3::new(10.0, 1e-13, 0.0),
+            Point3::new(10.0, 1e-13, 10.0),
+        );
+        let r_minus = line_curve(
+            Point3::new(10.0, -1e-13, 0.0),
+            Point3::new(10.0, -1e-13, 10.0),
+        );
+        let (g_plus, _, _) =
+            closest_on_section(&k, &[&a0, &a1], None, Point3::new(10.0, 1e-13, 0.0)).unwrap();
+        let (g_minus, _, _) =
+            closest_on_section(&k, &[&a0, &a1], None, Point3::new(10.0, -1e-13, 0.0)).unwrap();
+        assert!(
+            g_plus < 0.5 && g_minus > 1.5,
+            "expected opposite sides of closed seam: g_plus={g_plus}, g_minus={g_minus}"
+        );
+        let c0 = RailSection {
+            origin: Point3::ZERO,
+            normal: Vec3::Z,
+            curves: vec![&a0, &a1],
+        };
+        let c1 = RailSection {
+            origin: Point3::new(0.0, 0.0, 10.0),
+            normal: Vec3::Z,
+            curves: vec![&b0, &b1],
+        };
+        let closed_opts = RailLoftOptions {
+            closed: true,
+            ..RailLoftOptions::new(1e-3)
+        };
+        let err = loft_rails(&mut k, &[c0, c1], &[&r_plus, &r_minus], &closed_opts).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the two guide rails meet a section at the same point"),
+            "unexpected error for closed-seam duplicate rails: {err}"
+        );
+
+        // Directly verify check_distinct_anchors uses physical points instead of wire parameters:
+        // distinct physical points 10 mm apart with |g_a - g_b| = 1e-14 pass, while opposite-seam
+        // parameters (g = 0.0 vs g = 2.0) at 2e-13 physical separation are rejected.
+        let distinct = [
+            vec![Anchor {
+                g: 0.0,
+                nudge: Vec3::ZERO,
+                t: 0.0,
+                hit: Point3::new(0.0, 0.0, 0.0),
+            }],
+            vec![Anchor {
+                g: 1e-14,
+                nudge: Vec3::ZERO,
+                t: 0.0,
+                hit: Point3::new(10.0, 0.0, 0.0),
+            }],
+        ];
+        assert!(check_distinct_anchors(&distinct, 20.0).is_ok());
+
+        let seam_dup = [
+            vec![Anchor {
+                g: 0.0,
+                nudge: Vec3::ZERO,
+                t: 0.0,
+                hit: Point3::new(10.0, 1e-13, 0.0),
+            }],
+            vec![Anchor {
+                g: 2.0,
+                nudge: Vec3::ZERO,
+                t: 0.0,
+                hit: Point3::new(10.0, -1e-13, 0.0),
+            }],
+        ];
+        let err = check_distinct_anchors(&seam_dup, 20.0).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the two guide rails meet a section at the same point"),
+            "unexpected error for seam duplicate anchors: {err}"
+        );
     }
 }

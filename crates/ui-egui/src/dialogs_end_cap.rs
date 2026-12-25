@@ -73,7 +73,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, c: &mut EndCap, inputs: &[
         c.direction = selected;
     }
     // Off: the plate is flush with the outside of the profile.
-    host.show([Field::toggle("c_use_offset", tr!(app, "ui.offset"), &mut c.use_offset)]);
+    host.show([Field::toggle("c_use_offset", tr!(app, "ui.end_cap.offset"), &mut c.use_offset)]);
     if c.use_offset {
         host.show([Field::choice(
             "end_cap_inset_kind",

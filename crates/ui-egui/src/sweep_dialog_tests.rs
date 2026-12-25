@@ -198,6 +198,50 @@ fn a_sweep_takes_a_body_edge_as_its_path() {
     assert!(matches!(f.kind, FeatureKind::Sweep { .. }), "{:?}", f.kind);
 }
 
+/// #35212: editing a Pipe, Sweep or Surface Sweep whose path is a body's edge opens on that edge,
+/// and OK keeps it, when an earlier feature has moved the edge. The 40 x 20 x 10 block stands at
+/// y = dy and each path is its bottom front edge, picked at (20, 0, 0) while dy = 0. At dy = -20
+/// that edge is at y = -20, and the block's bottom back edge runs through the saved point.
+#[test]
+fn editing_a_path_along_a_moved_edge_keeps_that_edge() {
+    let mut h = Harness::new();
+    let path = |name: &str, extra: serde_json::Value| {
+        let mut params = json!({"path_body": "Block", "path_edges": [[20, 0, 0]], "name": name});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        params
+    };
+    for (command, params) in [
+        ("parameters.add", json!({"name": "dy", "expression": "0 mm"})),
+        ("solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, "dy", 0], "body_name": "Block"})),
+        ("sketch.create", json!({"plane": "YZ", "name": "Prof"})),
+        ("sketch.circle.center", json!({"center": ["dy", 0], "radius": 2})),
+        ("sketch.finish", json!({})),
+        ("solid.pipe", path("Pipe", json!({"diameter": 4, "operation": "new"}))),
+        ("solid.sweep", path("Solid", json!({"sketch": "Prof", "operation": "new"}))),
+        ("surface.sweep", path("Sheet", json!({"sketch": "Prof"}))),
+        ("parameters.change", json!({"name": "dy", "expression": "-20 mm"})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h.frames(4);
+    for (name, input) in [("Pipe", 0), ("Solid", 1), ("Sheet", 1)] {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+        h.frames(8);
+        let picks = h.app.dialog.as_ref().unwrap().inputs[input].items.clone();
+        let [Sel::Edge { body, point, .. }] = picks.as_slice() else { panic!("{name}: {picks:?}") };
+        assert_eq!(body, "Block", "{name}");
+        assert!((point.y + 20.0).abs() < 1e-6 && point.z.abs() < 1e-6, "{name} opens on another edge: {point:?}");
+        h.settle();
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{name}: {:?}", h.app.session.log);
+        let f = h.app.session.doc.find_feature(name).unwrap();
+        assert!(h.app.session.model.result(f.id).unwrap().error.is_none(), "{name}");
+        let (_, edges) = f.kind.edge_path().unwrap();
+        assert!(edges.len() == 1 && (edges[0].0.y + 20.0).abs() < 1e-6, "{name} was moved to another edge: {edges:?}");
+    }
+}
+
 /// A rail picked in the dialog reaches the command with its sketch, the fit with it; editing the
 /// sweep brings both back and keeps them.
 #[test]
@@ -521,6 +565,88 @@ fn pipe_and_path_pattern_take_a_tangent_chain_of_body_edges() {
         assert!(path.iter().all(|x| matches!(x, Sel::Edge { body, .. } if body == "B")), "{command}: {path:?}");
         h.app.dialog = None;
     }
+}
+
+#[test]
+fn sketch_tangent_chain_stops_at_corners_and_restores_the_pick() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Route"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,10],[0,0],[20,0]],"ids":["before","entry"]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center":[20,10],"start":[20,0],"sweep":90,"id":"bend"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[50,30],[30,30],[30,10]],"ids":["after","exit"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Route").unwrap().id;
+    let pick = |id| crate::selection::curve_pick(id, sketch, None);
+    for (command, input) in [
+        ("solid.sweep", 1),
+        ("solid.pipe", 0),
+        ("solid.pattern.path", 1),
+        ("surface.sweep", 1),
+        ("surface.loft", 0),
+        ("surface.boundary", 0),
+        ("surface.boundary", 1),
+        ("surface.patch", 0),
+    ] {
+        let s = &h.app.session;
+        let mut d = crate::dialogs::Dialog::for_command(&h.app, command).unwrap();
+        d.active = input;
+        d.set_input_chain(s, input, true);
+        d.pick(s, pick("bend"));
+        d.sync_input_chains(s);
+        let expected = if command == "surface.boundary" && input == 0 { ["entry", "bend", "exit"] } else { ["bend", "entry", "exit"] };
+        assert_eq!(d.inputs[input].items, expected.map(pick), "{command}");
+        d.set_input_chain(s, input, false);
+        assert_eq!(d.inputs[input].items, [pick("bend")]);
+        d.set_input_chain(s, input, true);
+        d.pick(s, pick("exit"));
+        d.sync_input_chains(s);
+        assert!(d.inputs[input].items.is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn boundary_sends_a_sketch_tangent_chain_in_loop_order() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Loop"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"ids":["base"]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center":[20,10],"start":[20,0],"sweep":90,"id":"bend"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[30,10],[30,30],[0,0]],"ids":["rise","close"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let s = &h.app.session;
+    let sketch = s.doc.find_feature("Loop").unwrap().id;
+    let mut d = crate::dialogs::Dialog::for_command(&h.app, "surface.boundary").unwrap();
+    d.set_input_chain(s, 0, true);
+    for id in ["bend", "close"] {
+        d.pick(s, crate::selection::curve_pick(id, sketch, None));
+        d.sync_input_chains(s);
+    }
+    let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "surface.boundary");
+    assert_eq!(commands[0].1["curves"], json!(["base", "bend", "rise", "close"]));
+}
+
+#[test]
+fn pipe_reopens_with_the_selected_sketch_tangent_chain() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Route"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0],[40,0],[40,20]],"ids":["a","b","c"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Route").unwrap().id;
+    let pick = |id| crate::selection::curve_pick(id, sketch, None);
+    h.app.start("solid.pipe");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick("a"));
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let feature = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(feature);
+    h.frames(3);
+    let path = &h.app.dialog.as_ref().unwrap().inputs[0];
+    assert_eq!(path.items, [pick("a"), pick("b")]);
+    assert_eq!(path.chain, Some(false));
 }
 
 /// Every input that takes a chain of edges offers Tangent Chain, off: both Sweeps' Path, the
@@ -911,7 +1037,7 @@ fn a_box_in_a_moved_component_is_edited_and_stays_in_its_component() {
 }
 
 /// A sweep made without picking profiles, from a square with a round hole, keeps that default
-/// as a rule (`drawn_material`) that follows the sketch (#33362): an unchanged edit keeps it, and
+/// as a rule (`drawn_material_filled`) that follows the sketch (#33362): an unchanged edit keeps it, and
 /// boxing the region it already has saves that pick instead.
 #[test]
 fn a_sweep_edit_keeps_the_default_profile_rule_until_a_profile_is_picked() {
@@ -930,11 +1056,11 @@ fn a_sweep_edit_keeps_the_default_profile_rule_until_a_profile_is_picked() {
         FeatureKind::Sweep { profiles, .. } => profiles.clone(),
         k => panic!("{k:?}"),
     };
-    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterialFilled);
     h.step(&json!({"call":"ui.editFeature","params":{"feature":"Swept"}})).unwrap();
     h.frames(8);
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(commands[0].1["params"]["profiles"], json!({"type": "drawn_material"}), "{:?}", commands[0]);
+    assert_eq!(commands[0].1["params"]["profiles"], json!({"type": "drawn_material_filled"}), "{:?}", commands[0]);
     let plate = h.app.session.model.state().sketch(q).unwrap().profiles.iter().position(|p| !p.region.holes.is_empty()).unwrap();
     let d = h.app.dialog.as_mut().unwrap();
     d.active = 0;

@@ -27,6 +27,7 @@ fn body_corner(edges: &[&str]) -> BodyPoint {
         centre: false,
         end_of_first: None,
         extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     }
 }
@@ -287,8 +288,8 @@ fn end_styles_save_by_name_and_older_drawings_keep_filled_arrows() {
 }
 
 /// A dimension placed now saves no `extension_from_point` mark, so its extension lines start past a
-/// visible edge in line with them (#32542). A drawing saved before then (its `format_pending` without
-/// this change) marks its linear and length dimensions as it opens, but not its angle, so each draws
+/// visible edge in line with them (#32542). A drawing saved before then (format 32 without this change
+/// in its `format_pending`) marks its linear and length dimensions as it opens, but not its angle, so each draws
 /// as it did; the mark is saved and read back.
 #[test]
 fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
@@ -297,6 +298,7 @@ fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
     assert!(!d.to_json().unwrap().contains("extension_from_point"), "a dimension placed now saves no mark");
     let mut v = file(&d);
     let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-from-point").collect();
+    v["format"] = json!(DRAWING.format_string(32));
     v["format_pending"] = json!(before);
     let older = Drawing::from_json(&v.to_string()).unwrap();
     let marked = |id| older.dimension(id).unwrap().extension_from_point;
@@ -369,10 +371,23 @@ fn the_dimensions_rules_are_kept_on_reading() {
             match also {
                 "centre" => b["centre"] = json!(true),
                 "end" => b["end_of_first"] = json!("start"),
+                "unit" => b["extreme_along"] = json!([0.6, 0.8, 0]),
+                "long" => b["extreme_along"] = json!([3, 4, 0]),
+                "no side" => {
+                    b["extreme_along"] = json!([1, 0, 0]);
+                    b["extreme"] = Value::Null;
+                }
                 _ => {}
             }
         })
     };
+    // The direction it was picked along (#36404) is a unit direction, of an outermost point only.
+    let long = rule(&linear_id, "the direction an outermost point was picked along is a unit direction");
+    let no_side = rule(&linear_id, "only an outermost point has a direction it was picked along");
+    assert_eq!(
+        [outermost(1, "unit", "horizontal"), outermost(1, "long", "horizontal"), outermost(1, "no side", "horizontal")],
+        ["read".to_string(), long, no_side]
+    );
     let one = rule(&linear_id, "an outermost point is of one named circle or arc");
     let aligned =
         rule(&linear_id, "an outermost point of a circle or an arc is on a dimension measured horizontally, vertically or along a direction");
@@ -757,7 +772,7 @@ fn an_inch_length_shows_the_decimals_it_asks_for() {
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 1), "1.5");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 2), "1.50");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 3), "1.500");
-    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "Ø1.5");
+    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "⌀1.5");
     assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 2), "3.15");
     assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 4), "3.1496");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 0), "38");
@@ -784,7 +799,7 @@ fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
     ] {
         assert_eq!(reading_label(LabelKind::Length, inches * 25.4, "in", places), expected, "{inches} in at {places} places");
     }
-    assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "Ø0.38");
+    assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "⌀0.38");
     assert_eq!(reading_label(LabelKind::Radius, 0.375 * 25.4, "inch", 2), "R0.38");
     assert_eq!(reading_label(LabelKind::Length, -0.375 * 25.4, "in", 2), "-0.38", "a hyphen-minus, as before");
     assert_eq!(reading_label(LabelKind::Length, 1.015, "mm", 2), "1.02");
@@ -818,9 +833,9 @@ fn fractional_inches_apply_to_inch_lengths_only() {
     let inch_and_three_eighths = 34.925;
     assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "in", 3, sixteenths), "1 3/8");
     assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "inch", 0, sixteenths), "1 3/8", "the decimals are not used");
-    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "Ø1/2");
+    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "⌀1/2");
     assert_eq!(reading_label_in(LabelKind::Radius, 25.4, "in", 2, sixteenths), "R1");
-    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "SØ3/4");
+    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "S⌀3/4");
     // Everything else is the decimal it was.
     for (kind, value, units, decimals) in [
         (LabelKind::Length, inch_and_three_eighths, "mm", 2),
@@ -843,12 +858,12 @@ fn fractional_inches_apply_to_inch_lengths_only() {
     );
 }
 
-/// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).
+/// A sphere's size reads S⌀ or SR, the diameter sign as a diameter's (ISO 129-1).
 #[test]
 fn a_spheres_label_is_sr_or_s_diameter() {
-    assert_eq!(reading_label(LabelKind::SphericalDiameter, 20.0, "mm", 2), "SØ20.00");
+    assert_eq!(reading_label(LabelKind::SphericalDiameter, 20.0, "mm", 2), "S⌀20.00");
     assert_eq!(reading_label(LabelKind::SphericalRadius, 10.0, "mm", 1), "SR10.0");
-    assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "Ø20", "unchanged");
+    assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "⌀20", "unchanged");
 }
 
 /// A length reads its sign, with a hyphen-minus as the drawing's other numbers (#15539), but one
@@ -1174,7 +1189,7 @@ fn faces_lie_on_one_cone_by_its_apex_axis_and_half_angle() {
 /// drawing's text is carried over.
 #[test]
 fn a_text_template_fills_its_value_and_keeps_literal_braces() {
-    assert_eq!(text_shown("2× {value} THRU", Some("Ø6.00")), "2× Ø6.00 THRU");
+    assert_eq!(text_shown("2× {value} THRU", Some("⌀6.00")), "2× ⌀6.00 THRU");
     assert_eq!(text_shown("{value}", Some("6.00")), "6.00");
     assert_eq!(text_shown("{value} / {value}", Some("6")), "6 / 6");
     assert_eq!(text_shown("2× {value}", None), "2× ?", "nothing measured to show");
@@ -1764,12 +1779,18 @@ fn a_set_aside_dimension_the_extension_step_marked_reads_back_the_same() {
     dim(&mut older, &ids::encode(linear))["role"] = json!("future_role");
     let mut pending: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-from-point").collect();
     pending.push("not-a-change-anyone-made".into());
+    older["format"] = json!(DRAWING.format_string(32));
     older["format_pending"] = json!(pending);
     let opened = Drawing::from_json(&older.to_string()).unwrap();
     assert!(opened.newer_file.is_some() && opened.dimension(linear).is_none(), "set aside");
     let saved = opened.to_json().unwrap();
     assert_eq!(dim(&mut serde_json::from_str::<Value>(&saved).unwrap(), &ids::encode(linear))["extension_from_point"], json!(true), "marked");
-    assert_eq!(Drawing::from_json(&saved).unwrap(), opened);
+    // Saving writes this build's number, so only the number the file is noted to say may differ.
+    let mut again = Drawing::from_json(&saved).unwrap();
+    let noted = Arc::make_mut(again.newer_file.as_mut().unwrap());
+    assert_eq!(noted.format, DRAWING.current());
+    noted.format = 32;
+    assert_eq!(again, opened);
 }
 /// A line-intersection point (`ModelPoint::Intersection`) saves as `{"intersection": {"a", "b"}}`,
 /// round-trips cleanly alongside existing body points, exposes both underlying references/paths,

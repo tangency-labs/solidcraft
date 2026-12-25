@@ -1266,7 +1266,8 @@ impl Cone {
                 // planar line (a record read with `planar_generator` off), for which the
                 // closed form answers `None`: each surface on its own, as upstream. The
                 // sweep and the face domains below still decide whether a line is kept.
-                let zero = EFF_ZERO * (1.0 + line_point.max_dimension());
+                let zero =
+                    EFF_ZERO * (1.0 + line_point.max_dimension()) + shifted_origin_rounding(k);
                 let invert = |cone: &Self, point: Point3| -> Result<Option<ConeStepInversion>> {
                     let built_on = if on_both {
                         cone.step_parameters_built_on(k, point, zero)?
@@ -1403,6 +1404,20 @@ impl Cone {
         }
         Ok(false)
     }
+}
+
+/// World-coordinate rounding allowance when a boolean shifted far-from-origin operands back
+/// near the origin (`TemporaryBrepTransform::shift_scale`):
+///
+/// Each cylinder carries world-scale quantization from rigid placement (`3` mul + `2` add +
+/// `1` translate = `6` flops per coordinate) and the boolean's origin shift (`1` sub per
+/// coordinate, `7` flops per coordinate; rounded to `8` including projection onto the common
+/// plane). Both the axis origin and the generator endpoint carry this error (`2` points per
+/// cylinder, Euclidean norm factor `sqrt(3) < 2`), and the tangent contact midpoint combines
+/// two cylinders (`0.5 * (e_1 + e_2) + e_r`, at most `2 * sqrt(3) * gamma(8) * S < gamma(32) * S`
+/// for `S = k.origin_shift_scale()`). Zero when no origin shift is active.
+fn shifted_origin_rounding(k: &Kernel) -> f64 {
+    crate::nurbs::math::gamma(32) * k.origin_shift_scale()
 }
 
 /// Not upstream (#31988): the walls of two cylinders whose axes are not parallel, both bounding
@@ -1611,7 +1626,7 @@ fn parallel_walls_in_contact(
     };
     // Both walls must hold the touch: its heights are the faces' own, so only where it lies
     // round each axis is left to decide, to the tolerance the heights were matched with.
-    let zero = EFF_ZERO * (1.0 + test_point.max_dimension());
+    let zero = EFF_ZERO * (1.0 + test_point.max_dimension()) + shifted_origin_rounding(k);
     let (Some(inv), Some(other_inv)) = (
         intersection_inversion(cone, k, test_point, zero)?,
         intersection_inversion(other, k, test_point, zero)?,
@@ -3122,6 +3137,60 @@ mod tests {
             "more={more} curve_types={:?}",
             out.curve_types
         );
+    }
+
+    /// Two externally tangent cylinders shifted back to the origin from `1e5` keep their
+    /// tangent line across the `~5e-12` coordinate quantization rounding when the kernel
+    /// records the origin shift scale, while a genuine `1e-7` gap still produces no line.
+    #[test]
+    fn parallel_tangent_cylinders_keep_line_across_origin_shift_rounding() {
+        let k = Kernel::default();
+        let make_pin = |origin: Vec3| {
+            let mut c = Cone::new_cylinder_bounded(
+                origin,
+                Vec3::X,
+                Vec3::Y,
+                0.07,
+                0.0,
+                360.0,
+                0.3,
+                false,
+                false,
+                false,
+            );
+            c.make_nurb(&k).unwrap();
+            c
+        };
+        let a = make_pin(Vec3::new(0.0, -0.07, -0.14));
+        let b_roundoff = make_pin(Vec3::new(0.0, 0.07 + 5e-12, -0.14));
+        let b_apart = make_pin(Vec3::new(0.0, 0.07 + 1e-7, -0.14));
+        let da = a.rev().base().natural_uv_domain();
+        let db_r = b_roundoff.rev().base().natural_uv_domain();
+        let db_a = b_apart.rev().base().natural_uv_domain();
+
+        // Without an active origin shift scale, 5e-12 > 2 * EFF_ZERO drops the line.
+        let (more0, out0) = a
+            .intersect_with_cone(&k, &da, &b_roundoff, &db_r, Some(5e-6))
+            .unwrap();
+        assert!(!more0);
+        assert!(out0.curves_3d.is_empty());
+
+        // With origin_shift_scale = 1e5, the quantization rounding is covered, while 1e-7
+        // separation still produces no tangent line.
+        k.caches.origin_shift_scale.set(1e5);
+        let (more1, out1) = a
+            .intersect_with_cone(&k, &da, &b_roundoff, &db_r, Some(5e-6))
+            .unwrap();
+        assert!(!more1);
+        assert_eq!(out1.curves_3d.len(), 1);
+        assert_eq!(out1.curve_types, vec![TsectCurveType::Tangent]);
+
+        let (more2, out2) = a
+            .intersect_with_cone(&k, &da, &b_apart, &db_a, Some(5e-6))
+            .unwrap();
+        assert!(!more2);
+        assert!(out2.curves_3d.is_empty());
+        k.caches.origin_shift_scale.set(0.0);
     }
 
     /// #33610: the cone from radius 1 at z = 0 to radius 2 at z = 1 (axis z, apex at

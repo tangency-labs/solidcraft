@@ -51,7 +51,8 @@ solidcraft-viewport = { workspace = true }
 solidcraft-views = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }
-solidcraft-engine = { workspace = true }
+# plugins: the UI installs and runs plugins and starts their screens (`plugin_screens.rs`).
+solidcraft-engine = { workspace = true, features = ["plugins"] }
 solidcraft-engine-app = { workspace = true }
 solidcraft-feature-forms = { workspace = true }
 solidcraft-control = { workspace = true }

@@ -121,7 +121,7 @@ pub(crate) fn filters(p: &Value, cmd: &str) -> Result<Option<Vec<Filter>>> {
         bad(
             cmd,
             format!(
-                "`filters` must be at most {MAX_FILTERS} {{property, range: [low, high]}} (lowest first) or {{property, values: [whole numbers]}}, or null"
+                "`filters` must be at most {MAX_FILTERS} {{property, range: [low, high]}} (lowest first, each end within 1e9) or {{property, values: [whole numbers]}}, or null"
             ),
         )
     };
@@ -139,7 +139,7 @@ pub(crate) fn filters(p: &Value, cmd: &str) -> Result<Option<Vec<Filter>>> {
                     return Ok(Filter { property, keep: Keep::Values { values } });
                 }
                 match f.get("range").and_then(Value::as_array).map(|r| r.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>()) {
-                    Some(Some(r)) if matches!(r.as_slice(), &[lo, hi] if lo.is_finite() && hi.is_finite() && lo <= hi) => {
+                    Some(Some(r)) if matches!(r.as_slice(), &[lo, hi] if lo.is_finite() && hi.is_finite() && lo <= hi && lo.abs() <= MAX_COORD && hi.abs() <= MAX_COORD) => {
                         Ok(Filter { property, keep: Keep::Range { range: [r[0], r[1]] } })
                     }
                     _ => Err(refuse()),
@@ -233,8 +233,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "only PLY, PCD, E57, XYZ, PTS and ASC files (.ply, .pcd, .e57, .xyz, .pts, .asc) can be inserted as point clouds"));
     }
     // An E57 file is always in metres; the others say nothing, so millimetres unless told.
-    let default_units = if path.to_ascii_lowercase().ends_with(".e57") { ("m", 1000.0) } else { ("mm", 1.0) };
-    let (units, scale) = units_of(p, cmd)?.unwrap_or(default_units);
+    let (units, scale) = units_of(p, cmd)?.unwrap_or(solidcraft_io::formats::default_unit(path));
     let max_points = match p.get("max_points") {
         None | Some(Value::Null) => solidcraft_io::DEFAULT_MAX_POINTS,
         Some(v) => v
@@ -673,6 +672,29 @@ mod tests {
         let (before, undo) = (s.doc.point_clouds.clone(), s.undo.len());
         assert!(s.execute("pointcloud.reload", &json!({"cloud": id})).is_err());
         assert_eq!((&s.doc.point_clouds, s.undo.len()), (&before, undo));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A filter's range reads as a colour range does: each end within what a design file holds
+    /// (1e9 either way). A larger one was taken, and the design then did not open again:
+    /// "damaged design: the number 10000000000 is out of range".
+    #[test]
+    fn a_filter_range_beyond_what_a_design_file_holds_is_refused() {
+        let d = dir("filter-range");
+        let path = d.join("scan.ply");
+        layered(&path, 3, true);
+        let mut s = Session::default();
+        let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+        let before = s.doc.point_clouds.clone();
+        for range in [json!([0, 1e10]), json!([-1e10, 2]), json!([0, 1e300]), json!([-1e300, 1e300])] {
+            let e = s.execute("pointcloud.edit", &json!({"cloud": id, "filters": [{"property": "layer", "range": range}]})).unwrap_err().to_string();
+            assert!(e.contains("`filters`") && e.contains("within 1e9"), "{range}: {e}");
+            assert_eq!(s.doc.point_clouds, before, "{range}: the refused edit changed the cloud");
+        }
+        // The limit itself is a number a file holds.
+        s.execute("pointcloud.edit", &json!({"cloud": id, "filters": [{"property": "layer", "range": [-1e9, 1e9]}]})).unwrap();
+        let file = solidcraft_io::write_design_container(&s.doc).unwrap();
+        assert!(solidcraft_io::read_design(&file).is_ok(), "a filter at the limit opens again");
         let _ = std::fs::remove_dir_all(d);
     }
 

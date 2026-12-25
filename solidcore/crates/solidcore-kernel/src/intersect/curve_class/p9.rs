@@ -28,7 +28,9 @@
 //! classification curve's cache has no owner in reach through the caller's geometry and
 //! still builds on the system tolerance. An edge's circle and the source circle that
 //! overlap past touching by less than [`contact_tol_3d`] touch at one point (WR-787,
-//! #15429), and so do a line and a circle, either one the edge's (#14599). Ignored native
+//! #15429), and so do a line and a circle, either one the edge's (#14599). A blend's rail
+//! along an edge meets the vertices it passes or does not run along the edge
+//! ([`super::refused_vertex_run`], #32350). Ignored native
 //! evaluation and drop statuses preserve initialized outputs; unported errors propagate. The
 //! native checked-drop guess aliases its output and is reset to zero before solving;
 //! the Rust call explicitly uses that zero guess. A 3D trim-boundary source returns
@@ -761,6 +763,35 @@ impl<O: ClassObject> CurveClassification<O> {
         surface: Option<&Surface>,
         options: IntersectEdgesOptions,
     ) -> Result<()> {
+        let _ = self.intersect_edges_mut_in(k, geometry, edges, surface, options, false)?;
+        Ok(())
+    }
+
+    /// [`CurveClassification::intersect_edges_mut`] stopping immediately after the first
+    /// edge whose insertion writes to non-vertex geometry (`WriteWatch`), returning
+    /// `Ok(Some(idx))` at that edge's slice index so a pre-pruned caller can finish remaining
+    /// face edges against the possibly edited curve or edges. Returns `Ok(None)` when no
+    /// insertion wrote to non-vertex geometry.
+    pub(crate) fn intersect_edges_mut_stopping_on_write(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        edges: &[BoundaryEdge<O>],
+        surface: Option<&Surface>,
+        options: IntersectEdgesOptions,
+    ) -> Result<Option<usize>> {
+        self.intersect_edges_mut_in(k, geometry, edges, surface, options, true)
+    }
+
+    fn intersect_edges_mut_in(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        edges: &[BoundaryEdge<O>],
+        surface: Option<&Surface>,
+        options: IntersectEdgesOptions,
+        stop_on_write: bool,
+    ) -> Result<Option<usize>> {
         let source_handle = self
             .curve()
             .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::NoSourceCurve))?;
@@ -784,7 +815,7 @@ impl<O: ClassObject> CurveClassification<O> {
         let mut source_cache = None;
         let mut source_support = OnceCell::new();
         let mut source_hull = OnceCell::new();
-        for edge in edges {
+        for (idx, edge) in edges.iter().enumerate() {
             let (mut solutions, tolerance) = {
                 let working = match &lift {
                     Some(l) => l,
@@ -856,6 +887,16 @@ impl<O: ClassObject> CurveClassification<O> {
                         }
                     }
                 }
+                // not upstream (#32350): a blend's rail along an edge whose vertex it was
+                // too far off to meet either meets that vertex or does not run along it
+                super::refused_vertex_run::settle_runs(
+                    k,
+                    &*geometry,
+                    self,
+                    working,
+                    edge,
+                    &mut solutions,
+                )?;
                 (solutions, tolerance)
             };
             if !solutions.is_empty() {
@@ -881,10 +922,13 @@ impl<O: ClassObject> CurveClassification<O> {
                 if watched.wrote {
                     source_cache = None;
                     source_hull = OnceCell::new();
+                    if stop_on_write {
+                        return Ok(Some(idx));
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The solutions of one edge of `IntersectEdges` and their intersection tolerance.
@@ -1536,6 +1580,15 @@ impl<O: ClassObject> CurveClassification<O> {
                 xsect_tol3d(k, map_to_2d(k, tolerance, vertex.uv, surface)?),
             )
         };
+        // (not upstream) on a face known to have no seam, a vertex whose UV point lies
+        // farther from the source's certified hull than the drop's tolerance cannot be met:
+        // the drop below accepts only a point closer than that ([`uv_far_from_curve`])
+        if !singular
+            && self.face_known_seam_free()
+            && uv_far_from_curve(k, source, &self.interval(), point, distance_tol)
+        {
+            return Ok(());
+        }
         let mut found = drop_curve.drop_point(
             k,
             &self.interval(),
@@ -1640,6 +1693,26 @@ impl<O: ClassObject> CurveClassification<O> {
                 ),
             )
         };
+        // (not upstream) on a face known to have no seam, a trim curve whose certified hull
+        // lies farther from the source's than `tol2d` meets nothing: every solution of the
+        // curve/curve intersection pairs points of the two curves within `tol2d`
+        // ([`uv_hulls_apart`])
+        if self.face_known_seam_free()
+            && uv_hulls_apart(
+                k,
+                source,
+                &self.interval(),
+                trim,
+                &trim.natural_interval(),
+                tol2d,
+            )
+        {
+            return Ok(EdgeuseHits {
+                solutions: None,
+                edge: eu.edge.edge,
+                tol2d,
+            });
+        }
         let mut solutions = source.global_curve_intersect(
             k,
             &self.interval(),
@@ -1679,6 +1752,147 @@ impl<O: ClassObject> CurveClassification<O> {
             tol2d,
         })
     }
+}
+
+/// Not upstream: the u and v ranges `(lo_u, lo_v, hi_u, hi_v)` of the certified hull box
+/// of the 2D curve `curve` over `interval` (which holds every point of the curve there),
+/// when the interval and every bound are finite and no larger than `1e140` (a 2D curve's
+/// third coordinate is not read: rational 2D trims carry `NOZ = f64::MAX` there).
+fn uv_hull(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Option<[f64; 4]> {
+    use crate::nurbs::math::NOW;
+    if curve.dim() != 2 {
+        return None;
+    }
+    let (t0, t1) = (interval.min(), interval.max());
+    if !(t0.is_finite() && t1.is_finite() && t0 <= t1) {
+        return None;
+    }
+    let mut lo_u = f64::INFINITY;
+    let mut lo_v = f64::INFINITY;
+    let mut hi_u = f64::NEG_INFINITY;
+    let mut hi_v = f64::NEG_INFINITY;
+    let mut add = |u: f64, v: f64| -> bool {
+        if !(u.is_finite() && v.is_finite() && u.abs() <= 1e140 && v.abs() <= 1e140) {
+            return false;
+        }
+        lo_u = lo_u.min(u);
+        lo_v = lo_v.min(v);
+        hi_u = hi_u.max(u);
+        hi_v = hi_v.max(v);
+        true
+    };
+    match curve.kind() {
+        CurveKind::Line(_) => {
+            for t in [t0, t1] {
+                let p = curve.evaluate_point(k, t).ok()?;
+                if !add(p.x, p.y) {
+                    return None;
+                }
+            }
+        }
+        CurveKind::BSpline(c) => {
+            let nurb = c.nurb.as_ref()?;
+            let (c_lo, c_hi) = nurb.active_cpts_range(t0, t1)?;
+            let active = nurb.cpts().get(c_lo..=c_hi)?;
+            if active.is_empty() {
+                return None;
+            }
+            for cp in active {
+                let (u, v) = if cp.w == NOW {
+                    (cp.x, cp.y)
+                } else if cp.w > 0.0 && cp.w.is_finite() {
+                    (cp.x / cp.w, cp.y / cp.w)
+                } else {
+                    return None;
+                };
+                if !add(u, v) {
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    }
+    (lo_u <= hi_u && lo_v <= hi_v).then_some([lo_u, lo_v, hi_u, hi_v])
+}
+
+/// Not upstream: the margin past `tol` by which two UV boxes, or a UV point and a box, must
+/// be apart for [`uv_far_from_curve`] and [`uv_hulls_apart`]: matches `boxes_apart`'s
+/// conservative evaluation-rounding slack at the coordinates' scale and span. `None` for a
+/// tolerance that is not finite, is negative or above `1e140`.
+fn uv_apart_margin(tol: f64, span: f64, scale: f64) -> Option<f64> {
+    if !(tol.is_finite() && (0.0..=1e140).contains(&tol)) {
+        return None;
+    }
+    let pad = tol + 2.0e-6 * (1.0 + span + scale + tol);
+    pad.is_finite().then_some(pad)
+}
+
+/// Not upstream: whether the UV point `point` lies, in u or in v, farther than `tol` (and
+/// the margin of [`uv_apart_margin`]) from the certified hull of the 2D curve `curve` over
+/// `interval`. Then every point of the curve, and every curve point a drop evaluates (inside
+/// the hull up to rounding far below the margin), is farther than `tol` from it, so
+/// `Curve::drop_point` with [`SolverOperation::Intersect`] at `tol` (which accepts only a
+/// solution closer than `tol`) finds none. `false` whenever this is not shown (no finite
+/// hull, a point or tolerance that is not finite).
+fn uv_far_from_curve(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    point: Point3,
+    tol: f64,
+) -> bool {
+    if !(point.x.is_finite()
+        && point.y.is_finite()
+        && point.x.abs() <= 1e140
+        && point.y.abs() <= 1e140)
+    {
+        return false;
+    }
+    let Some([lo_u, lo_v, hi_u, hi_v]) = uv_hull(k, curve, interval) else {
+        return false;
+    };
+    let span = (hi_u - lo_u).max(hi_v - lo_v).max(0.0);
+    let scale = [lo_u, lo_v, hi_u, hi_v, point.x, point.y]
+        .iter()
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    let Some(pad) = uv_apart_margin(tol, span, scale) else {
+        return false;
+    };
+    lo_u - point.x > pad || point.x - hi_u > pad || lo_v - point.y > pad || point.y - hi_v > pad
+}
+
+/// Not upstream: whether the certified hulls of the 2D curves `a` over `a_interval` and `b`
+/// over `b_interval` lie, in u or in v, farther apart than `tol` (and the margin of
+/// [`uv_apart_margin`]). Then no point of one curve is within `tol` of a point of the
+/// other, so their curve/curve intersection at `tol`, every solution of which pairs points
+/// of the two curves within `tol`, finds none. `false` whenever this is not shown.
+fn uv_hulls_apart(
+    k: &Kernel,
+    a: &Curve,
+    a_interval: &Extent1d,
+    b: &Curve,
+    b_interval: &Extent1d,
+    tol: f64,
+) -> bool {
+    let (Some([a_lo_u, a_lo_v, a_hi_u, a_hi_v]), Some([b_lo_u, b_lo_v, b_hi_u, b_hi_v])) =
+        (uv_hull(k, a, a_interval), uv_hull(k, b, b_interval))
+    else {
+        return false;
+    };
+    let span = (a_hi_u - a_lo_u)
+        .max(a_hi_v - a_lo_v)
+        .max(b_hi_u - b_lo_u)
+        .max(b_hi_v - b_lo_v)
+        .max(0.0);
+    let scale = [
+        a_lo_u, a_lo_v, a_hi_u, a_hi_v, b_lo_u, b_lo_v, b_hi_u, b_hi_v,
+    ]
+    .iter()
+    .fold(0.0_f64, |m, v| m.max(v.abs()));
+    let Some(pad) = uv_apart_margin(tol, span, scale) else {
+        return false;
+    };
+    b_lo_u - a_hi_u > pad || a_lo_u - b_hi_u > pad || b_lo_v - a_hi_v > pad || a_lo_v - b_hi_v > pad
 }
 
 /// The hits of one edge use's UV trim curve with the 2D source of `IntersectTSBound`
@@ -2395,5 +2609,85 @@ mod tests {
                 sols.len()
             );
         }
+    }
+
+    #[test]
+    fn uv_hull_and_apart_pruning_handle_rational_arcs_boundaries_and_non_finite() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOZ};
+
+        let k = Kernel::default();
+        let iso = Curve::from(
+            BSplineCurve::create_line_segment(
+                2,
+                Point3::new(0.5, 0.0, 0.0),
+                Point3::new(0.5, 10.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let iso_ivl = iso.natural_interval();
+
+        // Rational degree-2 2D quarter-circle arc with `NOZ = f64::MAX` in z and weight < 1:
+        // `uv_hull` must succeed without overflowing `NOZ / w`.
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc_nl = NlCurve::new(
+            vec![
+                CPoint::new(5.0, 2.0, NOZ, 1.0),
+                CPoint::new(5.0 * w, 3.0 * w, NOZ, w),
+                CPoint::new(4.0, 3.0, NOZ, 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let arc = Curve::from(BSplineCurve::from_nurb(arc_nl, 2, false));
+        let arc_ivl = arc.natural_interval();
+        assert_eq!(uv_hull(&k, &arc, &arc_ivl), Some([4.0, 2.0, 5.0, 3.0]));
+        assert!(uv_hulls_apart(&k, &iso, &iso_ivl, &arc, &arc_ivl, 1e-4));
+        assert!(!uv_hulls_apart(&k, &iso, &iso_ivl, &arc, &arc_ivl, 3.5));
+
+        // Near-boundary point and non-finite / negative / huge tolerances never falsely prune.
+        assert!(uv_far_from_curve(
+            &k,
+            &iso,
+            &iso_ivl,
+            Point3::new(2.0, 5.0, 0.0),
+            1e-4
+        ));
+        assert!(!uv_far_from_curve(
+            &k,
+            &iso,
+            &iso_ivl,
+            Point3::new(0.5 + 1e-4, 5.0, 0.0),
+            1e-4
+        ));
+        for bad_tol in [-1.0, f64::NAN, f64::INFINITY, 1e200] {
+            assert!(!uv_far_from_curve(
+                &k,
+                &iso,
+                &iso_ivl,
+                Point3::new(100.0, 5.0, 0.0),
+                bad_tol
+            ));
+            assert!(!uv_hulls_apart(&k, &iso, &iso_ivl, &arc, &arc_ivl, bad_tol));
+        }
+        assert!(!uv_far_from_curve(
+            &k,
+            &iso,
+            &iso_ivl,
+            Point3::new(f64::NAN, 5.0, 0.0),
+            1e-4
+        ));
+        // Uninitialized / inverted interval (`Extent1d::new()`) returns None -> conservative false.
+        let empty = Extent1d::new();
+        assert_eq!(uv_hull(&k, &iso, &empty), None);
+        assert!(!uv_far_from_curve(
+            &k,
+            &iso,
+            &empty,
+            Point3::new(100.0, 5.0, 0.0),
+            1e-4
+        ));
     }
 }
