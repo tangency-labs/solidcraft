@@ -972,7 +972,8 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, name: &str) 
     let edges = nearest_boundary_run(x, |p| {
         Ok(crate::distance::point_closest(p, sheet, crate::distance::Members::Faces(&faces))?.ok_or_else(unmeasured)?.distance)
     })?;
-    crate::extend_surface(x, &edges, &natural(ExtendLimit::UpToBody(sheet))).map(Some).map_err(named)
+    // A side that only passes beside the sheet has nothing there to be trimmed by.
+    crate::surface_extend::extend_onto_body(x, &edges, &natural(ExtendLimit::UpToBody(sheet))).map(Some).map_err(named)
 }
 
 /// Surface `x` extended up to the one-face sheet `face`, as [`mutual_trim`] extends it, where it
