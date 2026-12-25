@@ -1020,3 +1020,40 @@ fn a_shell_is_refused_where_a_low_hollow_under_its_open_top_is_lost() {
         assert!((got - 9597.772632).abs() < 1e-3, "{got}");
     }
 }
+
+/// #38534: a tilted slot through a block and two more cut into its top, tilted by 14.03 and 14.7
+/// degrees and turned 18.113 degrees to each other, shelled 2 with the top open. The block less the
+/// slots is 18693.093. The hollow is the block moved in by 2, from 2 up to the top, less each slot
+/// grown by 2 to every side, its area layer by layer that of the rectangle less the three slots'
+/// polygons there: 9743.530, which leaves 8949.562.
+///
+/// The hollow opens on most of the top, and nearly all of it was left solid, 18668.8, without a word.
+/// Two sides of the last two slots run nearly along each other, so the corner between a leaning side
+/// and the next one reaches far, and every point across the slot was taken for a part of that corner.
+/// The shell may be refused, but never so.
+#[test]
+fn a_shell_is_refused_where_the_hollow_beside_leaning_slots_under_its_open_top_is_lost() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, 0], "length": 38.089039, "width": 25.805363, "height": 21.394711, "operation": "new", "body_name": "P"}),
+    );
+    for (name, corner, [l, w, h], tilt, turn, to) in [
+        ("S0", [-3.114057, -2.750972, -1.0], [6.228114, 5.501944, 23.394711], -6.03, 150.0, [8.180547, 6.364941, 0.0]),
+        ("S1", [-14.527445, -1.830643, 14.908424], [29.05489, 3.661286, 42.789422], 14.03, 105.0, [13.512417, 15.470727, 0.0]),
+        ("S2", [-11.511394, -3.573809, 15.049145], [23.022787, 7.147617, 42.789422], 14.7, 123.113, [19.250324, 12.84932, 0.0]),
+    ] {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": l, "width": w, "height": h, "operation": "new", "body_name": name}));
+        run(&mut s, "solid.move", json!({"bodies": [name], "origin": [0, 0, 0], "axis": [1, 0, 0], "angle": tilt}));
+        run(&mut s, "solid.move", json!({"bodies": [name], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": turn, "translate": to}));
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": [name], "operation": "cut"}));
+    }
+    let block = volume(&s);
+    assert!((block - 18693.093).abs() < 1e-2, "{block}");
+    if s.execute("solid.shell", &json!({"faces": [[35.162807, 3.159342, 21.394711]], "thickness": 2.0, "body": "P"})).is_ok() {
+        sound(&s);
+        let got = volume(&s);
+        assert!((got - 8949.5625).abs() < 1e-2, "{got}");
+    }
+}
