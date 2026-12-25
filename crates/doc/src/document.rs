@@ -3882,6 +3882,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fixed: Option<Position>,
     },
+    /// Secondary Operations (#35112): the sheet metal part of `body` ends here. The features after
+    /// it are done to the formed part, as to any solid, and its flat pattern is the one from before.
+    SheetSecondary {
+        body: BodyName,
+    },
     /// Convert to sheet metal, of picked faces (#6748): the sheet is the faces picked at `face` and
     /// `faces`, and every face a bend joins to them, each a panel of the rule's thickness, however
     /// thin the body. The sharp edges at `bends` become bends and every other edge between two
@@ -6631,6 +6636,7 @@ impl FeatureKind {
                 | FeatureKind::SheetTab { .. }
                 | FeatureKind::SheetBead { .. }
                 | FeatureKind::SheetUnfold { .. }
+                | FeatureKind::SheetSecondary { .. }
                 | FeatureKind::SheetConvert { .. }
                 | FeatureKind::SheetSurfaceConvert { .. }
                 | FeatureKind::SheetRecognize { .. }
@@ -6743,6 +6749,7 @@ impl FeatureKind {
             FeatureKind::SheetBead { .. } => "BeadFeature",
             FeatureKind::SheetUnfold { refold: false, .. } => "UnfoldFeature",
             FeatureKind::SheetUnfold { .. } => "RefoldFeature",
+            FeatureKind::SheetSecondary { .. } => "SecondaryOperationsFeature",
             FeatureKind::SheetConvert { .. } => "ConvertToSheetMetalFeature",
             FeatureKind::SheetSurfaceConvert { .. } => "ConvertBodyToSheetMetalFeature",
             FeatureKind::SheetRecognize { .. } => "RecognizeSheetMetalFeature",
@@ -6864,6 +6871,7 @@ impl FeatureKind {
             FeatureKind::SheetTab { .. } => "sheet_tab",
             FeatureKind::SheetBead { .. } => "sheet_bead",
             FeatureKind::SheetUnfold { .. } => "sheet_unfold",
+            FeatureKind::SheetSecondary { .. } => "sheet_secondary",
             FeatureKind::SheetConvert { .. } => "sheet_convert",
             FeatureKind::SheetSurfaceConvert { .. } => "sheet_surface_convert",
             FeatureKind::SheetRecognize { .. } => "sheet_recognize",
@@ -6984,6 +6992,7 @@ impl FeatureKind {
             "TabFeature" => "sheet_tab",
             "BeadFeature" => "sheet_bead",
             "UnfoldFeature" | "RefoldFeature" => "sheet_unfold",
+            "SecondaryOperationsFeature" => "sheet_secondary",
             "ConvertToSheetMetalFeature" => "sheet_convert",
             "ConvertBodyToSheetMetalFeature" => "sheet_surface_convert",
             "RecognizeSheetMetalFeature" => "sheet_recognize",
@@ -7119,6 +7128,7 @@ impl FeatureKind {
             FeatureKind::SheetBead { .. } => DefaultFeatureKind::Bead,
             FeatureKind::SheetUnfold { refold: false, .. } => DefaultFeatureKind::Unfold,
             FeatureKind::SheetUnfold { .. } => DefaultFeatureKind::Refold,
+            FeatureKind::SheetSecondary { .. } => DefaultFeatureKind::SecondaryOperations,
             FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } => DefaultFeatureKind::ConvertToSheetMetal,
             FeatureKind::SheetRecognize { .. } => DefaultFeatureKind::RecognizeSheetMetal,
             FeatureKind::Coil { .. } => DefaultFeatureKind::Coil,
@@ -7379,6 +7389,7 @@ define_default_feature_kinds!(
     Bead => ("Bead", "feature_name.Bead", Some("cmd.sheet_bead")),
     Unfold => ("Unfold", "feature_name.Unfold", Some("cmd.sheet_unfold")),
     Refold => ("Refold", "feature_name.Refold", Some("cmd.sheet_refold")),
+    SecondaryOperations => ("SecondaryOperations", "feature_name.SecondaryOperations", Some("cmd.sheet_secondary_operations")),
     ConvertToSheetMetal => ("ConvertToSheetMetal", "feature_name.ConvertToSheetMetal", Some("cmd.sheet_convert")),
     RecognizeSheetMetal => ("RecognizeSheetMetal", "feature_name.RecognizeSheetMetal", Some("cmd.sheet_recognize")),
     Coil => ("Coil", "feature_name.Coil", Some("ui.coil")),

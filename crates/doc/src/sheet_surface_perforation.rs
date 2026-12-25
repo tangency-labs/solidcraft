@@ -164,10 +164,24 @@ fn hole_sheet(sk: &SurfaceSheet, dev: &Development, loose: bool) -> Result<(Vec<
 }
 
 /// Every hole of `sk`'s perforation fields as what it takes out of the body, in the sheet's frame
-/// at unit density, but those the solid has ([`modelled_holes`]). Refused: a field's numbers that
-/// make no grid, a hole on a roll, a hole two bends reach, and one a bend's end runs through (not
-/// supported yet).
+/// at unit density, but those the solid has ([`modelled_holes`]) and those whose metal is gone
+/// (see [`lose_holes`]). Refused: a field's numbers that make no grid, a hole on a roll, a hole two
+/// bends reach, and one a bend's end runs through (not supported yet).
 pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
+    Ok(measured_holes(sk)?.1)
+}
+
+/// Leaves out of `sk`'s measure from now on the holes whose centre has no metal in `body` any more:
+/// a cut made in the formed part took it. A hole only part of which is left counts whole or not at
+/// all, by its centre.
+pub(crate) fn lose_holes(sk: &mut SurfaceSheet, body: &solidcraft_kernel::Body) {
+    // Holes with no masses are refused where they are measured.
+    let Ok((holes, masses)) = measured_holes(sk) else { return };
+    sk.lost_holes.extend(holes.iter().zip(&masses).filter(|(_, m)| !body.contains(m.centroid)).map(|(h, _)| (h.feature, h.index)));
+}
+
+/// The holes [`hole_masses`] measures, and what each takes out of the body.
+fn measured_holes(sk: &SurfaceSheet) -> Result<(Vec<FlatHole>, Vec<HoleMass>)> {
     let invalid = || DocError::Invalid(format!("invalid perforation physical properties for `{}`", sk.body));
     let t = sk.thickness;
     if !(t.is_finite() && t > 0.0) {
@@ -181,8 +195,10 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
         }
     }
     let mut holes = flat_holes(sk);
+    let lost: HashSet<(u64, usize)> = sk.lost_holes.iter().copied().collect();
+    holes.retain(|h| !lost.contains(&(h.feature, h.index)));
     if holes.is_empty() {
-        return Ok(Vec::new());
+        return Ok((holes, Vec::new()));
     }
     // Laid out flat with nothing cut into the solid, the sheet needs no development.
     let dev = match !sk.unfolded || holes.iter().any(|h| h.model) {
@@ -204,7 +220,8 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
             solidcraft_feature_sheet_metal::hole_masses(&panels, &material, &bends, &circles, t)
         }
     };
-    scaled(sk, masses.map_err(|r| refused(sk, r))?)
+    let masses = scaled(sk, masses.map_err(|r| refused(sk, r))?)?;
+    Ok((holes, masses))
 }
 
 /// `masses`, scaled as Scale scaled the body since the sheet built it (see

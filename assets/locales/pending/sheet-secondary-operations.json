@@ -1,0 +1,38 @@
+{
+  "en": {
+    "cmd.sheet_secondary_operations": "Secondary Operations",
+    "help.sheet.secondary_operations": "Ends the sheet metal of a body: the features after it are done to the formed part and stay out of its flat pattern. Use it for what the shop does after bending, such as rounding an outline edge."
+  },
+  "ar": {
+    "cmd.sheet_secondary_operations": "عمليات ثانوية",
+    "help.sheet.secondary_operations": "ينهي الصفائح المعدنية لجسم: تُنفَّذ الميزات التالية له على القطعة المشكَّلة وتبقى خارج نمطها المسطح. استخدمه لما تنفذه الورشة بعد الثني، مثل تدوير حافة من المحيط."
+  },
+  "de": {
+    "cmd.sheet_secondary_operations": "Nachbearbeitung",
+    "help.sheet.secondary_operations": "Beendet das Blech eines Körpers: Die Merkmale danach werden am geformten Teil ausgeführt und erscheinen nicht in der Abwicklung. Verwenden Sie dies für alles, was die Werkstatt nach dem Biegen macht, etwa das Abrunden einer Außenkante."
+  },
+  "es": {
+    "cmd.sheet_secondary_operations": "Operaciones secundarias",
+    "help.sheet.secondary_operations": "Termina la chapa metálica de un cuerpo: las operaciones posteriores se hacen en la pieza conformada y no aparecen en su desarrollo plano. Úsalo para lo que el taller hace después de plegar, como redondear una arista del contorno."
+  },
+  "fr": {
+    "cmd.sheet_secondary_operations": "Opérations secondaires",
+    "help.sheet.secondary_operations": "Termine la tôlerie d’un corps : les fonctions suivantes sont réalisées sur la pièce formée et restent hors de sa mise à plat. À utiliser pour ce que l’atelier fait après le pliage, comme arrondir une arête du contour."
+  },
+  "he": {
+    "cmd.sheet_secondary_operations": "פעולות משניות",
+    "help.sheet.secondary_operations": "מסיים את שלב הפח של הגוף: הפעולות שאחריו נעשות בחלק המכופף ואינן מופיעות בפריסה שלו. מתאים למה שנעשה בסדנה אחרי הכיפוף, כמו עיגול שפה בקו המתאר."
+  },
+  "ja": {
+    "cmd.sheet_secondary_operations": "二次加工",
+    "help.sheet.secondary_operations": "ボディの板金をここで終えます。以降のフィーチャーは成形後の部品に加工され、展開図には入りません。外形のエッジを丸めるなど、曲げの後に工場で行う加工に使います。"
+  },
+  "vi": {
+    "cmd.sheet_secondary_operations": "Gia công thứ cấp",
+    "help.sheet.secondary_operations": "Kết thúc phần kim loại tấm của thân: các tính năng sau đó được làm trên chi tiết đã uốn và không có trong hình trải phẳng. Dùng cho những việc xưởng làm sau khi uốn, như bo tròn một cạnh của đường bao."
+  },
+  "zh": {
+    "cmd.sheet_secondary_operations": "二次加工",
+    "help.sheet.secondary_operations": "结束实体的钣金部分：其后的特征在成形后的零件上加工，不出现在展开图中。用于折弯之后在车间进行的加工，例如将外轮廓的边倒圆。"
+  }
+}

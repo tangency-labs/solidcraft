@@ -23,7 +23,7 @@ use crate::schema::sheet::{
     FlangeParams, FlatCircle, FlatHardware, FlatPatternParams, FlatPatternResult, FlatSegment, FlatShape, FoldParams, HardwareInfo,
     HardwareKindParam, HardwareParams, HardwareResult, HemParams, JogParams, LibraryRule, LibrarySource, ListedRule, ManageRulesParams,
     ManageRulesResult, MeasureBodyParams, PathFlangeParams, PerforateParams, RecognizeParams, RuleFeatureError, RuleLibraryParams, RuleLibraryResult,
-    RuleReply, RulesParams, RulesResult, SheetBodyMeasure, TabParams, UnfoldParams,
+    RuleReply, RulesParams, RulesResult, SecondaryOperationsParams, SheetBodyMeasure, TabParams, UnfoldParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -36,6 +36,7 @@ const HEM_CONTRACT: TypedContract<HemParams> = TypedContract::new();
 const FOLD_CONTRACT: TypedContract<FoldParams> = TypedContract::new();
 const JOG_CONTRACT: TypedContract<JogParams> = TypedContract::new();
 const UNFOLD_CONTRACT: TypedContract<UnfoldParams> = TypedContract::new();
+const SECONDARY_OPERATIONS_CONTRACT: TypedContract<SecondaryOperationsParams> = TypedContract::new();
 const CONVERT_CONTRACT: TypedContract<ConvertParams> = TypedContract::new();
 const TAB_CONTRACT: TypedContract<TabParams> = TypedContract::new();
 const BEAD_CONTRACT: TypedContract<BeadParams> = TypedContract::new();
@@ -198,6 +199,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&UNFOLD_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!("body? (default: the last unfolded sheet)", feature_common_doc!())),
+    CommandSpec::new("sheet.secondary_operations", "Secondary Operations", crate::checked!("sheet.secondary_operations", secondary_operations)).begins_edit()
+        .at("SHEET METAL", "MODIFY")
+        .icon("secondary_operations")
+        .contract(&SECONDARY_OPERATIONS_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(concat!(
+            "body? (default: the last sheet metal body): its sheet metal ends here, and the features after it are done to the \
+             formed part, as in the shop after bending. They work on the body as on any solid (a fillet on the sheet's outline \
+             edge, a hole through a bend, a weld ground flush) and stay out of the flat pattern, DXF and bend table, which stay \
+             the sheet's before it. A later cut that goes through the sheet warns that it isn't in the blank. The body's sheet \
+             metal features go before it",
+            feature_common_doc!(),
+        )),
     CommandSpec::new("sheet.convert", "Convert to Sheet Metal", crate::checked!("sheet.convert", convert)).begins_edit()
         .at("SHEET METAL", "CREATE")
         .icon("convert_sheet")
@@ -1543,6 +1557,11 @@ fn unfold(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn refold(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, FeatureKind::SheetUnfold { body: str_(p, "body").map(BodyName::from), refold: true, fixed: None })
+}
+
+fn secondary_operations(s: &mut Session, p: &Value) -> Result<Value> {
+    let body = surfaces_of(s, p, "sheet.secondary_operations")?.body;
+    add_feature(s, p, FeatureKind::SheetSecondary { body: BodyName::from(body) })
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
