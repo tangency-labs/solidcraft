@@ -286,14 +286,19 @@ fn railed_stations(plane: &Plane, pts: &[Vec3], tangents: &[Vec3], mitre: &[Opti
             Some(*acc)
         })
         .collect();
-    let met: Vec<Vec<Vec3>> = rails.iter().map(|rail| rail_hits(rail, plane, pts, tangents, &run, tol)).collect::<Result<_>>()?;
+    let met: Vec<RailHits> = rails.iter().map(|rail| rail_hits(rail, plane, pts, tangents, &run, tol)).collect::<Result<_>>()?;
+    // The first of two rails carries the profile, so past its end the profile leaves the
+    // stations' planes. A sweep only #38330 lets build is kept on them; one that built before
+    // stays as it was.
+    let square = met.iter().any(|m| m.beside);
     // At each station: the anchor the profile moves with, and the vector across that turns and
     // sizes it (to the rail, or from the first rail to the second).
     let mut across = Vec::with_capacity(pts.len());
     for (i, (p, t)) in pts.iter().zip(tangents).enumerate() {
-        let hits: Vec<Vec3> = met.iter().filter_map(|m| m.get(i).copied()).collect();
+        let hits: Vec<Vec3> = met.iter().filter_map(|m| m.at.get(i).copied()).collect();
         let (anchor, v) = match hits[..] {
             [r] => (*p, r - *p),
+            [a, b] if square => (cad_geom::polyline::square_onto(a, *p, *t).unwrap_or(a), b - a),
             [a, b] => (a, b - a),
             _ => return Err(KernelError::Invalid("a sweep takes one or two guide rails".into())),
         };
@@ -328,12 +333,19 @@ fn railed_stations(plane: &Plane, pts: &[Vec3], tangents: &[Vec3], mitre: &[Opti
     Ok(out)
 }
 
+/// Where a rail meets the plane of each station of the path (`at`), and whether that took one of
+/// #38330's rules, for a rail that starts with the profile (`beside`): without them it is refused.
+struct RailHits {
+    at: Vec<Vec3>,
+    beside: bool,
+}
+
 /// Where a rail meets the plane of each station of the path, in order along it (`run`: how far
 /// along each station lies). A rail that starts with the profile, in the plane through the path's
 /// start parallel to the profile's (`plane`), runs beside the path from there even where the path
 /// leans toward it and so leaves the rail's first point past the planes of the first stations:
 /// those take the rail's head ([`level_head`], #38330). Only a rail refused without it does.
-fn rail_hits(rail: &[Vec3], plane: &Plane, pts: &[Vec3], tangents: &[Vec3], run: &[f64], tol: f64) -> Result<Vec<Vec3>> {
+fn rail_hits(rail: &[Vec3], plane: &Plane, pts: &[Vec3], tangents: &[Vec3], run: &[f64], tol: f64) -> Result<RailHits> {
     let (starts, copy) = cad_geom::polyline::rail_beside_path(rail, pts, plane.normal(), tol).unwrap_or((false, false));
     let met = rail_hits_after(rail, pts, tangents, run, tol, copy, Vec::new());
     if met.is_ok() || !starts {
@@ -345,9 +357,10 @@ fn rail_hits(rail: &[Vec3], plane: &Plane, pts: &[Vec3], tangents: &[Vec3], run:
 
 /// [`rail_hits`] from the first station `hits` has no point for on. `copy`: the rail ends as it
 /// starts, as a moved copy of the path does (see [`level_tail`]).
-fn rail_hits_after(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], run: &[f64], tol: f64, copy: bool, mut hits: Vec<Vec3>) -> Result<Vec<Vec3>> {
+fn rail_hits_after(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], run: &[f64], tol: f64, copy: bool, mut hits: Vec<Vec3>) -> Result<RailHits> {
     let len = run.last().copied().unwrap_or(0.0);
     let mut cursor = (0usize, 0.0f64);
+    let mut beside = !hits.is_empty();
     // Once the rail has run out: how far along the path its tail starts, and the tail.
     let mut tail: Option<(f64, Vec<Vec3>)> = None;
     for (i, (p, t)) in pts.iter().zip(tangents).enumerate().skip(hits.len()) {
@@ -357,17 +370,19 @@ fn rail_hits_after(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], run: &[f64], 
                 hits.push(q);
                 continue;
             }
-            tail = i.checked_sub(1).and_then(|h| Some((*run.get(h)?, level_tail(rail, cursor, *hits.last()?, pts, tangents, run, h, copy)?)));
+            let found = i.checked_sub(1).and_then(|h| Some((*run.get(h)?, level_tail(rail, cursor, *hits.last()?, pts, tangents, run, h, copy)?)));
+            tail = found.map(|(from, (points, by_copy))| {
+                beside |= by_copy;
+                (from, points)
+            });
         }
         let Some((from, tail)) = &tail else { return Err(rail_falls_short(rail, pts, tangents, i)) };
         let here = run.get(i).copied().unwrap_or(len);
         let w = if len > *from { (here - from) / (len - from) } else { 1.0 };
         let q = cad_geom::polyline::polyline_point_at(tail, w).or_else(|| tail.last().copied());
-        // Square onto the station's plane, where the first of two rails carries the profile.
-        let q = q.and_then(|q| cad_geom::polyline::square_onto(q, *p, *t));
         hits.push(q.ok_or_else(|| KernelError::Invalid("guide rail".into()))?);
     }
-    Ok(hits)
+    Ok(RailHits { at: hits, beside })
 }
 
 /// Where the stations a rail starts past take it (#38330), up to the first whose plane is still
@@ -403,8 +418,8 @@ fn level_head(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], run: &[f64], tol: 
 /// square to its end and to its start (or a little short of the start's, for a path that starts
 /// leaning toward its bend), near the end plane, and with no more of the path left than about
 /// twice its shortfall. The end of a moved `copy` of the path (#38330) is level whichever way the
-/// path bends, by the last two alone. A rail stopping short beside a straight path, lost partway
-/// along, or turning back, has no tail.
+/// path bends, by the last two alone; `true` beside the tail says that only this made it level. A
+/// rail stopping short beside a straight path, lost partway along, or turning back, has no tail.
 fn level_tail(
     rail: &[Vec3],
     cursor: (usize, f64),
@@ -414,18 +429,18 @@ fn level_tail(
     run: &[f64],
     h: usize,
     copy: bool,
-) -> Option<Vec<Vec3>> {
+) -> Option<(Vec<Vec3>, bool)> {
     let (p, t) = (*pts.get(h)?, *tangents.get(h)?);
     let ends = (*pts.last()?, *tangents.last()?, *tangents.first()?);
     let (at, next, len) = (*run.get(h)?, *run.get(h + 1)?, *run.last()?);
     let (last, left, step) = (*rail.last()?, len - at, next - at);
-    let copy_ends = || cad_geom::polyline::rail_end_near(last, p, t, (ends.0, ends.1), left, step);
-    if !cad_geom::polyline::rail_end_levels(last, p, t, ends, left, step)? && !(copy && copy_ends()?) {
+    let by_copy = !cad_geom::polyline::rail_end_levels(last, p, t, ends, left, step)?;
+    if by_copy && !(copy && cad_geom::polyline::rail_end_near(last, p, t, (ends.0, ends.1), left, step)?) {
         return None;
     }
     let mut tail = vec![hit];
     tail.extend(rail.iter().skip(cursor.0 + 1).copied());
-    Some(tail)
+    Some((tail, by_copy))
 }
 
 /// The refusal for a rail that does not meet the plane of station `i`: where the rail ends

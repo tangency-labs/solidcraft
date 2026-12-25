@@ -272,33 +272,31 @@ fn a_moved_copy_of_a_leaning_path_is_followed_both_ways() {
     }
 }
 
-/// Two rails that are copies of a bending path moved 10 to either side carry the circle between
-/// them, whichever is picked first (#38330): the first carries the profile, so where it runs out
-/// short of the last planes (the rail on the outside of the bend) its tail has to lie on them, or
-/// the sections would stop short of the path's end and turn back. Both rails' points stay on the
-/// section either way, so the two orders make one body, ending where the sweep along that rail
-/// alone does: z = 100 sin 20 deg + 10 cos 20 deg sin 20 deg.
+/// Two rails that are copies of a bending path moved to either side carry the circle between them,
+/// whichever is picked first (#38330). The path bends toward +x and starts leaning a hair toward
+/// the left rail, or 0.8 deg toward the right one, so one rail starts past the first plane while
+/// the left one ends short of the last. Both rails' points stay on the section either way, so the
+/// two orders make one body.
 #[test]
-fn two_moved_copies_of_a_bending_path_give_one_body_in_either_order() {
-    let mut s = setup();
-    let (sin10, cos10) = 10f64.to_radians().det_sin_cos();
-    let (sin20, cos20) = 20f64.to_radians().det_sin_cos();
-    let at = |sin: f64, cos: f64, dx: f64| json!([100.0 - 100.0 * cos + dx, -100.0 * sin]);
-    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bend"}));
-    for (id, dx) in [("bend", 0.0), ("left", -10.0), ("right", 10.0)] {
-        run(&mut s, "sketch.arc.three_point", json!({"start": [dx, 0], "through": at(sin10, cos10, dx), "end": at(sin20, cos20, dx), "id": id}));
+fn two_moved_copies_of_a_leaning_spline_give_one_body_in_either_order() {
+    for a in [-0.01, 0.5] {
+        let mut s = setup();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bend"}));
+        let mut spline = |dx: f64| {
+            let points = json!([[dx, 0], [a + dx, -36.476], [3.879 + dx, -72.952], [18.685 + dx, -109.428]]);
+            run(&mut s, "sketch.spline.control_point", json!({ "points": points }))["curves"][0].clone()
+        };
+        let (path, left, right) = (spline(0.0), spline(-10.0), spline(10.0));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut swept = |body: &str, first: &Value, second: &Value| {
+            let rails = json!([{"sketch": "Bend", "curves": [first]}, {"sketch": "Bend", "curves": [second]}]);
+            sweep(&mut s, body, json!({"path_sketch": "Bend", "path": [path], "rails": rails})).unwrap_or_else(|e| panic!("{a} {body}: {e}"));
+            measure(&s, body)
+        };
+        let (l, r) = (swept("LeftFirst", &left, &right), swept("RightFirst", &right, &left));
+        assert!((l.volume - r.volume).abs() < 1e-4 * r.volume, "{a}: {} vs {}", l.volume, r.volume);
+        assert!((l.bbox.max.z - r.bbox.max.z).abs() < 2e-3, "{a}: {:?} vs {:?}", l.bbox, r.bbox);
     }
-    run(&mut s, "sketch.finish", json!({}));
-    let mut volume = |body: &str, first: &str, second: &str| {
-        let rails = json!([{"sketch": "Bend", "curves": [first]}, {"sketch": "Bend", "curves": [second]}]);
-        sweep(&mut s, body, json!({"path_sketch": "Bend", "path": ["bend"], "rails": rails})).unwrap_or_else(|e| panic!("{first} first: {e}"));
-        let m = measure(&s, body);
-        let top = 100.0 * sin20 + 10.0 * cos20 * sin20;
-        assert!((m.bbox.max.z - top).abs() < 2e-3, "{first} first: top {} vs {top}", m.bbox.max.z);
-        m.volume
-    };
-    let (left, right) = (volume("LeftFirst", "left", "right"), volume("RightFirst", "right", "left"));
-    assert!((left - right).abs() < 1e-4 * right, "{left} vs {right}");
 }
 
 /// The issue's shape (#38330): a circle of radius 8.26 swept up a control-point spline that bends
