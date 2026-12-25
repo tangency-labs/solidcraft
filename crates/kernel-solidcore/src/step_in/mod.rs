@@ -326,6 +326,22 @@ struct MappedItem {
     target: u64,
 }
 
+/// The side of a surface a style is looked for on: a file can style a face's outside and its
+/// inside apart (`SURFACE_STYLE_USAGE`'s `.POSITIVE.` and `.NEGATIVE.`, `.BOTH.` for the two).
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Outside,
+    /// The inside's style too, for an item that has no other.
+    Any,
+}
+
+impl Side {
+    /// Whether what `e` leads to styles only the other side.
+    fn leaves_out(self, e: &Entity) -> bool {
+        matches!(self, Side::Outside) && e.name() == "SURFACE_STYLE_USAGE" && e.params().first().and_then(Param::as_enum) == Some("NEGATIVE")
+    }
+}
+
 struct Reader {
     ex: Arc<Exchange>,
     units: HashMap<u64, Units>,
@@ -574,6 +590,7 @@ impl Reader {
         let mut repeated = false;
         let mut solid_items = 0;
         let mut faced: Vec<u64> = Vec::new(); // tessellated solids and shells
+        let mut outside_coloured: HashSet<u64> = HashSet::new(); // items with an outside colour
         // The entity map is ordered by id: one walk visits each entity once, in id order.
         for (&id, e) in &ex.entities {
             if solidcore_step::topology::is_solid_item(e.name()) || (tessellated::is_item(e) && !tessellated::is_piece(e)) {
@@ -637,15 +654,22 @@ impl Reader {
                         self.styled_items.insert(id, item);
                     }
                     if let Some(item) = rf(2)
-                        && let Some((c, name)) = self.find_colour(p.get(1))
+                        && let Some((c, name, side)) =
+                            [Side::Outside, Side::Any].into_iter().find_map(|side| self.find_colour(p.get(1), side).map(|(c, name)| (c, name, side)))
                     {
-                        if !self.colors.contains_key(&item)
-                            && let Some(name) = name
-                        {
-                            self.color_names.insert(item, name);
+                        if !self.colors.contains_key(&item) {
+                            if let Some(name) = name {
+                                self.color_names.insert(item, name);
+                            }
+                            if side == Side::Outside {
+                                outside_coloured.insert(item);
+                            }
                         }
                         self.colors.entry(item).or_insert(c);
-                        if let Some(t) = self.find_transparency(p.get(1)) {
+                        // An outside colour is not made see-through by another style's inside.
+                        if (side == Side::Outside || !outside_coloured.contains(&item))
+                            && let Some(t) = self.find_transparency(p.get(1), side)
+                        {
                             self.opacity.entry(item).or_insert((1.0 - t).clamp(0.0, 1.0));
                         }
                     }
@@ -802,9 +826,8 @@ impl Reader {
         }
     }
 
-    /// First colour reachable from a style list (bounded search).
-    /// SURFACE_STYLE_TRANSPARENT under a style list (0 = opaque, 1 = invisible).
-    fn find_transparency(&self, styles: Option<&Param>) -> Option<f32> {
+    /// SURFACE_STYLE_TRANSPARENT under a style list, on `side` (0 = opaque, 1 = invisible).
+    fn find_transparency(&self, styles: Option<&Param>, side: Side) -> Option<f32> {
         let mut queue: Vec<u64> = styles?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
         let mut seen = HashSet::new();
         while let Some(id) = queue.pop() {
@@ -815,7 +838,7 @@ impl Reader {
             if e.name() == "SURFACE_STYLE_TRANSPARENT" {
                 return e.params().first().and_then(Param::as_f64).filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0) as f32);
             }
-            if e.name() == "COLOUR_RGB" {
+            if e.name() == "COLOUR_RGB" || side.leaves_out(e) {
                 continue;
             }
             for r in &e.records {
@@ -831,8 +854,9 @@ impl Reader {
         None
     }
 
-    /// The surface colour a style list gives, with its name in the file when it has one.
-    fn find_colour(&self, styles: Option<&Param>) -> Option<([f32; 3], Option<String>)> {
+    /// The surface colour a style list gives on `side`, with its name in the file when it has one:
+    /// the first one reached (bounded search).
+    fn find_colour(&self, styles: Option<&Param>, side: Side) -> Option<([f32; 3], Option<String>)> {
         let mut queue: Vec<u64> = styles?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
         let mut seen = HashSet::new();
         while let Some(id) = queue.pop() {
@@ -856,7 +880,8 @@ impl Reader {
                     | "SURFACE_STYLE_SEGMENTATION_CURVE"
                     | "SURFACE_STYLE_CONTROL_GRID"
                     | "SURFACE_STYLE_PARAMETER_LINE"
-            ) {
+            ) || side.leaves_out(e)
+            {
                 continue;
             }
             if e.name() == "COLOUR_RGB" {
