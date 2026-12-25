@@ -1,1 +1,0 @@
-blend: chamfers and rounds that meet in a notch reach their crossing behind its apex on walls that are not planes, where the blend failed; rounds there that were built with a small ball face at the apex now meet in one crease, so that face goes and the volume is the exact one (#28112)
