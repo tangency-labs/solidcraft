@@ -663,6 +663,10 @@ fn points_left_out_are_said_and_a_deviation_in_no_region_is_not_identical() {
     let none = [super::Gaps::default(); 2];
     assert!(super::is_identical(&same, none));
     assert!(!super::is_identical(&same, [none[0], super::Gaps { faces: 0, points: 1 }]));
+    // A face that could not be read, of both bodies or of one: no point lies there to deviate.
+    let unread = super::Gaps { faces: 1, points: 0 };
+    assert!(!super::is_identical(&same, [unread; 2]));
+    assert!(!super::is_identical(&same, [unread, none[1]]));
     assert!(!super::is_identical(&solidcraft_geom::compare::Comparison { unplaced: 1, ..same.clone() }, none));
     assert!(!super::is_identical(&solidcraft_geom::compare::Comparison { unlisted: 1, ..same }, none));
 }
