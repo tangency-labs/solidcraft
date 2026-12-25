@@ -175,6 +175,7 @@ const NO_KERNEL: &[&str] = &[
     "is_generic_kernel_failure",
     "is_axis_inside_face",
     "is_failed_operation",
+    "is_no_solid",
 ];
 
 const ANSWERING: &[&str] = &[

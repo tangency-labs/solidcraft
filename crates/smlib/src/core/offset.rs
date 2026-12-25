@@ -163,15 +163,8 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Status(_)
-            | Error::Solidcore(_)
-            | Error::NotSolid
-            | Error::ResultRefused(_)
-            | Error::Exception
-            | Error::Refused(solidcore_ops::Error::OffsetRefused { .. })
-    )
+    e.is_no_solid()
+        || matches!(e, Error::Status(_) | Error::Solidcore(_) | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. }))
 }
 
 /// `smlib_offset_faces`: the faces nearest `points` (each within `tolerance`) of a solid moved
