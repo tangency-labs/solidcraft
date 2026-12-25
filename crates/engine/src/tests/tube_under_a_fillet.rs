@@ -330,6 +330,28 @@ fn a_chamfer_over_a_hole_down_from_a_leaning_wall_keeps_it() {
     assert!((built - expected).abs() < 1e-5, "{built} against {expected}");
 }
 
+/// #38286: a G2 fillet of 1.656 along the foot of a leaning wall, beside a plain hole of radius
+/// 0.441 right through the floor and a larger one. It was refused while the fallback of a dropped
+/// curve had to stay inside its surface's domain. The volume is 0.70.0's, which is also what the
+/// fillet made first and the holes after it give.
+#[test]
+fn a_g2_fillet_beside_a_plain_hole_is_built() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, 0], [0, 0], [0, 22], [-8.95013603768891, 22], [-10, 10], [-30, 10]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "B"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, -20, -5], "axis": [0, 0, 1], "radius": 2.657649590442057, "height": 47, "operation": "cut"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [15.72719781723696, -10.574786306446178, -5], "axis": [0, 0, 1], "radius": 0.4410502256943252, "height": 17.505735867791564, "operation": "cut"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 1.6556407605483192, "type": "curvature"}));
+    let v = volume(&mut s);
+    assert!((v - 16_338.962_711).abs() < 1e-4, "{v}");
+    assert_eq!(run(&mut s, "inspect.measure", json!({}))["bodies"][0]["faces"], 11);
+}
+
 /// The step's wall is `h` high and stands `w` back from the block's front, and both its long edges
 /// are rounded by `r` at once, 2 `r` being more than `h`: the top edge's round takes the wall's
 /// upper part away, and the round at its foot rolls onto that round, behind the wall's plane. The
