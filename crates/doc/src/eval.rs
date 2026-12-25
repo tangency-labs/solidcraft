@@ -15155,6 +15155,31 @@ fn fingerprints_digest(results: &[FeatureResult]) -> u64 {
 /// so).
 pub(crate) const DESIGN_LEN: &str = "\u{1}design_len";
 
+/// The bodies a Move turns: those listed, and those of its listed features in `st`.
+fn move_turn_bodies(doc: &Document, st: &ModelState, bodies: &[crate::BodyName], body_features: &[crate::FeatureId]) -> Vec<crate::BodyName> {
+    let mut turn_bodies: Vec<crate::BodyName> = bodies.to_vec();
+    for id in body_features {
+        if doc.feature(id.0).is_some_and(|g| !g.suppressed) {
+            for name in st.feature_body_names(id.0) {
+                let bn = crate::BodyName(name.to_string());
+                if !turn_bodies.contains(&bn) {
+                    turn_bodies.push(bn);
+                }
+            }
+        }
+    }
+    turn_bodies
+}
+
+/// Where a Move that follows its bodies turns: the centre of the exact bounding box of the bodies
+/// it turns as `st`, the model before it, has them, plus its saved offset, in the move's own
+/// frame; and those bodies. None for a move that follows none.
+pub fn followed_turn_point(doc: &Document, st: &ModelState, kind: &FeatureKind) -> Result<Option<(Vec3, Vec<crate::BodyName>)>> {
+    let FeatureKind::Move { bodies, body_features, follows_bodies: Some(off), .. } = kind else { return Ok(None) };
+    let turned = move_turn_bodies(doc, st, bodies, body_features);
+    Ok(Some((bodies_centre(st, &turned, None)? + Vec3::from(*off), turned)))
+}
+
 /// The Move `f`'s translation, rotation pivot (the origin when unset), axis (Z when unset) and
 /// angle, its expressions read, with a turn picked on an edge or round face put where that
 /// geometry is in `st`, the model just before the Move (#17974). The one reading for the bodies it
@@ -15177,20 +15202,9 @@ pub(crate) fn move_motion(
     let axis = rotate_axis.map(Vec3::from).unwrap_or(Vec3::Z);
     let origin = origin.as_ref().map(|p| point(vals, p)).transpose()?.unwrap_or(Vec3::ZERO);
     let (origin, axis) = match rotate_about {
-        Some(about) => {
-            let mut turn_bodies: Vec<crate::BodyName> = bodies.clone();
-            for id in body_features {
-                if doc.feature(id.0).is_some_and(|g| !g.suppressed) {
-                    for name in st.feature_body_names(id.0) {
-                        let bn = crate::BodyName(name.to_string());
-                        if !turn_bodies.contains(&bn) {
-                            turn_bodies.push(bn);
-                        }
-                    }
-                }
-            }
-            move_turn_line(doc, st, f.component, &turn_bodies, about, origin, axis, warning)?
-        }
+        Some(about) => move_turn_line(doc, st, f.component, &move_turn_bodies(doc, st, bodies, body_features), about, origin, axis, warning)?,
+        // A turn about the bodies' own centre goes where the earlier steps leave them.
+        None if angle != 0.0 => (followed_turn_point(doc, st, &f.kind)?.map_or(origin, |(at, _)| at), axis),
         None => (origin, axis),
     };
     Ok((t, origin, axis, angle))
@@ -36852,9 +36866,9 @@ fn converted_body(record: solidcraft_kernel::api::record::brep::Brep) -> Result<
     Ok(kernel::Body::from_record(record)?)
 }
 
-/// The centre of the exact bounding box of a Scale's bodies, as the features before it leave
-/// them.
-fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&crate::Mat>) -> Result<Vec3> {
+/// The centre of the exact bounding box of the bodies a Scale or a Move turns about, as the
+/// features before it leave them.
+pub fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&crate::Mat>) -> Result<Vec3> {
     let square = match turn {
         Some(t) => Some(crate::mat_inverse(t).ok_or_else(|| DocError::Invalid("the scale's `turn` is not a rotation".into()))?),
         None => None,
@@ -36874,7 +36888,7 @@ fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&crat
     bb.map(|(lo, hi)| (lo + hi) * 0.5)
         .map(|c| turn.map_or(c, |t| crate::apply_point(t, c)))
         .filter(|c| c.is_finite())
-        .ok_or_else(|| DocError::Invalid("the bodies have no centre to scale about".into()))
+        .ok_or_else(|| DocError::Invalid("the bodies have no centre to scale or turn about".into()))
 }
 
 /// What Convert Mesh says when parts of its mesh may still run through each other in the body.
@@ -42287,6 +42301,7 @@ mod world_placement_cache_tests {
                             copy_frames: vec![],
                             carry: vec![],
                             leave: vec![],
+                            follows_bodies: None,
                         },
                         None,
                     )

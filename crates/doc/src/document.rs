@@ -4895,6 +4895,13 @@ pub enum FeatureKind {
         /// after the source-local move. Empty in older designs, which copy local geometry.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         copy_frames: Vec<crate::Mat>,
+        /// Set when the turn is about the bodies' own centre: `origin` less the centre of their
+        /// exact bounding box as the move was made, zero for a turn made at the centre. The turn
+        /// then goes about that centre, where the earlier steps leave the bodies, plus this.
+        /// `origin` is where it was when made. Older moves have none and turn about `origin`
+        /// (`format/pending/move-follows-bodies.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follows_bodies: Option<[f64; 3]>,
     },
     /// A non-parametric base feature: bodies imported from a STEP file, or from a file read
     /// through cadmpeg as B-rep records. The STEP text or the records are kept in the design
