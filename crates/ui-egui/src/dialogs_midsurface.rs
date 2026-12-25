@@ -70,9 +70,9 @@ pub struct MidOpts {
     /// How far a freeform wall's sheet may lie from the true mid-surface, as typed; empty is the
     /// engine's default for each wall. Sent to the analysis too.
     pub tolerance: String,
-    /// Whether Advanced starts open: an edited feature that uses a value in it. Set once, so a
-    /// value typed or reset there doesn't open or fold it.
-    pub advanced_open: bool,
+    /// Open Advanced when the rows are next drawn: an edited feature uses a value in it. Taken by
+    /// that frame, so the user can fold it again.
+    pub show_advanced: bool,
     pub carry_holes: bool,
     /// Holes no wider than this are filled; empty keeps all.
     pub suppress_holes_below: String,
@@ -101,7 +101,7 @@ impl Default for MidOpts {
             min_thickness: String::new(),
             min_aspect: None,
             tolerance: String::new(),
-            advanced_open: false,
+            show_advanced: false,
             carry_holes: true,
             suppress_holes_below: String::new(),
             keep_original: true,
@@ -346,22 +346,22 @@ fn advanced(app: &SolveApp, host: &mut impl ToolBody, o: &mut MidOpts) -> bool {
     // A value left alone stays unsent, the command's default: the row shows that default.
     let shown = o.min_aspect.unwrap_or(solidcraft_engine::doc::midsurface::Options::default().min_aspect);
     let (mut aspect, mut reset) = (shown, false);
+    let limit = crate::length_input::shown(&app.session.doc, solidcraft_engine::doc::midsurface::FREE_TOLERANCE_CAP);
+    let tolerance_tip = tr!(app, "ui.midsurface.tolerance_tip", limit = &limit);
     let enter = render(
         host,
-        [Field::section(
+        [Field::advanced(
             "midsurface_advanced",
-            "Advanced",
-            o.advanced_open,
             vec![
                 Field::numeric(
                     "midsurface_min_aspect",
                     Numeric::Resettable("ui.midsurface.min_aspect", &mut aspect, 0.0..=f64::MAX, 0.1, "", o.min_aspect.is_some(), &mut reset),
                 )
                 .with_help(tr!(app, "ui.midsurface.min_aspect_tip")),
-                Field::expr("midsurface_tolerance", "Tolerance", &mut o.tolerance, tr!(app, "Automatic"))
-                    .with_help(tr!(app, "ui.midsurface.tolerance_tip")),
+                Field::expr("midsurface_tolerance", "Tolerance", &mut o.tolerance, tr!(app, "Automatic")).with_help(&tolerance_tip),
             ],
-        )],
+        )
+        .reveal(std::mem::take(&mut o.show_advanced))],
     );
     if reset {
         o.min_aspect = None;
@@ -439,7 +439,7 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         min_thickness: min_thickness.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         min_aspect: *min_aspect,
         tolerance: tolerance.as_ref().map(|e| e.to_string()).unwrap_or_default(),
-        advanced_open: min_aspect.is_some() || tolerance.is_some(),
+        show_advanced: min_aspect.is_some() || tolerance.is_some(),
         carry_holes: *carry_holes,
         suppress_holes_below: suppress_holes_below.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         keep_original: !*remove_original,
@@ -680,7 +680,7 @@ mod tests {
             min_thickness,
             min_aspect,
             tolerance,
-            advanced_open,
+            show_advanced,
             carry_holes,
             suppress_holes_below,
             keep_original,
@@ -697,7 +697,7 @@ mod tests {
             format!("min_thickness {min_thickness:?}"),
             format!("min_aspect {min_aspect:?}"),
             format!("tolerance {tolerance:?}"),
-            format!("advanced_open {advanced_open}"),
+            format!("show_advanced {show_advanced}"),
             format!("carry_holes {carry_holes}"),
             format!("suppress_holes_below {suppress_holes_below:?}"),
             format!("keep_original {keep_original}"),
@@ -936,6 +936,10 @@ mod tests {
         h.app.session.doc.find_feature("Mid").unwrap().kind.clone()
     }
 
+    fn advanced_is_open() -> bool {
+        crate::scenario::rect_of("dialog:row:Tolerance").is_some()
+    }
+
     /// The saved thinnest wall, ratio and tolerance, and how many pairs are built.
     fn saved_limits(h: &crate::scenario::Harness) -> (Option<String>, Option<f64>, Option<String>, usize) {
         let FeatureKind::SurfaceMidsurface { min_thickness, min_aspect, tolerance, faces, .. } = saved(h) else { panic!("a midsurface") };
@@ -959,11 +963,30 @@ mod tests {
             let mut h = bracket(params.clone());
             let before = saved(&h);
             edit(&mut h);
-            assert_eq!(opts(&h).advanced_open, open, "{params}");
-            assert_eq!(crate::scenario::rect_of("dialog:row:Tolerance").is_some(), open, "{params}: Advanced opens when a value in it is used");
+            assert_eq!(advanced_is_open(), open, "{params}: Advanced opens when a value in it is used");
             ok(&mut h);
             assert_eq!(saved(&h), before, "{params}");
         }
+    }
+
+    /// Every Midsurface window shares Advanced's remembered state. One that uses a value in it opens
+    /// it all the same, also after a plain one left it folded, and the user can fold it again.
+    #[test]
+    fn advanced_opens_for_a_saved_value_after_a_plain_midsurface_left_it_folded() {
+        let mut h = bracket(json!({}));
+        let second = json!({"body": "Bracket", "name": "Second", "body_name": "Other", "tolerance": "0.02 mm"});
+        h.app.run("surface.midsurface", second).unwrap();
+        h.frames(4);
+        edit(&mut h);
+        assert!(!advanced_is_open());
+        ok(&mut h);
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Second"}})).unwrap();
+        h.frames(8);
+        assert_eq!(opts(&h).tolerance, "0.02 mm");
+        assert!(advanced_is_open());
+        click(&mut h, "dialog:section:Advanced");
+        assert!(!advanced_is_open(), "folded by the user, it stays folded");
+        ok(&mut h);
     }
 
     /// Each limit is typed in the window, OK waits for Find Pairs, and the feature gets it. Taken
@@ -1000,7 +1023,8 @@ mod tests {
         assert_eq!(saved_limits(&h), (None, None, None, 4));
         let off = saved(&h);
         edit(&mut h);
-        assert!(!opts(&h).advanced_open);
+        let o = opts(&h);
+        assert_eq!((o.min_thickness.as_str(), o.min_aspect, o.tolerance.as_str()), ("", None, ""));
         ok(&mut h);
         assert_eq!(saved(&h), off, "the limits stay off");
     }
