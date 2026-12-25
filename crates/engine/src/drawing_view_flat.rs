@@ -132,10 +132,8 @@ fn lines(points: &[Vec2]) -> Vec<Seg2> {
 /// A cut-out's exact shape as the reply gives it (`loop_shape`), turned: a whole circle as two half
 /// arcs, or its lines, arcs and point lists.
 fn shape_segs(shape: &Value, turn: &Turn) -> Option<Vec<Seg2>> {
-    use std::f64::consts::PI;
     if let Some(circle) = shape.get("circle") {
-        let (center, radius) = (point(circle.get("center")?, turn)?, circle.get("radius")?.as_f64()?);
-        return Some([0.0, PI].map(|start| Seg2::Arc { center, radius, start: start + turn.angle, sweep: PI }).to_vec());
+        return Some(circle_segs(point(circle.get("center")?, turn)?, circle.get("radius")?.as_f64()?, turn));
     }
     let mut segs = Vec::new();
     for seg in shape.get("segments")?.as_array()? {
@@ -197,6 +195,43 @@ pub fn bend_note_items(flat: &Flat, frame: &ViewFrame, notes: &[(usize, String)]
         fonts.extend(set.fonts);
     }
     (items, fonts)
+}
+
+/// A whole circle round the turned `center`, as two half arcs.
+fn circle_segs(center: Vec2, radius: f64, turn: &Turn) -> Vec<Seg2> {
+    use std::f64::consts::PI;
+    [0.0, PI].map(|start| Seg2::Arc { center, radius, start: start + turn.angle, sweep: PI }).to_vec()
+}
+
+/// The records one perforation hole takes of a paper scene: its stroke and two half arcs.
+pub(crate) const HOLE_RECORDS: usize = 3;
+
+/// Whether a view's `holes` perforation holes fit a paper scene beside the `records` it holds. A view
+/// draws all of its holes or none, so it never shows part of a perforation as if it were the whole.
+pub(crate) fn holes_fit(records: usize, holes: usize) -> bool {
+    holes.saturating_mul(HOLE_RECORDS).saturating_add(records) <= solidcraft_geom::paper::MAX_RECORDS
+}
+
+/// What a flat pattern view says when its perforations' `holes` are left out ([`holes_fit`]).
+pub(crate) fn holes_left_out(holes: usize) -> String {
+    let are = if holes == 1 { " is" } else { "s are" };
+    format!(
+        "{holes} perforation hole{are} left out: at {HOLE_RECORDS} records each, they don't all fit on the sheet beside what else is on it, within the {} records a paper scene takes. The flat pattern's DXF has every hole",
+        solidcraft_geom::paper::MAX_RECORDS
+    )
+}
+
+/// `holes`, each its centre and radius in the flat ([`crate::cmd::flat_perforation`]), as visible
+/// circles of `of`'s flat pattern view through `frame`, drawn as a round cut-out is: turned as
+/// `of` is, then by the view's `rotation`.
+pub(crate) fn hole_items(holes: &[(Vec2, f64)], of: &FlatOf, rotation: f64, frame: &ViewFrame, group: LineGroup) -> Vec<Item> {
+    let turn = Turn::new(of.turn, rotation);
+    let width_mm = LineKind::Visible.width_mm(group);
+    let circle = |&(center, radius): &(Vec2, f64)| {
+        let path = circle_segs(turn.apply(center), radius, &turn).iter().map(|seg| frame.seg_to_paper(seg)).collect();
+        Item::Stroke { path, closed: true, width_mm, pattern: None }
+    };
+    holes.iter().map(circle).collect()
 }
 
 /// A bend line's dashes in line `group`: bent up, ISO 128's chain line (type 04: long dash, dot);

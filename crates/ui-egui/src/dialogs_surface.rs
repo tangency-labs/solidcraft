@@ -1800,7 +1800,16 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             need(0, "a body or some of its faces")?;
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             let cmd = if matches!(k, Surf::Unstitch) { "surface.unstitch" } else { "surface.reverse_normal" };
-            (cmd, json!({"body": body, "faces": faces}))
+            let mut p = json!({"body": body, "faces": faces});
+            // Edges an Unstitch opens, kept from the feature (Edit Feature): on the body they were
+            // picked on, while no faces are picked instead.
+            if let (Surf::Unstitch, Some(edges)) = (k, extra.get("edges"))
+                && p["faces"].as_array().is_none_or(Vec::is_empty)
+                && extra.get("edges_body") == Some(&p["body"])
+            {
+                p["edges"] = edges.clone();
+            }
+            (cmd, p)
         }
         Surf::Stitch { tolerance } => {
             need(0, "the surfaces to stitch")?;
@@ -2056,7 +2065,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         // A ruled surface's kept direction is used above, or dropped with its mode.
         // The Component name goes with New Component only (`dialogs_new_component::apply`).
         // A kept plane is sent above, and only while nothing else is picked in its place.
-        let replaced = |k: &str| k == "plane" && matches!(cmd, "solid.split_face" | "surface.trim");
+        // An Unstitch's kept edges are sent above, and only on their body with no faces picked.
+        let replaced = |k: &str| {
+            (k == "plane" && matches!(cmd, "solid.split_face" | "surface.trim")) || (matches!(k, "edges" | "edges_body") && cmd == "surface.unstitch")
+        };
         for (k, v) in extra.iter().filter(|(k, _)| {
             !(cmd == "surface.ruled" && k.as_str() == "direction") && k.as_str() != crate::dialogs_new_component::NAME && !replaced(k)
         }) {
@@ -2092,11 +2104,11 @@ fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>) -> Option<S
     }
 }
 
-/// The frame body `name`'s own points are kept in, to where it is shown; `frame` (the feature's
-/// component's) when no body has that name.
+/// The frame body `name`'s own points are kept in, to where it is shown (with moves not captured
+/// yet, as `frame` has them); `frame` (the feature's component's) when no body has that name.
 fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     let st = s.model.state();
-    s.doc.body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
+    s.placed_document().body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
 }
 
 /// The dialog for editing a surface feature.
@@ -2316,7 +2328,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::Patch { sketch, profiles, profiles_3d, edges, crown, continuity, points, .. } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, edges, crown, continuity, points, .. } => {
             let mut sels: Vec<Sel> = edges.iter().filter_map(edge).collect();
             let mut loops = Vec::new();
             let mut loop_gone = None;
@@ -2325,8 +2337,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 if let Some(ss) = st.sketch(sk.0) {
                     // The sketch-plane profiles it took (#35243), then the curves of its 3D loops (#16186).
                     sels.extend(crate::dialogs::profile_indices(ss, profiles).into_iter().map(|index| Sel::Profile { sketch: sk.0, index }));
-                    for &i in profiles_3d {
-                        if let Some(p) = ss.profiles_3d.get(i) {
+                    for found in solidcraft_engine::doc::patch_loops(ss, profiles_3d, loops_3d) {
+                        if let Some((i, p)) = found.and_then(|i| Some((i, ss.profiles_3d.get(i)?))) {
                             sels.extend(p.outer_curves.iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
                             loops.push((sk.0, i, p.outer_curves.clone()));
                         } else {
@@ -2419,11 +2431,32 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             (Surf::simple_restore(kind)?, fill)
         }
-        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
+        FeatureKind::SurfaceFillet { a, b, picks_on_bodies, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies, .. } => {
             // Each face comes back at its saved point, on its own body: the point is also the
-            // side that is kept.
-            let face = |f: &FaceAt| crate::dialogs::face_sel_on(s, Some(f.body.as_ref()), f.point.0);
-            (Surf::simple_restore(kind)?, vec![vec![face(a)?], vec![face(b)?]])
+            // side that is kept. It is looked up where it is shown, a move not captured yet
+            // included, as Trim's points to keep are.
+            let st = s.model.state();
+            let frames = s.placed_document().body_frames_with_source(&st);
+            let shown_in = |f: &FaceAt| {
+                let name: &str = f.body.as_ref();
+                let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, own, ..)| own == name));
+                found.map_or(*frame, |(.., m)| *m)
+            };
+            let faces = |[of_a, of_b]: [Mat; 2]| -> Option<Vec<Vec<Sel>>> {
+                let face =
+                    |f: &FaceAt, m: &Mat| crate::dialogs::face_sel_shown_on(s, f.body.as_ref(), solidcraft_engine::doc::apply_point(m, f.point.0));
+                Some(vec![vec![face(a, &of_a)?], vec![face(b, &of_b)?]])
+            };
+            let fill = if *picks_on_bodies {
+                faces([shown_in(a), shown_in(b)])?
+            } else {
+                // Saved before #37978, both points are read in the frame of the first surface.
+                // Where they miss their faces there, they are shown where they were picked, in
+                // the feature's component, so that OK puts the round there.
+                let a_solid = st.body(a.body.as_ref()).is_some_and(|m| !m.body.is_surface());
+                faces([shown_in(if a_solid { b } else { a }); 2]).or_else(|| faces([*frame; 2]))?
+            };
+            (Surf::simple_restore(kind)?, fill)
         }
         FeatureKind::SurfaceMorph { body, faces, base, base_face, control, control_face, projection, .. } => {
             let source = if faces.is_empty() {
@@ -2451,7 +2484,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::Unstitch { body, faces } | FeatureKind::ReverseNormal { body, faces } => {
+        FeatureKind::Unstitch { body, faces, .. } | FeatureKind::ReverseNormal { body, faces } => {
+            // Edges an Unstitch opens have no box: they are kept where they are shown on their
+            // body (kept in its frame, as its faces are) and sent back unchanged while the body
+            // stays the one picked and no faces are picked in their place.
+            if let FeatureKind::Unstitch { edges, .. } = kind
+                && !edges.is_empty()
+            {
+                let on_body = body_frame(s, body.as_ref(), frame);
+                kept.insert("edges".into(), edges.iter().map(|p| pt(solidcraft_engine::doc::apply_point(&on_body, p.0))).collect());
+                kept.insert("edges_body".into(), json!(body.to_string()));
+            }
             let sels: Vec<Sel> = if faces.is_empty() {
                 vec![Sel::Body { name: body.to_string() }]
             } else {

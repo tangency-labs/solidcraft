@@ -483,6 +483,7 @@ fn min_radius_a_refused_picked_face_keeps_the_other_picks_and_names_the_face() {
     assert!((r["items"][1]["min_radius"].as_f64().unwrap() - 3.0).abs() <= 3.0e-12, "{r}");
     assert!(r["items"][1].get("note").is_none(), "{r}");
     assert_eq!(r["min_radius"], r["items"][1]["min_radius"]);
+    assert_eq!(r["unmeasured"], 1, "the smallest radius leaves the refused face out and says so: {r}");
 }
 
 /// Two bends in one profile, a control point spline of 64 unit knot spans with its points 2 mm
@@ -521,4 +522,28 @@ fn a_face_with_two_bends_reads_the_tighter() {
     // The top: two thirds of the control point's height, at its x.
     let at = r["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
     assert!((at[0] - 42.0).abs() < 1e-3 && (at[1] - 4.0 / 3.0).abs() < 1e-3, "{r}");
+}
+
+/// The inside wall of a shelled part, 1 mm in from its spline side, reads the side's radius less
+/// that 1 mm (#36576): an offset by `d` along the normal takes a radius of `r` to `r - d`, so the
+/// inner wall is read against the outer one. A design builds with "Certify geometry" off, whose
+/// stated bound for the wall's net a proof refuses; the reading does not depend on that bound.
+#[test]
+fn the_inside_wall_of_a_shelled_spline_part_reads_its_radius() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "A"})).unwrap();
+    let points = json!([[0, 0], [20, 6], [40, -3], [45, 20], [20, 30], [-5, 20]]);
+    s.execute("sketch.spline.fit_point", &json!({"points": points, "periodic": true})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let whole = solidcraft_kernel::rigor::following_designs(|| {
+        s.execute("solid.extrude", &json!({"distance": 10})).unwrap();
+        s.execute("solid.shell", &json!({"faces": [[20, 15, 10]], "thickness": 1})).unwrap();
+        s.execute("inspect.minimum_radius", &json!({})).unwrap()
+    });
+    let radius = |r: &serde_json::Value| r["min_radius"].as_f64().unwrap_or_else(|| panic!("no radius: {r}"));
+    let outer = s.execute("inspect.minimum_radius", &json!({"faces": [[40, -3, 5]]})).unwrap();
+    let inner = s.execute("inspect.minimum_radius", &json!({"faces": [[40, -2, 5]]})).unwrap();
+    assert!((radius(&inner) - (radius(&outer) - 1.0)).abs() < 1e-6, "inner {inner}, outer {outer}");
+    assert!((radius(&whole) - radius(&inner)).abs() < 1e-9, "the body's tightest bend is on the inner wall: {whole}");
+    assert!(whole.get("unmeasured").is_none(), "every face was read: {whole}");
 }

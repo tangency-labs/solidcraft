@@ -42,6 +42,17 @@ pub struct FaceAnchor {
     pub moved_frame: bool,
 }
 
+/// A face of the rebuilt body behind a body kept as it was saved ([`Document::kept_faces`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KeptFace {
+    /// The face's name on the rebuilt body.
+    pub name: String,
+    /// The exact frame of a flat face, in its body's own coordinates. An attachment is measured
+    /// from it, so what is on the face follows it to where an edit has put it since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Plane>,
+}
+
 impl FaceAnchor {
     /// Re-express a captured context when definitions (not their occurrences) change frames.
     pub fn reframe_placement(&mut self, author: &crate::Mat, source: &crate::Mat) -> Result<()> {
@@ -627,6 +638,13 @@ impl Document {
                 // The place on a rebuilt body's face is carried over below or not at all: with the
                 // new face's name alone, the coordinates would put the sketch somewhere else.
                 let untouched = matches!(becomes, Become::Body(_)).then(|| anchor.clone());
+                // Where a save kept this face on the rebuilt body from before the design's edits.
+                let kept = matches!(becomes, Become::Body(_))
+                    .then(|| {
+                        let faces = &doc?.kept_faces;
+                        faces.get(&anchor.target.name).or_else(|| faces.get(crate::naming::strip_piece(&anchor.target.name)))?.frame
+                    })
+                    .flatten();
                 if !renew(&mut anchor.target, &label, point) {
                     continue;
                 }
@@ -639,7 +657,11 @@ impl Document {
                         today.target.body = rebuilt.to_string();
                         scale = 100.;
                     }
-                    let Some(new) = doc.and_then(|doc| doc.anchor_canonical_plane(&today, component, after())) else {
+                    let new = doc.and_then(|doc| match &kept {
+                        Some(frame) => doc.kept_anchor_frame(&today, component, after(), frame),
+                        None => doc.anchor_canonical_plane(&today, component, after()),
+                    });
+                    let Some(new) = new else {
                         flat_lost.push(format!(
                             "{label}: {} `{}` on `{}` no longer exists as a flat face",
                             if linked { "linked face" } else { "face" },
@@ -1250,6 +1272,25 @@ impl Document {
         let mut on_piece = target.clone();
         on_piece.body = body.definition_name().to_string();
         self.configuration_face_indices(body, &on_piece)
+    }
+
+    /// The face of `body` called `name`, as [`Document::kept_faces`] holds it.
+    pub fn kept_face(&self, body: &ModelBody, name: &str) -> Option<KeptFace> {
+        let names = crate::naming::face_names(body);
+        let mut named = (0..names.len()).filter(|&index| names.get(index).is_some_and(|n| n == name));
+        let (Some(index), None) = (named.next(), named.next()) else { return None };
+        let frame = self.flat_face_target(body, index).ok().and_then(|t| self.anchor_face_plane(body, index, t.certificate.as_ref(), false));
+        Some(KeptFace { name: name.to_string(), frame })
+    }
+
+    /// [`Document::anchor_canonical_plane`] with the face where it was: `frame`, in its body's own
+    /// coordinates, on the body the anchor names in `state`.
+    fn kept_anchor_frame(&self, anchor: &FaceAnchor, author: u64, state: &ModelState, frame: &Plane) -> Option<Plane> {
+        let body = self.anchored_body(state, &anchor.target)?;
+        let (indices, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
+        // A file is input: the axes are made a frame again.
+        let frame = Plane::new(frame.origin, frame.x, frame.y)?;
+        self.anchor_frame(anchor, author, body, *indices.first()?, &frame).ok()
     }
 
     /// The face's exact plane in the author's frame, from which the anchor's coordinates are measured.

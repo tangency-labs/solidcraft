@@ -289,7 +289,8 @@ fn arc_interval(
         return Ok(None);
     };
     match surface.kind() {
-        SurfaceKind::Cone(c) if c.semi_angle_deg() == 0.0 && !surface.net_is_fitted() => {
+        // a cylinder's or a cone's (#35612 QA: a tapered slot's half-cone ends)
+        SurfaceKind::Cone(_) if !surface.net_is_fitted() => {
             cylinder_arc_interval(k, b, f, fu, surface, d)
         }
         _ => Ok(None),
@@ -590,7 +591,12 @@ fn torus_axial_interval(
 /// less than half a turn, as a circle's parameter turns at most a quarter in each eighth.
 const ARC_STEPS: u32 = 8;
 
-/// [`interval`] of a face on a cylinder that covers less than a whole turn: its outward normals
+/// [`interval`] of a face on a cylinder or a cone that covers less than a whole turn. On a cone
+/// of half angle `alpha` the outward normal is `sigma cos(alpha) (cos(phi) X + sin(phi) Y) + tau
+/// |sin(alpha)| Z` (`Z = X x Y` the axis, `tau` the sign of its axial part, one for the whole
+/// face), so the cosine of its angle to `d` is the cylinder's below times `cos(alpha)` plus `tau
+/// |sin(alpha)| (Z . d)`, a constant: its range over the arc is the cylinder's, scaled and
+/// shifted. For a cylinder (`alpha` zero) the outward normals
 /// are the radial directions over one arc of angles about the axis, `sigma (cos(phi) X + sin(phi)
 /// Y)` (`X`, `Y` the placement's axes, `sigma` the face's sense), so the cosine of their angle to
 /// `d` is `sigma s cos(phi - phi_d)`, `s` the length of `d` square to the axis and `phi_d` its
@@ -621,6 +627,12 @@ fn cylinder_arc_interval(
     if !(rev.planar_generator() && unit(x) && unit(y) && x.dot(y).abs() <= gamma(8)) {
         return Ok(None);
     }
+    // the half angle (radians): zero on a cylinder
+    let alpha = c.semi_angle_deg() * (PI / 180.0);
+    if !(alpha.is_finite() && alpha.abs() < FRAC_PI_2) {
+        return Ok(None);
+    }
+    let z = x.cross(y);
     let Some(uv) = proved_uv_box(k, b, f, &mut None)? else {
         return Ok(None);
     };
@@ -701,12 +713,16 @@ fn cylinder_arc_interval(
             continue;
         };
         let sense = n.value.dot(radial / len);
-        if sense.is_finite() && above(sense.abs(), n.bound + gamma(8)) {
-            sigma = Some(sense.signum());
+        let axial = n.value.dot(z);
+        // on a cone, the axial part's sign too (on a cylinder there is none to read)
+        let tau_read =
+            alpha == 0.0 || (axial.is_finite() && above(axial.abs(), n.bound + gamma(8)));
+        if sense.is_finite() && above(sense.abs(), n.bound + gamma(8)) && tau_read {
+            sigma = Some((sense.signum(), axial.signum()));
             break;
         }
     }
-    let Some(sigma) = sigma else {
+    let Some((sigma, tau)) = sigma else {
         return Ok(None);
     };
     let (dx, dy) = (d.dot(x), d.dot(y));
@@ -737,6 +753,17 @@ fn cylinder_arc_interval(
         (s * least, s * most)
     } else {
         (-s * most, -s * least)
+    };
+    // a cone's: scaled by cos(alpha) and shifted by its normals' axial part along d, rounding
+    // and the axis' own error (its length and its square to X and Y, within gamma_8) included;
+    // a cylinder's is left exactly as it was
+    let (cos_lo, cos_hi) = if alpha == 0.0 {
+        (cos_lo, cos_hi)
+    } else {
+        let (ca, sa) = (det::cos(alpha), det::sin(alpha).abs());
+        let shift = tau * sa * z.dot(d);
+        let slack = gamma(16) * (1.0 + d.length()) + gamma(8) * 4.0;
+        (ca * cos_lo + shift - slack, ca * cos_hi + shift + slack)
     };
     let (cos_lo, cos_hi) = ((cos_lo - g).max(-1.0), (cos_hi + g).min(1.0));
     let g = gamma(8);
@@ -2127,6 +2154,56 @@ mod tests {
                 assert!(
                     close(inward, other),
                     "{swap} [{a0}, {a1}] {d:?}: {inward:?}, want {other:?}"
+                );
+            }
+        }
+    }
+
+    /// #35612 (QA): a half-cone (radius 2 to 2.5 over a height of 1, so a half angle `alpha =
+    /// atan 0.5`, over the angles -90° to 90°) is bounded by its own normals' arc as a cylinder is:
+    /// seen across its axis (from +x) its outward normals turn from `alpha` (at phi = 0) to a
+    /// quarter turn (its edges), and the other use's from a quarter turn to `pi - alpha`; seen
+    /// along its axis every normal makes one angle, a quarter turn plus `alpha`, or less it. Both
+    /// within rounding, where the closed forms reach past a quarter turn (a tapered slot's ends
+    /// read as undercuts).
+    #[test]
+    fn a_partial_cone_bounds_its_normals_by_their_own_arc() {
+        let mut k = Kernel::default();
+        let alpha = det::atan(0.5);
+        for swap in [false, true] {
+            for (d, want) in [
+                (Vec3::X, [alpha, 0.5 * PI]),
+                (
+                    Vec3::new(0.0, 0.0, 1.0),
+                    [0.5 * PI + alpha, 0.5 * PI + alpha],
+                ),
+            ] {
+                let cone = Cone::new_bounded(
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::Y,
+                    2.0,
+                    2.5,
+                    -90.0,
+                    90.0,
+                    1.0,
+                    swap,
+                    false,
+                    false,
+                );
+                let [first, second] = arc_sheet_intervals(&mut k, Surface::from(cone), d, 0.01);
+                let close = |got: [f64; 2], want: [f64; 2]| {
+                    (got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9
+                };
+                let other = [PI - want[1], PI - want[0]];
+                let (lower, upper) = if want[0] <= other[0] {
+                    (want, other)
+                } else {
+                    (other, want)
+                };
+                assert!(
+                    close(first, lower) && close(second, upper),
+                    "{swap} {d:?}: {first:?} {second:?}, want {lower:?} {upper:?}"
                 );
             }
         }

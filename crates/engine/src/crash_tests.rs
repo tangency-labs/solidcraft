@@ -999,6 +999,32 @@ fn graphics_failures_are_told_apart_from_other_crashes() {
     assert!(!graphics_failure(&json!({"kind": "command_panic", "startup_phase": {"step": "device creation"}})));
 }
 
+/// A run that died in the "window" step (eframe making the window, its surface and the device)
+/// died in the graphics coming up, as the finer steps inside it do; "app setup", after, did not.
+#[test]
+fn a_death_while_making_the_window_is_a_graphics_failure() {
+    assert!(GRAPHICS_STEPS.contains(&"window"));
+    assert!(graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "window"}})));
+    assert!(!graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "app setup"}})));
+}
+
+/// The same for the journal a restart reads ([`dead_session`]): a death in "window" is graphics.
+#[test]
+fn a_dead_session_in_the_window_step_is_a_graphics_death() {
+    let d = fresh_dir("dead-session-window");
+    fs::create_dir_all(d.join("sessions")).unwrap();
+    let header = r#"{"start":"2026-11-28T16:01:58Z","version":"9.9.9"}"#;
+    for (pid, step) in [(5151, "window"), (5252, "app setup")] {
+        let lines = format!("{header}\n{{\"base\":\"new\"}}\n{{\"phase\":\"{step}\",\"ms\":400}}\n");
+        fs::write(d.join("sessions").join(format!("20261128-160158-{pid}-0.jsonl")), lines).unwrap();
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let run = crate::recovery::Run { pid: 5151, from: now - 86_400, to: now };
+    assert!(dead_session(&d, &run).unwrap().graphics);
+    assert!(!dead_session(&d, &crate::recovery::Run { pid: 5252, ..run }).unwrap().graphics);
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// The renderer line reads back as the API, adapter, device type and driver, in the form the
 /// adapter step and the running app write it and in earlier releases' form.
 #[test]
