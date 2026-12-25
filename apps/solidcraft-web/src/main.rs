@@ -312,18 +312,28 @@ struct PrefsWriter {
     /// changed them (recent colours are shared at the start of the next frame), and that frame
     /// may have only pointer motion.
     trailing: bool,
+    /// A previous write failed: retry even if `written` already equals the desired JSON, without
+    /// discarding the confirmed merge baseline in `written` (#33554).
+    force_retry: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl PrefsWriter {
+    /// Whether `prefs` differs from the last confirmed stored settings or a retry is owed.
+    fn should_write(&self, prefs: &str) -> bool {
+        self.force_retry || self.written.as_deref() != Some(prefs)
+    }
+
     /// `prefs` if they are not the settings written or loaded last (they count as written from
     /// now on).
+    #[cfg(test)]
     fn take(&mut self, prefs: String) -> Option<String> {
-        if self.written.as_deref() == Some(prefs.as_str()) {
+        if !self.should_write(&prefs) {
             return None;
         }
         self.written = Some(prefs.clone());
         self.trailing = true;
+        self.force_retry = false;
         Some(prefs)
     }
 
@@ -340,14 +350,18 @@ impl PrefsWriter {
         true
     }
 
-    /// The browser's storage refused the settings: write them again at the next chance.
+    /// The browser's storage refused the settings: write them again at the next chance while
+    /// preserving the last confirmed merge baseline in `written` (#33554).
     fn refused(&mut self) {
-        *self = Self { written: None, trailing: true };
+        self.trailing = true;
+        self.force_retry = true;
     }
 
-    /// The settings the tab holds after loading another tab's: the tab doesn't write them back.
+    /// The settings confirmed in storage after a write or load from another tab.
     fn loaded(&mut self, prefs: String) {
         self.written = Some(prefs);
+        self.trailing = true;
+        self.force_retry = false;
     }
 }
 
@@ -707,11 +721,28 @@ mod web {
             storage.get_item(&crate::prefs_key()).map_err(|_| "browser settings could not be read".to_owned())
         }
 
-        /// Load `prefs` into `self.app`, keeping this tab's live session-only language.
+        /// Load `prefs` into `self.app`, preserving an active session-only language fallback and
+        /// leaving an open Preferences dialog's unapplied draft untouched (#33554).
         fn reload_merged_prefs(&mut self, prefs: &str) {
-            let live = self.app.preferences.language.clone();
+            if solidcraft_ui_egui::prefs::dialog_open(&self.app) {
+                return;
+            }
+            let live = self.font.has_language_fallback().then(|| self.app.preferences.language.clone());
             self.app.load_prefs(prefs);
-            self.app.preferences.language = live;
+            if let Some(live) = live {
+                self.app.preferences.language = live;
+            }
+        }
+
+        fn warn_dropped_libraries(&mut self, dropped: usize) {
+            if dropped > 0 {
+                let max = solidcraft_ui_egui::prefs::MAX_MERGED_LIBRARY_ENTRIES;
+                log::warn!("settings: merged personal libraries reached the {max}-entry limit; {dropped} entries were not kept");
+                self.app.set_status(
+                    solidcraft_ui_egui::tr!(self.app, "prefs.library_merge_dropped", max = &max.to_string(), count = &dropped.to_string()),
+                    true,
+                );
+            }
         }
 
         /// A settings change goes to the browser's storage in the frame it is made, and from
@@ -726,20 +757,25 @@ mod web {
             }
             let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
             let stored_now = Self::stored_prefs().ok().flatten();
-            let merged = solidcraft_ui_egui::prefs::merge_concurrent_prefs(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
+            let (merged, dropped) =
+                solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
             let changed_by_other = merged != prefs;
-            let Some(to_write) = self.prefs_writer.take(merged) else { return };
-            let need_write = stored_now.as_deref() != Some(to_write.as_str());
+            if !self.prefs_writer.should_write(&merged) {
+                return;
+            }
+            let need_write = stored_now.as_deref() != Some(merged.as_str());
             if need_write {
-                let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &to_write));
+                let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &merged));
                 if !matches!(stored, Some(Ok(()))) {
                     log::warn!("settings: the browser's storage did not take them; they are saved again later");
                     self.prefs_writer.refused();
                     return;
                 }
             }
+            self.prefs_writer.loaded(merged.clone());
+            self.warn_dropped_libraries(dropped);
             if changed_by_other {
-                self.reload_merged_prefs(&to_write);
+                self.reload_merged_prefs(&merged);
             }
         }
 
@@ -1772,9 +1808,16 @@ mod web {
             }
             let stored_now = storage.get_string(&crate::prefs_key());
             let Some(prefs) = self.persisted_prefs(|| Ok(stored_now.clone())) else { return };
-            let merged = solidcraft_ui_egui::prefs::merge_concurrent_prefs(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
-            storage.set_string(&crate::prefs_key(), merged.clone());
+            let (merged, dropped) =
+                solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
+            let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &merged));
+            if !matches!(stored, Some(Ok(()))) {
+                log::warn!("settings: the browser's storage did not take them; they are saved again later");
+                self.prefs_writer.refused();
+                return;
+            }
             self.prefs_writer.loaded(merged.clone());
+            self.warn_dropped_libraries(dropped);
             if merged != prefs {
                 self.reload_merged_prefs(&merged);
             }

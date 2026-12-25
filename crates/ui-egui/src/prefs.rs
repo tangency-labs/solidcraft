@@ -23,7 +23,7 @@ pub const STORAGE_KEY: &str = "solidcraft.prefs";
 pub const PERSONAL_LIBRARY_KEYS: &[&str] = &["hole_presets", "personal_sheet_rules", "thread_sizes"];
 
 /// Most entries kept when merging a personal library array across concurrent writes.
-const MAX_MERGED_LIBRARY_ENTRIES: usize = 64;
+pub const MAX_MERGED_LIBRARY_ENTRIES: usize = 64;
 
 /// Whether `key` is a retired legacy panel field read only for migration.
 pub(crate) fn is_legacy_panel_field(key: &str) -> bool {
@@ -35,17 +35,23 @@ pub(crate) fn is_legacy_panel_field(key: &str) -> bool {
 /// storage (possibly written by another tab before its `storage` event arrived). Returns `ours`
 /// unchanged when `stored` is absent, matches `base`, or cannot be parsed as a JSON object.
 pub fn merge_concurrent_prefs(base: Option<&str>, ours: &str, stored: Option<&str>) -> String {
-    let Some(stored) = stored else { return ours.to_owned() };
+    merge_concurrent_prefs_counted(base, ours, stored).0
+}
+
+/// Like [`merge_concurrent_prefs`], and also returns how many personal-library entries were
+/// omitted because a merged library hit [`MAX_MERGED_LIBRARY_ENTRIES`].
+pub fn merge_concurrent_prefs_counted(base: Option<&str>, ours: &str, stored: Option<&str>) -> (String, usize) {
+    let Some(stored) = stored else { return (ours.to_owned(), 0) };
     if base == Some(stored) {
-        return ours.to_owned();
+        return (ours.to_owned(), 0);
     }
     let (Ok(Value::Object(ours_obj)), Ok(Value::Object(stored_obj))) = (serde_json::from_str::<Value>(ours), serde_json::from_str::<Value>(stored))
     else {
-        return ours.to_owned();
+        return (ours.to_owned(), 0);
     };
     let base_obj = base.and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|v| v.as_object().cloned());
-    let merged = merge_object(base_obj.as_ref(), &ours_obj, &stored_obj, true);
-    Value::Object(merged).to_string()
+    let (merged, dropped) = merge_object(base_obj.as_ref(), &ours_obj, &stored_obj, true);
+    (Value::Object(merged).to_string(), dropped)
 }
 
 fn merge_object(
@@ -53,7 +59,7 @@ fn merge_object(
     ours: &serde_json::Map<String, Value>,
     stored: &serde_json::Map<String, Value>,
     top_level: bool,
-) -> serde_json::Map<String, Value> {
+) -> (serde_json::Map<String, Value>, usize) {
     let mut keys: Vec<String> = Vec::new();
     for map in [base, Some(stored), Some(ours)].into_iter().flatten() {
         for k in map.keys() {
@@ -63,18 +69,27 @@ fn merge_object(
         }
     }
     let mut out = serde_json::Map::new();
+    let mut dropped = 0usize;
     for k in keys {
         let bv = base.and_then(|m| m.get(&k));
         let ov = ours.get(&k);
         let sv = stored.get(&k);
         let chosen = if top_level && k == "preferences" {
             match (ov.and_then(Value::as_object), sv.and_then(Value::as_object)) {
-                (Some(oo), Some(so)) => Some(Value::Object(merge_object(bv.and_then(Value::as_object), oo, so, false))),
+                (Some(oo), Some(so)) => {
+                    let (inner, inner_dropped) = merge_object(bv.and_then(Value::as_object), oo, so, false);
+                    dropped += inner_dropped;
+                    Some(Value::Object(inner))
+                }
                 _ => pick_value(bv, ov, sv),
             }
         } else if !top_level && PERSONAL_LIBRARY_KEYS.contains(&k.as_str()) {
             match (ov.and_then(Value::as_array), sv.and_then(Value::as_array)) {
-                (Some(oa), Some(sa)) => Some(Value::Array(merge_library_array(bv.and_then(Value::as_array), oa, sa))),
+                (Some(oa), Some(sa)) => {
+                    let (rows, row_dropped) = merge_library_array(bv.and_then(Value::as_array), oa, sa);
+                    dropped += row_dropped;
+                    Some(Value::Array(rows))
+                }
                 _ => pick_value(bv, ov, sv),
             }
         } else {
@@ -84,7 +99,7 @@ fn merge_object(
             out.insert(k, v);
         }
     }
-    out
+    (out, dropped)
 }
 
 fn pick_value(base: Option<&Value>, ours: Option<&Value>, stored: Option<&Value>) -> Option<Value> {
@@ -100,7 +115,7 @@ fn entry_key(v: &Value) -> Option<String> {
     v.get("name").and_then(Value::as_str).map(|s| s.to_lowercase())
 }
 
-fn merge_library_array(base: Option<&Vec<Value>>, ours: &[Value], stored: &[Value]) -> Vec<Value> {
+fn merge_library_array(base: Option<&Vec<Value>>, ours: &[Value], stored: &[Value]) -> (Vec<Value>, usize) {
     let to_map = |rows: &[Value]| -> (Vec<String>, BTreeMap<String, Value>) {
         let mut order = Vec::new();
         let mut map = BTreeMap::new();
@@ -124,10 +139,8 @@ fn merge_library_array(base: Option<&Vec<Value>>, ours: &[Value], stored: &[Valu
         }
     }
     let mut out = Vec::new();
+    let mut dropped = 0usize;
     for k in keys {
-        if out.len() >= MAX_MERGED_LIBRARY_ENTRIES {
-            break;
-        }
         let bv = base_map.get(&k);
         let ov = ours_map.get(&k);
         let sv = stored_map.get(&k);
@@ -150,10 +163,14 @@ fn merge_library_array(base: Option<&Vec<Value>>, ours: &[Value], stored: &[Valu
             (None, None) => None,
         };
         if let Some(row) = chosen {
-            out.push(row);
+            if out.len() < MAX_MERGED_LIBRARY_ENTRIES {
+                out.push(row);
+            } else {
+                dropped += 1;
+            }
         }
     }
-    out
+    (out, dropped)
 }
 
 /// The stored preferences.
@@ -2481,6 +2498,11 @@ impl Snapshot {
             && *favourites == app.sbox.pinned
             && *profile == app.settings_profiles.active
     }
+}
+
+/// Whether the Preferences dialog currently holds an open snapshot (unapplied edits may exist).
+pub fn dialog_open(app: &SolveApp) -> bool {
+    app.prefs_window.shell.snapshot().is_some()
 }
 
 /// The saved-settings keys whose values the snapshot holds, as [`SolveApp::prefs`] writes them.
@@ -9882,6 +9904,20 @@ mod tests {
             json!([{"name": "Old", "v": 2}, {"name": "New", "v": 1}]),
             "respects other tab's deletion and edit while keeping our addition"
         );
+        // Unknown keys remain present while Preferences holds an open snapshot (`held_overlay`).
+        control(&mut app, &json!({"open": "General"})).unwrap();
+        let while_open: Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert_eq!(while_open["future_top_level"], json!({"keep": true}));
+        assert_eq!(while_open["preferences"]["future_library"], json!([{"name": "Saved"}]));
+        // Merging past MAX_MERGED_LIBRARY_ENTRIES reports how many entries were dropped.
+        let make = |range: std::ops::Range<usize>| {
+            let rows: Vec<Value> = range.map(|i| json!({"name": format!("P{i}")})).collect();
+            json!({"preferences": {"hole_presets": rows}}).to_string()
+        };
+        let (capped, dropped) = super::merge_concurrent_prefs_counted(Some(&make(0..0)), &make(0..60), Some(&make(60..67)));
+        let capped_v: Value = serde_json::from_str(&capped).unwrap();
+        assert_eq!(capped_v["preferences"]["hole_presets"].as_array().unwrap().len(), super::MAX_MERGED_LIBRARY_ENTRIES);
+        assert_eq!(dropped, 3);
     }
 
     #[test]

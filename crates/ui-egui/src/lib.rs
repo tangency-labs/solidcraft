@@ -2245,16 +2245,6 @@ impl SolveApp {
         {
             obj.insert(panel_runtime::PREFERENCES_KEY.into(), layout);
         }
-        if let Some(obj) = v.get_mut("preferences").and_then(Value::as_object_mut) {
-            for (key, value) in &self.unknown_inner_prefs {
-                obj.entry(key.clone()).or_insert_with(|| value.clone());
-            }
-        }
-        if let Some(obj) = v.as_object_mut() {
-            for (key, value) in &self.unknown_top_prefs {
-                obj.entry(key.clone()).or_insert_with(|| value.clone());
-            }
-        }
         // While the Preferences dialog is open the file holds what Cancel would restore: a change
         // that was never applied must not reach disk through the periodic save, a quit or a
         // window close (#9730). One change covers every writer — desktop save and on_exit, the
@@ -2264,6 +2254,18 @@ impl SolveApp {
         {
             for (key, value) in held {
                 obj.insert(key, value);
+            }
+        }
+        // Restore retained unknown keys after `held_overlay`, which replaces `preferences` with a
+        // typed snapshot that would otherwise omit them (#33554).
+        if let Some(obj) = v.get_mut("preferences").and_then(Value::as_object_mut) {
+            for (key, value) in &self.unknown_inner_prefs {
+                obj.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        if let Some(obj) = v.as_object_mut() {
+            for (key, value) in &self.unknown_top_prefs {
+                obj.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
         // A setting the organization's policy sets is saved with the person's own value.

@@ -1,0 +1,5 @@
+{
+  "en": {
+    "prefs.library_merge_dropped": "Merged personal libraries reached the {max}-entry limit; {count} entries were not kept."
+  }
+}
