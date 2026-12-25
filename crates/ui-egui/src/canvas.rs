@@ -722,7 +722,7 @@ fn quick_measure_paths(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
     if !ui.input(|i| i.pointer.primary_down()) {
         labels.grab = None;
     }
-    measure_line(app, ui, painter, proj, &r, None, &mut labels, false);
+    measure_line(app, ui, painter, proj, &r, None, &mut labels, MeasureLook::default());
     app.quick_measure.labels = labels;
 }
 
@@ -781,13 +781,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     draw_normal_arrows(app, painter, proj, &d);
-    if let Kind::Measure { result, show, labels, dual_units, .. } = &mut d.kind {
+    if let Kind::Measure { result, show, labels, dual_units, arrows, .. } = &mut d.kind {
         labels.start_frame();
         if !ui.input(|i| i.pointer.primary_down()) {
             labels.grab = None;
         }
         if let Some(r) = result {
-            measure_line(app, ui, painter, proj, r, *show, labels, *dual_units);
+            measure_line(app, ui, painter, proj, r, *show, labels, MeasureLook { dual: *dual_units, arrows: *arrows });
             app.dialog = Some(d);
             return;
         }
@@ -4112,11 +4112,12 @@ fn measure_line(
     r: &serde_json::Value,
     show: Option<crate::dialogs::Shown>,
     labels: &mut MeasureLabels,
-    dual: bool,
+    look: MeasureLook,
 ) {
     let t = Tokens::get();
+    let MeasureLook { dual, arrows } = look;
     if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object()) {
-        measure_spacing(app, ui, painter, proj, sp, labels, dual);
+        measure_spacing(app, ui, painter, proj, sp, labels, look);
         return;
     }
     let circle = crate::dialogs::shown_circle(r, show);
@@ -4128,10 +4129,8 @@ fn measure_line(
     if !sa.is_finite() || !sb.is_finite() {
         return;
     }
-    painter.line_segment([sa, sb], Stroke::new(2.0, t.manipulator));
-    for s in [sa, sb] {
-        measure_end(painter, s);
-    }
+    // A radius has one arrowhead, on the circle (ISO 129-1): its centre keeps the dot.
+    let ends = measured_span(painter, sa, sb, t.manipulator, [arrows && which != Shown::Radius, arrows]);
     let sign = match which {
         Shown::Diameter => DIAMETER_SIGN,
         Shown::Radius => "R",
@@ -4148,7 +4147,7 @@ fn measure_line(
     // rim of a circle, which stays clear.
     let (at, own) = if circle.is_some() {
         let out = vec2(along.x.signum(), along.y.signum());
-        (sb, egui::Rect::from_center_size(sb + out * (size * 0.5 + vec2(6.0, 6.0)), size))
+        (ends[1], egui::Rect::from_center_size(ends[1] + out * (size * 0.5 + vec2(6.0, 6.0)), size))
     } else {
         let mid = sa + along * 0.5;
         (mid, egui::Rect::from_min_size(mid + vec2(10.0, -14.0), size))
@@ -4158,7 +4157,7 @@ fn measure_line(
         // Close up, the rim can be near the view's edge or past it.
         rect = label_in_view(proj, rect);
     } else {
-        pick_numbers(painter, sa, sb, rect);
+        pick_numbers(painter, ends[0], ends[1], rect);
     }
     crate::scenario::publish_target("measure:label", rect);
     if circle.is_none() && app.preferences.measure_axis_distances {
@@ -4172,9 +4171,58 @@ fn measure_line(
     drag_label(ui, labels, 0, rect);
 }
 
+/// How the Measure panel's options draw a measurement in the view.
+#[derive(Clone, Copy, Default)]
+struct MeasureLook {
+    /// Each value in a second unit too.
+    dual: bool,
+    /// Arrowheads instead of dots at the ends of a measured line.
+    arrows: bool,
+}
+
+/// The ring around a measured line's dots and arrowheads, which keeps them clear of the model.
+const END_RING: Color32 = Color32::WHITE;
+
 /// The dot at an end of a measured line, and on the edge under a fillet's or chamfer's arrow.
 fn measure_end(painter: &egui::Painter, at: Pos2) {
-    painter.circle(at, 3.5, Tokens::get().manipulator, Stroke::new(1.0, Color32::WHITE));
+    painter.circle(at, 3.5, Tokens::get().manipulator, Stroke::new(1.0, END_RING));
+}
+
+/// A measured line from `a` to `b` on screen. Each end has a dot or, where `arrows` says so, the
+/// shared dimension arrow with its tip on the end. Where the arrows go is the sketch dimensions'
+/// rule: between the ends, or outside pointing in when the span is too short for them. Ends less
+/// than a pixel apart have no direction to point in and keep their dots. Returns how far the
+/// line reaches at either end, for what is placed past it.
+fn measured_span(painter: &egui::Painter, a: Pos2, b: Pos2, colour: Color32, arrows: [bool; 2]) -> [Pos2; 2] {
+    use solidcraft_sketch::{DimFrame, DimSizes, DimText, dim_layout_sized};
+    let mut reach = [a, b];
+    let mut heads = [None; 2];
+    let at = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
+    if arrows.contains(&true)
+        && (b - a).length() >= 1.0
+        && let Some(dir) = solidcraft_kernel::planar::unit_between(at(a), at(b))
+    {
+        let frame = DimFrame::Linear { p0: at(a).into(), p1: at(b).into(), dir: dir.into() };
+        // No text on the line: the label has its own place, so the line stays whole.
+        let sizes = DimSizes { above: true, ..DimSizes::screen(1.0) };
+        let layout = dim_layout_sized(&frame, DimText::At(Vec2::ZERO), &sizes, Vec2::ZERO, [None, None]);
+        let line = layout.lines.into_iter().nth(layout.extensions).unwrap_or_default();
+        let drawn = line.into_iter().zip(layout.arrows).zip(arrows);
+        for (((to, (_, dir)), arrow), (end, head)) in drawn.zip(reach.iter_mut().zip(&mut heads)) {
+            if arrow {
+                *end = egui::pos2(to.x as f32, to.y as f32);
+                *head = Some(vec2(dir.x as f32, dir.y as f32));
+            }
+        }
+    }
+    painter.line_segment(reach, Stroke::new(2.0, colour));
+    for (tip, head) in [a, b].into_iter().zip(heads) {
+        match head {
+            Some(dir) => crate::icons::markers::dimension_arrow_rimmed(painter, tip, tip - dir, colour, END_RING),
+            None => measure_end(painter, tip),
+        }
+    }
+    reach
 }
 
 /// The spacing of three or more round items (#10170): a line between each neighbouring pair of
@@ -4188,7 +4236,7 @@ fn measure_spacing(
     proj: &Proj,
     sp: &serde_json::Value,
     labels: &mut MeasureLabels,
-    dual: bool,
+    look: MeasureLook,
 ) {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_label);
@@ -4202,10 +4250,7 @@ fn measure_spacing(
             continue;
         }
         let colour = if odd(g) { t.warning } else { t.manipulator };
-        painter.line_segment([sa, sb], Stroke::new(2.0, colour));
-        for s in [sa, sb] {
-            measure_end(painter, s);
-        }
+        measured_span(painter, sa, sb, colour, [look.arrows; 2]);
         // The first centre of each gap takes its item's number; a row's last centre, which
         // starts no gap, takes its own below.
         let number = |k: usize, at: Pos2| {
@@ -4218,7 +4263,7 @@ fn measure_spacing(
             number(g + 1, sb);
         }
         let mid = sa + (sb - sa) * 0.5;
-        let galley = painter.layout_no_wrap(crate::prefs::show_measure(app, d, 1, dual), font.clone(), t.text);
+        let galley = painter.layout_no_wrap(crate::prefs::show_measure(app, d, 1, look.dual), font.clone(), t.text);
         let own = egui::Rect::from_center_size(mid + vec2(0.0, -16.0), galley.size() + vec2(10.0, 6.0));
         let rect = moved_label(proj, own, labels.offset(PAIR_LABELS + g));
         crate::scenario::publish_target(&format!("measure:gap:{}", g + 1), rect);

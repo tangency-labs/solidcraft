@@ -2754,7 +2754,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
+        Kind::Measure { result, show, dual_units, spacing, arrows, labels, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2767,6 +2767,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             let drawn = labels.hovered_axis;
             measure_rows(app, host, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
+            measure_arrows_row(host, result.as_ref(), *show, arrows);
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
@@ -3172,6 +3173,19 @@ fn measure_circle_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value, show
     render(host, [Field::accessory("measured_items", lines).with_help(tr!("measure.circle_help"))]);
     if let Some((_, which)) = chosen.and_then(|k| choices.get(k)) {
         *show = (current != Some(*which)).then_some(*which);
+    }
+}
+
+/// Whether the measured line's ends are arrowheads (#37701), below the results so they keep their
+/// place. Only there while the view draws such a line: a distance, a chosen ⌀ or R, or the gaps
+/// between several round items.
+fn measure_arrows_row(host: &mut impl ToolBody, r: Option<&Value>, show: Option<Shown>, arrows: &mut bool) {
+    let drawn = r.is_some_and(|r| match r.get("spacing").filter(|sp| sp.is_object()) {
+        Some(sp) => sp["gaps"].as_array().is_some_and(|gaps| !gaps.is_empty()),
+        None => crate::dialogs::shown_circle(r, show).is_some() || shown_distance(r, show).is_some(),
+    });
+    if drawn {
+        render(host, [Field::toggle("arrows", tr!("measure.arrows"), arrows).target("measure:arrows")]);
     }
 }
 

@@ -633,6 +633,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The measure chosen in the panel (centre, min or max); `None` follows the result's
                 /// own default (centre where a round item gives one).
                 show: Option<Shown>,
+                /// Arrowheads instead of dots at the ends of the measured line in the view (#37701).
+                arrows: bool,
                 /// Where the labels in the view were dragged to (#8510).
                 labels: crate::canvas::MeasureLabels,
             },
@@ -1927,7 +1929,16 @@ impl Dialog {
                 vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)],
             ),
             "inspect.measure" => Dialog::new(
-                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), at: None, show: None, labels: Default::default() },
+                Kind::Measure {
+                    dual_units: false,
+                    spacing: false,
+                    result: None,
+                    of: Vec::new(),
+                    at: None,
+                    show: None,
+                    arrows: false,
+                    labels: Default::default(),
+                },
                 vec![SelInput::new(
                     "Items",
                     FACES

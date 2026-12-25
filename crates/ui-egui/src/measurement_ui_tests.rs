@@ -137,6 +137,37 @@ fn painted_spans(h: &mut Harness) -> Vec<[egui::Pos2; 2]> {
     painted_shapes(h).iter().filter_map(span).collect()
 }
 
+/// The arrowheads painted in the view: each one's tip and the middle of its back, on screen.
+fn painted_arrows(h: &mut Harness) -> Vec<[egui::Pos2; 2]> {
+    let ink = solidcraft_theme::Tokens::get().manipulator;
+    let arrow = |s: &egui::epaint::ClippedShape| match &s.shape {
+        egui::Shape::Path(path) if path.closed && path.fill == ink => match path.points.as_slice() {
+            [tip, left, right] => Some([*tip, *left + (*right - *left) * 0.5]),
+            _ => None,
+        },
+        _ => None,
+    };
+    painted_shapes(h).iter().filter_map(arrow).collect()
+}
+
+/// The dots painted at the ends of measured lines, on screen.
+fn painted_dots(h: &mut Harness) -> Vec<egui::Pos2> {
+    let ink = solidcraft_theme::Tokens::get().manipulator;
+    let dot = |s: &egui::epaint::ClippedShape| match &s.shape {
+        egui::Shape::Circle(c) if c.fill == ink && c.radius == 3.5 => Some(c.center),
+        _ => None,
+    };
+    painted_shapes(h).iter().filter_map(dot).collect()
+}
+
+/// Where points in space are on screen.
+fn on_screen<const N: usize>(h: &mut Harness, points: [cad_values::Vec3; N]) -> [egui::Pos2; N] {
+    points.map(|p| {
+        let r = h.call("ui.at", json!({"world":[p.x, p.y, p.z]}))["result"].clone();
+        egui::pos2(r[0].as_f64().unwrap() as f32, r[1].as_f64().unwrap() as f32)
+    })
+}
+
 /// A point's complete position must be painted, not merely retained in an ellipsized galley.
 #[test]
 fn point_coordinates_are_not_truncated_in_the_measure_panel() {
@@ -583,6 +614,152 @@ fn a_circles_label_drags_away_while_its_ends_stay_on_the_circle() {
     h.frames(3);
     let view = crate::scenario::rect_of("measure:label").unwrap();
     assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)).contains_rect(view), "{view:?}");
+}
+
+/// The arrowheads' tips are on `a` and `b` as the view has them now, and no dot is left there.
+fn assert_arrows_at(h: &mut Harness, a: cad_values::Vec3, b: cad_values::Vec3, what: &str) {
+    let want = on_screen(h, [a, b]);
+    let arrows = painted_arrows(h);
+    let [first, second] = arrows.as_slice() else { panic!("{what}: two arrowheads, not {arrows:?}") };
+    for ([tip, back], end) in [first, second].into_iter().zip(want) {
+        assert!(tip.distance(end) < 0.1, "{what}: the tip {tip:?} is on the measured point {end:?}");
+        assert!((tip.distance(*back) - 9.0).abs() < 0.01, "{what}: {tip:?} {back:?}");
+    }
+    assert!(painted_dots(h).is_empty(), "{what}: arrowheads instead of dots");
+}
+
+/// Measure's "Arrowheads at the ends" option (#37701): the measured line has dots until it is
+/// ticked, then an arrowhead whose tip stays on each measured point from every side, with the
+/// label dragged away and in other units, and dots again once it is cleared. The picks, the
+/// measurement and the design stay as they are.
+#[test]
+fn arrowheads_mark_the_ends_of_a_measured_distance() {
+    let (a, b) = (cad_values::Vec3::new(0., 0., 0.), cad_values::Vec3::new(-3., 4., -12.));
+    let mut h = vertex_measurement(a.into(), b.into());
+    h.call("ui.view", json!({"view":"iso"}));
+    h.frames(3);
+    let (dots, texts) = (painted_dots(&mut h), painted_text(&mut h));
+    assert!(on_screen(&mut h, [a, b]).iter().zip(&dots).all(|(p, q)| p.distance(*q) < 0.1) && dots.len() == 2, "{dots:?}");
+    assert!(painted_arrows(&mut h).is_empty(), "dots at first");
+    let (measured, picks) = (result(&h).clone(), h.call("ui.selection", json!({}))["result"].clone());
+    let design = serde_json::to_string(&*h.app.session.doc).unwrap();
+
+    h.step(&json!({"click":{"handle":"measure:arrows"}})).unwrap();
+    h.frames(3);
+    for view in ["iso", "front", "right", "top", "bottom"] {
+        h.call("ui.view", json!({"view":view}));
+        assert_arrows_at(&mut h, a, b, view);
+        assert_span_joins(&mut h, a, b, view);
+    }
+    h.call("ui.view", json!({"view":"iso"}));
+    let [pa, pb] = on_screen(&mut h, [a, b]);
+    let arrows = painted_arrows(&mut h);
+    assert!(arrows[0][1].distance(pb) < pa.distance(pb) && arrows[1][1].distance(pa) < pa.distance(pb), "between the points, pointing out");
+
+    let from = crate::scenario::rect_of("measure:label").unwrap().left_top() + egui::vec2(6.0, 4.0);
+    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x + 180.0, "y1": from.y - 130.0, "steps": 6}));
+    h.frames(2);
+    assert_arrows_at(&mut h, a, b, "label dragged away");
+    h.call("ui.view", json!({"view":"front"}));
+    assert_arrows_at(&mut h, a, b, "label dragged away, view turned");
+    h.call("ui.view", json!({"view":"iso"}));
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    assert!(painted_text(&mut h).iter().any(|s| s.contains("mm") && s.contains("in")), "both units");
+    assert_arrows_at(&mut h, a, b, "both units");
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    assert_eq!(*result(&h), measured, "arrowheads measure nothing new");
+    assert_eq!(h.call("ui.selection", json!({}))["result"], picks, "and pick nothing");
+    assert_eq!(serde_json::to_string(&*h.app.session.doc).unwrap(), design, "and are no part of the design");
+
+    let label = crate::scenario::rect_of("measure:label").unwrap().center();
+    h.call("ui.click", json!({"x": label.x, "y": label.y, "double": true}));
+    h.step(&json!({"click":{"handle":"measure:arrows"}})).unwrap();
+    h.frames(3);
+    assert_eq!((painted_dots(&mut h), painted_text(&mut h)), (dots, texts), "cleared, the view is as it was");
+    assert!(painted_arrows(&mut h).is_empty());
+}
+
+/// A span too short on screen for two arrowheads takes them from outside, pointing in, with the
+/// pick numbers past them. A span with no length on screen, seen end-on or measured as 0, keeps
+/// its dots.
+#[test]
+fn arrowheads_of_a_short_distance_point_in_from_outside() {
+    let (a, b) = (cad_values::Vec3::new(0., 0., 0.), cad_values::Vec3::new(-3., 0., 0.));
+    let mut h = vertex_measurement(a.into(), b.into());
+    h.call("ui.view", json!({"view":"front"}));
+    h.step(&json!({"click":{"handle":"measure:arrows"}})).unwrap();
+    h.app.preferences.measure_axis_distances = false;
+    // 3 mm on `span` pixels, either side of the shortest that holds both arrowheads (24 px).
+    for (span, outside) in [(60.0, false), (26.0, false), (22.0, true), (12.0, true), (3.0, true)] {
+        let [pa, pb] = on_screen(&mut h, [a, b]);
+        h.app.cam.distance *= f64::from(pa.distance(pb)) / span;
+        h.frames(3);
+        let what = format!("{span} px");
+        assert_arrows_at(&mut h, a, b, &what);
+        let [pa, pb] = on_screen(&mut h, [a, b]);
+        assert!((f64::from(pa.distance(pb)) - span).abs() < 0.5, "{what}: {pa:?} {pb:?}");
+        let arrows = painted_arrows(&mut h);
+        let line = painted_spans(&mut h)[0];
+        for ([tip, back], (own, other, drawn)) in arrows.iter().zip([(pa, pb, line[0]), (pb, pa, line[1])]) {
+            assert_eq!(back.distance(other) > tip.distance(other), outside, "{what}: {tip:?} {back:?}");
+            let past = if outside { 16.2 } else { 0.0 };
+            assert!((drawn.distance(own) - past).abs() < 0.1, "{what}: the line runs {} past its end", drawn.distance(own));
+        }
+        for (n, k) in [("1", 0), ("2", 1)] {
+            let number = crate::scenario::rect_of(&format!("measure:item:{n}")).unwrap();
+            assert!(
+                !number.contains(arrows[k][0]) && !number.contains(arrows[k][1]) && !number.contains(line[k]),
+                "{what}: {n} covers its arrowhead"
+            );
+        }
+    }
+    h.call("ui.view", json!({"view":"right"}));
+    h.frames(3);
+    assert!(painted_arrows(&mut h).is_empty(), "seen end-on");
+    assert_eq!(painted_dots(&mut h).len(), 2, "seen end-on");
+
+    let vertex = |body: &str| Sel::Vertex { body: body.into(), point: a };
+    h.app.run("solid.box", json!({"length":3,"width":4,"height":2,"corner":[0,0,0],"operation":"new","body_name":"Next"})).unwrap();
+    measure_only(&mut h, vec![vertex("Box"), vertex("Next")]);
+    h.call("ui.view", json!({"view":"iso"}));
+    assert_eq!(result(&h)["distance_mm"], json!(0.0));
+    assert!(painted_arrows(&mut h).is_empty(), "no length, no arrowheads");
+    assert_eq!(painted_dots(&mut h).len(), 2, "no length, the dots stay");
+}
+
+/// The same option draws a circle's diameter with an arrowhead on each side of the rim and its
+/// radius with one on the rim (ISO 129-1), whose centre keeps the dot. With no size chosen there
+/// is no line and no option.
+#[test]
+fn arrowheads_mark_a_circles_diameter_and_radius_on_the_rim() {
+    let mut h = plate_with_a_hole(false);
+    let items = vec![rim(&h, cad_values::Vec3::new(10.0, 5.0, 5.0), 2.0)];
+    measure_only(&mut h, items);
+    h.call("ui.view", json!({"view":"iso"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    assert!(crate::scenario::handle_at("measure:arrows").is_none(), "nothing drawn, nothing to choose");
+    choose(&mut h, "diameter");
+    let label = crate::scenario::rect_of("measure:label").unwrap();
+    h.step(&json!({"click":{"handle":"measure:arrows"}})).unwrap();
+    h.frames(3);
+    let (_, a, b) = circle_ends(&h).unwrap();
+    assert_arrows_at(&mut h, a, b, "diameter");
+    assert_eq!(crate::scenario::rect_of("measure:label").unwrap(), label, "the label keeps its place");
+    choose(&mut h, "radius");
+    let (_, centre, on_rim) = circle_ends(&h).unwrap();
+    let [at_centre, at_rim] = on_screen(&mut h, [centre, on_rim]);
+    let (arrows, dots) = (painted_arrows(&mut h), painted_dots(&mut h));
+    assert!(arrows.len() == 1 && arrows[0][0].distance(at_rim) < 0.1, "{arrows:?}, rim {at_rim:?}");
+    assert!(dots.len() == 1 && dots[0].distance(at_centre) < 0.1, "{dots:?}, centre {at_centre:?}");
+    // Far away the circle is too small: the arrowheads point in from outside, the label past them.
+    h.app.cam.distance *= 8.0;
+    h.frames(3);
+    let (_, centre, on_rim) = circle_ends(&h).unwrap();
+    let [at_centre, at_rim] = on_screen(&mut h, [centre, on_rim]);
+    let [tip, back] = painted_arrows(&mut h)[0];
+    assert!(tip.distance(at_rim) < 0.1 && back.distance(at_centre) > tip.distance(at_centre), "{tip:?} {back:?}");
+    assert!(!crate::scenario::rect_of("measure:label").unwrap().contains(back), "the label keeps clear of the arrowhead");
 }
 
 /// A circle of a placed part is drawn where the part is: the plate moved by (30, 20, 10) and turned
@@ -1087,6 +1264,15 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     let moved = crate::scenario::rect_of("measure:gap:1").unwrap().min - own.min;
     assert!((moved - egui::vec2(40.0, -60.0)).length() < 1.0, "the gap's label follows the pointer: {moved:?}");
     assert_eq!(measure_picks(&h), 4, "dragging a label picks nothing");
+
+    // The arrowheads option marks both ends of every gap; a differing gap's keep its colour.
+    assert!(painted_arrows(&mut h).is_empty());
+    h.step(&json!({"click":{"handle":"measure:arrows"}})).unwrap();
+    h.frames(3);
+    let holes = [22.5, 111.25, 200.0].map(|x| cad_values::Vec3::new(x, 20.0, 5.0));
+    let [first, second, third] = on_screen(&mut h, holes);
+    let tips: Vec<f32> = painted_arrows(&mut h).iter().map(|[tip, _]| tip.x).collect();
+    assert!(tips.len() == 4 && tips.iter().zip([first, second, second, third]).all(|(x, p)| (x - p.x).abs() < 0.1), "{tips:?}");
 
     // Something that is not round among them is said, not measured.
     let top = {
