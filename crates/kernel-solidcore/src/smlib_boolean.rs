@@ -12,9 +12,11 @@ pub(crate) use smlib::tries;
 pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
 
 mod smlib {
+    use solidcore_record::Vec3;
+    use solidcraft_geom::prelude::*;
     use solidcraft_smlib::{BooleanOp, CheckLevel};
 
-    use crate::body::Body;
+    use crate::body::{Body, PointClass};
     use crate::history::History;
     use crate::native::{
         body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_screw_cut_operand, smlib_shared_operand_ordered,
@@ -67,7 +69,12 @@ mod smlib {
             )
         };
         let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
+        if lost(&made) {
+            return Err(lost_material());
+        }
+        let made = made.map_err(|e| naming_a_fold(e, &[a, b]))?;
+        ends_in_a_gap(&[a, b])?;
+        Ok(made)
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -94,6 +101,44 @@ mod smlib {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
         )
+    }
+
+    /// The refusal of an answer made of `operands` where one of them ends between an edge of another
+    /// and a face that edge bounds, at points that should be one and lie further apart than the
+    /// kernel takes for one ([`solidcore_ops::record_check::uncovered`]). The edge is then on one
+    /// side of that operand and the face on the other: the answer follows the edge, and where the
+    /// loose edges are cut away with it, no check of the answer can tell. Only an edge with the most
+    /// tolerance a body may have is measured: one stated with more is read back at that
+    /// ([`crate::native::within_tolerance_limit`]), which may not cover its gap. A gap or a point
+    /// that cannot be measured says nothing here.
+    fn ends_in_a_gap(operands: &[&Body]) -> Result<()> {
+        let most = solidcraft_smlib::flat::MAX_TOLERANCE;
+        for (i, body) in operands.iter().enumerate() {
+            if body.is_mesh() || body.kernel_record().edges.iter().all(|e| e.tolerance < most) {
+                continue;
+            }
+            let Ok(gaps) = solidcore_ops::record_check::uncovered(body.kernel_record(), most) else { continue };
+            if gaps.is_empty() {
+                continue;
+            }
+            let points: Vec<Vec3> = gaps.iter().flatten().map(|p| Vec3::from(*p)).collect();
+            for (_, other) in operands.iter().enumerate().filter(|(k, _)| *k != i) {
+                let classes = match other.classify_points(&points) {
+                    Ok(classes) => classes,
+                    Err(e) if stopped(&e) => return Err(e),
+                    Err(_) => continue,
+                };
+                let parted = |c: &[PointClass]| matches!(c, [PointClass::Inside, PointClass::Outside] | [PointClass::Outside, PointClass::Inside]);
+                if let Some([p, q]) = classes.chunks_exact(2).position(parted).and_then(|k| gaps.get(k)) {
+                    let gap = Vec3::from(*p).dist(Vec3::from(*q));
+                    let [x, y, z] = p;
+                    return Err(KernelError::Failed(format!(
+                        "SMLib boolean: near ({x:.2}, {y:.2}, {z:.2}) an edge of one body lies {gap:.2} mm off its face, and the other body ends between the two, so the result would be wrong there. Make the other body end further from that edge"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `e`, with what to change where the kernel refused a union for lost material
@@ -341,7 +386,12 @@ mod smlib {
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
         let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
+        if lost(&made) {
+            return Err(lost_material());
+        }
+        let made = made.map_err(|e| naming_a_fold(e, bodies))?;
+        ends_in_a_gap(bodies)?;
+        Ok(made)
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.

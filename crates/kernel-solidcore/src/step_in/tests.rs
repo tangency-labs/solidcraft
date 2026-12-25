@@ -13562,6 +13562,13 @@ fn a_store_gives_back_a_checked_import_only_for_the_same_bytes() {
 
 /// A 10 mm cube of six faces with edges of their own, the lid's four edges `lift` above its plane.
 fn cube_with_its_lids_edges_lifted(lift: f64) -> String {
+    cube_of_loose_faces(lift, 0.0, 1.0)
+}
+
+/// A 10 mm cube of six faces with edges of their own, scaled `scale` times where an assembly maps it
+/// (1: the cube alone). The lid's plane falls by `slope` mm a mm along x from z = 10, and its four
+/// edges are `lift` above z = 10.
+fn cube_of_loose_faces(lift: f64, slope: f64, scale: f64) -> String {
     // Each face: its corner, its two sides (counter-clockwise from outside) and its normal.
     let faces: [[[f64; 3]; 4]; 6] = [
         [[0.0, 0.0, 0.0], [0.0, 10.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
@@ -13597,8 +13604,9 @@ fn cube_with_its_lids_edges_lifted(lift: f64) -> String {
         let bound = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
         let bound = add(format!("FACE_OUTER_BOUND('',#{bound},.T.)"));
         let at = add(format!("CARTESIAN_POINT('',{})", triple(o)));
+        let (n, across) = if k == 5 { ([slope, 0.0, 1.0], [1.0, 0.0, -slope]) } else { (n, u.map(|x| x / 10.0)) };
         let normal = add(format!("DIRECTION('',{})", triple(n)));
-        let across = add(format!("DIRECTION('',{})", triple(u.map(|x| x / 10.0))));
+        let across = add(format!("DIRECTION('',{})", triple(across)));
         let frame = add(format!("AXIS2_PLACEMENT_3D('',#{at},#{normal},#{across})"));
         let plane = add(format!("PLANE('',#{frame})"));
         made.push(format!("#{}", add(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))));
@@ -13613,7 +13621,23 @@ fn cube_with_its_lids_edges_lifted(lift: f64) -> String {
         "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{accuracy}))\
          GLOBAL_UNIT_ASSIGNED_CONTEXT((#{length},#{angle},#{sphere}))REPRESENTATION_CONTEXT('',''))"
     ));
-    add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('Cube',(#{solid}),#{context})"));
+    let origin = add("CARTESIAN_POINT('',(0.,0.,0.))".into());
+    let axes = add(format!("AXIS2_PLACEMENT_3D('',#{origin},$,$)"));
+    let part = add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('Cube',(#{solid},#{axes}),#{context})"));
+    if scale != 1.0 {
+        let scaled = add(format!("CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,#{origin},{scale:?},$)"));
+        let map = add(format!("REPRESENTATION_MAP(#{axes},#{part})"));
+        let mapped = add(format!("MAPPED_ITEM('',#{map},#{scaled})"));
+        let shape = add(format!("SHAPE_REPRESENTATION('Scaled',(#{mapped},#{axes}),#{context})"));
+        let application = add("APPLICATION_CONTEXT('')".into());
+        let product = add(format!("PRODUCT_CONTEXT('',#{application},'mechanical')"));
+        let product = add(format!("PRODUCT('Scaled','Scaled','',(#{product}))"));
+        let product = add(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
+        let design = add(format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{application},'design')"));
+        let product = add(format!("PRODUCT_DEFINITION('design','',#{product},#{design})"));
+        let product = add(format!("PRODUCT_DEFINITION_SHAPE('','',#{product})"));
+        add(format!("SHAPE_DEFINITION_REPRESENTATION(#{product},#{shape})"));
+    }
     format!(
         "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('cube','2026-01-01T00:00:00',(''),(''),'','','');\n\
          FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n",
@@ -13654,6 +13678,59 @@ fn a_cube_with_its_lids_edges_off_its_plane_imports_the_same_again() {
         }
         assert_eq!(first.bodies[0].body.record(), again.bodies[0].body.record(), "{lift}");
         assert_eq!(first.report.checks.issues(), again.report.checks.issues(), "{lift}");
+    }
+}
+
+/// A cube scaled up where an assembly maps it, its lid's plane falling to `gap` below the lid's edges
+/// at one side. Scaling took the edges' tolerance over the 1 mm a body may have, so the first import
+/// was refused by every operation, and the same file taken from the kept import was cut. A cut or a
+/// join that ended past 0.5 mm from the edges but short of the lid's plane, between the two, gave a
+/// flat top there: 45 mm³ too much at 0.9 mm, 9.4 at 0.75. It is refused, and ends past the lid's plane
+/// or on a gap of 0.48 mm stay as they were. Cut at z under the lid, a cube of side s leaves s²·z.
+/// Each cut is of a body as read from a file: measuring one whose gap is over 0.5 mm finds the gap,
+/// and the kernel then refuses every cut near it itself.
+#[test]
+fn a_scaled_part_is_not_cut_between_a_lid_and_its_edges() {
+    // The lid's slope, the scale, where cuts end that go wrong, and where they are right.
+    let parts = [(0.03, 3.0, Some(29.4), 29.0), (0.03, 2.5, Some(24.4), 24.1), (0.024, 2.0, None, 19.4)];
+    for (slope, scale, wrong, right) in parts {
+        let text = cube_of_loose_faces(0.0, slope, scale);
+        let store = Arc::new(MemoryStore::default());
+        super::forget_recent_step_imports();
+        let read = || {
+            let imp = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+            imp.report.checks.wait();
+            imp
+        };
+        let first = read();
+        store.wait_for(1);
+        super::forget_recent_step_imports();
+        let again = read();
+        let side = 10.0 * scale;
+        let gap = side * slope;
+        // The lid's edges are taken square to its plane, not straight down: that moves them by the
+        // gap times the slope's square at most.
+        let whole = side * side * (side - 0.5 * gap);
+        let off = side * side * gap * slope * slope;
+        for (which, imp) in [("first", &first), ("again", &again)] {
+            let [cube] = imp.bodies.as_slice() else { panic!("{gap} {which}: {:?}", imp.warnings) };
+            let volume = measure(&cube.body).unwrap_or_else(|e| panic!("{gap} {which}: {e}")).volume;
+            assert!((volume - whole).abs() <= off, "{gap} {which}: {volume} against {whole}");
+            let stored = crate::encode_native_body(&cube.body).unwrap();
+            let opened = || crate::decode_native_body(&stored).unwrap();
+            let above = |z: f64| box_solid(Vec3::new(-1.0, -1.0, z), Vec3::new(side + 1.0, side + 1.0, z + 5.0)).unwrap();
+            let cut = boolean(&opened(), &above(right), BoolOp::Cut).unwrap().unwrap();
+            let volume = measure(&cut).unwrap().volume;
+            assert!((volume - side * side * right).abs() < 1e-6 * whole, "{gap} {which}: {volume} cut at {right}");
+            if let Some(z) = wrong {
+                for op in [BoolOp::Cut, BoolOp::Union] {
+                    let err = boolean(&opened(), &above(z), op).unwrap_err().to_string();
+                    assert!(err.contains("ends between the two"), "{gap} {which} {op:?}: {err}");
+                }
+            }
+        }
+        assert_eq!(first.bodies[0].body.record(), again.bodies[0].body.record(), "{gap}");
+        assert_eq!(first.report.checks.issues(), again.report.checks.issues(), "{gap}");
     }
 }
 
