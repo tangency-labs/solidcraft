@@ -22,11 +22,12 @@ pub struct ClosingSpread {
     /// [`RANGE_SIGMAS`] standard deviations beyond the mean, and no further than bounded processes
     /// let the dimension get.
     pub range: Range,
-    /// Every variable has a normal process, so that the failure rates are exact for a sum. Otherwise
-    /// they are the most that variables known only by their limits allow when all others are normal,
-    /// and an estimate when another shape takes part, which they take as normal.
+    /// Every variable that moves the dimension has a normal process, so that the failure rates are
+    /// exact for a sum. Otherwise they are the most that variables known only by their limits allow
+    /// when all others are normal, and an estimate when another shape takes part, which they take as
+    /// normal.
     pub all_normal: bool,
-    /// The variables without a process.
+    /// The variables without a process that move the dimension.
     pub limits_only: Vec<usize>,
     /// What each variable with a process adds to the variance on its own, in the equation's order.
     pub shares: Vec<VarianceShare>,
@@ -79,17 +80,21 @@ impl ClosingSpread {
         let mut varying = Vec::new();
         let mut limits_only = Vec::new();
         let mut all_normal = true;
-        for (at, influence) in closing.influences.iter().enumerate() {
+        for influence in &closing.influences {
             let Some(variable) = variables.get(influence.variable) else { continue };
+            // As `x` in `x - x + y`.
+            let cancels = influence.sensitivity == 0.0;
             // The variables were checked, so only a number past a double is left to go wrong.
             let Some(spread) = variable.spread().map_err(|_| ClosingRefusal::Overflow)? else {
-                limits_only.push(influence.variable);
-                parts.push(Part::Between { low: influence.to_min, high: influence.to_max });
+                if !cancels {
+                    limits_only.push(influence.variable);
+                    parts.push(Part::Between { low: influence.to_min, high: influence.to_max });
+                }
                 continue;
             };
             let moved = |size: f64| influence.sensitivity * (size - variable.nominal);
-            all_normal &= spread.kind == ProcessKind::Normal;
-            varying.push((at, influence.variable));
+            all_normal &= cancels || spread.kind == ProcessKind::Normal;
+            varying.push((parts.len(), influence.variable));
             parts.push(Part::Varying {
                 shift: moved(spread.mean),
                 sigma: influence.sensitivity * shared.own(influence.variable, spread.sigma),

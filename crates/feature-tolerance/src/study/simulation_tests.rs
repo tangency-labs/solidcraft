@@ -241,6 +241,32 @@ fn a_refused_run_says_what_to_change() {
     assert_eq!(said(&large, Plan { trials: MAX_TRIALS, ..plan }), "`trials`: a study of this size takes at most 125000");
 }
 
+/// `x - x + y` draws the parts of `y`, whatever is known of `x`. Where `x` moves another dimension it
+/// is drawn, so it needs a process there.
+#[test]
+fn a_variable_that_cancels_is_not_drawn() {
+    let equation = |terms: &[(usize, f64)]| {
+        let terms = terms.iter().map(|&(variable, coefficient)| Term { variable, coefficient }).collect();
+        Equation::Linear(Linear { terms, constant: 0.0 })
+    };
+    let with = |process, terms| {
+        let mut study = gap(Requirement { min: Some(29.4), max: Some(29.8) });
+        study.variables[0].process = process;
+        study.closing_dimensions[0].equation = equation(terms);
+        study
+    };
+    let run = |study: &Study| simulate(study, &Plan { trials: 2_000, ..Plan::new(7) }, NEVER);
+    let alone = run(&with(Process::LimitsOnly, &[(1, 1.0)])).unwrap();
+    assert!(alone.assembly.good > 0 && alone.assembly.outside > 0);
+    let cancelling = [(0, 1.0), (0, -1.0), (1, 1.0)];
+    for process in [Process::LimitsOnly, Process::default()] {
+        assert_eq!(run(&with(process, &cancelling)).unwrap(), alone, "{process:?}");
+    }
+    let mut study = with(Process::LimitsOnly, &cancelling);
+    study.closing_dimensions.push(ClosingDimension { name: "Bore".into(), equation: equation(&[(0, 1.0)]), requirement: None });
+    assert_eq!(run(&study), Err(SimulationRefusal::NoProcess { index: 0, name: "Housing".into() }));
+}
+
 fn cause(sigma: f64, acts_on: &[(usize, f64)]) -> SharedEffect {
     let acts_on = acts_on.iter().map(|&(variable, factor)| ActsOn { variable, factor }).collect();
     SharedEffect { name: format!("Cause {sigma}"), std_dev: sigma, acts_on }
