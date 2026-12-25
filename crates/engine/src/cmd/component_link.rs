@@ -4267,6 +4267,29 @@ fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
     made_body_slots(s, feature).into_iter().filter(|(name, _)| alive.contains(name.as_str())).collect()
 }
 
+/// Record that `body.mass` set `bodies` in this design, on the links that brought them in: Update
+/// Links then keeps the choice, also one that is what the linked design says today.
+pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
+    let chosen: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let state = s.model.state();
+    let makers: std::collections::HashSet<u64> = state.bodies.iter().filter(|b| chosen.contains(b.name.as_str())).map(|b| b.feature).collect();
+    let mut set: Vec<(u64, usize)> = Vec::new();
+    for (component, link) in s.doc.links.iter().filter(|(_, link)| makers.contains(&link.feature)) {
+        let slots = linked_body_slots(s, link.feature).into_iter().filter(|(name, _)| chosen.contains(name.as_str()));
+        set.extend(slots.map(|(_, slot)| (*component, slot)));
+    }
+    for (component, slot) in set {
+        let Some(link) = s.doc_mut().links.get_mut(&component) else { continue };
+        // A link saved before it kept what it inherits has no entries yet.
+        if link.inherited.len() <= slot {
+            link.inherited.resize(slot + 1, LinkedBodyProperties::default());
+        }
+        if let Some(body) = link.inherited.get_mut(slot) {
+            body.mass_set_here = true;
+        }
+    }
+}
+
 /// Every body the link feature `feature` made, a later feature's removals included, each with the
 /// slot of the linked body it came from. (Those still in the model when the feature has no result.)
 fn made_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
@@ -4562,26 +4585,22 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         let (faces, face_changed) = inherit_faces(s, name, source, old);
         next.faces = Some(faces);
         changed |= face_changed;
-        // Left out of the mass as the source body is, unless `body.mass` said otherwise here.
+        // Left out of the mass as the source body is, unless `body.mass` set it here. An earlier
+        // version kept no record of that: a body it left out was left out by hand, whatever the
+        // source says now.
         let left_out_here = !s.doc.adds_mass(name);
-        let follows = match old.and_then(|old| old.massless) {
-            Some(took) => left_out_here == took,
-            None => !left_out_here || source.massless,
-        };
-        if follows {
-            if left_out_here != source.massless {
-                changed = true;
-                let doc = s.doc_mut();
-                if source.massless {
-                    doc.massless_bodies.insert(name.clone());
-                } else {
-                    doc.massless_bodies.remove(name);
-                }
+        let took = old.and_then(|old| old.massless).unwrap_or(false);
+        next.mass_set_here |= left_out_here != took;
+        if !next.mass_set_here && left_out_here != source.massless {
+            changed = true;
+            let doc = s.doc_mut();
+            if source.massless {
+                doc.massless_bodies.insert(name.clone());
+            } else {
+                doc.massless_bodies.remove(name);
             }
-            next.massless = Some(source.massless);
-        } else {
-            next.massless = next.massless.or(Some(false));
         }
+        next.massless = Some(source.massless);
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
         }

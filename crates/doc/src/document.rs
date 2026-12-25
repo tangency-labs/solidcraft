@@ -8150,9 +8150,13 @@ pub struct LinkedBodyProperties {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_path: Vec<String>,
     /// Whether the source design left the body out of the mass ([`Document::massless_bodies`])
-    /// when last inherited. None marks links saved before this was inherited.
+    /// when last read. None marks links saved before this was inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub massless: Option<bool>,
+    /// Whether the body was set in this design with `body.mass`, also to what the source says:
+    /// Update Links then leaves it as it is here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mass_set_here: bool,
 }
 
 impl LinkedBodyProperties {
