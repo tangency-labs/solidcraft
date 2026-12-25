@@ -1,0 +1,1 @@
+blend: a surface intersection trace is closed onto its explicit boundary end point (#36057) only where the round or chamfer is refused without
