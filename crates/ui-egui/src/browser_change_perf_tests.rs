@@ -104,9 +104,22 @@ fn frame_after_a_change_on_large_assemblies() {
 #[test]
 #[ignore = "PERF: cargo test --release -p solidcraft-ui-egui --lib browser::change_perf_tests::bench_batch_sketch_off_window -- --exact --ignored --nocapture --test-threads 1"]
 fn bench_batch_sketch_off_window() {
-    let mut h = Harness::new();
-    h.app.home.open = false;
-    exec(&mut h, "solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 160, "height": 12, "body_name": "Plate"}));
+    // A large assembly held by many joints: what the window thread had to work through again.
+    let mut h = assembly(1000);
+    for i in 0..150 {
+        exec(
+            &mut h,
+            "joint.create",
+            json!({
+                "type": "rigid",
+                "a": {"occurrence": "Base", "point": [i * 30, 200, 5], "z": [0, 0, 1]},
+                "b": {"occurrence": format!("U{i}"), "point": [0, 0, 5], "z": [0, 0, 1]},
+                "flip": true
+            }),
+        );
+    }
+    exec(&mut h, "component.activate", json!({"component": "root"}));
+    exec(&mut h, "solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 160, "height": 12, "operation": "new_body", "body_name": "Plate"}));
     exec(&mut h, "sketch.create", json!({"plane": "XY", "offset": 12, "name": "Profile"}));
     exec(
         &mut h,
