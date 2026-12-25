@@ -31,7 +31,8 @@ use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
-use solidcore::query::boundary_points::boundary_points;
+use solidcore::query::api_queries::brep_bounding_box;
+use solidcore::query::boundary_points::{boundary_points, face_grid_points, FaceGridPoint};
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
@@ -50,7 +51,7 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points_with_tolerances, Located};
+use crate::measure::{locate_points, locate_points_with_tolerances, LocateFailure, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, Order, PointLocation, Result};
 
@@ -260,6 +261,85 @@ pub fn refuting_point(
         }
     }
     Ok(None)
+}
+
+/// How far inside a body's material, clear of its boundary, a point lies for [`uncut_at`]: far more
+/// than the skins a boolean may drop or keep within its tolerances.
+const UNCUT_DEPTH: f64 = 5e-4;
+
+/// How far into the tool from such a point [`uncut_at`] looks again: twice [`UNCUT_DEPTH`], so that
+/// the second point lies outside the band about the tool's wall in which the first is taken to be on
+/// it. What was left in is so found only where it is thicker than this, measured from the wall. A
+/// body whose own tolerance is coarser is located by that, and may then have nothing found in it,
+/// but is never refused for it.
+const UNCUT_INWARD: f64 = 1e-3;
+
+/// A point of the boundary of `tool` that lies inside the material of `body` and of `result`, the
+/// difference of `body` and `tool`, clear of the boundary of either by [`UNCUT_DEPTH`]: no
+/// difference holds such a point, so `tool` was not taken out there and an intersection of the two
+/// was missed (tangency-labs/solidcraft#39614). The material beside it, [`UNCUT_INWARD`] into `tool`,
+/// has to be left in both as well: where the cut was done that lies in the open, while the point
+/// itself lies on a face of `result`, and a point on a long, slightly sloping face is at times
+/// placed beside it. Looked for on a grid over each face of `tool`; `None` where none is found,
+/// which proves nothing.
+///
+/// # Errors
+/// The kernel's error; those of the session's call.
+pub fn uncut_at(body: &Body, tool: &Body, result: &Body) -> Result<Option<[f64; 3]>> {
+    let inputs = [("a", body), ("b", tool), ("result", result)];
+    run_on("uncut_at", &inputs, |k| {
+        let within = read_locked(result, |r| brep_bounding_box(k, r, false))?;
+        let points = read_locked(tool, |t| face_grid_points(k, t, &within))?;
+        let deep = |b: &Brep, points: Vec<FaceGridPoint>| -> Vec<FaceGridPoint> {
+            let at: Vec<([f64; 3], f64)> = (points.iter())
+                .map(|p| ([p.at.x, p.at.y, p.at.z], UNCUT_DEPTH))
+                .collect();
+            let located = locate_points_with_tolerances(k, b, &at);
+            let kept = points.into_iter().zip(located);
+            kept.filter(|(_, l)| in_material(l))
+                .map(|(p, _)| p)
+                .collect()
+        };
+        let points = read_locked(result, |r| deep(r, points));
+        let points = read_locked(body, |b| deep(b, points));
+        for p in points {
+            k.check_cancelled("boolean::uncut_at")?;
+            let at = [p.at.x, p.at.y, p.at.z];
+            // (a point of a face's surface need not be one of the face)
+            let on_tool = read_locked(tool, |t| locate_points(k, t, &[at]));
+            if !matches!(on_tool.as_slice(), [Ok(Located::OnBoundary)]) {
+                continue;
+            }
+            // The one of the two that is in the tool's material: next to an edge of the tool, or in a
+            // tool thinner than the step, it may be neither, and this point then counts for nothing.
+            // (none where the surface has no normal)
+            let beside = read_locked(tool, |t| p.beside(k, t, UNCUT_INWARD));
+            for q in beside.ok().flatten().into_iter().flatten() {
+                let holds = |b: &Brep| {
+                    let l = locate_points(k, b, &[[q.x, q.y, q.z]]);
+                    l.first().is_some_and(in_material)
+                };
+                if [tool, result, body]
+                    .iter()
+                    .all(|b| read_locked(b, |b| holds(b)))
+                {
+                    return Ok(Some(at));
+                }
+            }
+        }
+        Ok(None)
+    })
+}
+
+/// Whether a point was placed in a body's material.
+fn in_material(l: &std::result::Result<Located, LocateFailure>) -> bool {
+    matches!(
+        l,
+        Ok(Located::InRegion {
+            material: Some(true),
+            ..
+        })
+    )
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
@@ -1770,6 +1850,27 @@ mod tests {
 
     fn cube(at: [f64; 3]) -> Body {
         make_box(at, [1.0, 1.0, 1.0]).unwrap()
+    }
+
+    /// #39614: a tool left inside the body it was to be cut from is found, and nothing is where the
+    /// cut was done, where the tool lies clear of the body, touches it, or reaches into it by less
+    /// than what a boolean may leave.
+    #[test]
+    fn a_tool_left_in_the_body_is_found_and_one_that_misses_it_is_not() {
+        all_fixes();
+        let a = cube([0.0; 3]);
+        let left_in = |tool: &Body, result: &Body| uncut_at(&a, tool, result).unwrap();
+        for deep in [[0.5, 0.0, 0.0], [0.5, 0.5, 0.5], [0.99, 0.0, 0.0]] {
+            let tool = cube(deep);
+            let [x, y, z] = left_in(&tool, &a).unwrap();
+            assert!([x, y, z].iter().all(|c| (0.0..1.0).contains(c)), "{deep:?}");
+            let (from, tool_too) = (a.copy().unwrap(), tool.copy().unwrap());
+            let cut = boolean(from, tool_too, BooleanOp::Subtract).unwrap();
+            assert_eq!(left_in(&tool, &cut.unwrap()), None, "{deep:?}");
+        }
+        for clear in [[3.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0 - 1e-4, 0.0, 0.0]] {
+            assert_eq!(left_in(&cube(clear), &a), None, "{clear:?}");
+        }
     }
 
     /// #36862: two unit cubes, the second moved by half along x. The middle of the first's end face

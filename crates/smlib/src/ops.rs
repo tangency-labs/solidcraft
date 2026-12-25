@@ -312,6 +312,12 @@ impl Brep {
         core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
     }
 
+    /// A point of `tool`'s boundary inside the material of `self` and of `result`, the difference of
+    /// the two, which shows that `tool` was not taken out there ([`solidcore_ops::boolean::uncut_at`]).
+    pub fn uncut_at(&self, tool: &Brep, result: &Brep) -> Result<Option<[f64; 3]>> {
+        core::boolean::uncut_at(self.core(), tool.core(), result.core())
+    }
+
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
     /// who never reads it again (`Err`): a handed-over operand is tagged itself rather than a copy
     /// of it, so the boolean skips that copy, and its result is the one [`Brep::boolean_tagged`]

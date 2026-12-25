@@ -17,6 +17,7 @@ use crate::geom::vector3d::Point3;
 use crate::intersect::api_intersectors::{curve_contacts, curve_face_contacts};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
+use crate::nurbs::knots::Side;
 use crate::query::face::calculate_bounding_box;
 use crate::query::face::p1::point_inside_face;
 use crate::topology::{Brep, EdgeId, FaceId};
@@ -26,6 +27,9 @@ const EDGE_PIECES: u32 = 8;
 
 /// The points along each parameter direction of a face.
 const FACE_POINTS: u32 = 9;
+
+/// The points along each parameter direction of a face for [`face_grid_points`].
+const GRID_POINTS: u32 = 16;
 
 /// Points of `b`'s boundary: the middle of each piece its edges are cut into by the faces and the
 /// edges of `against` and by [`EDGE_PIECES`] equal steps, and those of a [`FACE_POINTS`] square grid
@@ -128,4 +132,63 @@ fn edge_box(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Extent3d> {
     };
     let boxes = crate::query::edge::calculate_bounding_box(k, b, e, request, false)?;
     Ok(boxes.normal.unwrap_or_default())
+}
+
+/// A point of a face's surface ([`face_grid_points`]).
+#[derive(Clone, Copy, Debug)]
+pub struct FaceGridPoint {
+    /// Where it lies.
+    pub at: Point3,
+    face: FaceId,
+    uv: Point2,
+}
+
+impl FaceGridPoint {
+    /// The two points `by` off the surface here, along its normal and against it. `b` is the body
+    /// the point was made for.
+    ///
+    /// # Errors
+    ///
+    /// Those of the reads and of the normal, which a pole has none of.
+    pub fn beside(&self, k: &Kernel, b: &Brep, by: f64) -> Result<Option<[Point3; 2]>> {
+        let Some(surface) = b.face(self.face)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let surface = surface.clone_for_evaluation()?;
+        let normal = surface.evaluate_normal(k, self.uv, Side::Left, Side::Left)?;
+        Ok(Some([self.at + normal * by, self.at - normal * by]))
+    }
+}
+
+/// The points of a [`GRID_POINTS`] square grid over the domain of each face of `b` that lie in the
+/// box `within`. They are points of the face's surface, which may lie past the face's edges.
+///
+/// # Errors
+///
+/// Those of the reads and the evaluations, and a cancelled call.
+pub fn face_grid_points(k: &Kernel, b: &Brep, within: &Extent3d) -> Result<Vec<FaceGridPoint>> {
+    let mut points = Vec::new();
+    for &f in b.face_list() {
+        k.check_cancelled("query::face_grid_points")?;
+        let face = b.face(f)?;
+        let Some(surface) = face.surface.as_ref() else {
+            continue;
+        };
+        let surface = surface.clone_for_evaluation()?;
+        let (min, max) = (face.uv_domain.min, face.uv_domain.max);
+        let step = |n: u32| (f64::from(n) + 0.5) / f64::from(GRID_POINTS);
+        for i in 0..GRID_POINTS {
+            for j in 0..GRID_POINTS {
+                let uv = Point2::new(
+                    min.x + (max.x - min.x) * step(i),
+                    min.y + (max.y - min.y) * step(j),
+                );
+                let at = surface.evaluate_point(k, uv)?;
+                if within.contains_point(at, 0.0) {
+                    points.push(FaceGridPoint { at, face: f, uv });
+                }
+            }
+        }
+    }
+    Ok(points)
 }

@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CylinderLenses, Dip, Kernel,
+    KernelOptions, NodeEnds, StepsPastSides, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -225,8 +225,15 @@ pub fn certifies() -> bool {
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]),
-/// putting back the thread's own after it, also when `f` panics.
+/// putting back the thread's own after it, also when `f` panics. The lenses of crossing cylinders
+/// are taken as the thread takes them ([`settling_lenses`]).
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
+    let lenses = CONTACTS.with(|c| c.borrow().lenses().clone());
+    reading_as_given(readings.with_lenses(&lenses), f)
+}
+
+/// [`reading_contacts`] with the lenses taken as `readings` says too.
+fn reading_as_given<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     struct Restore(ContactReadings);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -235,6 +242,65 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(CONTACTS.with(|c| c.replace(readings)));
     f()
+}
+
+/// Runs `f` with this thread's calls stepping past sides as `steps` says ([`StepsPastSides`]),
+/// putting back what the thread had after it, also when `f` panics.
+fn stepping_past_sides<R>(steps: StepsPastSides, f: impl FnOnce() -> R) -> R {
+    struct Restore(StepsPastSides);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PAST_SIDES.with(|c| c.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(PAST_SIDES.with(|c| c.replace(steps)));
+    f()
+}
+
+/// Whether this thread's operation is done again without steps past sides
+/// ([`settling_steps_past_sides`]). It has then failed with them every other way it can be done
+/// again, and is not done over for the crossing cylinders' lenses ([`settling_lenses`]) and the
+/// curves in doubt ([`solidcore::kernel::DoubtfulCurves`]) once more: the tries would multiply.
+fn done_again_without_steps() -> bool {
+    PAST_SIDES.with(|c| c.borrow().are_left_out())
+}
+
+/// `attempt`, an operation whose booleans may fail, or come out wrong, because an intersection
+/// stepped past a side of a surface that its curve runs along
+/// ([`solidcore::kernel::StepsPastSides`], tangency-labs/solidcraft#39614). Where one did and the
+/// answer does not stand (`stands`) or is wrong (`refuted` gives the refusal of such an answer), all
+/// of it is done once more without such steps. That answer is returned where it stands and is not
+/// wrong. Else the first is, or its refusal, with the first's failure's words and code for
+/// [`take_failure_detail`] and [`take_failure_code`].
+///
+/// Both are asked only where such a step was taken. `stands` is to be `true` for stopped work,
+/// which is then passed on and not tried again.
+pub fn settling_steps_past_sides<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    refuted: impl Fn(&T) -> Option<T>,
+) -> T {
+    if done_again_without_steps() {
+        return attempt();
+    }
+    let steps = StepsPastSides::default();
+    let first = stepping_past_sides(steps.clone(), &mut attempt);
+    if !steps.any() {
+        return first;
+    }
+    // (an operation this one is part of took them too)
+    PAST_SIDES.with(|c| c.borrow().note());
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let refusal = refuted(&first);
+    if refusal.is_some() || !stands(&first) {
+        let without = stepping_past_sides(StepsPastSides::left_out(), &mut attempt);
+        if refuted(&without).is_none() && stands(&without) {
+            return without;
+        }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    refusal.unwrap_or(first)
 }
 
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
@@ -253,6 +319,11 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// tangency-labs/solidcraft#36862), and no answer stands, all of that is done once more without
 /// such crossings, and what it answers then is returned, a refusal too: the answer there was before
 /// crossings were added, which a caller may act on.
+///
+/// Where two faces are tangent, or all but, rounding decides which curves are found beside the
+/// contact (tangency-labs/solidcraft#39489). They are kept or dropped by the angle between the
+/// faces at first; where no answer above stands, the operation runs again by each other choice
+/// ([`solidcore::kernel::DoubtfulCurves`]).
 ///
 /// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
 /// to be `true` for stopped work, which is then passed on and not tried again.
@@ -317,7 +388,11 @@ fn settled<T>(
         readings = by(ContactReading::default());
         first = reading_contacts(readings.clone(), &mut *attempt);
     }
-    let others = readings.others().map(by).collect();
+    let mut others: Vec<ContactReadings> = readings.others().map(by).collect();
+    let curves = readings
+        .other_curves()
+        .filter(|_| !done_again_without_steps());
+    others.extend(curves.map(|c| by(ContactReading::default()).with_doubtful_curves(c)));
     settling(first, others, attempt, stands)
 }
 
@@ -388,6 +463,41 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
     let _ = (take_failure_detail(), take_failure_code());
     let without = own.with_crossings(&AddedCrossings::left_out());
     reading_contacts(without, &mut attempt)
+}
+
+/// `attempt`, an operation whose booleans may fail because two crossing cylinders overlap by a hair
+/// and the lens they cut out of each other's walls is looked for ([`CylinderLenses`],
+/// tangency-labs/solidcraft#39510): its rim can bend too sharply for the result's check. Where that
+/// came into it and the answer does not stand (`stands`), the operation is done once more without.
+/// That answer is returned where it stands, and the first otherwise, with its failure's words and
+/// code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is asked only where that came into it. It is to be `true` for stopped work, which is then
+/// passed on and not tried again.
+pub fn settling_lenses<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.lenses().are_left_out() || done_again_without_steps() {
+        return attempt();
+    }
+    let lenses = CylinderLenses::default();
+    let first = reading_as_given(own.clone().with_lenses(&lenses), &mut attempt);
+    if !lenses.any() {
+        return first;
+    }
+    // (an attempt this one is part of looked for one too)
+    own.lenses().note();
+    if stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let without = own.with_lenses(&CylinderLenses::left_out());
+    let answer = reading_as_given(without, &mut attempt);
+    if stands(&answer) {
+        return answer;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
 }
 
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
@@ -684,6 +794,7 @@ where
     let stop = AtomicBool::new(false);
     let (fixes, certify) = (current_fixes(), certifies());
     let contacts = CONTACTS.with(|c| c.borrow().clone());
+    let past_sides = PAST_SIDES.with(|c| c.borrow().clone());
     let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
     let run_loop = || loop {
         if stop.load(Ordering::Acquire) {
@@ -708,9 +819,11 @@ where
         with_thread_fixes(fixes, || {
             certifying(certify, || {
                 reading_contacts(contacts.clone(), || {
-                    crate::fuel::within(fuel, || match &token {
-                        Some(t) => crate::cancel::within(t, run_loop),
-                        None => run_loop(),
+                    stepping_past_sides(past_sides.clone(), || {
+                        crate::fuel::within(fuel, || match &token {
+                            Some(t) => crate::cancel::within(t, run_loop),
+                            None => run_loop(),
+                        });
                     });
                 });
             });
@@ -849,6 +962,7 @@ where
         let certify = k.certify_geometry;
         let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
+        let past_sides = k.steps_past_sides().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
         let call = CURRENT.with(Cell::get);
@@ -885,6 +999,7 @@ where
                 let memos = &memos;
                 let cancel = cancel.clone();
                 let contacts = contacts.clone();
+                let past_sides = past_sides.clone();
                 handles.push(scope.spawn(move || {
                     CURRENT.with(|c| c.set(call));
                     IN_CALL.with(|d| d.set(1));
@@ -898,6 +1013,7 @@ where
                     wk.certify_geometry = certify;
                     wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
+                    wk.set_steps_past_sides(past_sides);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);
@@ -987,6 +1103,9 @@ thread_local! {
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
+    /// Whether this thread's calls step past sides ([`settling_steps_past_sides`]).
+    static PAST_SIDES: std::cell::RefCell<StepsPastSides> =
+        std::cell::RefCell::new(StepsPastSides::default());
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.
@@ -1446,6 +1565,7 @@ fn run_work(
     k.certify_geometry = certifies();
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
+    k.set_steps_past_sides(PAST_SIDES.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = match fuel_limit {

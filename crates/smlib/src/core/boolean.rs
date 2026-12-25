@@ -58,6 +58,11 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
     call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points))
 }
 
+/// A point that shows `result` is not `body` less `tool` ([`ops::uncut_at`]).
+pub(crate) fn uncut_at(body: &Body, tool: &Body, result: &Body) -> Result<Option<[f64; 3]>> {
+    call::ops_on("uncut_at", &operands(&[body, tool]), || ops::uncut_at(body, tool, result))
+}
+
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged
 /// copies are the operation's to consume, so they are not copied again. A boolean of tagged
 /// copies made them and then copied them both, the larger operand's copy as dear as the

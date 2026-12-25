@@ -157,11 +157,41 @@ mod smlib {
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
-    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
+    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), where it fails with the
+    /// lens of two cylinders crossing by a hair kept as a face, without that
+    /// ([`solidcore_ops::session::settling_lenses`], #39510), and where a body with
     /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
+    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]). All of
+    /// that is done once more where an intersection was traced past a surface's side and the answer
+    /// fails or is a cut that left the tool's place filled ([`uncut`]), then without going past
+    /// ([`solidcore_ops::session::settling_steps_past_sides`], #39614).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        solidcore_ops::session::settling_steps_past_sides(
+            || boolean_settled(a, b, op),
+            |r| passes(r.as_ref().map(Option::as_ref), &[a, b]),
+            |r| if op == BoolOp::Cut { uncut(a, b, r.as_ref().ok()?.as_ref()?).map(Err) } else { None },
+        )
+    }
+
+    /// The refusal of `made`, `a` less `b`, where part of `b` was left in
+    /// ([`solidcraft_smlib::Brep::uncut_at`]), or the stop where the work was stopped. `None` where
+    /// none is found, or where that cannot be told. However much the cut took off: a tool that
+    /// goes through `a` twice may have been taken out in one place and left in the other.
+    fn uncut(a: &Body, b: &Body, made: &Body) -> Option<KernelError> {
+        let at = || -> Result<Option<[f64; 3]>> { a.smlib()?.uncut_at(&*b.smlib()?, &*made.smlib()?).map_err(|e| failed("operation", e)) };
+        match at() {
+            Ok(at) => at.map(|[x, y, z]| {
+                KernelError::Failed(format!(
+                    "SMLib boolean: the cut would leave material at ({x:.4}, {y:.4}, {z:.4}), inside the tool. Make the tool larger or smaller by a thousandth of a millimetre, or move it by as much, and cut again"
+                ))
+            }),
+            Err(e) => stopped(&e).then_some(e),
+        }
+    }
+
+    /// [`boolean`] with the intersections' steps past a side as this thread's calls take them.
+    fn boolean_settled(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
         let contacts = || {
@@ -191,7 +221,8 @@ mod smlib {
                 Err(_) => {}
             }
         }
-        let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
+        let right = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
+        let made = solidcore_ops::session::settling_lenses(|| settled(&[a, b], contacts, right), right);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
