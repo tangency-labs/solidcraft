@@ -1453,7 +1453,10 @@ fn conic(s: &mut Session, p: &Value) -> Result<Value> {
             });
         }
         let (a, b, x) = (idx[0], idx[1], idx[2]);
-        if a == b || a == x || b == x {
+        // A point given as coordinates is a new point each time, so the same place twice has to
+        // be caught by where it is, not by which point it is.
+        let at = |i: usize| sk.point(i).unwrap_or_default();
+        if a == b || a == x || b == x || at(a).dist(at(b)) < 1e-9 || at(a).dist(at(x)) < 1e-9 || at(b).dist(at(x)) < 1e-9 {
             return Err(bad(cmd, "start, end and apex must differ"));
         }
         let c = sk.add_curve(CurveKind::Conic { a, b, apex: x, rho }, None)?;
@@ -2401,6 +2404,26 @@ mod blend_tests {
                 assert!(sk.curves[sk.curve_index(&sp).unwrap()].construction, "{first} {second} {continuity}: {r}");
             }
         }
+    }
+
+    #[test]
+    fn a_conic_whose_start_end_and_apex_are_one_place_is_refused() {
+        let mut s = new_sketch();
+        let count = |s: &Session| {
+            let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+            (sk.curves.len(), sk.points.len())
+        };
+        let empty = count(&s);
+        // Coordinates make a new point each time, so the same place given twice is two points.
+        for (start, end, apex) in [([0, 0], [0, 0], [5, 5]), ([0, 0], [10, 0], [0, 0]), ([0, 0], [10, 0], [10, 0])] {
+            let e = s.execute("sketch.conic", &json!({"start": start, "end": end, "apex": apex})).unwrap_err().to_string();
+            assert!(e.contains("start, end and apex must differ"), "{start:?} {end:?} {apex:?}: {e}");
+            assert_eq!(count(&s), empty, "a refused conic leaves nothing behind");
+        }
+        // Places that are only close are still three places.
+        run(&mut s, "sketch.conic", json!({"start": [0, 0], "end": [10, 0], "apex": [5, 5]}));
+        run(&mut s, "sketch.conic", json!({"start": [20, 0], "end": [20.001, 0], "apex": [20, 0.001]}));
+        assert_eq!(count(&s).0, empty.0 + 2);
     }
 
     #[test]
