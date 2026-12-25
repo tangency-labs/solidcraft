@@ -1,0 +1,1 @@
+sketch: picked areas beside curves a hair apart make the outline round them, where they stayed apart (#39100)

@@ -1038,6 +1038,56 @@ fn an_area_closed_by_a_side_drawn_twice_saved_by_0_70_0_opens_as_saved_and_undo_
     assert!((volume(&mut s) - 2.0 * 548.168).abs() < 2.0 * 0.07, "{}", volume(&mut s));
 }
 
+/// #39100: two plates whose lower sides are curves a hair apart, drawn over each other, extruded
+/// 3 mm. They are one body as large as the outline round both. The kernel refused the first two,
+/// and of the third a crumb between the curves was a body of its own. The areas are integrated
+/// from the conics by hand.
+#[test]
+fn two_plates_with_nearly_equal_curved_sides_are_one_body() {
+    let plates = [
+        ([-0.0001376, 0.00207129, -0.00201529, 0.00098492, 0.00231521, -0.00201298], 2.418917544),
+        ([-0.00229652, 0.00104674, -0.00142754, 0.00142849, 0.00286112, -0.00141372], 2.420659189),
+        ([1.305e-05, -5.568e-05, -5.833e-05, -5.43e-06, -8.064e-05, -8.96e-06], 2.420079598),
+    ];
+    for ([a, b, c, d, e, f], area) in plates {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, "sketch.conic", json!({"start": [0, 0], "apex": [1.2, a], "end": [2.4, b]}));
+        run(&mut s, "sketch.line", json!({"points": [[2.4, b], [2.4, 0.6], [0, 0.6], [0, 0]]}));
+        run(&mut s, "sketch.conic", json!({"start": [2, c], "apex": [2.1, d], "end": [2.2, e]}));
+        run(&mut s, "sketch.conic", json!({"start": [2.2, e], "apex": [3.1, f], "end": [4, 0]}));
+        run(&mut s, "sketch.line", json!({"points": [[4, 0], [4, 0.61], [2, 0.61], [2, c]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 3, "operation": "new", "name": "F"}));
+        let all = run(&mut s, "inspect.measure", json!({}));
+        let volume = all["total"]["volume_mm3"].as_f64().unwrap();
+        assert_eq!(all["bodies"].as_array().unwrap().len(), 1, "{all}");
+        assert!((volume - 3.0 * area).abs() < 2e-3, "{volume} for {}", 3.0 * area);
+    }
+}
+
+/// `plates-with-nearly-equal-sides-0.72.0.sc` was saved by SolidCraft 0.72.0: the third pair above,
+/// which came out as three bodies there, 6.5402 mm³ of 7.2602. It opens as saved, says that it came
+/// out differently, and Undo shows the one body.
+#[test]
+fn plates_with_nearly_equal_sides_saved_by_0_72_0_open_as_saved_and_undo_shows_one_body() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plates-with-nearly-equal-sides-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let measured = |s: &mut Session| {
+        let all = run(s, "inspect.measure", json!({}));
+        (all["bodies"].as_array().unwrap().len(), all["total"]["volume_mm3"].as_f64().unwrap())
+    };
+    let saved = measured(&mut s);
+    assert!(saved.0 == 3 && (saved.1 - 6.540182).abs() < 1e-4, "{saved:?}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said:?}");
+    assert_eq!(measured(&mut s), saved, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = measured(&mut s);
+    assert!(rebuilt.0 == 1 && (rebuilt.1 - 3.0 * 2.420079598).abs() < 2e-3, "{rebuilt:?}");
+}
+
 /// `plate-across-splines-0.72.0.sc` was saved by SolidCraft 0.72.0: a 96.3 x 59.962 mm rectangle
 /// with a spline drawn twice across it, 1e-5 mm apart, its one area extruded 1 mm. 0.72.0 did not
 /// see that the splines divide the rectangle. Rebuilt, the pick takes both parts, so it is the
