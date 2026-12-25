@@ -4171,6 +4171,8 @@ mod tests {
         h.call("ui.resize", json!({"width": 1280, "height": 1600}));
         drawing_with_a_view(&mut h).unwrap();
         let view = ids::encode(h.app.session.drawing("test").unwrap().views[0].id);
+        // Only a list the parent has of its own is said to be the parent's, not the drawing's default.
+        h.app.run("drawing.view.edit", json!({"view": view, "set": {"shows": "design", "hide_bodies": []}})).unwrap();
         let made = h.app.run("drawing.view.projected", json!({"parent": view, "side": "above"})).unwrap();
         let kind = json!({"length": {"edge": [20, 0, 3]}});
         h.app.run("drawing.dimension.add", json!({"view": view, "kind": kind, "override_text": "SEE NOTE"})).unwrap();
