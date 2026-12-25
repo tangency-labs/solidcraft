@@ -249,6 +249,7 @@ pub mod terminals;
 pub mod timeline_clipboard;
 pub mod tolerance_stack;
 pub mod tolerance_study;
+pub mod tolerance_study_saved;
 pub mod ui_prefs;
 pub mod vertex_chamfer;
 pub mod view_navigation;

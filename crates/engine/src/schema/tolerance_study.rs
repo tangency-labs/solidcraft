@@ -1,7 +1,11 @@
 //! Contract and reply types for `tolerance.study.evaluate` in `cmd/tolerance_study.rs` (#36586).
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use solidcraft_doc::ids::ObjectId;
+
+use super::tolerance_stack::DrawingDimensionReference;
 
 /// One dimension of a part, with its limits.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -9,8 +13,15 @@ use serde::{Deserialize, Serialize};
 pub struct StudyVariableInput {
     /// Unique name, by which equations and the reply refer to this variable (at most 200 characters).
     pub name: String,
-    /// Nominal size in mm.
-    pub nominal: f64,
+    /// Nominal size in mm. Give exactly one of `nominal`, `parameter` and `drawing_dimension`.
+    #[serde(default)]
+    pub nominal: Option<f64>,
+    /// Name of a design length parameter that is the nominal size, read each time.
+    #[serde(default)]
+    pub parameter: Option<String>,
+    /// A drawing dimension whose current measurement is the nominal size, never its overridden text.
+    #[serde(default)]
+    pub drawing_dimension: Option<DrawingDimensionReference>,
     /// Symmetric tolerance `±t` in mm (non-negative). Cannot be combined with `plus` or `minus`.
     #[serde(default)]
     #[schemars(range(min = 0.0))]
@@ -72,14 +83,25 @@ pub struct StudyClosingInput {
 }
 
 /// `tolerance.study.evaluate`: nominal value and worst case of closing dimensions, checked against
-/// both limits of their requirements.
+/// both limits of their requirements. Give a saved `study`, or `variables` and `closing_dimensions`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ToleranceStudyParams {
+    /// A saved study, by id (a number) or name.
+    #[serde(default)]
+    #[schemars(schema_with = "study_schema")]
+    pub study: Option<Value>,
     /// 1 to 256 input dimensions.
-    pub variables: Vec<StudyVariableInput>,
+    #[serde(default)]
+    pub variables: Option<Vec<StudyVariableInput>>,
     /// 1 to 64 dimensions to evaluate.
-    pub closing_dimensions: Vec<StudyClosingInput>,
+    #[serde(default)]
+    pub closing_dimensions: Option<Vec<StudyClosingInput>>,
+}
+
+/// A saved study as parameters name it.
+pub(super) fn study_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"description": "A saved study, by id (a number) or name.", "type": ["number", "string"]})
 }
 
 /// One of a dimension's two limits.
@@ -170,9 +192,35 @@ pub struct StudyClosingReport {
     pub contributions: Vec<StudyContribution>,
 }
 
+/// The value a linked variable had in this evaluation.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyLinkedValue {
+    /// The variable's name.
+    pub variable: String,
+    /// Its nominal size in mm, as its source gives it now.
+    pub nominal: f64,
+    /// The design parameter it was read from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter: Option<String>,
+    /// The drawing dimension it was read from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_dimension: Option<DrawingDimensionReference>,
+}
+
 /// `tolerance.study.evaluate`'s reply.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceStudyReply {
+    /// The saved study's id. Absent when the request held the study.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<u64>")]
+    pub study: Option<ObjectId>,
+    /// The saved study's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The values read from parameters and drawing dimensions, in the variables' order. Absent
+    /// when every variable is a number.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub linked_values: Vec<StudyLinkedValue>,
     /// Whether every requirement of the request is met. True when there is none.
     pub satisfied: bool,
     /// The closing dimensions in the request's order.

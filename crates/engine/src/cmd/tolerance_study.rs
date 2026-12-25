@@ -8,15 +8,17 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use solidcraft_doc::tolerance_study::{NominalSource, ToleranceStudy};
 use solidcraft_feature_tolerance::study::{
     self, Cause, ClosingDimension, ClosingResult, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES, Requirement, Study,
     StudyRefusal, Term, Variable, Violation, equation::MAX_TERMS,
 };
 
 use super::CommandSpec;
+use super::tolerance_source::Sources;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
-    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyRequirement, StudyRequirementLimit,
+    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyLinkedValue, StudyRequirement, StudyRequirementLimit,
     StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -37,24 +39,58 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "variables: [{name, nominal: mm, tolerance?: ±mm | plus?/minus?: mm with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
-     → satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}]}]",
+    "study: id|name (a saved one), or variables: [{name, nominal: mm | parameter: name | drawing_dimension: {drawing, dimension, member?}, tolerance?: ±mm | plus?/minus?: mm with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
+     → study?, name?, linked_values?: [{variable, nominal, parameter?, drawing_dimension?}], satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}]}]",
 )];
 
 fn refused(why: StudyRefusal) -> EngineError {
     bad(CMD, why.to_string())
 }
 
-fn variable(index: usize, input: &StudyVariableInput) -> Result<Variable> {
-    let name = input.name.trim();
-    let refused = |why: &str| bad(CMD, format!("{}: {why}", study::row("variables", index, name)));
-    let limits = match (input.tolerance, input.plus, input.minus) {
-        (Some(t), None, None) if t.is_finite() && t >= 0.0 => Limits::symmetric(t),
-        (Some(_), None, None) => return Err(refused("`tolerance` must be finite and >= 0")),
-        (Some(_), ..) => return Err(refused("give `tolerance` or `plus`/`minus`, not both")),
-        (None, plus, minus) => Limits { lower: minus.unwrap_or(0.0), upper: plus.unwrap_or(0.0) },
-    };
-    Ok(Variable::new(name, input.nominal, limits))
+/// The allowed deviations of row `index`, as `tolerance` or `plus`/`minus` give them.
+pub(super) fn limits(index: usize, input: &StudyVariableInput, cmd: &str) -> Result<Limits> {
+    let refused = |why: &str| bad(cmd, format!("{}: {why}", study::row("variables", index, input.name.trim())));
+    match (input.tolerance, input.plus, input.minus) {
+        (Some(t), None, None) if t.is_finite() && t >= 0.0 => Ok(Limits::symmetric(t)),
+        (Some(_), None, None) => Err(refused("`tolerance` must be finite and >= 0")),
+        (Some(_), ..) => Err(refused("give `tolerance` or `plus`/`minus`, not both")),
+        (None, plus, minus) => Ok(Limits { lower: minus.unwrap_or(0.0), upper: plus.unwrap_or(0.0) }),
+    }
+}
+
+/// Where the nominal value of row `index` comes from.
+pub(super) fn source(index: usize, input: &StudyVariableInput, cmd: &str) -> Result<NominalSource> {
+    let refused = |why: &str| bad(cmd, format!("{}: {why}", study::row("variables", index, input.name.trim())));
+    match (input.nominal, &input.parameter, &input.drawing_dimension) {
+        (Some(nominal), None, None) => Ok(NominalSource::Value(nominal)),
+        (None, Some(name), None) if name.trim().is_empty() => Err(refused("`parameter` must not be empty")),
+        (None, Some(name), None) => Ok(NominalSource::Parameter(name.trim().to_string())),
+        (None, None, Some(at)) => Ok(NominalSource::DrawingDimension(at.into())),
+        _ => Err(refused("give exactly one of `nominal`, `parameter` or `drawing_dimension`")),
+    }
+}
+
+/// The nominal values (mm) of rows named and sourced as `rows` says. A source that gives none
+/// refuses the study with its row.
+fn nominals<'a>(s: &Session, rows: impl Iterator<Item = (&'a str, &'a NominalSource)>) -> Result<Vec<f64>> {
+    let mut sources = Sources::new(s, "variable");
+    rows.enumerate()
+        .map(|(i, (name, source))| sources.nominal(source).map_err(|e| bad(CMD, format!("{}: {}", study::row("variables", i, name), e.why()))))
+        .collect()
+}
+
+/// The linked rows with the values they gave.
+fn linked<'a>(rows: impl Iterator<Item = (&'a str, &'a NominalSource)>, nominals: &[f64]) -> Vec<StudyLinkedValue> {
+    rows.zip(nominals)
+        .filter_map(|((name, source), &nominal)| {
+            let (parameter, drawing_dimension) = match source {
+                NominalSource::Value(_) => return None,
+                NominalSource::Parameter(parameter) => (Some(parameter.clone()), None),
+                NominalSource::DrawingDimension(at) => (None, Some((*at).into())),
+            };
+            Some(StudyLinkedValue { variable: name.to_string(), nominal, parameter, drawing_dimension })
+        })
+        .collect()
 }
 
 /// The equation with its variables looked up by name. `row` names the closing dimension.
@@ -138,24 +174,49 @@ fn report(dimension: &ClosingDimension, result: &ClosingResult, variables: &[Var
     }
 }
 
-fn evaluate(_: &mut Session, p: &Value) -> Result<Value> {
-    let params: ToleranceStudyParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
+/// The study a request holds, with its linked rows.
+fn given(s: &Session, inputs: &[StudyVariableInput], closing: &[StudyClosingInput]) -> Result<(Study, Vec<StudyLinkedValue>)> {
     // Before the rows are looked up, so that a huge request costs no more than reading it.
-    if params.variables.len() > MAX_VARIABLES {
+    if inputs.len() > MAX_VARIABLES {
         return Err(refused(StudyRefusal::TooManyVariables));
     }
-    if params.closing_dimensions.len() > MAX_CLOSING_DIMENSIONS {
+    if closing.len() > MAX_CLOSING_DIMENSIONS {
         return Err(refused(StudyRefusal::TooManyClosingDimensions));
     }
-    let variables = params.variables.iter().enumerate().map(|(i, v)| variable(i, v)).collect::<Result<Vec<_>>>()?;
+    let limits = inputs.iter().enumerate().map(|(i, v)| limits(i, v, CMD)).collect::<Result<Vec<_>>>()?;
+    let sources = inputs.iter().enumerate().map(|(i, v)| source(i, v, CMD)).collect::<Result<Vec<_>>>()?;
+    let rows = || inputs.iter().map(|v| v.name.trim()).zip(&sources);
+    let nominals = nominals(s, rows())?;
+    let variables: Vec<Variable> = rows().zip(&nominals).zip(limits).map(|(((name, _), n), limits)| Variable::new(name, *n, limits)).collect();
     study::check_variables(&variables).map_err(refused)?;
     let by_name: BTreeMap<&str, usize> = variables.iter().enumerate().map(|(i, v)| (v.name.as_str(), i)).collect();
-    let closing_dimensions =
-        params.closing_dimensions.iter().enumerate().map(|(i, c)| closing_dimension(i, c, &by_name)).collect::<Result<Vec<_>>>()?;
+    let closing_dimensions = closing.iter().enumerate().map(|(i, c)| closing_dimension(i, c, &by_name)).collect::<Result<Vec<_>>>()?;
+    Ok((Study { variables, closing_dimensions }, linked(rows(), &nominals)))
+}
 
-    let study = Study { variables, closing_dimensions };
+/// A saved study with the values its sources give now, and its linked rows.
+fn saved(s: &Session, record: &ToleranceStudy) -> Result<(Study, Vec<StudyLinkedValue>)> {
+    let rows = || record.variables.iter().map(|v| (v.name.as_str(), &v.nominal));
+    let nominals = nominals(s, rows())?;
+    let study = record.study(&nominals).map_err(|e| bad(CMD, e.to_string()))?;
+    Ok((study, linked(rows(), &nominals)))
+}
+
+fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
+    let params: ToleranceStudyParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
+    let (record, (study, linked_values)) = match (&params.study, &params.variables, &params.closing_dimensions) {
+        (Some(key), None, None) => {
+            let record = super::tolerance_study_saved::saved(s, key, CMD)?;
+            (Some(record), saved(s, record)?)
+        }
+        (None, Some(variables), Some(closing)) => (None, given(s, variables, closing)?),
+        _ => return Err(bad(CMD, "give a saved `study`, or `variables` and `closing_dimensions`")),
+    };
     let results = study::evaluate(&study).map_err(refused)?;
     let reply = ToleranceStudyReply {
+        study: record.map(|r| r.id),
+        name: record.map(|r| r.name.clone()),
+        linked_values,
         satisfied: results.iter().all(|r| r.violations.is_empty()),
         closing_dimensions: study.closing_dimensions.iter().zip(&results).map(|(d, r)| report(d, r, &study.variables)).collect(),
         param_warnings: Vec::new(),

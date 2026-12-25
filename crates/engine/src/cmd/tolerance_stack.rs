@@ -1,20 +1,17 @@
 //! 1D dimensional fit and tolerance-stackup inspection (`inspect.tolerance_stack`, #24699).
 //!
-//! Reads the request, resolves parameters and drawing dimensions and writes the reply. The
+//! Reads the request, resolves parameters and drawing dimensions ([`super::tolerance_source`]) and writes the reply. The
 //! calculation (worst case, root-sum-square, seeded Monte Carlo) is
 //! [`solidcraft_feature_tolerance::stack`]'s, its statistics `cad_geom::scatter`'s.
 
-use std::collections::BTreeMap;
-
 use cad_geom::scatter::Distribution;
 use serde_json::Value;
-use solidcraft_doc::drawing::dimension::Status;
-use solidcraft_doc::expr::{Kind, Value as ParameterValue};
+use solidcraft_doc::tolerance_study::NominalSource;
 use solidcraft_feature_tolerance::stack::{self, Row, RowInput, RowShare, Settings, Stack, StackRefusal};
 
 use super::CommandSpec;
+use super::tolerance_source::Sources;
 use crate::params::bad;
-use crate::schema::parameters::FailedFeature;
 use crate::schema::tolerance_stack::{
     CoatingEffect, DrawingDimensionReference, MonteCarloSummary, RssSummary, StackContributorInput, StackContributorReport, ToleranceDistribution,
     ToleranceStackParams, ToleranceStackReply, WorstCaseSummary,
@@ -69,73 +66,10 @@ fn refused(why: StackRefusal) -> EngineError {
     bad(CMD, why.to_string())
 }
 
-fn drawing_nominal(s: &Session, sessions: &mut crate::drawing_view::ViewSessions<'_>, source: &DrawingDimensionReference, link: &str) -> Result<f64> {
-    let drawing_id = solidcraft_doc::ids::encode(source.drawing);
-    let dimension_id = solidcraft_doc::ids::encode(source.dimension);
-    let link = format!("{link}: drawing `{drawing_id}`, dimension `{dimension_id}`");
-    let drawing =
-        s.doc.drawing(source.drawing).ok_or_else(|| bad(CMD, format!("{link}: drawing not found; restore it or relink this contributor")))?;
-    let dimension =
-        drawing.dimension(source.dimension).ok_or_else(|| bad(CMD, format!("{link}: dimension not found; restore it or relink this contributor")))?;
-    if dimension.kind.is_angle() {
-        return Err(bad(CMD, format!("{link}: an angular dimension cannot supply a length")));
-    }
-    let view = drawing.resolve_view(dimension.view).map_err(|why| bad(CMD, format!("{link}: {why}")))?;
-    let source_session = s.drawn(drawing, view.source).map_err(|why| bad(CMD, format!("{link}: {why}")))?;
-    // A view whose state cannot be built must not fall back to the currently placed model.
-    let from = sessions.of(&view).map_err(|why| bad(CMD, format!("{link}: view cannot be evaluated: {why}")))?;
-    // View copies only report failures added by the row. A placed model or a failed sketch
-    // can still retain measurable geometry, so inspect the complete resolved rebuild.
-    let failing: Vec<_> = FailedFeature::of(&from.model.results).into_iter().map(|f| f.feature).collect();
-    if let Some(why) = crate::drawing_view::state_reason(source_session, &view, &failing) {
-        return Err(bad(CMD, format!("{link}: repair the view's references: {why}")));
-    }
-    if let Some(name) = failing.first() {
-        return Err(bad(CMD, format!("{link}: repair the failing feature `{name}` before measuring this view")));
-    }
-    let resolved = from
-        .doc
-        .resolve_dimensions(&from.model, drawing, &[source.dimension])
-        .map_err(|why| bad(CMD, format!("{link}: {why}")))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| bad(CMD, format!("{link}: dimension could not be read")))?;
-    if !matches!(resolved.status, Status::Ok | Status::Overridden) {
-        let (status, why, _) = super::drawing_dimension::status_words(resolved.status);
-        return Err(bad(
-            CMD,
-            format!(
-                "{link}: {status}{}. Inspect with drawing.dimension.inspect; repair lost geometry with drawing.dimension.repair",
-                why.map(|why| format!(": {why}")).unwrap_or_default()
-            ),
-        ));
-    }
-    if !resolved.exact {
-        return Err(bad(
-            CMD,
-            format!("{link}: unverified geometry reference. Restore an exact reference or add a new dimension and relink this contributor"),
-        ));
-    }
-    let measured = match source.member {
-        Some(member) => {
-            resolved.members.get(member).map(|member| member.measured).ok_or_else(|| bad(CMD, format!("{link}: member {member} not found")))?
-        }
-        None if resolved.members.is_empty() => resolved.measured.ok_or_else(|| bad(CMD, format!("{link}: no current measurement")))?,
-        None => return Err(bad(CMD, format!("{link}: a chain, baseline or ordinate requires an explicit member"))),
-    };
-    if !measured.value.is_finite() {
-        return Err(bad(CMD, format!("{link}: measurement is not finite")));
-    }
-    Ok(measured.value)
-}
-
 fn resolve_contributor(
-    s: &Session,
-    sessions: &mut crate::drawing_view::ViewSessions<'_>,
+    sources: &mut Sources<'_>,
     idx: usize,
     input: &StackContributorInput,
-    param_values: &BTreeMap<String, ParameterValue>,
-    param_errors: &BTreeMap<String, String>,
 ) -> Result<ResolvedContributor> {
     let label = match &input.name {
         Some(n) if !n.trim().is_empty() => n.trim().to_string(),
@@ -144,6 +78,7 @@ fn resolve_contributor(
     };
 
     let link = format!("contributors[{idx}] (`{label}`)");
+    let mut read = |source: NominalSource| sources.nominal(&source).map_err(|e| bad(CMD, format!("{link}: {}", e.why())));
     let (nominal, parameter, drawing_dimension) = match (input.nominal, &input.parameter, &input.drawing_dimension) {
         (Some(v), None, None) => {
             if !v.is_finite() {
@@ -156,19 +91,9 @@ fn resolve_contributor(
             if trimmed.is_empty() {
                 return Err(bad(CMD, format!("contributors[{idx}] (`{label}`): `parameter` must not be empty")));
             }
-            if let Some(why) = param_errors.get(trimmed) {
-                return Err(bad(CMD, format!("{link}: parameter `{trimmed}` cannot be evaluated: {why}")));
-            }
-            let value = param_values
-                .get(trimmed)
-                .ok_or_else(|| bad(CMD, format!("{link}: parameter `{trimmed}` not found in design; restore it or relink this contributor")))?;
-            let v = value.to_kind(Kind::Length).map_err(|why| bad(CMD, format!("{link}: parameter `{trimmed}` must be a length: {why}")))?;
-            if !v.is_finite() {
-                return Err(bad(CMD, format!("{link}: parameter `{trimmed}` does not have a finite numeric value")));
-            }
-            (v, Some(trimmed.to_string()), None)
+            (read(NominalSource::Parameter(trimmed.to_string()))?, Some(trimmed.to_string()), None)
         }
-        (None, None, Some(source)) => (drawing_nominal(s, sessions, source, &link)?, None, Some(source.clone())),
+        (None, None, Some(source)) => (read(NominalSource::DrawingDimension(source.into()))?, None, Some(source.clone())),
         _ => return Err(bad(CMD, format!("{link}: give exactly one of `nominal`, `parameter` or `drawing_dimension`"))),
     };
 
@@ -250,18 +175,10 @@ fn tolerance_stack(s: &mut Session, p: &Value) -> Result<Value> {
     stack::check_row_count(params.contributors.len()).map_err(refused)?;
     let settings = Settings::new(params.min_clearance, params.rss_sigma, params.trials, params.seed).map_err(refused)?;
 
-    let needs_params = params.contributors.iter().any(|c| c.parameter.is_some());
-    let (param_values, param_errors) = if needs_params {
-        let live_driven = s.model.state().driven_params();
-        s.doc.param_values_with(Some(&live_driven))
-    } else {
-        (BTreeMap::new(), BTreeMap::new())
-    };
-
-    let mut sessions = crate::drawing_view::ViewSessions::new(s);
+    let mut sources = Sources::new(s, "contributor");
     let mut items = Vec::with_capacity(params.contributors.len());
     for (i, c) in params.contributors.iter().enumerate() {
-        items.push(resolve_contributor(s, &mut sessions, i, c, &param_values, &param_errors)?);
+        items.push(resolve_contributor(&mut sources, i, c)?);
     }
 
     let rows: Vec<Row> = items.iter().map(|item| item.row.clone()).collect();
