@@ -455,12 +455,12 @@ fn a_sheet_dimension_is_typed_and_typed_again() {
     for place in PLACES {
         for (units, first, second) in [("mm", ("25", "25", 25.0), ("32", "32", 32.0)), ("in", ("1", "1 in", 25.4), ("1.5", "1.5 in", 38.1))] {
             let mut h = sketching_after(place, |h| h.app.session.doc_mut().units = units.into());
-            h.app.run("sketch.line", json!({"points": [[10, 10], [40, 10]]})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[10, 10], [70, 10]]})).unwrap();
             h.frames(3);
             let params = h.app.session.doc.params.clone();
             let steps = h.app.session.undo.len();
-            // Beside the line's middle, which is a pick of its own.
-            h.run(&json!([{"start": "sketch.dimension"}, {"click": at([17.5, 10.0])}, {"frames": 2}])).unwrap();
+            // Clear of the line's ends and middle, which are picks of their own, at half scale too.
+            h.run(&json!([{"start": "sketch.dimension"}, {"click": at([25.0, 10.0])}, {"frames": 2}])).unwrap();
             assert!(crate::dim_view::editing(), "{place:?} {units}: {:?}", h.app.status);
             h.run(&json!([{"text": first.0}, {"key": "Enter"}, {"key": "Escape"}, {"frames": 3}])).unwrap();
             let is = |h: &Harness, want: (&str, &str, f64)| {
@@ -575,7 +575,8 @@ fn a_finished_sketch_is_picked_on_the_sheet_and_opened_again() {
     for place in PLACES {
         let mut h = sketching(place);
         h.app.ui.show_browser = true;
-        h.app.run("sketch.line", json!({"points": [[10, 10], [30, 25]]})).unwrap();
+        // Below the plate: a turned view's label stands above it, and its words are picked before a line.
+        h.app.run("sketch.line", json!({"points": [[10, -30], [30, -15]]})).unwrap();
         let sketch = h.app.session.active_sheet_sketch.as_ref().expect("a sketch is open").sketch;
         let finish = |h: &mut Harness| {
             h.app.run("sketch.finish", json!({})).unwrap();
@@ -600,7 +601,7 @@ fn a_finished_sketch_is_picked_on_the_sheet_and_opened_again() {
 
         let at = line(&mut h);
         h.run(&json!([{"click": at}, {"frames": 3}])).unwrap();
-        assert_eq!((picked(&h), editing(&h)), (vec![sketch], None), "{place:?}: a click only picks it");
+        assert_eq!((picked(&h), editing(&h)), (vec![sketch], None), "{place:?}: a click only picks it: {:?}", h.app.session.selection);
         h.run(&json!([{"click": at, "double": true}, {"frames": 4}])).unwrap();
         assert_eq!(editing(&h), Some(sketch), "{place:?}: a double-click opens it");
         finish(&mut h);
