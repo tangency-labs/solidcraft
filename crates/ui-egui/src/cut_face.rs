@@ -249,11 +249,8 @@ pub(crate) fn light(sc: &mut GpuScene, app: &SolveApp, sel: &Sel, fill: Color32,
     };
     if let Sel::CutEdge { point, .. } = sel {
         // A script's pick may be anywhere on the edge.
-        let off = |i: &usize| {
-            let line = mesh.edges.get(*i).map_or(&[][..], Vec::as_slice);
-            line.windows(2).map(|w| point.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min)
-        };
-        let Some(picked) = (0..mesh.edges.len()).min_by(|a, b| off(a).total_cmp(&off(b))) else { return };
+        let clicked = (0..mesh.edges.len()).find(|i| middle(&mesh, *i) == *point);
+        let Some(picked) = clicked.or_else(|| face.edge_at(*point).map(|(i, _)| i)) else { return };
         for i in mesh.circular_rim(picked).into_iter().chain([picked]) {
             mesh.edges.get(i).into_iter().for_each(|line| draw(line, 3.0));
         }

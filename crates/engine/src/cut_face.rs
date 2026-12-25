@@ -92,7 +92,7 @@ impl CutFace {
     }
 
     /// The edge of the face's sheet nearest `p`, and how far it is (mm).
-    fn edge_at(&self, p: Vec3) -> Option<(usize, f64)> {
+    pub fn edge_at(&self, p: Vec3) -> Option<(usize, f64)> {
         let sheet = &self.sheet().ok()?.body;
         let off = |i: usize| kernel::point_closest(p, sheet, kernel::Members::Edges(&[i])).ok().flatten().map(|found| (i, found.distance));
         nearest((0..sheet.edge_count()).filter_map(off))
