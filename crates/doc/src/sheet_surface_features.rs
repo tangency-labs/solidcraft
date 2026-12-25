@@ -1193,24 +1193,32 @@ impl SurfaceSheet {
     /// Where the ends of the edge `a`–`b` of panel `i` land with the edge moved `by` mm outward
     /// (inward where negative), its bend starting `start` mm inside it: at each end the line of
     /// the outline beside the edge is followed to the edge's new line; where it runs nearly along
-    /// the edge, the end moves square to it; where it is round, the end lies square across from
-    /// where the round crosses the bend's start (see `round_ends`).
+    /// the edge, the end moves square to it; where it is round or a short slanted side stops
+    /// before `start` (such as a small corner chamfer, #40695), the end follows where the outline
+    /// meets the bend's start (see `round_ends`).
     fn moved_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), by: f64, start: f64) -> (Vec2, Vec2) {
         let out = Vec2::new(d.y, -d.x);
         let (k0, k1) = self.edge_slants(i, (a, b, d));
-        let (r0, r1) = self.round_ends(i, (a, b, d), start);
-        (a + d * r0.unwrap_or(k0 * by) + out * by, b + d * r1.unwrap_or(k1 * by) + out * by)
+        let (r0, r1) = self.round_ends(i, (a, b, d), start, start + by);
+        (a + d * r0.map_or(k0 * by, |(ao, _, _)| ao) + out * by, b + d * r1.map_or(k1 * by, |(ao, _, _)| ao) + out * by)
     }
 
     /// At each end of the edge `a`–`b` (way `d`) of panel `i` where the outline beside it is
-    /// round, how far along the edge from that end the outline, followed from the end round the
-    /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts:
-    /// a bend set in from an edge between rounded corners starts as wide as the plate is there,
-    /// the rounds the blank's outline down to it, and its sides carry on square from there. On a
-    /// hole's edge, the hole's loop is followed (see [`edge_loop`]). `None` at an end beside a
-    /// straight edge, where the bend starts on the edge, or where the outline turns on past the
-    /// line without crossing it on lines and arcs.
-    fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64) -> (Option<f64>, Option<f64>) {
+    /// round, or is a short slanted straight segment that enters the panel and stops short of the
+    /// bend's start line `start` mm inside the edge (such as a small corner chamfer, #40695),
+    /// returns `Some((anchor_off, strip_off, slant))`:
+    /// - `anchor_off`: offset along `d` from that end to where the bend's anchor ends on the sharp
+    ///   line (`sharp` mm out from the bend's start line),
+    /// - `strip_off`: offset along `d` from that end to where the moved strip starts on the edge's
+    ///   line,
+    /// - `slant`: the flange side's slant there (0 on an arc or square side, or the crossing
+    ///   straight side's slant when the outline continues onto a slanted side at `depth = start`).
+    ///
+    /// On a hole's edge, the hole's loop is followed (see [`edge_loop`]). `None` at an end beside
+    /// a straight edge that is square, leaves outward, or reaches `depth = start`, where the bend
+    /// starts on the edge, or where a rounded corner turns on past the line without crossing it on
+    /// lines and arcs.
+    fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64, sharp: f64) -> (Option<(f64, f64, f64)>, Option<(f64, f64, f64)>) {
         let Some(panel) = self.sheet.panels.get(i) else { return (None, None) };
         let segs = &edge_loop(&panel.region, a, b).segs;
         let n = segs.len();
@@ -1218,6 +1226,12 @@ impl SurfaceSheet {
         let Some(k) = k.filter(|_| start > 1e-9) else { return (None, None) };
         let inward = d.perp();
         let depth = |p: Vec2| (p - a).dot(inward);
+        let along = |p: Vec2| (p - a).dot(d);
+        let slant_of = |x: Vec2, y: Vec2| -> f64 {
+            let len = x.dist(y);
+            let dy = depth(x) - depth(y);
+            if !(len > 0.0) || dy.abs() < 0.1 * len { 0.0 } else { (along(y) - along(x)) / dy }
+        };
         // Where segment `s` meets the line: its parameter there, and the point.
         let meets = |s: &Seg2| -> Vec<(f64, Vec2)> {
             match *s {
@@ -1251,10 +1265,53 @@ impl SurfaceSheet {
         };
         // From the end round the outline: back along the segments before the edge, or on along
         // those after it; the first crossing as walked.
-        let walk = |end: Vec2, back: bool| -> Option<f64> {
+        let walk = |end: Vec2, back: bool| -> Option<(f64, f64, f64)> {
             let at = |m: usize| segs.get(if back { (k + n - m) % n } else { (k + m) % n });
-            if matches!(at(1)?, Seg2::Line { .. }) {
-                return None;
+            let end_along = along(end);
+            if let Seg2::Line { a: x, b: y } = *at(1)? {
+                let far = if back { x } else { y };
+                let far_depth = depth(far);
+                if slant_of(x, y) == 0.0 || far_depth <= 1e-9 || far_depth >= start - 1e-9 {
+                    return None;
+                }
+                // Short slanted straight edge entering the panel and stopping before `start`:
+                // walk inward while the outline continues advancing into the panel.
+                let mut corner = end;
+                for m in 1..n {
+                    let Some(s) = at(m) else { break };
+                    match *s {
+                        Seg2::Line { a: p, b: q } => {
+                            let (head, tail) = if back { (q, p) } else { (p, q) };
+                            let len = head.dist(tail);
+                            if !(len > 0.0) || depth(tail) - depth(head) <= 0.1 * len {
+                                break;
+                            }
+                            let hit = meets(s).into_iter().min_by(|u, v| if back { v.0.total_cmp(&u.0) } else { u.0.total_cmp(&v.0) });
+                            if let Some((_, pt)) = hit {
+                                let k_hit = slant_of(p, q);
+                                let off = along(pt) - end_along;
+                                return Some((off + k_hit * sharp, off + k_hit * start, k_hit));
+                            }
+                            corner = tail;
+                        }
+                        Seg2::Arc { .. } => {
+                            let hit = meets(s).into_iter().min_by(|u, v| if back { v.0.total_cmp(&u.0) } else { u.0.total_cmp(&v.0) });
+                            if let Some((_, pt)) = hit {
+                                let off = along(pt) - end_along;
+                                return Some((off, off, 0.0));
+                            }
+                            let tail = if back { s.start() } else { s.end() };
+                            if depth(tail) > depth(corner) + 1e-9 {
+                                corner = tail;
+                            } else {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                let off = along(corner) - end_along;
+                return Some((off, off, 0.0));
             }
             for m in 1..n {
                 let s = at(m)?;
@@ -1263,7 +1320,8 @@ impl SurfaceSheet {
                 }
                 let hit = meets(s).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
                 if let Some((_, p)) = hit {
-                    return Some((p - end).dot(d));
+                    let off = along(p) - end_along;
+                    return Some((off, off, 0.0));
                 }
             }
             None
@@ -1651,7 +1709,8 @@ impl SurfaceSheet {
             // slanted edge, not square across from its ends); at a junction, square across from
             // the junction.
             let (p, q) = self.moved_ends(edge.panel, (a, b, d), by, start);
-            let (r0, r1) = self.round_ends(edge.panel, (a, b, d), start);
+            let (r0, r1) = self.round_ends(edge.panel, (a, b, d), start, sharp);
+            let run_slants = (r0.map_or(slants.0, |(_, _, k)| k), r1.map_or(slants.1, |(_, _, k)| k));
             let junction = (hi < WHOLE_EDGE.1, lo > WHOLE_EDGE.0);
             let own = FlangeEnds {
                 setback: (if junction.0 { 0.0 } else { ends.setback.0 }, if junction.1 { 0.0 } else { ends.setback.1 }),
@@ -1666,8 +1725,10 @@ impl SurfaceSheet {
             // on a hole's edge gives up the relief width at the hole's corner (`inset`).
             let cut = (junction.0 || set.0, junction.1 || set.1);
             let mut anchor = (if cut.0 { x0 + out * by } else { p + d * inset.0 }, if cut.1 { x1 + out * by } else { q - d * inset.1 });
-            let mut strip =
-                (if cut.0 { x0 } else { a + d * (r0.unwrap_or(0.0) + inset.0) }, if cut.1 { x1 } else { b + d * (r1.unwrap_or(0.0) - inset.1) });
+            let mut strip = (
+                if cut.0 { x0 } else { a + d * (r0.map_or(0.0, |(_, so, _)| so) + inset.0) },
+                if cut.1 { x1 } else { b + d * (r1.map_or(0.0, |(_, so, _)| so) - inset.1) },
+            );
             let mut square_end = junction;
             // An edge moved out to its sharp, at an end where a straight rip of the panel ends (a
             // mitred corner whose rip runs up the panel's side to this edge): the rip's lap takes
@@ -1799,7 +1860,7 @@ impl SurfaceSheet {
                     "the sheet must reach at least {start:.3} mm in from the edge for this bend to start on it: it reaches {deep:.3} mm"
                 ));
             }
-            plans.push(FlangeRun { angle, ends: own, toward, sharp, leg, by, junction: square_end, anchor, strip });
+            plans.push(FlangeRun { angle, ends: own, toward, sharp, leg, by, junction: square_end, anchor, strip, slants: run_slants });
         }
         if inset.0.max(inset.1) > 0.0 && plans.iter().any(|run| (run.anchor.1 - run.anchor.0).dot(d) <= 1e-9) {
             return err(format!(
@@ -1841,7 +1902,7 @@ impl SurfaceSheet {
             // plate's, `slant` along for each mm out (square where those edges are, and at a
             // junction, where the next stretch's flange stands beside it). The bend carries them
             // through its zone; the flat follows from that, whatever its rule.
-            let (k0, k1) = slants;
+            let (k0, k1) = run.slants;
             let square_at = |end: usize| {
                 let (j, s, e) = if end == 0 {
                     (run.junction.0, run.ends.setback.0, run.ends.extension.0)
@@ -4911,6 +4972,7 @@ struct FlangeRun {
     junction: (bool, bool),
     anchor: (Vec2, Vec2),
     strip: (Vec2, Vec2),
+    slants: (f64, f64),
 }
 
 /// How an edge flange's ends stand against its edge's ends: at the edge's start (met first walking
@@ -7947,5 +8009,117 @@ mod tests {
         assert!(!crate::sheet_surface::along(&make_region(5e-8, 0.0), line), "sub-1e-7 mm contact must stay rejected");
         assert!(crate::sheet_surface::along(&make_region(1.0, 1.5e-5), line), "endpoint nudged 1.5e-5 mm off line must match");
         assert!(!crate::sheet_surface::along(&make_region(1.0, 5e-5), line), "edge 5e-5 mm off line must not match");
+    }
+
+    /// #40695: an edge flange on a side ending at a small corner chamfer stays inside the sheet's
+    /// end instead of extrapolating the chamfer past its far corner.
+    #[test]
+    fn flange_beside_small_chamfered_corner_stays_inside_sheet() {
+        let v = Vec2::new;
+        let run = |thickness: f64, chamfer: f64, position: &str| {
+            let rule = crate::ConvertRule {
+                thickness,
+                k_factor: 0.44,
+                bend_radius: thickness,
+                gap: 0.5,
+                corner_relief: crate::sheet::ReliefShape::Round,
+                corner_relief_size: thickness,
+                relief_width: thickness,
+                relief_depth: thickness * 0.5,
+                bend_relief: crate::sheet::BendReliefShape::Rectangular,
+            };
+            let outer = Loop2::polygon(&[v(0.0, 0.0), v(100.0, 0.0), v(100.0, 60.0 - chamfer), v(100.0 - chamfer, 60.0), v(0.0, 60.0)]).ccw();
+            let (mut s, _) = crate::SurfaceSheet::base("S", "B", &rule, cad_values::Plane::XY, Region2 { outer, holes: vec![] }, &[], 1).unwrap();
+            s.add_flange(Vec3::new(40.0, 60.0, thickness), 15.0, std::f64::consts::FRAC_PI_2, thickness, position, HeightFrom::Outer, false).unwrap();
+            let body = s.build().unwrap();
+            let mass = solidcraft_kernel::measure_mass(&body).unwrap();
+            s.unfolded = true;
+            let flat_body = s.build().unwrap();
+            let flat_max_x = solidcraft_kernel::measure_mass(&flat_body).unwrap().bbox.max.x;
+            (body, mass, flat_max_x)
+        };
+
+        // Issue #40695 table: thickness × chamfer combinations must all stay within x <= 100.
+        for (t, chamfers) in [(1.0, &[0.5, 1.0][..]), (2.5, &[0.5, 1.0, 2.0, 4.0, 8.0, 15.0][..]), (4.0, &[0.5, 1.0, 2.0, 4.0][..])] {
+            for &c in chamfers {
+                let (body, mass, flat_max_x) = run(t, c, "inside");
+                assert_eq!(body.shell_count(), 1, "t={t} c={c}: must stay one closed shell");
+                assert!(body.validity().is_empty(), "t={t} c={c}: invalid {:?}", body.validity());
+                assert!(mass.bbox.max.x <= 100.0 + 1e-6, "t={t} c={c}: sticks out to x = {} (vol = {})", mass.bbox.max.x, mass.volume);
+                assert!(mass.bbox.min.x >= -1e-6, "t={t} c={c}: min x = {}", mass.bbox.min.x);
+                assert!(flat_max_x <= 100.0 + 1e-6, "t={t} c={c}: flat pattern sticks out to x = {flat_max_x}");
+            }
+        }
+
+        // Hand-derived exact volume for t = 2.5, R = 2.5, 100 x 60 sheet, 15 mm inside flange when
+        // the corner chamfer (1 mm) lies wholly within the 5 mm bend setback:
+        // flat base (100 * 55 * 2.5) + flat leg (100 * 10 * 2.5) + quarter-annulus
+        // (100 * pi/4 * (5^2 - 2.5^2)) = 16250 + 468.75 * pi.
+        let (_, mass, _) = run(2.5, 1.0, "inside");
+        let expected_vol = 100.0 * 55.0 * 2.5 + 100.0 * 10.0 * 2.5 + 100.0 * std::f64::consts::FRAC_PI_4 * (25.0 - 6.25);
+        assert!((mass.volume - expected_vol).abs() < 1e-3, "t=2.5 c=1 volume {} vs hand-derived {expected_vol}", mass.volume);
+
+        // Middle bend position (by == 0, start = 2.5 > chamfer = 1.0) must also stay inside x <= 100.
+        let (body, mass, flat_max_x) = run(2.5, 1.0, "middle");
+        assert_eq!(body.shell_count(), 1);
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        assert!(mass.bbox.max.x <= 100.0 + 1e-6, "middle: sticks out to x = {}", mass.bbox.max.x);
+        assert!(flat_max_x <= 100.0 + 1e-6, "middle: flat pattern sticks out to x = {flat_max_x}");
+
+        // Both corners chamfered by 1 mm (t = 2.5): stays within [0, 100] with exact volume.
+        let rule25 = crate::ConvertRule {
+            thickness: 2.5,
+            k_factor: 0.44,
+            bend_radius: 2.5,
+            gap: 0.5,
+            corner_relief: crate::sheet::ReliefShape::Round,
+            corner_relief_size: 2.5,
+            relief_width: 2.5,
+            relief_depth: 1.25,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let both = Loop2::polygon(&[v(0.0, 0.0), v(100.0, 0.0), v(100.0, 59.0), v(99.0, 60.0), v(1.0, 60.0), v(0.0, 59.0)]).ccw();
+        let (mut s_both, _) =
+            crate::SurfaceSheet::base("S", "B", &rule25, cad_values::Plane::XY, Region2 { outer: both, holes: vec![] }, &[], 1).unwrap();
+        s_both.add_flange(Vec3::new(50.0, 60.0, 2.5), 15.0, std::f64::consts::FRAC_PI_2, 2.5, "inside", HeightFrom::Outer, false).unwrap();
+        let b_both = s_both.build().unwrap();
+        let m_both = solidcraft_kernel::measure_mass(&b_both).unwrap();
+        assert_eq!(b_both.shell_count(), 1);
+        assert!(b_both.validity().is_empty(), "{:?}", b_both.validity());
+        assert!(m_both.bbox.min.x >= -1e-6 && m_both.bbox.max.x <= 100.0 + 1e-6, "both ends: {:?}", m_both.bbox);
+        assert!((m_both.volume - expected_vol).abs() < 1e-3, "both ends volume {} vs {expected_vol}", m_both.volume);
+
+        // Large chamfer (c = 8 > start = 5): keeps the 45 deg slant on the flange and base
+        // rather than filling it out to a square corner.
+        let (_, m_large, _) = run(2.5, 8.0, "inside");
+        assert!(m_large.volume < expected_vol - 100.0, "c=8 should stay slanted, got volume {}", m_large.volume);
+
+        // Chamfered tab sticking 2 mm out of a 100 x 58 plate (tab x in [20, 40], 1 mm chamfer at
+        // (40, 60)): the inward walk must stop at the horizontal plate step (x = 40), not jump to
+        // x = 100.
+        let tab = Loop2::polygon(&[
+            v(0.0, 0.0),
+            v(100.0, 0.0),
+            v(100.0, 58.0),
+            v(40.0, 58.0),
+            v(40.0, 59.0),
+            v(39.0, 60.0),
+            v(20.0, 60.0),
+            v(20.0, 58.0),
+            v(0.0, 58.0),
+        ])
+        .ccw();
+        let (mut s_tab, _) =
+            crate::SurfaceSheet::base("S", "B", &rule25, cad_values::Plane::XY, Region2 { outer: tab, holes: vec![] }, &[], 1).unwrap();
+        s_tab.add_flange(Vec3::new(30.0, 60.0, 2.5), 15.0, std::f64::consts::FRAC_PI_2, 2.5, "inside", HeightFrom::Outer, false).unwrap();
+        let b_tab = s_tab.build().unwrap();
+        let m_tab = solidcraft_kernel::measure_mass(&b_tab).unwrap();
+        assert_eq!(b_tab.shell_count(), 1);
+        assert!(b_tab.validity().is_empty(), "{:?}", b_tab.validity());
+        assert!(m_tab.bbox.max.x <= 100.0 + 1e-6, "tab plate max x {}", m_tab.bbox.max.x);
+        // The flange's own bend should stay 20 mm wide (x in [20, 40]), not jump to x = 100.
+        let bends = s_tab.bend_infos();
+        assert_eq!(bends.len(), 1);
+        assert!((bends[0].length - 20.0).abs() < 1e-3, "tab bend length {} should stay 20 mm", bends[0].length);
     }
 }

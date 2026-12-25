@@ -1007,10 +1007,15 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
                 out
             })
             .collect();
-        // Where a line meets the tangent line, near the end.
+        // Where a line meets the tangent line, near the end: only when the segment itself reaches
+        // the tangent line, so a short slanted edge (such as a small corner chamfer, #40695) is
+        // never extrapolated past its far endpoint.
         let meets = |(p, q): ((f64, f64), (f64, f64))| -> Option<f64> {
             let (ds, dy) = (q.0 - p.0, q.1 - p.1);
             if dy.abs() <= 1e-9 * (ds.abs() + dy.abs()) {
+                return None;
+            }
+            if p.1.min(q.1) > tangent + tol || p.1.max(q.1) < tangent - tol {
                 return None;
             }
             let s = p.0 + ds * (tangent - p.1) / dy;
