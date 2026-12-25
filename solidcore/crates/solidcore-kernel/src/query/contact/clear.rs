@@ -10,7 +10,9 @@
 //! the bodies compared. A pair of pieces, one of each body, whose hulls are proved farther apart
 //! than the margin is done with; the larger piece of any other pair is cut in four, and a quarter
 //! proved off its face ([`super::piece_on_face`]) is dropped. When no pair is left, the two
-//! boundaries lie farther apart than the margin. The solids then share nothing unless one lies
+//! boundaries lie farther apart than the margin. A face starts as one box round all its pieces,
+//! halved until each holds one: a spline face can have thousands of pieces, too many to pair each
+//! with each. The solids then share nothing unless one lies
 //! inside the other, which a point of each shell classified in the other body tells
 //! ([`super::point_in`]). A body with a cavity is proved clear of nothing: another could lie in the
 //! cavity, where no region of its own is outside.
@@ -24,7 +26,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a stack.
 
-use super::{pair_lower, piece_on_face, point_in, Prepared};
+use super::{boxes_apart, pair_lower, piece_on_face, point_in, Prepared};
 use crate::geom::tol::zone_tol3d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -38,45 +40,112 @@ const OP: &str = "query::contact::clear::proved_clear";
 /// patch wide, so bodies much nearer each other than that are left to the boolean.
 const DEEPEST: usize = 6;
 
-/// A piece of a face and, once it is cut, its quarters that may lie on the face.
+/// A piece of a face, or several of them held by one box.
 struct Node {
-    piece: Piece,
+    /// `None` for several.
+    piece: Option<Piece>,
+    bounds: Bounds,
     /// The largest side of its box.
     size: f64,
-    /// Its quarters' places in the face's list, `None` until it is cut.
-    quarters: Option<Vec<usize>>,
+    /// Its parts' places in the face's list (a piece's quarters that may lie on the face, or the
+    /// halves of several pieces), `None` until a piece is cut.
+    parts: Option<Vec<usize>>,
 }
+
+/// The least and the greatest corner of a box.
+type Bounds = ([f64; 3], [f64; 3]);
 
 /// A solid made ready to be compared with others: a copy of it, its faces' pieces as far as they
 /// have been cut, and how far its tolerances reach past its faces' surfaces.
 pub(crate) struct Clearance {
     brep: Brep,
     prepared: Prepared,
-    /// For each prepared face its pieces, and how many of them are its patches'.
-    faces: Vec<(Vec<Node>, usize)>,
+    /// For each prepared face its pieces and the boxes that hold several, and the place of the box
+    /// of the whole face, `None` for a face without a piece.
+    faces: Vec<(Vec<Node>, Option<usize>)>,
     reach: f64,
     /// Whether it is one piece (one solid region).
     single: bool,
 }
 
-/// The largest side of `piece`'s box.
-fn size_of(piece: &Piece) -> Result<f64> {
-    let (lo, hi) = piece.widened_box()?;
-    Ok(lo
-        .iter()
-        .zip(&hi)
-        .map(|(l, h)| h - l)
-        .fold(0.0_f64, f64::max))
+/// The sides of a box.
+fn sides((lo, hi): &Bounds) -> [f64; 3] {
+    let ([x0, y0, z0], [x1, y1, z1]) = (lo, hi);
+    [x1 - x0, y1 - y0, z1 - z0]
 }
 
 impl Node {
     fn of(piece: Piece) -> Result<Self> {
-        Ok(Self {
-            size: size_of(&piece)?,
-            piece,
-            quarters: None,
-        })
+        let bounds = piece.widened_box()?;
+        Ok(Self::new(Some(piece), bounds, None))
     }
+
+    fn new(piece: Option<Piece>, bounds: Bounds, parts: Option<Vec<usize>>) -> Self {
+        Self {
+            piece,
+            bounds,
+            size: sides(&bounds).into_iter().fold(0.0_f64, f64::max),
+            parts,
+        }
+    }
+
+    /// Whether it is cut no further: a piece cut [`DEEPEST`] times.
+    fn deepest(&self) -> bool {
+        self.piece.as_ref().is_some_and(|p| p.depth >= DEEPEST)
+    }
+}
+
+/// Adds to `nodes`, a face's pieces, the boxes that hold several of them, each halved across its
+/// longest side: the place of the box of all of them, `None` without a piece.
+fn grouped(nodes: &mut Vec<Node>) -> Option<usize> {
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    let mut root = None;
+    let mut open = vec![(0, order.len(), None::<usize>)];
+    while let Some((from, to, holder)) = open.pop() {
+        let part = order.get_mut(from..to)?;
+        let at = match part {
+            [] => return None,
+            [only] => *only,
+            _ => {
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for (l, h) in part.iter().filter_map(|i| nodes.get(*i)).map(|n| n.bounds) {
+                    for (to, from) in lo.iter_mut().zip(l) {
+                        *to = to.min(from);
+                    }
+                    for (to, from) in hi.iter_mut().zip(h) {
+                        *to = to.max(from);
+                    }
+                }
+                let [x, y, z] = sides(&(lo, hi));
+                let axis = if x >= y && x >= z {
+                    0
+                } else if y >= z {
+                    1
+                } else {
+                    2
+                };
+                // (twice the middle of a piece's box along the longest side)
+                let middle = |i: &usize| {
+                    nodes.get(*i).map_or(0.0, |n| {
+                        n.bounds.0.get(axis).copied().unwrap_or(0.0)
+                            + n.bounds.1.get(axis).copied().unwrap_or(0.0)
+                    })
+                };
+                part.sort_by(|a, b| middle(a).total_cmp(&middle(b)));
+                let half = from + (to - from) / 2;
+                let at = nodes.len();
+                nodes.push(Node::new(None, (lo, hi), Some(Vec::new())));
+                open.push((from, half, Some(at)));
+                open.push((half, to, Some(at)));
+                at
+            }
+        };
+        match holder.and_then(|h| nodes.get_mut(h)) {
+            Some(node) => node.parts.get_or_insert_with(Vec::new).push(at),
+            None => root = Some(at),
+        }
+    }
+    root
 }
 
 impl Clearance {
@@ -118,9 +187,9 @@ impl Clearance {
         let mut faces = Vec::new();
         for face in &prepared.faces {
             let nodes = face.pieces.iter().cloned().map(Node::of);
-            let nodes = nodes.collect::<Result<Vec<_>>>()?;
-            let patches = nodes.len();
-            faces.push((nodes, patches));
+            let mut nodes = nodes.collect::<Result<Vec<_>>>()?;
+            let whole = grouped(&mut nodes);
+            faces.push((nodes, whole));
         }
         Ok(Some(Self {
             brep,
@@ -131,8 +200,9 @@ impl Clearance {
         }))
     }
 
-    /// The quarters of piece `at` of face `face` that may lie on the face, made on first use.
-    fn quarters(&mut self, k: &Kernel, face: usize, at: usize) -> Result<Vec<usize>> {
+    /// The parts of `at` of face `face`: a piece's quarters that may lie on the face, made on first
+    /// use, or the halves of several pieces.
+    fn parts(&mut self, k: &Kernel, face: usize, at: usize) -> Result<Vec<usize>> {
         let (Some((nodes, _)), Some(of)) =
             (self.faces.get_mut(face), self.prepared.faces.get(face))
         else {
@@ -141,11 +211,14 @@ impl Clearance {
         let Some(node) = nodes.get(at) else {
             return Ok(Vec::new());
         };
-        if let Some(made) = &node.quarters {
+        if let Some(made) = &node.parts {
             return Ok(made.clone());
         }
+        let Some(piece) = &node.piece else {
+            return Ok(Vec::new());
+        };
         let mut made = Vec::new();
-        for piece in node.piece.quarters()? {
+        for piece in piece.quarters()? {
             if piece_on_face(k, &mut self.brep, of, &piece)? == Some(false) {
                 continue;
             }
@@ -153,7 +226,7 @@ impl Clearance {
             nodes.push(Node::of(piece)?);
         }
         if let Some(node) = nodes.get_mut(at) {
-            node.quarters = Some(made.clone());
+            node.parts = Some(made.clone());
         }
         Ok(made)
     }
@@ -179,17 +252,15 @@ pub(crate) fn proved_clear(
 ) -> Result<bool> {
     let margin = margin + a.reach + b.reach;
     let mut open: Vec<([usize; 2], [usize; 2])> = Vec::new();
-    for (fa, (_, pa)) in a.faces.iter().enumerate() {
-        for (fb, (_, pb)) in b.faces.iter().enumerate() {
-            for x in 0..*pa {
-                for y in 0..*pb {
-                    // (no more of them than there is work left)
-                    if open.len() >= *work {
-                        *work = 0;
-                        return Ok(false);
-                    }
-                    open.push(([fa, x], [fb, y]));
+    for (fa, (_, whole_a)) in a.faces.iter().enumerate() {
+        for (fb, (_, whole_b)) in b.faces.iter().enumerate() {
+            if let (Some(x), Some(y)) = (whole_a, whole_b) {
+                // (no more of them than there is work left)
+                if open.len() >= *work {
+                    *work = 0;
+                    return Ok(false);
                 }
+                open.push(([fa, *x], [fb, *y]));
             }
         }
     }
@@ -208,20 +279,24 @@ pub(crate) fn proved_clear(
             return Ok(false);
         };
         let slack = face_a.slack + face_b.slack;
-        if pair_lower(&p.piece, &q.piece, None, face_a, face_b)? - slack > margin {
+        let apart = match (&p.piece, &q.piece) {
+            (Some(p), Some(q)) => pair_lower(p, q, None, face_a, face_b)?,
+            _ => boxes_apart(p.bounds, q.bounds),
+        };
+        if apart - slack > margin {
             continue;
         }
         // the larger is cut, or the other where that is cut as finely as it may be
-        let (deep_a, deep_b) = (p.piece.depth >= DEEPEST, q.piece.depth >= DEEPEST);
+        let (deep_a, deep_b) = (p.deepest(), q.deepest());
         if deep_a && deep_b {
             return Ok(false);
         }
         if deep_b || (!deep_a && p.size >= q.size) {
-            for x in a.quarters(k, fa, x)? {
+            for x in a.parts(k, fa, x)? {
                 open.push(([fa, x], [fb, y]));
             }
         } else {
-            for y in b.quarters(k, fb, y)? {
+            for y in b.parts(k, fb, y)? {
                 open.push(([fa, x], [fb, y]));
             }
         }
