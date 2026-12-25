@@ -2759,7 +2759,9 @@ jobs:
           EXTRAS: ${{ needs.solidcore-tests-extras.result }}
         run: |
           echo "build=$BUILD shards=$SHARDS extras=$EXTRAS"
-          test "$BUILD" = success && test "$SHARDS" = success
+          # One check a line: a failed `a && b` that is not the last line does not stop the step.
+          test "$BUILD" = success
+          test "$SHARDS" = success
           # A pull request leaves the doctests and the solids report to its batch.
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then test "$EXTRAS" = skipped; else test "$EXTRAS" = success; fi
       # Every SolidCore job passed on a fixed commit (a merge group, a batch, main): keep the result

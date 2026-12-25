@@ -1925,7 +1925,8 @@ fn turn_mirrored_lines(n: usize) -> std::time::Duration {
             *value = 60f64.to_radians();
         }
     }
-    let t = std::time::Instant::now();
+    // CPU time: other tests running beside this one stretch wall-clock time, not this.
+    let t = solidcraft_testkit::CpuClock::start();
     let rep = solve_after_value_edit(&mut sk, &old);
     let took = t.elapsed();
     assert!(rep.ok(), "{rep:?}");
