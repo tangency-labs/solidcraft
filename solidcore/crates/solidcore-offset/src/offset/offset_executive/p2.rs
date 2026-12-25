@@ -4821,6 +4821,26 @@ impl OffsetExecutive {
                 return Ok(());
             }
         }
+        // Not upstream (solidcraft#37404): nor does a short wall of a body that grows past it
+        if extended
+            && !self.inset()
+            && self.extend_convex_edges()
+            && self.local_faces.is_empty()
+            && self.operation() == OffsetOperation::SolidOffset
+            && self.merge_results()
+        {
+            if let Some(rails) = super::eliminated_strip::rails_outward(
+                kernel,
+                original,
+                id,
+                self.offset_distance(),
+                self.tangency_tol_degrees(),
+            )? {
+                self.collapsed_faces.push(id);
+                self.eliminated_strips.insert(id, rails);
+                return Ok(());
+            }
+        }
         let (mut surface, ssi) = if self.local_faces.is_empty() {
             let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
                 self.offset_distance(),

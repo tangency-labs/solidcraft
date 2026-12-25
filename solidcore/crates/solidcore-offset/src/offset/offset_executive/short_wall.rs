@@ -31,6 +31,10 @@
 //! before it is. So a wall found to close is asked again beside its neighbours that close too,
 //! taking out the first one each time ([`outlives`]), and stays where it is left at `d`.
 //!
+//! **A body that grows** (solidcraft#37404), such as a closed cavity taken as a solid of its own
+//! (`by_shell`): with the void and the material changed over it is a cavity in a block, and its
+//! walls close as that one's do ([`Section::flipped`]).
+//!
 //! **A hole that comes back out** (solidcraft#37123). With some of P' left, the hole's wall,
 //! moved in, can still cross the line or circle of the side beyond P's reentrant corner twice
 //! past that corner: a second piece of the hole's wall belongs to the outline there. Where the hole
@@ -128,6 +132,17 @@ impl Section {
                 out * out2 > 0.0 && (r - r2).abs() <= tol && dot(apart, apart).sqrt() <= tol
             }
             _ => false,
+        }
+    }
+
+    /// The same line or circle with the void and the material changed over.
+    fn flipped(self) -> Self {
+        match self {
+            Self::Line { n, c } => Self::Line {
+                n: n.map(|v| -v),
+                c: -c,
+            },
+            Self::Circle { at, r, out } => Self::Circle { at, r, out: -out },
         }
     }
 
@@ -777,6 +792,16 @@ impl Wall {
             middle,
             along,
         })
+    }
+
+    /// The same wall with the void and the material changed over ([`Section::flipped`]).
+    fn flipped(self) -> Self {
+        Self {
+            p: self.p.flipped(),
+            beside: self.beside.map(Section::flipped),
+            reentrant: 1 - self.reentrant,
+            ..self
+        }
     }
 
     /// How far the second corner stands past the first along the wall inset by `d`, negative
@@ -1665,7 +1690,8 @@ fn beside(
 }
 
 /// Whether the inset by `d` of wall `p` is empty between the neighbours beyond its opposite
-/// edge uses `ua` and `ub` (the module notes), `parallel` the sine of the tangency tolerance.
+/// edge uses `ua` and `ub` (the module notes), `parallel` the sine of the tangency tolerance;
+/// with `d` below zero, whether its place in the body grown by `-d` is.
 ///
 /// # Errors
 ///
@@ -1690,12 +1716,25 @@ pub(super) fn closes(
         return Ok(false);
     };
     let tol = b.tolerance();
+    let outward = d < 0.0;
+    let (wall, d) = if outward {
+        (wall.flipped(), -d)
+    } else {
+        (wall, d)
+    };
     if !wall.closes(d, tol, parallel) {
         return Ok(false);
     }
     let [n1, n2] = wall.beside;
     let [_, _, v] = axes;
-    let of = |f| section(k, b, f, axes, origin, slack);
+    let of = |f| -> Result<Option<Section>> {
+        let read = section(k, b, f, axes, origin, slack)?;
+        Ok(if outward {
+            read.map(Section::flipped)
+        } else {
+            read
+        })
+    };
     let flat = |q: Point3| [(q - origin).dot(axes[0]), (q - origin).dot(axes[1])];
     // the walls beside it that close too, and may do so first
     let Some((far, _, _)) = ruling(b, e2)? else {
@@ -2183,6 +2222,30 @@ mod tests {
         row[2].asked = true;
         assert_eq!(outlives(&row, 0.9, 1e-6, 1e-3), Some(false));
         assert_eq!(outlives(&row, 0.3, 1e-6, 1e-3), Some(true));
+    }
+
+    /// A wall of a body that grows closes where the same wall of a cavity in a block does: a side
+    /// of length 1 with a right angle of the void at one end and a turn of 135 degrees back at the
+    /// other is `1 + d - tan(67.5) d` long, and gone at `1 / (tan 67.5 - 1) = 0.7071`.
+    #[test]
+    fn a_wall_of_a_body_that_grows_closes_as_that_of_a_cavity() {
+        let r = 0.5_f64.sqrt();
+        let line = |n: P2, x: P2| Section::Line { n, c: dot(n, x) };
+        let q = [[0.0, 0.0], [1.0, 0.0]];
+        // the void above y = 0, right of x = 0, and above the line back up from (1, 0)
+        let side = line([0.0, 1.0], q[0]);
+        let beside = [line([1.0, 0.0], q[0]), line([-r, -r], q[1])];
+        let cavity = Wall::new(side, beside, q, 1e-3).unwrap();
+        let body = Wall::new(side.flipped(), beside.map(Section::flipped), q, 1e-3).unwrap();
+        let grown = body.flipped();
+        assert_eq!((cavity.reentrant, body.reentrant), (0, 1));
+        assert_eq!(grown.reentrant, 0);
+        for wall in [cavity, grown] {
+            let (at, _) = wall.event(2.0, 1e-6).unwrap();
+            assert!((at - r).abs() < 1e-9, "{at}");
+            assert!(wall.closes(1.0, 1e-6, 1e-3) && !wall.closes(0.5, 1e-6, 1e-3));
+        }
+        assert!(!body.closes(1.0, 1e-6, 1e-3), "the body inset");
     }
 
     /// The short piece of a second hole's wall between a pocket's side and the first hole.

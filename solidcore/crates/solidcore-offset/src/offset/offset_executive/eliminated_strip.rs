@@ -109,7 +109,7 @@ use super::consumed::{plane, Plane};
 use super::p1::OffsetExecutive;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::offset::{LoopCrossing, OffsetFailure};
-use crate::error::{Failure, Result, SM_FALSE, SM_TRUE};
+use crate::error::{Failure, Result};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
@@ -126,7 +126,7 @@ use crate::topology::brep::local_operation::{band_axis, Meridian};
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::{p2 as face2, p4 as face4};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, FaceuseId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 use solidcore_kernel::eval::ray_tensor::{curve_value, Interval};
 
 const OP: &str = "offset::eliminated_strip";
@@ -650,27 +650,6 @@ fn retains_end_run(
     Ok(false)
 }
 
-/// Whether face use `fu` of face `p` lies on empty space: on the body's outside, or in a cavity
-/// closed all round with material on the face's other side (a slot that ends inside a block:
-/// solidcraft#37404). A region the kernel is unsure of is neither empty nor material.
-///
-/// # Errors
-///
-/// Those of the topology queries.
-fn beside_empty_space(b: &Brep, p: FaceId, fu: FaceuseId) -> Result<bool> {
-    let Some(region) = eu::faceuse_region(b, fu)? else {
-        return Ok(false);
-    };
-    if b.infinite_region() == Some(region) {
-        return Ok(true);
-    }
-    let [Some(up), Some(down)] = face2::face_side_regions(b, p)? else {
-        return Ok(false);
-    };
-    let behind = if up == region { down } else { up };
-    Ok(b.region(region)?.is_void() == SM_TRUE && b.region(behind)?.is_void() == SM_FALSE)
-}
-
 /// The two rails of original face `p`, a plane strip or a sector of a band of revolution,
 /// where its inset by `d` is empty between them (the module notes), `tan_tol_deg` the
 /// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
@@ -688,11 +667,15 @@ pub(super) fn rails(
     unmoved: &[FaceId],
     merge_results: bool,
 ) -> Result<Option<Eliminated>> {
-    // `plane` gives the face's normal out of the material
+    // the face is on the body's outside: `plane` gives its normal out of the material
     let Some(fu) = face2::outer_faceuse(b, p)? else {
         return Ok(None);
     };
-    if !beside_empty_space(b, p, fu)? {
+    let outside = match (b.faceuse(fu)?.shell, b.infinite_region()) {
+        (Some(shell), Some(infinite)) => b.shell(shell)?.region == Some(infinite),
+        _ => false,
+    };
+    if !outside {
         return Ok(None);
     }
     let loopuses = b.faceuse(fu)?.loopuses.clone();
@@ -762,6 +745,56 @@ pub(super) fn rails(
             && !eu2::is_tangent_sector(k, b, ub, tan_tol_deg, false, true)?
         {
             return Ok(Some(Eliminated::Mated([e1, e2])));
+        }
+    }
+    Ok(None)
+}
+
+/// The two rails of original face `p` where it has no place in the body grown by `d`: a short
+/// wall between a corner of the void and one of the material ([`super::short_wall`]), such as
+/// between two slots that meet inside a block, whose cavity grows into the wall round it
+/// (solidcraft#37404). `None` for any other face.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations.
+pub(super) fn rails_outward(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    d: f64,
+    tan_tol_deg: f64,
+) -> Result<Option<[EdgeId; 2]>> {
+    if k.short_walls.left_alone() {
+        return Ok(None);
+    }
+    let Some(fu) = face2::outer_faceuse(b, p)? else {
+        return Ok(None);
+    };
+    let outside = match (b.faceuse(fu)?.shell, b.infinite_region()) {
+        (Some(shell), Some(infinite)) => b.shell(shell)?.region == Some(infinite),
+        _ => false,
+    };
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(None);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let ([u0, u1, u2, u3], true) = (uses.as_slice(), outside) else {
+        return Ok(None);
+    };
+    for &u in &uses {
+        if neighbour(b, p, u)?.is_none() {
+            return Ok(None);
+        }
+    }
+    let parallel = det::sin(tan_tol_deg.to_radians());
+    for (ua, ub) in [(*u0, *u2), (*u1, *u3)] {
+        let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
+            continue;
+        };
+        if e1 != e2 && f1 != f2 && super::short_wall::closes(k, b, p, [ua, ub], -d, parallel)? {
+            k.short_walls.note();
+            return Ok(Some([e1, e2]));
         }
     }
     Ok(None)
