@@ -2863,6 +2863,7 @@ fn component_rows_inner(
         // one history, so the folder can't sit between them.
         acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
         if !searching {
+            crate::dialogs_assembly::browser_routes(app, rows, d);
             let prev = set_tab_color(rows, None);
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
@@ -3379,7 +3380,9 @@ fn occurrence_rows_inner(
             let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
         }
     }
-    let takes_components = app.dialog.as_ref().is_some_and(|d| d.takes_components());
+    let takes_components = app.dialog.as_ref().is_some_and(|d| {
+        d.takes_components() || crate::dialogs_align::frames::picking(d) && matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. })
+    });
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
     if r.radio {
         let _ = app.run("component.activate", params);
@@ -3809,6 +3812,10 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
         );
         if r.eye {
             let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
+        } else if r.clicked
+            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_align::frames::picking(d))
+        {
+            d.pick(&app.session, sel);
         } else if r.clicked || (r.secondary.is_some() && !selected) {
             if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
                 app.tree.picked_canvases.clear();

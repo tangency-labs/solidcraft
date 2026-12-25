@@ -1128,6 +1128,7 @@ fn body_pattern_measure_isolates_edits_nesting_placements_saved_and_nonrigid_cop
             copy_frames: Vec::new(),
             carry: Vec::new(),
             leave: Vec::new(),
+            follows_bodies: None,
             body_features: Vec::new(),
         };
         doc.add_feature(move_copy, None).unwrap();
@@ -9868,6 +9869,7 @@ fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
         distance: 2.0,
         tolerance: None,
         flip: false,
+        side: None,
     };
 
     let offset_sketch = |pinned: bool, name: &str, doc: &mut Document| {
@@ -10614,6 +10616,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             copy_frames: vec![frame, frame],
             carry: Vec::new(),
             leave: Vec::new(),
+            follows_bodies: None,
         },
         None,
     )
@@ -12326,6 +12329,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 copy_frames: Vec::new(),
                 carry: Vec::new(),
                 leave: Vec::new(),
+                follows_bodies: None,
             },
             Some("ArmCopy"),
         )
@@ -13249,6 +13253,7 @@ fn planar_surface_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
                 spline_as_samples: false,
                 stays_surface: true,
                 whole_curves: false,
+                edge_path_stays: false,
             },
             None,
         )
@@ -15231,6 +15236,52 @@ fn shared_evaluation_reuses_local_pipes_coils_and_construction_planes() {
         let before = ModelState::default();
         let components: std::collections::HashMap<u64, u64> = doc.features.iter().map(|g| (g.id, g.component)).collect();
         assert!(!super::placement_reuse::placement_local_feature(&doc, &feature, &before, &before, &components), "{axis:?}");
+    }
+}
+
+/// #35212: a pipe along the edges of a body of its own part keeps the name of each edge
+/// (`edge_names`). The names are looked up on that body alone, which turns with the part, so they
+/// tie the pipe to nothing in another part: turning another part still evaluates nothing.
+#[test]
+fn shared_evaluation_reuses_a_pipe_along_the_named_edges_of_its_own_part() {
+    let (mut doc, fixed, _) = grounded_and_turned_parts("pipe along named edges");
+    let block = add_named(
+        &mut doc,
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(0.0, 0.0, 0.0)),
+            length: "40".into(),
+            width: "20".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+    );
+    doc.feature_mut(block).unwrap().component = fixed;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let body = model.state().bodies.iter().find(|b| b.component == fixed).map(|b| b.name.clone()).unwrap();
+    let kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "pipe", "path_sketch": 0, "path": [], "path_body": body, "path_edges": [[20.0, 0.0, 0.0]], "diameter": "4"
+    }))
+    .unwrap();
+    let names = crate::edge_path_names(&doc, &model.state(), fixed, &kind);
+    assert_eq!(names.len(), 1, "{names:?}");
+    let pipe = doc.add_feature(kind, None).unwrap();
+    let feature = doc.feature_mut(pipe).unwrap();
+    feature.component = fixed;
+    feature.edge_names = names;
+
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let proven = model.state();
+    for deg in [30.0_f64, 90.0, -45.0] {
+        assert!(!turn_joint(&mut doc, &mut model, deg), "turning to {deg} deg must hit placement-only reuse");
+        assert_eq!(model.last_recomputed, 0);
+        assert!(Arc::ptr_eq(&proven, &model.state()));
+        assert_world_bit_exact(&doc, &model, &format!("pipe along named edges at {deg} deg"));
     }
 }
 
@@ -17761,6 +17812,7 @@ fn moving_one_body_does_not_read_every_earlier_state() {
                     copy_frames: Vec::new(),
                     carry: Vec::new(),
                     leave: Vec::new(),
+                    follows_bodies: None,
                 },
                 None,
             )
@@ -17802,6 +17854,7 @@ fn counted_states_are_states_the_cache_already_holds_weakly() {
         copy_frames: Vec::new(),
         carry: Vec::new(),
         leave: Vec::new(),
+        follows_bodies: None,
     };
     let all_noted = |model: &Model, when: &str| {
         let (live, missing) = model.held_states_not_noted();

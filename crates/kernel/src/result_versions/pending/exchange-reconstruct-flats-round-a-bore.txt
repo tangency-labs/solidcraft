@@ -1,0 +1,1 @@
+exchange: Convert Mesh's Reconstruct keeps the flats of a nut or a square plate that are round the axis of a bore or shaft, where it made one cylinder round their corners (#39246)
