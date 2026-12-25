@@ -52,7 +52,7 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
-use crate::surface::procedural_blend::chamfer::{ChamferDefinition, StationSize};
+use crate::surface::procedural_blend::chamfer::ChamferDefinition;
 use crate::surface::procedural_blend::{
     count_area_root, BlendCounts, BlendDefinitionInput, ProceduralBlend,
 };
@@ -1913,12 +1913,12 @@ impl GnSectionFsg {
                 None => 0.0,
             };
             let rl: [&BSplineCurve; 2] = [&*rail1, &*rail2];
-            // a held distance and angle: the centre may lie on or behind the distance's face
-            // (`HeldAngle`), so a face's side is the other foot's, and its offset may be 0
-            let on_angle = matches!(
-                chamfer.and_then(ChamferDefinition::station_size),
-                Some(StationSize::Angle(_))
-            );
+            // a held distance and angle, or two held setbacks that differ: the centre may lie on
+            // or behind a face (`StationSize::scale`), so a face's side is the other foot's, and
+            // its offset may be 0
+            let signed = chamfer
+                .and_then(ChamferDefinition::station_size)
+                .is_some_and(|size| !size.one_offset());
             let across = [
                 rail2.evaluate_point(s_first)?,
                 rail1.evaluate_point(s_first)?,
@@ -1935,7 +1935,7 @@ impl GnSectionFsg {
                 let rho = rail.evaluate_point(s_first)?;
                 let w = uv.evaluate_point(s_first)?;
                 let nrm = unit_normal(k, face, Point2::new(w.x, w.y))?;
-                if on_angle {
+                if signed {
                     *rf = radius.abs();
                     *sf = if (across - rho).dot(nrm) >= 0.0 {
                         1.0

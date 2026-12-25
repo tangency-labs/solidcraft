@@ -757,8 +757,9 @@ pub struct FilletSolver {
     pub station_weights: [f64; 2],
     /// Not upstream: how the first rail's offset point moves with each unknown of the last
     /// Jacobian loaded (its column and the rate) beyond the offset surface's own derivatives
-    /// at a fixed offset, where the solver holds a distance and an angle at every station: that
-    /// offset is the radius times a weight that turns with the wedge. `None` elsewhere.
+    /// at a fixed offset, where the solver holds a distance and an angle, or two setbacks that
+    /// differ, at every station: that offset is the radius times a weight that may turn with the
+    /// wedge. `None` elsewhere.
     pub(crate) station_rates: Option<[(usize, Vec3); 5]>,
     /// The fork's `m_vLawCornerPieces` (7babe17; `AddLawCornerPieces`): the rounds this
     /// solver skinned piece by piece between their radius law's corners, as their exact
@@ -3147,7 +3148,7 @@ impl<'a> FilletSphereSolveEnfo<'a> {
                 let normal = sduf.cross(sdvf).unitize()?;
                 set_j(j, 0, column, self.plane_abc.dot(normal) * rate)?;
             }
-            // (not upstream) a held distance and angle's first offset follows the radius and,
+            // (not upstream) the first of two held offsets that differ follows the radius and,
             // through the wedge, both feet. Without these the Newton step converged linearly,
             // slower the less room the wedge leaves the angle, and near none not at all.
             if let Some(rates) = self.solver.solver().station_rates {
