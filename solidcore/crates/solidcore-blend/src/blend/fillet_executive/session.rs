@@ -1707,6 +1707,67 @@ fn end_missing_its_closed_end_face(
     Ok(failure.caused_by(error).into_error())
 }
 
+/// Not the fork's (SolidCraft #37670): a Mitre Turn's edges that failed where its rail on
+/// the side edge's face runs past that edge's far end, onto the faces beyond
+/// ([`crate::blend::blend_corner::end::turn_refusal_past_side_edge`]): the round's end there
+/// is cut by the side edge's other face and by the faces beyond, and no side face of the mitre
+/// holds it (the side face's cut finds no curve). The Turn's two blends are noted in
+/// `crossing` as a pair whose bands cross past an end of the side edge
+/// ([`FilletSession::bands_crossing_past_ends`]), which the caller can build one after the
+/// other: the later round then ends on the earlier one's face and on the faces beyond, as the
+/// global merge cuts it. The failure itself is left as it came, so a caller that builds such
+/// blends another way (rounds taking a face whole near the fit margin, each built apart) still
+/// does; only after the edges failed, so where the rail's end past the edge still builds (a
+/// round rolling past a face narrower than it, an overflow trimmed at its crease) nothing is
+/// noted.
+///
+/// # Errors
+/// Those of the judging.
+fn note_turn_crossing_past_side_edge(
+    k: &mut Kernel,
+    target: &Brep,
+    pseudo: &FilletBrep,
+    solvers: &[Option<SolverObject>],
+    corners: &[FilletCorner],
+    index: usize,
+    executive: &FilletExecutive<FilletObject>,
+    crossing: &mut Vec<EdgeId>,
+) -> Result<()> {
+    let Some(corner) = corners.get(index) else {
+        return Ok(());
+    };
+    let Some([first, second]) = corner.solver_eus.as_deref().and_then(|eus| match eus {
+        [a, b] => Some([*a, *b]),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    let lookup = SweptSessionSolvers {
+        solvers,
+        executive: Some(executive),
+    };
+    if crate::blend::blend_corner::end::turn_refusal_past_side_edge(
+        k, target, pseudo, corner, &lookup,
+    )?
+    .is_none()
+    {
+        return Ok(());
+    }
+    let pair = [
+        crate::topology::edgeuse::p1::edge(target, first)?
+            .ok_or_else(|| invalid("turn's edge use has no edge"))?,
+        crate::topology::edgeuse::p1::edge(target, second)?
+            .ok_or_else(|| invalid("turn's edge use has no edge"))?,
+    ];
+    if !crossing
+        .chunks(2)
+        .any(|c| c == pair || c.iter().rev().eq(pair.iter()))
+    {
+        crossing.extend(pair);
+    }
+    Ok(())
+}
+
 /// Not the fork's (#3465): the failure `error` of End `failed`'s edges, where it is no refusal
 /// already and a rail of the End runs past the end of its side edge onto the face its end face
 /// runs on into tangentially ([`end_face_runs_on_past_a_side_edge`]), as the refusal of a
@@ -4956,6 +5017,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             setback_refusal,
             extended_surfaces,
             set_back_fills,
+            bands_crossing_past_ends,
             ..
         } = self;
         let corner = corners
@@ -5341,14 +5403,25 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                     executive,
                     e,
                 )?;
-                Err(end_running_on_past_end_face(
+                let e = end_running_on_past_end_face(
                     k,
                     target,
                     corners.as_slice(),
                     id.0 as usize,
                     executive,
                     e,
-                )?)
+                )?;
+                note_turn_crossing_past_side_edge(
+                    k,
+                    target,
+                    pseudo,
+                    solvers.as_slice(),
+                    corners.as_slice(),
+                    id.0 as usize,
+                    executive,
+                    bands_crossing_past_ends,
+                )?;
+                Err(e)
             }
             built => {
                 if built.is_ok() {
