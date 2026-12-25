@@ -632,7 +632,9 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
             // Only where a failure can be undone: the run is run again step by step then.
             let mut deferring = defer_edits && checkpoint.is_some() && defers_to_next_edit(steps, i);
             if !after_deferred && deferring {
-                if let Some(rc) = app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                // An internal one: it takes no slot of the milestones a person or an agent keeps, nor
+                // pushes out the batch's own.
+                if let Some(rc) = app.run("edit.checkpoint", json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) {
                     active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
                 } else {
                     deferring = false;
@@ -6445,6 +6447,44 @@ pub(crate) mod tests {
         // Outer checkpoint taken before the batch must still be intact (not evicted by run checkpoints).
         let restored = h.app.run("edit.restore_checkpoint", json!({"checkpoint": outer_ckpt}));
         assert!(restored.is_ok(), "outer checkpoint must not be evicted: {restored:?}");
+    }
+
+    /// #39688: the checkpoint a grouped run replays from takes no slot of the last 16 that are kept:
+    /// a milestone taken before the batch is still there after it, and a batch that took 15 of its
+    /// own before a refused run still goes back to its start.
+    #[test]
+    fn a_grouped_run_pushes_out_no_other_checkpoint() {
+        let mut h = crate::scenario::Harness::new();
+        let v = batch(
+            &mut h,
+            json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": "XY", "name": "First"}},
+                {"command": "sketch.line", "params": {"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": true}},
+                {"command": "sketch.finish", "params": {}},
+            ]}),
+        );
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let step = |near: [i32; 2], to: [i32; 2]| json!({"command": "sketch.move_points", "params": {"sketch": "First", "moves": [{"near": near, "to": to}]}});
+        let before = h.app.session.doc.clone();
+        let mut milestone = || h.app.run("edit.checkpoint", json!({})).expect("a milestone")["checkpoint"].as_u64().unwrap();
+        // The batch's own checkpoint takes the last slot.
+        let first = milestone();
+        for _ in 1..15 {
+            milestone();
+        }
+        let v = batch(&mut h, json!({"commands": [step([40, 30], [50, 30]), step([50, 30], [60, 30])]}));
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let restored = h.app.run("edit.restore_checkpoint", json!({"checkpoint": first}));
+        assert!(restored.is_ok(), "the oldest milestone is still there: {restored:?}");
+        assert!(*before == *h.app.session.doc);
+
+        let mut commands = vec![step([40, 30], [50, 30])];
+        commands.extend((0..15).map(|_| json!({"command": "edit.checkpoint", "params": {}})));
+        commands.extend([step([50, 30], [60, 30]), step([0, 500], [1, 1])]);
+        let v = batch(&mut h, json!({"commands": commands}));
+        assert_eq!(v["result"]["failed"]["index"], 17, "{v}");
+        assert_eq!(v["result"]["rolled_back"], true, "{v}");
+        assert!(*before == *h.app.session.doc, "the design is as it was before the batch");
     }
 
     /// `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` is off unless set to a yes.
