@@ -1154,6 +1154,59 @@ pub fn calc_max_edge_face_gap(
     Ok(gap)
 }
 
+/// Not upstream (tangency-labs/solidcraft#38626): the largest distance from `eu`'s edge to its
+/// face at the points [`calc_max_edge_face_gap`] samples, each taken to the point of the face the
+/// UV trim of `eu` (or its mate) names there ([`GapFunction::longest_sample_to_trim`]) in place
+/// of a drop. `None` without a trim, or where it does not answer every sample.
+///
+/// A drop looks for the nearest point by local solves from a guess. On a wall with folds close
+/// beside each other (a wavy spline moved almost along its own plane) one can stop on the fold
+/// beside the right one, and an edge lying on its face then shows a gap as wide as the folds are
+/// apart. The trim's point and the drop's are both points of the face, so neither distance is
+/// ever under the true one at a sample, and an edge off its face stays off it by this measure.
+///
+/// # Errors
+///
+/// Those of [`uv_trim_curve`] and [`GapFunction::longest_sample_to_trim`].
+pub fn edge_face_gap_by_trim(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<Option<f64>> {
+    let (Some(trim), _) = uv_trim_curve(b, eu)? else {
+        return Ok(None);
+    };
+    let (Some(e), Some(f)) = (edge(b, eu)?, face(b, eu)?) else {
+        return Ok(None);
+    };
+    let (rec, face) = (b.edge(e)?, b.face(f)?);
+    let (Some(curve), Some(surface)) = (rec.curve.as_ref(), face.surface.as_ref()) else {
+        return Ok(None);
+    };
+    let xsect_tol = context_xsect_tol_3d(k, None, SmallTopoType::NormalSize);
+    GapFunction::crv_srf(xsect_tol, curve, &rec.interval, surface, 20)
+        .longest_sample_to_trim(k, trim)
+}
+
+/// Not upstream (tangency-labs/solidcraft#38626): whether edge `e` lies within its own tolerance
+/// of every face it bounds, by the drops ([`max_edge_face_gap`]) or, where they say it does not,
+/// by its trim there ([`edge_face_gap_by_trim`]).
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the two measures.
+pub fn edge_lies_on_its_faces(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    let tolerance = b.edge(e)?.tolerance;
+    for eu in b.edge(e)?.edgeuses.clone() {
+        let Some(gap) = max_edge_face_gap(k, b, eu, false)? else {
+            continue;
+        };
+        if gap.gap_3d <= tolerance {
+            continue;
+        }
+        if !edge_face_gap_by_trim(k, b, eu)?.is_some_and(|gap| gap <= tolerance) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// A round's rail on its own face, bounded by the net's certificate ([`blend_rail_gap`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlendRailGap {

@@ -235,6 +235,18 @@ pub(crate) fn check_scoped(body: &Body, level: CheckLevel, scope: ValidityScope)
     Ok(CheckReport { failures: c.failures, text: c.text })
 }
 
+/// [`check`], its refusal for edges' gaps to their faces alone judged again by their trims
+/// ([`Body::check_or_by_trims`]). A body others read too: never stopped part way, as [`check`].
+pub(crate) fn check_or_by_trims(body: &Body, level: CheckLevel) -> Result<CheckReport> {
+    let lv = match level {
+        CheckLevel::Basic => solidcore_ops::check::CheckLevel::Basic,
+        CheckLevel::Geometry => solidcore_ops::check::CheckLevel::Geometry,
+        CheckLevel::All => solidcore_ops::check::CheckLevel::All,
+    };
+    let c = crate::stop::unstoppable(|| ops_as("check", &[("brep", body)], refused, || body.check_or_by_trims(lv)))?;
+    Ok(CheckReport { failures: c.failures, text: c.text })
+}
+
 /// [`check`] of a body nobody else reads, which it takes (a body made to be checked), stopped
 /// by the token over this thread's work: checked as it stands rather than on a copy of it
 /// ([`Body::check_scoped_taken`]). The body goes with the call, so a failure dumps no input.
