@@ -112,7 +112,7 @@ pub(super) fn drag(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Response,
     if drag.revision != app.session.revision || !still_selected {
         return None;
     }
-    let Some(pointer) = response.interact_pointer_pos() else {
+    let Some(pointer) = super::view_tools::drag_point(ui, response) else {
         return ui.input(|input| input.pointer.primary_down()).then_some(drag);
     };
     let (end, length) = drag.ends.get(drag.taken).copied()?;

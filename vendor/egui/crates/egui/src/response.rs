@@ -411,6 +411,28 @@ impl Response {
         self.ctx.memory(|mem| mem.gained_focus(self.id))
     }
 
+    /// How the keyboard focus got to this widget.
+    ///
+    /// Returns `None` if this widget doesn't have the focus.
+    ///
+    /// This is [`crate::FocusDirection::Next`] after Tab and [`crate::FocusDirection::Previous`]
+    /// after Shift-Tab.
+    ///
+    /// It is [`crate::FocusDirection::None`] if the widget got the focus without a direction,
+    /// such as by a click or [`Self::request_focus`].
+    ///
+    /// Use it together with [`Self::gained_focus`] in a widget that has focusable parts of its
+    /// own. It tells you whether to start at the first or the last part.
+    pub fn focused_via(&self) -> Option<crate::FocusDirection> {
+        self.ctx.memory(|mem| {
+            if mem.has_focus(self.id) {
+                mem.focused_via()
+            } else {
+                None
+            }
+        })
+    }
+
     /// The widget had keyboard focus and lost it,
     /// either because the user pressed tab or clicked somewhere else,
     /// or (in case of a [`crate::TextEdit`]) because the user pressed enter.
@@ -595,7 +617,14 @@ impl Response {
         }
     }
 
-    /// Where the pointer (mouse/touch) were when this widget was clicked or dragged.
+    /// The latest position of the pointer (mouse/touch) during an interaction with this widget.
+    ///
+    /// This follows the pointer as it moves during a drag; it is not necessarily where the
+    /// click or drag started. For the global origin of an ongoing click or drag, use
+    /// [`crate::PointerState::press_origin`] instead.
+    ///
+    /// Unlike [`crate::PointerState::hover_pos`], this also returns the position of a touch
+    /// when it is released.
     ///
     /// `None` if the widget is not being interacted with.
     #[inline]

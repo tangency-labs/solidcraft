@@ -24,6 +24,9 @@ pub(super) struct State {
     counts: [usize; 2],
     chain: Vec<([usize; 2], f64, Vec3)>,
     preview: Option<(u64, usize, usize, bool, Vec<Vec<Vec3>>)>,
+    /// Set when the ribbon starts a tool: its options (Whole edge loop, Position) are scrolled
+    /// into view the next time the card draws them.
+    reveal_options: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -37,6 +40,7 @@ impl Default for State {
             counts: [1, 1],
             chain: Vec::new(),
             preview: None,
+            reveal_options: false,
         }
     }
 }
@@ -48,6 +52,18 @@ pub(super) fn active(app: &SolveApp) -> bool {
 pub(super) struct EdgePick {
     axis: usize,
     whole_loop: bool,
+}
+
+/// Insert Point is on, and the Form's symmetry keeps it from inserting anything.
+fn needs_symmetry_off(app: &SolveApp) -> bool {
+    app.forms_prototype.tools.mode == Mode::Points && app.session.forms_prototype.as_ref().is_some_and(|form| form.symmetry.is_some())
+}
+
+/// Says that Insert Point needs symmetry off, and scrolls the card to the button that does it: the
+/// message there pushes it below the fold.
+fn refuse_symmetry(app: &mut SolveApp) {
+    app.set_status(tr!(app, "forms.insert.symmetry_on").to_owned(), true);
+    app.forms_prototype.tools.reveal_options = true;
 }
 
 /// The face click Insert Edge waits for. A loop at the cursor picks an edge instead.
@@ -88,6 +104,7 @@ fn toggle(app: &mut SolveApp, mode: Mode) {
 /// The FORM tab's Insert Form Edge (`points` false) or Insert Form Points button.
 pub(super) fn toggle_insert(app: &mut SolveApp, points: bool) {
     toggle(app, if points { Mode::Points } else { Mode::Edge });
+    app.forms_prototype.tools.reveal_options = active(app);
 }
 pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     ui.horizontal_wrapped(|ui| {
@@ -102,6 +119,8 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
             crate::scenario::publish_handle(handle, r.rect.center());
             if r.clicked() {
                 toggle(app, mode);
+                // In a low window the button that turns symmetry off is below the card's fold.
+                app.forms_prototype.tools.reveal_options = needs_symmetry_off(app);
             }
         }
         if compact && active(app) {
@@ -115,6 +134,15 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
 }
 
 pub(super) fn show_options(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
+    let start = ui.cursor().min;
+    show_option_rows(app, ui, compact);
+    let shown = egui::Rect::from_min_max(start, egui::pos2(ui.max_rect().right(), ui.cursor().min.y));
+    if std::mem::take(&mut app.forms_prototype.tools.reveal_options) {
+        // Started from the ribbon: the options may be below the card's fold.
+        ui.scroll_to_rect(shown, None);
+    }
+}
+fn show_option_rows(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     loop_preview::poll(app);
     let at_cursor = loop_position::at_cursor(app);
     if app.forms_prototype.tools.mode == Mode::Edge
@@ -141,6 +169,16 @@ pub(super) fn show_options(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool)
     }
     if !compact || !active(app) {
         show_refinement(app, ui);
+    }
+    if needs_symmetry_off(app) {
+        // Said before the first pick. More, with the symmetry row, is hidden while a tool is on.
+        ui.add(egui::Label::new(tr!(app, "forms.insert.symmetry_on")).wrap());
+        let r = crate::ui_kit::button(ui, tr!(app, "forms.insert.symmetry_off"), crate::ui_kit::Button::Normal);
+        crate::scenario::publish_handle("forms_symmetry_off", r.rect.center());
+        if r.clicked() {
+            run(app, "form.prototype.symmetry", json!({"axis":null}));
+        }
+        return;
     }
     if app.forms_prototype.tools.mode == Mode::Points {
         let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.commit_chain"), crate::ui_kit::Button::Normal);
@@ -187,6 +225,10 @@ fn clear_selection(app: &mut SolveApp) {
     app.forms_prototype.pivot = None;
 }
 fn commit_chain(app: &mut SolveApp, ctx: &egui::Context) {
+    if needs_symmetry_off(app) {
+        refuse_symmetry(app);
+        return;
+    }
     if curve::defer_commit(app) {
         return;
     }
@@ -295,10 +337,12 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
             let ends = h.seam_endpoints(face, key.2).ok()?;
             let (_, curve) = candidate.surface.boundaries.iter().find(|(edge, _)| edge.contains(&ends[0]) && edge.contains(&ends[1]))?;
             let mut curves = vec![curve.clone()];
-            if let Some(symmetry) = &form.symmetry {
-                let reflected: Vec<_> = curve.iter().map(|p| form.world_point(symmetry.reflect(form.placement.local_point(*p)))).collect();
-                if curve.iter().zip(&reflected).any(|(a, b)| a.dist(*b) > 1e-9) {
-                    curves.push(reflected);
+            if let Some(map) = form.symmetry.as_ref().and_then(|symmetry| symmetry.map().ok()) {
+                for steps in 1..map.order() {
+                    let reflected: Vec<_> = curve.iter().map(|p| form.world_point(map.point(form.placement.local_point(*p), steps))).collect();
+                    if curve.iter().zip(&reflected).any(|(a, b)| a.dist(*b) > 1e-9) {
+                        curves.push(reflected);
+                    }
                 }
             }
             Some(curves)
@@ -341,7 +385,7 @@ pub(super) fn point_count_for_test(app: &SolveApp) -> usize {
 pub(super) fn wait_for_worker(app: &mut SolveApp) {
     loop_preview::wait_for_worker(app);
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn in_flight(app: &SolveApp) -> bool {
     loop_preview::in_flight(app)
 }
@@ -701,11 +745,11 @@ mod tests {
 
     #[test]
     fn a_loop_at_the_cursor_is_chosen_previewed_and_inserted_in_the_panel_and_the_view() {
-        for (compact, refined) in [(true, false), (true, true), (false, false)] {
+        // Form mode has one layout, the shared card, so only the refined case varies.
+        for refined in [false, true] {
             let mut h = crate::scenario::Harness::new();
             // Tall enough that the full panel shows the tool's options without scrolling.
             h.call("ui.resize", json!({"width":1600,"height":1400}));
-            h.app.preferences.forms_compact_editor = compact;
             h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
             h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
             if refined {
@@ -780,15 +824,14 @@ mod tests {
             ([1, 2, 1], true, -14.0, "lands at 4.00 mm"),
         ] {
             let mut h = crate::scenario::Harness::new();
-            h.app.preferences.forms_compact_editor = true;
             let width = 15 * segments[0];
             h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[width,30,1],"segments":segments,"levels":1})).unwrap();
             if symmetric {
                 h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
             }
             look_down(&mut h);
-            crate::test_support::click(&mut h, "forms_insert_edge");
-            crate::test_support::click(&mut h, "forms_insert_whole_loop");
+            settled_click(&mut h, "forms_insert_edge");
+            settled_click(&mut h, "forms_insert_whole_loop");
             h.app.forms_prototype.tools.loop_position.choice = 1;
             h.app.forms_prototype.tools.loop_position.distance = "3 mm".into();
             until(&mut h, "the edge curves", curves::current);
@@ -804,12 +847,11 @@ mod tests {
     #[test]
     fn a_loop_position_the_form_cannot_take_says_why_and_changes_nothing() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.forms_compact_editor = true;
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
         h.app.run("form.prototype.refine", json!({"faces":[1],"counts":[2,2]})).unwrap();
         look_down(&mut h);
-        crate::test_support::click(&mut h, "forms_insert_edge");
-        crate::test_support::click(&mut h, "forms_insert_whole_loop");
+        settled_click(&mut h, "forms_insert_edge");
+        settled_click(&mut h, "forms_insert_whole_loop");
         h.app.forms_prototype.tools.loop_position.choice = 1;
         until(&mut h, "the edge curves", curves::current);
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
@@ -849,11 +891,10 @@ mod tests {
     #[test]
     fn a_click_while_the_edge_curves_are_prepared_inserts_its_loop_once_when_they_are_ready() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.forms_compact_editor = true;
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
         look_down(&mut h);
-        crate::test_support::click(&mut h, "forms_insert_edge");
-        crate::test_support::click(&mut h, "forms_insert_whole_loop");
+        settled_click(&mut h, "forms_insert_edge");
+        settled_click(&mut h, "forms_insert_whole_loop");
         h.app.forms_prototype.tools.loop_position.choice = 1;
         h.app.forms_prototype.tools.loop_position.distance = "25 %".into();
         until(&mut h, "the edge curves", curves::current);
@@ -885,7 +926,9 @@ mod tests {
         h.app.run("form.prototype.undo", json!({})).unwrap();
         until(&mut h, "the edge curves", curves::current);
 
-        // The click does not outlive the tool being put away.
+        // The click does not outlive the tool being put away. The clicks on the panel come while the
+        // curves are held back, so every other worker answers first.
+        crate::forms_prototype::settle(&mut h);
         let pending = curves::pending_for_test(&mut h.app);
         h.frame_with(crate::test_support::pointer(pos, true));
         h.frame_with(crate::test_support::pointer(pos, false));
@@ -947,6 +990,36 @@ mod tests {
         assert_eq!(solidcraft_engine::recovery::capture_bytes(&app.session).unwrap(), recovery);
     }
     #[test]
+    fn insert_point_on_a_symmetric_form_offers_to_turn_symmetry_off_before_any_pick() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
+        h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
+        look_down(&mut h);
+        settled_click(&mut h, "forms_insert_points");
+        let handle = crate::scenario::handle_at;
+        assert!(handle("forms_symmetry_off").is_some());
+        assert!(handle("forms_commit_chain").is_none(), "nothing can be committed yet");
+        // A click on an edge and Enter say why nothing is picked, and change nothing.
+        let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        curve::point(&mut h.app, &egui::Context::default(), &proj, proj.to_screen(Vec3::new(-10.0, 10.0, 0.0)).unwrap(), true);
+        assert!(curve::empty(&h.app));
+        assert_eq!(h.app.status.take().unwrap().0, tr!("forms.insert.symmetry_on"));
+        assert!(h.app.forms_prototype.tools.reveal_options, "the card scrolls to the button");
+        commit_chain(&mut h.app, &egui::Context::default());
+        assert_eq!(h.app.status.take().unwrap().0, tr!("forms.insert.symmetry_on"));
+        assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().inspect(), before);
+
+        settled_click(&mut h, "forms_symmetry_off");
+        h.frames(3);
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().symmetry.is_none());
+        assert!(h.app.forms_prototype.tools.mode == Mode::Points, "the tool stays on");
+        assert!(handle("forms_commit_chain").is_some());
+        // One undo step, like the row under More.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().symmetry.is_some());
+    }
+    #[test]
     fn undo_insert_points_removes_the_latest_pending_click_then_the_latest_ready_point() {
         let (mut app, descriptors, projection, a, b) = fixture();
         let ctx = egui::Context::default();
@@ -969,9 +1042,9 @@ mod tests {
         assert_eq!(app.forms_prototype.tools.chain.len(), 2);
         assert_eq!(app.forms_prototype.tools.chain.last().unwrap().0, curves::nearest(&app, &projection, b).unwrap().0);
 
-        assert!(undo_insert_point_key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE));
+        assert!(take_back_pick_key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE));
         assert_eq!(app.forms_prototype.tools.chain, first);
-        assert!(undo_insert_point_key(&mut app, egui::Key::Z, egui::Modifiers::COMMAND));
+        assert!(take_back_pick_key(&mut app, egui::Key::Z, egui::Modifiers::COMMAND));
         assert!(curve::empty(&app));
         assert!(active(&app));
         assert!(!undo_insert_point(&mut app));

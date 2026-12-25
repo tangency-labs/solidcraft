@@ -5,7 +5,7 @@
   },
   "de": {
     "cmd.sketch_constraint_pierce": "Durchstoßpunkt",
-    "help.sketch.constraint.pierce": "Hält einen Punkt dort, wo eine Kurve einer früheren Skizze die Ebene dieser Skizze durchstößt. Der Punkt folgt der Kurve, wenn sich diese Skizze ändert."
+    "help.sketch.constraint.pierce": "Hält einen Punkt dort, wo eine Kurve einer früheren Skizze die Ebene dieser Skizze durchstößt. Der Punkt folgt der Kurve, wenn sich die frühere Skizze ändert."
   },
   "en": {
     "cmd.sketch_constraint_pierce": "Pierce",
