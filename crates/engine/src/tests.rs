@@ -2565,6 +2565,7 @@ mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
 mod loft_spacing;
+mod loose_hole_rim_join_refused_saved;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
 mod midsurface_stepped_wall_saved;
