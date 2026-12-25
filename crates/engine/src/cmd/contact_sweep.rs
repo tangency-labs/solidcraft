@@ -1519,6 +1519,10 @@ impl ContactGeometry {
                 }
                 BodyGap::Apart => None,
                 BodyGap::WorkLimit => {
+                    #[cfg(test)]
+                    if allowance > 0 {
+                        counts::solid_run_out();
+                    }
                     let (placed, tris, trees) = fallback.get_or_init(|| {
                         let tris: Vec<OnceCell<Vec<[Vec3; 3]>>> = self.bodies.iter().map(|_| OnceCell::new()).collect();
                         let trees: Vec<OnceCell<Bvh>> = self.bodies.iter().map(|_| OnceCell::new()).collect();
@@ -1990,6 +1994,17 @@ pub(crate) mod counts {
         static STRETCHES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         /// Gaps measured to tell whether pairs are at rest.
         static RESTS: Cell<usize> = const { Cell::new(0) };
+        /// Solid gap searches that used up their allowance and left the pair to its triangles.
+        static SOLID_RUN_OUTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn solid_run_out() {
+        SOLID_RUN_OUTS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Solid gap searches that used up their allowance since the last call.
+    pub(crate) fn take_solid_run_outs() -> usize {
+        SOLID_RUN_OUTS.with(|c| c.replace(0))
     }
 
     pub(crate) fn stretch() {

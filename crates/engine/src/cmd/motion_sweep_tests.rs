@@ -1010,6 +1010,52 @@ fn curved_clearance_sweep_finds_both_piston_limits_open() {
     assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
 }
 
+/// An O-ring (a torus of radii 10 and 2 mm) in a bore of radius 12.4 mm, sliding along it: 0.4 mm
+/// apart at every value. The solid search runs out of work on this pair.
+fn ring_in_a_bore() -> Session {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Fixed", [0.0, 0.0, 0.0], axis, 20.0, 25.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "axis": axis, "radius": 12.4, "height": 27, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.torus", json!({"center": [0, 0, 8], "major": 10, "minor": 2}));
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    s
+}
+
+/// A pair the solid search gave up on is measured on its triangles for the rest of the sweep. It
+/// was searched again at every position, which made the sweep several times as long for the same
+/// gaps.
+#[test]
+fn a_sweep_gives_up_the_solid_search_of_a_pair_once() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let mut s = ring_in_a_bore();
+    counts::take_solid_run_outs();
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 5, "step": 1, "report_gaps": true}));
+    assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
+    assert!(r["stopped_by"].is_null() && r["gap_method"] == "mesh", "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 6, "{r}");
+    let error = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..0.2).contains(&error), "{r}");
+    for sample in samples {
+        assert!((num(&sample["min_gap_mm"]) - 0.4).abs() <= error, "{sample}: gap 0.4, reported error {error}");
+    }
+}
+
+/// The way down of a limit search does not search a pair again that the way up gave up on.
+#[test]
+fn find_limits_gives_up_the_solid_search_of_a_pair_once() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let mut s = ring_in_a_bore();
+    counts::take_solid_run_outs();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
+    assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+}
+
 fn check_nested_clearance(s: &mut Session, end: f64, step: f64, gap: impl Fn(f64) -> f64, lower_limit: f64) {
     clearance_joint(s, "Moving", "slider", [0.0, 0.0, 1.0]);
     let r = run(s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": end, "step": step, "report_gaps": true}));
