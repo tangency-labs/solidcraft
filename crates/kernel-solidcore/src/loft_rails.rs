@@ -233,9 +233,7 @@ pub(crate) fn unified(sections: &[Section]) -> Result<Vec<Section>> {
 /// Where a rail meets a section: the point of the section it guides (as a wire parameter: the
 /// curve's index plus how far along its parameter range), that point, the nudge onto it from where
 /// the rail meets the section's plane, how far along the rail that is (segment and fraction), and
-/// how near a vertex of the section is that point: as far as the rail's own curve may cross from
-/// there ([`Drawn::reach`]), and never less than [`PATH_CHORD`], a piece shorter than which would
-/// split the wall.
+/// how far from there the rail's own curve may cross ([`Drawn::reach`]; not asked of a 3D section).
 struct Anchor {
     g: f64,
     on: Vec3,
@@ -245,7 +243,10 @@ struct Anchor {
 }
 
 /// A rail as it is given, a polyline, and how far each of its chords may lie from the rail's own
-/// curve ([`cad_geom::path::chord_bulges`]): 0 on the rail's lines.
+/// curve ([`cad_geom::path::chord_bulges`]): 0 on the rail's lines. A point that stands twice in it
+/// ends one curve and begins the next ([`crate::guide_rail_points`]), and how the rail turns there
+/// tells nothing of either: two lines at a slight angle are no curve (pinned by
+/// `a_straight_rail_beside_a_small_section_is_refused`).
 struct Drawn {
     pts: Vec<Vec3>,
     bulges: Vec<f64>,
@@ -254,9 +255,14 @@ struct Drawn {
 impl Drawn {
     /// `None` for no 2…100000 finite points with a length ([`crate::sweep_path::clean`]).
     fn of(pts: &[Vec3]) -> Option<Drawn> {
-        let pts = crate::sweep_path::clean(pts).ok()?;
-        let bulges = cad_geom::path::chord_bulges(&pts, PATH_CHORD);
-        Some(Drawn { pts, bulges })
+        let mut drawn = Drawn { pts: crate::sweep_path::clean(pts).ok()?, bulges: Vec::new() };
+        drawn.pts.truncate(1);
+        for curve in pts.chunk_by(|a, b| a != b) {
+            let Ok(curve) = crate::sweep_path::clean(curve) else { continue };
+            drawn.bulges.extend(cad_geom::path::chord_bulges(&curve, PATH_CHORD));
+            drawn.pts.extend(curve.into_iter().skip(1));
+        }
+        Some(drawn)
     }
 
     fn reversed(&self) -> Drawn {
@@ -773,7 +779,7 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
                             i + 1
                         )));
                     }
-                    anchors.push(Anchor { g, on, nudge: on - hit, at, reach: reach.max(PATH_CHORD) });
+                    anchors.push(Anchor { g, on, nudge: on - hit, at, reach });
                 }
                 None => {
                     let (hit, at, g, on) = if i + 1 == sections.len() && !closed {
@@ -787,7 +793,7 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
                         rail_curve_hit(line, &section.curves, cursor, tol).ok_or_else(|| not_reached(i))?
                     };
                     cursor = at;
-                    anchors.push(Anchor { g, on, nudge: on - hit, at, reach: PATH_CHORD });
+                    anchors.push(Anchor { g, on, nudge: on - hit, at, reach: 0.0 });
                 }
             }
         }
@@ -806,9 +812,13 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
 /// segments, in loft order): the section's piece and the fraction of that piece's own parameter
 /// there. Found as a railed loft finds the points its rails guide ([`rail`]: where the rail
 /// crosses the section's plane, and the section's point nearest that), read onto the segments as
-/// given by solidcore, a vertex of the section within [`Anchor`]'s reach being the point ([`crate::loft_shape::loft_section_point_within`]),
-/// so a loft's matching can take them before it cuts anything (#16528). A rail that does not meet
-/// a section is [`rail`]'s error.
+/// given by solidcore, so a loft's matching can take them before it cuts anything (#16528). A
+/// vertex of the section within the [`Anchor`]'s reach is the point
+/// ([`crate::loft_shape::loft_section_point_within`]), and one within [`PATH_CHORD`] too: a
+/// shorter piece would split the wall. That last allowance is dropped where it would take two
+/// rails to one vertex, which would read as rails that cross (pinned by
+/// `two_straight_rails_beside_one_corner_keep_their_own_points`). A rail that does not meet a
+/// section is [`rail`]'s error.
 pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) -> Result<Vec<Vec<crate::LoftPoint>>> {
     let fail = |m: &str| KernelError::Failed(format!("loft rails: {m}"));
     let secs =
@@ -824,22 +834,33 @@ pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) ->
     // The tolerance and the planes the railed loft meets its sections with.
     let tol = (bounds.diagonal() * 1e-4).max(1e-6);
     let planed = section_planes(&secs, &ctrl, tol);
-    rails
+    // The anchor's parameter on its record curve is not the segment's own: the point is read onto
+    // the section's segments.
+    let point = |k: usize, a: &Anchor, reach: f64| {
+        let (plane, segs) = sections.get(k).ok_or_else(|| fail("sections"))?;
+        crate::loft_shape::loft_section_point_within(plane, segs, a.on, reach)?.ok_or_else(|| fail("sections"))
+    };
+    let met = rails.iter().map(|r| rail(r, &planed, tol).map(|r| r.anchors)).collect::<Result<Vec<_>>>()?;
+    let mut found = met
         .iter()
-        .map(|r| {
-            let found = rail(r, &planed, tol)?;
-            found
-                .anchors
-                .iter()
-                .zip(sections)
-                .map(|(a, (plane, segs))| {
-                    // The anchor's parameter on its record curve is not the segment's own: the
-                    // point is read onto the section's segments.
-                    crate::loft_shape::loft_section_point_within(plane, segs, a.on, a.reach)?.ok_or_else(|| fail("sections"))
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect()
+        .map(|anchors| anchors.iter().enumerate().map(|(k, a)| point(k, a, a.reach.max(PATH_CHORD))).collect::<Result<Vec<_>>>())
+        .collect::<Result<Vec<_>>>()?;
+    for (k, (_, segs)) in sections.iter().enumerate() {
+        // The section's vertex a point is at, the end of one piece being the start of the next.
+        let vertex = |p: &crate::LoftPoint| match p.fraction {
+            0.0 => Some(p.piece),
+            1.0 => Some(if p.piece + 1 == segs.len() { 0 } else { p.piece + 1 }),
+            _ => None,
+        };
+        let at: Vec<Option<usize>> = found.iter().map(|points| points.get(k).and_then(vertex)).collect();
+        for (i, (anchors, points)) in met.iter().zip(&mut found).enumerate() {
+            let (Some(a), Some(p), Some(v)) = (anchors.get(k), points.get_mut(k), at.get(i).copied().flatten()) else { continue };
+            if at.iter().enumerate().any(|(j, w)| j != i && *w == Some(v)) {
+                *p = point(k, a, a.reach)?;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Where a rail polyline first passes within `tol` of a 3D section's curves at or after `from`:

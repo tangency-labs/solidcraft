@@ -25497,9 +25497,11 @@ pub(crate) fn sweep_control(
     orientation: &crate::SweepOrientation,
     twist: &Option<crate::Expr>,
     scale: &Option<crate::Expr>,
-    rails: Vec<Vec<Vec3>>,
+    mut rails: Vec<Vec<Vec3>>,
     rail_fit: crate::RailFit,
 ) -> Result<kernel::SweepOptions> {
+    // As many stations as its rails have points, each once ([`kernel::guide_rail_points`]).
+    rails.iter_mut().for_each(Vec::dedup);
     let orientation = match *orientation {
         crate::SweepOrientation::Perpendicular => kernel::SweepOrientation::Perpendicular,
         crate::SweepOrientation::Parallel => kernel::SweepOrientation::Parallel,

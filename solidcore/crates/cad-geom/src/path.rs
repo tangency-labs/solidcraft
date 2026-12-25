@@ -616,7 +616,8 @@ impl PathSpan {
 /// more than twice `within` off is a corner, and tells nothing of the chords beside it. The bend of a
 /// curve changes along it, so a chord takes three times the most that its own turns and the next
 /// ones along the same curve tell. That covered every chord of 4000 random cubics followed in four
-/// chords or more (one or two chords cannot show an S-shaped curve's bends).
+/// chords or more (one or two chords cannot show an S-shaped curve's bends). Two lines that meet at
+/// a slight angle turn like a curve's chords, so a path's curves are asked for one by one.
 #[must_use]
 pub fn chord_bulges(points: &[Vec3], within: f64) -> Vec<f64> {
     let chords: Vec<Vec3> = points

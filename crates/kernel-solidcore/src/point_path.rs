@@ -59,25 +59,39 @@ pub fn piece_points(piece: &PointPiece) -> Vec<Vec3> {
 const RAIL_CHORDS: usize = 4;
 
 /// A guide rail's points: [`point_path_points`], but each curve in at least [`RAIL_CHORDS`]
-/// chords. A rail is taken to meet a section as far off as its chords bulge from its curves, read
-/// from how the chords turn (`cad_geom::path::chord_bulges`), which a curve in one or two chords
-/// does not show.
+/// chords, and the point where one curve ends and the next begins twice. A rail is taken to meet a
+/// section as far off as its chords bulge from its curves, read from how the chords turn
+/// (`cad_geom::path::chord_bulges`), which a curve in one or two chords does not show; and a turn
+/// from one curve to the next, such as two lines at a slight angle, is no bend of either.
 pub fn guide_rail_points(path: &PointPath) -> Vec<Vec3> {
-    let points = |piece: &PointPiece| {
-        let PointPiece::Spans(segs) = piece else { return piece_points(piece) };
-        let mut pts: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
-        for s in segs {
-            let after = s.points_after_start(PATH_CHORD);
-            if after.len() >= RAIL_CHORDS || is_line(s) {
-                pts.extend(after);
-            } else {
-                pts.extend((1..RAIL_CHORDS).filter_map(|i| s.along(i as f64 / RAIL_CHORDS as f64)).map(|(p, _)| p));
-                pts.push(s.end());
+    let mut rail: Vec<Vec3> = Vec::new();
+    for piece in &path.pieces {
+        let curves: Vec<Vec<Vec3>> = match piece {
+            PointPiece::Spans(segs) => segs.iter().map(rail_curve).collect(),
+            _ => vec![piece_points(piece)],
+        };
+        for curve in curves {
+            // The end of the curve before stands for this one's start.
+            match rail.last().copied() {
+                Some(end) => rail.extend(std::iter::once(end).chain(curve.into_iter().skip(1))),
+                None => rail = curve,
             }
         }
-        pts
-    };
-    chained(path, points)
+    }
+    rail
+}
+
+/// A segment's points: a line's two ends, a curve in at least [`RAIL_CHORDS`] chords.
+fn rail_curve(s: &PathSeg) -> Vec<Vec3> {
+    let after = s.points_after_start(PATH_CHORD);
+    let mut pts = vec![s.start()];
+    if after.len() >= RAIL_CHORDS || is_line(s) {
+        pts.extend(after);
+    } else {
+        pts.extend((1..RAIL_CHORDS).filter_map(|i| s.along(i as f64 / RAIL_CHORDS as f64)).map(|(p, _)| p));
+        pts.push(s.end());
+    }
+    pts
 }
 
 /// Whether the segment is a line (a sketch line on its plane too).
@@ -110,14 +124,9 @@ pub fn piece_spans(piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
 /// The path as one polyline: the first piece's points, then each next piece's after its first
 /// (where the one before ended).
 pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
-    chained(path, piece_points)
-}
-
-/// The path's pieces, each as its `points`, end to end: each next piece's after its first.
-fn chained(path: &PointPath, points: impl Fn(&PointPiece) -> Vec<Vec3>) -> Vec<Vec3> {
     let mut chain: Vec<Vec3> = Vec::new();
     for p in &path.pieces {
-        let pts = points(p);
+        let pts = piece_points(p);
         if chain.is_empty() {
             chain = pts;
         } else {

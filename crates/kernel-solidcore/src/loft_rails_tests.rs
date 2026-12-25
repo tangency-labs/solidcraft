@@ -1216,6 +1216,31 @@ fn a_rail_a_little_beside_a_sections_vertex_builds_one_wall() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Two straight rails up a 2 mm square block, 0.005 mm to either side of one corner: the points they
+/// guide are where they are drawn. A single rail that near a corner is taken to it, as a piece
+/// 0.005 mm long would split the wall; taken there both, the two would share one point on this
+/// section and part on the next, which a loft refuses as rails that cross. Two rails drawn through
+/// the corner itself still share it.
+#[test]
+fn two_straight_rails_beside_one_corner_keep_their_own_points() {
+    let sq = square(1.0);
+    let sections = [(at(0.0), sq.segs.as_slice()), (at(1.0), sq.segs.as_slice())];
+    let up = |x: f64, y: f64| vec![Vec3::new(x, y, 0.0), Vec3::new(x, y, 1.0)];
+    let met = |rails: &[Vec<Vec3>]| -> Vec<Vec<(usize, f64)>> {
+        let found = crate::loft_rails::rail_points(&sections, rails).unwrap();
+        found.iter().map(|points| points.iter().map(|p| (p.piece, p.fraction)).collect()).collect()
+    };
+    let (before, after) = (up(0.995, -1.0), up(1.0, -0.995));
+    assert_eq!(met(std::slice::from_ref(&before)), [[(0, 1.0); 2]]);
+    assert_eq!(met(std::slice::from_ref(&after)), [[(1, 0.0); 2]]);
+    let both = met(&[before, after]);
+    for (points, (piece, fraction)) in both.iter().zip([(0, 0.9975), (1, 0.0025)]) {
+        assert!(points.len() == 2 && points.iter().all(|p| p.0 == piece && (p.1 - fraction).abs() < 1e-9), "{both:?}");
+    }
+    let corner = met(&[up(1.0, -1.0), up(1.0, -1.0)]);
+    assert!(corner.iter().flatten().all(|p| matches!(*p, (0, 1.0) | (1, 0.0))), "{corner:?}");
+}
+
 /// A loft of three rings along an arc rail drawn exactly through the first point of each, the
 /// middle ring at several places, 86 mm long and then two, four and ten times smaller (#17241).
 /// The rail is followed within 0.01 mm at every size, and what a rail may be off its section goes
@@ -1262,10 +1287,10 @@ fn a_small_loft_follows_its_arc_rail() {
 /// one drawn 0.005 mm beside its sections is refused, planar sections and 3D ones alike, where it
 /// used to be moved onto them. On the sections it builds: the 2 x 2 x 1 block, and the ruled sheet
 /// between two alike 3D curves. A rail of two lines with a corner on the middle section is exact on
-/// both sides of the corner.
+/// both sides of the corner, a slight one too, which turns as little as an arc's chords do.
 #[test]
 fn a_straight_rail_beside_a_small_section_is_refused() {
-    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{PathSeg, PointPath, PointPiece, SpaceLoftSection, guide_rail_points, loft_sheet_space_with_rails};
 
     let up = |x: f64| vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, 1.0)];
     let block = |rail: Vec<Vec3>| loft_with_rails(&[(at(0.0), square(1.0)), (at(1.0), square(1.0))], &[rail], RailFit::Scale);
@@ -1275,15 +1300,20 @@ fn a_straight_rail_beside_a_small_section_is_refused() {
         let beside = block(up(x)).unwrap_err().to_string();
         assert!(beside.contains(&format!("crosses section 1's plane {off} mm from its curves")), "{x}: {beside}");
     }
-    // Out to 1.5 half way up and back, the middle square as wide as the rail or 0.01 off it.
-    let bent = |half: f64| {
-        let rail = vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.5, 0.0, 0.5), Vec3::new(1.0, 0.0, 1.0)];
+    // Out to `out` half way up and back, the middle square as wide as the rail there or 0.005 off it.
+    let bent = |out: f64, half: f64| {
+        let [low, mid, high] = [(1.0, 0.0), (out, 0.5), (1.0, 1.0)].map(|(x, z)| Vec3::new(x, 0.0, z));
+        let lines = vec![PathSeg::Line { a: low, b: mid }, PathSeg::Line { a: mid, b: high }];
+        let rail = guide_rail_points(&PointPath { pieces: vec![PointPiece::Spans(lines)] });
+        assert_eq!(rail, [low, mid, mid, high]);
         loft_with_rails(&[(at(0.0), square(1.0)), (at(0.5), square(half)), (at(1.0), square(1.0))], &[rail], RailFit::Scale)
     };
-    assert!(bent(1.5).is_ok(), "{:?}", bent(1.5).err());
-    for half in [1.495, 1.505] {
-        let beside = bent(half).unwrap_err().to_string();
-        assert!(beside.contains("crosses section 2's plane 0.005 mm from its curves"), "{half}: {beside}");
+    for out in [1.5, 1.01] {
+        assert!(bent(out, out).is_ok(), "{out}: {:?}", bent(out, out).err());
+        for half in [out - 0.005, out + 0.005] {
+            let beside = bent(out, half).unwrap_err().to_string();
+            assert!(beside.contains("crosses section 2's plane 0.005 mm from its curves"), "{out}, {half}: {beside}");
+        }
     }
 
     let curve = |z: f64| {
