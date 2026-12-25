@@ -937,6 +937,8 @@ fn line_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// Residual rows of one constraint.
 fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
     use ConstraintKind::*;
+    #[cfg(test)]
+    crate::tests::count_constraint_check();
     match *k {
         PatternPoint { p, q, center, angle, mut offset, directions } => {
             for (l, distance) in directions.into_iter().flatten() {
