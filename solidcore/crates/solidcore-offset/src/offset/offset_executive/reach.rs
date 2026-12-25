@@ -3219,6 +3219,8 @@ fn moved_face_clear_by(
             if met.is_empty() {
                 return Ok(true);
             }
+            if std::env::var_os("SC_NOBAND").is_some() { return Ok(false); } // DIAG
+            if std::env::var_os("SC38288").is_some() { eprintln!("DIAG own {own:?} ring {ring:?} {found:?} met {met:?} band {:?}", band::Band::of(k, b, own, ring, found, tolerance)); } // DIAG
             let Some(band) = band::Band::of(k, b, own, ring, found, tolerance)? else {
                 return Ok(false);
             };
