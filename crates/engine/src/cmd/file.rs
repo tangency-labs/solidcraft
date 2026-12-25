@@ -454,7 +454,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&APPS_CONTRACT)
         .output(output_schema_for::<AppsResult>)
         .params("→ the apps the user added in Send to App: [{id, name, kind, program, args, formats, default_format, found}]; pass an id or a name as file.send_to_app's `target`"),
-    CommandSpec::new("file.open_in_easyprint", "Open with EasyPrint", easyprint::open_in_easyprint)
+    CommandSpec::new("file.open_in_easyprint", "Open with EasyPrint", |s, p| explicit_export(s, p, easyprint::open_in_easyprint))
         .icon("mesh_export")
         .noundo()
         .params(concat!(
@@ -10126,6 +10126,17 @@ Shape { geometry Box { size 2 2 2 } }",
             }
             std::fs::write(&sibling, b"previous export").unwrap();
         }
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        opened.easyprint_upload = Some(std::sync::Arc::new(move |_name, bytes| {
+            log.lock().unwrap().push(bytes);
+            Ok(())
+        }));
+        let bodies: Vec<String> = opened.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let reply = opened.execute("file.open_in_easyprint", &json!({"consent":true,"bodies":bodies})).unwrap();
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().is_some_and(|line| line.contains("future_angle"))), "{reply}");
+        assert!(matches!(sent.lock().unwrap().as_slice(), [file] if !file.is_empty()), "{reply}");
         let reply = opened.execute("file.save_as", &json!({"path":path,"also_export":["step","stl","3mf"]})).unwrap();
         let exports = reply["also_exported"].as_array().unwrap();
         assert_eq!(exports.len(), 3);
