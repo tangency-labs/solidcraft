@@ -7,6 +7,7 @@ use craft_plugin::{
     MAX_MEMORY_MIB, Manifest, PluginHost, Result,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Component as PathComponent, Path, PathBuf};
@@ -1257,6 +1258,7 @@ fn run_mode<H: PluginHost + 'static>(
         .iter()
         .any(|c| c.split_once('@').is_some_and(|(name, version)| name == "forms" && craft_plugin::capability_version(version) == Some((0, 1))));
     let user_storage = granted_capabilities.iter().any(|c| c.starts_with("user-storage@"));
+    let component_key = ui::enabled(runtime).then(|| (bytes.len(), component_digest(bytes)));
     let (mut state, outcome) = execute(
         host,
         runtime,
@@ -1264,6 +1266,7 @@ fn run_mode<H: PluginHost + 'static>(
         params,
         event,
         compiled,
+        component_key,
         commands,
         (folders, input_folders),
         options,
@@ -1307,6 +1310,7 @@ fn execute<H: PluginHost + 'static>(
     params: String,
     event: Option<&craft_plugin::ui::UiEvent>,
     (engine, component, stack): (Engine, Component, usize),
+    component_key: Option<(usize, [u8; 32])>,
     (commands, groups, design_tokens): (BTreeMap<String, CommandSchema>, BTreeSet<String>, bool),
     (folders, input_folders): (BTreeMap<String, Folder>, BTreeMap<String, Folder>),
     options: RuntimeOptions,
@@ -1388,9 +1392,9 @@ fn execute<H: PluginHost + 'static>(
             }
             Wit::Current if ui::enabled(runtime) => {
                 if panel_v2(&engine, &component) {
-                    ui_v2::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                    ui_v2::call_entry(&engine, &mut store, &component, component_key, runtime, &entry.name, &params, event)
                 } else {
-                    ui::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                    ui::call_entry(&engine, &mut store, &component, component_key, runtime, &entry.name, &params, event)
                 }
             }
             Wit::Current => {
@@ -1743,12 +1747,27 @@ struct Compiled {
     tier: Tier,
 }
 
-/// The most recently compiled component, whether a background thread is compiling it with
-/// Cranelift, and Wasmtime's disk cache. Keeping the compiled code in memory lets the next call
-/// start at once, and the disk cache lets the next session skip the compile. Every call still gets
-/// a fresh instance and store.
+const MAX_DESCRIBED_CACHE: usize = 32;
+
+struct Described {
+    v2: bool,
+    len: usize,
+    digest: [u8; 32],
+    declarations: craft_plugin::ui::Declarations,
+}
+
+fn component_digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// The most recently compiled component, cached static `ui-provider.describe` declarations keyed
+/// by component binary, whether a background thread is compiling it with Cranelift, and
+/// Wasmtime's disk cache. Keeping the compiled code in memory lets the next call start at once,
+/// and the disk cache lets the next session skip the compile. Every call still gets a fresh
+/// instance and store.
 struct Cache {
     compiled: Mutex<Option<Compiled>>,
+    described: Mutex<Vec<Described>>,
     optimizing: AtomicBool,
     /// Wasmtime's compilation cache in the folder the app set ([`crate::set_compile_cache_dir`]),
     /// opened on first use, or none.
@@ -1756,16 +1775,43 @@ struct Cache {
     /// Tests hold this to keep the background compile from starting until they let it.
     #[cfg(test)]
     gate: Mutex<()>,
+    /// Counts guest `ui-provider.describe` invocations on this test thread.
+    #[cfg(test)]
+    describe_calls: AtomicUsize,
 }
 impl Cache {
     const fn new() -> Self {
         Self {
             compiled: Mutex::new(None),
+            described: Mutex::new(Vec::new()),
             optimizing: AtomicBool::new(false),
             disk: OnceLock::new(),
             #[cfg(test)]
             gate: Mutex::new(()),
+            #[cfg(test)]
+            describe_calls: AtomicUsize::new(0),
         }
+    }
+
+    fn cached_declarations(&self, v2: bool, len: usize, digest: [u8; 32]) -> Option<craft_plugin::ui::Declarations> {
+        let mut entries = self.described.lock().ok()?;
+        let pos = entries.iter().position(|entry| entry.v2 == v2 && entry.len == len && entry.digest == digest)?;
+        let entry = entries.remove(pos);
+        let declarations = entry.declarations.clone();
+        entries.push(entry);
+        Some(declarations)
+    }
+
+    fn store_declarations(&self, v2: bool, len: usize, digest: [u8; 32], declarations: craft_plugin::ui::Declarations) {
+        let Ok(mut entries) = self.described.lock() else {
+            return;
+        };
+        if let Some(pos) = entries.iter().position(|entry| entry.v2 == v2 && entry.len == len && entry.digest == digest) {
+            entries.remove(pos);
+        } else if entries.len() >= MAX_DESCRIBED_CACHE {
+            entries.remove(0);
+        }
+        entries.push(Described { v2, len, digest, declarations });
     }
     /// Wasmtime's own compilation cache, or none. Its key covers the component's bytes, Wasmtime's
     /// version and every compile setting (fuel, epoch interruption, the processor's features), so a
