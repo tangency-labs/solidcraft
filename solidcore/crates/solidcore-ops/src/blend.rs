@@ -1627,7 +1627,19 @@ struct Made {
 /// the chain there
 /// ([`sphere_seam_turns_onto_pole_edges`]), and the rest of this ladder runs on the turned body,
 /// kept on the same terms.
+///
+/// Its traces end as the try of the blend it is in asks ([`or_with_trace_ends_closed`]).
 fn pass(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    as_this_try_asks(k, |k| pass_as_asked(k, b, p, stopped))
+}
+
+/// [`pass`], with the kernel's traces set.
+fn pass_as_asked(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
@@ -3891,9 +3903,11 @@ fn blend_impl(
             &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
         );
     }
-    let made = blend_impl_tried(
-        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-    );
+    let made = or_with_trace_ends_closed(|| {
+        blend_impl_tried(
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+        )
+    });
     op.end(&made);
     made
 }
@@ -4876,6 +4890,87 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
         .try_with(|c| c.replace(was))
         .unwrap_or(SeamSplit::Off);
     (made, left)
+}
+
+/// Which try at a blend this thread is in ([`or_with_trace_ends_closed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceTry {
+    /// None yet: outside the blend.
+    Outside,
+    /// The first: a trace that stops just short of its boundary end point is left so.
+    First,
+    /// The first, where a trace was left short.
+    LeftShort,
+    /// The second: such a trace is closed onto its end point.
+    Closed,
+}
+
+thread_local! {
+    static TRACE_TRY: std::cell::Cell<TraceTry> = const { std::cell::Cell::new(TraceTry::Outside) };
+}
+
+/// `run` with the kernel's traces ending as the try this thread is in asks, and noted in it
+/// where one was left short.
+fn as_this_try_asks<T>(k: &mut Kernel, run: impl FnOnce(&mut Kernel) -> T) -> T {
+    let (made, left_short) = k.with_trace_ends_closed(trace_try() == TraceTry::Closed, run);
+    if left_short && trace_try() == TraceTry::First {
+        let _ = TRACE_TRY.try_with(|c| c.set(TraceTry::LeftShort));
+    }
+    made
+}
+
+fn trace_try() -> TraceTry {
+    TRACE_TRY
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(TraceTry::Outside)
+}
+
+/// `run` in the try `state`, the state before put back after it; the state `run` left.
+fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
+    let was = TRACE_TRY
+        .try_with(|c| c.replace(state))
+        .unwrap_or(TraceTry::Outside);
+    let made = run();
+    let left = TRACE_TRY
+        .try_with(|c| c.replace(was))
+        .unwrap_or(TraceTry::Outside);
+    (made, left)
+}
+
+/// (not upstream, tangency-labs/solidcraft#36057) `run`, a whole blend with all it tries; where it
+/// is refused and one of its traces was left just short of the boundary point it was to end on,
+/// once more with such a trace closed onto it ([`Kernel::with_trace_ends_closed`]). Rounds beside
+/// a chamfer on a drafted tray meet in such traces, and left short they do not close the solid.
+/// Closed, a round that builds without gets edges up to 5e-4 mm away, which a later Shell can fail
+/// on, so only a refused blend comes to it. The same holds for the larger tolerance the corners
+/// a blend makes take to cover their own distance to their faces and edges (#33644): the second
+/// try gives it to every corner, the first only to those of a blend that ends past the start of
+/// a foot round. The second try's result passes the checks every blend's does, and where it does
+/// not build the first refusal stands. A blend inside a blend is part of its try.
+fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    if trace_try() != TraceTry::Outside {
+        return run();
+    }
+    let refused = match in_trace_try(TraceTry::First, &run) {
+        (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)), _) => {
+            return Err(e)
+        }
+        (Err(e), TraceTry::LeftShort) => e,
+        (made, _) => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let again = in_trace_try(TraceTry::Closed, || {
+        crate::attempts::run("ops.blend.trace_ends_closed", &run)
+    });
+    match again.0 {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
 }
 
 /// Whether this thread's sessions may roll a round past the end of the wall beside it
@@ -6403,35 +6498,40 @@ fn paired_riser(
     options: BlendOptions,
 ) -> Result<Blended> {
     with_body("paired_riser", body, |k, b| {
-        with_made_faces(k, b, |k, b| {
-            let Some(picked) = asked_edges_on(b, order, edges) else {
-                return Ok(Err(Error::Argument));
-            };
-            let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-            {
-                let mut session = FilletSession::new(k, b)?;
-                session.prepare_per_edge_constant_radius(
-                    k,
-                    &picked,
-                    radii,
-                    &[FilletSurfaceGeneratorType::Circular],
-                    1,
-                    0.5,
-                )?;
-                if !session.consume_riser(k)? {
-                    return Ok(Err(Error::NoRoom));
-                }
-            }
-            Ok(
-                finish_under(k, std::mem::take(b), expect, options.contract)?.map(|(made, _)| {
-                    *b = made;
-                    Blended {
-                        dropped: vec![false; edges.len()],
-                        holes: Vec::new(),
-                        made: Vec::new(),
+        // (its session is no [`pass`])
+        as_this_try_asks(k, |k| {
+            with_made_faces(k, b, |k, b| {
+                let Some(picked) = asked_edges_on(b, order, edges) else {
+                    return Ok(Err(Error::Argument));
+                };
+                let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+                {
+                    let mut session = FilletSession::new(k, b)?;
+                    session.prepare_per_edge_constant_radius(
+                        k,
+                        &picked,
+                        radii,
+                        &[FilletSurfaceGeneratorType::Circular],
+                        1,
+                        0.5,
+                    )?;
+                    if !session.consume_riser(k)? {
+                        return Ok(Err(Error::NoRoom));
                     }
-                }),
-            )
+                }
+                Ok(
+                    finish_under(k, std::mem::take(b), expect, options.contract)?.map(
+                        |(made, _)| {
+                            *b = made;
+                            Blended {
+                                dropped: vec![false; edges.len()],
+                                holes: Vec::new(),
+                                made: Vec::new(),
+                            }
+                        },
+                    ),
+                )
+            })
         })
     })?
 }
@@ -12125,27 +12225,29 @@ pub fn fillet_two_distances(
     let [a, b] = distances;
     let sizes = [ChamferSize::Distances(if flip { [b, a] } else { [a, b] })];
     let contract = Contract::Closed;
-    ConcaveTrim::run_or_retry(|trim| {
-        with_body("fillet_two_distances", body, |k, b| {
-            let picked = match each_once(b.edge_list(), edges) {
-                Ok(picked) => picked,
-                Err(e) => return Ok(Err(e)),
-            };
-            let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))?
-            else {
-                return Ok(Err(Error::Argument));
-            };
-            let expect = blend_expect(k, b, contract)?;
-            let section = Section::Conic {
-                sizes: &sizes,
-                along: &along,
-            };
-            let pass = together(&picked, section, Turn::Mitre, &[], &[], contract, trim);
-            if let Err(e) = pass_or_refuse(k, b, pass)? {
-                return Ok(Err(e));
-            }
-            done(k, b, expect, contract)
-        })?
+    or_with_trace_ends_closed(|| {
+        ConcaveTrim::run_or_retry(|trim| {
+            with_body("fillet_two_distances", body, |k, b| {
+                let picked = match each_once(b.edge_list(), edges) {
+                    Ok(picked) => picked,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))?
+                else {
+                    return Ok(Err(Error::Argument));
+                };
+                let expect = blend_expect(k, b, contract)?;
+                let section = Section::Conic {
+                    sizes: &sizes,
+                    along: &along,
+                };
+                let pass = together(&picked, section, Turn::Mitre, &[], &[], contract, trim);
+                if let Err(e) = pass_or_refuse(k, b, pass)? {
+                    return Ok(Err(e));
+                }
+                done(k, b, expect, contract)
+            })?
+        })
     })
 }
 
@@ -12210,6 +12312,25 @@ enum Along<'a> {
 /// [`sides_turned_over_in_turns`]; refused, built once more as [`or_with_swept_walls`] does.
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    in_turn: InTurn,
+) -> Result<()> {
+    or_with_trace_ends_closed(|| {
+        chamfer_sides_tried(
+            body, order, edges, along, distance, second, contract, in_turn,
+        )
+    })
+}
+
+/// [`chamfer_sides_impl`], in the try its traces end by.
+#[allow(clippy::too_many_arguments)]
+fn chamfer_sides_tried(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
@@ -12908,8 +13029,10 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
-        fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+    or_with_trace_ends_closed(|| {
+        law_corners_or_as_before(body, || {
+            fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+        })
     })
 }
 
@@ -13088,10 +13211,12 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
-        fillet_variable_once(
-            body, order, edge, start, degree, knots, radii, contract, section,
-        )
+    or_with_trace_ends_closed(|| {
+        law_corners_or_as_before(body, || {
+            fillet_variable_once(
+                body, order, edge, start, degree, knots, radii, contract, section,
+            )
+        })
     })
 }
 
