@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.offset_free_ends": "Free endpoints",
+    "ui.offset_free_ends_tip": "Let both ends of an open chain of lines and arcs slide without changing the offset distance."
+  },
+  "ar": {
+    "ui.offset_free_ends": "تحرير نقطتي النهاية",
+    "ui.offset_free_ends_tip": "اسمح بانزلاق طرفي سلسلة مفتوحة من الخطوط والأقواس دون تغيير مسافة الإزاحة."
+  },
+  "de": {
+    "ui.offset_free_ends": "Endpunkte freigeben",
+    "ui.offset_free_ends_tip": "Beide Enden einer offenen Kette aus Linien und Bögen verschieben, ohne den Versatzabstand zu ändern."
+  },
+  "he": {
+    "ui.offset_free_ends": "שחרור נקודות הקצה",
+    "ui.offset_free_ends_tip": "לאפשר לשני הקצוות של שרשרת פתוחה של קווים וקשתות להחליק בלי לשנות את מרחק ההיסט."
+  },
+  "ja": {
+    "ui.offset_free_ends": "端点を解放",
+    "ui.offset_free_ends_tip": "オフセット距離を変えずに、線分と円弧からなる開いたチェーンの両端を曲線に沿って移動できるようにします。"
+  },
+  "ko": {
+    "ui.offset_free_ends": "끝점 고정 해제",
+    "ui.offset_free_ends_tip": "오프셋 거리를 유지하면서 선과 호로 이루어진 열린 체인의 양 끝점을 곡선을 따라 이동할 수 있게 합니다."
+  },
+  "vi": {
+    "ui.offset_free_ends": "Thả tự do hai đầu mút",
+    "ui.offset_free_ends_tip": "Cho phép hai đầu của chuỗi hở gồm các đoạn thẳng và cung tròn trượt mà không thay đổi khoảng dời."
+  },
+  "zh": {
+    "ui.offset_free_ends": "释放端点",
+    "ui.offset_free_ends_tip": "允许由线段和圆弧组成的开放链的两个端点沿曲线滑动，同时保持偏移距离不变。"
+  }
+}

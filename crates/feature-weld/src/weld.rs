@@ -21,8 +21,18 @@ pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "
 pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
 /// `h2` is the second half's face height of a fillet, read only when `different_halves` is on;
 /// saved, it builds the halves even with no `face2` ([`WeldSettings::face2`]).
-pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "h2", "s", "d", "w", "t", "l", "e", "n"];
+pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "h2", "s", "d", "w", "t", "l", "e", "n", "o"];
+
+/// The most spots a row along an edge lays (W48): a larger count, or a pitch that would give more,
+/// is refused.
+pub const MAX_ROW_SPOTS: f64 = 10_000.0;
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
+/// A design's weld symbol standard, read leniently (#24180 W42): one of [`SYMBOL_STANDARDS`], else
+/// none, so a standard this build does not know drops the field rather than refusing the design.
+pub fn deserialize_design_standard<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.as_ref().and_then(serde_json::Value::as_str).filter(|s| SYMBOL_STANDARDS.contains(s)).map(str::to_owned))
+}
 /// `x`, `k`, `uu`, `jj`: double-V, double-bevel, double-U and double-J, plates prepared from both
 /// faces (ISO 9692-1:2004 Table 2 refs. 2.5, 2.9, 2.7, 2.11), each its own joint; a `u` or `j`
 /// welded on both sides is a single U or J sealed from the back (refs. 2.6, 2.10).
@@ -108,7 +118,9 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
         // (s: a stake weld's depth into the web)
         "seam" => &["w", "l", "s"],
         "plug" => &["h", "e"],
-        "spot" | "stud" => &["d", "e"],
+        // a row of spots along an edge (W48): `o` in from it, by pitch `e` or count `n`
+        "spot" => &["d", "e", "n", "o"],
+        "stud" => &["d", "e"],
         "surfacing" => &["t", "w", "n"],
         "tack" => &["l", "e", "n"],
         _ => &[],
@@ -594,7 +606,7 @@ impl WeldSettings {
     /// alone, with the arrow side's picks. Where the two types read their joint from different
     /// pick groups (a fillet's `line`, a groove weld's `groove`), the arrow side's group names the
     /// other side's joint too.
-    fn other_settings(&self) -> Option<WeldSettings> {
+    pub(crate) fn other_settings(&self) -> Option<WeldSettings> {
         let o = self.other_side.as_ref()?;
         let mut other = WeldSettings {
             weld_type: o.weld_type.clone(),
@@ -1007,6 +1019,26 @@ impl WeldSettings {
         }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());
+        }
+        if self.weld_type == "spot" {
+            // a row along an edge (W48) is a spot weld with its inset o; one saved before rows with
+            // a `line` pick and no o builds its clicked spots, as it did
+            let valid = if self.size.contains_key("o") {
+                self.picks.get("line").is_some_and(|l| !l.is_empty())
+                    && match (self.size.get("e"), self.size.get("n")) {
+                        (Some(_), None) => true,
+                        (None, Some(n)) => n.fract() == 0. && (1.0..=MAX_ROW_SPOTS).contains(n),
+                        _ => false,
+                    }
+            } else {
+                !self.size.contains_key("n")
+            };
+            if !valid {
+                return Err(
+                    "a row of spots needs its inset o, its edge in `line` and one of e or n (a whole number from 1 to 10000); spots without a row take no n"
+                        .into(),
+                );
+            }
         }
         if self.weld_type == "tack" {
             let valid = self.size.contains_key("l")

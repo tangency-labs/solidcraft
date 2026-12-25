@@ -442,6 +442,12 @@ fn canvas_or_absent(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+/// Why an image width is refused. A width of 0 or less is not positive; a positive one is refused
+/// only for lying outside 1e-6 to 1e7 mm. The handlers put the key before it.
+pub(crate) fn width_problem(width: f64) -> &'static str {
+    if width.is_finite() && width > 0.0 { "must be between 1e-6 and 1e7 (more than 1e-6, less than 1e7)" } else { "must be positive" }
+}
+
 /// An image width in mm: above 0 and below 1e7, as `cmd/sketch_canvas.rs` requires.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CanvasWidth(pub f64);
@@ -451,7 +457,8 @@ impl<'de> Deserialize<'de> for CanvasWidth {
         match Value::deserialize(d)? {
             Value::Number(n) => match n.as_f64() {
                 Some(w) if w > 1e-6 && w < 1e7 => Ok(CanvasWidth(w)),
-                _ => Err(D::Error::custom("must be positive")),
+                Some(w) => Err(D::Error::custom(width_problem(w))),
+                None => Err(D::Error::custom("must be positive")),
             },
             _ => Err(D::Error::custom("must be a number of mm")),
         }

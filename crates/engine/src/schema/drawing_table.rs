@@ -129,6 +129,10 @@ pub struct RevisionTableParams {
     /// The sheet, by id or name.
     #[serde(deserialize_with = "super::drawing_sheet::sheet_ref")]
     pub sheet: String,
+    /// The texts of a first revision, added with the table when the drawing has no revision yet
+    /// (its revision the drawing's first number unless given).
+    #[serde(default)]
+    pub first: Option<super::drawing_revision::RowSet>,
 }
 
 /// What `drawing.table.edit` takes.
@@ -155,7 +159,8 @@ pub struct TableResult {
     pub sheet: String,
     /// The record, as the drawing saves it.
     pub record: Value,
-    /// Its view's item numbers couldn't be saved, so they can still move, and why.
+    /// Its view's item numbers couldn't be saved, so they can still move, and why; an override just
+    /// given that names no row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

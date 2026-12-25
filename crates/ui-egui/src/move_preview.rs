@@ -452,6 +452,7 @@ impl MovePreview {
             replaced,
             outlines: Vec::new(),
             error: None,
+            refused: None,
             warning: None,
             bounds,
             layer,
@@ -1141,22 +1142,31 @@ mod tests {
         app
     }
 
-    /// Weld playground 4f: a moved part's weld goes with it, its bead left out where it stood, and
-    /// its layer is drawn again only when the move takes the bead past its gap tolerance (red).
+    /// Weld playground 4f: a moved part's weld goes with it, its bead left out where it stood. The
+    /// part welded to it moves too (#24180 W85), so no move opens the joint's gap: the layer stays
+    /// as built however far it goes. A bead carried off a part left standing turns red past its gap
+    /// tolerance.
     #[test]
     fn a_moved_parts_weld_goes_with_it_and_turns_red_past_its_gap_tolerance() {
         let lift = |z: f64| [("solid.move".to_string(), json!({"bodies": ["Stem"], "translate": [0, 0, z]}))];
         let plain = welded_tee();
         let c = colors(&plain);
         let built = MovePreview::default().compute(&plain, &lift(0.2), c).unwrap().unwrap();
-        assert!(built.replaced.len() > 1 && built.replaced[0] == "Stem", "the bead is drawn moved: {:?}", built.replaced);
+        assert!(built.replaced.len() > 2 && built.replaced[..2] == ["Stem", "Plate"], "the plate and the bead go too: {:?}", built.replaced);
         let bare = MovePreview::default().compute(&plate_and_pin(), &[("solid.move".to_string(), json!({"bodies": ["Pin"]}))], c);
         assert!(bare.unwrap().unwrap().replaced == ["Pin"], "no weld, nothing else left out");
         let gpu = on_gpu(welded_tee());
         let mut pv = MovePreview::default();
-        // a Move takes the welded plate along (welded parts move as one, #24180), so the gap opens
-        // only where the stem alone is moved off its weld: as Align's eased move draws the bodies
-        // it is given, no others
+        let key = |pv: &mut MovePreview, z: f64| pv.compute(&gpu, &lift(z), c).unwrap().unwrap().layer.unwrap().key;
+        let (near, far) = (key(&mut pv, 0.2), key(&mut pv, 5.0));
+        assert_eq!(near, far, "welded parts move as one: the bead fits and nothing is built again");
+        let carried = plain.session.welds_carried_by(&plain.session.world_state().unwrap(), &["Stem".to_string()]);
+        let fits = |z: f64| carried[0].fits(&rigid(Vec3::new(0.0, 0.0, z), Vec3::ZERO, Vec3::Z, 0.0));
+        assert!(fits(0.2) && fits(0.3), "within ISO 5817 level C (1.3 mm)");
+        assert!(!fits(5.0), "5 mm off a plate left standing the bead is drawn red");
+        assert_ne!(layer_key(1, c, false, &[true]), layer_key(1, c, false, &[false]), "which draws the layer again");
+        // A bead whose stem alone is moved (Align's eased move draws the bodies it is given, no others)
+        // is drawn again once its gap is past the tolerance.
         let stem = ["Stem".to_string()];
         let key = |pv: &mut MovePreview, z: f64| {
             let up = rigid(Vec3::new(0.0, 0.0, z), Vec3::ZERO, Vec3::Z, 0.0);

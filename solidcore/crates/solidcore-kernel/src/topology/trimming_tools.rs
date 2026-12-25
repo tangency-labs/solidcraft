@@ -1356,6 +1356,35 @@ fn move_loopuse_first(
     Ok(())
 }
 
+/// (not upstream) Makes `l` its face's first loop: its two loop uses go to the head of their
+/// face uses' lists, as [`fix_trim_loop_order`] moves the outer loop, and the face's loop list
+/// follows. Nothing else changes.
+///
+/// # Errors
+///
+/// `SM_ERR_NULL_POINTER` for a loop without both loop uses or a loop use without face use;
+/// those of the topology reads.
+pub(crate) fn put_loop_first(b: &mut Brep, l: LoopId) -> Result<()> {
+    let (lu_a, lu_b) = lu1::loop_loopuses(b, l)?;
+    let lu_b = lu_b.ok_or_else(|| null("loop without second loop use"))?;
+    for lu in [lu_a, lu_b] {
+        let fu = b
+            .loopuse(lu)?
+            .faceuse
+            .ok_or_else(|| broken_link(LU_NO_FU))?;
+        move_loopuse_first(b, fu, lu)?;
+    }
+    let f = b.loop_(l)?.face;
+    let loops = &mut b.face_mut(f)?.loops;
+    if loops.contains(&l) {
+        let rest = std::mem::take(loops);
+        *loops = std::iter::once(l)
+            .chain(rest.into_iter().filter(|&x| x != l))
+            .collect();
+    }
+    Ok(())
+}
+
 /// Why a loop use of a face's loop has no face use.
 const LU_NO_FU: &str = "a loop use of the face's loop has no face use, though a face's loop \
                         uses sit in its face uses";
@@ -1550,6 +1579,74 @@ fn curve_within(k: &Kernel, c: &Curve, p: Point3, tol: f64) -> Result<bool> {
     Ok(sphere.center.distance(p) + sphere.radius <= tol)
 }
 
+/// Minimum curve count at which [`order_curves_into_loops`] builds a call-local 3D
+/// [`SpatialIndex`](crate::topology::brep::validation::spatial::SpatialIndex) over curve
+/// endpoints to avoid O(N²) endpoint scans on perforated plates and dense loop sets.
+const ORDER_CURVES_SPATIAL_THRESHOLD: usize = 32;
+
+/// Widens a finite tolerance by four ULPs so axis-aligned `SpatialIndex` culling is a
+/// strict superset of Euclidean `< tol` / `<= tol` tests despite subtraction, squaring,
+/// or square-root rounding. Tolerances below `1e-150` (where `dx * dx` can underflow to
+/// subnormal/zero while `|dx| > tol`) or non-finite tolerances return `f64::INFINITY`,
+/// causing `SpatialIndex::near_point` to fall back to scanning every ordinal in order.
+fn spatial_query_tol(tol: f64) -> f64 {
+    if tol.is_finite() && tol >= 1e-150 {
+        let mut q = tol;
+        for _ in 0..4 {
+            q = crate::geom::certified::next_up(q);
+        }
+        q
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// [`find_first_point_within_tol_to_pnt`] accelerated with a call-local 3D
+/// [`SpatialIndex`](crate::topology::brep::validation::spatial::SpatialIndex) over
+/// `points`: returns `Some(index)` iff a point other than `target` lies strictly within
+/// `tolerance` of `points[target]`, matching [`find_first_point_within_tol_to_pnt`]'s
+/// `found` and `index` bit-for-bit (including ascending tie-breaking and non-finite /
+/// extreme-tolerance fallbacks).
+fn find_first_point_within_tol_indexed(
+    points: &[Point3],
+    target: usize,
+    tolerance: f64,
+    point_index: Option<&crate::topology::brep::validation::spatial::SpatialIndex>,
+) -> Result<Option<usize>> {
+    let Some(index) = point_index else {
+        let m = find_first_point_within_tol_to_pnt(points, target, tolerance)?;
+        return Ok(m.found.then_some(m.index));
+    };
+    let pt = *points.get(target).ok_or(SolidError::InvalidInput {
+        operation: "geom::tools::find_first_point_within_tol_to_pnt",
+        reason: "target index outside the point array",
+    })?;
+    if ![pt.x, pt.y, pt.z, tolerance].iter().all(|x| x.is_finite())
+        || !(1e-150..=1e49).contains(&tolerance)
+    {
+        let m = find_first_point_within_tol_to_pnt(points, target, tolerance)?;
+        return Ok(m.found.then_some(m.index));
+    }
+    let candidates = index.near_point(pt, spatial_query_tol(tolerance));
+    let mut closest = crate::math::BIG_DOUBLE;
+    let mut found_idx = 0usize;
+    for i in candidates {
+        if i == target {
+            continue;
+        }
+        let Some(&curr) = points.get(i) else {
+            continue;
+        };
+        let len_sq = (curr - pt).length_squared();
+        if closest > len_sq {
+            closest = len_sq;
+            found_idx = i;
+        }
+    }
+    let closest = crate::geom::vector3d::sqrt(closest);
+    Ok((closest < tolerance).then_some(found_idx))
+}
+
 /// Not upstream (WR-591, the fork's `sm_NextRoundTheVertex`, tangency-labs/smlib
 /// 9209e76): the curve end a loop goes on from at a vertex where several curve ends
 /// meet. `arrive` is the end the loop arrives by (`2i` the start of curve `i`, `2i + 1`
@@ -1573,6 +1670,7 @@ fn curve_within(k: &Kernel, c: &Curve, p: Point3, tol: f64) -> Result<bool> {
 /// # Errors
 ///
 /// `SM_ERR` for a zero tangent at an end there; those of the curve evaluations.
+#[allow(clippy::too_many_arguments)]
 fn next_round_the_vertex(
     k: &Kernel,
     curves: &[Curve],
@@ -1583,6 +1681,7 @@ fn next_round_the_vertex(
     close: usize,
     tol_3d: f64,
     found: usize,
+    point_index: Option<&crate::topology::brep::validation::spatial::SpatialIndex>,
 ) -> Result<usize> {
     // the ends there the loop can go on from
     let arrive_pt = at(ends, arrive)?;
@@ -1591,13 +1690,14 @@ fn next_round_the_vertex(
     // Each unseen collapsed curve at this vertex records `(curve_index, near_pt, far_pt)` when
     // its nearer end to `arrive_pt` is strictly closer to `arrive_pt` than its farther end.
     let mut collapsed_ahead: Vec<(usize, Point3, Point3)> = Vec::new();
-    for (ii, end) in ends.iter().enumerate() {
+    let mut visit_candidate = |ii: usize| -> Result<()> {
+        let end = at(ends, ii)?;
         if ii == arrive || end.distance(found_pt) > tol_3d {
-            continue;
+            return Ok(());
         }
         let curve_idx = ii / 2;
         if at(seen, curve_idx)? && ii != close {
-            continue;
+            return Ok(());
         }
         // A curve collapsed to this vertex (all of it within `tol_3d` of `found_pt`) offers
         // only the end nearer to `arrive_pt` (tie-breaking to its start, #17033), so it runs
@@ -1622,13 +1722,23 @@ fn next_round_the_vertex(
                 d_mate < d_this
             };
             if is_far_end {
-                continue;
+                return Ok(());
             }
             if d_this < d_mate {
-                collapsed_ahead.push((curve_idx, *end, mate_pt));
+                collapsed_ahead.push((curve_idx, end, mate_pt));
             }
         }
         candidates.push(ii);
+        Ok(())
+    };
+    if let Some(index) = point_index {
+        for ii in index.near_point(found_pt, spatial_query_tol(tol_3d)) {
+            visit_candidate(ii)?;
+        }
+    } else {
+        for ii in 0..ends.len() {
+            visit_candidate(ii)?;
+        }
     }
     if candidates.len() >= 2 {
         // Do not jump past an unseen collapsed curve onto an end sitting at its far side:
@@ -1891,6 +2001,11 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     // Not upstream (WR-591; tangency-labs/smlib b0ee3f9): the normal the loops turn
     // about where several curve ends meet, one for the whole call
     let turn_normal = loops_turn_normal(k, curves, out.curves_box.sphere_bound().center)?;
+    let point_index = (n_curves >= ORDER_CURVES_SPATIAL_THRESHOLD).then(|| {
+        crate::topology::brep::validation::spatial::SpatialIndex::new(
+            vertex_points.iter().map(|&p| Some(Extent3d::from_point(p))),
+        )
+    });
 
     let mut plane_base_count: usize = 0;
     // Not upstream (solidcore#3659): the loops' area vectors summed, and the sum of
@@ -1960,7 +2075,7 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
             } else {
                 2 * curve_index
             };
-            let m = find_first_point_within_tol_to_pnt(
+            let Some(matched_index) = find_first_point_within_tol_indexed(
                 &vertex_points,
                 target,
                 if tol_3d > feature_size {
@@ -1968,14 +2083,14 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
                 } else {
                     feature_size
                 },
-            )?;
-
-            // abnormal exit: open loop (no matches) or compound loop
-            if !m.found {
+                point_index.as_ref(),
+            )?
+            else {
+                // abnormal exit: open loop (no matches) or compound loop
                 out.closed = false;
                 loop_closed = false;
                 break;
-            }
+            };
 
             // Not upstream (WR-591): where more curve ends meet at this vertex (loops
             // touching there), the loop goes on along the curve next round the vertex
@@ -1989,7 +2104,8 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
                 target,
                 2 * first_curve_index,
                 tol_3d,
-                m.index,
+                matched_index,
+                point_index.as_ref(),
             )?;
 
             // Matching Curve index and seen status
@@ -4748,5 +4864,127 @@ mod tests {
                 .sm_status(),
             Some(crate::error::SM_ERR)
         );
+    }
+
+    #[test]
+    fn order_curves_spatial_index_matches_linear_scan_with_ties_and_non_finite() {
+        use crate::topology::brep::validation::spatial::SpatialIndex;
+        let k = Kernel::default();
+
+        // 1. Direct parity on `find_first_point_within_tol_indexed` across ties,
+        //    near-tolerance distances, tiny underflow tolerances, and NaN/non-finite entries.
+        let pts = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1e-7, 0.0, 0.0),
+            Point3::new(0.0, 1e-7, 0.0), // exact distance tie with index 1 from index 0
+            Point3::new(-1e-7, 0.0, 0.0),
+            Point3::new(1e-200, 0.0, 0.0), // sub-underflow distance from index 0
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(f64::NAN, 0.0, 0.0),
+            Point3::new(f64::INFINITY, 0.0, 0.0),
+        ];
+        let index = SpatialIndex::new(pts.iter().map(|&p| Some(Extent3d::from_point(p))));
+        for target in 0..pts.len() {
+            for tol in [
+                -1.0,
+                0.0,
+                1e-300,
+                1e-7,
+                crate::geom::certified::next_up(1e-7),
+                1e-5,
+                1.0,
+                1e60,
+                f64::INFINITY,
+                f64::NAN,
+            ] {
+                let linear = find_first_point_within_tol_indexed(&pts, target, tol, None).unwrap();
+                let indexed =
+                    find_first_point_within_tol_indexed(&pts, target, tol, Some(&index)).unwrap();
+                assert_eq!(indexed, linear, "target={target} tol={tol}");
+            }
+        }
+
+        // 2. Dense multi-loop curve set (>= ORDER_CURVES_SPATIAL_THRESHOLD = 32) including
+        //    touching loops at a shared corner (ties + `next_round_the_vertex` turn order).
+        let mut cs: Vec<Curve> = Vec::new();
+        // 10 disjoint squares (40 curves) with mixed edge orientations, plus 2 touching squares
+        // sharing the corner (0, 0, 0) (48 curves total > ORDER_CURVES_SPATIAL_THRESHOLD).
+        let mut push_square = |x0: f64, y0: f64, s: f64, flip_odd: bool| {
+            let p0 = [x0, y0, 0.0];
+            let p1 = [x0 + s, y0, 0.0];
+            let p2 = [x0 + s, y0 + s, 0.0];
+            let p3 = [x0, y0 + s, 0.0];
+            cs.push(line3(p0, p1));
+            if flip_odd {
+                cs.push(line3(p2, p1));
+            } else {
+                cs.push(line3(p1, p2));
+            }
+            cs.push(line3(p2, p3));
+            if flip_odd {
+                cs.push(line3(p0, p3));
+            } else {
+                cs.push(line3(p3, p0));
+            }
+        };
+        push_square(0.0, 0.0, 1.0, false);
+        push_square(-1.0, -1.0, 1.0, true); // touches first square at (0, 0, 0)
+        for i in 0..10u32 {
+            let x = 3.0 + 2.0 * f64::from(i);
+            push_square(x, 0.0, 1.0, i % 2 == 1);
+        }
+        assert!(cs.len() >= ORDER_CURVES_SPATIAL_THRESHOLD);
+
+        let r = order_curves_into_loops(&k, &cs, 1e-6).unwrap();
+        assert!(r.closed && r.on_plane, "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![4; 12]);
+        assert_eq!(r.ordered.len(), cs.len());
+        assert_eq!(r.orients.len(), cs.len());
+        assert!((r.plane_normal.z.abs() - 1.0).abs() < 1e-12);
+
+        // Verify `next_round_the_vertex` at the touching vertex (0, 0, 0) agrees between
+        // linear and indexed scans across every arriving end at that vertex.
+        let mut ends = Vec::with_capacity(cs.len() * 2);
+        for c in &cs {
+            let iv = c.natural_interval();
+            ends.push(eval_point(&k, c, iv.min()).unwrap());
+            ends.push(eval_point(&k, c, iv.max()).unwrap());
+        }
+        let end_index = SpatialIndex::new(ends.iter().map(|&p| Some(Extent3d::from_point(p))));
+        let turn_normal = loops_turn_normal(&k, &cs, r.curves_box.sphere_bound().center).unwrap();
+        let seen = vec![false; cs.len()];
+        for arrive in 0..ends.len() {
+            let found = find_first_point_within_tol_indexed(&ends, arrive, 1e-6, None)
+                .unwrap()
+                .unwrap();
+            let close = (arrive / 8) * 8;
+            let naive_next = next_round_the_vertex(
+                &k,
+                &cs,
+                &ends,
+                &seen,
+                turn_normal,
+                arrive,
+                close,
+                1e-6,
+                found,
+                None,
+            )
+            .unwrap();
+            let indexed_next = next_round_the_vertex(
+                &k,
+                &cs,
+                &ends,
+                &seen,
+                turn_normal,
+                arrive,
+                close,
+                1e-6,
+                found,
+                Some(&end_index),
+            )
+            .unwrap();
+            assert_eq!(indexed_next, naive_next, "arrive={arrive}");
+        }
     }
 }
