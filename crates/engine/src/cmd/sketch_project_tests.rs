@@ -9883,6 +9883,18 @@ fn project_to_surface_does_not_extrude_a_clipped_profile_as_a_full_circle() {
     assert!(solidcraft_doc::project::projected_profile(&s.model.state(), dst, &[]).is_none());
     assert!(s.execute("solid.extrude", &json!({"sketch":dst,"distance":2,"operation":"new"})).is_err());
     assert_eq!(s.model.state().bodies.len(), 1);
+
+    // Continued past the plate's edge, x = 10, the outline is the whole circle on the plane z = 3,
+    // and the boss stands on all of it: 9π × 2 mm³.
+    let dst = run(&mut s, "sketch.create", json!({"plane":"XY","offset":9}))["sketch"].as_u64().unwrap();
+    let params = json!({"sources":[{"sketch":src,"profile":0}],"body":"Plate","face":[4,4,3],"past_edge":true});
+    run(&mut s, "sketch.project_to_surface", params);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":dst,"distance":2,"operation":"new","body_name":"Boss"}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let boss = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Boss").unwrap();
+    assert_eq!(boss["closed"], true);
+    assert!((boss["volume_mm3"].as_f64().unwrap() - 18.0 * std::f64::consts::PI).abs() < 1e-3, "{boss}");
 }
 
 #[test]
