@@ -1241,7 +1241,8 @@ mod imp {
     /// round the plate's top, has the end's edge in its plane, and the path's point nearest the
     /// profile is on that edge, along which the profile sweeps no volume (SMLib fails there with a
     /// bare status, #38042). None for any other path, and for a profile standing nearer a place
-    /// where the path crosses its plane than any side in it.
+    /// where the path crosses its plane than any side in it. None too for a profile that reaches
+    /// further inside than a round corner or bend of the path allows.
     ///
     /// Refused where the profile reaches so far inside that the mitres at a side's two corners
     /// cross within it, so the swept body would pass through itself.
@@ -1261,6 +1262,11 @@ mod imp {
         let outline: Vec<Vec3> =
             pieces.iter().flat_map(|x| (0..=8).map(move |i| x.seg.point_at(f64::from(i) / 8.0))).map(|q| plane.to_world(q)).collect();
         let Some(path) = cad_geom::path::closed_path_leaving_plane(path, plane, &outline, CROSSING_SAMPLES, TOL) else { return Ok(None) };
+        // Swept from here, a profile that folds in a bend can come out as a closed body of the wrong size.
+        let segs: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
+        if cad_geom::path::reaches_past_an_arc(&path, plane, &segs) || cad_geom::path::folding_bend(&path, plane, &segs).is_some() {
+            return Ok(None);
+        }
         if let Some(side) = cad_geom::path::side_short_of_its_mitres(&path, &outline, TOL) {
             let mm = |v: f64| match crate::blend::trimmed_mm(v) {
                 zero if zero == "-0" => "0".to_owned(),

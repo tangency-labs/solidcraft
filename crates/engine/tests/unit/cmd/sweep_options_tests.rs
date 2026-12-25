@@ -1282,3 +1282,63 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     assert!(ok(&s), "the fillet still finds its edge");
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }
+
+/// A plate outline 50.18 x 40.81 with a sharp corner at the origin and rounds of radius 6.29 at the
+/// other three, and the profile `points` on the front side's plane, swept round it.
+fn round_a_plate_with_three_rounds(plane: &Value, points: &Value) -> Result<Session, String> {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+    let line = |a: [f64; 2], b: [f64; 2], id: &str| ("sketch.line", json!({"points": [a, b], "ids": [id], "infer": false}));
+    let arc = |a: [f64; 2], through: [f64; 2], b: [f64; 2], id: &str| {
+        ("sketch.arc.three_point", json!({"start": a, "through": through, "end": b, "id": id}))
+    };
+    for (command, params) in [
+        line([0.0, 0.0], [43.89, 0.0], "p0"),
+        arc([43.89, 0.0], [48.337_701_654, 1.842_298_346], [50.18, 6.29], "p1"),
+        line([50.18, 6.29], [50.18, 34.52], "p2"),
+        arc([50.18, 34.52], [48.337_701_654, 38.967_701_654], [43.89, 40.81], "p3"),
+        line([43.89, 40.81], [6.29, 40.81], "p4"),
+        arc([6.29, 40.81], [1.842_298_346, 38.967_701_654], [0.0, 34.52], "p5"),
+        line([0.0, 34.52], [0.0, 0.0], "p6"),
+    ] {
+        run(&mut s, command, params);
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
+    s.execute("solid.sweep", &json!({"sketch": "Prof", "path_sketch": "Path", "path": path, "operation": "new", "body_name": "S"}))
+        .map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+/// A profile at the sharp corner, wider than the path's rounds: it built a body of 5129.47 mm3
+/// where the same profile drawn across the front side gives 4761.53. It is refused, as before the
+/// sweep could begin at the corner.
+#[test]
+fn a_profile_at_a_corner_wider_than_the_paths_rounds_is_refused() {
+    let front = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    let wide = json!([[0, 1], [0, 0], [14.284, 0], [14.284, 4.64], [6.428, 4.64], [5.714, 1]]);
+    let got = round_a_plate_with_three_rounds(&front, &wide).map(|s| measure(&s, "S").volume);
+    assert!(got.is_err(), "{got:?}");
+}
+
+/// A profile narrower than the rounds still sweeps from the corner, into the body the one drawn
+/// across the front side gives. `s` inside the outline the path is `P - s (3 pi / 2 + 2)` long:
+/// each round loses a quarter turn's, the sharp corner 2 s. The profile is 1 high to s = 2, rises to
+/// 4 at 3 and ends at 6: area 16.5, first moment 2 + 6.5 + 54 = 62.5.
+#[test]
+fn a_profile_at_a_corner_narrower_than_the_paths_rounds_sweeps() {
+    let long = 2.0 * (50.18 + 40.81) - 3.0 * (2.0 - PI / 2.0) * 6.29;
+    let want = 16.5 * long - 62.5 * (1.5 * PI + 2.0);
+    let narrow = json!([[0, 1], [0, 0], [6, 0], [6, 4], [3, 4], [2, 1]]);
+    for plane in [
+        json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}),
+        json!({"origin": [21.945, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}),
+    ] {
+        let s = round_a_plate_with_three_rounds(&plane, &narrow).unwrap();
+        let got = measure(&s, "S").volume;
+        assert!((got - want).abs() < want * 1e-6, "{plane}: {got} vs {want}");
+    }
+}

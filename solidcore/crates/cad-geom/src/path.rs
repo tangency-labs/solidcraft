@@ -736,6 +736,61 @@ pub fn folding_bend(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> Option<F
     worst.map(|(_, b)| b)
 }
 
+/// Whether a section swept along `path`, turning with it, reaches past the axis of an arc of the
+/// path, by more than a millionth of the arc's radius: the part past the axis runs backwards round
+/// the arc, through what the straights beside it sweep. The section is the outlines `segs` drawn on
+/// `plane`, where the path starts, and is measured as in [`folding_bend`], which looks at the
+/// free-form bends. `false` for a path without arcs or one that leaves its plane.
+#[must_use]
+pub fn reaches_past_an_arc(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> bool {
+    // the arcs as vectors along their axes, as long as the curvature, turning by the right hand
+    let turns: Vec<Vec3> = path
+        .iter()
+        .filter_map(|s| match *s {
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                let axis = unit3(axis)?;
+                let arm = a - center;
+                let radius = len3(arm - axis * dot3(arm, axis));
+                (radius > 0.0).then(|| axis * (angle.signum() / radius))
+            }
+            PathSpan::Curve {
+                plane,
+                seg: Seg2::Arc { radius, sweep, .. },
+            } if radius > 0.0 => Some(unit3(plane_normal(&plane))? * (sweep.signum() / radius)),
+            PathSpan::Curve { .. } | PathSpan::Line { .. } | PathSpan::Bezier(_) => None,
+        })
+        .collect();
+    let Some(up) = turns.first().and_then(|k| unit3(*k)) else {
+        return false;
+    };
+    if !runs_square_to(path, up, 64, 1e-6) {
+        return false;
+    }
+    let (Some(first), Some(n)) = (path.first(), unit3(plane_normal(plane))) else {
+        return false;
+    };
+    let Some((t, _)) = first.tangents() else {
+        return false;
+    };
+    let through = dot3(n, t);
+    if through.abs() < 1e-6 {
+        return false;
+    }
+    let across = cross3(up, t);
+    let d = across - t * (dot3(n, across) / through);
+    let left = section_reach(plane, segs, first.start(), d);
+    let right = section_reach(plane, segs, first.start(), d * -1.0);
+    turns.iter().any(|turn| {
+        let k = dot3(*turn, up);
+        k * left > 1.0 + 1e-6 || -k * right > 1.0 + 1e-6
+    })
+}
+
 /// The farthest the outlines `segs` on `plane` reach from `start` along `d`, never more than
 /// they really do: exactly for lines and arcs, by 65 points on a free-form piece.
 fn section_reach(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> f64 {
@@ -966,6 +1021,62 @@ mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// A path along x, a quarter turn of radius 5 to the left, and on along y. A section square to
+    /// its start may reach 5 to the left, where the turn's axis is, and any distance to the right;
+    /// round the mirrored path it is the other way about. An arc given by a negative angle about
+    /// the opposite axis is the same arc. Without the turn nothing is past an axis.
+    #[test]
+    fn a_section_reaches_past_an_arc_only_on_the_side_of_its_axis() {
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(0.0, 1.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let path = |side: f64, flipped: bool| {
+            let way = if flipped { -1.0 } else { 1.0 };
+            [
+                PathSpan::Line {
+                    a: Vec3::new(0.0, 0.0, 0.0),
+                    b: Vec3::new(10.0, 0.0, 0.0),
+                },
+                PathSpan::Arc {
+                    a: Vec3::new(10.0, 0.0, 0.0),
+                    center: Vec3::new(10.0, 5.0 * side, 0.0),
+                    axis: Vec3::new(0.0, 0.0, side * way),
+                    angle: std::f64::consts::FRAC_PI_2 * way,
+                },
+                PathSpan::Line {
+                    a: Vec3::new(15.0, 5.0 * side, 0.0),
+                    b: Vec3::new(15.0, 20.0 * side, 0.0),
+                },
+            ]
+        };
+        let section = |from: f64, to: f64| {
+            [Seg2::Line {
+                a: Vec2::new(from, 1.0),
+                b: Vec2::new(to, 1.0),
+            }]
+        };
+        for flipped in [false, true] {
+            for (from, to, left, right) in [
+                (-4.0, 4.0, false, false),
+                (-1.0, 6.0, true, false),
+                (-6.0, 1.0, false, true),
+                (0.0, 5.0, false, false),
+            ] {
+                let past =
+                    |side| reaches_past_an_arc(&path(side, flipped), &plane, &section(from, to));
+                assert_eq!((past(1.0), past(-1.0)), (left, right), "{from} to {to}");
+            }
+        }
+        let [straight, ..] = path(1.0, false);
+        assert!(!reaches_past_an_arc(
+            &[straight],
+            &plane,
+            &section(-9.0, 9.0)
+        ));
+    }
 
     /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal
     /// (1, 1, 0)/√2): a point `s` along it is `s/√2` beyond the plane, so it is first 1 beyond
