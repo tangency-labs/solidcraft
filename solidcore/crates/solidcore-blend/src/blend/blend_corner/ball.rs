@@ -59,7 +59,7 @@ use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverType, FilletSurf
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, CornerInput, CornerStep, FilletSetUp, SolverFailure};
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::krawczyk::{contraction, k_operator};
 use crate::intersect::surface_intersector::p1::SrfIndex;
 use crate::kernel::Kernel;
@@ -71,6 +71,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::surface::ball_patch::BallPatch;
 use crate::surface::procedural_blend::corner::CornerDefinition;
+use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::topology::edgeuse::p1 as eu1;
@@ -1245,8 +1246,13 @@ impl FarSide {
     /// with a side so long that no pole makes it one is not one patch: the ball's triangle
     /// at a corner sharper than a regular tetrahedron's (three faces whose normals stand
     /// arccos(-1/3) apart) is the first.
+    ///
+    /// The middle's image is on that arc, and not on the rest of the circle, where it lies
+    /// farther along the ends' bisector than the ends do (`r (1 + cos)`). It is not the image
+    /// arc's own middle, so on an arc of more than a half turn it can still lie on the
+    /// bisector's side of the centre: that alone does not tell the two arcs apart.
     fn is_one_arc(&self) -> bool {
-        1.0 + self.cos > EFF_ZERO_SQRT && self.middle > 0.0
+        1.0 + self.cos > EFF_ZERO_SQRT && self.middle > self.r * (1.0 + self.cos)
     }
 }
 
@@ -1326,6 +1332,33 @@ fn fan_centre(dirs: &[Vec3; 3]) -> Option<Vec3> {
     inside.then_some(mid)
 }
 
+/// Whether the ball's triangle `dirs` is one patch, its pole at the first of them, whose net
+/// the kernel's own surface check takes ([`grid_has_non_monotonic_points_to_rounding`]).
+///
+/// The far side's image turns by the triangle's area on the unit sphere: 360 degrees less the
+/// sum of the angles the corner's three faces have at its vertex. As that nears a half turn
+/// the arc's middle control point runs away, and the net doubles back on itself before the
+/// arc stops being one ([`FarSide::is_one_arc`]). A face on such a patch fails the body's
+/// check, so the round was refused at every size.
+///
+/// # Errors
+///
+/// Those of the far side's unit vectors and of the net's check; an unported or cancelled call.
+fn is_sound_patch(dirs: &[Vec3; 3]) -> Result<bool> {
+    if !far_side(dirs, 0)?.is_some_and(|far| far.is_one_arc()) {
+        return Ok(false);
+    }
+    // (a triangle whose net has a weight that is not positive is no patch either)
+    let Some((net, _, _)) = ignored(ball_triangle_patch(Point3::ZERO, 1.0, dirs, 0, false))? else {
+        return Ok(false);
+    };
+    let (_, row, points) = net.control_points()?;
+    let points: Vec<Point3> = points.iter().map(|p| p.to_euclid()).collect();
+    Ok(!grid_has_non_monotonic_points_to_rounding(
+        &points, row, false, false,
+    )?)
+}
+
 /// The corner of three equal rounds as [`ball_corner_edge_geom`] makes it where its triangle
 /// is one patch: the ball of `radius` about `centre` between the contacts in the unit
 /// directions `dirs`, its pole at contact 0, carrying its sphere ([`BallPatch`]), its normal
@@ -1344,7 +1377,7 @@ pub fn ball_triangle_face(
     dirs: &[Vec3; 3],
     adds_material: bool,
 ) -> Result<Option<Surface>> {
-    if !far_side(dirs, 0)?.is_some_and(|far| far.is_one_arc()) {
+    if !is_sound_patch(dirs)? {
         return Ok(None);
     }
     for turn in 0..2 {
@@ -1527,15 +1560,22 @@ pub fn ball_corner_edge_geom(
             }
         }
     }
-    // Not the fork's (SolidCraft #19583): three contacts whose triangle is not one patch (a
-    // side too long, at a corner as sharp as a regular tetrahedron's or sharper) are fanned
-    // about the point of the ball equally far from the three, which faces the vertex: the
-    // three triangles (centre, i, i + 1), on the same sphere, each far side a shorter arc.
+    // Not the fork's (SolidCraft #19583): three contacts whose triangle is not one sound patch
+    // from contact 0 (a side too long, at a corner about as sharp as a regular tetrahedron's
+    // or sharper) are one patch from another contact where that is sound. Else they are
+    // fanned about the point of the ball equally far from the three, which faces the vertex:
+    // the three triangles (centre, i, i + 1), on the same sphere, each far side a shorter arc.
     // Only where that point lies inside the triangle (`fan_centre`): otherwise the triangle
-    // stays one, and its patch refuses it as before
+    // stays one, and its patch or the body's check refuses it as before
     if let ([first], &[(d0, p0), (d1, p1), (d2, p2)]) = (triangles.as_slice(), dirs.as_slice()) {
-        if far_side(&first.0, 0)?.is_some_and(|far| !far.is_one_arc()) {
-            if let Some(mid) = fan_centre(&[d0, d1, d2]) {
+        if !is_sound_patch(&first.0)? {
+            let from_1 = ([d1, d2, d0], [Some(p1), Some(p2), Some(p0)]);
+            let from_2 = ([d2, d0, d1], [Some(p2), Some(p0), Some(p1)]);
+            if is_sound_patch(&from_1.0)? {
+                triangles = vec![from_1];
+            } else if is_sound_patch(&from_2.0)? {
+                triangles = vec![from_2];
+            } else if let Some(mid) = fan_centre(&[d0, d1, d2]) {
                 let fan = [(d0, d1, p0, p1), (d1, d2, p1, p2), (d2, d0, p2, p0)];
                 triangles = fan
                     .iter()
@@ -1822,6 +1862,61 @@ mod tests {
                 assert_eq!(patch.is_ok(), one, "{angle} {pole}");
             }
         }
+    }
+
+    /// The unit direction `from_z` degrees from +z, `about_z` degrees round it from +x.
+    fn turned(from_z: f64, about_z: f64) -> Vec3 {
+        let (a, b) = (from_z.to_radians(), about_z.to_radians());
+        Vec3::new(
+            det::sin(a) * det::cos(b),
+            det::sin(a) * det::sin(b),
+            det::cos(a),
+        )
+    }
+
+    /// Three contacts 100, 130 and 129 degrees apart hold a triangle of 327 degrees (its area on
+    /// the unit sphere, which its far side's image turns by), nearly the half sphere: no one
+    /// patch from any pole. From the first, the image of the far side's middle is on the
+    /// bisector's side of the circle's centre all the same, nearer than the far side's ends:
+    /// it was taken for an arc of the 33 degrees left over, and the patch for the corner's.
+    #[test]
+    fn an_arc_past_a_half_turn_is_not_taken_for_the_rest_of_its_circle() {
+        let [a, b, c] = [turned(0.0, 0.0), turned(100.0, 0.0), turned(130.0, 170.0)];
+        let far = far_side(&[a, b, c], 0).unwrap().unwrap();
+        assert!(
+            far.cos > 0.8 && far.middle > 0.0,
+            "{} {}",
+            far.cos,
+            far.middle
+        );
+        for dirs in [[a, b, c], [b, c, a], [c, a, b]] {
+            assert!(!far_side(&dirs, 0).unwrap().unwrap().is_one_arc());
+            assert!(!is_sound_patch(&dirs).unwrap());
+        }
+    }
+
+    /// One patch serves until its net doubles back on itself, a little short of the regular
+    /// tetrahedron's corner where the far side stops being one arc: at three equal sides of
+    /// 109.4 degrees (the limit is 109.47) the arc is still one and the net is not sound. An
+    /// eighth of a sphere, a box's corner, is far from it.
+    #[test]
+    fn a_patch_stops_being_sound_before_its_far_side_stops_being_one_arc() {
+        let near = equal_sides(109.4_f64.to_radians());
+        assert!(far_side(&near, 0).unwrap().unwrap().is_one_arc());
+        assert!(!is_sound_patch(&near).unwrap());
+        assert!(is_sound_patch(&equal_sides(90.0_f64.to_radians())).unwrap());
+    }
+
+    /// The faces at the thin end of a wedge, two walls 10 degrees apart and the top square to
+    /// both: their normals' triangle has two sides of 90 degrees and one of 170. With the pole
+    /// on the top the long side is the far one, a quarter turn from the pole all along, and
+    /// the patch is sound; with the pole on a wall it is not.
+    #[test]
+    fn a_wedges_corner_is_one_patch_from_its_top() {
+        let [top, a, b] = [turned(0.0, 0.0), turned(90.0, 0.0), turned(90.0, 170.0)];
+        assert!(is_sound_patch(&[top, a, b]).unwrap());
+        assert!(!is_sound_patch(&[a, b, top]).unwrap());
+        assert!(!is_sound_patch(&[b, top, a]).unwrap());
     }
 
     /// A triangle too large for one patch, fanned about the point equally far from its three
