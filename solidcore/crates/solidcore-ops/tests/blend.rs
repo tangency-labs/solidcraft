@@ -2801,7 +2801,15 @@ fn a_vertex_only_joins_two_edges_that_run_on_where_no_sharp_edge_ends() {
     all_fixes();
     let block = make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
     let upright = edge_at(&block, [20.0, 0.0, 5.0]);
-    blend(&block, Blend::Round, &[upright], &[3.0], &[], Corners::Filled).unwrap();
+    blend(
+        &block,
+        Blend::Round,
+        &[upright],
+        &[3.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
     let p = [[8.0, 0.0, 10.0], [10.0, 4.0, 10.0], [6.0, 4.0, 10.0]];
     let sides: Vec<Curve> = (0..3)
         .map(|i| Curve::Line {
@@ -2839,7 +2847,11 @@ fn a_vertex_only_joins_two_edges_that_run_on_where_no_sharp_edge_ends() {
         let v = shared(&brep, e, f);
         let chains = chains_among(&k, &mut brep, &[e, f], tangency).unwrap();
         assert_eq!(chains[0] == chains[1], runs_on, "{e:?} {f:?}");
-        assert_eq!(only_joins(&k, &mut brep, v, [e, f], tangency).unwrap(), joins, "{e:?} {f:?}");
+        assert_eq!(
+            only_joins(&k, &mut brep, v, [e, f], tangency).unwrap(),
+            joins,
+            "{e:?} {f:?}"
+        );
         // one edge twice, and a vertex the two do not share
         assert!(!only_joins(&k, &mut brep, v, [e, e], tangency).unwrap());
         let ends = edge::vertices(&brep, e, None).unwrap();

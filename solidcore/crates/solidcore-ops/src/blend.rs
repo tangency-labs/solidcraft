@@ -9236,7 +9236,9 @@ struct WithoutSplitsDetail {
 /// which edges are such splits (`SmBrep::RemoveTopologicalEdgesAndVertices`); every other edge
 /// and vertex of the body stays. A vertex where an edge that is no such split meets the picks
 /// too (the four-edge corner of #10876: two picks, a seam and a sharp edge) is a corner of the
-/// body and keeps its splits. `None` when no two picks share a vertex with another edge, no
+/// body and keeps its splits, and so does the other end of each. One that only joins its two
+/// picks, the other edges there smooth, is no corner: a split from it goes with its other end
+/// ([`joints_of_picks`]). `None` when no two picks share a vertex with another edge, no
 /// vertex has only splits beside its picks, no pick is left, or a pick is gone into another (the
 /// removal joins two picks where it takes out the vertex between them) while the `sizes` asked
 /// differ (#16654). The blend then runs through those vertices as along one edge; SolidCraft's
@@ -9285,7 +9287,7 @@ fn without_splits_with_ends(
     // Which of those vertices have only splits beside their picks is read off the body with the
     // splits taken out at all of them: one where an edge that is no pick is left has another
     // edge of the body, and its splits stay.
-    let Some((all, picks, at, pre_ends)) = splits_out_at(k, b, picked, None)? else {
+    let Some((mut all, picks, at, pre_ends)) = splits_out_at(k, b, picked, None)? else {
         return Ok(None);
     };
     let pairs: HashSet<Vec<usize>> = at.values().cloned().collect();
@@ -9304,8 +9306,12 @@ fn without_splits_with_ends(
     } else if only_splits.is_empty() {
         return Ok(None);
     } else {
-        let Some((c, picks, at, pre_ends)) = splits_out_at(k, b, picked, Some(&only_splits))?
-        else {
+        let joints = joints_of_picks(k, &mut all, &picks, &at, &only_splits)?;
+        let only = OnlySplits {
+            at: &only_splits,
+            joints: &joints,
+        };
+        let Some((c, picks, at, pre_ends)) = splits_out_at(k, b, picked, Some(only))? else {
             return Ok(None);
         };
         (c, picks, at, pre_ends)
@@ -9392,6 +9398,16 @@ type PickEnds = Vec<(Option<VertexId>, Option<VertexId>)>;
 /// Output of [`splits_out_at`].
 type SplitsOut = (Brep, Vec<EdgeId>, PickVertices, PickEnds);
 
+/// Which vertices [`splits_out_at`] takes the splits out at, each named by the places of its
+/// picks.
+#[derive(Clone, Copy)]
+struct OnlySplits<'a> {
+    /// The vertices with only splits beside their picks.
+    at: &'a HashSet<Vec<usize>>,
+    /// Those of the others that only join their two picks ([`joints_of_picks`]).
+    joints: &'a HashSet<Vec<usize>>,
+}
+
 /// [`without_splits_at_picks`]'s removal: a copy of `b` with the splits taken out at the
 /// vertices two or more picks share (those whose picks are in `only`, or all of them), the
 /// picks as the copy's edges, those vertices with the places of their picks, and each pick's
@@ -9400,7 +9416,7 @@ fn splits_out_at(
     k: &mut Kernel,
     b: &Brep,
     picked: &[EdgeId],
-    only: Option<&HashSet<Vec<usize>>>,
+    only: Option<OnlySplits<'_>>,
 ) -> solidcore::Result<Option<SplitsOut>> {
     // a copy's ids are its own: the picks are mapped through the copy
     let (mut c, map) = brep_copy_mapped(k, b)?;
@@ -9425,18 +9441,15 @@ fn splits_out_at(
             at.sort_unstable();
             (at.len() >= 2).then_some((v, at))
         })
-        .partition(|(_, picks)| only.is_none_or(|only| only.contains(picks)));
+        .partition(|(_, picks)| only.is_none_or(|only| only.at.contains(picks)));
     // the edges at a shared vertex whose splits stay (one with another edge of the body
     // there): a split that runs from it to a vertex whose splits come out stays too, so that a
     // corner of the body keeps its edges. A vertex that only joins its two picks is no corner,
     // and there the split goes with its other end. Left in, it would cut a pick at that end into
     // pieces, one of which can be shorter than the corner next to it takes (solidcore#3650)
     let mut stays: HashSet<EdgeId> = HashSet::new();
-    // in the picks' order, as the question may give an edge use a trim curve it lacks
-    let mut held: Vec<(VertexId, Vec<usize>)> = held.into_iter().collect();
-    held.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-    for (v, at_v) in held {
-        if !joins_its_picks(k, &mut c, &picks, v, &at_v)? {
+    for (&v, picks) in &held {
+        if !only.is_some_and(|only| only.joints.contains(picks)) {
             stays.extend(vertex::edges(&c, v, None)?);
         }
     }
@@ -9488,28 +9501,46 @@ fn splits_out_at(
     Ok(Some((c, picks, at, pre_ends)))
 }
 
-/// Whether vertex `v` only joins its picks, those at places `at` of `picks` ([`only_joins`]).
-/// `false` too where the kernel cannot tell: the vertex is then taken for a corner.
+/// The vertices of `at` that only join their two picks ([`only_joins`]), those in `only_splits`
+/// aside, each named by the places of its picks. Read on `all`, the body with every split at the
+/// picks taken out: with a split in, the two picks there can lie on different pieces of the face
+/// they run on along. A pair of picks that share both their ends counts only where both only
+/// join them, and a vertex the kernel cannot answer for is taken for a corner.
 ///
 /// # Errors
 /// A cancellation or an unported call.
-fn joins_its_picks(
+fn joints_of_picks(
     k: &Kernel,
-    b: &mut Brep,
+    all: &mut Brep,
     picks: &[EdgeId],
-    v: VertexId,
-    at: &[usize],
-) -> solidcore::Result<bool> {
-    let &[i, j] = at else {
-        return Ok(false);
-    };
-    let (Some(&e), Some(&f)) = (picks.get(i), picks.get(j)) else {
-        return Ok(false);
-    };
-    match only_joins(k, b, v, [e, f], BAND_CHAIN_TANGENCY) {
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        joins => Ok(joins.unwrap_or(false)),
+    at: &PickVertices,
+    only_splits: &HashSet<Vec<usize>>,
+) -> solidcore::Result<HashSet<Vec<usize>>> {
+    // in the picks' order, as the question may give an edge use a trim curve it lacks
+    let mut held: Vec<(&Vec<usize>, VertexId)> = at
+        .iter()
+        .filter(|(_, places)| !only_splits.contains(*places))
+        .map(|(&v, places)| (places, v))
+        .collect();
+    held.sort_unstable();
+    let mut joints = HashSet::new();
+    let mut corners = HashSet::new();
+    for (places, v) in held {
+        let pair = match places.as_slice() {
+            &[i, j] => picks.get(i).copied().zip(picks.get(j).copied()),
+            _ => None,
+        };
+        let joins = match pair {
+            Some((e, f)) => match only_joins(k, all, v, [e, f], BAND_CHAIN_TANGENCY) {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                joins => joins.unwrap_or(false),
+            },
+            None => false,
+        };
+        if joins { &mut joints } else { &mut corners }.insert(places.clone());
     }
+    joints.retain(|places| !corners.contains(places));
+    Ok(joints)
 }
 
 /// `picks`, one flag per pick left after the cleanups, onto `dropped`, one per asked edge, at
