@@ -2515,6 +2515,7 @@ mod chord_g2_band_features;
 mod coil_touches_rod_saved;
 mod component_frames;
 mod cone_past_apex_import_saved;
+mod cone_top_past_a_corner_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
