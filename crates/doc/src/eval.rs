@@ -11012,7 +11012,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 && let Some(sheet) = st.body(body)
             {
                 reads.placed_body(Some(st), body);
-                for b in surface::sheets_beside(doc, st, sheet) {
+                for b in surface::sheets_beside(doc, st, sheet, components) {
                     reads.placed_body(Some(st), &b.name);
                 }
             }

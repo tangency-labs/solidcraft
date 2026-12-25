@@ -698,7 +698,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 append_warning(warning, said);
             }
             // Nor a sheet that a side of this one lay on and no longer does (#37159).
-            for beside in sheets_beside(doc, st, &mb) {
+            for beside in sheets_beside(doc, st, &mb, &FeatureComponents::new(doc)) {
                 if let Some(part) = kernel::side_parted(sheet, &edges, &out, &beside.body)? {
                     append_warning(warning, side_comes_away(&part, body, &beside.name));
                 }
@@ -3464,13 +3464,18 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
 
 /// The other sheets kept in the frame of the sheet `of` (in its component, moved as it is), which
 /// a side of it may lie on: they are read as they are. The feature's placement key reads the same
-/// ones ([`crate::eval`], `placement_digest`).
-pub(super) fn sheets_beside<'a>(doc: &Document, st: &'a ModelState, of: &ModelBody) -> Vec<&'a ModelBody> {
-    let component = doc.model_body_component(of);
+/// ones ([`crate::eval`], `placement_digest`), for each extension of a walk that evaluates none, so
+/// a body's component comes from the walk's `components`, never from a search of the timeline.
+pub(super) fn sheets_beside<'a>(doc: &Document, st: &'a ModelState, of: &ModelBody, components: &FeatureComponents) -> Vec<&'a ModelBody> {
+    let component_of = |b: &ModelBody| doc.model_body_component_with(b, |id| components.component(doc, id));
+    // In one component, two bodies are shown apart only by moves of their own.
+    let moved = |b: &ModelBody| doc.model_body_offset(b).copied().unwrap_or(crate::IDENTITY);
+    let Some(back) = crate::mat_inverse(&moved(of)) else { return Vec::new() };
+    let component = component_of(of);
     st.bodies
         .iter()
-        .filter(|b| b.name != of.name && doc.model_body_component(b) == component && b.body.is_surface())
-        .filter(|b| matches!(shown_from(doc, of, b, false), Ok(None)))
+        .filter(|b| b.name != of.name && component_of(b) == component)
+        .filter(|b| crate::is_identity(&crate::mat_mul(&back, &moved(b))) && b.body.is_surface())
         .collect()
 }
 

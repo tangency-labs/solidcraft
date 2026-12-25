@@ -18,8 +18,8 @@ use crate::surface_extend::{failed, nearest_boundary_edge, next_to, off_seams, o
 const SIDE_POINTS: usize = 11;
 /// How many of them, from the picked edge on, must lie on it: a quarter of the side.
 const SIDE_TOUCHING: usize = 3;
-/// Points read along the side's new stretch.
-const AHEAD_POINTS: usize = 15;
+/// Points read along a side's new stretch, its end the last of them.
+const AHEAD_POINTS: u32 = 15;
 /// How near two sheets touch, as a share of the larger one's size: SMLib's curves of a cut lie
 /// within a millionth of the size of each of the two surfaces, so a side cut by a sheet lies
 /// within two millionths of it.
@@ -59,10 +59,10 @@ fn parted(before: &Body, at: &[Vec3], after: &Body, beside: &Body) -> Result<Opt
                 continue;
             }
             let corner = vertex(before, v)?;
-            if !lies_on(before, side, corner, beside, tol)? {
+            if !lies_on(before, side, v, corner, beside, tol)? {
                 continue;
             }
-            for p in ahead(before, after, corner, tol)? {
+            for p in ahead(before, side, after, corner, tol)? {
                 if let Some(gap) = off_by(p, beside, tol)?
                     && worst.is_none_or(|w| gap > w.gap)
                 {
@@ -87,43 +87,54 @@ fn points(b: &Body, e: usize, count: usize) -> Result<Vec<Vec3>> {
     Ok(ops.edge_points(order, e, count).map_err(|err| failed("beside", err.to_string()))?.into_iter().map(Vec3::from).collect())
 }
 
-/// Whether side `side` of `b` lies on `beside` where it leaves its end at `corner`: that corner,
-/// and the quarter of the side next to it.
-fn lies_on(b: &Body, side: usize, corner: Vec3, beside: &Body, tol: f64) -> Result<bool> {
+/// Whether side `side` of `b` lies on `beside` where it leaves its end at vertex `v`, the point
+/// `corner`: that corner, and the quarter of the side next to it.
+fn lies_on(b: &Body, side: usize, v: u32, corner: Vec3, beside: &Body, tol: f64) -> Result<bool> {
     if beside.face_at(corner, tol).is_none() {
         return Ok(false);
     }
     let mut along = points(b, side, SIDE_POINTS)?;
-    // From the corner on, whichever way the edge runs.
-    if let (Some(first), Some(last)) = (along.first(), along.last())
-        && last.dist(corner) < first.dist(corner)
-    {
+    // From the corner on: the points run from the edge's start to its end.
+    if b.record().edges.get(side).is_some_and(|e| e.vertices[0] != v) {
         along.reverse();
     }
     Ok(along.iter().take(SIDE_TOUCHING).all(|p| beside.face_at(*p, tol).is_some()))
 }
 
-/// Points of the new stretch of the side of `before` that ended at `corner`: of each edge of
-/// `after` through `corner` that has one end on `before` and one off it (the side lengthened, or a
-/// piece carried on from the corner), those off `before`, its end with them. An edge with both ends
-/// off it is the extension's far end, and one with neither is an edge it had.
-fn ahead(before: &Body, after: &Body, corner: Vec3, tol: f64) -> Result<Vec<Vec3>> {
+/// Points of the new stretch of side `side` of `before` that ended at `corner`: of each edge of
+/// `after` through `corner` (the side lengthened, at one end or at both, or a piece carried on from
+/// the corner), [`AHEAD_POINTS`] from the corner to the edge's end, those off `before`. The other
+/// way from the corner, where the old side's middle is, the edge runs back along the side as it was
+/// and on to what is new at its other end: that is the other corner's to read. Spaced over the new
+/// stretch alone, so a short one on a long side is read as closely as any.
+fn ahead(before: &Body, side: usize, after: &Body, corner: Vec3, tol: f64) -> Result<Vec<Vec3>> {
     let form = after.ops_body().ok_or_else(|| failed("beside", "the extension has no solidcore form"))?;
     let (ops, order) = &*form;
+    let middle = points(before, side, 1)?;
     let mut out = Vec::new();
     for (i, e) in after.record().edges.iter().enumerate() {
-        let [a, z] = [vertex(after, e.vertices[0])?, vertex(after, e.vertices[1])?];
-        let new_end = match (before.face_at(a, tol), before.face_at(z, tol)) {
-            (None, Some(_)) => a,
-            (Some(_), None) => z,
-            _ => continue,
+        // Where on the edge `p` lies, on the edge's own parameter.
+        let on_edge = |p: Vec3| {
+            let near = ops.edge_closest_point(order, i, p.into()).map_err(|err| failed("beside", err.to_string()))?;
+            Ok::<_, crate::KernelError>(near.filter(|c| c.distance <= tol).map(|c| c.parameter))
         };
-        let near = ops.edge_closest_point(order, i, corner.into()).map_err(|err| failed("beside", err.to_string()))?;
-        if near.is_none_or(|c| c.distance > tol) {
+        let Some(from) = on_edge(corner)? else { continue };
+        let old = middle.first().map(|m| on_edge(*m)).transpose()?.flatten();
+        let [t0, t1] = e.interval;
+        let (lo, hi) = (t0.min(t1), t0.max(t1));
+        if hi <= lo {
             continue;
         }
-        out.push(new_end);
-        out.extend(points(after, i, AHEAD_POINTS)?.into_iter().filter(|p| before.face_at(*p, tol).is_none()));
+        let at = ((from - lo) / (hi - lo)).clamp(0.0, 1.0);
+        for (end, back) in [(0.0, old.is_some_and(|t| t < from)), (1.0, old.is_some_and(|t| t > from))] {
+            if back {
+                continue;
+            }
+            let along: Vec<f64> = (1..=AHEAD_POINTS).map(|k| at + (end - at) * (f64::from(k) / f64::from(AHEAD_POINTS))).collect();
+            let each = ops.edge_samples(order, &along).map_err(|err| failed("beside", err.to_string()))?;
+            let stretch = each.into_iter().nth(i).unwrap_or_default();
+            out.extend(stretch.into_iter().map(Vec3::from).filter(|p| before.face_at(*p, tol).is_none()));
+        }
     }
     Ok(out)
 }
@@ -156,29 +167,72 @@ mod tests {
         crate::extrude_sheet(&FRONT, &[vec![seg]], -20.0, 20.0).unwrap()
     }
 
-    /// An upright sheet in the plane y = 0, x = −30 … 0, from z = `foot` to 20.
-    fn upright(foot: f64) -> Body {
-        crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(-30.0, 0.0), b: Vec2::new(0.0, 0.0) }]], foot, 20.0).unwrap()
+    /// An upright sheet in the plane y = 0, x = −`long` … 0, z = 0 … 20.
+    fn upright(long: f64) -> Body {
+        crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(-long, 0.0), b: Vec2::new(0.0, 0.0) }]], 0.0, 20.0).unwrap()
     }
 
-    fn extended(b: &Body, distance: f64) -> Body {
-        extend_surface(b, &EDGE, &ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0 })
+    /// A base flat over x = −`long` … 0 that turns down from there by `sweep` radians of a circle of
+    /// radius 50 about (0, −50).
+    fn bending_away(long: f64, sweep: f64) -> Body {
+        let flat = Seg2::Line { a: Vec2::new(-long, 0.0), b: Vec2::new(0.0, 0.0) };
+        let bend = Seg2::Arc { center: Vec2::new(0.0, -50.0), radius: 50.0, start: std::f64::consts::FRAC_PI_2, sweep: -sweep };
+        crate::extrude_sheet(&FRONT, &[vec![flat, bend]], -20.0, 20.0).unwrap()
+    }
+
+    /// How far (`x`, 0, 0) is from that circle, the shortest way: √(50² + x²) − 50.
+    fn above_the_bend(x: f64) -> f64 {
+        (50.0_f64 * 50.0 + x * x).sqrt() - 50.0
+    }
+
+    fn extended(b: &Body, at: &[Vec3], distance: f64) -> Body {
+        extend_surface(b, at, &ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0 })
             .unwrap()
     }
 
-    /// The foot of the sheet lies on a base that is flat up to x = 0 and turns down from there
-    /// along a circle of radius 50 about (0, −50): 30 past x = 0 the foot, still at z = 0, is
-    /// √(50² + 30²) − 50 = 8.309519 from it. The base and the sheet share the plane part.
+    /// The foot of the sheet lies on a base that is flat up to x = 0 and turns down from there: 30 past
+    /// x = 0 the foot, still at z = 0, is √(50² + 30²) − 50 = 8.309519 from it. So it is with the
+    /// far edge extended too, where the foot is one edge from x = −60 to 30 and both its ends are
+    /// new; its other new stretch lies on the flat part.
     #[test]
     fn a_foot_that_runs_off_a_base_bending_away_is_found_with_its_distance() {
-        let flat = Seg2::Line { a: Vec2::new(-60.0, 0.0), b: Vec2::new(0.0, 0.0) };
-        let bend = Seg2::Arc { center: Vec2::new(0.0, -50.0), radius: 50.0, start: std::f64::consts::FRAC_PI_2, sweep: -1.2 };
-        let b = crate::extrude_sheet(&FRONT, &[vec![flat, bend]], -20.0, 20.0).unwrap();
-        let s = upright(0.0);
-        let found = side_parted(&s, &EDGE, &extended(&s, 30.0), &b).unwrap().unwrap();
-        let want = (50.0_f64 * 50.0 + 30.0 * 30.0).sqrt() - 50.0;
-        assert!((found.gap - want).abs() < 1e-6, "{found:?}, not {want}");
-        assert!(found.at.dist(Vec3::new(30.0, 0.0, 0.0)) < 1e-6, "{found:?}");
+        let (s, b) = (upright(30.0), bending_away(60.0, 1.2));
+        for at in [&EDGE[..], &[EDGE[0], Vec3::new(-30.0, 0.0, 10.0)], &[Vec3::new(-30.0, 0.0, 10.0), EDGE[0]]] {
+            let found = side_parted(&s, at, &extended(&s, at, 30.0), &b).unwrap().unwrap();
+            assert!((found.gap - above_the_bend(30.0)).abs() < 1e-6, "{at:?}: {found:?}");
+            assert!(found.at.dist(Vec3::new(30.0, 0.0, 0.0)) < 1e-6, "{at:?}: {found:?}");
+        }
+    }
+
+    /// A sheet 30 long extended past both its edges by 200, far more than it is long: its foot is one
+    /// edge from x = −230 to 200, and each corner has the fifteen points past itself, 200 / 15 apart,
+    /// none of them past the other corner.
+    #[test]
+    fn each_corner_of_a_side_extended_at_both_ends_has_its_own_stretch() {
+        let s = upright(30.0);
+        let after = extended(&s, &[EDGE[0], Vec3::new(-30.0, 0.0, 10.0)], 200.0);
+        let foot = |b: &Body, e: usize| b.record().edges[e].vertices.iter().all(|v| vertex(b, *v).unwrap().z.abs() < 1e-9);
+        let side = (0..s.record().edges.len()).find(|e| foot(&s, *e)).unwrap();
+        for (corner, way) in [(0.0, 1.0), (-30.0, -1.0)] {
+            let mut x: Vec<f64> = ahead(&s, side, &after, Vec3::new(corner, 0.0, 0.0), 1e-6).unwrap().iter().map(|p| (p.x - corner) * way).collect();
+            x.sort_by(f64::total_cmp);
+            assert_eq!(x.len(), 15, "{x:?}");
+            for (k, x) in (1..=15).zip(&x) {
+                assert!((x - 200.0 * f64::from(k) / 15.0).abs() < 1e-6, "{k}: {x}");
+            }
+        }
+    }
+
+    /// A foot 1000 long extended by 10, over a base that bends away for 0.15 radians and ends there. The
+    /// foot's new end is past it: nearest to its border, and not said. The foot is above the bend up to
+    /// x = 50 tan 0.15 = 7.557; of the points 10 / 15 apart the last before that is the eleventh, at
+    /// 7.333, and √(50² + 7.333²) − 50 = 0.535 from it.
+    #[test]
+    fn a_short_stretch_of_a_long_foot_is_read_between_its_ends() {
+        let (s, b) = (upright(1000.0), bending_away(1000.0, 0.15));
+        let found = side_parted(&s, &EDGE, &extended(&s, &EDGE, 10.0), &b).unwrap().unwrap();
+        assert!(found.at.dist(Vec3::new(22.0 / 3.0, 0.0, 0.0)) < 1e-6, "{found:?}");
+        assert!((found.gap - above_the_bend(22.0 / 3.0)).abs() < 1e-6, "{found:?}");
     }
 
     /// On a flat base the foot stays on it (x up to 60); past the base's end, at x = 10, it has not
@@ -186,8 +240,8 @@ mod tests {
     #[test]
     fn a_foot_still_on_its_base_or_past_its_end_or_never_on_it_is_not_said() {
         let flat = |to: f64, z: f64| base(Seg2::Line { a: Vec2::new(-60.0, z), b: Vec2::new(to, z) });
-        let s = upright(0.0);
-        let out = extended(&s, 30.0);
+        let s = upright(30.0);
+        let out = extended(&s, &EDGE, 30.0);
         for b in [flat(60.0, 0.0), flat(10.0, 0.0), flat(60.0, -1.0)] {
             assert_eq!(side_parted(&s, &EDGE, &out, &b).unwrap(), None);
         }
