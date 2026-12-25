@@ -855,8 +855,11 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
             let &(_, outward) = sides.get(&i).ok_or(Error::Exception)?;
             let face = (i, face, outward);
             let at = normal.map(|n| (p, n));
-            if !left_within_tolerance(swept, &order, face, at, solid, motion, side)? {
-                return Ok(false);
+            match left_within_tolerance(swept, &order, face, at, solid, motion, side) {
+                Ok(true) => {}
+                Err(e) if stops(&e) => return Err(e),
+                // deeper, or not to be measured
+                _ => return Ok(false),
             }
         }
     }
