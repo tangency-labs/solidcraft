@@ -5201,6 +5201,9 @@ fn trim_boundary_curves(
 /// runs on a copy of `cache`, the surface's cache the intersector holds, as
 /// [`surface_global_curve_intersect`] does; with no cache, or one that does not name
 /// its surface, the trace builds its own.
+///
+/// The drop and the fit each get the tolerance first, as upstream. Only where the two together
+/// pass it is the curve dropped again with one tolerance for both.
 fn boundary_projection<O: Copy + PartialEq>(
     k: &Kernel,
     surface: &Surface,
@@ -5209,6 +5212,25 @@ fn boundary_projection<O: Copy + PartialEq>(
     curve: &Curve,
     side: usize,
     tol: f64,
+) -> Result<Option<(Curve, f64)>> {
+    match boundary_projection_in(k, surface, cache, domain, curve, side, tol, false) {
+        Err(e) if !e.is_unported_or_cancelled() => {
+            boundary_projection_in(k, surface, cache, domain, curve, side, tol, true)
+        }
+        r => r,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn boundary_projection_in<O: Copy + PartialEq>(
+    k: &Kernel,
+    surface: &Surface,
+    cache: Option<&CacheReader<'_, O>>,
+    domain: &Extent2d,
+    curve: &Curve,
+    side: usize,
+    tol: f64,
+    combined_error: bool,
 ) -> Result<Option<(Curve, f64)>> {
     use crate::intersect::surface_drop_lib::p3::{projection_gap, trace_gap};
     use crate::surface::surface::exact_pieces::certified_boundary_lift;
@@ -5227,7 +5249,7 @@ fn boundary_projection<O: Copy + PartialEq>(
         &curve.natural_interval(),
     )?;
     drop.set_curve_is_on_surface(true);
-    drop.combined_error = true;
+    drop.combined_error = combined_error;
     let r = drop.trim_trace(k, trace_cache.as_mut(), tol, true, None)?;
     if r.max_drop_to_surf > tol {
         return Ok(None);

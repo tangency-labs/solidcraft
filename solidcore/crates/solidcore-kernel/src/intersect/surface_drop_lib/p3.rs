@@ -166,7 +166,6 @@
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks, the `SM_ASSERT`s and the
 //!   messages.
 
-use core::cmp::Ordering;
 
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p5::make_curve_cache;
@@ -269,9 +268,6 @@ pub struct DropCurveOut {
     pub max_approx_dev: f64,
     /// `rUVCurves`: the UV curves (usually one; two for a curve along a seam).
     pub uv_curves: Vec<BSplineCurve>,
-    /// Not upstream: whether a span that passed was halved because its handles leave the domain
-    /// ([`refine_boundary_span`]).
-    refined: bool,
 }
 
 /// How many drops [`knot_line_crossing`] / [`seam_crossing`] makes at most: the false
@@ -1709,45 +1705,10 @@ pub(in crate::intersect) struct TraceOptions {
     pub split_at_seams: bool,
     /// Only intersection trims have one shared spatial error limit.
     pub combined_error: bool,
-    /// The second trace of a curve whose first could not be proved inside the domain: without
-    /// the refinements for that proof and with the fix-ups from before it
+    /// The trace made first: without the refinements for the proof that it stays in the domain,
+    /// and with the fix-ups from before that proof
     /// ([`super::boundary_moves::before`]).
     pub before: bool,
-}
-
-/// The share of the drop's tolerance by which a trace refined at the boundary has to lie closer
-/// to its curve than the one without that refinement to be taken.
-const REFINEMENT_GAIN: f64 = 0.01;
-
-/// Whether the error of the second trace, as before the proof, ends a drop whose first trace gave
-/// curves: a cancellation, and where those curves are `bent` (the check of a trim refuses them) also
-/// the work limit, at which the drop ended before. The bent trim of a long curve would only be
-/// checked and fitted again in full, to no better trim.
-fn ends_the_drop(error: &SolidError, bent: bool) -> bool {
-    error.is_cancelled() || (bent && error.is_drop_work_limit())
-}
-
-/// The largest distance measured between `curve` and the surface at `uv` at one parameter, at
-/// 16 steps in each knot span of the UV curves.
-fn largest_gap(k: &Kernel, surface: &Surface, curve: &Curve, uv: &[BSplineCurve]) -> Result<f64> {
-    const STEPS: u32 = 16;
-    let mut largest = 0.0_f64;
-    for c in uv {
-        for ends in c.nurb_ref()?.knots().windows(2) {
-            let &[a, b] = ends else { continue };
-            if b <= a {
-                continue;
-            }
-            k.check_cancelled("intersect::surface_drop_lib::largest_gap")?;
-            for i in 0..=STEPS {
-                let t = a + (b - a) * (f64::from(i) / f64::from(STEPS));
-                let at = c.evaluate_point(t)?;
-                let on = surface.evaluate_point(k, Vec2::new(at.x, at.y))?;
-                largest = largest.max(on.distance(curve.evaluate_point(k, t)?));
-            }
-        }
-    }
-    Ok(largest)
 }
 
 fn boundary_policy<'a>(
@@ -2332,7 +2293,7 @@ impl Surface {
     ) -> Result<DropCurveOut> {
         #[cfg(test)]
         super::p2::REFUSE_RETRACE.set(false);
-        let first = self.drop_curve_once(
+        let as_before = self.drop_curve_once(
             k,
             uv_domain,
             curve,
@@ -2345,29 +2306,32 @@ impl Surface {
                     .map(|f| &mut **f as &mut dyn FnMut(&Kernel, Point2, f64) -> Result<bool>)
             }),
             context.as_mut().map(DropSolveContext::reborrow),
-            options,
+            TraceOptions {
+                before: true,
+                ..options
+            },
         );
-        // Not upstream: a curve that no fix-up could be proved to keep in the domain is traced
-        // again as before that proof was asked for, and so is one whose fix-ups left a kink or a
-        // cusp, which the check of a trim refuses. The first answer stands where the second is no
-        // better. A trace refined at the boundary has to lie closer to the curve for it.
+        // Not upstream: the trace with the fix-ups from before their proof stands wherever it
+        // leaves no kink and no cusp, which the check of a trim refuses. Only then is the curve
+        // traced with the proved fix-ups. A face whose trims are sound keeps them to the bit:
+        // another sound trim of the same edge can still leave the faces beside it in pieces.
         let bends = |d: &DropCurveOut| {
             d.uv_curves.iter().fold((0, 0), |(kinks, bends), c| {
                 let (k, b) = super::boundary_moves::before::bad_bends(c, uv_domain);
                 (kinks + k, bends + b)
             })
         };
-        let again = match &first {
-            Err(refused) => super::boundary_moves::unproved_move(refused),
-            Ok(d) => bends(d) != (0, 0) || d.refined,
+        let stands = match &as_before {
+            Ok(d) => bends(d) == (0, 0),
+            Err(e) => e.is_unported_or_cancelled(),
         };
         #[cfg(test)]
-        let again = again && !super::p2::REFUSE_RETRACE.get();
-        if !again {
-            return first;
+        let stands = stands || super::p2::REFUSE_RETRACE.get();
+        if stands {
+            return as_before;
         }
         let first_record = record.as_mut().map(|r| core::mem::take(&mut *r.fail));
-        let second = self.drop_curve_once(
+        let proved = self.drop_curve_once(
             k,
             uv_domain,
             curve,
@@ -2377,44 +2341,20 @@ impl Surface {
             record.as_mut().map(DropFailRecord::reborrow),
             face_test,
             context,
-            TraceOptions {
-                before: true,
-                ..options
-            },
+            options,
         );
-        let better = match (&first, &second) {
-            (Ok(a), Err(e)) => ends_the_drop(e, bends(a) != (0, 0)),
-            (Err(_), Err(e)) => e.is_unported_or_cancelled(),
-            (Err(_), Ok(_)) => true,
-            (Ok(a), Ok(b)) if a.uv_curves.len() != b.uv_curves.len() => false,
-            (Ok(a), Ok(b)) => match bends(b).cmp(&bends(a)) {
-                Ordering::Less => true,
-                // One tolerance for both errors: the refinement is only for a trace that
-                // passes it. Where the trace from before already fits, its spans are kept
-                // whole, and so are the directions in which its faces leave the edge.
-                Ordering::Equal if a.refined && options.combined_error => {
-                    projection_gap(b.max_drop_to_surf, b.max_approx_dev)
-                        .is_some_and(|g| g <= approx_tol_3d)
-                }
-                Ordering::Equal if a.refined => {
-                    // (a gap that cannot be measured leaves the first answer)
-                    let gap = |d: &DropCurveOut| match largest_gap(k, self, curve, &d.uv_curves) {
-                        Err(e) if !e.is_cancelled() => Ok(f64::INFINITY),
-                        r => r,
-                    };
-                    let (a, b) = (gap(a)?, gap(b)?);
-                    b.is_finite() && b <= a + REFINEMENT_GAIN * approx_tol_3d
-                }
-                Ordering::Greater | Ordering::Equal => false,
-            },
+        let better = match (&as_before, &proved) {
+            (_, Err(e)) => e.is_cancelled(),
+            (Err(_), Ok(d)) => bends(d) == (0, 0),
+            (Ok(a), Ok(b)) => a.uv_curves.len() == b.uv_curves.len() && bends(b) < bends(a),
         };
         if better {
-            return second;
+            return proved;
         }
         if let (Some(r), Some(fail)) = (record, first_record) {
             *r.fail = fail;
         }
-        first
+        as_before
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2445,7 +2385,6 @@ impl Surface {
             max_drop_to_surf: 0.0,
             max_approx_dev: 0.0,
             uv_curves: Vec::new(),
-            refined: false,
         };
         if let Some(r) = record.as_mut() {
             r.fail.un_init();
@@ -3778,7 +3717,6 @@ impl Surface {
                                     )
                                 {
                                     span_passes = false;
-                                    out.refined = true;
                                 }
                                 let drop_to_surf = acc.max_drop_to_surf;
                                 let approx_dev = acc.max_approx_dev;
@@ -4551,18 +4489,6 @@ mod tests {
             let expected = Vec3::new(0.25 + 0.5 * t, 0.5 + 0.5 * t * (1. - t), 0.);
             assert!(at.distance(expected) * size <= tol);
         }
-    }
-
-    #[test]
-    fn a_second_trace_out_of_work_ends_only_a_bent_drop() {
-        let spent = SolidError::NotConverged {
-            operation: crate::error::OP_DROP_SHORT_SPANS,
-            iterations: 8001,
-        };
-        assert!(ends_the_drop(&spent, true));
-        assert!(!ends_the_drop(&spent, false));
-        let refused = SolidError::intersect(OP, IntersectFailure::BoundaryFixRefused);
-        assert!(!ends_the_drop(&refused, true));
     }
 
     /// A discontinuity flushes the pending polygon. A previously finished
