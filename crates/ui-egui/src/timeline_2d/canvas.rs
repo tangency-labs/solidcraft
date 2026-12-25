@@ -1087,6 +1087,10 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     {
         if modifiers.shift {
             keep_other_selection = modifiers.command || modifiers.ctrl;
+            if !keep_other_selection {
+                crate::browser::let_go_of_picks(app);
+                state.selected_joints.clear();
+            }
             state.select_range(&dep_graph.features, fid, keep_other_selection);
         } else if modifiers.command || modifiers.ctrl {
             keep_other_selection = true;
@@ -1095,7 +1099,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             // The open form took every profile of the sketch (#6106, #7381).
         } else {
             // A plain click selects the feature alone, as in the 1D timeline.
-            app.tree.picked_joints.clear();
+            crate::browser::let_go_of_picks(app);
             state.selected_joints.clear();
             state.select_single(fid);
         }

@@ -173,8 +173,8 @@ fn group_menu(app: &mut SolveApp, response: &egui::Response, state: &mut Timelin
             crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::TimelineGroup(id), response.rect.left_bottom());
         }
         "select" => {
-            // Like a plain chip click, the group's features replace any picked joints too.
-            app.tree.picked_joints.clear();
+            // Like a plain chip click, the group's features replace any Browser picks too.
+            crate::browser::let_go_of_picks(app);
             app.tree.picked_timeline_groups.clear();
             state.selected_joints.clear();
             state.selected_features = features.iter().copied().collect();
