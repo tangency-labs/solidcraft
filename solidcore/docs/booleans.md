@@ -660,25 +660,27 @@ In that band, a groove more than 1e-5 and up to 2e-5 deep cut into a block face 
 block less a box reaching `depth` past its face, 10 wide) comes out as the block unchanged,
 and a boss overhanging a cut ball's rim by as much is dropped by the union.
 
-Before the imprint, the operands are read at a finer zone where two of their supports lie in that
-band (`boolean/operand_tolerances.rs`), so that every site that still reads the sum tells them
-apart: two parallel planes (`distinct_parallel_planes`), and a cylinder lying along a flat face
-that crosses it by a depth in the band (`distinct_sunk_cylinders`). The plane and the strip of
-the cylinder between their two lines part by at most the depth, so at the sum the radial sector
-(§4.2) read the strip as the plane, and a difference kept the flat face whole. The depth is the
-reach of the cylinder's rims square to the plane less its axis's distance from it, smallest at an
-end of the stretch of the axis that both faces reach.
+Two parallel planes in that band are told apart before the imprint: the operands are read at a
+finer zone, so that every site that still reads the sum tells the two from each other
+(`distinct_parallel_planes`, `boolean/operand_tolerances.rs`). A cylinder lying along a flat face
+that crosses it by a depth in the band (`distinct_sunk_cylinders`) is told apart only on request
+(`Kernel::set_sunk_cylinders_apart`). The plane and the strip of the cylinder between their two
+lines part by at most the depth, so at the sum the radial sector (§4.2) reads the strip as the
+plane, and a difference keeps the flat face whole. That result stands: a shell of the body is
+refused, or comes apart, at a groove that shallow. Close to the sum the steps no longer agree, and
+the union is refused. A caller whose boolean was refused in every way it tries asks once more with
+the two told apart (`session::telling_sunk_cylinders` in `solidcore-ops`). The depth is the reach
+of the cylinder's rims square to the plane less its axis's distance from it, smallest at an end of
+the stretch of the axis that both faces reach.
 
 The finer zone holds for the whole of both operands, so it can also open a contact. Two flat faces
 resting on each other are joined up to a gap of half the zone (the approximation tolerance), and
 two cylindrical faces likewise. Where the operands' own zone joins such a pair and the finer one
 would not (a foot 3e-6 above the face the cylinder is sunk into), the operands keep the tolerances
-they came with (`rests_past`), and the groove is read as without this step. They keep them too
-where one of them is not valid at the finer zone.
-
-The finer zone of a sunk cylinder is the boolean's alone. The result gets the zone its operands came
-with (`CoarserTolerance::give_back`), so that a later shell or fillet is not held to the finer one.
-A result that is valid only at the finer zone, such as a sliver no wider than the operands' own,
+they came with (`rests_past`). They keep them too where one of them is not valid at the finer zone.
+The finer zone is the boolean's alone: the result gets the zone its operands came with
+(`CoarserTolerance::give_back`), so that a later shell or fillet is not held to the finer one. A
+result that is valid only at the finer zone, such as a sliver no wider than the operands' own,
 keeps it.
 
 The sites move to the rule one at a time (§10, "The coincidence rule in migration"). Reading it:
@@ -1648,10 +1650,7 @@ A reviewer can check each of these on a change to the boolean.
   edge (`classify_edge_interval`), the
   check's Surface test 6 and the import healer still read the intersection tolerance. Until
   they move, a groove more than 1e-5 and up to 2e-5 deep (at the default 1e-5) is lost by the
-  difference where the operands cannot be read at a finer zone (§5: between parallel planes and
-  under a cylinder along a flat face they are, unless two flat or two cylindrical faces rest on each
-  other only at the coarser one), and
-  a boss overhanging a rim by as much is dropped by the union. The intersection curve, the
+  difference and a boss overhanging a rim by as much is dropped by the union. The intersection curve, the
   proto vertices and the side test together restore the groove; the interval along an edge
   restores the boss.
 
