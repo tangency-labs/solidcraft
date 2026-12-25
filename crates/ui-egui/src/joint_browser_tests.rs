@@ -2004,6 +2004,38 @@ fn an_annotation_is_dimmed_behind_the_cut_face_of_a_section() {
     assert_eq!(dimmed(&h), [false, false], "the block see-through");
 }
 
+/// #39544: the cut face of a section hides an end from an eye in the part the section takes away too. The
+/// block reaches from y = -60 to -20, the section leaves its back half, from y = -40 on, and the end is on its
+/// back. In perspective the eye stands 60 mm in front of the end, before the block, and then 30 mm, at y = -50.
+#[test]
+fn an_annotation_is_dimmed_behind_a_cut_face_seen_from_inside_the_part_cut_away() {
+    let mut h = no_timeline();
+    let block = json!({"length": 80, "width": 40, "height": 40, "corner": [0, -60, 0], "body_name": "Block"});
+    h.app.run("solid.box", block).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let end = [40.0, -20.0, 20.0];
+    let frame = json!({"plane": plane, "controls": {"face": end}, "at": [40, 30], "characteristic": "flatness", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, -40, 0], "normal": [0, -1, 0]}})).unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.ui.perspective = true;
+    h.app.preferences.perspective_fov = std::f64::consts::FRAC_PI_4;
+    h.app.cam.target = end.into();
+    let full = solidcraft_theme::Tokens::get().text;
+    for distance in [60.0, 30.0] {
+        h.app.cam.distance = distance;
+        h.frames(3);
+        assert!(h.app.view_fov() > 0.0);
+        let signs = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, end.into()));
+        assert_eq!(signs, [None, Some("dot")], "from {distance} mm");
+        // A click there finds the cut face as well.
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let cut = crate::view_pick::section_cap_point(&h.app, &proj, proj.to_screen(end.into()).unwrap());
+        assert!(cut.is_some_and(|p| (p.y + 40.0).abs() < 1e-6), "from {distance} mm: {cut:?}");
+    }
+}
+
 /// The facets a hollow face is drawn with lie in front of the exact face its leader ends on, and do not
 /// hide that end: seen square on, at the bottom of a groove, the annotation is not dimmed (#39544).
 /// So it is on each placement of the part.
