@@ -1255,10 +1255,23 @@ fn print_json(v: &Value, file: Option<&str>) -> Result<(), String> {
         Some(file) => {
             let mut text = pretty(v);
             text.push('\n');
-            std::fs::write(file, text).map_err(|e| format!("{file}: {e}"))
+            write_report(file, text.as_bytes()).map_err(|e| format!("{file}: {e}"))
         }
         None => print_line(&pretty(v)),
     }
+}
+
+/// Write `--json-out`'s file through the atomic writer, so a full disk or a crash leaves the
+/// report that was there whole. Anything but a new name or a regular file the caller can write is
+/// written as it is: replacing the name would take a pipe from its reader or a link from its
+/// place (`/dev/stdout` is one), or get past a file's protection.
+fn write_report(file: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let replaceable = match std::fs::symlink_metadata(file) {
+        // Opening to write, without truncating, asks whether the caller may write it.
+        Ok(there) => there.is_file() && std::fs::OpenOptions::new().write(true).open(file).is_ok(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if replaceable { solidcraft_engine::io::write_atomic(std::path::Path::new(file), bytes, false) } else { std::fs::write(file, bytes) }
 }
 
 /// `text` and a newline on stdout. A reader that stops early (`| head`) is not a failure, but any
