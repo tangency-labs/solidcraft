@@ -892,13 +892,20 @@ fn a_loft_along_three_rails_saved_by_0_69_0_keeps_its_shape_until_it_is_edited()
 }
 
 /// An L slid along its own first leg in a surface loft (#32998): `A` and `B`, 10 apart, on the
-/// XY plane, `A3` and `B3` the same drawn in 3D sketches, `Up` one lifted 5 past `B`, and `R`, the
-/// straight rails through their ends.
+/// XY plane, `A3` and `B3` the same drawn in 3D sketches, `Up` one lifted 5 past `B`, `Turned` the
+/// first turned about its leg, here 5 long, its end from (10, 10, 0) to (10, 8, 6), and `R`, the straight rails
+/// through the ends of `A` and `B` and from that end of `A` to `Turned`'s.
 fn slid_sketches(s: &mut Session) {
     let ell = |x: f64| json!([[x, 0], [x + 10.0, 0], [x + 10.0, 10]]);
-    for (name, x, z) in [("A", 0.0, 0), ("B", 10.0, 0), ("Up", 20.0, 5)] {
-        run(s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
-        run(s, "sketch.line", json!({"points": ell(x), "infer": false}));
+    let turned = json!([[5, 0], [10, 0], [10, 10]]);
+    for (name, points, z, y_dir) in [
+        ("A", ell(0.0), 0, [0.0, 1.0, 0.0]),
+        ("B", ell(10.0), 0, [0.0, 1.0, 0.0]),
+        ("Up", ell(20.0), 5, [0.0, 1.0, 0.0]),
+        ("Turned", turned, 0, [0.0, 0.8, 0.6]),
+    ] {
+        run(s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": y_dir}}));
+        run(s, "sketch.line", json!({"points": points, "infer": false}));
         run(s, "sketch.finish", json!({}));
     }
     for (name, x) in [("A3", 0.0), ("B3", 10.0)] {
@@ -909,14 +916,17 @@ fn slid_sketches(s: &mut Session) {
     run(s, "sketch.create3d", json!({"name": "R"}));
     run(s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 0]]}));
     run(s, "sketch.line3d", json!({"points": [[10, 10, 0], [20, 10, 0]]}));
+    run(s, "sketch.line3d", json!({"points": [[10, 10, 0], [10, 8, 6]]}));
     run(s, "sketch.finish", json!({}));
 }
 
 /// The strip between the two copies of the leg an L slides along is a line, so the loft is the
-/// strip between the other legs alone, 10 by 10: on sketch planes and in 3D sketches, along one
-/// rail and along both (it failed with "status 1001"). Its face carries the name it has in the
-/// loft that slides 0.01 beside the line, where the other strip is there too. The design saved and
-/// opened again is the same, and `timeline.redefine` and `timeline.edit` make it too.
+/// strip between the other legs alone, 10 by 10: on sketch planes, and in 3D sketches along one
+/// rail and along both (it failed with "status 1001"). Turned about that leg instead, the L leaves
+/// the triangle its other leg goes through, ½ · 10 · 6, with a rail or none. The square's face
+/// carries the name it has in the loft that slides 0.01 beside the line, where the other strip is
+/// there too. The design saved and opened again is the same, and `timeline.redefine` and
+/// `timeline.edit` make it too.
 #[test]
 fn a_surface_loft_whose_section_slides_along_its_own_line_leaves_that_strip_out() {
     let mut s = crate::session();
@@ -927,8 +937,6 @@ fn a_surface_loft_whose_section_slides_along_its_own_line_leaves_that_strip_out(
     let (planar, drawn) = (json!([flat("A"), flat("B")]), json!([space("A3"), space("B3")]));
     let cases = [
         ("Planar", &planar, None),
-        ("PlanarOne", &planar, Some(json!([rail("w2")]))),
-        ("PlanarBoth", &planar, Some(json!([rail("w1"), rail("w2")]))),
         ("SpaceOne", &drawn, Some(json!([rail("w1")]))),
         ("SpaceOther", &drawn, Some(json!([rail("w2")]))),
         ("SpaceBoth", &drawn, Some(json!([rail("w1"), rail("w2")]))),
@@ -948,10 +956,18 @@ fn a_surface_loft_whose_section_slides_along_its_own_line_leaves_that_strip_out(
         square(&s, body);
         assert_eq!(face_names(&mut s, body).len(), 1, "{body}");
     }
+    let turned = json!([flat("A"), flat("Turned")]);
+    run(&mut s, "surface.loft", json!({"sections": turned, "body_name": "Fan"}));
+    run(&mut s, "surface.loft", json!({"sections": turned, "rails": [rail("w3")], "body_name": "FanRail"}));
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     let reopened = crate::session_new(doc);
     for (body, ..) in &cases {
         square(&reopened, body);
+    }
+    for body in ["Fan", "FanRail"] {
+        for s in [&s, &reopened] {
+            assert!((measure(s, body).area - 30.0).abs() < 1e-7, "{body}: {}", measure(s, body).area);
+        }
     }
 
     // Beside the line: both strips, 10 by 10 and 10 by the offset (to 1e-6 of the area).

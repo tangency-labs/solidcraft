@@ -93,7 +93,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::primitive::primitive_creation::p2::{net_on_a_line, points_on_a_line};
+use crate::primitive::primitive_creation::p2::net_on_a_line;
 use crate::query::face::p1 as qf1;
 use crate::query::face::p2 as qf2;
 use crate::surface::surface::p4::NoObject;
@@ -468,11 +468,9 @@ pub fn create_faces_from_surface(
 /// differ by no more than `angle_deg` degrees. Other knots retain the ordinary continuity
 /// rule, including every knot in U (across sections).
 ///
-/// With `Some((strips, d))` for `leave_out_lines`, a strip of the surface between two
-/// neighbouring V parameters of `strips` that lies within `d` of one straight line gets no face:
-/// it has no area, and no face can be made of it. The surface is split at its ends, also where it
-/// runs on smoothly there. Where every piece is such a line none is left out, so the surface
-/// fails as it does with `None`.
+/// With `Some(d)` for `leave_out_lines`, a piece within `d` of one straight line gets no face
+/// (`net_on_a_line`): it has no area, and no face can be made of it. Where every piece is such a
+/// line none is left out, so the surface fails as it does with `None`.
 ///
 /// # Errors
 ///
@@ -485,7 +483,7 @@ pub fn create_faces_from_surface_within(
     continuity: ContinuityType,
     angle_deg: Option<f64>,
     vertices: &[f64],
-    leave_out_lines: Option<(&[f64], f64)>,
+    leave_out_lines: Option<f64>,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Vec<FaceId>> {
     let _ = uv_domain; // SM_REF1(crUVDomain)
@@ -522,19 +520,10 @@ pub fn create_faces_from_surface_within(
         }
 
         let mut sub_patches: Vec<Surface> = Vec::new();
-        if v_knots.is_empty() && leave_out_lines.is_none() {
+        if v_knots.is_empty() {
             sub_patches.append(&mut splitted);
         } else {
             for mut sur in splitted {
-                let mut v_knots = v_knots.clone();
-                if let Some((strips, d)) = leave_out_lines {
-                    let ends = line_strip_ends(k, &sur, strips, d)?;
-                    if !ends.is_empty() {
-                        v_knots.extend(ends);
-                        v_knots.sort_by(f64::total_cmp);
-                        v_knots.dedup();
-                    }
-                }
                 for &param in &v_knots {
                     let dom = sur.natural_uv_domain_with_nurb(k)?;
                     let ivl = Extent1d::from_min_max(dom.min().y, dom.max().y);
@@ -555,7 +544,7 @@ pub fn create_faces_from_surface_within(
         for srf in sub_patches {
             parts.extend(split_pole_lines(k, srf, b.tolerance())?);
         }
-        if let Some((_, d)) = leave_out_lines {
+        if let Some(d) = leave_out_lines {
             if !parts.iter().all(|part| net_on_a_line(part, d)) {
                 parts.retain(|part| !net_on_a_line(part, d));
             }
@@ -569,34 +558,6 @@ pub fn create_faces_from_surface_within(
         Ok(())
     })?;
     Ok(new_faces)
-}
-
-/// The V parameters where a strip of `surface` between two neighbouring values of `strips`
-/// (ascending) that lies within `d` of one straight line starts and ends.
-fn line_strip_ends(k: &Kernel, surface: &Surface, strips: &[f64], d: f64) -> Result<Vec<f64>> {
-    let SurfaceKind::BSpline(net) = surface.kind() else {
-        return Ok(Vec::new());
-    };
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let (u0, u1) = (domain.min().x, domain.max().x);
-    let mut ends = Vec::new();
-    for pair in strips.windows(2) {
-        let &[v0, v1] = pair else { continue };
-        // Its corners first, which cost no split: each within `d` of the line, they lie within
-        // `4 d` of the line through two of them.
-        let mut corners = Vec::new();
-        for (u, v) in [(u0, v0), (u0, v1), (u1, v0), (u1, v1)] {
-            corners.push(surface.evaluate_point(k, Point2::new(u, v))?);
-        }
-        if !points_on_a_line(&corners, 4.0 * d) {
-            continue;
-        }
-        let piece = net.piece_points(&Extent2d::from_bounds(u0, v0, u1, v1));
-        if piece.is_some_and(|(rows, slack)| points_on_a_line(&rows.concat(), d - slack)) {
-            ends.extend([v0, v1]);
-        }
-    }
-    Ok(ends)
 }
 
 /// Split collapsed interior knot iso curves after the ordinary continuity splits.
