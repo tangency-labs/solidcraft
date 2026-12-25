@@ -3960,7 +3960,7 @@ mod tests {
 
     /// The section of a groove 16 wide at the top and 14 at the bottom, 12 deep, moved down by
     /// 0.2 (solidcraft#40439). The line square to the right side through its old middle,
-    /// (7.5, 54), meets the moved side `0.2 / √145` away, and passes 0.2 from a grid point of the
+    /// (7.5, 54), meets the moved side `0.2 / √145` away, and passes 0.04 from a grid point of the
     /// left side, nearer than any of the right side's: the meeting kept is the near one.
     #[test]
     fn a_line_square_to_a_grooves_side_meets_that_side_not_the_one_across() {
