@@ -1930,8 +1930,8 @@ fn a_saved_face_is_found_on_the_body_that_has_it_now() {
     found(&mut s, "joined to the plate");
 }
 
-/// #10998: a saved edge or round face of a placement that was deleted is not read as that of another
-/// placement of the part.
+/// #10998: a saved edge, vertex or round face of a placement that was deleted is not read as that of
+/// another placement of the part.
 #[test]
 fn a_saved_pick_of_a_deleted_placement_is_refused() {
     use solidcraft_doc::construct::GeoRef;
@@ -1944,7 +1944,7 @@ fn a_saved_pick_of_a_deleted_placement_is_refused() {
     let saved = |mut pick: GeoRef, at: [f64; 3], body: Option<&str>| {
         pick.name_picks(&world);
         let mut pick = serde_json::to_value(&pick).unwrap();
-        assert!(pick["name"].is_string(), "{pick}");
+        assert!(pick["name"].is_string() || pick["edges"].is_array(), "{pick}");
         pick["at"] = serde_json::to_value(Vec3::from(at)).unwrap();
         if let Some(body) = body {
             pick["body"] = json!(body);
@@ -1953,16 +1953,22 @@ fn a_saved_pick_of_a_deleted_placement_is_refused() {
     };
     // Each on the placement 100 mm along X, the one that is deleted.
     let edge = saved(GeoRef::Edge { at: Vec3::new(0.0, 10.0, 0.0), name: None }, [100.0, 10.0, 0.0], None);
+    let corner = saved(GeoRef::Vertex { at: Vec3::ZERO, edges: None }, [100.0, 0.0, 0.0], None);
     let wall = |body| saved(GeoRef::Face { at: Vec3::new(25.0, 50.0, 10.0), name: None, body: None }, [125.0, 50.0, 10.0], body);
     let copy =
         |s: &mut Session, x: f64| run(s, "occurrence.copy", json!({"component": part["component"], "translate": [x, 0, 0]}))["occurrence"].clone();
     let second = copy(&mut s, 100.0);
     let third = copy(&mut s, 300.0);
-    let about = |axis: &Value| json!({"component": "root", "about": {"axis": axis}});
-    let picks = [(edge, "edge", 100.0), (wall(None), "face", 120.0), (wall(Some("Pin (Part:2)")), "face", 120.0)];
-    for (pick, _, x) in &picks {
-        let found = run(&mut s, "component.properties", about(pick))["total"]["inertia_about"]["axis"].clone();
-        close(&found["origin"][0], *x);
+    let about = |pick: &Value| json!({"component": "root", "about": pick});
+    let picks = [
+        (json!({"axis": edge}), "edge", 100.0),
+        (json!({"point": corner}), "vertex", 100.0),
+        (json!({"axis": wall(None)}), "face", 120.0),
+        (json!({"axis": wall(Some("Pin (Part:2)"))}), "face", 120.0),
+    ];
+    for (pick, what, x) in &picks {
+        let found = run(&mut s, "component.properties", about(pick))["total"]["inertia_about"].clone();
+        close(if *what == "vertex" { &found["point"][0] } else { &found["axis"]["origin"][0] }, *x);
     }
     run(&mut s, "selection.delete", json!({"occurrences": [second]}));
     for (pick, what, _) in &picks {
@@ -1971,7 +1977,7 @@ fn a_saved_pick_of_a_deleted_placement_is_refused() {
     }
     // With one placement left the body it was saved on still tells that the face is another one.
     run(&mut s, "selection.delete", json!({"occurrences": [third]}));
-    let error = s.execute("component.properties", &about(&picks[2].0)).unwrap_err().to_string();
+    let error = s.execute("component.properties", &about(&picks[3].0)).unwrap_err().to_string();
     assert!(error.contains("the face picked is no longer there"), "{error}");
 }
 

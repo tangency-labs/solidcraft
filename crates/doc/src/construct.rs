@@ -1313,9 +1313,8 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
 }
 
 /// [`measured_axis`] for an edge kept by its name. A feature's lookup reads every edge of the name
-/// within its reach as holding the point, so it can't tell two placements that near apart. The one
-/// body with the edge has it wherever the point is now. Where several have it and the point lies on
-/// none of them, the placement picked is gone.
+/// within its reach as holding the point, so it can't tell two placements that near apart
+/// ([`on_picked_body`]).
 fn measured_named_edge(st: &ModelState, at: Vec3, name: &str) -> Result<(Vec3, Vec3)> {
     let found: Vec<(&ModelBody, usize, f64)> = bodies(st)
         .filter_map(|b| {
@@ -1323,13 +1322,20 @@ fn measured_named_edge(st: &ModelState, at: Vec3, name: &str) -> Result<(Vec3, V
             Some((b, edge, kernel::edge_distance(&b.body, edge, at).ok().flatten().unwrap_or(f64::INFINITY)))
         })
         .collect();
+    let (body, edge) = on_picked_body(found).ok_or_else(|| DocError::reselect(name))?;
+    oriented_axis(line_of_edge(body, edge)?)
+}
+
+/// Of the bodies that have a saved edge or vertex, each with it and how far the pick is from it, the
+/// one that was picked. The only one has it wherever the pick is now. Of several it is the nearest,
+/// within [`crate::name_lookup::pick_reach`]: a pick on none of them was on a placement that is gone.
+fn on_picked_body<T>(found: Vec<(&ModelBody, T, f64)>) -> Option<(&ModelBody, T)> {
     let several = found.len() > 1;
-    let (body, edge, _) = found
+    found
         .into_iter()
         .filter(|(b, _, distance)| !several || *distance <= crate::name_lookup::pick_reach(b))
         .min_by(|a, b| a.2.total_cmp(&b.2))
-        .ok_or_else(|| DocError::reselect(name))?;
-    oriented_axis(line_of_edge(body, edge)?)
+        .map(|(b, what, _)| (b, what))
 }
 
 /// [`measured_axis`] for a plain face pick: the nearest face, each measured to as it is trimmed
@@ -1350,16 +1356,19 @@ fn measured_face_axis(st: &ModelState, at: Vec3) -> Result<(Vec3, Vec3)> {
 }
 
 /// The vertex a measurement is taken about, now: where the edges named `edges` meet on one body (a
-/// part placed twice has them twice: the placement whose vertex is nearest `at`), or without names
+/// part placed twice has them twice: the placement whose vertex `at` lies on), or without names
 /// the vertex `at` lies on (within [`crate::name_lookup::pick_reach`]). Never another one
 /// near it, which a feature's vertex falls back to: a measurement whose vertex is gone says so.
 /// The edges meet to the body's own tolerance, however far from the origin the body is placed.
 pub fn measured_vertex(st: &ModelState, at: Vec3, edges: Option<&[String]>) -> Result<Vec3> {
     if let Some(names) = edges {
-        return bodies(st)
-            .filter_map(|b| named_vertex_of(std::iter::once(b), at, names, |_| crate::name_lookup::on_tolerance(b)))
-            .min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)))
-            .ok_or_else(|| DocError::reselect(names.join(", ")));
+        let found: Vec<(&ModelBody, Vec3, f64)> = bodies(st)
+            .filter_map(|b| {
+                let vertex = named_vertex_of(std::iter::once(b), at, names, |_| crate::name_lookup::on_tolerance(b))?;
+                Some((b, vertex, vertex.dist(at)))
+            })
+            .collect();
+        return on_picked_body(found).map(|(_, vertex)| vertex).ok_or_else(|| DocError::reselect(names.join(", ")));
     }
     bodies(st)
         .flat_map(|b| {
