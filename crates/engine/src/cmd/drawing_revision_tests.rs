@@ -76,7 +76,7 @@ fn rows_take_the_next_revision_and_keep_what_is_typed() {
     assert_eq!(revisions(&listed(&mut s)), ["1", "2", "5"], "undo puts both back where they were");
     let record = &s.drawing("test").unwrap().revisions;
     assert_eq!(record.newest(None).map(|r| r.revision.as_str()), Some("5"), "a hidden row is still the newest");
-    assert_eq!(record.table_rows(None).len(), 2, "but the table leaves it out");
+    assert_eq!(record.table_rows(None, Default::default()).len(), 2, "but the table leaves it out");
 }
 
 /// The rows are saved with the drawing, their ids as every drawing id is written, and read back as
@@ -443,4 +443,139 @@ fn the_ribbons_add_drawing_revision_adds_a_row() {
     let shown = listed(&mut s);
     assert_eq!((revisions(&shown), shown["next"].as_str()), (vec!["1"], Some("2")), "{shown}");
     assert_eq!(shown["rows"][0]["description"], json!("First issue"), "{shown}");
+}
+
+/// Sets how the drawing's dates print.
+fn dates_as(s: &mut Session, format: &str) {
+    s.execute("drawing.set", &json!({"dates": format})).unwrap();
+}
+
+/// A row's date typed over in the drawing's format (#22084) is saved as a day, as a new row's is.
+#[test]
+fn a_date_edited_in_the_drawings_format_is_saved_as_a_day() {
+    let mut s = drawing_session();
+    dates_as(&mut s, "day_month_year_slash");
+    let row = add(&mut s, json!({}));
+    let edited = run(&mut s, EDIT, json!({"row": row, "set": {"date": "03/04/2026"}}));
+    assert_eq!(edited["rows"][0]["date"], "2026-04-03");
+}
+
+/// A revision issued with a date in the drawing's format (#22084) is saved with a day.
+#[test]
+fn a_date_issued_in_the_drawings_format_is_saved_as_a_day() {
+    let mut s = drawing_session();
+    dates_as(&mut s, "month_day_year_slash");
+    let issued = run(&mut s, REVISE, json!({"set": {"date": "03/04/2026"}}));
+    assert_eq!(issued["rows"][0]["date"], "2026-03-04");
+}
+
+/// The revision table on the sheet prints a saved day in the drawing's format (#22084), and in the
+/// new one when the format changes.
+#[test]
+fn the_revision_table_prints_its_dates_in_the_drawings_format() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let mut s = drawing_session();
+    add(&mut s, json!({"date": "2026-04-03"}));
+    s.execute("drawing.table.add", &json!({"sheet": "Sheet 1", "kind": "revision"})).unwrap();
+    for (format, printed) in [("iso", "2026-04-03"), ("day_month_year_slash", "03/04/2026"), ("day_month_year_dot", "03.04.2026")] {
+        dates_as(&mut s, format);
+        let d = s.drawing("test").unwrap().clone();
+        let scene = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap().scene;
+        let table = scene.groups.iter().find(|g| g.kind == ObjectKind::RevisionTable).expect("the table is on the sheet");
+        let texts: Vec<&str> =
+            table.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.as_str()) } else { None }).collect();
+        assert!(texts.contains(&printed), "{format}: {texts:?}");
+    }
+}
+
+/// The texts of the revision table on the open drawing's first sheet.
+fn printed(s: &Session) -> Vec<String> {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let d = s.drawing("test").unwrap().clone();
+    let scene = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap().scene;
+    let table = scene.groups.iter().find(|g| g.kind == ObjectKind::RevisionTable).expect("the table is on the sheet");
+    table.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None }).collect()
+}
+
+/// A drawing saved before it had a date format (#22084) opens in the computer's: its rows keep their
+/// dates and print them as they were typed, whichever order each is in, and a new date is kept as
+/// typed too. Choosing a format shows the days saved in ISO's form in it, leaves the other texts as
+/// they are, is one undo step, and is kept when the design is saved and opened again. A new drawing
+/// is in ISO's.
+#[test]
+fn an_older_drawing_keeps_its_dates_until_a_format_is_chosen() {
+    let folder = Folder::new("drawing-dates");
+    let mut s = drawing_session();
+    assert_eq!(s.execute("drawing.inspect", &json!({})).unwrap()["dates"], "iso", "a new drawing's");
+    s.execute("drawing.table.add", &json!({"sheet": "Sheet 1", "kind": "revision"})).unwrap();
+    let typed = ["21/12/2026", "12/21/2026", "2026-12-21", "TBC"];
+    dates_as(&mut s, "computer");
+    for date in typed {
+        add(&mut s, json!({"date": date}));
+    }
+    // As a build before the format saved it: with no format, and without the change in its list of them.
+    let mut saved: Value = serde_json::from_str(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("dates");
+    let changes = saved["format_pending"].as_array_mut().unwrap();
+    changes.retain(|name| name != "drawing-dates");
+    let older = Drawing::from_json(&saved.to_string()).unwrap();
+    assert_eq!(older.dates, DateFormat::Computer);
+    s.doc_mut().put_drawing(Arc::new(older));
+
+    let dates = |s: &mut Session| listed(s)["rows"].as_array().unwrap().iter().map(|row| row["date"].clone()).collect::<Vec<_>>();
+    assert_eq!(dates(&mut s), typed, "as they were typed");
+    let on_paper = printed(&s);
+    assert!(typed.iter().all(|date| on_paper.iter().any(|text| text == date)), "{on_paper:?}");
+    let row = add(&mut s, json!({"date": "01/02/2027"}));
+    assert_eq!(dates(&mut s)[4], "01/02/2027", "still text");
+    run(&mut s, DELETE, json!({"row": row}));
+
+    let steps = s.undo.len();
+    dates_as(&mut s, "day_month_year_dot");
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(dates(&mut s), typed, "a row's date stays as saved");
+    let on_paper = printed(&s);
+    for text in ["21/12/2026", "12/21/2026", "21.12.2026", "TBC"] {
+        assert!(on_paper.iter().any(|shown| shown == text), "{text}: {on_paper:?}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.drawing("test").unwrap().dates, DateFormat::Computer, "undone");
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    let id = ids::encode(s.drawing("test").unwrap().id);
+    s.execute("file.save", &json!({"path": folder.path("dates.solidcraft")})).unwrap();
+    let mut opened = Session::default();
+    opened.execute("doc.open", &json!({"path": folder.path("dates.solidcraft")})).unwrap();
+    opened.execute("drawing.open", &json!({"drawing": id})).unwrap();
+    assert_eq!(opened.drawing("test").unwrap().dates, DateFormat::DayMonthYearDot, "saved and reopened");
+    assert_eq!(dates(&mut opened), typed);
+}
+
+/// A date is read in the drawing's order when it can only mean one day, whatever separates it (#22084),
+/// and refused with the format to type it in when it could mean two or none there, by each command that
+/// takes a row's texts. Nothing changes then: no row, no undo step.
+#[test]
+fn a_date_that_could_be_two_days_is_refused_in_words() {
+    let mut s = drawing_session();
+    let row = add(&mut s, json!({"date": "21/12/2026"}));
+    assert_eq!(listed(&mut s)["rows"][0]["date"], "2026-12-21", "one day only");
+    dates_as(&mut s, "day_month_year_slash");
+    run(&mut s, EDIT, json!({"row": row, "set": {"date": "2.1.2027"}}));
+    assert_eq!(listed(&mut s)["rows"][0]["date"], "2027-01-02", "in the drawing's order");
+    dates_as(&mut s, "iso");
+    let set = json!({"date": "02/12/2026"});
+    for (id, p) in [
+        (ADD, json!({"set": set})),
+        ("drawing.revision", json!({"set": set})),
+        (REVISE, json!({"set": set})),
+        (EDIT, json!({"row": row, "set": set})),
+        ("drawing.revision_table", json!({"sheet": "Sheet 1", "first": set})),
+    ] {
+        // Revision Table's first row is only for a drawing with none.
+        if id == "drawing.revision_table" {
+            run(&mut s, DELETE, json!({"row": row}));
+        }
+        let why = refused(&mut s, id, p);
+        assert!(why.contains("02/12/2026") && why.contains("YYYY-MM-DD"), "{id}: {why}");
+    }
 }

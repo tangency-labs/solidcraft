@@ -95,6 +95,7 @@ use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
 use solidcraft_feature_drawing::{detail_window, polyline_thin};
 use solidcraft_geom::cell::{Part, Projection};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_sheet::{PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame, is_paper_coordinate};
@@ -1176,7 +1177,7 @@ fn built_sheet(
         drawn.push((*id, *centre, lines, shows));
     }
     let lettering = Lettering::of(s, drawing);
-    let (text, _) = block_text(record, &lettering, &cell_texts(s, drawing, sheet), true)?;
+    let (text, _) = block_text(record, &lettering, (drawing.dates, drawing.prints_as_saved), &cell_texts(s, drawing, sheet), true)?;
     let (texts, _) = sheet_texts(s, drawing, sheet, &lettering, true);
     let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| labels_on(drawing, v, sheet)), &lettering, true);
     let tables = sheet_tables(s, drawing, record, &lettering, true);
@@ -1794,6 +1795,8 @@ impl Annotation {
 struct Lettering {
     units: String,
     length_format: solidcraft_doc::drawing::length_format::LengthFormat,
+    /// The second unit its dimensions' lengths show (#22084).
+    alternate_unit: Option<solidcraft_doc::display_units::AlternateUnit>,
     number: solidcraft_doc::display_units::NumberFormat,
     language: String,
     font: String,
@@ -1809,6 +1812,7 @@ impl Lettering {
         Lettering {
             units: units.to_string(),
             length_format: d.length_format,
+            alternate_unit: d.alternate_unit.clone(),
             number: d.dimension_number_format(units),
             language: d.language.clone(),
             font: d.font.clone(),
@@ -2958,7 +2962,10 @@ fn cutting_line_strokes(points: &[Vec2], group: LineGroup) -> Vec<Item> {
 /// whether a text waits for a font to fall back to, which only the window's sheet leaves to the
 /// search's thread (`wait` false).
 fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering: &Lettering, wait: bool) -> (Vec<SetLabel>, bool) {
-    let read = |view: &View| Some((view.id, d.label_text(view.id)?, view.label.as_ref()?.offset.map(Vec2::from)));
+    let read = |view: &View| {
+        let text = d.label_text(view.id, &|words| crate::paper_words::resolve(&lettering.language, words))?;
+        Some((view.id, text, view.label.as_ref()?.offset.map(Vec2::from)))
+    };
     let texts: Vec<(u64, String, Option<Vec2>)> = views.filter_map(read).collect();
     if texts.is_empty() {
         return (Vec::new(), false);
@@ -3871,13 +3878,15 @@ fn cell_texts(s: &Session, d: &Drawing, sheet: u64) -> Vec<CellText> {
 }
 
 /// Sheet `record`'s title block text, its cells as `cells` gives them, set on paper in `lettering`'s
-/// font and language: nothing without a block. Also whether a text waits for a font to fall back
-/// to, which only the window's sheet leaves to the search's thread (`wait` false).
-fn block_text(record: &Sheet, lettering: &Lettering, cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
+/// font and language, a date's hint in the drawing's `dates` format (kept out of the lettering, as no dimension or note shows
+/// a date and a change of it draws none of them again): nothing without a block. Also whether a text
+/// waits for a font to fall back to, which only the window's sheet leaves to the search's thread
+/// (`wait` false).
+fn block_text(record: &Sheet, lettering: &Lettering, (dates, as_saved): (DateFormat, bool), cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
     let (mut set, mut pending) = match (&record.title_block, record.title_block_layout().map_err(|e| bad(CMD, e.to_string()))?) {
         (Some(block), Some(placed)) => {
-            let laid = title_block_text::lay(block, &placed, &fonts, cells);
+            let laid = title_block_text::lay(block, &placed, &fonts, cells, &lettering.language, dates, as_saved);
             (laid.set(), laid.pending)
         }
         _ => (Set::default(), false),
@@ -4010,6 +4019,8 @@ pub struct Cache {
     /// Held only between building a new section and accepting or rolling back its command.
     pub(crate) staged_section: Option<Box<StagedSection>>,
     last: Option<Assembled>,
+    /// The name of the drawing's file its notes were last read under ([`title_block_text::file_name`]).
+    file: Option<String>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
     /// Numbers each view drawn and each read of dimensions, so a scene is assembled again only when
@@ -4459,6 +4470,8 @@ struct Assembled {
     doc: Arc<Document>,
     state: Arc<ModelState>,
     lettering: Lettering,
+    /// The drawing's file, which its fields can name: saving under another name changes nothing else here.
+    file: Option<String>,
     cells: Vec<CellText>,
     text: Arc<Set>,
     /// The sheet's own notes and revision tags, set with its block.
@@ -4480,9 +4493,11 @@ struct Assembled {
 }
 
 impl Assembled {
-    /// Whether it was read from sheet `sheet` of `d`, `doc`, `state` and `lettering`, all as they are.
-    fn reads(&self, sheet: u64, d: &Arc<Drawing>, doc: &Arc<Document>, state: &Arc<ModelState>, lettering: &Lettering) -> bool {
+    /// Whether it was read from sheet `sheet` of `d`, `doc`, `state` and `lettering`, in the file `file`,
+    /// all as they are.
+    fn reads(&self, sheet: u64, d: &Arc<Drawing>, doc: &Arc<Document>, state: &Arc<ModelState>, lettering: &Lettering, file: Option<&str>) -> bool {
         self.sheet == sheet
+            && self.file.as_deref() == file
             && self.lettering == *lettering
             && Arc::ptr_eq(&self.drawing, d)
             && Arc::ptr_eq(&self.doc, doc)
@@ -4912,7 +4927,8 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let reference_statuses: Vec<_> =
         if has_marks { s.model.results.iter().map(|r| (r.id, r.skipped, r.error.clone())).collect() } else { Vec::new() };
     let designs: Vec<Option<Arc<DesignHidden>>> = on.iter().map(|(_, view, _)| view.design.clone()).collect();
-    let last = s.drawing_scenes.last.as_ref().filter(|last| !last.pending && last.reads(sheet, &d, &s.doc, &state, &lettering));
+    let file = title_block_text::file_name(s, &d);
+    let last = s.drawing_scenes.last.as_ref().filter(|last| !last.pending && last.reads(sheet, &d, &s.doc, &state, &lettering, file.as_deref()));
     if let Some(last) = last
         && last.serial == s.drawing_scenes.serial
         && last.reference_statuses == reference_statuses
@@ -4923,12 +4939,12 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let resolved = resolve_paper(&d, sheet)?;
     let record = resolved.as_ref();
     // The title block's cells, the sheet's notes, its views' labels and its tables are read and set again only for another
-    // sheet, drawing, design, model or lettering (a name or a mass can change them), not for each view drawn.
+    // sheet, drawing, design, file name, model or lettering (a name or a mass can change them), not for each view drawn.
     let (cells, text, notes, labels, tables, pending) = match last {
         Some(last) => (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false),
         None => {
             let cells = cell_texts(s, &d, sheet);
-            let (text, block_pending) = block_text(record, &lettering, &cells, false)?;
+            let (text, block_pending) = block_text(record, &lettering, (d.dates, d.prints_as_saved), &cells, false)?;
             let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
             let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, false);
             let tables = sheet_tables(s, &d, record, &lettering, false);
@@ -4981,7 +4997,8 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 && (inputs.welds.is_empty() || last.lettering == lettering)
                 && last.inputs == inputs
                 && last.cells == cells
-                && last.text.faces() == text.faces()
+                // The block's text whole: a label's words or a date's hint can change with no cell's value.
+                && (Arc::ptr_eq(&last.text, &text) || last.text.same(&text))
                 && last.notes == notes
                 && last.labels == labels
                 && last.tables == tables
@@ -5105,6 +5122,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         doc,
         state,
         lettering,
+        file,
         cells,
         text,
         notes,
@@ -5390,8 +5408,9 @@ type ShownFor = (Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>);
 pub struct Job(Work);
 
 enum Work {
-    View(ViewJob),
-    Picture(PictureJob),
+    // Boxed: each has a session of its own, about 16 KB, and a `Job` moves between threads.
+    View(Box<ViewJob>),
+    Picture(Box<PictureJob>),
     Image(images::ImageJob),
 }
 
@@ -5604,10 +5623,10 @@ pub fn begin(s: &mut Session) -> Option<Job> {
     match next(s, &d, &on, &state)? {
         Next::View(id, view) => {
             let near = neighbours(&d, id, &s.drawing_scenes.boxes(&on));
-            Some(Job(Work::View(job_for(s, &d, id, view.clone(), state, near))))
+            Some(Job(Work::View(Box::new(job_for(s, &d, id, view.clone(), state, near)))))
         }
         Next::Images => images::job(s).map(|job| Job(Work::Image(job))),
-        Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(job))),
+        Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(Box::new(job)))),
         Next::Dimensions(_) | Next::Fills | Next::Sketches | Next::Bands => None,
     }
 }
@@ -6255,6 +6274,17 @@ pub(crate) fn forget_closed(s: &mut Session) {
     kept.retain(|drawing| s.doc.drawings.iter().any(|record| record.id == drawing));
     current.parked = parked;
     current.kept = kept;
+    // A note in a view may show the file's name, which a save under another one changes without a change
+    // to the document: what reads the document is read again.
+    if let Some(d) = s.open_drawing.and_then(|drawing| s.doc.drawing(drawing)) {
+        let file = title_block_text::file_name(s, d);
+        if current.file != file {
+            current.file = file;
+            for entry in current.dimensions.values_mut().filter(|entry| entry.record.reads_document()) {
+                entry.revision = u64::MAX;
+            }
+        }
+    }
     s.drawing_scenes = current;
 }
 

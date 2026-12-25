@@ -12,12 +12,13 @@ use crate::context_menu::Target;
 use crate::scenario::Harness;
 use crate::{Services, SolveApp};
 
-/// English text → the catalog ids that carry it.
+/// English text → the catalog ids that carry it, for what the screen shows: the words printed on paper
+/// (`drawing.paper.`) follow the drawing's language, and no label of the screen reads them (#22084).
 fn english_ids() -> BTreeMap<String, Vec<String>> {
     const EN: &str = include_str!(concat!(env!("OUT_DIR"), "/locales/en.json"));
     let messages: BTreeMap<String, String> = serde_json::from_str(EN).unwrap();
     let mut ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (id, text) in messages {
+    for (id, text) in messages.into_iter().filter(|(id, _)| !id.starts_with("drawing.paper.")) {
         ids.entry(text).or_default().push(id);
     }
     ids
@@ -196,4 +197,10 @@ fn the_sweep_reports_english_only_where_a_translation_exists() {
     assert_eq!(ro.text("cmd.appearance_assign"), "Aspect");
     assert_ne!(ro.text("render.frame_aspect"), "Aspect");
     assert!(english_leaks("ro", &["Aspect".to_string()].into(), &english, &BTreeSet::new()).is_empty());
+    // A heading over a list is its label in capitals: German's Material is MATERIAL there, and so is English's in
+    // Hindi, which has none of its own. A table on paper has a MATERIAL too, whose translations are paper's.
+    for language in ["de", "hi"] {
+        assert!(english_leaks(language, &["MATERIAL".to_string()].into(), &english, &BTreeSet::new()).is_empty(), "{language}");
+    }
+    assert_eq!(english_leaks("ru", &["ASSEMBLY".to_string()].into(), &english, &BTreeSet::new()), ["ASSEMBLY"]);
 }

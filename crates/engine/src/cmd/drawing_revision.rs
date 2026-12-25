@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::ids;
+use solidcraft_geom::date::{self, DateFormat};
 use solidcraft_geom::revision::{Field, ModelVersion, RevisionRecord, RevisionRow, Tag};
 
 use super::CommandSpec;
@@ -44,7 +45,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<RevisionsResult>)
-        .params("set?: {revision?, description?, designer?, checker?, date?, hidden?}: the new row's texts (the revision, when not given, the next one: after the highest the drawing has given) → {row: its id, rows, next}. One undo step."),
+        .params("set?: {revision?, description?, designer?, checker?, date?, hidden?}: the new row's texts (the revision, when not given, the next one: after the highest the drawing has given; a date is saved as YYYY-MM-DD, read in the order of the drawing's `dates`, other text such as TBC as typed, and a date that isn't one day there is refused) → {row: its id, rows, next}. One undo step."),
     CommandSpec::new("drawing.revision", "Add Drawing Revision", crate::checked!("drawing.revision", add))
         .at("DRAWING REVIEW", "REVISION")
         .icon("drawing_revision")
@@ -87,7 +88,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<RevisionsResult>)
-        .params("row: a row's id; set: {revision?, description?, designer?, checker?, date?: each as typed (a revision is one line); hidden?: left out of the revision table} → {row, rows, next, changed: [fields], warnings?: a change to an issued row, whose copy keeps what it read}. One undo step, none when nothing changes."),
+        .params("row: a row's id; set: {revision?, description?, designer?, checker?, date?: each as typed (a revision is one line; a date as drawing.revision.add takes one); hidden?: left out of the revision table} → {row, rows, next, changed: [fields], warnings?: a change to an issued row, whose copy keeps what it read}. One undo step, none when nothing changes."),
     CommandSpec::new(DELETE, "Delete Revision", crate::checked!("drawing.revision.delete", delete))
         .icon("delete")
         .in_drawing()
@@ -101,9 +102,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RevisionAddParams = crate::schema::read(ADD, p)?;
     let id = s.drawing(ADD)?.clone().allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     s.edit_drawing(ADD, |d| {
+        let format = d.dates;
         let record = Arc::make_mut(&mut d.revisions);
         record.add(None, id).map_err(|e| bad(ADD, e.to_string()))?;
-        apply(record, id, &request.set, ADD)
+        apply(record, id, &request.set, format, ADD)
     })?;
     answer(s, ADD, RevisionsResult { row: Some(ids::encode(id)), ..Default::default() })
 }
@@ -125,12 +127,13 @@ fn revise_against(s: &mut Session, p: &Value, version: Option<ModelVersion>) -> 
     };
     let reported = version.as_ref().map(|v| VersionResult { path: v.path.clone(), change: v.change.clone() });
     let id = s.edit_drawing(REVISE, |d| {
+        let format = d.dates;
         let record = Arc::make_mut(&mut d.revisions);
         let id = match (request.row, new) {
             (Some(row), _) => row.0,
             (None, Some(id)) => {
                 record.add(None, id).map_err(|e| bad(REVISE, e.to_string()))?;
-                apply(record, id, &request.set.unwrap_or_default(), REVISE)?;
+                apply(record, id, &request.set.unwrap_or_default(), format, REVISE)?;
                 id
             }
             (None, None) => return Err(bad(REVISE, "no row to issue")),
@@ -145,7 +148,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RevisionEditParams = crate::schema::read(EDIT, p)?;
     let id = request.row.0;
     let before = row(s.drawing(EDIT)?.revisions.as_ref(), id, EDIT)?.clone();
-    s.edit_drawing(EDIT, |d| apply(Arc::make_mut(&mut d.revisions), id, &request.set, EDIT))?;
+    s.edit_drawing(EDIT, |d| {
+        let format = d.dates;
+        apply(Arc::make_mut(&mut d.revisions), id, &request.set, format, EDIT)
+    })?;
     let record = s.drawing(EDIT)?.revisions.clone();
     let after = row(&record, id, EDIT)?;
     let mut warnings = Vec::new();
@@ -227,8 +233,10 @@ pub(super) fn tags(record: &RevisionRecord) -> Vec<TagResult> {
     record.tags().iter().map(tag).collect()
 }
 
-/// Sets what `set` gives on row `id`.
-pub(super) fn apply(record: &mut RevisionRecord, id: u64, set: &RowSet, cmd: &str) -> Result<()> {
+/// Sets what `set` gives on row `id`: a date typed in the drawing's `format` (or ISO's) as ISO, so
+/// it shows in whatever format the drawing has later (#22084); other text as typed. A date that isn't
+/// one day in that format is refused, with the format to type it in.
+pub(super) fn apply(record: &mut RevisionRecord, id: u64, set: &RowSet, format: DateFormat, cmd: &str) -> Result<()> {
     let texts = [
         (Field::Revision, &set.revision),
         (Field::Description, &set.description),
@@ -238,7 +246,14 @@ pub(super) fn apply(record: &mut RevisionRecord, id: u64, set: &RowSet, cmd: &st
     ];
     for (field, text) in texts {
         let Some(text) = text else { continue };
-        record.set(id, field, text).map_err(|e| bad(cmd, e.to_string()))?;
+        let text = match field {
+            Field::Date => date::stored(text, format).map_err(|date::Unread| {
+                let pattern = format.pattern().unwrap_or_default();
+                bad(cmd, format!("`date`: {text} can't be read as one day in this drawing, whose dates are {pattern}: type it so"))
+            })?,
+            _ => std::borrow::Cow::Borrowed(text.as_str()),
+        };
+        record.set(id, field, &text).map_err(|e| bad(cmd, e.to_string()))?;
     }
     if let Some(hidden) = set.hidden {
         record.hide(id, hidden).map_err(|e| bad(cmd, e.to_string()))?;

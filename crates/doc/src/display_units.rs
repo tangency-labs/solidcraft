@@ -7,6 +7,8 @@
 //! non-finite inputs retain Rust's `NaN`, `inf` and `-inf` text. Callers that require finite
 //! measurements must validate them first.
 
+use std::borrow::Cow;
+
 use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +63,29 @@ impl DecimalMarker {
         match self {
             Self::Point => '.',
             Self::Comma => ',',
+        }
+    }
+
+    /// `number`, written with a decimal point and no other `.` (`0.25 kg`, `2.5:1`, `30.5°`), with
+    /// this mark.
+    pub fn written(self, number: &str) -> Cow<'_, str> {
+        match self {
+            Self::Point => Cow::Borrowed(number),
+            Self::Comma => Cow::Owned(number.replace('.', ",")),
+        }
+    }
+
+    /// `text`, a sentence whose numbers are written with a decimal point (`linear ±0.2 mm. Break
+    /// edges.`), with this mark in each number: a point between two digits alone is one.
+    pub fn written_in(self, text: &str) -> Cow<'_, str> {
+        let bytes = text.as_bytes();
+        let digit = |at: Option<usize>| at.and_then(|at| bytes.get(at)).is_some_and(u8::is_ascii_digit);
+        let decimal = |at: usize| digit(at.checked_sub(1)) && digit(at.checked_add(1));
+        match self {
+            Self::Comma if text.match_indices('.').any(|(at, _)| decimal(at)) => {
+                Cow::Owned(text.char_indices().map(|(at, c)| if c == '.' && decimal(at) { ',' } else { c }).collect())
+            }
+            Self::Point | Self::Comma => Cow::Borrowed(text),
         }
     }
 }
@@ -124,17 +149,22 @@ pub struct DimensionPresentation {
     pub alternate: Option<AlternateUnit>,
 }
 
-impl DimensionPresentation {
+impl AlternateUnit {
+    /// A length unit written without spaces round it, and at most [`MAX_DECIMALS`] decimals.
     pub fn validate(&self) -> Result<()> {
-        if let Some(alternate) = &self.alternate {
-            if alternate.unit.trim() != alternate.unit || !expr::unit_info(&alternate.unit).is_some_and(|(kind, _)| kind == expr::Kind::Length) {
-                return Err(DocError::Invalid("alternate unit must be a length unit".into()));
-            }
-            if alternate.decimals > MAX_DECIMALS {
-                return Err(DocError::Invalid("alternate decimals must be at most 8".into()));
-            }
+        if self.unit.trim() != self.unit || !expr::unit_info(&self.unit).is_some_and(|(kind, _)| kind == expr::Kind::Length) {
+            return Err(DocError::Invalid("alternate unit must be a length unit".into()));
+        }
+        if self.decimals > MAX_DECIMALS {
+            return Err(DocError::Invalid("alternate decimals must be at most 8".into()));
         }
         Ok(())
+    }
+}
+
+impl DimensionPresentation {
+    pub fn validate(&self) -> Result<()> {
+        self.alternate.as_ref().map_or(Ok(()), AlternateUnit::validate)
     }
 }
 
@@ -216,6 +246,23 @@ pub struct AlternateLengthText {
     pub place: AlternatePlacement,
 }
 
+impl AlternateLengthText {
+    /// Writes it after `text` (the text whose number it converts): ` [0.984 in]` on the same line,
+    /// or the number and unit on a line under it.
+    pub fn push_to(&self, text: &mut String) {
+        match self.place {
+            AlternatePlacement::Brackets => text.push_str(" ["),
+            AlternatePlacement::Below => text.push('\n'),
+        }
+        text.push_str(&self.number.text);
+        text.push(' ');
+        text.push_str(self.unit);
+        if self.place == AlternatePlacement::Brackets {
+            text.push(']');
+        }
+    }
+}
+
 /// Convert the original millimetre measurement to the optional alternate length unit.
 pub fn format_alternate_length(
     mm: f64,
@@ -229,13 +276,20 @@ pub fn format_alternate_length(
     }
     // Validate the resolved primary unit even when alternate output is disabled.
     dimension_unit_mark(expr::Kind::Length, drawing_unit, drawing_unit, false)?;
-    let Some(alternate) = &presentation.alternate else {
-        return Ok(None);
-    };
+    presentation.alternate.as_ref().map(|alternate| alternate_length(mm, drawing_unit, alternate, number)).transpose()
+}
+
+/// [`format_alternate_length`] for one alternate unit: `mm` (unrounded) in `alternate`'s unit,
+/// with its unit mark.
+pub fn alternate_length(mm: f64, drawing_unit: &str, alternate: &AlternateUnit, number: &NumberFormat) -> Result<AlternateLengthText> {
+    alternate.validate()?;
+    if !mm.is_finite() {
+        return Err(DocError::Invalid("alternate length measurement must be finite".into()));
+    }
     let unit = dimension_unit_mark(expr::Kind::Length, &alternate.unit, drawing_unit, true)?
         .ok_or_else(|| DocError::Invalid("alternate length needs a unit mark".into()))?;
     let number = format_value(mm, expr::Kind::Length, &alternate.unit, alternate.decimals, number)?;
-    Ok(Some(AlternateLengthText { number, unit, place: alternate.place }))
+    Ok(AlternateLengthText { number, unit, place: alternate.place })
 }
 
 /// Separately laid-out runs for a rounded angle in degrees and decimal minutes.
@@ -641,16 +695,7 @@ impl PresentedDimension {
             }
         }
         if let Some(alternate) = &self.alternate {
-            match alternate.place {
-                AlternatePlacement::Brackets => text.push_str(" ["),
-                AlternatePlacement::Below => text.push('\n'),
-            }
-            text.push_str(&alternate.number.text);
-            text.push(' ');
-            text.push_str(alternate.unit);
-            if alternate.place == AlternatePlacement::Brackets {
-                text.push(']');
-            }
+            alternate.push_to(&mut text);
         }
         text
     }
@@ -897,6 +942,23 @@ mod number_tests {
     use super::*;
     use cad_geom::det::DetMath;
     use expr::Kind::{Angle, Length, Mass, Unitless};
+
+    /// A number written with a point takes a comma in its place and nothing else changes; a point
+    /// leaves it as it is.
+    #[test]
+    fn a_decimal_mark_is_written_into_a_number() {
+        use DecimalMarker::{Comma, Point};
+        assert_eq!(
+            [Comma.written("0.25 kg"), Comma.written("2.5:1"), Comma.written("12.4 g (0.0124 kg)")],
+            ["0,25 kg", "2,5:1", "12,4 g (0,0124 kg)"]
+        );
+        assert!(matches!(Point.written("0.25 kg"), Cow::Borrowed("0.25 kg")), "a point is written as it is, with no copy");
+        assert_eq!(Comma.written("30°"), "30°");
+        // In a sentence only a number's point is one, whatever ends the sentence or a word.
+        assert_eq!(Comma.written_in("±0.2 mm, ±0.5°. Pos. 3. Kanten 0.2 mm."), "±0,2 mm, ±0,5°. Pos. 3. Kanten 0,2 mm.");
+        assert_eq!([Comma.written_in("3."), Comma.written_in(".5"), Comma.written_in("")], ["3.", ".5", ""]);
+        assert!(matches!(Point.written_in("±0.2 mm"), Cow::Borrowed("±0.2 mm")));
+    }
 
     fn pair(x: f64, dp: u8, even: &str, away: &str) {
         for (ties, expected) in [(Ties::HalfEven, even), (Ties::HalfAwayFromZero, away)] {

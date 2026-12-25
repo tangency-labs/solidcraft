@@ -24,7 +24,7 @@ const HINDI_TABLE: &[u8] = &[];
 
 static ENGLISH: Catalog = Catalog::numbered(
     "en",
-    "English",
+    "English (US)",
     include_str!(concat!(env!("OUT_DIR"), "/locales/en.json")),
     include_bytes!(concat!(env!("OUT_DIR"), "/locales/en.tbl.z")),
 );
@@ -183,7 +183,8 @@ fn split_piece_suffix(text: &str) -> Option<(&str, &str)> {
 }
 
 /// The default names SolidCraft gives (`Untitled` for a new design, `Sketch1`, `Body2`,
-/// `Component3`, `Extrude1`, `Chamfer1`, …), translated.
+/// `Component3`, `Extrude1`, `Chamfer1`, …), translated. A drawing's paper reads the first four through
+/// [`solidcraft_engine::paper_words::default_name`].
 fn default_name(locale: Locale, text: &str) -> Option<String> {
     if let Some((base, number)) = split_piece_suffix(text)
         && let Some(base) = default_name(locale, base)
@@ -969,6 +970,35 @@ mod tests {
         };
         let _scope = scope("de");
         assert!(failure.text().starts_with("Dutchman konnte cube.f3d nicht öffnen: Es verlangt 2048 MiB Arbeitsspeicher, Plugins dürfen 128 MiB"));
+    }
+
+    /// A drawing's built-in paper words (#19884): the engine's English is the catalog's, every
+    /// language a drawing can be written in (Drawing Settings offers every catalog) has each word, so
+    /// none prints a word of English left over, and a word whose English a label already had leaves
+    /// that label as it was: [`Locale::label`] still shows the older message's text. English and its
+    /// regional forms print the English, through their base language.
+    #[test]
+    fn the_paper_words_are_in_every_label_language_and_take_over_no_label() {
+        use solidcraft_engine::paper_words::MESSAGES;
+        install();
+        let english = Locale::for_language("en").catalog().messages();
+        for (id, text) in MESSAGES {
+            assert_eq!(Locale::for_language("en").text(id), *text, "{id}: the engine's English is the catalog's");
+            let older: Vec<&str> = english
+                .iter()
+                .filter(|(other, said)| said.as_str() == *text && !other.starts_with("drawing.paper."))
+                .map(|(other, _)| other.as_str())
+                .collect();
+            for catalog in LOCALES.iter().filter(|catalog| catalog.id.split('-').next() != Some("en")) {
+                let (language, locale) = (catalog.id, Locale::new(catalog));
+                assert!(locale.catalog().messages().contains_key(*id), "{language} has no {id}");
+                let label = locale.label(text);
+                assert!(
+                    older.is_empty() || older.iter().any(|other| locale.text(other) == label),
+                    "{language}: `{text}` now shows `{label}`, none of {older:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1856,6 +1886,19 @@ mod tests {
         }
     }
 
+    /// SolidCraft's materials print in English by the name its library gives them, which is the US
+    /// spelling, and as Aluminium in the UK's (#22084).
+    #[test]
+    fn a_materials_english_word_is_its_library_name() {
+        install();
+        let (english, uk) = (Locale::for_language("en"), Locale::for_language("en-GB"));
+        let read: std::collections::BTreeSet<&str> =
+            english.catalog().messages().iter().filter(|(id, _)| id.starts_with("drawing.paper.material.")).map(|(_, text)| text.as_str()).collect();
+        let library = solidcraft_engine::doc::MATERIALS.iter().map(|(name, ..)| *name).filter(|name| *name != "Default").collect();
+        assert_eq!(read, library);
+        assert_eq!(uk.catalog().messages().get("drawing.paper.material.aluminum").map(String::as_str), Some("Aluminium"));
+    }
+
     /// English first, then by id, so adding a locale edits only its own line.
     #[test]
     fn locales_are_listed_english_first_then_by_id() {
@@ -1870,7 +1913,7 @@ mod tests {
     fn english_uk_shows_uk_spelling_and_english_for_the_rest() {
         install();
         let (uk, english) = (Locale::for_language("en-GB"), Locale::for_language("en"));
-        assert_eq!(uk.name(), "English (UK)");
+        assert_eq!((Locale::for_language("en").name(), uk.name()), ("English (US)", "English (UK)"));
         assert_eq!(uk.label("Center X"), "Centre X");
         assert_eq!(uk.label("Customize Toolbar"), "Customise Toolbar");
         assert_eq!(uk.text("ui.design_properties.organization"), "Organisation");
@@ -1946,6 +1989,28 @@ mod tests {
         // Only the whole default name: names people type stay as typed.
         assert_eq!(ja.given_name("Untitled bracket"), "Untitled bracket");
         assert_eq!(ja.given_name("Boss"), "Boss");
+    }
+
+    /// The screen and a drawing's paper show a default name alike (#19884): both ask the engine's one
+    /// rule, so in every left-to-right language an untitled design reads on its drawing as on its tab,
+    /// and so does each other name. Right to left, paper keeps the catalog's reading order, which the
+    /// screen turns into display order for egui.
+    #[test]
+    fn the_screen_and_paper_show_a_default_name_alike() {
+        use solidcraft_engine::paper_words::given_name as on_paper;
+        install();
+        let names = ["Untitled", "Sketch1", "Body2", "Component3", "Untitled bracket", "untitled", "Sans titre", "Boss"];
+        let left_to_right = LOCALES.iter().filter(|catalog| !catalog.messages().values().any(|text| bidi::has_rtl(text)));
+        for catalog in left_to_right {
+            let locale = Locale::for_language(catalog.id);
+            for name in names {
+                assert_eq!(locale.given_name(name), on_paper(catalog.id, name), "{}: {name}", catalog.id);
+            }
+        }
+        assert_eq!(on_paper("fr", "Untitled"), "Sans titre");
+        let hebrew = Locale::for_language("he");
+        assert_eq!(on_paper("he", "Untitled"), hebrew.catalog().messages()["ui.untitled"], "reading order");
+        assert_eq!(hebrew.given_name("Untitled"), hebrew.text("ui.untitled"), "display order");
     }
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     use std::collections::BTreeSet;

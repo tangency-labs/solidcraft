@@ -280,7 +280,9 @@ impl Catalog {
 /// measured) and `ui.model_gdt.measure` (what a model dimension measures) are rows of their
 /// dialogs rather than the Measure command (#28027), and the joint plate's and its fabrication
 /// rules' words are read by id only so its "Arc" (a plate outline) doesn't replace shared
-/// labels (#21885).
+/// labels (#21885). `drawing.paper.` are the words a drawing prints, read by id in the
+/// drawing's own language: the assembly template's "Assembly" is a kind of drawing, not the
+/// Assembly label beside it (#19884).
 const READ_BY_ID_ONLY: &[&str] = &[
     "ui.joint_plate_title",
     "ui.joint_plate.",
@@ -296,6 +298,7 @@ const READ_BY_ID_ONLY: &[&str] = &[
     "ui.tab_slot.layout",
     "ui.drawing_panel.layout",
     "update.button",
+    "drawing.paper.",
 ];
 
 fn is_read_by_id_only(id: &str) -> bool {

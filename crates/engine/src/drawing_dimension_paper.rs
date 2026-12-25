@@ -628,11 +628,48 @@ fn set_toleranced_text(resolved: &Resolved, lettering: &PaperFonts, cap_mm: f64)
     if resolved.text.is_none() {
         return Text::set(None, cap_mm, lettering, &TextStyle::default());
     }
+    let second_line = resolved.second_line.as_deref();
     match &resolved.tolerance {
         None | Some(ResolvedTolerance::Inline(_)) => Text::set(resolved.text.as_deref(), cap_mm, lettering, &TextStyle::default()),
-        Some(ResolvedTolerance::Stacked { before, upper, lower, after }) => set_stacked(before, upper, lower, after, false, lettering, cap_mm),
-        Some(ResolvedTolerance::Limits { before, upper, lower, after }) => set_stacked(before, upper, lower, after, true, lettering, cap_mm),
+        Some(ResolvedTolerance::Stacked { before, upper, lower, after }) => {
+            under(set_stacked(before, upper, lower, after, false, lettering, cap_mm), second_line, lettering, cap_mm)
+        }
+        Some(ResolvedTolerance::Limits { before, upper, lower, after }) => {
+            under(set_stacked(before, upper, lower, after, true, lettering, cap_mm), second_line, lettering, cap_mm)
+        }
     }
+}
+
+/// The gap from a line's baseline to the capitals of a line under it, over the capital height:
+/// ISO 3098-0 sets baselines 10/7 of the capital height apart.
+const LINE_GAP: f64 = 3.0 / 7.0;
+
+/// `top` with `line` (a dimension's second unit under a stacked tolerance, #22084) set under it, at
+/// `cap_mm`, both centred on the wider.
+fn under(top: Text, line: Option<&str>, lettering: &PaperFonts, cap_mm: f64) -> Text {
+    let Some(line) = line else { return top };
+    if top.pending || top.why.is_some() {
+        return top;
+    }
+    let bottom = Text::set(Some(line), cap_mm, lettering, &TextStyle::default());
+    if bottom.pending || bottom.why.is_some() {
+        return Text { runs: Vec::new(), fonts: Vec::new(), half: top.half, why: bottom.why, pending: bottom.pending };
+    }
+    let (top_h, bottom_h, gap) = (top.half.y * 2.0, bottom.half.y * 2.0, LINE_GAP * cap_mm);
+    let width = top.half.x.max(bottom.half.x) * 2.0;
+    let (top_x, bottom_x) = ((width - top.half.x * 2.0) * 0.5, (width - bottom.half.x * 2.0) * 0.5);
+    let mut runs = Vec::with_capacity(top.runs.len() + bottom.runs.len());
+    for mut run in top.runs {
+        run.origin.x += top_x;
+        runs.push(run);
+    }
+    for mut run in bottom.runs {
+        run.origin.x += bottom_x;
+        run.origin.y -= top_h + gap;
+        runs.push(run);
+    }
+    let fonts = merge_fonts([top.fonts, bottom.fonts]);
+    Text { runs, fonts, half: Vec2::new(width * 0.5, (top_h + gap + bottom_h) * 0.5), why: None, pending: false }
 }
 
 fn set_stacked(before: &str, upper: &str, lower: &str, after: &str, right_align_stack: bool, lettering: &PaperFonts, cap_mm: f64) -> Text {

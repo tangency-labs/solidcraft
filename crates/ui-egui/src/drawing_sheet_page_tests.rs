@@ -1096,7 +1096,7 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     let dates = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().revisions.rows().iter().map(|r| r.date.clone()).collect::<Vec<_>>();
     h.step(&json!({"click": on_revision_grid("dialog:table:drawing_revision_rows:add")})).unwrap();
     h.frames(3);
-    assert_eq!(dates(&h), ["".to_string(), crate::revision_dialog::today_text()], "Add row dates the new row today");
+    assert_eq!(dates(&h), ["".to_string(), crate::revision_dialog::today_text(&h.app)], "Add row dates the new row today");
 
     let key = revision_rows(&h).1[0].clone();
     let undo = h.app.session.undo.len();
@@ -1104,18 +1104,56 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     h.frames(3);
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:day:15")}})).unwrap();
     h.frames(3);
-    let today = crate::revision_dialog::Date::today();
-    let locale = solidcraft_ui_text::system_locale();
-    let picked = crate::revision_dialog::date_for(locale.as_deref(), crate::revision_dialog::Date { day: 15, ..today });
+    let today = crate::revision_dialog::today();
+    let picked = format!("{:04}-{:02}-15", today.year, today.month);
     assert_eq!(dates(&h)[0], picked, "the day picked");
     assert_eq!(h.app.session.undo.len(), undo + 1);
 
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
     h.frames(3);
+    h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "2027-02-01"}, {"key": "Enter"}])).unwrap();
+    h.frames(3);
+    assert_eq!(dates(&h)[0], "2027-02-01", "the date typed");
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+
+    // 01/02/2027 could be two days in this drawing (#22084): refused in words, and the row keeps its date.
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
     h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "01/02/2027"}, {"key": "Enter"}])).unwrap();
     h.frames(3);
-    assert_eq!(dates(&h)[0], "01/02/2027", "the date typed");
-    assert_eq!(h.app.session.undo.len(), undo + 2);
+    assert_eq!((dates(&h)[0].as_str(), h.app.session.undo.len()), ("2027-02-01", undo + 2));
+    let status = h.app.status.clone().map(|(text, _, error)| (text, error));
+    assert!(status.is_some_and(|(text, error)| error && text.contains("01/02/2027") && text.contains("YYYY-MM-DD")));
+}
+
+/// The revision table's window shows and takes a row's date in the drawing's date format (#22084), as
+/// the sheet prints it: a day picked from the calendar, or typed above it, is saved as a day.
+#[test]
+fn a_revision_rows_date_is_shown_and_picked_in_the_drawings_format() {
+    let (mut h, table) = sheet_with_revision_table(1);
+    h.app.run("drawing.set", json!({"dates": "day_month_year_slash"})).unwrap();
+    crate::drawing_workspace::edit_object(&mut h.app, "revision_table", table);
+    h.frames(4);
+    let key = revision_rows(&h).1[0].clone();
+    h.app.run("drawing.revision.edit", json!({"row": key, "set": {"date": "2027-02-03"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("03/02/2027").is_some(), "the saved day in the drawing's format");
+    let date = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().revisions.rows()[0].date.clone();
+
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:day:28")).is_some(), "open on February 2027");
+    assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:day:29")).is_none(), "open on February 2027");
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:day:15")}})).unwrap();
+    h.frames(3);
+    assert_eq!(date(&h), "2027-02-15", "the day picked");
+    assert!(h.widget("15/02/2027").is_some());
+
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
+    h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "01/04/2027"}, {"key": "Enter"}])).unwrap();
+    h.frames(3);
+    assert_eq!(date(&h), "2027-04-01", "the date typed, day first");
 }
 
 /// A double-click on a parts list on the sheet opens its tool card, as on main: the table window is
@@ -1168,12 +1206,12 @@ fn a_revision_rows_date_still_takes_a_paste_or_typing() {
     h.frames(3);
     h.app.synthetic.push(egui::Event::Paste("03/03/2027".into()));
     h.frames(3);
-    assert_eq!(dates(&h)[0], "03/03/2027", "a paste writes the date");
+    assert_eq!(dates(&h)[0], "2027-03-03", "a paste writes the date, saved as a day");
     crate::ui_kit::Grid::select(&h.ctx, state, &keys[1], 1, 5);
     h.frames(3);
     h.run(&json!([{"key": "F2"}, {"key": "A", "cmd": true}, {"text": "04/04/2027"}, {"key": "Enter"}])).unwrap();
     h.frames(3);
-    assert_eq!(dates(&h)[1], "04/04/2027", "F2 then typing writes the date");
+    assert_eq!(dates(&h)[1], "2027-04-04", "F2 then typing writes the date, saved as a day");
 }
 
 /// A block pasted over two rows' Description and Designer is one undo step, and one Undo takes
@@ -1325,7 +1363,7 @@ fn the_browsers_revision_table_row_and_the_sheet_menu_open_its_page() {
     h.frames(3);
     assert!(revision_rows(&h).0[0].2, "Shown off hides the row");
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
-    assert!(drawing.revisions.table_rows(None).is_empty(), "the table on paper leaves it out");
+    assert!(drawing.revisions.table_rows(None, Default::default()).is_empty(), "the table on paper leaves it out");
     // The mouse too: a click on the box itself, which the kit checkbox draws at the cell's left edge, its
     // square centred half its side in (`ui_kit::checks`), shows the row again.
     let cell = crate::scenario::rect_of(&format!("grid:drawing_revision_rows:{key}:shown")).expect("the Shown cell");
@@ -1466,7 +1504,10 @@ fn the_revision_window_gives_description_the_room_left() {
     let heading = |h: &Harness, field: Field| {
         let drawing = h.app.session.drawing("drawing.inspect").unwrap();
         let columns = &drawing.tables.by_id(table).unwrap().table.columns;
-        columns.iter().find(|c| c.name == field.key()).map_or(field.key().to_owned(), |c| c.heading.clone())
+        columns
+            .iter()
+            .find(|c| c.name == field.key())
+            .map_or(field.key().to_owned(), |c| solidcraft_engine::paper_words::resolve(&drawing.language, &c.heading).into_owned())
     };
     crate::drawing_workspace::edit_object(&mut h.app, "revision_table", table);
     h.frames(6);
@@ -1757,7 +1798,10 @@ fn double_click_edits_a_title_block_cells_text_in_place() {
         let (x, y) = ((rect.min.x + rect.max.x) / 2.0, (rect.min.y + rect.max.y) / 2.0);
         [paper.left() + paper.width() * x as f32 / 420.0, paper.bottom() - paper.height() * y as f32 / 297.0]
     };
-    let typed = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides.get("title").cloned();
+    let typed = |h: &Harness| {
+        let overrides = &h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides;
+        overrides.get("title").and_then(|text| text.typed_text()).map(str::to_owned)
+    };
     let type_over = |h: &mut Harness, text: &str| {
         h.step(&json!({"click": centre(h, true), "double": true})).unwrap();
         h.frames(4);
@@ -1792,6 +1836,8 @@ fn double_click_edits_a_title_block_cells_text_in_place() {
 #[test]
 fn double_click_edits_each_iso_7200_cell_in_place() {
     let (mut h, _) = plate_sheet();
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "iso-7200"})).unwrap();
+    settle(&mut h);
     for (name, text) in [
         ("scale", "NTS"),
         ("document_type", "Fabrication drawing"),
@@ -1818,8 +1864,8 @@ fn double_click_edits_each_iso_7200_cell_in_place() {
         h.step(&json!({"key": "Enter"})).unwrap();
         h.frames(4);
         assert!(!crate::dim_view::editing());
-        let typed = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides.get(name).cloned();
-        assert_eq!(typed.as_deref(), Some(text), "{name}");
+        let overrides = &h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides;
+        assert_eq!(overrides.get(name).and_then(|typed| typed.typed_text()), Some(text), "{name}");
     }
 }
 

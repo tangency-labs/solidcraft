@@ -42,11 +42,14 @@ fn orientation<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
     }
 }
 
-/// A title block's definition, as `TitleBlock` reads it, `"built-in"` for the built-in block, `"compact"` for its 49 mm form without the ISO 7200 row, or
+/// The title blocks a sheet takes by name.
+const BLOCKS: [&str; 3] = ["built-in", "iso-7200", "compact"];
+
+/// A title block's definition, as `TitleBlock` reads it, the name of one SolidCraft has ([`BLOCKS`]), or
 /// `null` for none.
 fn title_block<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
-    if !v.is_null() && !matches!(v.as_str(), Some("built-in" | "compact")) {
+    if !v.is_null() && !v.as_str().is_some_and(|name| BLOCKS.contains(&name)) {
         serde_json::from_value::<solidcraft_geom::title_block::TitleBlock>(v.clone())
             .map_err(|e| serde::de::Error::custom(whole(format!("`title_block`: {e}"))))?;
     }
@@ -91,10 +94,12 @@ fn excluded<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Map<String, Value>
     Ok(Some(o))
 }
 
-/// Text over a title block's cells: `{cell: text or null}`, or `null` for none.
+/// Text over a title block's cells: `{cell: text or null}`, or `null` for none. A cell's text can also
+/// be the `{"message": id}` `drawing.inspect` gives for a built-in template's words.
 fn overrides<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
-    let shaped = v.is_null() || v.as_object().is_some_and(|o| o.values().all(|text| text.is_null() || text.is_string()));
+    let shape = |text: &Value| text.is_null() || solidcraft_geom::cell::PaperText::deserialize(text).is_ok();
+    let shaped = v.is_null() || v.as_object().is_some_and(|o| o.values().all(shape));
     if !shaped {
         return Err(serde::de::Error::custom(whole("`title_block_overrides` is {cell: text or null} or null")));
     }
@@ -190,7 +195,8 @@ pub struct SheetSettings {
     pub orientation: Option<String>,
     /// Its title block: a definition (`size_mm`, `outline_line_mm`, `cell_line_mm`, `cells`) that
     /// sits on the drawing border's lower-right corner and must fit inside it, `"built-in"` for the
-    /// built-in block, `"compact"` for its 49 mm form without the ISO 7200 row, or `null` for none.
+    /// built-in block (170 x 45 mm), `"iso-7200"` for the 180 x 61 mm one with every ISO 7200 cell,
+    /// `"compact"` for its lower 49 mm alone, or `null` for none.
     #[serde(default, deserialize_with = "title_block", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
     pub title_block: Option<Value>,
@@ -223,12 +229,13 @@ pub struct SheetSettings {
     #[schemars(with = "Map<String, Value>")]
     pub excluded: Option<Map<String, Value>>,
     /// Text shown in place of its title block cells' values, by cell name (each a text cell of
-    /// its block; the built-in block's are `title`, `identification_number`, `created_by`,
-    /// `approved_by`, `date_of_issue`, `sheet`, `material`, `finish`, `mass`, `legal_owner`,
-    /// `general_tolerances`, and ISO 7200's `scale`, `document_type`, `document_status`,
-    /// `language`, `revision`, `units` and `department`): `{cell: text}`, merged into the ones it has; `null` for a cell drops its
-    /// override, `null` for all of them drops them all. The values are still worked out, and
-    /// `drawing.inspect` shows them beside.
+    /// its block; the built-in block's are `title`, `reference`, `created_by`, `approved_by`,
+    /// `document_type`, `date_of_issue`, `language`, `sheet`, `material`, `finish`, `mass`, `scale`,
+    /// `units`, `legal_owner` and `general_tolerances`; the ISO 7200 block has no `reference`, and has
+    /// `identification_number`, `document_status`, `revision` and `department`):
+    /// `{cell: text}`, merged into the ones it has, a text also as the `{"message": id}` `drawing.inspect` gives for a built-in template's
+    /// words; `null` for a cell drops its override, `null` for all of them drops them all. The values
+    /// are still worked out, and `drawing.inspect` shows them beside.
     #[serde(default, deserialize_with = "overrides", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
     pub title_block_overrides: Option<Value>,

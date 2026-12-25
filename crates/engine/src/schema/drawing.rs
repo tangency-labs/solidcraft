@@ -5,8 +5,11 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use solidcraft_doc::display_units::AlternateUnit;
+use solidcraft_doc::drawing::dimension::SecondUnit;
 use solidcraft_doc::drawing::{Units, Updates};
 use solidcraft_geom::cell::Projection;
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::revision::Numbering;
 
 use super::check::whole;
@@ -179,6 +182,70 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// The second unit its dimensions' lengths show (#22084), or `null` for none.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<SecondUnitParam>")]
+    pub alternate_unit: Option<Option<SecondUnitParam>>,
+    /// How its revision dates show (#22084).
+    #[serde(default, deserialize_with = "dates", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "dates_schema")]
+    pub dates: Option<DateFormat>,
+}
+
+/// The JSON schema of a second unit (#22084), as a drawing saves it.
+fn second_unit_schema() -> Schema {
+    json_schema!({"type":"object","additionalProperties":false,"required":["unit","decimals","place"],"properties":{
+        "unit":{"type":"string","description":"a length unit, such as in or mm"},
+        "decimals":{"type":"integer","minimum":0,"maximum":solidcraft_doc::display_units::MAX_DECIMALS},
+        "place":{"type":"string","enum":["brackets","below"],"description":"after the first value, in brackets, or on a line under it"}}})
+}
+
+/// A second unit (#22084), `{unit, decimals, place}` as a drawing saves it, checked as it does.
+#[derive(Clone, Debug)]
+pub struct SecondUnitParam(pub AlternateUnit);
+
+impl<'de> Deserialize<'de> for SecondUnitParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let unit = AlternateUnit::deserialize(d)?;
+        unit.validate().map_err(D::Error::custom)?;
+        Ok(SecondUnitParam(unit))
+    }
+}
+
+impl JsonSchema for SecondUnitParam {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SecondUnitParam".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        second_unit_schema()
+    }
+}
+
+/// A dimension's second unit (#22084): `drawing` (the drawing's), `none`, or a unit of its own.
+#[derive(Clone, Debug)]
+pub struct SecondUnitChoice(pub Option<SecondUnit>);
+
+impl<'de> Deserialize<'de> for SecondUnitChoice {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        match value.as_str() {
+            Some("drawing") => Ok(SecondUnitChoice(None)),
+            Some("none") => Ok(SecondUnitChoice(Some(SecondUnit::None))),
+            Some(_) => Err(D::Error::custom("a second unit is drawing, none or {unit, decimals, place}")),
+            None => SecondUnitParam::deserialize(value).map(|unit| SecondUnitChoice(Some(SecondUnit::Unit(unit.0)))).map_err(D::Error::custom),
+        }
+    }
+}
+
+impl JsonSchema for SecondUnitChoice {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SecondUnitChoice".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"oneOf":[{"type":"string","enum":["drawing","none"]}, second_unit_schema()]})
+    }
 }
 
 /// A checked full profile, including when the caller supplied a library id.
@@ -257,6 +324,21 @@ fn projection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Projection>, D::
 
 fn projection_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"description": "First or third angle projection.", "type": "string", "enum": ["first", "third"]})
+}
+
+/// `dates` as given: a format of a day, or the computer's own.
+fn dates<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateFormat>, D::Error> {
+    serde_json::from_value(Value::deserialize(d)?)
+        .map(Some)
+        .map_err(|_| D::Error::custom(whole("`dates` is iso, day_month_year_slash, month_day_year_slash, day_month_year_dot or computer")))
+}
+
+fn dates_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "How its revision dates show: iso (2026-12-21), day_month_year_slash (21/12/2026), month_day_year_slash (12/21/2026), day_month_year_dot (21.12.2026), or computer: as typed, those the app fills in as the computer's region writes dates.",
+        "type": "string",
+        "enum": ["iso", "day_month_year_slash", "month_day_year_slash", "day_month_year_dot", "computer"]
+    })
 }
 
 /// `updates` as given: when the views follow a changed model.

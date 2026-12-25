@@ -21,15 +21,16 @@ fn shop(name: &str, text: &str) -> Drawing {
     d
 }
 
-/// The general tolerances typed over a template's first sheet's block.
-fn note(d: &Drawing) -> Option<&str> {
-    d.sheets[0].title_block_overrides.get("general_tolerances").map(String::as_str)
+/// The general tolerances given over a template's first sheet's block.
+fn note(d: &Drawing) -> Option<&PaperText> {
+    d.sheets[0].title_block_overrides.get("general_tolerances")
 }
 
-/// Every built-in is a template on its ISO paper, lying flat (A4 too), with the ISO border
-/// and the built-in title block, a part's with the part note typed over its general tolerances and
-/// an assembly's with the assembly note, the same bytes each time it is made. Each size comes as
-/// both. Another name is none.
+/// Every built-in is a template on its ISO paper, lying flat (A4 too), with the ISO border and the
+/// built-in title block, a part's with the part note over its general tolerances and an assembly's
+/// with the assembly note, the same bytes each time it is made. Each size comes as both. The notes
+/// and document types are built-in messages (#19884), so they print in the drawing's language. Another
+/// name is none.
 #[test]
 fn every_built_in_is_a_template_on_its_paper() {
     let mut seen = BTreeSet::new();
@@ -40,10 +41,15 @@ fn every_built_in_is_a_template_on_its_paper() {
         assert_eq!(d.sheets.len(), 1, "{name}");
         let sheet = &d.sheets[0];
         let (size, kind) = name.strip_prefix("iso-").unwrap().split_once('-').unwrap();
-        let want = if kind == "assembly" { ASSEMBLY_NOTE } else { PART_NOTE };
-        assert_eq!((note(&d), assembly(name)), (Some(want), Some(kind == "assembly")), "{name}");
-        let want = if kind == "assembly" { ASSEMBLY_TYPE } else { PART_TYPE };
-        assert_eq!(d.sheets[0].title_block_overrides.get("document_type").map(String::as_str), Some(want), "{name}: its document type");
+        let want = PaperText::built_in(if kind == "assembly" { ASSEMBLY_NOTE } else { PART_NOTE });
+        assert_eq!((note(&d), assembly(name)), (Some(&want), Some(kind == "assembly")), "{name}");
+        let want = PaperText::built_in(if kind == "assembly" { ASSEMBLY_TYPE } else { PART_TYPE });
+        assert_eq!(d.sheets[0].title_block_overrides.get("document_type"), Some(&want), "{name}: its document type");
+        // Saved as its English, which the last release reads, with the message beside the record.
+        let saved: serde_json::Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
+        let english = crate::drawing::words::english(want.message().unwrap()).unwrap();
+        assert_eq!(saved["sheets"][0]["title_block_overrides"]["document_type"], english, "{name}");
+        assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap(), d, "{name}: read back as its message");
         let SheetSize::Standard(paper) = sheet.sheet.size else { panic!("{name}: a standard size") };
         assert_eq!(serde_json::to_value(paper).unwrap(), serde_json::json!(size), "{name}");
         assert_eq!((sheet.sheet.orientation, &sheet.border), (Orientation::Landscape, &Some(DrawingBorderProfile::iso())), "{name}");
@@ -72,7 +78,8 @@ fn a_part_starts_on_a3_and_an_assembly_on_a2() {
     }
     // A template saved from a built-in keeps its note, and so does a drawing made from it.
     let d = instantiate(&made("iso-a2-assembly"), "Frame drawing", &BTreeSet::new(), &mut IdSource::seeded(1)).unwrap();
-    assert_eq!((note(&d), note(&from_drawing(&d).unwrap())), (Some(ASSEMBLY_NOTE), Some(ASSEMBLY_NOTE)));
+    let built_in = PaperText::built_in(ASSEMBLY_NOTE);
+    assert_eq!((note(&d), note(&from_drawing(&d).unwrap())), (Some(&built_in), Some(&built_in)));
 }
 
 /// A template is saved and read as a drawing is, and is still a template.
@@ -110,7 +117,7 @@ fn a_template_applied_gives_each_sheet_its_format() {
     let id = d.allocate_id(&mut IdSource::seeded(2)).unwrap();
     d.sheets.push(Arc::new(Sheet { id, name: "Sheet 2".into(), ..(*d.sheets[0]).clone() }));
     for (cell, text) in [("material", "See note 3"), ("finish", "Black oxide")] {
-        Arc::make_mut(&mut d.sheets[0]).title_block_overrides.insert(cell.into(), text.into());
+        Arc::make_mut(&mut d.sheets[0]).title_block_overrides.insert(cell.into(), PaperText::typed(text));
     }
     assert_eq!(apply(&d, &made("iso-a3-part"), &mut IdSource::seeded(1)).unwrap(), (d.clone(), Vec::new()), "the same template changes nothing");
     let (applied, changed) = apply(&d, &shop("iso-a2-part", "ISO 13920-B"), &mut IdSource::seeded(1)).unwrap();
@@ -130,7 +137,7 @@ fn a_template_applied_gives_each_sheet_its_format() {
     let (applied, changed) = apply(&d, &renamed, &mut IdSource::seeded(1)).unwrap();
     assert_eq!(changed[0], Restyled { sheet: ids[0], paper: false, border: false, title_block: true, format: false, lost: vec!["finish".into()] });
     let kept: Vec<&str> = applied.sheets[0].title_block_overrides.keys().map(String::as_str).collect();
-    assert_eq!(kept, ["document_type", "general_tolerances", "material"], "the template's note is typed text too, and its cell is still there");
+    assert_eq!(kept, ["document_type", "general_tolerances", "material"], "the template's built-in note stays too: its cell is still there");
     assert!(apply(&d, &plate(), &mut IdSource::seeded(1)).unwrap_err().to_string().starts_with("a template draws no design"));
 }
 
@@ -197,9 +204,11 @@ fn a_lost_property_a_formats_note_reads_comes_back() {
 fn a_drawing_saved_before_the_iso_7200_cells_keeps_its_block_and_prints_no_labels() {
     let mut old = made("iso-a3-part");
     let sheet = Arc::make_mut(&mut old.sheets[0]);
-    let mut block = sheet.title_block.clone().unwrap();
-    block.cells.retain(|cell| cell.rect_mm[1] < 49.0);
-    block.size_mm.y = 49.0;
+    let mut block = title_block::compact_block();
+    // Its labels as an older release saved them: plain text.
+    for label in block.cells.iter_mut().filter_map(|cell| cell.label.as_mut()) {
+        label.text = PaperText::typed("As saved");
+    }
     sheet.title_block = Some(block.clone());
     sheet.title_block_overrides.remove("document_type");
     let mut value: serde_json::Value = serde_json::from_str(&old.to_json().unwrap()).unwrap();
@@ -235,7 +244,7 @@ fn a_drawing_saved_as_a_template_keeps_only_its_format() {
     let sheet = Arc::make_mut(&mut d.sheets[0]);
     sheet.set_title_block(Some(title_block::default_block()));
     for (cell, text) in [("general_tolerances", "ISO 2768-m"), ("material", "See note 3"), ("title", "Plate, left")] {
-        sheet.title_block_overrides.insert(cell.into(), text.into());
+        sheet.title_block_overrides.insert(cell.into(), PaperText::typed(text));
     }
     let kept: Vec<String> = from_drawing(&d).unwrap().sheets[0].title_block_overrides.keys().cloned().collect();
     assert_eq!(kept, ["general_tolerances"]);
@@ -270,7 +279,7 @@ fn a_drawing_from_a_template_has_ids_of_its_own() {
     let mut template = made("iso-a1-part");
     let first = (*template.sheets[0]).clone();
     template.sheets.push(Arc::new(Sheet { id: 5, name: "Sheet 2".into(), ..first }));
-    Arc::make_mut(&mut template.sheets[1]).title_block_overrides.insert("material".into(), "See note 3".into());
+    Arc::make_mut(&mut template.sheets[1]).title_block_overrides.insert("material".into(), PaperText::typed("See note 3"));
     check(&template).unwrap();
     let taken = BTreeSet::from([template.id]);
     let d = instantiate(&template, "Bracket drawing", &taken, &mut IdSource::seeded(9)).unwrap();
@@ -422,4 +431,22 @@ fn a_template_drops_gdt_and_symbols_with_their_views() {
     assert!(!template.object_ids().any(|id| id == kept.id), "the new drawing's copy has an id of its own");
     assert_eq!(kept.symbol, created.symbols.iter().next().unwrap().id, "it names the new drawing's symbol");
     assert_eq!((d.feature_frames.len(), d.datum_features.len(), d.placed_symbols.len()), (1, 1, 2), "the source drawing is unchanged");
+}
+
+/// A new drawing from a template saved before drawings had a date format (#22084) takes the format
+/// new drawings have; a format the template chose is the new drawing's, the computer's own order too.
+#[test]
+fn a_new_drawing_from_an_older_template_dates_as_a_new_one() {
+    use solidcraft_geom::date::DateFormat;
+    let mut template = made("iso-a3-part");
+    for (older, saved, taken) in [
+        (true, DateFormat::Computer, DateFormat::Iso),
+        (false, DateFormat::Computer, DateFormat::Computer),
+        (false, DateFormat::Iso, DateFormat::Iso),
+        (true, DateFormat::MonthDayYearSlash, DateFormat::MonthDayYearSlash),
+    ] {
+        (template.prints_as_saved, template.dates) = (older, saved);
+        let drawing = instantiate(&template, "Bracket drawing", &BTreeSet::new(), &mut IdSource::seeded(9)).unwrap();
+        assert_eq!((drawing.dates, drawing.prints_as_saved), (taken, false), "older {older}: {saved:?}");
+    }
 }

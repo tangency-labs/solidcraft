@@ -926,7 +926,11 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
         .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.name.as_str())))
         .and_then(|c| c["text"].as_str().map(str::to_owned));
     let Some(text) = text.filter(|text| !text.contains('\n')) else { return false };
-    let title = cell.label.as_ref().map_or(cell.name.as_str(), |label| label.text.as_str()).to_owned();
+    // Titled as the sheet prints the cell's label, in the drawing's language.
+    let title = cell
+        .label
+        .as_ref()
+        .map_or_else(|| cell.name.clone(), |label| solidcraft_engine::paper_words::resolve(&drawing.language, &label.text).into_owned());
     let mut overrides = serde_json::Map::new();
     overrides.insert(cell.name.clone(), serde_json::json!(&text));
     let params = serde_json::json!({"sheet": encode(sheet), "title_block_overrides": overrides});
@@ -1931,6 +1935,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+#[cfg(test)]
+mod typed_number_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3346,7 +3352,16 @@ mod tests {
             assert_eq!(place(&mut h, &tool), Some(serde_json::json!(listed)));
         }
         assert!(!tool.choose_scale("3:1"), "3:1 is typed, not listed");
-        for (typed, placed) in [("100:1", "100:1"), ("1:75", "1:75"), (" 1 : 30 ", "1:30"), ("0.04", "1:25"), ("1/8", "1:8"), ("3", "3:1")] {
+        for (typed, placed) in [
+            ("100:1", "100:1"),
+            ("1:75", "1:75"),
+            (" 1 : 30 ", "1:30"),
+            ("0.04", "1:25"),
+            ("1/8", "1:8"),
+            ("3", "3:1"),
+            ("1:2,5", "1:2.5"),
+            ("0,04", "1:25"),
+        ] {
             tool.type_scale(typed);
             assert_eq!(place(&mut h, &tool), Some(serde_json::json!(placed)), "typed {typed:?}");
         }
@@ -3570,6 +3585,29 @@ mod tests {
         let drawing = h.app.session.drawing("drawing.inspect").unwrap();
         assert_eq!(drawing.sheets.len(), 1);
         assert_eq!(active_sheet(&h.app), Some(drawing.sheets[0].id));
+    }
+
+    /// With the app in French, the sheet the first-sheet form makes is a French drawing (#19884):
+    /// its title block's built-in labels print in French, as the app shows its words.
+    #[test]
+    fn a_blank_sheet_made_in_french_is_a_french_drawing() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "fr".into();
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        let french = solidcraft_ui_text::Locale::for_language("fr");
+        h.step(&serde_json::json!({"widget": french.text("cmd.drawing_create")})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!(drawing.language, "fr");
+        let block = drawing.sheets[0].title_block.as_ref().unwrap();
+        let title = block.cells.iter().find(|cell| cell.name == "title").and_then(|cell| cell.label.as_ref()).unwrap();
+        let printed = solidcraft_engine::paper_words::resolve(&drawing.language, &title.text);
+        assert_eq!((&*printed, french.text("drawing.paper.cell.title")), ("Titre", "Titre"));
     }
 
     #[test]
@@ -3914,6 +3952,65 @@ mod tests {
         assert!(!can_open_options("drawing.view.auxiliary.planned"));
     }
 
+    /// Both title block menus, Sheet Settings' and Add Sheet's, offer every built-in block to any sheet: the
+    /// older 180 x 49 mm one too, on a sheet that has another (#22084).
+    #[test]
+    fn both_title_block_menus_offer_every_built_in_block() {
+        use serde_json::json;
+        use solidcraft_engine::paper_words::{BuiltInBlock, built_in_block};
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 1600}));
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(4);
+        let block = |h: &Harness, sheet: usize| {
+            let drawing = h.app.session.drawing("test").unwrap();
+            built_in_block(drawing.sheets[sheet].title_block.as_ref().expect("it has a title block"))
+        };
+        // The list beside its label, by the block it shows now: the sheet's row in the browser and the panel's
+        // heading say Title block too.
+        let pick = |h: &mut Harness, now: &str, row: &str| {
+            h.step(&json!({"widget": now, "near": tr!("ui.drawing_panel.title_block")})).unwrap_or_else(|why| panic!("{now}: {why}"));
+            h.frames(3);
+            h.step(&json!({"click": {"handle": format!("dialog:list:{row}")}})).unwrap_or_else(|why| panic!("{row}: {why:?}"));
+            h.frames(3);
+        };
+        let named = [
+            (BuiltInBlock::Compact, tr!("ui.drawing_panel.block_180x49")),
+            (BuiltInBlock::Iso7200, tr!("ui.drawing_panel.iso_7200")),
+            (BuiltInBlock::Standard, tr!("ui.drawing_panel.built_in")),
+        ];
+        toggle_sheet_settings(&mut h.app);
+        h.frames(3);
+        assert_eq!(block(&h, 0), Some(BuiltInBlock::Standard));
+        // Round twice: each is offered whichever the sheet has.
+        let mut now = tr!("ui.drawing_panel.built_in");
+        for (at, (wanted, row)) in named.iter().chain(&named).enumerate() {
+            let undo = h.app.session.undo.len();
+            pick(&mut h, now, row);
+            now = row;
+            assert_eq!((block(&h, 0), h.app.session.undo.len()), (Some(*wanted), undo + 1), "{at}: {row}");
+        }
+        toggle_sheet_settings(&mut h.app);
+        h.frames(3);
+        for (count, (index, wanted)) in [(3, BuiltInBlock::Compact), (4, BuiltInBlock::Iso7200), (1, BuiltInBlock::Standard)].into_iter().enumerate()
+        {
+            let before: Vec<u64> = h.app.session.drawing("test").unwrap().sheets.iter().map(|sheet| sheet.id).collect();
+            open_add_sheet(&mut h.app);
+            h.frames(3);
+            // It starts at the block of the sheet it follows.
+            pick(&mut h, now, &format!("drawing_add_sheet_block_{index}"));
+            now = named.iter().find(|(block, _)| *block == wanted).expect("one of the three").1;
+            h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+            h.frames(4);
+            assert_eq!(h.app.session.drawing("test").unwrap().sheets.len(), count + 2, "{wanted:?}: the sheet is added");
+            let added = h.app.session.drawing("test").unwrap().sheets.iter().position(|sheet| !before.contains(&sheet.id)).unwrap();
+            assert_eq!(block(&h, added), Some(wanted));
+        }
+    }
+
     /// Update Drawing, Check Drawing and Revision Table run their commands on the open drawing
     /// (#18985). Revision Table adds a revision table to the open sheet in one undo step; Check
     /// Drawing changes nothing and says what it found on the status line.
@@ -3950,7 +4047,7 @@ mod tests {
         let texts: Vec<_> =
             ["revision", "description", "designer", "date"].iter().map(|k| first[0].field(k).unwrap_or_default().to_string()).collect();
         assert_eq!(first.len(), 1);
-        assert_eq!(texts, ["1", crate::tr!(h.app, "revision.first_issue"), "R. Brown", &crate::revision_dialog::today_text()]);
+        assert_eq!(texts, ["1", crate::tr!(h.app, "revision.first_issue"), "R. Brown", &crate::revision_dialog::today_text(&h.app)]);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!((tables(&h), rows(&h).len()), (0, 0), "in one undo step");
         // A drawing that has its revisions keeps them as they are.
@@ -4203,6 +4300,89 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), steps + 1);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(now(&h), before);
+    }
+
+    /// Picks `option` in the drop-down of row `row`.
+    fn pick(h: &mut Harness, row: &str, option: &str) {
+        h.step(&serde_json::json!({"click": {"handle": format!("dialog:{row}")}})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"click": {"handle": format!("dialog:{row}:{option}")}})).unwrap();
+        h.frames(3);
+    }
+
+    /// The settings panel's Second unit, Decimals and Place rows (#22084) each set the drawing's second
+    /// unit in one undo step. A unit only a command gives, centimetres, is listed while the drawing has it,
+    /// so it reads as itself and None takes it away.
+    #[test]
+    fn the_settings_panel_sets_the_second_unit() {
+        use serde_json::json;
+        use solidcraft_engine::doc::display_units::{AlternatePlacement, AlternateUnit};
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        drawing_with_a_view(&mut h).unwrap();
+        h.app.drawing_workspace.settings_open = true;
+        h.frames(4);
+        let now = |h: &Harness| h.app.session.drawing("test").unwrap().alternate_unit.clone();
+        let unit = |unit: &str, decimals, place| Some(AlternateUnit { unit: unit.into(), decimals, place });
+        assert_eq!(now(&h), None);
+        let steps = h.app.session.undo.len();
+        pick(&mut h, "Second unit", "in");
+        assert_eq!(now(&h), unit("in", 3, AlternatePlacement::Brackets));
+        pick(&mut h, "Decimals", "2");
+        assert_eq!(now(&h), unit("in", 2, AlternatePlacement::Brackets));
+        h.step(&json!({"widget": "Below"})).unwrap();
+        h.frames(3);
+        assert_eq!(now(&h), unit("in", 2, AlternatePlacement::Below));
+        pick(&mut h, "Second unit", "mm");
+        assert_eq!(now(&h), unit("mm", 1, AlternatePlacement::Below), "the place stays, the decimals start again");
+        assert_eq!(h.app.session.undo.len(), steps + 4);
+
+        h.app.run("drawing.set", json!({"alternate_unit": {"unit": "cm", "decimals": 1, "place": "brackets"}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("cm").is_some(), "the row shows the unit it has");
+        pick(&mut h, "Second unit", "None");
+        assert_eq!(now(&h), None);
+        assert!(h.widget("cm").is_none(), "gone, it isn't offered");
+    }
+
+    /// The dimension panel's Second unit row (#22084) gives a dimension its own, or none, over the
+    /// drawing's, and shows one only a command gives, centimetres, as itself.
+    #[test]
+    fn the_dimension_panel_sets_its_own_second_unit() {
+        use serde_json::json;
+        use solidcraft_engine::doc::display_units::{AlternatePlacement, AlternateUnit};
+        use solidcraft_engine::doc::drawing::dimension::SecondUnit;
+        use solidcraft_engine::doc::ids;
+        let mut h = Harness::new();
+        let id = toleranced_dimension_open(&mut h, "mm", json!({"plus": 0.1, "minus": 0.2}));
+        let own = |h: &Harness| h.app.session.drawing("test").unwrap().dimension(id).unwrap().alternate_unit.clone();
+        assert_eq!(own(&h), None);
+        for (option, want) in [
+            ("in", Some(SecondUnit::Unit(AlternateUnit { unit: "in".into(), decimals: 3, place: AlternatePlacement::Brackets }))),
+            ("None", Some(SecondUnit::None)),
+            ("As drawing", None),
+        ] {
+            pick(&mut h, "Second unit", option);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(3);
+            assert_eq!(own(&h), want, "{option}");
+            h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+            h.frames(4);
+        }
+        let cm = json!({"unit": "cm", "decimals": 1, "place": "brackets"});
+        h.app.run("drawing.dimension.edit", json!({"dimension": ids::encode(id), "set": {"alternate_unit": cm}})).unwrap();
+        // Closed as the window closes it, what was picked in it with it.
+        close_panel(&mut h.app);
+        h.frames(2);
+        h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+        h.frames(4);
+        assert!(h.widget("cm").is_some(), "the row shows the unit it has");
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.undo.len(), steps, "OK with nothing picked keeps it");
+        assert!(matches!(own(&h), Some(SecondUnit::Unit(unit)) if unit.unit == "cm"));
     }
 
     /// The dimension panel shows and takes a tolerance in the drawing's units: 0.01 typed in an

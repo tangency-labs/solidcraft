@@ -15,6 +15,7 @@ use solidcraft_engine::{
         Aabb2,
         table::{BALLOONED, Heading, Table},
     },
+    paper_words,
 };
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_kernel::points::point_distance;
@@ -102,8 +103,7 @@ impl Draft {
 /// reads its size with it too.
 pub(super) fn millimetres(text: &str) -> Result<f64, String> {
     let text = text.trim();
-    let number = text.strip_suffix("mm").unwrap_or(text).trim();
-    number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
+    ui_kit::parse_number(text.strip_suffix("mm").unwrap_or(text)).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
 }
 
 /// The Parts List tool's own card ([`drawing_parts_list_tool_panel`]). While placing, it says how
@@ -116,9 +116,9 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         let drawing = app.session.drawing("drawing.inspect").ok()?;
         let table = drawing.tables.by_id(id)?;
         let Kind::PartsList(list) = &table.kind else { return None };
-        Some((id, table.table.clone(), list.hardware))
+        Some((id, table.table.clone(), list.hardware, drawing.language.clone()))
     });
-    let Some((id, saved, hardware)) = saved else {
+    let Some((id, saved, hardware, language)) = saved else {
         // Placing, or an undo took the list away: nothing to edit, and the fields typed for it are
         // forgotten, so a redo that brings it back shows it as saved.
         app.drawing_workspace.parts_list = None;
@@ -134,13 +134,16 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     // The box changes the list at once, as it did before the card had fields (PR 20112): its own
     // undo step, outside Cancel, Apply and OK.
     let mut ticked = hardware;
+    // Each heading as the sheet prints it: a built-in one in the drawing's language (#19884).
+    let headings: Vec<_> = saved.columns.iter().map(|column| paper_words::resolve(&language, &column.heading)).collect();
     let mut renumber = false;
     let columns = saved
         .columns
         .iter()
+        .zip(&headings)
         .zip(&mut draft.columns)
-        .filter(|(column, _)| column.name != BALLOONED)
-        .map(|(column, field)| ColumnFields { name: &column.name, heading: &column.heading, shown: &mut field.shown, width: &mut field.width })
+        .filter(|((column, _), _)| column.name != BALLOONED)
+        .map(|((column, heading), field)| ColumnFields { name: &column.name, heading, shown: &mut field.shown, width: &mut field.width })
         .collect();
     let list = ListFields {
         model: &model,
@@ -244,4 +247,10 @@ fn paint_mark(painter: &egui::Painter, at: egui::Pos2, corner: Corner, snapped: 
     if snapped {
         painter.circle_filled(at, t.space_4, t.accent);
     }
+}
+
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    vec![("text height", millimetres(typed).ok())]
 }

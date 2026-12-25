@@ -21,9 +21,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use cad_values::Vec2;
-use solidcraft_doc::bom::{self, Tree};
+use solidcraft_doc::bom::{self, Static, Tree};
 use solidcraft_doc::drawing::balloon::balloons_by_row;
-use solidcraft_doc::drawing::table::{Corner, Kind, Place, SheetTable};
+use solidcraft_doc::drawing::table::{Corner, Kind, PartsList, Place, SheetTable};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::{HAlign, Part};
@@ -92,15 +92,20 @@ pub(crate) fn drawing_space(sheet: &Sheet) -> Aabb2 {
     border.unwrap_or_else(|| Aabb2 { min: Vec2::ZERO, max: sheet.sheet.size_mm().unwrap_or(Vec2::ZERO) })
 }
 
-/// `record` of `d` placed in drawing space `space`, its words measured in `lettering`.
+/// `record` of `d` placed in drawing space `space`, its words measured in `lettering`, its built-in
+/// headings in the drawing's language ([`crate::paper_words`]).
 pub(crate) fn place(s: &Session, d: &Drawing, record: &SheetTable, space: Aabb2, lettering: &PaperFonts) -> std::result::Result<Placed, Unplaced> {
     let rows = rows_of(s, d, record).map_err(Unplaced::Failed)?;
     let table = &record.table;
     let words = Words::default();
     let measure = |text: &str, cap_mm: f64| words.width(lettering, text, cap_mm);
-    let sized = table.layout(&rows, Vec2::ZERO, &measure).map_err(|e| Unplaced::Failed(e.to_string()))?;
+    let right_to_left = solidcraft_geom::cell::right_to_left(&d.language);
+    let made = record.kind.default_table();
+    let roomy = table.with_room_for_headings(&made, &measure, &|heading| crate::paper_words::resolve(&d.language, heading));
+    let laid = |corner| roomy.layout_in(&rows, corner, &measure, &|heading| crate::paper_words::resolve(&d.language, heading), right_to_left);
+    let sized = laid(Vec2::ZERO).map_err(|e| Unplaced::Failed(e.to_string()))?;
     let corner = corner_of(record.place, table.heading, sized.outline.size(), space);
-    let layout = table.layout(&rows, corner, &measure).map_err(|e| Unplaced::Failed(e.to_string()))?;
+    let layout = laid(corner).map_err(|e| Unplaced::Failed(e.to_string()))?;
     if words.pending.get() {
         return Err(Unplaced::Pending);
     }
@@ -207,25 +212,94 @@ fn corner_of(place: Place, heading: Heading, size: Vec2, space: Aabb2) -> Vec2 {
 /// it lists, each with how many balloons point at it, or why it can't be listed.
 pub(crate) fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result<Vec<Row>, String> {
     let list = match &record.kind {
-        Kind::Revision => return Ok(d.revisions.table_rows(d.revisions.per_sheet.then_some(record.sheet))),
+        Kind::Revision => return Ok(d.revisions.table_rows(d.revisions.per_sheet.then_some(record.sheet), d.dates)),
         Kind::PartsList(list) => list,
     };
     // The design it lists, asked as every reader of a source asks: a linked design is refused, never read as this one.
     let s = s.drawn(d, list.of.source).map_err(|why| why.to_string())?;
     let state = s.model.state();
-    let mut tree = Tree::new(&s.doc, &state);
+    parts_of(s, d, (record, list), &mut Tree::new(&s.doc, &state)).map(|(rows, _)| rows)
+}
+
+/// The rows of parts list `list`, `record` of `d`, as [`rows_of`] gives them, of `s`, the design it lists, read in
+/// `tree`; and the list they are from, whose own rows ([`bom::Bom::rows_deep`]) are the first of them, in order.
+pub(crate) fn parts_of(
+    s: &Session,
+    d: &Drawing,
+    (record, list): (&SheetTable, &PartsList),
+    tree: &mut Tree<'_>,
+) -> std::result::Result<(Vec<Row>, bom::Bom), String> {
     let request = bom::Request { mass: shows_mass(&record.table), ..list.request() };
     // With its members, so each balloon finds its row.
-    let listed = bom::list_with(&mut tree, &request, true).map_err(|e| e.to_string())?;
+    let mut listed = bom::list_with(tree, &request, true).map_err(|e| e.to_string())?;
     let reading = d.balloons_by_list();
-    let counts: HashMap<String, usize> = balloons_by_row(reading.get(&record.id).map_or(&[], Vec::as_slice), &listed, &tree).into_iter().collect();
+    let counts: HashMap<String, usize> = balloons_by_row(reading.get(&record.id).map_or(&[], Vec::as_slice), &listed, tree).into_iter().collect();
+    names_in(d.words_language(), &mut listed.rows);
+    if !d.prints_as_saved {
+        made_of_nothing(tree, d, &mut listed.rows);
+    }
+    materials_in(d, &mut listed.rows, &mut HashMap::new());
     let hardware = if list.hardware { tree.press_in_hardware(&listed) } else { Vec::new() };
-    let mut rows = list.rows_with(&listed, s.doc.drawing_units(d), &hardware);
+    let mut rows = list.rows_with(&listed, s.doc.drawing_units(d), d.decimal_marker(), &hardware, &|kind| {
+        crate::paper_words::hardware_name(d.words_language(), kind).to_string()
+    });
     for row in &mut rows {
         let count = row.fields.get("item").and_then(|item| counts.get(item)).copied().unwrap_or(0);
         row.fields.insert(BALLOONED.to_string(), count.to_string());
     }
-    Ok(rows)
+    Ok((rows, listed))
+}
+
+/// `rows` and the rows under them, each name as a drawing written in `language` prints it
+/// ([`crate::paper_words::given_name`]): a design never named reads "Sans titre" in French, as its tab
+/// does. Each name before a row joins them, so one of several is still read whole. As deep as the list
+/// is, which `bom` weighs the same way.
+fn names_in(language: &str, rows: &mut [bom::Row]) {
+    for row in rows {
+        for name in &mut row.names {
+            // Only a default name changes.
+            let printed = match crate::paper_words::given_name(language, name.as_str()) {
+                std::borrow::Cow::Owned(printed) => printed,
+                std::borrow::Cow::Borrowed(_) => continue,
+            };
+            *name = printed;
+        }
+        names_in(language, &mut row.children);
+    }
+}
+
+/// `rows` and the rows under them without the masses no material was chosen for (#22084), and without
+/// "Default" for a material, as [`crate::paper_words::materials`] says. A material typed for the part is what
+/// someone wrote: it stays, whatever it says.
+fn made_of_nothing(tree: &mut Tree<'_>, d: &Drawing, rows: &mut [bom::Row]) {
+    for row in rows {
+        let unmade = tree.unmade_in_row(row);
+        if !row.statics.contains(&Static::Material) {
+            row.materials = crate::paper_words::materials(d, std::mem::take(&mut row.materials), &unmade);
+        }
+        if !unmade.is_empty() {
+            row.mass = bom::Mass::NotAsked;
+        }
+        made_of_nothing(tree, d, &mut row.children);
+    }
+}
+
+/// `rows` and the rows under them, each material and finish as drawing `d` prints it
+/// ([`crate::paper_words::material_name`], [`crate::paper_words::finish`]), as its title block does.
+/// `finishes` holds the ones met so far, as many rows share a few.
+fn materials_in(d: &Drawing, rows: &mut [bom::Row], finishes: &mut HashMap<String, String>) {
+    for row in rows {
+        for material in &mut row.materials {
+            *material = crate::paper_words::material_name(d, material).into_owned();
+        }
+        if !finishes.contains_key(&row.finish) {
+            finishes.insert(row.finish.clone(), crate::paper_words::finish(d, &row.finish).into_owned());
+        }
+        if let Some(printed) = finishes.get(&row.finish) {
+            row.finish.clone_from(printed);
+        }
+        materials_in(d, &mut row.children, finishes);
+    }
 }
 
 /// Whether a column shows a row's mass, which is what makes a list weigh its parts.

@@ -12,7 +12,7 @@ use solidcraft_geom::paper::line::LineGroup;
 
 use super::*;
 use crate::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
-use crate::drawing::{Excluded, Sheet, Source};
+use crate::drawing::{Excluded, Sheet, Source, english};
 use crate::drawing_view::{Exploded, JointPose, OccurrencePaths, Pose, StudyStep, ViewConfiguration};
 use crate::format::DRAWING;
 use crate::ids::IdSource;
@@ -982,7 +982,8 @@ fn a_view_placed_apart_gets_the_first_free_letter() {
     }
     assert_eq!([front, right, top].map(|id| letter(&d, id)), [None, None, Some("A".into())]);
     let label = d.view(top).unwrap().label.clone().unwrap();
-    assert_eq!((label.words.as_str(), label.scale_words.as_str(), label.shown, label.offset), ("VIEW", "SCALE", true, None));
+    let built_in = (PaperText::built_in(VIEW_WORDS), PaperText::built_in(SCALE_WORDS));
+    assert_eq!(((label.words, label.scale_words), label.shown, label.offset), (built_in, true, None));
     let mut apart = |d: &mut Drawing| {
         let id = add(d, &mut id_source, projected(front, ProjectedSide::Below), ViewPlace::At([150.0, 40.0]), ViewOverrides::default());
         d.give_letter(id).unwrap();
@@ -1015,26 +1016,26 @@ fn a_view_placed_apart_gets_the_first_free_letter() {
 fn a_views_label_reads_its_shown_parts() {
     let (mut d, _, [front, right, top]) = three();
     d.give_letter(top).unwrap();
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A"));
-    assert_eq!((d.label_text(front), d.label_text(right)), (None, None), "no label");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A"));
+    assert_eq!((d.label_text(front, &english), d.label_text(right, &english)), (None, None), "no label");
     view_mut(&mut d, top).settings.scale = Some("2:1".parse().unwrap());
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nSCALE 2:1"), "the sheet's scale is its base view's, 1:2");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A\nSCALE 2:1"), "the sheet's scale is its base view's, 1:2");
     let label = view_mut(&mut d, top).label.as_mut().unwrap();
-    label.words = String::new();
+    label.words = PaperText::typed("");
     label.name = "BRACKET END".into();
-    label.scale_words = "ECHELLE".into();
-    assert_eq!(d.label_text(top).as_deref(), Some("A\nBRACKET END\nECHELLE 2:1"));
+    label.scale_words = PaperText::typed("ECHELLE");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("A\nBRACKET END\nECHELLE 2:1"));
     let label = view_mut(&mut d, top).label.as_mut().unwrap();
     (label.show_letter, label.show_scale) = (false, false);
-    assert_eq!(d.label_text(top).as_deref(), Some("BRACKET END"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("BRACKET END"));
     view_mut(&mut d, top).label.as_mut().unwrap().name.clear();
-    assert_eq!(d.label_text(top), None, "nothing shown");
+    assert_eq!(d.label_text(top, &english), None, "nothing shown");
     view_mut(&mut d, top).label.as_mut().unwrap().show_letter = true;
     view_mut(&mut d, top).label.as_mut().unwrap().shown = false;
-    assert_eq!((d.label_text(top), letter(&d, top).as_deref()), (None, Some("A")), "hidden, its letter kept");
+    assert_eq!((d.label_text(top, &english), letter(&d, top).as_deref()), (None, Some("A")), "hidden, its letter kept");
     view_mut(&mut d, top).label.as_mut().unwrap().shown = true;
     view_mut(&mut d, top).place = ViewPlace::Aligned(320.0);
-    assert_eq!((d.label_text(top), letter(&d, top).as_deref()), (None, Some("A")), "back in its projection place");
+    assert_eq!((d.label_text(top, &english), letter(&d, top).as_deref()), (None, Some("A")), "back in its projection place");
 }
 
 /// A view's own name (#24734) prints as its label's name line while the label has none of its
@@ -1044,11 +1045,11 @@ fn a_views_label_prints_its_name_unless_it_has_its_own() {
     let (mut d, _, [front, _, top]) = three();
     d.give_letter(top).unwrap();
     view_mut(&mut d, top).name = "Lug end".into();
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nLug end"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A\nLug end"));
     view_mut(&mut d, top).label.as_mut().unwrap().name = "BRACKET END".into();
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nBRACKET END"), "the label's own name line wins");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A\nBRACKET END"), "the label's own name line wins");
     view_mut(&mut d, front).name = "Side".into();
-    assert_eq!(d.label_text(front), None, "no label, nothing printed");
+    assert_eq!(d.label_text(front, &english), None, "no label, nothing printed");
 }
 
 /// A label's letter is one to three capitals, its words one line each, and its offset a point on
@@ -1264,18 +1265,46 @@ fn a_sections_label_reads_its_letter_twice_about_a_dash() {
     let cut = add(&mut d, &mut id_source, section(front), ViewPlace::At([150.0, 60.0]), ViewOverrides::default());
     d.validate().unwrap();
     d.give_letter(cut).unwrap();
-    assert_eq!(d.label_text(cut).as_deref(), Some("A-A"), "its scale is its sheet's, so nothing else reads");
-    view_mut(&mut d, cut).label.as_mut().unwrap().words = "THROUGH THE HOLES".into();
-    assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A"), "words of its own print before it");
-    assert_eq!(d.view(cut).unwrap().called().as_deref(), Some("THROUGH THE HOLES A-A"), "what a list calls it is what its label reads");
+    assert_eq!(d.label_text(cut, &english).as_deref(), Some("A-A"), "its scale is its sheet's, so nothing else reads");
+    view_mut(&mut d, cut).label.as_mut().unwrap().words = PaperText::typed("THROUGH THE HOLES");
+    assert_eq!(d.label_text(cut, &english).as_deref(), Some("THROUGH THE HOLES A-A"), "words of its own print before it");
+    assert_eq!(d.view(cut).unwrap().called(&english).as_deref(), Some("THROUGH THE HOLES A-A"), "what a list calls it is what its label reads");
     view_mut(&mut d, cut).label.as_mut().unwrap().name = "BORE".into();
-    assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A\nBORE"));
+    assert_eq!(d.label_text(cut, &english).as_deref(), Some("THROUGH THE HOLES A-A\nBORE"));
     view_mut(&mut d, cut).label.as_mut().unwrap().show_letter = false;
-    assert_eq!(d.label_text(cut).as_deref(), Some("BORE"), "no letter, nothing to name the cut by");
+    assert_eq!(d.label_text(cut, &english).as_deref(), Some("BORE"), "no letter, nothing to name the cut by");
     let label = view_mut(&mut d, cut).label.as_mut().unwrap();
     (label.show_letter, label.shown) = (true, false);
-    assert_eq!((d.label_text(cut), letter(&d, cut).as_deref()), (None, Some("A")), "hidden, its letter kept");
+    assert_eq!((d.label_text(cut, &english), letter(&d, cut).as_deref()), (None, Some("A")), "hidden, its letter kept");
     d.validate().unwrap();
+}
+
+/// A section saved by 0.69.0, its label's words the string `VIEW` every made label had, still reads
+/// `A-A` on the sheet and in every list (#22084): that word was never printed before a section's
+/// letters. Words of its own are, whatever the language, and another view's `VIEW` is.
+#[test]
+fn a_section_saved_before_built_in_words_reads_its_letters_alone() {
+    let mut saved = crate::drawing::tests::saved_by_0_69_0();
+    let sheet = saved["sheets"][0]["id"].clone();
+    saved["views"] = json!([
+        {"id": "1000000000001", "sheet": sheet, "kind": {"base": {"source": "0ev1rq4rt9cxc", "view": "front"}},
+         "place": {"at": [120.0, 150.0]}, "settings": {"scale": "1:2"}},
+        {"id": "1000000000002", "sheet": sheet, "place": {"at": [300.0, 150.0]},
+         "kind": {"section": {"parent": "1000000000001", "line": {"kind": "full", "points": [[-30.0, 5.0], [30.0, 5.0]], "arrows": "right"}}},
+         "label": {"letter": "A", "words": "VIEW", "scale_words": "SCALE"}},
+        {"id": "1000000000003", "sheet": sheet, "place": {"at": [120.0, 230.0]},
+         "kind": {"projected": {"parent": "1000000000001", "side": "above"}},
+         "label": {"letter": "B", "words": "VIEW", "scale_words": "SCALE"}}
+    ]);
+    let read = |saved: &Value| {
+        let d = Drawing::from_json(&saved.to_string()).unwrap();
+        let [cut, top] = ["1000000000002", "1000000000003"].map(|id| ids::decode(id).unwrap());
+        (d.label_text(cut, &english), d.view(cut).unwrap().called(&english), d.label_text(top, &english))
+    };
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(read(&saved), (some("A-A"), some("A-A"), some("VIEW B")));
+    saved["views"][1]["label"]["words"] = json!("CUT");
+    assert_eq!(read(&saved), (some("CUT A-A"), some("CUT A-A"), some("VIEW B")));
 }
 
 /// A section view keeps its rules on reading: placed at a point, a line that keeps the cutting line's
@@ -1837,19 +1866,27 @@ fn a_turned_views_label_reads_its_angle() {
     let (mut d, _, [front, _, top]) = three();
     d.give_letter(top).unwrap();
     view_mut(&mut d, top).rotation = 30.0;
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A 30°"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 30°"));
     view_mut(&mut d, top).rotation = 22.5;
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A 22.5°"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 22.5°"));
     view_mut(&mut d, top).rotation = 1.0 / 3.0;
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A 0.33°"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 0.33°"));
     view_mut(&mut d, top).label.as_mut().unwrap().show_letter = false;
-    assert_eq!(d.label_text(top).as_deref(), Some("0.33°"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("0.33°"));
 
     assert!(!d.view(front).unwrap().needs_letter());
     view_mut(&mut d, front).rotation = 90.0;
     assert!(d.view(front).unwrap().needs_letter(), "a turned base view");
     d.give_letter(front).unwrap();
-    assert_eq!(d.label_text(front).as_deref(), Some("VIEW B 90°"));
+    assert_eq!(d.label_text(front, &english).as_deref(), Some("VIEW B 90°"));
+    // Its turn takes the drawing's decimal mark, its profile's (#19884): a French drawing keeps the
+    // point its profile writes, and a profile that writes a comma turns it; its letter never changes.
+    view_mut(&mut d, top).rotation = 22.5;
+    view_mut(&mut d, top).label.as_mut().unwrap().show_letter = true;
+    d.language = "fr".into();
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 22.5°"));
+    d.drafting_profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "iso_129_1");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A 22,5°"));
 }
 
 /// A flat pattern view's label never gives its turn (#23254): a blank has no natural orientation, so
@@ -1859,16 +1896,16 @@ fn a_turned_views_label_reads_its_angle() {
 fn a_flat_pattern_views_label_never_reads_its_turn() {
     let (mut d, _, flat_view) = flat(QuarterTurn::None);
     let base = d.views.iter().find(|view| matches!(view.kind, ViewKind::Base { .. })).unwrap().id;
-    let unturned = (d.view(flat_view).unwrap().needs_letter(), d.label_text(flat_view));
+    let unturned = (d.view(flat_view).unwrap().needs_letter(), d.label_text(flat_view, &english));
     view_mut(&mut d, flat_view).rotation = 14.63;
     view_mut(&mut d, base).rotation = 14.63;
     assert!(!d.view(flat_view).unwrap().shows_turn());
-    assert_eq!((d.view(flat_view).unwrap().needs_letter(), d.label_text(flat_view)), unturned);
+    assert_eq!((d.view(flat_view).unwrap().needs_letter(), d.label_text(flat_view, &english)), unturned);
     d.give_letter(flat_view).unwrap();
-    assert!(d.label_text(flat_view).is_none_or(|label| !label.contains('°')), "{:?}", d.label_text(flat_view));
+    assert!(d.label_text(flat_view, &english).is_none_or(|label| !label.contains('°')), "{:?}", d.label_text(flat_view, &english));
     assert!(d.view(base).unwrap().shows_turn());
     d.give_letter(base).unwrap();
-    assert_eq!(d.label_text(base).as_deref(), Some("VIEW A 14.63°"));
+    assert_eq!(d.label_text(base, &english).as_deref(), Some("VIEW A 14.63°"));
     d.validate().unwrap();
 }
 

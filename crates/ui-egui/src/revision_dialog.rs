@@ -1,11 +1,14 @@
 //! Add Drawing Revision (the ribbon's Drawing Review › Revision): a small window for the new
-//! revision row's texts, its date today (the computer's local date) and Drawn the name given for the
+//! revision row's texts, its date today (the computer's local date, written in the drawing's date
+//! format: [`written`], the one way the app writes a date into a drawing) and Drawn the name given for the
 //! last row it added (`revision_drawn_last`, remembered across designs and restarts), then OK adds
 //! the row with `drawing.revision.add`. The revision letter or number is the drawing's next one.
 //! Esc or Cancel closes it with nothing added. The window belongs to the drawing it was opened on:
 //! on another design tab or drawing it waits, hidden, until that drawing is shown again.
 
 use serde_json::json;
+
+use solidcraft_engine::geom::date::{DateFormat, Day};
 
 use crate::{SolveApp, tr, ui_kit};
 
@@ -14,6 +17,8 @@ use crate::{SolveApp, tr, ui_kit};
 pub struct AddRevision {
     pub description: String,
     pub date: String,
+    /// The drawing's date format its date is written in.
+    pub dates: DateFormat,
     pub designer: String,
     pub checker: String,
     pub error: Option<String>,
@@ -21,26 +26,27 @@ pub struct AddRevision {
     pub owner: (u64, u64),
 }
 
-/// A calendar date.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Date {
-    pub year: i64,
-    pub month: i64,
-    pub day: i64,
+/// Today on this computer: the clock in the local time zone. The app gives the zone's offset
+/// where the system has its own call for it (Windows, and the browser on the web, through
+/// [`set_local_offset_source`]); Linux, macOS and the BSDs read the zone file. UTC only when
+/// neither can say.
+pub fn today() -> Day {
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = i64::try_from(now).unwrap_or(0);
+    let local = now.saturating_add(offset_at(now).unwrap_or(0)).max(0);
+    let (year, month, day) = civil_from_days(local.div_euclid(86_400));
+    // A clock past the year 9999 reads as the day it counts from.
+    from_calendar(ui_kit::calendar::Day { year, month, day }).unwrap_or(Day { year: 1970, month: 1, day: 1 })
 }
 
-impl Date {
-    /// Today on this computer: the clock in the local time zone. The app gives the zone's offset
-    /// where the system has its own call for it (Windows, and the browser on the web, through
-    /// [`set_local_offset_source`]); Linux, macOS and the BSDs read the zone file. UTC only when
-    /// neither can say.
-    pub fn today() -> Self {
-        let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let now = i64::try_from(now).unwrap_or(0);
-        let local = now.saturating_add(offset_at(now).unwrap_or(0)).max(0);
-        let (year, month, day) = civil_from_days(local.div_euclid(86_400));
-        Self { year, month, day }
-    }
+/// `day` as the kit's calendar takes it.
+pub fn to_calendar(day: Day) -> ui_kit::calendar::Day {
+    ui_kit::calendar::Day { year: i64::from(day.year), month: i64::from(day.month), day: i64::from(day.day) }
+}
+
+/// A day of the kit's calendar as a drawing's.
+pub fn from_calendar(day: ui_kit::calendar::Day) -> Option<Day> {
+    Day::new(u16::try_from(day.year).ok()?, u8::try_from(day.month).ok()?, u8::try_from(day.day).ok()?)
 }
 
 /// The app's way of reading the local zone's offset (seconds east of UTC at a time in seconds since
@@ -158,48 +164,46 @@ pub fn tzif_offset(bytes: &[u8], now: i64) -> Option<i64> {
     info(kind).map(|(offset, _)| offset)
 }
 
-/// `date` as the region of `locale` (a BCP 47 tag such as `en-AU`, or a POSIX one such as
-/// `en_AU.UTF-8`) writes it: day first in most places (`02/12/2026`, `02.12.2026` in much of
-/// Europe), month first in the United States and a few others (`12/02/2026`), year first in East
-/// Asia and South Africa (`2026/12/02`), Hungary (`2026. 12. 02.`) and Sweden, Lithuania and Canada
-/// (`2026-12-02`). A locale with no region, or none at all, gives ISO 8601 (`2026-12-02`).
-pub fn date_for(locale: Option<&str>, date: Date) -> String {
-    let region = locale
-        .and_then(|tag| tag.split(['.', '@']).next())
-        .and_then(|tag| tag.split(['-', '_']).skip(1).find(|part| part.len() == 2 && part.chars().all(|c| c.is_ascii_alphabetic())))
-        .map(str::to_ascii_uppercase);
-    let Date { year: y, month: m, day: d } = date;
-    match region.as_deref() {
-        None | Some("SE" | "LT" | "CA") => format!("{y:04}-{m:02}-{d:02}"),
-        Some("US" | "PR" | "PH" | "FM" | "MH" | "PW") => format!("{m:02}/{d:02}/{y:04}"),
-        Some("CN" | "JP" | "KR" | "TW" | "HK" | "MO" | "ZA") => format!("{y:04}/{m:02}/{d:02}"),
-        Some("HU") => format!("{y:04}. {m:02}. {d:02}."),
-        Some(
-            "DE" | "AT" | "CH" | "RU" | "PL" | "CZ" | "SK" | "NO" | "FI" | "DK" | "UA" | "TR" | "RO" | "HR" | "SI" | "RS" | "BY" | "KZ" | "IS" | "EE"
-            | "LV" | "BG",
-        ) => format!("{d:02}.{m:02}.{y:04}"),
-        Some("NL") => format!("{d:02}-{m:02}-{y:04}"),
-        Some(_) => format!("{d:02}/{m:02}/{y:04}"),
+/// The locale whose region this computer writes dates as, which only a drawing saved before date
+/// formats follows ([`DateFormat::Computer`]).
+fn region() -> Option<String> {
+    #[cfg(test)]
+    if let Some(region) = tests::region() {
+        return Some(region);
     }
+    solidcraft_ui_text::system_locale()
 }
 
-/// The date `text` reads, written as the region of `locale` writes dates ([`date_for`]): its three
-/// numbers in that region's order, whatever separates them. None when it isn't a date.
-pub fn date_from(locale: Option<&str>, text: &str) -> Option<Date> {
-    let numbers: Vec<i64> = text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).filter_map(|n| n.parse().ok()).collect();
-    let [a, b, c] = numbers[..] else { return None };
-    let probe = date_for(locale, Date { year: 2000, month: 11, day: 22 });
-    let order: Vec<i64> = probe.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).filter_map(|n| n.parse().ok()).collect();
-    let pick = |value: i64| order.iter().position(|n| *n == value).and_then(|i| [a, b, c].get(i).copied());
-    let (year, month, day) = (pick(2000)?, pick(11)?, pick(22)?);
-    ui_kit::calendar::Day::new(year, month, day).map(|_| Date { year, month, day })
+/// The date format of the drawing shown.
+fn format(app: &SolveApp) -> DateFormat {
+    app.session.drawing("drawing.revision.add").map(|drawing| drawing.dates).unwrap_or_default()
+}
+
+/// `day` as the app writes it into a drawing whose dates are in `format`: what a new row is dated and
+/// what a calendar's pick gives. The engine saves it as a day, except in [`DateFormat::Computer`].
+pub fn written(format: DateFormat, day: Day) -> String {
+    format.written(region().as_deref(), day)
+}
+
+/// The day the calendar opens on for `text`, a date in a drawing whose dates are in `format`: none
+/// when it isn't one.
+pub fn selected(format: DateFormat, text: &str) -> Option<ui_kit::calendar::Day> {
+    format.typed(region().as_deref(), text).map(to_calendar)
+}
+
+/// Why the date `text` can't go into a drawing whose dates are in `format`, in words, with the format to
+/// type it in: it isn't one day there ([`DateFormat::meant`]). None when it can, a text that isn't a
+/// date (`TBC`) among them. The engine refuses it too; this says so in the app's language.
+pub fn refusal(format: DateFormat, text: &str) -> Option<String> {
+    let pattern = format.pattern()?;
+    format.meant(text).is_err().then(|| tr!("revision.date_unread", date = text.trim(), format = pattern))
 }
 
 /// A new revision row's texts when nothing else is given: dated today, Drawn the name given for the
 /// last row added (when there is one), and with `description`.
 pub fn new_row(app: &SolveApp, description: Option<&str>) -> serde_json::Value {
     let mut set = serde_json::Map::new();
-    set.insert("date".into(), json!(today_text()));
+    set.insert("date".into(), json!(today_text(app)));
     let designer = app.preferences.revision_drawn_last.trim();
     if !designer.is_empty() {
         set.insert("designer".into(), json!(designer));
@@ -210,34 +214,32 @@ pub fn new_row(app: &SolveApp, description: Option<&str>) -> serde_json::Value {
     serde_json::Value::Object(set)
 }
 
-/// The first row a placed revision table adds to a drawing with none: First Issue, as [`new_row`].
+/// The first row a placed revision table adds to a drawing with none: First Issue, as [`new_row`]. The
+/// words go on the paper, so they are in the drawing's language, and in reading order, as text stored
+/// in a design is; in English where that language lacks them.
 pub fn first_row(app: &SolveApp) -> serde_json::Value {
-    new_row(app, Some(tr!(app, "revision.first_issue")))
+    let language = app.session.drawing("drawing.revision_table").map(|drawing| drawing.language.clone()).unwrap_or_default();
+    let words = |language: &str| solidcraft_engine::paper_words::translated(language, "revision.first_issue");
+    new_row(app, Some(words(&language).or_else(|| words("en")).unwrap_or("First Issue")))
 }
 
-/// Today written as this computer's region writes dates: what a new revision row is dated.
-pub fn today_text() -> String {
-    date_for(solidcraft_ui_text::system_locale().as_deref(), Date::today())
-}
-
-impl Date {
-    /// The calendar's day for this date.
-    pub fn day(self) -> ui_kit::calendar::Day {
-        ui_kit::calendar::Day { year: self.year, month: self.month, day: self.day }
-    }
+/// Today in the date format of the drawing shown: what a new revision row is dated.
+pub fn today_text(app: &SolveApp) -> String {
+    written(format(app), today())
 }
 
 /// Open the window for the drawing shown, its date today, unless the open design shows no drawing.
 pub fn open(app: &mut SolveApp) {
-    open_on(app, Date::today());
+    open_on(app, today());
 }
 
-/// Open the window for the drawing shown with `date` as its date (written as this computer's region
-/// writes dates) and Drawn the name given for the last row it added.
-pub fn open_on(app: &mut SolveApp, date: Date) {
+/// Open the window for the drawing shown with `date` as its date, in the drawing's date format
+/// (#22084), and Drawn the name given for the last row it added.
+pub fn open_on(app: &mut SolveApp, date: Day) {
     let Some(drawing) = app.session.open_drawing else { return };
     app.revision_dialog = Some(AddRevision {
-        date: date_for(solidcraft_ui_text::system_locale().as_deref(), date),
+        date: written(format(app), date),
+        dates: format(app),
         designer: app.preferences.revision_drawn_last.clone(),
         owner: (app.session.uid, drawing),
         ..AddRevision::default()
@@ -268,25 +270,42 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.revision_dialog = Some(window);
         return;
     }
+    let dates = format(app);
+    // The drawing's format changed under the window: its day is written in the new one, never read as another
+    // day in it. A text that isn't a day stays.
+    if window.dates != dates {
+        if let Some(day) = window.dates.typed(region().as_deref(), &window.date) {
+            window.date = written(dates, day);
+        }
+        window.dates = dates;
+    }
     let (closed, action) = ui_kit::Window::new(egui::Id::unique(("sc_add_revision", window.owner)), "drawing_revision", tr!("cmd.drawing_revision"))
         .actions(tr!("ui.heading_ok"), tr!("ui.cancel"), None)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, true, |ui| {
+            // These labels are translated already. A second lookup would read German's "Datum" (a date)
+            // as the English word for a tolerance's datum and show "Bezug".
+            let labels = solidcraft_ui_text::resolved_labels();
             ui_kit::text_row(ui, tr!("revision.description"), &mut window.description, "");
-            let locale = solidcraft_ui_text::system_locale();
-            let selected = date_from(locale.as_deref(), &window.date).map(Date::day);
-            let picked = ui_kit::date_row(ui, tr!("revision.date"), &mut window.date, "revision_date", selected, Date::today().day());
-            if let Some(day) = picked {
-                window.date = date_for(locale.as_deref(), Date { year: day.year, month: day.month, day: day.day });
+            let chosen = selected(dates, &window.date);
+            let picked = ui_kit::date_row(ui, tr!("revision.date"), &mut window.date, "revision_date", chosen, to_calendar(today()));
+            if let Some(day) = picked.and_then(from_calendar) {
+                window.date = written(dates, day);
             }
             ui_kit::text_row(ui, tr!("revision.drawn"), &mut window.designer, "");
             ui_kit::text_row(ui, tr!("revision.checked"), &mut window.checker, "");
+            drop(labels);
             if let Some(error) = &window.error {
                 ui_kit::text(ui, error, ui_kit::Text::Error("add_revision_error"));
             }
         });
     match action {
         ui_kit::Action::Ok => {
+            if let Some(why) = refusal(dates, &window.date) {
+                window.error = Some(why);
+                app.revision_dialog = Some(window);
+                return;
+            }
             let designer = window.designer.trim().to_string();
             let set = json!({
                 "description": window.description.trim(),

@@ -79,7 +79,9 @@ mass" row in Design properties. So the same words can appear in both cases, as a
 link or row beside it (New Design in the File menu, New design on the home screen). Two buttons
 on one page never differ only by case; give them different words.
 
-## English (UK)
+## English (US) and English (UK)
+
+The language lists show `en` as English (US), so nobody takes it for the UK one. Its id stays `en`.
 
 `en-GB.json` holds only the English messages whose spelling differs in UK English (Centre,
 Customise, Organisation, Licence, colours, …); every other message falls back to English. When an

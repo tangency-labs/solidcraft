@@ -1,0 +1,82 @@
+{
+  "en": {
+    "ui.drawing_panel.as_drawing": "As drawing",
+    "ui.drawing_panel.second_unit": "Second unit",
+    "ui.drawing_panel.second_unit_after": "After",
+    "ui.drawing_panel.second_unit_below": "Below",
+    "ui.drawing_panel.second_unit_place": "Place",
+    "ui.drawing_settings.second_unit_help": "The second value is converted from the measured length, not from the rounded first value. Angles show none."
+  },
+  "ar": {
+    "ui.drawing_panel.as_drawing": "كما في الرسم",
+    "ui.drawing_panel.second_unit": "الوحدة الثانية",
+    "ui.drawing_panel.second_unit_after": "بعده",
+    "ui.drawing_panel.second_unit_below": "أسفله",
+    "ui.drawing_panel.second_unit_place": "الموضع",
+    "ui.drawing_settings.second_unit_help": "تُحوَّل القيمة الثانية من الطول المقيس، لا من القيمة الأولى المقرّبة. لا تُعرض للزوايا."
+  },
+  "de": {
+    "ui.drawing_panel.as_drawing": "Wie Zeichnung",
+    "ui.drawing_panel.second_unit": "Zweite Einheit",
+    "ui.drawing_panel.second_unit_after": "Dahinter",
+    "ui.drawing_panel.second_unit_below": "Darunter",
+    "ui.drawing_panel.second_unit_place": "Position",
+    "ui.drawing_settings.second_unit_help": "Der zweite Wert wird aus der gemessenen Länge umgerechnet, nicht aus dem gerundeten ersten Wert. Winkel zeigen keinen."
+  },
+  "he": {
+    "ui.drawing_panel.as_drawing": "כמו בשרטוט",
+    "ui.drawing_panel.second_unit": "יחידה שנייה",
+    "ui.drawing_panel.second_unit_after": "אחרי",
+    "ui.drawing_panel.second_unit_below": "מתחת",
+    "ui.drawing_panel.second_unit_place": "מיקום",
+    "ui.drawing_settings.second_unit_help": "הערך השני מומר מהאורך הנמדד, לא מהערך הראשון המעוגל. בזוויות אין ערך שני."
+  },
+  "ja": {
+    "ui.drawing_panel.as_drawing": "図面に従う",
+    "ui.drawing_panel.second_unit": "第2単位",
+    "ui.drawing_panel.second_unit_after": "後ろ",
+    "ui.drawing_panel.second_unit_below": "下",
+    "ui.drawing_panel.second_unit_place": "位置",
+    "ui.drawing_settings.second_unit_help": "第2の値は丸めた第1の値ではなく、測定した長さから換算されます。角度には表示されません。"
+  },
+  "ko": {
+    "ui.drawing_panel.as_drawing": "도면 따름",
+    "ui.drawing_panel.second_unit": "보조 단위",
+    "ui.drawing_panel.second_unit_after": "뒤",
+    "ui.drawing_panel.second_unit_below": "아래",
+    "ui.drawing_panel.second_unit_place": "위치",
+    "ui.drawing_settings.second_unit_help": "보조 값은 반올림된 첫 값이 아니라 측정된 길이에서 환산됩니다. 각도에는 표시되지 않습니다."
+  },
+  "vi": {
+    "ui.drawing_panel.as_drawing": "Theo bản vẽ",
+    "ui.drawing_panel.second_unit": "Đơn vị thứ hai",
+    "ui.drawing_panel.second_unit_after": "Phía sau",
+    "ui.drawing_panel.second_unit_below": "Bên dưới",
+    "ui.drawing_panel.second_unit_place": "Vị trí",
+    "ui.drawing_settings.second_unit_help": "Giá trị thứ hai được quy đổi từ chiều dài đo được, không phải từ giá trị đầu đã làm tròn. Góc không hiển thị giá trị này."
+  },
+  "zh": {
+    "ui.drawing_panel.as_drawing": "随图纸",
+    "ui.drawing_panel.second_unit": "第二单位",
+    "ui.drawing_panel.second_unit_after": "之后",
+    "ui.drawing_panel.second_unit_below": "下方",
+    "ui.drawing_panel.second_unit_place": "位置",
+    "ui.drawing_settings.second_unit_help": "第二个值由测得的长度换算，而不是由取整后的第一个值换算。角度不显示。"
+  },
+  "fr": {
+    "ui.drawing_panel.as_drawing": "Comme le dessin",
+    "ui.drawing_panel.second_unit": "Seconde unité",
+    "ui.drawing_panel.second_unit_after": "Après",
+    "ui.drawing_panel.second_unit_below": "Dessous",
+    "ui.drawing_panel.second_unit_place": "Position",
+    "ui.drawing_settings.second_unit_help": "La seconde valeur est convertie à partir de la longueur mesurée, et non de la première valeur arrondie. Les angles n'en affichent pas."
+  },
+  "hi": {
+    "ui.drawing_panel.as_drawing": "ड्रॉइंग के अनुसार",
+    "ui.drawing_panel.second_unit": "दूसरी इकाई",
+    "ui.drawing_panel.second_unit_after": "बाद में",
+    "ui.drawing_panel.second_unit_below": "नीचे",
+    "ui.drawing_panel.second_unit_place": "स्थान",
+    "ui.drawing_settings.second_unit_help": "दूसरा मान मापी गई लंबाई से बदला जाता है, पहले गोल किए गए मान से नहीं। कोण कोई दूसरा मान नहीं दिखाते।"
+  }
+}

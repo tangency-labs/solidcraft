@@ -451,6 +451,58 @@ fn hostile_callout_input_is_refused_without_a_panic() {
     assert!(refused(&mut s, json!({"feature": holes, "point": "p1"})).contains("10000"));
 }
 
+/// A through hole's word with no catalogs installed, as on the command line (#22084): German keeps
+/// DURCH, as before the word was a drawing message, a drawing's language reaches it, and every other
+/// language writes the English. The app's catalogs give the rest their own word. The languages here have
+/// no catalog in the engine's tests either, so a test beside this one that installs those changes nothing.
+#[test]
+fn a_through_holes_word_with_no_catalogs_keeps_durch_and_the_english() {
+    let mut s = crate::session();
+    bearing_block(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "diameter": 6.6, "name": "H"}));
+    for (language, word) in [("de-AT", "DURCH"), ("it", "THRU"), ("ja", "THRU"), ("en-GB", "THRU")] {
+        let shown = lines(&callout_with(&mut s, "H", None, json!({"language": language})));
+        assert_eq!(shown, [format!("⌀6.60 {word}")], "{language}");
+    }
+    run(&mut s, "drawing.create", json!({"language": "de"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["⌀6.60 DURCH"]);
+}
+
+/// A through hole's callout is in the words of the drawing it is read for: six holes on a German
+/// drawing end in DURCH, a regional tag's too, and on an English one in THRU, and the word changes
+/// with the drawing's language (#22084). The same with catalogs installed or without.
+#[test]
+fn words_follow_the_content_language() {
+    let mut s = crate::session();
+    let ids = flange_with_points(&mut s);
+    run(&mut s, "drawing.create", json!({"language": "de"}));
+    for (language, line) in [("de", "6× ⌀9.00 DURCH"), ("en-GB", "6× ⌀9.00 THRU"), ("de-DE", "6× ⌀9.00 DURCH"), ("en", "6× ⌀9.00 THRU")] {
+        run(&mut s, "drawing.set", json!({"language": language}));
+        assert_eq!(lines(&callout_with(&mut s, "Holes", Some(&ids[0]), json!({}))), [line], "{language}");
+    }
+}
+
+/// A drawing whose profile writes a decimal comma writes its callouts' numbers with one, as its
+/// dimensions (#22084); a call with no drawing open, or a point drawing, keeps the point.
+#[test]
+fn a_comma_drawings_callouts_write_a_comma() {
+    let mut s = crate::session();
+    bearing_block(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "diameter": 6.6, "name": "H"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [90, 30, 40], "diameter": 6.6, "depth": 15, "type": "countersink", "cs_diameter": 12, "cs_angle": "82.5 deg", "name": "CS"}),
+    );
+    assert_eq!(lines(&callout(&mut s, "CS")), ["⌀6.60 ↧ 15.00", "⌵ ⌀12.00 × 82.5°"]);
+    run(&mut s, "drawing.create", json!({"language": "de", "units": "mm"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["⌀6.60 DURCH"]);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["⌀6,60 DURCH"]);
+    assert_eq!(lines(&callout(&mut s, "CS")), ["⌀6,60 ↧ 15,00", "⌵ ⌀12,00 × 82,5°"]);
+    assert_eq!(lines(&callout_with(&mut s, "CS", None, json!({"units": "in"}))), ["⌀0,2598 ↧ 0,5906", "⌵ ⌀0,4724 × 82,5°"]);
+}
+
 #[test]
 fn a_callout_reads_with_a_drawing_open_and_takes_its_unit_and_language() {
     let mut s = crate::session();
