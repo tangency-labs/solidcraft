@@ -77,8 +77,9 @@ fn measurements_that_run_out_in_a_stretch_too_close_leave_it_open() {
 
 /// Measurements that run out before the first position of the least gap is found leave `at` open. A
 /// cube (x and y 0 to 10) slides 100 mm along x beside a rail that starts at x 11, y 11. At 0 they are
-/// √2 mm apart, corner to corner, and from 1 on 1 mm. Their boxes show that they come no nearer, so
-/// only that place is left to look for: with nothing to spend on it, `at` is 100, the end of the step.
+/// √2 mm apart, corner to corner, and from 1 on 1 mm. Their boxes, some 0.00002 mm larger each than the
+/// bodies, show that they come no nearer, so only that place is left to look for: with nothing to spend
+/// on it, `at` is 100, the end of the step.
 #[test]
 fn measurements_that_run_out_before_the_first_position_of_the_least_gap_leave_it_open() {
     let mut s = Session::default();
@@ -92,7 +93,7 @@ fn measurements_that_run_out_before_the_first_position_of_the_least_gap_leave_it
     let limit = pose_counts::MeasurementLimitGuard::set(0);
     let r = run(&mut s, SWEEP, p.clone());
     let pair = &r["pairs"][0];
-    assert!(is(&pair["min_clearance"], 1.0, 1e-6) && is(&pair["min_clearance_at_least"], 1.0, 1e-5), "{r}");
+    assert!(is(&pair["min_clearance"], 1.0, 1e-6) && is(&pair["min_clearance_at_least"], 1.0, 1e-4), "{r}");
     assert_eq!((&pair["at"], &r["certain"], &pair["certain"]), (&json!(100.0), &json!(false), &json!(false)), "{r}");
     assert!(pair["uncertain"].as_str().unwrap().contains("before `at`"), "{r}");
     drop(limit);
