@@ -13023,6 +13023,47 @@ mod drafts {
         }
     }
 
+    /// The outside corners of [`four_outside_rounds_a_draft_uses_up_half_way_end_in_points`] too
+    /// draft to the same volume however the block is turned (solidcraft#38434): there the wedge
+    /// lies in the air, 14 or more from every wall but its own two.
+    #[test]
+    fn outside_rounds_that_run_out_draft_the_same_however_the_part_is_turned() {
+        all_fixes();
+        let (h, s) = (24.0, TAN_FIVE);
+        let r = 12.0 * s;
+        // the middle of a round, from the sharp corner along x and along y
+        let q = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let sharp = 320.0 * h - 36.0 * s * h * h + 4.0 * s * s * h * h * h / 3.0;
+        let want = sharp - 4.0 * CORNER * r * r * 12.0 / 3.0;
+        for (z, x) in [(45.0, 0.0), (0.0, 45.0), (20.0, 30.0)] {
+            let b = make_box([0.0; 3], [20.0, 16.0, h]).unwrap();
+            let corners = [[0.0, 0.0], [20.0, 0.0], [20.0, 16.0], [0.0, 16.0]];
+            round(&b, &corners.map(|[x, y]| [x, y, 12.0]), r);
+            let (turn, at) = turned(z, x);
+            turn(&b);
+            let o = order(&b);
+            let faces = [
+                [10.0, 0.0],
+                [20.0, 8.0],
+                [10.0, 16.0],
+                [0.0, 8.0],
+                [q, q],
+                [20.0 - q, q],
+                [20.0 - q, 16.0 - q],
+                [q, 16.0 - q],
+            ]
+            .map(|[x, y]| super::through(&b, &o, at([x, y, 12.0])));
+            draft(&b, &o, &faces, [0.0; 3], at(Z), at(Z), five())
+                .unwrap_or_else(|e| panic!("{z} {x}: {e:?}"));
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{z} {x}: {} {want}",
+                volume(&b)
+            );
+            valid(&b, 10);
+        }
+    }
+
     /// Turned, the draft still fills no hollow in the wedge (solidcraft#38434): the small cube
     /// of [`a_round_that_runs_out_beside_a_small_hollow_is_refused_not_filled`], which lies
     /// inside the wedge and touches none of its faces, and a channel 0.002 square along y at
