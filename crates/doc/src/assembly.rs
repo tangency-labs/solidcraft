@@ -783,6 +783,16 @@ pub fn map_vector_expr(m: &Mat, v: &mut crate::PointExpr) {
     map_point_expr(&rotation, v);
 }
 
+/// Turn a Move's offset by `m`. The one captured with a pair of points stays the one saved beside
+/// it, or the Move would read this as an edit of its offset.
+fn turn_move_offset(m: &Mat, translate: &mut crate::PointExpr, points: Option<&mut crate::construct::MovePoints>) {
+    let points = points.filter(|points| points.captured.iter().zip(translate.iter()).all(|(saved, now)| saved == now.as_str()));
+    map_vector_expr(m, translate);
+    if let Some(points) = points {
+        points.captured = translate.each_ref().map(|e| e.as_str().to_owned());
+    }
+}
+
 /// Map a direction given as unitless expressions (a primitive's axis) by `m`'s rotation, keeping
 /// its parameter dependencies; the frame's translation doesn't move it.
 pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
@@ -863,8 +873,21 @@ impl FeatureKind {
 
     /// As [`Self::transform_geometry`], for a feature that moves by `m` while the bodies it works
     /// on move by `bodies`. A Scale's saved point and its directions are in its bodies' frame,
-    /// whichever component the Scale itself is in, so they go where the bodies go.
+    /// whichever component the Scale itself is in, so they go where the bodies go. So are the fixed
+    /// points of a Point to Point Move and its offset. Its other picks are places in the world,
+    /// which stay.
     pub fn transform_geometry_on_bodies(&mut self, m: &Mat, bodies: &Mat) {
+        if let FeatureKind::Move { translate, point_to_point: Some(points), .. } = self {
+            for pick in &mut points.picks {
+                if let crate::construct::GeoRef::Point { p } = &mut pick.geo {
+                    *p = apply_point(bodies, *p);
+                }
+            }
+            if bodies[..3] != IDENTITY[..3] {
+                turn_move_offset(bodies, translate, Some(points));
+            }
+            return;
+        }
         let kept = match self {
             FeatureKind::Scale { origin, turn, .. } => Some((origin.0, *turn)),
             _ => None,
@@ -1013,14 +1036,7 @@ impl FeatureKind {
         if let FeatureKind::Move { translate, rotate_axis, point_to_point, .. } = self
             && m[..3] != IDENTITY[..3]
         {
-            // The offset captured with a pair of points stays the one saved beside it, or the
-            // Move would read this as an edit of its offset.
-            let captured = |saved: &[String; 3], now: &[crate::Expr; 3]| saved.iter().zip(now).all(|(saved, now)| saved == now.as_str());
-            let points = point_to_point.as_mut().filter(|points| captured(&points.captured, translate));
-            map_vector_expr(m, translate);
-            if let Some(points) = points {
-                points.captured = translate.each_ref().map(|e| e.as_str().to_owned());
-            }
+            turn_move_offset(m, translate, point_to_point.as_deref_mut());
             if linear_determinant(m) < 0.0
                 && let Some(axis) = rotate_axis
             {

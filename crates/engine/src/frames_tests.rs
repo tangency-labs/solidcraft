@@ -702,6 +702,30 @@ fn point_to_point_copies_read_each_point_on_the_body_it_is_on() {
     along(xs(&reopened(&s)), [117., 207.]);
 }
 
+/// The offset sent back as it is saved, 10 mm, beside points now 20 mm apart: the points give the
+/// offset. The part stands at y = 50, so the block's corner goes from (0, 50, 0) to (20, 50, 0). The
+/// 10 mm stayed beside the new points, and the Move asked for repair.
+#[test]
+fn an_offset_sent_back_beside_new_points_follows_the_points() {
+    let (mut s, _) = turned_part(
+        |s| {
+            run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+        },
+        false,
+        (Active::Root, true),
+    );
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[0,50,0],"capture":true}));
+    let pair = |x: f64| json!([{"vertex":[0,50,0],"body":"Block"},{"point":[x,50,0]}]);
+    let id = run(&mut s, "solid.move", json!({"bodies":["Block"],"point_to_point":pair(10.)}))["feature"].as_u64().unwrap();
+    assert!(near(world_bbox(&s, "Block").0, Vec3::new(10., 50., 0.)));
+    let offset = serde_json::to_value(s.doc.feature(id).unwrap()).unwrap()["translate"].clone();
+    let params = json!({"bodies":["Block"],"translate":offset,"point_to_point":pair(20.)});
+    run(&mut s, "timeline.redefine", json!({"feature":id,"command":"solid.move","params":params}));
+    assert_eq!(s.model.result(id).unwrap().error, None);
+    let (min, max) = world_bbox(&s, "Block");
+    assert!(near(min, Vec3::new(20., 50., 0.)) && near(max, Vec3::new(24., 53., 2.)), "{min:?} {max:?}");
+}
+
 /// Two cylinders stand on one circle of radius 5 about the origin. Its edge is each one's own: the
 /// Move takes the circle's centre from the cylinder named, as an edge and as a snap on it.
 #[test]

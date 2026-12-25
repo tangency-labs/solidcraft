@@ -97,11 +97,15 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         )
     };
 
-    // How far the bodies a Scale works on move: its point and directions are in their frame. Read
-    // from the model before the Scale, where a body a later feature uses up is still there. A
-    // Scale whose bodies aren't found goes as it moves itself.
+    // How far the bodies a Scale works on move: its point and directions are in their frame, as are
+    // a Point to Point Move's fixed points and offset. Read from the model before the feature,
+    // where a body a later feature uses up is still there. One whose bodies aren't found goes as
+    // it moves itself.
     let scaled_delta = |f: &Feature| -> Option<solidcraft_doc::Mat> {
-        let FeatureKind::Scale { bodies, body_features, .. } = &f.kind else { return None };
+        let (FeatureKind::Scale { bodies, body_features, .. } | FeatureKind::Move { bodies, body_features, point_to_point: Some(_), .. }) = &f.kind
+        else {
+            return None;
+        };
         let made = s.model.state_before(f.id).scaled_body_maker(bodies, body_features);
         let delta = |of: &Feature| {
             if moving.contains(&of.id) { mat_mul(&to_dest, &s.doc.component_transform(of.component)) } else { solidcraft_doc::IDENTITY }

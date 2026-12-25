@@ -11,7 +11,8 @@
 //!   `Operand::CopiedTool { feature, instance }` (`Traced::copied`). Neither keeps the transform, and a body's
 //!   lineage is only the feature's own (`ModelBody.made`).
 //! - The transform lives in the copying feature alone: a Move's `translate`/`rotate_axis`/`origin`/`angle` (a
-//!   Move without `copy` moves the body in place, which keeps its name and its `feature`); a Pattern's
+//!   Move without `copy` moves the body in place, which keeps its name and its `feature`), but a Point to Point
+//!   Move's in the motion its evaluation recorded ([`ModelState::moved`]); a Pattern's
 //!   `pattern_transforms`; a Mirror's `mirror_matrix` of its plane. A Pattern or Mirror of bodies copies the bodies
 //!   it names, one of features (`replay`, `copied_features`) copies every body a Frame Member or a Move copy among
 //!   those features made.
@@ -118,7 +119,7 @@ pub fn earlier_tools(
                 continue;
             }
             FeatureKind::Move { bodies, body_features, copy: false, .. } => {
-                let r = move_matrix(vals, &g.kind);
+                let r = move_motions(vals, g, st).first().copied();
                 for (name, (by, poses)) in &mut tracked {
                     if bodies.iter().any(|n| n.0 == *name) || body_features.iter().any(|s| s.0 == *by) {
                         // A move the walk can't work out: those bodies' places are no longer known.
@@ -127,9 +128,7 @@ pub fn earlier_tools(
                 }
                 continue;
             }
-            FeatureKind::Move { bodies, body_features, .. } => {
-                (bodies.as_slice(), body_features.as_slice(), move_matrix(vals, &g.kind).into_iter().collect())
-            }
+            FeatureKind::Move { bodies, body_features, .. } => (bodies.as_slice(), body_features.as_slice(), move_motions(vals, g, st)),
             FeatureKind::Pattern { features, bodies, .. } => {
                 (bodies.as_slice(), features.as_slice(), own_copies(doc, vals, st, g).unwrap_or_default())
             }
@@ -286,7 +285,17 @@ fn span(tool: &Traced, (a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to_
     Ok(crate::lineage::numbered_tool(body))
 }
 
-/// A Move's rigid transform, `None` when its values don't evaluate.
+/// The transforms Move `g` gave its bodies, none when they aren't known. A Point to Point Move goes from pick to
+/// pick as they are when it is evaluated, not by its saved `translate`, and `st`, after the Move, no longer has them
+/// there: the motion is the one its evaluation recorded.
+fn move_motions(vals: &BTreeMap<String, Value>, g: &Feature, st: &ModelState) -> Vec<Mat> {
+    if matches!(g.kind, FeatureKind::Move { point_to_point: Some(_), .. }) {
+        return st.moved.get(&g.id).map(|r| r.motions().to_vec()).unwrap_or_default();
+    }
+    move_matrix(vals, &g.kind).into_iter().collect()
+}
+
+/// The rigid transform a Move's own values give, `None` when they don't evaluate.
 fn move_matrix(vals: &BTreeMap<String, Value>, kind: &FeatureKind) -> Option<Mat> {
     let FeatureKind::Move { translate: [x, y, z], rotate_axis, origin, angle, .. } = kind else { return None };
     let len = |e: &str| val(vals, e, Kind::Length).ok();

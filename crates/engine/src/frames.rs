@@ -2898,9 +2898,12 @@ fn read_vectors(s: &Session, cmd: &str, kind: &solidcraft_doc::FeatureKind, para
     // The pattern, the sweeps and these surfaces take their vectors from the world into the
     // component themselves, after this mapping.
     let constructor_maps = matches!(cmd, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.sweep") || picks_stay_world(cmd);
+    // Two picked points give the Move its offset: the one sent back beside them is not a value to
+    // keep, or it would stay while the points ask for another (`MovePoints::captured`).
+    let picked = cmd == "solid.move" && inner.get("point_to_point").is_some_and(|pair| !pair.is_null());
     let mut kept = Vec::new();
     let (mut told, mut rounded) = (Vec::new(), Vec::new());
-    for &(param, at, point) in rows {
+    for &(param, at, point) in rows.iter().filter(|(param, ..)| !(picked && *param == "/translate")) {
         let Some(given) = inner.pointer(param) else { continue };
         let given = xyz_array(given).unwrap_or_else(|| given.clone());
         let Some(stored) = saved.pointer(at) else { continue };

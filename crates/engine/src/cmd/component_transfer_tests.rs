@@ -913,6 +913,38 @@ fn moving_only_the_scale_or_only_its_body_keeps_the_stretched_body() {
     }
 }
 
+/// A Point to Point Move's fixed point is in its body's frame: it stays when only the Move goes to
+/// another component, and goes along when the body does. The 4 x 3 x 2 block's corner at the origin
+/// goes to the fixed (10, 0, 0), so it fills x = 10 to 14 before and after each, with the part 100 mm
+/// along X and also turned 90 degrees.
+#[test]
+fn moving_a_point_to_point_move_or_its_body_keeps_the_block_in_place() {
+    for (block, shift, turned) in [(false, true), (true, false), (true, true)].into_iter().flat_map(|(b, m)| [(b, m, false), (b, m, true)]) {
+        let what = format!("block {block}, move {shift}, turned {turned}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 3, "height": 2, "body_name": "B", "name": "Block"}));
+        let pair = json!([{"vertex": [0, 0, 0], "body": "B"}, {"point": [10, 0, 0]}]);
+        let id = run(&mut s, "solid.move", json!({"bodies": ["B"], "point_to_point": pair}))["feature"].as_u64().unwrap();
+        let part = if turned {
+            turned_part(&mut s, [0, 0, 1], 90)
+        } else {
+            let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+            let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+            run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [100, 0, 0], "capture": true, "move_grounded": true}));
+            part
+        };
+        let (min, max) = ([10.0, 0.0, 0.0], [14.0, 3.0, 2.0]);
+        assert_fills(&s, "B", min, max, 0.0, &format!("{what}, before"));
+        let features: Vec<Value> = block.then(|| json!("Block")).into_iter().chain(shift.then(|| json!(id))).collect();
+        run(&mut s, "component.move_features", json!({"features": features, "component": part}));
+        assert_eq!(s.doc.feature(id).unwrap().component == part, shift, "{what}");
+        assert_fills(&s, "B", min, max, 0.0, &what);
+        let mut s = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        s.refresh();
+        assert_fills(&s, "B", min, max, 0.0, &format!("{what}, reopened"));
+    }
+}
+
 /// The 10 x 20 x 30 box, doubled about the origin by `Double` (20 x 40 x 60), then scaled 2, 3
 /// and 1/2 by `Stretch`, which picks the box as what `Double` changed: 40 x 120 x 30. The
 /// directions are the box's, so moving `Double` alone into a turned component changes nothing.
