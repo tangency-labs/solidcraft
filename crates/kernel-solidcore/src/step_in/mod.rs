@@ -9,6 +9,7 @@
 
 mod checks;
 mod free_curves;
+mod handling;
 pub mod p21;
 mod parallel;
 mod pmi;
@@ -31,7 +32,7 @@ pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
 /// solidcore names them too.
 pub use solidcraft_kernel_api::import::{
-    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
+    Handling, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
 };
 pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
@@ -2845,6 +2846,7 @@ impl LiveReading {
         if let Some(note) = &note {
             rd.warn(note.clone());
         }
+        let handling = rd.handling();
         let warnings: Vec<String> = rd.warnings.iter().map(|(m, n)| if n.times > 1 { format!("{m} (×{})", n.times) } else { m.clone() }).collect();
         let single_root = if self.body_index.is_some() { self.source_single_root } else { tree.len() == 1 };
         let mut report = rd.report(&warnings, single_root);
@@ -2904,6 +2906,7 @@ impl LiveReading {
             tree,
             warnings,
             report,
+            handling,
             schema: ex.schemas.join(", "),
             system: ex.originating_system.clone(),
             preprocessor: ex.preprocessor.clone(),

@@ -42,6 +42,10 @@ pub(crate) struct Written {
     /// The imported bodies that fell back to open surfaces, as `file.insert_step` replies list them
     /// (`surface_bodies`); empty when none did.
     pub surface_bodies: Vec<Value>,
+    /// What the STEP file states about its handling and the sections passed over, as
+    /// `file.insert_step` replies give them (`handling`, `skipped_sections`); null when absent.
+    pub handling: Value,
+    pub skipped_sections: Value,
     /// False when the STEP was a single leaf (one part file). Insert of that root must not pass
     /// `structure: true`: the part file has one Import component, and keeping it would nest it.
     pub assembly: bool,
@@ -92,6 +96,8 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         system: system.clone(),
         content_sha256: content_sha256.clone(),
         surface_bodies: surface_bodies.clone(),
+        handling: imported["handling"].clone(),
+        skipped_sections: imported["skipped_sections"].clone(),
         assembly: false,
     };
 
@@ -812,6 +818,11 @@ pub(super) fn annotate(reply: &mut Value, written: &Written) {
     reply["split_files"] = json!(written.files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
     if !written.surface_bodies.is_empty() {
         reply["surface_bodies"] = json!(written.surface_bodies);
+    }
+    for (key, given) in [("handling", &written.handling), ("skipped_sections", &written.skipped_sections)] {
+        if !given.is_null() {
+            reply[key] = given.clone();
+        }
     }
     if !written.warnings.is_empty() {
         match reply.get_mut("warnings").and_then(Value::as_array_mut) {

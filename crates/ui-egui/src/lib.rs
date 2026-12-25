@@ -518,6 +518,7 @@ pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
 mod status_bar;
+mod step_handling;
 pub(crate) mod surface_types_view;
 #[cfg(test)]
 mod sweep_dialog_tests;
@@ -5725,6 +5726,7 @@ impl SolveApp {
         self.say_plugin_data();
         self.say_signature(&r);
         self.say_link_open_warning(&r);
+        step_handling::say(self, &r, said || r.get("pmi").is_some_and(Value::is_object));
         Ok(())
     }
 
@@ -5857,6 +5859,7 @@ impl SolveApp {
             self.set_status(summary, false);
         }
         toolbar::say_pmi_read(self, &r, said);
+        step_handling::say(self, &r, said || r.get("pmi").is_some_and(Value::is_object));
         Ok(())
     }
 

@@ -3256,6 +3256,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         if request.reply.is_none() {
                             crate::import_report::offer(app, &made.result);
                         }
+                        // Last, so it stands above what else is said about the file.
+                        crate::step_handling::say(app, &made.result, true);
                     }
                     if request.kind == Kind::Open {
                         crate::documents::design_opened(app, &request.path);

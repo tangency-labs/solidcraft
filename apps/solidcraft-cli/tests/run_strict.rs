@@ -748,3 +748,29 @@ fn grazing_cut_names_the_original_selectable_face() {
     }
     assert!(missing_hints.is_empty(), "missing or incorrect grazing-cut face hints:\n{}", missing_hints.join("\n"));
 }
+
+/// What a STEP file states about its handling is a note on stderr for each rule and no warning, so
+/// `--fail-on-import-warnings` goes on; a class that says nothing is no note (#40825).
+#[test]
+fn what_a_step_file_states_about_its_handling_is_a_note_and_no_warning() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.step");
+    let mut session = solidcraft_engine::Session::default();
+    session.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10})).unwrap();
+    session.execute("file.export", &json!({"path": part})).unwrap();
+    let text = std::fs::read_to_string(&part).unwrap();
+    let (head, tail) = text.rsplit_once("ENDSEC;").unwrap();
+    let eval = |purpose: &str, after: &str| {
+        let class = format!("#90001=SECURITY_CLASSIFICATION_LEVEL('confidential');\n#90002=SECURITY_CLASSIFICATION('','{purpose}',#90001);\n");
+        std::fs::write(&part, format!("{head}{class}ENDSEC;{tail}{after}")).unwrap();
+        let output = cli().args(["eval", "--fail-on-import-warnings"]).arg(&part).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
+    assert!(!eval("", "").contains("states"), "a class that says nothing");
+    let stderr = eval("export controlled", "SIGNATURE;\nAAAA\nENDSEC;\n");
+    for rule in ["security class \"confidential\", purpose \"export controlled\", for no part the file names", "1 signature, not checked"] {
+        assert_eq!(stderr.matches(&format!("part.step: note: the file states {rule}\n")).count(), 1, "{stderr}");
+    }
+}

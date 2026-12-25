@@ -2,6 +2,7 @@ use crate::services::tess::EvaluateMesh as _;
 use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::import::{MarkedItem, MarkedKind, SecurityClass};
 
 use super::*;
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, measure, revolve, sphere, step_export, torus};
@@ -16,6 +17,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             tree: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
+            handling: Handling::default(),
             schema: String::new(),
             system: String::new(),
             preprocessor: String::new(),
@@ -2549,6 +2551,7 @@ fn assert_same_import(serial: &StepImport, parallel: &StepImport) {
     assert_eq!(serial.report.current(), parallel.report.current());
     assert_eq!(serial.tree, parallel.tree);
     assert_eq!(serial.warnings, parallel.warnings);
+    assert_eq!(serial.handling, parallel.handling);
     assert_eq!((&serial.schema, &serial.system), (&parallel.schema, &parallel.system));
     assert_eq!(serial.bodies.len(), parallel.bodies.len());
     assert_eq!(
@@ -14728,4 +14731,128 @@ fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
     let head = HEAD.replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", "HAND_MADE");
     let error = step_import(&format!("{head}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
     assert!(error.contains("no bodies (the file's schema HAND_MADE"), "{error}");
+}
+
+/// `text` with `entities` at the end of its DATA section.
+fn with_entities(text: &str, entities: &str) -> String {
+    text.replace(TAIL, &format!("{entities}{TAIL}"))
+}
+
+/// A security class `#id` with the texts given, on `items`.
+fn security_class(id: u64, level: &str, name: &str, purpose: &str, items: &str) -> String {
+    format!(
+        "#{}=SECURITY_CLASSIFICATION_LEVEL('{level}');\n#{id}=SECURITY_CLASSIFICATION('{name}','{purpose}',#{});\n\
+         #{}=APPLIED_SECURITY_CLASSIFICATION_ASSIGNMENT(#{id},({items}));\n",
+        id + 1,
+        id + 1,
+        id + 2
+    )
+}
+
+fn marked(kind: MarkedKind, name: &str, revision: &str, placements: usize) -> MarkedItem {
+    MarkedItem { kind, name: name.into(), revision: revision.into(), placements }
+}
+
+/// #40825: a class on a part placed ten times is one entry with the part once, its version and its
+/// ten placements, though the file gives it to the version and to the definition. A read of one
+/// body and an import kept and read back say the same.
+#[test]
+fn a_security_class_names_its_part_once_with_every_placement() {
+    let class = security_class(9001, "confidential", "", "export controlled", "#53,#50");
+    let text = with_entities(&many_placement_assembly(0, 10), &class).replace("#53=PRODUCT_DEFINITION_FORMATION('',", "#53=PRODUCT_DEFINITION_FORMATION('C',");
+    let imp = step_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 10);
+    let expected = Handling {
+        security: vec![SecurityClass {
+            level: "confidential".into(),
+            name: String::new(),
+            purpose: "export controlled".into(),
+            items: vec![marked(MarkedKind::Part, "Block", "C", 10)],
+            more_items: 0,
+        }],
+        ..Handling::default()
+    };
+    assert_eq!(imp.handling, expected);
+    assert_eq!(step_import_selection_shared(&text, Some(0)).unwrap().handling, expected);
+    assert_eq!(super::store::decode(&super::store::encode(&imp).unwrap()).unwrap().handling, expected);
+    assert_eq!(step_import(&many_placement_assembly(0, 1)).unwrap().handling, Handling::default(), "a file that states nothing");
+}
+
+/// Two of a block's three placements in a sub-assembly that is placed twice: four placements have
+/// the mark, not the block. The sub-assembly, a document and any other record are named too.
+#[test]
+fn marks_on_placements_assemblies_documents_and_other_records() {
+    let usages = "#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#90,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#90,#70,$);\n\
+                  #192=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#70,#50,$);\n#193=NEXT_ASSEMBLY_USAGE_OCCURRENCE('4','','',#70,#50,$);\n\
+                  #194=NEXT_ASSEMBLY_USAGE_OCCURRENCE('5','','',#70,#50,$);\n\
+                  #901=DOCUMENT('D-7','Drawing','',#902);\n#902=DOCUMENT_TYPE('drawing');\n#903=CONTRACT('K1','',$);\n";
+    let class = security_class(910, "secret", "Rule 7", "", "#192,#193,#70,#91,#91,#901,#903,#12345");
+    let imp = unreached_file(&format!("{usages}{class}"));
+    let [found] = &imp.handling.security[..] else { panic!("{:?}", imp.handling) };
+    assert_eq!(
+        found.items,
+        [
+            marked(MarkedKind::Placement, "A", "", 4),
+            marked(MarkedKind::Part, "B", "", 2),
+            marked(MarkedKind::Part, "Top", "", 1),
+            marked(MarkedKind::Document, "Drawing", "", 0),
+            marked(MarkedKind::Record, "CONTRACT #903", "", 0),
+        ]
+    );
+    let loose = unreached_file(&format!("{usages}{}", security_class(910, "secret", "Rule 7", "", "#50")));
+    assert_eq!(loose.handling.security[0].items, [marked(MarkedKind::Part, "A", "", 6)]);
+}
+
+/// The class with an empty name and purpose that many older files have (this NIST part says
+/// `confidential` so) follows the classes that say something. The sections passed over are counted.
+#[test]
+fn bare_classes_come_last_and_passed_over_sections_are_counted() {
+    let nist = step_import(include_str!("../../tests/fixtures/nist_ctc_01_asme1_rd.stp")).unwrap().handling;
+    let [bare] = &nist.security[..] else { panic!("{nist:?}") };
+    assert_eq!((bare.level.as_str(), bare.is_bare()), ("confidential", true));
+    assert_eq!(bare.items, [marked(MarkedKind::Part, "nist_ctc_01_asme1_rd", "", 1)]);
+
+    let classes = security_class(910, "unclassified", " ", "", "#53") + &security_class(920, "secret", "", "drawings only", "#53");
+    let text = with_entities(&two_instance_assembly(), &classes)
+        .replace("ENDSEC;\nDATA;", "ENDSEC;\nANCHOR;\n<part>=#50;\nENDSEC;\nREFERENCE;\n#99=<other.stp#a>;\nENDSEC;\nDATA;");
+    let signed = step_import(&format!("{text}SIGNATURE;\nAAAA\nENDSEC;\n")).unwrap();
+    assert_eq!(signed.handling.security.iter().map(|c| c.level.as_str()).collect::<Vec<_>>(), ["secret", "unclassified"]);
+    assert_eq!((signed.handling.signatures, signed.handling.anchors, signed.handling.references), (1, 1, 1));
+    let unsigned = step_import(&text).unwrap();
+    assert_eq!((unsigned.handling.signatures, unsigned.bodies.len(), &unsigned.warnings), (0, signed.bodies.len(), &signed.warnings));
+}
+
+/// Loops, missing entities and too much of everything: the counts stop, and what is left out is
+/// said.
+#[test]
+fn hostile_marks_are_bounded() {
+    let looping = "#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n\
+                   #192=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#90,#50,$);\n#193=NEXT_ASSEMBLY_USAGE_OCCURRENCE('4','','',#999,#90,$);\n\
+                   #195=PRODUCT_DEFINITION('','',#195,$);\n#196=PRODUCT_DEFINITION_FORMATION('','',#197);\n#197=PRODUCT();\n";
+    let imp = unreached_file(&format!("{looping}{}", security_class(910, "secret", "x", "", "#50,#70,#195,#196,#197,#190")));
+    assert_eq!(
+        imp.handling.security[0].items,
+        [
+            marked(MarkedKind::Part, "A", "", 0),
+            marked(MarkedKind::Part, "B", "", 0),
+            marked(MarkedKind::Record, "PRODUCT_DEFINITION #195", "", 0),
+            marked(MarkedKind::Part, "PRODUCT #197", "", 0),
+            marked(MarkedKind::Part, "PRODUCT #197", "", 0),
+            marked(MarkedKind::Placement, "B", "", 0),
+        ]
+    );
+
+    let mut many = String::new();
+    for k in 0..130 {
+        many += &security_class(20_000 + k * 10, "secret", &format!("Rule {k}"), "", "#50");
+    }
+    let contracts: Vec<String> = (0..130).map(|k| format!("#{}", 30_000 + k)).collect();
+    many += &contracts.iter().map(|id| format!("{id}=CONTRACT('','',$);\n")).collect::<String>();
+    many += &security_class(19_000, "secret", &"x".repeat(70_000), "", &contracts.join(","));
+    let imp = unreached_file(&many);
+    assert_eq!(imp.handling.security.len(), 100);
+    assert!(imp.warnings.iter().any(|w| w == "the file states 31 more security classes than the 100 listed"), "{:?}", imp.warnings);
+    let first = &imp.handling.security[0];
+    assert_eq!((first.items.len(), first.more_items), (100, 30));
+    assert_eq!((first.name.chars().count(), first.name.ends_with("x…")), ((1 << 16) + 1, true));
 }
