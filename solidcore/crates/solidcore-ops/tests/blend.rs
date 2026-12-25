@@ -20413,6 +20413,87 @@ fn open_frustum_end_refusal_names_the_interior_peak_that_fits() {
     );
 }
 
+/// A round whose radius law has a corner runs over a hole beside its edge, trimmed at the
+/// hole's rim (#29652): 1.5 at the ends and 3 between them, on the edge x = -30, z = 25 of a
+/// 60 x 40 x 25 block with an upright hole of radius 2 and depth 10 whose nearest side is 2
+/// from the edge. The law's corner is over the hole, or beside it; its dip (3 at the ends and
+/// 1.5 between them) is beside the hole.
+///
+/// The block with its hole holds 60 * 40 * 25 - 40 pi. The round removes its balls' union
+/// outside the hole: over each point (x, y) of the top it takes the least depth
+/// r - sqrt(r^2 - (x - r)^2 - (y - s)^2) of the law's balls (centred r in from both faces at
+/// s along the edge, r the law's radius there), integrated over the strip x < r(y) and, for
+/// what the hole had taken already, over its part inside the hole's circle:
+///
+/// | law | corner at y | hole at y | removed from a whole block | of that, in the hole |
+/// |---|---|---|---|---|
+/// | 1.5, 3, 1.5 | 0 | 0 | 44.982999 | 0.085826 |
+/// | 1.5, 3, 1.5 | 0 | 6 | 44.982999 | 0.014817 |
+/// | 1.5, 3, 1.5 | -10 | 0 | 44.955542 | 0.010723 |
+/// | 1.5, 3, 1.5 | -8 | 0 | 44.967277 | 0.016592 |
+/// | 3, 1.5, 3 | 0 | 12 | 44.983023 | 0.005253 |
+/// | 3, 1.5, 3 | -8 | 12 | 44.967487 | 0.016592 |
+///
+/// (Gauss-Legendre sums of two orders that agree to 1e-6; the same integral gives 39.542073
+/// for the 4, 2, 4 case above.) Rolled with one radius the same sums give 77.256661 and
+/// 0.098601 at 3, and 19.314165 and nothing at 1.5, whose rail stays 0.5 clear of the hole.
+///
+/// Each is one sound body: the block's 6 faces, the hole's wall and floor, and the round's
+/// face, two with a corner in its law, and the corner ball's zone between them at a dip.
+#[test]
+fn a_variable_round_with_a_corner_in_its_law_runs_over_a_hole() {
+    all_fixes();
+    let drilled = |y: f64| {
+        let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let hole = make_cylinder([-26.0, y, 15.0], 2.0, 10.0).unwrap();
+        let cut = solidcore_ops::boolean::boolean(
+            block,
+            hole,
+            solidcore_ops::boolean::BooleanOp::Subtract,
+        );
+        cut.unwrap().unwrap()
+    };
+    let whole = 60_000.0 - 40.0 * PI;
+    let sound = |b: &Body, what: &str, removed: f64, in_hole: f64, faces: usize| {
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}:\n{}", report.text);
+        let (got, want) = (whole - volume(b), removed - in_hole);
+        assert!(
+            (got - want).abs() <= 1e-4 * want,
+            "{what}: removed {got}, want {want}"
+        );
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    };
+
+    // the law's ends, its value at the corner, the corner's place along the edge, the hole's y,
+    // removed from a whole block, of that in the hole, faces
+    let cases = [
+        (1.5, 3.0, 0.5, 0.0, 44.982_999, 0.085_826, 10),
+        (1.5, 3.0, 0.5, 6.0, 44.982_999, 0.014_817, 10),
+        (1.5, 3.0, 0.25, 0.0, 44.955_542, 0.010_723, 10),
+        (1.5, 3.0, 0.3, 0.0, 44.967_277, 0.016_592, 10),
+        (3.0, 1.5, 0.5, 12.0, 44.983_023, 0.005_253, 11),
+        (3.0, 1.5, 0.3, 12.0, 44.967_487, 0.016_592, 11),
+    ];
+    for (ends, middle, at, y, removed, in_hole, faces) in cases {
+        let what = format!("{ends}, {middle} at {at}, {ends} beside a hole at y = {y}");
+        let b = drilled(y);
+        let e = edge_at(&b, [-30.0, 0.0, 25.0]);
+        let start = vertex_at(&b, [-30.0, -20.0, 25.0]);
+        let knots = [0.0, 0.0, at, 1.0, 1.0];
+        fillet_variable(&b, e, start, 1, &knots, &[ends, middle, ends])
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        sound(&b, &what, removed, in_hole, faces);
+    }
+
+    for (radius, removed, in_hole) in [(3.0, 77.256_661, 0.098_601), (1.5, 19.314_165, 0.0)] {
+        let b = drilled(0.0);
+        let e = edge_at(&b, [-30.0, 0.0, 25.0]);
+        blend(&b, Blend::Round, &[e], &[radius], &[], Corners::Filled).unwrap();
+        sound(&b, &format!("one radius {radius}"), removed, in_hole, 9);
+    }
+}
+
 /// A law corner where the law's slope jumps only a little is a corner of the union of its
 /// balls like any other (#22141): 2 -> 2 -> 1 and 2 -> 1.2 -> 1 at 0, 0.5 and 1 along the 60
 /// cube's top edge y = 0, z = 60 from x = 0. The first peaks (the slope falls from 0 to -1/30
