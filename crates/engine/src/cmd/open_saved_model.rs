@@ -2135,6 +2135,9 @@ impl Session {
         };
         // Any change to the design meanwhile (a feature, a parameter, the timeline marker, a link)
         // can change what it builds, and the design the bodies were kept in is the one rebuilt.
+        if let (Some(saved), Some(kept)) = (&recheck.saved, &kept) {
+            self.note_left_out(saved, &recheck.doc, &kept.before);
+        }
         if !Arc::ptr_eq(&recheck.doc, &self.doc) && edited(&recheck.doc, &self.doc) {
             if let Some(realigned) = &realigned {
                 self.take_piece_names(realigned);

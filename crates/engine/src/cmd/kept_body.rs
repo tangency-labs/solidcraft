@@ -104,9 +104,27 @@ pub(crate) struct Watch {
     /// What saves worked out behind each kept body, by base feature. Shared with the session's
     /// copies, which saves run on.
     noted: Arc<Mutex<BTreeMap<u64, Noted>>>,
+    /// The copies left out when the design opened, for the undo and redo steps that still hold them.
+    left_out: Option<Arc<LeftOut>>,
     /// The saved faces matched by place for a save.
     #[cfg(test)]
     pub(super) matched: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// The copies of bodies that were there twice, left out as the design opened in the window
+/// ([`settle_built_again`]). A step taken while it was still rebuilding holds them.
+struct LeftOut {
+    saved: Arc<solidcraft_doc::SavedModel>,
+    /// The design as it opened, with the copies.
+    opened: Arc<Document>,
+    /// The base features that kept them.
+    bases: BTreeSet<u64>,
+}
+
+impl std::fmt::Debug for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeftOut").field("bases", &self.bases).finish_non_exhaustive()
+    }
 }
 
 /// A body and the names of its faces.
@@ -593,6 +611,29 @@ pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedM
         s.forget_dirty_answer();
     }
     said
+}
+
+impl Session {
+    /// Note the copies the design `opened` has and `settled`, the same without them, has not:
+    /// Undo and Redo leave them out of the steps they come to ([`Session::leave_out_of_step`]).
+    pub(super) fn note_left_out(&mut self, saved: &Arc<solidcraft_doc::SavedModel>, opened: &Arc<Document>, settled: &Document) {
+        let bases: BTreeSet<u64> = kept_as_saved(opened).iter().map(|k| k.base).filter(|base| settled.feature(*base).is_none()).collect();
+        if !bases.is_empty() {
+            self.kept_watch.left_out = Some(Arc::new(LeftOut { saved: saved.clone(), opened: opened.clone(), bases }));
+        }
+    }
+
+    /// Leave the copies left out as the design opened out of the step Undo or Redo came to, one
+    /// taken while the design was still rebuilding (#40493). Only those copies: a second body the
+    /// user kept on purpose stays.
+    pub(super) fn leave_out_of_step(&mut self) {
+        let Some(left) = self.kept_watch.left_out.clone() else { return };
+        if self.active_sketch.is_some() || !self.doc.features.iter().any(|f| left.bases.contains(&f.id)) {
+            return;
+        }
+        self.refresh();
+        settle_built_again(self, &left.saved, &left.opened);
+    }
 }
 
 /// [`settle_built_again`] for a design linked into another one, just opened from its file's `bytes`:

@@ -1325,6 +1325,94 @@ fn undo_of_a_kept_body_leaves_a_hole_made_before_the_rebuild_ended() {
     crate::wait_for_kept_designs();
 }
 
+/// #40493: changes made in the window before the rebuild ended, undone and done again one at a time:
+/// Block is there once at every step. `undone` of them are undone before the rebuild ends, so
+/// steps to redo hold the design as it was then too: with all three, the design is as it opened.
+#[test]
+fn every_step_taken_before_the_rebuild_ended_has_one_body_of_the_two() {
+    for undone in 0..=3 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let boxes = ["One", "Two", "Three"];
+        for (i, name) in boxes.iter().enumerate() {
+            let corner = [100 * (i + 1), 0, 0];
+            s.execute("solid.box", &json!({"body_name": name, "corner": corner, "length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+        }
+        for _ in 0..undone {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        s.settle_recheck(true);
+        let at = |s: &Session, n: usize, when: &str| {
+            let mut now = volumes(s);
+            now.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut want: Vec<&str> = std::iter::once("Block").chain(boxes[..n].iter().copied()).collect();
+            want.sort_unstable();
+            assert_eq!(now.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), want, "{undone} undone, {when}");
+            assert!((volume(s, "Block") - 6000.0).abs() < 1e-6, "{undone} undone, {when}: {now:?}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{undone} undone, {when}");
+        };
+        at(&s, 3 - undone, "rebuilt");
+        for n in (0..3 - undone).rev() {
+            s.execute("edit.undo", &json!({})).unwrap();
+            at(&s, n, "undo");
+        }
+        assert!(s.execute("edit.undo", &json!({})).is_err(), "nothing left to undo");
+        for n in 1..=3 {
+            s.execute("edit.redo", &json!({})).unwrap();
+            at(&s, n, "redo");
+        }
+        for n in (0..3).rev() {
+            s.execute("edit.undo", &json!({})).unwrap();
+            at(&s, n, "undo again");
+        }
+        crate::wait_for_kept_designs();
+    }
+}
+
+/// #40493: Undo and Redo pressed several times while the design is still rebuilding, and the file
+/// saved at that moment, or once rebuilt on a step between two changes: the window has Block once
+/// at every step, and so has each file when it is opened again.
+#[test]
+fn undo_redo_and_a_save_while_rebuilding_leave_one_body_of_the_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+    let names = |s: &Session| {
+        let mut names: Vec<String> = volumes(s).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        names
+    };
+    let mut s = windowed();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    for (name, x) in [("One", 100), ("Two", 200)] {
+        s.execute("solid.box", &json!({"body_name": name, "corner": [x, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    }
+    for step in ["edit.undo", "edit.undo", "edit.redo", "edit.redo", "edit.undo", "edit.redo", "edit.undo"] {
+        s.execute(step, &json!({})).unwrap();
+    }
+    assert!(s.rechecking(), "still rebuilding");
+    let early = dir.path().join("early.sc");
+    s.execute("file.save", &json!({"path": early})).unwrap();
+    s.settle_recheck(true);
+    assert_eq!(names(&s), ["Block", "One"]);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(names(&s), ["Block", "One", "Two"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(names(&s), ["Block", "One"]);
+    let between = dir.path().join("between.sc");
+    s.execute("file.save", &json!({"path": between})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(names(&s), ["Block"]);
+    for file in [&early, &between] {
+        for (opened, said) in opened_both_ways(file) {
+            assert_eq!(names(&opened), ["Block", "One"], "{}: {said}", file.display());
+            assert!((volume(&opened, "Block") - 6000.0).abs() < 1e-6, "{}: {said}", file.display());
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// The command line's `--in` goes on with one body too, with nothing to undo.
 #[test]
 fn a_design_read_for_the_command_line_has_the_body_once() {

@@ -457,6 +457,7 @@ fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
     let prev = s.undo.get(at).cloned().ok_or_else(|| nothing(s, "undo"))?;
     let steps = prev.steps;
     let now = go_to(s, prev, "edit.undo")?;
+    s.leave_out_of_step();
     s.undo.remove(at);
     let label = now.label.clone();
     s.redo.push(now);
@@ -469,6 +470,7 @@ fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     let next = s.redo.get(at).cloned().ok_or_else(|| nothing(s, "redo"))?;
     let steps = next.steps;
     let now = go_to(s, next, "edit.redo")?;
+    s.leave_out_of_step();
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
