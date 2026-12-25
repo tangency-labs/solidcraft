@@ -510,12 +510,14 @@ pub struct OpenPiece {
 #[derive(Clone, Debug, Serialize)]
 pub struct BetweenReport {
     pub seams: Vec<SeamBetween>,
-    /// What the seams leave over of their edges, and the edges asked for that meet nothing.
+    /// What the seams leave over of their edges, and the edges asked for that meet nothing within
+    /// the search distance, whole.
     pub open: Vec<OpenPiece>,
-    /// Open edges of the two bodies that meet nothing of the other body and were not asked for:
-    /// their outline.
+    /// Open edges of the two bodies that run along no edge of the other body within the search
+    /// distance and were not asked for: their outline, and edges farther off, not told apart.
     pub skipped: usize,
     /// Pairs of edges that meet at both ends but part by more than the search distance between
-    /// them, or no station of which could be measured. Their edges are in `open`.
+    /// them, or no station of which could be measured. Their edges are in `open`. A pair farther
+    /// apart than the search distance at its ends too is not one.
     pub unmeasured: usize,
 }

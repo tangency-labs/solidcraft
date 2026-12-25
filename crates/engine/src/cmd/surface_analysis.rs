@@ -2986,6 +2986,27 @@ mod tests {
             "{v}"
         );
         assert!(near(v["summary"]["open_length_mm"].as_f64().unwrap(), 16.0, 1e-9), "{v}");
+        // Of the whole bodies nothing was asked for by name: all eight edges are outline, none is
+        // listed as open and no pair is left unmeasured. Without a seam nothing passes.
+        let v = s.execute("inspect.continuity", &json!({"between": ["Side", "Top"], "search_mm": 0.1})).unwrap();
+        assert_eq!((v["seams"].clone(), v["open"].clone()), (json!([]), json!([])), "{v}");
+        let count = |key: &str| v["summary"][key].as_u64();
+        assert_eq!(["edges", "open", "skipped", "unmeasured"].map(count), [0, 0, 8, 0].map(Some), "{v}");
+        assert_eq!(v["summary"]["worst"], json!("open"), "{v}");
+    }
+
+    /// What is left of the longer edge is open however far off the other runs: 0.3 mm of an 8 mm
+    /// edge beside one 7.7 mm long and 0.4 mm away.
+    #[test]
+    fn continuity_between_lists_a_remainder_shorter_than_the_gap() {
+        let mut s = side_and_top(line([20.0, 0.4], [32.0, 0.4]), 7.7);
+        let v = s.execute("inspect.continuity", &json!({"between": ["Side", "Top"]})).unwrap();
+        let [seam] = v["seams"].as_array().unwrap().as_slice() else { panic!("one seam: {v}") };
+        assert!(near(measures(seam)[0], 0.4, 1e-9) && near(seam["length_mm"].as_f64().unwrap(), 7.7, 1e-9), "{seam}");
+        let [piece] = v["open"].as_array().unwrap().as_slice() else { panic!("one open piece: {v}") };
+        assert_eq!(piece["body"], json!("Side"));
+        assert!(near(piece["length_mm"].as_f64().unwrap(), 0.3, 1e-9), "{piece}");
+        assert_eq!(v["summary"]["worst"], json!("open"), "{v}");
     }
 
     /// `add` replaces what an earlier measurement of the same two bodies found and keeps the rest;
@@ -3009,6 +3030,23 @@ mod tests {
         assert!(s.continuity_details().iter().all(|row| row.current));
         s.execute("inspect.continuity", &json!({"body": "Block", "edges": [{"index": 0}]})).unwrap();
         assert_eq!((s.continuity.len(), s.continuity_open.len()), (1, 0), "without `add` the shading starts over");
+    }
+
+    /// Top moved before Side in the timeline turns the design's order of the two round: measured
+    /// again they are still the same two bodies, not added twice.
+    #[test]
+    fn continuity_between_two_bodies_is_one_measurement_whatever_their_order() {
+        let mut s = side_and_top(line([20.0, 0.0], [32.0, 0.0]), 5.0);
+        let measure =
+            |s: &mut Session| s.execute("inspect.continuity", &json!({"between": ["Side", "Top"], "add": true})).unwrap()["between"].clone();
+        assert_eq!(measure(&mut s), json!(["Side", "Top"]));
+        let top = s.doc.features.last().unwrap().name.clone();
+        for (position, feature) in ["Top path", top.as_str()].into_iter().enumerate() {
+            s.execute("timeline.reorder", &json!({"feature": feature, "position": position})).unwrap();
+        }
+        assert_eq!(s.continuity.len(), 1, "a move in the timeline leaves what is shown");
+        assert_eq!(measure(&mut s), json!(["Top", "Side"]));
+        assert_eq!((s.continuity.len(), s.continuity_open.len()), (1, 1));
     }
 
     /// Bodies of components are measured where they stand.

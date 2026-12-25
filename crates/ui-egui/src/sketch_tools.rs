@@ -404,8 +404,9 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
         return false;
     }
     if id == "inspect.continuity" {
-        // Every edge of the shown bodies at once; the tool stays for clicking single edges. With
-        // seams shaded, the button turns the analysis off.
+        // Two bodies selected are measured alone; else every edge of the shown bodies at once. The
+        // tool stays for clicking single edges. With seams shaded, the button turns the analysis
+        // off.
         MARKS.with(|m| m.borrow_mut().clear());
         let picked = between_selected(app);
         BETWEEN.with(|b| *b.borrow_mut() = Between::EMPTY);
@@ -415,13 +416,14 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
             }
             return false;
         }
-        let Ok(v) = app.run(id, json!({})) else { return false };
         if let Some(sides) = picked {
-            // Two surface bodies, or a free edge of each, were selected: the seam between them.
+            // Two surface bodies, or a free edge of each, were selected: the seam between them,
+            // whatever else is shown (a mesh body has no seams to measure and is refused).
             BETWEEN.with(|b| b.borrow_mut().sides = sides.map(Some));
             measure_between(app);
             return true;
         }
+        let Ok(v) = app.run(id, json!({})) else { return false };
         let summary = &v["summary"];
         // Each class in the legend's words, best first.
         let gaps = summary["gap"].as_u64().filter(|n| *n > 0).map(|n| format!("{n} {}", solidcraft_ui_text::tr_by_id(order_class(None))));
@@ -644,12 +646,49 @@ pub(crate) struct Between {
     pub active: Option<usize>,
     /// How far apart two edges may lie and still be one seam, mm.
     pub search_mm: f64,
+    /// What the details set for these two bodies, as [`Between::SETTINGS`] names it; none: the
+    /// command's own value.
+    pub settings: [Option<f64>; 4],
 }
 
 impl Between {
-    const EMPTY: Between = Between { sides: [None, None], active: None, search_mm: solidcraft_engine::kernel::DEFAULT_SEARCH_MM };
+    const EMPTY: Between =
+        Between { sides: [None, None], active: None, search_mm: solidcraft_engine::kernel::DEFAULT_SEARCH_MM, settings: [None; 4] };
     /// The search distances the field takes, mm.
     const SEARCH: std::ops::RangeInclusive<f64> = 1e-6..=1e6;
+    /// The parameters of a measurement the details edit and the fields do not show.
+    const SETTINGS: [&str; 4] = ["samples", "gap_tolerance_mm", "angle_tolerance_deg", "curvature_tolerance_per_mm"];
+
+    /// Whether both fields are filled, with these two bodies in either order.
+    fn holds(&self, one: &str, other: &str) -> bool {
+        let [Some(first), Some(second)] = &self.sides else { return false };
+        (first.body == one && second.body == other) || (first.body == other && second.body == one)
+    }
+}
+
+impl Default for Between {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// What a tool keeps beside the app's own state that belongs to the design it runs in: Continuity
+/// Analysis's fields, whose bodies are named by that design, and the analysis markers.
+#[derive(Default)]
+pub(crate) struct ToolWork {
+    between: Between,
+    marks: Vec<(Vec3, String)>,
+}
+
+/// Take the running tool's [`ToolWork`], to keep with its design; the next one starts empty.
+pub(crate) fn take_work() -> ToolWork {
+    ToolWork { between: BETWEEN.with(|b| b.replace(Between::EMPTY)), marks: MARKS.with(|m| m.take()) }
+}
+
+/// Give a design's tool back what [`take_work`] kept of it.
+pub(crate) fn put_work(work: ToolWork) {
+    BETWEEN.with(|b| *b.borrow_mut() = work.between);
+    MARKS.with(|m| *m.borrow_mut() = work.marks);
 }
 
 /// What the Continuity tool's two fields hold now.
@@ -682,6 +721,7 @@ fn fill_between(app: &mut SolveApp, field: usize, side: BetweenSide) {
     }
     let both = BETWEEN.with(|b| {
         let mut b = b.borrow_mut();
+        let before = b.sides.clone();
         // One body cannot be both: it moves to the field picked for it.
         for kept in &mut b.sides {
             if kept.as_ref().is_some_and(|kept| kept.body == side.body) {
@@ -690,6 +730,10 @@ fn fill_between(app: &mut SolveApp, field: usize, side: BetweenSide) {
         }
         if let Some(slot) = b.sides.get_mut(field) {
             *slot = Some(side);
+        }
+        // What the details set for two bodies is not another pair's.
+        if !matches!(&before, [Some(one), Some(other)] if b.holds(&one.body, &other.body)) {
+            b.settings = Between::EMPTY.settings;
         }
         b.active = b.sides.iter().position(Option::is_none);
         b.active.is_none()
@@ -701,12 +745,34 @@ fn fill_between(app: &mut SolveApp, field: usize, side: BetweenSide) {
     }
 }
 
-/// Measure between the two bodies the fields hold, beside the seams shown, and pin each seam's
-/// numbers where it is worst and each open piece's length at its middle.
+/// Measure between the two bodies the fields hold, beside the seams shown, as the details last had
+/// them measured, and pin the numbers ([`pin_between`]).
 fn measure_between(app: &mut SolveApp) {
-    let Between { sides: [Some(a), Some(b)], search_mm, .. } = between() else { return };
-    let params = json!({"between": [a.param(), b.param()], "search_mm": search_mm, "add": true});
+    let Between { sides: [Some(a), Some(b)], search_mm, settings, .. } = between() else { return };
+    let mut params = json!({"between": [a.param(), b.param()], "search_mm": search_mm, "add": true});
+    for (key, value) in Between::SETTINGS.into_iter().zip(settings) {
+        if let Some(value) = value {
+            params[key] = json!(value);
+        }
+    }
     let Ok(v) = app.run("inspect.continuity", params) else { return };
+    pin_between(app, &v);
+    let count = |key: &str| v["summary"][key].as_u64().unwrap_or(0).to_string();
+    let open_length = crate::prefs::show_mm(app, v["summary"]["open_length_mm"].as_f64().unwrap_or(0.0), 1);
+    app.set_localized_status(msg!("ui.continuity_between_result", seams = &count("edges"), open = &count("open"), length = &open_length).tr(), false);
+}
+
+/// The two bodies an `inspect.continuity` reply `v` measured between; none: it measured inside
+/// bodies.
+fn between_names(v: &Value) -> Option<[&str; 2]> {
+    let [one, other] = v["between"].as_array()?.as_slice() else { return None };
+    Some([one.as_str()?, other.as_str()?])
+}
+
+/// Pin what the reply `v` measured between two bodies, in place of the numbers pinned before: each
+/// seam's where it is worst, each open piece's length at its middle.
+fn pin_between(app: &SolveApp, v: &Value) {
+    let Some(names) = between_names(v) else { return };
     let mut marks = Vec::new();
     for seam in v["seams"].as_array().into_iter().flatten() {
         let worst = match seam["order"].as_str().and_then(Continuity::parse) {
@@ -719,15 +785,12 @@ fn measure_between(app: &mut SolveApp) {
         }
     }
     for piece in &app.session.continuity_open {
-        let of_these = piece.details.search.bodies.iter().all(|side| side.body == a.body || side.body == b.body);
+        let of_these = piece.details.search.bodies.iter().all(|side| names.contains(&side.body.as_str()));
         if of_these && let Some(at) = piece.points.get(piece.points.len() / 2) {
             marks.push((*at, open_label(app, piece.details.length_mm)));
         }
     }
-    let count = |key: &str| v["summary"][key].as_u64().unwrap_or(0).to_string();
-    let open_length = crate::prefs::show_mm(app, v["summary"]["open_length_mm"].as_f64().unwrap_or(0.0), 1);
     MARKS.with(|m| *m.borrow_mut() = marks);
-    app.set_localized_status(msg!("ui.continuity_between_result", seams = &count("edges"), open = &count("open"), length = &open_length).tr(), false);
 }
 
 /// An open piece's words: it has no partner, and how long it is.
@@ -735,15 +798,23 @@ pub(crate) fn open_label(app: &SolveApp, length_mm: f64) -> String {
     msg!("ui.continuity_open_length", length = &crate::prefs::show_mm(app, length_mm, 1)).tr()
 }
 
-/// The details of a measurement between two bodies changed its search distance: the fields, when
-/// they hold those bodies, go with it.
-pub(crate) fn between_searched(search: &solidcraft_engine::status_details::ContinuitySearch) {
-    BETWEEN.with(|b| {
+/// The details had `inspect.continuity` measure again with `params`, answered by `reply`. Between
+/// the two bodies the fields hold, the fields take over how it was measured, whether anything was
+/// found or not, and the numbers pinned are the new ones.
+pub(crate) fn between_edited(app: &SolveApp, params: &Value, reply: &Value) {
+    let Some([one, other]) = between_names(reply) else { return };
+    let held = BETWEEN.with(|b| {
         let mut b = b.borrow_mut();
-        if b.sides.iter().all(|side| side.as_ref().is_some_and(|side| search.bodies.iter().any(|body| body.body == side.body))) {
-            b.search_mm = search.search_mm;
+        let held = b.holds(one, other);
+        if held {
+            b.search_mm = params["search_mm"].as_f64().unwrap_or(b.search_mm);
+            b.settings = Between::SETTINGS.map(|key| params[key].as_f64());
         }
+        held
     });
+    if held {
+        pin_between(app, reply);
+    }
 }
 
 /// The Continuity tool's fields while it runs, where a tool's floating editor opens (clear of the

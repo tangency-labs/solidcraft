@@ -9,7 +9,7 @@
     "ui.continuity_open": "Open",
     "ui.continuity_open_length": "Open {length}",
     "ui.continuity_search": "Search distance",
-    "ui.continuity_search_tip": "How far apart two free edges may lie and still be measured as one seam. What lies farther apart is listed as open.",
+    "ui.continuity_search_tip": "How far apart two free edges may lie and still be measured as one seam. An edge picked on its own with no other this near is listed as open; of a whole body it counts as outline.",
     "ui.details_continuity_between_caption": "Edit the measurement between the two bodies. Other seams keep their own settings.",
     "ui.details_seam_between": "{first} to {second}"
   },
@@ -23,7 +23,7 @@
     "ui.continuity_open": "مفتوح",
     "ui.continuity_open_length": "مفتوح {length}",
     "ui.continuity_search": "مسافة البحث",
-    "ui.continuity_search_tip": "أقصى تباعد بين حافتين حرتين لتُقاسا كوصلة واحدة. ما يزيد على ذلك يُدرج على أنه مفتوح.",
+    "ui.continuity_search_tip": "أقصى تباعد بين حافتين حرتين لتُقاسا كوصلة واحدة. الحافة المختارة بمفردها التي لا تقابلها حافة ضمن هذه المسافة تُدرج على أنها مفتوحة؛ وعند قياس جسم كامل تُعد من المحيط الخارجي.",
     "ui.details_continuity_between_caption": "حرّر القياس بين الجسمين. تحتفظ الوصلات الأخرى بإعداداتها الخاصة.",
     "ui.details_seam_between": "{first} إلى {second}"
   },
@@ -37,7 +37,7 @@
     "ui.continuity_open": "Offen",
     "ui.continuity_open_length": "Offen {length}",
     "ui.continuity_search": "Suchabstand",
-    "ui.continuity_search_tip": "Wie weit zwei freie Kanten auseinander liegen dürfen, um noch als eine Naht gemessen zu werden. Was weiter auseinander liegt, wird als offen aufgeführt.",
+    "ui.continuity_search_tip": "Wie weit zwei freie Kanten auseinander liegen dürfen, um noch als eine Naht gemessen zu werden. Eine einzeln gewählte Kante ohne Gegenkante in diesem Abstand wird als offen aufgeführt; bei einem ganzen Körper zählt sie als Umriss.",
     "ui.details_continuity_between_caption": "Messung zwischen den beiden Körpern bearbeiten. Andere Nähte behalten ihre eigenen Einstellungen.",
     "ui.details_seam_between": "{first} zu {second}"
   },
@@ -51,7 +51,7 @@
     "ui.continuity_open": "פתוח",
     "ui.continuity_open_length": "פתוח {length}",
     "ui.continuity_search": "מרחק חיפוש",
-    "ui.continuity_search_tip": "המרחק המרבי בין שני מקצועות חופשיים שעדיין נמדדים כתפר אחד. מה שרחוק יותר מופיע כפתוח.",
+    "ui.continuity_search_tip": "המרחק המרבי בין שני מקצועות חופשיים שעדיין נמדדים כתפר אחד. מקצוע שנבחר בנפרד ואין מקצוע אחר במרחק הזה ממנו מופיע כפתוח; במדידת גוף שלם הוא נחשב לקו המתאר.",
     "ui.details_continuity_between_caption": "עריכת המדידה בין שני הגופים. שאר התפרים שומרים על ההגדרות שלהם.",
     "ui.details_seam_between": "{first} אל {second}"
   },
@@ -65,7 +65,7 @@
     "ui.continuity_open": "開いている",
     "ui.continuity_open_length": "開 {length}",
     "ui.continuity_search": "検索距離",
-    "ui.continuity_search_tip": "2 本の自由エッジを 1 つの継ぎ目として測定できる最大の間隔です。これより離れた部分は、開いた部分として一覧に表示されます。",
+    "ui.continuity_search_tip": "2 本の自由エッジを 1 つの継ぎ目として測定できる最大の間隔です。個別に選択したエッジは、この距離内に相手のエッジがなければ、開いた部分として一覧に表示されます。ボディ全体を測定するときは外形として扱われます。",
     "ui.details_continuity_between_caption": "2 つのボディ間の測定を編集します。他の継ぎ目の設定は変更されません。",
     "ui.details_seam_between": "{first} と {second}"
   },
@@ -79,7 +79,7 @@
     "ui.continuity_open": "열림",
     "ui.continuity_open_length": "열림 {length}",
     "ui.continuity_search": "검색 거리",
-    "ui.continuity_search_tip": "두 자유 모서리를 하나의 이음부로 측정할 수 있는 최대 간격입니다. 이보다 멀리 떨어진 부분은 열린 부분으로 표시됩니다.",
+    "ui.continuity_search_tip": "두 자유 모서리를 하나의 이음부로 측정할 수 있는 최대 간격입니다. 따로 선택한 모서리는 이 거리 안에 상대 모서리가 없으면 열린 부분으로 표시되며, 바디 전체를 측정할 때는 외곽선으로 간주됩니다.",
     "ui.details_continuity_between_caption": "두 바디 사이의 측정을 편집합니다. 다른 이음부는 각자의 설정을 유지합니다.",
     "ui.details_seam_between": "{first} ~ {second}"
   },
@@ -93,7 +93,7 @@
     "ui.continuity_open": "Hở",
     "ui.continuity_open_length": "Hở {length}",
     "ui.continuity_search": "Khoảng cách tìm",
-    "ui.continuity_search_tip": "Khoảng cách tối đa giữa hai cạnh tự do để vẫn được đo như một đường nối. Phần cách xa hơn được liệt kê là hở.",
+    "ui.continuity_search_tip": "Khoảng cách tối đa giữa hai cạnh tự do để vẫn được đo như một đường nối. Cạnh được chọn riêng mà không có cạnh đối diện trong khoảng cách này được liệt kê là hở; khi đo cả thân, nó được tính là đường bao ngoài.",
     "ui.details_continuity_between_caption": "Chỉnh sửa phép đo giữa hai thân. Các đường nối khác giữ nguyên thiết lập riêng.",
     "ui.details_seam_between": "{first} đến {second}"
   },
@@ -107,7 +107,7 @@
     "ui.continuity_open": "开放",
     "ui.continuity_open_length": "开放 {length}",
     "ui.continuity_search": "搜索距离",
-    "ui.continuity_search_tip": "两条自由边仍作为一条接缝测量时允许的最大间距。相距更远的部分列为开放。",
+    "ui.continuity_search_tip": "两条自由边仍作为一条接缝测量时允许的最大间距。单独选择的边如果在此距离内没有对应的边，则列为开放；测量整个实体时，此类边计为外轮廓。",
     "ui.details_continuity_between_caption": "编辑两个实体之间的测量。其他接缝保留各自的设置。",
     "ui.details_seam_between": "{first} 至 {second}"
   }

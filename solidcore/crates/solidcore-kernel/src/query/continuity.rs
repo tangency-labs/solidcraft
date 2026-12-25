@@ -31,6 +31,14 @@
 //! Where the two edges are one curve the two drops are one point, and the measure is
 //! [`continuity_over`]'s.
 //!
+//! **Beside the end of a run.** Where one of the two edges ends, the run ends at that end `p` and
+//! at its foot `q` on the other edge. Where the two lean from each other, `q` lies short of the
+//! point of the other edge level with `p` (in the plane through `p` square to the edge that ends
+//! there): of two edges cut off side by side one goes on past the run, though not past the other
+//! edge's end. [`beside_run_ends`] gives that length on the edge's tangent at `q`, `(p - q) · t_p /
+//! (t_q · t_p)`, as far as it stays within the radius the run was sought in. Edges that run
+//! parallel there have none, whatever lies between them: what goes on past `q` goes on past `p`.
+//!
 //! A face closed on itself has its seam inside one face, which no pair of face uses reaches:
 //! [`closed_seam_along`] measures it the same way, between the two halves of the face's surface
 //! that meet there (the surface split across its middle, each half meeting the seam on one side
@@ -769,6 +777,69 @@ pub fn continuity_between(
     Ok(out)
 }
 
+/// How far each of two `edges` still lies beside the other past the ends of their `run`
+/// ([`Curve::proved_overlap`] within `radius`): for the first edge, then for the second, the arc
+/// length past the low and past the high end of its part of the run that is within `radius` of the
+/// other edge's end there and not past it (module docs, "Beside the end of a run"), read on the
+/// edge's tangent there. 0 where the edges run parallel, lean towards each other or have no
+/// tangent.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a run or a radius not finite; those of the evaluations.
+pub fn beside_run_ends(
+    k: &Kernel,
+    edges: [&Curve; 2],
+    run: &Run,
+    radius: f64,
+) -> Result<[[f64; 2]; 2]> {
+    if !radius.is_finite() {
+        return Err(SolidError::invalid_input(OP, "a radius that is not finite"));
+    }
+    let ([first, second], [mine, theirs]) = (edges, run.intervals);
+    let end = |part: &Extent1d, high: bool| if high { part.max() } else { part.min() };
+    // at the low or the high end of the first edge's part: the first edge's length, the second's
+    let at = |high: bool| -> Result<[f64; 2]> {
+        let other_high = high == run.same_sense;
+        let (Some((p, u)), Some((q, w))) = (
+            station_on(k, first, end(&mine, high))?,
+            station_on(k, second, end(&theirs, other_high))?,
+        ) else {
+            return Ok([0.0; 2]);
+        };
+        // each tangent turned to run out of the run
+        let out = |t: Vec3, high: bool| if high { t } else { t * -1.0 };
+        let (u, w) = (out(u, high), out(w, other_high));
+        Ok([
+            beside_end((p, u), (q, w), radius),
+            beside_end((q, w), (p, u), radius),
+        ])
+    };
+    let ([a_low, b_low], [a_high, b_high]) = (at(false)?, at(true)?);
+    let second = if run.same_sense {
+        [b_low, b_high]
+    } else {
+        [b_high, b_low]
+    };
+    Ok([[a_low, a_high], second])
+}
+
+/// How far the line from `q` along the unit vector `along` stays within `radius` of `p` and
+/// before the plane through `p` square to the unit vector `ends`; 0 where it starts past the
+/// plane or farther off than the radius, or does not run towards the plane.
+fn beside_end((q, along): (Point3, Vec3), (p, ends): (Point3, Vec3), radius: f64) -> f64 {
+    let to_end = p - q;
+    // how far the plane lies ahead of `q`, and how much of each step along the line goes there
+    let (ahead, toward) = (to_end.dot(ends), along.dot(ends));
+    // the square of the radius left at `q`
+    let room = radius * radius - to_end.dot(to_end);
+    if !(ahead > 0.0 && toward > 0.0 && room >= 0.0) {
+        return 0.0;
+    }
+    let nearest = to_end.dot(along);
+    (ahead / toward).min(nearest + (room + nearest * nearest).sqrt())
+}
+
 /// A part of an edge's curve ([`edge_part`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EdgePart {
@@ -1151,6 +1222,49 @@ mod tests {
     use crate::primitive::api_primitives::create_plane;
     use crate::primitive::api_primitives::{create_cylinder, create_sphere};
     use crate::topology::face::p1::turn_over;
+
+    /// The line from (0, 0, 0) to (0, 0, 8) and one leaning from it, (0, 0.1, 0) to (0, 0.4, 8),
+    /// end side by side: the first's end has its foot 0.12 / sqrt(64.09) short of the leaning
+    /// line's, which is level with it. That length lies beside the first's end; nothing else does,
+    /// and drawn the other way it is at the leaning line's low end.
+    #[test]
+    fn a_leaning_line_lies_beside_the_end_of_the_other_past_its_foot() {
+        use crate::curve::line::Line;
+        use crate::curve::proximity::Overlap;
+
+        let k = Kernel::new(&KernelOptions::default());
+        let line = |a: [f64; 3], b: [f64; 3]| {
+            Curve::from(Line::from_points(
+                Point3::from_array(a),
+                Point3::from_array(b),
+                3,
+            ))
+        };
+        let upright = line([0.0; 3], [0.0, 0.0, 8.0]);
+        let (low, high) = ([0.0, 0.1, 0.0], [0.0, 0.4, 8.0]);
+        let past = 0.12 / 64.09_f64.sqrt();
+        for (leaning, second) in [
+            (line(low, high), [0.0, past]),
+            (line(high, low), [past, 0.0]),
+        ] {
+            let (ours, theirs) = (upright.natural_interval(), leaning.natural_interval());
+            let overlap = upright
+                .proved_overlap(&k, &ours, &leaning, &theirs, 0.5)
+                .unwrap();
+            let Overlap::Proved(run) = overlap else {
+                panic!("{overlap:?}");
+            };
+            let beside = beside_run_ends(&k, [&upright, &leaning], &run, 0.5).unwrap();
+            for (got, want) in beside
+                .iter()
+                .flatten()
+                .zip([0.0, 0.0, second[0], second[1]])
+            {
+                assert!((got - want).abs() <= 1e-9, "{beside:?} against {second:?}");
+            }
+            assert!(beside_run_ends(&k, [&upright, &leaning], &run, f64::NAN).is_err());
+        }
+    }
 
     /// A point above a flat sheet and one below are on its two sides, one on it is on it; the
     /// sheet turned over ([`turn_over`]) swaps the two sides, the point on it still on it, and

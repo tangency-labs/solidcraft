@@ -89,7 +89,11 @@ impl Record {
     fn id(&self) -> String {
         match self {
             Record::Seam(row) => record_id(row),
-            Record::Open(row) => json!([row.body, row.edge, "open", row.edge_fractions]).to_string(),
+            // One edge can leave the same part open beside each of several bodies.
+            Record::Open(row) => {
+                let beside: Vec<&String> = row.search.bodies.iter().map(|side| &side.body).filter(|body| **body != row.body).collect();
+                json!([row.body, row.edge, "open", row.edge_fractions, beside]).to_string()
+            }
         }
     }
 
@@ -572,17 +576,17 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
         DetailEvent::Change(id, value) => {
             // A changed search distance finds other pieces: the measurement stays the one edited.
             let searched = (id == "search").then(|| selected(app, &Record::all(app)).and_then(|record| record.search().cloned())).flatten();
-            if let Some(params) = edit_params(app, &effect, &id, &value)
-                && let Err(error) = app.run(&effect.command, params)
-            {
-                app.set_status(error, true);
-            } else if let Some(old) = searched {
-                let records = Record::all(app);
-                let same = |search: &ContinuitySearch| search.bodies.iter().zip(&old.bodies).all(|(a, b)| a.body == b.body);
-                if let Some(record) = records.iter().find(|record| record.search().is_some_and(same)) {
-                    app.viewport_status.selected_record = Some(record.id());
-                    if let Some(search) = record.search() {
-                        crate::sketch_tools::between_searched(search);
+            let Some(params) = edit_params(app, &effect, &id, &value) else { return };
+            match app.run(&effect.command, params.clone()) {
+                Err(error) => app.set_status(error, true),
+                Ok(reply) => {
+                    if effect.command == "inspect.continuity" {
+                        crate::sketch_tools::between_edited(app, &params, &reply);
+                    }
+                    if let Some(old) = searched
+                        && let Some(record) = Record::all(app).iter().find(|record| record.search().is_some_and(|search| search.same_bodies(&old)))
+                    {
+                        app.viewport_status.selected_record = Some(record.id());
                     }
                 }
             }

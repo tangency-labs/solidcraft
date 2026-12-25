@@ -41,8 +41,9 @@ use crate::{KernelError, Result};
 pub(crate) const MAX_EDGES: usize = 4096;
 /// Most faces a body may have and still be analysed.
 const MAX_FACES: usize = 50_000;
-/// Stations one call may take over all its edges; edges past the budget are left out and
-/// counted in [`ContinuityReport::skipped`].
+/// Stations one call may take over all its edges. Of one body, edges past the budget are left out
+/// and counted in [`ContinuityReport::skipped`]; between two, a call that finds seams and open
+/// pieces for more is refused.
 const MAX_STATIONS: usize = 200_000;
 /// Most edges one pick list may name (the full list always fits the station budget).
 const MAX_PICKS: usize = 512;
@@ -239,7 +240,8 @@ pub fn pick_open_edges(body: &Body, picks: &[EdgePick]) -> Result<Vec<usize>> {
 /// # Errors
 /// [`KernelError::Invalid`] for a mesh body, one body given twice, a search distance that is not
 /// finite and positive, stations or tolerances out of range and an edge that is not open;
-/// [`KernelError::TooLarge`] past the caps; the kernel's failure.
+/// [`KernelError::TooLarge`] past the caps; [`KernelError::Stopped`] where the work on this thread
+/// is stopped; the kernel's failure.
 pub fn seams_between(
     bodies: [&Body; 2],
     edges: [&[usize]; 2],
@@ -256,15 +258,10 @@ pub fn seams_between(
     if !(search_mm > 0.0 && search_mm < 1e9) {
         return Err(KernelError::Invalid("the search distance must be a finite number above 0".into()));
     }
-    let mut stations = 0usize;
     for (body, named) in bodies.into_iter().zip(edges) {
+        // Every named edge an open one of its body.
         let picks: Vec<EdgePick> = named.iter().map(|&i| EdgePick::Index(i)).collect();
-        // Every named edge an open one of its body, and every open edge at most one seam's worth of
-        // stations.
-        stations = stations.saturating_add(pick_open_edges(body, &picks)?.len().saturating_mul(samples));
-    }
-    if stations > MAX_STATIONS {
-        return Err(KernelError::TooLarge(format!("{WHAT}: more than {MAX_STATIONS} stations; name the edges or take fewer samples")));
+        pick_open_edges(body, &picks)?;
     }
     crate::guard("continuity", || {
         let (first, second) = (first.exact_form(WHAT)?, second.exact_form(WHAT)?);
@@ -273,20 +270,25 @@ pub fn seams_between(
         if std::ptr::eq(a, b) {
             return Err(KernelError::Invalid(format!("{WHAT}: the two bodies are one shape at one place")));
         }
-        let found = solidcore_ops::continuity::sheet_seams_along(
-            &[(a, order_a), (b, order_b)],
-            &edges,
-            search_mm,
-            samples,
-            solidcore_ops::continuity::ContinuityTolerances {
-                gap_mm: tolerances.gap_mm,
-                angle_rad: tolerances.angle_deg.to_radians(),
-                curvature_per_mm: tolerances.curvature_per_mm,
-                curvature_change_per_mm2: tolerances.curvature_change_per_mm2,
-                curvature_change_rate_per_mm3: tolerances.curvature_change_rate_per_mm3,
-            },
-        )
-        .map_err(|e| crate::body::ops_failure(WHAT, e))?;
+        // An edge may run along many of the other body's, so the seams are counted as they are
+        // found, not the edges before.
+        let found = crate::watch::under_stop(|| {
+            solidcore_ops::continuity::sheet_seams_along(
+                &[(a, order_a), (b, order_b)],
+                &edges,
+                search_mm,
+                samples,
+                MAX_STATIONS,
+                solidcore_ops::continuity::ContinuityTolerances {
+                    gap_mm: tolerances.gap_mm,
+                    angle_rad: tolerances.angle_deg.to_radians(),
+                    curvature_per_mm: tolerances.curvature_per_mm,
+                    curvature_change_per_mm2: tolerances.curvature_change_per_mm2,
+                    curvature_change_rate_per_mm3: tolerances.curvature_change_rate_per_mm3,
+                },
+            )
+        })
+        .map_err(|e| between_failure(WHAT, e))?;
         let mut unmeasured = found.unproved.len().saturating_add(found.unmeasured.len());
         let mut seams = Vec::with_capacity(found.seams.len());
         for seam in found.seams {
@@ -313,6 +315,17 @@ pub fn seams_between(
             .collect();
         Ok(BetweenReport { seams, open, skipped: found.alone, unmeasured })
     })
+}
+
+/// [`seams_between`]'s errors: more stations than it allows is [`KernelError::TooLarge`], the rest
+/// as [`crate::body::ops_failure`].
+fn between_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Declined { kind: solidcore_ops::continuity::TOO_MANY_STATIONS, .. } => {
+            KernelError::TooLarge(format!("{what}: more than {MAX_STATIONS} stations; name the edges or take fewer samples"))
+        }
+        e => crate::body::ops_failure(what, e),
+    }
 }
 
 /// The body's record with, per edge, the faces it bounds (each once: a periodic face's own seam
@@ -795,6 +808,39 @@ mod tests {
         for (order, verdict) in [(None, SeamVerdict::Gap), (Some(Continuity::G0), SeamVerdict::Sharp), (Some(Continuity::G3), SeamVerdict::Smooth)] {
             assert_eq!(SeamVerdict::of(order), verdict);
         }
+    }
+
+    /// The wall over y = 0 from x = `from` to `to`, 8 high.
+    fn wall(from: f64, to: f64) -> Body {
+        use solidcore_record::Vec2;
+        let line = Seg2::Line { a: Vec2::new(from, 0.0), b: Vec2::new(to, 0.0) };
+        crate::extrude_sheet(&Plane::XY, &[vec![line]], 0.0, 8.0).unwrap()
+    }
+
+    /// Two walls that meet along the line at x = 20, 8 high: one seam. Under a stop the call ends
+    /// as stopped, though both bodies' forms are made already, and answers again without it.
+    #[test]
+    fn a_stop_ends_the_measure_between_two_bodies() {
+        let (first, second) = (wall(0.0, 20.0), wall(20.0, 32.0));
+        let measured = || seams_between([&first, &second], [&[], &[]], DEFAULT_SEARCH_MM, 9, tolerances());
+        let seams = |r: Result<BetweenReport>| r.unwrap().seams.iter().map(|s| s.report.length).collect::<Vec<_>>();
+        let lengths = seams(measured());
+        assert!(matches!(lengths[..], [l] if (l - 8.0).abs() < 1e-9), "{lengths:?}");
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let stopped = stop.within(measured);
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
+        assert_eq!(seams(measured()).len(), 1);
+    }
+
+    /// Too many stations is the size's refusal with what to do about it; ops' other declined
+    /// input stays a failure.
+    #[test]
+    fn too_many_stations_between_two_bodies_is_too_large() {
+        let declined = |kind| solidcore_ops::Error::Declined { kind, words: "why".into() };
+        let large = between_failure("between", declined(solidcore_ops::continuity::TOO_MANY_STATIONS));
+        assert!(matches!(&large, KernelError::TooLarge(words) if words.contains("fewer samples")), "{large:?}");
+        assert!(matches!(between_failure("between", declined("other")), KernelError::Failed(_)));
     }
 
     #[test]

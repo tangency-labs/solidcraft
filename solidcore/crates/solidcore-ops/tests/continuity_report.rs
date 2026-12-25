@@ -19,6 +19,7 @@ mod common;
 use common::edge_at;
 use solidcore_ops::continuity::{
     sheet_seams, sheet_seams_along, ContinuityTolerances, G1AllAlong, SeamReport, SheetSeams,
+    TOO_MANY_STATIONS,
 };
 use solidcore_ops::stitch::sew;
 use solidcore_ops::sweep::{loft, planar_faces, Curve};
@@ -495,6 +496,113 @@ fn a_seam_ends_where_the_shorter_edge_ends_and_a_crossing_is_none() {
     }
 }
 
+/// The lengths of the open pieces of `r`, in the order given.
+fn open_lengths(r: &SheetSeams) -> Vec<f64> {
+    r.open.iter().map(|o| o.length_mm).collect()
+}
+
+/// Whether `r` holds one seam, `seam` long, and the open pieces `open`.
+fn is_one_seam_with(r: &SheetSeams, seam: f64, open: &[f64]) -> bool {
+    let found = open_lengths(r);
+    r.seams.len() == 1
+        && (r.seams[0].length_mm - seam).abs() <= 1e-9
+        && r.unproved.is_empty()
+        && r.unmeasured.is_empty()
+        && found.len() == open.len()
+        && found.iter().zip(open).all(|(l, e)| (l - e).abs() <= 1e-9)
+}
+
+/// The gap between two edges is no measure of what one leaves over (solidcraft#40234): walls 8 and
+/// 7.7 high whose edges run parallel 0.4 apart leave 0.3 open, though 0.3 is less than the 0.4
+/// between them. In the middle of an edge too: beside the wall 8 high, one from z = 0 to 4 and one
+/// from 4.3 to 8, both 0.4 off, leave its edge open from z = 4 to 4.3.
+#[test]
+fn what_an_edge_leaves_over_is_open_however_far_off_the_other_runs() {
+    let first = wall(8.0, [0.0, 0.0], [20.0, 0.0]);
+    let lower = wall(7.7, [20.0, 0.4], [32.0, 0.4]);
+    for (sheet, r) in [(0, between(&first, &lower)), (1, between(&lower, &first))] {
+        assert!(is_one_seam_with(&r, 7.7, &[0.3]), "{r:?}");
+        assert_eq!(r.open[0].sheet, sheet, "the higher wall's edge");
+    }
+
+    let low = wall(4.0, [20.0, 0.4], [32.0, 0.4]);
+    let high = skinned_from([[20.0, 0.4, 4.3], [32.0, 0.4, 4.3]], [0.0, 0.0, 3.7]);
+    let r = sheet_seams(
+        &[(&first.0, &first.1), (&low.0, &low.1), (&high.0, &high.1)],
+        0.5,
+        9,
+        tolerances(),
+    )
+    .unwrap();
+    let of_first: Vec<_> = r.open.iter().filter(|o| o.sheet == 0).collect();
+    let [open] = of_first[..] else {
+        panic!("{r:?}");
+    };
+    let (from, to) = open
+        .points
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p[2]), hi.max(p[2]))
+        });
+    assert!(
+        (from - 4.0).abs() <= 1e-9 && (to - 4.3).abs() <= 1e-9,
+        "{open:?}"
+    );
+    assert!((open.length_mm - 0.3).abs() <= 1e-9, "{open:?}");
+}
+
+/// Edges that lean from each other and end side by side leave nothing open: from (20, 0.1, 0) to
+/// (20, 0.4, 8) beside a wall 8 high the foot of the wall's corner lies 0.12 / sqrt(64.09) =
+/// 0.0150 short of the leaning edge's end, which is level with that corner. Beside a wall 7.7 high
+/// the same edge goes on past the corner: from its foot, (8 * 7.7 - 0.3 * 0.1) / sqrt(64.09) along,
+/// 2.52 / sqrt(64.09) = 0.3148 are open. The same whichever way the leaning edge is drawn and
+/// whichever wall is first.
+#[test]
+fn edges_that_lean_and_end_side_by_side_leave_nothing_open() {
+    let length = 64.09_f64.sqrt();
+    let (bottom, top) = ([20.0, 0.1, 0.0], [20.0, 0.4, 8.0]);
+    for line in [[bottom, top], [top, bottom]] {
+        let leaning = skinned_from(line, [12.0, 0.0, 0.0]);
+        for (height, open) in [(8.0, None), (7.7, Some(2.52 / length))] {
+            let upright = wall(height, [0.0, 0.0], [20.0, 0.0]);
+            for (at, r) in [
+                (1, between(&upright, &leaning)),
+                (0, between(&leaning, &upright)),
+            ] {
+                assert_eq!(r.seams.len(), 1, "{height}, {line:?}: {r:?}");
+                let found = open_lengths(&r);
+                let as_expected = match open {
+                    None => found.is_empty(),
+                    Some(l) => {
+                        found.len() == 1 && (found[0] - l).abs() <= 1e-9 && r.open[0].sheet == at
+                    }
+                };
+                assert!(as_expected, "{height}, {line:?}: {r:?}");
+            }
+        }
+    }
+}
+
+/// The caller's limit counts the stations taken, 9 for each seam and each open piece: a wall 8
+/// high beside one 5 high is one seam and one open piece, 18, however many edges there are. One
+/// fewer allowed is refused, with a kind of its own, at the open piece as at the seam.
+#[test]
+fn a_limit_on_the_stations_counts_seams_and_open_pieces() {
+    let first = wall(8.0, [0.0, 0.0], [20.0, 0.0]);
+    let second = wall(5.0, [20.0, 0.0], [32.0, 0.0]);
+    let both = [(&first.0, &first.1), (&second.0, &second.1)];
+    let within = |most| sheet_seams_along(&both, &[], 0.5, 9, most, tolerances());
+    let r = within(18).unwrap();
+    assert!(is_one_seam_with(&r, 5.0, &[3.0]), "{r:?}");
+    for most in [17, 8, 0] {
+        let refused = within(most).unwrap_err();
+        assert!(
+            matches!(&refused, Error::Declined { kind, .. } if *kind == TOO_MANY_STATIONS),
+            "{most}: {refused:?}"
+        );
+    }
+}
+
 /// The sheet the line `line` sweeps along `by`.
 fn skinned_from(line: [[f64; 3]; 2], by: [f64; 3]) -> (Body, Order) {
     let at = |t: f64| {
@@ -515,7 +623,8 @@ fn named_edges_are_measured_alone_and_open_where_they_meet_nothing() {
     let second = wall(5.0, [20.0, 0.0], [32.0, 0.0]);
     let both = [(&first.0, &first.1), (&second.0, &second.1)];
     let [a, b] = between(&first, &second).seams[0].edges;
-    let named = |edges: &[&[usize]]| sheet_seams_along(&both, edges, 0.5, 9, tolerances());
+    let named =
+        |edges: &[&[usize]]| sheet_seams_along(&both, edges, 0.5, 9, usize::MAX, tolerances());
     let r = named(&[&[a], &[b]]).unwrap();
     assert_eq!((r.seams.len(), r.open.len(), r.alone), (1, 1, 0), "{r:?}");
     let other = (0..4).find(|e| *e != a).unwrap();

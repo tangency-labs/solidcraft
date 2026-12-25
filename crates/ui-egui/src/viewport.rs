@@ -1578,6 +1578,11 @@ fn base_scene_key_with_names(
         piece.details.body.hash(&mut h);
         piece.details.edge.hash(&mut h);
         piece.details.edge_fractions.map(f64::to_bits).hash(&mut h);
+        // The points are what is drawn: other stations along the same part draw another line.
+        piece.points.len().hash(&mut h);
+        for p in &piece.points {
+            [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
+        }
     }
     // A Thickness analysis draws bodies from their triangles with a value at each corner
     // ([`thickness_of`]); its limits and focus only change the colours, while method and

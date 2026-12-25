@@ -211,6 +211,125 @@ fn selected_bodies_are_measured_when_the_tool_starts() {
     assert!((between().search_mm - 0.4).abs() < 1e-12, "the fields follow");
 }
 
+/// The Continuity details' setting `id` typed as `to`.
+fn set_detail(h: &mut crate::scenario::Harness, id: &str, to: f64) {
+    use crate::ui_kit::{DetailEvent, DetailValue};
+    let effect = h.app.session.status_items().into_iter().find(|item| item.command == "inspect.continuity").unwrap();
+    let details = crate::viewport_details::description(&h.app, &effect);
+    let mut typed = details.settings.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no {id}")).value.clone();
+    match &mut typed {
+        DetailValue::Length { value, .. } | DetailValue::Number { value, .. } => *value = to,
+        _ => panic!("{id} is no number"),
+    }
+    let owner = crate::viewport_status::identity(&effect);
+    crate::viewport_details::dispatch(&mut h.app, &egui::Context::default(), &owner, DetailEvent::Change(id.into(), typed));
+}
+
+/// The two bodies Side and Top, 0.3 mm apart, selected before the tool starts.
+fn start_with_a_slit(h: &mut crate::scenario::Harness) {
+    use solidcraft_engine::Sel;
+    h.app.session.selection = vec![Sel::Body { name: "Side".into() }, Sel::Body { name: "Top".into() }];
+    h.step(&json!({"start": "inspect.continuity"})).unwrap();
+    assert_eq!(h.app.session.continuity.len(), 1, "{:?}", h.app.status);
+    assert_eq!(marks(), [format!("Gap {}", crate::prefs::show_mm(&h.app, 0.3, 1))]);
+}
+
+/// What the details set for the two bodies holds at the next search distance, also after one at
+/// which nothing was found, and the numbers pinned are those of the last measurement: a slit of
+/// 0.3 mm is no gap within a tolerance of 0.5. Another pair starts with the command's own settings.
+#[test]
+fn settings_from_the_details_hold_and_the_pinned_numbers_follow() {
+    let mut h = crate::scenario::Harness::new();
+    sheet(&mut h, "Side", [0.0, 0.0], [20.0, 0.0], 8.0);
+    sheet(&mut h, "Top", [20.3, 0.0], [32.0, 0.0], 8.0);
+    sheet(&mut h, "Far", [0.0, 30.0], [20.0, 30.0], 8.0);
+    h.settle();
+    start_with_a_slit(&mut h);
+    set_detail(&mut h, "gap", 0.5);
+    set_detail(&mut h, "samples", 9.0);
+    let labels = marks();
+    assert!(labels.len() == 1 && !labels[0].starts_with("Gap"), "{labels:?}");
+    set_detail(&mut h, "search", 0.1);
+    assert!(!h.app.session.continuity_shown() && marks().is_empty(), "nothing within 0.1: {:?}", marks());
+    assert!((between().search_mm - 0.1).abs() < 1e-12, "the fields follow though nothing was found");
+    BETWEEN.with(|b| b.borrow_mut().search_mm = 0.4);
+    measure_between(&mut h.app);
+    let [seam] = h.app.session.continuity.as_slice() else { panic!("{:?}", h.app.status) };
+    assert_eq!((seam.details.samples, seam.details.gap_tolerance_mm), (9, 0.5));
+    assert_eq!(marks(), labels);
+    fill_between(&mut h.app, 1, BetweenSide { body: "Far".into(), edge: None });
+    assert_eq!(between().settings, [None; 4]);
+}
+
+/// A body the analysis of everything shown refuses does not keep two selected ones from being
+/// measured.
+#[test]
+fn selected_bodies_are_measured_beside_a_mesh_body() {
+    let mut h = crate::scenario::Harness::new();
+    let path = h.dir.join("block.stl");
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    h.app.run("file.save_mesh", json!({"path": path})).unwrap();
+    h.app.run("file.new", json!({})).unwrap();
+    sheet(&mut h, "Side", [0.0, 0.0], [20.0, 0.0], 8.0);
+    sheet(&mut h, "Top", [20.3, 0.0], [32.0, 0.0], 8.0);
+    h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.settle();
+    assert!(h.app.run("inspect.continuity", json!({})).is_err(), "a mesh body among those shown");
+    start_with_a_slit(&mut h);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("inspect.continuity"));
+}
+
+/// The same part of one edge left open beside each of two bodies is two rows of the details, and
+/// each edits its own measurement.
+#[test]
+fn a_piece_open_beside_two_bodies_is_two_records() {
+    let mut h = crate::scenario::Harness::new();
+    sheet(&mut h, "Side", [0.0, 0.0], [20.0, 0.0], 8.0);
+    sheet(&mut h, "Top", [20.0, 0.0], [32.0, 0.0], 5.0);
+    sheet(&mut h, "Rib", [20.0, 0.0], [20.0, 12.0], 5.0);
+    h.settle();
+    for other in ["Top", "Rib"] {
+        h.app.run("inspect.continuity", json!({"between": ["Side", other], "add": true})).unwrap();
+    }
+    assert_eq!(h.app.session.continuity_open.len(), 2, "{:?}", h.app.status);
+    let effect = h.app.session.status_items().into_iter().find(|item| item.command == "inspect.continuity").unwrap();
+    let details = crate::viewport_details::description(&h.app, &effect);
+    let samples = details.settings.iter().find(|s| s.id == "samples").expect("the stations").value.clone();
+    let mut edited = Vec::new();
+    for piece in details.findings.iter().filter(|f| f.value.starts_with("Open 3")) {
+        h.app.viewport_status.selected_record = Some(piece.id.clone());
+        let params = crate::viewport_details::edit_params(&h.app, &effect, "samples", &samples).unwrap();
+        edited.push(params["between"].clone());
+    }
+    assert_eq!(edited.len(), 2, "{edited:?}");
+    assert!(edited.contains(&json!(["Side", "Top"])) && edited.contains(&json!(["Side", "Rib"])), "{edited:?}");
+}
+
+/// The fields and the numbers pinned belong to the design they were made in: another one starts
+/// without them, and they are back with its tool; where the tool ends with the switch they go too.
+#[test]
+fn the_fields_stay_with_their_design() {
+    let mut h = crate::scenario::Harness::new();
+    sheet(&mut h, "Side", [0.0, 0.0], [20.0, 0.0], 8.0);
+    sheet(&mut h, "Top", [20.3, 0.0], [32.0, 0.0], 8.0);
+    h.settle();
+    start_with_a_slit(&mut h);
+    let (fields, labels) = (between(), marks());
+    h.app.preferences.keep_work_on_tab_switch = true;
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+    assert_eq!((between(), marks()), (Between::EMPTY, Vec::new()), "the other design has no such bodies");
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("inspect.continuity"));
+    assert_eq!((between(), marks()), (fields, labels));
+    h.app.preferences.keep_work_on_tab_switch = false;
+    for tab in [1, 0] {
+        crate::documents::switch(&mut h.app, tab);
+        assert!(h.app.tool.is_none());
+        assert_eq!((between(), marks()), (Between::EMPTY, Vec::new()));
+    }
+}
+
 /// What the analysis cannot take is not put in a field, and the status line says why.
 #[test]
 fn a_solid_is_no_side_of_a_seam_between_bodies() {

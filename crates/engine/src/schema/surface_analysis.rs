@@ -212,7 +212,8 @@ pub struct ContinuityParams {
     #[schemars(with = "Vec<BetweenPick>", length(min = 2, max = 2))]
     pub between: Option<Vec<BetweenPick>>,
     /// With `between`: how far apart two edges may lie and still be one seam, in mm, above 0 and
-    /// below 1e9. Default .5.
+    /// below 1e9. Default .5. An edge named in `edges` with no partner this near is open over its
+    /// whole length; of a body given by name alone it counts as outline (`summary.skipped`).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub search_mm: Option<f64>,
@@ -511,13 +512,17 @@ pub struct BetweenSummary {
     /// Open pieces, and their lengths together.
     pub open: usize,
     pub open_length_mm: f64,
-    /// Open edges that meet nothing of the other body: the two bodies' outline.
+    /// Free edges not named in `edges` that run along no edge of the other body within
+    /// `search_mm`: the two bodies' outline, and edges farther apart, not told apart.
     pub skipped: usize,
     /// Pairs of edges that meet at both ends but part by more than `search_mm` between them, or
-    /// could not be measured; their edges are open.
+    /// could not be measured; their edges are open. Edges farther apart at their ends too are no
+    /// pair and not counted here.
     pub unmeasured: usize,
     /// How many seams meet each order.
     pub orders: serde_json::Map<String, Value>,
+    /// The worst seam's verdict; `open` while a piece is open, a pair is unmeasured or no seam was
+    /// found.
     pub worst: BetweenVerdict,
 }
 #[derive(Serialize, JsonSchema)]
@@ -547,7 +552,8 @@ pub enum ContinuityResult {
         /// The two bodies, in the design's order whichever was given first.
         between: [String; 2],
         seams: Vec<BetweenSeam>,
-        /// What the seams leave open of their edges, and the edges asked for that meet nothing.
+        /// What the seams leave open of their edges, and the edges named in `edges` with no
+        /// partner within `search_mm`, whole.
         open: Vec<OpenEdge>,
         summary: BetweenSummary,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

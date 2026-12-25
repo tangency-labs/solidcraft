@@ -790,8 +790,12 @@ how far apart two free edges may lie and still be one seam. The seam is coloured
 inside a body. The two bodies are not changed.
 
 A seam ends where the shorter of its two edges ends. What is left of the longer edge has no
-partner: it is listed as **Open** with its length, and never counts as passed. Edges that only
-cross at a point are no seam. A mesh body has no exact faces to measure and is refused.
+partner: it is listed as **Open** with its length, and never counts as passed. How far apart the
+edges run makes no difference to that; only a piece no longer than the gap tolerance is left out.
+A free edge you picked on its own is open over its whole length when no edge of the other body lies
+within the search distance. Between two whole bodies such edges are their outline and are not
+listed. Edges that only cross at a point are no seam. A mesh body has no exact faces to measure and
+is refused.
 
 ```json
 {"command": "inspect.continuity", "params": {"between": ["Side", "Top"], "search_mm": 0.5}}
@@ -799,7 +803,8 @@ cross at a point are no seam. A mesh body has no exact faces to measure and is r
 
 Each entry of `between` is a body's name, or `{"body": "Side", "edges": [[20, 0, 4]]}` with points
 on its free edges (or `{"index": 3}`). `seams` lists what was measured, `open` the parts without a
-partner, and `summary.worst` is `open` while there is one or no seam was found. Two edges that
+partner, and `summary.worst` is `open` while there is one or no seam was found. `summary.skipped`
+counts the free edges of whole bodies with no partner within the search distance. Two edges that
 meet at both ends but part by more than the search distance between them are counted in
 `summary.unmeasured`, and their edges are listed as open: a larger `search_mm` measures them.
 

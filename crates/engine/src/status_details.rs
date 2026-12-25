@@ -103,9 +103,11 @@ impl ContinuitySearch {
         self.bodies.iter().all(|side| current(world, &side.body, side.geometry_key, side.feature))
     }
 
-    /// Whether this measured the same two bodies, whatever it was asked of them.
-    pub(crate) fn same_bodies(&self, other: &Self) -> bool {
-        self.bodies.iter().zip(&other.bodies).all(|(a, b)| a.body == b.body)
+    /// Whether this measured the same two bodies, whatever it was asked of them. Either order: a
+    /// move in the timeline turns the design's order of two bodies round.
+    pub fn same_bodies(&self, other: &Self) -> bool {
+        let ([a, b], [c, d]) = (&self.bodies, &other.bodies);
+        (a.body == c.body && b.body == d.body) || (a.body == d.body && b.body == c.body)
     }
 }
 
