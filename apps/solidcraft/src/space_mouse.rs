@@ -411,7 +411,10 @@ impl Reading {
         self.axes = values.into();
     }
 
-    /// A new value of all six axes, arrived at `now` ([`Reading::record`]).
+    /// A new value of all six axes, arrived at `now` ([`Reading::record`]). Only the spacenavd, smed
+    /// and 3Dconnexion driver paths send all six together; Windows reads per axis, so there it
+    /// would be dead code (#34814).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn record_all(&mut self, axes: Axes, now: Instant) {
         let values: [i16; 6] = axes.into();
         for (axis, value) in values.into_iter().enumerate() {
@@ -3535,7 +3538,10 @@ mod tests {
         frame(&mut mouse, &mut app);
         // The first page goes out on the connection that is already there, and fresh again on a new one.
         for first in [drivers.take_display(false), drivers.take_display(true)] {
-            assert!(line(&first, "set_commands").contains(r#"{"id":"view.top","label":"Top"}"#), "the long job is in the catalogue: {first:?}");
+            assert!(
+                line(&first, "set_commands").contains(r#"{"id":"view.top","label":"Top","icon":"view_top"}"#),
+                "the long job is in the catalogue: {first:?}"
+            );
             assert!(line(&first, "set_environments").contains(r#""keys":{"1":"sketch.line"},"long_keys":{"2":"view.top"}"#), "{first:?}");
             assert_eq!(line(&first, "set_unavailable").trim_end(), r#"{"type":"set_unavailable","commands":["sketch.line"]}"#);
         }
