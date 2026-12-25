@@ -17020,19 +17020,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
+        FeatureKind::ConstructionAxis { def: solidcraft_engine::doc::construct::AxisDef::Principal { bodies, number }, .. } => {
+            let mut d = weighed_bodies_form(start("construct.axis.principal")?, bodies);
+            if let Kind::Construct { which, .. } = &mut d.kind {
+                *which = Some(usize::from(*number).clamp(1, 3));
+            }
+            d
+        }
         // An axis made of picks: its own form comes back with each one shown, and the exact saved
         // references are kept until a new pick replaces them (#28024).
         FeatureKind::ConstructionAxis { .. } => {
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
             let FeatureKind::ConstructionAxis { def, .. } = &world else { return None };
-            if let solidcraft_engine::doc::construct::AxisDef::Principal { bodies, number } = def {
-                let mut d = weighed_bodies_form(start("construct.axis.principal")?, bodies);
-                if let Kind::Construct { which, .. } = &mut d.kind {
-                    *which = Some(usize::from(*number).clamp(1, 3));
-                }
-                return Some(d);
-            }
             let (command, refs) = solidcraft_engine::cmd::picked_axis_refs(def)?;
             let mut d = start(command)?;
             // An edit starts from the saved axis, including when the new dialog uses preselection.
@@ -17062,15 +17062,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
+        FeatureKind::ConstructionPoint { def: solidcraft_engine::doc::construct::PointDef::MassCenter { bodies } } => {
+            weighed_bodies_form(start("construct.point.mass_center")?, bodies)
+        }
         // The other points are made of picks too, and come back as the axes do. A point at the
         // average of points keeps its whole saved list until its picks change.
         FeatureKind::ConstructionPoint { .. } => {
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
             let FeatureKind::ConstructionPoint { def } = &world else { return None };
-            if let solidcraft_engine::doc::construct::PointDef::MassCenter { bodies } = def {
-                return Some(weighed_bodies_form(start("construct.point.mass_center")?, bodies));
-            }
             let (command, refs) = solidcraft_engine::cmd::picked_point_refs(def)?;
             let mut d = start(command)?;
             if let (Kind::Construct { other_side, .. }, solidcraft_engine::doc::construct::PointDef::EdgeAndPlane { other_side: saved, .. }) =
