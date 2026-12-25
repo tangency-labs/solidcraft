@@ -38,6 +38,79 @@ pub(crate) fn joint_seed(seed: u64, (tab, slot): (u32, u32)) -> u64 {
     kernel_ts::stretch_seed(seed ^ (u64::from(tab) << 32 | u64::from(slot)), 0x5EED)
 }
 
+/// Deterministic high-bit plate key for a body dynamically expanded from upstream feature `fid`,
+/// avoiding collisions with static `PlatePick` keys (`1..`) and any already-used keys.
+fn feature_plate_key(fid: u64, name: &str, used: &mut std::collections::HashSet<u32>) -> u32 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in fid.to_le_bytes().iter().chain(name.as_bytes()) {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut key = 0x8000_0000u32 | ((h as u32) & 0x7FFF_FFFF);
+    while key == 0 || !used.insert(key) {
+        key = 0x8000_0000u32 | (key.wrapping_add(1) & 0x7FFF_FFFF);
+    }
+    key
+}
+
+/// Resolve static plate picks plus dynamic `*_plate_features` into concrete `PlatePick` lists.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_plates(
+    doc: &Document,
+    st: &ModelState,
+    f: &crate::Feature,
+    tab_plates: &[PlatePick],
+    tab_plate_features: &[crate::FeatureId],
+    slot_plates: &[PlatePick],
+    slot_plate_features: &[crate::FeatureId],
+    warning: &mut Option<String>,
+) -> Result<(Vec<PlatePick>, Vec<PlatePick>)> {
+    let mut used_keys: std::collections::HashSet<u32> = tab_plates.iter().chain(slot_plates).filter_map(|p| p.key).collect();
+    let mut expand = |explicit: &[PlatePick], features: &[crate::FeatureId], what: &str| -> Result<Vec<PlatePick>> {
+        if features.is_empty() {
+            return Ok(explicit.to_vec());
+        }
+        let mut out: Vec<PlatePick> = explicit.to_vec();
+        let in_doc = doc.features.iter().any(|g| g.id == f.id);
+        for id in features {
+            let Some(src) = doc.feature(id.0) else {
+                crate::eval::append_warning(warning, format!("feature `{id}` no longer exists and was skipped"));
+                continue;
+            };
+            let before = !in_doc || doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.id == id.0);
+            if !before {
+                return Err(DocError::Invalid(format!("feature `{}` must come before `{}` in the timeline", src.name, f.name)));
+            }
+            if src.suppressed {
+                crate::eval::append_warning(warning, format!("`{}` is left out: the feature is suppressed", src.name));
+                continue;
+            }
+            let mut found = false;
+            for name in st.feature_body_names(src.id) {
+                if !out.iter().any(|p| p.body.0 == name) {
+                    let key = feature_plate_key(src.id, name, &mut used_keys);
+                    out.push(PlatePick { key: Some(key), body: crate::BodyName(name.to_string()), near: None });
+                }
+                found = true;
+            }
+            if !found {
+                crate::eval::append_warning(warning, format!("`{}` currently has no bodies", src.name));
+            }
+        }
+        if out.is_empty() {
+            let detail = warning.as_deref().map_or_else(|| format!("no {what} remain"), |w| format!("no {what} remain: {w}"));
+            return Err(DocError::Invalid(detail));
+        }
+        if out.len() > 64 {
+            return Err(DocError::Invalid(format!("at most 64 {what}")));
+        }
+        Ok(out)
+    };
+    let tabs = expand(tab_plates, tab_plate_features, "tab plates")?;
+    let slots = expand(slot_plates, slot_plate_features, "slot plates")?;
+    Ok((tabs, slots))
+}
+
 /// The recipe's settings for one plate pair: the tab plate `t_tab` and the slot plate `t_slot`
 /// thick. The defaults are per pair: the tab width is three times the tab plate's thickness, the
 /// end distance is the tab width and the overshoot half the slot plate's thickness.

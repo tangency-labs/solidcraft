@@ -97,8 +97,9 @@ fn plate(cmd: &str, list: &str, v: &Value) -> Result<Value> {
 }
 
 /// The plates of `list`, with the keys they were given (none for a new plate).
-fn plates(cmd: &str, p: &Value, list: &str) -> Result<Vec<Value>> {
+fn plates(cmd: &str, p: &Value, list: &str, has_features: bool) -> Result<Vec<Value>> {
     let a = match p.get(list) {
+        None | Some(Value::Null) if has_features => return Ok(Vec::new()),
         None | Some(Value::Null) => return Err(bad(cmd, "Pick the plates that get tabs and the plates that get slots")),
         Some(Value::Array(a)) => a,
         Some(_) => return Err(bad(cmd, format!("`{list}` must be a list of plates"))),
@@ -129,14 +130,22 @@ fn key_plates(cmd: &str, p: &Value, lists: [&mut Vec<Value>; 2]) -> Result<u32> 
 
 /// The feature the parameters `p` ask for. Lengths are stored as given (a bare number is the
 /// design's unit); the clearance is written out when none is given.
-fn feature_kind(cmd: &str, p: &Value) -> Result<FeatureKind> {
-    let mut tab_plates = plates(cmd, p, "tab_plates")?;
-    let mut slot_plates = plates(cmd, p, "slot_plates")?;
+fn feature_kind(s: &Session, cmd: &str, p: &Value) -> Result<FeatureKind> {
+    let tab_plate_features = super::features::feature_body_refs(s, p, "tab_plate_features", cmd)?;
+    let slot_plate_features = super::features::feature_body_refs(s, p, "slot_plate_features", cmd)?;
+    let mut tab_plates = plates(cmd, p, "tab_plates", !tab_plate_features.is_empty())?;
+    let mut slot_plates = plates(cmd, p, "slot_plates", !slot_plate_features.is_empty())?;
     let next = key_plates(cmd, p, [&mut tab_plates, &mut slot_plates])?;
     let mut o = Map::new();
     o.insert("type".into(), "tab_slot".into());
     o.insert("tab_plates".into(), tab_plates.into());
+    if !tab_plate_features.is_empty() {
+        o.insert("tab_plate_features".into(), json!(tab_plate_features));
+    }
     o.insert("slot_plates".into(), slot_plates.into());
+    if !slot_plate_features.is_empty() {
+        o.insert("slot_plate_features".into(), json!(slot_plate_features));
+    }
     o.insert("next_plate_key".into(), next.into());
     for &key in EXPR_KEYS {
         match expr(p, key) {
@@ -208,7 +217,9 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
     let cmd = "solid.tab_slot";
     let FeatureKind::TabSlot {
         tab_plates,
+        tab_plate_features,
         slot_plates,
+        slot_plate_features,
         count,
         spacing,
         tab_width,
@@ -228,28 +239,43 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
     else {
         return Ok(());
     };
-    if tab_plates.is_empty() || slot_plates.is_empty() {
+    let resolve_names = |explicit: &[solidcraft_doc::PlatePick], features: &[solidcraft_doc::FeatureId]| -> Vec<String> {
+        let mut names: Vec<String> = explicit.iter().map(|p| p.body.to_string()).collect();
+        for id in features {
+            if s.doc.feature(id.0).is_some_and(|f| f.suppressed) {
+                continue;
+            }
+            for n in st.feature_body_names(id.0) {
+                if !names.iter().any(|m| m == n) {
+                    names.push(n.to_string());
+                }
+            }
+        }
+        names
+    };
+    let resolved_tabs = resolve_names(tab_plates, tab_plate_features);
+    let resolved_slots = resolve_names(slot_plates, slot_plate_features);
+    if resolved_tabs.is_empty() || resolved_slots.is_empty() {
         return Err(bad(cmd, "Pick the plates that get tabs and the plates that get slots"));
     }
-    for (list, what) in [(tab_plates, "tab plate"), (slot_plates, "slot plate")] {
+    for (list, what) in [(&resolved_tabs, "tab plate"), (&resolved_slots, "slot plate")] {
         if list.len() > MAX_PLATES {
             return Err(bad(cmd, format!("at most {MAX_PLATES} {what}s")));
         }
-        for (i, pick) in list.iter().enumerate() {
-            let name = pick.body.to_string();
-            if list[..i].iter().any(|q| q.body == pick.body) {
+        for (i, name) in list.iter().enumerate() {
+            if list[..i].iter().any(|q| q == name) {
                 return Err(bad(cmd, format!("{name} is picked twice as a {what}")));
             }
-            let Some(body) = st.body(&name) else {
+            let Some(body) = st.body(name) else {
                 return Err(bad(cmd, format!("no body named {name}")));
             };
-            if s.doc.body_offsets.contains_key(&name) {
-                return Err(bad(cmd, solidcraft_doc::tab_slot_offset_plate_text(&name)));
+            if s.doc.body_offsets.contains_key(name) {
+                return Err(bad(cmd, solidcraft_doc::tab_slot_offset_plate_text(name)));
             }
             if body.body.is_mesh() {
                 return Err(bad(cmd, format!("{name} is a mesh body: tab and slot needs a solid")));
             }
-            if st.surface_sheets.iter().any(|sh| sh.body == name) {
+            if st.surface_sheets.iter().any(|sh| sh.body == *name) {
                 return Err(bad(
                     cmd,
                     format!("{name} is a sheet metal body: Tab and Slot works on solid plates (sheet metal tab and slot is #11398)"),
@@ -257,8 +283,8 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
             }
         }
     }
-    if let Some(both) = tab_plates.iter().find(|t| slot_plates.iter().any(|q| q.body == t.body)) {
-        return Err(bad(cmd, format!("{} is both a tab plate and a slot plate: pick it in one box", both.body)));
+    if let Some(both) = resolved_tabs.iter().find(|t| resolved_slots.iter().any(|q| q == *t)) {
+        return Err(bad(cmd, format!("{both} is both a tab plate and a slot plate: pick it in one box")));
     }
     if count.is_some() && spacing.is_some() {
         return Err(bad(cmd, "give `count` or `spacing`, not both"));
@@ -310,7 +336,7 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
 
 fn tab_slot(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.tab_slot";
-    let kind = feature_kind(cmd, p)?;
+    let kind = feature_kind(s, cmd, p)?;
     let st = s.model.state();
     check(s, &st, &kind)?;
     drop(st);

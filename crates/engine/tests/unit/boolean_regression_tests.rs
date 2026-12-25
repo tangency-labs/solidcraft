@@ -9037,3 +9037,43 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
 }
+
+#[test]
+fn feature_body_selection_tab_slot_plate_features() {
+    let mut s = crate::session();
+    let bottom = s
+        .execute("solid.box", &json!({"corner": [0, 0, 0], "length": 160, "width": 100, "height": 6, "body_name": "Bottom", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    s.execute("solid.box", &json!({"corner": [20, 15, 6], "length": 120, "width": 6, "height": 60, "body_name": "Wall", "operation": "new"}))
+        .unwrap();
+    let pat =
+        s.execute("solid.pattern.rectangular", &json!({"bodies": ["Wall"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+
+    let ts =
+        s.execute("solid.tab_slot", &json!({"tab_plate_features": [pat], "slot_plate_features": [bottom]})).unwrap()["feature"].as_u64().unwrap();
+    assert!(s.model.result(ts).unwrap().error.is_none());
+    assert!(s.doc.feature(ts).unwrap().kind.has_feature_body_inputs());
+    assert_eq!(s.doc.feature(ts).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![pat, bottom]);
+    let vol_2 = solidcraft_kernel::measure(&s.model.state().body("Bottom").unwrap().body).unwrap().volume;
+
+    // Growing pattern count1 2 -> 3 adds a 2nd patterned wall, cutting more slots in Bottom.
+    s.execute("timeline.edit", &json!({"feature": pat, "set": {"pattern.count1": 3}})).unwrap();
+    assert!(s.model.result(ts).unwrap().error.is_none());
+    let vol_3 = solidcraft_kernel::measure(&s.model.state().body("Bottom").unwrap().body).unwrap().volume;
+    assert!(vol_3 < vol_2 - 1.0, "expected 2nd patterned wall to cut additional slots in Bottom: before={vol_2}, after={vol_3}");
+
+    // Save/reload round-trip preserves tab_plate_features and slot_plate_features.
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(loaded.feature(ts).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![pat, bottom]);
+
+    // Suppressing the tab plate feature errors naming it; unsuppressing recovers cleanly.
+    s.execute("timeline.suppress", &json!({"feature": pat, "suppressed": true})).unwrap();
+    assert!(s.model.result(ts).unwrap().error.as_deref().is_some_and(|e| e.contains("suppressed")));
+    s.execute("timeline.suppress", &json!({"feature": pat, "suppressed": false})).unwrap();
+    assert!(s.model.result(ts).unwrap().error.is_none());
+}
