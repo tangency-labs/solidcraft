@@ -44,11 +44,7 @@ fn ring(dome: bool) -> Session {
 fn ring_at(dome: bool, r: f64) -> (f64, f64) {
     let above = 15.0 * (r * r - 225.0).sqrt() + r * r * (15.0 / r).det_asin();
     let half = (r * r - 225.0).sqrt();
-    if dome {
-        (half, 2.0 * PI * 25.0 * above)
-    } else {
-        (40.0 - half, 2.0 * PI * 25.0 * (30.0 * 40.0 - above))
-    }
+    if dome { (half, 2.0 * PI * 25.0 * above) } else { (40.0 - half, 2.0 * PI * 25.0 * (30.0 * 40.0 - above)) }
 }
 
 /// Offset Face and Press Pull, there and back, twice the same way, and the arc's radius taken
@@ -102,7 +98,7 @@ fn a_barrel_wall_moves_as_if_drawn_wherever_its_arcs_centre_is() {
                 let e = s.execute("solid.offset_face", &json!({"body": "Barrel", "faces": [at(centre + now, 15.0)], "distance": d}));
                 now += d;
                 if e.is_err() {
-                    // (the tube of 16 about 14.4 less 1 is a ring again, refused on `main` too)
+                    // (16 less 1 is half the wall's height: its circle only touches the ends, refused on `main` too)
                     assert!(r == 16.0 && steps[0] < 0.0, "{r} {steps:?}: {e:?}");
                     break;
                 }
@@ -126,7 +122,7 @@ fn a_moved_top_between_leaning_walls_meets_them_on_its_circle() {
     let section = |r: f64, up: f64| {
         let meet = |foot: f64, lean: f64| {
             // (foot + lean y - 25)^2 + (y + 8 - up)^2 = r^2, the upper root
-            let (a, b, c) = (lean * lean + 1.0, lean * (foot - 25.0) + 8.0 - up, (foot - 25.0).powi(2) + (8.0 - up).powi(2) - r * r);
+            let (a, b, c) = (lean * lean + 1.0, lean * (foot - 25.0) + 8.0 - up, (foot - 25.0).det_powi(2) + (8.0 - up).det_powi(2) - r * r);
             let y = (-b + (b * b - a * c).sqrt()) / a;
             [foot + lean * y, y]
         };
@@ -140,7 +136,7 @@ fn a_moved_top_between_leaning_walls_meets_them_on_its_circle() {
             let u = x - 25.0;
             let root = (r * r - u * u).sqrt();
             // the integral of x (up - 8 + sqrt(r^2 - u^2)) dx
-            (up - 8.0) * x * x / 2.0 - root.powi(3) / 3.0 + 25.0 * 0.5 * (u * root + r * r * (u / r).det_asin())
+            (up - 8.0) * x * x / 2.0 - root.det_powi(3) / 3.0 + 25.0 * 0.5 * (u * root + r * r * (u / r).det_asin())
         };
         2.0 * PI * (wall(10.0, x0, y0) + part(x1) - part(x0) - wall(40.0, x1, y1))
     };
