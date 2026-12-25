@@ -286,7 +286,7 @@ impl Context {
         for item in &self.items {
             let sel = item.sels.first();
             match sel {
-                Some(Sel::Face { .. }) => faces += 1,
+                Some(Sel::Face { .. } | Sel::CutFace { .. }) => faces += 1,
                 Some(Sel::Edge { .. }) => edges += 1,
                 Some(Sel::Vertex { .. }) => vertices += 1,
                 Some(Sel::Feature { .. }) => features += 1,
@@ -294,7 +294,13 @@ impl Context {
                 _ => other += 1,
             }
             let of = match sel {
-                Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } | Sel::Body { name: body }) => Some(body.as_str()),
+                Some(
+                    Sel::Face { body, .. }
+                    | Sel::Edge { body, .. }
+                    | Sel::Vertex { body, .. }
+                    | Sel::Body { name: body }
+                    | Sel::CutFace { body, .. },
+                ) => Some(body.as_str()),
                 _ => None,
             };
             body = match body {
@@ -354,6 +360,7 @@ pub fn is_gone(session: &Session, entry: &Entry, names: &mut NameCache) -> bool 
         Sel::Body { name } => state.body(name).is_none(),
         Sel::Feature { id } => session.doc.feature(*id).is_none(),
         Sel::JointOrigin { name } => !session.doc.assembly.origins.iter().any(|origin| &origin.name == name),
+        Sel::CutFace { body, plane, point } => state.body(body).is_none() || session.check_cut_face(*plane, *point).is_err(),
         Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
             let Some(model_body) = state.body(body) else { return true };
             if entry.names.is_empty() {
@@ -580,6 +587,11 @@ fn entry(session: &mut Session, sel: &Sel, listings: &mut HashMap<(&'static str,
             entry
         }
         Sel::Vertex { body, point } => Entry::new(Kind::Element, format!("Vertex of {body}"), format!("at {}", point3(&json!(point)))),
+        Sel::CutFace { body, plane, point } => Entry::new(
+            Kind::Element,
+            format!("Cut face of {body}"),
+            format!("where plane {plane} of the Section Analysis cuts it (not a face of the body), at {}", point3(&json!(point))),
+        ),
         Sel::Body { name } => Entry::new(Kind::Body, name.clone(), String::new()),
         Sel::Occurrence { path } => Entry::new(
             Kind::Body,

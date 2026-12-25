@@ -319,7 +319,7 @@ fn turn_to(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     camera_reply(cmd, cam)
 }
 
-const NORMAL_TO_NEEDS: &str = "select a planar face, a plane or a sketch profile";
+const NORMAL_TO_NEEDS: &str = "select a planar face, a cut face of a section, a plane or a sketch profile";
 
 fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
     let state = s.world_state().ok()?;
@@ -328,6 +328,9 @@ fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
             let plane = state.body(body)?.body.planar_face(*index)?;
             Some((*point, plane.normal()))
         }
+        // The section's own plane, its normal towards the side it hides: that is where its cut
+        // face is seen from.
+        Sel::CutFace { plane, point, .. } => Some((*point, s.cut_plane_at(*plane, *point)?.normal)),
         Sel::Plane { name, feature: picked } => {
             // The design's world planes keep the precedence they always had: `XY` looks at the
             // design's XY plane before a construction plane of the same name answers (an older
