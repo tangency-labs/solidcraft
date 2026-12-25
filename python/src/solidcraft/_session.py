@@ -7,17 +7,24 @@ import atexit
 import json
 import os
 import sys
-from typing import Any, Sequence
+from typing import Any, Collection, Sequence
 
 from ._encode import plain
 from ._mcp import Client, SolidCraftError
+from ._types import _UNSET
 
 try:
     from ._generated import VERSION
+    from ._generated.commands import NULLABLE as COMMAND_NULLABLE
     from ._generated.commands import INDEX, Commands
+    from ._generated.tools import NULLABLE as TOOL_NULLABLE
     from ._generated.tools import Tools
 except ImportError as e:  # pragma: no cover - a source checkout before `cargo xtask python`
     raise ImportError("solidcraft's generated bindings are missing: run `cargo xtask python` in the SolidCraft checkout") from e
+
+
+def _arguments(args: dict[str, Any], extra: dict[str, Any], nullable: Collection[str]) -> dict[str, Any]:
+    return {k: plain(v, k) for k, v in {**args, **extra}.items() if v is not _UNSET and (v is not None or k in nullable)}
 
 
 class Session(Tools):
@@ -56,13 +63,13 @@ class Session(Tools):
         return self.tool_call(name, args, {})
 
     def tool_call(self, name: str, args: dict[str, Any], extra: dict[str, Any]) -> Any:
-        merged = {k: plain(v, k) for k, v in {**args, **extra}.items() if v is not None}
+        merged = _arguments(args, extra, TOOL_NULLABLE.get(name, ()))
         result, notes, images = self._t.call_tool(name, merged)
         self.notes, self.images = notes, images
         return result
 
     def _command(self, command: str, params: dict[str, Any], extra: dict[str, Any]) -> Any:
-        merged = {k: plain(v, k) for k, v in {**params, **extra}.items() if v is not None}
+        merged = _arguments(params, extra, COMMAND_NULLABLE.get(command, ()))
         return self.tool_call("execute", {"command": command, "params": merged}, {})
 
     def call(self, command: str, **params: Any) -> Any:
@@ -71,7 +78,7 @@ class Session(Tools):
 
     def describe(self, command: str) -> Any:
         """A command's documentation and input and output schemas."""
-        return self.tool_call("describe_command", {"command": command}, {})
+        return self.tool_call("describe_command", {"id": command, "schemas": True}, {})
 
     # -- what changed ---------------------------------------------------------------------
 
@@ -183,7 +190,8 @@ def find(word: str = "", limit: int = 20, width: int = 300) -> str:
 
 
 def headless(design: str | None = None, allow_paths: Sequence[str] = (), report: bool = False, cli: str | None = None, extra_args: Sequence[str] = ()) -> Session:
-    """A session on its own headless SolidCraft (closed with the session)."""
+    """A session on its own headless SolidCraft (closed with the session).
+    Pass ``cli="pinned"`` (or ``cli="package"``) to run this package's own ``solidcraft-cli`` version."""
     args = ["--headless"]
     if design:
         args += ["--in", design]
@@ -192,10 +200,21 @@ def headless(design: str | None = None, allow_paths: Sequence[str] = (), report:
     return Session(Client([*args, *extra_args], cli=cli), report=report)
 
 
-def connect(address: str, token: str | None = None, report: bool = False, cli: str | None = None) -> Session:
-    """A session on a running SolidCraft window (its control channel at ``address``)."""
+def connect(
+    address: str,
+    token: str | None = None,
+    report: bool = False,
+    cli: str | None = None,
+    allow_paths: Sequence[str] = (),
+    extra_args: Sequence[str] = (),
+) -> Session:
+    """A session on a running SolidCraft window (its control channel at ``address``).
+    ``allow_paths`` are folders the script may open designs from and save into.
+    Pass ``cli="pinned"`` (or ``cli="package"``) to run this package's own ``solidcraft-cli`` version."""
     args = ["--connect", address] + (["--token", token] if token else [])
-    return Session(Client(args, cli=cli), report=report)
+    for p in allow_paths:
+        args += ["--allow-path", p]
+    return Session(Client([*args, *extra_args], cli=cli), report=report)
 
 
 def session(report: bool | None = None) -> Session:

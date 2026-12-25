@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::browser_find::{Kind, Pattern, find};
 use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::scenario::{Harness, handle_at};
 
@@ -232,7 +233,7 @@ fn the_kind_list_narrows_a_search_to_the_kinds_ticked() {
     assert!(handle_at("browser:search:kinds:badge").is_some(), "the filter shows kinds are ticked");
     // Every kind is counted, ticked or not: the list's numbers.
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0, 10]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0, 10, 0]));
     click(&mut h, "browser:search:kind:body");
     assert_eq!(kinds(&h), [Kind::Sketch]);
     search(&mut h, "bolt");
@@ -265,20 +266,38 @@ fn select_all_selects_what_was_found() {
     assert_eq!(h.app.tree.picked_joints, [h.app.session.doc.assembly.joints[0].id]);
 }
 
+#[test]
+fn joint_origin_browser_search_selects_the_matching_origin() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,10],"name":"Top pivot"})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,0],"name":"Bottom pivot"})).unwrap();
+    search(&mut h, "top pivot");
+    assert!(handle_at("row:Top pivot").is_some());
+    assert!(handle_at("row:Bottom pivot").is_none());
+    click(&mut h, "browser:search:select-all");
+    assert_eq!(h.app.session.selection, [Sel::JointOrigin { name: "Top pivot".into() }]);
+    assert!(h.app.tree.picked_joints.is_empty());
+}
+
 /// Construction geometry is planes, axes and points: the kind list offers Construction for an axis
 /// and a point alone, and the search lists and selects each as its row does.
 #[test]
 fn construction_axes_and_points_are_found_and_selected() {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.run("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"})).unwrap();
-    h.app.run("construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"})).unwrap();
+    let spine = h.app.run("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"})).unwrap()["feature"].as_u64();
+    let pin = h.app.run("construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"})).unwrap()["feature"].as_u64();
     h.frames(3);
     open(&mut h);
     pick_kind(&mut h, "construction");
     assert_eq!((total(&h), count("Spine"), count("Pin")), (2, 1, 1));
     click(&mut h, "browser:search:select-all");
-    assert_eq!(h.app.session.selection, [Sel::Axis { name: "Spine".into() }, Sel::ConstructionPoint { name: "Pin".into() }]);
+    assert_eq!(
+        h.app.session.selection,
+        [Sel::Axis { name: "Spine".into(), feature: spine }, Sel::ConstructionPoint { name: "Pin".into(), feature: pin }]
+    );
 }
 
 #[test]
@@ -455,7 +474,8 @@ fn hide_others_is_one_undo_step() {
 #[test]
 fn f2_renames_a_group_during_a_search() {
     let mut h = assembly();
-    let group = h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"].as_u64().unwrap();
+    let group =
+        ObjectId::from_json(&h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"]).unwrap();
     let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Bolt holes").map(|f| f.id).unwrap();
     h.app.run("browser.move", json!({"component": 0, "folder": "sketches", "group": group, "items": [sketch.to_string()]})).unwrap();
     h.app.run("browser.rename_group", json!({"group": group, "name": "Holes"})).unwrap();
@@ -666,6 +686,31 @@ fn ctrl_f_opens_a_bar_that_waits() {
     h.call("ui.text", json!({"text": "web"}));
     h.frames(2);
     assert_eq!(h.app.tree.search.text, "web");
+}
+
+/// On a Mac the field's hover text names Cmd+F, the key that opens the search there.
+#[test]
+fn the_search_tip_names_cmd_f_on_a_mac() {
+    let mut h = assembly();
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let row = handle_at("row:Document Settings").unwrap();
+    h.call("ui.move", json!({"x": row.x, "y": row.y}));
+    h.frames(1);
+    h.call("ui.key", json!({"key": "F", "cmd": true}));
+    h.frames(2);
+    let field = handle_at("browser:search").unwrap();
+    h.call("ui.move", json!({"x": field.x, "y": field.y}));
+    h.frames(60);
+    let mut texts = Vec::new();
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                texts.push(text.galley.text().to_string());
+            }
+        });
+    }
+    let tip = texts.iter().find(|t| t.contains("by name")).unwrap_or_else(|| panic!("the search's hover text: {texts:?}"));
+    assert!(tip.ends_with("Cmd+F"), "{tip}");
 }
 
 /// Ctrl+F isn't the app's own key: a command given it before the search keeps it, saved or
@@ -955,7 +1000,8 @@ fn groups_do_not_drag_during_a_search() {
     ]});
     h.app.session.run_script(&script).unwrap();
     let mut group = |sketch: &str, name: &str| {
-        let id = h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"].as_u64().unwrap();
+        let id =
+            ObjectId::from_json(&h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "items": []})).unwrap()["group"]).unwrap();
         let sketch = h.app.session.doc.features.iter().find(|f| f.name == sketch).map(|f| f.id).unwrap();
         h.app.run("browser.move", json!({"component": 0, "folder": "sketches", "group": id, "items": [sketch.to_string()]})).unwrap();
         h.app.run("browser.rename_group", json!({"group": id, "name": name})).unwrap();
@@ -1150,10 +1196,11 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let front =
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"})).unwrap()["canvas"].as_u64().unwrap();
-    let logo =
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 40, "name": "Logo decal"})).unwrap()["canvas"].as_u64().unwrap();
+    let insert = |h: &mut crate::scenario::Harness, p: serde_json::Value| {
+        solidcraft_engine::doc::ids::ObjectId::from_json(&h.app.run("canvas.insert", p).unwrap()["canvas"]).unwrap()
+    };
+    let front = insert(&mut h, json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"}));
+    let logo = insert(&mut h, json!({"path": data, "plane": "XZ", "width": 40, "name": "Logo decal"}));
     h.frames(3);
 
     open(&mut h);
@@ -1167,7 +1214,7 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
         assert_eq!(count(gone), 0, "{gone} should be hidden when filtering by Canvases");
     }
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2, 10]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2, 10, 0]));
     click(&mut h, "browser:search:kinds");
 
     // Combining text with the Canvases filter narrows further.
@@ -1216,4 +1263,108 @@ fn feature_search_keeps_repeated_placement_rows_and_search_folds() {
     crate::browser::toggle(&mut h.app, &key, false);
     h.frames(2);
     assert_eq!((total(&h), count("Shape C")), (6, 6));
+}
+
+/// #26338: ticking another kind keeps the rows closed in a text search; new text opens them.
+#[test]
+fn another_kind_keeps_the_rows_closed_in_a_text_search() {
+    let mut h = assembly();
+    search(&mut h, "m2");
+    h.app.tree.search.kinds = [Kind::Body].into();
+    h.frames(2);
+    h.app.tree.search.toggle_closed("row");
+    h.app.tree.search.kinds = [Kind::Body, Kind::Sketch].into();
+    h.frames(2);
+    assert!(h.app.tree.search.closed("row"), "still closed with another kind ticked");
+    h.app.tree.search.text = "bolt".into();
+    h.frames(2);
+    assert!(!h.app.tree.search.closed("row"), "another text opens it again");
+}
+
+/// #26338: with kinds ticked and nothing typed, folded rows stay folded while the filter goes on,
+/// changes and goes off, and a fold made under the filter stays too. Text still opens its hits.
+#[test]
+fn the_kind_filter_keeps_the_trees_folds() {
+    let mut h = assembly();
+    h.app.preferences.browser_components_open = true;
+    h.frames(2);
+    let (c1, c2) = (occurrence(&h, 0, "Column:1"), occurrence(&h, 0, "Column:2"));
+    // What is in a column's placement: the two bolts.
+    let inside = |c: u64| placements().iter().filter(|p| p.len() == 2 && p[0] == c).count();
+    assert_eq!((inside(c1), inside(c2), count("Base plate")), (2, 2, 1));
+    open(&mut h);
+    click(&mut h, &format!("fold:occurrence:{c1}"));
+    crate::browser::toggle(&mut h.app, "c0/bodies", true);
+    h.frames(2);
+    assert_eq!((inside(c1), inside(c2), count("Base plate")), (0, 2, 0));
+    pick_kind(&mut h, "body");
+    assert_eq!((inside(c1), inside(c2), count("Base plate")), (0, 2, 0), "the filter on");
+    click(&mut h, &format!("fold:occurrence:{c2}"));
+    assert_eq!((inside(c1), inside(c2)), (0, 0));
+    pick_kind(&mut h, "sketch");
+    assert_eq!((inside(c1), inside(c2), count("Base plate"), count("Bolt holes")), (0, 0, 0, 1), "the filter changed");
+    pick_kind(&mut h, "all");
+    assert!(!h.app.tree.search.on());
+    assert_eq!((inside(c1), inside(c2), count("Base plate")), (0, 0, 0), "the filter off");
+    // Text opens the folded Bodies folder to show its hit, and the fold comes back without it.
+    search(&mut h, "base plate");
+    assert_eq!(count("Base plate"), 1);
+    search(&mut h, "");
+    assert_eq!(count("Base plate"), 0);
+}
+
+/// #26235: Search the Browser matches group names, exposes Groups in the kind filter, and lets
+/// Select all / Hide others act on the matched group's bodies.
+#[test]
+fn searching_finds_groups_filters_by_group_kind_and_acts_on_group_bodies() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1300}));
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Bolt1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Nut1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Frame"})).unwrap();
+    let fasteners =
+        h.app.run("browser.group", json!({"folder": "bodies", "name": "Fasteners", "items": ["Bolt1"]})).unwrap()["group"].as_u64().unwrap();
+    let _hardware = h.app.run("browser.group", json!({"folder": "bodies", "name": "Nuts", "parent": fasteners, "items": ["Nut1"]})).unwrap()["group"]
+        .as_u64()
+        .unwrap();
+    h.frames(3);
+
+    // Searching "Fasteners" shows the group under Bodies while hiding unrelated bodies.
+    search(&mut h, "fasteners");
+    assert_eq!(total(&h), 1);
+    assert_eq!((count("Bodies"), count("Fasteners"), count("Frame")), (1, 1, 0));
+
+    // Select all selects the bodies inside the matched group (including nested subgroups).
+    click(&mut h, "browser:search:select-all");
+    let mut selected: Vec<String> = h
+        .app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::Body { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    selected.sort();
+    assert_eq!(selected, ["Bolt1", "Nut1"]);
+
+    // Hide others isolates the matched group's bodies, hiding Frame.
+    click(&mut h, "browser:search:hide-others");
+    assert_eq!(hidden_world(&h), ["Frame"]);
+
+    // Searching a nested subgroup keeps its parent group visible as ancestor.
+    search(&mut h, "nuts");
+    assert_eq!(total(&h), 1);
+    assert_eq!((count("Bodies"), count("Fasteners"), count("Nuts")), (1, 1, 1));
+
+    // Kind filter includes Groups and lists both groups when ticked with no text.
+    search(&mut h, "");
+    open(&mut h);
+    click(&mut h, "browser:search:kinds");
+    assert!(handle_at("browser:search:kind:group").is_some(), "Groups appears in the kind filter");
+    click(&mut h, "browser:search:kind:group");
+    assert_eq!(kinds(&h), [Kind::Group]);
+    assert_eq!((total(&h), count("Fasteners"), count("Nuts"), count("Frame")), (2, 1, 1, 0));
 }

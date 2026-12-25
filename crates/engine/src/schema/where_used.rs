@@ -195,7 +195,3 @@ pub struct PropagateResult {
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
-
-#[cfg(test)]
-#[path = "where_used_tests.rs"]
-mod tests;

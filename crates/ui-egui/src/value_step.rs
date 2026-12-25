@@ -1,10 +1,11 @@
-//! Up/Down and the mouse wheel step the number in a focused value field (#2320): one per press
-//! or wheel notch, ten with Shift, a tenth with Alt. Only a plain number steps, alone or with a
-//! unit after it ("20", "20 mm", "2,5 mm", "45 deg", `3"`), and it keeps the unit and the decimal
-//! mark it is written with; anything else (an expression such as `width / 2`, an empty field) is
-//! left as typed, and Up/Down move its text cursor as before. Every expression field gets this
-//! through `params_dialog::complete`, after its completions: while the completion list is open it
-//! keeps the arrows (`expression_complete::begin_frame` takes them before the field sees them).
+//! Up/Down step the number in a focused value field, and the mouse wheel steps the number in a
+//! hovered value field (focused or unfocused, #2320, #32259): one per press or wheel notch, ten
+//! with Shift, a tenth with Alt. Only a plain number steps, alone or with a unit after it ("20",
+//! "20 mm", "2,5 mm", "45 deg", `3"`), and it keeps the unit and the decimal mark it is written
+//! with; anything else (an expression such as `width / 2`, an empty field) is left as typed, and
+//! Up/Down move its text cursor as before. Every expression field gets this through
+//! `params_dialog::complete`, after its completions: while the completion list is open it keeps
+//! the arrows (`expression_complete::begin_frame` takes them before the field sees them).
 //! It is a preference (Preferences › Design, `step_values`), off by default: off, the fields
 //! behave as before.
 
@@ -27,42 +28,176 @@ pub(crate) fn enabled(ctx: &egui::Context) -> bool {
 /// Most wheel notches one frame may add, so a runaway or hostile delta can't fling the value.
 const MAX_NOTCHES: f32 = 100.0;
 
-/// Step the number in `text` for this frame's Up/Down presses and, with the pointer over the
-/// field, its wheel input, while `resp`'s field has the keyboard. The wheel over such a field
-/// steps it instead of scrolling the panel under it. Returns whether the text changed; the whole
-/// new text is then selected, so typing replaces it, as after a pick.
-pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
-    let wheel_key = resp.id.with("value_step_wheel");
-    let hovered = resp.hovered();
-    if !hovered {
-        ui.data_mut(|d| d.remove::<f32>(wheel_key));
-    }
-    if !enabled(ui.ctx()) || !resp.has_focus() || plain(text).is_none() {
+#[derive(Clone, Default)]
+struct WheelTargets {
+    cur_frame: u64,
+    cur: Vec<egui::Rect>,
+    prev_frame: u64,
+    prev: Vec<egui::Rect>,
+}
+
+fn wheel_targets_id() -> egui::Id {
+    egui::Id::unique("value_step_wheel_targets")
+}
+
+fn note_wheel_target(ctx: &egui::Context, rect: egui::Rect) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let targets = d.get_temp_mut_or_default::<WheelTargets>(wheel_targets_id());
+        if targets.cur_frame != frame {
+            targets.prev_frame = targets.cur_frame;
+            targets.prev = std::mem::take(&mut targets.cur);
+            targets.cur_frame = frame;
+        }
+        targets.cur.push(rect);
+    });
+}
+
+/// Whether `pos` lies inside a wheel-eligible value field drawn this frame or the previous frame
+/// (so canvas navigation does not steal wheel input over steppable fields, while labels and
+/// non-literal expressions still allow navigation).
+pub(crate) fn covers_wheel_target(ctx: &egui::Context, pos: egui::Pos2) -> bool {
+    if !enabled(ctx) {
         return false;
     }
-    let mut tenths = ui.input(key_tenths);
-    if hovered {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| {
+        let Some(targets) = d.get_temp::<WheelTargets>(wheel_targets_id()) else { return false };
+        let in_cur = (targets.cur_frame == frame || targets.cur_frame.saturating_add(1) == frame) && targets.cur.iter().any(|r| r.contains(pos));
+        let in_prev = targets.prev_frame.saturating_add(1) == frame && targets.prev.iter().any(|r| r.contains(pos));
+        in_cur || in_prev
+    })
+}
+
+fn consume_tenths(ui: &egui::Ui, wheel_key: egui::Id, allow_keys: bool, allow_wheel: bool) -> i64 {
+    let mut tenths = if allow_keys { ui.input(key_tenths) } else { 0 };
+    if allow_wheel {
         tenths = tenths.saturating_add(wheel_tenths(ui, wheel_key));
         crate::navigation::claim_wheel(ui.ctx());
     }
+    if tenths != 0 && allow_keys {
+        ui.ctx().input_mut(|i| {
+            i.events.retain(
+                |e| !matches!(e, Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. } if tenths_for(*modifiers).is_some()),
+            );
+        });
+    }
+    tenths
+}
+
+/// Step the number in `text` for this frame's Up/Down presses (while focused) and wheel input
+/// (while hovered, focused or unfocused) when `step_values` is on. Returns whether the text
+/// changed; when focused, the whole new text is selected, so typing replaces it, as after a pick.
+pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
+    let wheel_key = resp.id.with("value_step_wheel");
+    let hovered = ui.is_enabled() && resp.hovered();
+    if !hovered {
+        ui.data_mut(|d| d.remove::<f32>(wheel_key));
+    }
+    let on = ui.is_enabled() && enabled(ui.ctx());
+    let focused = resp.has_focus();
+    let plain_number = plain(text).is_some();
+    if on && plain_number {
+        note_wheel_target(ui.ctx(), resp.rect);
+    }
+    let allow_keys = on && focused;
+    let allow_wheel = on && hovered;
+    if (!allow_keys && !allow_wheel) || !plain_number {
+        return false;
+    }
+    let tenths = consume_tenths(ui, wheel_key, allow_keys, allow_wheel);
     if tenths == 0 {
         return false;
     }
     let Some(new) = stepped(text, tenths) else { return false };
-    // Nothing after the field acts on these keys as well.
-    ui.ctx().input_mut(|i| {
-        i.events.retain(
-            |e| !matches!(e, Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. } if tenths_for(*modifiers).is_some()),
-        );
-    });
     *text = new;
-    let n = text.chars().count();
-    let mut state = egui::TextEdit::load_state(ui.ctx(), resp.id).unwrap_or_default();
-    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
-    state.store(ui.ctx(), resp.id);
+    if focused {
+        let n = text.chars().count();
+        let mut state = egui::TextEdit::load_state(ui.ctx(), resp.id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+        state.store(ui.ctx(), resp.id);
+    }
     // The field was drawn with the old text this frame.
     ui.ctx().request_repaint();
     true
+}
+
+/// Up and down arrows at the right edge of a value field holding a plain number, while stepping
+/// is on (#6477): a click steps the number as Up or Down does, ten with Shift, a tenth with Alt,
+/// keeping its unit and decimal mark. They show only while the pointer is over the field or the
+/// field has the focus, so a dialog at rest looks as before. An expression, an empty field, a
+/// disabled one, one too narrow to spare the column or one whose editor did not keep the
+/// column clear of its text (a table cell, a value typed on the canvas) shows none. The arrows
+/// take no keyboard focus: Up and Down in the field step it. Each field's arrows take ids
+/// under the field's own id, so two fields of one row never share them. Returns whether the
+/// text changed.
+pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
+    let width = column_width();
+    if !enabled(ui.ctx())
+        || !ui.is_enabled()
+        || plain(text).is_none()
+        || resp.rect.width() < 4.0 * width
+        || crate::ui_kit::has_own_arrows(ui.ctx(), resp.id)
+        || !crate::ui_kit::keeps_step_column(ui.ctx(), resp.id)
+    {
+        return false;
+    }
+    if !(resp.has_focus() || ui.rect_contains_pointer(resp.rect)) {
+        return false;
+    }
+    // Modifiers with no step (Ctrl, Cmd, Shift+Alt) leave the value as Up and Down do, and the
+    // arrows' accessible name says the step a click makes now.
+    let tenths = ui.input(|i| tenths_for(i.modifiers));
+    let step = match tenths {
+        Some(100) => "10",
+        Some(1) => "0.1",
+        _ => "1",
+    };
+    let row = crate::ui_kit::row_label(ui).to_owned();
+    let now = text.as_str();
+    // A child that takes no room in the row, so the dialog keeps its layout as they come and go.
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(resp.id).max_rect(resp.rect));
+    let new = crate::ui_kit::pointer_step_arrows(&mut child, resp.rect, width, &row, step, |delta| {
+        tenths.and_then(|t| stepped(now, delta.saturating_mul(t)))
+    });
+    let Some(new) = new else {
+        return false;
+    };
+    *text = new;
+    // The click on the arrow took the keyboard from the field: it goes back, so Up, Down and
+    // typing go on in the field the arrow stepped.
+    ui.memory_mut(|m| m.request_focus(resp.id));
+    ui.ctx().request_repaint();
+    true
+}
+
+/// The width of the arrows' column, which a value field keeps clear while stepping is on.
+pub(crate) fn column_width() -> f32 {
+    (solidcraft_theme::Tokens::get().control_height * 0.75).round()
+}
+
+/// This frame's step count (one per press/notch, ten with Shift, a tenth with Alt) for a
+/// drag-or-type number field (`DragValue`) when `step_values` is on, covering focused arrow/wheel
+/// stepping and hovered wheel stepping. Handled arrow events are consumed so `DragValue` does not
+/// also apply its own drag speed, and the wheel is claimed so nothing under the field moves.
+pub(crate) fn numeric_delta(ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
+    let wheel_key = id.with("value_step_wheel");
+    if !ui.is_enabled() || !hovered {
+        ui.data_mut(|d| d.remove::<f32>(wheel_key));
+    }
+    let on = ui.is_enabled() && enabled(ui.ctx());
+    let focused = ui.memory(|m| m.has_focus(id));
+    let allow_keys = on && focused;
+    let allow_wheel = on && hovered;
+    if !allow_keys && !allow_wheel {
+        return 0.0;
+    }
+    let tenths = consume_tenths(ui, wheel_key, allow_keys, allow_wheel);
+    if tenths == 0 {
+        return 0.0;
+    }
+    ui.ctx().request_repaint();
+    tenths as f64 / 10.0
 }
 
 /// One step in tenths for these modifiers: 10 (one), 100 with Shift, 1 with Alt. `None` with Ctrl
@@ -166,7 +301,7 @@ fn plain(text: &str) -> Option<Plain> {
 /// `None` when `text` is not a plain number.
 fn stepped(text: &str, tenths: i64) -> Option<String> {
     let p = plain(text)?;
-    let places = if tenths % 10 == 0 { p.places } else { p.places.max(1) };
+    let places = p.places.max(usize::from(tenths % 10 != 0));
     rewritten(text, &p, p.value + tenths as f64 / 10.0, places)
 }
 

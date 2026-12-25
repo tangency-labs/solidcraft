@@ -3,10 +3,10 @@
 //! (`FaceNamer::part`, a [`SheetPart`]), and the model names the face from that, as it names
 //! every feature's faces (#7990, see `lineage::sheet_lineage`).
 
-use solidcore_record::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 
-use solidcore_record::Region2;
+use cad_values::Region2;
 use solidcraft_feature_sheet_metal::{CornerRelief, Development, JointKind, Sheet, Surface};
 
 use crate::sheet_surface::Piece;
@@ -378,11 +378,27 @@ pub(crate) fn carried_from<T: Clone>(before: &[Option<T>], tool: &[Option<T>], b
     h.faces
         .iter()
         .map(|p| match p.origins.as_slice() {
-            [solidcore_record::brep::history::FaceOrigin::Face { operand: 0, face }] => before.get(*face).cloned().flatten(),
-            [solidcore_record::brep::history::FaceOrigin::Face { operand: 1, face }] => tool.get(*face).cloned().flatten(),
+            [solidcraft_kernel::api::record::brep::history::FaceOrigin::Face { operand: 0, face }] => before.get(*face).cloned().flatten(),
+            [solidcraft_kernel::api::record::brep::history::FaceOrigin::Face { operand: 1, face }] => tool.get(*face).cloned().flatten(),
             _ => None,
         })
         .collect()
+}
+
+/// [`carried_from`] for a union of two parts of one body, `before` the part the other is joined to:
+/// a face merged from faces of both keeps the part it has on the first, so that what was made on
+/// that face or its edges before the two were joined still finds it.
+pub(crate) fn carried_joined<T: Clone>(before: &[Option<T>], tool: &[Option<T>], body: &solidcraft_kernel::Body) -> Vec<Option<T>> {
+    use solidcraft_kernel::api::record::brep::history::FaceOrigin;
+    let n = body.face_count();
+    let Some(h) = body.history().filter(|h| h.faces.len() == n) else { return vec![None; n] };
+    let named = |origins: &[FaceOrigin], from: usize, parts: &[Option<T>]| {
+        origins.iter().find_map(|o| match o {
+            FaceOrigin::Face { operand, face } if *operand == from => parts.get(*face).cloned().flatten(),
+            _ => None,
+        })
+    };
+    h.faces.iter().map(|p| named(&p.origins, 0, before).or_else(|| named(&p.origins, 1, tool))).collect()
 }
 
 /// What made each straight edge of the outlines `own` of panel `i`'s material (in its chart), and

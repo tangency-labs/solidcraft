@@ -21,6 +21,7 @@
 //! | [`is_arc_base`], [`Curve::is_arc`]           | `SmCurve::IsArc` (virtual: base, circle, line, parabola, hyperbola) |
 //! | [`is_line_base`], [`Curve::is_line`]         | `SmCurve::IsLine` (virtual: base, B-spline, line) |
 //! | [`Curve::is_linear`], [`Linearity`]          | `SmCurve::IsLinear`                            |
+//! | [`Curve::may_be_linear`]                   | `SmCurve::IsLinear`'s samples alone            |
 //! | `Curve::is_linear_after_ends` (crate helper) | general `IsLinear` branch after virtual `GetEnds` |
 //! | [`Curve::is_domain_boundary`]                | `SmCurve::IsDomainBoundary` (virtual: base, ellipse, line) |
 //! | [`is_periodic`], [`Curve::is_periodic`]      | `SmCurve::IsPeriodic`                          |
@@ -138,7 +139,7 @@ use crate::geom::vector3d::{acos, sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{max2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
-use crate::nurbs::b_spline_curve::p2::ArcData;
+use crate::nurbs::b_spline_curve::p2::{stays_on_line, ArcData};
 use crate::nurbs::b_spline_curve::speed::SpanSpeed;
 use crate::nurbs::b_spline_curve::{BSplineCurve, GapFix};
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -416,6 +417,14 @@ impl CurveMemoKey {
         })
     }
 
+    /// This key with the owner zone tolerance `zone_tol_3d` a build was given.
+    pub(crate) fn with_owner_zone_tol(self, zone_tol_3d: Option<f64>) -> Self {
+        Self {
+            owner_zone_tol_bits: zone_tol_3d.map(f64::to_bits),
+            ..self
+        }
+    }
+
     /// The kernel part of a memo key, for any memo of a build that reads `k` only
     /// through its tolerances and context scalars; `None` when the memo is off.
     pub(crate) fn of_kernel(k: &Kernel) -> Option<Self> {
@@ -447,6 +456,50 @@ impl CurveMemoKey {
             context_flags: [false],
             ..key
         })
+    }
+
+    /// Not upstream: writes every field of this key into `d` bit for bit as structured
+    /// binary words (destructured exhaustively so adding a field cannot silently drop it
+    /// from memo digests). Replaces formatting a multi-kilobyte `Debug` string on every
+    /// memo lookup.
+    pub(crate) fn write_debug(&self, _k: &Kernel, d: &mut crate::geom::content::Digest) {
+        let Self {
+            tolerances:
+                crate::kernel::Tolerances {
+                    zone_tol_3d,
+                    xsect_tol_3d,
+                    approx_tol_3d,
+                    ang_tol_deg,
+                    tol_gap_gain,
+                    model_size_estimate,
+                    large_small_size_ratio,
+                },
+            context_bits,
+            context_flags,
+            fixes,
+            owner_zone_tol_bits,
+        } = *self;
+        d.tag(0x434D_4B31);
+        d.f64(zone_tol_3d);
+        d.f64(xsect_tol_3d);
+        d.f64(approx_tol_3d);
+        d.f64(ang_tol_deg);
+        d.f64(tol_gap_gain);
+        d.f64(model_size_estimate);
+        d.f64(large_small_size_ratio);
+        for bits in context_bits {
+            d.u64(bits);
+        }
+        for flag in context_flags {
+            d.bool(flag);
+        }
+        d.usize(crate::kernel::UpstreamFixes::NAMES.len());
+        let flag_count = fixes.for_each_flag_word(|word| d.u64(word));
+        d.usize(flag_count);
+        d.bool(owner_zone_tol_bits.is_some());
+        if let Some(bits) = owner_zone_tol_bits {
+            d.u64(bits);
+        }
     }
 }
 
@@ -494,6 +547,25 @@ struct CurveMemoEntry {
     cache: CurveCache<()>,
 }
 
+/// What the tessellation of a UV trim curve in a trimmed surface cache's tree build
+/// reads besides the curve (not upstream, T-5008): the kernel key with the owner zone
+/// tolerance, and the off-axis tolerance the cache's domain gives
+/// ([`crate::surface::trim_srf_cache`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TrimTessellationKey {
+    pub(crate) kernel: CurveMemoKey,
+    pub(crate) off_axis_tolerance_bits: u64,
+}
+
+/// The memo's slots: the [`make_curve_cache`] build and, for a UV trim curve, the
+/// tessellation a trimmed surface cache's tree build made of it (a different build of
+/// the same curve, so it has a slot of its own).
+#[derive(Debug, Default)]
+struct CurveMemoSlots {
+    build: Option<CurveMemoEntry>,
+    trim: Option<(TrimTessellationKey, Arc<CurveCache<()>>)>,
+}
+
 /// The memo of a curve's [`CurveCache`] (not upstream; upstream keeps the cache in
 /// `SmCacheMgr`, keyed by the curve object). It lives in the [`Curve`] value: a clone
 /// shares it (same geometry, same cache), an edit through `&mut Curve` replaces it with
@@ -503,7 +575,7 @@ struct CurveMemoEntry {
 /// auto-trait bound ([`Curve`] is `Send` and not `Sync`, as without it) and needs no
 /// `unsafe`.
 #[derive(Default)]
-pub(crate) struct CurveMemo(OnceLock<Arc<Mutex<Option<CurveMemoEntry>>>>);
+pub(crate) struct CurveMemo(OnceLock<Arc<Mutex<CurveMemoSlots>>>);
 
 impl core::fmt::Debug for CurveMemo {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -526,6 +598,15 @@ impl CurveMemo {
         Self(shared)
     }
 
+    /// Whether `other` shares this memo: a clone of the same curve value, with no edit
+    /// of either since (an edit replaces the memo, [`Curve::kind_mut`]).
+    pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
+        match (self.0.get(), other.0.get()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// The memoised cache for `key`, as a copy naming `handle`.
     fn lookup<O: Copy + PartialEq>(
         &self,
@@ -537,6 +618,7 @@ impl CurveMemo {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entry
+            .build
             .as_ref()
             .filter(|e| e.key == *key)
             .and_then(|e| e.cache.retag(handle))
@@ -549,7 +631,12 @@ impl CurveMemo {
         let entry = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tree = entry.as_ref().filter(|e| e.key == *key)?.cache.tree()?;
+        let tree = entry
+            .build
+            .as_ref()
+            .filter(|e| e.key == *key)?
+            .cache
+            .tree()?;
         tree.node(tree.top_node()?).ok().map(|n| n.bbox)
     }
 
@@ -558,7 +645,46 @@ impl CurveMemo {
         let mut entry = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *entry = Some(CurveMemoEntry { key: *key, cache });
+        entry.build = Some(CurveMemoEntry { key: *key, cache });
+    }
+
+    /// The memoised trim curve tessellation for `key`, shared (not copied).
+    pub(crate) fn trim_tessellation(
+        &self,
+        key: &TrimTessellationKey,
+    ) -> Option<Arc<CurveCache<()>>> {
+        let slot = self.0.get()?;
+        let entry = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry
+            .trim
+            .as_ref()
+            .filter(|(kept, _)| kept == key)
+            .map(|(_, cache)| Arc::clone(cache))
+    }
+
+    /// The memoised trim curve tessellation, whatever its key (tests).
+    #[cfg(test)]
+    pub(crate) fn trim_tessellation_for_tests(&self) -> Option<Arc<CurveCache<()>>> {
+        let slot = self.0.get()?;
+        let entry = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.trim.as_ref().map(|(_, cache)| Arc::clone(cache))
+    }
+
+    /// Memoises the trim curve tessellation `cache` for `key`.
+    pub(crate) fn store_trim_tessellation(
+        &self,
+        key: &TrimTessellationKey,
+        cache: &Arc<CurveCache<()>>,
+    ) {
+        let slot = self.0.get_or_init(Arc::default);
+        let mut entry = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.trim = Some((*key, Arc::clone(cache)));
     }
 }
 
@@ -689,6 +815,22 @@ impl Curve {
     /// Those of the control point count; [`SolidError::Unported`] from the
     /// evaluations (their other failures are ignored, as upstream).
     pub fn is_linear(&self, k: &Kernel, tol: f64, want_deviation: bool) -> Result<Linearity> {
+        self.linear(k, tol, want_deviation, true)
+    }
+
+    /// Whether the curve may be a line within `tol`: [`Curve::is_linear`]'s samples alone, which a
+    /// narrow bend between them passes. For a caller that must reckon with an edge unless it is
+    /// certain to be curved; one that takes the curve for a line asks [`Curve::is_linear`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Curve::is_linear`].
+    pub fn may_be_linear(&self, k: &Kernel, tol: f64) -> Result<bool> {
+        Ok(self.linear(k, tol, false, false)?.linear)
+    }
+
+    /// [`Curve::is_linear`], or with `whole` not set its samples alone.
+    fn linear(&self, k: &Kernel, tol: f64, want_deviation: bool, whole: bool) -> Result<Linearity> {
         let mut out = Linearity {
             linear: false,
             line_point: Vec3::UNDEF,
@@ -740,7 +882,8 @@ impl Curve {
             Some(e) => (e.start, e.end),
             None => (Vec3::UNDEF, Vec3::UNDEF),
         };
-        self.is_linear_after_ends(k, tol, want_deviation, domain, start_pt, end_pt)
+        let ends = [start_pt, end_pt];
+        self.linear_after_ends(k, tol, want_deviation, domain, ends, whole)
     }
 
     /// General `IsLinear` branch after `GetEnds`, retaining the interval captured
@@ -753,6 +896,19 @@ impl Curve {
         domain: Extent1d,
         start_pt: Vec3,
         end_pt: Vec3,
+    ) -> Result<Linearity> {
+        self.linear_after_ends(k, tol, want_deviation, domain, [start_pt, end_pt], true)
+    }
+
+    /// [`Curve::is_linear_after_ends`], or with `whole` not set its samples alone.
+    fn linear_after_ends(
+        &self,
+        k: &Kernel,
+        tol: f64,
+        want_deviation: bool,
+        domain: Extent1d,
+        [start_pt, end_pt]: [Vec3; 2],
+        whole: bool,
     ) -> Result<Linearity> {
         let mut out = Linearity {
             linear: false,
@@ -828,7 +984,12 @@ impl Curve {
         } // end for each sample point.
 
         // Either it's all within tol, or we're calculating pOptActualDeviation.
-        let ret = !want_deviation || out.deviation < tol;
+        let mut ret = !want_deviation || out.deviation < tol;
+        // the points looked at say it may be linear; a B-spline's whole length says whether it
+        // is (not upstream: tangency-labs/solidcraft#36318)
+        if let (true, CurveKind::BSpline(c)) = (ret && whole, self.kind()) {
+            ret = stays_on_line(c, start_pt, base_vec, tol)?;
+        }
         if ret {
             out.linear = true;
             out.line_point = start_pt;
@@ -3556,7 +3717,7 @@ mod tests {
         fn snapshot(curve: &Curve) -> Snapshot {
             let slot = curve.memo().0.get()?;
             let state = slot.lock().unwrap();
-            let entry = state.as_ref().map(|e| {
+            let entry = state.build.as_ref().map(|e| {
                 (
                     e.key,
                     e.cache.spans().as_ptr() as usize,
@@ -3637,5 +3798,54 @@ mod tests {
         let error = is_arc_base(&query, &unevaluable(), |_, _| Ok(false), 10, 1e-6).unwrap_err();
         assert!(matches!(error, SolidError::OutOfFuel { operation, .. }
             if operation == "curve::curve::p5::is_arc_base"));
+    }
+
+    #[test]
+    fn curve_memo_key_binary_digest_distinguishes_every_field_and_fix_flag() {
+        let digest_of = |k: &Kernel, key: CurveMemoKey| {
+            let mut d = crate::geom::content::Digest::new();
+            key.write_debug(k, &mut d);
+            d.finish()
+        };
+
+        let k = Kernel::default();
+        let base_key = CurveMemoKey::of_kernel(&k).unwrap();
+        let base = digest_of(&k, base_key);
+
+        // Determinism across repeated calls.
+        assert_eq!(base, digest_of(&k, base_key));
+
+        // Signed zero distinction on tolerances and owner zone tolerance.
+        let mut neg_zero = base_key;
+        neg_zero.tolerances.zone_tol_3d = 0.0;
+        let d_pos = digest_of(&k, neg_zero);
+        neg_zero.tolerances.zone_tol_3d = -0.0;
+        let d_neg = digest_of(&k, neg_zero);
+        assert_ne!(d_pos, d_neg);
+
+        // None vs Some(0.0) on owner_zone_tol_bits.
+        assert_ne!(base, digest_of(&k, base_key.with_owner_zone_tol(Some(0.0))));
+        assert_ne!(
+            digest_of(&k, base_key.with_owner_zone_tol(Some(0.0))),
+            digest_of(&k, base_key.with_owner_zone_tol(Some(-0.0)))
+        );
+
+        // Each context bit and doing_boolean flag changes the digest.
+        for i in 0..base_key.context_bits.len() {
+            let mut changed = base_key;
+            changed.context_bits[i] ^= 1;
+            assert_ne!(base, digest_of(&k, changed), "context_bits[{i}]");
+        }
+        let mut flipped_bool = base_key;
+        flipped_bool.context_flags[0] = !flipped_bool.context_flags[0];
+        assert_ne!(base, digest_of(&k, flipped_bool));
+
+        // Flipping every single UpstreamFixes flag produces a distinct digest from base.
+        for &name in crate::kernel::UpstreamFixes::NAMES {
+            let mut changed = base_key;
+            let flag = changed.fixes.flag_mut(name).unwrap();
+            *flag = !*flag;
+            assert_ne!(base, digest_of(&k, changed), "UpstreamFixes::{name}");
+        }
     }
 }

@@ -36,12 +36,19 @@
 //! same Hermite net: H is cut to the piece, in homogeneous coordinates, before the nets
 //! are compared.
 //!
+//! A round built in closed form between a plane and a wall pushed out of it
+//! ([`super::wall_plane`]) is not such a Hermite net: its certificate is the closed form's
+//! ([`super::wall_plane::closed_form_distance`]), tried first.
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use crate::math::det;
+use core::cell::Cell;
 use core::cmp::Ordering;
 
-use super::certificate::{gn_certify_span, gn_certify_span_reusing, NurbsCurve, SpanReuse};
+use super::certificate::{
+    gn_certify_span, gn_certify_span_reusing, GnVarying, NurbsCurve, SpanRanOut, SpanReuse,
+};
 use super::continuation::{growth, section_degree, section_weight_range};
 use super::section::{
     certificate_faces, crosses_knot, inner_knots, net_of_spans, param, section_law, varying,
@@ -51,26 +58,81 @@ use super::series::Trunc;
 use super::station::{as_b_spline, GnStation, Nurbs, STATION_ROUNDING_ULPS, STATION_STEP};
 use crate::error::blend::{BlendFailure, SectionInput, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::{gamma, NOW};
 use crate::nurbs::srf_tool::p1::decompose_to_bez;
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::procedural_blend::ProceduralBlend;
 use crate::surface::surface::Surface;
 
 const OP: &str = "blend::fillet_section::recertify";
 
+/// The distance proved, and the equal area thumbweight's enclosure
+/// ([`recertify_with_thumbweight`]).
+type Proved = (f64, Option<[f64; 2]>);
+
+/// What one frame says of a net ([`recertify_in_frame`]).
+enum Tried {
+    /// Within its bound.
+    Proved(Proved),
+    /// A span ran out of levels: finer ones may prove it, from here on.
+    Unproved(Box<Unproved>),
+    /// Not proved, and finer levels in this frame would end the same. With the span it failed on,
+    /// where one did.
+    Refused(Option<usize>),
+}
+
+impl Tried {
+    /// The span the net is not proved on in this frame, by its place among the net's spans.
+    fn doubt(&self) -> Option<usize> {
+        match self {
+            Self::Proved(_) => None,
+            Self::Unproved(at) => Some(at.doubt),
+            Self::Refused(span) => *span,
+        }
+    }
+}
+
+/// Where a frame ran out of levels: the spans before the one it could not prove are proved
+/// there, and the same numbers prove them again to the same bounds.
+struct Unproved {
+    /// How many spans are proved, in the order they are taken ([`in_turn`]).
+    spans: usize,
+    /// The span taken first in this frame.
+    first: Option<usize>,
+    /// The span that ran out, by its place among the net's.
+    doubt: usize,
+    /// The largest distance of those.
+    achieved: f64,
+    /// The varying thumbweight's enclosures so far.
+    vary: GnVarying,
+    /// Where the next span's levels ended.
+    at: SpanRanOut,
+}
+
+/// The `count` spans of a net in the order they are proved: `first` before the others, which go
+/// as they lie. A net is proved where all of its spans are, each on its own, so the order changes
+/// how soon one that is not proved is come to and nothing else.
+fn in_turn(count: usize, first: Option<usize>) -> impl Iterator<Item = usize> {
+    let first = first.filter(|&i| i < count);
+    first
+        .into_iter()
+        .chain((0..count).filter(move |&i| Some(i) != first))
+}
+
 /// A homogeneous control point `(w P, w)`.
-type Hpt = (Vec3, f64);
+pub(super) type Hpt = (Vec3, f64);
 
 /// A Bezier patch over the definition's (s, t): its homogeneous control points
 /// `[i along s][j along t]` and its box.
-struct Piece {
-    net: Vec<Vec<Hpt>>,
-    s: [f64; 2],
-    t: [f64; 2],
+pub(super) struct Piece {
+    pub(super) net: Vec<Vec<Hpt>>,
+    pub(super) s: [f64; 2],
+    pub(super) t: [f64; 2],
 }
 
 /// The largest rounding of `a + b x` (its two operations, each within half an ulp, and
@@ -123,7 +185,7 @@ fn sub_curve(pts: &[Hpt], lo: f64, hi: f64) -> Vec<Hpt> {
 /// largest, `Lambda^k M` after k steps, `Lambda = max (|1 - tau| + |tau|)`), so by the
 /// recurrence `e_(k+1) <= Lambda e_k + gamma_4 Lambda^(k+1) M` the d steps are within
 /// `d gamma_4 Lambda^d M`.
-fn extrapolate_curve(pts: &[Hpt], lo: f64, hi: f64) -> Result<(Vec<Hpt>, f64)> {
+pub(super) fn extrapolate_curve(pts: &[Hpt], lo: f64, hi: f64) -> Result<(Vec<Hpt>, f64)> {
     let d = pts.len().checked_sub(1).ok_or_else(|| {
         SolidError::blend(
             OP,
@@ -372,17 +434,6 @@ fn net_points(net: &BSplineSurface) -> Result<(Vec<Vec3>, Vec<f64>, Vec3)> {
     Ok((points, weights, (lo + hi) * 0.5))
 }
 
-/// The reference point of a blend's own frame: the centre of its net's control points'
-/// box. Its certificate, its net's distance from its rows and its floor are taken in
-/// coordinates about it, so they follow the round's size, not where it lies.
-///
-/// # Errors
-///
-/// `SM_ERR` without NURB data.
-pub(crate) fn frame_centre(net: &BSplineSurface) -> Result<Vec3> {
-    Ok(net_points(net)?.2)
-}
-
 /// The rounding of a rigid motion with a uniform scale applied to a net: each homogeneous
 /// coordinate is a sum of three products and the weighted translation (six operations),
 /// on coordinates of at most the moved net's size, divided by the least weight.
@@ -401,21 +452,26 @@ pub(crate) fn transform_rounding(net: &BSplineSurface) -> Result<f64> {
     Ok(gamma(6) * (w_hi / w_lo) * m)
 }
 
-/// The rounding of moving a blend to its own frame: subtracting the centre rounds each
-/// coordinate once, by at most `u |x - c|`, in the net and in the supports, so the net
-/// and S move by at most `gamma_1` times the net's size about the centre, divided by the
-/// least weight: twice that between them.
-fn frame_rounding(net: &BSplineSurface) -> Result<f64> {
+/// The round's own frame: the centre of its net's control points' box (its certificate,
+/// net's distance from its rows and floor are taken in coordinates about it, so they follow
+/// the round's size, not where it lies), the rounding of moving the blend there (subtracting
+/// the centre rounds each coordinate once, by at most `u |x - c|`, in the net and in the
+/// supports, so the net and S move by at most `gamma_1` times the net's size about the
+/// centre, divided by the least weight: twice that between them), and its farthest control
+/// point from the origin before that move (the coordinate magnitude at which the stored
+/// numbers were rounded).
+fn frame_of(net: &BSplineSurface) -> Result<(Vec3, f64, f64)> {
     let (points, weights, centre) = net_points(net)?;
     let m = points
         .iter()
         .fold(0.0_f64, |a, p| a.max((*p - centre).length()));
+    let reach = points.iter().fold(0.0_f64, |a, p| a.max(p.length()));
     let (w_lo, w_hi) = weights
         .iter()
         .fold((f64::INFINITY, 0.0_f64), |(lo, hi), &w| {
             (lo.min(w), hi.max(w))
         });
-    Ok(2.0 * gamma(1) * (w_hi / w_lo) * m)
+    Ok((centre, 2.0 * gamma(1) * (w_hi / w_lo) * m, reach))
 }
 
 /// A span's Hermite rows ([`NetForm::span`]) as a grid `[i along s][j across]`.
@@ -480,7 +536,7 @@ pub(crate) fn stored_net_distance(
 
 /// The net's Bezier pieces over the definition's (s, t), each net ordered by increasing s
 /// and t.
-fn pieces(pb: &ProceduralBlend, ld: usize) -> Result<Vec<Piece>> {
+pub(super) fn pieces(pb: &ProceduralBlend, ld: usize, degree_s: usize) -> Result<Vec<Piece>> {
     let not_its = || SolidError::invalid_input(OP, "the net is not of its definition's degrees");
     let d = pb.definition();
     let nurb = pb.net().gw_nurb().ok_or_else(|| {
@@ -498,7 +554,7 @@ fn pieces(pb: &ProceduralBlend, ld: usize) -> Result<Vec<Piece>> {
             let (p, q) = patch.degrees();
             // (p, q) along (u, v); s is u unless the map is swapped
             let (ds, dt) = if d.swapped { (q, p) } else { (p, q) };
-            if ds != 3 || dt + 1 != ld {
+            if ds != degree_s || dt + 1 != ld {
                 return Err(not_its());
             }
             let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (
@@ -564,10 +620,11 @@ fn pieces(pb: &ProceduralBlend, ld: usize) -> Result<Vec<Piece>> {
 /// definition (its definition is not enclosed yet); those of the station solves and the
 /// certificate.
 ///
-/// The work is done in the round's own frame ([`frame_centre`]): the blend is moved by
+/// The work is done in the round's own frame ([`frame_of`]): the blend is moved by
 /// minus its centre (supports, leader and net), so the certificate's enclosures, the
 /// net's distance from its rows and the floor follow the round's size, not where it lies;
-/// the move's own rounding ([`frame_rounding`]) is added to the net's distance.
+/// the move's own rounding is added to the net's distance. A net not proved there is tried in
+/// other frames, and with finer levels, before it is refused ([`recertify_near_tangent`]).
 pub fn recertify(k: &Kernel, pb: &ProceduralBlend) -> Result<f64> {
     Ok(recertify_with_thumbweight(k, pb)?.0)
 }
@@ -579,16 +636,146 @@ pub fn recertify(k: &Kernel, pb: &ProceduralBlend) -> Result<f64> {
 /// # Errors
 ///
 /// Those of [`recertify`].
-pub fn recertify_with_thumbweight(
-    k: &Kernel,
-    pb: &ProceduralBlend,
-) -> Result<(f64, Option<[f64; 2]>)> {
+pub fn recertify_with_thumbweight(k: &Kernel, pb: &ProceduralBlend) -> Result<Proved> {
     crate::profile::profile_scope!(k, "blend::certificate::recertify");
-    let centre = frame_centre(pb.net())?;
+    let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
-    recertify_in_frame(k, &local, pb.bound(), frame_rounding(pb.net())?)?.ok_or_else(|| {
+    let tried = recertify_in_frame(k, &local, pb.bound(), shift, reach, None, None)?;
+    let doubt = tried.doubt();
+    let at = match tried {
+        Tried::Proved(proved) => return Ok(proved),
+        Tried::Unproved(at) => Some(at),
+        Tried::Refused(_) => None,
+    };
+    recertify_near_tangent(k, pb, (local, shift, at), doubt, reach)?.ok_or_else(|| {
         SolidError::invalid_input(OP, "the net is not within its bound of its definition")
     })
+}
+
+/// How many levels past [`super::certificate::SPAN_MAX_LEVEL`] a net not proved with those is
+/// tried with ([`recertify_near_tangent`]).
+const DEEPER_LEVELS: u32 = 4;
+
+/// [`recertify_in_frame`] of a blend its own frame (`own`: the blend there, the move's
+/// rounding, and where it ran out of levels) does not prove (tangency-labs/solidcraft#37447):
+/// where it lies, then in the own placement of each support that is a cylinder, cone, sphere or
+/// torus; and where none of these proves it, in each of them again with [`DEEPER_LEVELS`] more
+/// levels. `None` where none proves it. A distance is the same in every frame, so a proof in one
+/// is a proof. The further levels go on from where the frame ran out ([`Unproved`]), and a frame
+/// that ended for any other reason is not tried with them (#38239).
+///
+/// Each frame starts at the span the one before it failed on (`doubt`: the own frame's): a net
+/// too close to its bound there in one frame mostly is in the next, whose other spans are then
+/// not proved for nothing (#38239).
+///
+/// Between two faces nearly tangent to each other the stations' derivatives are large, and the
+/// width of the faces' enclosures with them, a width that differs from frame to frame and falls
+/// from level to level: a bound close under the target is then proved or not by the frame.
+/// `Build` proves a net where the blend lies, where a sphere made at the origin has a net of
+/// zeros and equal coordinates, and with levels its spans took from the ones they were halved
+/// from. A chamfer of the rim of a ball bored by a cylinder, 4 degrees from tangent at the rim's
+/// top, was made so and could not be read back from its record.
+///
+/// # Errors
+///
+/// A cancel and an empty fuel tank; any other failure is a frame that proves nothing.
+fn recertify_near_tangent(
+    k: &Kernel,
+    pb: &ProceduralBlend,
+    own: (ProceduralBlend, f64, Option<Box<Unproved>>),
+    doubt: Option<usize>,
+    reach: f64,
+) -> Result<Option<Proved>> {
+    let passes = |e: &SolidError| e.is_cancelled() || e.is_out_of_fuel();
+    let doubted = Cell::new(doubt);
+    let tried_in = |frame: &ProceduralBlend, shift: f64, from: Option<&Unproved>| {
+        let made = recertify_in_frame(k, frame, pb.bound(), shift, reach, from, doubted.get());
+        let tried = match made {
+            Err(e) if passes(&e) => return Err(e),
+            made => made.unwrap_or(Tried::Refused(None)),
+        };
+        doubted.set(tried.doubt().or_else(|| doubted.get()));
+        Ok(tried)
+    };
+    let here = match tried_in(pb, 0.0, None)? {
+        Tried::Proved(proved) => return Ok(Some(proved)),
+        Tried::Unproved(at) => Some(at),
+        Tried::Refused(_) => None,
+    };
+    // the frames finer levels may still prove it in, and where each ran out of them
+    let mut frames = Vec::new();
+    if let (local, shift, Some(at)) = own {
+        frames.push((local, shift, at));
+    }
+    for support in pb.supports() {
+        let Some(
+            AnalyticSupport::Cylinder { placement, .. }
+            | AnalyticSupport::Cone { placement, .. }
+            | AnalyticSupport::Sphere { placement, .. }
+            | AnalyticSupport::Torus { placement, .. },
+        ) = AnalyticSupport::of(support)
+        else {
+            continue;
+        };
+        let place = placement.invert();
+        let placed =
+            motion_rounding(k, pb, &place).and_then(|shift| Ok((pb.placed_by(k, &place)?, shift)));
+        let (frame, shift) = match placed {
+            Err(e) if passes(&e) => return Err(e),
+            Err(_) => continue,
+            Ok(placed) => placed,
+        };
+        match tried_in(&frame, shift, None)? {
+            Tried::Proved(proved) => return Ok(Some(proved)),
+            Tried::Unproved(at) => frames.push((frame, shift, at)),
+            Tried::Refused(_) => {}
+        }
+    }
+    if let Some(at) = here {
+        if let Tried::Proved(proved) = tried_in(pb, 0.0, Some(&at))? {
+            return Ok(Some(proved));
+        }
+    }
+    for (frame, shift, at) in &frames {
+        if let Tried::Proved(proved) = tried_in(frame, *shift, Some(at))? {
+            return Ok(Some(proved));
+        }
+    }
+    Ok(None)
+}
+
+/// How far the net and S may move from each other by the rounding of the rigid motion `place` of
+/// a blend: each homogeneous coordinate is a sum of three products and the weighted translation
+/// (six operations), on coordinates of at most the control points' length and the
+/// translation's, over the least weight; and the placement's axes are unit and square to eight
+/// epsilons. `gamma(32)` holds the point's three coordinates and the axes, and the net and the
+/// supports each move by it: twice that between them.
+///
+/// # Errors
+///
+/// `SM_ERR` for a support or net without NURBS data.
+fn motion_rounding(k: &Kernel, pb: &ProceduralBlend, place: &Axis2Placement) -> Result<f64> {
+    let of = |net: &BSplineSurface| -> Result<f64> {
+        let (points, weights, _) = net_points(net)?;
+        let m = points.iter().fold(0.0_f64, |a, p| a.max(p.length()));
+        let (w_lo, w_hi) = weights
+            .iter()
+            .fold((f64::INFINITY, 0.0_f64), |(lo, hi), &w| {
+                (lo.min(w), hi.max(w))
+            });
+        Ok((w_hi / w_lo) * (m + place.origin().length()))
+    };
+    let mut size = of(pb.net())?;
+    for support in pb.supports() {
+        let form = as_b_spline(k, support)?.ok_or_else(|| {
+            SolidError::blend(
+                OP,
+                BlendFailure::SectionUnsupported(SectionLimit::FaceNotNurbs),
+            )
+        })?;
+        size = size.max(of(&form)?);
+    }
+    Ok(2.0 * gamma(32) * size)
 }
 
 /// The bound of a blend whose net was edited after it was built (#17015: a fillet's join
@@ -607,9 +794,10 @@ pub fn recertify_with_thumbweight(
 /// one of its definition's stations, the station solves, the certificate); `InvalidInput`
 /// for a bound that is not finite.
 pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<f64>> {
-    let centre = frame_centre(pb.net())?;
+    let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
-    let Some((achieved, _)) = recertify_in_frame(k, &local, ceiling, frame_rounding(pb.net())?)?
+    let Tried::Proved((achieved, _)) =
+        recertify_in_frame(k, &local, ceiling, shift, reach, None, None)?
     else {
         return Ok(None);
     };
@@ -626,15 +814,31 @@ pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<
 }
 
 /// [`recertify_with_thumbweight`] of a blend already in its own frame, against `bound`,
-/// its net's distance from its rows taken as at least `shift` more.
-/// `None` where the net is not proved within `bound`.
+/// its net's distance from its rows taken as at least `shift` more; `reach` is the blend's
+/// farthest control point from the origin before moving to its own frame.
+/// `from` is where this same blend in this same frame ran out of levels: it goes on from there,
+/// with [`DEEPER_LEVELS`] more ([`SpanReuse::deeper`]). `doubt` is the span to prove first
+/// ([`in_turn`]), where `from` does not say.
 #[allow(clippy::too_many_lines)]
 fn recertify_in_frame(
     k: &Kernel,
     pb: &ProceduralBlend,
     bound: f64,
     shift: f64,
-) -> Result<Option<(f64, Option<[f64; 2]>)>> {
+    reach: f64,
+    from: Option<&Unproved>,
+    doubt: Option<usize>,
+) -> Result<Tried> {
+    // a round between a plane and a wall pushed out of it, built in closed form on the
+    // profile: its own certificate, the build's (`wall_plane`); any other net, or one it
+    // does not prove, as below
+    if from.is_none() {
+        match super::wall_plane::closed_form_distance(k, pb, bound, shift, reach) {
+            Ok(Some(achieved)) => return Ok(Tried::Proved((achieved, None))),
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     let d = pb.definition();
     let n = d.order as usize;
     let equal_area = n >= 2 && d.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA;
@@ -651,7 +855,7 @@ fn recertify_in_frame(
     let any_defs = defs.faces.iter().any(Option::is_some);
     let face_n = [&n0, &n1];
     let leader_n = NurbsCurve::of(&d.leader)?;
-    let law = section_law(d.law.as_ref(), d.chamfer)?;
+    let law = section_law(d.law.as_ref(), d.chamfer, d.shared)?;
 
     // the stations: the seeds' knots
     let [seed0, seed1] = &d.seeds;
@@ -686,7 +890,7 @@ fn recertify_in_frame(
     };
 
     // each piece's span
-    let pieces = pieces(pb, ld)?;
+    let pieces = pieces(pb, ld, 3)?;
     let floor = precision_floor(k, faces, d.order, pb.net())?;
     let mut span_of = Vec::new();
     let mut used = vec![false; sigma.len()];
@@ -732,17 +936,31 @@ fn recertify_in_frame(
     // the stations the pieces need, on the pieces after them and (but the first) before
     let stations = definition_stations(k, &system, [seed0, seed1], &sigma, &used)?;
     let solved: Vec<GnStation> = stations.iter().flatten().copied().collect();
-    let mut vary = varying(n, r, &solved, equal_area);
+    let mut vary = from.map_or_else(
+        || varying(n, r, &solved, equal_area),
+        |from| from.vary.clone(),
+    );
 
     // span by span: the nets compared, then the certificate for what the bound leaves
-    let mut achieved = 0.0_f64;
+    let mut achieved = from.map_or(0.0_f64, |from| from.achieved);
+    let proved_before = from.map_or(0, |from| from.spans);
     let spans: Vec<usize> = {
         let mut s = span_of.clone();
         s.sort_unstable();
         s.dedup();
         s
     };
-    for span in spans {
+    // as they lie where the spans are not each on its own: an equal area thumbweight's range is
+    // met over them, and a blend by its definition keeps what they solve
+    let first = match from {
+        Some(from) => from.first,
+        None => doubt.filter(|_| !equal_area && !any_defs),
+    };
+    let turns = in_turn(spans.len(), first).enumerate().skip(proved_before);
+    for (nth, place) in turns {
+        let Some(&span) = spans.get(place) else {
+            continue;
+        };
         k.check_cancelled(OP)?;
         let (Some(Some(a)), Some(Some(b))) = (stations.get(span), stations.get(span + 1)) else {
             return Err(SolidError::blend(
@@ -869,12 +1087,14 @@ fn recertify_in_frame(
             target = target.min(bound - delta_out.unwrap_or(0.0) - floor);
         }
         if target.partial_cmp(&0.0) != Some(Ordering::Greater) {
-            return Ok(None);
+            return Ok(Tried::Refused(Some(place)));
         }
         // to the target: the bound was proved before, and the levels' halving guess must
         // not stop this run a level short of it where its rounding differs from that run's
         let mut reuse = SpanReuse {
             to_target: true,
+            deeper: if from.is_some() { DEEPER_LEVELS } else { 0 },
+            resume: from.filter(|from| from.spans == nth).map(|from| from.at),
             ..SpanReuse::default()
         };
         let certified = gn_certify_span_reusing(
@@ -916,12 +1136,22 @@ fn recertify_in_frame(
             total.partial_cmp(&bound),
             Some(Ordering::Less | Ordering::Equal)
         ) {
-            return Ok(None);
+            return Ok(match reuse.ran_out {
+                Some(at) => Tried::Unproved(Box::new(Unproved {
+                    spans: nth,
+                    first,
+                    doubt: place,
+                    achieved,
+                    vary,
+                    at,
+                })),
+                None => Tried::Refused(Some(place)),
+            });
         }
         achieved = achieved.max(total);
     }
     let [lo, hi] = vary.w;
-    Ok(Some((
+    Ok(Tried::Proved((
         achieved,
         (equal_area && lo <= hi).then_some([lo, hi]),
     )))
@@ -1166,7 +1396,7 @@ fn spans_of_definition(
     let ([n0, n1], mut defs) = certificate_faces(k, faces, n, d.law.is_some())?;
     let any_defs = defs.faces.iter().any(Option::is_some);
     let leader_n = NurbsCurve::of(&d.leader)?;
-    let law = section_law(d.law.as_ref(), d.chamfer)?;
+    let law = section_law(d.law.as_ref(), d.chamfer, d.shared)?;
     let [seed0, seed1] = &d.seeds;
     let sigma = seed0.knots(None)?.0;
     if seed1.knots(None)?.0 != sigma || sigma.len() < 2 {

@@ -195,8 +195,11 @@ pub(super) fn eval_n<const N: usize, C: CurveEvaluate + ?Sized>(
     from_left: bool,
     non_zero_tangents: bool,
 ) -> Result<[Vec3; N]> {
-    let v = curve.evaluate(k, t, num_derivs, from_left, non_zero_tangents)?;
     let mut out = [Vec3::UNDEF; N];
+    if curve.evaluate_into(k, t, num_derivs, &mut out)? {
+        return Ok(out);
+    }
+    let v = curve.evaluate(k, t, num_derivs, from_left, non_zero_tangents)?;
     for (d, s) in out.iter_mut().zip(v) {
         *d = s;
     }
@@ -2775,6 +2778,48 @@ mod tests {
             &Extent1d::from_min_max(a, b),
             &BoundedLineOptions::default(),
         ))
+    }
+
+    /// A line evaluated into a slice keeps the derivative-order limit of `Curve::evaluate`: an
+    /// order past it is refused and nothing is written.
+    #[test]
+    fn a_line_evaluated_into_a_slice_refuses_an_order_past_the_limit() {
+        let k = Kernel::default();
+        let c = line([0.0; 3], [1.0, 0.0, 0.0], 0.0, 1.0);
+        let mut out = vec![Vec3::ZERO; crate::curve::MAX_EVAL_DERIVS + 2];
+        assert!(c.evaluate_into(&k, 0.5, false, false, &mut out).is_err());
+        assert!(out.iter().all(|p| *p == Vec3::ZERO), "nothing written");
+        let mut within = vec![Vec3::ZERO; crate::curve::MAX_EVAL_DERIVS + 1];
+        assert!(c.evaluate_into(&k, 0.5, false, false, &mut within).is_ok());
+    }
+
+    /// Under proof work a line evaluated into a slice stops as `Curve::evaluate` does on an
+    /// order past the limit: the charge comes first, so the work is stopped and the error is the
+    /// work's, not an invalid input, and nothing is written.
+    #[test]
+    fn a_line_evaluated_into_a_slice_under_proof_work_stops_as_evaluate_does() {
+        use crate::geom::context::ProofWork;
+        let original = Kernel::default();
+        let c = line([0.0; 3], [1.0, 0.0, 0.0], 0.0, 1.0);
+        let order = crate::curve::MAX_EVAL_DERIVS + 1;
+        let work = ProofWork::new(crate::prism::sheet::READ_WORK);
+        let query = original.optional_proof_view(&work).unwrap();
+        let whole = c.evaluate(&query, 0.5, order, false, false);
+        assert!(
+            matches!(whole, Err(SolidError::OutOfFuel { .. })),
+            "{whole:?}"
+        );
+        assert!(work.is_disabled());
+        let work = ProofWork::new(crate::prism::sheet::READ_WORK);
+        let query = original.optional_proof_view(&work).unwrap();
+        let mut out = vec![Vec3::ZERO; order + 1];
+        let into = c.evaluate_into(&query, 0.5, false, false, &mut out);
+        assert!(
+            matches!(into, Err(SolidError::OutOfFuel { .. })),
+            "{into:?}"
+        );
+        assert!(work.is_disabled());
+        assert!(out.iter().all(|p| *p == Vec3::ZERO), "nothing written");
     }
 
     #[test]

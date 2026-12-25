@@ -46,8 +46,10 @@ export function assetNames(version: string): string[] {
       const cpu = a === "x64" ? "x86_64" : a === "arm64" ? "aarch64" : "";
       return cpu ? [`solidcraft-cli-${version}-linux-${cpu}.tar.gz`, `solidcraft-${version}-linux-${cpu}.tar.gz`] : [];
     }
-    case "darwin":
-      return [`solidcraft-cli-${version}-macos-universal.zip`];
+    case "darwin": {
+      const cpu = a === "x64" ? "x86_64" : a === "arm64" ? "aarch64" : "";
+      return cpu ? [`solidcraft-cli-${version}-macos-${cpu}.zip`] : [];
+    }
     case "win32": {
       const cpu = a === "x64" ? "x64" : a === "arm64" ? "arm64" : "";
       return cpu ? [`solidcraft-cli-${version}-windows-${cpu}.zip`, `solidcraft-${version}-windows-${cpu}-portable.zip`] : [];

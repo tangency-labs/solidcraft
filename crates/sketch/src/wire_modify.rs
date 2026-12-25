@@ -4,10 +4,11 @@
 //! every other 3D wire in the sketch (lines, arcs, splines, points, linked 3D curves), every 2D
 //! planar curve lifted onto the sketch plane, and every 3D point constrained onto the target wire.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::model::{CurveKind, Result, Sketch, SketchError, in_range3};
 use crate::wire::{ARC_TOL, BREAK_GAP, Wire, WireArc, arc_polyline, arc_sweep, drawn_polyline, over_plane_arc_point, over_plane_point};
@@ -159,7 +160,7 @@ impl WireShape {
                 let u = arc.start - arc.center;
                 let e = arc.normal.cross(u);
                 let t = sweep * f;
-                arc.center + u * t.cos() + e * t.sin()
+                arc.center + u * t.det_cos() + e * t.det_sin()
             }
         }
     }
@@ -176,7 +177,7 @@ impl WireShape {
             }
             Self::Arc(arc, sweep) => {
                 let (u, v) = (arc.start - arc.center, p - arc.center);
-                let mut angle = u.cross(v).dot(arc.normal).atan2(u.dot(v));
+                let mut angle = u.cross(v).dot(arc.normal).det_atan2(u.dot(v));
                 if angle < 0.0 {
                     angle += TAU;
                 }
@@ -281,7 +282,7 @@ impl Circle3 {
         }
         let Some((u, sweep)) = self.arc else { return true };
         let e = self.normal.cross(u);
-        let mut ang = v.dot(e).atan2(v.dot(u));
+        let mut ang = v.dot(e).det_atan2(v.dot(u));
         if ang < 0.0 {
             ang += TAU;
         }
@@ -413,7 +414,7 @@ fn circle_vs_circle_3d(arc: &WireArc, other: &Circle3, out: &mut Vec<Vec3>) {
             {
                 let e = other.normal.cross(u);
                 out.push(other.center + u * other.radius);
-                out.push(other.center + (u * sweep.cos() + e * sweep.sin()) * other.radius);
+                out.push(other.center + (u * sweep.det_cos() + e * sweep.det_sin()) * other.radius);
             }
             return;
         }
@@ -602,7 +603,7 @@ fn collect_support_hits(
                         && radius > 1e-12
                     {
                         let v = end - center;
-                        let mut sweep = u.cross(v).dot(normal).atan2(u.dot(v));
+                        let mut sweep = u.cross(v).dot(normal).det_atan2(u.dot(v));
                         if sweep <= 0.0 {
                             sweep += TAU;
                         }
@@ -627,7 +628,7 @@ fn collect_support_hits(
     // 3. Any 3D point explicitly constrained onto `skip_id`.
     for c in &sk.wire_constraints {
         let wp = match &c.kind {
-            WireConstraintKind::PointOnLine { p, line } if line == skip_id => Some(p),
+            WireConstraintKind::PointOnLine { p, line } | WireConstraintKind::Midpoint { p, line } if line == skip_id => Some(p),
             WireConstraintKind::PointOnCurve { p, curve } if curve == skip_id => Some(p),
             _ => None,
         };
@@ -709,8 +710,14 @@ fn wire_end_is_held(sk: &Sketch, id: &str, end_idx: usize, end_pt: Vec3, space: 
                 return true;
             }
             WireConstraintKind::Equal { a, b, arcs: false } if a == id || b == id => return true,
+            WireConstraintKind::ArcLength { arc, .. } if arc == id && !c.driven => return true,
             WireConstraintKind::Tangent { line, arc, line_end, arc_end }
                 if (line == id && *line_end == end_idx) || (arc == id && *arc_end == end_idx) =>
+            {
+                return true;
+            }
+            WireConstraintKind::TangentCurve { curve, end: Some(e), .. } | WireConstraintKind::TangentToPlane { curve, end: Some(e), .. }
+                if curve == id && *e == end_idx =>
             {
                 return true;
             }
@@ -831,7 +838,7 @@ fn wire_extend_target(sk: &Sketch, w: &Wire, shape: WireShape, frame: &WireFrame
             let mut best: Option<(f64, Vec3)> = None;
             collect_support_hits(sk, &w.id, w.space, shape, frame, |hit| {
                 let v = hit - arc.center;
-                let mut ang = v.dot(e).atan2(v.dot(u));
+                let mut ang = v.dot(e).det_atan2(v.dot(u));
                 if ang < 0.0 {
                     ang += TAU;
                 }
@@ -841,7 +848,7 @@ fn wire_extend_target(sk: &Sketch, w: &Wire, shape: WireShape, frame: &WireFrame
                 }
                 if best.is_none_or(|(d, _)| travel < d - 1e-7) {
                     let target_ang = if at_end { end_ang + travel } else { end_ang - travel };
-                    let exact = arc.center + (u * target_ang.cos() + e * target_ang.sin()) * arc.radius;
+                    let exact = arc.center + (u * target_ang.det_cos() + e * target_ang.det_sin()) * arc.radius;
                     best = Some((travel, exact));
                 }
             })?;
@@ -881,9 +888,11 @@ fn apply_wire_extension(
                 let added = sk.add_drawn_wire_in(&[end_pt, hit], w.space)?;
                 Ok(WireExtendOutcome { moved: added.clone(), touched_wires: vec![added] })
             } else {
-                // Release PointOnLine / PointOnCurve on the moved end so the line can run past it.
+                // Release point-on-curve and midpoint relations on the moved end so the line can run past it.
                 sk.wire_constraints.retain(|c| match &c.kind {
-                    WireConstraintKind::PointOnLine { p, .. } | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
+                    WireConstraintKind::Midpoint { p, .. }
+                    | WireConstraintKind::PointOnLine { p, .. }
+                    | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
                     _ => true,
                 });
                 let mut fit = w.fit.clone();
@@ -904,10 +913,10 @@ fn apply_wire_extension(
             let e = arc.normal.cross(u);
             let angle_of = |p: Vec3| {
                 let v = p - arc.center;
-                let a = v.dot(e).atan2(v.dot(u));
+                let a = v.dot(e).det_atan2(v.dot(u));
                 if a < 0.0 { a + TAU } else { a }
             };
-            let point_at = |a: f64| arc.center + (u * a.cos() + e * a.sin()) * arc.radius;
+            let point_at = |a: f64| arc.center + (u * a.det_cos() + e * a.det_sin()) * arc.radius;
             if held {
                 let (new_start, new_end) = if at_end { (end_pt, hit) } else { (hit, end_pt) };
                 let a0 = angle_of(new_start);
@@ -920,7 +929,9 @@ fn apply_wire_extension(
                 Ok(WireExtendOutcome { moved: added.clone(), touched_wires: vec![added] })
             } else {
                 sk.wire_constraints.retain(|c| match &c.kind {
-                    WireConstraintKind::PointOnLine { p, .. } | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
+                    WireConstraintKind::Midpoint { p, .. }
+                    | WireConstraintKind::PointOnLine { p, .. }
+                    | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
                     _ => true,
                 });
                 let new_arc = if at_end { WireArc { end: hit, ..arc } } else { WireArc { start: hit, ..arc } };
@@ -928,7 +939,7 @@ fn apply_wire_extension(
                 let new_u = (new_arc.start - new_arc.center).normalized().ok_or_else(|| SketchError::Invalid("3D arc is degenerate".into()))?;
                 let new_e = new_arc.normal.cross(new_u);
                 let half = 0.5 * new_sweep;
-                let through = new_arc.center + (new_u * half.cos() + new_e * half.sin()) * new_arc.radius;
+                let through = new_arc.center + (new_u * half.det_cos() + new_e * half.det_sin()) * new_arc.radius;
                 let pts = arc_polyline(&new_arc, ARC_TOL);
                 if let Some(target) = sk.wires.get_mut(wi) {
                     target.fit = vec![new_arc.start, through, new_arc.end];
@@ -979,8 +990,12 @@ fn remap_trim_constraints(
             return true;
         }
         match &mut c.kind {
+            // A midpoint belongs to the original whole line, not a retained piece.
+            WireConstraintKind::Midpoint { line, .. } if line == id => false,
             // Length equality no longer matches after trimming the line.
             WireConstraintKind::Equal { a, b, arcs: false } if a == id || b == id => false,
+            // Nor does the whole arc's length fit a piece of it.
+            WireConstraintKind::ArcLength { arc, .. } if arc == id && !c.driven => false,
             WireConstraintKind::Coincident { a, b } => {
                 if touches_removed(a) || touches_removed(b) {
                     return false;
@@ -998,7 +1013,8 @@ fn remap_trim_constraints(
                 remap_point(b);
                 true
             }
-            WireConstraintKind::PointOnLine { p, .. }
+            WireConstraintKind::Midpoint { p, .. }
+            | WireConstraintKind::PointOnLine { p, .. }
             | WireConstraintKind::Fix { p, .. }
             | WireConstraintKind::OnPlane { p, .. }
             | WireConstraintKind::PlaneDistance { p, .. }
@@ -1030,6 +1046,20 @@ fn remap_trim_constraints(
                         && let Some(new_id) = split_end_wire
                     {
                         *arc = new_id.to_string();
+                    }
+                }
+                true
+            }
+            WireConstraintKind::TangentCurve { curve, end: Some(e), .. } | WireConstraintKind::TangentToPlane { curve, end: Some(e), .. } => {
+                if curve == id {
+                    let keep = if *e == 0 { keep_start } else { keep_end };
+                    if !keep {
+                        return false;
+                    }
+                    if *e == last_index
+                        && let Some(new_id) = split_end_wire
+                    {
+                        *curve = new_id.to_string();
                     }
                 }
                 true
@@ -1131,6 +1161,8 @@ impl Sketch {
             remap_trim_constraints(&mut constraints, id, last_index, is_arc, true, true, Some(&created));
             self.wires.splice(wi..=wi, [first, second]);
             self.wire_constraints = constraints;
+            // A blend on the curve's end follows the second piece, which has that end now.
+            self.move_blend_ends(id, crate::wire_blend::WireEnd::End, &created);
             self.prune_wire_constraints();
             self.validate_wire_constraints()?;
             Ok(WireTrimOutcome::Split { kept: id.to_string(), created })
@@ -1250,7 +1282,7 @@ impl Sketch {
                     let u = (arc.start - arc.center).normalized()?;
                     let e = arc.normal.cross(u);
                     let v = q - arc.center;
-                    let mut ang = v.dot(e).atan2(v.dot(u));
+                    let mut ang = v.dot(e).det_atan2(v.dot(u));
                     if ang < 0.0 {
                         ang += TAU;
                     }

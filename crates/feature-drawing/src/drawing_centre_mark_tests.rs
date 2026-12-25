@@ -1,6 +1,5 @@
 use super::*;
 use solidcraft_math::EPS;
-use solidcraft_math::prelude::*;
 
 #[test]
 fn diameter_twenty_and_paper_overshoot_at_both_scales() {
@@ -56,6 +55,28 @@ fn a_centre_line_extends_both_ends_of_projected_points() {
 }
 
 #[test]
+fn a_pitch_circle_splits_round_its_first_hole_and_crosses_every_hole() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let centre = Vec2::new(50.0, 40.0);
+    // Four 3 mm holes on a 20 mm circle, the first straight up from the centre.
+    let holes = [(Vec2::new(50.0, 60.0), 3.0), (Vec2::new(70.0, 40.0), 3.0), (Vec2::new(50.0, 20.0), 3.0), (Vec2::new(30.0, 40.0), 3.0)];
+    let (halves, lines) = pitch_circle(centre, 20.0, &holes, 2.0).unwrap();
+    let [Seg2::Arc { start: first, sweep: a, .. }, Seg2::Arc { start: second, sweep: b, .. }] = halves else { panic!("two arcs") };
+    assert!((first - 0.0).abs() < EPS && (second - PI).abs() < EPS, "a quarter turn either side of the hole at {FRAC_PI_2}");
+    assert_eq!((a, b), (PI, PI));
+    assert_eq!(lines.len(), 4);
+    // Each line runs along its radius, through its hole, 3 + 2 mm past the centre on both sides.
+    assert_eq!(lines[0], Seg2::Line { a: Vec2::new(50.0, 55.0), b: Vec2::new(50.0, 65.0) });
+    assert_eq!(lines[1], Seg2::Line { a: Vec2::new(65.0, 40.0), b: Vec2::new(75.0, 40.0) });
+    assert!(pitch_circle(centre, 20.0, &[], 2.0).is_err(), "no holes");
+    assert!(pitch_circle(centre, 20.0, &[(centre, 3.0)], 2.0).is_err(), "a hole on the centre has no radius");
+    assert!(pitch_circle(centre, 0.0, &holes, 2.0).is_err());
+    assert!(pitch_circle(centre, 20.0, &[(holes[0].0, 0.0)], 2.0).is_err());
+    assert!(pitch_circle(centre, 20.0, &[(holes[0].0, 3.0)], -1.0).is_err());
+    assert!(pitch_circle(Vec2::new(MAX_COORDINATE_MM, 0.0), 20.0, &holes, 2.0).is_err());
+}
+
+#[test]
 fn dimension_gaps_merge_and_keep_distances_for_dash_phase() {
     use super::{GapObstacles, gaps};
     let obstacle = GapObstacles {
@@ -86,4 +107,98 @@ fn measured_text_box_moves_its_gap_and_removing_it_restores_the_stroke() {
     assert!((moved[0].0.end().x - 5.5).abs() < 1e-9);
     obstacles.boxes.clear();
     assert_eq!(gaps(Vec2::ZERO, Vec2::new(10.0, 0.0), &obstacles, 0.5).unwrap(), vec![(Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }, 0.0)]);
+}
+
+#[test]
+fn indexed_gaps_match_the_full_scan_for_a_small_hole_grid() {
+    let mut obstacles = GapObstacles::default();
+    for x in (0..8).map(|i| 12.0 * f64::from(i)) {
+        obstacles.lines.push((Vec2::new(x, 0.0), Vec2::new(x + 4.0, 0.0)));
+        obstacles.lines.push((Vec2::new(x + 3.0, -2.0), Vec2::new(x + 3.0, 2.0)));
+        // Rotated text passes within the gap margin even when its original bounds do not.
+        obstacles.boxes.push([Vec2::new(x + 6.0, 0.5), Vec2::new(x + 8.0, 2.5), Vec2::new(x + 7.0, 3.5), Vec2::new(x + 5.0, 1.5)]);
+    }
+    // The offset of this acute corner extends beyond four margins.
+    obstacles.boxes.push([Vec2::new(43.0, 4.0), Vec2::new(47.0, 4.0), Vec2::new(39.0, 5.0), Vec2::new(35.0, 5.0)]);
+    // The margin can reach a stroke from a collinear line past its endpoint.
+    obstacles.lines.push((Vec2::new(110.75, 0.0), Vec2::new(112.0, 0.0)));
+    let mut cutter = GapCutter::new(&obstacles, 1.0);
+    for x in (0..8).map(|i| 12.0 * f64::from(i)) {
+        for stroke in strokes(Vec2::new(x + 4.0, 0.0), 3.0, 1.0).unwrap() {
+            let (a, b) = (stroke.start(), stroke.end());
+            assert_eq!(cutter.cut(a, b), gaps(a, b, &obstacles, 1.0));
+        }
+    }
+    let a = Vec2::new(53.0, 3.25);
+    let b = Vec2::new(65.0, 3.25);
+    let expected = gaps(a, b, &obstacles, 1.0).unwrap();
+    assert_eq!(expected.len(), 1);
+    assert!(expected[0].0.start().x > a.x);
+    assert_eq!(cutter.cut(a, b).unwrap(), expected);
+    let a = Vec2::new(100.0, 0.0);
+    let b = Vec2::new(110.0, 0.0);
+    let expected = gaps(a, b, &obstacles, 1.0).unwrap();
+    assert_eq!(expected.len(), 1);
+    assert!((expected[0].0.end().x - 109.75).abs() < EPS);
+    assert_eq!(cutter.cut(a, b).unwrap(), expected);
+}
+
+#[test]
+fn a_malformed_obstacle_is_refused_outside_the_stroke_bounds() {
+    let far = Vec2::new(100.0, 100.0);
+    let obstacles = GapObstacles { lines: vec![(far, far)], boxes: Vec::new() };
+    let mut cutter = GapCutter::new(&obstacles, 1.0);
+    assert_eq!(cutter.cut(Vec2::ZERO, Vec2::X), Err(INVALID_GAP));
+}
+
+#[test]
+fn dense_strokes_keep_both_pieces_within_the_gap_budget() {
+    // Distinct dimension strokes all cross x = 2 across the full height of the test.
+    let obstacles =
+        GapObstacles { lines: (0..9600).map(|i| (Vec2::new(2.0, -10.0 - f64::from(i) * 0.001), Vec2::new(2.0, 10.0))).collect(), boxes: Vec::new() };
+    let mut cutter = GapCutter::new(&obstacles, 1.0);
+    for i in 0..100 {
+        let y = f64::from(i) * 0.05;
+        let pieces = cutter.cut(Vec2::new(0.0, y), Vec2::new(10.0, y)).unwrap_or_else(|error| panic!("stroke {i}: {error}"));
+        assert_eq!(pieces.len(), 2, "stroke {i}");
+        for ((segment, distance), (start, end)) in pieces.iter().zip([(0.0, 1.0), (3.0, 10.0)]) {
+            assert!(segment.start().dist(Vec2::new(start, y)) < EPS, "stroke {i}");
+            assert!(segment.end().dist(Vec2::new(end, y)) < EPS, "stroke {i}");
+            assert!((distance - start).abs() < EPS, "stroke {i}");
+        }
+    }
+}
+
+#[test]
+fn the_gap_budget_bounds_dense_queries() {
+    let obstacles = GapObstacles { lines: vec![(Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0)); 100], boxes: Vec::new() };
+    let mut cutter = GapCutter::new(&obstacles, 1.0);
+    cutter.remaining = 100;
+    let a = Vec2::ZERO;
+    let b = Vec2::new(10.0, 0.0);
+    assert_eq!(cutter.cut(a, b).unwrap().len(), 2);
+    assert_eq!(cutter.cut(a, b), Err(GAP_WORK_LIMIT));
+    assert_eq!(cutter.cut(a, b), Err(GAP_WORK_LIMIT));
+}
+
+/// Each arm of a cross, and each end of a centre line, can run its own overshoot: the cross's first
+/// stroke goes from the -x end to the +x end and its second from -y to +y, as the shared one does.
+/// A bad overshoot in any slot is refused.
+#[test]
+fn each_arm_and_line_end_runs_its_own_overshoot() {
+    let centre = Vec2::new(30.0, 40.0);
+    let [across, up] = strokes_ends(centre, 5.0, [9.0, 1.0, 2.0, 0.0]).unwrap();
+    assert_eq!(across, Seg2::Line { a: Vec2::new(23.0, 40.0), b: Vec2::new(44.0, 40.0) });
+    assert_eq!(up, Seg2::Line { a: Vec2::new(30.0, 35.0), b: Vec2::new(30.0, 46.0) });
+    let line = centre_line_ends(Vec2::ZERO, Vec2::new(3.0, 4.0), [5.0, 10.0]).unwrap();
+    assert_eq!(line, Seg2::Line { a: Vec2::new(-3.0, -4.0), b: Vec2::new(9.0, 12.0) });
+    for bad in [-1.0, f64::NAN, f64::INFINITY, MAX_SIDE_MM + 1.0] {
+        for slot in 0..4 {
+            let mut overshoot = [2.0; 4];
+            overshoot[slot] = bad;
+            assert!(strokes_ends(centre, 5.0, overshoot).is_err(), "arm {slot}: {bad}");
+        }
+        assert!(centre_line_ends(Vec2::ZERO, Vec2::X, [bad, 2.0]).is_err(), "past a: {bad}");
+        assert!(centre_line_ends(Vec2::ZERO, Vec2::X, [2.0, bad]).is_err(), "past b: {bad}");
+    }
 }

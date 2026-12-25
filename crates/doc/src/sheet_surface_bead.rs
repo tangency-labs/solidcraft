@@ -16,8 +16,8 @@
 //! and what each face is (see [`face_role`]), never by where it lies or the order it was made in
 //! (#7990).
 
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{
     Bead, BeadAgainst, BeadFace, BeadOutline, BeadPart, BeadRefusal, BeadSection, Fold, FormEdge, FormSurface, Surface,
 };
@@ -147,6 +147,7 @@ pub(crate) fn face_role(face: BeadFace) -> String {
 /// What a bead does to the folded solid: the footprint its panel's cell leaves open (in the
 /// flat, clockwise as a cell's holes run) and the bead's faces that close it, in space, with
 /// what each is. `bead` is its place among the sheet's beads.
+#[derive(Clone)]
 pub(crate) struct Form {
     pub bead: usize,
     pub panel: usize,

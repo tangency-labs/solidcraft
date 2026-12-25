@@ -447,6 +447,19 @@ pub(crate) fn check_tangential_edgeuse_at_vertex(
         } else {
             ivl.max()
         };
+        check_tangential_edgeuse_at_parameter(k, target, eu, t, ang_tol_deg)
+    })())
+}
+
+/// Whether the faces of the side edge meet tangentially at the actual rail crossing.
+pub(crate) fn check_tangential_edgeuse_at_parameter(
+    k: &Kernel,
+    target: &mut Brep,
+    eu: EdgeuseId,
+    t: f64,
+    ang_tol_deg: f64,
+) -> Result<bool> {
+    or_false((|| {
         let opts = eu3::BinormalOptions::default();
         let n1 = eu3::evaluate_binormal(k, target, eu, t, false, &opts)?.face_normal;
         let rad = radial(target, eu)?;
@@ -494,7 +507,7 @@ fn tangent_sides_same_convexity(
 /// the cylinder of its round end), not one surface split by a tangent edge; nor is it
 /// the filleted edge's G1 continuation across the vertex, which the rail runs alongside.
 /// Any failed evaluation answers `false`, as the fork's.
-fn is_tangent_seam_at_vertex(
+pub(crate) fn is_tangent_seam_at_vertex(
     k: &Kernel,
     target: &mut Brep,
     filleted: EdgeuseId,
@@ -605,6 +618,72 @@ fn is_fillet_side_face(target: &Brep, filleted: EdgeuseId, face: Option<FaceId>)
     Ok(face == eu1::face(target, radial(target, filleted)?)?)
 }
 
+/// Whether the face across a tangent seam and the face of the other side edge are one wall
+/// held as two faces at `vertex` (a cylinder cut at the level of the face it stands on, or
+/// built as two cylinders that agree within the corner's tolerance), so that the seam closes
+/// the corner as it does where one face reaches from it to the other side edge.
+///
+/// `all` are the vertex's outward edge uses in order and `index` the blended one's place;
+/// `across` is the seam's edge use on the face across it from the blend and `other_side` the
+/// other side edge's. It holds where:
+/// - exactly one edge lies between the seam and the other side edge round the vertex (the
+///   vertex has four edges), and its two faces are the face across the seam and a face of the
+///   other side edge;
+/// - those two faces meet tangentially at the vertex along it
+///   ([`check_tangential_edgeuse_at_vertex`]): an edge that is no edge of the corner, as the
+///   side edges of that kind are passed below (WR-457);
+/// - the surface of the face across the seam, continued as itself, holds the whole of the
+///   other side edge within `tol_3d` ([`nx1_end::continued_face_holds_edge`]). The end rib
+///   and the cap are built on that surface from the seam to the other side edge, so they end
+///   on that edge within the tolerance whatever the surface of the face beyond it is.
+///
+/// # Errors
+/// Those of the topology lookups; `Unported` and a cancellation from the checks (any other
+/// failure of the continuation or the coincidence check answers `false`).
+#[allow(clippy::too_many_arguments)] // the corner's edge uses and its two tolerances
+fn wall_in_two_faces(
+    k: &Kernel,
+    target: &mut Brep,
+    all: &[EdgeuseId],
+    index: usize,
+    across: EdgeuseId,
+    other_side: EdgeuseId,
+    vertex: VertexId,
+    tangency_tol_deg: f64,
+    tol_3d: f64,
+) -> Result<bool> {
+    let total = all.len();
+    if total != 4 {
+        return Ok(false);
+    }
+    // the one edge use that is neither the blended edge's nor a side edge's
+    let Some(&between) = all.get((index + 2) % 4) else {
+        return Ok(false);
+    };
+    let wall = eu1::face(target, across)?;
+    let beyond = [
+        eu1::face(target, other_side)?,
+        eu1::face(target, radial(target, other_side)?)?,
+    ];
+    let joined = [
+        eu1::face(target, between)?,
+        eu1::face(target, radial(target, between)?)?,
+    ];
+    let joins = wall.is_some()
+        && joined.contains(&wall)
+        && joined
+            .iter()
+            .any(|f| f.is_some() && *f != wall && beyond.contains(f));
+    if !joins || !check_tangential_edgeuse_at_vertex(k, target, between, vertex, tangency_tol_deg)?
+    {
+        return Ok(false);
+    }
+    // a check that cannot be made proves no wall in common: the corner stays as it was
+    or_false(nx1_end::continued_face_holds_edge(
+        k, target, across, other_side, tol_3d,
+    ))
+}
+
 pub(crate) fn new_corner_vertex(
     k: &Kernel,
     pseudo: &mut FilletBrep,
@@ -697,6 +776,10 @@ impl FilletCorner {
         // tangent into a round) nothing lies across the rail's end on that face, which
         // only touches the blend. The rail ends on the seam as on any edge of opposite
         // convexity, and the end face is the one past the other side edge (#2843).
+        // One wall held as two faces is no face between them (SolidCraft #24512): where the
+        // face across the seam meets the other side edge's face along the one edge between
+        // them at the vertex, tangentially there, and its surface continued holds the other
+        // side edge, the seam closes the corner as on one face (`wall_in_two_faces`).
         let mut seam_side = [false, false];
         if !closed_side && total > 3 {
             for kk in 0..2 {
@@ -708,14 +791,27 @@ impl FilletCorner {
                 }
                 let seam = *need(sides.get(kk), "side index")?;
                 let seam_face = eu1::face(target, seam)?;
-                let across = if is_fillet_side_face(target, filleted, seam_face)? {
-                    eu1::face(target, radial(target, seam)?)?
+                // the seam's edge use on the face across it from the blend
+                let seam_across = if is_fillet_side_face(target, filleted, seam_face)? {
+                    radial(target, seam)?
                 } else {
-                    seam_face
+                    seam
                 };
+                let across = eu1::face(target, seam_across)?;
                 let other_side = *need(sides.get(other), "side index")?;
                 if across != eu1::face(target, other_side)?
                     && across != eu1::face(target, radial(target, other_side)?)?
+                    && !wall_in_two_faces(
+                        k,
+                        target,
+                        all,
+                        index,
+                        seam_across,
+                        other_side,
+                        vertex,
+                        crate::math::rad_to_deg(self.tangency_tol_radians),
+                        self.approx_tol_3d,
+                    )?
                 {
                     *need(seam_side.get_mut(kk), "side index")? = true;
                     *need(same.get_mut(kk), "convexity index")? = false;
@@ -829,6 +925,7 @@ impl FilletCorner {
         let mut end_face = None;
         let mut extend_edge = None;
         let mut turned_back = [None, None];
+        let mut short_end = [None, None];
         let mut turned_back_past = 0.0_f64;
 
         for rail in 0..2 {
@@ -924,12 +1021,14 @@ impl FilletCorner {
                         solver_rail,
                         side,
                         vertex,
+                        self.this_approx_tol_3d(),
                     ) {
-                        Ok(Some((tb, past))) => {
-                            if past > turned_back_past {
-                                turned_back_past = past;
+                        Ok(Some(end)) => {
+                            if end.past > turned_back_past {
+                                turned_back_past = end.past;
                             }
-                            Some(tb)
+                            *need(short_end.get_mut(rail), "side index")? = end.short;
+                            Some(end.turned)
                         }
                         // only Unported and a cancellation pass on: any other failure,
                         // `FaceTrimsUnavailable` from the classification included, declines
@@ -979,6 +1078,7 @@ impl FilletCorner {
             end_face,
             extend_edge,
             turned_back,
+            short_end,
             turned_back_past,
         })
     }
@@ -1061,8 +1161,9 @@ impl FilletCorner {
             .ok_or_else(|| invalid("corner without outward edge uses"))?;
         let total = all.len();
 
-        // no work - unhandled case - Currently we handle only 3x2 and 4x2
-        if total > 4 {
+        // no work - unhandled case - Currently we handle only 3x2 and 4x2 (and the pinch, whose
+        // other edges the rails do not cross)
+        if total > 4 && !self.pinch {
             return Err(shape_not_built(OP_NX2, CornerShape::MoreThanFourEdges));
         }
 
@@ -1075,8 +1176,8 @@ impl FilletCorner {
             .vertex
             .ok_or_else(|| invalid("corner without vertex"))?;
 
-        // for 4 EU case
-        if total == 4 {
+        // for 4 EU case (a pinch's rails meet at the vertex, below)
+        if total == 4 && !self.pinch {
             // check state: to be filleted edgeuses are on list of outward edgeuses
             let (Some(found1), Some(found2)) = (
                 all.iter().position(|&eu| eu == base_eu1),
@@ -1135,7 +1236,7 @@ impl FilletCorner {
         // edge stands between the blends' faces): the blends still meet on their crossing. At four edges it is the two blends mitred, one
         // FILLET_X_FILLET edge; at three the edges' angle and the face corner's convexity
         // choose the mitre's kind.
-        let (angle_deg, mixed_convexity) = if total == 3 {
+        let (angle_deg, mixed_convexity) = if total == 3 && !self.pinch {
             let tangency_tol_deg = crate::math::rad_to_deg(self.tangency_tol_radians);
             let (_, angle_deg) = test_g1_continuity(
                 k,
@@ -1161,8 +1262,9 @@ impl FilletCorner {
 
         // For the non-filleted edge(s), we expect the rails to hit it (them).
         // Create a (fillet) vertex there, along with two rail edgeuses.
+        // (Not at a pinch: its rails meet at the vertex, below.)
         for &curr in &all {
-            if curr == base_eu1 || curr == base_eu2 {
+            if self.pinch || curr == base_eu1 || curr == base_eu2 {
                 continue;
             }
             // This edgeuse is in between two filletted edgeuses
@@ -1204,12 +1306,24 @@ impl FilletCorner {
         // there tangentially (the Turn of `FilletCorner::create`): both blends shrink to the
         // vertex, so on each face their rails meet at the vertex itself (not where the
         // rails, run on past it, cross); the mitre between those two points has no length
-        // and the corner is degenerate (`check_and_fix_degeneracy`).
-        if total == 2 {
+        // and the corner is degenerate (`check_and_fix_degeneracy`). Where edges the faces
+        // run on into smoothly stand between the blends, each blend's rail on a side is on
+        // its own face there (`join::join_sides`), and the two still meet at the vertex.
+        if self.pinch || total == 2 {
             let vertex_id = vertex;
-            for face in edge::faces(target, edge_of(target, base_eu1)?, None)? {
-                let rail = fil_solver1.find_index_of_rail_on_face(target, Some(face))?;
-                let other_rail = fil_solver2.find_index_of_rail_on_face(target, Some(face))?;
+            let sides = if total == 2 {
+                edge::faces(target, edge_of(target, base_eu1)?, None)?
+                    .into_iter()
+                    .map(|face| [Some(face); 2])
+                    .collect::<Vec<_>>()
+            } else {
+                join::join_sides(target, &[base_eu1, base_eu2], &all)?
+                    .0
+                    .to_vec()
+            };
+            for [face1, face2] in sides {
+                let rail = fil_solver1.find_index_of_rail_on_face(target, face1)?;
+                let other_rail = fil_solver2.find_index_of_rail_on_face(target, face2)?;
                 let fv = new_corner_vertex(k, pseudo, corner)?;
                 {
                     let vertex = pseudo.fillet_vertex_mut(fv)?;
@@ -1244,8 +1358,8 @@ impl FilletCorner {
             self.bevel = true;
         }
 
-        // Create the topology for the fillet corner.
-        if total == 3 {
+        // Create the topology for the fillet corner (a pinch's is made above).
+        if total == 3 && !self.pinch {
             // Find the side EU -- the un-filleted one.
             let side = all
                 .iter()
@@ -1301,7 +1415,7 @@ impl FilletCorner {
                 fil_solver2,
                 target,
             )?;
-        } else if total == 4 {
+        } else if total == 4 && !self.pinch {
             // Regular BEVEL corner
             self.bevel = true;
             self.blending = false;
@@ -1430,7 +1544,37 @@ impl FilletCorner {
 
             let prev_geom = prev_solver.first_fillet_geom()?;
             let curr_geom = curr_solver.first_fillet_geom()?;
-            if is_set_back {
+            if self.pinch && !is_set_back {
+                // Not upstream (#35160): a pinch's rails on this face meet at the vertex
+                // (`FilletCorner::create`); the corner is then degenerate
+                // (`check_and_fix_degeneracy`). A setback asked for the corner (set after the
+                // corner was classified, `set_corner_setback`) builds the setback corner, as
+                // before: its edge loop below needs each vertex on the face it sets.
+                let vertex = self
+                    .vertex
+                    .ok_or_else(|| invalid("corner without vertex"))?;
+                {
+                    let fv = pseudo.fillet_vertex_mut(curr_fv)?;
+                    fv.set_point_class(PointClassType::Vertex, Some(EntityRef::Vertex(vertex)));
+                    fv.set_fillet_vertex_type(FilletVertexType::OnVertex);
+                }
+                for (geom, rail, solver) in [
+                    (prev_geom, prev_rail, prev_solver),
+                    (curr_geom, curr_rail, curr_solver),
+                ] {
+                    pseudo.make_rail_edgeuse_on(
+                        geom,
+                        rail,
+                        Some(curr_fv),
+                        unknown,
+                        None,
+                        lookup(corner, self),
+                        solver,
+                        target,
+                    )?;
+                }
+                self.vertices.push(curr_fv);
+            } else if is_set_back {
                 // Will insert a new vertex before curr vert
                 let new_v = new_corner_vertex(k, pseudo, corner)?;
                 {

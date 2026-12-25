@@ -13,10 +13,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_page(ui, |ui| {
         ui_kit::settings_heading(ui, tr!(app, "prefs.graphics"), tr!(app, "prefs.graphics_page.subtitle"));
         ui_kit::settings_section(ui, "preset", tr!(app, "navbar.preset"), |ui| {
-            let width = ((ui.available_width() - t.space_10 * 2.0) / 3.0).max(t.space_24 * 8.0 + t.space_12).min(ui.available_width());
+            let width = ((ui.available_width() - t.space_10) / 2.0).max(t.space_24 * 8.0 + t.space_12).min(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
                 for (id, label, word) in [
+                    ("default", "ui.graphics_default", "prefs.graphics_page.balanced"),
                     ("performance", "ui.graphics_performance", "prefs.graphics_page.fastest"),
                     ("quality", "ui.graphics_quality", "prefs.graphics_page.sharpest"),
                     ("custom", "ui.graphics_custom", "prefs.graphics_page.own_mix"),
@@ -79,11 +80,15 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            let response = setting::adaptive_mesh_detail(app, ui).backing_on_hover_text(tr!(app, "prefs.graphics_page.adaptive_mesh_detail_help"));
+            crate::scenario::publish_target("prefs:adaptive_mesh_detail", response.rect);
         });
         ui_kit::settings_section(ui, "edges", tr!(app, "prefs.edges"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui_kit::text(ui, tr!(app, "ui.anti_aliasing"), ui_kit::Text::Heading("antialiasing"));
-                ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.restart"), true);
+                if msaa_restart_pending(app.msaa_at_setup, app.preferences.msaa, &app.msaa_supported) {
+                    ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.restart"), true);
+                }
                 ui_kit::help_icon(ui, tr!(app, "settings.msaa_applies_on_restart"));
             });
             let figures: [fn(&egui::Painter, egui::Rect); 4] = [
@@ -158,6 +163,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("prefs:dark_parts_shading", response.rect);
             let response = setting::viewport_material_finish(app, ui).backing_on_hover_text(tr!(app, "prefs.viewport_material_finish_help"));
             crate::scenario::publish_target("prefs:viewport_material_finish", response.rect);
+            ui.add_enabled_ui(app.preferences.viewport_material_finish, |ui| look_choice(app, ui))
+                .response
+                .on_hover_text(tr!(app, "prefs.viewport_look_help"));
         });
         ui_kit::settings_section(ui, "current_view", tr!(app, "prefs.graphics_page.current_view"), |ui| {
             ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.view_bar"), false);
@@ -344,10 +352,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         });
         ui_kit::settings_section(ui, "surfaces_edges", tr!(app, "prefs.graphics_page.surfaces_edges"), |ui| {
-            let response = ui_kit::checkbox(ui, tr!(app, "ui.cosmetic_thread_markings"), &mut app.preferences.cosmetic_threads)
-                .backing_on_hover_text(tr!(app, "ui.cosmetic_thread_markings_help"));
-            crate::scenario::publish_target("prefs:cosmetic_threads", response.rect);
+            let textures = setting::process_textures(app, ui);
+            crate::scenario::publish_target("prefs:process_textures", textures.rect);
             setting::sketch_halo(app, ui);
+            let fade = setting::fade_other_component_sketches(app, ui).backing_on_hover_text(tr!(app, "prefs.fade_other_component_sketches_help"));
+            crate::scenario::publish_target("prefs:fade_other_component_sketches", fade.rect);
             ui_kit::row(ui, tr!(app, "prefs.section_hatch"), |ui| {
                 let styles = [crate::prefs::SectionHatch::One, crate::prefs::SectionHatch::ByPart];
                 let mut selected = styles.iter().position(|s| *s == app.preferences.section_hatch).unwrap_or(1);
@@ -367,6 +376,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("prefs:cut_preview_tint", cut_tint.rect);
             let hidden_edges = setting::show_selected_hidden_edges(app, ui).backing_on_hover_text(tr!(app, "prefs.show_selected_hidden_edges_help"));
             crate::scenario::publish_target("prefs:show_selected_hidden_edges", hidden_edges.rect);
+            let feature = setting::hover_feature_outline(app, ui).backing_on_hover_text(tr!(app, "prefs.hover_feature_outline_help"));
+            crate::scenario::publish_target("prefs:hover_feature_outline", feature.rect);
             let reference = setting::reference_geometry_through_bodies(app, ui)
                 .backing_on_hover_text(tr!(app, "settings.reference_geometry_through_bodies_help"));
             crate::scenario::publish_target("dialog:Show reference geometry through bodies", reference.rect);
@@ -426,7 +437,25 @@ fn paint_graphics_figure(p: &egui::Painter, rect: egui::Rect, figure: Preference
     paint(p, rect);
 }
 
-/// One stroked glyph of a preset card on the design's 24 x 24 grid: a bolt, a gem or three sliders.
+/// "3D look": the clean studio or the classic look. Ambient occlusion came with the first and was
+/// off by default in the second, so choosing one sets it too; its own tile changes it afterwards.
+fn look_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use crate::prefs::ViewportLook;
+    ui_kit::row(ui, tr!(app, "prefs.viewport_look"), |ui| {
+        let looks = [ViewportLook::Studio, ViewportLook::Classic];
+        let mut selected = looks.iter().position(|l| *l == app.preferences.viewport_look).unwrap_or(0);
+        let names = [tr!(app, "prefs.viewport_look_studio"), tr!(app, "prefs.viewport_look_classic")];
+        if ui_kit::segmented(ui, &mut selected, &names, Default::default())
+            && let Some(look) = looks.get(selected)
+            && *look != app.preferences.viewport_look
+        {
+            app.preferences.viewport_look = *look;
+            app.preferences.ambient_occlusion = *look == ViewportLook::Studio;
+        }
+    });
+}
+
+/// One stroked glyph of a preset card on the design's 24 x 24 grid: a cube, a bolt, a gem or three sliders.
 fn paint_preset_glyph(p: &egui::Painter, rect: egui::Rect, preset: &str, ink: egui::Color32) {
     let s = rect.width().min(rect.height()) / 24.0;
     let at = |x: f32, y: f32| rect.center() + egui::vec2(x - 12.0, y - 12.0) * s;
@@ -436,6 +465,11 @@ fn paint_preset_glyph(p: &egui::Painter, rect: egui::Rect, preset: &str, ink: eg
         p.add(if closed { egui::epaint::PathShape::closed_line(points, stroke) } else { egui::epaint::PathShape::line(points, stroke) });
     };
     match preset {
+        "default" => {
+            line(&[(12.0, 3.0), (20.0, 7.5), (20.0, 16.5), (12.0, 21.0), (4.0, 16.5), (4.0, 7.5)], true);
+            line(&[(4.0, 7.5), (12.0, 12.0), (20.0, 7.5)], false);
+            line(&[(12.0, 12.0), (12.0, 21.0)], false);
+        }
         "performance" => line(&[(13.0, 3.0), (5.0, 13.0), (11.0, 13.0), (10.0, 21.0), (18.0, 11.0), (12.0, 11.0)], true),
         "quality" => {
             line(&[(6.0, 4.0), (18.0, 4.0), (21.0, 9.0), (12.0, 20.0), (3.0, 9.0)], true);
@@ -571,11 +605,48 @@ fn graphics_api_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     }
 }
 
+/// The graphics cards the picker offers: each name once, with the first listed adapter's
+/// description (#32060). The card is saved by its name alone and start-up resolves the name to one
+/// adapter (the first with it that can draw to the window), so entries that share a name, such as
+/// a card Windows reports twice (once more for a virtual monitor's driver), are one choice.
+fn graphics_cards(adapters: &[(String, String)]) -> Vec<&(String, String)> {
+    let mut cards: Vec<&(String, String)> = Vec::new();
+    for adapter in adapters {
+        if !cards.iter().any(|(name, _)| *name == adapter.0) {
+            cards.push(adapter);
+        }
+    }
+    cards
+}
+
+/// The listed card (`adapters`: name and label) the saved one names, in start-up's order: the
+/// same name, then the same name in another case, then the same card under another graphics
+/// API's name ([`same_graphics_card`]).
+pub(super) fn saved_graphics_card(adapters: &[(String, String)], saved: &str) -> Option<usize> {
+    if saved.is_empty() {
+        return None;
+    }
+    let find = |matches: &dyn Fn(&str) -> bool| adapters.iter().position(|(name, _)| matches(name));
+    find(&|name| name == saved).or_else(|| find(&|name| name.eq_ignore_ascii_case(saved))).or_else(|| find(&|name| same_graphics_card(saved, name)))
+}
+
+/// Whether the Anti-aliasing choice `chosen` waits for a restart: the 3D view, set up with
+/// `at_setup` (None: the host did not say), would draw another level with it. Levels are compared
+/// as drawn on this device (`supported`), so a choice the device draws as the one in use (WebGL
+/// draws 1x, and offers only Off) needs no restart.
+pub(super) fn msaa_restart_pending(at_setup: Option<u32>, chosen: u32, supported: &[u32]) -> bool {
+    use crate::gpu::supported_samples;
+    at_setup.is_some_and(|in_use| supported_samples(in_use, supported) != supported_samples(chosen, supported))
+}
+
 /// The saved adapter picker retains validation, persistence and all fallback notices.
 fn graphics_card_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     let t = Tokens::get();
-    let selected = app.services.graphics_adapters.iter().position(|(name, _)| *name == app.preferences.graphics_adapter);
+    let selected = saved_graphics_card(&app.services.graphics_adapters, &app.preferences.graphics_adapter);
     let missing = !app.preferences.graphics_adapter.is_empty() && selected.is_none();
+    // A card chosen since this window started applies at the next start: it was not tried yet.
+    let pending =
+        app.services.graphics_adapter_at_start.as_deref().is_some_and(|at_start| !same_graphics_card(&app.preferences.graphics_adapter, at_start));
     let row_width = (label_width + t.space_14 + t.space_24 * 10.0).min(ui.available_width());
     ui.horizontal_wrapped(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -585,8 +656,8 @@ fn graphics_card_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
                         egui::vec2((t.space_24 * 10.0).min(ui.available_width()), t.control_height),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            let adapters = &app.services.graphics_adapters;
-                            let selected = adapters.iter().position(|(name, _)| *name == app.preferences.graphics_adapter);
+                            let adapters: Vec<(String, String)> = graphics_cards(&app.services.graphics_adapters).into_iter().cloned().collect();
+                            let selected = saved_graphics_card(&adapters, &app.preferences.graphics_adapter);
                             let current =
                                 selected.and_then(|i| adapters.get(i)).map_or(tr!(app, "prefs.graphics_card_auto"), |(_, label)| label.as_str());
                             let mut requested = None;
@@ -609,15 +680,17 @@ fn graphics_card_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
                 });
             });
         });
-        ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.restart"), true);
+        if pending {
+            ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.restart"), true);
+        }
     });
     if missing {
         ui_kit::text(ui, tr!(app, "prefs.graphics_card_missing"), ui_kit::Text::Hint("graphics_card_missing"));
-    } else if !app.preferences.graphics_adapter.is_empty() {
+    } else if !app.preferences.graphics_adapter.is_empty() && !pending {
         // Status / Help show the adapter actually in use; the dropdown shows the saved
         // preference. When they differ the saved card was not applied (#8341).
         let active = app.viewport.adapter.rsplit(" · ").next().unwrap_or("");
-        if !active.is_empty() && !active.eq_ignore_ascii_case(&app.preferences.graphics_adapter) {
+        if !active.is_empty() && !same_graphics_card(&app.preferences.graphics_adapter, active) {
             ui_kit::text(ui, tr!(app, "prefs.graphics_card_unused"), ui_kit::Text::Hint("graphics_card_unused"));
         }
     }

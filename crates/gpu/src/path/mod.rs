@@ -23,13 +23,14 @@ use std::{
 mod adaptive;
 mod denoise;
 mod dispatch;
+mod display_resolve;
 mod image_pages;
 mod media_hierarchy;
 mod photons;
 mod scene;
 #[cfg(test)]
 mod tests;
-mod textures;
+pub(crate) mod textures;
 // Opaque producers specialize away dielectric traversal and use a single
 // unused medium slot. Optical producers share the sixteen-medium shader.
 macro_rules! path_shader {
@@ -66,6 +67,8 @@ const SHADER: &str = path_shader!(16);
 const SINGLE_MEDIUM_SHADER: &str = path_shader!(1);
 const MAX_TRIANGLES: u64 = MAX_GPU_PATH_TRIANGLES;
 const PATH_WORKGROUP_SIZE: u32 = 32;
+/// Most whole samples one submission carries when nothing is published between them.
+const MAX_BATCH_SAMPLES: u32 = 8;
 const SCENE_PIPELINE_CACHE_SLOTS: usize = 2;
 const CLAMPED_PIPELINE_CACHE_SLOTS: usize = SCENE_PIPELINE_CACHE_SLOTS + 1;
 // The paint flake table follows the aging layers.
@@ -84,6 +87,8 @@ const PUNCTUAL_COUNTER_BYTES: u64 = 24;
 // paths (any systematic error such as an ambiguous boundary origin) fails the job.
 const FAILURE_FRACTION: f64 = 1e-6;
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Below this many uploaded bytes `make_resident` does not wait for the device.
+const UPLOAD_WAIT_BYTES: u64 = 64 * 1024;
 // Software Vulkan drivers can compile a pipeline at its first dispatch, which on a cold
 // shader cache exceeds the per-dispatch hang timeout. Setup dispatches once with no work
 // and allows this longer wait, so jobs keep the short one.
@@ -115,20 +120,29 @@ fn checked_creation<T>(device: &wgpu::Device, create: impl FnOnce() -> Result<T>
 pub fn host() -> Result<ImageHost> {
     let (adapter, device, queue) = open_headless()?;
     log::info!("gpu-path adapter: {} ({:?})", adapter.get_info().name, adapter.get_info().device_type);
-    ImageHost::with_executor(Arc::new(Executor::new(device, queue)?))
+    // A headless one-shot process pays for the program a job needs, not for every one it might.
+    ImageHost::with_executor(Arc::new(Executor::build(device, queue, false)?))
 }
 
 /// Open an independent job device on the viewport's selected adapter. In particular,
 /// software fallback and safe mode must not rediscover a failing hardware driver.
 /// An explicit incompatible SOLIDCRAFT_GPU policy leaves this executor unavailable.
-/// The path tracer runs on Vulkan, or Metal on macOS. On Windows it must keep the viewport's
+/// The path tracer runs on Vulkan, Metal on macOS, or D3D12 with DXC on Windows. On Windows it must keep the viewport's
 /// backend: opening Vulkan drivers that startup avoided can crash inside native driver code.
 /// Elsewhere a viewport on another backend is reopened on the same GPU through one of them.
 /// Without a usable adapter the executor is unavailable; CPU image methods remain usable.
 pub fn host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
     let policy = crate::env::policy().map_err(gpu)?;
     let info = adapter.get_info();
-    if !viewport_path_backends(info.backend, cfg!(target_os = "windows")).intersects(solidcraft_viewport_gpu::select::path_backends()) {
+    let allowed = viewport_path_backends(info.backend, info.device_type, cfg!(target_os = "windows"));
+    let path_backends = solidcraft_viewport_gpu::select::path_backends();
+    let dx12_dxc_allowed = dx12_dxc_path_allowed(
+        info.backend,
+        info.device_type,
+        cfg!(target_os = "windows"),
+        !matches!(solidcraft_viewport_gpu::dx12_compiler(), wgpu::Dx12Compiler::Fxc),
+    );
+    if !allowed.intersects(path_backends) && !dx12_dxc_allowed {
         if cfg!(target_os = "windows") {
             return Err(gpu(format!(
                 "GPU path tracing needs a Vulkan session on Windows; the window uses {:?}. Select Vulkan in Preferences > Graphics > Graphics API and restart SolidCraft, or select a CPU image method",
@@ -139,6 +153,11 @@ pub fn host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
     }
     if !policy.admits(solidcraft_viewport_gpu::select::tier_of(info.device_type)) {
         return Err(gpu(format!("viewport adapter does not satisfy SOLIDCRAFT_GPU={}", policy.name())));
+    }
+    if dx12_dxc_allowed {
+        let (device, queue) = open_device(adapter)?;
+        log::info!("gpu-path viewport GPU: {} (native DX12/DXC compute)", info.name);
+        return ImageHost::with_executor(Arc::new(Executor::new(device, queue)?));
     }
     if !matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Metal) {
         let (picked, _) = solidcraft_viewport_gpu::select::pick_path(policy, |i| i.vendor == info.vendor && i.device == info.device)
@@ -152,11 +171,16 @@ pub fn host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
     ImageHost::with_executor(Arc::new(Executor::new(device, queue)?))
 }
 
-// D3D12 shader compilation is avoided; the user can select a CPU image method instead.
+// On Windows, hardware D3D12 adapters can run native DXC compute without probing Vulkan;
+// software fallback, FXC-only D3D12, and GL keep the viewport's backend so no other driver loads.
 const VULKAN_ONLY: &str = "the GPU path tracer requires a Vulkan driver (Metal on macOS); select a CPU image method when none is available";
 
+fn dx12_dxc_path_allowed(backend: wgpu::Backend, device_type: wgpu::DeviceType, windows: bool, has_dxc: bool) -> bool {
+    windows && backend == wgpu::Backend::Dx12 && device_type != wgpu::DeviceType::Cpu && has_dxc
+}
+
 /// Backends a viewport's path device may open, before any driver is loaded.
-fn viewport_path_backends(backend: wgpu::Backend, windows: bool) -> wgpu::Backends {
+fn viewport_path_backends(backend: wgpu::Backend, _device_type: wgpu::DeviceType, windows: bool) -> wgpu::Backends {
     if windows { wgpu::Backends::from(backend) } else { solidcraft_viewport_gpu::select::path_backends() }
 }
 
@@ -228,25 +252,163 @@ struct Context {
     // Optical hard-light connections are specialized away in the legacy program.
     glass: std::sync::OnceLock<GlassPipelines>,
     photon_glass: std::sync::OnceLock<GlassPipelines>,
+    // Built by the first live-viewport preview that the GPU display resolve can produce.
+    display_resolve: std::sync::OnceLock<display_resolve::Pipeline>,
     // The same two with the indirect clamp compiled in, built by the first clamped job needing one.
     clamped_glass: std::sync::OnceLock<GlassPipelines>,
     clamped_photon_glass: std::sync::OnceLock<GlassPipelines>,
     // Single-entry immutable geometry + BVH preparation cache, evicted on mismatch, error, or device loss.
     scene_cache: Arc<std::sync::Mutex<scene::PreparedSceneCache<PreparedScene>>>,
+    // Single-entry device-resident texture pack and environment table, keyed by content identity
+    // (see `textures::cache_key`, `EnvironmentKey`), evicted together with the scene.
+    resource_cache: Arc<std::sync::Mutex<ResourceCache>>,
+    // Digests and vertex boxes of the meshes seen by this device, keyed by `Arc<Mesh>` identity.
+    mesh_memo: scene::MeshMemo,
+    // The last preferred frame (scene key and texture key, both carrying its origin) whose
+    // preparation was refused, so a restart over the same scene goes straight to the camera
+    // target instead of failing in the centre again (see `Context::make_resident_in_frame`).
+    refused_frame: std::sync::Mutex<Option<FrameKey>>,
+    // Test-only: these oracles build rays or points by hand in the camera.target frame.
+    #[cfg(test)]
+    rebase_on_camera_target: AtomicBool,
     layout: wgpu::BindGroupLayout,
+    // Device-level warm start of the work quanta (see `dispatch::Warm`).
+    warm: dispatch::Warm,
+    // The film and denoiser buffers of the last finished job, for the next one of the same shape.
+    film_pool: std::sync::Mutex<FilmPool>,
+}
+
+/// A prepared frame: the scene key and the texture key, both carrying the rebase origin.
+type FrameKey = (scene::PreparedKey, Option<[u8; 32]>);
+
+/// Retained GPU film storage is bounded: a job whose buffers exceed this many bytes in total
+/// leaves nothing behind, so a one-off large image never pins its working set.
+const FILM_POOL_LIMIT_BYTES: u64 = 1 << 30;
+
+/// What a job's film buffers depend on besides their byte sizes: a different shape frees the pool.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct FilmShape {
+    width: u32,
+    height: u32,
+    filter: bool,
+    adaptive: bool,
+}
+
+/// One GPU-private film buffer with the (size, usage) it is pooled under.
+#[derive(Clone)]
+struct FilmEntry {
+    size: u64,
+    usage: wgpu::BufferUsages,
+    buffer: wgpu::Buffer,
+}
+
+/// Only the buffers of the last job that ended: the next job takes every entry out (so two jobs
+/// never hold the same buffer), and gives its own back when its `Task` is dropped.
+#[derive(Default)]
+struct FilmPool {
+    shape: FilmShape,
+    entries: Vec<FilmEntry>,
+}
+
+/// The film buffers one job draws from the pool or creates. A buffer taken from the pool holds
+/// the previous job's contents: [`FilmLease::zero`] clears it in the queue before any work of this
+/// job (a fresh buffer is zero already). The queue runs submissions in order, so work of a job
+/// that was cancelled while still draining finishes before the clear.
+#[derive(Default)]
+struct FilmLease {
+    spare: Vec<FilmEntry>,
+    reused: Vec<wgpu::Buffer>,
+    lent: Vec<FilmEntry>,
+}
+impl FilmLease {
+    fn take(&mut self, device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        let usage = usage | wgpu::BufferUsages::COPY_DST;
+        let buffer = if let Some(index) = self.spare.iter().position(|entry| entry.size == size && entry.usage == usage) {
+            let entry = self.spare.swap_remove(index);
+            self.reused.push(entry.buffer.clone());
+            entry.buffer
+        } else {
+            // A size that is not in the pool: the shape changed, so what is left is not coming back.
+            self.spare.clear();
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
+        self.lent.push(FilmEntry { size, usage, buffer: buffer.clone() });
+        buffer
+    }
+    /// Submit the clears of the reused buffers, ahead of everything this job submits next.
+    fn zero(&mut self, context: &Context) -> Result<()> {
+        self.spare.clear();
+        if self.reused.is_empty() {
+            return Ok(());
+        }
+        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path film clear") });
+        for buffer in self.reused.drain(..) {
+            encoder.clear_buffer(&buffer, 0, None);
+        }
+        context.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+}
+
+/// Identity of a prepared environment table: it depends on the decoded source only, never on
+/// rotation or intensity (those travel in the parameter uniform).
+#[derive(Clone, PartialEq, Eq)]
+struct EnvironmentKey {
+    source_sha256: String,
+    kind: &'static str,
+    width: u32,
+    height: u32,
+}
+impl EnvironmentKey {
+    fn of(source: &solidcraft_render::lighting::environment::EnvironmentSource) -> Self {
+        let info = source.info();
+        Self { source_sha256: info.source_sha256.clone(), kind: info.kind, width: info.width, height: info.height }
+    }
+}
+
+#[derive(Default)]
+struct ResourceCache {
+    textures: Option<([u8; 32], wgpu::Buffer)>,
+    /// The table and the source's luminance integral before the intensity scale.
+    environment: Option<(EnvironmentKey, wgpu::Buffer, f64)>,
+}
+
+/// Device-resident inputs of one job, found in the caches or built and uploaded by
+/// [`Context::make_resident`]. Dropping it leaves them cached for the next job.
+struct Resident {
+    scene: PreparedScene,
+    scene_cache_hit: bool,
+    textures: wgpu::Buffer,
+    environment: wgpu::Buffer,
+    /// Luminance integral of the HDR source, before the intensity scale.
+    environment_integral: f64,
+    /// Bytes this call sent to the device: geometry + BVH, textures, environment (a placeholder when absent).
+    uploaded: [u64; 3],
+    bvh_ms: f64,
+    upload_ms: f64,
 }
 impl Context {
     fn clear_scene_cache(&self) {
         let evicted = self.scene_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        drop(evicted);
+        let resources = std::mem::take(&mut *self.resource_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let film = std::mem::take(&mut *self.film_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        drop((evicted, resources, film));
     }
-    fn peek_prepared_metadata(&self, key: &scene::PreparedKey) -> Option<(f32, [u8; 32], Option<[f32; 4]>)> {
-        if !self.healthy.load(Ordering::Acquire) {
-            self.clear_scene_cache();
-            return None;
-        }
-        let guard = self.scene_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.peek(key).map(|prepared| (prepared.epsilon, prepared.root_node, prepared.photon_guide))
+    /// The pooled film buffers when the job has the pool's shape; otherwise they are freed here,
+    /// before the job allocates anything.
+    fn lease_film(&self, shape: FilmShape) -> FilmLease {
+        let pool = std::mem::take(&mut *self.film_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let spare = if pool.shape == shape && self.healthy.load(Ordering::Acquire) { pool.entries } else { Vec::new() };
+        FilmLease { spare, reused: Vec::new(), lent: Vec::new() }
+    }
+    /// Keep a finished job's film buffers for the next one, unless the device failed or they are
+    /// too large to leave allocated.
+    fn return_film(&self, shape: FilmShape, entries: Vec<FilmEntry>) {
+        let bytes: u64 = entries.iter().map(|entry| entry.size).sum();
+        let keep = bytes <= FILM_POOL_LIMIT_BYTES && self.healthy.load(Ordering::Acquire);
+        let kept = FilmPool { shape, entries: if keep { entries } else { Vec::new() } };
+        let previous = std::mem::replace(&mut *self.film_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner), kept);
+        drop(previous);
     }
     fn lookup_or_evict_prepared_scene(&self, key: &scene::PreparedKey) -> Option<PreparedScene> {
         if !self.healthy.load(Ordering::Acquire) {
@@ -267,6 +429,192 @@ impl Context {
         if !self.healthy.load(Ordering::Acquire) {
             self.clear_scene_cache();
         }
+    }
+    /// The origins this job may rebase on, in the order they are tried (see `scene::rebase_origins`).
+    fn rebase_origins(&self, scene: &ProductScene, camera_target: Vec3, pixel_mm: f64) -> Vec<Vec3> {
+        #[cfg(test)]
+        if self.rebase_on_camera_target.load(Ordering::Relaxed) {
+            return vec![camera_target];
+        }
+        scene::rebase_origins(scene, camera_target, pixel_mm, &self.mesh_memo)
+    }
+    /// Pick the frame and make everything the job reads resident in it (see `make_resident`).
+    /// The origins of `rebase_origins` are tried in order and the first whose origin checks,
+    /// preparation and punctual certificates all pass is used: the scene centre (or its grid
+    /// point) when the scene can be prepared there, otherwise the camera target, the frame every
+    /// job used before. Only the last frame's refusal is returned. Admission, `validate_prepared`
+    /// and `Task::new` all go through the same order, so they agree on the frame. The origin used
+    /// is part of both cache keys, so what was prepared in one frame never serves the other.
+    fn make_resident_in_frame(
+        &self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        options: JobOptions,
+        pixel_mm: f64,
+        cancel: &CancelToken,
+    ) -> Result<(Vec3, Resident)> {
+        let origins = self.rebase_origins(scene, request.camera.target, pixel_mm);
+        for (index, origin) in origins.iter().copied().enumerate() {
+            let fallback = index + 1 < origins.len();
+            match self.make_resident_at(scene, request, options, origin, fallback, cancel) {
+                Ok(Some(resident)) => return Ok((origin, resident)),
+                Ok(None) => {}
+                Err(error) if fallback && frame_dependent(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(gpu("no rebase origin left to prepare the scene in"))
+    }
+    /// One frame of `make_resident_in_frame`. `None` when `fallback` (another frame follows) and
+    /// this frame was already refused for the same scene and textures.
+    fn make_resident_at(
+        &self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        options: JobOptions,
+        origin: Vec3,
+        fallback: bool,
+        cancel: &CancelToken,
+    ) -> Result<Option<Resident>> {
+        check_origin(options, origin)?;
+        let key = scene::PreparedKey::with_memo(scene, origin, options.nested_media, cancel, &self.mesh_memo)?;
+        let frame = (key, request.textures.as_deref().map(|resources| textures::cache_key(resources, scene.meshes.len(), origin)));
+        if fallback && *self.refused_frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == Some(frame) {
+            return Ok(None);
+        }
+        let attempt = self.make_resident(scene, request, options, origin, key, cancel).and_then(|resident| {
+            photons::validate_punctual_origins(scene, origin, options, resident.scene.epsilon, cancel)?;
+            Ok(resident)
+        });
+        if let Err(error) = &attempt
+            && fallback
+            && frame_dependent(error)
+        {
+            *self.refused_frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame);
+        }
+        attempt.map(Some)
+    }
+    fn lookup_textures(&self, key: &[u8; 32]) -> Option<wgpu::Buffer> {
+        if !self.healthy.load(Ordering::Acquire) {
+            self.clear_scene_cache();
+            return None;
+        }
+        let guard = self.resource_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.textures.as_ref().filter(|(cached, _)| cached == key).map(|(_, buffer)| buffer.clone())
+    }
+    fn lookup_environment(&self, key: &EnvironmentKey) -> Option<(wgpu::Buffer, f64)> {
+        if !self.healthy.load(Ordering::Acquire) {
+            self.clear_scene_cache();
+            return None;
+        }
+        let guard = self.resource_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.environment.as_ref().filter(|(cached, ..)| cached == key).map(|(_, buffer, integral)| (buffer.clone(), *integral))
+    }
+    /// Find or build, and upload, everything a job reads that does not depend on the camera or
+    /// the exposure: the geometry + BVH, the texture pack and the environment table. Each lives in
+    /// a single-entry device cache keyed by content identity, so a repeat (a camera move, or the
+    /// job that follows its own validation) prepares and uploads nothing. All fallible CPU
+    /// preparation happens before any GPU error scope opens.
+    fn make_resident(
+        &self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        options: JobOptions,
+        origin: Vec3,
+        key: scene::PreparedKey,
+        cancel: &CancelToken,
+    ) -> Result<Resident> {
+        let start = Instant::now();
+        let texture_key = request.textures.as_deref().map(|resources| textures::cache_key(resources, scene.meshes.len(), origin));
+        let cached_textures = texture_key.as_ref().and_then(|key| self.lookup_textures(key));
+        let texture_bytes =
+            if cached_textures.is_some() { Vec::new() } else { textures::flatten(request.textures.as_deref(), scene.meshes.len(), origin, cancel)? };
+        let cached_scene = self.lookup_or_evict_prepared_scene(&key);
+        let fresh_upload = if cached_scene.is_some() {
+            None
+        } else {
+            let upload = scene::flatten_with_media(scene, origin, cancel, options.nested_media)?;
+            let flakes = scene::flake_parameters(&upload.flakes, origin)?;
+            let root_node: [u8; 32] =
+                upload.nodes.get(..32).and_then(|bytes| bytes.try_into().ok()).ok_or_else(|| gpu("prepared BVH is missing its root node"))?;
+            Some((upload, flakes, root_node))
+        };
+        let environment_key = request.environment.as_deref().map(EnvironmentKey::of);
+        let cached_environment = environment_key.as_ref().and_then(|key| self.lookup_environment(key));
+        let (environment_bytes, environment_integral) = match &cached_environment {
+            Some((_, integral)) => (Vec::new(), *integral),
+            None => prepare_environment(request, cancel)?,
+        };
+        let bvh_ms = start.elapsed().as_secs_f64() * 1000.0;
+        cancel.check()?;
+        let uploading = Instant::now();
+        let device = &self.device;
+        let created = checked_creation(device, || {
+            let make = |label, bytes: &[u8]| solidcraft_viewport_gpu::buffer_init(device, label, bytes, wgpu::BufferUsages::STORAGE).map_err(gpu);
+            let environment = match &cached_environment {
+                Some((buffer, _)) => buffer.clone(),
+                None => make("path environment", &environment_bytes)?,
+            };
+            let textures = match &cached_textures {
+                Some(buffer) => buffer.clone(),
+                None => make("path opaque textures", &texture_bytes)?,
+            };
+            let scene = match (&cached_scene, &fresh_upload) {
+                (Some(prepared), _) => prepared.clone(),
+                (None, Some((upload, flakes, root_node))) => PreparedScene {
+                    flakes: flakes.clone(),
+                    triangles: make("path triangles", &upload.geometry)?,
+                    nodes: make("path BVH", &upload.nodes)?,
+                    root_node: *root_node,
+                    epsilon: upload.epsilon,
+                    active_glass_model: upload.active_glass_model,
+                    photon_guide: upload.photon_guide,
+                    photon_bounds: upload.photon_bounds,
+                },
+                (None, None) => return Err(gpu("missing prepared scene upload")),
+            };
+            Ok((environment, textures, scene))
+        });
+        let (environment, textures, prepared) = match created {
+            Ok(resources) => resources,
+            Err(error) => {
+                self.clear_scene_cache();
+                return Err(error);
+            }
+        };
+        let geometry_bytes = fresh_upload.as_ref().map_or(0, |(upload, ..)| (upload.geometry.len() + upload.nodes.len()) as u64);
+        let uploaded = [geometry_bytes, texture_bytes.len() as u64, environment_bytes.len() as u64];
+        // A real upload is flushed and waited for here, so the first dispatch of the job is not timed
+        // with it. Placeholders and cached resources leave nothing worth a round trip: their few bytes
+        // go out with the job's own first submission.
+        if uploaded.iter().sum::<u64>() > UPLOAD_WAIT_BYTES {
+            let submission = self.queue.submit([]);
+            self.wait(submission, TIMEOUT)?;
+        }
+        drop(fresh_upload);
+        let scene_cache_hit = cached_scene.is_some();
+        if !scene_cache_hit {
+            self.store_prepared_scene(key, prepared.clone());
+        }
+        if self.healthy.load(Ordering::Acquire) {
+            let mut cache = self.resource_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let (Some(key), None) = (texture_key, &cached_textures) {
+                cache.textures = Some((key, textures.clone()));
+            }
+            if let (Some(key), None) = (environment_key, &cached_environment) {
+                cache.environment = Some((key, environment.clone(), environment_integral));
+            }
+        }
+        Ok(Resident {
+            scene: prepared,
+            scene_cache_hit,
+            textures,
+            environment,
+            environment_integral,
+            uploaded,
+            bvh_ms,
+            upload_ms: uploading.elapsed().as_secs_f64() * 1000.0,
+        })
     }
     fn ensure_available(&self) -> Result<()> {
         if self.healthy.load(Ordering::Acquire) {
@@ -369,25 +717,44 @@ struct Executor {
 }
 impl Executor {
     fn new(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self> {
+        Self::build(device, queue, true)
+    }
+    /// `with_glass_program`: also build the common non-opaque scene program before the host
+    /// advertises readiness (the interactive window does, so its first glass image does not wait
+    /// for a compile). Without it that program is built by the first job that needs it, exactly
+    /// as the mapped and clamped variants are; an opaque scene never needs it (it runs the
+    /// specialised program built here), and a cold driver cache makes it the larger compile.
+    fn build(device: wgpu::Device, queue: wgpu::Queue, with_glass_program: bool) -> Result<Self> {
         device_limits(device.limits())?;
         let healthy = Arc::new(AtomicBool::new(true));
         let scene_cache = Arc::new(std::sync::Mutex::new(scene::PreparedSceneCache::<PreparedScene>::default()));
+        let resource_cache = Arc::new(std::sync::Mutex::new(ResourceCache::default()));
         let uncaptured = healthy.clone();
         let uncaptured_cache = Arc::downgrade(&scene_cache);
+        let uncaptured_resources = Arc::downgrade(&resource_cache);
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
             uncaptured.store(false, Ordering::Release);
             if let Some(cache) = uncaptured_cache.upgrade() {
                 let evicted = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                 drop(evicted);
             }
+            if let Some(cache) = uncaptured_resources.upgrade() {
+                let evicted = std::mem::take(&mut *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                drop(evicted);
+            }
             log::error!("gpu-path executor retired after uncaptured error: {e}");
         }));
         let lost = healthy.clone();
         let lost_cache = Arc::downgrade(&scene_cache);
+        let lost_resources = Arc::downgrade(&resource_cache);
         device.set_device_lost_callback(move |reason, message| {
             lost.store(false, Ordering::Release);
             if let Some(cache) = lost_cache.upgrade() {
                 let evicted = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                drop(evicted);
+            }
+            if let Some(cache) = lost_resources.upgrade() {
+                let evicted = std::mem::take(&mut *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                 drop(evicted);
             }
             log::warn!("gpu-path device lost ({reason:?}); executor unavailable: {message}");
@@ -431,6 +798,12 @@ impl Executor {
         checked(scopes)?;
         drop(compiling);
         warm_up(&device, &queue, &pipeline, &placeholder_bind(&device, &layout, 7)?, &healthy)?;
+        let warm = dispatch::Warm::new(
+            device.adapter_info().device_type == wgpu::DeviceType::DiscreteGpu,
+            &device.limits(),
+            PATH_WORKGROUP_SIZE,
+            denoise::WORKGROUP_SIZE,
+        );
         let context = Arc::new(Context {
             healthy,
             device,
@@ -441,15 +814,25 @@ impl Executor {
             photons: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
             photon_glass: std::sync::OnceLock::new(),
+            display_resolve: std::sync::OnceLock::new(),
             clamped_glass: std::sync::OnceLock::new(),
             clamped_photon_glass: std::sync::OnceLock::new(),
             scene_cache,
+            warm,
+            film_pool: Default::default(),
+            resource_cache,
+            mesh_memo: scene::MeshMemo::default(),
+            refused_frame: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            rebase_on_camera_target: AtomicBool::new(false),
             scene_pipelines: std::array::from_fn(|_| std::sync::OnceLock::new()),
             clamped_pipelines: std::array::from_fn(|_| std::sync::OnceLock::new()),
         });
         // The original host prepared glass before advertising readiness. Keep the
         // common unmapped program out of the first image job's work.
-        context.prepare_scene_pipeline(false, false, false, &CancelToken::default())?;
+        if with_glass_program {
+            context.prepare_scene_pipeline(false, false, false, &CancelToken::default())?;
+        }
         Ok(Self { context })
     }
 }
@@ -474,8 +857,14 @@ struct GlassPipelines {
 
 // One request and camera value per path in the largest admitted tile, reusing
 // the accumulation binding. No extra image plane or storage binding is needed.
+// `Task::dispatch` never submits a larger tile while the optical resolve is active,
+// whatever `dispatch::MAX_PATHS` allows for ordinary tiles.
 fn glass_tile_bytes(scene: &ProductScene, request: &ImageRequest) -> u64 {
-    if needs_glass_lighting(scene) { (u64::from(request.width) * u64::from(request.height)).min(u64::from(dispatch::MAX_PATHS)) * 128 } else { 0 }
+    if needs_glass_lighting(scene) {
+        (u64::from(request.width) * u64::from(request.height)).min(u64::from(dispatch::MAX_OPTICAL_TILE_PATHS)) * 128
+    } else {
+        0
+    }
 }
 
 fn glass_pipeline(context: &Context, layout: &wgpu::BindGroupLayout, caustics: bool, clamp: bool, cancel: &CancelToken) -> Result<GlassPipelines> {
@@ -626,6 +1015,15 @@ fn use_opaque_pipeline(scene: &ProductScene, options: JobOptions) -> bool {
         && scene.meshes.iter().all(|body| body.opacity == 1.0 && body.faces.iter().all(|face| face.opacity == 1.0))
 }
 
+/// World size (mm) of one traced pixel at the camera target, `NAN` for an image that cannot be traced:
+/// what decides whether the rebase origin must follow the camera (see `scene::rebase_origins`).
+fn traced_pixel_mm(request: &ImageRequest, options: JobOptions) -> f64 {
+    match solidcraft_render::job::supersampled_dimensions(request.width, request.height, options.supersampling) {
+        Ok((_, height)) if height > 0 => 2.0 * request.camera.half_height() / f64::from(height),
+        _ => f64::NAN,
+    }
+}
+
 fn trace_request(request: &ImageRequest, options: JobOptions) -> Result<ImageRequest> {
     let mut trace = request.clone();
     (trace.width, trace.height) = solidcraft_render::job::supersampled_dimensions(request.width, request.height, options.supersampling)?;
@@ -637,10 +1035,36 @@ fn admission(scene: &ProductScene, request: &ImageRequest, options: JobOptions) 
     let mut limits = wgpu::Limits::downlevel_defaults();
     limits.max_storage_buffer_binding_size = image_pages::TARGET_BUFFER_BYTES;
     limits.max_buffer_size = image_pages::TARGET_BUFFER_BYTES;
-    admission_with_device_limits(scene, request, options, &limits)
+    let origins = scene::rebase_origins(scene, request.camera.target, traced_pixel_mm(request, options), &scene::MeshMemo::default());
+    admission_with_device_limits(scene, request, options, &limits, &origins)
 }
 
-fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, options: JobOptions, limits: &wgpu::Limits) -> Result<Admission> {
+/// The checks that read only the rebase origin: punctual lights, aging layers and the volume box
+/// must each be representable relative to it.
+fn check_origin(options: JobOptions, origin: Vec3) -> Result<()> {
+    validate_punctual_origin(options, origin)?;
+    options.aging.gpu_layers([origin.x, origin.y, origin.z])?;
+    if let Some(volume) = options.volume.filter(|volume| volume.active()) {
+        volume.relative_bounds([origin.x, origin.y, origin.z])?;
+    }
+    Ok(())
+}
+
+/// A refusal that another rebase origin may not repeat: the scene, a volume, a light or a texture
+/// frame does not fit f32 around this one. Cancellation and device failures end the job.
+fn frame_dependent(error: &JobError) -> bool {
+    matches!(error.code, ErrorCode::InvalidScene | ErrorCode::InvalidRequest | ErrorCode::LimitExceeded)
+}
+
+/// `origins` are the frames the job may rebase on, in order (see `Context::rebase_origins`): the
+/// origin checks must pass in one of them, as `Context::make_resident_in_frame` will require.
+fn admission_with_device_limits(
+    scene: &ProductScene,
+    request: &ImageRequest,
+    options: JobOptions,
+    limits: &wgpu::Limits,
+    origins: &[Vec3],
+) -> Result<Admission> {
     if request.integrator != solidcraft_render::job::Integrator::Raster || request.raytrace.is_some() {
         return Err(JobError::new(ErrorCode::InvalidRequest, "GPU path rendering does not accept CPU raytrace options"));
     }
@@ -656,11 +1080,20 @@ fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, op
         return Err(JobError::new(ErrorCode::InvalidRequest, "studio weights require implicit studio lighting"));
     }
     options.aging.validate_scene(scene)?;
+    // The same frames, in the same order, as the job (see Context::make_resident_in_frame): refused
+    // only when the last one, the camera target, is refused too.
+    let mut framed: Result<()> = Err(gpu("no rebase origin to admit the scene in"));
+    for origin in origins {
+        framed = check_origin(options, *origin);
+        if framed.is_ok() {
+            break;
+        }
+    }
+    framed?;
     if options.finishing.photographic.active() && request.transparent_background {
         return Err(JobError::new(ErrorCode::InvalidRequest, "photographic effects require opaque output; choose it explicitly"));
     }
-    if let Some(volume) = options.volume.filter(|v| v.active()) {
-        volume.relative_bounds([request.camera.target.x, request.camera.target.y, request.camera.target.z])?;
+    if options.volume.is_some_and(|v| v.active()) {
         if options.lighting.is_none() && request.environment.is_none() {
             return Err(JobError::new(ErrorCode::InvalidRequest, "volume transport requires explicit studio lighting or an HDR/sky environment"));
         }
@@ -690,7 +1123,6 @@ fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, op
         ));
     }
     let camera = request.camera;
-    validate_punctual_origin(options, camera.target)?;
     if options.lens.is_some_and(|lens| lens.aperture_radius_mm > 0.0)
         && (camera.distance < 1e-6 || !(1e-6..=1e6).contains(&(camera.half_height() / camera.distance)) || camera.fov == 0.0)
     {
@@ -906,6 +1338,9 @@ impl ImageExecutor for Executor {
         true
     }
     fn preview_samples(&self, options: JobOptions) -> Option<u32> {
+        if options.no_previews {
+            return None;
+        }
         options.preview_target().ok()
     }
     fn supports_aging(&self) -> bool {
@@ -951,7 +1386,8 @@ impl ImageExecutor for Executor {
     }
     fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
         self.context.ensure_available()?;
-        let a = admission_with_device_limits(scene, request, options, &self.context.device.limits())?;
+        let origins = self.context.rebase_origins(scene, request.camera.target, traced_pixel_mm(request, options));
+        let a = admission_with_device_limits(scene, request, options, &self.context.device.limits(), &origins)?;
         let trace = trace_request(request, options)?;
         let request = &trace;
         admit_device_resources(scene, request, options, &a, &self.context.device.limits())?;
@@ -960,70 +1396,64 @@ impl ImageExecutor for Executor {
     fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<()> {
         self.context.ensure_available()?;
         cancel.check()?;
-        validate_punctual_origin(options, request.camera.target)?;
-        options.aging.gpu_layers([request.camera.target.x, request.camera.target.y, request.camera.target.z])?;
-        if let Some(volume) = options.volume.filter(|volume| volume.active()) {
-            volume.relative_bounds([request.camera.target.x, request.camera.target.y, request.camera.target.z])?;
-        }
         if let Some(resources) = &request.textures {
             resources.validate_scene(scene)?;
         }
         // Reuse the production conversions and certificates, including retained-f32
-        // contacts, exact medium containment, map decoding and environment PDFs.
-        // Read-only cache hits skip rebuilding identical immutable scene uploads;
-        // misses validate without populating GPU buffers or queueing GPU work.
-        let texture_upload = textures::flatten(request.textures.as_deref(), scene.meshes.len(), request.camera.target, cancel)?;
-        let key = scene::PreparedKey::from_scene(scene, request.camera.target, options.nested_media, cancel)?;
-        if let Some((epsilon, root_node, photon_guide)) = self.context.peek_prepared_metadata(&key) {
-            photons::validate_punctual_origins(scene, request.camera.target, options, epsilon, cancel)?;
-            let environment = prepare_environment(request, cancel)?;
-            photons::source_distribution(options, request, &root_node, photon_guide, environment.1)?;
-            drop((texture_upload, environment));
-        } else {
-            let upload = scene::flatten_with_media(scene, request.camera.target, cancel, options.nested_media)?;
-            scene::flake_parameters(&upload.flakes, request.camera.target)?;
-            photons::validate_punctual_origins(scene, request.camera.target, options, upload.epsilon, cancel)?;
-            let environment = prepare_environment(request, cancel)?;
-            photons::source_distribution(options, request, &upload.nodes, upload.photon_guide, environment.1)?;
-            drop((texture_upload, upload, environment));
-        }
+        // contacts, exact medium containment, map decoding and environment PDFs, in the
+        // frame the job will use. What this builds is kept in the device caches (a few
+        // single-entry buffers, no host memory), so the job that follows reuses it instead
+        // of preparing it a second time.
+        let (_, resident) = self.context.make_resident_in_frame(scene, request, options, traced_pixel_mm(request, options), cancel)?;
+        photons::source_distribution(
+            options,
+            request,
+            &resident.scene.root_node,
+            resident.scene.photon_guide,
+            environment_power(request, resident.environment_integral),
+        )?;
         cancel.check()
     }
     fn begin(&self, scene: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
         self.admit(&scene, &request, options)?;
         let mut task = Task::new(self.context.clone(), scene, request, options, cancel)?;
-        task.preview_enabled = true;
+        // A job whose client reads only the final image chains whole samples between submissions
+        // (`Task::dispatch_batch`) and never reads the film back before the end.
+        task.preview_enabled = !options.no_previews;
         Ok(Box::new(task))
     }
 }
 
-/// Build all fallible CPU environment data before opening GPU error scopes.
+/// Build all fallible CPU environment data before opening GPU error scopes. Returns the table
+/// bytes and the source's luminance integral before the intensity scale (the table does not
+/// depend on intensity or rotation, so a cached table serves any exposure).
 fn prepare_environment(request: &ImageRequest, cancel: &CancelToken) -> Result<(Vec<u8>, f64)> {
     cancel.check()?;
-    let mut environment_bytes = Vec::new();
-    let mut luminance_integral = 0.0;
-    if let Some(source) = &request.environment {
-        let prepared = source.prepare(cancel)?;
-        luminance_integral = prepared.luminance_integral() * source.info().intensity;
-        environment_bytes = scene::reserved(16 + prepared.texels().len() * 32)?;
-        let [width, height] = prepared.dimensions();
-        for x in [width, height, width * height, 0] {
+    let Some(source) = &request.environment else {
+        return Ok((vec![0; 48], 0.0));
+    };
+    let prepared = source.prepare(cancel)?;
+    let luminance_integral = prepared.luminance_integral();
+    let mut environment_bytes = scene::reserved(16 + prepared.texels().len() * 32)?;
+    let [width, height] = prepared.dimensions();
+    for x in [width, height, width * height, 0] {
+        environment_bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    for (index, texel) in prepared.texels().iter().enumerate() {
+        if index % 1024 == 0 {
+            cancel.check()?;
+        }
+        for x in texel.rgb.into_iter().chain([texel.pdf, texel.threshold]) {
             environment_bytes.extend_from_slice(&x.to_le_bytes());
         }
-        for (index, texel) in prepared.texels().iter().enumerate() {
-            if index % 1024 == 0 {
-                cancel.check()?;
-            }
-            for x in texel.rgb.into_iter().chain([texel.pdf, texel.threshold]) {
-                environment_bytes.extend_from_slice(&x.to_le_bytes());
-            }
-            environment_bytes.extend_from_slice(&texel.alias.to_le_bytes());
-            environment_bytes.extend_from_slice(&[0; 8]);
-        }
-    } else {
-        environment_bytes.resize(48, 0);
+        environment_bytes.extend_from_slice(&texel.alias.to_le_bytes());
+        environment_bytes.extend_from_slice(&[0; 8]);
     }
     Ok((environment_bytes, luminance_integral))
+}
+/// The HDR source's luminance integral as the photon source distribution consumes it.
+fn environment_power(request: &ImageRequest, integral: f64) -> f64 {
+    request.environment.as_ref().map_or(0.0, |source| integral * source.info().intensity)
 }
 
 fn punctual_parameters(light: &solidcraft_render::job::PunctualLightOptions, origin: Vec3) -> [[f32; 4]; 5] {
@@ -1061,7 +1491,11 @@ fn validate_punctual_origin(options: JobOptions, origin: Vec3) -> Result<()> {
 
 struct Task {
     dispatch_budget: dispatch::Budget,
+    // One reusable `PARAMETER_BYTES` image of the shader parameters (no allocation per tile).
+    parameter_scratch: std::cell::RefCell<Vec<u8>>,
     context: Arc<Context>,
+    /// The point the uploaded geometry and every position in the parameters are relative to.
+    origin: Vec3,
     request: ImageRequest,
     output_request: ImageRequest,
     options: JobOptions,
@@ -1072,7 +1506,16 @@ struct Task {
     cancel: CancelToken,
     uniform: wgpu::Buffer,
     accumulation: wgpu::Buffer,
+    /// Film and denoiser buffers of this job, handed back to the context pool when it is dropped.
+    film: Vec<FilmEntry>,
+    film_shape: FilmShape,
     pages: Vec<image_pages::FilmPage>,
+    /// Pages whose first dispatch has run under error scopes (see [`Task::dispatch`]).
+    validated_pages: Vec<bool>,
+    /// Whether a sample batch has run under error scopes.
+    validated_batch: bool,
+    #[cfg(test)]
+    scoped_submissions: u32,
     page_layout: image_pages::Layout,
     failures: wgpu::Buffer,
     readback: wgpu::Buffer,
@@ -1086,6 +1529,12 @@ struct Task {
     denoise_mask: Option<Vec<u8>>,
     sample: u32,
     lane: u32,
+    /// Wall time of the last complete sample that one submission carried alone or as an equal share
+    /// of a batch, and the size of the last batch: what [`Task::dispatch_batch`] sizes the next from.
+    sample_cost: Option<Duration>,
+    last_batch: u32,
+    /// `MAX_BATCH_SAMPLES` parameter images, copied one by one into `uniform` inside a batch.
+    batch_parameters: Option<wgpu::Buffer>,
     sampling_report: Option<solidcraft_render::job::adaptive::SamplingReport>,
     punctual_diagnostics: std::cell::Cell<solidcraft_render::job::PunctualDiagnostics>,
     volume: [[f32; 4]; 3],
@@ -1099,6 +1548,8 @@ struct Task {
     encoding_preview: bool,
     preview_enabled: bool,
     preview: Option<solidcraft_render::job::ImageWorkPreview>,
+    /// Interactive-viewport preview state (`JobOptions::live_preview`).
+    live: display_resolve::Live,
     exr_work: Option<solidcraft_render::job::linear_exr::ExrTask>,
     bloom_work: Option<solidcraft_render::job::bloom::BloomTask>,
     exr: Option<Vec<u8>>,
@@ -1111,6 +1562,16 @@ struct Task {
     metrics: (f64, u64, f64),
     #[cfg(test)]
     scene_cache_hit: bool,
+    /// Bytes this job sent to the device: geometry + BVH, real textures, real environment table.
+    #[cfg(test)]
+    resident_uploads: (u64, u64, u64),
+}
+impl Drop for Task {
+    fn drop(&mut self) {
+        // Work this job still has in flight (a cancelled drain) is ordered before the clear of the
+        // next job that takes these buffers, on the same queue.
+        self.context.return_film(self.film_shape, std::mem::take(&mut self.film));
+    }
 }
 impl Task {
     fn new(context: Arc<Context>, scene: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Self> {
@@ -1129,13 +1590,27 @@ impl Task {
         options.validate()?;
         let output_request = ImageRequest { environment: None, textures: None, ..request.clone() };
         request = trace_request(&request, options)?;
-        validate_punctual_origin(options, request.camera.target)?;
         let opaque_scene = use_opaque_pipeline(&scene, options);
         let has_textures = request.textures.is_some();
-        let start = Instant::now();
-        let aging = options.aging.gpu_layers([request.camera.target.x, request.camera.target.y, request.camera.target.z])?;
+        // The previous job's film buffers, when this one has their shape; anything else is freed
+        // now, before this job uploads or allocates.
+        let film_shape = FilmShape {
+            width: request.width,
+            height: request.height,
+            filter: options.denoise || options.denoise_diagnostics,
+            adaptive: options.adaptive.is_some(),
+        };
+        let mut lease = context.lease_film(film_shape);
+        if let Some(resources) = &request.textures {
+            resources.validate_scene(&scene)?;
+        }
+        // Geometry, BVH, textures and environment, in the frame the job rebases on: cached on the
+        // device by content identity, so a restart (a camera move, or the job that follows its own
+        // validation) uploads nothing.
+        let (origin, resident) = context.make_resident_in_frame(&scene, &request, options, traced_pixel_mm(&output_request, options), &cancel)?;
+        let aging = options.aging.gpu_layers([origin.x, origin.y, origin.z])?;
         let mut volume = if let Some(v) = options.volume.filter(|v| v.active()) {
-            let bounds = v.relative_bounds([request.camera.target.x, request.camera.target.y, request.camera.target.z])?;
+            let bounds = v.relative_bounds([origin.x, origin.y, origin.z])?;
             [
                 [bounds[0][0], bounds[0][1], bounds[0][2], v.extinction_per_mm as f32],
                 [bounds[1][0], bounds[1][1], bounds[1][2], v.anisotropy as f32],
@@ -1144,38 +1619,15 @@ impl Task {
         } else {
             [[0.0; 4]; 3]
         };
-        if let Some(resources) = &request.textures {
-            resources.validate_scene(&scene)?;
-        }
-        let texture_upload = textures::flatten(request.textures.as_deref(), scene.meshes.len(), request.camera.target, &cancel)?;
         request.textures = None; // GPU upload owns decoded pixels; release captured source bytes.
-        let cache_key = scene::PreparedKey::from_scene(&scene, request.camera.target, options.nested_media, &cancel)?;
-        let cached_scene = context.lookup_or_evict_prepared_scene(&cache_key);
-        let (fresh_upload, active_glass_model, epsilon, root_node, photon_guide, photon_bounds, flakes) = if let Some(prepared) = &cached_scene {
-            (
-                None,
-                prepared.active_glass_model,
-                prepared.epsilon,
-                prepared.root_node,
-                prepared.photon_guide,
-                prepared.photon_bounds,
-                prepared.flakes.clone(),
-            )
-        } else {
-            let upload = scene::flatten_with_media(&scene, request.camera.target, &cancel, options.nested_media)?;
-            let flakes = scene::flake_parameters(&upload.flakes, request.camera.target)?;
-            let root_node: [u8; 32] =
-                upload.nodes.get(..32).and_then(|bytes| bytes.try_into().ok()).ok_or_else(|| gpu("prepared BVH is missing its root node"))?;
-            let meta = (upload.active_glass_model, upload.epsilon, root_node, upload.photon_guide, upload.photon_bounds);
-            (Some(upload), meta.0, meta.1, meta.2, meta.3, meta.4, flakes)
-        };
+        let PreparedScene { active_glass_model, epsilon, root_node, photon_guide, photon_bounds, .. } = resident.scene;
+        let flakes = resident.scene.flakes.clone();
         // This uniform lane was spare. Keep the material offset mask that the
         // mapped opaque shader has qualified on RADV.
         volume[2][3] = if active_glass_model { 1.0 } else { 0.0 };
-        photons::validate_punctual_origins(&scene, request.camera.target, options, epsilon, &cancel)?;
-        let bvh_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let (environment_bytes, environment_power) = prepare_environment(&request, &cancel)?;
-        let source_distribution = photons::source_distribution(options, &request, &root_node, photon_guide, environment_power)?;
+        let bvh_ms = resident.bvh_ms;
+        let source_distribution =
+            photons::source_distribution(options, &request, &root_node, photon_guide, environment_power(&request, resident.environment_integral))?;
         // A job with an indirect clamp (JobOptions::clamp_indirect) uses the program for its scene
         // with the clamp compiled in, built once per device; every other job keeps the ordinary ones.
         let clamp = options.clamp_indirect.is_some();
@@ -1209,37 +1661,18 @@ impl Task {
         };
         let optical_resolve = optical_pipelines.map(|pipelines| pipelines.resolve);
         cancel.check()?;
-        let cache_hit = cached_scene.is_some();
-        let mut upload_bytes = (fresh_upload.as_ref().map_or(0, |upload| upload.geometry.len() + upload.nodes.len()) + texture_upload.len()) as u64;
+        let cache_hit = resident.scene_cache_hit;
+        let upload_bytes: u64 = resident.uploaded.iter().sum();
+        #[cfg(test)]
+        let resident_uploads = (resident.uploaded[0], resident.uploaded[1], resident.uploaded[2]);
         cancel.check()?;
         let uploading = Instant::now();
         drop(scene);
         let device = &context.device;
+        let (triangles, nodes) = (resident.scene.triangles.clone(), resident.scene.nodes.clone());
+        let (environment, texture_buffer) = (resident.environment.clone(), resident.textures.clone());
         let created = checked_creation(device, || {
             let make = |label, bytes: &[u8], usage| solidcraft_viewport_gpu::buffer_init(device, label, bytes, usage).map_err(gpu);
-            upload_bytes += environment_bytes.len() as u64;
-            let environment = make("path environment", &environment_bytes, wgpu::BufferUsages::STORAGE)?;
-            drop(environment_bytes);
-            let (triangles, nodes, newly_prepared) = if let Some(prepared) = cached_scene {
-                (prepared.triangles, prepared.nodes, None)
-            } else {
-                let upload = fresh_upload.ok_or_else(|| gpu("missing prepared scene upload"))?;
-                let triangles = make("path triangles", &upload.geometry, wgpu::BufferUsages::STORAGE)?;
-                let nodes = make("path BVH", &upload.nodes, wgpu::BufferUsages::STORAGE)?;
-                drop(upload);
-                let prepared = PreparedScene {
-                    flakes: flakes.clone(),
-                    triangles: triangles.clone(),
-                    nodes: nodes.clone(),
-                    root_node,
-                    epsilon,
-                    active_glass_model,
-                    photon_guide,
-                    photon_bounds,
-                };
-                (triangles, nodes, Some(prepared))
-            };
-            let texture_buffer = make("path opaque textures", &texture_upload, wgpu::BufferUsages::STORAGE)?;
             let uniform = make("path parameters", &[0; PARAMETER_BYTES], wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST)?;
             // Inconsistent-medium path count and the first such path's location (see read_linear).
             let failures = make(
@@ -1256,12 +1689,12 @@ impl Task {
             let mut pages = scene::reserved(page_layout.page_count() as usize)?;
             for window in page_layout.windows() {
                 cancel.check()?;
-                let accumulation = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("path accumulation page"),
-                    size: page_layout.buffer_bytes(window.core_pixels)?,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                });
+                let accumulation = lease.take(
+                    device,
+                    "path accumulation page",
+                    page_layout.buffer_bytes(window.core_pixels)?,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                );
                 let mut entries: Vec<_> = [&uniform, &triangles, &nodes, &accumulation, &environment]
                     .iter()
                     .enumerate()
@@ -1290,26 +1723,29 @@ impl Task {
                     &accumulation,
                     options.adaptive.is_some(),
                     page_layout,
+                    &mut lease,
                     &cancel,
                 )?)
             } else {
                 None
             };
-            Ok((uniform, accumulation, pages, failures, readback, bind, denoiser, newly_prepared))
+            Ok((uniform, accumulation, pages, failures, readback, bind, denoiser))
         });
-        let (uniform, accumulation, pages, failures, readback, bind, denoiser, newly_prepared) = match created {
+        let (uniform, accumulation, pages, failures, readback, bind, denoiser) = match created {
             Ok(resources) => resources,
             Err(error) => {
                 context.clear_scene_cache();
                 return Err(error);
             }
         };
-        let submission = context.queue.submit([]);
-        context.wait(submission, TIMEOUT)?;
-        if let Some(prepared) = newly_prepared {
-            context.store_prepared_scene(cache_key, prepared);
+        // Reused film buffers are zeroed in the queue, ahead of everything this job submits. Nothing
+        // waits here: the first dispatch (or a warm-up below) waits for them with its own work.
+        if let Err(error) = checked_creation(&context.device, || lease.zero(&context)) {
+            context.clear_scene_cache();
+            return Err(error);
         }
-        let upload_ms = uploading.elapsed().as_secs_f64() * 1000.0;
+        let film = std::mem::take(&mut lease.lent);
+        let upload_ms = resident.upload_ms + uploading.elapsed().as_secs_f64() * 1000.0;
         log::info!("gpu-path BVH {bvh_ms:.3} ms (cached={cache_hit}), upload {upload_bytes} bytes in {upload_ms:.3} ms");
         cancel.check()?;
         if let Some(resources) = &photons {
@@ -1329,19 +1765,33 @@ impl Task {
             };
             cancel.check()?;
         }
+        let dispatch_budget = context.warm.budget_for_depth(
+            dispatch::Kind::Path,
+            if optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS },
+            options.max_depth,
+        );
+        let parameter_scratch = std::cell::RefCell::new(scene::reserved(PARAMETER_BYTES)?);
         Ok(Self {
-            dispatch_budget: Default::default(),
+            dispatch_budget,
+            parameter_scratch,
             #[cfg(test)]
             opaque_scene,
             #[cfg(test)]
             has_textures,
             context,
+            origin,
             request,
             output_request,
             options,
             cancel,
             uniform,
             accumulation,
+            film,
+            film_shape,
+            validated_pages: vec![false; pages.len()],
+            validated_batch: false,
+            #[cfg(test)]
+            scoped_submissions: 0,
             pages,
             page_layout,
             failures,
@@ -1356,6 +1806,9 @@ impl Task {
             denoise_mask: None,
             sample: 0,
             lane: 0,
+            sample_cost: None,
+            last_batch: 1,
+            batch_parameters: None,
             sampling_report: None,
             punctual_diagnostics: Default::default(),
             volume,
@@ -1368,6 +1821,7 @@ impl Task {
             encoding_preview: false,
             preview_enabled: false,
             preview: None,
+            live: Default::default(),
             exr_work: None,
             bloom_work: None,
             exr: None,
@@ -1379,11 +1833,34 @@ impl Task {
             metrics: (bvh_ms, upload_bytes, upload_ms),
             #[cfg(test)]
             scene_cache_hit: cache_hit,
+            #[cfg(test)]
+            resident_uploads,
         })
     }
     fn parameters(&self, count: u32) -> Result<Vec<u8>> {
         let mut bytes = scene::reserved(PARAMETER_BYTES)?;
-        if bytes.capacity() != PARAMETER_BYTES {
+        self.parameters_into(&mut bytes, count)?;
+        Ok(bytes)
+    }
+    /// Encode the shader parameters into the task's reusable buffer, let `patch` adjust the
+    /// words a particular kernel owns, and store the result in the path uniform. Ordered
+    /// with the next submission, like any `write_buffer`.
+    fn write_parameters(&self, count: u32, patch: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
+        let mut bytes = self.parameter_scratch.try_borrow_mut().map_err(|_| gpu("GPU parameter scratch is already in use"))?;
+        self.parameters_into(&mut bytes, count)?;
+        patch(&mut bytes)?;
+        self.context.queue.write_buffer(&self.uniform, 0, &bytes);
+        Ok(())
+    }
+    fn parameters_into(&self, output: &mut Vec<u8>, count: u32) -> Result<()> {
+        let mut bytes = std::mem::take(output);
+        let result = self.encode_parameters(&mut bytes, count);
+        *output = bytes;
+        result
+    }
+    fn encode_parameters(&self, bytes: &mut Vec<u8>, count: u32) -> Result<()> {
+        bytes.clear();
+        if bytes.capacity() < PARAMETER_BYTES {
             return Err(JobError::new(ErrorCode::LimitExceeded, "GPU parameter upload exceeds its prepaid capacity"));
         }
         for x in [
@@ -1401,28 +1878,32 @@ impl Task {
         let camera = self.request.camera;
         let (right, up, back) = camera.basis();
         let perspective = camera.fov > 0.0;
+        // The geometry is rebased on `origin`, not on the camera target: the eye carries the offset.
+        let offset = camera.target - self.origin;
         let eye = back * (camera.distance * if perspective { 1.0 } else { 4.0 });
-        scene::vector(&mut bytes, eye, if perspective { 1.0 } else { 0.0 });
+        // Adding an exactly zero offset would still turn a -0.0 component into +0.0.
+        let eye = if offset == Vec3::ZERO { eye } else { offset + eye };
+        scene::vector(bytes, eye, if perspective { 1.0 } else { 0.0 });
         scene::vector(
-            &mut bytes,
+            bytes,
             right * camera.half_height() * (f64::from(self.request.width) / f64::from(self.request.height)),
             self.options.lens.map_or(0.0, |l| l.aperture_radius_mm as f32),
         );
-        scene::vector(&mut bytes, up * camera.half_height(), self.options.lens.map_or(0.0, |l| l.focus_distance_mm as f32));
-        scene::vector(&mut bytes, back, camera.distance as f32);
+        scene::vector(bytes, up * camera.half_height(), self.options.lens.map_or(0.0, |l| l.focus_distance_mm as f32));
+        scene::vector(bytes, back, camera.distance as f32);
         scene::vector(
-            &mut bytes,
+            bytes,
             Vec3::new(f64::from(self.epsilon), f64::from(self.environment), f64::from(self.studio)),
             f32::from(u8::from(self.options.nested_media)),
         );
         let lighting = self.options.lighting.unwrap_or_default();
         scene::vector(
-            &mut bytes,
+            bytes,
             Vec3::new(lighting.environment[0], lighting.environment[1], lighting.environment[2]),
             if self.options.lighting.is_some() || self.request.environment.is_some() { 1.0 } else { 0.0 },
         );
         scene::vector(
-            &mut bytes,
+            bytes,
             Vec3::new(
                 lighting.directional_lights.iter().count() as f64,
                 lighting.punctual_lights.iter().count() as f64,
@@ -1432,22 +1913,22 @@ impl Task {
         );
         for light in lighting.area_lights.iter() {
             let vector = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-            scene::vector(&mut bytes, vector(light.center) - camera.target, light.area() as f32);
-            scene::vector(&mut bytes, vector(light.u), 0.0);
-            scene::vector(&mut bytes, vector(light.v), 0.0);
-            scene::vector(&mut bytes, vector(light.radiance), 0.0);
+            scene::vector(bytes, vector(light.center) - self.origin, light.area() as f32);
+            scene::vector(bytes, vector(light.u), 0.0);
+            scene::vector(bytes, vector(light.v), 0.0);
+            scene::vector(bytes, vector(light.radiance), 0.0);
         }
         bytes.resize(400, 0);
         if let Some(source) = &self.request.environment {
             let info = source.info();
-            scene::vector(&mut bytes, Vec3::new(info.rotation_rad.cos(), info.rotation_rad.sin(), info.intensity), 1.0);
+            scene::vector(bytes, Vec3::new(info.rotation_rad.cos(), info.rotation_rad.sin(), info.intensity), 1.0);
         } else {
-            scene::vector(&mut bytes, Vec3::ZERO, 0.0);
+            scene::vector(bytes, Vec3::ZERO, 0.0);
         }
         if let Some(sun) = lighting.sun {
-            scene::vector(&mut bytes, sun.direction(), sun.angular_radius_rad.cos() as f32);
+            scene::vector(bytes, sun.direction(), sun.angular_radius_rad.cos() as f32);
             let [r, g, b] = sun.radiance;
-            scene::vector(&mut bytes, Vec3::new(r, g, b), (1.0 / sun.solid_angle()) as f32);
+            scene::vector(bytes, Vec3::new(r, g, b), (1.0 / sun.solid_angle()) as f32);
         } else {
             bytes.resize(448, 0);
         }
@@ -1483,13 +1964,13 @@ impl Task {
             let [x, y, z] = light.direction;
             let scale = x.abs().max(y.abs()).max(z.abs());
             let direction = Vec3::new(x / scale, y / scale, z / scale);
-            scene::vector(&mut bytes, direction / direction.len(), light.intensity as f32);
+            scene::vector(bytes, direction / direction.len(), light.intensity as f32);
             let [r, g, b] = light.color;
-            scene::vector(&mut bytes, Vec3::new(r, g, b), 0.0);
+            scene::vector(bytes, Vec3::new(r, g, b), 0.0);
         }
         bytes.resize(PARAMETER_BYTES - PUNCTUAL_PARAMETER_BYTES as usize - 32, 0);
         for light in lighting.punctual_lights.iter() {
-            for vector in punctual_parameters(light, camera.target) {
+            for vector in punctual_parameters(light, self.origin) {
                 for value in vector {
                     bytes.extend_from_slice(&value.to_le_bytes());
                 }
@@ -1507,7 +1988,7 @@ impl Task {
         for value in [page.start, page.pixels, clamp, 0] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        Ok(bytes)
+        Ok(())
     }
     fn current_page(&self) -> Result<&image_pages::FilmPage> {
         let index = self.offset / self.page_layout.max_core_pixels();
@@ -1541,16 +2022,25 @@ impl Task {
         }
         let dispatch_started = Instant::now();
         let pixels = self.request.width * self.request.height;
+        let page_index = (self.offset / self.page_layout.max_core_pixels()) as usize;
         let page = self.current_page()?;
         let remaining = page
             .start
             .checked_add(page.pixels)
             .and_then(|end| end.checked_sub(self.offset))
             .ok_or_else(|| gpu("GPU image page work range overflow"))?;
-        let count = self.dispatch_budget.count(remaining);
+        // Optical hard lights keep per-path scratch for the tile in the film binding
+        // (`glass_tile_bytes`): that tile is admitted at MAX_OPTICAL_TILE_PATHS, never MAX_PATHS.
+        let tile_limit = if self.optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS };
+        let count = self.dispatch_budget.count(remaining).min(tile_limit).min(self.context.warm.max(dispatch::Kind::Path));
         let context = &self.context;
-        let scopes = scopes(&context.device);
-        context.queue.write_buffer(&self.uniform, 0, &self.parameters(count)?);
+        self.write_parameters(count, |_| Ok(()))?;
+        // Resources and pipelines are fixed for the job, and each film page has its own bind group,
+        // so any validation failure of a dispatch shows on the first tile that runs on a page.
+        // That one carries the error scopes (three pushes and pops); later tiles and samples skip
+        // them, and an uncaptured error still retires the executor, which `wait` reports.
+        let scoped = !self.validated_pages.get(page_index).copied().unwrap_or(false);
+        let scopes = scoped.then(|| scopes(&context.device));
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path tile") });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path tile"), timestamp_writes: None });
@@ -1565,14 +2055,28 @@ impl Task {
             pass.dispatch_workgroups(count.div_ceil(PATH_WORKGROUP_SIZE), 1, 1);
         }
         let submission = context.queue.submit([encoder.finish()]);
-        checked(scopes)?;
+        if let Some(scopes) = scopes {
+            checked(scopes)?;
+            if let Some(validated) = self.validated_pages.get_mut(page_index) {
+                *validated = true;
+            }
+            #[cfg(test)]
+            {
+                self.scoped_submissions += 1;
+            }
+        }
         context.wait(submission, TIMEOUT)?;
-        self.dispatch_budget.observe(count, dispatch_started.elapsed());
+        let elapsed = dispatch_started.elapsed();
+        self.dispatch_budget.observe(count, elapsed);
+        context.warm.remember_for_depth(dispatch::Kind::Path, &self.dispatch_budget, self.options.max_depth);
         self.cancel.check()?;
+        if self.offset == 0 && count == pixels {
+            self.sample_cost = Some(elapsed);
+        }
         self.offset += count;
         if self.offset == pixels {
             self.offset = 0;
-            let strata = if self.options.adaptive.is_some_and(|a| self.sample < a.pilot_samples) { 1 } else { self.options.transmission_samples };
+            let strata = self.strata();
             self.lane += 1;
             if self.lane == strata {
                 self.sample += 1;
@@ -1580,6 +2084,138 @@ impl Task {
             }
         }
         Ok(())
+    }
+    /// Fresnel strata the current sample is split into (one dispatch pass each).
+    fn strata(&self) -> u32 {
+        if self.options.adaptive.is_some_and(|a| self.sample < a.pilot_samples) { 1 } else { self.options.transmission_samples }
+    }
+    /// How many whole samples the next submission may carry, at most `wanted`. More than one
+    /// needs a sample that fits one tile of the current quantum (a sample is then one dispatch,
+    /// and the samples of a batch follow each other exactly as separate submissions would),
+    /// a single stratum and no caustic prepass, and a measured cost: a batch never exceeds the
+    /// dispatch target, never more than doubles the last one, and never `MAX_BATCH_SAMPLES`.
+    fn batch_len(&self, wanted: u32) -> u32 {
+        let wanted = wanted.min(MAX_BATCH_SAMPLES).min(self.target_samples().saturating_sub(self.sample));
+        // `strata()` changes where the adaptive pilot ends: a batch encodes every sample with the
+        // eligibility of its first, so it stops at that boundary and the next one starts past it.
+        let wanted = match self.options.adaptive {
+            Some(adaptive) if self.sample < adaptive.pilot_samples => wanted.min(adaptive.pilot_samples - self.sample),
+            _ => wanted,
+        };
+        let Some(cost) = self.sample_cost.filter(|_| wanted > 1) else { return 1 };
+        let pixels = self.request.width * self.request.height;
+        let tile_limit = if self.optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS };
+        let fits = self.dispatch_budget.count(pixels).min(tile_limit).min(self.context.warm.max(dispatch::Kind::Path)) >= pixels;
+        if !(fits && self.pages.len() == 1 && self.photons.is_none() && self.offset == 0 && self.lane == 0 && self.strata() == 1) {
+            return 1;
+        }
+        let affordable = dispatch::TARGET.as_nanos() / cost.as_nanos().max(1);
+        u32::try_from(affordable).unwrap_or(u32::MAX).clamp(1, wanted).min(self.last_batch.saturating_mul(2))
+    }
+    /// One quantum of work that advances the film by at least a tile, and by up to `max_samples`
+    /// whole samples when [`Task::batch_len`] allows: those are encoded into one command buffer,
+    /// each with its own parameter image (copied into the uniform ahead of its passes), and
+    /// submitted and waited for once. The samples run in the same order with the same random
+    /// streams as separate submissions, so the film is bit-for-bit the same. Only a caller that
+    /// publishes nothing between those samples may ask for more than one.
+    fn dispatch_batch(&mut self, max_samples: u32) -> Result<()> {
+        let samples = self.batch_len(max_samples);
+        if samples <= 1 {
+            self.last_batch = 1;
+            return self.dispatch();
+        }
+        self.cancel.check()?;
+        self.context.ensure_available()?;
+        let started = Instant::now();
+        let pixels = self.request.width * self.request.height;
+        let stride = PARAMETER_BYTES.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+        let mut images = scene::reserved(stride * samples as usize)?;
+        let first = self.sample;
+        let encoded = (0..samples).try_for_each(|index| {
+            self.sample = first + index;
+            self.append_parameter_image(pixels, &mut images, stride)
+        });
+        self.sample = first;
+        encoded?;
+        let context = self.context.clone();
+        // The first batch of the job validates its staging buffer and parameter copies; the
+        // resources are the same afterwards.
+        let scopes = (!self.validated_batch).then(|| scopes(&context.device));
+        let staging = match &self.batch_parameters {
+            Some(buffer) => buffer.clone(),
+            None => {
+                let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("path batch parameters"),
+                    size: (stride * MAX_BATCH_SAMPLES as usize) as u64,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.batch_parameters = Some(buffer.clone());
+                buffer
+            }
+        };
+        let page = self.current_page()?;
+        context.queue.write_buffer(&staging, 0, &images);
+        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path sample batch") });
+        for index in 0..u64::from(samples) {
+            encoder.copy_buffer_to_buffer(&staging, index * stride as u64, &self.uniform, 0, PARAMETER_BYTES as u64);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path tile"), timestamp_writes: None });
+            pass.set_pipeline(&self.render_pipeline);
+            pass.set_bind_group(0, &page.bind, &[]);
+            pass.dispatch_workgroups(pixels.div_ceil(PATH_WORKGROUP_SIZE), 1, 1);
+            drop(pass);
+            if let Some(resolve) = &self.optical_resolve {
+                let mut pass =
+                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path optical resolve"), timestamp_writes: None });
+                pass.set_pipeline(resolve);
+                pass.set_bind_group(0, &page.bind, &[]);
+                pass.dispatch_workgroups(pixels.div_ceil(PATH_WORKGROUP_SIZE), 1, 1);
+            }
+        }
+        let submission = context.queue.submit([encoder.finish()]);
+        if let Some(scopes) = scopes {
+            checked(scopes)?;
+            self.validated_batch = true;
+            #[cfg(test)]
+            {
+                self.scoped_submissions += 1;
+            }
+        }
+        context.wait(submission, TIMEOUT)?;
+        let elapsed = started.elapsed();
+        self.dispatch_budget.observe(pixels.saturating_mul(samples), elapsed);
+        context.warm.remember_for_depth(dispatch::Kind::Path, &self.dispatch_budget, self.options.max_depth);
+        self.cancel.check()?;
+        self.sample_cost = Some(elapsed / samples);
+        self.last_batch = samples;
+        self.sample += samples;
+        Ok(())
+    }
+    /// Append the parameter image of the current sample, whole film as one tile, padded to `stride`.
+    fn append_parameter_image(&self, count: u32, images: &mut Vec<u8>, stride: usize) -> Result<()> {
+        let mut scratch = self.parameter_scratch.try_borrow_mut().map_err(|_| gpu("GPU parameter scratch is already in use"))?;
+        self.parameters_into(&mut scratch, count)?;
+        images.extend_from_slice(scratch.as_slice());
+        images.resize(images.len().next_multiple_of(stride), 0);
+        Ok(())
+    }
+    #[cfg(test)]
+    fn complete_samples(&mut self, count: u32) -> Result<()> {
+        let wanted = self.sample.checked_add(count).ok_or_else(|| gpu("sample counter overflow"))?;
+        let maximum = (self.request.width * self.request.height)
+            .div_ceil(dispatch::MIN_PATHS)
+            .checked_add(self.page_layout.page_count())
+            .and_then(|waves| waves.checked_mul(self.options.transmission_samples))
+            .and_then(|waves| waves.checked_add(self.photons.as_ref().map_or(0, photons::Resources::maximum_quanta)))
+            .and_then(|waves| waves.checked_mul(count))
+            .ok_or_else(|| gpu("test sample wave count overflow"))?;
+        for _ in 0..maximum {
+            if self.sample >= wanted {
+                return Ok(());
+            }
+            self.dispatch_batch(wanted - self.sample)?;
+        }
+        if self.sample == wanted { Ok(()) } else { Err(gpu("bounded multi-sample test helper did not advance")) }
     }
     #[cfg(test)]
     fn complete_sample(&mut self) -> Result<()> {
@@ -1823,6 +2459,9 @@ impl ImageWork for Task {
     fn take_preview(&mut self) -> Option<solidcraft_render::job::ImageWorkPreview> {
         self.preview.take()
     }
+    fn take_raw_preview(&mut self) -> Option<solidcraft_render::job::ImageWorkRawPreview> {
+        self.live.raw.take()
+    }
     fn sampling_report(&self) -> Option<solidcraft_render::job::adaptive::SamplingReport> {
         self.sampling_report.clone()
     }
@@ -1836,6 +2475,7 @@ impl ImageWork for Task {
         // here never changes accumulated samples or final output. The image host
         // takes every publication immediately after this quantum.
         self.preview = None;
+        self.live.raw = None;
         if let Some(png) = &mut self.denoise_mask_png {
             if let TaskPoll::Complete(bytes) = png.step(units)? {
                 self.denoise_mask = Some(bytes);
@@ -1880,7 +2520,18 @@ impl ImageWork for Task {
         }
         if self.sample < self.target_samples() {
             let before = self.sample;
-            self.dispatch()?;
+            // A published checkpoint ends every sample the host follows; only a task that publishes
+            // nothing between samples lets submissions carry several. A live job publishes on
+            // power-of-two ordinals or when its interval is due, so it chains the samples in
+            // between, within the time left before that preview.
+            let wanted = if !self.preview_enabled {
+                MAX_BATCH_SAMPLES
+            } else if self.options.live_preview {
+                self.live.chain(self.sample, Instant::now(), self.sample_cost)
+            } else {
+                1
+            };
+            self.dispatch_batch(wanted)?;
             if self.sample == 0
                 && let Some(resources) = self.photons.as_ref().filter(|resources| !resources.ready())
             {
@@ -1889,8 +2540,33 @@ impl ImageWork for Task {
             if self.preview_enabled && self.sample > before && self.sample < self.target_samples() {
                 // sample advances only after every tile and Fresnel stratum of
                 // the pass. Readback cannot observe a partially updated film.
+                if self.options.live_preview {
+                    // The interactive viewport shows a pass at most every few milliseconds and
+                    // on power-of-two ordinals, as raw RGBA8 whenever the GPU reproduces its
+                    // presentation. Every other pass is only accumulated.
+                    if !self.live.due(self.sample, Instant::now()) {
+                        return Ok(TaskPoll::Pending(Progress {
+                            phase: Phase::Running,
+                            done: u64::from(self.sample),
+                            total: u64::from(self.target_samples()),
+                        }));
+                    }
+                    if self.resolve_live_preview()? {
+                        return Ok(TaskPoll::Pending(Progress {
+                            phase: Phase::Running,
+                            done: u64::from(self.sample),
+                            total: u64::from(self.target_samples()),
+                        }));
+                    }
+                    self.live.published(Instant::now());
+                }
                 self.encoding_preview = true;
-                let linear = self.resolve_output(self.read_checkpoint()?)?;
+                let linear = if self.denoised_replaces_film() {
+                    self.validate_failures(None)?;
+                    Vec::new()
+                } else {
+                    self.resolve_output(self.read_checkpoint()?)?
+                };
                 return self.finish_output(linear);
             }
             return Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: u64::from(self.sample), total: u64::from(self.target_samples()) }));
@@ -1920,7 +2596,12 @@ impl ImageWork for Task {
             self.exr = Some(bytes);
             pixels
         } else {
-            let pixels = self.resolve_output(self.read_linear()?)?;
+            let pixels = if self.denoised_replaces_film() && !self.options.linear_exr {
+                self.validate_failures(None)?;
+                Vec::new()
+            } else {
+                self.resolve_output(self.read_linear()?)?
+            };
             if self.options.linear_exr {
                 self.exr_work = Some(solidcraft_render::job::linear_exr::ExrTask::new(
                     self.output_request.width,
@@ -1936,6 +2617,13 @@ impl ImageWork for Task {
     }
 }
 impl Task {
+    /// A denoised image is read back only once, from the filter output, which validates it. The raw
+    /// film then needs no readback of its own: every sample is checked shader-side (`failures`),
+    /// and the failure words are still validated. An adaptive film or a raw EXR master needs it.
+    fn denoised_replaces_film(&self) -> bool {
+        self.options.denoise && self.denoiser.is_some() && self.options.adaptive.is_none()
+    }
+
     fn resolve_output(&self, linear: Vec<[f32; 4]>) -> Result<Vec<[f32; 4]>> {
         if self.options.supersampling == 1 {
             return Ok(linear);
@@ -1951,8 +2639,10 @@ impl Task {
 
     fn finish_output(&mut self, mut linear: Vec<[f32; 4]>) -> Result<TaskPoll> {
         if let Some(denoiser) = self.denoiser.as_ref().filter(|_| self.options.denoise) {
-            // Diagnose the raw path buffer before filtering: never hide invalid media
-            // or nonfinite radiance by replacing a pixel with neighbouring values.
+            // The filtered image replaces the film and the raw film is not read back here, so
+            // invalid media and nonfinite radiance are caught by the shader-side `failures` words
+            // (`validate_failures`) and by the check on the filtered output, never by filtering
+            // them away with neighbouring pixels.
             drop(linear);
             linear = self.resolve_output(denoiser.read_filtered(self, self.encoding_preview && self.options.adaptive.is_some())?)?;
         }
@@ -1972,14 +2662,9 @@ impl Task {
         }
         self.encode_output(linear, None)
     }
-    fn encode_output(&mut self, linear: Vec<[f32; 4]>, bloom: Option<Vec<[f32; 3]>>) -> Result<TaskPoll> {
-        let encoded_len = linear.len().checked_mul(4).ok_or_else(|| gpu("display byte length overflow"))?;
-        if bloom.as_ref().is_some_and(|pixels| pixels.len() != linear.len()) {
-            return Err(gpu("bloom and display pixel counts differ"));
-        }
-        let mut rgba = scene::reserved(encoded_len)?;
-        rgba.resize(encoded_len, 0);
-        let display = Display {
+    /// The CPU presentation of this job. The live display resolve reproduces it on the GPU.
+    fn display(&self) -> Display {
+        Display {
             finishing: self.options.finishing,
             backdrop: self.options.backdrop,
             width: self.output_request.width,
@@ -1988,7 +2673,16 @@ impl Task {
             tone_map: self.options.tone_map,
             background: self.request.background.map(solidcraft_viewport::surface::srgb8_to_linear),
             transparent: self.request.transparent_background,
-        };
+        }
+    }
+    fn encode_output(&mut self, linear: Vec<[f32; 4]>, bloom: Option<Vec<[f32; 3]>>) -> Result<TaskPoll> {
+        let encoded_len = linear.len().checked_mul(4).ok_or_else(|| gpu("display byte length overflow"))?;
+        if bloom.as_ref().is_some_and(|pixels| pixels.len() != linear.len()) {
+            return Err(gpu("bloom and display pixel counts differ"));
+        }
+        let mut rgba = scene::reserved(encoded_len)?;
+        rgba.resize(encoded_len, 0);
+        let display = self.display();
         // Pixels are independent: encode contiguous chunks on every core.
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16);
         let chunk = linear.len().div_ceil(workers).max(1);

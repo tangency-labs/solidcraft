@@ -153,6 +153,28 @@ pub trait PrimitiveCreationAccess: PrimitiveAccess {
             crate::topology::brep::p4::stitch_faces(k, b, tolerance, None, false).map(drop)
         })
     }
+    /// [`Self::stitch_faces`] for faces built on shared curves (not upstream: a skin's walls and
+    /// caps), keeping either of two edges on one curve without measuring
+    /// ([`crate::heal::stitch::p1::SharedCurveStitchCallback`]).
+    fn stitch_faces_on_shared_curves(&mut self, brep: BrepId, tolerance: f64) -> Result<()>
+    where
+        Self: Sized,
+    {
+        self.with_primitive_brep(brep, |k, b| {
+            let mut callback = crate::heal::stitch::p1::SharedCurveStitchCallback;
+            crate::topology::brep::p4::stitch_faces_with_callback(
+                k,
+                b,
+                tolerance,
+                None,
+                false,
+                None,
+                None,
+                &mut callback,
+            )
+            .map(drop)
+        })
+    }
     /// Remove edges and vertices that only split faces or edges
     /// (`SmBrep::RemoveTopologicalEdgesAndVertices`).
     fn remove_topological_edges_and_vertices(&mut self, brep: BrepId) -> Result<()>

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::paper::{Group, Item, ObjectKind, Scene};
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 const GROUPS: [LineGroup; 7] =
     [LineGroup::Mm0_25, LineGroup::Mm0_35, LineGroup::Mm0_5, LineGroup::Mm0_7, LineGroup::Mm1, LineGroup::Mm1_4, LineGroup::Mm2];

@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Hole Callout", cr
     .params(
         "feature: the Hole feature's id; point?: its sketch point id (one of the holes it drills at sketch points; none for a hole placed by \
          position); units?: a length unit (mm, in, yd, …; default the open drawing's fixed unit, else the design's); decimals?: 0…6 (default 2; \
-         inches show at least 3); language?: the content language, a BCP 47 tag (default the open drawing's, else en); count?: before (default, `2× Ø6 THRU`) or after (`Ø6 THRU (x2)`), where the count of holes alike goes → hole: {feature, \
+         inches show at least 3); language?: the content language, a BCP 47 tag (default the open drawing's, else en); count?: before (default, `2× ⌀6 THRU`) or after (`⌀6 THRU (x2)`), where the count of holes alike goes → hole: {feature, \
          point?}; status: resolved | suppressed (the feature is) | failed (it did not evaluate; a later feature removed the hole, moved it \
          some way other than solid.move, or changed its diameter or depth; or it is in sheet metal, not supported yet) | lost (the feature or \
          the point is gone; never moved to another hole); reason? (failed, lost); callout? {count (holes the feature drills and the copies of them, made by later patterns and mirrors, that read alike), unlike? (copies that read otherwise, not counted), diameter (the \
@@ -80,7 +80,3 @@ fn callout(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(&reply).map_err(|e| bad(CMD, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "hole_callout_tests.rs"]
-mod tests;

@@ -1,12 +1,15 @@
 //! A sheet metal part's surfaces as the development takes them: its panels, each drawn in its own
 //! chart, the joints where they meet, and the reliefs cut where bends meet. Plain data, beside the
 //! record's own (`solidcore-record`'s `develop`, which `solidcore-convert` copies field by field),
-//! and the closed forms of a rip's lap and a bend's allowance and setback.
+//! and what a rip's lap and a bend's allowance, setback and spread come to.
 //!
 //! Not upstream (SolidCraft's sheet development, moved into the kernel, docs/layers.md §1).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
+use super::slit::corner_spread;
 use crate::data::{Bend, Datum, Lap};
+use cad_geom::bend_side::ahead_of_side;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
 use solidcraft_math::prelude::*;
@@ -25,7 +28,7 @@ impl Lap {
         match *self {
             Lap::Cut(a, b) => (a.max(0.0), b.max(0.0)),
             Lap::Overlap { covering_a, amount, gap } => {
-                let (sin, cos) = turn.sin_cos();
+                let (sin, cos) = turn.det_sin_cos();
                 let face = if turn > 0.0 { thickness } else { 0.0 };
                 let slope = (turn.signum() * thickness * cos).min(0.0);
                 let amount = amount.unwrap_or(thickness);
@@ -36,7 +39,7 @@ impl Lap {
                     let offset = beyond.min(gap * across);
                     let inward = (beyond - offset) / cos;
                     let depth = if turn > 0.0 { thickness - inward } else { inward };
-                    let reach = gap * (1.0 - (offset / gap).powi(2)).max(0.0).sqrt();
+                    let reach = gap * (1.0 - (offset / gap).det_powi(2)).max(0.0).sqrt();
                     -covering * cos + depth * sin + reach
                 } else {
                     (face - slope + gap) / across
@@ -47,7 +50,7 @@ impl Lap {
                 // In the `a` panel's frame at the edge: y toward its material, z on toward the
                 // `b` panel. Into `a` is -z; into `b`, turned by `turn` toward the material, and
                 // `b`'s material normal turns with it.
-                let (sin, cos) = turn.sin_cos();
+                let (sin, cos) = turn.det_sin_cos();
                 let (into_a, into_b, up_b) = (Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, sin, cos), Vec3::new(0.0, cos, -sin));
                 // The plane halfway between them holds the edge; its normal toward `a`.
                 let half = into_a + into_b;
@@ -67,10 +70,24 @@ impl Lap {
 }
 
 impl Bend {
-    /// The flat width of the bend zone: the length of its neutral arc, `θ (R + K T)`.
+    /// The K-factor the bend unfolds by: its own, else the sheet's `k_factor`.
+    #[must_use]
+    pub fn k(&self, k_factor: f64) -> f64 {
+        self.k_factor.unwrap_or(k_factor)
+    }
+
+    /// The radius of the bend's neutral arc, `R + K T`, `K` the bend's own K-factor or else the
+    /// sheet's `k_factor`.
+    #[must_use]
+    pub fn neutral(&self, thickness: f64, k_factor: f64) -> f64 {
+        self.radius + self.k(k_factor) * thickness
+    }
+
+    /// The flat width of the bend zone: the length of its neutral arc, `θ (R + K T)`, `K` the
+    /// bend's own K-factor or else the sheet's `k_factor`.
     #[must_use]
     pub fn allowance(&self, thickness: f64, k_factor: f64) -> f64 {
-        self.angle * (self.radius + k_factor * thickness)
+        self.angle * self.neutral(thickness, k_factor)
     }
 
     /// How far each anchor lies from its panel's tangent line, toward the other panel: 0 at a
@@ -82,8 +99,19 @@ impl Bend {
             Datum::Tangent => 0.0,
             Datum::Sharp => {
                 let surface_radius = if self.toward_material { self.radius + thickness } else { self.radius };
-                surface_radius * (self.angle / 2.0).tan()
+                surface_radius * (self.angle / 2.0).det_tan()
             }
+        }
+    }
+
+    /// How much further toward a flange on the other edge of an inside corner the bend and its
+    /// panel reach than the side they end on ([`corner_spread`]).
+    #[must_use]
+    pub fn spread(&self, thickness: f64, k_factor: f64) -> f64 {
+        match self.datum {
+            Datum::Sharp => corner_spread(self.angle, self.radius, thickness, self.k(k_factor), self.toward_material),
+            // Its end runs square to its axis: there is no sharp for its panels' sides to run to.
+            Datum::Tangent => ahead_of_side(self.angle, 0.0, self.neutral(thickness, k_factor), self.radius + thickness),
         }
     }
 }

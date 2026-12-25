@@ -10,9 +10,9 @@
 //! 3D sketches: their curves (`sketch.line3d`…) take no constraints yet. Once they do, a 3D
 //! creator joins [`dimension_roles`] with its roles and entities, and `locate` gets a frame with a
 //! Z direction; the UI routes the 3D tools through `tools::draw`, which asks `dimension_roles`.
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
-use solidcraft_doc::expr::{Kind, definition};
+use solidcraft_doc::expr::{Kind, definition, without_formula_marker};
 
 use crate::{
     Result, Session,
@@ -26,12 +26,12 @@ use crate::{
 pub fn dimension_roles(creator: &str) -> Option<&'static [&'static str]> {
     Some(match creator {
         "sketch.line" | "sketch.line.midpoint" => &["length", "angle"],
-        "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.three_point" | "sketch.rectangle.rounded" => {
-            &["width", "height"]
-        }
+        // The first edge as drawn by the first two clicks, then the width across from it (#29733).
+        "sketch.rectangle.three_point" => &["length", "angle", "width"],
+        "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" => &["width", "height"],
         // A circle is dimensioned by its diameter unless a radius is given.
         "sketch.circle.center" | "sketch.circle.two_point" | "sketch.circle.three_point" => &["diameter", "radius"],
-        "sketch.arc.center_point" => &["radius", "sweep"],
+        "sketch.arc.center_point" => &["radius", "diameter", "sweep"],
         "sketch.ellipse" => &["major_radius", "minor_radius"],
         "sketch.slot.center_to_center" | "sketch.slot.overall" | "sketch.slot.center_point" => &["length", "width"],
         // The first edge's whole length, and the width across from it (#4798).
@@ -48,7 +48,7 @@ pub fn dimension_roles(creator: &str) -> Option<&'static [&'static str]> {
 /// The sizes of a creator that takes typed values only: never placed as drawn or located, so a
 /// plain click draws what it did before. The 3-Point Arc's Radius and Sweep boxes (#20719).
 fn typed_roles(creator: &str) -> Option<&'static [&'static str]> {
-    (creator == "sketch.arc.three_point").then_some(&["radius", "sweep"][..])
+    (creator == "sketch.arc.three_point").then_some(&["radius", "diameter", "sweep"][..])
 }
 
 /// Roles that measure the same size two ways: a shape takes one of each pair. Only the edge
@@ -117,7 +117,11 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             Some((_, rhs)) => rhs,
             None => e.as_str(),
         };
-        let evaluated = if on_sheet { s.doc.eval(rhs, kind)? } else { s.doc.eval(&s.doc.with_design_unit(rhs, kind), kind)? };
+        let evaluated = if on_sheet {
+            crate::cmd::features::typed_value(&s.doc, rhs, kind)?
+        } else {
+            crate::cmd::features::typed_value(&s.doc, &s.doc.with_design_unit(rhs, kind), kind)?
+        };
         if role == "length" {
             overall_length = Some(evaluated);
         }
@@ -183,9 +187,13 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             // The anchored edge (whole length) and the side running out from it.
             ("sketch.rectangle.edge_center", "length") => (vec![curve(0)?], "length"),
             ("sketch.rectangle.edge_center", "width") => (vec![curve(1)?], "length"),
+            // A 3-Point Rectangle's first edge takes the length and the angle; the width is the
+            // side running out from it (#29733).
+            ("sketch.rectangle.three_point", "length" | "angle") => (vec![curve(0)?], if role == "angle" { "angle" } else { "length" }),
+            ("sketch.rectangle.three_point", "width") => (vec![curve(1)?], "length"),
             (c, "width" | "height") if c.starts_with("sketch.rectangle.") => (vec![curve(usize::from(role == "height"))?], "length"),
             (c, "radius" | "diameter") if c.starts_with("sketch.circle.") => (vec![curve(0)?], role),
-            ("sketch.arc.center_point" | "sketch.arc.three_point", "radius" | "sweep") => (vec![curve(0)?], role),
+            ("sketch.arc.center_point" | "sketch.arc.three_point", "radius" | "diameter" | "sweep") => (vec![curve(0)?], role),
             // `sketch.dimension` gives an ellipse its major radius as `major`, else its minor one.
             ("sketch.ellipse", "major_radius") => (vec![curve(0)?], "major"),
             ("sketch.ellipse", "minor_radius") => (vec![curve(0)?], "radius"),
@@ -209,7 +217,36 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(sketch) = params.get("sketch") {
             dimension["sketch"] = sketch.clone();
         }
-        match value {
+        // A 3-Point Arc drawn clockwise is stored reversed, and a sweep dimension's sign is the
+        // way the arc runs: the typed sweep, always positive, goes on it negated, or the solve
+        // turns the arc over onto the other side of its chord (#33770). A typed `name =
+        // expression` still defines `name` as typed, and the dimension is `-name`.
+        let reversed_sweep = role == "sweep" && create == "sketch.arc.three_point" && drawn_reversed(&scratch, &params, &entities);
+        let value = match value {
+            Some(value) if reversed_sweep => {
+                let e = expr(&json!({"value": value}), "value").unwrap_or_default();
+                match definition(&e) {
+                    Some((name, rhs)) => {
+                        let added = scratch.execute("parameters.add", &json!({"name": name, "expression": rhs, "unit": "deg"}))?;
+                        defined.push(added.get("name").and_then(Value::as_str).unwrap_or(name).to_string());
+                        Some(json!(format!("-({name})")))
+                    }
+                    // A typed `=90 deg` marks a formula only at the start: the marker comes off
+                    // before the sign goes on, and a text the sign would take past what an
+                    // expression may be is refused, not dropped for the drawn sweep.
+                    None => {
+                        let text = e.to_string();
+                        let negated = format!("-({})", without_formula_marker(&text));
+                        if negated.len() > 4096 {
+                            return Err(bad(cmd, format!("{role}: the expression is too long")));
+                        }
+                        Some(json!(negated))
+                    }
+                }
+            }
+            value => value.cloned(),
+        };
+        match value.as_ref() {
             // A typed size the sketch already has (a rectangle drawn onto another's side, the
             // same height) is placed as a driven (reference) dimension rather than refused. A
             // typed `name = expression` defines the parameter `name` (the reply's `defined`).
@@ -236,8 +273,10 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let located = if locate {
         // The freedom left once the shape and its sizes are in, read from the sketch itself: `added`
-        // is keyed by role, so its last entry is not the last dimension placed.
-        let dof = solve_now(&scratch, &params).map(|solve| solve.dof as u64);
+        // is keyed by role, so its last entry is not the last dimension placed. Counted as
+        // [`dof_of`] reads each placement's reply (the planar sketch's, an infinite line's
+        // sliding points included, #28843), so a dimension that locates something lowers it.
+        let dof = solve_now(&scratch, &params).map(|solve| solve.planar_dof.unwrap_or(solve.dof) as u64);
         place_from_origin(&mut scratch, &out, &params, dof)
     } else {
         Vec::new()
@@ -252,6 +291,14 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     s.accept_computed(scratch)?;
     let reply = DrawDimensionedResult::new(out, added, defined, locate.then_some(located));
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Whether the arc the creator drew (the one entity named) is stored reversed: drawn clockwise.
+fn drawn_reversed(scratch: &Session, params: &Value, entities: &[Value]) -> bool {
+    let Ok(id) = super::sketch_store::target(scratch, params, "sketch.draw.dimensioned") else { return false };
+    let Ok(sketch) = super::sketch_store::read(&scratch.doc, id) else { return false };
+    let [curve] = entities else { return false };
+    curve.as_str().and_then(|c| sketch.curve_index(c)).and_then(|c| sketch.curves.get(c)).is_some_and(|c| c.reversed)
 }
 
 /// The solve of the target sketch as it is now (what `sketch.dimension` reports after an edit), or

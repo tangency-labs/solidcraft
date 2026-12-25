@@ -30,7 +30,9 @@ use crate::eval::Surface as Record;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::srf_tool::p1::PATCH_SNAP_TOL;
 use crate::surface::ball_patch::BallPatch;
 use crate::surface::from_parameters::{from_parameters, square_plane_axis};
 use crate::surface::implicit::{AnalyticSupport, SupportKind};
@@ -171,6 +173,244 @@ pub fn face_surface(
         trims: true,
         scale: [1.0, 1.0],
     })
+}
+
+/// `made`, a spline face's surface, kept to the piece of it between the knots nearest the
+/// face on either side across which the surface is not tangent continuous (the kernel's own
+/// [`Surface::calculate_continuities`], which the check's `SmSurface` Test #4 reads). `within`
+/// is a box the face's loops lie in, `[[u0, u1], [v0, v1]]` (the hull of its pcurves' control
+/// points). The piece's points and parameters are the surface's
+/// ([`BSplineSurface::copy_sub_patch`], by knot insertion), so the face's pcurves stand as they
+/// are, and its box is cut to the piece. A surface tangent continuous across every knot, one
+/// whose crease runs inside the face, one the loops leave (a closed surface's loops lifted past
+/// its range, which need it closed on itself), one whose piece has a second knot within the
+/// extraction's snap of a bound ([`extracted_as_asked`]), one that is not a B-spline, and one
+/// whose continuities the kernel cannot read, are returned as they are.
+///
+/// A crease at knot `t` is at the face's edge where the box reaches past `t` by no more than
+/// `100 SM_EFF_ZERO (1 + |t|)`: the distance within which [`BSplineSurface::split_at`] takes a
+/// parameter for the knot `t` itself, so a pcurve ending on the knot to the rounding of its
+/// coordinates ends on it.
+///
+/// Not upstream. A STEP face may lie on one span of a spline whose spans beyond the face meet it
+/// at a crease: a corner's surface written with the sides it continues into. The crease is no
+/// part of the face, but a surface creased in its own domain fails the check's Test #4, and an
+/// offset of the face read the surface's normal on the far side of the crease at the face's
+/// edge (an offset evaluates at a knot from the span past it), which left a gap between the
+/// offset face and its neighbour's: a block whose cubic corners are written that way was
+/// refused by Shell.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from reading the continuities; those of the
+/// extraction.
+pub fn on_smooth_piece(
+    k: &Kernel,
+    made: FaceSurface,
+    within: [[f64; 2]; 2],
+) -> Result<FaceSurface> {
+    let SurfaceKind::BSpline(net) = made.surface.kind() else {
+        return Ok(made);
+    };
+    let Some(piece) = smooth_piece(k, &made.surface, within)? else {
+        return Ok(made);
+    };
+    let surface = Surface::from(net.copy_sub_patch(&piece)?);
+    let uv_domain = made.uv_domain.intersect(&piece)?;
+    Ok(FaceSurface {
+        surface,
+        uv_domain,
+        ..made
+    })
+}
+
+/// A record spline `label` kept to the piece of it between the knots nearest a face on either
+/// side across which it is not tangent continuous, as [`on_smooth_piece`] keeps a face's
+/// surface, as the record's spline again ([`spline_record`]): `None` where it is kept as it is
+/// (no crease beside the face, a crease inside it, not a spline). `domain` is the face's box,
+/// within the spline's knots; `within` the box the face's loops lie in (the hull of its pcurves'
+/// control points). For a reader writing a face's record, so that every consumer of the record
+/// reads the piece.
+///
+/// # Errors
+///
+/// Those of [`from_parameters`] and [`on_smooth_piece`].
+pub fn spline_on_smooth_piece(
+    k: &Kernel,
+    label: &Record,
+    domain: [[f64; 2]; 2],
+    within: [[f64; 2]; 2],
+) -> Result<Option<Record>> {
+    if !matches!(label, Record::Spline { .. } | Record::RationalSpline { .. }) {
+        return Ok(None);
+    }
+    let (net, _) = spline(k, label, domain)?;
+    let whole = Surface::from(net.copy());
+    let Some(piece) = smooth_piece(k, &whole, within)? else {
+        return Ok(None);
+    };
+    spline_record(&net.copy_sub_patch(&piece)?).map(Some)
+}
+
+/// The box of the piece of B-spline `surface` between the knots nearest the box `within` on
+/// either side across which the surface is below tangent continuity
+/// ([`Surface::calculate_continuities`]), a crease within `100 SM_EFF_ZERO (1 + |t|)` of
+/// `within` counting as beyond it; `None` where there is no such crease beside `within`, one
+/// lies inside it, `within` reaches past the surface's knots, a bound of the piece has a second
+/// knot beside it ([`extracted_as_asked`]), or the knots or continuities cannot be read
+/// ([`on_smooth_piece`]).
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from reading the continuities.
+fn smooth_piece(k: &Kernel, surface: &Surface, within: [[f64; 2]; 2]) -> Result<Option<Extent2d>> {
+    let Some(creases) = creases_of(k, surface)? else {
+        return Ok(None);
+    };
+    let mut piece = [[0.0; 2]; 2];
+    let mut cut = false;
+    for ((([first, last], at), [lo, hi]), out) in creases.iter().zip(within).zip(piece.iter_mut()) {
+        let snap = |t: f64| 100.0 * EFF_ZERO * (1.0 + t.abs());
+        if lo < first - snap(*first) || hi > last + snap(*last) {
+            // loops past a closed surface's range, not yet divided at its seam (the STEP reader's
+            // seam completion reads such a record through this import): they need it closed
+            return Ok(None);
+        }
+        let (mut from, mut to) = (*first, *last);
+        for &t in at {
+            if t <= lo + snap(t) {
+                from = from.max(t);
+            } else if t >= hi - snap(t) {
+                to = to.min(t);
+            } else {
+                // a crease inside the face is the face's own
+                return Ok(None);
+            }
+        }
+        cut |= from > *first || to < *last;
+        *out = [from, to];
+    }
+    let [[u0, u1], [v0, v1]] = piece;
+    if !cut || !extracted_as_asked(k, surface, piece)? {
+        return Ok(None);
+    }
+    Ok(Some(Extent2d::from_bounds(u0, v0, u1, v1)))
+}
+
+/// Whether [`BSplineSurface::copy_sub_patch`] keeps `piece` (`[[u0, u1], [v0, v1]]`, on knots of
+/// B-spline `surface`) as it is asked: no knot of the surface but the bound itself lies within
+/// [`PATCH_SNAP_TOL`] of a bound. The extraction (`N_SrfExtractPatch`) moves each bound to the
+/// first knot it finds within that distance and then scales the patch it cut back to the asked
+/// box, so a bound with a second knot beside it would give a piece with other points at the
+/// asked parameters. `false` too where the knots cannot be read.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from reading the knots.
+fn extracted_as_asked(k: &Kernel, surface: &Surface, piece: [[f64; 2]; 2]) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    for (dir, bounds) in [SurfParamType::U, SurfParamType::V].into_iter().zip(piece) {
+        let knots = match surface.knots_with_nurb(k, dir, None) {
+            Ok((knots, _)) => knots,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let beside = |b: f64| {
+            knots
+                .iter()
+                .any(|&t| t != b && (t - b).abs() < PATCH_SNAP_TOL)
+        };
+        if bounds.into_iter().any(beside) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Where a B-spline surface is below tangent continuity, in u and in v: each direction's knot
+/// range `[first, last]` and its inner knots across which the surface is not tangent continuous
+/// ([`Surface::calculate_continuities`], which the check's `SmSurface` Test #4 reads).
+pub type Creases = [([f64; 2], Vec<f64>); 2];
+
+/// The creases of `surface` ([`Creases`]); `None` where its knots or continuities cannot be read.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from reading the continuities.
+fn creases_of(k: &Kernel, surface: &Surface) -> Result<Option<Creases>> {
+    use crate::geom::geom_utility::p2::ContinuityType;
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let mut out: Creases = [([0.0; 2], Vec::new()), ([0.0; 2], Vec::new())];
+    for (dir, slot) in [SurfParamType::U, SurfParamType::V]
+        .into_iter()
+        .zip(out.iter_mut())
+    {
+        let read = surface
+            .knots_with_nurb(k, dir, None)
+            .and_then(|(knots, _)| Ok((knots, surface.calculate_continuities(k, dir)?.1)));
+        let (knots, at_knots) = match read {
+            Ok(read) => read,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+            return Ok(None);
+        };
+        if knots.len() != at_knots.len() {
+            return Ok(None);
+        }
+        let inner = knots
+            .iter()
+            .zip(&at_knots)
+            .skip(1)
+            .take(knots.len().saturating_sub(2));
+        let creased = inner
+            .filter(|(_, c)| (**c as i32) < ContinuityType::G1 as i32)
+            .map(|(t, _)| *t)
+            .collect();
+        *slot = ([first, last], creased);
+    }
+    Ok(Some(out))
+}
+
+/// The creases of record spline `label` over `domain` ([`Creases`]), for a reader that decides
+/// itself where a face's loops end; `None` for any other surface, and where they cannot be read.
+///
+/// # Errors
+///
+/// Those of [`from_parameters`] and of reading the continuities.
+pub fn spline_creases(
+    k: &Kernel,
+    label: &Record,
+    domain: [[f64; 2]; 2],
+) -> Result<Option<Creases>> {
+    if !matches!(label, Record::Spline { .. } | Record::RationalSpline { .. }) {
+        return Ok(None);
+    }
+    let (net, _) = spline(k, label, domain)?;
+    creases_of(k, &Surface::from(net.copy()))
+}
+
+/// Record spline `label` over `domain` kept to `piece` (`[[u0, u1], [v0, v1]]`, on its knots),
+/// as the record's spline again: the same points and parameters
+/// ([`BSplineSurface::copy_sub_patch`], by knot insertion). `None` where the extraction would
+/// not keep the piece as asked, a bound with a second knot beside it ([`extracted_as_asked`]).
+///
+/// # Errors
+///
+/// Those of [`from_parameters`], of reading the knots and of the extraction.
+pub fn spline_piece(
+    k: &Kernel,
+    label: &Record,
+    domain: [[f64; 2]; 2],
+    piece: [[f64; 2]; 2],
+) -> Result<Option<Record>> {
+    let (net, _) = spline(k, label, domain)?;
+    if !extracted_as_asked(k, &Surface::from(net.copy()), piece)? {
+        return Ok(None);
+    }
+    let [[u0, u1], [v0, v1]] = piece;
+    spline_record(&net.copy_sub_patch(&Extent2d::from_bounds(u0, v0, u1, v1))?).map(Some)
 }
 
 /// A plane label's surface ([`from_parameters`]), its record pcurves its trims scaled by its
@@ -586,8 +826,9 @@ pub fn analytic_label(k: &Kernel, nurbs: &Record, domain: [[f64; 2]; 2]) -> Resu
 /// Analytic surfaces are tried first (certified on the NURBS net by [`AnalyticSupport::derive`] and
 /// [`AnalyticSupport::build`]); where none matches, [`AnalyticSupport::derive_revolution`] checks
 /// for a general rational surface of revolution and canonicalises its axis and meridian half-plane
-/// so two pieces rotated about the same axis share one frame. Multi-turn sweeps (past 360°) and
-/// non-rational splines return `Ok(None)`.
+/// so two pieces rotated about the same axis share one frame. Multi-turn rational cylinders
+/// (past 360°, certified on a single-turn prefix and checked over the full net) are also
+/// recognised; other multi-turn sweeps and non-rational splines return `Ok(None)`.
 ///
 /// # Errors
 ///
@@ -677,7 +918,10 @@ pub fn recognise_revolved(
         }
     }
 
-    recognise_placed_revolution_from_net(k, &net, ref_pt, ref_normal, true)
+    if let Some(found) = recognise_placed_revolution_from_net(k, &net, ref_pt, ref_normal, true)? {
+        return Ok(Some(found));
+    }
+    recognise_multi_turn_cylinder(k, nurbs, &net, domain, ref_pt, &orientation_flips)
 }
 
 /// Recognise a rational B-spline surface as a canonical `Record::PlacedRevolution` (without
@@ -810,8 +1054,18 @@ fn recognise_placed_revolution_from_net(
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
+    // A whole turn keeps its angle 0 on the net's own sweep start, the generator as derived
+    // (#27204): the face's seam edges run along that meridian, so turned to the canonical
+    // half-plane the surface's seam would cross the face, and its completion fails where that
+    // half-plane is off a knot line of the net. A part of a turn (one of the halves #25659 merges)
+    // keeps the canonical half-plane, so the halves' records stay the same.
+    let whole_turn = (sd.u_max() - sd.u_min()).abs() >= 360.0 - 1e-6;
     let rec = Record::PlacedRevolution {
-        profile: Box::new(profile),
+        profile: Box::new(if whole_turn {
+            profile_curve.clone()
+        } else {
+            profile
+        }),
         origin: [origin.x, origin.y, origin.z],
         axis: [axis.x, axis.y, axis.z],
         matrix: identity,
@@ -820,10 +1074,20 @@ fn recognise_placed_revolution_from_net(
     Ok(orientation_flips(&rec).map(|flip| (rec, flip)))
 }
 
-/// Verify that a rational NURBS proved to lie on an analytic surface of revolution does not wrap
-/// past 360° or fold back on itself along its control polygon.
+/// Verify that a rational NURBS proved to lie on an analytic surface of revolution does not
+/// wrap past 360° (unless `allow_multi_turn_cylinder`, which instead requires >360° along the
+/// winding axis and <=1e-6 along the generator) or fold back on itself along its control polygon.
 #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
 fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> bool {
+    valid_sweep(net, support, false)
+}
+
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn valid_sweep(
+    net: &BSplineSurface,
+    support: &AnalyticSupport,
+    allow_multi_turn_cylinder: bool,
+) -> bool {
     use core::f64::consts::{PI, TAU};
     let Some(nurb) = net.gw_nurb() else {
         return false;
@@ -922,9 +1186,6 @@ fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> boo
     let Some(u_turn) = monotone_turn_about(&u_seq, origin, axis) else {
         return false;
     };
-    if !(u_turn <= TAU + 1e-6) {
-        return false;
-    }
 
     let col_reach = |i: usize| -> f64 {
         rows.get(i).map_or(0.0, |r| {
@@ -945,7 +1206,14 @@ fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> boo
     let Some(v_turn) = monotone_turn_about(v_seq, origin, axis) else {
         return false;
     };
-    if !(v_turn <= TAU + 1e-6) {
+    if allow_multi_turn_cylinder {
+        if !matches!(support, AnalyticSupport::Cylinder { .. })
+            || !(u_turn.max(v_turn) > TAU + 1e-6)
+            || !(u_turn.min(v_turn) <= 1e-6)
+        {
+            return false;
+        }
+    } else if !(u_turn <= TAU + 1e-6 && v_turn <= TAU + 1e-6) {
         return false;
     }
 
@@ -1223,8 +1491,8 @@ fn normalised_analytic_record(support: AnalyticSupport, ref_pt: Vec3) -> Option<
     }
 }
 
-/// Canonical revolution frame `(origin, axis)` and meridian curve rotated about `(origin, axis)`
-/// into a deterministic half-plane fixed solely by `axis`.
+/// Revolution frame with its origin beside the profile, its axis oriented deterministically,
+/// and its meridian rotated into a deterministic half-plane fixed solely by the axis.
 fn canonical_revolution(
     raw_origin: Vec3,
     raw_axis: Vec3,
@@ -1239,7 +1507,10 @@ fn canonical_revolution(
             break;
         }
     }
-    let origin = raw_origin - axis * raw_origin.dot(axis);
+    // Keep the axis origin beside the profile. Moving it towards the world origin
+    // makes the radial subtraction cancel two large axial vectors for a small,
+    // distant part. Translation along an axis does not change its revolution.
+    let origin = raw_origin;
     let seed = if axis.x.abs() < 0.9 {
         Vec3::new(1.0, 0.0, 0.0)
     } else {
@@ -1386,6 +1657,211 @@ pub(crate) fn transform_record_curve(
 /// quarters of a turn, which [`form::wound_surface`] gives one span each.
 const TURN_SPANS: usize = 4;
 
+fn knot_runs(knots: &[f64]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, t) in knots.iter().enumerate() {
+        match (runs.last_mut(), i.checked_sub(1).and_then(|j| knots.get(j))) {
+            (Some((_, n)), Some(before)) if before == t => *n += 1,
+            _ => runs.push((i, 1)),
+        }
+    }
+    runs
+}
+
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn continuous_knots(knots: &[f64], n_ctrl: usize) -> bool {
+    let Some(degree) = knots
+        .len()
+        .checked_sub(n_ctrl)
+        .and_then(|d| d.checked_sub(1))
+    else {
+        return false;
+    };
+    if degree == 0
+        || knots.iter().any(|k| !k.is_finite())
+        || knots
+            .iter()
+            .zip(knots.iter().skip(1))
+            .any(|(a, b)| !(a <= b))
+    {
+        return false;
+    }
+    let runs = knot_runs(knots);
+    if runs.len() < 2 {
+        return false;
+    }
+    let last_run = runs.len().saturating_sub(1);
+    runs.get(1..last_run)
+        .is_some_and(|mid| mid.iter().all(|(_, n)| *n <= degree))
+}
+
+fn transpose_rational_spline(nurbs: &Record) -> Option<Record> {
+    let Record::RationalSpline {
+        u_knots,
+        v_knots,
+        homogeneous,
+    } = nurbs
+    else {
+        return None;
+    };
+    let nu = homogeneous.len();
+    let nv = homogeneous.first()?.len();
+    if nu == 0 || nv == 0 || homogeneous.iter().any(|r| r.len() != nv) {
+        return None;
+    }
+    let mut transposed = Vec::new();
+    for j in 0..nv {
+        let mut row = Vec::new();
+        for r in homogeneous {
+            row.push(*r.get(j)?);
+        }
+        transposed.push(row);
+    }
+    Some(Record::RationalSpline {
+        u_knots: v_knots.clone(),
+        v_knots: u_knots.clone(),
+        homogeneous: transposed,
+    })
+}
+
+fn u_slice_piece(
+    u_knots: &[f64],
+    v_knots: &[f64],
+    homogeneous: &[Vec<[f64; 4]>],
+    runs: &[(usize, usize)],
+    degree: usize,
+    from: usize,
+    to: usize,
+    v: [f64; 2],
+) -> Option<(Record, [[f64; 2]; 2])> {
+    let (&(i0, n0), &(i1, n1)) = (runs.get(from)?, runs.get(to)?);
+    if n0 < degree || n1 < degree {
+        return None;
+    }
+    let (t0, t1) = (*u_knots.get(i0)?, *u_knots.get(i1)?);
+    let inner = u_knots.get(i0 + n0 - degree..i1 + degree)?;
+    let mut knots = Vec::new();
+    knots.push(t0);
+    knots.extend_from_slice(inner);
+    knots.push(t1);
+    let rows = homogeneous.get(i0 + n0 - degree - 1..i1)?;
+    Some((
+        Record::RationalSpline {
+            u_knots: knots,
+            v_knots: v_knots.to_vec(),
+            homogeneous: rows.to_vec(),
+        },
+        [[t0, t1], v],
+    ))
+}
+
+fn u_prefix_piece(
+    nurbs: &Record,
+    v: [f64; 2],
+    max_spans: usize,
+) -> Option<(Record, [[f64; 2]; 2])> {
+    let Record::RationalSpline {
+        u_knots,
+        v_knots,
+        homogeneous,
+    } = nurbs
+    else {
+        return None;
+    };
+    let degree = u_knots
+        .len()
+        .checked_sub(homogeneous.len())?
+        .checked_sub(1)?;
+    if degree == 0 {
+        return None;
+    }
+    let runs = knot_runs(u_knots);
+    let spans = runs.len().checked_sub(1)?;
+    let clamped = |r: Option<&(usize, usize)>| r.is_some_and(|(_, n)| *n == degree + 1);
+    if spans == 0 || !clamped(runs.first()) || !clamped(runs.last()) {
+        return None;
+    }
+    let to = max_spans.min(spans);
+    u_slice_piece(u_knots, v_knots, homogeneous, &runs, degree, 0, to, v)
+}
+
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn recognise_multi_turn_cylinder(
+    k: &Kernel,
+    nurbs: &Record,
+    net: &BSplineSurface,
+    domain: [[f64; 2]; 2],
+    ref_pt: Vec3,
+    orientation_flips: &impl Fn(&Record) -> Option<bool>,
+) -> Result<Option<(Record, bool)>> {
+    let Record::RationalSpline {
+        u_knots,
+        v_knots,
+        homogeneous,
+    } = nurbs
+    else {
+        return Ok(None);
+    };
+    let nu = homogeneous.len();
+    let nv = homogeneous.first().map_or(0, Vec::len);
+    if nu < 2
+        || nv < 2
+        || homogeneous.iter().any(|r| r.len() != nv)
+        || !continuous_knots(u_knots, nu)
+        || !continuous_knots(v_knots, nv)
+    {
+        return Ok(None);
+    }
+    let stopped = |e: &SolidError| {
+        matches!(
+            e,
+            SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }
+        )
+    };
+    let mut candidates = Vec::new();
+    for max_spans in [TURN_SPANS, 2, 1] {
+        if let Some(piece) = u_prefix_piece(nurbs, domain[1], max_spans) {
+            candidates.push(piece);
+        }
+    }
+    if let Some(transposed) = transpose_rational_spline(nurbs) {
+        for max_spans in [TURN_SPANS, 2, 1] {
+            if let Some(piece) = u_prefix_piece(&transposed, domain[0], max_spans) {
+                candidates.push(piece);
+            }
+        }
+    }
+    for (piece_rec, piece_dom) in candidates {
+        let (piece_net, _) = match spline(k, &piece_rec, piece_dom) {
+            Ok(pair) => pair,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        let support = match AnalyticSupport::derive(k, SupportKind::Cylinder, &piece_net) {
+            Ok(support) => support,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        let implicit_ok = match crate::surface::implicit::lies_on(net, &support.implicit()) {
+            Ok(ok) => ok,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        if !implicit_ok || !valid_sweep(net, &support, true) {
+            continue;
+        }
+        let Some(rec) = normalised_analytic_record(support, ref_pt) else {
+            continue;
+        };
+        if let Some(flip) = orientation_flips(&rec) {
+            return Ok(Some((rec, flip)));
+        }
+    }
+    Ok(None)
+}
+
 /// The pieces of a spline record cut along u after every [`TURN_SPANS`] knot spans, each with
 /// its box (`v` as given): `None` for a record that is not a clamped rational spline, for one
 /// of [`TURN_SPANS`] spans or fewer, and where a cut falls on a knot the form is smooth across
@@ -1408,17 +1884,7 @@ fn turn_pieces(nurbs: &Record, v: [f64; 2]) -> Option<Vec<(Record, [[f64; 2]; 2]
     if degree == 0 {
         return None;
     }
-    // each distinct knot: its first index and how many times it stands
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (i, t) in u_knots.iter().enumerate() {
-        match (
-            runs.last_mut(),
-            i.checked_sub(1).and_then(|j| u_knots.get(j)),
-        ) {
-            (Some((_, n)), Some(before)) if before == t => *n += 1,
-            _ => runs.push((i, 1)),
-        }
-    }
+    let runs = knot_runs(u_knots);
     let spans = runs.len().checked_sub(1)?;
     let clamped = |r: Option<&(usize, usize)>| r.is_some_and(|(_, n)| *n == degree + 1);
     if spans <= TURN_SPANS || !clamped(runs.first()) || !clamped(runs.last()) {
@@ -1428,28 +1894,16 @@ fn turn_pieces(nurbs: &Record, v: [f64; 2]) -> Option<Vec<(Record, [[f64; 2]; 2]
     let mut from = 0;
     while from < spans {
         let to = (from + TURN_SPANS).min(spans);
-        let (&(i0, n0), &(i1, n1)) = (runs.get(from)?, runs.get(to)?);
-        // an inner cut needs the knot `degree` times: the row both pieces end on
-        if n0 < degree || n1 < degree {
-            return None;
-        }
-        let (t0, t1) = (*u_knots.get(i0)?, *u_knots.get(i1)?);
-        // the knots from the last `degree` of `t0` to the first `degree` of `t1`, one more
-        // of each at the ends; the rows from the one at `t0` to the one at `t1`
-        let inner = u_knots.get(i0 + n0 - degree..i1 + degree)?;
-        let mut knots = Vec::new();
-        knots.push(t0);
-        knots.extend_from_slice(inner);
-        knots.push(t1);
-        let rows = homogeneous.get(i0 + n0 - degree - 1..i1)?;
-        pieces.push((
-            Record::RationalSpline {
-                u_knots: knots,
-                v_knots: v_knots.clone(),
-                homogeneous: rows.to_vec(),
-            },
-            [[t0, t1], v],
-        ));
+        pieces.push(u_slice_piece(
+            u_knots,
+            v_knots,
+            homogeneous,
+            &runs,
+            degree,
+            from,
+            to,
+            v,
+        )?);
         from = to;
     }
     Some(pieces)

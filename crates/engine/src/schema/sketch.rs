@@ -379,7 +379,7 @@ fn point_operand(v: Option<&Value>) -> Result<Option<PointOperand>, Wrong> {
     }
 }
 
-/// One of the two points of `sketch.constraint.horizontal_vertical`'s `points`: a point id, a
+/// One of the points of `sketch.constraint.horizontal_vertical`'s `points`: a point id, a
 /// model/external reference projected into the sketch first, or a line's middle as
 /// `{midpoint: line_id}` (or `{midpoint: {edge, body?}}`).
 #[derive(Clone, Debug, PartialEq)]
@@ -532,12 +532,27 @@ pub struct Constrained {
     pub determined_by: Option<Vec<String>>,
 }
 
-/// What `sketch.constraint.horizontal_vertical`, `horizontal`, `vertical`, `parallel`, `perpendicular`, `collinear`,
+/// What `sketch.constraint.parallel`, `perpendicular`, `collinear`,
 /// `concentric` and `midpoint` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConstraintResult {
     #[serde(flatten)]
     pub made: Constrained,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What Horizontal/Vertical, Horizontal and Vertical return. A list of more than two
+/// points adds one constraint from the first point to each other point in one undo step.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AxisAlignResult {
+    /// The first constraint's id and redundancy information; `sketch` is the final solve.
+    #[serde(flatten)]
+    pub made: Constrained,
+    /// Every alignment constraint added, in selection order. Absent for a line or two points.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -657,12 +672,16 @@ pub enum EqualMade {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SymmetryResult {
     /// The constraints added: one Symmetric for two points, two for two lines in endpoints mode,
-    /// one SymmetricLines in lines mode, or a Symmetric and an Equal for two circles or arcs.
+    /// one SymmetricLines in lines mode (and when the mode was left out and the ends could not
+    /// mirror), or a Symmetric and an Equal for two circles or arcs.
     /// About a point, one Midpoint constraint for each pair, on
     /// a new construction line (reported in `created`).
     pub constraints: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Says so when the mode was left out and the lines were mirrored because their ends could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -747,11 +766,14 @@ macro_rules! two_operands {
 
 two_operands! {
     /// Make two curves, a curve and a sketch axis, or a curve's end point and another curve,
-    /// tangent. Two different curves are needed.
+    /// tangent. Two different curves are needed. In a 3D sketch, also a drawn 3D curve and a
+    /// 2D curve, a model edge, or a plane.
     TangentParams,
-    a: "A curve's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge, or the end point of a line or an arc (such as `l1.end`): that end then lies on the other curve, and its curve is tangent there (`constraints` lists both).",
-    b: "The other curve or end point, as `a`.",
-    what: "a curve id, or x / y for a sketch axis"
+    a: "A curve's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge, or the end point of a line or an arc (such as `l1.end`): that end then lies on the other curve, and its curve is tangent there (`constraints` lists both). In a 3D sketch also a plane: `xy`, `yz` or `xz`, a construction plane's name, or a planar model face `{face: [x, y, z], body?}`.",
+    b: "The other curve, end point or plane, as `a`.",
+    what: "a curve id, or x / y for a sketch axis",
+    operand: "ParallelOperand",
+    read: parallel_operand_of
 }
 
 two_operands! {
@@ -767,11 +789,13 @@ two_operands! {
 
 two_operands! {
     /// Make two lines, or a line and a sketch axis, perpendicular. Two different lines are
-    /// needed.
+    /// needed. In a 3D sketch, also a drawn 3D line and a plane.
     PerpendicularParams,
-    a: "A line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge.",
-    b: "The other line, as `a`.",
-    what: "a curve id, or x / y for a sketch axis"
+    a: "A line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge. In a 3D sketch also a plane: `xy`, `yz` or `xz`, a construction plane's name, or a planar model face `{face: [x, y, z], body?}`.",
+    b: "The other line or plane, as `a`.",
+    what: "a curve id, or x / y for a sketch axis",
+    operand: "ParallelOperand",
+    read: parallel_operand_of
 }
 
 two_operands! {
@@ -891,7 +915,7 @@ impl<'de> Deserialize<'de> for CoincidentParams {
     }
 }
 
-/// Make a line horizontal or vertical, or two points level (same height) or plumb (one above the
+/// Make a line horizontal or vertical, or points level (same height) or plumb (one above the
 /// other), by `line` or by `points`.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = horizontal_vertical_required)]
@@ -900,13 +924,14 @@ pub struct HorizontalVerticalParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub line: Option<String>,
-    /// Exactly two points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
+    /// Two to 200 distinct points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
     /// `line` is ignored; anything else is ignored, as if the key were left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "[AlignPoint; 2]")]
-    pub points: Option<[AlignPoint; 2]>,
+    #[schemars(with = "Vec<AlignPoint>", length(min = 2, max = 200))]
+    pub points: Option<Vec<AlignPoint>>,
     /// `horizontal` or `vertical` (in any case). Default, and for any other text: horizontal when
-    /// the line or the two points are further apart across than up, else vertical.
+    /// the line or the first two points are further apart across than up, else vertical.
+    /// Every remaining point is aligned along that same direction.
     #[serde(default)]
     pub mode: Option<String>,
     /// `refuse` (in any case) refuses the call when the sketch already determines the new
@@ -937,8 +962,10 @@ fn horizontal_vertical_of(m: &Fields) -> Read<HorizontalVerticalParams> {
     let sketch = sketch_of(m)?;
     let if_redundant = if_redundant_of(m)?;
     if let Some(list) = m.get("points").and_then(Value::as_array) {
-        let [a, b] = list.as_slice() else { return refuse("`points` needs exactly two point references") };
-        let points = Some([align_point(a)?, align_point(b)?]);
+        if !(2..=200).contains(&list.len()) {
+            return refuse("`points` needs 2 to 200 distinct point references");
+        }
+        let points = Some(list.iter().map(align_point).collect::<Read<Vec<_>>>()?);
         return Ok(HorizontalVerticalParams { line: None, points, mode, if_redundant, sketch });
     }
     let line = match m.get("line") {
@@ -950,7 +977,7 @@ fn horizontal_vertical_of(m: &Fields) -> Read<HorizontalVerticalParams> {
 }
 
 /// Make a line horizontal (`sketch.constraint.horizontal`) or vertical
-/// (`sketch.constraint.vertical`), or two points level (same height) or plumb (one above the
+/// (`sketch.constraint.vertical`), or points level (same height) or plumb (one above the
 /// other), by `line` or by `points`: as `sketch.constraint.horizontal_vertical`, with the
 /// direction set by the command instead of by `mode`.
 #[derive(Debug, JsonSchema)]
@@ -960,11 +987,11 @@ pub struct AxisAlignParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub line: Option<String>,
-    /// Exactly two points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
+    /// Two to 200 distinct points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
     /// `line` is ignored; anything else is ignored, as if the key were left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "[AlignPoint; 2]")]
-    pub points: Option<[AlignPoint; 2]>,
+    #[schemars(with = "Vec<AlignPoint>", length(min = 2, max = 200))]
+    pub points: Option<Vec<AlignPoint>>,
     /// `refuse` (in any case) refuses the call when the sketch already determines the new
     /// constraint, instead of keeping it as a redundant one (any other text keeps it). Read
     /// only when the constraint turns out redundant.
@@ -1090,7 +1117,9 @@ pub struct SymmetryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub point: Option<Operand>,
-    /// Defaults to `endpoints`. Use `lines` with two lines and a symmetry line or sketch axis.
+    /// Use `lines` with two lines and a symmetry line or sketch axis. Left out: `endpoints`,
+    /// except that two lines whose ends cannot mirror (such as lines that keep different
+    /// lengths) are tried as `lines` before the call is refused.
     #[serde(default)]
     pub mode: SymmetryMode,
     /// The sketch (default: the one being edited).
@@ -1166,7 +1195,3 @@ impl<'de> Deserialize<'de> for FixParams {
         read().map_err(D::Error::custom)
     }
 }
-
-#[cfg(test)]
-#[path = "sketch_tests.rs"]
-mod tests;

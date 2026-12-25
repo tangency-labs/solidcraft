@@ -87,12 +87,19 @@
 //!   other's not ([`crate::blend::fillet_exact::classify_ball_on_collapsed_offset`]) is
 //!   [`FilletSolver::calc_ball_triangle_fillet_geom`]: the blend
 //!   corner's Ball patch (`sm_BallTrianglePatch`) on the ball's sphere.
+//! - **Two rounds of the ball's radius (solidcore #3650, not in the fork).** Where both
+//!   faces' offsets collapsed and one is a torus's centre circle,
+//!   [`FilletSolver::calc_sphere_fillet_geom`] takes the torus as the fork takes a
+//!   cylinder: the ball's centre where the circle crosses the other's axis or circle at the
+//!   class's point, its contact the tube's circle square to the centre circle there. The
+//!   try-chain (no class) and two cylinders are read as the fork reads them.
 //! - **Planar rail crossings.** Constant offsets of analytic planes give an affine
 //!   rail/rail system on their exact continuations. It is solved without patch-domain
 //!   bounds: a corner's rails can meet farther past a short edge than half its span.
 //!   The later rail classification and trimming still use the faces' boundaries.
 
 use crate::blend::fillet_custom_solver::OffsetSurface;
+use crate::blend::fillet_exact::class::curves_cross;
 pub use crate::blend::fillet_exact::rational::FilletGeomParts;
 use crate::blend::fillet_exact::{circle_spine_station, BlendQuadric, ExactBlend, QuadricKind};
 use crate::blend::fillet_executive::p3::ErrorInfo;
@@ -110,6 +117,7 @@ use crate::blend::fillet_solver::p1::{
     RailUvCurveIntersectEnfo, SeamDomain,
 };
 use crate::curve::curve::p1::GlobalPointSolveOptions;
+use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
 use crate::error::blend::{AnalyticShape, BlendFailure, SolverFailure};
@@ -144,7 +152,7 @@ use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
 use crate::topology::face::p2 as face_p2;
-use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 use crate::topology::{vertex, Vertexuse};
 use crate::EntityRef;
 
@@ -224,7 +232,7 @@ fn fail(cause: SolverFailure) -> SolidError {
 
 /// Whether this solver's offset equations are affine over the whole parameter plane.
 /// Analytic planes retain their affine parameterization on their exact extensions.
-fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
+pub(crate) fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
     if !ops.uses_constant_offset_equations() {
         return Ok(false);
     }
@@ -262,6 +270,21 @@ pub struct RolloverSideEdge {
     pub rollover_corner_eu: Option<EdgeuseId>,
     /// `rpRolloverCornerV`.
     pub rollover_corner_v: Option<VertexId>,
+    /// Not upstream (#38009), read only: on a sheet, the use of the rail's original face on the
+    /// side where the fillet's own convexity is judged, so the side edges are judged there too.
+    /// `None` on a solid.
+    pub sheet_side: Option<FaceuseId>,
+}
+
+impl RolloverSideEdge {
+    /// Whether `side_edge` is convex, judged on [`Self::sheet_side`] where there is one.
+    fn is_side_edge_convex(&self, k: &Kernel, b: &mut Brep, side_edge: EdgeId) -> Result<bool> {
+        let tangential = self.is_tangential_side_edge;
+        match self.sheet_side {
+            Some(side) => super::p1::sheet_side_edge_convexity(k, b, side_edge, side, tangential),
+            None => test_side_edge_convexity(k, b, side_edge, tangential),
+        }
+    }
 }
 
 // ---- function-object adapters ---------------------------------------------------------
@@ -417,6 +440,35 @@ fn turn_into_half_plane(origin: Point3, axis: Vec3, target: Point3, tol: f64, po
     *point = origin + axis * along + t_rad * (p_len / t_len);
 }
 
+/// Not upstream (#31946): the point `radius` from both `first` and `second` in the plane of
+/// `centre` and the two, on `centre`'s side of the line through them: the centre of the arc
+/// of that radius through the two ends. `centre` as it is where no such point is defined (ends
+/// farther apart than the diameter, or in line with it), which the arc's own checks judge.
+///
+/// # Errors
+///
+/// Those of `Vec3::unitize`.
+fn centre_a_radius_from(
+    centre: Point3,
+    radius: f64,
+    first: Point3,
+    second: Point3,
+) -> Result<Point3> {
+    let chord = second - first;
+    let middle = first + chord * 0.5;
+    let length_sq = chord.dot(chord);
+    let rise_sq = radius * radius - 0.25 * length_sq;
+    if length_sq <= 0.0 || rise_sq <= 0.0 {
+        return Ok(centre);
+    }
+    let to_centre = centre - middle;
+    let across = to_centre - chord * (to_centre.dot(chord) / length_sq);
+    if across.length() <= EFF_ZERO {
+        return Ok(centre);
+    }
+    Ok(middle + across.unitize()? * rise_sq.sqrt())
+}
+
 /// Not upstream (#17263): the section of a round whose spine `class` classifies as a circle,
 /// in the half-plane through the axis and `centre`: the ball's centre on the class's centre
 /// circle there ([`circle_spine_station`]) and its feet on the two faces' quadrics, as
@@ -550,6 +602,10 @@ fn run_side_edge_on_along_its_line(
     solver: &FilletSolver,
     intervals: &mut ExtentNd,
 ) -> Result<bool> {
+    // The continued foot already has its own bounded parameter interval.
+    if solver.foot_trims.contains_key(&side_eu) {
+        return Ok(false);
+    }
     let Some(side_3d) = edge::curve(b, side_edge)?.cloned() else {
         return Ok(false);
     };
@@ -685,35 +741,9 @@ fn run_tangent_seam_on_in_its_surface(
     solver: &FilletSolver,
     intervals: &mut ExtentNd,
 ) -> Result<bool> {
-    let filleted = match solver.edgeuse(0)? {
-        Some(eu) => eu::edge(b, eu)?,
-        None => None,
-    };
-    let Some(filleted) = filleted else {
+    let Some(at_start) = tangent_seam_corner(k, b, side_eu, side_edge, solver)? else {
         return Ok(false);
     };
-    let (filleted_start, filleted_end) = edge::start_end_vertices(b, filleted)?;
-    let (side_start, side_end) = edge::start_end_vertices(b, side_edge)?;
-    let on_filleted =
-        |v: Option<VertexId>| v.is_some() && (v == filleted_start || v == filleted_end);
-    // the end of the side edge at the corner, and only one
-    let (corner_vertex, at_start) = match (on_filleted(side_start), on_filleted(side_end)) {
-        (true, false) => (side_start, true),
-        (false, true) => (side_end, false),
-        _ => return Ok(false),
-    };
-    let Some(corner_vertex) = corner_vertex else {
-        return Ok(false);
-    };
-    if !crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex(
-        k,
-        b,
-        side_eu,
-        corner_vertex,
-        rad_to_deg(solver.tangency_tolerance()),
-    )? {
-        return Ok(false);
-    }
     let edge_ivl = intervals
         .get(0)
         .ok_or_else(|| invalid("no edge-use parameter interval"))?;
@@ -735,6 +765,173 @@ fn run_tangent_seam_on_in_its_surface(
         Extent1d::from_min_max(edge_ivl.min() - before, edge_ivl.max() + after),
     );
     Ok(true)
+}
+
+/// Not upstream (#32021): the side edge's trim curve `uv_trim` on `base`, moved in the
+/// surface's parameters so that it passes through the edge's own point nearest the one it has
+/// at `at` (near the edge's parameter `t`). `None` where the point lies on the edge to a
+/// thousandth of the edge's tolerance, and where the edge has no such point: past its ends, or
+/// farther than its tolerance.
+///
+/// # Errors
+/// Those of the evaluations, the point solve and the move.
+fn trim_moved_onto_edge(
+    k: &Kernel,
+    b: &Brep,
+    edge: EdgeId,
+    uv_trim: &Curve,
+    base: &Surface,
+    t: f64,
+    at: Point2,
+) -> Result<Option<Curve>> {
+    let ivl = edge::interval(b, edge)?;
+    let Some(curve) = edge::curve(b, edge)? else {
+        return Ok(None);
+    };
+    if t <= ivl.min()
+        || t >= ivl.max()
+        || !base.natural_uv_domain_with_nurb(k)?.contains_point(at, 0.0)
+    {
+        return Ok(None);
+    }
+    let (p, du, dv) = base.evaluate_1st_derivatives(k, at, true, true)?;
+    let (found, nearest) = curve.local_point_solve::<()>(
+        k,
+        &ivl,
+        SolverOperation::Minimize,
+        p,
+        &PointSolveOptions::default(),
+        t,
+    )?;
+    if !found {
+        return Ok(None);
+    }
+    let off = curve.evaluate_point(k, nearest.start.param(0)?)? - p;
+    let gap = off.length();
+    let tol = edge::tolerance(b, edge)?;
+    if gap <= tol / 1000.0 || gap > tol {
+        return Ok(None);
+    }
+    // the step in the surface's parameters that `off` is, in its tangent plane
+    let (uu, uv, vv) = (du.dot(du), du.dot(dv), dv.dot(dv));
+    let det = uu * vv - uv * uv;
+    if det <= EFF_ZERO * uu * vv {
+        return Ok(None);
+    }
+    let (a, c) = (off.dot(du), off.dot(dv));
+    let mut step = Axis2Placement::default();
+    step.translate(Vec3::new(
+        (a * vv - c * uv) / det,
+        (c * uu - a * uv) / det,
+        0.0,
+    ));
+    let mut moved = uv_trim.clone();
+    moved.transform(k, &step, None)?;
+    Ok(Some(moved))
+}
+
+/// Which end of the tangent seam meets the filleted edge at the corner.
+fn tangent_seam_corner(
+    k: &Kernel,
+    b: &mut Brep,
+    side_eu: EdgeuseId,
+    side_edge: EdgeId,
+    solver: &FilletSolver,
+) -> Result<Option<bool>> {
+    let filleted = match solver.edgeuse(0)? {
+        Some(eu) => eu::edge(b, eu)?,
+        None => None,
+    };
+    let Some(filleted) = filleted else {
+        return Ok(None);
+    };
+    let (filleted_start, filleted_end) = edge::start_end_vertices(b, filleted)?;
+    let (side_start, side_end) = edge::start_end_vertices(b, side_edge)?;
+    let on_filleted =
+        |v: Option<VertexId>| v.is_some() && (v == filleted_start || v == filleted_end);
+    // the end of the side edge at the corner, and only one
+    let (corner_vertex, at_start) = match (side_start, side_end) {
+        (Some(v), far) if on_filleted(Some(v)) && !on_filleted(far) => (v, true),
+        (far, Some(v)) if on_filleted(Some(v)) && !on_filleted(far) => (v, false),
+        _ => return Ok(None),
+    };
+    let tangent = crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex(
+        k,
+        b,
+        side_eu,
+        corner_vertex,
+        rad_to_deg(solver.tangency_tolerance()),
+    )?;
+    Ok(tangent.then_some(at_start))
+}
+
+/// A curved continuation comes from the adjacent end face before any new surface is made.
+/// Only widen the search at the fillet's corner, and keep the original pcurve on its trim.
+#[allow(clippy::too_many_arguments)] // the rail solve's state, read in place
+fn curved_seam_uv(
+    k: &Kernel,
+    b: &mut Brep,
+    side_eu: EdgeuseId,
+    side_edge: EdgeId,
+    uv_trim: &Curve,
+    rail: &Surface,
+    solver: &FilletSolver,
+    intervals: &mut ExtentNd,
+) -> Result<Option<Curve>> {
+    use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
+    use crate::surface::surface::{p4::NoObject, SurfaceKind};
+
+    if !matches!(rail.kind(), SurfaceKind::Cone(cone) if cone.is_cylinder())
+        || uv_trim.is_linear(k, EFF_ZERO, false)?.linear
+    {
+        return Ok(None);
+    }
+    let Some(at_start) = tangent_seam_corner(k, b, side_eu, side_edge, solver)? else {
+        return Ok(None);
+    };
+    let Some(seam) =
+        crate::blend::tangent_seam::continuation(k, b, side_eu, rail, solver.tangency_tolerance())?
+    else {
+        return Ok(None);
+    };
+    let old = uv_trim.natural_interval();
+    let full = seam.natural_interval();
+    let (a, z, join) = if at_start {
+        (full.min(), old.min(), old.min())
+    } else {
+        (old.max(), full.max(), old.max())
+    };
+    if !a.is_finite() || !z.is_finite() || a >= z {
+        return Ok(None);
+    }
+    let range = Extent1d::from_min_max(a, z);
+    let dom = rail.natural_uv_domain_with_nurb(k)?;
+    let tol = edge::tolerance(b, side_edge)?;
+    let drop = rail.drop_curve::<NoObject>(k, &dom, &seam, &range, tol, false, None, true)?;
+    let [uv] = drop.uv_curves.as_slice() else {
+        return Ok(None);
+    };
+    // Both charts must use the same periodic branch at the join.
+    let prior = uv_trim.evaluate_point(k, join)?;
+    let next = uv.evaluate_point(k, join)?;
+    let size = dom.size();
+    let resolution = solver.conversion_tol();
+    if !((prior.x - next.x).abs() <= resolution * size.x
+        && (prior.y - next.y).abs() <= resolution * size.y)
+    {
+        return Ok(None);
+    }
+    let bound =
+        trim_same_parameter_gap_bound_within(k, rail, &seam, uv, [a, z], 0.0, [tol, tol], None)?;
+    if !bound.is_some_and(|gap| gap <= tol) {
+        return Ok(None);
+    }
+    set_interval(
+        intervals,
+        0,
+        Extent1d::from_min_max(old.min().min(a), old.max().max(z)),
+    );
+    Ok(Some(uv.clone()))
 }
 
 /// How far in its own parameter the straight UV trim `uv_trim` runs on from `from` (one end
@@ -1014,29 +1211,19 @@ impl FilletSolver {
         store_parts(ops.solver(), pseudo, fillet_geom, parts)
     }
 
-    /// Not the fork's (#22797): the plane of a chamfer (a linear section) whose spine
-    /// `blend` classifies as a line, the chamfer's counterpart of
-    /// [`FilletSolver::calc_line_spine_fillet_geom`]. Both offsets are lines along the
-    /// spine there, so each rail is a line parallel to it (the centres' feet on the faces'
-    /// quadrics) and the section from rail to rail sweeps the plane through the two rails:
-    /// the bilinear patch on the rails' ends at the first and last stations, run on past
-    /// them as the round's cylinder is (the extension factor, or the trace's reach along
-    /// the edge where that is longer), its analytic plane recognised and keeping the
-    /// chamfer's definition, the chord between the planes (`FilletSolver::line_spine_chord`,
-    /// certified at once). Returns `true`: the chamfer is built; `false` (traced as
-    /// before) where a face is not a plane.
+    /// Sweep the section of a two-offset blend along its exact line spine between planes.
+    /// A chord sweeps a plane and keeps its certified chord definition. A tangent conic
+    /// sweeps an exact rational surface by translation.
     ///
-    /// u runs along the edge from the first station to the last, v from the rail on the
-    /// first face (v min) to the rail on the second (v max), as the linear section of
-    /// the circle spine's cone runs; the centre line is the spine's piece between the
-    /// stations' centres, on the surface's u range.
+    /// The sweep extends along the spine as the trace requires, with u along the spine
+    /// and v across the section. Returns false where a support is curved.
     ///
     /// # Errors
     ///
     /// `SM_ERR` for offsets that change between the stations or a foot not found on a
     /// face's quadric; [`SolidError::InvalidInput`] for no tsect points; those of
     /// `SetupOffsetValues`, the evaluations, the constructors and the store.
-    pub fn calc_line_spine_chamfer_geom(
+    pub fn calc_line_spine_two_offset_geom(
         ops: &mut dyn FilletSolverOps,
         k: &Kernel,
         b: &Brep,
@@ -1114,41 +1301,94 @@ impl FilletSolver {
             center1 += center_ext;
         }
 
-        // the plane through the rails: u along the edge, v from the first face's rail
-        let patch =
-            BSplineSurface::create_bilinear_surface(start_pnt0, end_pnt0, start_pnt1, end_pnt1)?;
-        let mut plane = patch.copy_and_add_analytics(k)?;
-        // the plane keeps the chamfer's definition, the chord between its supports (as
-        // the traced chord between planes does, #2486), certified at once: a plane the
-        // certificate refuses refuses the chamfer, never kept bare
-        let chord = Self::line_spine_chord(
-            ops,
-            k,
-            [start_pnt0, start_pnt1],
-            [center0, center1],
-            b.tolerance(),
-        )?;
-        chord.recertify(k, &plane)?;
-        plane.set_exact_round(Some(chord));
-        let uv_domain = plane.natural_uv_domain_with_nurb(k)?;
-        let rail0 = plane
+        // u runs along the spine and v from the first rail to the second.
+        let surface = if fsg_type(ops.solver())? == FilletSurfaceGeneratorType::Conic {
+            let start = Self::tangent_conic(center0, start_pnt0, start_pnt1)?;
+            let mut end = start.clone();
+            let mut translation = Axis2Placement::default();
+            translation.translate(center1 - center0);
+            end.transform(&translation, None)?;
+            Surface::from(BSplineSurface::create_ruled_surface(
+                &start,
+                &end,
+                SurfParamType::U,
+            )?)
+        } else {
+            let patch = BSplineSurface::create_bilinear_surface(
+                start_pnt0, end_pnt0, start_pnt1, end_pnt1,
+            )?;
+            let mut plane = patch.copy_and_add_analytics(k)?;
+            let chord = Self::line_spine_chord(
+                ops,
+                k,
+                [start_pnt0, start_pnt1],
+                [center0, center1],
+                b.tolerance(),
+            )?;
+            chord.recertify(k, &plane)?;
+            plane.set_exact_round(Some(chord));
+            plane
+        };
+        let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+        let rail0 = surface
             .create_iso_parametric_curve(k, SurfParamType::V, uv_domain.min.y, 0.0, None, false)?
             .curve;
         let rail_ivl0 = rail0.natural_interval();
-        let rail1 = plane
+        let rail1 = surface
             .create_iso_parametric_curve(k, SurfParamType::V, uv_domain.max.y, 0.0, None, false)?
             .curve;
         let rail_ivl1 = rail1.natural_interval();
         let u_range = Extent1d::from_min_max(uv_domain.min.x, uv_domain.max.x);
         let center_line = line_segment(center0, center1, &u_range)?;
         let parts = FilletGeomParts {
-            surface: plane,
+            surface,
             rails: [rail0, rail1],
             rail_intervals: [Some(rail_ivl0), Some(rail_ivl1)],
             center_line: Some(Curve::from(center_line)),
         };
         store_parts(ops.solver(), pseudo, fillet_geom, parts)?;
         Ok(true)
+    }
+
+    /// A rational quadratic with its middle control point at the tangent intersection.
+    /// With equal setbacks the control triangle is isosceles, so the middle weight
+    /// sin(wedge / 2) makes the ordinary circular section. Scaling each setback along
+    /// its ray is an affine map of that circle and preserves the rational weights.
+    ///
+    /// `center` is the offsets' meeting point, whose feet are the rails. In an acute wedge
+    /// with unequal setbacks it lies past one face (a negative offset, #31223), and the
+    /// direction from that face's rail to it points out of the wedge. The tangent lines and
+    /// their corner do not depend on that direction's sense, but the weight does, so each
+    /// direction is turned to point inside the wedge, towards the other rail: the weight is
+    /// then sin(wedge / 2) on every wedge. Inside the wedge nothing is turned, and the
+    /// section is the same as before, bit for bit.
+    fn tangent_conic(center: Point3, first: Point3, second: Point3) -> Result<BSplineCurve> {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+
+        let inward = |n: Vec3, towards: Vec3| if n.dot(towards) < 0.0 { -n } else { n };
+        let n0 = inward((center - first).unitize()?, second - first);
+        let n1 = inward((center - second).unitize()?, first - second);
+        let tangent = n0.cross(n1).cross(n0).unitize()?;
+        let divisor = tangent.dot(n1);
+        let weight = (0.5 * (1.0 + n0.dot(n1))).sqrt();
+        if !(divisor > EFF_ZERO && weight > 0.0 && weight < 1.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a conic section needs a nondegenerate wedge",
+            ));
+        }
+        let corner = first + tangent * ((second - first).dot(n1) / divisor);
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &[first, corner, second],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0, weight, 1.0]),
+            trim: None,
+        })
     }
 
     /// The face the solver's `rail` runs on: its offset's base surface.
@@ -1168,7 +1408,7 @@ impl FilletSolver {
             .base_surface())
     }
 
-    /// The definition [`FilletSolver::calc_line_spine_chamfer_geom`]'s plane keeps: the
+    /// The definition [`FilletSolver::calc_line_spine_two_offset_geom`]'s plane keeps: the
     /// chord between its two planar supports (`ExactRound::chord`), read at `feet` (the
     /// rails' first ends) and the centre `centres[0]` on the offsets' line, with the
     /// centre's signed offsets along the faces' normals; its sizes are those the solver
@@ -1232,7 +1472,15 @@ impl FilletSolver {
         let offsets = signed.map(f64::abs);
         let chamfer = match ops.solver().chamfer {
             Some(c) if c.holds(offsets) => c,
-            _ => ChamferDefinition::of_offsets(offsets, wedge)?,
+            // (the offset of the face an angle is measured from is 0 or negative where the wall
+            // leans as far as the angle or further, so its side is the wedge's, not the centre's)
+            _ => {
+                let mut directed = [0.0; 2];
+                for ((d, n), foot) in directed.iter_mut().zip(inward).zip(feet) {
+                    *d = (c0 - foot).dot(n);
+                }
+                ChamferDefinition::of_offsets(directed, wedge)?
+            }
         };
         let mut leader = BSplineCurve::create_line_segment(3, c0, c1)?;
         leader.set_out_of_bounds_enabled(true);
@@ -1280,11 +1528,11 @@ impl FilletSolver {
         let end_uv1 = t_last.uv_pos(SrfIndex::Second);
 
         // set OffsetSurface offset = radius for begin point and get sCenter0
-        let mut radius0 = offset_radius(ops, t_first)?;
+        let radius0 = offset_radius(ops, t_first)?;
         let mut center0 = eval_offset(k, ops.solver_mut(), 0, start_uv0)?;
 
         // set OffsetSurface offset = radius for end point and get sCenter1
-        let mut radius1 = offset_radius(ops, t_last)?;
+        let radius1 = offset_radius(ops, t_last)?;
         let mut center1 = eval_offset(k, ops.solver_mut(), 0, end_uv0)?;
 
         // check state - cylinder case = constant radius fillets
@@ -1340,12 +1588,14 @@ impl FilletSolver {
         let ext1 = ext_factor * (end_pnt1 - start_pnt1);
         let center_ext = ext_factor * (center1 - center0);
 
-        // when extending the start of the fillet
+        // when extending the start of the fillet (solidcraft#32352: extending a
+        // constant-radius cylinder along its axis preserves `radius0`; recomputing
+        // `center0.distance(start_pnt0)` in world coordinates rounds to the ULP of
+        // `center0` far from the origin)
         if s.extend_before {
             start_pnt0 -= ext0;
             start_pnt1 -= ext1;
             center0 -= center_ext;
-            radius0 = center0.distance(start_pnt0);
         }
 
         // when extending the end of the fillet
@@ -1353,9 +1603,7 @@ impl FilletSolver {
             end_pnt0 += ext0;
             end_pnt1 += ext1;
             center1 += center_ext;
-            radius1 = center1.distance(end_pnt0);
         }
-        let _ = radius1;
 
         // get the cylinder parameters
         let mut x_vec = start_pnt0 - center0;
@@ -1842,17 +2090,28 @@ impl FilletSolver {
         // Not upstream (WR-592): a rail point within the tolerance of the axis turns round
         // it in a circle smaller than the tolerance, a point: it is the axis's point, so the
         // surface is exactly singular there.
+        let mut moved = false;
         for rail_pnt in [&mut p0, &mut p1] {
             let off = *rail_pnt - axis_pnt;
             let on_axis = axis_pnt + unit_axis * off.dot(unit_axis);
             if on_axis.distance(*rail_pnt) < center_tol {
+                moved |= *rail_pnt != on_axis;
                 *rail_pnt = on_axis;
             }
+        }
+        // Not upstream (#31946): a rail point put on the axis from `e` off it is
+        // `sqrt(r^2 + e^2)` from the arc's centre and the other end still `r`, which differ by
+        // more than an arc's two radii may. The arc keeps its ends and its radius: its centre
+        // is the point `r` from both, on the side it was, about `e^2 / 2r` away.
+        if moved && section == FilletSurfaceGeneratorType::Circular && !linear_section {
+            arc_center = centre_a_radius_from(arc_center, radius, p0, p1)?;
         }
 
         // allocate the arc from the points [centerPoint, sP0, sP1] (a linear section: the
         // line from rail to rail)
-        let mut arc = if linear_section {
+        let mut arc = if section == FilletSurfaceGeneratorType::Conic {
+            Self::tangent_conic(arc_center, p0, p1)?
+        } else if linear_section {
             BSplineCurve::create_line_segment(3, p0, p1)?
         } else {
             BSplineCurve::create_arc_from_points(arc_center, p0, p1, NurbCircleParam::Quadratic)?
@@ -1866,7 +2125,20 @@ impl FilletSolver {
         // the origin, and the turn and the axis's sense were taken from that point. On the
         // axis is within the solver's tolerance (`center_tol`), as WR-592 snaps a rail point
         // above, not within an absolute 1e-8, which rounding far from the origin exceeds
-        let mut vec = p0 - origin;
+        // Not upstream (#32353): where rail 0's point is so near the axis that its rounding would
+        // show, the turn is read at rail 1 in both sections. Rounding `d` in a point `r` off the
+        // axis turns its direction by `d / r`, which the section carries out to rail 1, `R` off
+        // the axis, as a gap `d R / r` there: past the solver's tolerance where a round runs
+        // round one hardly wider than itself (`d` 2e-8, `r` 2e-5, `R` 4000). Rails on opposite
+        // sides of the axis turn opposite ways: rail 0's is kept.
+        let off_axis = |p: Point3| {
+            let v = p - axis_pnt;
+            v - unit_axis * v.dot(unit_axis)
+        };
+        let (off0, off1) = (off_axis(p0), off_axis(p1));
+        let carried = EFF_ZERO * (1.0 + p0.max_dimension()) * off1.length();
+        let turn_at_1 = carried > center_tol * off0.length() && off0.dot(off1) > 0.0;
+        let mut vec = if turn_at_1 { p1 } else { p0 } - origin;
         if axis_of_revolution.cross(vec).length() < center_tol {
             vec = p1 - origin;
         }
@@ -1921,7 +2193,8 @@ impl FilletSolver {
             (_, end_p0, end_p1) = class_section(class, end_centre)?;
         }
 
-        let mut end_vec = end_p0 - origin;
+        // (#32353: at the start section's rail)
+        let mut end_vec = if turn_at_1 { end_p1 } else { end_p0 } - origin;
 
         // If sEndVec is zero or parallel to sAxisOfRev, use sEndP1.
         // (#17594: on the axis within the solver's tolerance, as the start section's)
@@ -1986,12 +2259,17 @@ impl FilletSolver {
                         }
 
                         // when rail endPoint is before start of edge - set m_bExtendAfter
+                        // Not upstream (tangency-labs/solidcraft#33549): before it by more
+                        // than the solver's tolerance, as a distance (as #17594 judges a
+                        // point on the axis), not by a cosine past an absolute 1e-12: a ball
+                        // corner's rail ends lie square to the edge at its end, and rounding
+                        // put one 2e-11 before it, which turned the round on 67.5 degrees
+                        // past its end and left the corner open
                         let pt = pseudo.vertex_point(rail_end_v)?;
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.min())?;
                         let tangent = tangent.unitize()?;
-                        let vector = vector.unitize()?;
-                        if vector.dot(tangent) < -EFF_ZERO {
+                        if vector.dot(tangent) < -center_tol {
                             s.extend_after = true;
                         }
                     }
@@ -2020,12 +2298,13 @@ impl FilletSolver {
                         }
 
                         // when rail EndPoint is beyond edge end - set m_bExtendAfter = TRUE
+                        // (not upstream, tangency-labs/solidcraft#33549: beyond it by more
+                        // than the solver's tolerance, as above)
                         let pt = pseudo.vertex_point(rail_end_v)?;
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.max())?;
                         let tangent = tangent.unitize()?;
-                        let vector = vector.unitize()?;
-                        if vector.dot(tangent) > EFF_ZERO {
+                        if vector.dot(tangent) > center_tol {
                             s.extend_after = true;
                         }
                     }
@@ -2035,8 +2314,15 @@ impl FilletSolver {
 
         // extend angle span when requested - limit extent to 360 degrees
         let mut extend_flag = false;
-        let extension_angle = (360.0 - angle_span) / 4.0;
-        if angle_span < 350.0 {
+        // Not upstream (#32020): half of what is left where the blend runs on to the blend that
+        // faces it, so each reaches the middle of the gap between them
+        let extension_angle = if s.extend_to_facing_end {
+            (360.0 - angle_span) / 2.0
+        } else {
+            (360.0 - angle_span) / 4.0
+        };
+        // (a round that runs on to the one facing it closes the gap however short it is)
+        if angle_span < 350.0 || s.extend_to_facing_end {
             if s.extend_after {
                 angle_span += extension_angle;
             }
@@ -2056,7 +2342,10 @@ impl FilletSolver {
         let move_seam = if e0_curve.is_closed(k, &edge::interval(b, e0)?, 0.0)? {
             false
         } else {
-            angle_span > 360.0 - EFF_ZERO
+            // (not of a round run on to the one facing it: its seam is in the middle of the gap
+            // between them, off the edge already, and moved it would part the round)
+            s.runs_all_round = angle_span > 360.0 - EFF_ZERO && s.extend_to_facing_end;
+            angle_span > 360.0 - EFF_ZERO && !s.extend_to_facing_end
         };
 
         if move_seam {
@@ -2071,12 +2360,17 @@ impl FilletSolver {
         }
 
         // create surface of revolution
-        let mut torus = SurfOfRevolution::create_canonical(
+        // Not upstream (#31451): with the tolerance a rail point was put on the axis within
+        // above. Such a point is on the axis only to rounding (1e-11 at 5e4 from the origin),
+        // and a frame facing it took its direction from that rounding: its axis leaned by up to
+        // 4e-6, and the pole of a corner between equal rounds became a circle 2e-5 across.
+        let mut torus = SurfOfRevolution::create_canonical_off_axis(
             k,
             Curve::from(arc),
             origin,
             axis_of_revolution,
             false,
+            center_tol,
         )?;
 
         // extend the torus uvDomain as needed
@@ -2146,8 +2440,9 @@ impl FilletSolver {
         pseudo: &mut FilletBrep,
         tsects: &[TsectPnt],
         fillet_geom: Option<FilletGeomId>,
+        class_point: Option<Point3>,
     ) -> Result<()> {
-        let parts = Self::sphere_fillet_geom_parts(ops, k, b, tsects)?;
+        let parts = Self::sphere_fillet_geom_parts(ops, k, b, tsects, class_point)?;
         store_parts(ops.solver(), pseudo, fillet_geom, parts)
     }
 
@@ -2155,16 +2450,25 @@ impl FilletSolver {
     /// centre curve collapses to a point (a circular round of an edge between two
     /// cylinders as wide as the round, whose axes meet at `P`), each cylinder's offset
     /// by the radius is its axis, so every ball touching both is centred at `P` and
-    /// touches each cylinder along the circle about `P` square to its axis. The patch is
+    /// touches each cylinder along the circle about `P` square to its axis. Not the fork
+    /// (solidcore #3650): with the class's point `class_point`
+    /// ([`crate::blend::fillet_exact::classify_ball_on_collapsed_offset`], which reads both
+    /// offsets collapsed), a face whose quadric is a torus with the round's radius as its
+    /// tube is offset onto its tube's centre circle, and the ball about `P` on it touches it
+    /// along its tube's circle through `P`, square to that centre circle there; `P` is then
+    /// the crossing of that circle with the other face's axis or centre circle
+    /// ([`curves_cross`](crate::blend::fillet_exact::class::curves_cross)) at the class's
+    /// point. The other face may then be a cylinder read as its quadric too. The patch is
     /// the arc of the first contact circle from the edge's start to its end, turned about
     /// the line through `P` square to both axes onto the second circle (v from rail 0 to
     /// rail 1), and its v-min and v-max iso curves are the rails.
     ///
     /// # Errors
     ///
-    /// `SM_ERR` when the generator is not circular, a base surface is not a cylinder,
-    /// the radius is tiny, changes or differs from a cylinder's, the points' centres are
-    /// not one point on both axes, the axes are parallel, the edge ends lie on an axis or
+    /// `SM_ERR` when the generator is not circular, a base surface is not a cylinder (nor,
+    /// with `class_point`, such a torus), the radius is tiny, changes or differs from a
+    /// cylinder's (a tube's), the axes do not meet or are parallel (the circle does not
+    /// cross the other's axis or circle at `class_point`), the edge ends lie on an axis or
     /// the turn between the contact circles is not within (0, pi); those of
     /// `SetupOffsetValues`, the evaluations and the constructors.
     pub fn sphere_fillet_geom_parts(
@@ -2172,6 +2476,7 @@ impl FilletSolver {
         k: &Kernel,
         b: &Brep,
         tsects: &[TsectPnt],
+        class_point: Option<Point3>,
     ) -> Result<FilletGeomParts> {
         use crate::surface::surface::SurfaceKind;
 
@@ -2185,25 +2490,54 @@ impl FilletSolver {
             return Err(not_sphere());
         }
 
-        // both base surfaces cylinders: (origin, z axis, radius)
+        // both base surfaces cylinders: (origin, z axis, radius); (solidcore #3650) with the
+        // class's point, faces read as their quadrics as the class read them (a round's face
+        // may be a B-spline): a torus (centre, axis, the tube's radius; and its centre
+        // circle), and beside one a cylinder
+        let tol = s.approx_tol_3d;
+        let (t_first, t_last) = first_last(tsects)?;
         let mut cylinders = [(Point3::ZERO, Vec3::ZERO, 0.0); 2];
-        for (rail, slot) in cylinders.iter_mut().enumerate() {
+        let mut circles = [None; 2];
+        let mut read = false;
+        for (rail, (slot, circle)) in cylinders.iter_mut().zip(circles.iter_mut()).enumerate() {
             let offset = s
                 .surface(rail)?
                 .ok_or_else(|| invalid("no offset surface"))?;
-            let SurfaceKind::Cone(cone) = offset.surface.base_surface().kind() else {
-                return Err(not_sphere());
-            };
-            if !cone.is_cylinder() {
-                return Err(not_sphere());
+            let base = offset.surface.base_surface();
+            match base.kind() {
+                SurfaceKind::Cone(cone) if cone.is_cylinder() => {
+                    let frame = cone.canonical().origin;
+                    *slot = (frame.origin(), frame.z_axis(), cone.bot_radius());
+                }
+                _ if class_point.is_some() => {
+                    read = true;
+                    let q = BlendQuadric::from_surface(
+                        k,
+                        base,
+                        t_first.uv_pos(srf_of_rail(rail)?),
+                        tol,
+                    )?;
+                    match q.kind {
+                        QuadricKind::Cylinder => *slot = (q.point, q.dir, q.radius),
+                        QuadricKind::Torus => {
+                            *slot = (q.point, q.dir, q.tube);
+                            *circle = Some(BlendQuadric {
+                                kind: QuadricKind::Circle,
+                                ..q
+                            });
+                        }
+                        _ => return Err(not_sphere()),
+                    }
+                }
+                _ => return Err(not_sphere()),
             }
-            let frame = cone.canonical().origin;
-            *slot = (frame.origin(), frame.z_axis(), cone.bot_radius());
+        }
+        // two cylinders as the fork reads them, or a torus
+        if read && circles.iter().all(Option::is_none) {
+            return Err(not_sphere());
         }
 
-        // constant radius, as wide as both cylinders
-        let tol = s.approx_tol_3d;
-        let (t_first, t_last) = first_last(tsects)?;
+        // constant radius, as wide as both cylinders (or tubes)
         let radius = offset_radius(ops, t_first)?.abs();
         let radius1 = offset_radius(ops, t_last)?.abs();
         if radius < EFF_ZERO {
@@ -2224,13 +2558,6 @@ impl FilletSolver {
         // the contact circles meet both offset cylinders collapse onto their axes, so a
         // point of their intersection fixes neither base parameter round its axis, and
         // its solve stops a step short of the axes' crossing.
-        let axes = [cylinders[0].1.unitize()?, cylinders[1].1.unitize()?];
-        let center = axes_meet(cylinders[0].0, axes[0], cylinders[1].0, axes[1], tol)
-            .ok_or_else(not_sphere)?;
-        let mut turn_axis = axes[0].cross(axes[1]);
-        turn_axis = turn_axis.unitize()?;
-
-        // the edge's ends, and where the ball touches each cylinder in their cross-sections
         let e = filleted_edge(ops.solver(), b)?;
         let curve = edge::curve(b, e)?.ok_or_else(|| edge_without_curve(OP, e))?;
         let ivl = edge::interval(b, e)?;
@@ -2238,6 +2565,41 @@ impl FilletSolver {
             curve_pv(k, curve, ivl.min())?.0,
             curve_pv(k, curve, ivl.max())?.0,
         ];
+        let mut axes = [cylinders[0].1.unitize()?, cylinders[1].1.unitize()?];
+        let center = if circles.iter().all(Option::is_none) {
+            axes_meet(cylinders[0].0, axes[0], cylinders[1].0, axes[1], tol)
+        } else {
+            // (solidcore #3650) a torus's centre circle crossing the other's axis or circle
+            // at the class's point, and each circle's tangent there the axis its contact
+            // circle is square to
+            let line = |(point, _, _): (Point3, Vec3, f64), dir: Vec3| BlendQuadric {
+                kind: QuadricKind::Line,
+                point,
+                dir,
+                ..BlendQuadric::default()
+            };
+            let ([c0, c1], [y0, y1], [a0, a1]) = (circles, cylinders, axes);
+            let spines = [
+                c0.unwrap_or_else(|| line(y0, a0)),
+                c1.unwrap_or_else(|| line(y1, a1)),
+            ];
+            let center = class_point.and_then(|at| {
+                curves_cross(&spines[0], &spines[1], at, tol).filter(|c| c.distance(at) <= tol)
+            });
+            if let Some(c) = center {
+                for (axis, circle) in axes.iter_mut().zip(&circles) {
+                    if let Some(q) = circle {
+                        *axis = q.dir.cross(c - q.point).unitize()?;
+                    }
+                }
+            }
+            center
+        }
+        .ok_or_else(not_sphere)?;
+        let mut turn_axis = axes[0].cross(axes[1]);
+        turn_axis = turn_axis.unitize()?;
+
+        // where the ball touches each cylinder (or torus) in their cross-sections
         let touch = |side: usize, axis: Vec3, end: Point3| -> Result<Point3> {
             let off = end - center;
             let rad = off - axis * off.dot(axis);
@@ -2580,6 +2942,7 @@ impl FilletSolver {
                     .ok_or_else(|| invalid("more solution values than user doubles"))?;
                 *slot = sol_at(x, i)?;
             }
+            ops.solver_mut().stamp_station_weights(k, tsect)?;
         }
         Ok(sol.found)
     }
@@ -2622,11 +2985,16 @@ impl FilletSolver {
         let side_edge = eu::edge(b, side_eu)?;
 
         // let edgeuse->Surface UV guess = edgeuse->UVTrimCurve(GuessEdgeParameter)
-        get_or_create_uv_trim_curve(k, b, side_eu, false, false, true)?.status?;
-        let mut uv_trim = eu::uv_trim_curve(b, side_eu)?
-            .0
-            .cloned()
-            .ok_or_else(|| invalid("no UV trim curve"))?;
+        let foot = ops.solver().foot_trims.get(&side_eu);
+        let mut uv_trim = if let Some(trim) = foot {
+            trim.clone()
+        } else {
+            get_or_create_uv_trim_curve(k, b, side_eu, false, false, true)?.status?;
+            eu::uv_trim_curve(b, side_eu)?
+                .0
+                .cloned()
+                .ok_or_else(|| invalid("no UV trim curve"))?
+        };
         check_uv_bspline_kind(&uv_trim)?;
         let p2d = uv_trim.evaluate_point(k, guess_edge_parameter)?;
         let uv_guess = Point2::new(p2d.x, p2d.y);
@@ -2654,9 +3022,10 @@ impl FilletSolver {
         // leaves its face across a cliff meets the side edge's line past the edge's
         // end; bounded to the edge's own interval, the solve found that point only
         // from a first guess already on it.
-        if k.fixes.fillet_trace_reaches_rails {
-            if let Some(side_edge) = side_edge {
-                let widened = run_side_edge_on_along_its_line(
+        let mut seam_uv = None;
+        if let Some(side_edge) = side_edge {
+            if k.fixes.fillet_trace_reaches_rails
+                && run_side_edge_on_along_its_line(
                     k,
                     b,
                     side_eu,
@@ -2666,14 +3035,24 @@ impl FilletSolver {
                     &domain,
                     ops.solver(),
                     &mut intervals,
-                )?;
+                )?
+            {
                 // Not upstream (WR-654, #1981): a B-spline trim clamps to its ends, so
                 // the widened interval reached no point of its line past them; a line
                 // trim on the other wall did, and the two rails' ends at the side vertex
                 // fell apart.
-                if widened {
-                    continue_bspline_trim_past_its_ends(&mut uv_trim);
-                }
+                continue_bspline_trim_past_its_ends(&mut uv_trim);
+            } else {
+                seam_uv = curved_seam_uv(
+                    k,
+                    b,
+                    side_eu,
+                    side_edge,
+                    &uv_trim,
+                    &base,
+                    ops.solver(),
+                    &mut intervals,
+                )?;
             }
         }
         set_interval(
@@ -2721,20 +3100,74 @@ impl FilletSolver {
         let tol = ops.solver().approx_tol_3d + side_tol;
 
         // specify the rail/curve intersection evaluate function for the NewtonRaphson Solver
-        let ivl = uv_trim.natural_interval();
-        let mut eval = RailUvEval(
-            RailUvCurveIntersectEnfo::new(&uv_trim, ivl, rail_index, ops),
-            k,
-        );
-        let mut ls = LocalSolveNd::new(&mut eval, Some(&intervals), Some(&periodicities));
-        ls.set_desired_accuracy(EFF_ZERO_SQ);
-        ls.set_boundary_handler(BoundaryHandler::TotalBoundaryHits, 8);
-        ls.set_maximum_iterations(30);
-
-        // Solve it
-        let sol = ls.solve_it(&guess_t, tol)?;
+        // and solve it
+        let solve = |ops: &mut dyn FilletSolverOps, uv_trim: &Curve, guess: &[f64]| {
+            let ivl = uv_trim.natural_interval();
+            let mut enfo = RailUvCurveIntersectEnfo::new(uv_trim, ivl, rail_index, ops);
+            enfo.seam = seam_uv.as_ref();
+            let mut eval = RailUvEval(enfo, k);
+            let mut ls = LocalSolveNd::new(&mut eval, Some(&intervals), Some(&periodicities));
+            ls.set_desired_accuracy(EFF_ZERO_SQ);
+            ls.set_boundary_handler(BoundaryHandler::TotalBoundaryHits, 8);
+            ls.set_maximum_iterations(30);
+            ls.solve_it(guess, tol)
+        };
+        let mut sol = solve(&mut *ops, &uv_trim, &guess_t)?;
         if !sol.found {
             return Ok(None);
+        }
+        // Not upstream (#32021): the trim curve is the side edge only to the tolerance it was
+        // made to, and the crossing found lies that far off the edge, so off the end face,
+        // where the blend's section on the end face starts on it. Solved again with the trim
+        // curve moved onto the edge there.
+        let side_id = side_edge.ok_or_else(|| invalid("edge use without edge"))?;
+        if seam_uv.is_none() {
+            let at = Point2::new(
+                sol_at(&sol.x, surf1_index)?,
+                sol_at(&sol.x, surf1_index + 1)?,
+            );
+            let moved =
+                trim_moved_onto_edge(k, b, side_id, &uv_trim, &base, sol_at(&sol.x, 0)?, at)?;
+            if let Some(moved) = moved {
+                // A miss keeps the first crossing: refusing here would end the caller's other
+                // guesses and its doubled-extension retry.
+                let again = solve(&mut *ops, &moved, &sol.x)?;
+                if again.found {
+                    sol = again;
+                }
+            }
+        }
+        // `RailUvCurveIntersectEnfo` equates `side_eu`'s trim curve (on its face's surface) with
+        // the rail surface's UV coordinates. After a rollover onto a sharp edge (`onto_edge`),
+        // the rail sits on `EdgeSupport` (whose UV is fan angle x spine parameter, unrelated to
+        // any face's UV), so a UV match can sit arbitrarily far from `side_eu` in 3D; reject
+        // any solution where the 3D points on the side edge and rail surface do not meet within
+        // `tol` so the end corner handles the vertex `NoIntRailEu`.
+        if ops
+            .solver()
+            .rolled_edges
+            .get(rail_index)
+            .and_then(Option::as_ref)
+            .is_some()
+        {
+            let side_id = side_edge.ok_or_else(|| invalid("edge use without edge"))?;
+            let side_pt = edge::curve(b, side_id)?
+                .ok_or_else(|| invalid("edge without curve"))?
+                .evaluate_point(k, sol_at(&sol.x, 0)?)?;
+            let rail_pt = ops
+                .solver_surface(rail_index)?
+                .ok_or_else(|| invalid("no offset surface"))?
+                .base_surface()
+                .evaluate_point(
+                    k,
+                    Point2::new(
+                        sol_at(&sol.x, surf1_index)?,
+                        sol_at(&sol.x, surf1_index + 1)?,
+                    ),
+                )?;
+            if side_pt.distance(rail_pt) > tol {
+                return Ok(None);
+            }
         }
 
         // lSurf2Index is set by LoadInitialValues (uninitialised otherwise)
@@ -2770,6 +3203,7 @@ impl FilletSolver {
                 *slot = sol_at(x, i)?;
             }
         }
+        ops.solver_mut().stamp_station_weights(k, tsect)?;
         Ok(Some(edgeuse_parameter))
     }
 
@@ -3575,6 +4009,14 @@ const fn rolls_over_tangent_edge(io: &RolloverSideEdge) -> bool {
 /// [`SolidError::NotFound`] for a rail or vertex that is not a fillet edge or vertex of
 /// `pseudo`; [`SolidError::InvalidInput`] where upstream dereferences `NULL` or indexes
 /// past the classification.
+///
+/// Not upstream (tangency-labs/solidcraft#30375): a first interval off the face at a start
+/// vertex no corner has processed is skipped, left to the corner there to cut, as a last
+/// interval off the face at such an end vertex is. Where that leaves only the last interval
+/// and the rail lies on its face there, the edge at its start is where the rail comes back
+/// onto its face, not one it rolls over: no side edge is found, as for the rail run the other
+/// way (upstream reports that edge as a rollover, so the same round builds or fails by the
+/// direction of its edge).
 pub fn find_rollover_side_edge<O: ClassObject>(
     k: &Kernel,
     pseudo: &FilletBrep,
@@ -3606,6 +4048,8 @@ pub fn find_rollover_side_edge<O: ClassObject>(
     };
 
     io.trim_side_faces = false;
+    // whether this pass skipped the first interval, off the face at an unprocessed start
+    let mut skipped_start = false;
     // Every pass that does not return advances `curr_index`, so the walk ends within
     // the classification's length (module notes).
     loop {
@@ -3616,6 +4060,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
             && ivl.start.point_class() == PointClassType::Unknown
         {
             io.curr_index += 1; // Skip this interval, move on to next.
+            skipped_start = true;
             continue;
         }
 
@@ -3644,8 +4089,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
             )?;
             io.is_tangential_side_edge = tangent;
             io.opposite_normals = opposite;
-            let convex_side_edge =
-                test_side_edge_convexity(k, b, side_edge, io.is_tangential_side_edge)?;
+            let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
 
             // Same convexity: the fillet crashes into the adjoining face (trim it);
             // otherwise it hangs over a cliff.
@@ -3785,6 +4229,11 @@ pub fn find_rollover_side_edge<O: ClassObject>(
         if ivl.end.point_class() == PointClassType::Unknown && !is_processed(end_v)? {
             return Ok(());
         }
+        // not upstream (#30375): the rail comes back onto its face here from the skipped
+        // first interval, which the corner at the start cuts off (see above)
+        if skipped_start && ivl.mid.point_class() != PointClassType::Unknown {
+            return Ok(());
+        }
         let side_edge = edge_object(&ivl.start, edge_of)?;
 
         // Check whether the side edge we hit is tangent, or concave/convex.
@@ -3797,8 +4246,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
         )?;
         io.is_tangential_side_edge = tangent;
         io.opposite_normals = opposite;
-        let convex_side_edge =
-            test_side_edge_convexity(k, b, side_edge, io.is_tangential_side_edge)?;
+        let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
 
         // Cliff or crash (comment above).
         if convex_fillet == convex_side_edge && !rolls_over_tangent_edge(io) {

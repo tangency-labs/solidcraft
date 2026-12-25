@@ -13,6 +13,9 @@ macro_rules! layout_preferences {
             /// Each body row in the Browser folds open on the timeline features that built it, in
             /// timeline order (#11945). Off by default: body rows have no fold arrow, as before.
             browser_body_features: bool = false, PAGE_LAYOUT;
+            /// Draw a colour-coded vertical tab beside each Browser item, shared by each component
+            /// and its nested rows (#27671). Off by default.
+            browser_color_tabs: bool = false, PAGE_LAYOUT;
             /// Every component placement in the browser starts open, as before #9274, instead of closed
             /// until the user opens it. Off by default.
             browser_components_open: bool = false, PAGE_LAYOUT;
@@ -26,19 +29,25 @@ macro_rules! layout_preferences {
             /// The Browser draws no Construction folder (except while searching): the History lists the
             /// construction planes, axes and points, so they are not shown twice. Off by default.
             browser_hide_construction_folder: bool = false, PAGE_LAYOUT;
+            /// The Browser draws no Features folder (except while searching): the History panel lists the
+            /// features, so they are not shown twice. No effect with the History in the Browser, which
+            /// has no Features folder. Off by default.
+            browser_hide_features_folder: bool = false, PAGE_LAYOUT;
             /// The Browser draws no Sketches folder (except while searching): the History lists the
             /// sketches, so they are not shown twice. Off by default: every component has its folder.
             browser_hide_sketches_folder: bool = false, PAGE_LAYOUT;
             /// With the History in the Browser, each component lists its features straight under its
             /// row, after its folders, instead of in a History folder. Off by default: the folder.
             browser_history_without_folder: bool = false, PAGE_LAYOUT;
+            /// Draw faint vertical indentation guide lines along nested Browser rows under each
+            /// parent's fold arrow (#27671). Off by default.
+            browser_indent_guides: bool = false, PAGE_LAYOUT;
             /// Folders in the Browser start closed, and placements too whatever "Components start open"
             /// says, and they open only on request (#8768): with their arrow, Expand All or Find in
             /// Browser, which opens just the rows down to its body and closes again the ones the last find
-            /// opened. A body picked in the 3D view leaves the Browser as it is, and only the body Find in
-            /// Browser found has the rows above it marked, so a large assembly's placements are not named
-            /// again after each edit. Off by default: folders start open, placements as "Components start
-            /// open" says, and a pick in the 3D view opens the Browser down to its body (#3005), as before.
+            /// opened. A pick in the 3D view still opens the Browser down to what it picked (#3005, #25420):
+            /// this only decides how rows are first drawn. Off by default: folders start open and
+            /// placements as "Components start open" says.
             browser_rows_start_closed: bool = false, PAGE_LAYOUT;
             /// Use distinct tab treatments for the focused view, cards, hidden views, and pop-outs.
             clear_view_tabs: bool = true, PAGE_LAYOUT;
@@ -97,6 +106,10 @@ macro_rules! layout_preferences {
             /// A Play History button in the History controls, between Previous and Next (#3688). Off
             /// gives the four controls History had before; right-clicking the controls toggles it too.
             history_play_button: bool = true, PAGE_LAYOUT;
+            /// The History panel on the left or right lists a sketch's projections under it, with a fold
+            /// arrow, as the Browser does: its ⋯ menu's "Show sketch contents" (T-7454). Off by default:
+            /// a sketch is one row there.
+            history_sketch_contents: bool = false, PAGE_LAYOUT;
             /// Whether vertical History lists a sketch under the feature built from it.
             history_sketches: HistorySketches = HistorySketches::default(), PAGE_LAYOUT;
             /// The History controls (First, Back, Forward, Last) step through the features the bottom bar
@@ -143,8 +156,8 @@ macro_rules! layout_preferences {
             remember_toolbar_tab: bool = false, PAGE_LAYOUT;
             /// Ribbon tooltips show a tool's description where it has one. On by default, as before.
             ribbon_help: bool = true, PAGE_LAYOUT;
-            /// Legacy serialized choice, retained so old preference files still load.
-            /// Command menus now use the shared compact menu rows.
+            /// Show the ribbon's panel drop-downs as a grid of large icons, their names in the tooltips,
+            /// instead of the shared menu's rows (#4739, #25167).
             ribbon_icon_grid: bool = false, PAGE_LAYOUT;
             /// Show command names beneath ribbon icons, independently of workspace layout.
             ribbon_labels: bool = true, PAGE_LAYOUT;
@@ -208,7 +221,7 @@ macro_rules! layout_preferences {
             windows_smooth_window_drag: bool = false, PAGE_LAYOUT;
             /// Focused views choose the workspace; the switcher focuses a recent matching view.
             /// Off retains the workspace switcher's independent, legacy behaviour.
-            workspace_follows_view: bool = true, PAGE_LAYOUT => check_id("prefs.workspace_follows_view");
+            workspace_follows_view: bool = true, PAGE_LAYOUT => check_id_help("prefs.workspace_follows_view", "prefs.workspace_follows_view_tip");
         }
     };
 }

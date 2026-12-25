@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
+use cad_geom::det::DetMath;
 
 fn profile(json: serde_json::Value) -> Profile {
     serde_json::from_value(json).unwrap()
@@ -31,7 +32,7 @@ fn entry(section: LibrarySection) -> LibraryProfile {
         material: None,
         description: None,
         stock_length: None,
-        source: None,
+        origin: None,
     }
 }
 
@@ -70,7 +71,7 @@ fn a_sloped_channels_inside_points_sit_on_its_tapered_flanges() {
     // As above with a 10° flange slope: `flange` (8) is the thickness halfway along the 44 mm inside
     // of each flange, so it is 22 tan 10° thicker at the web and as much thinner at the toe.
     let p = generated_points(&profile(serde_json::json!({"kind": "channel", "height": 100, "width": 50, "web": 6, "flange": 8, "flange_slope": 10})));
-    let change = 22.0 * 10f64.to_radians().tan();
+    let change = 22.0 * 10f64.to_radians().det_tan();
     near(at(&p, "web_inside_top"), (-19.0, 50.0 - (8.0 + change)), "web_inside_top: on the flange at the web");
     near(at(&p, "web_inside_bottom"), (-19.0, -50.0 + (8.0 + change)), "web_inside_bottom");
     near(at(&p, "flange_tip_top"), (25.0, 50.0 - (8.0 - change) / 2.0), "flange_tip_top: mid-thickness at the toe");

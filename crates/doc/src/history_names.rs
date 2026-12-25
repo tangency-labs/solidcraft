@@ -17,7 +17,9 @@
 //! coplanar join) takes one name and keeps the others as aliases: a reference to one of them is
 //! to a face that is no longer as it was picked, and finds nothing. A face a feature built from
 //! several of its own roles (a side drawn in collinear pieces) has each of them as a name
-//! (synonyms): each names that very face.
+//! (synonyms): each names that very face. So does the name of a face that was pushed (Press Pull,
+//! an Extrude from a face into or out of its own body) name the face the push left, the extrude's
+//! far cap (see `pushed_faces`).
 //!
 //! A piece that is split again keeps the face's stem and the bounds that told the piece it
 //! came from apart: its name lists the faces around it, not the qualifiers of the pieces
@@ -26,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_kernel::api::record::Vec3;
+use cad_values::Vec3;
 use solidcraft_kernel::history::{FaceOrigin, FaceProv, History};
 
 use crate::ModelBody;
@@ -38,13 +40,16 @@ use crate::naming::NamingOrigin;
 pub struct Names {
     pub faces: Arc<Vec<String>>,
     pub(crate) info: Vec<FaceInfo>,
+    /// The features whose names the faces answer to ([`Names::answers_to`]), in order.
+    makers: OnceLock<Vec<u64>>,
 }
 
 /// What a face answers to besides its name, and how sure its name is.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FaceInfo {
     /// Names of the other faces merged into it. A reference to one of them is to a face that is
-    /// not this one as it was picked: a feature's reference by one finds nothing (`name_lookup`).
+    /// not this one as it was picked: a feature's reference by one finds nothing, but for a
+    /// fillet's or chamfer's edge that can only be one edge of this face (`name_lookup`, #37119).
     pub aliases: Vec<String>,
     /// Other names of this very face: the roles besides its first of a face the feature that
     /// built it made from several (a side drawn in collinear pieces is one face, made by each).
@@ -62,6 +67,26 @@ pub(crate) struct FaceInfo {
 }
 
 impl Names {
+    /// The faces' names, and what each answers to besides.
+    pub(crate) fn new(faces: Vec<String>, info: Vec<FaceInfo>) -> Names {
+        Names { faces: Arc::new(faces), info, makers: OnceLock::new() }
+    }
+
+    /// Whether some face may answer to a name feature `maker` made (`F<maker>:…`), at any level
+    /// of [`matches`]: none does when no face has a name of that feature, or a synonym, an alias
+    /// or a former name. Every way a name matches keeps the feature it starts with: a piece's
+    /// name starts with its face's, and a blend's with the same blend's, in either text form. So a
+    /// name is compared with the faces of the few bodies it can be on, not with every face of a
+    /// large design.
+    pub(crate) fn answers_to(&self, maker: u64) -> bool {
+        let makers = self.makers.get_or_init(|| {
+            let others = self.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases).chain(&i.former));
+            let made: BTreeSet<u64> = self.faces.iter().chain(others).filter_map(|name| crate::persistent_name::made_by(name)).collect();
+            made.into_iter().collect()
+        });
+        makers.binary_search(&maker).is_ok()
+    }
+
     /// Names worked out from geometry: the same names, none of them verified, pieces told apart
     /// by the faces around them (`adjacent`: pairs of faces sharing an edge), then numbered by
     /// place (`centres`, see [`qualify_at`]).
@@ -76,7 +101,7 @@ impl Names {
     /// Names given as they are (a moved copy keeps its source's), taken as exact.
     pub(crate) fn given(names: Arc<Vec<String>>) -> Names {
         let info = vec![FaceInfo { verified: true, ..FaceInfo::default() }; names.len()];
-        Names { faces: names, info }
+        Names { faces: names, info, makers: OnceLock::new() }
     }
 
     /// Whether face `index`'s name follows exact history.
@@ -131,6 +156,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         }
     }
     let named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
+    let named = pushed_faces(named, o, h, &operands);
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
     let adjacent = adjacency(h);
@@ -157,6 +183,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
     let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
+    let named = pushed_faces(named, o, h, &operands);
     let needed_centres = std::cell::Cell::new(false);
     let centres = || {
         needed_centres.set(true);
@@ -175,6 +202,55 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         None => names,
     };
     (!needed_centres.get()).then_some(names)
+}
+
+/// Rebuild retired skin names only while upgrading a saved design.
+pub(crate) fn retired_skin_names(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Option<Names> {
+    let operands = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<Vec<_>>>()?;
+    // Do not enter derive's geometric fallback when exact history is incomplete.
+    for face in &lineage.history.faces {
+        from_origins(face, &operands, o.feature.id)?;
+    }
+    let names = derive(b, o, lineage)?;
+    let centres = || crate::naming::face_centres(b).unwrap_or_default();
+    Some(symmetric_thicken_former_names(names, o, &lineage.history, &operands, &centres))
+}
+
+/// Before side-aware symmetric Thicken history, both skins were offsets, numbered
+/// together by the ordinary piece rule. Reconstruct that rule on the same exact
+/// face indices for the reopen migration. These temporary synonyms never enter
+/// the ordinary naming cache.
+fn symmetric_thicken_former_names(
+    mut names: Names,
+    o: &NamingOrigin,
+    history: &History,
+    operands: &[OperandNames<'_>],
+    centres: &dyn Fn() -> Vec<Vec3>,
+) -> Names {
+    if !matches!(o.feature.kind, crate::FeatureKind::Thicken { symmetric: true, .. }) {
+        return names;
+    }
+    let former: Option<Vec<Named>> = history
+        .faces
+        .iter()
+        .map(|face| {
+            let mut face = face.clone();
+            for origin in &mut face.origins {
+                if let FaceOrigin::Face { operand, face } = *origin {
+                    *origin = FaceOrigin::Offset { operand, face };
+                }
+            }
+            from_origins(&face, operands, o.feature.id)
+        })
+        .collect();
+    let Some(former) = former else { return names };
+    let former = qualify_at(former, &adjacency(history), by_place(&o.feature, centres));
+    for ((current, info), old) in names.faces.iter().zip(&mut names.info).zip(former.faces.iter()) {
+        if old != current && !info.synonyms.contains(old) {
+            info.synonyms.push(old.clone());
+        }
+    }
+    names
 }
 
 /// What starts the role of a piece of a Split Face (`F7:split:in`): no face has it.
@@ -330,11 +406,13 @@ fn former_pieces(named: &[Named], adjacent: &[(usize, usize)], centres: Option<&
     Some(qualify_at(then, adjacent, centres).faces.as_ref().clone())
 }
 
-/// Whether `face` came only from faces of tools the feature built whose roles are not known.
+/// Whether `face` was built by this feature without roles (either from an unnamed tool operand or
+/// directly from a profile/cap origin, such as a wrapped cylinder emboss).
 fn built_by_unnamed_tool(face: &FaceProv, operands: &[OperandNames]) -> bool {
     !face.origins.is_empty()
         && face.origins.iter().all(|origin| match *origin {
             FaceOrigin::Face { operand, face } => operands.get(operand).is_some_and(|op| op.is_unnamed_tool_face(face)),
+            FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => true,
             _ => false,
         })
 }
@@ -469,12 +547,10 @@ impl<'a> OperandNames<'a> {
                     former: n.former.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
                 }
             }),
-            Operand::Inner(_) => {
-                given(&self.names).map(|n| Named { name: format!("F{fid}:inner({})", n.name), verified: n.verified, ..Named::default() })
-            }
+            Operand::Inner(_) => given(&self.names).map(|n| inner_face(&n, fid)),
             Operand::Made(roles) => made_face(roles, face, fid),
             Operand::Rebuilt { roles, feature } => made_face(roles, face, *feature),
-            Operand::CopiedTool { roles, feature, instance } => {
+            Operand::CopiedTool { roles, feature, instance, .. } => {
                 let named = |role: &String| format!("F{feature}:{role}@F{fid}.{instance}");
                 let (first, rest) = roles.get(face)?.split_first()?;
                 Some(Named { name: named(first), synonyms: rest.iter().map(named).collect(), verified: true, ..Named::default() })
@@ -491,7 +567,7 @@ impl<'a> OperandNames<'a> {
                     if on.is_empty() {
                         return Some(None);
                     }
-                    Some(Some(merged(on.iter().map(|&k| around(k)).collect::<Option<Vec<_>>>()?)?))
+                    Some(Some(merged(on.iter().map(|&k| around(k)).collect::<Option<Vec<_>>>()?, fid)?))
                 };
                 let (name, verified) = match (after(grown.on.as_slice())?, after(grown.across.as_slice())?) {
                     // Grown at the edge between them: after the edge, its sides' names in order
@@ -511,9 +587,39 @@ impl<'a> OperandNames<'a> {
         }
     }
 
+    /// The other names of edge `edge`, named `name`: those it has by the names of the other rounds
+    /// a face beside it was made of (see [`merged`]).
+    fn edge_twins(&self, edge: usize, name: &str) -> Vec<String> {
+        let mut all = vec![name.to_string()];
+        let uses = self.body.as_ref().and_then(|body| body.body.topology().edge_uses(edge));
+        for face in uses.into_iter().flatten().map(|u| u.face as usize) {
+            let Some((own, info)) = self.names.faces.get(face).zip(self.names.info.get(face)) else { continue };
+            for twin in info.synonyms.iter().filter(|twin| another_round(own, twin)) {
+                let more: Vec<String> = all.iter().filter_map(|n| edge_written_with(n, own, twin)).collect();
+                for n in more {
+                    if all.len() <= MAX_TWINS && !all.contains(&n) {
+                        all.push(n);
+                    }
+                }
+            }
+        }
+        all.split_off(1)
+    }
+
     /// The name of edge `edge`, and whether it is exact.
     fn edge(&self, edge: usize) -> Option<(String, bool)> {
         match self.operand {
+            // A stage of a pattern that blends its copies together (#27889) names its edges after
+            // its faces' names from its history: the stand-in body has no names of its own. Without
+            // meshing (`no_mesh`, a cache entry's names) that samples every edge, so a stage then
+            // keeps to the cached names, as before; so does any other stage.
+            Operand::Stage(stage) if stage.edge_names && !self.no_mesh => {
+                let body = self.body.as_ref()?;
+                let names = self.edges.get_or_init(|| crate::naming::edge_names_from(body, &self.names.faces));
+                let verified = !body.body.is_mesh()
+                    && body.body.topology().edge_uses(edge).is_some_and(|mut uses| uses.all(|u| self.names.verified(u.face as usize)));
+                Some((names.get(edge)?.clone(), verified))
+            }
             Operand::Body(_) | Operand::Historical(_) | Operand::Stage(_) => {
                 let body = self.body.as_ref()?;
                 let name = if self.no_mesh {
@@ -550,6 +656,123 @@ fn made_face(roles: &[Vec<String>], face: usize, fid: u64) -> Option<Named> {
     })
 }
 
+/// `named` (the faces of the body feature `o` made, with history `h` over `operands`), the face a
+/// push left also answering to the names of the face that was pushed (#29400).
+///
+/// A push is an Extrude from faces of a body (Press Pull of a flat face, Extrude with a face
+/// picked) that joins that body or cuts it: the picked face is buried or cut away, and the far cap
+/// of the extrude stands where the push took it. That cap keeps its own name (`F<extrude>:top` or
+/// `:bottom`) and takes the pushed face's name and synonyms as synonyms, so a reference to the
+/// pushed face finds it moved, as after Offset Face, instead of finding nothing.
+///
+/// The rule, each part exact, nothing read from where faces lie:
+/// - the feature is a Join or Cut Extrude of whole linked faces, not a thin wall;
+/// - the tool starts on its sketch plane (it has a `start` cap) and has one far cap (`top` or
+///   `bottom`): an extrude with a start offset, to both sides or symmetric has no `start` cap;
+/// - every side of the tool is drawn on curves of one link, which the sketch's face attachment
+///   owns (`auto_face`, so the sketch plane is the face's own) and which still finds its face;
+/// - the body that face is on is an operand, and exactly one of its faces has that very name
+///   (an extrude's cap by the end it closes, see [`cap_end_name`]);
+/// - exactly one face of the result is that far cap alone (not merged into a face beside it, not
+///   in pieces), and no other face of the result has one of the names, is a piece of the same
+///   face (the pushed face was one piece of a split face), or answers to one as a synonym or an
+///   alias: the pushed face is gone, and nothing else could be taken for it.
+///
+/// Where any part fails nothing is added and the names are as they were.
+fn pushed_faces(mut named: Vec<Named>, o: &NamingOrigin, h: &History, operands: &[OperandNames]) -> Vec<Named> {
+    let crate::FeatureKind::Extrude {
+        sketch,
+        profiles: crate::ProfileSel::LinkedFaces { links },
+        operation: crate::Operation::Join | crate::Operation::Cut,
+        thin: None,
+        ..
+    } = &o.feature.kind
+    else {
+        return named;
+    };
+    let Some(sketch) = o.before.sketch(sketch.0).map(|solved| &solved.sketch) else { return named };
+    let fid = o.feature.id;
+    for (k, tool) in operands.iter().enumerate() {
+        let Operand::Made(roles) = tool.operand else { continue };
+        let Some((far, link)) = pushed_cap(roles, sketch, links) else { continue };
+        let (solidcraft_sketch::LinkSource::Face { body, .. }, Some(name)) = (&link.source, link.face_name.as_deref()) else { continue };
+        // The face that was pushed, in the body before the feature.
+        let Some(before) = operands.iter().find(|op| matches!(op.operand, Operand::Body(n) if n == body)) else { continue };
+        let name = cap_end_name(name);
+        let mut found = (0..before.names.faces.len()).filter(|&f| matches(&before.names, f, &name) == Some(Match::Exact));
+        let (Some(pushed), None) = (found.next(), found.next()) else { continue };
+        let Some(pushed) = before.face(pushed, fid) else { continue };
+        // The face the push left: the far cap alone.
+        let mut left =
+            h.faces.iter().enumerate().filter(|(_, face)| {
+                !face.origins.is_empty() && face.origins.iter().all(|origin| *origin == FaceOrigin::Face { operand: k, face: far })
+            });
+        let (Some((at, _)), None) = (left.next(), left.next()) else { continue };
+        let names: Vec<String> = std::iter::once(pushed.name).chain(pushed.synonyms).collect();
+        // Another face with a name's stem is the face itself or another piece of it: a piece's
+        // name can find such a face too (the face whole again, `matches_read`), so it stays theirs.
+        let stem = crate::naming::strip_piece;
+        let held = |n: &Named| names.iter().any(|name| stem(&n.name) == stem(name) || n.synonyms.contains(name) || n.aliases.contains(name));
+        if named.iter().enumerate().any(|(i, n)| i != at && held(n)) {
+            continue;
+        }
+        let Some(cap) = named.get_mut(at) else { continue };
+        for name in names {
+            if cap.name != name && !cap.synonyms.contains(&name) && !cap.aliases.contains(&name) {
+                cap.synonyms.push(name);
+            }
+        }
+    }
+    named
+}
+
+/// The history name a sketch's face attachment finds its face by. An attachment to an extrude's
+/// cap is named by the end the cap closes and its loop, `F<extrude>:cap:high:<loop digest>`
+/// (`Document::strong_face_target`); every cap of that end answers to the name without the loop,
+/// `F<extrude>:cap:high` (`extrude_cap_names`), and the caller takes it only when one face does.
+/// Any other name is a history name already.
+pub(crate) fn cap_end_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let end = name.split_once(":cap:").and_then(|(made, rest)| {
+        let (end, digest) = rest.split_once(':')?;
+        let exact = matches!(end, "low" | "high") && !digest.is_empty() && digest.bytes().all(|b| b.is_ascii_hexdigit());
+        let feature = made.strip_prefix('F').is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+        (exact && feature).then(|| format!("{made}:cap:{end}"))
+    });
+    end.map_or(std::borrow::Cow::Borrowed(name), std::borrow::Cow::Owned)
+}
+
+/// The far cap (its face in the tool) of a tool with `roles` that pushes a face, and the link of
+/// `sketch` that projects that face (see [`pushed_faces`]): the tool has a `start` cap, one `top`
+/// or `bottom` cap, and sides all drawn on curves of one link among `links`.
+fn pushed_cap<'a>(roles: &[Vec<String>], sketch: &'a solidcraft_sketch::Sketch, links: &[String]) -> Option<(usize, &'a solidcraft_sketch::Link)> {
+    let (mut start, mut far, mut link) = (false, None, None::<&str>);
+    for (face, names) in roles.iter().enumerate() {
+        // A face whose role is not known says nothing of what the tool is.
+        let role = names.first()?;
+        match role.as_str() {
+            "start" => start = true,
+            "top" | "bottom" => {
+                if far.replace(face).is_some() {
+                    return None;
+                }
+            }
+            _ => {
+                // Every curve the side is drawn on is of the one link.
+                for role in names {
+                    let curve = role.strip_prefix("side:")?;
+                    let of = sketch.curves.iter().find(|c| c.id == curve)?.link.as_deref()?;
+                    if link.replace(of).is_some_and(|other| other != of) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    let link = link.filter(|id| links.iter().any(|l| l == id))?;
+    let link = sketch.links.iter().find(|l| l.id == link).filter(|l| l.auto_face && !l.lost)?;
+    start.then_some((far?, link))
+}
+
 /// A face's name from what it came from; `None` when an origin cannot be named exactly.
 fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<Named> {
     let mut origins: Vec<FaceOrigin> = face.origins.clone();
@@ -569,13 +792,13 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
                 }
             }
             FaceOrigin::Edge { operand, edge } => {
-                let (edge, verified) = operands.get(operand)?.edge(edge)?;
-                Named { name: format!("F{fid}:blend({edge})"), verified, ..Named::default() }
+                let op = operands.get(operand)?;
+                let (name, verified) = op.edge(edge)?;
+                // The blend is named after the edge, so it too answers to the edge's other names.
+                let synonyms = op.edge_twins(edge, &name).iter().map(|twin| format!("F{fid}:blend({twin})")).collect();
+                Named { name: format!("F{fid}:blend({name})"), synonyms, verified, ..Named::default() }
             }
-            FaceOrigin::Offset { operand, face } => {
-                let source = operands.get(operand)?.face(face, fid)?;
-                Named { name: format!("F{fid}:inner({})", source.name), verified: source.verified, ..Named::default() }
-            }
+            FaceOrigin::Offset { operand, face } => inner_face(&operands.get(operand)?.face(face, fid)?, fid),
             // A profile or cap of a body made from nothing: only a built body's own roles name
             // these, and those come in as `Made` operands.
             FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => return None,
@@ -584,13 +807,13 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
             names.push(named);
         }
     }
-    merged(names).map(|n| Named { origins: Some(origins), ..n })
+    merged(names, fid).map(|n| Named { origins: Some(origins), ..n })
 }
 
 /// One name for a face made of faces with these names: the face they are all pieces of, else the
 /// first (the target's before a tool's); the others become aliases. The synonyms of the face
-/// whose name it takes stay its synonyms.
-fn merged(names: Vec<Named>) -> Option<Named> {
+/// whose name it takes stay its synonyms. `fid` is the feature that makes the face.
+fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
     let verified = names.iter().all(|n| n.verified);
     // One face's place along its definition; a face made of several has none.
     let ordinal = match names.as_slice() {
@@ -605,7 +828,18 @@ fn merged(names: Vec<Named>) -> Option<Named> {
         }
         common = crate::naming::parent_piece(c);
     }
-    let name = common_piece(&names).or_else(|| common.map(str::to_string)).unwrap_or(first);
+    let shared = common_piece(&names).or_else(|| common.map(str::to_string));
+    // Rounds an earlier feature made as separate faces (two fillet faces a later join makes one)
+    // come in the kernel's face order, which round-off far below the tolerance turns round: the
+    // first in name order, the order of the edges they round, gives the face its name, and each of
+    // them still names it. A face `fid` itself makes of several rounds (the turn of a fillet at a
+    // corner) keeps the first of its edges' names, as saved designs have it.
+    let own = crate::persistent_name::made_by(&first) == Some(fid);
+    let twins = shared.is_none() && !own;
+    let name = shared.unwrap_or_else(|| {
+        let least = names.iter().map(|n| &n.name).filter(|n| twins && twin_blends(n, &first)).min().cloned();
+        least.unwrap_or(first)
+    });
     let (mut aliases, mut synonyms): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     // The former name of the face whose name it takes, when only one face has it (see `FaceInfo::former`).
     let former = match names.as_slice() {
@@ -613,7 +847,16 @@ fn merged(names: Vec<Named>) -> Option<Named> {
         _ => None,
     };
     for n in names {
-        let (kept, merged) = if n.name == name { (n.synonyms, n.aliases) } else { (Vec::new(), [vec![n.name], n.synonyms, n.aliases].concat()) };
+        let (kept, merged) = if n.name == name {
+            (n.synonyms, n.aliases)
+        } else if twins && twin_blends(&n.name, &name) {
+            ([vec![n.name], n.synonyms].concat(), n.aliases)
+        } else {
+            // Pieces of a face joined again: the face keeps its other round names.
+            let whole = |s: &String| descends(&n.name, &name) && crate::naming::strip_piece(s) == s && another_round(&name, s);
+            let (kept, rest): (Vec<String>, Vec<String>) = n.synonyms.into_iter().partition(whole);
+            (kept, [vec![n.name], rest, n.aliases].concat())
+        };
         for synonym in kept {
             if synonym != name && !synonyms.contains(&synonym) {
                 synonyms.push(synonym);
@@ -626,6 +869,122 @@ fn merged(names: Vec<Named>) -> Option<Named> {
         }
     }
     Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former })
+}
+
+/// Whether `a` and `b` name rounds (or chamfers) one feature made.
+fn twin_blends(a: &str, b: &str) -> bool {
+    use crate::persistent_name::{is_blend, made_by};
+    made_by(a).is_some_and(|feature| made_by(b) == Some(feature)) && is_blend(a) && is_blend(b)
+}
+
+/// Whether `a` and `b` are names of one face by the names of two rounds joined into one (see
+/// [`merged`]): the rounds' own, the insides of a shell's wall on them, or pieces of one face told
+/// apart by faces named so.
+fn another_round(a: &str, b: &str) -> bool {
+    let ((a_core, a_at), (b_core, b_at)) = (instance_suffix(a), instance_suffix(b));
+    if a_at != b_at {
+        return false;
+    }
+    let (a_stem, b_stem) = (crate::naming::strip_piece(a_core), crate::naming::strip_piece(b_core));
+    if let (Some((f, a)), Some((g, b))) = (inside_of(a_stem), inside_of(b_stem)) {
+        return f == g && another_round(a, b);
+    }
+    (a_core != b_core && a_stem == b_stem && a_core != a_stem && b_core != b_stem) || twin_blends(a_core, b_core)
+}
+
+/// Whether piece name `name` is the piece named `current`, written with other round names: told
+/// apart by as many faces, each the same or another name of it, and numbered alike.
+fn written_otherwise(current: &str, name: &str) -> bool {
+    let ((own, around, tie), (other, listed, number)) = (split_piece(current), split_piece(name));
+    let same = |a: &String, b: &String| a == b || another_round(a, b);
+    other != name && same(&own, &other) && tie == number && around.len() == listed.len() && around.iter().all(|a| listed.iter().any(|b| same(a, b)))
+}
+
+/// The feature and the outside face's name of a shell's inside face (`F9:inner(F2:top)`).
+fn inside_of(name: &str) -> Option<(u64, &str)> {
+    let (feature, role) = crate::persistent_name::split_feature(name)?;
+    Some((feature, role.strip_prefix("inner(")?.strip_suffix(')')?))
+}
+
+/// The inside face feature `fid` makes along the face `outside`: named after it, so it too answers
+/// to the names that face has from the rounds joined into it.
+fn inner_face(outside: &Named, fid: u64) -> Named {
+    let inner = |name: &str| format!("F{fid}:inner({name})");
+    let synonyms = outside.synonyms.iter().filter(|twin| another_round(&outside.name, twin)).map(|twin| inner(twin)).collect();
+    Named { name: inner(&outside.name), synonyms, verified: outside.verified, ..Named::default() }
+}
+
+/// The most other names kept for the blend of one edge, or for one piece.
+const MAX_TWINS: usize = 8;
+
+/// The other names of the pieces among faces named `names`, told apart from `named`: a piece of a
+/// face two rounds were joined into, or one told apart by such a face, is also written with each of
+/// that face's names. `bounds` (the faces around each) take those names too, so a stored name that
+/// lists fewer faces still finds its piece. A name that is a face's own, or that two pieces would
+/// share, is left out.
+fn twin_pieces(named: &[Named], names: &[String], bounds: &mut [BTreeSet<String>]) -> Vec<Vec<String>> {
+    let stem = crate::naming::strip_piece;
+    let mut twins: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for x in named {
+        for twin in x.synonyms.iter().filter(|twin| another_round(&x.name, twin) && stem(twin) != stem(&x.name)) {
+            twins.entry(stem(&x.name)).or_default().insert(stem(twin));
+        }
+    }
+    let mut others: Vec<Vec<String>> = vec![Vec::new(); names.len()];
+    if twins.is_empty() {
+        return others;
+    }
+    for set in bounds {
+        let more: Vec<String> = set.iter().filter_map(|bound| twins.get(bound.as_str())).flatten().map(|twin| (*twin).to_string()).collect();
+        set.extend(more);
+    }
+    // Each way of writing `face`: its own first.
+    let written =
+        |face: &str| -> Vec<String> { std::iter::once(face).chain(twins.get(face).into_iter().flatten().copied()).map(str::to_string).collect() };
+    let taken: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let mut count: BTreeMap<String, usize> = BTreeMap::new();
+    for (name, other) in names.iter().zip(&mut others) {
+        let (own, around, tie) = split_piece(name);
+        if own == *name {
+            continue;
+        }
+        let mut lists: Vec<Vec<String>> = vec![Vec::new()];
+        for face in &around {
+            lists = lists
+                .iter()
+                .flat_map(|list| written(face).into_iter().map(move |face| list.iter().cloned().chain([face]).collect::<Vec<_>>()))
+                .take(MAX_TWINS)
+                .collect();
+        }
+        let mut all: BTreeSet<String> = BTreeSet::new();
+        for own in written(&own) {
+            for list in &lists {
+                let key: BTreeSet<&str> = list.iter().map(String::as_str).collect();
+                let key: Vec<&str> = key.into_iter().collect();
+                all.insert(piece_name(&own, &key, tie.as_deref()));
+            }
+        }
+        other.extend(all.into_iter().filter(|n| !taken.contains(n.as_str())).take(MAX_TWINS));
+        for n in other.iter() {
+            *count.entry(n.clone()).or_default() += 1;
+        }
+    }
+    for other in &mut others {
+        other.retain(|n| count.get(n) == Some(&1));
+    }
+    others
+}
+
+/// Edge name `edge` as it reads with face name `from` written as `to`: its sides in order, and its
+/// number after them. `None` when no side is `from`.
+fn edge_written_with(edge: &str, from: &str, to: &str) -> Option<String> {
+    let core = crate::piece_names::strip_edge_number(edge);
+    let number = edge.strip_prefix(core)?;
+    let mut sides = crate::name_lookup::split_top_level_bars(core);
+    let side = sides.iter_mut().find(|side| **side == from)?;
+    *side = to;
+    sides.sort_unstable();
+    Some(format!("{}{number}", sides.join("|")))
 }
 
 /// The name the faces have in common: their stem, the faces their qualifiers share and the
@@ -702,10 +1061,7 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
     };
     let n = named.len();
     let mut bounds: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
-    // A face named only by its place in the kernel's order (`F7:face:12`, unverified) does not
-    // tell its neighbours apart: the next evaluation can give that number to another face, and
-    // a piece qualified by it would change its name, or take another's, while still exact.
-    let tells_apart = |x: &Named, stem: &str| x.verified || !named_by_index(stem);
+    let tells_apart = |x: &Named, stem: &str| qualifies_neighbours(stem, x.verified, &x.synonyms);
     for &(a, b) in adjacent {
         let (Some(na), Some(nb)) = (named.get(a), named.get(b)) else { continue };
         let (sa, sb) = (crate::naming::strip_piece(&na.name), crate::naming::strip_piece(&nb.name));
@@ -822,13 +1178,41 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
             }
         }
     }
+    let others = twin_pieces(&named, &names, &mut bounds);
     let info = named
         .into_iter()
         .zip(bounds)
         .zip(verified)
-        .map(|((x, bounds), verified)| FaceInfo { aliases: x.aliases, synonyms: x.synonyms, bounds, verified, former: x.former })
+        .zip(others)
+        .map(|(((x, bounds), verified), others)| {
+            let mut synonyms = x.synonyms;
+            for other in others {
+                if !synonyms.contains(&other) {
+                    synonyms.push(other);
+                }
+            }
+            FaceInfo { aliases: x.aliases, synonyms, bounds, verified, former: x.former }
+        })
         .collect();
-    Names { faces: Arc::new(names), info }
+    Names::new(names, info)
+}
+
+/// A kernel index can move to another face on the next evaluation. Such a face cannot
+/// tell its neighbours apart. Sphere sides used to have only an index, so keep them
+/// out of their neighbours' names too (#19455), even on copies of the sphere.
+pub(crate) fn qualifies_neighbours(stem: &str, verified: bool, synonyms: &[String]) -> bool {
+    if !verified && named_by_index(stem) {
+        return false;
+    }
+    if synonyms.is_empty() {
+        return true;
+    }
+    let (core, instance) = instance_suffix(stem);
+    let Some(feature) = crate::naming::strip_piece(core).strip_suffix(":side") else { return true };
+    !synonyms.iter().any(|s| {
+        let (role, copy) = instance_suffix(s);
+        copy == instance && role.strip_suffix(":sphere") == Some(feature)
+    })
 }
 
 /// Whether `stem` names a face by its index alone (`F7:face:12`, `Body1:face:3`).
@@ -910,23 +1294,32 @@ pub(crate) enum Match {
     Exact,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many faces a name was compared with.
+    pub(crate) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How the stored name `name` matches face `index` (`None`: not at all).
 pub(crate) fn matches(names: &Names, index: usize, name: &str) -> Option<Match> {
-    matches_read(names, index, name, crate::persistent_name::FaceName::parse(name).ok())
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    matches_read(names, index, name, wanted.as_ref())
 }
 
 /// [`matches`], with the wanted name already read: a name of many faces is compared with each of
 /// them, and reading it once keeps that cheap.
-pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Option<crate::persistent_name::FaceName>) -> Option<Match> {
+pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>) -> Option<Match> {
+    #[cfg(test)]
+    COMPARED.with(|n| n.set(n.get() + 1));
     let face = names.faces.get(index)?;
     let info = names.info.get(index);
-    if face == name || wanted.as_ref().is_some_and(|w| crate::persistent_name::same_face_read(face, w)) {
+    if face == name || wanted.is_some_and(|w| crate::persistent_name::same_face_read(face, w)) {
         return Some(Match::Exact);
     }
     // A name in the older form reads as the name it was, and is compared in today's form: the
     // checks below compare names as they are written now. The face's own name is written in
     // today's form too, unless it too was written in the older one.
-    let canonical = wanted.as_ref().filter(|_| crate::persistent_name::in_old_form(name)).map(|w| w.to_string());
+    let canonical = wanted.filter(|_| crate::persistent_name::in_old_form(name)).map(|w| w.to_string());
     let name = canonical.as_deref().unwrap_or(name);
     let today = crate::persistent_name::written_now(face);
     let current: &str = &today;
@@ -937,7 +1330,9 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     }
     // Another name of this very face; of a piece of it, when the face was split since.
     if info.is_some_and(|i| i.synonyms.iter().any(|a| a == name)) {
-        return Some(if crate::naming::strip_piece(current) == current { Match::Exact } else { Match::Piece });
+        // A piece's own name written with another of its round's names is that very piece.
+        let same_piece = written_otherwise(current, name);
+        return Some(if same_piece || crate::naming::strip_piece(current) == current { Match::Exact } else { Match::Piece });
     }
     if info.is_some_and(|i| i.aliases.iter().any(|a| a == name)) {
         return Some(Match::Alias);
@@ -971,8 +1366,12 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     // again since (the role is no face around it).
     let own: Vec<&str> =
         crate::piece_names::piece_parts(current).map(|(_, around)| around.into_iter().filter(|q| is_piece_role(q)).collect()).unwrap_or_default();
+    // The face's stem by the name the stored one has: its own, or another of its round's names.
+    let stands_for =
+        |face: &str, stem: &str| face == stem || (info.is_some_and(|i| i.synonyms.iter().any(|s| s == stem)) && another_round(face, stem));
     if let Some((stem, around)) = crate::piece_names::piece_parts(name)
-        && (crate::naming::parent_piece(current) == Some(stem) || (current == stem && !around.is_empty() && name.ends_with(']')))
+        && (crate::naming::parent_piece(current).is_some_and(|parent| stands_for(parent, stem))
+            || (stands_for(current, stem) && !around.is_empty() && name.ends_with(']')))
         && info.is_some_and(|i| {
             around.iter().all(|f| i.bounds.contains(*f) || own.contains(f) || i.bounds.iter().any(|bound| rounds_the_edge(bound, current, f)))
         })
@@ -991,6 +1390,36 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     }
     let root = crate::naming::strip_piece(name);
     (crate::naming::strip_piece(current) == root).then_some(Match::Stem)
+}
+
+/// Whether face `index` was made by merging the face stored as `name` into another: it holds that
+/// name as an alias, or the name without the faces that told a piece of it apart
+/// (`F4:side:a1#[F6:+x]` for the alias `F4:side:a1`), when those faces still bound the merged one.
+/// A piece told apart by a number alone says nothing about which part it was, so it answers only
+/// by its very name.
+pub(crate) fn merged_from(names: &Names, index: usize, name: &str) -> bool {
+    let Some(info) = names.info.get(index) else { return false };
+    let name = crate::persistent_name::written_now(name);
+    let name: &str = &name;
+    if info.aliases.iter().any(|a| a == name) {
+        return true;
+    }
+    let (core, at) = instance_suffix(name);
+    let Some((_, around)) = crate::piece_names::piece_parts(core) else { return false };
+    let stem = crate::naming::strip_piece(core);
+    !around.is_empty()
+        && around.iter().all(|f| {
+            // A copy's qualifier has its copy after it (`…#[F6:+x]@F9.1`), its bounds each their own.
+            info.bounds.contains(*f)
+                || info.bounds.iter().any(|bound| {
+                    let (bound, here) = instance_suffix(bound);
+                    here == at && (bound == *f || rounds_the_edge(bound, stem, f))
+                })
+        })
+        && info.aliases.iter().any(|a| {
+            let (alias, here) = instance_suffix(a);
+            here == at && alias == stem
+        })
 }
 
 /// A piece of a blend face, read out of its name: the blend of the edge's sides without their

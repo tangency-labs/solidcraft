@@ -679,7 +679,17 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
                 });
                 if let [(corners, _)] = placement.tiles.as_slice() {
                     let (version, size, rgba, corners) = (frame.version, frame.size, frame.rgba, *corners);
-                    images.push(GpuImage { id: image_id(&plugin), version, size, rgba, corners, opacity: 1.0 });
+                    images.push(GpuImage {
+                        id: image_id(&plugin),
+                        version,
+                        size,
+                        rgba,
+                        corners,
+                        opacity: 1.0,
+                        region: None,
+                        moved_by: Vec::new(),
+                        tiled: false,
+                    });
                     continue;
                 }
                 if run.tiles.as_ref().is_none_or(|(version, cut)| *version != frame.version || cut.len() != placement.tiles.len()) {
@@ -689,7 +699,17 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
                 if let Some((_, cut)) = &run.tiles {
                     for (k, ((corners, _), (size, rgba))) in placement.tiles.iter().zip(cut).enumerate() {
                         let id = image_id(&plugin) ^ (k as u64 + 1);
-                        images.push(GpuImage { id, version: frame.version, size: *size, rgba: rgba.clone(), corners: *corners, opacity: 1.0 });
+                        images.push(GpuImage {
+                            id,
+                            version: frame.version,
+                            size: *size,
+                            rgba: rgba.clone(),
+                            corners: *corners,
+                            opacity: 1.0,
+                            region: None,
+                            moved_by: Vec::new(),
+                            tiled: false,
+                        });
                     }
                 }
             }
@@ -899,6 +919,7 @@ fn corners(app: &SolveApp, plugin: &str, aspect: f32) -> Result<Placement, Strin
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     fn app() -> crate::SolveApp {
@@ -934,7 +955,7 @@ mod tests {
         assert_eq!(placement.tiles.len(), super::CURVED_TILES[0] * super::CURVED_TILES[1]);
         for (corners, _) in &placement.tiles {
             for [x, y, _] in corners {
-                let r = x.hypot(*y);
+                let r = x.det_hypot(*y);
                 assert!((50.0..50.5).contains(&r), "a corner {r} mm from the axis, not on the side");
             }
         }

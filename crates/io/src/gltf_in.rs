@@ -21,12 +21,12 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use cad_values::Vec3;
 use gltf::accessor::{DataType, Dimensions};
 use gltf::mesh::Mode;
 use serde::de;
 use solidcraft_doc::appearance::Look;
 use solidcraft_doc::{Mat, MeshData, mat_mul};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::{IoError, MeshFeature, Result};
 
@@ -172,6 +172,9 @@ pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImpor
         vertices: 0,
         triangles: 0,
         skipped: Vec::new(),
+        non_triangles: 0,
+        degenerate: 0,
+        stray_indices: 0,
         cut_off: false,
         stem: stem.clone(),
     };
@@ -199,6 +202,15 @@ pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImpor
         let n = reader.skipped.len();
         let first = reader.skipped.first().cloned().unwrap_or_default();
         warnings.push(if n == 1 { format!("left out: {first}") } else { format!("{n} parts left out (first: {first})") });
+    }
+    if reader.non_triangles > 0 {
+        warnings.push(format!("{} point or line primitive(s) were left out: only triangles are imported", reader.non_triangles));
+    }
+    if reader.degenerate > 0 {
+        warnings.push(format!("{} triangle(s) with a repeated corner were left out", reader.degenerate));
+    }
+    if reader.stray_indices > 0 {
+        warnings.push(format!("{} index(es) after the last whole triangle were left out", reader.stray_indices));
     }
     if reader.cut_off {
         warnings.push(format!("the node tree is too large or too deep: only the first {MAX_PLACEMENTS} placements were read"));
@@ -590,6 +602,11 @@ struct Reader<'d, 'a, 'l> {
     triangles: usize,
     /// What was left out, and why.
     skipped: Vec<String>,
+    /// Primitives that are points or lines, degenerate triangles, and indices after the last
+    /// whole triangle: all left out, and counted so the import says so.
+    non_triangles: usize,
+    degenerate: usize,
+    stray_indices: usize,
     cut_off: bool,
     stem: String,
 }
@@ -792,6 +809,7 @@ impl<'d> Reader<'d, '_, '_> {
                 triangles: triangles.iter().flatten().copied().collect(),
                 color: look.as_ref().map(Look::rgb),
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             });
             self.looks.push(look);
             self.plan.bodies.push(slot);
@@ -804,6 +822,7 @@ impl<'d> Reader<'d, '_, '_> {
     fn primitive(&mut self, prim: &gltf::Primitive<'_>) -> std::result::Result<Option<(Vec<Vec3>, Vec<[u32; 3]>)>, String> {
         let mode = prim.mode();
         if !matches!(mode, Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan) {
+            self.non_triangles += 1;
             return Ok(None);
         }
         let acc = prim.get(&gltf::Semantic::Positions).ok_or("no positions")?;
@@ -835,10 +854,19 @@ impl<'d> Reader<'d, '_, '_> {
                     tris.push([at(0), at(k), at(k + 1)]);
                 }
             }
-            _ => tris.extend(indices.as_chunks::<3>().0.iter().copied()),
+            _ => {
+                tris.extend(indices.as_chunks::<3>().0.iter().copied());
+                self.stray_indices += indices.len() % 3;
+            }
         }
-        // Degenerate triangles (a repeated corner) close nothing.
+        // Degenerate triangles (a repeated corner) close nothing. Only the ones a file lists as
+        // TRIANGLES are counted as left out: a strip or fan repeats an index on purpose to stitch
+        // runs together, and those joins are not triangles the file meant.
+        let whole = tris.len();
         tris.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+        if matches!(mode, Mode::Triangles) {
+            self.degenerate += whole - tris.len();
+        }
         if tris.is_empty() {
             return Ok(None);
         }
@@ -949,7 +977,7 @@ fn look_of(m: &gltf::Material<'_>) -> Look {
             solidcraft_doc::pbr_appearance::PbrParameters::new(finite(pbr.metallic_factor(), 1.0), finite(pbr.roughness_factor(), 1.0), 1.5).ok()
         })
         .flatten();
-    Look { name, color, opacity, pbr }
+    Look { name, color, opacity, pbr, origin: None }
 }
 
 /// A GLB container of `json` and an optional binary chunk (each padded to four bytes).

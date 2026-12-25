@@ -175,18 +175,9 @@ impl<O: LoopObject> HealData<O> {
         let faces = self.face_props_for_tgts(removed, true);
         let edges = self.edge_props_for_tgts(removed, true);
         let vertices = self.vertex_props_for_tgts(removed, true);
-        for id in faces {
-            self.remove_face_props_from_lists(id)?;
-            self.face_props.free(id);
-        }
-        for id in edges {
-            self.remove_edge_props_from_lists(id)?;
-            self.edge_props.free(id);
-        }
-        for id in vertices {
-            self.remove_vertex_props_from_lists(id)?;
-            self.vertex_props.free(id);
-        }
+        self.remove_and_free_face_props(&faces)?;
+        self.remove_and_free_edge_props(&edges)?;
+        self.remove_and_free_vertex_props(&vertices)?;
         if added.is_empty() {
             return Ok(());
         }
@@ -672,7 +663,7 @@ fn squeeze_edge(k: &mut Kernel, b: &mut Brep, e: EdgeId, survivor: VertexId) -> 
 /// changes nothing, so nothing is tracked, and the edge is left.
 fn collapse_edge(k: &mut Kernel, b: &mut Brep, e: EdgeId) -> Result<Changes> {
     let (r, changes) = tracked_edit(k, b, |k, b, env| {
-        crate::heal::tolerance_defects::collapse_short_edge(k, b, env, e, None)
+        crate::heal::tolerance_defects::collapse_short_edge_with_defer(k, b, env, e, None, true)
     });
     match r? {
         // a refusal changed nothing, so its tracked lists are empty

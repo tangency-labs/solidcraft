@@ -5,14 +5,16 @@
 //! chain line (long dash, dot), one bent down a double-chain line (long dash, two dots), both narrow
 //! ([`bend_dashes_mm`]). A flat has no hidden lines, so none are worked out and no model is evaluated.
 
+use cad_values::{Seg2, Vec2};
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_doc::drawing::view::{FlatOf, QuarterTurn, turn_sin_cos};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
+use solidcraft_sketch::{PaperFonts, TextStyle};
 
 use super::lines::{chain_dashes_mm, chain_line, drawable};
 use crate::params::bad;
@@ -23,8 +25,8 @@ use crate::{Result, Session};
 pub struct Flat {
     /// Each loop of the flat, its outlines first, then its cut-outs.
     loops: Vec<Vec<Seg2>>,
-    /// Each bend line's ends, and whether it bends up.
-    bends: Vec<(Vec2, Vec2, bool)>,
+    /// Each bend line's ends, whether it bends up, and its bend's number.
+    bends: Vec<(Vec2, Vec2, bool, usize)>,
     /// The box round its outlines.
     pub model: Aabb2,
     /// Each press-in hardware hole's feature, copy and centre (#20112), in the order the reply lists them.
@@ -57,7 +59,10 @@ pub fn flat_from(reply: &Value, turn: QuarterTurn, rotation: f64, cmd: &str) -> 
     let model = outlines.iter().flatten().fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()));
     let cut_outs = list(reply, "cutout_shapes").ok_or_else(|| unread("cutout_shapes"))?;
     let cut_outs = cut_outs.iter().map(|shape| shape_segs(shape, &turn)).collect::<Option<Vec<_>>>().ok_or_else(|| unread("cutout_shapes"))?;
-    let bend = |b: &Value| Some((point(b.get("start")?, &turn)?, point(b.get("end")?, &turn)?, b.get("direction")? == "up"));
+    let bend = |b: &Value| {
+        let number = usize::try_from(b.get("bend")?.as_u64()?).ok()?;
+        Some((point(b.get("start")?, &turn)?, point(b.get("end")?, &turn)?, b.get("direction")? == "up", number))
+    };
     let bends = list(reply, "bends").ok_or_else(|| unread("bends"))?.iter().map(bend).collect::<Option<Vec<_>>>().ok_or_else(|| unread("bends"))?;
     // Absent when the part has no press-in hardware.
     let hardware = list(reply, "hardware").map_or_else(Vec::new, |all| {
@@ -127,10 +132,8 @@ fn lines(points: &[Vec2]) -> Vec<Seg2> {
 /// A cut-out's exact shape as the reply gives it (`loop_shape`), turned: a whole circle as two half
 /// arcs, or its lines, arcs and point lists.
 fn shape_segs(shape: &Value, turn: &Turn) -> Option<Vec<Seg2>> {
-    use std::f64::consts::PI;
     if let Some(circle) = shape.get("circle") {
-        let (center, radius) = (point(circle.get("center")?, turn)?, circle.get("radius")?.as_f64()?);
-        return Some([0.0, PI].map(|start| Seg2::Arc { center, radius, start: start + turn.angle, sweep: PI }).to_vec());
+        return Some(circle_segs(point(circle.get("center")?, turn)?, circle.get("radius")?.as_f64()?, turn));
     }
     let mut segs = Vec::new();
     for seg in shape.get("segments")?.as_array()? {
@@ -160,12 +163,75 @@ pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, group: LineGroup)
         (!path.is_empty()).then_some(Item::Stroke { path, closed: true, width_mm, pattern: None })
     });
     let map = frame.paper_map();
-    let bends = flat.bends.iter().filter_map(|&(a, b, up)| {
+    let bends = flat.bends.iter().filter_map(|&(a, b, up, _)| {
         let path = vec![drawable(Seg2::Line { a: map.apply(a), b: map.apply(b) })?];
         let pattern = Some(chain_line(bend_dots(up), group, path.iter().map(Seg2::length).sum()));
         Some(Item::Stroke { path, closed: false, width_mm: LineKind::Thin.width_mm(group), pattern })
     });
     Group { object, kind: ObjectKind::View, items: loops.chain(bends).collect() }
+}
+
+/// The bend notes of `flat` through `frame` (RFC 0025 §4.6): each of `notes`' texts, by its bend's
+/// number, along its bend line as the flat DXF writes it, read from below or from the right, centred
+/// on the line's middle, half a capital's height beside it, set in `lettering` at the drawing's text
+/// height. A bend the flat no longer has, or a text that can't be set, is left out. With them the
+/// fonts their text uses.
+pub fn bend_note_items(flat: &Flat, frame: &ViewFrame, notes: &[(usize, String)], lettering: &PaperFonts) -> (Vec<Item>, Vec<Font>) {
+    use crate::drawing_dimension_paper::{TEXT_MM, Text, placed};
+    let map = frame.paper_map();
+    let (mut items, mut fonts) = (Vec::new(), Vec::new());
+    for (number, text) in notes {
+        let Some(&(a, b, _, _)) = flat.bends.iter().find(|bend| bend.3 == *number) else { continue };
+        let (a, b) = (map.apply(a), map.apply(b));
+        let Some(along) = cad_geom::vec_geom::reading_way(a, b) else { continue };
+        let set = Text::set(Some(text), TEXT_MM, lettering, &TextStyle::default());
+        if set.runs.is_empty() {
+            continue;
+        }
+        // Its baseline half a capital's height off the line, as the DXF's: `placed` starts the
+        // baseline `half.y - TEXT_MM` above the centre.
+        let centre = (a + b) * 0.5 + along.perp() * (TEXT_MM * 1.5 - set.half.y);
+        items.extend(placed(set.runs, set.half, TEXT_MM, centre, along));
+        fonts.extend(set.fonts);
+    }
+    (items, fonts)
+}
+
+/// A whole circle round the turned `center`, as two half arcs.
+fn circle_segs(center: Vec2, radius: f64, turn: &Turn) -> Vec<Seg2> {
+    use std::f64::consts::PI;
+    [0.0, PI].map(|start| Seg2::Arc { center, radius, start: start + turn.angle, sweep: PI }).to_vec()
+}
+
+/// The records one perforation hole takes of a paper scene: its stroke and two half arcs.
+pub(crate) const HOLE_RECORDS: usize = 3;
+
+/// Whether a view's `holes` perforation holes fit a paper scene beside the `records` it holds. A view
+/// draws all of its holes or none, so it never shows part of a perforation as if it were the whole.
+pub(crate) fn holes_fit(records: usize, holes: usize) -> bool {
+    holes.saturating_mul(HOLE_RECORDS).saturating_add(records) <= solidcraft_geom::paper::MAX_RECORDS
+}
+
+/// What a flat pattern view says when its perforations' `holes` are left out ([`holes_fit`]).
+pub(crate) fn holes_left_out(holes: usize) -> String {
+    let are = if holes == 1 { " is" } else { "s are" };
+    format!(
+        "{holes} perforation hole{are} left out: at {HOLE_RECORDS} records each, they don't all fit on the sheet beside what else is on it, within the {} records a paper scene takes. The flat pattern's DXF has every hole",
+        solidcraft_geom::paper::MAX_RECORDS
+    )
+}
+
+/// `holes`, each its centre and radius in the flat ([`crate::cmd::flat_perforation`]), as visible
+/// circles of `of`'s flat pattern view through `frame`, drawn as a round cut-out is: turned as
+/// `of` is, then by the view's `rotation`.
+pub(crate) fn hole_items(holes: &[(Vec2, f64)], of: &FlatOf, rotation: f64, frame: &ViewFrame, group: LineGroup) -> Vec<Item> {
+    let turn = Turn::new(of.turn, rotation);
+    let width_mm = LineKind::Visible.width_mm(group);
+    let circle = |&(center, radius): &(Vec2, f64)| {
+        let path = circle_segs(turn.apply(center), radius, &turn).iter().map(|seg| frame.seg_to_paper(seg)).collect();
+        Item::Stroke { path, closed: true, width_mm, pattern: None }
+    };
+    holes.iter().map(circle).collect()
 }
 
 /// A bend line's dashes in line `group`: bent up, ISO 128's chain line (type 04: long dash, dot);

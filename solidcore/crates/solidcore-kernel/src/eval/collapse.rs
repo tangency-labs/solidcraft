@@ -62,7 +62,9 @@ use super::spline::{
 };
 use super::vec::VecExt;
 use super::{Curve2, EvalError};
+use crate::blend::fillet_section::interval::Ivl;
 use crate::math::Vec3;
+use crate::nurbs::crv_deviation::norm_up;
 use crate::nurbs::math::{gamma, UNIT};
 
 /// The directions a surface is collapsed along at a point.
@@ -207,6 +209,10 @@ fn off_message(off: Off, uv: [f64; 2]) -> EvalError {
     }
 }
 
+fn finite_nondecreasing_knots(knots: &[f64]) -> bool {
+    knots.iter().all(|k| k.is_finite()) && knots.is_sorted()
+}
+
 /// Whole-surface certified bounds for [`along`] on a [`super::spline::Nurbs`] net, computed once
 /// when the surface is built.
 ///
@@ -255,17 +261,13 @@ impl CollapseBounds {
             return Self::NONE;
         }
         let valid_knots = |k: &[f64], p: usize, n: usize| -> bool {
-            let finite = k.iter().all(|x| x.is_finite());
-            let mono = k
-                .windows(2)
-                .all(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a <= b));
             let range = match (k.first(), k.get(p), k.get(n - 1), k.get(n), k.last()) {
                 (Some(&first), Some(&lo), Some(&prev), Some(&hi), Some(&last)) => {
                     lo < hi && prev < hi && (hi - lo).is_finite() && (last - first).is_finite()
                 }
                 _ => false,
             };
-            finite && mono && range
+            finite_nondecreasing_knots(k) && range
         };
         if !valid_knots(&knots[0], pu, nu) || !valid_knots(&knots[1], pv, nv) {
             return Self::NONE;
@@ -693,16 +695,35 @@ pub fn iso_within(
     centre: Vec3,
     reach: f64,
 ) -> Result<bool, EvalError> {
+    Ok(iso_reach(s, uv, d, range, centre, reach)? == Some(true))
+}
+
+/// Like [`iso_within`], but distinguishes an unresolved enclosure (`None`) from a
+/// certified excursion (`Some(false)`). The latter needs an actual point outside
+/// the ball, available at the vertices of a clamped, piecewise linear boundary.
+pub(crate) fn iso_reach(
+    s: &EvalSurface,
+    uv: [f64; 2],
+    d: usize,
+    range: (f64, f64),
+    centre: Vec3,
+    reach: f64,
+) -> Result<Option<bool>, EvalError> {
     check(uv, reach)?;
     if d > 1 {
         return Err(past(d));
     }
-    let (a, b) = (range.0.min(range.1), range.0.max(range.1));
-    if !(a.is_finite() && b.is_finite() && centre.is_finite()) {
+    let (from, to) = range;
+    if !(from.is_finite() && to.is_finite() && centre.is_finite()) {
         return Err(malformed("an iso-line piece or centre that is not finite"));
     }
+    let (a, b) = (from.min(to), from.max(to));
     // Whether a point, `e` from where it is computed, is certified within the reach.
-    let inside = |p: Vec3, e: f64| p.dist(centre) * (1.0 + gamma(6)) + e <= reach;
+    let inside = |p: Vec3, e: f64| {
+        let delta = p - centre;
+        norm_up(delta.x, delta.y, delta.z)
+            .is_some_and(|d| Ivl::from(d).add_ulp(Ivl::from(e)).hi <= reach)
+    };
     match s {
         EvalSurface::Plane { origin, du, dv } => {
             let at = |t: f64| {
@@ -712,7 +733,7 @@ pub fn iso_within(
             let (p, q) = (at(a), at(b));
             // A plane's point is a few products and sums, within γ₆ of its size.
             let e = |p: Vec3| gamma(6) * (p.len() + centre.len());
-            Ok(inside(p, e(p)) && inside(q, e(q)))
+            Ok((inside(p, e(p)) && inside(q, e(q))).then_some(true))
         }
         EvalSurface::Nurbs(n) => {
             let q = s.wrap(uv);
@@ -727,6 +748,10 @@ pub fn iso_within(
                 knots.get(d).map_or(none, Vec::as_slice),
                 knots.get(o).map_or(none, Vec::as_slice),
             );
+            // Neither the direct row nor de Boor visits every knot.
+            if !(finite_nondecreasing_knots(kd) && finite_nondecreasing_knots(ko)) {
+                return Err(malformed("knots that are non-finite or decreasing"));
+            }
             let t0 = q.get(o).copied().unwrap_or(f64::NAN);
             let net = |along: usize, across: usize| -> Option<Hom> {
                 let (i, j) = if d == 0 {
@@ -738,6 +763,42 @@ pub fn iso_within(
                     .copied()
                     .map(Hom::exact)
             };
+            let (Some(&lo), Some(&hi)) = (kd.get(pd), kd.get(nd)) else {
+                return Err(malformed("knots that do not fit"));
+            };
+            if lo >= hi {
+                return Err(malformed("knots with an empty active range"));
+            }
+            if !(lo <= a && b <= hi) {
+                return Err(refused("an iso-line piece off the knot range"));
+            }
+            let control_inside = |h: Hom| -> Result<bool, EvalError> {
+                if !(h.h[3] > h.ew) {
+                    return Ok(false);
+                }
+                let (p, e) = h.euclid()?;
+                Ok(inside(p, e))
+            };
+            // A whole clamped boundary is the original control row. No de Boor blends or
+            // knot insertions took place, so there is no rounding from a different weight.
+            if let Some(boundary) = clamped_end(ko, po, no, t0)
+                .filter(|_| a == lo && b == hi && n.nl_surface().is_some())
+            {
+                if clamped_end(kd, pd, nd, lo).is_some() && clamped_end(kd, pd, nd, hi).is_some() {
+                    // For a degree-one row with positive spans, every control is also a
+                    // point on the curve. Only those points can prove an excursion here.
+                    let vertices = pd == 1
+                        && kd.get(pd..=nd).is_some_and(|active| {
+                            active.iter().zip(active.iter().skip(1)).all(|(a, b)| a < b)
+                        });
+                    return clamped_row_reach(
+                        (0..nd).map(|j| net(j, boundary)),
+                        vertices,
+                        centre,
+                        reach,
+                    );
+                }
+            }
             // The iso-line's control points: each column's point at t0, de Boor along o.
             let plan = DeBoorPlan::new(po, ko, no, t0).map_err(|e| off_message(e, uv))?;
             let mut line = Vec::new();
@@ -748,12 +809,6 @@ pub fn iso_within(
                 let h = plan.eval(|i| net(j, i)).map_err(|e| off_message(e, uv))?;
                 (ex, ew) = (ex.max(h.ex), ew.max(h.ew));
                 line.push(h.h);
-            }
-            let (Some(&lo), Some(&hi)) = (kd.get(pd), kd.get(nd)) else {
-                return Err(malformed("knots that do not fit"));
-            };
-            if !(lo <= a && b <= hi) {
-                return Err(refused("an iso-line piece off the knot range"));
             }
             let piece = if a < b {
                 super::pcurve::segment(pd, kd, &line, a, b)
@@ -779,20 +834,82 @@ pub fn iso_within(
                     ex: ex + g * sx,
                     ew: ew + g * sw,
                 };
-                if !(h[3] > r.ew) {
-                    return Ok(false);
-                }
-                let (p, e) = r.euclid()?;
-                if !inside(p, e) {
-                    return Ok(false);
+                if !control_inside(r)? {
+                    return Ok(None);
                 }
             }
-            Ok(true)
+            Ok(Some(true))
         }
         EvalSurface::Revolved { .. } => Err(refused(
             "an iso-line piece of a revolution within reach of a point",
         )),
     }
+}
+
+/// Index of the end control where the active endpoint has full knot multiplicity
+/// and borders a positive span.
+fn clamped_end(knots: &[f64], degree: usize, count: usize, t: f64) -> Option<usize> {
+    let at = Some(&t);
+    if knots.first() == at
+        && knots.get(degree) == at
+        && degree
+            .checked_add(1)
+            .and_then(|i| knots.get(i))
+            .is_some_and(|&k| k > t)
+    {
+        Some(0)
+    } else {
+        let last = count.checked_sub(1)?;
+        (knots.last() == at && knots.get(count) == at && knots.get(last).is_some_and(|&k| k < t))
+            .then_some(last)
+    }
+}
+
+/// Enclose the original control row without de Boor or knot-insertion error.
+/// Homogeneous division and subtraction are rounded outwards, including underflow.
+fn clamped_row_reach(
+    row: impl Iterator<Item = Option<Hom>>,
+    vertices: bool,
+    centre: Vec3,
+    reach: f64,
+) -> Result<Option<bool>, EvalError> {
+    let [cx, cy, cz] = [centre.x, centre.y, centre.z].map(Ivl::from);
+    let r = Ivl::from(reach);
+    let reach_sq = r.mul_ulp(r);
+    let mut inside = true;
+    let mut outside = false;
+    for h in row {
+        let [x, y, z, w] = h
+            .ok_or_else(|| malformed("a net that does not fit its knots"))?
+            .h;
+        if ![x, y, z, w].into_iter().all(f64::is_finite) {
+            return Err(refused("a control point is not finite"));
+        }
+        if w <= 0.0 {
+            return Ok(None);
+        }
+        let weight = Ivl::from(w);
+        let delta = [
+            Ivl::from(x).div_ulp(weight).sub_ulp(cx),
+            Ivl::from(y).div_ulp(weight).sub_ulp(cy),
+            Ivl::from(z).div_ulp(weight).sub_ulp(cz),
+        ];
+        let [x, y, z] = delta.map(Ivl::mag);
+        let within = norm_up(x, y, z).is_some_and(|d| d <= reach);
+        inside &= within;
+        if vertices && !within {
+            let [xx, yy, zz] = delta.map(|d| {
+                let m = Ivl::from(d.mig());
+                m.mul_ulp(m)
+            });
+            outside |= xx.add_ulp(yy).add_ulp(zz).lo > reach_sq.hi;
+        }
+    }
+    Ok(if inside {
+        Some(true)
+    } else {
+        outside.then_some(false)
+    })
 }
 
 /// [`collapsed_on`] after its checks; `d` is 0 or 1.
@@ -982,9 +1099,37 @@ fn derive(p: usize, knots: &[f64], pts: &[Hom]) -> Option<(Vec<Hom>, Vec<f64>)> 
     Some((out, inner))
 }
 
+/// The control points a B-spline of degree `p` on `knots` over `n` points is read from at `t`,
+/// as the first one's index and their count, the knots they stand on, and `t` on the knot range:
+/// the `p + 1` points of `t`'s span, on its `2 p + 2` knots. Every derivative at `t` comes from
+/// these alone (a derivative's control point `i` from the points `i` and `i + 1`, and its span is
+/// the spline's own), by the same operations as from the whole spline. All the points and knots
+/// where the span is not a plain one ([`de_boor`] then answers for the whole spline, or refuses).
+fn support(p: usize, knots: &[f64], n: usize, t: f64) -> (usize, usize, &[f64], f64) {
+    let near = || {
+        if !super::spline::basis_check(p, n, knots) {
+            return None;
+        }
+        let at = onto_knots(knots, p, n, t)?;
+        let first = knots.get(p + 1..n)?.partition_point(|x| *x <= at);
+        let own = knots.get(first..first.checked_add(2 * p + 2)?)?;
+        let inside = *own.get(p)? <= at && at <= *own.get(p + 1)?;
+        inside.then_some((first, p + 1, own, at))
+    };
+    near().unwrap_or((0, n, knots, t))
+}
+
 /// The `i`-th derivative at `t` of the homogeneous B-spline of degree `p` on `knots` over
-/// `pts`, with its rounding: zero past its degree.
+/// `pts`, with its rounding: zero past its degree. Only the points `t` reads are differentiated
+/// ([`support`]).
 fn derivative_at(p: usize, knots: &[f64], pts: &[Hom], i: usize, t: f64) -> Result<Hom, Off> {
+    let (first, count, own, at) = support(p, knots, pts.len(), t);
+    let near = pts.get(first..first + count).ok_or(Off::Malformed)?;
+    derivative_of(p, own, near, i, at)
+}
+
+/// [`derivative_at`] over all of `pts`.
+fn derivative_of(p: usize, knots: &[f64], pts: &[Hom], i: usize, t: f64) -> Result<Hom, Off> {
     if i > p {
         return Ok(Hom::default());
     }
@@ -1103,12 +1248,15 @@ pub fn certified_partials(
             let [ku, kv] = n.knots();
             let ctrl = n.ctrl();
             let off = |o: Off| off_message(o, uv);
+            // the part of the net the partials at (u, v) are read from
+            let (u_first, u_count, ku, u) = support(pu, ku, nu, u);
+            let (v_first, v_count, kv, v) = support(pv, kv, nv, v);
             let mut a = [[Hom::default(); MAX_PARTIAL_ORDER + 1]; MAX_PARTIAL_ORDER + 1];
             for i in 0..=MAX_PARTIAL_ORDER {
                 // Each v-column's i-th u-derivative at u: a homogeneous curve in v.
-                let line: Vec<Hom> = (0..nv)
+                let line: Vec<Hom> = (v_first..v_first + v_count)
                     .map(|l| {
-                        let col: Vec<Hom> = (0..nu)
+                        let col: Vec<Hom> = (u_first..u_first + u_count)
                             .map(|k| {
                                 ctrl.get(l * nu + k)
                                     .copied()
@@ -2062,6 +2210,36 @@ pub fn strip_shift_bound(
         o * bound + 2.0 * eps
     };
     let shift = shift * (1.0 + gamma(4));
+    if shift.is_finite() {
+        Ok(shift)
+    } else {
+        Err(refused("a shift bound that is not finite"))
+    }
+}
+
+/// A certified bound on how far a spline surface moves when a point of the strip `along` × `across`
+/// moves along `d` by at most `o` within it, taken on each knot span `along` meets by itself:
+/// `o B + 2ε` of [`rational_partial_bound`] over the strip (a polynomial net is a rational one
+/// with one weight), rounded up. [`strip_shift_bound`] takes a polynomial net's [`partial_bound`],
+/// every column along `d`; this follows the span the strip lies on, which is what a strip on a
+/// span of short legs beside spans of long ones needs (a pcurve's points a little past a crease
+/// put on it).
+///
+/// Refused as [`rational_partial_bound`] is (`across` off its knot range, an empty `along`, a
+/// weight not certified positive over the strip, knots that do not fit), and for a move that is
+/// not finite or is negative.
+pub fn piece_shift_bound(
+    s: &EvalSurface,
+    d: usize,
+    along: [f64; 2],
+    across: [f64; 2],
+    o: f64,
+) -> Result<f64, EvalError> {
+    if !(o >= 0.0 && o.is_finite()) {
+        return Err(malformed("a move that is not finite"));
+    }
+    let (bound, eps) = rational_partial_bound(s, d, along, across, f64::INFINITY)?;
+    let shift = (o * bound + 2.0 * eps) * (1.0 + gamma(4));
     if shift.is_finite() {
         Ok(shift)
     } else {

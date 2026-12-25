@@ -3,6 +3,7 @@
 //! file, the prim tree as nested components. Expected boxes are those the design's own
 //! dimensions give; nothing is taken from SolidCraft's output.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 use super::run;
@@ -589,8 +590,9 @@ fn physics_writes_joints_grounding_and_mass() {
 /// With `physics`, gears and a rack couple their joints as PhysX does: G1 (radius 10) meshing G2
 /// (radius 20) turns it half as far the other way, a PhysX gear joint of ratio 0.5 from G1's
 /// hinge to G2's; a 10 mm pinion moves its rack 10 mm per radian, 0.1 rad/mm, which the stage
-/// writes in degrees per metre. An internal gear turns its mate the same way, which PhysX's gear
-/// joint does not: it is left out with a warning.
+/// writes in degrees per metre. An internal gear turns its mate the same way: G3 (radius 15)
+/// inside G2 turns 20/15 as far the same way, which CADIR states as the signed ratio 4/3 (cadmpeg
+/// 0.7.0) and PhysX as gearRatio −4/3.
 #[test]
 fn physics_writes_gears_and_racks_as_couplings() {
     let dir = temp_dir("gears");
@@ -621,10 +623,10 @@ fn physics_writes_gears_and_racks_as_couplings() {
     run(&mut s, "joint.gear", json!({"a": "H2", "b": "H3", "ra": 20, "rb": 15, "internal": true}));
     let path = dir.join("gears.usda");
     let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
-    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap();
-    assert!(warnings.iter().any(|w| w.starts_with("motion link 3 between `H2` and `H3`: its gears turn the same way")), "{warnings:?}");
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    assert!(!warnings.iter().any(|w| w.starts_with("motion link")), "{warnings:?}");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(text.matches("def PhysxPhysicsGearJoint").count(), 1, "{text}");
+    assert_eq!(text.matches("def PhysxPhysicsGearJoint").count(), 2, "{text}");
     assert_eq!(text.matches("def PhysxPhysicsRackAndPinionJoint").count(), 1, "{text}");
     // Each coupled joint: the revolute or prismatic joint whose prim the relationship names,
     // found by the part its B side moves.
@@ -641,10 +643,14 @@ fn physics_writes_gears_and_racks_as_couplings() {
     // Each coupling is named after the joints it couples.
     assert!(text.contains("def PhysxPhysicsGearJoint \"H1_H2\""), "{text}");
     assert!(text.contains("def PhysxPhysicsRackAndPinionJoint \"H1_Rail\""), "{text}");
-    let gear = text.find("def PhysxPhysicsGearJoint").unwrap();
+    let gear = text.find("def PhysxPhysicsGearJoint \"H1_H2\"").unwrap();
     assert!((value_after(&text, gear, "float physics:gearRatio = ")[0] - 0.5).abs() < 1e-6, "{text}");
     assert!(moves(&target(gear, "rel physics:hinge0 = ")).ends_with("/G1_1"), "{text}");
     assert!(moves(&target(gear, "rel physics:hinge1 = ")).ends_with("/G2_1"), "{text}");
+    let internal = text.find("def PhysxPhysicsGearJoint \"H2_H3\"").unwrap_or_else(|| panic!("no internal gear:\n{text}"));
+    assert!((value_after(&text, internal, "float physics:gearRatio = ")[0] + 4.0 / 3.0).abs() < 1e-6, "{text}");
+    assert!(moves(&target(internal, "rel physics:hinge0 = ")).ends_with("/G2_1"), "{text}");
+    assert!(moves(&target(internal, "rel physics:hinge1 = ")).ends_with("/G3_1"), "{text}");
     let rack = text.find("def PhysxPhysicsRackAndPinionJoint").unwrap();
     let ratio = 0.1 * 1000.0 * 180.0 / std::f64::consts::PI;
     assert!((value_after(&text, rack, "float physics:ratio = ")[0] - ratio).abs() < 1e-3, "{text}");
@@ -842,7 +848,7 @@ fn render_setup_optics_are_written_as_transmission() {
     assert_eq!(value_after(&text, pbr, "float inputs:transmission_weight = "), [1.0]);
     let colour = value_after(&text, pbr, "color3f inputs:transmission_color = ");
     assert_eq!(colour.len(), 3, "{colour:?}");
-    for (got, want) in colour.iter().zip([(-0.1f64).exp(), 1.0, (-2.0f64).exp()]) {
+    for (got, want) in colour.iter().zip([(-0.1f64).det_exp(), 1.0, (-2.0f64).det_exp()]) {
         assert!((got - want).abs() < 1e-6, "{colour:?}");
     }
     assert!((value_after(&text, pbr, "float inputs:transmission_depth = ")[0] - 0.001).abs() < 1e-9, "{text}");
@@ -892,6 +898,180 @@ fn a_distribution_export_is_meshes_with_pictures() {
     assert!(refused.unwrap_err().to_string().contains("`purpose` is for OpenUSD"));
     let refused = s.execute("file.export", &json!({"path": dir.join("y.usda").to_string_lossy(), "purpose": "print"}));
     assert!(refused.unwrap_err().to_string().contains("`purpose` must be interchange or distribution"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every local file header of the ZIP archive `bytes` in order, read from the bytes themselves: its
+/// name, its compression method and where its data starts. The sizes stand in the headers, as a
+/// `.usdz` package's do.
+fn zip_headers(bytes: &[u8]) -> Vec<(String, u16, usize)> {
+    let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+    let mut headers = Vec::new();
+    let mut at = 0;
+    while bytes[at..].starts_with(b"PK\x03\x04") {
+        let size = u32::from_le_bytes(bytes[at + 18..at + 22].try_into().unwrap()) as usize;
+        let (name, extra) = (usize::from(u16_at(at + 26)), usize::from(u16_at(at + 28)));
+        let data = at + 30 + name + extra;
+        headers.push((String::from_utf8(bytes[at + 30..at + 30 + name].to_vec()).unwrap(), u16_at(at + 8), data));
+        at = data + size;
+    }
+    headers
+}
+
+/// The corners of the box around mesh `name` of the text layer `text` as the stage has them, in
+/// its units: its points turned by the one transform written above it (USD's matrices act on row
+/// vectors).
+fn stage_box(text: &str, name: &str) -> [[f64; 3]; 2] {
+    let numbers = |s: &str| -> Vec<f64> { s.split(['(', ')', ',', '[', ']']).filter_map(|v| v.trim().parse().ok()).collect() };
+    assert_eq!(text.matches("xformOp:transform = ").count(), 1, "one transform:\n{text}");
+    let turn = value_after(text, 0, "matrix4d xformOp:transform = ");
+    assert_eq!(turn.len(), 16, "{turn:?}");
+    let mesh = &text[text.find(&format!("def Mesh \"{name}\"")).unwrap_or_else(|| panic!("no {name} mesh:\n{text}"))..];
+    let points = mesh.split("point3f[] points = [").nth(1).unwrap().split(']').next().unwrap();
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in numbers(points).chunks(3) {
+        for k in 0..3 {
+            let v = p[0] * turn[k] + p[1] * turn[4 + k] + p[2] * turn[8 + k] + turn[12 + k];
+            lo[k] = lo[k].min(v);
+            hi[k] = hi[k].max(v);
+        }
+    }
+    [lo, hi]
+}
+
+/// `purpose: distribution` writes the `.usdz` a phone's viewer opens at true size (#33370): a ZIP
+/// archive of uncompressed members, each one's data at a multiple of 64 bytes and the root layer
+/// first; a stage in metres with Y up and a default prim; each body one mesh with normals and its
+/// look's material. A 100 mm cube is 0.1 on each side. The 100 × 60 × 30 mm plate beside it, at
+/// x = 200, y = 0 and z = 10 mm, tells the axes apart: the design's Z (10 to 40 mm) is the stage's
+/// Y, and its Y (0 to 60 mm) the stage's -Z.
+#[test]
+fn a_distribution_package_is_true_size_with_y_up() {
+    let dir = temp_dir("viewer");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 100, "body_name": "Cube"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30, "corner": [200, 0, 10], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Plate"], "color": "#ff0000"}));
+    let path = dir.join("part.usdz");
+    let out = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "purpose": "distribution"}));
+    assert!(out.get("warnings").is_none_or(|w| w.as_array().is_some_and(Vec::is_empty)), "{out}");
+
+    let bytes = std::fs::read(&path).unwrap();
+    let headers = zip_headers(&bytes);
+    assert_eq!(headers.len(), usdz_members(&bytes).len(), "every member has a header: {headers:?}");
+    assert!(headers[0].0.ends_with(".usda"), "the root layer is first: {headers:?}");
+    for (name, method, data) in &headers {
+        assert_eq!((*method, data % 64), (0, 0), "{name} is stored, its data at a multiple of 64 bytes: {headers:?}");
+    }
+
+    let text = String::from_utf8(usdz_members(&bytes)[&headers[0].0].clone()).unwrap();
+    let head = text.split("def ").next().unwrap();
+    assert!(head.contains("metersPerUnit = 1\n") && head.contains("upAxis = \"Y\"") && head.contains("defaultPrim = \""), "{text}");
+    assert_eq!((text.matches("def Mesh").count(), text.matches("normal3f[] normals").count()), (2, 2), "{text}");
+    assert!(!text.contains("BrepArray"), "{text}");
+    assert_eq!(text.matches("rel material:binding = ").count(), 2, "the red plate's and the cube's default:\n{text}");
+    for (name, want) in [("Cube", [[0.0, 0.0, -0.1], [0.1, 0.1, 0.0]]), ("Plate", [[0.2, 0.01, -0.06], [0.3, 0.04, 0.0]])] {
+        let got = stage_box(&text, name);
+        for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+            assert!((g - w).abs() < 1e-7, "{name}: {got:?} is not {want:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The inputs of the preview surface bound to the mesh of body `name` of the text layer `text`: its
+/// diffuse colour, metallic and roughness (`None` when the file does not state one). `None` when the
+/// mesh has no material bound. The mesh is named after the body, or is in a prim that is, beside
+/// the body's exact shape.
+fn bound_surface(text: &str, name: &str) -> Option<[Option<Vec<f64>>; 3]> {
+    let own = text.find(&format!("def Mesh \"{name}\""));
+    let beside = || text.find(&format!("def Xform \"{name}\"")).and_then(|at| Some(at + text[at..].find("def Mesh ")?));
+    let at = own.or_else(beside).unwrap_or_else(|| panic!("no {name} mesh:\n{text}"));
+    let mesh = &text[at..];
+    let mesh = &mesh[..mesh[1..].find("def ").map_or(mesh.len(), |end| end + 1)];
+    let path = mesh.split("rel material:binding = <").nth(1)?.split('>').next().unwrap();
+    let material = format!("def Material \"{}\"", path.rsplit('/').next().unwrap());
+    let body = text.split(&material).nth(1).unwrap_or_else(|| panic!("no {material}:\n{text}"));
+    let body = body.split("def Material").next().unwrap();
+    assert!(body.contains("info:id = \"UsdPreviewSurface\""), "{body}");
+    Some(
+        ["color3f inputs:diffuseColor = ", "float inputs:metallic = ", "float inputs:roughness = "]
+            .map(|line| body.contains(line).then(|| value_after(body, 0, line))),
+    )
+}
+
+/// A distribution export gives a body with no colour a material of the app's default body colour
+/// (sRGB 176, 186, 198), not a metal and half rough, so a phone's viewer does not show it in a look
+/// of its own (#33370). A body with a colour keeps it, and an interchange export adds no material.
+/// The file's values are linear: ((c / 255 + 0.055) / 1.055)^2.4 is 0.43415, 0.49102 and 0.56471.
+#[test]
+fn a_distribution_export_gives_an_uncoloured_body_the_default_grey() {
+    let dir = temp_dir("viewer-grey");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plain"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new", "body_name": "Red"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Red"], "color": "#ff0000"}));
+    let mut export = |name: &str, purpose: Value| {
+        let path = dir.join(name);
+        let mut p = purpose;
+        p["path"] = json!(path.to_string_lossy());
+        run(&mut s, "file.export", p);
+        std::fs::read_to_string(&path).unwrap()
+    };
+    let viewer = export("viewer.usda", json!({"purpose": "distribution"}));
+    let [colour, metallic, roughness] = bound_surface(&viewer, "Plain").unwrap_or_else(|| panic!("no material on the plain box:\n{viewer}"));
+    let colour = colour.unwrap();
+    assert_eq!(colour.len(), 3, "{colour:?}");
+    for (got, want) in colour.iter().zip([0.434_15, 0.491_02, 0.564_71]) {
+        assert!((got - want).abs() < 1e-4, "{colour:?}");
+    }
+    assert_eq!((metallic, roughness), (Some(vec![0.0]), Some(vec![0.5])), "{viewer}");
+    let red = bound_surface(&viewer, "Red").unwrap_or_else(|| panic!("no material on the red box:\n{viewer}"));
+    assert_eq!(red[0], Some(vec![1.0, 0.0, 0.0]), "{viewer}");
+
+    for (name, purpose) in [("plain.usda", json!({})), ("interchange.usda", json!({"purpose": "interchange"}))] {
+        let cad = export(name, purpose);
+        assert_eq!(bound_surface(&cad, "Plain"), None, "{name}:\n{cad}");
+        assert_eq!(bound_surface(&cad, "Red").unwrap()[0], Some(vec![1.0, 0.0, 0.0]), "{name}:\n{cad}");
+        assert_eq!(cad.matches("def Material").count(), 1, "{name}: the red one only:\n{cad}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A distribution export of an assembly, or of chosen bodies, has Y up in each encoding and reads
+/// back, turned to stand Z up, where the design places its bodies. An interchange export keeps Z
+/// up, and so does one with physics, whose world is the design's.
+#[test]
+fn a_distribution_export_reads_back_in_place_and_physics_keeps_z_up() {
+    let dir = temp_dir("viewer-back");
+    let mut s = bracket();
+    let up = |text: &str| text.split("upAxis = \"").nth(1).and_then(|t| t.chars().next());
+    for file in ["y.usda", "y.usdc", "y.usdz"] {
+        let path = dir.join(file).to_string_lossy().to_string();
+        run(&mut s, "file.export", json!({"path": path, "purpose": "distribution"}));
+        let mut back = Session::default();
+        let r = run(&mut back, "file.insert_mesh", json!({"path": path}));
+        assert!(r["stand_up"].as_u64().is_some(), "{file}: the stage says Y is up: {r}");
+        assert_eq!(shown_boxes(&back), bracket_boxes(), "{file}");
+    }
+    let path = dir.join("chosen.usda").to_string_lossy().to_string();
+    run(&mut s, "file.export", json!({"path": path, "purpose": "distribution", "bodies": ["Loose"]}));
+    assert_eq!(up(&std::fs::read_to_string(&path).unwrap()), Some('Y'));
+    let mut back = Session::default();
+    run(&mut back, "file.insert_mesh", json!({"path": path}));
+    assert_eq!(shown_boxes(&back), vec![mm([-30.0, 0.0, 0.0, -20.0, 10.0, 10.0])]);
+
+    let first = s.doc.occurrences.iter().find(|o| o.name.starts_with("Bracket")).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": first, "grounded": true}));
+    for (name, options) in [("z.usda", json!({})), ("physics.usda", json!({"purpose": "distribution", "physics": true}))] {
+        let path = dir.join(name);
+        let mut p = options;
+        p["path"] = json!(path.to_string_lossy());
+        run(&mut s, "file.export", p);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(up(&text), Some('Z'), "{name}:\n{text}");
+        assert_eq!(text.contains("def PhysicsFixedJoint"), name == "physics.usda", "{name}:\n{text}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

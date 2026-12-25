@@ -69,23 +69,11 @@ pub struct LibraryProfile {
     /// The length the stock comes in, a length expression.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stock_length: Option<Expr>,
-    /// The library entry this design's copy was taken from, and its revision then. None: made in
-    /// this design.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<EntrySource>,
+    /// Where this design's copy came from: the library entry, its revision then and the values
+    /// copied. None: made in this design.
+    #[serde(default, deserialize_with = "crate::library_origin::read", skip_serializing_if = "crate::library_origin::unsaved")]
+    pub origin: Option<crate::library_origin::LibraryOrigin>,
 }
-
-/// The library entry a design's profile is a copy of: `<library id>/<entry id>` and the content
-/// revision it had when copied. A design builds from its copy only; the library changing or
-/// going missing never changes it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EntrySource {
-    pub entry: String,
-    pub revision: String,
-}
-
-/// Longest library entry id or revision a design's copy names, in bytes.
-pub const MAX_SOURCE_TEXT: usize = 160;
 
 /// Where a library profile's section comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -201,20 +189,15 @@ impl LibraryProfile {
         if let LibrarySection::Drawn { regions } = &self.section {
             check_drawn(regions)?;
         }
-        if let Some(src) = &self.source
-            && [&src.entry, &src.revision].iter().any(|t| t.is_empty() || t.len() > MAX_SOURCE_TEXT || t.chars().any(char::is_control))
-        {
-            return Err(invalid(format!("a profile's library source is 1…{MAX_SOURCE_TEXT} bytes of entry id and revision")));
-        }
         Ok(())
     }
 
-    /// Checks a profile as a library holds it, beyond [`Self::check`]: no design id or source of its
+    /// Checks a profile as a library holds it, beyond [`Self::check`]: no design id or receipt of its
     /// own, and every length a plain number, since a library has no parameters to refer to.
     pub fn check_library_entry(&self) -> Result<()> {
         self.check()?;
-        if !self.id.is_empty() || self.source.is_some() {
-            return Err(invalid("a library's profile has no design id or source; its entry id names it"));
+        if !self.id.is_empty() || self.origin.is_some() {
+            return Err(invalid("a library's profile has no design id or library receipt; its entry id names it"));
         }
         if let Some(name) = self.references().first() {
             return Err(invalid(format!("a library's profile can't use the design parameter `{name}`: give its sizes as numbers")));
@@ -222,9 +205,39 @@ impl LibraryProfile {
         Ok(())
     }
 
-    /// This profile as a library holds it: the design's id and source dropped.
+    /// This profile with each expression replaced by what `map` makes of it (given its kind).
+    pub fn map_exprs(&self, mut map: impl FnMut(&Expr, crate::expr::Kind) -> Result<Expr>) -> Result<Self> {
+        let mut out = self.clone();
+        if let LibrarySection::BuiltIn { profile } = &mut out.section {
+            for (name, e) in &mut profile.dims {
+                *e = map(e, frame::dimension_kind(name))?;
+            }
+        }
+        if let Some(e) = &mut out.stock_length {
+            *e = map(e, crate::expr::Kind::Length)?;
+        }
+        Ok(out)
+    }
+
+    /// This profile as a library can hold it ([`Self::for_library`]), where there are no design
+    /// parameters and no design units: a size that reads a parameter becomes the number it is now
+    /// (`eval`, in millimetres or radians), and one that is only a number gets its unit written in.
+    pub fn with_numbers(&self, mut eval: impl FnMut(&Expr, crate::expr::Kind) -> Result<f64>) -> Result<Self> {
+        self.for_library().map_exprs(|e, kind| {
+            if !crate::expr::is_bare_number(e) && crate::expr::references(e).is_empty() {
+                return Ok(e.clone());
+            }
+            let v = eval(e, kind)?;
+            if !v.is_finite() {
+                return Err(invalid(format!("`{e}` is not a finite size")));
+            }
+            Ok(Expr::new(if kind == crate::expr::Kind::Angle { format!("{} deg", v.to_degrees()) } else { format!("{v} mm") }))
+        })
+    }
+
+    /// This profile as a library holds it: the design's id and receipt dropped.
     pub fn for_library(&self) -> Self {
-        Self { id: String::new(), source: None, ..self.clone() }
+        Self { id: String::new(), origin: None, ..self.clone() }
     }
 }
 

@@ -35,7 +35,6 @@ pub(crate) fn sync(session: &mut solidcraft_engine::Session, prefs: &crate::pref
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// Whether an entry is the kind this panel lists: a physical material, or else an appearance.
 fn panel_kind(entry: &solidcraft_engine::io::catalog::Entry, materials: bool) -> bool {
     match &entry.definition {
@@ -45,6 +44,7 @@ fn panel_kind(entry: &solidcraft_engine::io::catalog::Entry, materials: bool) ->
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn visible_entry(entry: &solidcraft_engine::io::catalog::Entry, materials: bool, query: &str) -> bool {
     panel_kind(entry, materials) && (entry.definition.name().to_lowercase().contains(query) || entry.id.to_lowercase().contains(query))
 }

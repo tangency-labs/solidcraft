@@ -2,7 +2,7 @@
 # Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
 include = ["**"]
 name = "solidcraft-feature-weld"
-description = "SolidCraft welds: weld symbol marks and their drawing"
+description = "SolidCraft welds: the saved weld settings and their record-to-bodies entry point, the bead builders of every weld type, weld joints and tolerances, and weld symbol marks and their drawing"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,11 +11,28 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# det: the transcendental functions, the same bits on every platform (#13866).
+# weld_joints: runs of joint edges
+cad-geom = { workspace = true }
+solidcraft-kernel = { workspace = true }
 thiserror = { workspace = true }
 solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
 serde = { workspace = true }
 solidcraft-geom = { workspace = true }
-
-[dev-dependencies]
+solidcraft-profile = { workspace = true }
+# weld_stake: a stake path's crossings, as sheet metal routes them
+solidcraft-feature-sheet-metal = { workspace = true }
+# weld: the execution class reads a saved string or number
 serde_json = { workspace = true }
+# the curved-face bead builder (fillets on planes and cylinders), and the clock its timings read
+solidcraft-weld-curved = { workspace = true }
+web-time = { workspace = true }
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore", "solidcraft-weld-curved/solidcore"]
+# the hand-run timing probe in weld_build_tests.rs (`weld_timing_probe`), as crates/doc's
+weld-timing = ["solidcraft-profile/enabled", "solidcraft-kernel/solidcore-profile"]

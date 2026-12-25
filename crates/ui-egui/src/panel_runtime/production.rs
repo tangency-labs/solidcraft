@@ -21,7 +21,7 @@ const WORKSPACES: [(&str, &str, &str); 5] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Product {
+pub(super) enum Product {
     Browser,
     History,
     Assistant,
@@ -178,7 +178,12 @@ impl Product {
     fn from_instance(instance: &InstanceId) -> PanelResult<Self> {
         Self::ALL.iter().copied().find(|product| product.id() == instance.0).ok_or_else(|| error(Rule::MissingTarget, "unknown application panel"))
     }
+    /// Offered in the current context and not hidden for the window's size.
     fn available(self, app: &crate::SolveApp) -> bool {
+        self.offered(app) && !app.shell.small_window.hides(self.id())
+    }
+    /// Offered in the current context, whatever the window's size.
+    fn offered(self, app: &crate::SolveApp) -> bool {
         if !crate::plugin_workspaces::builtin_available(app, self.id()) {
             return false;
         }
@@ -189,7 +194,13 @@ impl Product {
             Self::Timeline2d => false,
             Self::Assistant => crate::agent_chat::shown(app) && !app.preferences.agent_chat_popped,
             Self::RenderBrowser | Self::RenderLibrary | Self::RenderInspector | Self::RenderShots => render && !crate::render_ui::focused(app),
-            Self::SketchOptions => !render && (crate::sketch_palette::editing(app) || crate::sketch_palette::image_tool(app)),
+            Self::SketchOptions => {
+                !render
+                    && (crate::sketch_palette::editing(app)
+                        || crate::sketch_palette::image_tool(app)
+                        || crate::forms_prototype::card_shown(app)
+                        || crate::assemble_snap::bar_shown(app))
+            }
             Self::Bom => crate::bom_panel::available(app),
             Self::DrawingSheets => {
                 crate::drawing_workspace::active(app)
@@ -242,9 +253,11 @@ impl Product {
                 entries
             }
             Self::Assistant => vec![
+                ("follow-opened-tabs", "ui.agent_follow_opened_tabs_tip", "eye"),
                 ("new-chat", "ui.agent_chat_new", "new"),
                 #[cfg(not(target_arch = "wasm32"))]
                 ("export-chat", "ui.agent_chat_export", "export"),
+                (DELETE_NOTES, "cmd.design_notes.clear", "delete"),
             ],
             Self::RenderBrowser => vec![
                 ("by-object", "render.tree_by_object", "list"),
@@ -269,7 +282,7 @@ impl Product {
         };
         entries.into_iter().map(|(id, key, icon)| HeaderActionSpec { id: ControlId(id.into()), label_key: key.into(), icon: icon.into() }).collect()
     }
-    fn presentation(self, app: &crate::SolveApp) -> PanelPresentation {
+    pub(super) fn presentation(self, app: &crate::SolveApp) -> PanelPresentation {
         if self == Self::SketchOptions {
             return crate::sketch_palette::shared_presentation(app).unwrap_or_else(|| self.empty_presentation());
         }
@@ -300,9 +313,19 @@ impl Product {
                         pressed: (*control == crate::ui_kit::HistoryTransport::Play).then_some(app.timeline_playback.is_some()),
                     }
                 })
+                // No header button: a row of the History list's ⋯ menu (T-7454).
+                .chain((self == Self::History && crate::timeline::history_is_list(app)).then(|| RuntimeAction {
+                    id: ControlId(SKETCH_CONTENTS.into()),
+                    label: tr!("prefs.history_sketch_contents").into(),
+                    enabled: true,
+                    disabled_reason: None,
+                    pressed: Some(app.preferences.history_sketch_contents),
+                }))
+                // The view buttons and the 2D options work in the bottom row only: History at a side, floating or in its own window offers none.
                 .chain(
                     self.header_actions()
                         .into_iter()
+                        .filter(|_| !crate::timeline::history_is_list(app))
                         .filter(|spec| [TIMELINE_SETTINGS, TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&spec.id.0.as_str()))
                         .map(|spec| RuntimeAction {
                             id: spec.id,
@@ -316,17 +339,29 @@ impl Product {
             Self::Assistant => self
                 .header_actions()
                 .into_iter()
+                // Only a design that keeps notes has any to delete.
+                .filter(|action| action.id.0 != DELETE_NOTES || !app.session.doc.design_notes.entries.is_empty())
                 .map(|action| {
+                    let follow_action = action.id.0 == "follow-opened-tabs";
+                    let label_key = if follow_action && !app.preferences.agent_follow_opened_tabs {
+                        "ui.agent_follow_opened_tabs_off_tip"
+                    } else {
+                        action.label_key.as_str()
+                    };
                     #[cfg(not(target_arch = "wasm32"))]
                     let enabled = action.id.0 != "export-chat" || app.agent_chat.can_export_conversation();
                     #[cfg(target_arch = "wasm32")]
                     let enabled = true;
                     RuntimeAction {
+                        label: if action.id.0 == DELETE_NOTES {
+                            crate::agent_chat::delete_notes_label(app.session.doc.design_notes.entries.len())
+                        } else {
+                            solidcraft_ui_text::tr_by_id(label_key).into()
+                        },
                         id: action.id,
-                        label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
                         enabled,
                         disabled_reason: (!enabled).then(|| tr!("ui.agent_chat_export_empty").into()),
-                        pressed: None,
+                        pressed: follow_action.then_some(app.preferences.agent_follow_opened_tabs),
                     }
                 })
                 .collect(),
@@ -402,7 +437,15 @@ impl Product {
                 // The view options have no header button, so they are rows of the panel's ⋯ menu,
                 // under a View heading.
                 presentation.menu_heading = Some(tr!("ui.tab_view").into());
+                let folds = crate::browser::MENU_FOLDS.map(|(id, label, _)| RuntimeAction {
+                    id: ControlId(id.into()),
+                    label: solidcraft_ui_text::tr_by_id(label).into(),
+                    enabled: true,
+                    disabled_reason: None,
+                    pressed: None,
+                });
                 std::iter::once(search)
+                    .chain(folds)
                     .chain(crate::browser::menu_toggles(app).into_iter().map(|(id, label, on)| RuntimeAction {
                         id: ControlId(id.into()),
                         label: solidcraft_ui_text::tr_by_id(label).into(),
@@ -528,7 +571,7 @@ impl ProductionState {
             panels: Product::all_map(|product| PanelSnapshot {
                 product,
                 available: product.available(app),
-                fills: product == Product::Browser && crate::browser::holds_compact_history(app),
+                fills: panel_fills(app, product),
                 presentation: product.presentation(app),
                 extent: None,
             }),
@@ -678,10 +721,17 @@ pub(crate) fn refresh_production(app: &crate::SolveApp) -> PanelResult<()> {
     }
     for panel in &mut snapshot.panels {
         panel.available = panel.product.available(app);
-        panel.fills = panel.product == Product::Browser && crate::browser::holds_compact_history(app);
+        panel.fills = panel_fills(app, panel.product);
         panel.presentation = panel.product.presentation(app);
     }
     Ok(())
+}
+
+pub(super) fn document_stale(app: &crate::SolveApp) -> bool {
+    app.panel_runtime
+        .as_ref()
+        .and_then(|integration| integration.production.as_ref())
+        .is_some_and(|state| state.0.try_borrow().is_ok_and(|snapshot| snapshot.document.0 != app.session.document_id))
 }
 
 pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult<()> {
@@ -707,14 +757,21 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
         }
         match action.product {
             Product::History | Product::Timeline2d => {
-                if [TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&action.action.0.as_str()) {
+                if action.action.0 == SKETCH_CONTENTS {
+                    let on = !app.preferences.history_sketch_contents;
+                    crate::prefs::set(app, &json!({ "history_sketch_contents": on })).map_err(|reason| error(Rule::Availability, reason))?;
+                } else if [TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&action.action.0.as_str()) {
                     set_timeline_tall(app, action.action.0 == TIMELINE_EXPAND)?;
                 } else if let Some(control) = crate::ui_kit::HistoryTransport::WITH_PLAY.into_iter().find(|control| control.id() == action.action.0) {
                     crate::timeline::run_transport(app, control);
                 }
             }
             Product::Assistant => match action.action.0.as_str() {
+                "follow-opened-tabs" => {
+                    app.preferences.agent_follow_opened_tabs = !app.preferences.agent_follow_opened_tabs;
+                }
                 "new-chat" => crate::agent_chat::request_new_chat(app),
+                DELETE_NOTES => crate::agent_chat::delete_saved_notes(app),
                 #[cfg(not(target_arch = "wasm32"))]
                 "export-chat" => crate::agent_chat::request_export(&mut app.agent_chat),
                 _ => {}
@@ -1160,6 +1217,11 @@ fn open_bom(integration: &AppPanelRuntime, layout: &Layout, instance: InstanceId
     Ok(Mutation::Open { kind, instance, destination: Some(destination) })
 }
 
+/// The owner key the panel opens once for while Assemble mode runs (no sketch has this id).
+const ASSEMBLE_OWNER: u64 = u64::MAX;
+/// The owner key the panel opens once for while a Form is edited (no sketch has this id).
+const FORM_OWNER: u64 = u64::MAX - 1;
+
 fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     if !crate::plugin_workspaces::builtin_available(app, Product::SketchOptions.id()) {
         return Ok(());
@@ -1167,7 +1229,14 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     let Some(integration) = app.panel_runtime.as_ref() else { return Ok(()) };
     let Some(state) = integration.production.clone() else { return Ok(()) };
     let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "application panel visibility is borrowed"))?;
-    let Some(sketch) = app.session.active_sketch else {
+    // Assemble mode shows its snap bar in the same panel, opened once per mode as for a sketch.
+    // Form mode's rows too.
+    let Some(sketch) = app
+        .session
+        .active_sketch
+        .or_else(|| crate::forms_prototype::card_shown(app).then_some(FORM_OWNER))
+        .or_else(|| crate::assemble_snap::bar_shown(app).then_some(ASSEMBLE_OWNER))
+    else {
         snapshot.sketch_owner = None;
         snapshot.sketch_placement_attempt = None;
         return Ok(());
@@ -1257,16 +1326,79 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     }
 }
 
+/// A panel the window's size can hide: its instance id, icon and title, and whether it waits for
+/// the person's answer (then it shows as its button would show it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SizedPanel {
+    pub id: &'static str,
+    pub icon: &'static str,
+    pub title_key: &'static str,
+    pub waits: bool,
+}
+
+/// The open panels the window's size bears on: each docked side column's panels with the
+/// column's width, the left side's columns before the right side's, and the History with its
+/// band's height while it is docked along the bottom.
+pub(crate) struct SizedPanels {
+    pub columns: Vec<(Vec<SizedPanel>, f32)>,
+    pub history: Option<(SizedPanel, f32)>,
+}
+
+/// The panels the window's size bears on; none before the application's panels are in the
+/// shared host.
+pub(crate) fn sized_panels(app: &crate::SolveApp) -> Option<SizedPanels> {
+    let integration = app.panel_runtime.as_ref()?;
+    integration.production.as_ref()?;
+    let layout = integration.runtime().layout().layout();
+    let registry = integration.runtime().layout().registry();
+    // The History's tab icon is the Browser's; its button shows the History bar's Play instead.
+    let icon = |product: Product| if product == Product::History { "play" } else { product.icon() };
+    let waits = |product: Product| product == Product::Assistant && app.agent_chat.awaits_answer();
+    let sized = |product: Product| SizedPanel { id: product.id(), icon: icon(product), title_key: product.title_key(), waits: waits(product) };
+    let open = |id: &InstanceId| {
+        let product = Product::from_instance(id).ok()?;
+        let instance = layout.instance(id).ok()?;
+        (instance.requested_open && product.offered(app)).then_some(product)
+    };
+    let mut sides: Vec<&Column> = layout.columns.iter().filter(|column| column.zone.side()).collect();
+    sides.sort_by_key(|column| column.zone);
+    let columns = sides
+        .into_iter()
+        .filter_map(|column| {
+            let panels: Vec<SizedPanel> = layout
+                .sections
+                .iter()
+                .filter(|section| section.column.as_ref() == Some(&column.id) && section.location.zone() == column.zone)
+                .flat_map(|section| section.tabs.iter())
+                .filter_map(open)
+                .map(sized)
+                .collect();
+            (!panels.is_empty()).then_some((panels, column.width))
+        })
+        .collect();
+    let history_height = registry.get(&PanelKind::new(Product::History.kind()).ok()?).ok()?.fixed_bottom_height.unwrap_or_else(strip_height);
+    let history_id = InstanceId::new(Product::History.id()).ok()?;
+    let history = open(&history_id)
+        .filter(|_| layout.containing(&history_id).is_ok_and(|section| section.location.zone() == Zone::Bottom))
+        .map(|product| (sized(product), history_height));
+    Some(SizedPanels { columns, history })
+}
+
 /// The History header's view icon that raises the bottom row to the 2D Timeline's standard height (the 2D icon).
 pub(crate) const TIMELINE_EXPAND: &str = "timeline-expand";
 /// The view icon that lowers the row back to the one-row strip (the 1D icon).
 pub(crate) const TIMELINE_COLLAPSE: &str = "timeline-collapse";
 /// The 2D Timeline's header button that opens its options.
 pub(crate) const TIMELINE_SETTINGS: &str = "settings";
+/// The side History's ⋯ menu row that lists sketches' projections under them (T-7454).
+pub(crate) const SKETCH_CONTENTS: &str = "sketch-contents";
+/// The Assistant's ⋯ menu row that deletes the notes the design keeps (#33142).
+pub(crate) const DELETE_NOTES: &str = "delete-notes";
 
-/// The bottom History as a one-row strip: a 28-point chip and six-point inset on each side, plus the
-/// shared content slot's own symmetric two-point inset.
-fn strip_height() -> f32 {
+/// The height of a one-row strip docked along the bottom (the History, the Render shots): the
+/// strip's 28-point chip with a six-point inset on each side, and the shared content slot's own
+/// two-point inset, or a form header's height if that is more.
+pub(crate) fn strip_height() -> f32 {
     let tokens = solidcraft_theme::Tokens::get();
     tokens.form_header_height.max(tokens.space_24 + tokens.space_4 + 2.0 * tokens.space_6 + 2.0 * tokens.space_2)
 }
@@ -1299,6 +1431,20 @@ pub(super) fn history_row(integration: &AppPanelRuntime) -> (bool, bool) {
         let bottom = section.location.zone() == Zone::Bottom;
         (bottom, bottom && !section.collapsed && tall_height(section.size.height))
     })
+}
+
+/// Whether the History is open as a column at a side (at the left, or under the Browser), where
+/// it can list sketches under their features. The bottom row never does.
+pub(crate) fn history_at_side(app: &crate::SolveApp) -> bool {
+    crate::timeline::panel_open(app)
+        && app.panel_runtime.as_ref().is_some_and(|integration| {
+            integration
+                .runtime()
+                .layout()
+                .layout()
+                .containing(&InstanceId(Product::History.id().into()))
+                .is_ok_and(|section| section.location.zone() != Zone::Bottom)
+        })
 }
 
 /// Whether the History is a bottom row tall enough to be the 2D Timeline.
@@ -1423,6 +1569,11 @@ fn registry() -> PanelResult<PanelRegistry> {
             registry.set_bottom_heights(
                 &PanelKind::new(product.kind())?,
                 vec![(bottom_height, bottom_height), (MIN_DOCK_HEIGHT + chrome_2d, MAX_LOGICAL)],
+            )?;
+            // A drag across that deadzone runs the view icon's switch, and its preview says so.
+            registry.set_bottom_height_actions(
+                &PanelKind::new(product.kind())?,
+                vec![ControlId(TIMELINE_COLLAPSE.into()), ControlId(TIMELINE_EXPAND.into())],
             )?;
         }
     }
@@ -1644,6 +1795,26 @@ impl PanelController for ProductionController {
         snapshot.actions.push_back(QueuedAction { document, product: self.product, action: action.clone() });
         Ok(())
     }
+}
+
+/// Whether a product's panel fills its side column: the Browser while it holds compact history, and,
+/// while docked at the left or right, the Parts library and a mode's card that asks to
+/// (`ContextualEnvironment::card_fills_column`). Floating or in a window, these two keep sizing to
+/// their content.
+fn panel_fills(app: &crate::SolveApp, product: Product) -> bool {
+    match product {
+        Product::Browser => crate::browser::holds_compact_history(app),
+        Product::PartsLibrary => docked_at_side(app, product),
+        Product::SketchOptions => crate::environment::card_env(app).is_some_and(|env| env.card_fills_column()) && docked_at_side(app, product),
+        _ => false,
+    }
+}
+
+/// Read from the runtime's committed layout, not the host frame being built, so a frame never depends on
+/// itself. A move into a side column fills it from the next frame: one frame of content height.
+fn docked_at_side(app: &crate::SolveApp, product: Product) -> bool {
+    let Ok(instance) = solidcraft_engine::panels::InstanceId::new(product.id()) else { return false };
+    app.panel_runtime().is_some_and(|runtime| runtime.layout().layout().containing(&instance).is_ok_and(|section| section.location.zone().side()))
 }
 
 #[derive(Debug)]

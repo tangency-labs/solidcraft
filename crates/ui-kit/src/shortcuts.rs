@@ -185,16 +185,30 @@ impl SearchBox {
 
 /// A stored chord as this platform names it: on macOS Ctrl is the primary modifier, shown as
 /// Cmd, and Alt is Option; elsewhere the chord is unchanged. A recorded macOS Control+Command
-/// chord (`Ctrl+Cmd+…`) names both keys explicitly, so its Ctrl stays.
+/// chord (`Ctrl+Cmd+…`) names both keys explicitly, so its Ctrl stays. So does the Ctrl of a
+/// chord macOS takes with Command ([`TAKEN_WITH_COMMAND`]): only Control reaches the app.
 pub fn chord_label(key: &str) -> String {
     chord_label_for_platform(key, cfg!(target_os = "macos"))
 }
 
+/// Chords that with Command are macOS's own or the app menu's: the app switcher (Tab), Spotlight
+/// (Space), and Quit, Log Out, Hide, Hide Others and Minimize. A stored `Ctrl` chord also answers
+/// the Control key, which is then the one to name.
+const TAKEN_WITH_COMMAND: &[&str] =
+    &["Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+Space", "Ctrl+Alt+Space", "Ctrl+Q", "Ctrl+Shift+Q", "Ctrl+H", "Ctrl+Alt+H", "Ctrl+M"];
+
+/// Whether the key `key` reaches the app when `in_browser` says it runs in a browser. F11 toggles
+/// the browser's own fullscreen and the page leaves it to the browser (#26128), so the app must not
+/// offer it as a shortcut there; the desktop keeps it.
+pub fn key_reaches_the_app(key: &str, in_browser: bool) -> bool {
+    !in_browser || key != "F11"
+}
+
 pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
-    let both = key.starts_with("Ctrl+Cmd+");
+    let control = key.starts_with("Ctrl+Cmd+") || TAKEN_WITH_COMMAND.contains(&key);
     key.split('+')
         .map(|part| match (mac, part) {
-            (true, "Ctrl") if !both => "Cmd",
+            (true, "Ctrl") if !control => "Cmd",
             (true, "Alt") => "Option",
             _ => part,
         })
@@ -205,6 +219,19 @@ pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chord_macos_takes_with_command_is_named_with_control() {
+        for chord in ["Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+Space", "Ctrl+Q", "Ctrl+H", "Ctrl+M"] {
+            assert_eq!(chord_label_for_platform(chord, true), chord);
+            assert_eq!(chord_label_for_platform(chord, false), chord);
+        }
+        assert_eq!(chord_label_for_platform("Ctrl+Alt+H", true), "Ctrl+Option+H");
+        // With another modifier set, Command reaches the app.
+        for (chord, mac) in [("Ctrl+Shift+H", "Cmd+Shift+H"), ("Ctrl+Shift+M", "Cmd+Shift+M"), ("Ctrl+Alt+Q", "Cmd+Option+Q")] {
+            assert_eq!(chord_label_for_platform(chord, true), mac);
+        }
+    }
 
     #[test]
     fn search_field_pill_names_the_shortcut_as_the_platform_names_it() {

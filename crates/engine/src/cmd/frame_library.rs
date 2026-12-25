@@ -8,6 +8,8 @@ use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::frame::{self, MemberProfile, ProfileSpec};
 use solidcraft_doc::frame_library::{self as library, LibraryProfile, LibrarySection, MAX_LIBRARY_PROFILES, NamedPoint};
+use solidcraft_doc::library_origin::LibraryOrigin;
+use solidcraft_io::catalog::Definition;
 
 use super::CommandSpec;
 use crate::params::bad;
@@ -80,22 +82,23 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&POINTS_CONTRACT)
         .output(output_schema_for::<ProfilePointsResult>)
-        .params("profile: a built-in profile | library: a library profile's id or name, one of them. Returns points: [{name, at: [x, y] mm}]: every placement point, those every profile has (origin, center, centroid, the corners and edge middles of its bounding box), then those its kind generates (an angle's heel, heel_inside, toe_x…), then those a library profile names"),
+        .params("profile: a built-in profile | library: a library profile's id or name, or a library entry's id, one of them. Returns points: [{name, at: [x, y] mm}]: every placement point, those every profile has (origin, center, centroid, the corners and edge middles of its bounding box), then those its kind generates (an angle's heel, heel_inside, toe_x…), then those a library profile names"),
 ];
 
 fn reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// A length expression worked out in this design: a bare number in the design's units.
+/// A stored length expression worked out in this design.
 fn length(s: &Session, e: &str) -> std::result::Result<f64, String> {
     value(s, e, Kind::Length)
 }
 
-/// An expression's value in this design, a bare number in the design's unit for `kind`.
+/// A stored expression's value in this design. A bare number is in mm: one given to a command gets
+/// the design's unit written in before it is stored ([`in_design_units`]), and a library's has none.
 fn value(s: &Session, e: &str, kind: Kind) -> std::result::Result<f64, String> {
     let doc = &s.doc;
-    doc.eval(&doc.with_design_unit(&solidcraft_doc::Expr::new(e), kind), kind).map_err(|err| err.to_string())
+    doc.eval(e, kind).map_err(|err| err.to_string())
 }
 
 fn point_out(points: &[(String, solidcraft_kernel::api::Vec2)]) -> Vec<PointOut> {
@@ -153,6 +156,15 @@ fn find(s: &Session, cmd: &str, key: &str) -> Result<LibraryProfile> {
     })
 }
 
+/// `spec` as given to a command: a bare length in it is in the design's units, so it gets that unit.
+fn in_design_units(s: &Session, spec: &ProfileSpec) -> ProfileSpec {
+    let mut spec = spec.clone();
+    for (name, e) in &mut spec.dims {
+        *e = solidcraft_doc::Expr::new(s.doc.with_design_unit(e, frame::dimension_kind(name)));
+    }
+    spec
+}
+
 /// Optional text: `None` keeps the value, empty text clears it, other text is trimmed.
 fn text(v: &Option<String>) -> Option<Option<String>> {
     v.as_ref().map(|t| Some(t.trim().to_string()).filter(|t| !t.is_empty()))
@@ -183,7 +195,7 @@ fn apply(s: &Session, cmd: &str, e: &mut LibraryProfile, c: &Changes) -> Result<
             if c.profiles.is_some() {
                 return Err(bad(cmd, "`profiles` picks among a `profile_sketch`'s profiles; it isn't used with `profile`"));
             }
-            e.section = LibrarySection::BuiltIn { profile: spec.clone() };
+            e.section = LibrarySection::BuiltIn { profile: in_design_units(s, spec) };
         }
         (None, Some(key)) => {
             let f = s
@@ -235,6 +247,7 @@ fn apply(s: &Session, cmd: &str, e: &mut LibraryProfile, c: &Changes) -> Result<
         e.description = v;
     }
     if let Some(v) = text(c.stock_length) {
+        let v = v.map(|x| s.doc.with_design_unit(&x, Kind::Length));
         if let Some(x) = &v {
             let mm = length(s, x).map_err(|err| bad(cmd, format!("`stock_length`: {err}")))?;
             if !(mm > 0.0) {
@@ -301,7 +314,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         material: None,
         description: None,
         stock_length: None,
-        source: None,
+        origin: None,
     };
     let changes = Changes {
         category: &a.category,
@@ -396,13 +409,16 @@ fn points(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(spec), None) => {
             let pr = spec
                 .0
-                .resolve(|name, ex, kind| value(s, ex, kind).map_err(|err| solidcraft_doc::DocError::Invalid(format!("profile `{name}`: {err}"))))
+                .resolve(|name, ex, kind| {
+                    value(s, &s.doc.with_design_unit(ex, kind), kind)
+                        .map_err(|err| solidcraft_doc::DocError::Invalid(format!("profile `{name}`: {err}")))
+                })
                 .map_err(|err| bad(cmd, err.to_string()))?;
             let region = pr.region().map_err(|err| bad(cmd, err.to_string()))?;
             library::placement_points(std::slice::from_ref(&region), Some(&pr), &[])
         }
         (None, Some(key)) => {
-            let e = find(s, cmd, key)?;
+            let e = profile_named(s, cmd, key)?;
             e.resolve(|label, ex, kind| value(s, ex, kind).map_err(|err| solidcraft_doc::DocError::Invalid(format!("profile `{label}`: {err}"))))
                 .map_err(|err| bad(cmd, err.to_string()))?
                 .points
@@ -412,14 +428,37 @@ fn points(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ProfilePointsResult { points: point_out(&pts), param_warnings: Vec::new() })
 }
 
+/// The profile `key` names: the design's own ([`find`], or its copy of the library entry `key`), or
+/// the library entry `key` as its library has it, with no copy made.
+fn profile_named(s: &Session, cmd: &str, key: &str) -> Result<LibraryProfile> {
+    let missing = match find(s, cmd, key) {
+        Ok(e) => return Ok(e),
+        Err(missing) => missing,
+    };
+    if let Some(copy) = copy_of(s, key) {
+        return Ok(copy.clone());
+    }
+    if !key.contains('/') {
+        return Err(missing);
+    }
+    let entry = super::library_copy::usable(s, cmd, key)?;
+    match &entry.definition {
+        Definition::Profile(profile) => Ok((**profile).clone()),
+        _ => Err(super::library_copy::wrong_kind(cmd, &entry)),
+    }
+}
+
+/// The design's copy of the library entry `id`, when it has one.
+fn copy_of<'a>(s: &'a Session, id: &str) -> Option<&'a LibraryProfile> {
+    s.doc.frame_profiles.iter().find(|p| p.origin.as_ref().is_some_and(|o| o.entry() == id))
+}
+
 /// The library profile a `frame.member` call names (`library`, by id or name, or the library entry
 /// id a design copy was taken from), as the member's profile and what its members are named after.
 pub(super) fn member_profile(s: &Session, cmd: &str, key: &str) -> Result<(MemberProfile, String)> {
     let e = match find(s, cmd, key) {
         Ok(e) => e,
-        Err(not_in_design) => {
-            s.doc.frame_profiles.iter().find(|p| p.source.as_ref().is_some_and(|src| src.entry == key)).cloned().ok_or(not_in_design)?
-        }
+        Err(not_in_design) => copy_of(s, key).cloned().ok_or(not_in_design)?,
     };
     Ok((MemberProfile::LibraryProfile { id: e.id.clone() }, e.name))
 }
@@ -432,30 +471,49 @@ pub(super) fn take_member_entry(s: &mut Session, cmd: &str, p: &Value) -> Result
     if !key.contains('/') || member_profile(s, cmd, key).is_ok() {
         return Ok(());
     }
-    if let Some(entry) = s.libraries.set().get(key).cloned() {
-        copy_entry(s, cmd, &entry)?;
-    }
+    let entry = super::library_copy::usable(s, cmd, key)?;
+    let origin = super::library_copy::receipt(cmd, &entry)?;
+    copy_entry(s, cmd, &entry, Some(origin))?;
     Ok(())
 }
 
 /// The design's copy of a library profile entry, made now unless the design has one already, and
 /// whether it had. A copy already taken from the entry is reused whatever its revision: the design
-/// builds from its own copy, and taking a newer revision is an explicit step. A profile of the same
-/// name made another way is refused, never replaced.
-pub(super) fn copy_entry(s: &mut Session, cmd: &str, entry: &solidcraft_io::catalog::Entry) -> Result<(LibraryProfile, bool)> {
-    let solidcraft_io::catalog::Definition::Profile(profile) = &entry.definition else {
-        return Err(bad(cmd, format!("library entry `{}` is not a profile", entry.id)));
+/// builds from its own copy, and taking a newer revision is an explicit step
+/// (`library.entry.update`). A profile of the same name and values made here is the same profile,
+/// and becomes the copy; one with other values is refused, never replaced. `origin` is the copy's
+/// receipt, none for an entry of a library file.
+pub(super) fn copy_entry(
+    s: &mut Session,
+    cmd: &str,
+    entry: &solidcraft_io::catalog::Entry,
+    origin: Option<LibraryOrigin>,
+) -> Result<(LibraryProfile, bool)> {
+    let Definition::Profile(profile) = &entry.definition else {
+        return Err(super::library_copy::wrong_kind(cmd, entry));
     };
-    if let Some(copy) = s.doc.frame_profiles.iter().find(|p| p.source.as_ref().is_some_and(|src| src.entry == entry.id)) {
+    if let Some(copy) = copy_of(s, &entry.id) {
         return Ok((copy.clone(), true));
     }
-    if s.doc.frame_profiles.len() >= MAX_LIBRARY_PROFILES {
-        return Err(bad(cmd, format!("the design's library holds at most {MAX_LIBRARY_PROFILES} profiles")));
+    if let Some(same) = s.doc.frame_profiles.iter().find(|p| p.name.eq_ignore_ascii_case(&profile.name)).cloned() {
+        if same.for_library() != (LibraryProfile { name: same.name.clone(), ..profile.for_library() }) {
+            return Err(bad(cmd, format!("this design already has another profile called {}: rename it first (frame.library.edit)", same.name)));
+        }
+        if same.origin.is_some() || origin.is_none() {
+            return Ok((same, true));
+        }
+        let copy = LibraryProfile { origin, ..same };
+        if let Some(slot) = s.doc_mut().frame_profiles.iter_mut().find(|p| p.id == copy.id) {
+            *slot = copy.clone();
+        }
+        return Ok((copy, true));
     }
-    check_free(s, cmd, &profile.name, None)?;
+    if s.doc.frame_profiles.len() >= MAX_LIBRARY_PROFILES {
+        return Err(bad(cmd, format!("the design holds at most {MAX_LIBRARY_PROFILES} profiles")));
+    }
     let mut copy = profile.for_library();
     copy.check_library_entry().map_err(|err| bad(cmd, err.to_string()))?;
-    copy.source = Some(library::EntrySource { entry: entry.id.clone(), revision: entry.revision.clone() });
+    copy.origin = origin;
     copy.id = s.doc_mut().allocate_library_id().map_err(|err| bad(cmd, err.to_string()))?;
     s.doc_mut().frame_profiles.push(copy.clone());
     s.refresh();

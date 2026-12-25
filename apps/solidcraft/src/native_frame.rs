@@ -45,26 +45,38 @@
 //! off (the default), it keeps drawing during the drag, as before.
 #![allow(unsafe_code)]
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::num::NonZeroIsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
+    WindowsDisplayHandle,
+};
 use solidcraft_ui_egui::titlebar;
 use solidcraft_ui_egui::window_chrome::caption::{self, CaptionHit, PxRect};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient};
+use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow, ScreenToClient, ValidateRect,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IMAGE_ICON, IsIconic, IsZoomed, LR_DEFAULTCOLOR, LoadImageW, NCCALCSIZE_PARAMS, SM_CXICON,
-    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SW_MAXIMIZE, SW_RESTORE, SetWindowLongPtrW, ShowWindow, TITLEBARINFOEX, WINDOWPLACEMENT,
-    WM_GETDPISCALEDSIZE, WM_GETTITLEBARINFOEX, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
-    WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WNDPROC, WS_THICKFRAME,
+    CS_OWNDC, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
+    GetClientRect, GetParent, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, LR_DEFAULTCOLOR, LoadImageW, NCCALCSIZE_PARAMS, RegisterClassExW, SC_RESTORE, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CXSMICON, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TITLEBARINFOEX, WA_INACTIVE, WINDOWPLACEMENT,
+    WINDOWPOS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_GETDPISCALEDSIZE, WM_GETTITLEBARINFOEX, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_PAINT, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOPARENTNOTIFY, WS_THICKFRAME, WS_VISIBLE,
 };
 // windows-sys has SetClassLongPtrW only on 64-bit targets; on 32-bit Windows it is SetClassLongW.
 #[cfg(target_pointer_width = "64")]
@@ -96,7 +108,7 @@ pub fn work_area(window: &dyn HasWindowHandle) -> Option<(i32, i32, i32, i32)> {
 const ICON_RESOURCE: usize = 1;
 
 /// Give the main window's class the exe's icon, big and small. Call it before the window is
-/// shown (eframe's app creator).
+/// shown (the app's creator).
 ///
 /// The taskbar asks a window for its icon when the window appears. eframe sets the window's
 /// icon before that, while the window is still hidden, and then shows the window at the end of
@@ -154,12 +166,41 @@ pub fn register(ctx: &egui::Context) {
 }
 
 /// Answer the main window's hit test and DPI-size questions from now on. Call it on the thread
-/// that created the window (eframe's app creator), so the resize border is there from the first
+/// that created the window (the app's creator), so the resize border is there from the first
 /// message. `false` if it isn't a Win32 window, or the procedure could not be put in place.
 pub fn install(window: &dyn HasWindowHandle) -> bool {
     let Ok(handle) = window.window_handle() else { return false };
     let RawWindowHandle::Win32(w) = handle.as_raw() else { return false };
     attach(w.hwnd.get() as HWND)
+}
+
+/// Remove [`caption_proc`] from `window` when switching back to OS decorations at runtime.
+pub fn uninstall(window: &dyn HasWindowHandle) {
+    let Ok(handle) = window.window_handle() else { return };
+    let RawWindowHandle::Win32(w) = handle.as_raw() else { return };
+    detach(w.hwnd.get() as HWND);
+}
+
+fn detach(hwnd: HWND) {
+    // SAFETY: plain queries on `hwnd`; restore only on the window's owning thread.
+    if unsafe { IsWindow(hwnd) == 0 || GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) != GetCurrentThreadId() } {
+        return;
+    }
+    let window = window_id(hwnd);
+    let address = previous_address(hwnd);
+    if address == 0 {
+        return;
+    }
+    caption::closed(window);
+    replaced().retain(|(listed, _)| *listed != window);
+    let ours = caption_proc as *const () as isize;
+    // SAFETY: `hwnd` is live on this thread; only restore when `caption_proc` is still the active
+    // window procedure so any subclass installed above it is never overwritten.
+    unsafe {
+        if GetWindowLongPtrW(hwnd, GWLP_WNDPROC) as isize == ours {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, address as _);
+        }
+    }
 }
 
 /// The UI's [`caption::Hook`]: native window `window` has drawn the title bar.
@@ -352,6 +393,37 @@ unsafe extern "system" fn caption_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             result
         }
+        // A visible, non-iconic window that ended up completely off every attached monitor (e.g.
+        // parked at Windows' minimized sentinel (-32000, -32000) after restore, #26951) is brought
+        // back onto the nearest monitor's work area when activated, restored, or shown.
+        WM_ACTIVATE if (wparam & 0xFFFF) != WA_INACTIVE as usize => {
+            let result = call_previous();
+            recover_if_offscreen(hwnd);
+            result
+        }
+        WM_SYSCOMMAND if (wparam & 0xFFF0) == SC_RESTORE as usize => {
+            let result = call_previous();
+            recover_if_offscreen(hwnd);
+            result
+        }
+        WM_WINDOWPOSCHANGED => {
+            let result = call_previous();
+            // SAFETY: lParam is a valid WINDOWPOS pointer for WM_WINDOWPOSCHANGED.
+            let changed_geometry_or_show = lparam != 0
+                && unsafe {
+                    let flags = (*(lparam as *const WINDOWPOS)).flags;
+                    (flags & SWP_SHOWWINDOW != 0) || (flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE))
+                };
+            if changed_geometry_or_show {
+                recover_if_offscreen(hwnd);
+            }
+            result
+        }
+        WM_DISPLAYCHANGE => {
+            let result = call_previous();
+            recover_if_offscreen(hwnd);
+            result
+        }
         WM_NCDESTROY => {
             caption::closed(window);
             // Hand the window back to the procedure it had, for its last message, and forget it.
@@ -365,6 +437,122 @@ unsafe extern "system" fn caption_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         _ => call_previous(),
     }
+}
+
+/// Off-screen restore recovery (#26951): if a visible, non-iconic window does not intersect any
+/// attached monitor (`MonitorFromWindow(MONITOR_DEFAULTTONULL)` is null, such as a window stuck at
+/// Windows' minimized sentinel `(-32000, -32000)` after restore), apply a normal on-screen
+/// `WINDOWPLACEMENT` and move/resize it into the nearest monitor's work area. Returns `true` if
+/// recovery ran; on-screen, hidden, and iconic windows are left untouched.
+fn recover_if_offscreen(hwnd: HWND) -> bool {
+    thread_local! {
+        static RECOVERING: Cell<bool> = const { Cell::new(false) };
+    }
+    if RECOVERING.with(Cell::get) {
+        return false;
+    }
+    // SAFETY: plain read-only Win32 queries on the window handle delivered to `caption_proc`.
+    let offscreen_visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null() };
+    if !offscreen_visible {
+        return false;
+    }
+    // SAFETY: `info` and `placement` are zeroed with their required size fields set before calling
+    // GetMonitorInfoW / GetWindowPlacement.
+    let (mut placement, monitor_rc, work_rc, scale) = unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return false;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return false;
+        }
+        let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut placement) == 0 {
+            return false;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        (placement, info.rcMonitor, info.rcWork, scale)
+    };
+    let normal_screen = workspace_to_screen(placement.rcNormalPosition, monitor_rc, work_rc);
+    let recovered = recovered_offscreen_rect(normal_screen, work_rc, scale);
+    placement.showCmd = SW_SHOWNOACTIVATE as u32;
+    placement.rcNormalPosition = screen_to_workspace(recovered, monitor_rc, work_rc);
+
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RECOVERING.with(|flag| flag.set(false));
+        }
+    }
+    RECOVERING.with(|flag| flag.set(true));
+    let _guard = Guard;
+    // SAFETY: `hwnd` is the live window being restored and `placement` has `length` set.
+    unsafe {
+        SetWindowPlacement(hwnd, &placement);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            recovered.left,
+            recovered.top,
+            recovered.right - recovered.left,
+            recovered.bottom - recovered.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+    true
+}
+
+/// Convert a `WINDOWPLACEMENT::rcNormalPosition` rect (workspace coordinates, relative to the
+/// monitor's work-area origin) to screen coordinates.
+fn workspace_to_screen(rc: RECT, monitor: RECT, work: RECT) -> RECT {
+    let dx = work.left - monitor.left;
+    let dy = work.top - monitor.top;
+    RECT { left: rc.left + dx, top: rc.top + dy, right: rc.right + dx, bottom: rc.bottom + dy }
+}
+
+/// Inverse of [`workspace_to_screen`]: convert a screen-coordinate rect to workspace coordinates
+/// for `WINDOWPLACEMENT::rcNormalPosition`.
+fn screen_to_workspace(rc: RECT, monitor: RECT, work: RECT) -> RECT {
+    let dx = work.left - monitor.left;
+    let dy = work.top - monitor.top;
+    RECT { left: rc.left - dx, top: rc.top - dy, right: rc.right - dx, bottom: rc.bottom - dy }
+}
+
+/// Compute an on-screen recovery rectangle (in physical screen pixels) inside `work` for a window
+/// stranded completely off every attached monitor (#26951). Keeps `normal_screen`'s size and
+/// position (clamped fully into `work`) when it is a usable non-iconic rectangle; otherwise falls
+/// back to [`crate::window_fit::fit`]'s centred default size scaled by `scale`.
+fn recovered_offscreen_rect(normal_screen: RECT, work: RECT, scale: f32) -> RECT {
+    use crate::window_fit::Area;
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let min_w = (320.0 * scale).round().max(1.0) as i32;
+    let min_h = (240.0 * scale).round().max(1.0) as i32;
+    let normal_w = normal_screen.right - normal_screen.left;
+    let normal_h = normal_screen.bottom - normal_screen.top;
+    // Windows parks iconic windows around (-32000, -32000) with a tiny titlebar stub (160x39).
+    let usable_normal = normal_w >= min_w && normal_h >= min_h && normal_screen.left > -30_000 && normal_screen.top > -30_000;
+    if usable_normal {
+        let w = normal_w.clamp(min_w.min(work_w), work_w);
+        let h = normal_h.clamp(min_h.min(work_h), work_h);
+        let x = normal_screen.left.clamp(work.left, work.right - w);
+        let y = normal_screen.top.clamp(work.top, work.bottom - h);
+        return RECT { left: x, top: y, right: x + w, bottom: y + h };
+    }
+    let work_pts = Area::new(work.left as f32 / scale, work.top as f32 / scale, work_w as f32 / scale, work_h as f32 / scale);
+    let fitted = crate::window_fit::fit(Area::new(0.0, 0.0, 0.0, 0.0), work_pts, (960.0, 600.0));
+    let w = (fitted.w * scale).round().clamp(1.0, work_w as f32) as i32;
+    let h = (fitted.h * scale).round().clamp(1.0, work_h as f32) as i32;
+    let x = (fitted.x * scale).round() as i32;
+    let y = (fitted.y * scale).round() as i32;
+    let x = x.clamp(work.left, work.right - w);
+    let y = y.clamp(work.top, work.bottom - h);
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
 /// The screen point in a mouse message's `lParam`, signed (monitors left of or above the primary
@@ -663,6 +851,280 @@ fn quiet_window_move(smooth_window_drag: bool) -> bool {
     smooth_window_drag
 }
 
+/// Hosts Windows OpenGL (`wgpu::Backend::Gl`) surfaces inside borderless child `HWND`s when their
+/// parent window has no OS decorations (`WS_CAPTION` + `WM_NCCALCSIZE` custom title bar).
+///
+/// Some Windows OpenGL ICDs (older Intel HD/UHD) ignore `WM_NCCALCSIZE` on `WS_CAPTION` windows
+/// and draw the swap chain one system-caption height too low (#2063). A `WS_CHILD` window has no
+/// `WS_CAPTION`, so every WGL driver presents at `(0, 0)` of the parent's client area while the
+/// parent keeps its native shadow, Aero Snap, resize borders and Windows 11 snap layouts.
+///
+/// The child window is `WS_DISABLED` and answers `WM_NCHITTEST` with `HTTRANSPARENT`, so all
+/// pointer, touch, drag-and-drop, caption and keyboard/IME input goes straight to the parent.
+#[derive(Default)]
+pub struct GlChildSurfaceHost {
+    children: Mutex<HashMap<egui::ViewportId, isize>>,
+    root_hosted: AtomicBool,
+}
+
+struct ChildSurfaceTarget {
+    hwnd: NonZeroIsize,
+    hinstance: Option<NonZeroIsize>,
+}
+
+impl HasWindowHandle for ChildSurfaceTarget {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let mut handle = Win32WindowHandle::new(self.hwnd);
+        handle.hinstance = self.hinstance;
+        // SAFETY: `self.hwnd` is a live child window managed by `GlChildSurfaceHost` on the UI
+        // thread; `GlChildSurfaceHost` destroys it only after the `wgpu::Surface` is dropped.
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
+    }
+}
+
+impl HasDisplayHandle for ChildSurfaceTarget {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        // SAFETY: `WindowsDisplayHandle` carries no borrowed pointer.
+        Ok(unsafe { DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new())) })
+    }
+}
+
+/// Null-terminated UTF-16 class name for the borderless OpenGL child surface window.
+fn gl_surface_class() -> Vec<u16> {
+    "SolidCraftGlSurface\0".encode_utf16().collect()
+}
+
+unsafe extern "system" fn gl_surface_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        // Pass every hit test straight through to the parent window (caption, borders, client UI).
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        // OpenGL paints the whole surface; suppress GDI background erases during resize.
+        WM_ERASEBKGND => 1,
+        // Validate without GDI painting so Windows does not spin `WM_PAINT` on the child window.
+        WM_PAINT => {
+            // SAFETY: `hwnd` is the child window passed to its own window procedure.
+            unsafe { ValidateRect(hwnd, std::ptr::null()) };
+            0
+        }
+        // SAFETY: default Win32 handling for all other messages.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn ensure_gl_surface_class() -> Option<isize> {
+    static REGISTERED: OnceLock<Option<isize>> = OnceLock::new();
+    *REGISTERED.get_or_init(|| {
+        // SAFETY: `GetModuleHandleW(null)` returns this executable's module handle.
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        if hinstance.is_null() {
+            return None;
+        }
+        let class = gl_surface_class();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_OWNDC,
+            lpfnWndProc: Some(gl_surface_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        // SAFETY: `wc` is fully initialized with a static null-terminated class name and valid
+        // `gl_surface_proc`; `ERROR_CLASS_ALREADY_EXISTS` is valid if already registered.
+        let atom = unsafe { RegisterClassExW(&wc) };
+        if atom == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
+            return None;
+        }
+        Some(hinstance as isize)
+    })
+}
+
+fn destroy_child_on_owner_thread(child: HWND, destroy: bool) {
+    // SAFETY: read-only queries on `child`; Win32 `DestroyWindow`/`ShowWindow` are only invoked
+    // when `child` is still a live window belonging to the current thread.
+    unsafe {
+        if IsWindow(child) == 0 || GetWindowThreadProcessId(child, std::ptr::null_mut()) != GetCurrentThreadId() {
+            return;
+        }
+        if destroy {
+            DestroyWindow(child);
+        } else {
+            ShowWindow(child, SW_HIDE);
+        }
+    }
+}
+
+impl GlChildSurfaceHost {
+    fn lock_children(&self) -> MutexGuard<'_, HashMap<egui::ViewportId, isize>> {
+        self.children.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `viewport_id` is currently hosted in a live borderless child `HWND`.
+    pub fn hosts_viewport(&self, viewport_id: egui::ViewportId) -> bool {
+        let Some(raw) = self.lock_children().get(&viewport_id).copied() else {
+            return false;
+        };
+        // SAFETY: `IsWindow` is a read-only validity query for any HWND value.
+        unsafe { IsWindow(raw as HWND) != 0 }
+    }
+
+    /// Lock-free check of whether the root viewport currently has a hosted child surface.
+    pub fn root_hosted(&self) -> bool {
+        self.root_hosted.load(Ordering::Acquire)
+    }
+
+    fn attach_child(&self, viewport_id: egui::ViewportId, parent: HWND) -> Option<solidcraft_window_gpu::wgpu::SurfaceTarget<'static>> {
+        let hinstance = ensure_gl_surface_class()?;
+        // SAFETY: plain queries on `parent`.
+        let (parent_alive, owner_thread) = unsafe { (IsWindow(parent) != 0, GetWindowThreadProcessId(parent, std::ptr::null_mut())) };
+        // SAFETY: plain query.
+        if !parent_alive || owner_thread == 0 || owner_thread != unsafe { GetCurrentThreadId() } {
+            return None;
+        }
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: `parent` is a live window on this thread and `rect` is valid writable storage.
+        let (width, height) = if unsafe { GetClientRect(parent, &mut rect) } != 0 {
+            ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1))
+        } else {
+            (1, 1)
+        };
+
+        let existing = self.lock_children().get(&viewport_id).copied();
+        if let Some(raw) = existing {
+            let child = raw as HWND;
+            // SAFETY: read-only window queries on `child` on the owner thread.
+            let reusable = unsafe { IsWindow(child) != 0 && GetParent(child) == parent };
+            if reusable {
+                // SAFETY: `child` is a live child of `parent` on this thread.
+                unsafe {
+                    SetWindowPos(child, std::ptr::null_mut(), 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW);
+                }
+                if viewport_id == egui::ViewportId::ROOT {
+                    self.root_hosted.store(true, Ordering::Release);
+                }
+                let hwnd = NonZeroIsize::new(raw)?;
+                return Some(solidcraft_window_gpu::wgpu::SurfaceTarget::from(ChildSurfaceTarget { hwnd, hinstance: NonZeroIsize::new(hinstance) }));
+            }
+            destroy_child_on_owner_thread(child, true);
+            self.lock_children().remove(&viewport_id);
+            if viewport_id == egui::ViewportId::ROOT {
+                self.root_hosted.store(false, Ordering::Release);
+            }
+        }
+
+        let class = gl_surface_class();
+        // SAFETY: `gl_surface_class()` is registered for `hinstance`, `parent` is a live window on
+        // this thread, and `WS_CHILD` without `WS_CAPTION`/`WS_BORDER` creates a plain client-area
+        // surface child window.
+        let child = unsafe {
+            CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED,
+                0,
+                0,
+                width,
+                height,
+                parent,
+                std::ptr::null_mut(),
+                hinstance as _,
+                std::ptr::null(),
+            )
+        };
+        let Some(hwnd) = NonZeroIsize::new(child as isize) else {
+            log::warn!("SolidCraft window: failed to create OpenGL child surface window");
+            if viewport_id == egui::ViewportId::ROOT {
+                self.root_hosted.store(false, Ordering::Release);
+            }
+            return None;
+        };
+        self.lock_children().insert(viewport_id, hwnd.get());
+        if viewport_id == egui::ViewportId::ROOT {
+            self.root_hosted.store(true, Ordering::Release);
+        }
+        Some(solidcraft_window_gpu::wgpu::SurfaceTarget::from(ChildSurfaceTarget { hwnd, hinstance: NonZeroIsize::new(hinstance) }))
+    }
+}
+
+impl solidcraft_window_gpu::SurfaceHost for GlChildSurfaceHost {
+    fn create_target(
+        &self,
+        viewport_id: egui::ViewportId,
+        window: &std::sync::Arc<winit::window::Window>,
+        backend: solidcraft_window_gpu::wgpu::Backend,
+    ) -> Option<solidcraft_window_gpu::wgpu::SurfaceTarget<'static>> {
+        if backend != solidcraft_window_gpu::wgpu::Backend::Gl || window.is_decorated() {
+            return None;
+        }
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return None;
+        };
+        self.attach_child(viewport_id, win32.hwnd.get() as HWND)
+    }
+
+    fn resize(&self, viewport_id: egui::ViewportId, width: u32, height: u32) {
+        let Some(raw) = self.lock_children().get(&viewport_id).copied() else {
+            return;
+        };
+        let child = raw as HWND;
+        let width = width.min(i32::MAX as u32) as i32;
+        let height = height.min(i32::MAX as u32) as i32;
+        // SAFETY: `child` is checked alive on this thread before resizing.
+        unsafe {
+            if IsWindow(child) != 0 && GetWindowThreadProcessId(child, std::ptr::null_mut()) == GetCurrentThreadId() {
+                SetWindowPos(child, std::ptr::null_mut(), 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            }
+        }
+    }
+
+    fn release(&self, viewport_id: egui::ViewportId) {
+        if viewport_id == egui::ViewportId::ROOT {
+            self.root_hosted.store(false, Ordering::Release);
+        }
+        if let Some(raw) = self.lock_children().remove(&viewport_id) {
+            destroy_child_on_owner_thread(raw as HWND, true);
+        }
+    }
+
+    fn release_all(&self, surfaces_released: bool) {
+        self.root_hosted.store(false, Ordering::Release);
+        let children: Vec<isize> = self.lock_children().drain().map(|(_, raw)| raw).collect();
+        for raw in children {
+            destroy_child_on_owner_thread(raw as HWND, surfaces_released);
+        }
+    }
+
+    fn has_targets(&self) -> bool {
+        !self.lock_children().is_empty()
+    }
+
+    fn on_direct_fallback(
+        &self,
+        viewport_id: egui::ViewportId,
+        window: &std::sync::Arc<winit::window::Window>,
+        backend: solidcraft_window_gpu::wgpu::Backend,
+    ) -> bool {
+        if backend != solidcraft_window_gpu::wgpu::Backend::Gl || window.is_decorated() {
+            return false;
+        }
+        if viewport_id == egui::ViewportId::ROOT {
+            self.root_hosted.store(false, Ordering::Release);
+        }
+        // Restore OS decorations and remove the undecorated-frame window procedure before the
+        // fallback GL surface is configured and presented on the parent window (#2063).
+        uninstall(window.as_ref());
+        window.set_decorations(true);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,5 +1246,247 @@ mod tests {
         let lparam = |x: i16, y: i16| ((y as u16 as u32) << 16 | x as u16 as u32) as LPARAM;
         assert_eq!(screen_point(lparam(640, 20)), (640, 20));
         assert_eq!(screen_point(lparam(-1280, -40)), (-1280, -40), "a monitor left of and above the primary one");
+    }
+
+    #[test]
+    fn offscreen_recovery_restores_valid_normal_rect_and_replaces_iconic_stub() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let rect = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+
+        // Valid normal rect on-screen is kept verbatim.
+        let normal = rect(120, 80, 1520, 980);
+        let out = recovered_offscreen_rect(normal, work, 1.0);
+        assert_eq!((out.left, out.top, out.right, out.bottom), (120, 80, 1520, 980));
+
+        // Valid normal rect from an unplugged monitor is pulled completely inside `work`.
+        let unplugged = rect(3200, 100, 4400, 900);
+        let out = recovered_offscreen_rect(unplugged, work, 1.0);
+        assert_eq!((out.left, out.top, out.right, out.bottom), (720, 100, 1920, 900));
+
+        // Corrupted iconic stub at (-32000, -32000)..(-31840, -31961) falls back to centred default.
+        let iconic_stub = rect(-32000, -32000, -31840, -31961);
+        let out = recovered_offscreen_rect(iconic_stub, work, 1.0);
+        assert!(out.left >= work.left && out.top >= work.top && out.right <= work.right && out.bottom <= work.bottom);
+        assert!(out.right - out.left >= 960 && out.bottom - out.top >= 600);
+
+        // Workspace <-> screen round-trip preserves top/left taskbar offsets.
+        let mon = rect(0, 0, 1920, 1080);
+        let top_bar_work = rect(48, 40, 1920, 1080);
+        let screen = workspace_to_screen(rect(100, 50, 900, 750), mon, top_bar_work);
+        assert_eq!((screen.left, screen.top, screen.right, screen.bottom), (148, 90, 948, 790));
+        let back = screen_to_workspace(screen, mon, top_bar_work);
+        assert_eq!((back.left, back.top, back.right, back.bottom), (100, 50, 900, 750));
+    }
+
+    #[test]
+    fn restoring_a_window_stuck_at_minus_32000_brings_it_back_on_screen() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SW_MINIMIZE, SendMessageW, WA_ACTIVE, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "solidcraft_offscreen_recovery_test\0".encode_utf16().collect();
+        // SAFETY: creates a temporary top-level test window owned by this test thread and destroyed on drop.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                120,
+                100,
+                960,
+                640,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "CreateWindowExW must succeed");
+
+        struct Guard(HWND);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: destroys the temporary test window created above.
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let _guard = Guard(hwnd);
+
+        // Scenario 1: reproduce the exact #26951 state before attaching `caption_proc` (visible,
+        // non-iconic, rect at (-32000, -32000)..(-31840, -31961), MonitorFromWindow == null),
+        // then attach and activate/restore.
+        // SAFETY: valid HWND.
+        unsafe {
+            SetWindowPos(hwnd, std::ptr::null_mut(), -32000, -32000, 160, 39, SWP_NOZORDER | SWP_NOACTIVATE);
+            assert_eq!(IsIconic(hwnd), 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert!(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null());
+        }
+        assert!(attach(hwnd), "caption_proc must attach to the test window");
+        // SAFETY: delivers WM_ACTIVATE(WA_ACTIVE) to the attached window procedure.
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE as WPARAM, 0) };
+        let mut recovered = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: valid HWND and RECT.
+        let (monitor, work) = unsafe {
+            GetWindowRect(hwnd, &mut recovered);
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let got_info = !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0;
+            (monitor, got_info.then_some(info.rcWork))
+        };
+        assert!(
+            !monitor.is_null(),
+            "activating a stuck (-32000, -32000) window must recover it onto a monitor, got rect=({}, {})..({}, {})",
+            recovered.left,
+            recovered.top,
+            recovered.right,
+            recovered.bottom
+        );
+        let work = work.expect("GetMonitorInfoW must succeed for the recovered window's monitor");
+        let work_w = work.right - work.left;
+        let work_h = work.bottom - work.top;
+        assert!(
+            recovered.left >= work.left && recovered.top >= work.top && recovered.right <= work.right && recovered.bottom <= work.bottom,
+            "recovered window ({}, {})..({}, {}) must fit within monitor work area ({}, {})..({}, {})",
+            recovered.left,
+            recovered.top,
+            recovered.right,
+            recovered.bottom,
+            work.left,
+            work.top,
+            work.right,
+            work.bottom
+        );
+        assert!(
+            recovered.right - recovered.left >= 960.min(work_w) && recovered.bottom - recovered.top >= 600.min(work_h),
+            "recovered window must have usable dimensions, got {}x{} on work area {}x{}",
+            recovered.right - recovered.left,
+            recovered.bottom - recovered.top,
+            work_w,
+            work_h
+        );
+
+        // Scenario 2: an already on-screen window must not be moved by recovery.
+        assert!(!recover_if_offscreen(hwnd), "on-screen window must be left untouched");
+        let mut on_screen_after = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: valid HWND and RECT.
+        unsafe { GetWindowRect(hwnd, &mut on_screen_after) };
+        assert_eq!(
+            (recovered.left, recovered.top, recovered.right, recovered.bottom),
+            (on_screen_after.left, on_screen_after.top, on_screen_after.right, on_screen_after.bottom)
+        );
+
+        // Scenario 3: while attached, moving the visible non-iconic window to (-32000, -32000)
+        // is caught immediately on WM_WINDOWPOSCHANGED and pulled back onto a monitor.
+        // SAFETY: valid HWND.
+        unsafe {
+            SetWindowPos(hwnd, std::ptr::null_mut(), -32000, -32000, 160, 39, SWP_NOZORDER | SWP_NOACTIVATE);
+            assert!(!MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null(), "WM_WINDOWPOSCHANGED must prevent stranding at (-32000, -32000)");
+        }
+
+        // Scenario 4: normal OS minimize and restore remain completely unaffected.
+        // SAFETY: valid HWND.
+        unsafe {
+            ShowWindow(hwnd, SW_MINIMIZE);
+            assert_ne!(IsIconic(hwnd), 0, "normal minimize must stay iconic");
+            ShowWindow(hwnd, SW_RESTORE);
+            assert_eq!(IsIconic(hwnd), 0, "normal restore must clear iconic");
+            assert!(!MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null(), "normal restore must land on a monitor");
+        }
+    }
+
+    #[test]
+    fn gl_child_surface_host_creates_borderless_pass_through_child_and_cleans_up() {
+        use solidcraft_window_gpu::SurfaceHost as _;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WS_BORDER, WS_CAPTION, WS_OVERLAPPEDWINDOW};
+
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "solidcraft_gl_child_host_test\0".encode_utf16().collect();
+        // SAFETY: temporary parent window owned by this test thread and destroyed on drop.
+        let parent = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                640,
+                480,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!parent.is_null(), "CreateWindowExW for test parent must succeed");
+
+        struct ParentGuard(HWND);
+        impl Drop for ParentGuard {
+            fn drop(&mut self) {
+                // SAFETY: destroys the temporary parent window created above.
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let _parent_guard = ParentGuard(parent);
+
+        let host = GlChildSurfaceHost::default();
+        let id = egui::ViewportId::ROOT;
+        assert!(!host.hosts_viewport(id));
+        assert!(!host.root_hosted());
+        assert!(!host.has_targets());
+
+        let target = host.attach_child(id, parent).expect("child surface target must be created");
+        drop(target);
+        assert!(host.hosts_viewport(id));
+        assert!(host.root_hosted());
+        assert!(host.has_targets());
+
+        let child = host.lock_children().get(&id).copied().expect("child hwnd tracked") as HWND;
+        // SAFETY: `child` is a live child window created above on this thread.
+        unsafe {
+            assert_ne!(IsWindow(child), 0);
+            assert_eq!(GetParent(child), parent);
+            let style = GetWindowLongPtrW(child, GWL_STYLE) as u32;
+            assert_ne!(style & WS_CHILD, 0, "must be a child window");
+            assert_ne!(style & WS_DISABLED, 0, "must stay disabled so input goes to parent");
+            assert_eq!(style & WS_CAPTION, 0, "must not carry WS_CAPTION (avoids WGL offset)");
+            assert_eq!(style & WS_BORDER, 0, "must not carry WS_BORDER");
+            assert_eq!(SendMessageW(child, WM_NCHITTEST, 0, 0), HTTRANSPARENT as LRESULT, "hit test must pass through to parent");
+            assert_eq!(SendMessageW(child, WM_ERASEBKGND, 0, 0), 1, "GDI background erase must be suppressed");
+        }
+
+        // Resizing updates the child window's client bounds to match.
+        host.resize(id, 800, 500);
+        let mut child_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: `child` is alive and `child_rect` is writable.
+        unsafe { GetClientRect(child, &mut child_rect) };
+        assert_eq!((child_rect.right - child_rect.left, child_rect.bottom - child_rect.top), (800, 500));
+
+        // Reattaching to the same parent reuses the existing child HWND.
+        let reused = host.attach_child(id, parent).expect("reattach must succeed");
+        drop(reused);
+        let child_after = host.lock_children().get(&id).copied().expect("child still tracked") as HWND;
+        assert_eq!(child_after, child, "reattach on the same parent reuses the child HWND");
+
+        // Releasing destroys the child HWND cleanly.
+        host.release(id);
+        assert!(!host.hosts_viewport(id));
+        assert!(!host.root_hosted());
+        assert!(!host.has_targets());
+        // SAFETY: read-only validity check.
+        assert_eq!(unsafe { IsWindow(child) }, 0, "released child HWND must be destroyed");
+
+        // Detaching restores the parent's original window procedure when falling back to system decorations.
+        // SAFETY: plain query on the live test window.
+        let before_attach = unsafe { GetWindowLongPtrW(parent, GWLP_WNDPROC) as isize };
+        assert!(attach(parent), "caption_proc must attach to test parent");
+        // SAFETY: plain query.
+        assert_eq!(unsafe { GetWindowLongPtrW(parent, GWLP_WNDPROC) as isize }, caption_proc as *const () as isize);
+        detach(parent);
+        // SAFETY: plain query.
+        assert_eq!(unsafe { GetWindowLongPtrW(parent, GWLP_WNDPROC) as isize }, before_attach, "detach must restore original WndProc");
     }
 }

@@ -63,7 +63,7 @@ impl Catalog {
         let mut ids = std::collections::BTreeSet::new();
         for entry in &self.entries {
             if self.format == V1_FORMAT && entry.definition.requires_v2() {
-                return Err(invalid("catalog v1 cannot preserve PBR or engineering cards; export refused"));
+                return Err(invalid("catalog v1 cannot preserve PBR, engineering cards or frame profiles; export refused"));
             }
             entry.validate(&self.id)?;
             if !ids.insert(&entry.id) {
@@ -161,10 +161,6 @@ impl Catalog {
                 if budget > MAX_BYTES {
                     return Err(invalid("library exceeds 4 MiB encoded admission budget"));
                 }
-                budget = budget.saturating_add(entry_encoded_bound(&entry)?);
-                if budget > MAX_BYTES {
-                    return Err(invalid("library exceeds 4 MiB encoded admission budget"));
-                }
                 entries.insert(entry.id.clone(), entry);
             }
             Ok(())
@@ -177,6 +173,10 @@ impl Catalog {
             if let Some(look) = &material.appearance {
                 insert(Definition::Appearance(LibraryLook::from_look(look)?))?;
             }
+        }
+        for profile in &doc.frame_profiles {
+            let numbers = profile.with_numbers(|e, kind| doc.eval(e, kind)).map_err(|e| invalid(format!("frame profile {}: {e}", profile.name)))?;
+            insert(Definition::Profile(Box::new(numbers)))?;
         }
         let out = Self { format: FORMAT.into(), id: id.into(), name: name.into(), entries: entries.into_values().collect() };
         out.validate()?;

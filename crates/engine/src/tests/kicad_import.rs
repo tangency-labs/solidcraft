@@ -43,6 +43,10 @@ fn a_board_opens_as_a_solid_substrate() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// The test board's copper: a 9 mm × 0.3 mm track 0.035 mm thick, with a half circle of its width
+/// at each end (#26652).
+const TRACK: f64 = (9.0 * 0.3 + std::f64::consts::PI * 0.15 * 0.15) * 0.035;
+
 #[test]
 fn the_options_choose_the_parts_and_override_the_thickness() {
     let path = board_file("options", 2.0);
@@ -52,9 +56,9 @@ fn the_options_choose_the_parts_and_override_the_thickness() {
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert!(names.iter().any(|name| name == "Copper F.Cu"), "{names:?}");
     // The solid substrate is 200 mm³ with the overriding 1 mm thickness, plus the 9 mm × 0.3 mm
-    // × 0.035 mm copper track.
+    // × 0.035 mm copper track and its round ends, a 0.3 mm circle between them (#26652).
     let got = volume(&mut s);
-    assert!((got - (200.0 + 9.0 * 0.3 * 0.035)).abs() < 1e-3, "{got}");
+    assert!((got - (200.0 + TRACK)).abs() < 1e-3, "{got}");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -266,7 +270,7 @@ fn an_opened_board_stays_linked_and_update_links_reads_it_again_with_its_options
     assert_eq!(done["updated"].as_array().map(Vec::len), Some(1), "{done}");
     // The same options: the overriding 1 mm thickness and the modelled copper, not the file's 2 mm.
     let got = volume(&mut s);
-    assert!((got - (30.5 * 10.0 * 1.0 + 9.0 * 0.3 * 0.035)).abs() < 1e-3, "{got}");
+    assert!((got - (30.5 * 10.0 * 1.0 + TRACK)).abs() < 1e-3, "{got}");
     assert_eq!(s.doc.links.keys().copied().collect::<Vec<_>>(), [component], "the component keeps its link");
     assert_eq!(s.doc.features.iter().filter(|f| f.component == component).count(), 2, "one board feature and its solid, not two of each");
     let listed = run(&mut s, "component.links", json!({}));
@@ -317,6 +321,26 @@ fn the_board_a_caller_named_stays_allowed_when_the_window_takes_the_design() {
     window.accept_computed(worker).unwrap();
     assert_eq!(window.doc.links.len(), 1);
     assert_eq!(state(&mut window), (json!(true), json!(null)));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// `representation: "brep"` names the default: it opens the board as a solid, as leaving it out
+/// does, instead of being refused as unsupported.
+#[test]
+fn a_board_asked_for_as_a_solid_opens_as_one() {
+    let path = board_file("named-brep", 2.0);
+    for representation in ["brep", "B-rep"] {
+        let mut s = Session::default();
+        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "representation": representation}));
+        assert_eq!(opened["board_solid"], json!(true), "{representation}: {opened}");
+        let component = *s.doc.links.keys().next().expect("the board is linked");
+        let options = &s.doc.links[&component].importer.as_ref().expect("the link keeps its options").options;
+        assert!(options.get("representation").is_none(), "the default is left out of the link: {options}");
+    }
+    let mut s = Session::default();
+    let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "representation": "nurbs"})).unwrap_err();
+    assert!(format!("{error}").contains(r#""brep" or "mesh""#), "the refusal names both values: {error}");
+    assert!(s.doc.features.is_empty(), "a refused option left a feature behind");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -550,4 +574,135 @@ fn back_and_rotated_footprint_edge_arcs_keep_exact_wall_positions() {
         assert!(cylinders.iter().any(|(p, r)| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6 && (r - 2.0).abs() < 1e-6), "{cylinders:?}");
     }
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn exact_stackup_option_survives_link_updates_and_old_records_default_off() {
+    let path = board_file("stackup-link", 2.0);
+    let board = |d: f64| {
+        format!(
+            r#"(kicad_pcb (general (thickness 2))
+        (setup (stackup (layer F.Cu (thickness 0.035))
+          (layer "dielectric 1" (thickness {d})) (layer B.Cu (thickness 0.035))))
+        (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts")))"#
+        )
+    };
+    std::fs::write(&path, board(1.11)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "stackup": "exact", "components": false, "copper": "none", "silkscreen": false}));
+    assert!((volume(&mut s) - 111.0).abs() < 0.01);
+    let component = *s.doc.links.keys().next().unwrap();
+    assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().options["stackup"], "exact");
+    std::fs::write(&path, board(1.5)).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    assert!((volume(&mut s) - 150.0).abs() < 0.01);
+    s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("stackup");
+    std::fs::write(&path, board(1.6)).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    assert!((volume(&mut s) - 200.0).abs() < 0.01);
+    let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "stackup": true})).unwrap_err();
+    assert!(error.to_string().contains("stackup"));
+}
+
+#[test]
+fn update_links_keeps_the_solder_mask_option_and_old_records_mean_none() {
+    let path = board_file("live-link-solder-mask", 2.0);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "solder_mask": "mesh", "copper": "none", "silkscreen": false}));
+    let component = *s.doc.links.keys().next().unwrap();
+    assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().options["solder_mask"], json!("mesh"));
+    let masks = |session: &Session| session.model.state().bodies.iter().filter(|b| b.name.starts_with("Solder mask ")).count();
+    assert_eq!(masks(&s), 2);
+    rewrite_board(&path, 30.5);
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    assert_eq!(masks(&s), 2);
+    // A 30.5×10 mm board, 2 mm substrate, plus two unbroken 0.01 mm coats.
+    let expected = 305.0 * (2.0 + 2.0 * 0.01);
+    let got = volume(&mut s);
+    assert!((got - expected).abs() < 1e-6, "{got} vs {expected}");
+
+    // Links saved before the new option have no key and keep the previous, mask-free result.
+    let removed = s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("solder_mask");
+    assert_eq!(removed, Some(json!("mesh")));
+    rewrite_board(&path, 31.0);
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    assert_eq!(masks(&s), 0);
+    assert!((volume(&mut s) - 620.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn invalid_solder_mask_options_leave_the_design_unchanged() {
+    let path = board_file("bad-solder-mask", 2.0);
+    for value in [json!("overlay"), json!(true), json!(42)] {
+        let mut s = Session::default();
+        let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "solder_mask": value})).unwrap_err();
+        assert!(format!("{error}").contains("solder_mask"), "{error}");
+        assert!(s.doc.features.is_empty());
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn exact_step_components_and_update_links_keep_two_occurrences_and_colours() {
+    use solidcraft_kernel::api::record::Vec3;
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap().with_paint(Some(solidcraft_kernel::Paint {
+        opacity: 1.0,
+        faces: vec![solidcraft_kernel::FacePaint { face: 0, color: [0.0, 0.0, 1.0], opacity: 1.0, name: None }],
+        name: None,
+        layer: None,
+    }));
+    let step = solidcraft_kernel::step_export_bodies(
+        &[solidcraft_kernel::ExportBody { name: "box".into(), body: &body, color: Some([1.0, 0.0, 0.0]) }],
+        &Default::default(),
+    )
+    .unwrap();
+    let path = board_with_model_files("exact-components", "part.step", &[("part.step", step.into_bytes())]);
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+      (footprint "part" (layer "F.Cu") (at 5 5 90) (property "Reference" "U1")
+        (model "part.step" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90))))
+      (footprint "part" (layer "B.Cu") (at 15 10 90) (property "Reference" "U2")
+        (model "part.step" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90)))))"#;
+    std::fs::write(&path, source).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "component_bodies": "solid", "copper": "none", "silkscreen": false}));
+    let check = |s: &Session| {
+        let component = s.doc.components.iter().find(|c| c.name == "part").unwrap().id;
+        assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == component).count(), 2);
+        let state = s.model.state();
+        let bodies: Vec<_> = state.bodies.iter().filter(|b| s.doc.body_component(&b.name, b.feature) == component).collect();
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0].body;
+        assert!(!body.is_mesh());
+        // Whole 4 × 2 × 1 mm box: 8 mm³, with blue face paint on the same body.
+        assert!((solidcraft_kernel::measure(body).unwrap().volume - 8.0).abs() < 1e-6);
+        assert!(body.paint().unwrap().faces.iter().any(|f| f.color == [0.0, 0.0, 1.0]));
+        let options = &s.doc.links.values().next().unwrap().importer.as_ref().unwrap().options;
+        assert_eq!(options["component_bodies"], json!("solid"));
+    };
+    check(&s);
+    let before: Vec<_> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    std::fs::write(&path, source.replace("(at 15 10 90)", "(at 16 10 90)")).unwrap();
+    let reply = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(reply["updated"].as_array().unwrap().len(), 1);
+    check(&s);
+    run(&mut s, "edit.undo", json!({}));
+    check(&s);
+    assert_eq!(s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect::<Vec<_>>(), before);
+    run(&mut s, "edit.redo", json!({}));
+    check(&s);
+    // A legacy link has no representation choice: Update Links must use meshes.
+    let component = *s.doc.links.keys().next().unwrap();
+    s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("component_bodies");
+    std::fs::write(&path, source.replace("(at 15 10 90)", "(at 17 10 90)")).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    let model_components: Vec<_> = s.doc.components.iter().filter(|c| c.id != component && c.parent == component).map(|c| c.id).collect();
+    assert!(!model_components.is_empty());
+    let state = s.model.state();
+    let meshes: Vec<_> = state.bodies.iter().filter(|b| model_components.contains(&s.doc.body_component(&b.name, b.feature))).collect();
+    assert!(!meshes.is_empty());
+    assert!(meshes.iter().all(|b| b.body.is_mesh()));
 }

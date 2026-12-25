@@ -13,6 +13,7 @@ pub(crate) use accessory::register_model_preview;
 #[cfg(test)]
 pub(crate) use catalog::fitted;
 pub(crate) use catalog::register_image;
+pub(crate) use geometry_pick::pick_colour;
 pub(crate) mod motion_controls;
 mod numeric;
 mod palette;
@@ -21,9 +22,10 @@ mod report;
 pub(crate) use report::filter_claimed_escape;
 pub(crate) mod shaft_figure;
 mod sketch_controls;
-pub(crate) use solidcraft_panel_layout::form::{Accessory, CatalogItem, Content, Control, Element, Field, Numeric, PaletteItem, Report, Swatch};
+pub(crate) use solidcraft_ui_intent::form::{Accessory, CatalogItem, Content, Control, Element, Field, Numeric, PaletteItem, Report, Swatch};
 
 use crate::ui_kit as kit;
+use solidcraft_ui_intent::form::ReferenceAttention;
 
 /// The host can scroll the entire validation message and its recovery actions into view.
 pub(crate) fn render_region<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>) -> egui::Rect {
@@ -33,6 +35,51 @@ pub(crate) fn render_region<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Ite
 /// The result records Enter from any editor. All elements must render even after Enter.
 pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
     render_fields(ui, fields, None)
+}
+
+/// Only offer to define the name the feature actually refused. The editor also checks
+/// its current text, since a preview can finish after the user has edited the field.
+pub(crate) fn unknown_variable(doc: &solidcraft_engine::doc::Document, error: Option<&str>) -> Option<String> {
+    let (_, rest) = error?.split_once("unknown parameter `")?;
+    let (name, _) = rest.split_once('`')?;
+    if doc.user_parameter_namespace(name).is_err() || doc.free_param_name(name) != name {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// Share the refusal only with expression rows drawn by this feature panel, including
+/// rows inside sections. Other editors (such as Change Parameters) keep their own rules.
+pub(crate) fn value_fields(ctx: &egui::Context, unknown: Option<String>, draw: impl FnOnce() -> bool) -> (bool, Vec<(egui::Id, usize)>) {
+    let Some(name) = unknown else { return kit::value_fields(ctx, draw) };
+    let key = egui::Id::unique("feature_unknown_variable");
+    ctx.data_mut(|data| data.insert_temp(key, name));
+    let result = kit::value_fields(ctx, draw);
+    ctx.data_mut(|data| data.remove::<String>(key));
+    result
+}
+
+fn offer_variable(ui: &mut egui::Ui, value: &mut String) {
+    use egui::text::{CCursor, CCursorRange};
+    let name = value.trim();
+    if !ui.is_enabled() || ui.data(|data| data.get_temp::<String>(egui::Id::unique("feature_unknown_variable"))).as_deref() != Some(name) {
+        return;
+    }
+    let label = tr!("dialog.dimension_create_variable", name = name);
+    let response = kit::button(ui, label, kit::Button::Normal);
+    visible_target(ui, "dialog:create_variable", response.rect);
+    if response.clicked() {
+        // The feature command interprets a bare number in the field's own units and
+        // commits the definition with the feature. Select just the seed for replacement.
+        *value = format!("{name} = 1");
+        if let Some(id) = kit::last_value_field(ui.ctx()) {
+            let end = value.chars().count();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(end - 1), CCursor::new(end))));
+            state.store(ui.ctx(), id);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
 }
 
 /// Keep the native keyboard and commit event at the presentation boundary.
@@ -49,17 +96,29 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
     #[cfg(test)]
     let fields = {
         let fields: Vec<_> = fields.into_iter().collect();
-        if let Err(reason) = solidcraft_panel_layout::form::validate(&fields) {
+        if let Err(reason) = solidcraft_ui_intent::form::validate(&fields) {
             panic!("invalid tool form: {reason}");
         }
         fields
     };
-    for Field { id, mut element, help, target, enabled } in fields {
+    let mut fields = fields.into_iter().peekable();
+    let short_group = fields.size_hint().1.is_some_and(|count| count <= 4);
+    let mut first = true;
+    while let Some(Field { id, mut element, help, target, enabled, .. }) = fields.next() {
+        if let Element::Reference { attention, .. } = &mut element {
+            *attention = ReferenceAttention::Fixed(match *attention {
+                ReferenceAttention::Edited => true,
+                ReferenceAttention::Review => short_group,
+                ReferenceAttention::None => first && fields.peek().is_none(),
+                ReferenceAttention::Fixed(open) => open,
+            });
+        }
+        first = false;
         // The kit already publishes each editor. Only look up its subrectangle when a
         // caller requests an additional target, after the editor has actually been drawn.
         let scoped = match parent {
             Some(parent) => Some(format!("{parent}/{id}")),
-            None if matches!(element, Element::ReferenceCard { .. }) => Some(format!("dialog:reference:{id}")),
+            None if matches!(element, Element::Reference { .. }) => Some(format!("dialog:reference:{id}")),
             None => None,
         };
         let editor_alias = (target.is_some() || scoped.is_some()).then_some(()).and_then(|()| match &element {
@@ -78,7 +137,9 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
             if let (Element::Expression { label, value, hint: "", positive: false, .. }, Some(handle)) =
                 (&mut element, target.and_then(|key| key.strip_prefix("dialog:")))
             {
-                kit::expr_row_as(ui, label, handle, value)
+                let enter = kit::expr_row_as(ui, label, handle, value);
+                offer_variable(ui, value);
+                enter
             } else {
                 let draw = |ui: &mut egui::Ui| show(ui, id, host_id, element, help, &mut control_rect, scoped.as_deref());
                 if let Some(help) = help { kit::with_row_label_tooltip(ui, help, draw) } else { draw(ui) }
@@ -118,10 +179,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
             if ui.ctx().has_accesskit_node(row.response.id) {
                 ui.ctx().accesskit_node_builder(row.response.id, |node| node.set_description(help));
             }
-            row.response.backing_on_hover_ui(|ui| {
-                ui.set_max_width(ui.spacing().tooltip_width);
-                ui.label(help);
-            });
+            row.response.backing_on_hover_help(help);
         }
     }
     enter
@@ -146,14 +204,22 @@ fn show(
     scoped: Option<&str>,
 ) -> bool {
     match element {
-        Element::Expression { label, value, hint, positive, .. } => match (positive, hint.is_empty()) {
-            (false, true) => kit::expr_row(ui, label, value),
-            (true, true) => kit::expr_row_positive(ui, label, value),
-            (false, false) => kit::hint_row(ui, label, value, hint),
-            (true, false) => kit::hint_row_positive(ui, label, value, hint),
-        },
+        Element::Expression { label, value, hint, positive, .. } => {
+            let enter = match (positive, hint.is_empty()) {
+                (false, true) => kit::expr_row(ui, label, value),
+                (true, true) => kit::expr_row_positive(ui, label, value),
+                (false, false) => kit::hint_row(ui, label, value, hint),
+                (true, false) => kit::hint_row_positive(ui, label, value, hint),
+            };
+            offer_variable(ui, value);
+            enter
+        }
 
-        Element::Step { label, value, hint, step, advance } => kit::step_row(ui, label, value, hint, step, advance),
+        Element::Step { label, value, hint, step, advance } => {
+            let enter = kit::step_row(ui, label, value, hint, step, advance);
+            offer_variable(ui, value);
+            enter
+        }
         Element::Text { label, value, placeholder, changed } => {
             let (entered, edited) = kit::text_row(ui, label, value, placeholder);
             if let Some(changed) = changed {
@@ -182,7 +248,14 @@ fn show(
         Element::Binary { label, value, options } => {
             let translated = options.map(solidcraft_ui_text::tr_label);
             let mut selected = usize::from(*value);
-            let rect = kit::row(ui, label, |ui| ui.scope(|ui| kit::segmented(ui, &mut selected, &translated, Default::default())).response.rect);
+            let mut switch = |ui: &mut egui::Ui, config| ui.scope(|ui| kit::segmented(ui, &mut selected, &translated, config)).response.rect;
+            // Unlabelled, it switches between two sides of the form: the row's full width, its two
+            // options always side by side (clipped rather than a dropdown when they don't fit).
+            let rect = if label.is_empty() {
+                switch(ui, kit::Segments { compact: true, ..Default::default() })
+            } else {
+                kit::row(ui, label, |ui| switch(ui, Default::default()))
+            };
             *control_rect = Some(rect);
             *value = selected == 1;
             false
@@ -217,7 +290,7 @@ fn show(
             false
         }
         Element::Status(text, severity) => {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let tone = match severity {
                 ResultSeverity::Normal => kit::StatusTone::Dim,
                 ResultSeverity::Warning => kit::StatusTone::Warning,
@@ -236,14 +309,22 @@ fn show(
             }
             kit::section_with_key(ui, host_id, label, expanded, |ui| render_fields(ui, children, scoped)).unwrap_or(false)
         }
-        Element::ReferenceCard { label, icon, expanded, hovered, children, delete } => {
+        Element::Group { label, children, delete } => {
+            let name = delete.target.strip_prefix("dialog:button:").and_then(|target| target.strip_suffix(":Delete")).unwrap_or(label);
+            let response = kit::removable_heading(ui, label, name, delete.tooltip);
+            *delete.clicked = response.clicked();
+            visible_target(ui, delete.target, response.rect);
+            *control_rect = solidcraft_ui_registry::rect_of(&format!("dialog:heading:{label}"));
+            render_fields(ui, children, scoped)
+        }
+        Element::Reference { label, icon, attention, hovered, children, delete } => {
             let delete_target = delete.as_ref().map(|action| action.target);
             let enter = kit::card_section_with_trailing(
                 ui,
                 id,
                 label,
-                expanded,
-                (Some(icon), delete.map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: action.clicked })),
+                matches!(attention, ReferenceAttention::Fixed(true)),
+                (icon, delete.map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: action.clicked })),
                 |over| {
                     if let Some(hovered) = hovered {
                         *hovered = over;

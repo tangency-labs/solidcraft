@@ -7,7 +7,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::{IDENTITY, Mat, ModelBody, ModelState, apply_point, mat_inverse, mat_mul};
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel::hlr::SilhouetteClip;
@@ -22,6 +22,33 @@ use crate::{Result, Session};
 pub(crate) const WORKERS: usize = 8;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const WORKERS: usize = 1;
+/// The most threads [`every_core`] gives.
+const MOST_CORES: usize = 64;
+
+/// The threads work that holds nothing past its own item runs on: every core the process may use,
+/// at least 1 and at most 64. Meshing a view's bodies and projecting them keep each item's result
+/// (the meshes stay within their byte budget whatever the count), so like hidden lines they need no
+/// cap of [`WORKERS`]: the result is the same on any number of threads. The browser build keeps
+/// [`WORKERS`].
+pub(crate) fn every_core() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::available_parallelism().map_or(1, usize::from).clamp(1, MOST_CORES)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        WORKERS
+    }
+}
+
+/// The positions of `weights`, the heaviest first (ties in order): the order workers take jobs
+/// in, so the longest start at once and none is left to run alone at the end.
+pub(crate) fn heaviest_first(weights: impl Iterator<Item = usize>) -> Vec<usize> {
+    let weights: Vec<usize> = weights.collect();
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by_key(|&k| std::cmp::Reverse(weights.get(k).copied().unwrap_or(0)));
+    order
+}
 const MESH_MIB: usize = 512;
 const MESH_BYTES: usize = MESH_MIB * 1024 * 1024;
 const MAX_BODIES: usize = 100_000;
@@ -113,6 +140,111 @@ pub(crate) struct Placed<'a> {
     /// Where it is from its group's first body: identity for the first, a rigid motion for the rest.
     pub transform: Mat,
 }
+
+/// The meshes bodies were meshed to lately, kept for the next scene that meshes one of them again,
+/// unchanged and at the same tolerance: after a design change, a drawing's views mesh only the
+/// bodies it changed. An entry holds a copy of its body (its records are shared, not copied) and is
+/// found only for the very same body ([`solidcraft_kernel::Body::same`]: the same record, split lines
+/// and mesh) showing the same placement of a shared display, so the mesh it gives is the one
+/// meshing would make. Looked up by the body's display cell first, which a body the design holds
+/// unchanged keeps. At most [`KEPT_MESH_BYTES`], the oldest going first.
+#[derive(Default)]
+pub(crate) struct KeptMeshes {
+    kept: Vec<KeptMesh>,
+    bytes: usize,
+    /// What finds the lines of the last scene's meshes, kept for the next scene that holds them.
+    pub index: super::scene::KeptIndex,
+}
+
+struct KeptMesh {
+    cell: usize,
+    body: solidcraft_kernel::Body,
+    /// Where a placed copy shows its original's display ([`solidcraft_kernel::Body::display_share`]).
+    shown_at: Option<[[f64; 4]; 4]>,
+    tolerance: solidcraft_kernel::MeshTolerance,
+    mesh: Arc<Mesh>,
+    bytes: usize,
+}
+
+/// The heap the meshes [`KeptMeshes`] keeps may hold at most.
+const KEPT_MESH_BYTES: usize = 256 << 20;
+
+/// Where `body` shows a display it shares, when it is a placed copy.
+fn shown_at(body: &ModelBody) -> Option<[[f64; 4]; 4]> {
+    body.body.display_share().map(|(_, at)| at)
+}
+
+impl KeptMesh {
+    /// Whether this is the mesh of `body` at `tolerance`, `body`'s display cell at `cell`.
+    fn of(&self, cell: usize, body: &solidcraft_kernel::Body, shown: Option<[[f64; 4]; 4]>, tolerance: &solidcraft_kernel::MeshTolerance) -> bool {
+        self.cell == cell && self.tolerance == *tolerance && self.shown_at == shown && self.body.same(body)
+    }
+}
+
+/// The address of `body`'s display cell, which the design keeps for it while it stays as it is.
+fn cell_of(body: &ModelBody) -> usize {
+    Arc::as_ptr(&body.display_identity()) as *const () as usize
+}
+
+impl KeptMeshes {
+    /// The mesh kept for `body` at `tolerance`.
+    fn find(&self, body: &ModelBody, tolerance: &solidcraft_kernel::MeshTolerance) -> Option<Arc<Mesh>> {
+        let (cell, shown) = (cell_of(body), shown_at(body));
+        self.kept.iter().find(|k| k.of(cell, &body.body, shown, tolerance)).map(|k| k.mesh.clone())
+    }
+
+    /// Keeps `made`, each in place of what was kept for the same body and tolerance, within
+    /// [`KEPT_MESH_BYTES`]: the oldest go first, and a mesh larger than that is not kept.
+    fn keep(&mut self, made: Vec<KeptMesh>) {
+        for mesh in made {
+            if mesh.bytes > KEPT_MESH_BYTES {
+                continue;
+            }
+            self.kept.retain(|k| !k.of(mesh.cell, &mesh.body, mesh.shown_at, &mesh.tolerance));
+            self.kept.push(mesh);
+        }
+        self.bytes = self.kept.iter().map(|k| k.bytes).fold(0, usize::saturating_add);
+        let mut first = 0;
+        while self.bytes > KEPT_MESH_BYTES
+            && let Some(old) = self.kept.get(first)
+        {
+            self.bytes -= old.bytes;
+            first += 1;
+        }
+        self.kept.drain(..first);
+    }
+
+    /// The heap the kept meshes hold, as [`buffer_bytes`] counts it.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Lets go of the oldest meshes until those kept hold at most `most` bytes.
+    pub(crate) fn trim(&mut self, most: usize) {
+        let mut first = 0;
+        while self.bytes > most
+            && let Some(old) = self.kept.get(first)
+        {
+            self.bytes -= old.bytes;
+            first += 1;
+        }
+        self.kept.drain(..first);
+    }
+
+    /// Lets go of the meshes of bodies `state` no longer holds as they were.
+    pub(crate) fn only_of(&mut self, state: &ModelState) {
+        let cells: std::collections::BTreeSet<usize> = state.bodies.iter().map(cell_of).collect();
+        self.kept.retain(|k| cells.contains(&k.cell));
+        self.bytes = self.kept.iter().map(|k| k.bytes).fold(0, usize::saturating_add);
+    }
+
+    /// How many meshes are kept.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.kept.len()
+    }
+}
+
 struct Prepared {
     visibility: Vec<bool>,
     tangent: Vec<bool>,
@@ -131,16 +263,18 @@ pub(super) fn claim(counter: &AtomicUsize, amount: usize, limit: usize) -> bool 
     }
 }
 
-pub(super) fn buffer_bytes(m: &Mesh) -> usize {
+// Charge the projection for the same geometry whether the mesh came from
+// the cache or was just made. The cache accounts for any flags it retains.
+fn buffer_bytes(m: &Mesh) -> usize {
     m.positions.capacity() * size_of::<Vec3>()
         + m.normals.capacity() * size_of::<Vec3>()
         + m.triangles.capacity() * size_of::<[u32; 3]>()
         + m.tri_face.capacity() * size_of::<u32>()
         + polyline_bytes(&m.edges)
-        + m.seams.capacity()
-        + m.smooth_edges.capacity()
-        + m.sharp_edges.capacity()
-        + adjacency_bytes(&m.edge_faces)
+}
+
+pub(super) fn kept_buffer_bytes(m: &Mesh) -> usize {
+    buffer_bytes(m) + m.seams.capacity() + m.smooth_edges.capacity() + m.sharp_edges.capacity() + adjacency_bytes(&m.edge_faces)
 }
 
 fn polyline_bytes(edges: &Vec<Vec<Vec3>>) -> usize {
@@ -152,7 +286,8 @@ fn adjacency_bytes(adjacency: &Vec<Vec<u32>>) -> usize {
 }
 
 struct SharedEdges {
-    adjacency: Vec<Vec<u32>>,
+    // A cached mesh already owns its adjacency. A one-use mesh lends it here.
+    adjacency: Option<Vec<Vec<u32>>>,
     workspace: usize,
 }
 
@@ -190,17 +325,22 @@ impl MeshBudget {
     }
 }
 
-fn trim_mesh(mesh: &mut Mesh, share: bool) -> Option<(usize, SharedEdges)> {
-    mesh.seams = Vec::new();
-    mesh.smooth_edges = Vec::new();
-    mesh.sharp_edges = Vec::new();
-    let adjacency = std::mem::take(&mut mesh.edge_faces);
-    (share && adjacency.len() == mesh.edges.len()).then(|| {
-        let bytes = adjacency_bytes(&adjacency);
-        // A worker moves the edge polylines, copies their adjacency and flags each edge.
-        let workspace = polyline_bytes(&mesh.edges) + bytes + 3 * mesh.edges.len();
-        (bytes, SharedEdges { adjacency, workspace })
-    })
+fn trim_mesh(mesh: &mut Arc<Mesh>, share: bool) -> Option<(usize, SharedEdges)> {
+    // A unique mesh can shed all display metadata. Never clone a shared one to trim it.
+    let adjacency = Arc::get_mut(mesh).map(|m| {
+        m.seams = Vec::new();
+        m.smooth_edges = Vec::new();
+        m.sharp_edges = Vec::new();
+        std::mem::take(&mut m.edge_faces)
+    });
+    let faces = adjacency.as_ref().unwrap_or(&mesh.edge_faces);
+    if !share || faces.len() != mesh.edges.len() {
+        return None;
+    }
+    // Charge the adjacency even if the original cache already holds it.
+    let bytes = adjacency_bytes(faces);
+    let workspace = polyline_bytes(&mesh.edges) + bytes + 3 * mesh.edges.len();
+    Some((bytes, SharedEdges { adjacency, workspace }))
 }
 
 fn rigid(m: &Mat) -> bool {
@@ -236,7 +376,19 @@ pub(crate) fn prepare(
 
 /// The export meshes of already placed bodies, including a drawing view's cut geometry.
 pub(crate) fn prepare_placed(items: &[Placed<'_>], cmd: &str, tolerance: f64, ask: Ask, says: fn(Refused) -> String) -> Result<Scene> {
-    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, tessellate)
+    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, None, tessellate)
+}
+
+/// [`prepare_placed`], meshing only the bodies `kept` holds no mesh of, and keeping what it meshes there.
+pub(crate) fn prepare_placed_kept(
+    items: &[Placed<'_>],
+    cmd: &str,
+    tolerance: f64,
+    ask: Ask,
+    says: fn(Refused) -> String,
+    kept: &mut KeptMeshes,
+) -> Result<Scene> {
+    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, Some(kept), tessellate)
 }
 
 fn prepare_limited(
@@ -246,9 +398,37 @@ fn prepare_limited(
     ask: Ask,
     says: fn(Refused) -> String,
     limit: usize,
-    mesh_body: impl Fn(&Placed<'_>, &solidcraft_kernel::MeshTolerance) -> solidcraft_kernel::Result<Mesh> + Sync,
+    kept: Option<&mut KeptMeshes>,
+    make: impl Fn(&Placed<'_>, &solidcraft_kernel::MeshTolerance) -> solidcraft_kernel::Result<Mesh> + Sync,
 ) -> Result<Scene> {
     let progress = Stage::new("dxf_meshes", items.len());
+    // Share the actual buffers with the drawing cache. Do not stage a whole second
+    // assembly before enforcing the cache budget. One-shot exports stage nothing.
+    let made = Mutex::new(Vec::new());
+    let staged = AtomicUsize::new(0);
+    let found = kept.as_deref();
+    let mesh_body = |item: &Placed<'_>, tolerance: &solidcraft_kernel::MeshTolerance| -> solidcraft_kernel::Result<Arc<Mesh>> {
+        if let Some(mesh) = found.and_then(|cache| cache.find(item.body, tolerance)) {
+            return Ok(mesh);
+        }
+        let mesh = Arc::new(make(item, tolerance)?);
+        if found.is_some() {
+            let bytes = kept_buffer_bytes(&mesh);
+            if claim(&staged, bytes, KEPT_MESH_BYTES)
+                && let Ok(mut made) = made.lock()
+            {
+                made.push(KeptMesh {
+                    cell: cell_of(item.body),
+                    body: item.body.body.clone(),
+                    shown_at: shown_at(item.body),
+                    tolerance: *tolerance,
+                    bytes,
+                    mesh: mesh.clone(),
+                });
+            }
+        }
+        Ok(mesh)
+    };
     let mut firsts = Vec::new();
     let mut followers = Vec::new();
     let mut mesh_jobs = Vec::new();
@@ -272,8 +452,12 @@ fn prepare_limited(
     let budget = (!followers.is_empty()).then(|| Mutex::new(MeshBudget::new(limit)));
     let tolerance = solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(solidcraft_kernel::DISPLAY_ANGLE) };
     let mut prepared: Vec<Option<Prepared>> = (0..items.len()).map(|_| None).collect();
-    let mut meshes: Vec<Option<Mesh>> = (0..firsts.len()).map(|_| None).collect();
-    for (index, result) in mesh_jobs.iter().copied().zip(map_with_local_pools(&mesh_jobs, WORKERS, |&index| {
+    let mut meshes: Vec<Option<Arc<Mesh>>> = (0..firsts.len()).map(|_| None).collect();
+    // The bodies with the most faces start first: one large body meshed last would keep the scene
+    // waiting on it alone while the other workers have finished.
+    let order = heaviest_first(mesh_jobs.iter().map(|&index| items.get(index).map_or(0, |item| item.body.body.face_count())));
+    let mesh_jobs: Vec<usize> = order.into_iter().filter_map(|k| mesh_jobs.get(k).copied()).collect();
+    let job = |&index: &usize| -> solidcraft_kernel::Result<std::result::Result<(Prepared, Option<Arc<Mesh>>), Refused>> {
         if let Err(refused) = progress.check() {
             return Ok(Err(refused));
         }
@@ -300,7 +484,11 @@ fn prepare_limited(
             return Ok(Err(refused));
         }
         Ok(Ok((edges, geometry)))
-    })) {
+    };
+    let mut results: Vec<_> = mesh_jobs.iter().copied().zip(map_with_local_pools(&mesh_jobs, every_core(), job)).collect();
+    // Read in the bodies' order, so a failure is named as it was whichever body started first.
+    results.sort_by_key(|(index, _)| *index);
+    for (index, result) in results {
         let (edges, geometry) = result?.map_err(|e| bad(cmd, says(e)))?;
         if let Some(mesh) = geometry
             && let Some(item) = items.get(index)
@@ -329,7 +517,7 @@ fn prepare_limited(
             // Reclassify only its edges: seams and authored splits are evaluated in place.
             let mut mesh = Mesh {
                 edges: source.edges.iter().map(|line| line.iter().map(|point| apply_point(&item.transform, *point)).collect()).collect(),
-                edge_faces: reuse.adjacency.clone(),
+                edge_faces: reuse.adjacency.as_ref().unwrap_or(&source.edge_faces).clone(),
                 ..Mesh::default()
             };
             item.body.body.flag_mesh_edges(&mut mesh);
@@ -348,7 +536,7 @@ fn prepare_limited(
             *slot = Some(edges);
         }
     }
-    let meshes = meshes.into_iter().map(|m| m.map(Arc::new).ok_or_else(|| bad(cmd, "missing export geometry"))).collect::<Result<Vec<_>>>()?;
+    let meshes = meshes.into_iter().map(|m| m.ok_or_else(|| bad(cmd, "missing export geometry"))).collect::<Result<Vec<_>>>()?;
     let mut placements = Vec::with_capacity(items.len());
     let mut triangles = 0usize;
     for (item, p) in items.iter().zip(prepared) {
@@ -369,6 +557,9 @@ fn prepare_limited(
         });
     }
     let bytes = budget.map_or_else(|| bytes.load(Ordering::Relaxed), |b| b.geometry);
+    if let Some(kept) = kept {
+        kept.keep(made.into_inner().unwrap_or_default());
+    }
     Ok(Scene { meshes, placements, triangles, bytes, sources: ask.sources, reference_hides_model: true })
 }
 
@@ -490,6 +681,12 @@ pub(super) fn transformed_bounds(mesh: &Mesh, m: &Mat) -> Aabb3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heaviest_first_keeps_ties_in_order() {
+        assert_eq!(heaviest_first([3, 9, 3, 0, 9].into_iter()), vec![1, 4, 0, 2, 3]);
+        assert!(heaviest_first(std::iter::empty()).is_empty());
+    }
     #[test]
     fn only_proper_rigid_placements_share_geometry() {
         assert!(rigid(&solidcraft_doc::rigid(Vec3::new(1., 2., 3.), Vec3::ZERO, Vec3::Z, 0.7)));
@@ -504,14 +701,15 @@ mod tests {
 
     #[test]
     fn optional_adjacency_yields_to_required_mesh_buffers() {
-        let mut first = Mesh { edges: vec![vec![Vec3::ZERO, Vec3::X]], edge_faces: vec![vec![0, 1]], ..Mesh::default() };
+        let first = Mesh { edges: vec![vec![Vec3::ZERO, Vec3::X]], edge_faces: vec![vec![0, 1]], ..Mesh::default() };
         let extra = Mesh { positions: vec![Vec3::ZERO; 4], ..Mesh::default() };
+        let mut first = Arc::new(first);
         let shared = trim_mesh(&mut first, true);
-        let geometry = buffer_bytes(&first) + buffer_bytes(&extra);
+        let geometry = kept_buffer_bytes(&first) + kept_buffer_bytes(&extra);
         let mut budget = MeshBudget::new(geometry);
-        assert!(budget.retain(buffer_bytes(&first), 0, shared));
+        assert!(budget.retain(kept_buffer_bytes(&first), 0, shared));
         assert!(!budget.shared.is_empty());
-        assert!(budget.retain(buffer_bytes(&extra), 1, None));
+        assert!(budget.retain(kept_buffer_bytes(&extra), 1, None));
         assert!(budget.shared.is_empty());
         assert_eq!(budget.geometry, geometry);
         assert_eq!(budget.remaining(), 0);
@@ -533,7 +731,9 @@ mod tests {
             calls.fetch_add(1, Ordering::Relaxed);
             tessellate(item, tolerance)
         };
-        let run_at_limit = |items: &[Placed<'_>], limit| prepare_limited(items, "test", 0.02, ask, |why| why.to_string(), limit, counted);
+        let run_at_limit = |items: &[Placed<'_>], limit| {
+            prepare_limited(items, "test", 0.02, ask, |why| why.to_string(), limit, Some(&mut KeptMeshes::default()), counted)
+        };
         let reuse = run_at_limit(&items, MESH_BYTES).unwrap();
         assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
         assert_eq!(reuse.placements.len(), 2);
@@ -594,5 +794,83 @@ mod tests {
         let [(a, true, ta), (b, true, tb)] = others.as_slice() else { panic!("{others:?}") };
         assert!(a != b && a != g0 && b != g0 && *ta == IDENTITY && *tb == IDENTITY, "{others:?}");
         assert_eq!(placed(&s, &world, |b| b.definition_name() != "Plate", "test").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_drawing_shares_mesh_buffers_but_classifies_each_view_separately() {
+        let mut s = Session::default();
+        let part = s.execute("component.create", &serde_json::json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+        s.execute("solid.box", &serde_json::json!({"length":10, "width":8, "height":5, "operation":"new"})).unwrap();
+        s.execute("occurrence.copy", &serde_json::json!({"occurrence":part, "translate":[30,0,0]})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component":0})).unwrap();
+        let world = s.world_state().unwrap();
+        let items = placed(&s, &world, |_| true, "test").unwrap();
+        let mut kept = KeptMeshes::default();
+        let mut previous = None;
+        for tangent_edges in [false, true, false] {
+            let ask = Ask { tangent_edges, sources: true, tangent_joins: true };
+            let scene = prepare_placed_kept(&items, "test", 0.02, ask, |r| r.to_string(), &mut kept).unwrap();
+            let fresh = prepare_placed(&items, "test", 0.02, ask, |r| r.to_string()).unwrap();
+            assert_eq!(scene.meshes.len(), 1);
+            assert_eq!(scene.placements.len(), 2);
+            assert_eq!(scene.bytes, fresh.bytes);
+            assert_eq!(scene.triangles, fresh.triangles);
+            let mesh = &scene.meshes[0];
+            assert!(Arc::ptr_eq(mesh, &kept.kept[0].mesh));
+            assert_eq!(kept.bytes(), kept_buffer_bytes(mesh));
+            if let Some(prev) = previous.replace(mesh.clone()) {
+                assert!(Arc::ptr_eq(&prev, mesh));
+            }
+            for (a, b) in scene.placements.iter().zip(&fresh.placements) {
+                assert_eq!((&a.visibility, &a.tangent, &a.joins), (&b.visibility, &b.tangent, &b.joins));
+            }
+        }
+        kept.trim(0);
+        assert_eq!(kept.bytes(), 0);
+        assert!(!previous.unwrap().triangles.is_empty());
+    }
+
+    /// The meshes made for one scene serve the next: a body the design holds unchanged is not
+    /// meshed again, at the same chord, and gives the same scene as meshing it would; a body a
+    /// change made anew is meshed, and so is every body at another chord.
+    #[test]
+    fn a_body_kept_unchanged_is_not_meshed_again() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap();
+        run(&mut s, "parameters.change", serde_json::json!({"name": "w", "expression": "4 mm"}));
+        run(&mut s, "solid.box", serde_json::json!({"length": 10, "width": 8, "height": 5, "body_name": "Fixed", "operation": "new"}));
+        run(
+            &mut s,
+            "solid.box",
+            serde_json::json!({"length": "w", "width": 4, "height": 4, "corner": [0, 30, 0], "body_name": "Sized", "operation": "new"}),
+        );
+        let ask = Ask { tangent_edges: true, sources: true, tangent_joins: true };
+        let calls = AtomicUsize::new(0);
+        let counted = |item: &Placed<'_>, tolerance: &solidcraft_kernel::MeshTolerance| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            tessellate(item, tolerance)
+        };
+        let mut kept = KeptMeshes::default();
+        let scene = |s: &Session, chord: f64, kept: &mut KeptMeshes| {
+            let world = s.world_state().unwrap();
+            kept.only_of(&world);
+            let items = placed(s, &world, |_| true, "test").unwrap();
+            let scene = prepare_limited(&items, "test", chord, ask, |why| why.to_string(), MESH_BYTES, Some(kept), counted).unwrap();
+            let fresh = prepare_placed(&items, "test", chord, ask, |why| why.to_string()).unwrap();
+            for (a, b) in scene.meshes.iter().zip(&fresh.meshes) {
+                assert_eq!((&a.positions, &a.triangles, &a.edges), (&b.positions, &b.triangles, &b.edges));
+            }
+            for (a, b) in scene.placements.iter().zip(&fresh.placements) {
+                assert_eq!((&a.visibility, &a.tangent, &a.joins), (&b.visibility, &b.tangent, &b.joins));
+            }
+            (calls.swap(0, Ordering::Relaxed), scene.triangles == fresh.triangles)
+        };
+        assert_eq!(scene(&s, 0.02, &mut kept), (2, true));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(scene(&s, 0.02, &mut kept), (0, true));
+        run(&mut s, "parameters.change", serde_json::json!({"name": "w", "expression": "6 mm"}));
+        assert_eq!(scene(&s, 0.02, &mut kept), (1, true), "only the box the change made anew");
+        assert_eq!(kept.len(), 2, "the old box's mesh went with it");
+        assert_eq!(scene(&s, 0.05, &mut kept), (2, true));
     }
 }

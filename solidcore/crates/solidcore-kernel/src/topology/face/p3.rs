@@ -111,8 +111,10 @@
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::CRV_ON_SURF_TYPE;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignore_status, ignored, EntityRef, Result, SolidError};
+use crate::geom::check_memo;
+use crate::geom::content::{ContentId, Digest};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::geom::extent3d::Extent3d;
@@ -129,6 +131,9 @@ use crate::intersect::point_class::{
 };
 use crate::kernel::Kernel;
 use crate::mass::loop_area::{loop_area_sign, LoopAreaSign};
+use crate::mass::loop_moments::{
+    pieces_length, projected_area_sign, sign_cuts, CoordinatePlane, LoopPiece,
+};
 use crate::math::{Point3, Vec3, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -458,6 +463,26 @@ pub fn set_tolerance(
     Ok(())
 }
 
+/// Every face of `b` whose tolerance is below the body's (not upstream), raised to it with its
+/// edges ([`set_tolerance`], tolerances only grow): the check holds a face's tolerance at the
+/// body's or above (`SmBrep` Test #6). A body whose tolerance an offset raised to cover a net it
+/// fitted coarser (a runaway fit of an imported loft's offset) keeps its other faces, the ones
+/// the operation copied from its input, at the tolerance they had; this states them at the
+/// body's. No face of a body whose faces already are is touched.
+///
+/// # Errors
+///
+/// Those of the face walk and [`set_tolerance`].
+pub fn raise_faces_to_body_tolerance(b: &mut Brep) -> Result<()> {
+    let body = b.tolerance();
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        if b.face(f)?.tolerance < body {
+            set_tolerance(b, f, body, true, true)?;
+        }
+    }
+    Ok(())
+}
+
 /// `delete pFace`: `~SmFace` notifies `SM_NO_DESTRUCTION` (`Notify(op, this, NULL,
 /// NULL)` through the face's context, `GetContext()`: the environment's, else `k`'s;
 /// no trim cache), whose status it ignores ([`SolidError::Unported`] propagates); the
@@ -551,12 +576,116 @@ pub fn notify_loops(
             // the walk over the face's edge uses is skipped. It ran once per edge added
             // to a face, over every edge use of that face: building the cap of an
             // outline of N lines cost O(N²).
-            let listened = env.context.as_deref().is_some_and(|c| {
-                c.user_notify_callback().is_some() || c.sys_notify_callback().is_some()
-            });
-            let eus = if operation == N::PostEdit && !listened {
-                Vec::new()
-            } else {
+            let listened = env
+                .context
+                .as_deref()
+                .is_some_and(crate::geom::context::Context::has_notify_observers);
+            if operation == N::PostEdit && !listened {
+                // (not upstream, #14329) An edge use's `PostEdit` changes nothing of it,
+                // and `topo::notify` -> `a_object::notify` -> `object::notify` is a pure
+                // no-op on `PostEdit` with no notify callback. Walk only the selected
+                // loopuses inline (zero Vec allocation when no cached gaps are initialized)
+                // and reset only vertex uses whose gaps are initialized (or dangling, so
+                // error ordering matches `vu1::notify`).
+                let mut reset_vus: Vec<VertexuseId> = Vec::new();
+                {
+                    let Some(fu) = b.face(f)?.faceuse else {
+                        return Ok(());
+                    };
+                    let max_steps = b.edgeuses().len();
+                    let visit_lu =
+                        |lu: LoopuseId, reset_vus: &mut Vec<VertexuseId>| -> Result<()> {
+                            use crate::topology::LoopuseStart;
+                            match b.loopuse(lu)?.start {
+                                LoopuseStart::Vertexuse(Some(vu)) => {
+                                    #[cfg(test)]
+                                    tests::VERTEX_USE_NOTICES.with(|n| n.set(n.get() + 1));
+                                    match b.vertexuse(vu) {
+                                        Ok(r)
+                                            if !r.vertex_edge_gap.is_init()
+                                                && !r.vertex_face_gap.is_init() => {}
+                                        _ => reset_vus.push(vu),
+                                    }
+                                }
+                                LoopuseStart::Vertexuse(None) => {
+                                    return Err(SolidError::invalid_input(
+                                        "topology::face::p4",
+                                        "GetUpwardVertexuses: edge use without vertex use",
+                                    ));
+                                }
+                                LoopuseStart::Unknown | LoopuseStart::Edgeuse(None) => {}
+                                LoopuseStart::Edgeuse(Some(start)) => {
+                                    let mut steps = 0usize;
+                                    let mut eu = Some(start);
+                                    while let Some(cur) = eu {
+                                        if steps > max_steps {
+                                            return Err(SolidError::invalid_input(
+                                                "topology::loopuse",
+                                                "loop use CCW chain does not close",
+                                            ));
+                                        }
+                                        steps += 1;
+                                        let rec = b.edgeuse(cur)?;
+                                        let Some(vu) = rec.vertexuse else {
+                                            return Err(SolidError::invalid_input(
+                                                "topology::face::p4",
+                                                "GetUpwardVertexuses: edge use without vertex use",
+                                            ));
+                                        };
+                                        #[cfg(test)]
+                                        tests::VERTEX_USE_NOTICES.with(|n| n.set(n.get() + 1));
+                                        match b.vertexuse(vu) {
+                                            Ok(r)
+                                                if !r.vertex_edge_gap.is_init()
+                                                    && !r.vertex_face_gap.is_init() => {}
+                                            _ => reset_vus.push(vu),
+                                        }
+                                        eu = rec.ccw;
+                                        if eu == Some(start) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        };
+                    let faceuse = b.faceuse(fu)?;
+                    if let Some(target_loops) = loops {
+                        for &l in target_loops {
+                            let lu = b.loop_(l)?.loopuse.ok_or_else(|| {
+                                SolidError::invalid_input(
+                                    "topology::edgeuse::p1",
+                                    "GetLoopuses: loop without loop use",
+                                )
+                            })?;
+                            if b.loopuse(lu)?.faceuse == Some(fu) {
+                                visit_lu(lu, &mut reset_vus)?;
+                                continue;
+                            }
+                            let other = b.loopuse(lu)?.mate.ok_or_else(|| {
+                                SolidError::invalid_input(
+                                    "topology::edgeuse::p1",
+                                    "GetLoopuses: loop use without other loop use",
+                                )
+                            })?;
+                            if b.loopuse(other)?.faceuse == Some(fu) {
+                                visit_lu(other, &mut reset_vus)?;
+                            }
+                        }
+                    } else {
+                        for &lu in &faceuse.loopuses {
+                            visit_lu(lu, &mut reset_vus)?;
+                        }
+                    }
+                }
+                for vu in reset_vus {
+                    let r = b.vertexuse_mut(vu)?;
+                    r.vertex_edge_gap.reset();
+                    r.vertex_face_gap.reset();
+                }
+                return Ok(());
+            }
+            let eus = {
                 #[cfg(test)]
                 tests::EDGE_USE_WALKS.with(|n| n.set(n.get() + 1));
                 upward_edgeuses(b, f, loops)?
@@ -887,8 +1016,418 @@ impl LoopOrientationSampler<'_> {
 }
 
 /// The orientation of the closed UV loop of `uv_curves` (curve `i` taken backwards where
+/// Not upstream: certified Green's-theorem signed area orientation for a closed UV loop
+/// whose trims are clamped degree-1 non-rational B-spline polylines (`w == NOW` or `1.0`)
+/// and/or clamped degree-2 positive-weight piecewise rational Bezier B-splines (interior
+/// knots strictly increasing with multiplicity 2, e.g. NURBS circles, arcs, ellipses).
+///
+/// For any rational quadratic Bezier span `(P_0, P_1, P_2)` with positive weights
+/// `w_0, w_1, w_2 > 0`, the signed lobe area between chord `P_0 -> P_2` and the arc is
+/// `A_lobe = T * I(w_0, w_1, w_2)` where `T = 0.5 * ((P_1 - P_0) x (P_2 - P_0))` and
+/// `I = int_0^inf 2 w_1 w_2 s^2 / D(s)^2 ds`. Since `h(s) = w_2 s^2 / D(s)` has
+/// `h'(s) = (2 w_0 w_2 s + 2 w_1 w_2 s^2) / D(s)^2 > integrand > 0` on `(0, inf)` with
+/// `h(0) = 0, h(inf) = 1`, we have strictly `0 < I < 1`, so `A_lobe` lies strictly inside
+/// `[min(0, T), max(0, T)]`. Computed in outward-rounded interval arithmetic (`Ivl`)
+/// without cloning `NurbsCurve`s or running polynomial quadrature; returns `None` when any
+/// curve falls outside this form or the enclosure contains 0 (caller falls back to
+/// `loop_area_sign`).
+fn certified_low_degree_orientation(uv_curves: &[&Curve], senses: &[bool]) -> Option<OrientType> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::nurbs::math::{CPoint, NOW};
+
+    if uv_curves.is_empty() || senses.len() < uv_curves.len() {
+        return None;
+    }
+    for &c in uv_curves {
+        let bs = c.b_spline_base()?;
+        let nurb = bs.nurb.as_ref()?;
+        let cpts = nurb.cpts();
+        let knots = nurb.knots();
+        let is_rat = nurb.is_rational();
+        match nurb.degree() {
+            1 => {
+                if cpts.len() < 2 || knots.len() != cpts.len().checked_add(2)? {
+                    return None;
+                }
+                let km2 = knots.len().checked_sub(2).and_then(|i| knots.get(i))?;
+                let interior = knots.get(1..knots.len().saturating_sub(1))?;
+                let (Some(&k0), Some(&k1), Some(&km1)) =
+                    (knots.first(), knots.get(1), knots.last())
+                else {
+                    return None;
+                };
+                if !(k0 == k1
+                    && *km2 == km1
+                    && k0 < km1
+                    && k0.is_finite()
+                    && km1.is_finite()
+                    && interior
+                        .windows(2)
+                        .all(|w| matches!(w, [a, b] if a.is_finite() && b.is_finite() && a < b)))
+                {
+                    return None;
+                }
+                if !cpts.iter().all(|cp| {
+                    (cp.w != NOW) == is_rat
+                        && (cp.w == NOW || cp.w == 1.0)
+                        && cp.x.is_finite()
+                        && cp.y.is_finite()
+                }) {
+                    return None;
+                }
+            }
+            2 => {
+                let n = cpts.len();
+                if n < 3 || (n - 1) % 2 != 0 || knots.len() != n.checked_add(3)? {
+                    return None;
+                }
+                let spans = (n - 1) / 2;
+                let m = knots.len().checked_sub(1)?;
+                let (Some(&k0), Some(&k1), Some(&k2)) = (knots.first(), knots.get(1), knots.get(2))
+                else {
+                    return None;
+                };
+                let (Some(&km2), Some(&km1), Some(&km0)) = (
+                    knots.get(m.checked_sub(2)?),
+                    knots.get(m.checked_sub(1)?),
+                    knots.get(m),
+                ) else {
+                    return None;
+                };
+                if !(k0.is_finite()
+                    && km0.is_finite()
+                    && k0 == k1
+                    && k1 == k2
+                    && km2 == km1
+                    && km1 == km0
+                    && k0 < km0)
+                {
+                    return None;
+                }
+                for s in 0..spans {
+                    let i_start = 2usize.checked_add(s.checked_mul(2)?)?;
+                    let (&ks, &ke) = (knots.get(i_start)?, knots.get(i_start.checked_add(1)?)?);
+                    if !(ks.is_finite() && ke.is_finite() && ks < ke) {
+                        return None;
+                    }
+                    if s > 0 {
+                        let &kp = knots.get(i_start.checked_sub(1)?)?;
+                        if kp != ks {
+                            return None;
+                        }
+                    }
+                }
+                if !cpts.iter().all(|cp| {
+                    (cp.w != NOW) == is_rat
+                        && (cp.w == NOW || (cp.w.is_finite() && cp.w > 0.0))
+                        && cp.x.is_finite()
+                        && cp.y.is_finite()
+                }) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let euclid_ivl = |cp: &CPoint| -> Option<(Ivl, Ivl)> {
+        if cp.w == NOW || cp.w == 1.0 {
+            Some((Ivl::from(cp.x), Ivl::from(cp.y)))
+        } else if cp.w.is_finite() && cp.w > 0.0 {
+            let w = Ivl::from(cp.w);
+            let x = Ivl::from(cp.x) / w;
+            let y = Ivl::from(cp.y) / w;
+            (x.lo.is_finite() && x.hi.is_finite() && y.lo.is_finite() && y.hi.is_finite())
+                .then_some((x, y))
+        } else {
+            None
+        }
+    };
+
+    let half = Ivl::from(0.5);
+    let add_seg = |sum: Ivl, x0: Ivl, a: (Ivl, Ivl), b: (Ivl, Ivl)| -> Ivl {
+        sum + ((a.0 - x0) + (b.0 - x0)) * (b.1 - a.1) * half
+    };
+
+    let mut first_pt: Option<(Ivl, Ivl)> = None;
+    let mut prev_pt: Option<(Ivl, Ivl)> = None;
+    let mut x0 = Ivl::from(0.0);
+    let mut sum = Ivl::from(0.0);
+
+    for (&c, &forwards) in uv_curves.iter().zip(senses.iter()) {
+        let nurb = c.b_spline_base()?.nurb.as_ref()?;
+        let cpts = nurb.cpts();
+        match nurb.degree() {
+            1 => {
+                if forwards {
+                    for cp in cpts {
+                        let pt = euclid_ivl(cp)?;
+                        if let Some(prev) = prev_pt {
+                            sum = add_seg(sum, x0, prev, pt);
+                        } else {
+                            first_pt = Some(pt);
+                            x0 = Ivl::from(pt.0.lo);
+                        }
+                        prev_pt = Some(pt);
+                    }
+                } else {
+                    for cp in cpts.iter().rev() {
+                        let pt = euclid_ivl(cp)?;
+                        if let Some(prev) = prev_pt {
+                            sum = add_seg(sum, x0, prev, pt);
+                        } else {
+                            first_pt = Some(pt);
+                            x0 = Ivl::from(pt.0.lo);
+                        }
+                        prev_pt = Some(pt);
+                    }
+                }
+            }
+            2 => {
+                let spans = (cpts.len() - 1) / 2;
+                let mut emit_span =
+                    |p0: (Ivl, Ivl), p1: (Ivl, Ivl), p2: (Ivl, Ivl)| -> Option<()> {
+                        if let Some(prev) = prev_pt {
+                            sum = add_seg(sum, x0, prev, p0);
+                        } else {
+                            first_pt = Some(p0);
+                            x0 = Ivl::from(p0.0.lo);
+                        }
+                        sum = add_seg(sum, x0, p0, p2);
+                        let tri =
+                            ((p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0)) * half;
+                        if !(tri.lo.is_finite() && tri.hi.is_finite()) {
+                            return None;
+                        }
+                        sum = sum + Ivl::new(tri.lo.min(0.0), tri.hi.max(0.0));
+                        prev_pt = Some(p2);
+                        Some(())
+                    };
+                if forwards {
+                    for s in 0..spans {
+                        let base = s.checked_mul(2)?;
+                        let p0 = euclid_ivl(cpts.get(base)?)?;
+                        let p1 = euclid_ivl(cpts.get(base.checked_add(1)?)?)?;
+                        let p2 = euclid_ivl(cpts.get(base.checked_add(2)?)?)?;
+                        emit_span(p0, p1, p2)?;
+                    }
+                } else {
+                    for s in (0..spans).rev() {
+                        let base = s.checked_mul(2)?;
+                        let p0 = euclid_ivl(cpts.get(base.checked_add(2)?)?)?;
+                        let p1 = euclid_ivl(cpts.get(base.checked_add(1)?)?)?;
+                        let p2 = euclid_ivl(cpts.get(base)?)?;
+                        emit_span(p0, p1, p2)?;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    if let (Some(prev), Some(first)) = (prev_pt, first_pt) {
+        sum = add_seg(sum, x0, prev, first);
+    }
+    if !(sum.lo.is_finite() && sum.hi.is_finite()) {
+        return None;
+    }
+    if sum.lo > 0.0 {
+        Some(OrientType::Same)
+    } else if sum.hi < 0.0 {
+        Some(OrientType::Opposite)
+    } else {
+        None
+    }
+}
+
+/// Borrowed variant of [`uv_loop_orientation`] (no `bounds`, avoids cloning every trim
+/// curve when all trims are already present on `b`).
+fn uv_loop_orientation_refs(
+    k: &Kernel,
+    uv_curves: &[&Curve],
+    senses: &[bool],
+) -> Result<OrientType> {
+    if let Some(orient) = certified_low_degree_orientation(uv_curves, senses) {
+        return Ok(orient);
+    }
+    let mut nurbs = Vec::new();
+    for &c in uv_curves {
+        let Some(bs) = c.b_spline_base() else {
+            return Ok(OrientType::Unknown);
+        };
+        nurbs.push(NurbsCurve::of(bs)?);
+    }
+    if senses.len() < nurbs.len() {
+        return Err(null("ComputeLoopOrientation: fewer senses than curves"));
+    }
+    let lp: Vec<(&NurbsCurve, bool)> = nurbs.iter().zip(senses.iter().copied()).collect();
+    // the control polygons first: a sign they decide is the area's, so the one certified
+    if let Some(positive) = crate::mass::loop_area::bezier_hull_area_sign(&lp) {
+        return Ok(if positive {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        });
+    }
+    Ok(match loop_area_sign(k, &lp)? {
+        LoopAreaSign::Positive(_) => OrientType::Same,
+        LoopAreaSign::Negative(_) => OrientType::Opposite,
+        LoopAreaSign::Undecided(_) => OrientType::Unknown,
+    })
+}
+
+/// Whether `eu` has a UV trim that is a `Line` or clamped non-rational degree-1 `BSpline`
+/// covering its edge's finite interval (so `normalized_evaluate` at its ends is infallible).
+fn has_infallible_linear_trim(b: &Brep, eu: EdgeuseId) -> Result<bool> {
+    let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+        return Ok(false);
+    };
+    let Some(e) = eu1::edge(b, eu)? else {
+        return Ok(false);
+    };
+    let edge_ivl = b.edge(e)?.interval;
+    if !(edge_ivl.min().is_finite()
+        && edge_ivl.max().is_finite()
+        && edge_ivl.min() <= edge_ivl.max())
+    {
+        return Ok(false);
+    }
+    let nat = trim.natural_interval();
+    if !(nat.min().is_finite()
+        && nat.max().is_finite()
+        && edge_ivl.min() >= nat.min() - EFF_ZERO
+        && edge_ivl.max() <= nat.max() + EFF_ZERO)
+    {
+        return Ok(false);
+    }
+    match trim.kind() {
+        CurveKind::Line(_) => Ok(true),
+        CurveKind::BSpline(bs) => {
+            let Some(nurb) = bs.nurb.as_ref() else {
+                return Ok(false);
+            };
+            let cpts = nurb.cpts();
+            let knots = nurb.knots();
+            let valid = nurb.degree() == 1
+                && cpts.len() >= 2
+                && knots.len() == cpts.len() + 2
+                && knots.first() == knots.get(1)
+                && knots.len().checked_sub(2).and_then(|i| knots.get(i)) == knots.last()
+                && knots
+                    .windows(2)
+                    .all(|w| matches!(w, [a, b] if a.is_finite() && b.is_finite() && a <= b))
+                && cpts.iter().all(|cp| {
+                    (cp.w == crate::nurbs::math::NOW || cp.w == 1.0)
+                        && cp.x.is_finite()
+                        && cp.y.is_finite()
+                });
+            Ok(valid)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Not upstream (under `Kernel::memoize_curve_caches`): proves `face2::are_connected(prev, eu)`
+/// returns `true` on a planar face without calling `compute_uv_point` (`local_point_solve`)
+/// twice when `mate(prev)` and `eu` meet at the same vertex `v`, `v`'s orthogonal planar
+/// projection lies inside the face domain well within `v.tolerance + face.tolerance`, and
+/// all four corner trims are infallible linear trims (so both `compute_uv_point` calls
+/// converge to the identical planar projection). Returns `Ok(None)` to fall back to
+/// `face2::are_connected`.
+fn planar_corner_connected(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    prev: EdgeuseId,
+    eu: EdgeuseId,
+) -> Result<Option<bool>> {
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::VertexuseOwner;
+
+    if !k.memoize_curve_caches {
+        return Ok(None);
+    }
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(None);
+    };
+    let Some(mate) = eu1::mate(b, prev)? else {
+        return Ok(None);
+    };
+    let (Some(vu1), Some(vu2)) = (eu1::vertexuse(b, mate)?, eu1::vertexuse(b, eu)?) else {
+        return Ok(None);
+    };
+    let (Some(v1), Some(v2)) = (vu1::vertex(b, vu1)?, vu1::vertex(b, vu2)?) else {
+        return Ok(None);
+    };
+    if v1 != v2 {
+        return Ok(None);
+    }
+    let (VertexuseOwner::Edgeuse(Some(eu_a)), VertexuseOwner::Edgeuse(Some(eu_b))) =
+        (b.vertexuse(vu1)?.owner, b.vertexuse(vu2)?.owner)
+    else {
+        return Ok(None);
+    };
+    if eu1::face(b, eu_a)? != Some(f) || eu1::face(b, eu_b)? != Some(f) {
+        return Ok(None);
+    }
+    let (Some(cw_a), Some(cw_b)) = (b.edgeuse(eu_a)?.cw, b.edgeuse(eu_b)?.cw) else {
+        return Ok(None);
+    };
+    if !(has_infallible_linear_trim(b, eu_a)?
+        && has_infallible_linear_trim(b, cw_a)?
+        && has_infallible_linear_trim(b, eu_b)?
+        && has_infallible_linear_trim(b, cw_b)?)
+    {
+        return Ok(None);
+    }
+    let domain = face2::uv_domain(b, f)?;
+    if !(domain.min().x.is_finite()
+        && domain.min().y.is_finite()
+        && domain.max().x.is_finite()
+        && domain.max().y.is_finite()
+        && domain.min().x <= domain.max().x
+        && domain.min().y <= domain.max().y)
+    {
+        return Ok(None);
+    }
+    let vert = b.vertex(v1)?;
+    let (v_pt, v_tol) = (vert.point, vert.tolerance);
+    let f_tol = b.face(f)?.tolerance;
+    if !(v_pt.x.is_finite()
+        && v_pt.y.is_finite()
+        && v_pt.z.is_finite()
+        && v_tol.is_finite()
+        && v_tol > 0.0
+        && f_tol.is_finite()
+        && f_tol >= 0.0)
+    {
+        return Ok(None);
+    }
+    let uv_raw = plane.project_point_to_uv_domain(v_pt);
+    if !(uv_raw.x.is_finite() && uv_raw.y.is_finite() && domain.contains_point(uv_raw, 0.0)) {
+        return Ok(None);
+    }
+    let surf_pt = plane.evaluate_point_fast(uv_raw);
+    if !(surf_pt.x.is_finite() && surf_pt.y.is_finite() && surf_pt.z.is_finite()) {
+        return Ok(None);
+    }
+    if v_pt.distance(surf_pt) > (v_tol + f_tol) * 0.5 {
+        return Ok(None);
+    }
+    let uv_tol = map_to_2d(k, v_tol, uv_raw, surface)?;
+    if !(uv_tol.is_finite() && uv_tol > 1e-10) {
+        return Ok(None);
+    }
+    Ok(Some(true))
+}
+
+/// The orientation of the closed UV loop of `uv_curves` (curve `i` taken backwards where
 /// `senses[i]` is false) from the sign of its certified signed area
-/// ([`loop_area_sign`]): `Same` above 0, `Opposite` below, `Unknown` where the enclosure
+/// ([`loop_area_sign`]; first from the control polygons of the curves' Bézier pieces where
+/// they decide it, [`crate::mass::loop_area::bezier_hull_area_sign`], the same sign without
+/// a Taylor model per span): `Same` above 0, `Opposite` below, `Unknown` where the enclosure
 /// holds 0 or a curve has no NURBS form. With `bounds`, it receives the samples of
 /// upstream's `ComputeProjectedLoopOrientation` walk, as before (the box only; its
 /// orientation is not used).
@@ -911,22 +1450,8 @@ pub fn uv_loop_orientation(
             _ => {}
         }
     }
-    let mut nurbs = Vec::new();
-    for c in uv_curves {
-        let Some(bs) = c.b_spline_base() else {
-            return Ok(OrientType::Unknown);
-        };
-        nurbs.push(NurbsCurve::of(bs)?);
-    }
-    if senses.len() < nurbs.len() {
-        return Err(null("ComputeLoopOrientation: fewer senses than curves"));
-    }
-    let lp: Vec<(&NurbsCurve, bool)> = nurbs.iter().zip(senses.iter().copied()).collect();
-    Ok(match loop_area_sign(k, &lp)? {
-        LoopAreaSign::Positive(_) => OrientType::Same,
-        LoopAreaSign::Negative(_) => OrientType::Opposite,
-        LoopAreaSign::Undecided(_) => OrientType::Unknown,
-    })
+    let refs: Vec<&Curve> = uv_curves.iter().collect();
+    uv_loop_orientation_refs(k, &refs, senses)
 }
 
 /// `ComputeLoopOrientation`: the orientation of loop `l` on the face: `Same` (counter-
@@ -978,7 +1503,6 @@ pub fn compute_loop_orientation(
     // Integrate UVArea within the loop by walking the UVTrimCurves to determine its
     // orientation. The normal path can use or create derived trims. An explicit 3D
     // request skips this path even when cached trims are present.
-    let mut uv_curves: Vec<Curve> = Vec::new();
     let mut senses: Vec<bool> = Vec::new();
     let mut uv_curves_ok = !do_3d_loop_computation;
 
@@ -987,17 +1511,20 @@ pub fn compute_loop_orientation(
         if !uv_curves_ok {
             break;
         }
-        let ok = get_or_create_uv_trim_curve(k, b, eu, false)?.0.is_ok();
-        let uv_curve = eu1::uv_trim_curve(b, eu)?.0.cloned();
+        let ok = if let Some(existing) = eu3::existing_uv_trim_curve(b, eu, false)? {
+            existing.status.is_ok()
+        } else {
+            get_or_create_uv_trim_curve(k, b, eu, false)?.0.is_ok()
+        };
+        let has_uv_curve = ok && eu1::uv_trim_curve(b, eu)?.0.is_some();
 
         // no work - UVTrimCurve is missing - go try the 3d algorithm
-        let Some(uv_curve) = uv_curve.filter(|_| ok) else {
+        if !has_uv_curve {
             uv_curves_ok = false; // If a problem with any uv curve, force 3d computation.
             break;
-        };
+        }
 
-        // build UVTrimCurve data arrays
-        uv_curves.push(uv_curve);
+        // build UVTrimCurve sense array
         senses.push(eu1::orientation(b, eu)? == OrientType::Same);
 
         // Check if UVTrimCurves are connected in UV space (not always near
@@ -1007,7 +1534,11 @@ pub fn compute_loop_orientation(
                 .get(ii - 1)
                 .copied()
                 .ok_or_else(|| null("ComputeLoopOrientation: no previous edge use"))?;
-            if !face2::are_connected(k, b, prev, eu, true, false)?.connected {
+            let connected = match planar_corner_connected(k, b, f, prev, eu)? {
+                Some(c) => c,
+                None => face2::are_connected(k, b, prev, eu, true, false)?.connected,
+            };
+            if !connected {
                 uv_curves_ok = false;
                 break;
             }
@@ -1019,7 +1550,11 @@ pub fn compute_loop_orientation(
         let (Some(&last), Some(&first)) = (edgeuses.last(), edgeuses.first()) else {
             return Err(null("ComputeLoopOrientation: loop use without edge uses"));
         };
-        if !face2::are_connected(k, b, last, first, true, false)?.connected {
+        let connected = match planar_corner_connected(k, b, f, last, first)? {
+            Some(c) => c,
+            None => face2::are_connected(k, b, last, first, true, false)?.connected,
+        };
+        if !connected {
             uv_curves_ok = false;
         }
     }
@@ -1029,7 +1564,24 @@ pub fn compute_loop_orientation(
         // Not upstream (#15107): the sign of the loop's certified signed area, not a
         // sampled polygon's area against its box (a thin loop far from the origin has an
         // area far below its box's and came out zero area).
-        match uv_loop_orientation(k, &uv_curves, &senses, uv_bounds.as_deref_mut()) {
+        let uv_orient = if let Some(bounds) = uv_bounds.as_deref_mut() {
+            let mut uv_curves: Vec<Curve> = Vec::new();
+            for &eu in &edgeuses {
+                if let Some(c) = eu1::uv_trim_curve(b, eu)?.0 {
+                    uv_curves.push(c.clone());
+                }
+            }
+            uv_loop_orientation(k, &uv_curves, &senses, Some(bounds))
+        } else {
+            let mut uv_refs: Vec<&Curve> = Vec::new();
+            for &eu in &edgeuses {
+                if let Some(c) = eu1::uv_trim_curve(b, eu)?.0 {
+                    uv_refs.push(c);
+                }
+            }
+            uv_loop_orientation_refs(k, &uv_refs, &senses)
+        };
+        match uv_orient {
             Ok(o) if o != OrientType::Unknown => return Ok(o),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             // a failure or an undecided sign falls through to the 3D walk
@@ -1070,15 +1622,190 @@ pub fn compute_loop_orientation_3d(
     loop_orientation_3d(k, b, f, &edgeuses, uv_bounds)
 }
 
-/// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses.
-#[allow(clippy::too_many_lines)] // one upstream routine
+/// Not upstream: the orientation of a loop on a planar face from the sign of its certified signed
+/// area ([`projected_area_sign`]): its edge uses' 3D curves (each on its edge's range, in the
+/// edge use's sense) seen along the axis the plane's natural normal is nearest, so that no
+/// coordinate is rotated or rounded. A planar loop seen along an axis has its area times the
+/// normal's component along it, so the sign there, times that component's, is the sign about
+/// the normal, which the plane's linear UV map keeps. The side is taken only when the area
+/// clears `2 tol L` (`tol` the B-rep's tolerance, `L` a bound on the length of the edges on
+/// their ranges, [`pieces_length`]): edges within their tolerance of where they are, and out
+/// of the plane by as much, can move the area by about that, so a thinner loop (a sliver
+/// whose side is not defined at the tolerance) is the walk's to decide, as before. `None`
+/// (the walk decides) for that, a face that is not a plane, a loop of lines only (a polygon,
+/// which the walk takes at its corners, more cheaply), an edge with no B-spline form, or an
+/// enclosure that does not decide within [`sign_cuts`] bisections, so that the sign costs
+/// about what the walk does or less. A loop of a skin's section face (a few dozen lines and
+/// arcs) took the walk a millisecond and more.
+fn planar_loop_orientation(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edgeuses: &[EdgeuseId],
+) -> Result<Option<OrientType>> {
+    let surface = surface_of(b, f)?;
+    if !matches!(
+        surface.kind(),
+        crate::surface::surface::p2::SurfaceKind::Plane(_)
+    ) || edgeuses.is_empty()
+    {
+        return Ok(None);
+    }
+    let domain = face2::uv_domain(b, f)?;
+    let Ok(normal) = surface.evaluate_normal(k, domain.evaluate(0.5, 0.5), Side::Left, Side::Left)
+    else {
+        return Ok(None);
+    };
+    let n = [normal.x, normal.y, normal.z];
+    let Some(plane) = CoordinatePlane::facing(n) else {
+        return Ok(None);
+    };
+    let (_, along) = plane.split(n);
+    // a polygon: the walk's
+    let mut all_lines = true;
+    for &eu in edgeuses {
+        let Some(edge) = eu1::edge(b, eu)? else {
+            return Ok(None);
+        };
+        if !matches!(edge_curve(b, edge)?.kind(), CurveKind::Line(_)) {
+            all_lines = false;
+            break;
+        }
+    }
+    if all_lines {
+        return Ok(None);
+    }
+    let mut curves = Vec::new();
+    for &eu in edgeuses {
+        let Some(edge) = eu1::edge(b, eu)? else {
+            return Ok(None);
+        };
+        let spline = match edge_curve(b, edge)?.bspline_part(k) {
+            Ok(Some(spline)) => spline,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let Ok(curve) = NurbsCurve::of(&spline) else {
+            return Ok(None);
+        };
+        let interval = edge::interval(b, edge)?;
+        let forwards = eu1::orientation(b, eu)? == OrientType::Same;
+        curves.push((curve, forwards, [interval.min(), interval.max()]));
+    }
+    let pieces: Vec<LoopPiece<'_>> = curves
+        .iter()
+        .map(|(curve, forwards, range)| LoopPiece {
+            curve,
+            forwards: *forwards,
+            range: *range,
+        })
+        .collect();
+    let loops = [pieces];
+    let Some(length) = pieces_length(&loops)? else {
+        return Ok(None);
+    };
+    let floor = 2.0 * b.tolerance() * length;
+    if !floor.is_finite() {
+        return Ok(None);
+    }
+    Ok(
+        projected_area_sign(k, &loops, plane, floor, sign_cuts)?.map(|positive| {
+            if positive == (along > 0.0) {
+                OrientType::Same
+            } else {
+                OrientType::Opposite
+            }
+        }),
+    )
+}
+
+/// Not upstream: the key of the 3D walk of a face loop ([`loop_orientation_walk`]), the digest
+/// of all it reads: face `f`'s surface, tolerance and parameter domain
+/// ([`check_memo::surface_id`]); for each of `edgeuses` in order its sense and its edge's curve,
+/// interval and tolerance ([`check_memo::edge_geometry_id`]); the B-rep's tolerance, which sets
+/// the floor of the planar shortcut ([`planar_loop_orientation`]); all under the kernel's inputs
+/// ([`check_memo::salt`]). The walk reads no vertex position and not the face's sense on its
+/// surface. Its answer is a function of these alone (its sample budget and passes are
+/// constants), so a loop met again with the same content walks to the same answer: a blend's
+/// candidate results, refused and built again with other edges, carry the same corner patch,
+/// each walked again at seconds a time. `None` when the memo is off, or a part has no digest (a
+/// blend's own definition).
+fn loop_walk_key(k: &Kernel, b: &Brep, f: FaceId, edgeuses: &[EdgeuseId]) -> Option<ContentId> {
+    let mut d = Digest::new();
+    d.tag(0x100F);
+    d.hashed(&check_memo::salt(k, false)?);
+    d.hashed(&check_memo::surface_id(b, f)?);
+    d.f64(b.tolerance());
+    d.usize(edgeuses.len());
+    for &eu in edgeuses {
+        d.hashed(&eu1::orientation(b, eu).ok()?);
+        d.hashed(&check_memo::edge_geometry_id(b, eu1::edge(b, eu).ok()??)?);
+    }
+    Some(d.finish())
+}
+
+/// Upstream's `SmOrientType` code of `o`, as the check memo keeps it.
+const fn orient_code(o: OrientType) -> u8 {
+    match o {
+        OrientType::Unknown => 0,
+        OrientType::Same => 1,
+        OrientType::Opposite => 2,
+    }
+}
+
+/// The orientation of upstream's `SmOrientType` code `code` ([`orient_code`]).
+const fn orient_of_code(code: u8) -> OrientType {
+    match code {
+        1 => OrientType::Same,
+        2 => OrientType::Opposite,
+        _ => OrientType::Unknown,
+    }
+}
+
+/// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses
+/// ([`loop_orientation_walk`]). Not upstream: without `uv_bounds` asked for, an answer the walk
+/// gave before for the same content is taken ([`loop_walk_key`]); the walk reads nothing else
+/// and changes nothing, so its answer is the same.
 fn loop_orientation_3d(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edgeuses: &[EdgeuseId],
+    uv_bounds: Option<&mut Extent2d>,
+) -> Result<OrientType> {
+    let key = if uv_bounds.is_none() {
+        loop_walk_key(k, b, f, edgeuses)
+    } else {
+        None
+    };
+    if let Some(found) = key.and_then(|key| check_memo::loop_walk(k, key)) {
+        return Ok(orient_of_code(found));
+    }
+    #[cfg(test)]
+    tests::LOOP_WALKS.with(|n| n.set(n.get() + 1));
+    let found = loop_orientation_walk(k, b, f, edgeuses, uv_bounds)?;
+    if let Some(key) = key {
+        check_memo::keep_loop_walk(k, key, orient_code(found));
+    }
+    Ok(found)
+}
+
+/// The defining-geometry walk itself (upstream's).
+#[allow(clippy::too_many_lines)] // one upstream routine
+fn loop_orientation_walk(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
     edgeuses: &[EdgeuseId],
     mut uv_bounds: Option<&mut Extent2d>,
 ) -> Result<OrientType> {
+    // (not upstream) a loop on a plane, its UV bounds not asked for: its signed area, when
+    // that settles the side, without sampling and projecting it into UV
+    if uv_bounds.is_none() {
+        if let Some(orientation) = planar_loop_orientation(k, b, f, edgeuses)? {
+            return Ok(orientation);
+        }
+    }
     let surf_copy = surface_of(b, f)?.copy(k)?;
     let face_domain = face2::uv_domain(b, f)?;
     let width = face_domain.x_length();
@@ -1252,7 +1979,8 @@ pub struct UvTrimCurveGaps {
 /// `CreateUVTrimCurves`: gives every edge use of the face a UV trim curve (the best of
 /// `opt_uv_curves` with their orientations when given, else a new drop), closes small
 /// UV gaps between consecutive edge uses away from poles, and with
-/// `adjust_tolerances` raises vertex tolerances to twice their 3D gap. Returns the gap
+/// `adjust_tolerances` raises vertex tolerances to twice their 3D gap, padded by
+/// [`crate::geom::tol::GAP_REMEASURE_ULPS`] (not upstream: exactly twice). Returns the gap
 /// statistics.
 ///
 /// # Errors
@@ -1494,18 +2222,20 @@ fn create_uv_trim_curves_body(
             // A tangent field has no positional endpoint to compare with a vertex.
             let e = eu1::edge(b, eu)?
                 .ok_or_else(|| null("CreateUVTrimCurves: edge use without edge"))?;
-            if !matches!(
-                edge_curve(b, e)?.kind(),
-                crate::curve::curve::CurveKind::TangentField(_)
-            ) {
+            if !matches!(edge_curve(b, e)?.kind(), CurveKind::TangentField(_)) {
                 let pnt_3d0 = normalized_evaluate(k, b, eu, 0.0, false, false)?.0;
                 let gap_3d = pnt_3d0.distance(b.vertex(v)?.point);
                 mean_3d_gap += gap_3d;
                 count_3d += 1;
                 max_3d_gap = smos_max(max_3d_gap, gap_3d);
 
+                // Below twice the gap the check refuses the vertex: it is raised to twice the
+                // gap padded so that the body check's own measure of the gap (on the read-back
+                // body) passes too, `GAP_REMEASURE_ULPS`.
                 if adjust_tolerances && b.vertex(v)?.tolerance < 2.0 * gap_3d {
-                    vertex::set_tolerance(b, v, 2.0 * gap_3d, true, true)?;
+                    let cover =
+                        crate::geom::tol::vertex_tol_covering_gap(gap_3d, b.vertex(v)?.point);
+                    vertex::set_tolerance(b, v, cover, true, true)?;
                 }
             }
         }
@@ -2402,6 +3132,9 @@ impl qf2::CurveOnClassifyObjects<IntersectObject> for IntersectObjectsMut<'_> {
     fn loop_id(&self, tgt_loop: IntersectObject) -> Option<LoopId> {
         self.view().loop_id(tgt_loop)
     }
+    fn direct_brep_boundary(&self) -> bool {
+        true
+    }
 }
 
 /// The classified face's B-rep: the other face's for side `true` when it is a
@@ -2460,10 +3193,11 @@ const CAP_SAMPLES: u32 = 8;
 fn cap_centre_within_tolerance(
     k: &Kernel,
     curve: &Curve,
-    surfaces: [(&Surface, &Extent2d, Option<&Curve>); 2],
+    surfaces: [(&Surface, &Extent2d, Option<&Curve>, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<Option<Point3>> {
-    match cap_centre_samples(k, curve, surfaces, tol) {
+    match cap_centre_samples(k, curve, surfaces, context, tol) {
         Ok(centre) => Ok(centre),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
@@ -2474,7 +3208,8 @@ fn cap_centre_within_tolerance(
 fn cap_centre_samples(
     k: &Kernel,
     curve: &Curve,
-    surfaces: [(&Surface, &Extent2d, Option<&Curve>); 2],
+    surfaces: [(&Surface, &Extent2d, Option<&Curve>, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<Option<Point3>> {
     let ivl = curve.natural_interval();
@@ -2496,7 +3231,9 @@ fn cap_centre_samples(
             return Ok(None);
         }
         let mut normals = [Vec3::new(0.0, 0.0, 0.0); 2];
-        for ((surface, domain, uv_curve), normal) in surfaces.iter().zip(normals.iter_mut()) {
+        for (&(surface, domain, uv_curve, handle), normal) in
+            surfaces.iter().zip(normals.iter_mut())
+        {
             let guess_uv = match uv_curve {
                 Some(uv) => {
                     let uv_ivl = uv.natural_interval();
@@ -2510,7 +3247,14 @@ fn cap_centre_samples(
                 guess_uv,
                 ..DropPointOptions::default()
             };
-            let drop = surface.drop_point::<NoObject>(k, point, domain, &options)?;
+            let drop = surface.drop_point_with_context(
+                k,
+                point,
+                domain,
+                &options,
+                Some(handle),
+                context,
+            )?;
             if !drop.success {
                 return Ok(None);
             }
@@ -2526,9 +3270,15 @@ fn cap_centre_samples(
     // tangent curve, along which the surfaces do not cross, has its centre of curvature
     // far from them)
     let centre = centre * (1.0 / f64::from(CAP_SAMPLES));
-    for (surface, domain, _) in &surfaces {
-        let drop =
-            surface.drop_point::<NoObject>(k, centre, domain, &DropPointOptions::default())?;
+    for &(surface, domain, _, handle) in &surfaces {
+        let drop = surface.drop_point_with_context(
+            k,
+            centre,
+            domain,
+            &DropPointOptions::default(),
+            Some(handle),
+            context,
+        )?;
         if !drop.success || drop.gap > tol {
             return Ok(None);
         }
@@ -2569,10 +3319,11 @@ fn crossing_beside_tangent_contact(
     k: &Kernel,
     crossing: &Curve,
     tangent: &Curve,
-    surfaces: &[(&Surface, Extent2d); 2],
+    surfaces: &[(&Surface, Extent2d, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<bool> {
-    match crossing_beside_tangent_samples(k, crossing, tangent, surfaces, tol) {
+    match crossing_beside_tangent_samples(k, crossing, tangent, surfaces, context, tol) {
         Ok(beside) => Ok(beside),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -2584,7 +3335,8 @@ fn crossing_beside_tangent_samples(
     k: &Kernel,
     crossing: &Curve,
     tangent: &Curve,
-    surfaces: &[(&Surface, Extent2d); 2],
+    surfaces: &[(&Surface, Extent2d, SideObject); 2],
+    context: &mut SidedFaceServices<'_>,
     tol: f64,
 ) -> Result<bool> {
     if tol.is_nan() || tol <= 0.0 {
@@ -2616,9 +3368,15 @@ fn crossing_beside_tangent_samples(
             // quadratic across the band (larger between the curves than at them) refuses
             let mid = (point + to.evaluate_point(k, near.parameter)?) * 0.5;
             let mut band = 0.0;
-            for (surface, domain) in surfaces {
-                let drop =
-                    surface.drop_point::<NoObject>(k, mid, domain, &DropPointOptions::default())?;
+            for &(surface, ref domain, handle) in surfaces {
+                let drop = surface.drop_point_with_context(
+                    k,
+                    mid,
+                    domain,
+                    &DropPointOptions::default(),
+                    Some(handle),
+                    context,
+                )?;
                 if !drop.success {
                     return Ok(false);
                 }
@@ -2628,12 +3386,15 @@ fn crossing_beside_tangent_samples(
                 return Ok(false);
             }
             let mut normals = [Vec3::new(0.0, 0.0, 0.0); 2];
-            for ((surface, domain), normal) in surfaces.iter().zip(normals.iter_mut()) {
-                let drop = surface.drop_point::<NoObject>(
+            for (&(surface, ref domain, handle), normal) in surfaces.iter().zip(normals.iter_mut())
+            {
+                let drop = surface.drop_point_with_context(
                     k,
                     point,
                     domain,
                     &DropPointOptions::default(),
+                    Some(handle),
+                    context,
                 )?;
                 if !drop.success {
                     return Ok(false);
@@ -2768,6 +3529,9 @@ pub struct FaceIntersectCaches {
     /// Not upstream: whether each face has a seam edge ([`qf2::face_has_seam`]), so that
     /// a face is scanned once for all the faces it meets, not once for each (#18705).
     seams: BTreeMap<FaceId, Option<bool>>,
+    /// Not upstream: per-face 3D vertex/edge spatial boundary indices reused across
+    /// `curve_on_classify` calls on the same seam-free face (`FaceTopologyStamps` guarded).
+    boundaries: BTreeMap<FaceId, qf2::FaceBoundaryCacheEntry>,
 }
 
 impl core::fmt::Debug for FaceIntersectCaches {
@@ -2775,6 +3539,7 @@ impl core::fmt::Debug for FaceIntersectCaches {
         f.debug_struct("FaceIntersectCaches")
             .field("surfaces", &self.surfaces.len())
             .field("seams", &self.seams)
+            .field("boundaries", &self.boundaries.len())
             .finish()
     }
 }
@@ -2790,6 +3555,7 @@ impl FaceIntersectCaches {
     pub fn clear(&mut self) {
         self.surfaces.clear();
         self.seams.clear();
+        self.boundaries.clear();
     }
 
     /// Whether face `f` of `b` has a seam edge, kept for the next ask.
@@ -2866,6 +3632,9 @@ pub fn face_intersect_breps_cached(
     let mut uv_curves2: Vec<Option<Curve>> = Vec::new();
     let mut curve_types: Vec<TsectCurveType> = Vec::new();
     let mut curve_own_edges: Vec<Option<(usize, EdgeId)>> = Vec::new();
+    // (not upstream, #13645) each edge copy's side and its edge's tolerance, as
+    // `curve_own_edges`
+    let mut curve_edge_tols: Vec<Option<(usize, f64)>> = Vec::new();
 
     let (are_coincident, coinc_dist) = if let Some(c) = options.coincidence {
         (c, 0.0)
@@ -2921,6 +3690,7 @@ pub fn face_intersect_breps_cached(
                 uv_curves2.push(None);
                 curve_types.push(TsectCurveType::RegionBoundary);
                 curve_own_edges.push(distinct_faces.then_some((side_idx, e)));
+                curve_edge_tols.push(distinct_faces.then_some((side_idx, edge::tolerance(fb, e)?)));
                 k.work_counters.add_coincident_curve_classified();
             }
         }
@@ -2959,25 +3729,24 @@ pub fn face_intersect_breps_cached(
             &other_copy
         };
         let (domain, other_domain) = (face2::uv_domain(b, f)?, face2::uv_domain(ob, other)?);
-        let r = {
-            let [this_caches, other_caches] = &mut face_caches;
-            let taken = |slot: &mut Option<&mut FaceIntersectCaches>| {
-                slot.as_deref_mut()
-                    .map(|c| core::mem::take(&mut c.surfaces))
-                    .unwrap_or_default()
-            };
-            let mut services = vec![BrepFaceServices::with_caches(this_brep, taken(this_caches))];
-            if let Some(ob) = other_brep.as_deref_mut() {
-                services.push(BrepFaceServices::with_caches(ob, taken(other_caches)));
-            }
-            let other_index = usize::from(other_side);
-            let mut sided = SidedFaceServices(services);
+        let [this_caches, other_caches] = &mut face_caches;
+        let taken = |slot: &mut Option<&mut FaceIntersectCaches>| {
+            slot.as_deref_mut()
+                .map(|c| core::mem::take(&mut c.surfaces))
+                .unwrap_or_default()
+        };
+        let mut services = vec![BrepFaceServices::with_caches(this_brep, taken(this_caches))];
+        if let Some(ob) = other_brep.as_deref_mut() {
+            services.push(BrepFaceServices::with_caches(ob, taken(other_caches)));
+        }
+        let other_index = usize::from(other_side);
+        let this_handle = SideObject(0, CacheObject::Surface(f));
+        let other_handle = SideObject(other_index, CacheObject::Surface(other));
+        let mut sided = SidedFaceServices(services);
+        let step: Result<()> = (|| {
             let r = surface.global_surface_intersect_with_context(
                 k,
-                [
-                    Some(SideObject(0, CacheObject::Surface(f))),
-                    Some(SideObject(other_index, CacheObject::Surface(other))),
-                ],
+                [Some(this_handle), Some(other_handle)],
                 &mut sided,
                 &domain,
                 other_surface,
@@ -2985,120 +3754,124 @@ pub fn face_intersect_breps_cached(
                 use_surface_edges,
                 Some(approx_tol_3d),
                 Some(ang_tol_rad),
-            );
-            // hand the caches back for the next call
-            for (service, slot) in sided.0.into_iter().zip(face_caches.iter_mut()) {
-                if let Some(slot) = slot.as_deref_mut() {
-                    slot.surfaces = service.into_caches();
-                }
-            }
-            r?
-        };
-        curves_3d = r.curves_3d;
-        uv_curves1 = r.surface1_uv_curves;
-        uv_curves2 = r.surface2_uv_curves;
-        curve_types = r.curve_types;
-        curve_own_edges.clear();
+            )?;
+            curves_3d = r.curves_3d;
+            uv_curves1 = r.surface1_uv_curves;
+            uv_curves2 = r.surface2_uv_curves;
+            curve_types = r.curve_types;
+            curve_own_edges.clear();
+            curve_edge_tols.clear();
 
-        // A crossing curve that bounds a cap within the tolerance is a touch at the
-        // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
-        // the cap's centre, once for all the pieces of one cap.
-        let mut caps: Vec<Point3> = Vec::new();
-        let mut ii = 0;
-        while ii < curves_3d.len() {
-            let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
-            let cap = match curves_3d.get(ii) {
-                Some(curve) if !touching => cap_centre_within_tolerance(
-                    k,
-                    curve,
-                    [
-                        (
-                            &surface,
-                            &domain,
-                            uv_curves1.get(ii).and_then(Option::as_ref),
-                        ),
-                        (
-                            other_surface,
-                            &other_domain,
-                            uv_curves2.get(ii).and_then(Option::as_ref),
-                        ),
-                    ],
-                    approx_tol_3d,
-                )?,
-                _ => None,
-            };
-            let Some(centre) = cap else {
+            // A crossing curve that bounds a cap within the tolerance is a touch at the
+            // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
+            // the cap's centre, once for all the pieces of one cap.
+            let mut caps: Vec<Point3> = Vec::new();
+            let mut ii = 0;
+            while ii < curves_3d.len() {
+                let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
+                let cap = match curves_3d.get(ii) {
+                    Some(curve) if !touching => cap_centre_within_tolerance(
+                        k,
+                        curve,
+                        [
+                            (
+                                &surface,
+                                &domain,
+                                uv_curves1.get(ii).and_then(Option::as_ref),
+                                this_handle,
+                            ),
+                            (
+                                other_surface,
+                                &other_domain,
+                                uv_curves2.get(ii).and_then(Option::as_ref),
+                                other_handle,
+                            ),
+                        ],
+                        &mut sided,
+                        approx_tol_3d,
+                    )?,
+                    _ => None,
+                };
+                let Some(centre) = cap else {
+                    ii += 1;
+                    continue;
+                };
+                if caps.iter().any(|c| c.distance(centre) <= approx_tol_3d) {
+                    // another piece of a cap already made a point
+                    remove_intersection_entry(
+                        &mut curves_3d,
+                        &mut uv_curves1,
+                        &mut uv_curves2,
+                        &mut curve_types,
+                        ii,
+                    );
+                    continue;
+                }
+                caps.push(centre);
+                let point = BSplineCurve::create_degenerate_curve(3, centre)?;
+                if let Some(slot) = curves_3d.get_mut(ii) {
+                    *slot = Curve::from(point);
+                }
+                for uv in [&mut uv_curves1, &mut uv_curves2] {
+                    if let Some(slot) = uv.get_mut(ii) {
+                        *slot = None;
+                    }
+                }
+                if let Some(slot) = curve_types.get_mut(ii) {
+                    *slot = TsectCurveType::Touching;
+                }
                 ii += 1;
-                continue;
-            };
-            if caps.iter().any(|c| c.distance(centre) <= approx_tol_3d) {
-                // another piece of a cap already made a point
-                remove_intersection_entry(
-                    &mut curves_3d,
-                    &mut uv_curves1,
-                    &mut uv_curves2,
-                    &mut curve_types,
-                    ii,
+            }
+
+            // (not upstream, #15049) a crossing beside a tangent curve of the same contact goes
+            let surfaces = [
+                (&surface, domain, this_handle),
+                (other_surface, other_domain, other_handle),
+            ];
+            let mut ii = 0;
+            while ii < curves_3d.len() {
+                let crossing = matches!(
+                    curve_types.get(ii),
+                    Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
                 );
-                continue;
-            }
-            caps.push(centre);
-            let point = BSplineCurve::create_degenerate_curve(3, centre)?;
-            if let Some(slot) = curves_3d.get_mut(ii) {
-                *slot = Curve::from(point);
-            }
-            for uv in [&mut uv_curves1, &mut uv_curves2] {
-                if let Some(slot) = uv.get_mut(ii) {
-                    *slot = None;
-                }
-            }
-            if let Some(slot) = curve_types.get_mut(ii) {
-                *slot = TsectCurveType::Touching;
-            }
-            ii += 1;
-        }
-    }
-    // (not upstream, #15049) a crossing beside a tangent curve of the same contact goes
-    if !curves_are_edges {
-        let b: &Brep = this_brep;
-        let ob: &Brep = other_brep.as_deref().unwrap_or(b);
-        let surfaces = [
-            (surface_of(b, f)?, face2::uv_domain(b, f)?),
-            (surface_of(ob, other)?, face2::uv_domain(ob, other)?),
-        ];
-        let mut ii = 0;
-        while ii < curves_3d.len() {
-            let crossing = matches!(
-                curve_types.get(ii),
-                Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
-            );
-            let mut beside = false;
-            if crossing {
-                for (jj, keep) in curves_3d.iter().enumerate() {
-                    if jj == ii || curve_types.get(jj) != Some(&TsectCurveType::Tangent) {
-                        continue;
-                    }
-                    let Some(drop) = curves_3d.get(ii) else {
-                        break;
-                    };
-                    if crossing_beside_tangent_contact(k, drop, keep, &surfaces, zone_tol)? {
-                        beside = true;
-                        break;
+                let mut beside = false;
+                if crossing {
+                    for (jj, keep) in curves_3d.iter().enumerate() {
+                        if jj == ii || curve_types.get(jj) != Some(&TsectCurveType::Tangent) {
+                            continue;
+                        }
+                        let Some(drop) = curves_3d.get(ii) else {
+                            break;
+                        };
+                        if crossing_beside_tangent_contact(
+                            k, drop, keep, &surfaces, &mut sided, zone_tol,
+                        )? {
+                            beside = true;
+                            break;
+                        }
                     }
                 }
+                if beside {
+                    remove_intersection_entry(
+                        &mut curves_3d,
+                        &mut uv_curves1,
+                        &mut uv_curves2,
+                        &mut curve_types,
+                        ii,
+                    );
+                    continue;
+                }
+                ii += 1;
             }
-            if beside {
-                remove_intersection_entry(
-                    &mut curves_3d,
-                    &mut uv_curves1,
-                    &mut uv_curves2,
-                    &mut curve_types,
-                    ii,
-                );
-                continue;
+            Ok(())
+        })();
+        // hand the caches back for the next call
+        for (service, slot) in sided.0.into_iter().zip(face_caches.iter_mut()) {
+            if let Some(slot) = slot.as_deref_mut() {
+                slot.surfaces = service.into_caches();
             }
-            ii += 1;
         }
+        step?;
     }
     for (ii, curve) in curves_3d.iter().enumerate() {
         let curve_type = curve_types
@@ -3138,6 +3911,16 @@ pub fn face_intersect_breps_cached(
         let ivl = curve.natural_interval();
         let mut cc1 = curve_classification(k, IntersectObject::Curve(ii), &ivl, uv1, zone_tol)?;
         let mut cc2 = curve_classification(k, IntersectObject::Curve(ii), &ivl, uv2, zone_tol)?;
+        // (not upstream, #13645) a tolerant edge copied from one face lies off the other
+        // face's surface as far as its tolerance allows: it meets that face's edges within
+        // both edges' tolerances, as two edges do, or its crossings there are missed
+        if let Some((side, tol)) = curve_edge_tols.get(ii).copied().flatten() {
+            if side == 1 {
+                cc1.set_source_edge_zone(Some(tol));
+            } else {
+                cc2.set_source_edge_zone(Some(tol));
+            }
+        }
         if seams.is_none() {
             // the other face's caches are its own B-rep's, or this one's for one B-rep
             let [this_caches, other_caches] = &mut face_caches;
@@ -3179,18 +3962,6 @@ pub fn face_intersect_breps_cached(
             cc2.set_source_reach(reach);
         }
 
-        // the classifications' lazy face queries (UV trim curves, gap caches, tolerance
-        // growth) edit the faces' own B-reps, as upstream's; they are queries, so the
-        // kept face caches stay
-        let mut objects = IntersectObjectsMut {
-            b: &mut *this_brep,
-            other: other_brep.as_deref_mut(),
-            side: false,
-            curves_3d: &curves_3d,
-            uv1: &uv_curves1,
-            uv2: &uv_curves2,
-            edited: false,
-        };
         // (WR-647) each classification names the other face, whose surface with the
         // classifying face's neighbours across an edge decides a tangency on that edge
         cc1.set_tangency_partner(Some(IntersectObject::Topology(
@@ -3208,33 +3979,98 @@ pub fn face_intersect_breps_cached(
             .copied()
             .flatten()
             .and_then(|(s, e)| (s == 1).then_some(e));
-        qf2::curve_on_classify_mut_with_seams_and_own_edge(
-            k,
-            f,
-            &mut objects,
-            true,
-            &mut cc1,
-            false,
-            false,
-            true,
-            face_seams[0],
-            own_edge_0,
-        )?;
-        objects.side = other_side;
-        qf2::curve_on_classify_mut_with_seams_and_own_edge(
-            k,
-            other,
-            &mut objects,
-            true,
-            &mut cc2,
-            false,
-            false,
-            true,
-            face_seams[1],
-            own_edge_1,
-        )?;
-        cc1.set_tangency_partner(None);
-        cc2.set_tangency_partner(None);
+        let eager_boundary = curves_3d.len() >= 2;
+        let [this_seam, other_seam] = face_seams;
+        // the classifications' lazy face queries (UV trim curves, gap caches, tolerance
+        // growth) edit the faces' own B-reps, as upstream's; they are queries, so the
+        // kept face caches stay (`FaceBoundaryIndex` verifies `FaceTopologyStamps` on use)
+        {
+            let [this_caches, _] = &mut face_caches;
+            let idx1 = if k.memoize_curve_caches && this_seam == Some(false) && own_edge_0.is_none()
+            {
+                match this_caches.as_deref_mut() {
+                    Some(c) => qf2::get_or_build_face_boundary(
+                        &mut c.boundaries,
+                        k,
+                        this_brep,
+                        f,
+                        eager_boundary,
+                        false,
+                    )?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let mut objects = IntersectObjectsMut {
+                b: &mut *this_brep,
+                other: other_brep.as_deref_mut(),
+                side: false,
+                curves_3d: &curves_3d,
+                uv1: &uv_curves1,
+                uv2: &uv_curves2,
+                edited: false,
+            };
+            qf2::curve_on_classify_mut_with_seams_and_own_edge_and_index(
+                k,
+                f,
+                &mut objects,
+                true,
+                &mut cc1,
+                false,
+                false,
+                true,
+                this_seam,
+                own_edge_0,
+                idx1,
+            )?;
+        }
+        {
+            let [this_caches, other_caches] = &mut face_caches;
+            let idx2 =
+                if k.memoize_curve_caches && other_seam == Some(false) && own_edge_1.is_none() {
+                    let (cache_slot, target_brep): (Option<&mut FaceIntersectCaches>, &Brep) =
+                        match other_brep.as_deref() {
+                            Some(ob) => (other_caches.as_deref_mut(), ob),
+                            None => (this_caches.as_deref_mut(), this_brep),
+                        };
+                    match cache_slot {
+                        Some(c) => qf2::get_or_build_face_boundary(
+                            &mut c.boundaries,
+                            k,
+                            target_brep,
+                            other,
+                            eager_boundary,
+                            false,
+                        )?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+            let mut objects = IntersectObjectsMut {
+                b: &mut *this_brep,
+                other: other_brep.as_deref_mut(),
+                side: other_side,
+                curves_3d: &curves_3d,
+                uv1: &uv_curves1,
+                uv2: &uv_curves2,
+                edited: false,
+            };
+            qf2::curve_on_classify_mut_with_seams_and_own_edge_and_index(
+                k,
+                other,
+                &mut objects,
+                true,
+                &mut cc2,
+                false,
+                false,
+                true,
+                other_seam,
+                own_edge_1,
+                idx2,
+            )?;
+        }
 
         let extract = ExtractOptions {
             uv_curves1: true,
@@ -3242,7 +4078,10 @@ pub fn face_intersect_breps_cached(
             points_3d: true,
         };
         // the point drops of `Homogenize` make the faces' trimmed caches on their
-        // B-reps (smsurf_GetSurfaceCache)
+        // B-reps (smsurf_GetSurfaceCache); keep `tangency_partner` live across
+        // `extract_geometry_mut` so homogenization (`fix_end_point_class` /
+        // `change_edge_point_class_to_near_vertex`) can evaluate the local surface
+        // crossing reach at poles.
         let ex = {
             let mut objects = IntersectObjectsMut {
                 b: &mut *this_brep,
@@ -3264,6 +4103,8 @@ pub fn face_intersect_breps_cached(
             }
             ex?
         };
+        cc1.set_tangency_partner(None);
+        cc2.set_tangency_partner(None);
         let found = !ex.curves_3d.is_empty();
         out.curves_3d.extend(ex.curves_3d);
         if let Some(v) = out.this_uv_curves.as_mut() {
@@ -3322,7 +4163,7 @@ mod tests {
     use crate::geom::object::{NotifyOperation, ObjectRef};
     use crate::kernel::Kernel;
     use crate::math::det;
-    use crate::primitive::api_curves::create_line_segment;
+    use crate::primitive::api_curves::{create_arc, create_line_segment};
     use crate::primitive::api_trim_ops::create_planar_faces;
     use crate::topology::edge::NotifyEnv;
     use crate::topology::loopuse::notify_ref;
@@ -3336,6 +4177,156 @@ mod tests {
         pub(super) static EDGE_USE_WALKS: Cell<u64> = const { Cell::new(0) };
         /// Vertex uses a face's notifications pass the notice to ([`super::notify_loops`]).
         pub(crate) static VERTEX_USE_NOTICES: Cell<u64> = const { Cell::new(0) };
+        /// 3D walks of a face loop run ([`super::loop_orientation_3d`]).
+        pub(super) static LOOP_WALKS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A face loop's 3D walk met again with the same content takes the answer the walk gave
+    /// before, without walking: a blend's candidate results, each refused and built again,
+    /// carried the same corner patch, walked again at seconds a time. With the memos off (the
+    /// check's verify mode) it walks every time, to the same answer.
+    #[test]
+    fn a_loop_walked_before_is_not_walked_again() {
+        let n = 12;
+        let point = |i: usize| {
+            let t = core::f64::consts::TAU * i as f64 / n as f64;
+            crate::math::Vec3::new(30.0 * det::cos(t), 30.0 * det::sin(t), 0.0)
+        };
+        let curves: Vec<Curve> = (0..n)
+            .map(|i| Curve::from(create_line_segment(point(i), point(i + 1)).unwrap()))
+            .collect();
+        let mut k = Kernel::default();
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let face = b.faces().ids().next().unwrap();
+        let outer = b.face(face).unwrap().loops[0];
+        let walks = || LOOP_WALKS.with(Cell::get);
+        let before = walks();
+        let first = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        let second = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(walks() - before, 1, "the second is the memo's");
+        // A copy of the body, built anew: the same content, the same answer, no walk.
+        let copy = create_planar_faces(&mut k, &curves).unwrap();
+        let copy_face = copy.faces().ids().next().unwrap();
+        let copy_outer = copy.face(copy_face).unwrap().loops[0];
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &copy, copy_face, copy_outer, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - before, 1);
+        // The verify mode walks each time.
+        k.memoize_curve_caches = false;
+        let off = walks();
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            first
+        );
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - off, 2);
+    }
+
+    /// The B-rep's tolerance is in the walk's key: it sets the floor of the planar shortcut
+    /// inside the walk, so a loop of arcs on a plane that the shortcut settles at one B-rep
+    /// tolerance and hands to the sampled walk at another is walked again under the other, not
+    /// given the first's kept answer.
+    #[test]
+    fn a_loop_under_another_brep_tolerance_is_walked_again() {
+        let half = |from: f64, to: f64| {
+            Curve::from(create_arc(crate::math::Point3::ZERO, 30.0, from, to).unwrap())
+        };
+        let curves = [half(0.0, 180.0), half(180.0, 360.0)];
+        let mut k = Kernel::default();
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let face = b.faces().ids().next().unwrap();
+        let outer = b.face(face).unwrap().loops[0];
+        let (lu, _) = super::lu1::loop_loopuses(&b, outer).unwrap();
+        let edgeuses = super::lu1::edgeuses(&b, lu, None, None).unwrap();
+        let fine = b.tolerance();
+        // a floor (2 tol L, L about 190 mm) well past the disc's area (about 2,830 mm²)
+        let coarse = 100.0;
+        assert!(super::planar_loop_orientation(&k, &b, face, &edgeuses)
+            .unwrap()
+            .is_some());
+        let fine_key = super::loop_walk_key(&k, &b, face, &edgeuses).unwrap();
+        b.set_tolerance(coarse);
+        assert!(super::planar_loop_orientation(&k, &b, face, &edgeuses)
+            .unwrap()
+            .is_none());
+        assert_ne!(
+            super::loop_walk_key(&k, &b, face, &edgeuses).unwrap(),
+            fine_key
+        );
+        b.set_tolerance(fine);
+        let walks = || LOOP_WALKS.with(Cell::get);
+        let before = walks();
+        let at_fine = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        assert_eq!(walks() - before, 1);
+        b.set_tolerance(coarse);
+        let at_coarse = super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap();
+        assert_eq!(walks() - before, 2, "not the fine tolerance's kept answer");
+        assert_eq!(at_coarse, at_fine);
+        // each tolerance's answer is kept under its own key
+        b.set_tolerance(fine);
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, outer, None).unwrap(),
+            at_fine
+        );
+        assert_eq!(walks() - before, 2);
+    }
+
+    /// The 3D walk of a loop through a singular point of its surface, the apex of a cone
+    /// sector: asked
+    /// again, it is the memo's answer, without walking; the verify mode walks again, to the
+    /// same answer. (The primitive's UV trims join up at the apex, so
+    /// [`super::compute_loop_orientation`] takes the UV path there; the walk is asked for
+    /// directly, as the check's 3D request does.)
+    #[test]
+    fn a_loop_through_a_cone_apex_is_walked_once() {
+        let mut k = Kernel::default();
+        // a quarter of the cone: the walk of a whole cone's loop ends on another periodic
+        // copy of its start, which is Unknown
+        let b = crate::primitive::api_primitives::create_partial_cone(
+            &mut k,
+            crate::math::Point3::ZERO,
+            20.0,
+            0.0,
+            30.0,
+            0.0,
+            90.0,
+        )
+        .unwrap();
+        let face = b
+            .faces()
+            .ids()
+            .find(|&f| {
+                b.face(f)
+                    .ok()
+                    .and_then(|fc| fc.surface.as_ref())
+                    .is_some_and(|s| {
+                        matches!(s.kind(), crate::surface::surface::SurfaceKind::Cone(_))
+                    })
+            })
+            .unwrap();
+        let apex_loop = b.face(face).unwrap().loops[0];
+        let walks = || LOOP_WALKS.with(Cell::get);
+        let before = walks();
+        let first = super::compute_loop_orientation_3d(&k, &b, face, apex_loop, None).unwrap();
+        assert_ne!(first, super::OrientType::Unknown);
+        assert_eq!(walks() - before, 1);
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, apex_loop, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - before, 1, "the second is the memo's");
+        k.memoize_curve_caches = false;
+        assert_eq!(
+            super::compute_loop_orientation_3d(&k, &b, face, apex_loop, None).unwrap(),
+            first
+        );
+        assert_eq!(walks() - before, 2, "the verify mode walks");
     }
 
     #[derive(Debug)]
@@ -3436,5 +4427,465 @@ mod tests {
         };
         // the hole's four corners, once, as it goes back on
         assert_eq!([2, 16].map(notices), [4, 4]);
+    }
+
+    #[test]
+    fn certified_low_degree_orientation_handles_rational_quadratics_and_fallbacks() {
+        use super::{certified_low_degree_orientation, uv_loop_orientation_refs, OrientType};
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as RawNurbs;
+        use crate::nurbs::math::{CPoint, NOZ};
+
+        let make_curve = |deg: usize, knots: Vec<f64>, cpts: Vec<CPoint>| -> Curve {
+            let mut bs = BSplineCurve::new(2);
+            bs.nurb = Some(RawNurbs::new(cpts, deg, knots).unwrap());
+            Curve::from(bs)
+        };
+        let hp = |x: f64, y: f64, w: f64| CPoint::new(x * w, y * w, NOZ, w);
+
+        // 1. Standard 4-span rational quadratic circle (radius 3, centered at (5, -2)):
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let (cx, cy, r) = (5.0, -2.0, 3.0);
+        let circle = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            vec![
+                hp(cx + r, cy, 1.0),
+                hp(cx + r, cy + r, w),
+                hp(cx, cy + r, 1.0),
+                hp(cx - r, cy + r, w),
+                hp(cx - r, cy, 1.0),
+                hp(cx - r, cy - r, w),
+                hp(cx, cy - r, 1.0),
+                hp(cx + r, cy - r, w),
+                hp(cx + r, cy, 1.0),
+            ],
+        );
+        let k = Kernel::default();
+        assert_eq!(
+            certified_low_degree_orientation(&[&circle], &[true]),
+            Some(OrientType::Same)
+        );
+        assert_eq!(
+            certified_low_degree_orientation(&[&circle], &[false]),
+            Some(OrientType::Opposite)
+        );
+        assert_eq!(
+            uv_loop_orientation_refs(&k, &[&circle], &[true]).unwrap(),
+            OrientType::Same
+        );
+        assert_eq!(
+            uv_loop_orientation_refs(&k, &[&circle], &[false]).unwrap(),
+            OrientType::Opposite
+        );
+
+        // 2. Mixed degree-1 line segments + concave degree-2 arc inside a CCW rectangle.
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            make_curve(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![
+                    CPoint::new(a.0, a.1, NOZ, 1.0),
+                    CPoint::new(b.0, b.1, NOZ, 1.0),
+                ],
+            )
+        };
+        let concave_arc = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![hp(4.0, 0.0, 1.0), hp(3.5, 2.0, 0.8), hp(4.0, 4.0, 1.0)],
+        );
+        let bot = line((0.0, 0.0), (4.0, 0.0));
+        let top = line((4.0, 4.0), (0.0, 4.0));
+        let left = line((0.0, 4.0), (0.0, 0.0));
+        assert_eq!(
+            certified_low_degree_orientation(
+                &[&bot, &concave_arc, &top, &left],
+                &[true, true, true, true]
+            ),
+            Some(OrientType::Same)
+        );
+        assert_eq!(
+            certified_low_degree_orientation(
+                &[&left, &top, &concave_arc, &bot],
+                &[false, false, false, false]
+            ),
+            Some(OrientType::Opposite)
+        );
+
+        // 3. Thin crescent whose lobe-bound enclosure straddles 0 -> returns None and
+        //    falls back cleanly to exact `loop_area_sign`.
+        let outer_arc = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![hp(0.0, 0.0, 1.0), hp(1.0, 2.0, 1.0), hp(2.0, 0.0, 1.0)],
+        );
+        let inner_arc = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![hp(2.0, 0.0, 1.0), hp(1.0, 1.8, 1.0), hp(0.0, 0.0, 1.0)],
+        );
+        assert_eq!(
+            certified_low_degree_orientation(&[&outer_arc, &inner_arc], &[true, true]),
+            None
+        );
+        assert_eq!(
+            uv_loop_orientation_refs(&k, &[&outer_arc, &inner_arc], &[true, true]).unwrap(),
+            OrientType::Opposite
+        );
+
+        // 4. Non-positive weight -> must reject and fall back (never falsely certify).
+        let bad_weight = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                CPoint::new(0.0, 0.0, NOZ, 1.0),
+                CPoint::new(1.0, 1.0, NOZ, -0.5),
+                CPoint::new(2.0, 0.0, NOZ, 1.0),
+            ],
+        );
+        assert_eq!(
+            certified_low_degree_orientation(&[&bad_weight], &[true]),
+            None
+        );
+
+        // 5. Non-multiplicity-2 interior knot (C1 quadratic B-spline, not piecewise Bezier)
+        //    -> must reject and fall back.
+        let c1_quad = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            vec![
+                hp(0.0, 0.0, 1.0),
+                hp(1.0, 0.0, 1.0),
+                hp(1.0, 1.0, 1.0),
+                hp(0.0, 0.0, 1.0),
+            ],
+        );
+        assert_eq!(certified_low_degree_orientation(&[&c1_quad], &[true]), None);
+
+        // 6. Mixed NOW and explicit finite weight -> must reject so `euclid_ivl` stays
+        //    consistent with `nurb.is_rational()`.
+        let mixed_weight = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                CPoint::new(0.0, 0.0, NOZ, crate::nurbs::math::NOW),
+                CPoint::new(1.0, 1.0, NOZ, 1.0),
+                CPoint::new(2.0, 0.0, NOZ, crate::nurbs::math::NOW),
+            ],
+        );
+        assert_eq!(
+            certified_low_degree_orientation(&[&mixed_weight], &[true]),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_loop_orientation_rejects_cached_trim_with_drop_failed_status() {
+        use super::{
+            compute_loop_orientation, create_uv_trim_curves, face2, lu1, OrientType, Point3,
+        };
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as RawNurbs;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        use crate::surface::surface::p2::DropCurveFail;
+
+        let mut k = Kernel::default();
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+        ];
+        let curves: Vec<Curve> = pts
+            .windows(2)
+            .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+            .collect();
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let l = face2::loops(&b, f, false, None).unwrap()[0];
+        create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
+
+        // Replace every cached UV trim with a reversed (CW) 2D line segment so the UV path
+        // would return Opposite, while the 3D loop is CCW (Same). Then attach a DropFailed
+        // record to the first edgeuse: compute_loop_orientation must check
+        // existing_uv_trim_curve's status, reject the failed cached trim, and fall back to
+        // the 3D walk (Same).
+        let (lu1, _) = lu1::loop_loopuses(&b, l).unwrap();
+        let eus = lu1::edgeuses(&b, lu1, None, None).unwrap();
+        let rev_uv = [
+            (0.0, 0.0),
+            (0.0, 10.0),
+            (10.0, 10.0),
+            (10.0, 0.0),
+            (0.0, 0.0),
+        ];
+        for (&eu, w) in eus.iter().zip(rev_uv.windows(2)) {
+            let mut bs = BSplineCurve::new(2);
+            bs.nurb = Some(
+                RawNurbs::new(
+                    vec![
+                        CPoint::new(w[0].0, w[0].1, NOZ, NOW),
+                        CPoint::new(w[1].0, w[1].1, NOZ, NOW),
+                    ],
+                    1,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )
+                .unwrap(),
+            );
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = Some(Curve::from(bs));
+            b.edgeuse_mut(eu).unwrap().orientation = OrientType::Same;
+        }
+        // Without drop_curve_fail, the reversed UV trims produce Opposite.
+        let mut b_ok = b.clone_standing_for_self().unwrap();
+        assert_eq!(
+            compute_loop_orientation(&k, &mut b_ok, f, l, None, false).unwrap(),
+            OrientType::Opposite
+        );
+
+        // With drop_curve_fail present alongside the cached trim, status is DropFailed so
+        // compute_loop_orientation must reject the UV path and match the 3D walk.
+        b.edgeuse_mut(eus[0]).unwrap().drop_curve_fail = Some(Box::new(DropCurveFail::default()));
+        let mut b_3d = b.clone_standing_for_self().unwrap();
+        let orient_3d = compute_loop_orientation(&k, &mut b_3d, f, l, None, true).unwrap();
+        let orient_default = compute_loop_orientation(&k, &mut b, f, l, None, false).unwrap();
+        assert_eq!(orient_default, orient_3d);
+        assert_eq!(orient_default, OrientType::Same);
+    }
+
+    #[test]
+    fn make_vertex_loop_and_unheard_notify_loops_are_local_reset_gaps_and_notify_listeners() {
+        let make_plate = |n: usize| {
+            let line = |a: (f64, f64), b: (f64, f64)| {
+                Curve::from(
+                    create_line_segment(
+                        crate::math::Vec3::new(a.0, a.1, 0.0),
+                        crate::math::Vec3::new(b.0, b.1, 0.0),
+                    )
+                    .unwrap(),
+                )
+            };
+            let square = |x: f64, y: f64, w: f64| {
+                let c = [(x, y), (x + w, y), (x + w, y + w), (x, y + w), (x, y)];
+                c.windows(2).map(|s| line(s[0], s[1])).collect::<Vec<_>>()
+            };
+            let w = 10.0 * (n + 1) as f64;
+            let mut curves = square(0.0, 0.0, w);
+            for i in 0..n {
+                curves.extend(square(10.0 * (i + 1) as f64 - 2.0, w / 2.0 - 2.0, 4.0));
+            }
+            let mut k = Kernel::default();
+            let b = create_planar_faces(&mut k, &curves).unwrap();
+            let face = b.faces().ids().next().unwrap();
+            (b, face)
+        };
+
+        // 1. Unheard `make_vertex_loop` notifies only the new loop's single vertexuse,
+        //    independent of how many existing loops the face already holds.
+        let unheard_notices = |n: usize| {
+            let (mut b, face) = make_plate(n);
+            let key_of = |e: EntityRef| notify_ref(e);
+            let mut records = NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut quiet = Context::default();
+            let mut env = NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: Some(&mut quiet),
+                key_of: &key_of,
+            };
+            EDGE_USE_WALKS.with(|w| w.set(0));
+            VERTEX_USE_NOTICES.with(|v| v.set(0));
+            crate::topology::brep::p9::make_vertex_loop(
+                &mut b,
+                face,
+                crate::math::Point3::new(1.0, 1.0, 0.0),
+                super::OrientType::Same,
+                &mut env,
+            )
+            .unwrap();
+            assert_eq!(EDGE_USE_WALKS.with(Cell::get), 0);
+            VERTEX_USE_NOTICES.with(Cell::get)
+        };
+        assert_eq!([2, 16].map(unheard_notices), [1, 1]);
+
+        // 2. When a listener is installed, `make_vertex_loop` keeps full face notification.
+        let (mut b, face) = make_plate(6);
+        let key_of = |e: EntityRef| notify_ref(e);
+        let heard = Arc::new(AtomicU64::new(0));
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut listened = Context::default();
+        listened.set_user_notify_callback(Some(Box::new(Listener(heard.clone()))));
+        let mut env = NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: Some(&mut listened),
+            key_of: &key_of,
+        };
+        EDGE_USE_WALKS.with(|w| w.set(0));
+        VERTEX_USE_NOTICES.with(|v| v.set(0));
+        crate::topology::brep::p9::make_vertex_loop(
+            &mut b,
+            face,
+            crate::math::Point3::new(1.0, 1.0, 0.0),
+            super::OrientType::Same,
+            &mut env,
+        )
+        .unwrap();
+        assert_eq!(EDGE_USE_WALKS.with(Cell::get), 1);
+        // 1 outer loop (4 vus) + 6 holes (24 vus) + 1 new vertex loop (1 vu) = 29 vertex uses.
+        assert_eq!(VERTEX_USE_NOTICES.with(Cell::get), 29);
+        assert!(heard.load(Ordering::Relaxed) > 29);
+
+        // 3. Unheard `notify_loops(PostEdit)` resets initialized gaps on selected loops only,
+        //    then resets all loops when `loops == None`, and preserves dangling NotFound errors.
+        let (mut b, face) = make_plate(2);
+        let loops = crate::topology::face::p2::loops(&b, face, false, None).unwrap();
+        let vus_a = super::upward_vertexuses(&b, face, Some(&[loops[1]])).unwrap();
+        let vus_b = super::upward_vertexuses(&b, face, Some(&[loops[2]])).unwrap();
+        for &vu in vus_a.iter().chain(vus_b.iter()) {
+            let r = b.vertexuse_mut(vu).unwrap();
+            r.vertex_edge_gap.vertexuse = Some(vu);
+            r.vertex_edge_gap.gap_3d = 0.25;
+            r.vertex_face_gap.vertexuse = Some(vu);
+            r.vertex_face_gap.gap_3d = 0.5;
+            assert!(r.vertex_edge_gap.is_init());
+            assert!(r.vertex_face_gap.is_init());
+        }
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        super::notify_loops(
+            &mut b,
+            face,
+            &mut env,
+            None,
+            NotifyOperation::PostEdit,
+            [None; 3],
+            Some(&[loops[1]]),
+        )
+        .unwrap();
+        for &vu in &vus_a {
+            let r = b.vertexuse(vu).unwrap();
+            assert!(!r.vertex_edge_gap.is_init());
+            assert!(!r.vertex_face_gap.is_init());
+        }
+        for &vu in &vus_b {
+            let r = b.vertexuse(vu).unwrap();
+            assert!(r.vertex_edge_gap.is_init());
+            assert!(r.vertex_face_gap.is_init());
+        }
+        super::notify_loops(
+            &mut b,
+            face,
+            &mut env,
+            None,
+            NotifyOperation::PostEdit,
+            [None; 3],
+            None,
+        )
+        .unwrap();
+        for &vu in &vus_b {
+            let r = b.vertexuse(vu).unwrap();
+            assert!(!r.vertex_edge_gap.is_init());
+            assert!(!r.vertex_face_gap.is_init());
+        }
+
+        // Dangling vertexuse referenced by an edgeuse still surfaces NotFound.
+        let eus = super::upward_edgeuses(&b, face, Some(&[loops[1]])).unwrap();
+        b.edgeuse_mut(eus[0]).unwrap().vertexuse =
+            Some(crate::topology::VertexuseId::from_index(99_999));
+        let err = super::notify_loops(
+            &mut b,
+            face,
+            &mut env,
+            None,
+            NotifyOperation::PostEdit,
+            [None; 3],
+            Some(&[loops[1]]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, crate::error::SolidError::NotFound { .. }));
+
+        // 4. MetadataRelay and open_candidate (`pending_notifications`) both count as active
+        //    observers even when local user/sys notify callbacks are `None`.
+        let (mut b_relay, face_relay) = make_plate(4);
+        let mut k = Kernel::default();
+        let work = crate::geom::context::ProofWork::new(64_000);
+        let relay = crate::geom::context::MetadataRelay::new(work.clone()).unwrap();
+        EDGE_USE_WALKS.with(|w| w.set(0));
+        VERTEX_USE_NOTICES.with(|v| v.set(0));
+        Context::with_metadata_relay(&mut k, Some(relay.clone()), |k| {
+            assert!(k.context.user_notify_callback().is_none());
+            assert!(k.context.sys_notify_callback().is_none());
+            let mut records = NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut env = NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: Some(&mut k.context),
+                key_of: &key_of,
+            };
+            crate::topology::brep::p9::make_vertex_loop(
+                &mut b_relay,
+                face_relay,
+                crate::math::Point3::new(1.0, 1.0, 0.0),
+                super::OrientType::Same,
+                &mut env,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(EDGE_USE_WALKS.with(Cell::get), 1);
+        // 1 outer loop (4 vus) + 4 holes (16 vus) + 1 new vertex loop (1 vu) = 21 vertex uses.
+        assert_eq!(VERTEX_USE_NOTICES.with(Cell::get), 21);
+        let relayed = Arc::new(AtomicU64::new(0));
+        let mut dest = Context::default();
+        dest.set_proof_work(Some(work));
+        dest.set_user_notify_callback(Some(Box::new(Listener(relayed.clone()))));
+        relay.drain_into(&mut dest);
+        assert!(relayed.load(Ordering::Relaxed) > 21);
+
+        // Candidate scope (`open_candidate`) buffers notifications before a callback is bound.
+        let (mut b_cand, face_cand) = make_plate(2);
+        let mut pending_ctx = Context::default();
+        let scope = pending_ctx.open_candidate();
+        EDGE_USE_WALKS.with(|w| w.set(0));
+        VERTEX_USE_NOTICES.with(|v| v.set(0));
+        {
+            let mut records = NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut env = NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: Some(&mut pending_ctx),
+                key_of: &key_of,
+            };
+            super::notify_loops(
+                &mut b_cand,
+                face_cand,
+                &mut env,
+                None,
+                NotifyOperation::PostEdit,
+                [None; 3],
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(EDGE_USE_WALKS.with(Cell::get), 1);
+        assert_eq!(VERTEX_USE_NOTICES.with(Cell::get), 12);
+        let deferred = Arc::new(AtomicU64::new(0));
+        pending_ctx.set_user_notify_callback(Some(Box::new(Listener(deferred.clone()))));
+        pending_ctx.close_candidate(scope, true);
+        assert!(deferred.load(Ordering::Relaxed) > 12);
     }
 }

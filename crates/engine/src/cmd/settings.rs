@@ -96,7 +96,8 @@ pub(crate) const EITHER_MESSAGE: &str = "give either `path` or `profile` (a `sol
 
 /// The path in `v`, as the handler reads it: text that is not blank and at most [`MAX_PATH`]
 /// bytes. `None` is what a value it can't read gives, and [`path_message`] is what it says then.
-pub(crate) fn path_value(v: &Value) -> Option<&str> {
+#[doc(hidden)]
+pub fn path_value(v: &Value) -> Option<&str> {
     match v {
         Value::String(path) if !path.trim().is_empty() && path.len() <= MAX_PATH => Some(path),
         _ => None,
