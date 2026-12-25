@@ -1530,6 +1530,10 @@ impl FoldSide {
     }
 }
 
+/// Unstitch's refusal of both `faces` and `edges`: which comes first is not said (a face picked may
+/// lie in a set of faces an edge cuts off).
+pub const UNSTITCH_FACES_OR_EDGES: &str = "Unstitch takes faces to take out or edges to open, not both";
+
 /// Feature definitions.
 // A Shaft Spline keeps every number of its teeth as an expression (28 of them), so it is larger than the
 // other variants. Boxing them would cost an allocation each, and a design holds one value per feature.
@@ -4204,10 +4208,15 @@ pub enum FeatureKind {
     },
     /// A body taken apart: each face at `faces` (every face when empty) its own surface body,
     /// the faces left one surface body under the body's name. A solid comes apart into surfaces.
+    /// With `edges` (and no `faces`), the body is opened along the edges at those points instead:
+    /// each an open edge of every face it bounded, the faces one body unless the cuts separate
+    /// them (each set cut off a surface body of its own). Designs saved before have none.
     Unstitch {
         body: BodyName,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<Position>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        edges: Vec<Position>,
     },
     /// A surface body with the faces at `faces` (every face when empty) turned over.
     ReverseNormal {
@@ -4324,6 +4333,11 @@ pub enum FeatureKind {
         /// span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// `stays_surface` is followed along a body's edges (`path_body`) too (#36288). Sweeps
+        /// saved before it say `stays_surface` there and made a solid of a result that closes
+        /// all the same: without this they still do, so what is built on them keeps its result.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edge_path_stays: bool,
     },
     /// A surface body lofted through sections in order, each one open or closed chain of
     /// sketch curves: walls only, no caps.
@@ -4732,10 +4746,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_original: bool,
     },
-    /// A surface body trimmed by a plane, a complete bounded sheet (`tool_body`), a face of a
-    /// body (`tool`, its surface extended), or sketch curves swept onto it (`curves`). A sheet
-    /// keeps the connected region of `keep`; a plane or face keeps its side. With `keep_more`,
-    /// it keeps the regions (pieces that hang together once cut) those points pick instead.
+    /// A surface body trimmed by a plane, a complete bounded sheet or a solid (`tool_body`), a face
+    /// of a body (`tool`, its surface extended), or sketch curves swept onto it (`curves`). A sheet
+    /// keeps the connected region of `keep`; a plane or face keeps its side, and a solid every
+    /// region on `keep`'s side of it, inside or outside. With `keep_more`,
+    /// it keeps the regions (pieces that hang together once cut) those points pick instead
+    /// (`keep` again there where a list of one point picks a region of a cut by a whole body).
     /// With `with`, a mutual trim: `body` and `with` (either or both of several faces) cut each
     /// other, each by the other's surface extended where the other is one face or lies on one
     /// surface, else by the other's whole sheet as it is; `with` keeps what its `keep_with`
@@ -4747,7 +4763,7 @@ pub enum FeatureKind {
         plane: PlaneRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool: Option<FaceAt>,
-        /// The complete bounded cutting sheet. Older designs use `tool` for one extended face.
+        /// The complete bounded cutting sheet, or the cutting solid. Older designs use `tool` for one extended face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_body: Option<BodyName>,
         keep: Position,
@@ -4881,6 +4897,13 @@ pub enum FeatureKind {
         /// after the source-local move. Empty in older designs, which copy local geometry.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         copy_frames: Vec<crate::Mat>,
+        /// Set when the turn is about the bodies' own centre: `origin` less the centre of their
+        /// exact bounding box as the move was made, zero for a turn made at the centre. The turn
+        /// then goes about that centre, where the earlier steps leave the bodies, plus this.
+        /// `origin` is where it was when made. Older moves have none and turn about `origin`
+        /// (`format/pending/move-follows-bodies.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follows_bodies: Option<[f64; 3]>,
     },
     /// A non-parametric base feature: bodies imported from a STEP file, or from a file read
     /// through cadmpeg as B-rep records. The STEP text or the records are kept in the design
@@ -6578,6 +6601,22 @@ impl FeatureKind {
         }
     }
 
+    /// The body and the points on its edges that a Sweep, Surface Sweep or Pipe follows as its
+    /// path (`path_body` and `path_edges`, one point on each edge): `None` for a path of sketch
+    /// curves. The feature's `edge_names` hold the persistent name of each of those edges.
+    pub fn edge_path(&self) -> Option<(&BodyName, &[Position])> {
+        match self {
+            FeatureKind::Sweep { path_body: Some(body), path_edges, .. }
+            | FeatureKind::SurfaceSweep { path_body: Some(body), path_edges, .. }
+            | FeatureKind::Pipe { path_body: Some(body), path_edges, .. }
+                if !path_edges.is_empty() =>
+            {
+                Some((body, path_edges.as_slice()))
+            }
+            _ => None,
+        }
+    }
+
     /// A sheet metal feature (its result depends on the sheet metal rules).
     pub fn is_sheet(&self) -> bool {
         matches!(
@@ -7451,6 +7490,9 @@ pub struct Feature {
     /// design opens; one that could not be stays here and is read the old way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub old_cap_names: Vec<String>,
+    /// New recognitions refuse unaccounted material; older saved steps rebuild with a warning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sheet_faces: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7795,8 +7837,12 @@ impl Feature {
     /// places, and its copies the next source's names once it is back. `None` when the pattern
     /// left none out (or `made` does not split evenly into the sources it copied).
     pub fn pattern_pins(&self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) -> Option<(Vec<String>, Vec<usize>)> {
-        let FeatureKind::Pattern { bodies, join, .. } = &self.kind else { return None };
-        let sources = bodies.len();
+        // A feature mirror has a layout only when it left a buried rib copy out.
+        let (sources, join) = match &self.kind {
+            FeatureKind::Pattern { bodies, join, .. } => (bodies.len(), *join),
+            FeatureKind::Mirror { .. } => (0, false),
+            _ => return None,
+        };
         if let Some(layout) = self.fits_layout(made.len(), layout) {
             // Feature patterns that make separate bodies have one ordered sequence of output slots.
             let sources = sources.max(1);
@@ -7816,7 +7862,7 @@ impl Feature {
                 .collect();
             // Fewer names than places were stored for a Join's pieces one after another, so none of
             // them is a skipped copy's (#36370).
-            if *join && !self.pattern_names_by_place && self.body_names.len() < copies {
+            if join && !self.pattern_names_by_place && self.body_names.len() < copies {
                 names.iter_mut().for_each(String::clear);
             }
             for (name, &slot) in made.iter().zip(&layout.made_slots) {
@@ -10777,6 +10823,7 @@ impl Document {
             plain_face_names: false,
             piece_face_names: false,
             old_cap_names: Vec::new(),
+            require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,
@@ -11614,17 +11661,27 @@ impl Document {
         Ok(())
     }
 
-    /// Give the texts of a sketch the numbers and words their expressions come to (in place): a
-    /// text's height, place, angle and spacing that were typed as expressions, and its words built from
-    /// text parameters. A text's outlines are rebuilt from them when the sketch's links are
-    /// refreshed, so this comes before that. What was typed as such is left as it is.
+    /// Evaluate the numbers, words and font families of sketch texts before the link refresh
+    /// rebuilds their outlines. Literal values stay as typed.
     pub fn apply_text_values(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
         use crate::eval::val;
         let grouped: std::collections::HashSet<String> =
             sk.groups.iter().filter(|b| !b.is_open()).flat_map(|b| b.texts.iter().map(|t| t.link.clone())).collect();
+        // The sketch editor uses the valid results even when model evaluation reports an error.
+        let mut font_error = None;
         for link in &mut sk.links {
             let held_pose = grouped.contains(link.id.as_str());
-            let solidcraft_sketch::LinkSource::Text { text, at, height, angle, style, exprs, .. } = &mut link.source else { continue };
+            let solidcraft_sketch::LinkSource::Text { text, at, height, angle, font, style, exprs, .. } = &mut link.source else { continue };
+            // Validate before changing any of this label's values. An invalid value or missing
+            // parameter keeps the last good source without blocking the remaining labels; an
+            // uninstalled family still updates `font` so the link refresh keeps outlines and warns.
+            let family = match exprs.font.as_deref().map(|name| self.text_font(name, vals)).transpose() {
+                Ok(family) => family,
+                Err(error) => {
+                    font_error.get_or_insert(error);
+                    continue;
+                }
+            };
             let number = |e: &Option<String>, kind: Kind, what: &str| -> Result<Option<f64>> {
                 match e {
                     None => Ok(None),
@@ -11669,8 +11726,11 @@ impl Document {
                 }
                 *text = words;
             }
+            if let Some(family) = family {
+                *font = Some(family);
+            }
         }
-        Ok(())
+        font_error.map_or(Ok(()), Err)
     }
 
     /// Apply parameter values to a sketch's dimensions and solve it. `stored` are the values

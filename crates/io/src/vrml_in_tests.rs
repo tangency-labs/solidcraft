@@ -28,6 +28,28 @@ fn reads_a_transformed_indexed_face_set() {
     assert_eq!(mesh.warnings, Vec::<String>::new());
 }
 
+/// A concave face (an L of area 3, from a corner that does not see the others) keeps its notch,
+/// and `ccw FALSE` still turns its triangles over.
+#[test]
+fn a_concave_face_keeps_its_notch() {
+    for (ccw, up) in [("TRUE", 1.0), ("FALSE", -1.0)] {
+        let source = format!(
+            "#VRML V2.0 utf8\nShape {{ geometry IndexedFaceSet {{ convex FALSE ccw {ccw} coord Coordinate {{ point [ 2 0 0, 2 1 0, 1 1 0, 1 2 0, 0 2 0, 0 0 0 ] }} coordIndex [ 0, 1, 2, 3, 4, 5, -1 ] }} }}\n"
+        );
+        let mesh = read_vrml(source.as_bytes(), "ell.wrl").unwrap();
+        let areas: Vec<f64> = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+                0.5 * (b - a).cross(c - a).z * up
+            })
+            .collect();
+        assert_eq!(areas.len(), 4);
+        assert!(areas.iter().all(|a| *a > 0.0) && (areas.iter().sum::<f64>() - 3.0).abs() < 1e-12, "{areas:?}");
+    }
+}
+
 #[test]
 fn resolves_def_use_and_counts_primitives() {
     let source = r#"#VRML V2.0 utf8

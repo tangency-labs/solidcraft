@@ -1,1 +1,0 @@
-boolean: a union that loses a solid operand whose only vertices lie on the other operand, as a cylinder's can, is refused, not returned (#37969)

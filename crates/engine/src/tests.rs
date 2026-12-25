@@ -2467,6 +2467,8 @@ fn join_of_two_overlapping_rings_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod leaning_walls_joined_saved;
+
 /// A disc with a lobe on its rim, patterned six times about its centre: every copy shares the
 /// whole disc with the target, and joining them was refused as too much contact work (#1029).
 #[test]
@@ -2523,6 +2525,7 @@ mod draft_hair_hole_saved;
 mod drafted_off_xy_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
+mod extended_split_thicken_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_ends_on_round_saved;
 mod fillet_half_pocket_saved;
@@ -2533,6 +2536,7 @@ mod fillet_thin_round_end_saved;
 mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
+mod flush_slot_cut_saved;
 mod foot_round_second_try;
 mod g2_setback_corner_saved;
 mod gltf_import;
@@ -2561,8 +2565,10 @@ mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
 mod loft_spacing;
+mod loose_hole_rim_join_refused_saved;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
+mod midsurface_stepped_wall_saved;
 mod mirror_placed;
 mod mirror_planes;
 mod narrow_bevelled_end_chamfer_saved;
@@ -2613,10 +2619,13 @@ mod seam_point_follows_height_saved;
 mod shell_a_duct_whose_quick_try_gaps;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
+mod shell_both_hollow_touching_saved;
 mod shell_corner_slid_saved;
 mod shell_hollow_touching_pocket_saved;
 mod shell_lost_pocket_saved;
+mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
+mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
@@ -6016,6 +6025,102 @@ fn a_round_about_a_hole_or_a_boss_on_a_flat_face_is_a_torus_also_when_saved_by_0
     assert!(opened.undo.is_empty(), "nothing kept as saved, nothing to undo");
 }
 
+/// Two quarter rounds of one fillet and the half cylinder a later join adds under them make one
+/// face, which a last fillet rounds off (#36546). Which quarter round comes first turns on
+/// round-off: 0.69.0 saved the first design with the face named after the edge at x = 20 (l2|l3),
+/// and the second, its hole's circle moved by 1e-11 mm, after the edge at x = 0 (l3|l4). Both
+/// rebuild whole, with the face named l2|l3 (the first name in order), and each name finds the
+/// face's edges. The designs differ by 1e-11 mm, so their volumes agree far within 1e-5 mm³.
+#[test]
+fn a_merged_round_keeps_its_name_whichever_quarter_round_comes_first() {
+    let (here, there) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)");
+    let mut volumes = Vec::new();
+    for file in ["half-round-join-0.69.0.sc", "half-round-join-other-order-0.69.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", s.model.results);
+        let faces = run(&mut s, "model.faces", json!({"body": "Body1"}))["faces"].as_array().cloned().unwrap_or_default();
+        let names: Vec<&str> = faces.iter().filter_map(|f| f["name"].as_str()).collect();
+        assert!(names.contains(&here) && !names.contains(&there), "{file}: {names:?}");
+        // The last round's lower edge: radius 10 - 1 about (10, 20), on the bottom at z = -38.
+        let at = cad_values::Vec3::new(10.0, 29.0, -38.0);
+        let st = s.model.state();
+        let body = st.body("Body1").unwrap();
+        let [first, second] = [here, there].map(|side| {
+            let name = format!("F8:bottom|F9:blend({side}|F8:bottom)");
+            solidcraft_doc::naming::locate_edge(body, &name, at).unwrap_or_else(|e| panic!("{file}: `{name}`: {e}")).edge
+        });
+        assert_eq!(first, second, "{file}");
+        volumes.push(volume(&mut s));
+    }
+    assert!((volumes[0] - volumes[1]).abs() < 1e-5, "{volumes:?}");
+}
+
+/// A last fillet picked on the inside face of a shell along a merged round (#36546), saved by 0.70.0,
+/// which named the round after its edge at x = 0: the inside face answers to that name too, so the
+/// design rebuilds whole.
+///
+/// The solid is 29.36 + 10.352 = 39.712 high on a 20 x 13.848 rectangle with a half disc of radius
+/// 10 (area Ao). It has a hole of radius 3, 10.352 deep, with a 0.8 fillet on its rim: a corner of
+/// area a(r) = (1 - π/4) r² swept at radius 3 + r k, k = (10 - 3π) / (12 - 3π) (its centroid). The
+/// 1.5 shell, open at the bottom, leaves a cavity 39.712 - 1.5 = 38.212 high on a 17 x 12.348
+/// rectangle with a half disc of radius 8.5 (area Ai), less the column of radius 4.5 around the hole
+/// from 1.5 under its floor, 10.352 high (the offsets stay sharp). The last fillet takes a(0.45) off
+/// the inner rim: the two sides, 12.348 each, and the arc, on which the centroid lies 0.45 k outside
+/// radius 8.5. That is 5239.4699 mm³.
+#[test]
+fn a_shells_inside_face_on_a_merged_round_answers_to_its_name_saved_by_0_70_0() {
+    let pi = std::f64::consts::PI;
+    let corner = |r: f64| (1.0 - pi / 4.0) * r * r;
+    let k = (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi);
+    let outer = (20.0 * 13.848 + pi * 50.0) * 39.712 - pi * 9.0 * 10.352 - corner(0.8) * 2.0 * pi * (3.0 + 0.8 * k);
+    let cavity = (17.0 * 12.348 + pi * 8.5 * 8.5 / 2.0) * 38.212 - pi * 4.5 * 4.5 * 10.352;
+    let expected = outer - cavity - corner(0.45) * (2.0 * 12.348 + (8.5 + 0.45 * k) * pi);
+    let got = volume_of_saved("merged-round-shell-0.70.0.sc");
+    assert!((got - expected).abs() < 1e-3, "{got} {expected}");
+}
+
+/// A last fillet picked at the foot of one piece of a merged round a slot cut in two (#36546), saved
+/// by 0.70.0: the piece answers to the name it had, so the design rebuilds whole.
+///
+/// The solid is 41.79 + 11.318 = 53.108 high on a 20 x 13.104 rectangle with a half disc of radius
+/// 10, less a hole of radius 3, 11.318 deep, and a slot through it where 9 <= x <= 11 and
+/// y >= 19.104, of area √99 + 100 asin(0.1) - 12 (the arc over that strip, less 6 above y = 13.104).
+/// The last fillet, of radius 0.6, rounds the bottom edge of the piece at x > 11: the side at x = 20,
+/// 13.104 long, and the arc to the slot. At depth s under the side face the corner it removes is
+/// h(s) = 0.6 - √(0.36 - (0.6 - s)²) high, along 13.104 and then an arc of radius 10 - s up to
+/// x = 11, the angle acos(1 / (10 - s)). The integral is summed by the midpoint rule. That is
+/// 21515.4975 mm³.
+#[test]
+fn a_piece_of_a_cut_merged_round_answers_to_its_name_saved_by_0_70_0() {
+    let pi = std::f64::consts::PI;
+    let slot = 99.0_f64.sqrt() + 100.0 * 0.1_f64.det_asin() - 12.0;
+    let before = (20.0 * 13.104 + pi * 50.0) * 53.108 - pi * 9.0 * 11.318 - slot * 53.108;
+    let step = 0.6 / 4000.0;
+    let removed: f64 = (0..4000)
+        .map(|i| {
+            let s = (f64::from(i) + 0.5) * step;
+            let h = 0.6 - (0.36 - (0.6 - s) * (0.6 - s)).sqrt();
+            h * (13.104 + (10.0 - s) * (1.0 / (10.0 - s)).det_acos()) * step
+        })
+        .sum();
+    let got = volume_of_saved("merged-round-slot-0.70.0.sc");
+    assert!((got - (before - removed)).abs() < 1e-3, "{got} {}", before - removed);
+}
+
+/// The volume of the saved design `file` of the fixtures, opened and rebuilt with no feature in error.
+fn volume_of_saved(file: &str) -> f64 {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s.settle_recheck(true);
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", s.model.results);
+    volume(&mut s)
+}
+
 /// Switching linked views restores every section plane, its hidden-folder state and hatch,
 /// without turning a passive paint swap into a model, history or display edit.
 #[test]
@@ -6978,6 +7083,129 @@ fn a_pipe_round_a_closed_edge_is_a_torus() {
     assert!(rel(v, want) < 1e-4, "{v} vs {want}");
     let deps = run(&mut s, "timeline.dependents", json!({"feature": "Can"}));
     assert_eq!(deps["would_fail"].as_array().map(Vec::len), Some(1), "{deps}");
+}
+
+/// #35212: a pipe along a body's edge stays on that edge when an earlier feature moves it. A
+/// 40 x 20 x 10 block stands at y = dy, and the pipe is picked on its bottom front edge (x 0 to 40,
+/// z = 0) where it stands at dy = 0. A pick reaches an edge only within 5 % of the body's size
+/// (about 2.3 mm here), so at dy = 30 the stored point is far from the edge; the pipe follows the
+/// edge it was picked on, not the point. A 4 mm pipe along 40 mm is pi * 2^2 * 40, a cylinder about
+/// the line y = 30, z = 0, so its box is x 0 to 40, y 28 to 32, z -2 to 2. After a save and reopen
+/// it is the same; and a design saved without the edge's name, as before, reads its point as it did.
+#[test]
+fn a_pipe_follows_the_edge_it_was_picked_on_when_an_earlier_feature_moves_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "0 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, "dy", 0], "body_name": "Block"}));
+    run(&mut s, "solid.pipe", json!({"path_body": "Block", "path_edges": [[20, 0, 0]], "diameter": 4, "body_name": "Tube"}));
+    let want = PI * 4.0 * 40.0;
+    let check = |s: &mut Session, y: f64| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Tube"]}));
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-4, "{v} vs {want}");
+        let bb = &m["bodies"][0]["bbox"];
+        let at = |k: &str, i: usize| bb[k][i].as_f64().unwrap();
+        for (got, want) in
+            [(at("min", 0), 0.0), (at("max", 0), 40.0), (at("min", 1), y - 2.0), (at("max", 1), y + 2.0), (at("min", 2), -2.0), (at("max", 2), 2.0)]
+        {
+            assert!((got - want).abs() < 1e-6, "y = {y}: {bb}");
+        }
+    };
+    check(&mut s, 0.0);
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "30 mm"}));
+    check(&mut s, 30.0);
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"edge_names\""), "{saved}");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    check(&mut reopened, 30.0);
+    // Saved without the edge's name, the point alone is read: an edge within its reach is found.
+    let mut old: Value = serde_json::from_str(&saved).unwrap();
+    let features = old["features"].as_array_mut().unwrap();
+    for f in features.iter_mut().filter(|f| f.get("edge_names").is_some()) {
+        f.as_object_mut().unwrap().remove("edge_names");
+    }
+    let mut older = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    run(&mut older, "parameters.change", json!({"name": "dy", "expression": "1 mm"}));
+    check(&mut older, 1.0);
+}
+
+/// #35212: a pipe stays on the edge it was picked on where another edge has moved onto the saved
+/// point. A 1000 x 1 x 10 block stands at y = dy, and a 0.4 mm pipe is picked on its bottom back
+/// edge, y = 1 and z = 0 at dy = 0. At dy = 1 the bottom front edge runs through the saved point,
+/// and the back edge is at y = 2: 1 mm off, well within the reach of a pick on a body this long.
+/// The pipe is the cylinder of radius 0.2 about the line y = 2, z = 0: its box is x 0 to 1000,
+/// y 1.8 to 2.2, z -0.2 to 0.2, and its volume pi * 0.2^2 * 1000.
+#[test]
+fn a_pipe_keeps_its_edge_when_another_edge_moves_onto_the_saved_point() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "0 mm"}));
+    run(&mut s, "solid.box", json!({"length": 1000, "width": 1, "height": 10, "corner": [0, "dy", 0], "body_name": "Strip"}));
+    run(&mut s, "solid.pipe", json!({"path_body": "Strip", "path_edges": [[500, 1, 0]], "diameter": 0.4, "body_name": "Tube"}));
+    for (dy, y) in [("0 mm", 1.0), ("1 mm", 2.0)] {
+        run(&mut s, "parameters.change", json!({"name": "dy", "expression": dy}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Tube"]}));
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, PI * 0.04 * 1000.0) < 1e-4, "dy = {dy}: {v} vs {}", PI * 40.0);
+        let bb = &m["bodies"][0]["bbox"];
+        let at = |k: &str, i: usize| bb[k][i].as_f64().unwrap();
+        for (got, want) in
+            [(at("min", 0), 0.0), (at("max", 0), 1000.0), (at("min", 1), y - 0.2), (at("max", 1), y + 0.2), (at("min", 2), -0.2), (at("max", 2), 0.2)]
+        {
+            assert!((got - want).abs() < 1e-6, "dy = {dy}: {bb}");
+        }
+    }
+}
+
+/// #35212: a sweep along a body's edge follows it as a pipe does. The 40 x 20 x 10 block stands at
+/// y = dy and the circle of radius 2 on YZ is centred at y = dy, on the block's bottom front edge
+/// (picked at dy = 0). At dy = 30 the sweep is pi * 2^2 * 40 about the line y = 30, z = 0: its box
+/// is x 0 to 40, y 28 to 32, z -2 to 2.
+#[test]
+fn a_sweep_follows_the_edge_it_was_picked_on_when_an_earlier_feature_moves_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "0 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, "dy", 0], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+    run(&mut s, "sketch.circle.center", json!({"center": ["dy", 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", json!({"sketch": "Prof", "path_body": "Block", "path_edges": [[20, 0, 0]], "operation": "new", "body_name": "Rail"}));
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "30 mm"}));
+    let m = run(&mut s, "inspect.measure", json!({"bodies": ["Rail"]}));
+    let v = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(v, PI * 4.0 * 40.0) < 1e-4, "{v} vs {}", PI * 160.0);
+    let bb = &m["bodies"][0]["bbox"];
+    let at = |k: &str, i: usize| bb[k][i].as_f64().unwrap();
+    for (got, want) in
+        [(at("min", 0), 0.0), (at("max", 0), 40.0), (at("min", 1), 28.0), (at("max", 1), 32.0), (at("min", 2), -2.0), (at("max", 2), 2.0)]
+    {
+        assert!((got - want).abs() < 1e-6, "{bb}");
+    }
+}
+
+/// #35212, the report: a Pipe along the rim of an Offset Surface (a 1000 mm box's +X face, offset
+/// by d, with the chain on) built at d = 100, and failed at d = 171, 71 mm from its point, as far
+/// as 5 % of the offset sheet (1414 mm across) reaches. The rim edge at y = 0 is a line along Z from
+/// 0 to 1000 at x = 1000 + d, so a 20 mm pipe on it is pi * 10^2 * 1000 with its box x from
+/// 1000 + d - 10 to 1000 + d + 10, y -10 to 10.
+#[test]
+fn a_pipe_along_the_rim_of_an_offset_surface_follows_it_when_the_distance_changes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "100 mm"}));
+    run(&mut s, "solid.box", json!({"length": 1000, "width": 1000, "height": 1000, "corner": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "surface.offset", json!({"body": "Box", "faces": [[1000, 500, 500]], "chain": true, "distance": "d", "body_name": "Off"}));
+    run(&mut s, "solid.pipe", json!({"path_body": "Off", "path_edges": [[1100, 0, 500]], "diameter": 20, "body_name": "Pipe"}));
+    let want = PI * 100.0 * 1000.0;
+    for d in [171.0, 100.0, 300.0] {
+        run(&mut s, "parameters.change", json!({"name": "d", "expression": format!("{d} mm")}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Pipe"]}));
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-4, "d = {d}: {v} vs {want}");
+        let bb = &m["bodies"][0]["bbox"];
+        let at = |k: &str, i: usize| bb[k][i].as_f64().unwrap();
+        for (got, want) in [(at("min", 0), 990.0 + d), (at("max", 0), 1010.0 + d), (at("min", 1), -10.0), (at("max", 1), 10.0)] {
+            assert!((got - want).abs() < 1e-6, "d = {d}: {bb}");
+        }
+    }
 }
 
 /// #14418: a pipe of diameter 6 (A) and a sweep of a circle of radius 3 (B) along one 90 degree
@@ -15016,6 +15244,7 @@ fn params_docs_list_working_parameters() {
     assert!(s.model.state().body("Panel A").is_some());
     assert!(params("sheet.flange").contains("body_name"), "sheet.flange: {}", params("sheet.flange"));
     assert!(params("solid.loft").contains("targets"), "solid.loft: {}", params("solid.loft"));
+    assert!(params("surface.unstitch").contains("edges?"), "surface.unstitch: {}", params("surface.unstitch"));
 }
 
 /// Every body-creating feature documents the keys `add_feature` reads for all of them (`name`,
@@ -15272,6 +15501,29 @@ fn fillet_edge_removed_by_a_larger_overflowing_round_is_noted() {
     let id = out["feature"].as_u64().unwrap();
     let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
     assert_eq!(warning, "the edge at (0, 0, 10) was removed by the larger round, so it is not rounded");
+}
+
+/// The same block and picks with the other sections (#37674). Each still meets the 20 mm front
+/// face above its top (a curvature-continuous or a corner-G2 round of 21 has the circular round's
+/// contact lines, 21 from the edge; a chord of 21 sqrt(2) across a right angle is 21 from the edge
+/// too), so the upright is gone in all of them, and the feature says so.
+#[test]
+fn fillet_edge_removed_by_a_larger_overflowing_round_is_noted_for_every_section() {
+    for options in [
+        json!({"type": "chord", "radius": 21.0 * std::f64::consts::SQRT_2}),
+        json!({"type": "curvature", "radius": 21}),
+        json!({"corner": "g2", "radius": 21}),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20}));
+        let mut params = options.clone();
+        params["edges"] = json!([[25, 0, 0], [0, 0, 10]]);
+        params["tangent_chain"] = json!(false);
+        let out = run(&mut s, "solid.fillet", params);
+        let id = out["feature"].as_u64().unwrap();
+        let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning, "the edge at (0, 0, 10) was removed by the larger round, so it is not rounded", "{options}");
+    }
 }
 
 /// #16768: a 50 x 35 x 5 plate with a boss 1 mm high, a circular segment (a chord on y = 5.5 and

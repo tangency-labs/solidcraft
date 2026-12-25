@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Back View</title>
+  <path d="M35.68 7L55.43 18.4L55.43 41.2L35.68 29.8Z" fill="#328bd3"/>
+  <path d="M35.68 7L55.43 18.4L55.43 41.2L35.68 29.8Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.53 22.67L28.28 34.07L28.28 56.87L8.53 45.47Z" fill="#b8c3cf"/>
+  <path d="M48.03 22.67L28.28 34.07L28.28 56.87L48.03 45.47Z" fill="#8e9faf"/>
+  <path d="M28.28 11.27L48.03 22.67L28.28 34.07L8.53 22.67Z" fill="#e2e8ef"/>
+  <path d="M28.28 11.27L48.03 22.67L48.03 45.47L28.28 56.87L8.53 45.47L8.53 22.67Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.53 22.67L28.28 34.07L48.03 22.67" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M28.28 34.07L28.28 56.87" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
