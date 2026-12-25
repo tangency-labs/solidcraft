@@ -915,7 +915,7 @@ fn representation(e: &Entity) -> Option<(&[Param], Option<u64>)> {
         e.record("REPRESENTATION")
             .or_else(|| e.records.iter().find(|r| r.name.contains("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))?
     } else {
-        Some(e.params()).filter(|_| e.name().contains("REPRESENTATION"))?
+        e.name().contains("REPRESENTATION").then_some(e.params())?
     };
     Some((p.get(1)?.as_list()?, p.get(2).and_then(Param::as_ref_id)))
 }

@@ -8964,7 +8964,7 @@ fn a_hole_belongs_to_the_body_that_has_its_face() {
     let shape = named("PRODUCT_DEFINITION_SHAPE")[0];
     let rep = ex.entities.iter().find(|(_, e)| e.name() == "ADVANCED_BREP_SHAPE_REPRESENTATION").unwrap();
     let context = rep.1.params()[2].as_ref_id().unwrap();
-    let last = ex.entities.iter().map(|(id, _)| *id).max().unwrap();
+    let last = *ex.entities.keys().max().unwrap();
     let unit = last + 1;
     let hole = |at: u64, face: Option<(u64, u64)>| round_hole(at, shape, (unit, context), (4.0, None), "40.,0.,8.", "0.,0.,-1.", face);
     let records = format!(
