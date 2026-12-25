@@ -315,7 +315,11 @@ fn end_face_sides(
 /// split by the tube's cylinder seam, #16654), and stops where there is none or more than one,
 /// or back at `v` (a closed run). An unsplit side is itself alone. Each end of the run is still
 /// judged for what stands on the end face there. The walk ends: an edge joins the run once.
-fn side_run(target: &Brep, side: EdgeId, v: VertexId) -> Result<Vec<(EdgeId, VertexId)>> {
+pub(super) fn side_run(
+    target: &Brep,
+    side: EdgeId,
+    v: VertexId,
+) -> Result<Vec<(EdgeId, VertexId)>> {
     let faces = edge::faces(target, side, None)?;
     let same_faces = |other: &[FaceId]| {
         other.len() == faces.len()

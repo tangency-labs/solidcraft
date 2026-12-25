@@ -450,6 +450,54 @@ fn multiline_text_retains_focus_id_and_three_line_geometry() {
     assert!(ctx.memory(|m| m.has_focus(id)));
 }
 
+/// The scroll area of a note's text took all the room there was, so the frame around the text box
+/// was much wider than the box and covered the model and the browser (#39424).
+#[test]
+fn a_note_field_is_as_wide_as_asked_and_scrolls_a_long_note() {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Rect, TouchPhase, vec2};
+
+    const WIDTH: f32 = 240.0;
+    const HEIGHT: f32 = 100.0;
+    const MARGIN: f32 = 4.0;
+    for text in ["", "Ream after plating", &"Ream after plating. ".repeat(60)] {
+        let ctx = context();
+        let id = egui::Id::unique("note_width");
+        let mut value = text.to_string();
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 1.0 / 30.0;
+            let (mut frame, mut field) = (Rect::NOTHING, Rect::NOTHING);
+            raw_frame(&ctx, RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                assert!(ui.available_width() > 2.0 * WIDTH, "there is room for a frame that is too wide");
+                let shown = egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| note_field(ui, id, &mut value, "", WIDTH, HEIGHT).0.rect);
+                (frame, field) = (shown.response.rect, shown.inner);
+            });
+            (frame, field)
+        };
+        draw(vec![]);
+        let (frame, field) = draw(vec![]);
+        assert!((frame.width() - (WIDTH + 2.0 * MARGIN)).abs() < 0.5, "{} letters: the frame is {} wide", text.len(), frame.width());
+        assert!(frame.height() <= HEIGHT + 2.0 * MARGIN + 0.5, "{frame:?}");
+        if text.len() < 100 {
+            assert!(frame.contains_rect(field), "a short note is in sight: {field:?} in {frame:?}");
+            continue;
+        }
+        assert!(field.height() > HEIGHT, "the long note is taller than its box: {field:?}");
+        let wheel = Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -60.0),
+            modifiers: Modifiers::NONE,
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+        };
+        draw(vec![Event::PointerMoved(frame.center())]);
+        draw(vec![wheel]);
+        let (still, scrolled) = draw(vec![]);
+        assert_eq!(still, frame);
+        assert!(scrolled.top() < field.top(), "the wheel scrolls the note inside its box: {scrolled:?}");
+    }
+}
+
 #[test]
 fn text_overflow_scrolls_without_moving_the_form_or_losing_keyboard_focus() {
     use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Rect, TouchPhase, vec2};

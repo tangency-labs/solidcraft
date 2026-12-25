@@ -2382,6 +2382,42 @@ fn a_pocket_round_an_island_fills_as_a_ring() {
     }
 }
 
+/// Two square posts on one side of a square pocket's middle: the layout's regions close a ring too
+/// short for the cage, whatever the spans. The fill is refused in plain words with what to do, not
+/// as an internal error.
+#[test]
+fn two_posts_on_one_side_of_a_pocket_are_refused_in_plain_words() {
+    crate::test_corpus::rig_fixes();
+    let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+    let pocket = make_box([-18.0, -18.0, 10.0], [36.0, 36.0, 15.0]).unwrap();
+    let mut body = boolean(block, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    for x in [-12.0, 4.0] {
+        let post = make_box([x, -12.0, 5.0], [8.0, 8.0, 15.0]).unwrap();
+        body = boolean(body, post, BooleanOp::Union).unwrap().unwrap();
+    }
+    let rec = body.to_record().unwrap().0;
+    let picked = edges_where(&rec, |p| {
+        (p[2] - 20.0).abs() < 1e-9 && p[0].abs().max(p[1].abs()) < 18.0 + 1e-6
+    });
+    let loops = rim_loops(&rec, &picked).unwrap();
+    assert_eq!(loops.holes.len(), 2);
+    for spans in [2, 4, 9] {
+        let opening = FillRim {
+            holes: loops.holes.clone(),
+            spans,
+            ..rim(&body, &loops.rim)
+        };
+        let made = fill(&opening, true);
+        assert!(
+            matches!(&made, Err(Error::Declined { words, .. }) if words.contains("round the islands") && words.contains("Tip: ")),
+            "{spans} spans: {:?}",
+            made.err()
+        );
+    }
+}
+
 /// More holes, two pieces, joined: a box 60 × 60 × 20 with a round pocket of
 /// radius 25 and depth 10 from its top about (30, 30), and four round islands of radius 3 standing
 /// in it up to the top, 12 from its middle along x and y (each outline two half circles). The

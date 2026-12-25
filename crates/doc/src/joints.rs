@@ -2084,7 +2084,7 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         {
             return Err(failed);
         }
-        let made = match resolve_snap(doc, st, o, side, params) {
+        let made = match resolve_snap(doc, st, o, side, params, false) {
             Ok(made) => made,
             Err(e) => {
                 #[cfg(test)]
@@ -2101,7 +2101,7 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         }
         return Ok(made);
     }
-    resolve_snap(doc, st, o, side, params)
+    resolve_snap(doc, st, o, side, params, false)
 }
 
 /// What [`ModelState::origin_frames`] keys an origin by: its definition, its component, and each
@@ -2129,11 +2129,28 @@ fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     Some(((format!("{:?}", o.snap), comp, bodies), kept))
 }
 
+/// Resolve both directions for Align. A legacy joint may substitute an
+/// arbitrary perpendicular when an explicit secondary direction is parallel.
+/// Bypass that cache so a frame match can reject the same pick. Body features
+/// use the designed placement, assembly picks the current world placement.
+pub fn resolve_for_align(doc: &Document, st: &ModelState, side: &JointOrigin, world: bool) -> Result<Mat> {
+    let part = JointOrigin::new(side.part(), side.snap.clone());
+    let mut m = resolve_snap(doc, st, &part, side, &Params::new(doc), true)?;
+    if !side.inside.is_empty() {
+        m = mat_mul(&inside_transform(doc, side.occurrence, &side.inside, !world)?, &m);
+    }
+    if world && side.occurrence != 0 {
+        m = mat_mul(&occurrence_world(doc, side.occurrence), &m);
+    }
+    Ok(m)
+}
+
 /// [`resolve_origin`] of an origin on one part, from the bodies.
-fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOrigin, params: &Params) -> Result<Mat> {
+fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOrigin, params: &Params, matching: bool) -> Result<Mat> {
+    let strict = |x: &Option<XRef>| o.snap.strict_alignment() || (matching && x.is_some());
     let bad = || {
         DocError::Invalid(
-            if o.snap.strict_alignment() {
+            if matching || o.snap.strict_alignment() {
                 "secondary alignment: the direction is parallel to the primary axis or the frame is degenerate"
             } else {
                 "joint origin: degenerate frame"
@@ -2142,8 +2159,8 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
         )
     };
     match &o.snap {
-        Snap::Frame { origin, z, x } => frame(*origin, *z, *x).ok_or_else(bad),
-        Snap::Point { point, z, x } => frame(*point, z.unwrap_or(Vec3::Z), *x).ok_or_else(bad),
+        Snap::Frame { origin, z, x } => frame_with_x_policy(*origin, *z, *x, matching && x.is_some()).ok_or_else(bad),
+        Snap::Point { point, z, x } => frame_with_x_policy(*point, z.unwrap_or(Vec3::Z), *x, matching && x.is_some()).ok_or_else(bad),
         Snap::FaceCenter { pick, face, x } => {
             // A named planar face gives its own centre and normal; a named round face (e.g. from
             // a design saved before cylindrical `face` picks became `circle_center`) gives its
@@ -2162,18 +2179,13 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                 }
                 None => nearest_plane(doc, st, o, *pick)?,
             };
-            frame_with_x_policy(c, n, face::x_axis(doc, st, comp, x.as_ref(), c)?, o.snap.strict_alignment()).ok_or_else(bad)
+            frame_with_x_policy(c, n, face::x_axis(doc, st, comp, x.as_ref(), c)?, strict(x)).ok_or_else(bad)
         }
         Snap::Edge { .. } => edge::edge_frame(doc, st, component_of(doc, o.occurrence)?, &o.snap),
         Snap::CircleCenter { x, .. } => {
             let r = round_of(doc, st, o)?;
-            frame_with_x_policy(
-                r.centre,
-                r.z,
-                face::x_axis(doc, st, component_of(doc, o.occurrence)?, x.as_ref(), r.centre)?,
-                o.snap.strict_alignment(),
-            )
-            .ok_or_else(bad)
+            frame_with_x_policy(r.centre, r.z, face::x_axis(doc, st, component_of(doc, o.occurrence)?, x.as_ref(), r.centre)?, strict(x))
+                .ok_or_else(bad)
         }
         Snap::Plane { plane, pick, x } => {
             let comp = component_of(doc, o.occurrence)?;
@@ -2204,7 +2216,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                 Some(_) => face::x_axis(doc, st, comp, x.as_ref(), origin)?,
                 None => Some(pl.x),
             };
-            frame_with_x_policy(origin, n, x_axis, o.snap.strict_alignment()).ok_or_else(bad)
+            frame_with_x_policy(origin, n, x_axis, strict(x)).ok_or_else(bad)
         }
         Snap::BetweenFaces { a, b, snap } => {
             let comp = component_of(doc, o.occurrence)?;
@@ -2224,10 +2236,10 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                         return Err(DocError::Invalid("between-faces snap cannot nest another between-faces reference".into()));
                     }
                     let inner_origin = JointOrigin::new(o.occurrence, inner.as_ref().clone());
-                    let inner_frame = resolve_snap(doc, st, &inner_origin, side, params)?;
+                    let inner_frame = resolve_snap(doc, st, &inner_origin, side, params, matching)?;
                     let at = Vec3::new(inner_frame[3][0], inner_frame[3][1], inner_frame[3][2]);
                     let inner_x = Vec3::new(inner_frame[0][0], inner_frame[0][1], inner_frame[0][2]);
-                    (at, Some(inner_x), inner.strict_alignment())
+                    (at, Some(inner_x), matching || inner.strict_alignment())
                 }
                 None => (Vec3::new(a.pick.x.midpoint(b.pick.x), a.pick.y.midpoint(b.pick.y), a.pick.z.midpoint(b.pick.z)), None, false),
             };
@@ -2247,7 +2259,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                 None => line_origin,
             };
             let x_axis = face::x_axis(doc, st, comp, x.as_ref(), origin)?;
-            frame_with_x_policy(origin, z, x_axis, o.snap.strict_alignment()).ok_or_else(bad)
+            frame_with_x_policy(origin, z, x_axis, strict(x)).ok_or_else(bad)
         }
         Snap::SketchPoint { sketch, point, x } => {
             let comp = component_of(doc, o.occurrence)?;
@@ -2266,7 +2278,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                 Some(_) => face::x_axis(doc, st, comp, x.as_ref(), origin)?,
                 None => Some(ss.plane.x),
             };
-            frame_with_x_policy(origin, z, x_axis, o.snap.strict_alignment()).ok_or_else(bad)
+            frame_with_x_policy(origin, z, x_axis, strict(x)).ok_or_else(bad)
         }
     }
 }
@@ -5731,15 +5743,21 @@ mod tests {
             b.mesh_cell().upgrade().unwrap().set(Arc::new(mesh)).unwrap();
             for (z, expected, axis) in [(4.0, Vec3::new(20.0, 20.0, 0.0), -Vec3::Z), (7.0, Vec3::new(20.0, 20.0, 8.0), Vec3::Z)] {
                 let pick = Vec3::new(23.0, 20.0, z);
-                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY, pieces: Vec::new() };
+                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false };
                 let end = nf.round(pick).unwrap();
                 assert_eq!(end.centre, expected, "chord {chord}, pick {z}");
                 assert_eq!(end.z, axis);
                 // Named-face lookup projects onto display triangles. Even if that
                 // projection shifts axially, the saved pick must choose the end.
                 for shift in [-0.01, 0.01] {
-                    let projected =
-                        face::NamedFace { body: nf.body, face: nf.face, point: pick + Vec3::Z * shift, offset: nf.offset, pieces: Vec::new() };
+                    let projected = face::NamedFace {
+                        body: nf.body,
+                        face: nf.face,
+                        point: pick + Vec3::Z * shift,
+                        offset: nf.offset,
+                        pieces: Vec::new(),
+                        whole_of_piece: false,
+                    };
                     let end = projected.round(pick).unwrap();
                     assert_eq!(end.centre, expected, "chord {chord}, pick {z}, shift {shift}");
                     assert_eq!(end.z, axis);
