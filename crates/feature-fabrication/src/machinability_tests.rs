@@ -812,11 +812,35 @@ fn parallel_grooves_cast_far_fewer_rays_for_the_same_gaps() {
 
 #[test]
 fn a_face_no_ray_can_test_leaves_the_gaps_unproven_as_before() {
-    // A torus whose box spans the three grooves: no ray that is not blocked is clear air.
+    // A surface of revolution, which has no enclosing box and no proof a ray is clear of it: no ray
+    // that is not blocked is clear air.
     let mut soup = grooves(3, 5.0, 10.0);
-    let torus = Surface::Torus { frame: frame([100.0, 12.5, 3.0]), major_radius: 150.0, minor_radius: 10.0, tube_start: 0.0 };
-    soup.faces.push(Face { surface: torus, nurbs: None, domain: [[0.0, 1.0], [0.0, 1.0]], loops: Vec::new() });
+    let turned = Surface::PlacedRevolution {
+        profile: Box::new(Curve::Line { start: [250.0, 12.5, -7.0], end: [260.0, 12.5, 13.0] }),
+        origin: [100.0, 12.5, 3.0],
+        axis: [0.0, 0.0, 1.0],
+        matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        forward: true,
+    };
+    soup.faces.push(Face { surface: turned, nurbs: None, domain: [[0.0, 1.0], [0.0, 1.0]], loops: Vec::new() });
     let walls = Walls::new(soup.record(), &[Vec3::Z]);
     let out = walls.check_everywhere(2.0e6);
     assert_eq!((out.gaps, out.ok), (0, false));
+}
+
+/// #38592: a ring round the three grooves, its tube of radius 10 about a circle of radius 150 round
+/// their middle (100, 12.5). The grooves run from x = 0 to 200 and y = 0 to 25, at most
+/// √(100² + 12.5²) = 100.8 from the middle, 39 and more inside the tube, though the ring's box holds
+/// them all: each groove is a proven gap 5 wide.
+#[test]
+fn grooves_inside_a_ring_are_proven_gaps() {
+    let mut soup = grooves(3, 5.0, 10.0);
+    let ring = Surface::Torus { frame: frame([100.0, 12.5, 3.0]), major_radius: 150.0, minor_radius: 10.0, tube_start: 0.0 };
+    soup.faces.push(Face { surface: ring, nurbs: None, domain: [[0.0, 1.0], [0.0, 1.0]], loops: Vec::new() });
+    let walls = Walls::new(soup.record(), &[Vec3::Z]);
+    let (slabs, bounds) = prepare(&walls.record);
+    let query = Query::new(&walls.record);
+    let (gaps, ok) = gaps_with(&query, &slabs, &bounds, &walls.setups, &walls.reach, 5.0, production());
+    assert_eq!((gaps.len(), ok), (3, true));
+    assert!(gaps.iter().all(|g| (g.width - 5.0).abs() < 1e-9), "{:?}", gap_bits(&gaps));
 }

@@ -174,7 +174,7 @@ pub struct Report {
     /// Whether the thin-wall pass ran to the end (false: too many planar faces; none reported).
     pub thin_walls_checked: bool,
     /// Whether the gap pass ran to the end without an untested surface blocking proof of clear air
-    /// (false: too many planar faces, or an untested face's box crossed a candidate gap segment).
+    /// (false: too many planar faces, or a candidate gap segment was not proved clear of an untested face).
     pub gaps_checked: bool,
     /// The inside corners cut by a round.
     pub rounds: Vec<Round>,
@@ -1010,8 +1010,8 @@ enum GapSample {
     Clear(Vec3),
     /// Every overlapping grid point was blocked by an intervening face (or did not overlap).
     Blocked,
-    /// No grid point was proven clear, and at least one ray encountered an untested surface whose
-    /// enclosing box reached the gap segment.
+    /// No grid point was proven clear, and at least one gap segment was not proved clear of a
+    /// surface the ray cannot be tested against.
     Uncertain,
 }
 
@@ -1062,7 +1062,7 @@ fn gap_overlap(
             }
             sight.cast = true;
             // Reject pairs separated by solid material (e.g. a rib between two grooves), and do
-            // not treat an untested surface whose box reaches the segment as clear air.
+            // not treat a segment not proved clear of an untested surface as clear air.
             // Certified enclosures may exclude unreadable faces outside this finite segment.
             #[cfg(test)]
             probe::ray();
