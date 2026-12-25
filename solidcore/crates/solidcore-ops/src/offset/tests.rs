@@ -8350,7 +8350,7 @@ fn turned_as_it_moves(make: &dyn Fn() -> Body, at: [f64; 3], centre: f64, up: f6
 /// directions its edges are told by, and the right crossing was taken for the other one: a ball
 /// on a pin, turned 100 degrees about the pin and moved down 5, lost two thirds of itself without
 /// a message. Here also a dome, turned over, whose seam then ended at the far pole, and a turned
-/// groove.
+/// groove, and a box's top.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn a_face_turned_onto_itself_as_it_moves_is_only_moved() {
@@ -8386,6 +8386,12 @@ fn a_face_turned_onto_itself_as_it_moves_is_only_moved() {
     let at = [1.2, 1.6, 12.0 + 96f64.sqrt()];
     for up in [2.0, 9.0] {
         turned_as_it_moves(&dome, at, 12.0, up, PI * 36.0 * (10.0 + up) + cap);
+    }
+    // a box's top, 40 by 20: turned in its own plane it no longer covered the outline
+    let block = || make_box([-20.0, -10.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+    for up in [2.0, -2.0] {
+        let want = 800.0 * (20.0 + up);
+        turned_as_it_moves(&block, [3.0, 2.0, 20.0], 20.0, up, want);
     }
     // the groove of `a_turned_groove_moves_down_past_the_height_of_its_ends`
     let hollow = |z: f64| 2.0 * PI * 25.0 * (16.0 * z - 48.0 - 100.0 * 0.8_f64.asin());

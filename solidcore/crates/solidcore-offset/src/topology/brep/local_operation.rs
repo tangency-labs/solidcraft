@@ -4944,8 +4944,10 @@ pub struct MovedSupport {
 /// the parameters: a dome turned over and moved up is the dome moved up, but its pole and its
 /// seam would lie on the far side. So a sphere only moves with its centre; a plane, a cylinder,
 /// a torus and a surface of revolution tilt by the least turn that takes the axis where the
-/// motion does, a cylinder's and a torus's axis either way round, and a plane slides along itself
-/// and a cylinder along its axis no further than the tilt takes them.
+/// motion does, a plane's, a cylinder's and a torus's axis either way round (a plane turned over
+/// is the same plane, and the local operation turns a new surface's normal to the old one's side),
+/// and a plane slides along itself and a cylinder along its axis no further than the tilt takes
+/// them: a flat turned in its own plane by more than its walls allow no longer covered them.
 ///
 /// `None`: `motion` itself, where it has no such part, the support has none that is known, or what
 /// is left turns it by a right angle or more.
@@ -4977,7 +4979,7 @@ fn motion_of_support(
         }
         Some(A::Plane { placement, .. }) => {
             let middle = own.evaluate_point(k, uv)?;
-            ((middle, placement.z_axis()), false, false, true)
+            ((middle, placement.z_axis()), true, false, true)
         }
         Some(A::Cylinder { placement, .. }) => {
             let (origin, axis) = axis_of(&placement);
@@ -6093,9 +6095,8 @@ mod tests {
     }
 
     /// solidcraft#39008: what turns a support onto itself is left out of its motion. The support is
-    /// where the whole motion takes it (its middle and its axis, a cylinder's and a torus's either
-    /// way round), turned no further than its axis tilts, and only a plane or a cone tilted by a
-    /// right angle or more is turned over.
+    /// where the whole motion takes it (its middle and its axis, a plane's and a cylinder's either
+    /// way round), turned no further than its axis tilts, and none of these is turned over.
     #[test]
     fn a_turn_onto_itself_is_left_out_of_a_supports_motion() {
         use crate::primitive::api_primitives::{create_cylinder, create_sphere};
@@ -6146,8 +6147,8 @@ mod tests {
                         }
                         _ => {
                             assert!(off.dot(onto).abs() < 1e-12);
-                            assert!((now.z_axis() - onto).length() < 1e-12);
-                            assert_eq!(moved.turned_over, onto.dot(was.z_axis()) <= 0.0);
+                            assert!(onto.cross(now.z_axis()).length() < 1e-12);
+                            assert!(tilt > -1e-12 && !moved.turned_over);
                         }
                     }
                     // the least turn that tilts the axis so leaves the line square to both
@@ -6166,56 +6167,71 @@ mod tests {
         }
     }
 
-    /// solidcraft#39008: a leaning plane turned over by half a turn about a line in it lies where the
-    /// motion takes it. Its normal and the turned one are then opposite but for rounding, and what
-    /// that rounding leaves of their cross product is no axis.
+    /// solidcraft#39008: a leaning support turned over by half a turn about a line square to its axis
+    /// lies where the motion takes it. The axis and the turned one are then opposite but for
+    /// rounding, and what that rounding leaves of their cross product is no axis to turn about. A
+    /// plane is the same one either way up, and does not turn over; a cone is another cone.
     #[test]
-    fn a_leaning_plane_turned_over_goes_where_the_motion_takes_it() {
-        use crate::primitive::api_primitives::create_cylinder;
+    fn a_leaning_support_turned_over_goes_where_the_motion_takes_it() {
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
         let mut k = Kernel::default();
         let pin = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
-        let cap = bp1::faces(&pin, None)
-            .unwrap()
-            .into_iter()
-            .find(|&f| {
-                let s = face_ops::surface(&pin, f).unwrap().unwrap();
-                matches!(s.kind(), SurfaceKind::Plane(_))
-            })
-            .unwrap();
-        let uv = pin.face(cap).unwrap().uv_domain.evaluate(0.5, 0.5);
-        for lean in [0.1, 0.35, 0.6, 1.0, 1.25] {
-            let mut own = face_ops::surface(&pin, cap)
+        let cone = create_cone(&mut k, Point3::ZERO, 10.0, 4.0, 20.0).unwrap();
+        for (body, flat) in [(&pin, true), (&cone, false)] {
+            let face = bp1::faces(body, None)
                 .unwrap()
-                .unwrap()
-                .copy(&k)
+                .into_iter()
+                .find(|&f| {
+                    let s = face_ops::surface(body, f).unwrap().unwrap();
+                    matches!(s.kind(), SurfaceKind::Plane(_)) == flat
+                })
                 .unwrap();
-            let mut leaning = Axis2Placement::IDENTITY;
-            leaning.rotate_about_axis(lean, Vec3::new(1.0, 2.0, 0.5));
-            own.transform(&k, &leaning, None).unwrap();
-            let Some(AnalyticSupport::Plane { placement: was, .. }) = AnalyticSupport::of(&own)
-            else {
-                panic!("a plane");
-            };
-            for within in [
-                was.x_axis(),
-                was.y_axis(),
-                was.x_axis() - was.y_axis() * 0.3,
-            ] {
-                for degrees in [100.0_f64, 179.0, 180.0] {
-                    let motion = FaceMotion::new(
-                        Vec3::new(0.5, 0.0, 7.0),
-                        Vec3::new(3.0, 0.0, 1.0),
-                        within,
-                        degrees.to_radians(),
-                    )
+            let uv = body.face(face).unwrap().uv_domain.evaluate(0.5, 0.5);
+            for lean in [0.1, 0.35, 0.6, 1.0, 1.25] {
+                let mut own = face_ops::surface(body, face)
+                    .unwrap()
+                    .unwrap()
+                    .copy(&k)
                     .unwrap();
-                    let (left, turned_over) = motion_of_support(&k, &own, uv, &motion).unwrap();
-                    let onto = motion.placement.transform_vector(was.z_axis());
-                    let now = left
-                        .unwrap_or(motion.placement)
-                        .transform_vector(was.z_axis());
-                    assert!(turned_over, "{lean} {degrees}");
-                    assert!((now - onto).length() < 1e-12, "{lean} {degrees}: {now:?}");
+                let mut leaning = Axis2Placement::IDENTITY;
+                leaning.rotate_about_axis(lean, Vec3::new(1.0, 2.0, 0.5));
+                own.transform(&k, &leaning, None).unwrap();
+                let was = match AnalyticSupport::of(&own).unwrap() {
+                    AnalyticSupport::Plane { placement, .. }
+                    | AnalyticSupport::Cone { placement, .. } => placement,
+                    other => panic!("{other:?}"),
+                };
+                for square in [
+                    was.x_axis(),
+                    was.y_axis(),
+                    was.x_axis() - was.y_axis() * 0.3,
+                ] {
+                    for degrees in [100.0_f64, 179.0, 180.0] {
+                        let motion = FaceMotion::new(
+                            Vec3::new(0.5, 0.0, 7.0),
+                            Vec3::new(3.0, 0.0, 1.0),
+                            square,
+                            degrees.to_radians(),
+                        )
+                        .unwrap();
+                        let (left, turned_over) = motion_of_support(&k, &own, uv, &motion).unwrap();
+                        let given = &motion.placement;
+                        let onto = given.transform_vector(was.z_axis());
+                        let by = left.unwrap_or(motion.placement);
+                        let now = by.transform_vector(was.z_axis());
+                        assert_eq!(turned_over, !flat, "{lean} {degrees}");
+                        let expected = if flat { -onto } else { onto };
+                        assert!((now - expected).length() < 1e-12, "{lean} {degrees}");
+                        // and it is that plane, or that cone, not one beside it
+                        let off =
+                            by.transform_point(was.origin()) - given.transform_point(was.origin());
+                        let off = if flat {
+                            off.dot(onto).abs()
+                        } else {
+                            off.length()
+                        };
+                        assert!(off < 1e-10, "{lean} {degrees}: {off}");
+                    }
                 }
             }
         }
