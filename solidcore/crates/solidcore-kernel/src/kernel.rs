@@ -896,7 +896,7 @@ impl WorkCounters {
     /// piece of a surface line whose knot span serves all its points
     /// (`OdeIsoCurveLength::knot_span`), twice for a straight one (its two ends), and
     /// once for each point of [`WorkCounters::mass_iso_evaluations`] evaluated without
-    /// either. Not the fork's.
+    /// either (twice on a face with a thickness: its two offset surfaces). Not the fork's.
     #[must_use]
     pub fn mass_iso_surface_reads(&self) -> u64 {
         self.mass_iso_surface_reads.get()

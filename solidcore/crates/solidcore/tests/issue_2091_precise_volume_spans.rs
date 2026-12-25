@@ -584,6 +584,13 @@ fn a_surface_line_reads_its_surface_once_between_two_knots() {
         }
     }
 
+    // a face with a thickness reads its two offset surfaces at each point
+    let thick = OdeIsoCurveLength::new(&k, &surface, 0.2, origin, 0.1, &layout);
+    assert!(thick.knot_span(0.5).is_none());
+    k.work_counters.reset();
+    row(&thick, 0.5);
+    assert_eq!(k.work_counters.mass_iso_surface_reads(), 2);
+
     k.work_counters.reset();
     boundary_properties(
         &k,

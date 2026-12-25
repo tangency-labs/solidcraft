@@ -2469,6 +2469,7 @@ impl<'a> OdeIsoCurveLength<'a> {
                 self.surface
                     .evaluate_simple_first_into(self.kernel, uv, flags, &mut pv)?;
             } else if i == 0 {
+                self.kernel.work_counters.add_mass_iso_surface_read();
                 let r = offset_evaluate_simple(
                     self.kernel,
                     self.surface,
@@ -2481,6 +2482,7 @@ impl<'a> OdeIsoCurveLength<'a> {
                 pv2[0][0] = pv[0][0];
                 pv2[1][0] = pv[1][0];
                 pv2[0][1] = pv[0][1];
+                self.kernel.work_counters.add_mass_iso_surface_read();
                 let r = offset_evaluate_simple(
                     self.kernel,
                     self.surface,
