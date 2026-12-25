@@ -3969,8 +3969,10 @@ mod tests {
             let drawing = h.app.session.drawing("test").unwrap();
             built_in_block(drawing.sheets[sheet].title_block.as_ref().expect("it has a title block"))
         };
-        let pick = |h: &mut Harness, row: &str| {
-            h.step(&json!({"widget": "Title block"})).unwrap();
+        // The list beside its label, by the block it shows now: the sheet's row in the browser and the panel's
+        // heading say Title block too.
+        let pick = |h: &mut Harness, now: &str, row: &str| {
+            h.step(&json!({"widget": now, "near": tr!("ui.drawing_panel.title_block")})).unwrap_or_else(|why| panic!("{now}: {why}"));
             h.frames(3);
             h.step(&json!({"click": {"handle": format!("dialog:list:{row}")}})).unwrap_or_else(|why| panic!("{row}: {why:?}"));
             h.frames(3);
@@ -3984,9 +3986,11 @@ mod tests {
         h.frames(3);
         assert_eq!(block(&h, 0), Some(BuiltInBlock::Standard));
         // Round twice: each is offered whichever the sheet has.
+        let mut now = tr!("ui.drawing_panel.built_in");
         for (at, (wanted, row)) in named.iter().chain(&named).enumerate() {
             let undo = h.app.session.undo.len();
-            pick(&mut h, row);
+            pick(&mut h, now, row);
+            now = row;
             assert_eq!((block(&h, 0), h.app.session.undo.len()), (Some(*wanted), undo + 1), "{at}: {row}");
         }
         toggle_sheet_settings(&mut h.app);
@@ -3996,7 +4000,9 @@ mod tests {
             let before: Vec<u64> = h.app.session.drawing("test").unwrap().sheets.iter().map(|sheet| sheet.id).collect();
             open_add_sheet(&mut h.app);
             h.frames(3);
-            pick(&mut h, &format!("drawing_add_sheet_block_{index}"));
+            // It starts at the block of the sheet it follows.
+            pick(&mut h, now, &format!("drawing_add_sheet_block_{index}"));
+            now = named.iter().find(|(block, _)| *block == wanted).expect("one of the three").1;
             h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
             h.frames(4);
             assert_eq!(h.app.session.drawing("test").unwrap().sheets.len(), count + 2, "{wanted:?}: the sheet is added");
