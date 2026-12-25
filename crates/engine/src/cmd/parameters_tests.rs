@@ -2282,6 +2282,69 @@ fn a_width_that_would_fold_a_line_back_over_the_curve_it_runs_into_is_refused() 
     }
 }
 
+/// #39654: the same with an offset curve in the sketch, whose second solve, with the offset in
+/// place, started from the folded line and reported it solved.
+#[test]
+fn a_width_that_would_fold_a_line_back_is_refused_beside_an_offset_curve() {
+    for from_origin in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "width", "expression": "40 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [30, 10], "start": [30, 0], "end": [40, 10]}));
+        run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "a1"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius", "value": "10 mm"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "sweep", "value": "90 deg"}));
+        let entities = if from_origin { json!(["origin", "a1.end"]) } else { json!(["a1.end", "origin"]) };
+        run(&mut s, "sketch.dimension", json!({"entities": entities, "type": "distance_x", "value": "width"}));
+        // Left of the origin, so the arc's end stays the farthest point.
+        run(&mut s, "sketch.line", json!({"points": [[-30, 30], [-10, 30]]}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l2"], "distance": 2, "side": [-20, 40]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let feature = s.doc.find_feature("Sketch1").map(|f| f.id).unwrap_or_default();
+        assert_eq!(s.doc.sketch(feature).unwrap().offsets.len(), 1);
+        let e = err(&mut s, "parameters.change", json!({"name": "width", "expression": "5 mm"}));
+        assert!(e.contains("flip the sketch over") && e.contains("the values were not changed"), "from the origin {from_origin}: {e}");
+        assert!((far_x(&s, feature) - 40.0).abs() < 1e-6, "from the origin {from_origin}: the sketch is where it was");
+        assert_width_follows(&mut s, feature, &[12.0, 40.0]);
+    }
+}
+
+/// #39654: a line's length keeps the line's start (#6070) where one solve with the start held
+/// folds a joint back and only steps keep it smooth. Nothing else holds this sketch in place: a
+/// line into an arc of radius 10, and that into one of radius 30 turning the same way, whose
+/// centres are 30 - 10 = 20 apart where the joint is smooth and 30 + 10 = 40 where it folds.
+#[test]
+fn a_length_solved_in_steps_keeps_the_start_of_its_line() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[50, 20], [80, 20]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [80, 30], "start": [80, 20], "end": [90, 30]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [60, 30], "start": [90, 30], "end": [76.2091, 55.2441]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "a1"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "a1", "b": "a2"}));
+    let length = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "30 mm"}));
+    let length = length["param"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius", "value": "10 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["a2"], "type": "radius", "value": "30 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1.start", "a2.end"], "type": "distance_x", "value": "30 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1.start", "a2.end"], "type": "distance_y", "value": "35 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Sketch1").map(|f| f.id).unwrap_or_default();
+    let at = |s: &Session, id: &str| s.doc.sketch(feature).unwrap().point_by_ref(id).map(|p| p.pos).unwrap();
+    let start = at(&s, "l1.start");
+    for value in [12.0, 30.0, 8.0] {
+        run(&mut s, "parameters.change", json!({"name": length, "expression": format!("{value} mm")}));
+        assert!(at(&s, "l1.start").dist(start) < 1e-6, "{value}: the start moved from {start:?} to {:?}", at(&s, "l1.start"));
+        assert!((at(&s, "l1.end").dist(start) - value).abs() < 1e-6, "{value}: {:?}", at(&s, "l1.end"));
+        let apart = at(&s, "a1.center").dist(at(&s, "a2.center"));
+        assert!((apart - 20.0).abs() < 1e-5, "{value}: the centres are {apart} apart");
+    }
+}
+
 /// #39654: a joint that already doubles back, as a design saved so has it, is not kept so: a
 /// width that gives the line a length again is taken, and makes the joint smooth.
 #[test]
