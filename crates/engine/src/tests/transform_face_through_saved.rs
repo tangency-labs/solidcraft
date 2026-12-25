@@ -147,7 +147,7 @@ fn round_topped_wall(s: &mut Session) -> f64 {
 
 /// A round top moved up by more than `sqrt(17)`, the height of its ends over the arc's centre,
 /// stays between the walls (#39008): each step adds 160 mm³ a millimetre. It came out as most of a
-/// cylinder 18 wide on a wall 16 wide. A hole drilled into the moved top afterwards finds it.
+/// cylinder 18 wide on a wall 16 wide. A second move finds the moved top and takes it back.
 #[test]
 fn a_round_top_moved_far_up_stays_as_wide_as_its_wall() {
     for up in [4.0, 5.0, 12.0, 40.0] {
@@ -182,5 +182,57 @@ fn a_round_top_0_71_0_made_wider_than_its_wall_is_right_after_undo() {
     assert!(rel(volume(&mut s), right + beyond) < 1e-6, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
     assert!(rel(volume(&mut s), right) < 1e-9, "the rebuild: {} not {right}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// A 20 x 10 x 8 box whose top is given a freeform net with one corner `raised`.
+fn box_with_freeform_top(raised: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 8, "operation": "new", "body_name": "P"}));
+    let moves = json!([{"at": [1, 1], "by": [0, 0, raised]}]);
+    run(&mut s, "surface.edit_face", json!({"face": [10, 5, 8], "body": "P", "moves": moves, "freeform": true}));
+    s
+}
+
+/// Offset Face on a freeform top that is flat within the tolerance (#37916) moves it as a plane:
+/// 2 out makes the box 10 tall, 20 * 10 * 10 = 2000, and 2 in 6 tall, 1200. The top is nowhere
+/// more than the raise off that plane, so the volume is within 200 mm² times it. These were
+/// refused with "moved no face onto its new surface". A corner 1e-5 up is not taken for a plane
+/// and moved before too: its bilinear top adds a quarter of the raise over 200 mm², 0.0005.
+#[test]
+fn a_freeform_top_flat_within_the_tolerance_is_offset_like_a_plane() {
+    for raised in [1e-7, 1e-6] {
+        for (d, want) in [(2.0, 2000.0), (-2.0, 1200.0)] {
+            let mut s = box_with_freeform_top(raised);
+            run(&mut s, "solid.offset_face", json!({"faces": [[10, 5, 8]], "distance": d}));
+            let got = volume(&mut s);
+            assert!((got - want).abs() <= 200.0 * raised + 1e-6, "{raised:e} by {d}: {got} against {want}");
+        }
+    }
+    let mut s = box_with_freeform_top(1e-5);
+    run(&mut s, "solid.offset_face", json!({"faces": [[10, 5, 8]], "distance": 2}));
+    let got = volume(&mut s);
+    assert!((got - 2000.0005).abs() < 1e-5, "{got}");
+}
+
+/// `offset-face-flat-freeform-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save --allow-errors`): the box above with its corner 1e-7 up, and the Offset Face "Taller" by
+/// 2, which 0.69.0 refused. It opens as saved, the box still 8 tall: 1600, and 1e-7 / 4 * 200 =
+/// 5e-6 under the raised corner. The rebuild makes it 10 tall, says it came out differently and
+/// keeps the saved one, and Undo shows the 2000 mm³ box.
+#[test]
+fn a_flat_freeform_face_0_69_0_refused_to_offset_moves_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-flat-freeform-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(matches!(refused[..], [e] if e.contains("moved no face onto its new surface")), "{refused:?}");
+    let saved = 1_600.000_005;
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - 2000.0).abs() <= 2.1e-5, "the rebuild: {}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }

@@ -9,6 +9,7 @@
 //! | [`circle_of`]                    | (none)   |
 //! | [`point_at_fraction`], [`Along`] | (none)   |
 //! | [`point_at_fraction_of_chain`]   | (none)   |
+//! | [`beside`], [`Beside`]           | (none)   |
 //!
 //! Deviations: no upstream counterpart. No recursion.
 
@@ -191,6 +192,72 @@ pub fn circle_of(c: &Record) -> Result<Circle> {
         Record::Circle { frame, radius } => circle_on(frame, *radius),
         _ => Err(refuse(DatumFailure::NotCircular)),
     }
+}
+
+/// How a line or a circle, continued past the ends of the piece of it an edge is, runs beside a
+/// point ([`beside`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Beside {
+    /// The unit tangent of the whole line or circle at its point nearest the point.
+    pub tangent: Vec3,
+    /// How far the point is from the whole line or circle.
+    pub across: f64,
+    /// How far past the end of the piece the point lies: 0 beside the piece itself.
+    pub past: f64,
+}
+
+/// How the line or the circle a curve is runs beside `p`, taken whole: past the ends of the
+/// piece of it that lies `nearest` from `p`. A line is [`line_of`]'s and a circle [`circle_of`]'s.
+/// `past` is the leg, beside `across`, of the right triangle whose hypotenuse is `nearest`: exact
+/// for a line, and for a circle the straight distance from its point nearest `p` to the piece's
+/// end where `p` lies on the circle.
+///
+/// `None` for a curve that is neither, and for `p` on a circle's axis, where every point of the
+/// circle is as near and no tangent is meant.
+///
+/// # Errors
+///
+/// `InvalidInput` for a number not finite; those of [`line_of`] and [`circle_of`] but for the
+/// refusals that say the curve is no line and no circle.
+pub fn beside(c: &Record, p: Point3, nearest: f64, tol: &Tolerances) -> Result<Option<Beside>> {
+    let p = finite(p.to_array())?;
+    if !nearest.is_finite() {
+        return Err(SolidError::invalid_input(OP, "the distance is not finite"));
+    }
+    let past = |across: f64| ((nearest - across) * (nearest + across)).max(0.0).sqrt();
+    match line_of(c, tol) {
+        Ok(line) => {
+            let across = line_point_distance(line.origin, line.direction, p).0;
+            return Ok(Some(Beside {
+                tangent: line.direction,
+                across,
+                past: past(across),
+            }));
+        }
+        Err(e)
+            if matches!(
+                e.datum_failure(),
+                Some(DatumFailure::NotStraight | DatumFailure::NoDirection)
+            ) => {}
+        Err(e) => return Err(e),
+    }
+    let circle = match circle_of(c) {
+        Ok(circle) => circle,
+        Err(e) if e.datum_failure() == Some(&DatumFailure::NotCircular) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let from_centre = p - circle.centre;
+    let out = from_centre - circle.axis * from_centre.dot(circle.axis);
+    if out.length() <= tol.linear {
+        return Ok(None);
+    }
+    let out = unit_or_no_direction(out, OP)?;
+    let across = p.distance(circle.centre + out * circle.radius);
+    Ok(Some(Beside {
+        tangent: circle.axis.cross(out),
+        across,
+        past: past(across),
+    }))
 }
 
 /// The point a fraction of the way along a curve over `interval`, by arc length from
