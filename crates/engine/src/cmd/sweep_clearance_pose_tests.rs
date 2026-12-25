@@ -339,6 +339,93 @@ fn a_sweep_counts_its_meshes_and_stops_at_its_most_pairs() {
     assert_eq!((r["pairs"].as_array().unwrap().len(), r["intended"].as_array().unwrap().len()), (0, 2), "{r}");
 }
 
+/// `Block` (x 20 to 30, y 0 to 10) slides 19.5 mm along -x, 2 mm beside a rail. The design mirrors it
+/// and the rail in x = 0, so its image (x -30 to -20) comes to meet it: 1 mm is left between them at
+/// the end. A part placed twice leaves the image to the design itself, whose frame stands still. One
+/// placed once takes it along in its own, and it goes over the stop (x -10 to -8) all the same. Where
+/// the image is between two positions is not known, and it is held against every body: with no room
+/// for those pairs the sweep is not refused, and says that they are missing. The rail's image is made
+/// anew with it each time and comes out as it was: it stands.
+#[test]
+fn a_body_whose_shape_follows_the_sweep_is_not_taken_to_stand() {
+    for twice in [true, false] {
+        let mut s = Session::default();
+        block(&mut s, "Carriage", "Block", 20.0);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Frame"}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [-60, 12, 0], "body_name": "Rail"}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 10, "height": 10, "corner": [-10, 0, 0], "body_name": "Stop"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let carriage = occurrence(&s, "Carriage");
+        if twice {
+            let component = s.doc.occurrences.iter().find(|o| o.id == carriage).unwrap().component;
+            run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 200, 0]}));
+        }
+        let mirrored = run(&mut s, "solid.mirror", json!({"bodies": ["Block", "Rail"], "plane": "YZ"}));
+        let [image, rail_image] = [0, 1].map(|i| mirrored["created_bodies"][i].as_str().unwrap().to_string());
+        let p = json!({"occurrence": carriage, "direction": [-1, 0, 0], "from": 0, "to": 19.5, "step": 19.5, "gap_tolerance": 0.1});
+        let r = run(&mut s, SWEEP, p.clone());
+        let pair = |a: &str, b: &str| r["pairs"].as_array().unwrap().iter().find(|p| p["a"] == a && p["b"] == b).unwrap_or(&Value::Null);
+        let (met, least) = if twice { (pair("Block", &image), 1.0) } else { (pair(&image, "Stop"), 0.0) };
+        assert!(met["min_clearance"].as_f64().is_some_and(|d| (d - least).abs() < 1e-6), "twice {twice}: {r}");
+        assert_eq!((&met["at"], &met["certain"], &r["certain"]), (&json!(19.5), &json!(false), &json!(false)), "twice {twice}: {r}");
+        for rail in ["Rail", &rail_image] {
+            let beside = pair("Block", rail);
+            assert!(beside["min_clearance"].as_f64().is_some_and(|d| (d - 2.0).abs() < 1e-6), "twice {twice}, {rail}: {r}");
+            assert_eq!(beside["certain"], true, "twice {twice}, {rail}: {r}");
+        }
+        let _limit = pose_counts::SizeLimitGuard::set(None, Some(2));
+        let r = run(&mut s, SWEEP, p);
+        assert_eq!((&r["pairs_tested"], &r["certain"]), (&json!(2), &json!(false)), "twice {twice}: {r}");
+        assert!(r["pairs"].as_array().unwrap().iter().all(|p| p["a"] == "Block" && p["certain"] == true), "twice {twice}: {r}");
+        assert!(r["sampling"].as_str().unwrap().ends_with("some were left out."), "twice {twice}: {r}");
+    }
+}
+
+/// The bar, turned level (y -√2 to √2), slides along beside `BA` (from y = 5): 5 - √2 mm apart all the
+/// way. The box its part's turns into holds more, and meets `BA`'s; the exact one, taken for the pairs
+/// that are left, does not. When the pair cannot be measured, neither box leaves it out, nor is it one
+/// too many for the limit.
+#[test]
+fn a_nearest_pair_that_cannot_be_measured_is_not_left_out() {
+    let mut s = tilted_bar_session(true);
+    let b = occurrence(&s, "B");
+    let p = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5, "against": ["BA"], "gap_tolerance": 0.1});
+    let r = run(&mut s, SWEEP, p.clone());
+    assert!((r["pairs"][0]["min_clearance"].as_f64().unwrap() - (5.0 - 2f64.sqrt())).abs() < 1e-6, "{r}");
+    assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"]), (&json!(true), &json!(1), &json!(0)), "{r}");
+    let _limit = pose_counts::SizeLimitGuard::set(None, Some(0));
+    let _silent = pose_counts::NoReplyGuard::after(0);
+    let r = run(&mut s, SWEEP, p);
+    assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"]), (&json!(false), &json!(1), &json!(0)), "{r}");
+    let (pair, of) = (&r["pairs"][0], &r["unchecked"][0]);
+    assert_eq!((&pair["min_clearance"], &pair["certain"], &pair["unchecked_steps"]), (&Value::Null, &json!(false), &json!(3)), "{r}");
+    assert_eq!((&of["a"], &of["b"]), (&json!("Bar"), &json!("BA")), "{r}");
+}
+
+/// Seventeen posts of 1 mm stand in a row, each 1 mm farther from the block than the one before. When
+/// none of the nearest sixteen can be measured, the last may still be the nearest of all: it is left
+/// out by its box, and the reply says so.
+#[test]
+fn pairs_left_out_without_a_gap_to_hold_them_against_are_told() {
+    let mut s = Session::default();
+    block(&mut s, "Slide", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Posts"}));
+    for i in 1..=17 {
+        run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [2 * i, 10 + i, 0], "body_name": format!("P{i}")}));
+    }
+    let o = occurrence(&s, "Slide");
+    let p = json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": 40, "step": 20, "gap_tolerance": 0.1});
+    let told = |r: &Value| r["sampling"].as_str().unwrap().contains("may be nearer than every gap measured");
+    let r = run(&mut s, SWEEP, p.clone());
+    assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"], told(&r)), (&json!(true), &json!(1), &json!(16), false), "{r}");
+    let _silent = pose_counts::NoReplyGuard::after(0);
+    let r = run(&mut s, SWEEP, p);
+    assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"], told(&r)), (&json!(false), &json!(16), &json!(1), true), "{r}");
+    assert_eq!(r["unchecked"].as_array().unwrap().len(), 16, "{r}");
+}
+
 /// Two mesh cubes of 10 mm, one 5 mm along x, y and z from the other, overlap for sure: a point
 /// inside both is found where their triangles cross. With the time over before it is looked for,
 /// that they meet is all that is known. Without its top the second has no inside to look in.

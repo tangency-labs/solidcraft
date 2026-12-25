@@ -1135,14 +1135,14 @@ fn answer(s: &Session, sweep: &Sweep, tried: Tried, started: web_time::Instant) 
             }
         }
     }
-    let (mut betweens, unchecked, whole_uncertain) = match gaps {
-        Some(gaps) => (gaps.pairs.into_iter().map(Some).collect(), Some(gaps.unchecked), gaps.uncertain),
-        None => (Vec::new(), None, None),
+    let (mut betweens, unchecked, whole_uncertain, left_out) = match gaps {
+        Some(gaps) => (gaps.pairs.into_iter().map(Some).collect(), Some(gaps.unchecked), gaps.uncertain, gaps.left_out),
+        None => (Vec::new(), None, None, Vec::new()),
     };
     betweens.resize_with(states.len(), || None);
-    let certain = unchecked
-        .as_ref()
-        .map(|unchecked| unchecked.is_empty() && whole_uncertain.is_none() && betweens.iter().flatten().all(|b| b.uncertain.is_none()));
+    let certain = unchecked.as_ref().map(|unchecked| {
+        unchecked.is_empty() && whole_uncertain.is_none() && left_out.is_empty() && betweens.iter().flatten().all(|b| b.uncertain.is_none())
+    });
     let mut pairs: Vec<SweepPair> = Vec::new();
     for (((mut st, first), bracket), between) in states.into_iter().zip(first_contacts).zip(brackets).zip(betweens) {
         if let Some(between) = &between {
@@ -1186,6 +1186,7 @@ fn answer(s: &Session, sweep: &Sweep, tried: Tried, started: web_time::Instant) 
     let not_checked: Vec<String> = whole.iter().filter(|b| !moving_set.contains(b.as_str())).cloned().collect();
     let unit = if motion.turns(s) { "degrees" } else { "mm" };
     let certain = certain.or(sweep.unfollowed.then_some(false));
+    let left_out: String = left_out.iter().flat_map(|why| [" ", *why]).collect();
     let unfollowed = if sweep.unfollowed { " `gap_tolerance` follows a slide only: this joint turns." } else { "" };
     let reply = SweepClearance {
         pairs_tested: pairs.len(),
@@ -1207,7 +1208,7 @@ fn answer(s: &Session, sweep: &Sweep, tried: Tried, started: web_time::Instant) 
                 positions.len()
             ),
             Some(false) => format!(
-                "Measured at the {} positions tried and between them, but not every pair is settled: where `certain` is false the least gap lies between `min_clearance_at_least` and `min_clearance` (`min_clearance_at_most` where `exact` is false), and a pair in `unchecked` is not known to be clear.",
+                "Measured at the {} positions tried and between them, but not every pair is settled: where `certain` is false the least gap lies between `min_clearance_at_least` and `min_clearance` (`min_clearance_at_most` where `exact` is false), and a pair in `unchecked` is not known to be clear.{left_out}",
                 positions.len()
             ),
         },

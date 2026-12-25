@@ -223,7 +223,8 @@ pub struct SweepClearance {
     /// How many pairs were tested: those whose swept boxes meet.
     pub pairs_tested: usize,
     /// How many pairs were left out because their swept boxes stay apart by more than the
-    /// clearance.
+    /// clearance. With `gap_tolerance`, also by more than the least gap found; where that is not
+    /// known of every one of them, `sampling` says so.
     pub pairs_culled: usize,
     /// How many pair measurements were made in all (a pair at a position, bisection included).
     pub measurements: usize,
@@ -234,12 +235,13 @@ pub struct SweepClearance {
     /// How long it took (ms).
     pub elapsed_ms: f64,
     /// What was measured: only the positions tried (how many, at most how far apart), so a closer
-    /// pass between two positions is not ruled out; with `gap_tolerance`, also between them.
+    /// pass between two positions is not ruled out; with `gap_tolerance`, also between them, and
+    /// why a pair in `pairs_culled` could matter all the same, where one could.
     pub sampling: String,
     /// With `gap_tolerance`: whether every pair's least gap and stretches too close are known to
     /// it. False as soon as one pair's are not, or one is in `unchecked`, and for a joint that
-    /// turns, which is measured only at the positions tried: the sweep is then not shown to be
-    /// clear, whatever the pairs say.
+    /// turns, which is measured only at the positions tried, or where `sampling` tells of pairs left
+    /// out that could matter: the sweep is then not shown to be clear, whatever the pairs say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certain: Option<bool>,
     /// With `gap_tolerance`: the pairs that could not be measured at some position. They are not
