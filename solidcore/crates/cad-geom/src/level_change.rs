@@ -73,6 +73,68 @@ pub fn common_stretch(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> Option<[[[f64; 3]; 
     ])
 }
 
+/// Whether `at` lies on the straight line through `edge`'s ends, within `tolerance`.
+#[must_use]
+pub fn on_line(edge: [[f64; 3]; 2], at: [f64; 3], tolerance: f64) -> bool {
+    let Some(along) = unit(sub(edge[1], edge[0])) else {
+        return false;
+    };
+    let v = sub(at, edge[0]);
+    length_squared(sub(v, scaled(along, dot(v, along)))) <= tolerance * tolerance
+}
+
+/// Whether those of `lines` that lie along straight `side` reach from one end of it to the other,
+/// within `tolerance`; what is missing between two of them is not looked at.
+#[must_use]
+pub fn spanned_by(side: [[f64; 3]; 2], lines: &[[[f64; 3]; 2]], tolerance: f64) -> bool {
+    let Some(along) = unit(sub(side[1], side[0])) else {
+        return false;
+    };
+    let place = |p: [f64; 3]| distance_along(p, side[0], along);
+    let on = lines
+        .iter()
+        .filter(|l| l.iter().all(|p| on_line(side, *p, tolerance)));
+    let (lo, hi) = on
+        .flatten()
+        .map(|p| place(*p))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| {
+            (lo.min(t), hi.max(t))
+        });
+    lo <= tolerance && hi >= place(side[1]) - tolerance
+}
+
+/// Whether `at` lies on the curve read at `points` in order along it: within `tolerance` and the
+/// little an arc of up to a full turn, read at 64 points or more, stands off its chords (an
+/// eightieth of one).
+#[must_use]
+pub fn on_curve(points: &[[f64; 3]], at: [f64; 3], tolerance: f64) -> bool {
+    points.iter().zip(points.iter().skip(1)).any(|(p, q)| {
+        let run = sub(*q, *p);
+        let Some(along) = unit(run) else {
+            return together(*p, at, tolerance);
+        };
+        let length = dot(run, along);
+        let t = distance_along(at, *p, along).clamp(0.0, length);
+        together(moved(*p, along, t), at, tolerance + 0.02 * length)
+    })
+}
+
+/// The line from the first end of `a` to the farthest end of `b`, two stretches of one straight
+/// line in any order and either way round. `None` when they are not on one line within
+/// `tolerance`.
+#[must_use]
+pub fn as_one(a: [[f64; 3]; 2], b: [[f64; 3]; 2], tolerance: f64) -> Option<[[f64; 3]; 2]> {
+    let along = unit(sub(a[1], a[0]))?;
+    if !b.iter().all(|p| on_line(a, *p, tolerance)) {
+        return None;
+    }
+    let place = |p: [f64; 3]| distance_along(p, a[0], along);
+    let ends = [a[0], a[1], b[0], b[1]].map(place);
+    let lo = ends.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = ends.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    Some([moved(a[0], along, lo), moved(a[0], along, hi)])
+}
+
 /// Where straight `edge` of a sheet's outline has gone when the outline's corners `before` became
 /// `after`, sides beside it having moved: the same line, each end that was a corner carried to the
 /// end of the side now there. An edge on no side of `before` (a hole's) stays as it is. `None`
@@ -248,6 +310,37 @@ mod tests {
     use super::*;
 
     const EDGE: [[f64; 3]; 2] = [[50.0, 0.0, 2.0], [50.0, 60.0, 2.0]];
+
+    #[test]
+    fn stretches_of_one_line_span_a_side_and_join() {
+        let part = |a: f64, b: f64| [[50.0, a, 2.0], [50.0, b, 2.0]];
+        // Two stretches with 3 missing between them reach both ends of the 60 long edge.
+        assert!(spanned_by(EDGE, &[part(31.5, 60.0), part(28.5, 0.0)], 1e-4));
+        assert!(!spanned_by(EDGE, &[part(0.0, 28.5)], 1e-4));
+        assert!(!spanned_by(
+            EDGE,
+            &[[[51.0, 0.0, 2.0], [51.0, 60.0, 2.0]]],
+            1e-4
+        ));
+        assert_eq!(as_one(part(0.0, 28.5), part(60.0, 31.5), 1e-4), Some(EDGE));
+        assert_eq!(
+            as_one(EDGE, [[51.0, 0.0, 2.0], [51.0, 9.0, 2.0]], 1e-4),
+            None
+        );
+    }
+
+    #[test]
+    fn a_point_of_a_circle_lies_on_its_64_chords() {
+        // Halfway between two of the points it stands r (1 - cos(pi / 64)) = 0.0012 r off the
+        // chord, under a fiftieth of the chord's 0.098 r.
+        let at = |k: f64| {
+            let (sin, cos) = crate::det::sin_cos(k * std::f64::consts::TAU / 64.0);
+            [10.0 * cos, 10.0 * sin, 0.0]
+        };
+        let circle: Vec<[f64; 3]> = (0..=64u32).map(|k| at(f64::from(k))).collect();
+        assert!(on_curve(&circle, at(7.5), 1e-6));
+        assert!(!on_curve(&circle, [9.5, 0.0, 0.0], 1e-6));
+    }
 
     #[test]
     fn edges_run_side_by_side_when_parallel_and_past_one_another() {

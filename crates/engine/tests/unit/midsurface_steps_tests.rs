@@ -271,3 +271,49 @@ fn a_ribs_top_is_no_level_of_the_plate_it_stands_on() {
     assert!((made.area - 12390.0).abs() < 1e-5, "{made:?}");
     assert!((made.z[0] - 1.5).abs() < 1e-6 && (made.z[1] - 8.0).abs() < 1e-6, "{made:?}");
 }
+
+/// A pad 40 x 40 x 2 on a plate 100 x 60 x 3 with a rib 35 x 3, 10 high, standing against its side.
+/// The plate's sheet is open under the pad alone, not under the rib's foot: 6000 - 1600 at z = 1.5,
+/// the pad's 1600 at z = 2.5, 160 x 1 round it, and the rib from z = 1.5 to 13, 35 x 11.5 = 402.5.
+#[test]
+fn a_rib_against_a_pad_keeps_the_plate_under_its_foot() {
+    let mut s = design(&[
+        block([0.0, 0.0, 0.0], [100.0, 60.0, 3.0], "new"),
+        block([10.0, 10.0, 3.0], [40.0, 40.0, 2.0], "join"),
+        block([50.0, 28.5, 3.0], [35.0, 3.0, 10.0], "join"),
+    ]);
+    let made = midsurface(&mut s, &json!({"steps": "connected", "max_thickness": 6})).unwrap();
+    assert!((made.area - 6562.5).abs() < 1e-5, "{made:?}");
+    assert!(!made.warning.contains("was not made"), "{made:?}");
+}
+
+/// A bore of radius 4 through a pad 40 x 20 x 3 and the plate 3 thick under it. In the middle of
+/// the pad it takes 16 pi of the pad's sheet, and the plate's opening round the pad holds it:
+/// 6000 - 16 pi + 120 x 1.5. On the middle of the pad's short side it takes 8 pi of each sheet and
+/// 8 of the step's 120, and the bore gets no wall: 6000 - 16 pi + 112 x 1.5, the step in 5 faces.
+#[test]
+fn a_bore_through_a_pad_is_no_step() {
+    let part = |x: f64| {
+        design(&[
+            block([0.0, 0.0, 0.0], [100.0, 60.0, 3.0], "new"),
+            block([30.0, 20.0, 3.0], [40.0, 20.0, 3.0], "join"),
+            ("solid.cylinder", json!({"base": [x, 30, 0], "axis": "Z", "radius": 4, "height": 6, "operation": "cut", "targets": ["Part"]})),
+        ])
+    };
+    let bore = 16.0 * std::f64::consts::PI;
+    let how = json!({"steps": "connected", "min_aspect": 4});
+    check(&midsurface(&mut part(50.0), &how).unwrap(), 6180.0 - bore, 6, [1.5, 3.0]);
+    check(&midsurface(&mut part(70.0), &how).unwrap(), 6168.0 - bore, 7, [1.5, 3.0]);
+}
+
+/// On a panel 4000 x 2000 the two thicknesses are told apart however little they differ. 2.5 beside
+/// 2: the mid-planes are 0.25 apart, a face 2000 x 0.25 = 500 between them. 2.4 beside 2 on one
+/// level: one face, halfway through the thinner.
+#[test]
+fn a_small_step_on_a_large_panel_is_still_a_step() {
+    let part = |t: f64| design(&[block([0.0, 0.0, 0.0], [2000.0, 2000.0, t], "new"), block([2000.0, 0.0, 0.0], [2000.0, 2000.0, 2.0], "join")]);
+    let made = midsurface(&mut part(2.5), &json!({"steps": "connected"})).unwrap();
+    assert!((made.area - 8_000_500.0).abs() < 1e-2 && made.faces == 3, "{made:?}");
+    let made = midsurface(&mut part(2.4), &json!({"steps": "one_level"})).unwrap();
+    assert!((made.area - 8_000_000.0).abs() < 1e-2 && made.faces == 1 && (made.z[1] - 1.0).abs() < 1e-5, "{made:?}");
+}
