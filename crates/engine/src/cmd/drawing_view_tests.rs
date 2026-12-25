@@ -7652,6 +7652,57 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// A direction, an up or an origin of a view, or a detail view's region, with a number past what a
+/// design file holds (1e9 either way) was taken, and the drawing then saved but did not open
+/// again: "damaged drawing: the number 10000000000 is out of range". Each is refused, naming the
+/// field and the number, and the drawing is as it was; the limit itself is taken and reopens.
+#[test]
+fn a_view_number_beyond_what_a_design_file_holds_is_refused() {
+    let (mut s, [front, _, top]) = three_views();
+    let reopens = |s: &Session| solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let looking = |direction: Value, up: Value, origin: Value| json!({"direction": direction, "up": up, "origin": origin});
+    let ok = (json!([0, 0, 1]), json!([0, 1, 0]), json!([0, 0, 0]));
+    let base = |view: Value| json!({"sheet": "Sheet 1", "view": view, "scale": "1:1", "position_mm": [150, 150]});
+    let bad_views = [
+        ("direction[0]", "1e10", looking(json!([1e10, 0, 1]), ok.1.clone(), ok.2.clone())),
+        ("direction[2]", "-1e300", looking(json!([0, 0, -1e300]), ok.1.clone(), ok.2.clone())),
+        ("up[1]", "1e10", looking(ok.0.clone(), json!([0, 1e10, 0]), ok.2.clone())),
+        ("origin[0]", "-1e10", looking(ok.0.clone(), ok.1.clone(), json!([-1e10, 0, 0]))),
+    ];
+    for (field, number, view) in bad_views {
+        let why = s.execute("drawing.view.base", &base(view.clone())).unwrap_err().to_string();
+        assert!(why.contains(&format!("`{field}` is {number}")) && why.contains("1e9"), "{field}: {why}");
+        let why = s.execute(EDIT, &json!({"view": ids::encode(front), "set": {"view": view}})).unwrap_err().to_string();
+        assert!(why.contains(&format!("`{field}` is {number}")), "{field}: {why}");
+        assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "{field}: the refused call changed the drawing");
+    }
+    let detail = |boundary: Value| json!({"parent": ids::encode(top), "boundary": boundary, "place": {"at": [60.0, 60.0]}});
+    let regions = [
+        ("radius", "1e10", json!({"circle": {"centre": [0.0, 0.0], "radius": 1e10}})),
+        ("radius", "1e300", json!({"circle": {"centre": [0.0, 0.0], "radius": 1e300}})),
+    ];
+    for (field, number, region) in regions {
+        let why = s.execute("drawing.view.detail", &detail(region.clone())).unwrap_err().to_string();
+        assert!(why.contains(&format!("`{field}` is {number}")) && why.contains("1e9"), "{field}: {why}");
+    }
+    // Drawn on the sheet, a region reaches the parent's plane through its scale (1:2 here), which
+    // doubles each number: 8e8 mm of paper is 1.6e9 mm of model.
+    let on_paper =
+        json!({"parent": ids::encode(top), "boundary_mm": {"rectangle": {"min": [0.0, 0.0], "max": [8e8, 10.0]}}, "place": {"at": [60.0, 60.0]}});
+    let why = s.execute("drawing.view.detail", &on_paper).unwrap_err().to_string();
+    assert!(why.contains("`max[0]` is 1.5") && why.contains("e9, past") && why.contains("1e9 either way"), "{why}");
+    let made = run(&mut s, "drawing.view.detail", detail(json!({"circle": {"centre": [0.0, 0.0], "radius": 10.0}})));
+    let region = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let why = edit_refused(&mut s, region, json!({"boundary": {"circle": {"centre": [0.0, 0.0], "radius": 1e10}}}));
+    assert!(why.contains("`radius` is 1e10"), "{why}");
+    assert!(reopens(&s), "the drawing as it was opens again");
+    // The limit itself is a number a file holds.
+    run(&mut s, "drawing.view.base", base(looking(json!([0, 0, 1e9]), ok.1.clone(), ok.2.clone())));
+    run(&mut s, EDIT, json!({"view": ids::encode(region), "set": {"boundary": {"circle": {"centre": [0.0, 0.0], "radius": 1e9}}}}));
+    assert!(reopens(&s), "a view at the limit opens again");
+}
+
 /// #33774: a detail view with no scale is twice its parent's, as an exact pair: 4:3 of a 2:3 view
 /// and 3:2 of a 3:4 one, not 1.3333333333333333:1 and 1.5:1; 2:1 of a 1:1 view as before. The
 /// text is the view's saved scale too.
