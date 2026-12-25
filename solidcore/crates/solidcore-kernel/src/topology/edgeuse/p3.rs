@@ -3067,7 +3067,7 @@ pub fn trim_raise_distance(
     let sewn_import = knots > SEWN_EDGE_KNOTS && k.caches.sample_long_trim_raise;
     if sewn_import || k.uncertified() {
         let sampled = sampled_trim_raise_distance(k, b, eu, e, trim, upstream)?;
-        if let Some(distance) = sampled.or(sewn_import.then_some(upstream)) {
+        if let Some(distance) = sampled.or_else(|| sewn_import.then_some(upstream)) {
             return Ok(distance);
         }
     }
@@ -7022,9 +7022,9 @@ mod tests {
     fn sampling_long_trims_leaves_the_raise_of_other_edges_proved() {
         let (mut k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
         assert!(!edges.is_empty());
-        assert!(!super::has_very_long_edges(&b).unwrap());
+        assert!(!has_very_long_edges(&b).unwrap());
         for (e, eu, trim) in &edges {
-            assert!(super::edge_knots(&b, *e).unwrap() <= super::SEWN_EDGE_KNOTS);
+            assert!(edge_knots(&b, *e).unwrap() <= SEWN_EDGE_KNOTS);
             let proved = trim_raise_distance(&k, &mut b, *eu, trim, 1.0).unwrap();
             let sewn =
                 k.with_long_trims_sampled(|k| trim_raise_distance(k, &mut b, *eu, trim, 1.0));
