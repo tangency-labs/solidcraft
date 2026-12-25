@@ -994,8 +994,10 @@ const TOUCH_DEPTH: f64 = 0.01;
 /// little that the sewn body has the right volume. Parts of an import are often that far off.
 ///
 /// The volume alone can't tell: a thin wire right through a plate shares little with it. Nor can how
-/// thick the shared part is: that wire's is as thin as the wire. So no point of it may be deeper
-/// under the skin of either solid.
+/// thick the shared part is: that wire's is as thin as the wire. So no point taken on it may be
+/// deeper under the skin of either solid, nor, for a tolerance as wide as a plate is thick, deeper
+/// than a quarter of that solid's mean thickness: a pin right through is half the plate deep. Where
+/// the depth can't be measured they are taken to overlap.
 fn only_touch(part: &crate::MassMeasure, shared: &Body, (a, b): (&Body, &Body), tol: f64) -> Result<bool> {
     let one_place = (1e-6 * a.size().max(b.size()) + 1e-6).max(a.tolerance()).max(b.tolerance());
     // A thin part's area is twice its face's, so it is `2 volume / area` thick.
@@ -1007,25 +1009,36 @@ fn only_touch(part: &crate::MassMeasure, shared: &Body, (a, b): (&Body, &Body), 
     if part.volume > TOUCH_SHARE * (ma.volume.abs() + mb.volume.abs()) {
         return Ok(false);
     }
-    for solid in [a, b] {
+    for (solid, m) in [(a, &ma), (b, &mb)] {
+        // Its mean thickness is `2 volume / area`, as a thin part's.
+        let depth = depth.min(0.5 * m.volume.abs() / m.area);
         match deepest(shared, solid) {
             // As deep as that, to rounding, is within it.
-            Ok(Some(d)) if d > depth * (1.0 + 1e-6) + 1e-9 => return Ok(false),
+            Ok(d) if d <= depth * (1.0 + 1e-6) + 1e-9 => {}
+            Ok(_) => return Ok(false),
             Err(e) if stop(&e) => return Err(e),
-            Err(e) => log::debug!("overlap: how deep two solids are into each other could not be measured: {e}"),
-            Ok(_) => {}
+            Err(e) => {
+                log::debug!("overlap: how deep two solids are into each other could not be measured: {e}");
+                return Ok(false);
+            }
         }
     }
     Ok(true)
 }
 
 /// How deep `shared`, material of `solid`, lies under its skin: the greatest exact distance to its
-/// faces from a corner of `shared` or a point taken on its faces. `None` where none is found.
-fn deepest(shared: &Body, solid: &Body) -> Result<Option<f64>> {
+/// faces from a corner of `shared` or a point taken on its faces. An error where a face gives no
+/// point or a point no distance.
+fn deepest(shared: &Body, solid: &Body) -> Result<f64> {
     let mut points: Vec<[f64; 3]> = shared.record().vertices.iter().map(|v| Vec3::from(v.point).into()).collect();
-    points.extend(shared.area_samples(shared.size().max(1e-6) / 8.0, 64)?.points.iter().map(|p| p.point));
+    let samples = shared.area_samples(shared.size().max(1e-6) / 8.0, 64)?;
+    points.extend(samples.points.iter().map(|p| p.point));
     let faces: Vec<usize> = (0..solid.face_count()).collect();
-    Ok(solid.closest_to_points(&faces, &points)?.into_iter().flatten().map(|c| c.distance).reduce(f64::max))
+    let found: Option<Vec<f64>> = solid.closest_to_points(&faces, &points)?.into_iter().map(|c| c.map(|c| c.distance)).collect();
+    found
+        .filter(|_| samples.unsampled.is_empty())
+        .and_then(|d| d.into_iter().reduce(f64::max))
+        .ok_or_else(|| KernelError::Failed("a face of the shared part gave no point, or a point no distance".into()))
 }
 
 /// Whether two solids share material when sewn at `tol` ([`first_overlap`]).

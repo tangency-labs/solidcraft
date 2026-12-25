@@ -321,6 +321,13 @@ fn solids_into_each_other_by_a_hair_only_touch() {
         let sewn = crate::stitch(&[&plate, &b], 0.0).unwrap();
         assert_eq!(pieces_overlap(&sewn, tol).unwrap(), share, "{what}, sewn");
     }
+    // A pin of radius 0.5 through a plate 2 thick shares π/2 = 1.57 mm³ of 180000, under a
+    // hundred-thousandth, and is no deeper than 1; it is no touch at a tolerance of 1 either.
+    let thin = box_solid(v(0.0, 0.0, 0.0), v(300.0, 300.0, 2.0)).unwrap();
+    let pin = cylinder(v(150.0, 150.0, -5.0), up, 0.5, 12.0).unwrap();
+    for pair in [[&thin, &pin], [&pin, &thin]] {
+        assert_eq!(first_overlap(&pair, 1.0).unwrap(), Some([0, 1]), "a pin through a thin plate");
+    }
 }
 
 /// A stitched hollow solid's record lists its void's shell as a region of its own. Its pieces are
