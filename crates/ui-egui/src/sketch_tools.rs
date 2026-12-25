@@ -746,22 +746,25 @@ pub(crate) fn between_searched(search: &solidcraft_engine::status_details::Conti
     });
 }
 
-/// The Continuity tool's fields at the top left of the free viewport while it runs, as the comb
-/// tool's options: the two surface bodies (or a free edge of each) to measure between, and the
-/// search distance. A click in a field gives it the next click in the view.
+/// The Continuity tool's fields while it runs, where a tool's floating editor opens (clear of the
+/// ribbon, the Browser and the status pill): the two surface bodies (or a free edge of each) to
+/// measure between, and the search distance. A click in a field gives it the next click in the view.
 fn continuity_between_card(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     if app.tool.as_ref().map(|t| t.cmd) != Some("inspect.continuity") {
         return;
     }
     let tk = solidcraft_theme::Tokens::get();
-    let available = crate::shell::workspace_content(app, crate::shell::content_rect(app, proj.rect));
-    let width = tk.form_card_width.min(available.width() - 2.0 * tk.space_16).max(0.0);
+    let room = crate::shell::tool_drag_rect(app, proj.rect).width() - 2.0 * tk.space_16;
+    let width = tk.form_card_width.min(room).max(0.0);
+    let gap = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Feature).gap();
+    let (pivot, at) = crate::shell::floating_editor_anchor(app, ctx);
     let before = between();
     let mut now = before.clone();
     let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
     let shown = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Canvas)
         .area(egui::Id::unique("sc_continuity_between"))
-        .fixed_pos(available.left_top() + egui::vec2(tk.space_16, tk.space_16))
+        .pivot(pivot)
+        .fixed_pos(at - egui::vec2(gap, 0.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             crate::ui_kit::Container::popup_frame(ui.style()).fill(tk.dialog_body).inner_margin(tk.space_8).show(ui, |ui| {

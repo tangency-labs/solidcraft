@@ -122,6 +122,14 @@ fn two_fields_measure_the_seam_between_two_bodies() {
     h.frame();
     assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("inspect.continuity"));
     assert_eq!(between(), Between::EMPTY);
+    // The fields stay clear of the ribbon, of the panels along the left and of the window's edge.
+    h.frame();
+    let card = crate::scenario::rect_of("continuity_between").expect("the fields show with the tool");
+    let covers: Vec<egui::Rect> = h.app.shell.cards.iter().copied().chain(crate::shell::left_panels(&h.app)).collect();
+    assert!(covers.len() > 1 && covers.iter().all(|r| !card.intersects(*r)), "{card:?} over {covers:?}");
+    let gap = crate::ui_kit::Container::for_layout(h.app.ui.layout, crate::ui_kit::Surface::Feature).gap();
+    let view = h.app.viewport.rect.expect("the view is drawn");
+    assert!(gap > 0.0 && card.right() <= view.right() - gap + 0.5, "{card:?} at the edge of {view:?}");
     // A face is not taken until a field asks for a body.
     let face = Hit::Face { body: "Side".into(), index: 0, point: Vec3::new(10.0, 0.0, 4.0) };
     assert!(!takes("inspect.continuity", &face));
