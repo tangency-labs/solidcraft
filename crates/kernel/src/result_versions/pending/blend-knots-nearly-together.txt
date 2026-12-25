@@ -1,1 +1,0 @@
-blend: a round's trim no longer keeps a span between two knots of its edge that nearly coincide, so rounds on a small spring's moved wall that were refused now build
