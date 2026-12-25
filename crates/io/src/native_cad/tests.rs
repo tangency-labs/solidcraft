@@ -1886,7 +1886,8 @@ fn a_file_with_no_face_gives_its_sketches_alone() {
 }
 
 /// A FreeCAD file's design is read once: what was read for the rebuild gives the sketches too,
-/// the same as a reading of their own gives, whether the rebuild came out or not.
+/// the same as a reading of their own gives, whether the rebuild came out or not. A second rebuild
+/// from one reading is refused: the first let go of the shapes it needs.
 #[test]
 fn a_freecad_history_read_once_gives_the_rebuild_and_the_sketches() {
     let named = |d: Result<NativeDesign, String>| d.map(|d| (d.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), d.warnings));
@@ -1898,6 +1899,7 @@ fn a_freecad_history_read_once_gives_the_rebuild_and_the_sketches() {
     ] {
         let mut history = native_cad_history(bytes, file);
         assert_eq!(history.design(bytes, file).is_ok(), rebuilds, "{file}");
+        assert!(history.design(bytes, file).is_err(), "{file}");
         let sketches = history.into_sketches();
         assert_eq!(sketches.alone, alone, "{file}");
         assert_eq!(sketches.read.is_ok(), file != "block.3dm", "{file}");

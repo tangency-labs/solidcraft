@@ -638,6 +638,8 @@ pub fn cadmpeg_iges_records(bytes: &[u8], file: &str) -> Result<RecordsRead, Str
 pub struct NativeHistory {
     /// The history; an error when the design cannot be read, and for a Rhino file, which has none.
     read: Result<solidcraft_cadmpeg::DesignHistory, String>,
+    /// [`NativeHistory::design`] has run, and let go of shapes that it would need again.
+    rebuilt: bool,
 }
 
 /// A FreeCAD file's sketches alone ([`NativeHistory::into_sketches`]).
@@ -662,7 +664,7 @@ fn guarded<T>(what: &'static str, f: impl FnOnce() -> Result<T, String>) -> Resu
 pub fn native_cad_history(bytes: &[u8], file: &str) -> NativeHistory {
     let _span = solidcraft_profile::span("import", "native_cad_history");
     let name = file_name(file);
-    NativeHistory { read: guarded("cadmpeg design", || convert::history(&name, bytes)) }
+    NativeHistory { read: guarded("cadmpeg design", || convert::history(&name, bytes)), rebuilt: false }
 }
 
 impl NativeHistory {
@@ -671,9 +673,13 @@ impl NativeHistory {
     /// has the volume and extent of one of them. The error says why the history was not rebuilt;
     /// the file's solids then import as before ([`native_cad_to_step`], or [`native_cad_records`]
     /// with the cadmpeg reader). Rhino files carry no such history. The shapes the file stores for
-    /// the states of its design are let go of here, before its solids are read.
+    /// the states of its design are let go of here, before its solids are read, so this runs once: a
+    /// second call is an error.
     pub fn design(&mut self, bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
         let history = self.read.as_mut().map_err(|e| e.clone())?;
+        if std::mem::replace(&mut self.rebuilt, true) {
+            return Err("the design history was already rebuilt from this reading".into());
+        }
         let design = guarded("cadmpeg design", || design::rebuild(history, &file_name(file)));
         history.stored = Default::default();
         let design = design?;
