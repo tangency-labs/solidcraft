@@ -9016,3 +9016,69 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
 }
+
+#[test]
+fn feature_body_selection_form_and_frame_cope() {
+    // 1. Form `target_features`: cut a body produced by an upstream feature, round-trip, and suppress recovery.
+    let mut s = crate::session();
+    let stock_id = s
+        .execute("solid.box", &json!({"corner": [-10, -10, -10], "length": 20, "width": 20, "height": 20, "body_name": "Stock", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let vol_before = solidcraft_kernel::measure(&s.model.state().body("Stock").unwrap().body).unwrap().volume;
+    s.execute("form.prototype.create", &json!({"primitive": "box", "size": 8, "segments": [1, 1, 1]})).unwrap();
+    let form_id =
+        s.execute("form.prototype.commit", &json!({"operation": "cut", "target_features": [stock_id], "tolerance": 0.05})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+    assert!(s.model.result(form_id).unwrap().error.is_none());
+    let vol_after = solidcraft_kernel::measure(&s.model.state().body("Stock").unwrap().body).unwrap().volume;
+    assert!(vol_after < vol_before - 10.0, "expected Form cut into target feature body: before={vol_before}, after={vol_after}");
+    assert!(s.doc.feature(form_id).unwrap().kind.has_feature_body_inputs());
+    assert_eq!(s.doc.feature(form_id).unwrap().kind.target_features().iter().map(|id| id.0).collect::<Vec<_>>(), vec![stock_id]);
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(loaded.feature(form_id).unwrap().kind.target_features().iter().map(|id| id.0).collect::<Vec<_>>(), vec![stock_id]);
+
+    s.execute("timeline.suppress", &json!({"feature": stock_id, "suppressed": true})).unwrap();
+    assert!(s.model.result(form_id).unwrap().error.as_deref().is_some_and(|e| e.contains("suppressed")));
+    s.execute("timeline.suppress", &json!({"feature": stock_id, "suppressed": false})).unwrap();
+    assert!(s.model.result(form_id).unwrap().error.is_none());
+
+    // 2. FrameCope `tool_features`: cope Rail against upstream Mate feature, round-trip, and suppress recovery.
+    let mut s2 = crate::session();
+    let mut member_features = Vec::new();
+    for (name, points, diameter) in [("Rail", json!([[0, 0], [200, 0]]), 40), ("Mate", json!([[0, -150], [0, 150]]), 60)] {
+        let sketch = format!("{name} path");
+        s2.execute("sketch.create", &json!({"plane": "XY", "name": sketch})).unwrap();
+        s2.execute("sketch.line", &json!({"points": points, "ids": ["l1"], "infer": false})).unwrap();
+        s2.execute("sketch.finish", &json!({})).unwrap();
+        let fid = s2
+            .execute(
+                "frame.member",
+                &json!({"sketch": sketch, "profile": {"kind": "round_tube", "diameter": diameter, "wall": 2}, "body_name": name}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        member_features.push(fid);
+    }
+    let mate_feat = member_features[1];
+    let rail_before = solidcraft_kernel::measure(&s2.model.state().body("Rail").unwrap().body).unwrap().volume;
+    let cope_id =
+        s2.execute("frame.cope", &json!({"member": "Rail", "tool_features": [mate_feat], "end": "start"})).unwrap()["feature"].as_u64().unwrap();
+    assert!(s2.model.result(cope_id).unwrap().error.is_none());
+    let rail_after = solidcraft_kernel::measure(&s2.model.state().body("Rail").unwrap().body).unwrap().volume;
+    assert!(rail_after < rail_before - 1.0, "expected FrameCope to cut Rail: before={rail_before}, after={rail_after}");
+    assert!(s2.doc.feature(cope_id).unwrap().kind.has_feature_body_inputs());
+    assert_eq!(s2.doc.feature(cope_id).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![mate_feat]);
+    let saved2 = serde_json::to_string(&*s2.doc).unwrap();
+    let loaded2 = solidcraft_doc::format::read(&saved2).unwrap();
+    assert_eq!(loaded2.feature(cope_id).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![mate_feat]);
+
+    s2.execute("timeline.suppress", &json!({"feature": mate_feat, "suppressed": true})).unwrap();
+    assert!(s2.model.result(cope_id).unwrap().error.as_deref().is_some_and(|e| e.contains("suppressed")));
+    s2.execute("timeline.suppress", &json!({"feature": mate_feat, "suppressed": false})).unwrap();
+    assert!(s2.model.result(cope_id).unwrap().error.is_none());
+}

@@ -3552,11 +3552,20 @@ fn tube_record(
 
 /// The mating member's bore is filled for the cut: a cope meets its outside wall and must
 /// never retain the disconnected stub a subtraction of hollow stock would leave inside it.
-pub(super) fn cope(doc: &Document, f: &Feature, st: &mut ModelState) -> Result<()> {
+pub(super) fn cope(doc: &Document, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     use crate::frame_cope::{Cylinder, End, MAX_CUTTERS, Mate};
-    let FeatureKind::FrameCope { member, tools, end } = &f.kind else { return Err(DocError::Invalid("not a cope".into())) };
-    if tools.is_empty() || tools.len() > MAX_CUTTERS {
-        return Err(DocError::Invalid("a cope needs 1..16 mating members".into()));
+    let FeatureKind::FrameCope { member, tools, tool_features, end } = &f.kind else { return Err(DocError::Invalid("not a cope".into())) };
+    let mut resolved = crate::eval::resolve_body_inputs(doc, st, f, tools, tool_features, warning)?;
+    if !tool_features.is_empty() && !tools.iter().any(|t| t == member) {
+        resolved.retain(|n| n != member);
+    }
+    if resolved.is_empty() || resolved.len() > MAX_CUTTERS {
+        let base = "a cope needs 1..16 mating members";
+        let msg = match warning.as_deref() {
+            Some(w) if !tool_features.is_empty() && resolved.is_empty() => format!("{base}: {w}"),
+            _ => base.to_string(),
+        };
+        return Err(DocError::Invalid(msg));
     }
     let mb = st.body(member).ok_or_else(|| DocError::Unknown(format!("member {member}")))?.clone();
     let mut data = mb.round_member()?.clone();
@@ -3566,7 +3575,7 @@ pub(super) fn cope(doc: &Document, f: &Feature, st: &mut ModelState) -> Result<(
     let mut seen = HashSet::new();
     let mut cylinders = Vec::new();
     let mut mates = Vec::new();
-    for name in tools {
+    for name in &resolved {
         if name == member || !seen.insert(name.as_ref()) {
             return Err(DocError::Invalid("cope members must be distinct".into()));
         }
