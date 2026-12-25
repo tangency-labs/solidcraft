@@ -189,19 +189,23 @@ pub(crate) fn leave_out(
     if ir.native.namespace("fcstd").is_none() {
         return LeftOut::default();
     }
-    let faced = faced_bodies(ir);
+    let pieces = pieces(ir);
     let is_binder = |id: &str| object_key(id).is_some_and(|key| binders.contains(key));
     let gone = |body: &cadmpeg_ir::topology::Body| match hidden {
         HiddenShapes::LeaveOut => body.visible == Some(false),
         HiddenShapes::Include => is_binder(body.id.as_str()),
     };
-    if !ir.geometry.bodies.iter().any(|b| faced.contains(b.id.as_str()) && !gone(b)) {
-        let shown: Vec<bool> = ir.geometry.bodies.iter().map(|b| faced.contains(b.id.as_str()) && !is_binder(b.id.as_str())).collect();
-        let count = shown.iter().filter(|s| **s).count();
-        if hidden == HiddenShapes::LeaveOut && count > 0 {
-            for (body, _) in ir.geometry.bodies.iter_mut().zip(shown).filter(|(_, shown)| *shown) {
-                body.visible = None;
+    if !ir.geometry.bodies.iter().any(|b| pieces.contains_key(b.id.as_str()) && !gone(b)) {
+        let mut count = 0;
+        if hidden == HiddenShapes::LeaveOut {
+            for body in ir.geometry.bodies.iter_mut().filter(|b| !is_binder(b.id.as_str())) {
+                if let Some(n) = pieces.get(body.id.as_str()) {
+                    body.visible = None;
+                    count += n;
+                }
             }
+        }
+        if count > 0 {
             warnings.push(format!("{name}: the file shows no solid or surface, so all {count} it hides were imported"));
         }
         return LeftOut::default();
@@ -209,22 +213,26 @@ pub(crate) fn leave_out(
 
     let mut left = LeftOut::default();
     let mut objects: HashSet<String> = HashSet::new();
-    let mut count = |id: &str, object: Option<&str>| {
-        left.shapes += 1;
-        left.by_document += usize::from(object.is_some_and(|key| by_document.contains(key)));
+    let mut count = |id: &str, object: Option<&str>, pieces: usize| {
+        left.shapes += pieces;
+        if object.is_some_and(|key| by_document.contains(key)) {
+            left.by_document += pieces;
+        }
         objects.insert(object.unwrap_or(id).to_string());
     };
     for body in ir.geometry.bodies.iter().filter(|b| gone(b)) {
         let id = body.id.as_str();
-        if faced.contains(id) && !is_binder(id) {
-            count(id, object_key(id));
+        if let Some(n) = pieces.get(id)
+            && !is_binder(id)
+        {
+            count(id, object_key(id), *n);
         }
     }
     if hidden == HiddenShapes::LeaveOut {
         ir.model.tessellations.retain(|mesh| {
             let gone = matches!(mesh.of, Meshed::Definition { visible: Some(false), .. });
             if gone {
-                count(mesh.id.as_str(), mesh.source_object.as_ref().map(|s| native_key(s.object_id.as_str())));
+                count(mesh.id.as_str(), mesh.source_object.as_ref().map(|s| native_key(s.object_id.as_str())), 1);
             }
             !gone
         });
@@ -243,12 +251,17 @@ pub(crate) fn leave_out(
     left
 }
 
-/// The bodies of `ir` with a face: those an import can bring in.
-fn faced_bodies(ir: &CadIr) -> HashSet<String> {
+/// How many solids and surfaces each body of `ir` with a face holds, each a body of the import: a
+/// compound holds as many as it has regions with a face.
+fn pieces(ir: &CadIr) -> HashMap<String, usize> {
     let g = &ir.geometry;
     let shells: HashSet<&str> = g.faces.iter().map(|f| f.shell.as_str()).collect();
     let regions: HashSet<&str> = g.shells.iter().filter(|s| shells.contains(s.id.as_str())).map(|s| s.region.as_str()).collect();
-    g.regions.iter().filter(|r| regions.contains(r.id.as_str())).map(|r| r.body.as_str().to_string()).collect()
+    let mut pieces = HashMap::new();
+    for region in g.regions.iter().filter(|r| regions.contains(r.id.as_str())) {
+        *pieces.entry(region.body.as_str().to_string()).or_default() += 1;
+    }
+    pieces
 }
 
 /// Take the shapes of each object whose bodies are all `gone` out of `ir`, with what names them in
