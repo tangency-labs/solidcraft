@@ -8,6 +8,7 @@ use super::ends_tests::{
 };
 use super::*;
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::surface::cone::Cone;
 use crate::surface::torus::{Torus, TorusOptions};
 use crate::topology::brep::sheet::sheet_on;
 use crate::topology::brep::side_extend::on_edge;
@@ -1049,6 +1050,53 @@ fn both_circles_run_on_beside_a_side_most_of_the_way_round_a_tube() {
             let r = (p.x * p.x + p.y * p.y).sqrt();
             let off = |q: Point3| ((r - q.x) * (r - q.x) + (p.z - q.z) * (p.z - q.z)).sqrt();
             assert!(off(low).min(off(high)) < 2e-5, "{what}: a corner at {p:?}");
+        }
+    }
+}
+
+/// A quarter of the cone of radius 25 at z = 0 and 15 at z = 40, its surface's whole box, either
+/// straight side moved out `d` for a caller that has another extension to fall back on
+/// ([`Neighbours::all_carried`]), who reads the geodesics as Offset Curve does. From 6 on, 3 `d` on
+/// the small rim is past a quarter of the 270 degrees left open. Unrolled, the cone is a ring about
+/// its apex between the radii p = 15 sqrt 17 and q = 25 sqrt 17, and the moved side the straight line
+/// `d` beside the old one, at the angle asin(d / r) from it: the sheet gains F(q) - F(p) with
+/// F(r) = r^2 / 2 asin(d / r) + d / 2 sqrt(r^2 - d^2), and stays one face of four edges between its
+/// two circles.
+#[test]
+fn a_whole_cone_s_straight_side_moves_the_distance_all_along() {
+    let mut k = Kernel::default();
+    let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(&k, &frame, 25.0, 15.0, 40.0, false, false).expect("a cone");
+    c.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 90.0, 40.0))
+        .expect("a quarter");
+    let (mut b, f) = sheet_on(&mut k, Surface::from(c), 1e-5).expect("a sheet");
+    let was = area(&k, &mut b, f);
+    let slant = 17f64.sqrt();
+    // (the sheet itself: a quarter of the ring, pi / 4 (25 + 15) 10 sqrt 17)
+    assert!((was - 100.0 * PI * slant).abs() < 1e-6, "{was}");
+    let beside = Neighbours {
+        kept: &[],
+        all_carried: true,
+    };
+    for p in [Point3::new(20.0, 0.0, 20.0), Point3::new(0.0, 20.0, 20.0)] {
+        let e = *b
+            .edge_list()
+            .iter()
+            .find(|&&e| on_edge(&k, &b, e, p, 1e-5))
+            .expect("a straight side");
+        for d in [2.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 14.0] {
+            let mut out =
+                extend_trim_keeping_on_surface(&mut k, &b, f, e, d, Continuity::Natural, beside)
+                    .unwrap_or_else(|e| panic!("{p:?} {d}: {e:?}"));
+            let to = |r: f64| 0.5 * (r * r * det::asin(d / r) + d * (r * r - d * d).sqrt());
+            let gain = to(25.0 * slant) - to(15.0 * slant);
+            let got = area(&k, &mut out.brep, out.face) - was;
+            assert!((got - gain).abs() < 1e-4, "{p:?} {d}: {got}, not {gain}");
+            assert_eq!(out.brep.edge_list().len(), 4, "{p:?} {d}");
+            for v in out.brep.vertex_list() {
+                let z = out.brep.vertex(*v).expect("vertex").point.z;
+                assert!(z.abs().min((z - 40.0).abs()) < 2e-6, "{p:?} {d}: z {z}");
+            }
         }
     }
 }

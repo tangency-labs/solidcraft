@@ -895,16 +895,19 @@ fn extended_on(
             Some(along) => along,
             None => continue,
         };
-        let turn = if frame.ends_apart && runs.is_empty() && matches!(iso, Iso::Parallel) {
+        let far = if frame.ends_apart && runs.is_empty() && matches!(iso, Iso::Parallel) {
             apart_reach(&cur, side, &frame, open, distance)?
         } else {
-            turn
+            None
         };
-        let grown = match (iso, turn) {
+        let grown = match (iso, far.map_or(turn, TurnReach::Apart)) {
+            (Iso::Parallel, TurnReach::Apart(turn)) => {
+                Some(turn_apart(&cur, side, &frame, &implicit, turn, distance)?)
+            }
             (Iso::Parallel, TurnReach::Past(turn)) => {
                 Some(turn_side(&cur, side, &frame, turn, distance)?)
             }
-            (_, TurnReach::UpTo(most) | TurnReach::Past(most)) => {
+            (_, TurnReach::UpTo(most) | TurnReach::Past(most) | TurnReach::Apart(most)) => {
                 extend_side(&cur, side, &frame, (iso, most), &implicit, distance)?
             }
         };
@@ -957,15 +960,15 @@ fn extended_on(
 /// ([`Keeping::ends_apart`]): `distance` along the least of the circles its points at
 /// [`APART_STEPS`] steps turn on, no farther than [`APART`] of the turn `open`. A point that far
 /// across the surface from the side turns no farther about the axis. The distance measured at the
-/// side's middle, up to a quarter of `open`, falls short on the circles nearer the axis: where
-/// that quarter holds the turn the side is extended as it always is.
+/// side's middle, up to a quarter of `open`, falls short on the circles nearer the axis. `None`
+/// where that quarter holds the turn: the side is extended as it always is.
 fn apart_reach(
     form: &BSplineSurface,
     side: BoxSide,
     f: &Frame,
     open: f64,
     distance: f64,
-) -> Result<TurnReach> {
+) -> Result<Option<f64>> {
     let dom = knot_box(form)?;
     let mut least = f64::INFINITY;
     for i in 0..=APART_STEPS {
@@ -978,11 +981,7 @@ fn apart_reach(
     } else {
         APART * open
     };
-    Ok(if turn > f.quarter {
-        TurnReach::Past(turn)
-    } else {
-        TurnReach::UpTo(f.quarter)
-    })
+    Ok((turn > f.quarter).then_some(turn))
 }
 
 /// The unit vector along `v`; `None` where it has no direction (each caller says why).
@@ -1168,6 +1167,9 @@ enum TurnReach {
     UpTo(f64),
     /// This turn, whatever the distance asked: past the side's runs.
     Past(f64),
+    /// This turn, whatever the distance asked, for a caller that keeps the ends apart
+    /// ([`turn_apart`]).
+    Apart(f64),
 }
 
 /// The signed turn about the frame's axis from `a` to `b`, the short way: in `(-PI, PI]`.
@@ -1388,6 +1390,49 @@ fn turn_side(
         capped,
         rounding,
     ))
+}
+
+/// `cur` turned on past `side` round the axis by `turn` for a caller that keeps the two ends apart
+/// ([`apart_reach`]), more than a quarter of the turn left open and less than half of it: the first
+/// half of `turn` by the source's own arcs carried on ([`extend_side`]), the rest by arcs
+/// ([`turn_side`]), as the source's own conic does not hold it all.
+///
+/// The surface so runs on across the old side as the same polynomial, as it does within that
+/// quarter. An arc that began at the side itself would meet the source there with its second
+/// derivatives jumping, and the geodesics that move the side start on it: one whose start comes back
+/// a rounding short of the side would be read off the source's side of the jump, and not settle
+/// (#37079). Farther out a geodesic crosses the joint on its way, where it is cut at it.
+///
+/// # Errors
+/// As [`extend_side`] and [`turn_side`].
+fn turn_apart(
+    cur: &BSplineSurface,
+    side: BoxSide,
+    f: &Frame,
+    implicit: &Implicit,
+    turn: f64,
+    distance: f64,
+) -> Result<(BSplineSurface, Across, bool, f64)> {
+    let half = 0.5 * turn;
+    // as far as the turn says, whatever the distance
+    let own = extend_side(cur, side, f, (Iso::Parallel, half), implicit, f64::INFINITY)?;
+    let Some((own, near, _, bound)) = own else {
+        // half the turn is below the side's resolution
+        return turn_side(cur, side, f, turn, distance);
+    };
+    let (grown, far, _, rounding) = turn_side(&own, side, f, half, distance)?;
+    let across = Across {
+        enclosure: Bracket {
+            lower: near.enclosure.lower + far.enclosure.lower,
+            upper: near.enclosure.upper + far.enclosure.upper,
+        },
+        truncation: near.truncation + far.truncation,
+        rounding: near.rounding + far.rounding,
+        converged: near.converged && far.converged,
+        resolution: near.resolution.max(far.resolution),
+    };
+    let capped = across.enclosure.upper < distance;
+    Ok((grown, across, capped, bound.max(rounding)))
 }
 
 /// The points of a net, its two directions exchanged.

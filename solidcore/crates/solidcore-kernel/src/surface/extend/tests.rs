@@ -4585,6 +4585,46 @@ fn a_straight_run_off_with_its_ends_apart_turns_no_farther_round_the_axis() {
     }
 }
 
+/// A quarter of the cone of radius 25 at z = 0 and 15 at z = 40 asked 30 round its axis with its ends
+/// apart: 2 radians on the small rim, past the 67.5 degrees that are a quarter of the 270 open. Over
+/// the first of it the surface is the source's own continued, point for point at the same
+/// parameters as [`Surface::extended_sides`] continues it for a turn within that quarter: the old
+/// side is no joint its second derivatives jump at. The far ends are at 2 radians.
+#[test]
+fn a_cone_turned_far_with_its_ends_apart_runs_on_across_its_side_as_itself() {
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(&kk, &pl, 25.0, 15.0, 40.0, false, false).unwrap();
+    c.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 90.0, 40.0))
+        .unwrap();
+    let c = Surface::from(c);
+    let round = [BoxSide::UMin, BoxSide::UMax];
+    let how = Continuity::Natural;
+    let far = c.extended_sides_apart(&kk, &round, how, 30.0).unwrap();
+    let near = c.extended_sides(&kk, &round, how, 10.0).unwrap();
+    let own = c.natural_uv_domain_with_nurb(&kk).unwrap();
+    let within = near.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+    let whole = far.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+    for (side, end) in round.into_iter().zip([-2.0, 0.5 * PI + 2.0]) {
+        for t in [0.0, 0.4, 1.0] {
+            let (from, to) = (side.point(&own, t), side.point(&within, t));
+            for part in [0.1, 0.5, 1.0] {
+                let at = Point2::new(from.x + part * (to.x - from.x), from.y);
+                let p = far.surface.evaluate_point(&kk, at).unwrap();
+                let q = near.surface.evaluate_point(&kk, at).unwrap();
+                assert!((p - q).length() < 1e-11, "{side:?} {t} {part}: {p:?} {q:?}");
+            }
+            let p = far
+                .surface
+                .evaluate_point(&kk, side.point(&whole, t))
+                .unwrap();
+            let r = det::hypot(p.x, p.y);
+            let away = p - Vec3::new(r * det::cos(end), r * det::sin(end), p.z);
+            assert!(away.length() < 1e-9, "{side:?} {t}: {p:?}");
+        }
+    }
+}
+
 /// A torus of radii 20 and 10 over a quarter turn round its axis and from -40 to 50 degrees of its
 /// tube, carried on 14 round the tube both ways, is a B-spline without its label, whose smallest
 /// circle is 20 + 10 cos 130.2 = 13.5. Asked 42 round the axis with its ends apart (177 degrees
