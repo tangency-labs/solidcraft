@@ -91,6 +91,12 @@ pub(crate) fn eval(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine:
     doc.eval(&expression(doc, text, kind), kind)
 }
 
+/// [`eval`] of a joint's value, offset or limit, read as the joint reads it: a length like
+/// `1 - w` takes the design's unit for its bare number ([`solidcraft_engine::doc::joints::eval_typed`]).
+pub(crate) fn eval_joint(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
+    solidcraft_engine::doc::joints::eval_typed(doc, &expression(doc, text, kind), kind)
+}
+
 /// Evaluate a value field where blank text means "not typed" (`None`), never handing `""` to
 /// the expression parser (#28157).
 pub(crate) fn eval_optional(doc: &Document, text: &str, kind: Kind) -> Option<solidcraft_engine::doc::Result<f64>> {

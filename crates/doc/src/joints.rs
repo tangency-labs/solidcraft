@@ -1295,15 +1295,36 @@ impl<'a> Params<'a> {
         })
     }
 
-    /// What [`Document::eval`] gives for `e`.
+    /// What [`Document::eval`] gives for `e`, but a length as the features read it: in a design in
+    /// other units, a bare number beside a parameter (`1 - w`) is in the design's unit, as a
+    /// plane's offset is (#31221). In millimetres, and for a plain number, nothing changes.
     pub fn eval(&self, e: &str, kind: crate::expr::Kind) -> Result<f64> {
-        crate::expr::eval_with(e, &|n| self.once().get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
+        self.eval_with_vars(e, kind, &[])
     }
 
-    /// Evaluate `e` to `kind` with extra local bindings (e.g. `step`, `t`) shadowing parameters.
+    /// [`Params::eval`] with extra local bindings (e.g. `step`, `t`) shadowing parameters.
     pub fn eval_with_vars(&self, e: &str, kind: crate::expr::Kind, vars: &[(&str, crate::expr::Value)]) -> Result<f64> {
+        if let Some(len) = self.design_len(e, kind) {
+            let vals = self.plane_values();
+            let look = |n: &str| match vars.iter().find(|(k, _)| *k == n) {
+                Some((_, v)) => Ok(*v),
+                None => vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))),
+            };
+            let defaults = crate::expr::Defaults { len, ..crate::expr::Defaults::default() };
+            return crate::expr::eval_with_defaults_members(e, &look, None, defaults)?.to_kind_in(kind, defaults);
+        }
         crate::expr::eval_with_vars(e, vars, &|n| self.once().get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?
             .to_kind(kind)
+    }
+
+    /// The design's length unit (in mm) when `e` is a length whose bare numbers take it: a design
+    /// in other units and an expression that isn't a plain number (the rule [`crate::eval::val`]
+    /// follows). `None` reads `e` as before.
+    fn design_len(&self, e: &str, kind: crate::expr::Kind) -> Option<f64> {
+        if kind != crate::expr::Kind::Length || crate::expr::is_literal(e) {
+            return None;
+        }
+        design_length_scale(self.doc)
     }
 }
 
@@ -1522,13 +1543,109 @@ impl Coupling {
     }
 }
 
+/// The design's length unit in millimetres when it isn't millimetres, as
+/// [`crate::eval::evaluation_values`] reads it: a bare number beside a parameter takes it.
+fn design_length_scale(doc: &Document) -> Option<f64> {
+    match crate::expr::unit_info(doc.units.trim()) {
+        Some((crate::expr::Kind::Length, scale)) if scale != 1.0 => Some(scale),
+        _ => None,
+    }
+}
+
+/// One value typed for a joint, a motion key or a move, read as the refresh will read it
+/// ([`Params::eval`]): a length beside a parameter in the design's unit. Anything else is read by
+/// [`Document::eval`], which works out only the parameters `e` names.
+pub fn eval_typed(doc: &Document, e: &str, kind: crate::expr::Kind) -> Result<f64> {
+    if kind == crate::expr::Kind::Length && !crate::expr::is_literal(e) && design_length_scale(doc).is_some() {
+        return Params::new(doc).eval(e, kind);
+    }
+    doc.eval(e, kind)
+}
+
+/// Whether what places the design's parts reads a length like `1 - w` whose bare number is in the
+/// design's unit, where it read millimetres before: a design in other units with such a joint
+/// offset, value or limit, link offset, coupling size, or move shift written as an expression.
+pub fn reads_length_in_design_unit(doc: &Document) -> bool {
+    if design_length_scale(doc).is_none() {
+        return false;
+    }
+    let expression = |e: &Option<String>| e.as_deref().is_some_and(|e| !crate::expr::is_literal(e));
+    let joints = doc.assembly.joints.iter().any(|j| {
+        let x = &j.exprs;
+        let length = |i: usize| !j.kind.is_angle(i);
+        expression(&x.offset_x)
+            || expression(&x.offset_y)
+            || expression(&x.offset)
+            || x.values.iter().enumerate().any(|(i, e)| length(i) && expression(e))
+            || x.limits.iter().enumerate().any(|(i, ends)| length(i) && ends.iter().any(expression))
+    });
+    let size = |s: &Size| matches!(s, Size::Expr(e) if !crate::expr::is_literal(e));
+    // A plain link's offset is in its follower's units: a length unless that value is an angle.
+    let offsets = doc.assembly.links.iter().any(|l| {
+        let angle = doc.assembly.joints.iter().find(|j| j.id == l.b).is_some_and(|j| j.kind.is_angle(l.ib));
+        !angle && expression(&l.offset_expr)
+    });
+    let links = offsets
+        || doc.assembly.links.iter().filter_map(|l| l.coupling.as_ref()).any(|c| match c {
+            Coupling::Gear { ra, rb, .. } => size(ra) || size(rb),
+            Coupling::RackPinion { radius, .. } => size(radius),
+            Coupling::Screw { pitch, .. } => size(pitch),
+            Coupling::Cam(cam) => matches!(&cam.follower, cam::Follower::Roller { radius } if size(radius)),
+        });
+    let moves = doc.occurrences.iter().flat_map(|o| &o.expressed_moves).any(|m| m.translate.iter().chain(m.origin.iter()).any(expression));
+    joints || links || moves
+}
+
+/// What an open says of the parts that `saved`, a design as it opened, holds elsewhere than
+/// `placed`, the same design with its expressions worked out again and its joints solved, puts
+/// them. A design saved before joint lengths like `1 - w` read their bare number in the design's
+/// unit placed them by the millimetre reading; the refresh that ends the open moves them, and they
+/// must not move without a word. A last line says how to keep the old place: the unit written in
+/// the length (`1 mm - w`). Nothing is said for a design in millimetres or without such a
+/// length ([`reads_length_in_design_unit`], which the caller asks first so as to solve nothing).
+pub fn moving_after_open(saved: &Document, placed: &Document) -> Vec<String> {
+    /// The most parts named one by one.
+    const NAMED: usize = 20;
+    if !reads_length_in_design_unit(saved) {
+        return Vec::new();
+    }
+    let before = occurrence_worlds(saved);
+    let after = occurrence_worlds(placed);
+    let moved = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-6);
+    let moving: Vec<&crate::Occurrence> =
+        saved.occurrences.iter().zip(before.iter().zip(&after)).filter(|(_, (a, b))| moved(a, b)).map(|(o, _)| o).collect();
+    let mut said: Vec<String> = moving
+        .iter()
+        .take(NAMED)
+        .map(|o| {
+            format!(
+                "{} is placed elsewhere than where the design was saved: a joint length like `1 - w` now reads its bare number in the design's unit ({})",
+                o.name,
+                saved.units.trim()
+            )
+        })
+        .collect();
+    if moving.len() > NAMED {
+        said.push(format!("{} more parts are placed elsewhere for the same reason", moving.len() - NAMED));
+    }
+    // Once, after the parts: how to have the old place back, if it was the right one.
+    if !moving.is_empty() {
+        said.push(
+            "To keep a part where the design was saved, write the unit in the length that places it: `1 mm - w` in place of `1 - w`".to_string(),
+        );
+    }
+    said
+}
+
 /// Largest length a coupling takes (mm).
 const MAX_SIZE: f64 = 1e7;
 
-/// A coupling length in millimetres: positive and finite.
+/// A coupling length in millimetres: positive and finite. A length like `r + 1` reads its bare
+/// number in the design's unit, as a joint's own expressions do.
 fn size_of(doc: &Document, st: &ModelState, s: &Size) -> Result<f64> {
     let v = match s {
         Size::Length(v) => *v,
+        Size::Expr(e) if design_length_scale(doc).is_some() && !crate::expr::is_literal(e) => Params::new(doc).eval(e, crate::expr::Kind::Length)?,
         Size::Expr(e) => doc.eval(e, crate::expr::Kind::Length)?,
         Size::Circle(o) => circle_at(doc, st, o)?.radius,
     };
@@ -6453,6 +6570,39 @@ mod tests {
         for (e, kind) in [("Q + 1", crate::expr::Kind::Length), ("A", crate::expr::Kind::Length)] {
             assert_eq!(params.eval(e, kind).unwrap_err().to_string(), doc.eval(e, kind).unwrap_err().to_string(), "{e}");
         }
+    }
+
+    /// In a design in inches a joint length like `1 - w` reads its bare number in inches, as the
+    /// features and a plane's offset do (#31221): with `w` at 0.2 in it is 0.8 in. So does a motion
+    /// study key with its `t`, and a coupling's size. A plain number and an angle read as before.
+    #[test]
+    fn in_another_unit_a_joint_length_reads_a_bare_number_beside_a_parameter_in_that_unit() {
+        let mut doc = Document::new("p");
+        doc.units = "in".into();
+        doc.set_param("w", "0.2 in", None, None).unwrap();
+        doc.set_param("A", "30 deg", None, None).unwrap();
+        let params = Params::new(&doc);
+        let length = crate::expr::Kind::Length;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        for (e, mm) in [("1 - w", 20.32), ("2 * w", 10.16), ("w", 5.08), ("12", 12.0), ("1 in", 25.4)] {
+            let got = params.eval(e, length).unwrap();
+            assert!(close(got, mm), "{e}: {got}");
+        }
+        assert!(close(params.eval("A + 15", crate::expr::Kind::Angle).unwrap(), params.eval("45 deg", crate::expr::Kind::Angle).unwrap()));
+        let t = [("t", crate::expr::Value::num(2.0))];
+        let got = params.eval_with_vars("w * t + 1", length, &t).unwrap();
+        assert!(close(got, 35.56), "a motion key: {got}");
+        let size = size_of(&doc, &ModelState::default(), &Size::Expr("w + 1".into())).unwrap();
+        assert!(close(size, 30.48), "a coupling's size: {size}");
+        // In millimetres the same expressions read as they always did.
+        doc.units = "mm".into();
+        let params = Params::new(&doc);
+        for (e, mm) in [("2 * w", 10.16), ("12", 12.0)] {
+            let got = params.eval(e, length).unwrap();
+            assert!(close(got, mm), "mm {e}: {got}");
+        }
+        let got = params.eval("1 - w", length).unwrap();
+        assert!(close(got, 1.0 - 5.08), "mm 1 - w: {got}");
     }
 
     fn close(a: &Mat, b: &Mat) -> bool {

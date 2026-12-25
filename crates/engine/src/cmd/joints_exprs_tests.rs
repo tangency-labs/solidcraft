@@ -220,6 +220,61 @@ fn text_that_names_no_parameter_is_kept_as_a_number() {
     assert!((j.offset - 3.0).abs() < 1e-12 && j.values.first().is_some_and(|v| (v - 4.0).abs() < 1e-12), "{j:?}");
 }
 
+/// In an inch design a slider's value and limit typed as `w + 0.1` and `w + 0.3` read the bare
+/// numbers in inches, as a feature's distance and a plane's offset do (#31221): with `w` at
+/// 0.2 in the slider stands 0.3 in (7.62 mm) out, held at 0.5 in (12.7 mm), and both follow `w`.
+#[test]
+fn in_an_inch_design_a_slider_value_and_limit_read_bare_numbers_in_inches() {
+    let mut s = cubes();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "values": ["w + 0.1"], "limits": [[0, "w + 0.3"]], "name": "Rail"}),
+    );
+    let z = |s: &Session| place(s, "B", Vec3::new(25.0, 5.0, 0.0)).z;
+    let limits = |s: &Session| s.doc.assembly.joints.first().and_then(|j| j.limits.first().copied().flatten());
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(close(z(&s), 10.0 + 7.62), "{}", z(&s));
+    assert!(limits(&s).is_some_and(|(lo, hi)| close(lo, 0.0) && close(hi, 12.7)), "{:?}", limits(&s));
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "0.5"}));
+    assert!(close(z(&s), 10.0 + 15.24), "{}", z(&s));
+    assert!(limits(&s).is_some_and(|(_, hi)| close(hi, 20.32)), "{:?}", limits(&s));
+}
+
+/// The commands read a joint length as the refresh after them does. In an inch design with `w` at
+/// 0.2 in, limits of `1 - w` to `2 - w` are 20.32 to 45.72 mm, so a slider at 30 mm stays there:
+/// read in millimetres (-4.08 to -3.08 mm), the command held it at -3.08 mm and the refresh then
+/// at 20.32 mm. Driven to `1 - w`, it goes to 20.32 mm.
+#[test]
+fn in_an_inch_design_joint_commands_read_a_length_beside_a_parameter_as_the_refresh_does() {
+    let mut s = cubes();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "values": [30], "name": "Rail"}));
+    let z = |s: &Session| place(s, "B", Vec3::new(25.0, 5.0, 0.0)).z;
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(close(z(&s), 40.0), "{}", z(&s));
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": "1 - w", "max": "2 - w"}));
+    let limits = s.doc.assembly.joints.first().and_then(|j| j.limits.first().copied().flatten());
+    assert!(limits.is_some_and(|(lo, hi)| close(lo, 20.32) && close(hi, 45.72)), "{limits:?}");
+    assert!(close(z(&s), 40.0), "the slider stays at 30 mm: {}", z(&s));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": "1 - w"}));
+    assert!(close(z(&s), 10.0 + 20.32), "{}", z(&s));
+    // Read this way, a number with a thousands separator is still refused, as wherever a value is
+    // given (#37974): a joint's limit and drive, and a move's translation.
+    let b = occ(&s, "B");
+    for (cmd, p) in [
+        ("joint.limits", json!({"joint": "Rail", "min": 0, "max": "1 000 - w"})),
+        ("joint.drive", json!({"joint": "Rail", "value": "1 000"})),
+        ("occurrence.move", json!({"occurrence": b, "translate": ["1 000 - w", 0, 0]})),
+    ] {
+        let why = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(why.contains("write the digits without a space"), "{cmd}: {why}");
+    }
+}
+
 /// A limit typed as an expression follows its parameter, and the value is held inside the new
 /// limits (#20242).
 #[test]

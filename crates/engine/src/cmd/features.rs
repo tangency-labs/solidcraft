@@ -1427,6 +1427,14 @@ pub(super) fn typed_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind) -
     doc.eval(e, kind)
 }
 
+/// [`typed_value`] of a value for a joint, a motion key or a move, read as the refresh after the
+/// command reads it ([`solidcraft_doc::joints::eval_typed`]): a length beside a parameter is in
+/// the design's unit.
+pub(super) fn typed_joint_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind) -> solidcraft_doc::Result<f64> {
+    typed(e)?;
+    solidcraft_doc::joints::eval_typed(doc, e, kind)
+}
+
 /// Whether `e` can be read as a `kind`: a length as the feature reads it ([`built_length`]).
 pub(super) fn check_expr(s: &Session, e: &str, kind: Kind, cmd: &str, what: &str) -> Result<()> {
     let read = if kind == Kind::Length { built_length(s, e) } else { typed_value(&s.doc, e, kind) };

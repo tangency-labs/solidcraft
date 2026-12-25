@@ -3850,6 +3850,33 @@ fn slider_drag_does_not_open_suggestions_over_the_slider() {
     assert_eq!(values[0].get(3..5), Some(" d"), "the caret ends after a \"d\": {values:?}");
 }
 
+/// In an inch design with `w` at 0.2 in, `1 - w` typed in Drive is 0.8 in: the slider stands at
+/// 20.32 mm, where the drive puts the part, not at the millimetre reading of -4.08 mm.
+#[test]
+fn drive_slider_reads_a_length_beside_a_parameter_in_the_designs_unit() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "w", "expression": "0.2"})).unwrap();
+    let at = |o: &str| json!({"occurrence": o, "point": [30, 10, 5], "z": [1, 0, 0]});
+    h.app.run("joint.create", json!({"type": "slider", "a": at("A"), "b": at("B"), "flip": true, "name": "Rail"})).unwrap();
+    h.app.start("joint.drive");
+    h.frames(4);
+    let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_mut() else { panic!("drive dialog") };
+    values[0] = "1 - w".into();
+    h.frames(3);
+    let slider = h
+        .output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|(_, n)| (n.role() == egui::accesskit::Role::Slider).then(|| n.numeric_value()).flatten())
+        .expect("drive slider");
+    assert!((slider - 20.32).abs() < 1e-3, "the slider stands at {slider} mm");
+}
+
 /// Named joint origins are drawn where their component is: a drive of the occurrence, or a free
 /// move not captured yet, carries them along.
 #[test]

@@ -2454,7 +2454,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     None if angle => (-std::f64::consts::PI, std::f64::consts::PI),
                     None => (-100.0, 100.0),
                 };
-                let cur = crate::length_input::eval(&s.doc, v, unit_kind).ok().filter(|x| x.is_finite()).unwrap_or(0.0);
+                let cur = crate::length_input::eval_joint(&s.doc, v, unit_kind).ok().filter(|x| x.is_finite()).unwrap_or(0.0);
                 let (mut shown, scale) = if angle { (cur.to_degrees(), 1f64.to_degrees()) } else { (cur, 1.0) };
                 let mut changed = false;
                 host.show([Field::control(
@@ -3247,7 +3247,7 @@ fn unfinished_offset(app: &SolveApp, f: &JointForm, editing: impl Fn(&str) -> bo
     !f.as_built
         && !f.keep_in_place
         && JOINT_OFFSETS.iter().zip(&f.offset).any(|((id, _), text)| {
-            !text.trim().is_empty() && editing(id) && crate::length_input::eval(&app.session.doc, text, ValueKind::Length).is_err()
+            !text.trim().is_empty() && editing(id) && crate::length_input::eval_joint(&app.session.doc, text, ValueKind::Length).is_err()
         })
 }
 
@@ -4094,7 +4094,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         inputs.get(i).and_then(|inp| inp.items.first().and_then(|x| snap_in(app, inp, x))).ok_or_else(|| format!("select {what} first"))
     };
     let eval = |e: &str, kind: ValueKind| -> Result<f64, String> {
-        if e.trim().is_empty() { Ok(0.0) } else { crate::length_input::eval(&s.doc, e, kind).map_err(|e| e.to_string()) }
+        if e.trim().is_empty() { Ok(0.0) } else { crate::length_input::eval_joint(&s.doc, e, kind).map_err(|e| e.to_string()) }
     };
     let cmd = |id: &str, p: Value| vec![(id.to_string(), p)];
     Ok(match k {
@@ -4356,7 +4356,10 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
             let angle = kind.is_angle(i);
             let vk = if angle { ValueKind::Angle } else { ValueKind::Length };
             match limited.and_then(|(_, lo, hi)| {
-                Some((crate::length_input::eval(&app.session.doc, lo, vk).ok()?, crate::length_input::eval(&app.session.doc, hi, vk).ok()?))
+                Some((
+                    crate::length_input::eval_joint(&app.session.doc, lo, vk).ok()?,
+                    crate::length_input::eval_joint(&app.session.doc, hi, vk).ok()?,
+                ))
             }) {
                 // Back and forth between the limits.
                 Some((lo, hi)) => {
