@@ -1020,6 +1020,167 @@ fn reconstruct_keeps_each_balls_side_of_the_rim_two_balls_share() {
     }
 }
 
+/// `n` points round z at `radius` and height `z`, the first along x.
+#[cfg(feature = "mesh-convert")]
+fn ring(n: usize, radius: f64, z: f64) -> Vec<[f64; 3]> {
+    (0..n)
+        .map(|i| {
+            let (sin, cos) = (std::f64::consts::TAU * i as f64 / n as f64).det_sin_cos();
+            [radius * cos, radius * sin, z]
+        })
+        .collect()
+}
+
+/// The facets of the side between two rings of as many points, facing out, or in for a hole.
+#[cfg(feature = "mesh-convert")]
+fn side(low: &[[f64; 3]], high: &[[f64; 3]], hole: bool) -> Vec<[[f64; 3]; 3]> {
+    let n = low.len();
+    let quads = (0..n).map(|i| (i, (i + 1) % n));
+    let facets = quads.flat_map(|(i, j)| [[low[i], low[j], high[j]], [low[i], high[j], high[i]]]);
+    facets.map(|[a, b, c]| if hole { [a, c, b] } else { [a, b, c] }).collect()
+}
+
+/// The facets of the flat face between two rings at one height, or inside `outer` alone, facing up or down.
+#[cfg(feature = "mesh-convert")]
+fn flat(outer: &[[f64; 3]], inner: &[[f64; 3]], up: bool) -> Vec<[[f64; 3]; 3]> {
+    let (n, m) = (outer.len(), inner.len());
+    let (mut i, mut j) = (0, 0);
+    let mut facets = Vec::new();
+    while i < n || j < m {
+        // on along the ring that is behind
+        if j < m && (i == n || (j + 1) * n <= (i + 1) * m) {
+            facets.push([outer[i % n], inner[(j + 1) % m], inner[j]]);
+            j += 1;
+        } else {
+            let from = inner.get(j % m.max(1)).copied().unwrap_or([0.0, 0.0, outer[0][2]]);
+            facets.push([outer[i], outer[(i + 1) % n], from]);
+            i += 1;
+        }
+    }
+    facets.into_iter().map(|[a, b, c]| if up { [a, b, c] } else { [a, c, b] }).collect()
+}
+
+/// The solid Reconstruct makes of `facets` at 0.05 mm: its planes, its cylinders, all its faces and its volume. It is
+/// valid, and nothing is said.
+#[cfg(feature = "mesh-convert")]
+fn reconstructed(facets: &[[[f64; 3]; 3]], case: &str) -> (usize, usize, usize, f64) {
+    let mut points: Vec<[f64; 3]> = Vec::new();
+    let mut triangles: Vec<u32> = Vec::new();
+    for p in facets.iter().flatten() {
+        let at = points.iter().position(|q| q == p).unwrap_or(points.len());
+        if at == points.len() {
+            points.push(*p);
+        }
+        triangles.push(at as u32);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: points.concat().into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "part.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.is_empty(), "{case}: {notes:?}");
+    let faces = {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh() && solid.validity().is_empty(), "{case}");
+        solidcraft_kernel::measure(solid).unwrap().merged.face_types
+    };
+    let of = |kind: &str| faces.get(kind).copied().unwrap_or(0);
+    (of("plane"), of("cylinder"), faces.values().sum(), volume(&mut s))
+}
+
+/// #39246: the corners of a nut's flats are on a cylinder about its bore, which was made of them: a washer. The same
+/// of a square plate under a round shaft, and of a hexagon socket in a round body.
+///
+/// A regular prism of `k` flats, `r` from its axis to its corners, has an end of `k r² sin(2π / k) / 2`.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_the_flats_round_a_bore_or_a_shaft() {
+    let prism = |k: usize, r: f64| 0.5 * k as f64 * r * r * (std::f64::consts::TAU / k as f64).det_sin_cos().0;
+    let circle = |r: f64| PI * r * r;
+    for k in [3, 4, 6, 8] {
+        // corners 10 from the axis, 8 high, and a bore or a shaft (12 high) of radius 4 in 24 steps
+        let (low, high) = (ring(k, 10.0, 0.0), ring(k, 10.0, 8.0));
+        let (bore, top) = (ring(24, 4.0, 0.0), ring(24, 4.0, 8.0));
+        let nut = [side(&low, &high, false), side(&bore, &top, true), flat(&low, &bore, false), flat(&high, &top, true)].concat();
+        let (planes, cylinders, faces, got) = reconstructed(&nut, &format!("nut of {k}"));
+        assert_eq!((planes, cylinders, faces), (k + 2, 1, k + 3), "nut of {k}");
+        let exact = (prism(k, 10.0) - circle(4.0)) * 8.0;
+        assert!((got - exact).abs() < 0.01, "nut of {k}: {got} against {exact}");
+
+        let end = ring(24, 4.0, 20.0);
+        let shaft = [side(&low, &high, false), flat(&low, &[], false), flat(&high, &top, true), side(&top, &end, false), flat(&end, &[], true)];
+        let (planes, cylinders, faces, got) = reconstructed(&shaft.concat(), &format!("shaft on {k}"));
+        assert_eq!((planes, cylinders, faces), (k + 3, 1, k + 4), "shaft on {k}");
+        let exact = prism(k, 10.0) * 8.0 + circle(4.0) * 12.0;
+        assert!((got - exact).abs() < 0.01, "shaft on {k}: {got} against {exact}");
+    }
+    // a square plate 10 thick under a shaft with a chamfer at its end, which is one patch with the shaft for a while:
+    // no cylinder tells yet how finely the part is meshed, only its circles do
+    let (low, high) = (ring(4, 18.76 * 2f64.sqrt(), 0.0), ring(4, 18.76 * 2f64.sqrt(), 10.0));
+    let [foot, rim, end] = [(14.4317, 10.0), (14.4317, 69.2775), (12.5507, 71.1585)].map(|(r, z)| ring(32, r, z));
+    let sides = [side(&low, &high, false), side(&foot, &rim, false), side(&rim, &end, false)].concat();
+    let part = [sides, flat(&low, &[], false), flat(&high, &foot, true), flat(&end, &[], true)].concat();
+    let (planes, cylinders, faces, got) = reconstructed(&part, "chamfered shaft on a plate");
+    assert_eq!((planes, cylinders, faces), (7, 1, 9), "chamfered shaft on a plate");
+    let (r, q) = (14.4317, 12.5507);
+    let exact = 4.0 * 18.76 * 18.76 * 10.0 + circle(r) * 59.2775 + PI * 1.881 * (r * r + r * q + q * q) / 3.0;
+    assert!((got - exact).abs() < 0.5, "chamfered shaft on a plate: {got} against {exact}");
+    let (low, high) = (ring(48, 10.0, 0.0), ring(48, 10.0, 8.0));
+    let (socket, top) = (ring(6, 4.0, 0.0), ring(6, 4.0, 8.0));
+    let body = [side(&low, &high, false), side(&socket, &top, true), flat(&low, &socket, false), flat(&high, &top, true)].concat();
+    let (planes, cylinders, faces, got) = reconstructed(&body, "socket");
+    assert_eq!((planes, cylinders, faces), (8, 1, 9), "socket");
+    let exact = (circle(10.0) - prism(6, 4.0)) * 8.0;
+    assert!((got - exact).abs() < 0.01, "socket: {got} against {exact}");
+}
+
+/// A washer meshed coarsely is still a washer: 12 steps round both its circles, or one chord height for both, which
+/// gives the smaller one fewer steps (0.137 mm at 24 of radius 16, 0.152 at 8 of radius 2), or a least chord length, as
+/// OpenSCAD's own settings have it (12 degrees, 2 mm): 30 steps of radius 14.4, 3.01 mm each, and 8 of radius 2.5, 1.91
+/// mm each, which stand 0.190 mm off where the outer ones stand 0.079 off.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_reads_a_coarse_washer_as_round() {
+    for (n, outer, m, inner) in [(12, 10.0, 12, 4.0), (24, 16.0, 8, 2.0), (30, 14.4, 8, 2.5)] {
+        let (low, high) = (ring(n, outer, 0.0), ring(n, outer, 8.0));
+        let (bore, top) = (ring(m, inner, 0.0), ring(m, inner, 8.0));
+        let washer = [side(&low, &high, false), side(&bore, &top, true), flat(&low, &bore, false), flat(&high, &top, true)].concat();
+        let (planes, cylinders, faces, got) = reconstructed(&washer, &format!("{n} and {m} steps"));
+        assert_eq!((planes, cylinders, faces), (2, 2, 4), "{n} and {m} steps");
+        let exact = PI * (outer * outer - inner * inner) * 8.0;
+        assert!((got - exact).abs() < 0.01, "{n} and {m} steps: {got} against {exact}");
+    }
+}
+
+/// `reconstruct-nut-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): the hexagon nut above converted
+/// with Reconstruct. 0.70.0 made it a washer, `π (10² - 4²) 8` = 2111.15 mm³ where the nut has 1676.34. Opened, it is
+/// shown as saved and said to come out differently; undo shows the rebuild, with its flats.
+#[test]
+fn a_nut_0_70_0_converted_to_a_washer_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-nut-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 2111.15).abs() < 0.01, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 2111.15).abs() < 0.01, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 1676.34).abs() < 0.01, "rebuilt: {got}");
+}
+
 /// `reconstruct-two-balls-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): the STL of balls of
 /// radius 8 and 7 joined 8.5 apart along x, converted with Reconstruct. 0.70.0 kept the part the balls share, 421.95
 /// mm³ where the joined balls have 3159.47 (worked out above). Opened, it is shown as saved and said to come out
@@ -2414,6 +2575,28 @@ fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
     let mut s = imported_box();
     let error = s.execute("solid.hole", &json!({"diameter": "4 mm", "depth": "5 mm", "position": [5, 10, 30]})).unwrap_err().to_string();
     assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
+}
+
+/// A mesh body's one facet is the whole mesh, so Extrude and Revolve on a flat side of it blamed a
+/// curved face and pointed at Offset Face, which refuses a mesh body too. They name the mesh body
+/// and Convert Mesh.
+#[test]
+fn extrude_and_revolve_on_a_mesh_face_are_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    let before = s.doc.to_json();
+    for (command, params) in [
+        ("solid.extrude", json!({"face": [5, 10, 30], "distance": 3})),
+        ("solid.extrude", json!({"face": [5, 10, 30], "face_body": "Mesh", "distance": 3, "operation": "new"})),
+        ("solid.extrude", json!({"faces": [[5, 10, 30]], "distance": 3})),
+        ("solid.revolve", json!({"face": [5, 10, 30], "axis": "X"})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(
+            error.contains("`Mesh` is a mesh body, which has no faces; use Convert Mesh to make it a solid first"),
+            "{command} {params}: {error}"
+        );
+        assert_eq!(s.doc.to_json(), before, "{command} {params}");
+    }
 }
 
 /// #33734: Transform Face on a mesh body names it and Convert Mesh, with the body given or not,
