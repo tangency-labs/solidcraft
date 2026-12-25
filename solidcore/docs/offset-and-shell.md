@@ -1262,37 +1262,47 @@ the root's corner, at a height enclosed by `section_order::Flank::inverse`. Wher
 corner lies more than a pitch above the lower flank's, proved in intervals, the insets of
 neighbouring grooves meet on the cylinder and no tooth holds cavity; an M6 × 1 groove (root P/8
 wide, 60° flanks) does from a wall of 0.875 cos 30° = 0.758. The cavity is then made from a private
-copy with the teeth filled to the root cylinder, except the lowest turn: the copy is the body less
-a hole of radius R from 1.2 pitches past the end cap's groove to a tenth of a pitch past the
-thread's far end, and less a screw sweep with the thread's own motion, a turn and a half from the
-cap, of a section from the groove's middle line 1.3 pitches on. Only the lowest turn's lower flank
-and the end cap keep insets of their own. A thread with no end cap is filled by one hole of radius
-R from a tenth of a pitch before its lowest face to a tenth past its highest. The hole runs along
-the thread only: past it, material within R of the axis is not a tooth (a shoulder, or a narrower
-plain hole on from the thread, such as a bracket's clearance hole under its tapped arm), and a hole
-run on through it left the wall round it R − r too thick. So each open end of the thread must open
-into a space at least as wide as the root: a cylinder of radius R from a hundredth to a tenth of a
-pitch past it, clear of the faces the teeth end on, meets no material (`opens`). This is done only
-there, and where no material lies inside the flanks' inner end all along the filled length (a
-boolean intersection with a slimmer coaxial cylinder is empty): there the bore's inset covers what
-the grooves' insets leave inside, and the filling takes off teeth only, not a core the groove winds
+copy with the teeth filled to the root cylinder, except the lowest turn: the copy is the body less a
+hole of radius R from 1.2 pitches past the end cap's groove to a tenth of a pitch past the thread's
+far end, and less a screw sweep with the thread's own motion, a turn and a half from the cap, of a
+section from the groove's middle line 1.3 pitches on. Only the lowest turn's lower flank and the end
+cap keep insets of their own. A thread with no end cap is filled by a hole of radius R from a tenth
+of a pitch before its lowest face to a tenth past its highest. A thread a slot crosses is in
+stretches, the heights its faces cover (`stretches`), and each stretch is filled by itself; that of
+the end cap as above. The holes run along the thread only: past it, material within R of the axis is
+not a tooth (a shoulder, or a narrower plain hole on from the thread, such as a bracket's clearance
+hole under its tapped arm), and so is a narrower plain ring left between two stretches; a hole run
+on through it left the wall round it R − r too thick. So each open end of a stretch must open into a
+space at least as wide as the root: a cylinder of radius R from a hundredth to a tenth of a pitch
+past it, clear of the faces the teeth end on, meets no material (`opens`). This is done only there,
+and where no material lies inside the flanks' inner end all along the filled lengths (a boolean
+intersection with a slimmer coaxial cylinder is empty): there the bore's inset covers what the
+grooves' insets leave inside, and the filling takes off teeth only, not a core the groove winds
 round. The copy is used only where it is a manifold solid whose remaining screw walls are copies of
-that lower flank; otherwise the shell offsets the body as it is. The shell's outer operand keeps
-the thread. Where the flanks are one face each, as the Thread feature makes them (flush with the
-bore), the lowest turn's lower flank is left one face round a whole turn, and its inset was lost
-from the cavity; it is cut along its own lines into pieces of half a turn at most, each piece's
-surface shrunk to it (`half_turns`), as a sweep made per half turn leaves them. The copy's seams
-are then turned clear of features and its seam splits joined (`shell_seams::Clearance::Features`),
-as the shell's retry would: a notch whose wall the boolean split at its seam is not offset without
-that, and the retry turns the thread's roots each to its own seam, which the filling's hole then
-meets in pieces. The copy makes the cavity only, so its turns are not put back. An 80 × 60 × 30
-block tapped M6 × 1 shells with a wall of 1.2 in about 2 s, with its flanks flush or not and with
-acid-3's notch at a corner; it was refused after minutes
-(`a_tapped_blocks_closed_shell_fills_the_consumed_teeth`, `solidcore-ops/src/offset/tests.rs`;
-`a_thread_is_filled_only_where_the_bore_is_open_inside_it` and
-`a_thread_is_filled_only_along_its_length_and_where_its_ends_open_out`, `consumed_thread.rs`; an
-M8 × 1.25 bracket with a clearance hole under its tapped arm,
-`a_closed_shell_of_a_tapped_bracket_stops_at_the_clearance_hole`; with the notch,
+that lower flank; otherwise the shell offsets the body as it is. The shell's outer operand keeps the
+thread. Where the flanks are one face each, as the Thread feature makes them (flush with the bore),
+the lowest turn's lower flank is left one face round a whole turn, and its inset was lost from the
+cavity; it is cut along its own lines into pieces of half a turn at most, each piece's surface
+shrunk to it (`half_turns`), as a sweep made per half turn leaves them. The copy's seams are then
+turned clear of features and its seam splits joined (`shell_seams::Clearance::Features`), as the
+shell's retry would: a notch whose wall the boolean split at its seam is not offset without that,
+and the retry turns the thread's roots each to its own seam, which the filling's hole then meets in
+pieces. The thread's own cylinders, coaxial with it (the filled root and the bore), keep their seams
+(`features_clear_of_loops_keeping`): the filled root's seam lies where its merge leaves it, and
+where it ran through a vertex of the lowest turn's flank the clearance turned it, and the root's
+offset left the corner of the end cap, that flank and the root open (a blind M10 × 1.5 under a wall
+of 2.196 was refused after minutes with a thread 19.06 to 19.5 long, and built at 18.9 and 21). The
+copy makes the cavity only, so its turns are not put back. An 80 × 60 × 30 block tapped M6 × 1
+shells with a wall of 1.2 in about 2 s, with its flanks flush or not and with acid-3's notch at a
+corner; it was refused after minutes (`a_tapped_blocks_closed_shell_fills_the_consumed_teeth`,
+`solidcore-ops/src/offset/tests.rs`; `a_thread_is_filled_only_where_the_bore_is_open_inside_it` and
+`a_thread_is_filled_only_along_its_length_and_where_its_ends_open_out`, `consumed_thread.rs`; an M8
+× 1.25 bracket with a clearance hole under its tapped arm,
+`a_closed_shell_of_a_tapped_bracket_stops_at_the_clearance_hole`; a thread a slot leaves in two
+stretches with a plate bored narrower than R between them,
+`a_closed_shell_of_a_thread_in_two_stretches_keeps_the_ring_between` and `consumed_thread.rs`'s
+`each_stretch_of_a_thread_is_filled_by_itself`; the blind M10,
+`a_closed_shell_of_a_blind_m10_tap_builds_at_each_thread_length`; with the notch,
 `a_closed_shell_of_a_tapped_block_with_a_notch_at_a_corner_builds`, SolidCraft's
 `crates/engine/tests/shell_regressions.rs`).
 

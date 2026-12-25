@@ -967,3 +967,67 @@ fn a_closed_shell_of_a_tapped_bracket_stops_at_the_clearance_hole() {
     let cavity = before - volume(&s);
     assert!((cavity - 7910.952).abs() < 1e-3, "the cavity {cavity}, want 7910.952");
 }
+
+/// A 40 mm cube with a blind Ø8.376 bore 30 deep from the top, tapped M10 × 1.5 for `length`
+/// from the top and closed-shelled 2.196 mm inward: what the shell takes off.
+fn blind_m10_shell(length: f64) -> f64 {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "body_name": "P"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.188, "height": 31, "base": [20, 20, 10], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.thread", json!({"face": [24.188, 20, 37], "designation": "M10x1.5", "modeled": true, "length": length}));
+    let before = volume(&s);
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 2.196, "direction": "inside", "body": "P"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "length {length}: {errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "length {length}: the outside and the cavity");
+    assert!(st.bodies[0].body.validity().is_empty(), "length {length}: {:?}", st.bodies[0].body.validity());
+    before - volume(&s)
+}
+
+/// solidcore#3361 review: a blind M10 × 1.5 tap 19.06 long, under a wall of 2.196, was refused
+/// after minutes ("a face and the face beside it no longer meet at their corner"), and so were
+/// 19.2 to 19.5; 18.9 and 21 built. The filled copy's root keeps the seam its merge gives it,
+/// and at 19.06 that seam ran through a vertex of the lowest turn's flank: the seams' clearance
+/// turned it, and the root's offset then left the corner of the end cap, that flank and the
+/// root open. Each millimetre more of thread turns plain bore, whose cavity stops at r + t, into
+/// consumed teeth, whose cavity stops at R + t: the shell takes π((R + t)² − (r + t)²) less off
+/// for it, R = 5 and r the bore's 4.188101 as the Thread feature sets it.
+#[test]
+fn a_closed_shell_of_a_blind_m10_tap_builds_at_each_thread_length() {
+    let (big, small) = (5.0_f64 + 2.196, 4.188_101_183_952_085_f64 + 2.196);
+    let per_mm = std::f64::consts::PI * (big * big - small * small);
+    let lengths = [18.9, 19.06, 19.5];
+    let taken: Vec<f64> = lengths.iter().map(|&l| blind_m10_shell(l)).collect();
+    for i in 1..lengths.len() {
+        let got = (taken[i - 1] - taken[i]) / (lengths[i] - lengths[i - 1]);
+        assert!((got - per_mm).abs() < 1e-5 * per_mm, "{} to {}: {got} mm³ less per mm, want {per_mm}", lengths[i - 1], lengths[i]);
+    }
+}
+
+/// solidcore#3361 review: a 40 mm cube bored Ø4.917 through and tapped M6 × 1 (root R = 3), a
+/// slot x < 29, z 14 to 26 across it that leaves the thread in two stretches, and a plate x 5 to
+/// 40, z 18 to 22.5 across the slot with a plain hole of radius 2.6 on the thread's axis,
+/// closed-shelled 0.85 mm inward. The filling's one hole from the lowest stretch's foot to the
+/// highest's top took the plate's ring between 2.6 and R for teeth: the cavity came out
+/// π((R + t)² − (r + t)²)(4.5 − 2t) = 25.686 mm³ short. Each stretch is filled by itself now.
+#[test]
+fn a_closed_shell_of_a_thread_in_two_stretches_keeps_the_ring_between() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "body_name": "P"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.4585, "height": 42, "base": [20, 20, -1], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.thread", json!({"face": [22.4585, 20, 5], "designation": "M6x1", "modeled": true}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 42, "height": 12, "corner": [-1, -1, 14], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.box", json!({"length": 35, "width": 40, "height": 4.5, "corner": [5, 0, 18], "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.6, "height": 6.5, "base": [20, 20, 17], "operation": "cut", "targets": ["P"]}));
+    let before = volume(&s);
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.85, "direction": "inside", "body": "P"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "one body");
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "the outside and the cavity");
+    assert!(st.bodies[0].body.validity().is_empty(), "{:?}", st.bodies[0].body.validity());
+    let cavity = before - volume(&s);
+    assert!((cavity - 42288.827).abs() < 1e-3, "the cavity {cavity}, want 42288.827");
+}
