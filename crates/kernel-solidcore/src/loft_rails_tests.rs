@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cad_geom::det::DetMath;
+use solidcraft_geom::ArcMap;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
@@ -1458,6 +1459,86 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
     });
     let none = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), flat], &[], RailFit::Scale).unwrap_err();
     assert!(matches!(&none, KernelError::Invalid(m) if m.contains("encloses no area")), "{none:?}");
+}
+
+/// A sheet loft between closed sections in one plane is the ring between them (#33031), its area
+/// the difference of what they enclose: squares 20 and 40 wide, 1600 − 400 = 1200, also from the
+/// larger to the smaller and through a third 60 wide (3600 − 400 = 3200); circles of radius 10 and
+/// 20, 300π; the square in the circle, 400π − 400. It faces the way its plane does. The solid loft
+/// stays refused, and so is a sheet that would lie over itself: equal squares side by side,
+/// squares that cross, and one 20, 40 and then 30 wide.
+#[test]
+fn a_sheet_loft_between_sections_in_one_plane_is_the_ring_between_them() {
+    let ring = |loops: &[Loop2]| {
+        let sections: Vec<(Plane, Vec<Seg2>)> = loops.iter().map(|l| (at(5.0), l.segs.clone())).collect();
+        loft_sheet_with_rails(&sections, &[], RailFit::Scale)
+    };
+    let beside = |h: f64, x: f64| Loop2::polygon(&[Vec2::new(x - h, -h), Vec2::new(x + h, -h), Vec2::new(x + h, h), Vec2::new(x - h, h)]);
+    for (what, loops, want) in [
+        ("squares", vec![square(10.0), square(20.0)], 1200.0),
+        ("larger first", vec![square(20.0), square(10.0)], 1200.0),
+        ("three squares", vec![square(10.0), square(20.0), square(30.0)], 3200.0),
+        ("circles", vec![circle(10.0), circle(20.0)], 300.0 * PI),
+        ("square in a circle", vec![square(10.0), circle(20.0)], 400.0 * PI - 400.0),
+    ] {
+        let b = ring(&loops).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(b.is_surface(), "{what}");
+        let m = measure(&b).unwrap();
+        assert!(close(m.area, want, 1e-6), "{what}: area {} vs {want}", m.area);
+        assert!((m.bbox.min.z - 5.0).abs() < 1e-6 && (m.bbox.max.z - 5.0).abs() < 1e-6, "{what}: {:?}", m.bbox);
+        let up = [15.0, -15.0].map(|x| (Vec3::new(x, 0.0, 5.0), Vec3::X));
+        assert!(solidcore_ops::query::Query::new(b.record()).faces_against(Vec3::Y, &up, 1e-6).is_empty(), "{what}: it faces down");
+    }
+    for loops in [vec![square(10.0), beside(10.0, 15.0)], vec![square(10.0), beside(12.0, 15.0)], vec![square(10.0), square(20.0), square(15.0)]] {
+        assert!(ring(&loops).is_err(), "{loops:?}");
+    }
+    // The larger square drawn on the plane from behind, and turned in it: the same ring, facing
+    // the way the first section's plane does.
+    let (up, s) = (at(5.0), std::f64::consts::FRAC_1_SQRT_2);
+    let turned: Vec<Seg2> =
+        square(20.0).segs.iter().map(|g| g.mapped(|p| Vec2::new(s * (p.x - p.y), s * (p.x + p.y)), ArcMap::turn(PI / 4.0, false))).collect();
+    for (what, plane, segs) in [
+        ("from behind", Plane { origin: up.origin, x: up.x, y: up.y * -1.0 }, square(20.0).segs),
+        ("turned axes", Plane { origin: up.origin, x: (up.x - up.y) * s, y: (up.x + up.y) * s }, turned),
+    ] {
+        let b = loft_sheet_with_rails(&[(up, square(10.0).segs), (plane, segs)], &[], RailFit::Scale).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let m = measure(&b).unwrap();
+        assert!(close(m.area, 1200.0, 1e-6), "{what}: area {}", m.area);
+        let samples = [15.0, -15.0].map(|x| (Vec3::new(x, 0.0, 5.0), Vec3::X));
+        assert!(solidcore_ops::query::Query::new(b.record()).faces_against(Vec3::Y, &samples, 1e-6).is_empty(), "{what}: it faces down");
+    }
+    let solid = loft(&[(at(5.0), square(10.0)), (at(5.0), square(20.0))]).unwrap_err();
+    assert!(solid.to_string().contains("no volume between them"), "{solid}");
+}
+
+/// The issue's second case (#33031): quads 20 and 40 wide about one centre, their corners
+/// alternately 4 up, so with one mean plane. Each side's strip between them is
+/// (±(2u − 1) w, w, 4u) for w from 10 to 20, its area the integral of √(16 + 16 (2u − 1)² + 4w²):
+/// four of them are 1214.67714.
+#[test]
+fn a_sheet_loft_between_bent_loops_about_one_plane_is_the_band_between_them() {
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+    let quad = |h: f64| {
+        let c = [Vec3::new(-h, -h, 0.0), Vec3::new(h, -h, 4.0), Vec3::new(h, h, 0.0), Vec3::new(-h, h, 4.0)];
+        SpaceLoftSection::Space(PointPath { pieces: (0..4).map(|k| PointPiece::Polyline(vec![c[k], c[(k + 1) % 4]])).collect() })
+    };
+    // The outer one also drawn the other way round.
+    let back = |h: f64| {
+        let SpaceLoftSection::Space(mut path) = quad(h) else { unreachable!() };
+        path.pieces.reverse();
+        for piece in &mut path.pieces {
+            if let PointPiece::Polyline(points) = piece {
+                points.reverse();
+            }
+        }
+        SpaceLoftSection::Space(path)
+    };
+    for outer in [quad(20.0), back(20.0)] {
+        let b = loft_sheet_space_with_rails(&[quad(10.0), outer], &[], RailFit::Scale).unwrap();
+        assert_eq!(b.face_count(), 4);
+        let m = measure(&b).unwrap();
+        assert!(close(m.area, 1214.677_14, 1e-6), "area {}", m.area);
+    }
 }
 
 /// A curve known only as points (a linked curve of a mesh body) is one drawn curve of a closed

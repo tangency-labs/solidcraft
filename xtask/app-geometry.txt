@@ -1502,8 +1502,8 @@ crates/kernel-solidcore/src/bridge.rs:third_derivative components=1,dot=6
 crates/kernel-solidcore/src/build.rs:arc_corners cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:canonical_revolve_axis cross=1,dot=3,normalized=2
 crates/kernel-solidcore/src/build.rs:frame_ok dot=1
+crates/kernel-solidcore/src/build.rs:loft_order cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:loft_regions_by components=3
-crates/kernel-solidcore/src/build.rs:loft_reversed cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:meet cross=3
 crates/kernel-solidcore/src/build.rs:mitre cross=2
 crates/kernel-solidcore/src/build.rs:offset_curve dot=7
