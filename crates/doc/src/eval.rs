@@ -15908,16 +15908,15 @@ fn absorb_sheet_cuts(
         if let Some(flat) = letters.as_ref().and_then(|(plane, regions)| sk.flat_of(plane, regions)) {
             sk.labels.extend(flat);
         }
-        // Where a side was moved the body stays as its features leave it, its faces named as they
-        // name them, and the sheet follows for the flat pattern alone: built from it, the end of a
-        // bend is in pieces, one per panel and bend, and later picks of the moved end are lost.
-        if stays {
-            // Of the body's faces the sheet says what it says of its own there, so that a later
-            // flange, which builds the body from it, names them by what made them.
-            sk.parts = after
-                .body(&sk.body)
-                .map(|b| crate::sheet_surface_sides::parts_on(&built, &sk.parts, &b.body, crate::sheet_surface_cuts::tolerance(&b.body)))
-                .unwrap_or_default();
+        // Built from the sheet, the end of a bend that was moved is in pieces, one per panel and bend:
+        // there the body stays as its features leave it, the end one face, and the sheet follows for
+        // the flat pattern alone. Where the build has the body's faces and names each (a side of one
+        // panel was moved), it is the body, as after a cut.
+        let faces = |st: &ModelState| st.body(&sk.body).map(|b| b.body.face_count());
+        let named = before.surface_sheets.iter().find(|s| s.body == sk.body).map(|s| s.parts.len());
+        if stays && (faces(after) != Some(built.face_count()) || named != faces(before)) {
+            // What the sheet says of the faces of a body built from it is not this body's.
+            sk.parts.clear();
             after.surface_sheets.set(i, sk);
             continue;
         }

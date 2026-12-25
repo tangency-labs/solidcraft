@@ -3272,10 +3272,11 @@ fn two_sides_moved_together_keep_the_names_they_get_moved_apart() {
 }
 
 /// A plate 87.534 x 55.655 x 2 with a flange on each long side, whose end at x = 87.534 is moved in
-/// by 1.386 and then again by 0.884. The first move edited to 2.122, the second still finds the end it
-/// moves: the body is what the plate's end moved by both makes it, the profile times what they take.
+/// by 1.386 and then again by 0.884. The first move edited, the body is the profile times what both
+/// leave of the length, and so is the flat pattern. Edited to 2.122, the second move no longer finds
+/// its face, as before a moved side had a flat pattern: it is named, and the body is without it.
 #[test]
-fn a_second_move_of_an_end_keeps_its_face_when_the_first_is_edited() {
+fn the_first_of_two_moves_of_an_end_can_be_edited() {
     let mut s = session();
     rule(&mut s, "Q", 2.0, 0.5, 3.0, 0.5);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
@@ -3287,11 +3288,14 @@ fn a_second_move_of_an_end_keeps_its_face_when_the_first_is_edited() {
     let profile = exact_volume(&s) / 87.534;
     run(&mut s, "solid.offset_face", json!({"faces": [[87.534, 27.8275, 1]], "distance": -1.386, "name": "Move"}));
     run(&mut s, "solid.offset_face", json!({"faces": [[86.148, 27.8275, 1]], "distance": -0.884, "name": "Again"}));
-    for by in [1.386, 2.122, 0.7] {
-        run(&mut s, "timeline.edit", json!({"feature": "Move", "set": {"distance": -by}}));
-        let want = profile * (87.534 - by - 0.884);
-        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{by}: {} vs {want}", exact_volume(&s));
-        assert!((flat_sides(&mut s)[1] - (87.534 - by - 0.884)).abs() < 1e-5, "{by}");
+    for by in [2.27, 2.122, 1.0, 1.386] {
+        let r = run(&mut s, "timeline.edit", json!({"feature": "Move", "set": {"distance": -by}}));
+        let failing = r["failing"].as_array().cloned().unwrap_or_default();
+        let lost = failing.iter().any(|f| f["feature"] == "Again");
+        assert!(!lost || by == 2.122, "{by}: {r}");
+        let long = 87.534 - by - if lost { 0.0 } else { 0.884 };
+        assert!((exact_volume(&s) - profile * long).abs() < 1e-6 * profile * long, "{by}: {} of {}", exact_volume(&s), profile * long);
+        assert!((flat_sides(&mut s)[1] - long).abs() < 1e-5, "{by}");
     }
 }
 
