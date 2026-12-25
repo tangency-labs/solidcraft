@@ -788,7 +788,7 @@ fn measures_from_a_face(app: &SolveApp, inputs: &[SelInput]) -> bool {
 /// The rows of a strip off the edges (Type Perpendicular or Angle), right under the Type row: Flip,
 /// or Set by with the Angle or the Direction; Measure from, with an edge between two faces picked;
 /// and Corners, with two edges or more. A saved value a rule would hide shows all the same, so it
-/// can be changed. True when Enter was pressed in a field.
+/// can be cleared. True when Enter was pressed in a field.
 pub(crate) fn extend_strip_rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
@@ -810,6 +810,7 @@ pub(crate) fn extend_strip_rows(
         *by_direction = by == 1;
     }
     let along = extend_along(mode, *by_direction);
+    let before = inputs.get(*active).map(|i| i.label);
     drafts.pick_as(inputs, active, EXTEND_DIRECTION, extend_direction_input, along);
     // A saved face goes with the last edge round it; while no edge is picked it waits.
     let left = !items(inputs, 0).is_empty()
@@ -825,6 +826,11 @@ pub(crate) fn extend_strip_rows(
     drafts.pick_as(inputs, active, EXTEND_FROM, extend_from_input, measured);
     if measured {
         *active = was;
+    }
+    // Direction going away hands the next click to the box after it, which can be this one: the
+    // edges take it instead.
+    if before != Some(EXTEND_FROM) && inputs.get(*active).is_some_and(|i| i.label == EXTEND_FROM) {
+        *active = 0;
     }
     // A box that has just gone is not drawn once more at the end of the form.
     if !along {

@@ -6265,6 +6265,116 @@ fn extend_dialog_keeps_a_face_saved_with_a_direction() {
     let sent = extend_sent(&h);
     assert!(sent.get("face").is_none() && sent.get("direction").is_some(), "{sent}");
     assert!(!row_shown(MEASURE_FROM));
+    h.app.dialog = None;
+    // With Direction the active box, Set by Angle hands the next click to the edges, not to the
+    // face to measure from.
+    edit_last(&mut h);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = d.inputs.iter().position(|i| i.label == "Direction").expect("the Direction box");
+    choose_in(&mut h, SET_BY, "ui.angle");
+    assert!(row_shown(MEASURE_FROM));
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[d.active].label, "Edges");
+}
+
+/// A strip's saved direction fills its box: editing one, a right-click runs OK instead of stopping
+/// at Direction, and a pick in another box does not hand the next click to it.
+#[test]
+fn extend_dialog_counts_a_saved_direction_as_picked() {
+    let mut h = law_sheet();
+    h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": "5 mm", "mode": "law", "direction": [0, 0, 1]})).unwrap();
+    h.frames(4);
+    edit_last(&mut h);
+    crate::dialogs::right_click(&mut h.app);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.confirm && d.inputs[d.active].label == "Edges", "the right-click goes straight to OK");
+    h.app.dialog = None;
+    edit_last(&mut h);
+    choose_in(&mut h, "Extent Type", "ui.to_object");
+    pick_into(&mut h, "To Object", Sel::Plane { name: "XZ".into(), feature: None });
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.inputs.iter().any(|i| i.label == "To Object" && !i.items.is_empty()), "the plane is picked: {:?}", d.inputs);
+    assert_ne!(d.inputs[d.active].label, "Direction");
+    assert!(d.extra.contains_key("direction"), "the saved direction stands");
+    clear_box(&mut h, "Direction");
+    crate::dialogs::right_click(&mut h.app);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(!d.confirm && d.inputs[d.active].label == "Direction", "cleared, it asks for a pick");
+}
+
+/// With dialog values remembered, a new Extend after one Set by Direction starts at an angle: the
+/// direction was picked for the last one, and an empty Direction box would take the first edge.
+#[test]
+fn a_new_extend_does_not_start_along_the_last_ones_direction() {
+    let mut h = law_sheet();
+    h.app.preferences.remember_dialog_values = true;
+    open_extend_on(&mut h, Vec3::new(10.0, 5.0, 0.0));
+    choose_in(&mut h, "Type", "ui.angle");
+    choose_in(&mut h, SET_BY, "ui.direction");
+    pick_into(&mut h, "Direction", origin_axis("Z"));
+    press_ok(&mut h);
+    h.app.session.selection.clear();
+    h.app.start("surface.extend");
+    h.frames(2);
+    assert!(row_shown("Angle") && !row_shown("Direction"), "Type Angle comes back, without the direction");
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "the first click picks an edge");
+}
+
+/// In a part turned 90° about Z and moved 50 mm along X, a strip's face and direction are where the
+/// part is shown. The 20 mm box's top back edge is shown at x = 30, its outside toward -X: 10 mm at
+/// 30° from the top reaches x = 30 - 10 cos 30°, z = 25. Edited, the window sends the same face.
+/// Set by Direction, the X axis turned round, it reaches x = 20 at z = 20, saved as the part's own
+/// +Y and opened again as -X.
+#[test]
+fn extend_dialog_places_a_strip_in_a_moved_and_turned_part() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
+    h.frames(4);
+    let near = |v: &serde_json::Value, want: [f64; 3]| (0..3).all(|i| v[i].as_f64().is_some_and(|x| (x - want[i]).abs() < 1e-9));
+    let reach = |h: &crate::scenario::Harness| {
+        let world = h.app.session.world_state().unwrap();
+        let strip = world.bodies.iter().find(|b| b.name != "Box").expect("the strip, a body of its own");
+        let m = solidcraft_engine::kernel::measure(&strip.body).unwrap();
+        assert!((m.area - 200.0).abs() < 1e-6, "{}", m.area);
+        (m.bbox.min.x, m.bbox.max.z)
+    };
+    open_extend_on(&mut h, Vec3::new(30.0, 10.0, 20.0));
+    choose_in(&mut h, "Type", "ui.angle");
+    let top = crate::dialogs::face_sel(&h.app.session, Vec3::new(40.0, 10.0, 20.0)).expect("the top, where it is shown");
+    pick_into(&mut h, MEASURE_FROM, top);
+    type_extend(&mut h, "10 mm", "30 deg");
+    let sent = extend_sent(&h);
+    assert!(near(&sent["face"], [40.0, 10.0, 20.0]), "{sent}");
+    press_ok(&mut h);
+    let (x, z) = reach(&h);
+    let far = 30.0 - 10.0 * 30f64.to_radians().det_cos();
+    assert!((x - far).abs() < 1e-6 && (z - 25.0).abs() < 1e-6, "{x} {z}");
+
+    edit_last(&mut h);
+    let sent = extend_sent(&h);
+    assert!(near(&sent["face"], [40.0, 10.0, 20.0]), "the saved face, where it is shown: {sent}");
+    choose_in(&mut h, SET_BY, "ui.direction");
+    pick_into(&mut h, "Direction", origin_axis("X"));
+    h.step(&json!({"click": {"handle": "dialog:Flip"}})).unwrap();
+    h.frames(2);
+    press_ok(&mut h);
+    let (x, z) = reach(&h);
+    assert!((x - 20.0).abs() < 1e-6 && (z - 20.0).abs() < 1e-6, "{x} {z}");
+    let saved = last_extend(&h);
+    assert!(near(&saved["direction"], [0.0, 1.0, 0.0]), "kept in the part's own frame: {saved}");
+
+    edit_last(&mut h);
+    let sent = extend_sent(&h);
+    assert!(near(&sent["direction"], [-1.0, 0.0, 0.0]), "and shown where the part is: {sent}");
+    press_ok(&mut h);
+    let (x, z) = reach(&h);
+    assert!((x - 20.0).abs() < 1e-6 && (z - 20.0).abs() < 1e-6, "OK without a change: {x} {z}");
 }
 
 /// The face to measure from goes with the edges' body: one on another body is refused in the window,

@@ -2958,6 +2958,7 @@ impl Dialog {
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
     /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
     /// too, so a face pick goes on to the next face, not to the snap (#29708), and so is Surface Extend's Measure from.
+    /// Its Direction is filled while the feature's saved one stands.
     fn advance(&mut self) {
         let count = self.visible_input_count();
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
@@ -2967,6 +2968,7 @@ impl Dialog {
                 || (index == 1 && self.attachment.is_some() && matches!(self.kind, Kind::OffsetPlane { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap" | crate::dialogs_surface::EXTEND_FROM)
+                || extend_saved_direction(self, index)
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
@@ -11085,6 +11087,12 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *direction = *fresh;
             *face_normal = *fresh_normal;
         }
+        // A strip's direction was picked for the last one's edges: a new one starts at its angle, so
+        // the first click still picks an edge.
+        (Kind::Surface(crate::dialogs_surface::Surf::Extend { by_direction, direction_flip, .. }), _) => {
+            *by_direction = false;
+            *direction_flip = false;
+        }
         // Each edge's own angle and height, and the stretches it was split into, belonged to that edge.
         (
             Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own, segments, .. }),
@@ -11304,6 +11312,14 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
     list(&saved_rows_key(key)).into_iter().zip(list(key)).filter_map(|(shown, saved)| Some((serde_json::from_value(shown).ok()?, saved))).collect()
 }
 
+/// Whether input `index` is Surface Extend's Direction, filled by the direction the feature was
+/// saved with: a vector, which has no selection chip.
+fn extend_saved_direction(d: &Dialog, index: usize) -> bool {
+    matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Extend { .. }))
+        && d.inputs.get(index).is_some_and(|i| i.label == crate::dialogs_surface::EXTEND_DIRECTION)
+        && d.extra.contains_key("direction")
+}
+
 /// Whether input `index` still asks for a pick. A Construct input with no pick is filled by the
 /// saved reference the dialog submits for it (`feature_commands` reads it from `extra` under the
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
@@ -11314,6 +11330,9 @@ fn input_needs_pick(d: &Dialog, index: usize) -> bool {
         || input.label == crate::dialogs_surface::EXTEND_FROM
         || crate::dialogs_move::optional_pivot(&d.kind, index)
     {
+        return false;
+    }
+    if extend_saved_direction(d, index) {
         return false;
     }
     // A list parameter takes everything picked: `feature_commands` never falls back for it.
