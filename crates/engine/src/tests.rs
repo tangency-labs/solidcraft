@@ -2641,6 +2641,7 @@ mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
+mod split_part_passed_by_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod steps_fixed_since_saved;
@@ -8181,6 +8182,17 @@ fn split_body_by_a_curve_beside_a_part_of_the_body_keeps_that_part_once() {
     assert!(got.len() == 3 && got.iter().zip([ring, 2000.0 - ring, 2000.0]).all(|(a, b)| rel(*a, b) < 1e-9), "by a face: {got:?}");
     let kept = solidcraft_kernel::measure(&s.world_state().unwrap().body("Two").unwrap().body).unwrap().volume;
     assert!(rel(kept, 2000.0) < 1e-9, "{kept}");
+    // Both pieces of a rod cut to its middle have faces of the same three, and both stay.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Rod"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    for (id, a, b) in [("a", [0, -10], [0, 0]), ("b", [0, 0], [10, 0])] {
+        run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_body", json!({"body": "Rod", "sketch": sk, "curves": ["a", "b"]}));
+    let (got, quarter) = (volumes_of(&s, "Rod"), std::f64::consts::PI * 62.5);
+    assert!(got.len() == 2 && got.iter().zip([quarter, 3.0 * quarter]).all(|(a, b)| rel(*a, b) < 1e-9), "a rod: {got:?}");
 }
 
 /// Split Body by sketch curves that are not one straight line (#1552, #7492): the curve, or the

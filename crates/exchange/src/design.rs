@@ -185,6 +185,7 @@ impl Design {
                             curves: Vec::new(),
                             extend: true,
                             whole_curves: false,
+                            passed_by_once: true,
                         };
                         let label = if crossed.len() > 1 { format!("{name} ({body})") } else { name.clone() };
                         features

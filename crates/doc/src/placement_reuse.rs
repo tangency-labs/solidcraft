@@ -970,6 +970,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             curves: _,
             extend: _,
             whole_curves: _,
+            passed_by_once: _,
         } => {
             let tool_ok = if let Some(trim) = plane_trim {
                 trim.planes.iter().all(|plane| local_plane(plane, 0))

@@ -5115,6 +5115,7 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
                 curves: Vec::new(),
                 extend: true,
                 whole_curves: false,
+                passed_by_once: true,
             },
             None,
         )

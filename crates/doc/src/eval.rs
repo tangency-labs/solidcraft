@@ -39144,6 +39144,7 @@ fn eval_feature_kind(
             curves,
             extend,
             whole_curves,
+            passed_by_once,
         } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Unknown(format!("body `{body}`"))) };
@@ -39167,6 +39168,7 @@ fn eval_feature_kind(
                 }
                 return Ok(());
             }
+            let given = |parts| if *passed_by_once { passed_by_once_each(parts) } else { parts };
             let input = mb.traced();
             let body_in_body_frame = |tb: &ModelBody| -> Result<kernel::Body> {
                 let source = body_world(doc, tb);
@@ -39236,7 +39238,7 @@ fn eval_feature_kind(
                         let parts = if mb.is_surface() {
                             kernel::split_sheet_where_it_cuts(&piece.body, &tool)?
                         } else {
-                            kernel::split_body_by_sheet_where_it_cuts(&piece.body, &tool, side)?
+                            kernel::split_body_by_sheet_where_it_cuts(&piece.body, &tool, side)?.map(given)
                         };
                         match parts {
                             Some(parts) => {
@@ -39294,7 +39296,7 @@ fn eval_feature_kind(
                             let parts = if mb.is_surface() {
                                 kernel::split_sheet_where_it_cuts(&mb.body, &sheet)?
                             } else {
-                                kernel::split_body_by_sheet_where_it_cuts(&mb.body, &sheet, 0)?
+                                kernel::split_body_by_sheet_where_it_cuts(&mb.body, &sheet, 0)?.map(given)
                             }
                             .ok_or_else(|| DocError::Invalid(format!("the sketch curves do not cut `{body}` through")))?;
                             parts
@@ -39328,7 +39330,7 @@ fn eval_feature_kind(
                     } else {
                         // The pieces keep the planar roles of the faces they share with the body (#565).
                         let traced = |parts: Vec<kernel::Body>| {
-                            parts
+                            given(parts)
                                 .into_iter()
                                 .map(|part| Ok(Traced::step(part.with_preserved_planar_sources(&mb.body)?, &[&input])))
                                 .collect::<Result<Vec<_>>>()
@@ -44176,6 +44178,19 @@ fn split_by_solid(piece: &Traced, tool: &Traced) -> Result<Option<[Traced; 2]>> 
     };
     let Some(inside) = part(BoolOp::Intersect)? else { return Ok(None) };
     Ok(part(BoolOp::Cut)?.map(|rest| [inside, rest]))
+}
+
+/// `parts` of a body cut by a tool, less the second copy of each solid the tool passes by: the
+/// kernel gives such a solid with both sides of the cut. It has no face made by the cut.
+fn passed_by_once_each(mut parts: Vec<Body>) -> Vec<Body> {
+    let mut passed = std::collections::BTreeSet::new();
+    parts.retain(|part| {
+        let Some(h) = part.history().filter(|h| h.faces.iter().all(|f| !f.origins.is_empty())) else { return true };
+        let mut from: Vec<_> = h.faces.iter().flat_map(|f| f.origins.iter().copied()).collect();
+        from.sort_unstable();
+        passed.insert(from)
+    });
+    parts
 }
 
 /// The pieces of a split, a side in pieces that do not touch made one body each (#6762): a cap's
