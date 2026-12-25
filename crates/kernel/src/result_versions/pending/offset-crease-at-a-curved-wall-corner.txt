@@ -1,0 +1,1 @@
+offset: a four-face corner with a curved wall opens by its edges' convexities and bridges planar gaps by section in local operations, keeping a folded end face's crease in place (#39953)

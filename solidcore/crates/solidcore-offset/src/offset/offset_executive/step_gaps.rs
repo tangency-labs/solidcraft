@@ -1277,9 +1277,14 @@ impl OffsetExecutive {
         // where there is one. Both faces take the chord within the same tolerance, so that they
         // close the gap alike.
         //
-        // Only by the rules of a shell's second try: without them the chord on this face is
-        // taken.
-        let section = if pinched || (straight && !kernel.touching_wall_rules()) {
+        // Only by the rules of a shell's second try, or in a local operation (solidcraft#39953,
+        // where a plane end face meets an extended curved wall at an opened corner): without them
+        // the chord on this face is taken.
+        let section = if pinched
+            || (straight
+                && !kernel.touching_wall_rules()
+                && self.operation() != OffsetOperation::LocalOperation)
+        {
             // (a face's outline touches itself at a pinched vertex: no section is sought there)
             None
         } else {
@@ -4506,10 +4511,11 @@ impl OffsetExecutive {
     /// Generalization of [`corner_split`] to a 4-face, 4-edge corner where one or more
     /// faces are curved (e.g. a chamfer blend meeting a plane, cylinder, and cone).
     /// The two ends of the new edge lie inside their fourth face's offset, by the normals of the
-    /// offset's own surfaces. By the rules of a shell's second try
-    /// ([`Kernel::with_touching_wall_rules`]) they lie on the side of it that the corner's convex
-    /// and concave edges ask for ([`side_of_other`]), read where the ends are: a loft wall turns
-    /// along its edge, leaning in at the vertex and flaring out a wall's thickness beside it.
+    /// offset's own surfaces. In a local operation (solidcraft#39953) and by the rules of a
+    /// shell's second try ([`Kernel::with_touching_wall_rules`]) they lie on the side of it that
+    /// the corner's convex and concave edges ask for ([`side_of_other`]), read where the ends are:
+    /// a loft wall turns along its edge, leaning in at the vertex and flaring out a wall's
+    /// thickness beside it.
     #[allow(clippy::too_many_lines)]
     fn curved_corner_split(
         &mut self,
@@ -4571,7 +4577,9 @@ impl OffsetExecutive {
         // way (solidcore#3776: a loft's walls, whose corner then split between the wrong two
         // faces)
         let sine = det::sin(self.tangency_tol_degrees().to_radians());
-        let (corner, mut outward_signs) = if kernel.touching_wall_rules() {
+        let (corner, mut outward_signs) = if kernel.touching_wall_rules()
+            || self.operation() == OffsetOperation::LocalOperation
+        {
             let Some((corner, signs)) = corner_edges(kernel, original, v0, &edges, &faces)? else {
                 return Ok(None);
             };
