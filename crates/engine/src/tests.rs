@@ -2518,6 +2518,7 @@ mod cone_past_apex_import_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
+mod cove_round_past_strip_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;

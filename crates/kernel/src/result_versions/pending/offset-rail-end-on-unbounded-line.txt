@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends a round whose rail ends on a straight edge held as an unbounded line works the end out from a point on the edge, as a fillet does (#24318)
