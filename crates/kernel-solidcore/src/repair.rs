@@ -881,9 +881,9 @@ fn hole(r: &Brep, edges: &[u32], patch_tol: f64) -> Hole {
         // A straight end wall and a cylinder can bound a sharp ramp. Require the plane
         // Patch itself will build, even on an import with much looser edge tolerances.
         faces.iter().any(plane)
-            && crate::fill::planar_boundary(r, edges, patch_tol)
-                .and_then(|s| plane_of(&s))
-                .is_some_and(|(_, n)| solidcore_ops::cylinder_circle::sharp_segment(r, edges, n.into(), patch_tol, crate::PATCH_ANGLE_TOL_DEG))
+            && crate::fill::planar_boundary(r, edges, patch_tol).and_then(|s| plane_of(&s)).is_some_and(|(p, n)| {
+                solidcore_ops::cylinder_circle::sharp_segment(r, edges, p.into(), n.into(), patch_tol, crate::PATCH_ANGLE_TOL_DEG)
+            })
     };
     Hole { faces, edges: at, continuity: if flat { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None }
 }
@@ -1214,6 +1214,8 @@ mod tests {
     /// same cylinder, with different frame origins. Only the rim records enter `hole`.
     #[test]
     fn a_split_cylinder_section_needs_one_wall_a_sharp_chord_and_a_flat_rim() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+
         let [a, b, c] = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let mut rim = brep_from_edges(vec![line_edge(a, b, Some(0)), line_edge(b, c, Some(1)), line_edge(c, a, Some(2))]);
         rim.vertices = [a, b, c].map(|point| b::Vertex { point, tolerance: 1e-6 }).to_vec();
@@ -1227,19 +1229,56 @@ mod tests {
         rim.edges[1].curve = quadrant(1.0, 0.0);
         rim.edges[2].vertices = [0, 2];
         rim.edges[2].curve = quadrant(-1.0, 0.0);
-        let face = |surface| b::Face { surface, nurbs: None, domain: [[0.0, 1.0]; 2], loops: vec![] };
-        let wall = |origin| face(b::Surface::Cylinder { frame: b::Frame { origin, x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 1.0 });
-        let end = |v_axis| face(b::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis });
-        rim.faces = vec![end([0.0, 0.0, 1.0]), wall([0.0; 3]), wall([0.0, 0.0, 2.0])];
+        let wall = |origin, angles, heights| {
+            let frame = b::Frame { origin, x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+            let surface = b::Surface::Cylinder { frame, radius: 1.0 };
+            let (form, domain) = solidcraft_kernel_services::brep::form::surface(&surface, [angles, heights]).unwrap();
+            b::Face { surface, nurbs: Some(form), domain, loops: vec![] }
+        };
+        let end = |v_axis| b::Face {
+            surface: b::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis },
+            nurbs: None,
+            domain: [[-1.0, 1.0], [0.0, 1.0]],
+            loops: vec![],
+        };
+        rim.faces = vec![end([0.0, 0.0, 1.0]), wall([0.0; 3], [0.0, FRAC_PI_2], [0.0, 1.0]), wall([0.0, 0.0, 2.0], [FRAC_PI_2, PI], [-2.0, -1.0])];
         let edges = [1, 0, 2];
-        let continuity = |r| hole(r, &edges, 1e-6).continuity;
+        let continuity = |r: &Brep| hole(r, &edges, 1e-6).continuity;
         assert_eq!(continuity(&rim), Continuity::G0);
+
+        // The continuation beyond t = 1 belongs to neither trim. It leaves the
+        // cylinder on the arc and the end plane on the chord.
+        let mut trimmed = rim.clone();
+        trimmed.edges[0].nurbs = Some(b::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 2.0, 2.0], points: vec![a, b, c] });
+        if let b::Curve::RationalSpline { knots, homogeneous } = &mut trimmed.edges[1].curve {
+            *knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+            homogeneous.extend([[0.0, 2.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0]]);
+        }
+        assert_eq!(continuity(&trimmed), Continuity::G0);
+
+        // Still in the rim plane, but 4e-6 off the chord at midspan. Neither a
+        // line label nor a loose edge tolerance can certify the actual spline.
+        let mut bowed = rim.clone();
+        bowed.edges[0].tolerance = 1e-5;
+        bowed.edges[0].nurbs = Some(b::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![a, [0.0, 8e-6, 0.0], b] });
+        assert!(crate::fill::planar_boundary(&bowed, &edges, 1e-6).is_some());
+        assert_eq!(continuity(&bowed), Continuity::G1);
+        bowed.edges[0].curve = bowed.edges[0].nurbs.take().unwrap();
+        assert_eq!(continuity(&bowed), Continuity::G1);
+
+        // Shear the wall away from its label while preserving the whole arc at z = 0.
+        let mut mislabelled = rim.clone();
+        let Some(b::Surface::RationalSpline { homogeneous, .. }) = &mut mislabelled.faces[1].nurbs else { panic!("cylinder form") };
+        for p in homogeneous.iter_mut().flatten() {
+            p[0] += p[2];
+        }
+        assert_eq!(continuity(&mislabelled), Continuity::G1);
 
         let mut tangent = rim.clone();
         tangent.faces[0] = end([0.0, 1.0, 0.0]);
         assert_eq!(continuity(&tangent), Continuity::G1);
         let mut different = rim.clone();
-        different.faces[2] = wall([-1.0, 1.0, 0.0]);
+        different.faces[2] = wall([-1.0, 1.0, 0.0], [-FRAC_PI_2, 0.0], [0.0, 1.0]);
         // Same ends, but a quarter of the other cylinder.
         if let b::Curve::RationalSpline { homogeneous, .. } = &mut different.edges[2].curve {
             homogeneous[1] = [0.0, 0.0, 0.0, w];

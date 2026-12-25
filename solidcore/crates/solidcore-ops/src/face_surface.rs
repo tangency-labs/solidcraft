@@ -248,6 +248,11 @@ impl FaceSurface {
         &self.exact
     }
 
+    /// The support retained by the kernel after proving the label against the face's form.
+    pub(crate) fn analytic_support(&self) -> Option<AnalyticSupport> {
+        AnalyticSupport::of(&self.face.surface)
+    }
+
     /// The face's parameter box, `[[u0, u1], [v0, v1]]`, in its own (u, v).
     #[must_use]
     pub fn domain(&self) -> [[f64; 2]; 2] {

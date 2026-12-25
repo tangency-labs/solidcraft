@@ -3,7 +3,7 @@
 
 use solidcore::geom::vector3d::Vec3;
 use solidcore::surface::cylinder_circle as cc;
-use solidcore_record::brep::{Brep, Edge};
+use solidcore_record::brep::{Brep, Surface};
 
 fn vec(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -164,24 +164,21 @@ impl Cylinder {
     }
 }
 
-/// Whether a closed loop already proved planar (unit normal `normal`) is a cylinder section
-/// closed by one straight chord on a plane. Both joins must be sharp by more than `angle_deg`.
-/// Cylinder normals are square to the axis, so the axis's angle above the loop's plane bounds
-/// the angle to *every* wall normal from below, even across a seam. Call on a validated record.
+/// Whether a closed planar loop is a sharp cylinder section with one straight chord.
+/// Check each actual trim against Patch's plane and its own built support. A cylinder
+/// label whose form failed the kernel's proof cannot establish a wall normal.
 #[must_use]
 pub fn sharp_segment(
     record: &Brep,
     edges: &[u32],
+    origin: [f64; 3],
     normal: [f64; 3],
     tol: f64,
     angle_deg: f64,
 ) -> bool {
-    use crate::datum::{edge_line, face_analytic, Analytic};
-    use crate::measure::angle_between_deg;
+    use crate::face_surface::FaceSurface;
+    use solidcore::curve::from_parameters::from_parameters;
 
-    if !(tol.is_finite() && tol > 0.0 && (0.0..90.0).contains(&angle_deg)) {
-        return false;
-    }
     let mut chord = None;
     let mut wall = None;
     for &id in edges {
@@ -191,93 +188,44 @@ pub fn sharp_segment(
         let [side] = edge.uses.as_slice() else {
             return false;
         };
-        match face_analytic(record, side.face as usize) {
-            Ok(Analytic::Plane { point, normal: n }) => {
-                let angle = angle_between_deg(normal, n);
-                if chord.is_some()
-                    || !(angle > angle_deg && angle < 180.0 - angle_deg)
-                    || edge_line(record, id as usize).is_err()
-                {
-                    return false;
-                }
-                chord = Some((edge, point, n));
-            }
-            Ok(Analytic::Cylinder {
-                origin,
-                axis,
-                radius,
-            }) => {
-                let cylinder = Cylinder {
-                    origin,
-                    axis,
-                    radius,
-                };
-                let common = wall.get_or_insert(cylinder);
-                if !(radius > tol
-                    && (angle_between_deg(normal, axis) - 90.0).abs() > angle_deg
-                    && common.same_cylinder(&cylinder, tol)
-                    && common.holds_section(edge, tol))
-                {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    let (Some((edge, point, n)), Some(wall)) = (chord, wall) else {
-        return false;
-    };
-    let Ok(line) = crate::eval_curve::ExactCurve::read(edge.parameters()) else {
-        return false;
-    };
-    let [Some(a), Some(b)] = edge.interval.map(|t| line.point(t)) else {
-        return false;
-    };
-    wall.on_wall(a.into(), tol)
-        && wall.on_wall(b.into(), tol)
-        && !wall.runs_along_axis(a.into(), b.into(), tol)
-        && cad_geom::plane_geom::farthest_from_plane(point.into(), n.into(), [a, b])
-            .is_some_and(|(d, _, _)| d <= tol)
-}
-
-impl Cylinder {
-    /// The whole curved edge must lie on the cylinder. Its ends alone also fit a chord.
-    fn holds_section(&self, edge: &Edge, tol: f64) -> bool {
-        use solidcore::curve::from_parameters::from_parameters;
-        use solidcore::surface::implicit::{curve_off_bound, Implicit};
-        use solidcore_record::brep::Curve;
-
-        let parameters = edge.parameters();
+        let face = side.face as usize;
         if !matches!(
-            parameters,
-            Curve::Circle { .. }
-                | Curve::Ellipse { .. }
-                | Curve::Spline { .. }
-                | Curve::RationalSpline { .. }
+            record.faces.get(face).map(|f| &f.surface),
+            Some(Surface::Plane { .. } | Surface::PlaneThrough { .. } | Surface::Cylinder { .. })
         ) {
             return false;
         }
-        let Ok(curve) = solidcore_convert::curve(parameters) else {
+        let Some(support) = FaceSurface::of(record, face)
+            .ok()
+            .and_then(|f| f.analytic_support())
+        else {
             return false;
         };
-        let support = Implicit::Cone {
-            origin: vec(self.origin),
-            axis: vec(self.axis),
-            radius: self.radius,
-            tan_angle: 0.0,
+        let Ok(curve) = solidcore_convert::curve(edge.parameters()) else {
+            return false;
         };
-        crate::session::run("cylinder_circle::holds_section", |k| {
-            let made = from_parameters(k, &curve, edge.interval)?;
-            let Some(form) = made.curve.b_spline_base() else {
-                return Ok(None);
-            };
-            if form.degree()? < 2 {
-                return Ok(None);
-            }
-            curve_off_bound(form, &support)
-        })
-        .is_ok_and(|bound| bound.is_some_and(|d| d <= tol))
+        let proved = crate::session::run("cylinder_circle::sharp_segment", |k| {
+            let trim = from_parameters(k, &curve, edge.interval)?;
+            cc::sharp_section_side(
+                &trim,
+                &support,
+                vec(origin),
+                vec(normal),
+                tol,
+                angle_deg,
+                wall,
+            )
+        });
+        match proved {
+            Ok(Some(cc::SectionSide::Chord(ends))) if chord.is_none() => chord = Some(ends),
+            Ok(Some(cc::SectionSide::Arc(cylinder))) => wall = Some(cylinder),
+            _ => return false,
+        }
     }
+    let (Some([a, b]), Some(wall)) = (chord, wall) else {
+        return false;
+    };
+    wall.on_wall(a, tol) && wall.on_wall(b, tol) && !wall.runs_along_axis(a, b, tol)
 }
 
 /// The line where planes `n1·x = d1` and `n2·x = d2` meet ([`cc::plane_pair_line`]).
