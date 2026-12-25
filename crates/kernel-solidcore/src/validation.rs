@@ -323,7 +323,7 @@ fn check_decoded_scoped(what: &str, record: &Record, stitched: bool) -> Result<D
         Err(solidcraft_smlib::Error::Record(u)) => return Ok(DecodedCheck::Refused(u.to_string())),
         Err(e) => return Err(crate::smlib_error(format!("{what}: re-import"), e)),
     };
-    let check = if stitched { brep.check_stitched(CheckLevel::All) } else { brep.check_owned(CheckLevel::All) };
+    let check = if stitched { brep.check_owned_stitched(CheckLevel::All) } else { brep.check_owned(CheckLevel::All) };
     check.map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e))
 }
 
@@ -335,7 +335,7 @@ fn check_imported_stitched(what: &str, body: &Body) -> Result<DecodedCheck> {
         return held;
     }
     match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
-        Ok(copy) => copy.check_stitched(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+        Ok(copy) => copy.check_owned_stitched(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
         Err(_) => check_decoded_scoped(what, body.record(), true),
     }
 }

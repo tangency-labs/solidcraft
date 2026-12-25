@@ -91,6 +91,12 @@ impl Brep {
     pub fn check_owned(self, level: CheckLevel) -> Result<CheckReport> {
         core::check_owned(self.body, level)
     }
+
+    /// [`Brep::check_stitched`] on a body nobody else reads, which it takes: stopped by the token
+    /// over this thread's work ([`crate::stop`]) just like [`Brep::check_owned`].
+    pub fn check_owned_stitched(self, level: CheckLevel) -> Result<CheckReport> {
+        core::check_owned_scoped(self.body, level, solidcore_ops::check::ValidityScope::Stitched)
+    }
 }
 
 #[cfg(test)]
@@ -103,11 +109,14 @@ mod tests {
     fn a_stopped_token_stops_an_owned_check_and_never_a_shared_one() {
         let b = Brep::make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
         let mine = b.try_clone().unwrap();
+        let mine_stitched = b.try_clone().unwrap();
         let stop = crate::stop::Stop::new();
         stop.stop();
         let shared = stop.within(|| b.check(CheckLevel::All));
         assert!(shared.is_ok_and(|r| r.is_valid()));
         let owned = stop.within(|| mine.check_owned(CheckLevel::All));
+        let owned_stitched = stop.within(|| mine_stitched.check_owned_stitched(CheckLevel::All));
+        assert!(matches!(owned_stitched, Err(crate::Error::Cancelled(_))));
         assert!(matches!(owned, Err(crate::Error::Cancelled("check"))), "{owned:?}");
         let mine = b.try_clone().unwrap();
         assert!(mine.check_owned(CheckLevel::All).is_ok_and(|r| r.is_valid()), "no token, no stop");
