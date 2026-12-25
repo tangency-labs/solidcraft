@@ -10,7 +10,7 @@ use solidcraft_doc::ids::ObjectId;
 
 use super::tolerance_study::{
     StudyDefinition, StudyEquationInput, StudyLimitsInput, StudyMeasureInput, StudyNominalInput, StudyReading, StudyRequirementInput,
-    StudyVariableInput, study_schema,
+    StudyVariableInput, optional_study_schema, study_schema,
 };
 use super::types::present;
 
@@ -24,7 +24,7 @@ pub struct ToleranceStudyCreateParams {
     pub definition: Option<StudyDefinition>,
     /// A saved study to copy. The copy has an id of its own; its rows keep theirs.
     #[serde(default)]
-    #[schemars(schema_with = "study_schema")]
+    #[schemars(schema_with = "optional_study_schema")]
     pub copy_of: Option<Value>,
     /// The copy's name. Default: the copied study's with a number.
     #[serde(default)]

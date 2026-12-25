@@ -112,15 +112,16 @@ value. `inspect` gives each row a state:
 | `unreadable` | the source gives no length, such as a parameter with an error |
 
 Only `fixed` and `linked` rows can be evaluated. Otherwise the refusal names the study, the row and what
-to do. The study can still be edited, and choosing another source repairs the row.
+to do. The study can still be edited, and choosing another source repairs the row. An edit is refused only
+for what it makes wrong itself.
 
 All rows are read in one state of the design. A view fixed to another state would mix two assemblies in
 one sum, so its dimensions are refused.
 
 Renaming a parameter renames it in the studies that read it. A parameter a study reads is not deleted:
 the refusal names the study and the row. When a feature is deleted, its own parameters (`d5`) go with it
-and the row is lost. The name stays reserved while a study reads it, so the row never follows another
-dimension by accident.
+and the row is lost. SolidCraft gives the name to no other dimension while a study reads it. A parameter
+you name so yourself is read by the row again.
 
 A design holds at most 200 studies.
 

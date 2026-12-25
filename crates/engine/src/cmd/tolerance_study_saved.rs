@@ -14,7 +14,6 @@ use solidcraft_feature_tolerance::study::{MAX_CLOSING_DIMENSIONS, MAX_VARIABLES,
 
 use super::CommandSpec;
 use super::tolerance_source::{SourceError, Sources};
-use super::tolerance_study::evaluated;
 use crate::params::{bad, unique_reference};
 use crate::schema::tolerance_study::{
     StudyDefinition, StudyEquationInput, StudyLimitPair, StudyLimitsInput, StudyMeasureInput, StudyNominalInput, StudyReading, StudyRequirementInput,
@@ -333,23 +332,6 @@ fn change(s: &Session, own: usize, t: &mut ToleranceStudy, change: &StudyChange,
     Ok(Some(id.clone()))
 }
 
-/// Everything of the design a study reads: its expressions and its drawing dimensions.
-fn sources(t: &ToleranceStudy) -> Vec<NominalSource> {
-    let texts = t.texts().into_iter().map(|(_, text)| NominalSource::Expression(text.to_owned()));
-    let dimensions = t.variables.iter().filter(|v| v.nominal.text().is_none()).map(|v| v.nominal.clone());
-    texts.chain(dimensions).collect()
-}
-
-/// Refuses a study that cannot be evaluated now, unless all that stops it is sources the study `before`
-/// has too: a study with a lost source can still be renamed, or repaired row by row.
-fn check_edit(s: &Session, t: &ToleranceStudy, before: &ToleranceStudy) -> Result<()> {
-    let Err(why) = evaluated(s, &definition_of(t), Pose::Designed) else { return Ok(()) };
-    let kept = sources(before);
-    let mut read = Sources::of_study(s, Pose::Designed);
-    let failing: Vec<NominalSource> = sources(t).into_iter().filter(|source| read.nominal(source).is_err()).collect();
-    if !failing.is_empty() && failing.iter().all(|source| kept.contains(source)) { Ok(()) } else { Err(at_command(why, EDIT)) }
-}
-
 /// A refusal of the evaluation as command `cmd`'s.
 fn at_command(e: EngineError, cmd: &str) -> EngineError {
     match e {
@@ -392,7 +374,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             // The record's rules first: they count the rows before one is read.
             let study = record_of(definition, name);
             study.validate().map_err(|e| invalid(CREATE, e))?;
-            evaluated(s, definition, Pose::Designed).map_err(|e| at_command(e, CREATE))?;
+            super::tolerance_study_check::check(s, &study, None, &Pose::Designed).map_err(|e| at_command(e, CREATE))?;
             study
         }
         // A copy keeps a source that is lost: it is as good as the study it is made from.
@@ -423,7 +405,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         changed.extend(id.filter(|id| !changed.contains(id)));
     }
     after.validate().map_err(|e| invalid(EDIT, e))?;
-    check_edit(s, &after, before)?;
+    super::tolerance_study_check::check(s, &after, Some(before), &Pose::Designed).map_err(|e| at_command(e, EDIT))?;
     let edited = ToleranceStudyEdited { study: after.id, name: after.name.clone(), changed };
     // An edit that changes nothing leaves the document shared, or it adds an empty undo step.
     if after != *before

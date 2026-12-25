@@ -363,9 +363,9 @@ impl Document {
         self.tolerance_studies != previous.tolerance_studies && self.same_apart_from(previous, &[crate::DesignPart::ToleranceStudies])
     }
 
-    /// The parameter names saved studies read. A name stays reserved while a study reads it, also
-    /// when its parameter is gone with its feature: a new dimension that took the name `d5` would
-    /// otherwise become the study's without anybody saying so.
+    /// The parameter names saved studies read. The names SolidCraft makes (`d5`) skip them, also when the
+    /// parameter is gone with its feature: a new dimension that took the name would otherwise become the
+    /// study's without anybody saying so. A parameter named so by hand is read by the study again.
     pub(crate) fn tolerance_study_parameters(&self) -> impl Iterator<Item = String> + '_ {
         self.tolerance_studies.iter().flat_map(ToleranceStudy::texts).flat_map(|(_, text)| expr::references(text))
     }

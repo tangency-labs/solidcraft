@@ -540,6 +540,7 @@ pub(crate) mod threads;
 mod tolerance_source;
 mod tolerance_stack;
 mod tolerance_study;
+mod tolerance_study_check;
 mod tolerance_study_inputs;
 mod tolerance_study_saved;
 mod vertex_chamfer;

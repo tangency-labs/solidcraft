@@ -183,7 +183,7 @@ fn a_saved_study_reads_a_drawing_dimension_and_names_the_row_when_it_is_lost() {
             {"op": "edit_variable", "variable": "insert", "set": {"nominal": length("gone")}}
         ]}),
     );
-    assert!(e.contains("`Housing span`") || e.contains("unknown parameter `gone`"), "{e}");
+    assert!(e.contains("row 2 `Insert`: `nominal`: unknown parameter `gone`"), "{e}");
     edit(&mut s, "Old fit", json!([{"op": "edit_variable", "variable": "housing", "set": {"nominal": length("span")}}]));
     assert_eq!(gap(&evaluate(&mut s, "Old fit")), (3.0, 2.75));
 }
@@ -214,6 +214,72 @@ fn a_source_that_cannot_be_read_as_the_design_is_says_how_it_stands() {
     exec(&mut s, "tolerance.study.create", study);
     let r = evaluate(&mut s, "Long fit");
     assert_eq!((gap(&r).0, &r["configuration"]["name"]), (10.5, &json!("Long")));
+}
+
+/// A linked parameter slides limits past each other, and nothing of the study was touched: it can still be
+/// renamed, extended and repaired. A row whose limits cross by the edit itself is refused.
+#[test]
+fn a_study_whose_limits_slid_past_each_other_can_still_be_edited() {
+    let mut s = crate::session();
+    exec(&mut s, "parameters.add", json!({"name": "play", "expression": "0.2 mm"}));
+    let mut study = fit(length("30 mm"));
+    study["definition"]["variables"][1]["limits"] = json!({"deviations": {"lower": "0.1 mm", "upper": "play"}});
+    study["definition"]["measures"][0]["requirement"] = json!({"lower": "0 mm", "upper": "play"});
+    exec(&mut s, "tolerance.study.create", study);
+    exec(&mut s, "parameters.change", json!({"name": "play", "expression": "-0.2 mm"}));
+    let e = refused(&mut s, "tolerance.study.evaluate", json!({"study": "Fit"}));
+    assert!(e.contains("row 2 `Insert`: the lower limit (0.1)"), "{e}");
+
+    let shim = |limits: Value| json!([{"op": "add_variable", "variable": {"id": "shim", "nominal": length("1 mm"), "limits": limits}}]);
+    let crossed = json!({"deviations": {"lower": "1 mm", "upper": "0 mm"}});
+    let limits =
+        |lower: &str| json!([{"op": "edit_variable", "variable": "insert", "set": {"limits": {"deviations": {"lower": lower, "upper": "play"}}}}]);
+    for (changes, why) in [
+        (shim(crossed.clone()), "row 3 `shim`: the lower limit (1)"),
+        (limits("0.3 mm"), "row 2 `Insert`: the lower limit (0.3)"),
+        (
+            json!([{"op": "edit_measure", "measure": "gap", "set": {"requirement": {"lower": "1 mm", "upper": "play"}}}]),
+            "measure `Assembly gap`: `requirement`",
+        ),
+    ] {
+        let e = refused(&mut s, "tolerance.study.edit", json!({"study": "Fit", "changes": changes}));
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    edit(&mut s, "Fit", json!([{"op": "rename", "name": "Slid"}, {"op": "edit_variable", "variable": "insert", "set": {"name": "Pin"}}]));
+    edit(&mut s, "Slid", shim(json!("exact")));
+    // Row by row: the insert first, then the requirement.
+    edit(&mut s, "Slid", limits("-0.3 mm"));
+    let e = refused(&mut s, "tolerance.study.evaluate", json!({"study": "Slid"}));
+    assert!(e.contains("measure `Assembly gap`: `requirement`"), "{e}");
+    edit(&mut s, "Slid", json!([{"op": "edit_measure", "measure": "gap", "set": {"requirement": {"lower": "play"}}}]));
+    assert_eq!(evaluate(&mut s, "Slid")["satisfied"], true);
+}
+
+/// The other way round: a source that is lost already does not let a new mistake in, on its own row or
+/// another, and is not taken up by a new row.
+#[test]
+fn a_lost_source_lets_no_new_mistake_in() {
+    let (mut s, dimension) = linked_design();
+    exec(&mut s, "tolerance.study.create", fit(dimension.clone()));
+    exec(&mut s, "drawing.delete", json!({"drawing": dimension["drawing_dimension"]["drawing"]}));
+    let crossed = json!({"deviations": {"lower": "1 mm", "upper": "0 mm"}});
+    let add = |nominal: &Value, limits: &Value| json!([{"op": "add_variable", "variable": {"id": "shim", "nominal": nominal, "limits": limits}}]);
+    let set = |variable: &str, set: Value| json!([{"op": "edit_variable", "variable": variable, "set": set}]);
+    let required = json!([{"op": "edit_measure", "measure": "gap", "set": {"requirement": {"lower": "1 mm", "upper": "0 mm"}}}]);
+    for (changes, why) in [
+        (add(&length("1 mm"), &crossed), "row 3 `shim`: the lower limit (1)"),
+        (add(&dimension, &json!("exact")), "row 3 `shim`: `nominal`: drawing"),
+        (set("housing", json!({"limits": crossed})), "row 1 `Housing span`: the lower limit (1)"),
+        (set("insert", json!({"limits": {"sizes": {"lower": "2 mm", "upper": "1 mm"}}})), "row 2 `Insert`: the smallest size (2)"),
+        (set("insert", json!({"nominal": length("gone")})), "row 2 `Insert`: `nominal`: unknown parameter `gone`"),
+        (required, "measure `Assembly gap`: `requirement`"),
+    ] {
+        let e = refused(&mut s, "tolerance.study.edit", json!({"study": "Fit", "changes": changes}));
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    edit(&mut s, "Fit", add(&length("1 mm"), &json!("exact")));
+    edit(&mut s, "Fit", set("housing", json!({"limits": within("0.1 mm")})));
+    assert_eq!(inspect(&mut s, "Fit")["variables"][0]["state"], "lost");
 }
 
 /// A feature's own parameter goes with the feature. A new dimension does not take the name a study
