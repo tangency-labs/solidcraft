@@ -286,6 +286,16 @@ fn knots_inside(knots: &[f64], [lo, hi]: [f64; 2], period: Option<f64>) -> Vec<f
     inside
 }
 
+/// The knots along u and v of the surface an offset face is offset from, in the face's own (u, v):
+/// its base's parameter `i` is `a[i] + b[i] t`, `t` the face's u for `i = 0` and its v for `i = 1`,
+/// or the other way round where the map swaps them.
+fn offset_knots(d: &solidcore_record::brep::blend::OffsetDefinitionRecord) -> [Vec<f64>; 2] {
+    let ([a0, a1], [b0, b1]) = (d.map.a, d.map.b);
+    let along = |knots: &[f64], a: f64, b: f64| -> Vec<f64> { knots.iter().map(|k| (k - a) / b).filter(|t| t.is_finite()).collect() };
+    let (first, second) = (along(&d.base.u_knots, a0, b0), along(&d.base.v_knots, a1, b1));
+    if d.map.swapped { [second, first] } else { [first, second] }
+}
+
 /// `[lo, hi]` cut at `knots` (inside it, in order), and each span into `per_span` equal pieces,
 /// or more where they would be longer than a [`RADIUS_GRID`]th of the whole.
 fn look_pieces([lo, hi]: [f64; 2], knots: &[f64], per_span: usize) -> Vec<[f64; 2]> {
@@ -364,6 +374,7 @@ struct Bend {
 /// A face the body does not have, a mesh body, or a surface the kernel cannot read.
 pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> {
     use solidcore_ops::eval_surface::{Form, principal_curvatures};
+    use solidcore_record::brep as b;
     body.require_brep("a minimum radius")?;
     crate::guard("minimum radius", || {
         let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
@@ -372,12 +383,21 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
         }
         let surface = ExactSurface::new(f.parameters()).map_err(|err| KernelError::Failed(format!("minimum radius: {err}")))?;
         // A blend's net only comes within a distance of its definition, which bounds no
-        // curvature: it is read on its definition, the face's exact surface.
+        // curvature: it is read on its definition, the face's exact surface. The net's bound is
+        // taken as stated: no reading here depends on it, and a body built with "Certify
+        // geometry" off states a sampled one, which the proof can refuse (#36576).
         let definition = match f.surface {
-            solidcore_record::brep::Surface::Blend { .. } => Some(
-                solidcore_ops::face_surface::FaceSurface::of(body.record(), face)
+            b::Surface::Blend { .. } => Some(
+                crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || solidcore_ops::face_surface::FaceSurface::of(body.record(), face))
                     .map_err(|err| KernelError::Failed(format!("minimum radius: {err}")))?,
             ),
+            _ => None,
+        };
+        let offset = match &f.surface {
+            b::Surface::Blend { definition } => match definition.as_ref() {
+                b::blend::BlendDefinition::Offset(d) => Some(d),
+                _ => None,
+            },
             _ => None,
         };
         // The largest principal curvature at (u, v), as a magnitude, and the point there, from the
@@ -385,7 +405,7 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
         let sharpness = |u: f64, v: f64| -> Option<(f64, Vec3)> {
             if let Some(exact) = &definition {
                 let [k1, k2] = exact.principal_curvatures([u, v]).ok()?;
-                let [x, y, z] = exact.point([u, v]).ok()?;
+                let [x, y, z] = exact.curvature_point([u, v]).ok()?;
                 let (k, at) = (k1.abs().max(k2.abs()), Vec3::new(x, y, z));
                 return (k.is_finite() && at.is_finite()).then_some((k, at));
             }
@@ -402,15 +422,21 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
         if !(u1 > u0 && v1 > v0 && (u1 - u0).is_finite() && (v1 - v0).is_finite()) {
             return Ok(None);
         }
-        // A blend's definition has no knot spans: those of its net are the fit's.
-        let knots = match surface.form() {
-            Form::Nurbs { knots: [ku, kv], .. } if definition.is_none() => {
+        // A blend's definition has no knot spans: those of its net are the fit's. An offset's are
+        // those of the surface it is offset from.
+        let knots = match (offset, surface.form()) {
+            (Some(d), _) => {
+                let [pu, pv] = surface.domain().period;
+                let [ku, kv] = offset_knots(d);
+                [knots_inside(&ku, [u0, u1], pu), knots_inside(&kv, [v0, v1], pv)]
+            }
+            (None, Form::Nurbs { knots: [ku, kv], .. }) if definition.is_none() => {
                 let [pu, pv] = surface.domain().period;
                 [knots_inside(ku, [u0, u1], pu), knots_inside(kv, [v0, v1], pv)]
             }
             _ => [Vec::new(), Vec::new()],
         };
-        let at_pole = |uv: [f64; 2]| definition.is_none() && surface.pole_within(uv, POLE_REACH).is_ok_and(|[a, b]| a || b);
+        let at_pole = |uv: [f64; 2]| (definition.is_none() || offset.is_some()) && surface.pole_within(uv, POLE_REACH).is_ok_and(|[a, b]| a || b);
         let [us, vs] = look_grid([[u0, u1], [v0, v1]], &knots);
         let across = us.len();
         // The sharpest station of each cell; a cell with none inside the face does not bend.

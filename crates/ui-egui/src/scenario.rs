@@ -482,6 +482,21 @@ impl Harness {
         drawn
     }
 
+    /// Fills the undo history with small steps until it drops its oldest for each new one, and
+    /// returns its length then.
+    #[cfg(test)]
+    pub fn fill_undo_history(&mut self) -> usize {
+        for i in 0..1000 {
+            let len = self.app.session.undo.len();
+            self.app.run("parameters.add", json!({"name": format!("fill{i}"), "expression": "1 mm"})).unwrap();
+            if self.app.session.undo.len() == len {
+                self.settle();
+                return len;
+            }
+        }
+        panic!("the undo history has no limit");
+    }
+
     /// `n` frames, each drawn once the dialog's preview worker has answered: what they show does
     /// not depend on how fast the worker ran. On a loaded machine a preview's result (an error
     /// row, say) can otherwise land a frame later than on an idle one.
@@ -833,13 +848,11 @@ impl Harness {
                 self.call("ui.text", json!({ "text": t }))
             } else if let Some(at) = s.get("click") {
                 let [x, y] = self.reveal_dialog_handle(at)?;
-                // Hover first, as a hand does.
+                // Hover first, as a hand does. A line that came into a form meanwhile moved its buttons.
                 self.call("ui.move", json!({"x": x, "y": y}));
-                let [x, y] = if at.get("handle").and_then(Value::as_str).is_some_and(|name| name.starts_with("dialog:")) {
-                    self.reveal_dialog_handle(at).unwrap_or([x, y])
-                } else {
-                    [x, y]
-                };
+                let form = |name: &str| name.starts_with("dialog:") || name.starts_with("plugin_dialog:");
+                let [x, y] =
+                    if at.get("handle").and_then(Value::as_str).is_some_and(form) { self.reveal_dialog_handle(at).unwrap_or([x, y]) } else { [x, y] };
                 let mut p = json!({"x": x, "y": y, "double": flag("double"), "shift": flag("shift"), "ctrl": flag("ctrl"), "alt": flag("alt")});
                 if let Some(b) = s.get("button") {
                     p["button"] = b.clone();

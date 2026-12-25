@@ -65,6 +65,10 @@
 //! transforms attempt all surviving operands before returning their first error. A
 //! callback that fails may already have mutated its operand; this does not promise
 //! transactionality within a transform.
+//! Not upstream (#39222): `boolean_post_process` also deletes a vertex loop that an edge
+//! removal left at a vertex the same face's edges run through
+//! (`topology::brep::p4::delete_redundant_vertex_loops`); upstream keeps it, and the check
+//! refuses the face, whose two loops share the vertex.
 //! Not upstream (#3090, WR-756): [`place_vertices_on_face_corners`] (after the boolean's
 //! cleanup, a vertex more than the intersection tolerance off one of its faces moves to the
 //! corner its faces define, within half its tolerance and only when that cures the gap).
@@ -722,6 +726,34 @@ fn find_brep_region_of_other_face_inner(
         })
     };
     let mut fallback: Option<RegionId> = None;
+    // Where `other_face` is a proved shallow strip, band or skew-cylinder lens of a wall of
+    // `brep`, classify its witness point against `brep` (matching `strip_region` in
+    // `merge/p4.rs`) so kept strips/lenses copied into `brep` find their region even when
+    // every mated edge is near-tangent and within tolerance.
+    if let Some(other_face) = eu::faceuse_face(other, other_faceuse)? {
+        if let Some(witness) =
+            crate::boolean::wall_strips::strip_witness(k, other, other_face, brep)?
+        {
+            let query = BrepQuery::of_brep(brep);
+            if let Some(pc) = ignore_failure(classify_point_editing_disabled(
+                k,
+                &query,
+                brep,
+                witness,
+                crate::math::EFF_ZERO,
+                true,
+            ))? {
+                if pc.point_class() == PointClassType::Region {
+                    if let Some(EntityRef::Region(r)) = pc.object() {
+                        if is_eligible(brep, r)? {
+                            return Ok(Some(r));
+                        }
+                        fallback.get_or_insert(r);
+                    }
+                }
+            }
+        }
+    }
     // On the constrained path, check every mated edge whose faces leave the edge at a clear
     // angle (>= 10 deg, read at the edge alone) before stepping off any near-tangent edge. A
     // short edge in a grazing tangency neck narrower than the edge tolerance can otherwise
@@ -1367,6 +1399,23 @@ pub fn boolean_post_process_with_notifications(
                 None => p4::with_local_env(|env| p4::delete_vertex(k, brep, env, v))?,
             }
             continue;
+        }
+        // Not upstream (#39222): the last of a chain of removed edges leaves its end behind as
+        // a vertex loop, also where the merged face's own boundary runs through that vertex (a
+        // notch whose tip ends on the block's bottom edge, in the plane of the cut's wall). The
+        // face would have two loops sharing the vertex, which no valid face has.
+        match notifications.as_deref_mut() {
+            Some(env) => {
+                p4::delete_redundant_vertex_loops(
+                    k,
+                    brep,
+                    &mut p4::DeleteEnv::from_notify(env),
+                    v,
+                )?;
+            }
+            None => {
+                p4::with_local_env(|env| p4::delete_redundant_vertex_loops(k, brep, env, v))?;
+            }
         }
         if vertex::is_topological_vertex(k, brep, v)? {
             let editing = brep.editing_enabled();

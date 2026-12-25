@@ -180,3 +180,47 @@ fn acute_corner_over_hole_picked_with_another_corner_builds_as_each_alone() {
     let expected = hole_delta + other_delta;
     assert!(m.shells == 1 && (expected - added).abs() < 1e-6 * m.volume, "acute: added {added}, expected {expected}");
 }
+
+/// #32351: a cone boss is bored first, with the bore's rim 0.000001 to 0.0001 mm inside the circle where the round of the
+/// boss's top edge ends. The round is refused at no gap, and it takes off what it takes off the boss without the bore: it
+/// ends outside the bore, so the bore removes its own cylinder, 32 mm long, from both.
+#[test]
+fn a_top_round_ending_just_outside_a_bore_builds_at_every_gap() {
+    let top = [Vec3::new(8.76, 11.68, 32.0)];
+    let plate = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 8.0).unwrap();
+    let section = [[0.0, 0.0], [20.0, 0.0], [14.6, 24.0], [0.0, 24.0]];
+    let boss = crate::build::revolve_about_axis(Vec3::new(0.0, 0.0, 8.0), -Vec3::Z, &section).pop().unwrap();
+    let whole = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+    let rounded = measure(&fillet(&whole, &top, 3.0).unwrap()).unwrap().volume;
+    for gap in [1e-6, 5e-6, 1e-5, 2e-5, 3e-5, 4e-5, 5e-5, 1e-4] {
+        let radius = 12.2 - gap;
+        let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, radius, 34.0).unwrap();
+        let bored = boolean(&whole, &bore, BoolOp::Cut).unwrap().unwrap();
+        let out = fillet(&bored, &top, 3.0).unwrap_or_else(|e| panic!("gap {gap}: {e}"));
+        assert!(out.validity().is_empty(), "gap {gap}: {:?}", out.validity());
+        let m = measure(&out).unwrap();
+        let expected = rounded - std::f64::consts::PI * radius * radius * 32.0;
+        assert!(m.shells == 1 && (m.volume - expected).abs() < 1e-6 * expected, "gap {gap}: {} is not {expected}", m.volume);
+    }
+}
+
+/// A post with a boss out of its side: the boss's foot is rounded high enough to reach the bands
+/// of the rounds on the post's two rims. Each rim's round leaves the post's wall beside the
+/// foot's round, where the two surfaces cross at less than a thousandth of a radian. The part is
+/// its own mirror image top to bottom, so one rim's round takes away what the other's does, and
+/// the two together twice that.
+#[test]
+fn a_posts_rims_round_beside_the_round_of_a_boss_foot() {
+    let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    for (boss, foot, rim) in [(5.0, 4.0, 1.5), (5.0, 4.0, 2.3), (4.0, 4.0, 2.8)] {
+        let side = cylinder(Vec3::Z * 10.0, -Vec3::Y, boss, 20.0).unwrap();
+        let joined = boolean(&post, &side, BoolOp::Union).unwrap().unwrap();
+        let footed = fillet(&joined, &[Vec3::new(0.0, -10.0, 10.0 + boss)], foot).unwrap();
+        let (top, bottom) = (Vec3::new(-8.0, 6.0, 20.0), Vec3::new(-8.0, 6.0, 0.0));
+        let taken = |rims: &[Vec3]| volume(&footed) - volume(&fillet(&footed, rims, rim).unwrap());
+        let (one, other, both) = (taken(&[top]), taken(&[bottom]), taken(&[top, bottom]));
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+        assert!(one > 0.0 && near(one, other) && near(both, 2.0 * one), "boss {boss}, foot {foot}, rim {rim}: {one}, {other}, {both}");
+    }
+}

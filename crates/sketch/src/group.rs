@@ -13,10 +13,12 @@
 //! captures the new shape into the same group, with the curves drawn while it was open as members.
 
 use cad_geom::det::DetMath;
+use cad_geom::rigid::Rigid2;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+use crate::link::{LinkKind, LinkSource};
 use crate::model::{Constraint, ConstraintKind, CurveKind, Result, Sketch, SketchError, Vec2, in_range};
 
 /// Whether a group keeps its size.
@@ -46,6 +48,27 @@ impl<'de> Deserialize<'de> for GroupScale {
     }
 }
 
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// A text link carried by a sketch group: its pose captured in the group's frame so the text's
+/// source stays in step with where the group moves, turns and, in free scale, scales.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GroupText {
+    /// The text link's id.
+    pub link: String,
+    /// The text's baseline start `at` in the group's frame, (u, v) in units of L0.
+    pub at: [f64; 2],
+    /// The text's angle relative to the group's axis (radians).
+    pub angle: f64,
+    /// The text's capital height at capture, in units of L0.
+    pub height: f64,
+    /// The text's letter spacing at capture, in units of L0 (when nonzero).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub letter_spacing: f64,
+}
+
 /// A set of sketch curves that keeps its shape (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SketchGroup {
@@ -65,6 +88,9 @@ pub struct SketchGroup {
     /// Each member circle or ellipse: its id and its radius at capture, in units of L0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub radii: Vec<(String, f64)>,
+    /// Each member text link and its pose in the group's frame.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<GroupText>,
     /// The constraints wholly inside the group, kept but not solved while it exists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<String>,
@@ -123,8 +149,9 @@ pub struct GroupClosed {
     pub made: Option<GroupMade>,
     /// The curves drawn while it was open that became members.
     pub added: Vec<String>,
-    /// The curves that could not be members (text, projected curves, offset outputs, pattern
-    /// geometry, curves of another group): they stay in the sketch, outside the group.
+    /// The curves that could not be members (projected curves, offset outputs, pattern geometry,
+    /// text on a path outside the group, curves of another group): they stay in the sketch,
+    /// outside the group.
     pub left_out: Vec<String>,
 }
 
@@ -194,7 +221,11 @@ fn group_name(name: Option<String>) -> Result<Option<String>> {
 
 /// The checks [`Sketch::validate_groups`] makes of one group, apart from its id.
 fn check_group(b: &SketchGroup) -> Result<()> {
-    if b.curves.len() > crate::CEILING_CURVES || b.points.len() > crate::CEILING_POINTS || b.radii.len() > crate::CEILING_CURVES {
+    if b.curves.len() > crate::CEILING_CURVES
+        || b.points.len() > crate::CEILING_POINTS
+        || b.radii.len() > crate::CEILING_CURVES
+        || b.texts.len() > crate::CEILING_CURVES
+    {
         return Err(SketchError::TooLarge);
     }
     if b.held.len() > crate::CEILING_CONSTRAINTS {
@@ -215,10 +246,23 @@ fn check_group(b: &SketchGroup) -> Result<()> {
     }
     let bounded = |v: f64| v.is_finite() && v.abs() < crate::MAX_COORD;
     check_length(&b.id, b.length)?;
-    if b.points.iter().any(|(_, uv)| !uv.iter().all(|v| bounded(*v))) || b.radii.iter().any(|(_, k)| !bounded(*k)) {
+    if b.points.iter().any(|(_, uv)| !uv.iter().all(|v| bounded(*v)))
+        || b.radii.iter().any(|(_, k)| !bounded(*k))
+        || b.texts.iter().any(|t| {
+            !t.at.iter().all(|v| bounded(*v))
+                || !t.angle.is_finite()
+                || !(t.height.is_finite() && t.height > 0.0 && t.height < crate::MAX_COORD)
+                || !bounded(t.letter_spacing)
+        })
+    {
         return Err(SketchError::Invalid(format!("group `{}` lies too far from its axis for its size", b.id)));
     }
     Ok(())
+}
+
+/// A grouped text must also fit when its source is synchronized or edited.
+fn valid_text_height(height: f64) -> bool {
+    height > 1e-6 && height < 1e5
 }
 
 /// Group `id`'s captured axis length `l` is finite, positive and in range.
@@ -323,10 +367,7 @@ impl<'a> MemberCheck<'a> {
         if self.owner.get(id).is_some_and(|b| b.axis == id) {
             return Err(SketchError::Invalid(format!("`{id}` is the group's own axis")));
         }
-        if sk.is_text_curve(c) {
-            return Err(SketchError::Invalid(format!("not supported yet: groups of text (`{id}` is text)")));
-        }
-        if sk.is_linked_curve(c) {
+        if sk.is_linked_curve(c) && !sk.is_text_curve(c) {
             return Err(SketchError::Invalid(format!("`{id}` is projected from the model: break the link before making a group of it")));
         }
         if sk.offset_distance(id).is_some() {
@@ -340,6 +381,170 @@ impl<'a> MemberCheck<'a> {
 }
 
 impl Sketch {
+    /// Is the text link `link` carried by a closed sketch group?
+    pub fn is_closed_group_text_link(&self, link: &str) -> bool {
+        self.groups.iter().any(|b| !b.is_open() && b.texts.iter().any(|t| t.link == link))
+    }
+
+    /// The ids of all text links carried by closed sketch groups.
+    pub(crate) fn closed_group_text_links(&self) -> HashSet<&str> {
+        self.groups.iter().filter(|b| !b.is_open()).flat_map(|b| b.texts.iter().map(|t| t.link.as_str())).collect()
+    }
+
+    /// Is point `pi` owned by a text link carried by a closed sketch group?
+    pub fn is_closed_group_text_point(&self, pi: usize) -> bool {
+        !self.groups.is_empty() && self.points.get(pi).and_then(|p| p.link.as_deref()).is_some_and(|l| self.is_closed_group_text_link(l))
+    }
+
+    /// Is curve `ci` owned by a text link carried by a closed sketch group?
+    pub fn is_closed_group_text_curve(&self, ci: usize) -> bool {
+        !self.groups.is_empty() && self.curves.get(ci).and_then(|c| c.link.as_deref()).is_some_and(|l| self.is_closed_group_text_link(l))
+    }
+
+    /// The rigid frame and current length of group axis `axis`.
+    pub(crate) fn axis_frame(&self, axis: &str) -> Option<(Rigid2, f64)> {
+        let (o, x) = self.curve_index(axis).and_then(|a| self.curves.get(a)).and_then(|c| c.kind.ends())?;
+        let (o, x) = (self.point(o)?, self.point(x)?);
+        let len = o.dist(x);
+        if !(len.is_finite() && len > 1e-12) {
+            return None;
+        }
+        Some((Rigid2::onto(Vec2::ZERO, Vec2::X, o, x - o)?, len))
+    }
+
+    /// The origin and angle (radians) of group axis `axis`, if it resolves to a non-degenerate
+    /// line.
+    pub fn group_axis_pose(&self, axis: &str) -> Option<(Vec2, f64)> {
+        let (frame, _) = self.axis_frame(axis)?;
+        Some((frame.point(Vec2::ZERO), frame.angle()))
+    }
+
+    /// The rigid frame of the group carrying text link `link_id`, if any. Closed-path text in a
+    /// group anchors to the highest point in this frame so turning the group turns the text with
+    /// it; Ungroup removes the group so the text returns to the top of the sketch.
+    pub(crate) fn text_group_frame(&self, link_id: &str) -> Option<Rigid2> {
+        let group = self.groups.iter().find(|b| b.texts.iter().any(|t| t.link == link_id))?;
+        self.axis_frame(&group.axis).map(|(frame, _)| frame)
+    }
+
+    /// Update each closed group's member text sources from its current axis pose so `LinkSource::Text`
+    /// stays in step with where the group moved, turned and, in free scale, scaled. Pose expressions
+    /// (`x`, `y`, `angle`, `height`, `letter_spacing`) are cleared only when the group actually
+    /// changed that value. Returns `false` (leaving text sources untouched) if any closed group's
+    /// resulting text pose or size would be out of range.
+    pub fn sync_group_texts(&mut self) -> bool {
+        if self.groups.is_empty() || self.links.is_empty() {
+            return true;
+        }
+        let mut updates = Vec::new();
+        for b in self.groups.iter().filter(|b| !b.is_open() && !b.texts.is_empty()) {
+            let Some((frame, len)) = self.axis_frame(&b.axis) else {
+                return false;
+            };
+            let scale_len = if b.scale == GroupScale::Free { len } else { b.length };
+            if !(scale_len.is_finite() && scale_len > 1e-12) {
+                return false;
+            }
+            let axis_angle = frame.angle();
+            for gt in &b.texts {
+                let new_at = frame.point(Vec2::new(gt.at[0], gt.at[1]) * len);
+                let new_angle = axis_angle + gt.angle;
+                let new_height = gt.height * scale_len;
+                if !in_range(new_at) || !new_angle.is_finite() || !valid_text_height(new_height) {
+                    return false;
+                }
+                let new_ls = if gt.letter_spacing != 0.0 {
+                    let v = gt.letter_spacing * scale_len;
+                    if !(v.is_finite() && v.abs() <= 1e5) {
+                        return false;
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                let Some((index, link)) = self.links.iter().enumerate().find(|(_, link)| link.id == gt.link) else { continue };
+                let LinkSource::Text { style, angle, .. } = &link.source else { continue };
+                let flip = style.path.as_deref().is_some_and(|path| self.text_path_swaps_ends(path, new_angle - angle));
+                updates.push((index, new_at, new_angle, new_height, new_ls, flip));
+            }
+        }
+        for (index, new_at, new_angle, new_height, new_ls, flip) in updates {
+            if let Some(LinkSource::Text { at, height, angle, style, exprs, .. }) = self.links.get_mut(index).map(|l| &mut l.source) {
+                let delta = new_at - *at;
+                if delta.x.abs() > 1e-9 {
+                    exprs.x = None;
+                }
+                if delta.y.abs() > 1e-9 {
+                    exprs.y = None;
+                }
+                if (new_angle - *angle).abs() > 1e-9 {
+                    exprs.angle = None;
+                }
+                if (new_height - *height).abs() > 1e-9 {
+                    exprs.height = None;
+                }
+                style.reverse ^= flip;
+                *at = new_at;
+                *angle = new_angle;
+                *height = new_height;
+                if let Some(ls) = new_ls {
+                    if (ls - style.letter_spacing).abs() > 1e-9 {
+                        exprs.letter_spacing = None;
+                    }
+                    style.letter_spacing = ls;
+                }
+            }
+        }
+        true
+    }
+
+    /// Update the closed group carrying text `link_id` after that text's outlines were rebuilt
+    /// (for example when a text parameter changed its words or a path text was relayed): the group
+    /// takes the link's current curves, points and radii while keeping its frame and held constraints.
+    pub fn recapture_group_text(&mut self, link_id: &str) {
+        self.try_recapture_group_text(link_id);
+    }
+
+    /// Refuse an outline that cannot be captured, leaving the group and held dimensions unchanged.
+    pub(crate) fn try_recapture_group_text(&mut self, link_id: &str) -> bool {
+        let Some(index) = self.groups.iter().position(|b| !b.is_open() && b.texts.iter().any(|t| t.link == link_id)) else {
+            return true;
+        };
+        let Some(b) = self.groups.get(index).cloned() else { return false };
+        let mut members: Vec<usize> = b
+            .curves
+            .iter()
+            .filter_map(|id| self.curve_index(id))
+            .filter(|ci| self.curves.get(*ci).is_some_and(|c| c.link.as_deref() != Some(link_id)))
+            .collect();
+        for ci in self.link_curves(link_id) {
+            if !members.contains(&ci) {
+                members.push(ci);
+            }
+        }
+        if members.is_empty() || members.len() > MAX_GROUP_CURVES {
+            return false;
+        }
+        let loose = self.loose_points(&b);
+        let saved_length = self.axis_length(&b).filter(|l| l.is_finite() && *l > 0.0).unwrap_or(b.length);
+        let saved_held = b.held.clone();
+        let mut next = b.clone();
+        if self.capture(&mut next, &members, &loose).is_ok() {
+            next.held = saved_held.into_iter().filter(|h| self.constraints.iter().any(|c| c.id == *h)).collect();
+            if b.scale == GroupScale::Fixed && (next.length - saved_length).abs() <= 1e-6 * saved_length.max(1.0) {
+                next.length = saved_length;
+            }
+            if check_group(&next).is_ok() {
+                self.rescale_held(index);
+                if let Some(slot) = self.groups.get_mut(index) {
+                    *slot = next;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The group that has curve `id` as a member, or as its axis.
     pub fn group_of(&self, id: &str) -> Option<&SketchGroup> {
         self.groups.iter().find(|b| b.axis == id || b.curves.iter().any(|c| c == id))
@@ -464,9 +669,10 @@ impl Sketch {
     /// Make a group of the curves `ids` where they are now (nothing moves): a new construction
     /// line, the axis, starts at `origin` (a point index; default the centre of the curves'
     /// bounding box) and runs along sketch +X for half the box diagonal, rounded to a tidy length.
-    /// The constraints wholly inside the curves are held. Refuses an empty or degenerate set, an
-    /// unknown curve, and curves that cannot be members: in another group, projected, text,
-    /// offset outputs and pattern geometry.
+    /// The constraints wholly inside the curves are held. Naming any curve of a text includes the
+    /// whole text. Refuses an empty or degenerate set, an unknown curve, a text on a path without
+    /// its path, and curves that cannot be members: in another group, projected, offset outputs
+    /// and pattern geometry.
     pub fn make_group(&mut self, ids: &[String], scale: GroupScale, origin: Option<usize>, name: Option<String>) -> Result<GroupMade> {
         self.make_posed_group(ids, scale, origin.map_or(Anchor::Middle, Anchor::Point), 0.0, name)
     }
@@ -546,6 +752,7 @@ impl Sketch {
             length,
             points: Vec::new(),
             radii: Vec::new(),
+            texts: Vec::new(),
             held: Vec::new(),
             loose: Vec::new(),
             show_held: false,
@@ -585,6 +792,7 @@ impl Sketch {
             length: 0.0,
             points: Vec::new(),
             radii: Vec::new(),
+            texts: Vec::new(),
             held: Vec::new(),
             loose: Vec::new(),
             show_held: false,
@@ -709,9 +917,25 @@ impl Sketch {
         if factor == 1.0 {
             return Ok(());
         }
-        // Every new length is checked before any group changes.
+        // Every new length and carried text size is checked before any group changes.
         for b in self.groups.iter().filter(|b| ids.contains(&b.id)) {
-            check_length(&b.id, b.length * factor)?;
+            let new_len = b.length * factor;
+            check_length(&b.id, new_len)?;
+            if b.texts.is_empty() {
+                continue;
+            }
+            let text_len = if b.scale == GroupScale::Free {
+                self.axis_frame(&b.axis).map(|(_, len)| len).ok_or_else(|| SketchError::Invalid(format!("group `{}` has an invalid axis", b.id)))?
+            } else {
+                new_len
+            };
+            for gt in &b.texts {
+                let new_height = gt.height * text_len;
+                let new_ls = gt.letter_spacing * text_len;
+                if !(valid_text_height(new_height) && new_ls.is_finite() && new_ls.abs() <= 1e5) {
+                    return Err(SketchError::Invalid(format!("group `{}` text size would be out of range", b.id)));
+                }
+            }
         }
         for b in self.groups.iter_mut().filter(|b| ids.contains(&b.id)) {
             b.length *= factor;
@@ -836,6 +1060,10 @@ impl Sketch {
                 }
             })
             .collect();
+        group.texts = self.capture_group_texts(members, o, d, l);
+        if group.texts.iter().any(|t| !valid_text_height(t.height * l)) {
+            return Err(SketchError::Invalid(format!("group `{}` text size would be out of range", group.id)));
+        }
         let inside = self.inside(&self.reach(members, &loose, Some(axis)));
         // A constraint that was inside the group and drove while it existed keeps driving.
         let driving: HashSet<&str> = match self.groups.iter().find(|b| b.id == group.id) {
@@ -851,6 +1079,36 @@ impl Sketch {
         };
         group.held = inside.into_iter().filter(|c| !driving.contains(c.as_str())).collect();
         Ok(())
+    }
+
+    /// Capture each member text link's pose in the group's frame `(o, d)` of length `l`.
+    fn capture_group_texts(&self, members: &[usize], o: Vec2, d: Vec2, l: f64) -> Vec<GroupText> {
+        let Some(frame) = Rigid2::onto(Vec2::ZERO, Vec2::X, o, d) else {
+            return Vec::new();
+        };
+        let inv = frame.inverse();
+        let axis_angle = frame.angle();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut out = Vec::new();
+        for &ci in members {
+            let Some(link_id) = self.curves.get(ci).and_then(|c| c.link.as_deref()) else { continue };
+            if !seen.insert(link_id) {
+                continue;
+            }
+            let Some(LinkSource::Text { at, height, angle, style, .. }) = self.link(link_id).filter(|l| l.kind == LinkKind::Text).map(|l| &l.source)
+            else {
+                continue;
+            };
+            let local = inv.point(*at) / l;
+            out.push(GroupText {
+                link: link_id.to_string(),
+                at: [local.x, local.y],
+                angle: *angle - axis_angle,
+                height: *height / l,
+                letter_spacing: style.letter_spacing / l,
+            });
+        }
+        out
     }
 
     /// The ids of the driving constraints wholly inside `reach`: every point and curve they name
@@ -906,12 +1164,29 @@ impl Sketch {
                 return Err(SketchError::Invalid(format!("`{r}` is not a member of group {}", group.label())));
             }
         }
-        let mut ids: Vec<String> = group.curves.iter().filter(|c| !remove.contains(c)).cloned().collect();
+        // Removing any curve of a text removes the whole text from the group.
+        let mut remove_set: HashSet<String> = remove.iter().cloned().collect();
+        for r in remove {
+            if let Some(ci) = self.curve_index(r)
+                && self.is_text_curve(ci)
+                && let Some(link) = self.curves.get(ci).and_then(|c| c.link.as_deref())
+            {
+                for sib in self.link_curves(link) {
+                    if let Some(c) = self.curves.get(sib) {
+                        remove_set.insert(c.id.clone());
+                    }
+                }
+            }
+        }
+        let mut ids: Vec<String> = group.curves.iter().filter(|c| !remove_set.contains(c.as_str())).cloned().collect();
         ids.extend(add.iter().cloned());
         // The held constraints count again while the members are worked out: they were held
         // only because the group existed.
         let members = self.group_members(&ids, Some(id))?;
         let name = name.map(group_name).transpose()?;
+        if !self.sync_group_texts() {
+            return Err(SketchError::Invalid("group text pose or size would be out of range".into()));
+        }
         self.rescale_held(index);
         let mut group = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
         let old_held = group.held.clone();
@@ -948,6 +1223,9 @@ impl Sketch {
     /// members and what became of the held constraints.
     pub fn ungroup(&mut self, id: &str) -> Result<(Vec<String>, Released)> {
         let index = self.groups.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
+        if !self.sync_group_texts() {
+            return Err(SketchError::Invalid("group text pose or size would be out of range".into()));
+        }
         self.rescale_held(index);
         let group = self.groups.remove(index);
         let released = self.release(&group.held);
@@ -974,6 +1252,9 @@ impl Sketch {
             self.close_group(other)?;
         }
         let index = self.groups.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
+        if !self.sync_group_texts() {
+            return Err(SketchError::Invalid("group text pose or size would be out of range".into()));
+        }
         self.rescale_held(index);
         let b = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
         let held: HashSet<&str> = b.held.iter().map(String::as_str).collect();
@@ -1088,9 +1369,42 @@ impl Sketch {
             self.remove_group_axes(vec![b.axis.clone()]);
             return Ok(GroupClosed { made: None, added, left_out });
         }
-        let mut members = self.with_guides(kept);
-        // Another group's guide line stays that group's.
+        let mut members = self.with_guides(self.with_text_curves(kept));
+        // Another group's guide line or text stays that group's.
         members.retain(|c| self.curves.get(*c).is_some_and(|c| !others.contains(c.id.as_str())));
+        // A text on a path joins the group only when its path is in the group too.
+        let member_set: HashSet<usize> = members.iter().copied().collect();
+        let bad_text_links: HashSet<String> = members
+            .iter()
+            .filter_map(|ci| self.curves.get(*ci).and_then(|c| c.link.as_deref()))
+            .filter(|lid| {
+                self.link(lid)
+                    .filter(|l| l.kind == LinkKind::Text)
+                    .and_then(|l| match &l.source {
+                        LinkSource::Text { style, .. } => style.path.as_deref(),
+                        _ => None,
+                    })
+                    .is_some_and(|path_id| self.curve_index(path_id).is_none_or(|pi| !member_set.contains(&pi)))
+            })
+            .map(str::to_string)
+            .collect();
+        if !bad_text_links.is_empty() {
+            let mut dropped_ids: HashSet<String> = HashSet::new();
+            members.retain(|ci| {
+                let drop = self.curves.get(*ci).and_then(|c| c.link.as_deref()).is_some_and(|lid| bad_text_links.contains(lid));
+                if drop && let Some(c) = self.curves.get(*ci) {
+                    dropped_ids.insert(c.id.clone());
+                    left_out.push(c.id.clone());
+                }
+                !drop
+            });
+            added.retain(|id| !dropped_ids.contains(id));
+        }
+        if members.is_empty() {
+            self.groups.remove(index);
+            self.remove_group_axes(vec![b.axis.clone()]);
+            return Ok(GroupClosed { made: None, added, left_out });
+        }
         if members.len() > MAX_GROUP_CURVES {
             return Err(SketchError::TooLarge);
         }
@@ -1219,12 +1533,66 @@ impl Sketch {
                 members.push(check.member(self, id)?);
             }
         }
-        let members = self.with_guides(members);
-        // A guide line comes with its spline, and only when no other group has it.
+        let members = self.with_guides(self.with_text_curves(members));
+        if members.len() > MAX_GROUP_CURVES {
+            return Err(SketchError::TooLarge);
+        }
+        // A guide line comes with its spline, and a text's outlines come together, only when no
+        // other group has them.
         for c in members.iter().filter_map(|c| self.curves.get(*c)).filter(|c| !seen.contains(c.id.as_str())) {
             check.member(self, &c.id)?;
         }
+        self.check_text_paths(&members)?;
         Ok(members)
+    }
+
+    /// `members` with every curve of every text link that any curve in `members` belongs to.
+    fn with_text_curves(&self, mut members: Vec<usize>) -> Vec<usize> {
+        let mut text_links: Vec<&str> = Vec::new();
+        for &ci in &members {
+            if self.is_text_curve(ci)
+                && let Some(link) = self.curves.get(ci).and_then(|c| c.link.as_deref())
+                && !text_links.contains(&link)
+            {
+                text_links.push(link);
+            }
+        }
+        if text_links.is_empty() {
+            return members;
+        }
+        let mut named: HashSet<usize> = members.iter().copied().collect();
+        for link in text_links {
+            for ci in self.link_curves(link) {
+                if named.insert(ci) {
+                    members.push(ci);
+                }
+            }
+        }
+        members
+    }
+
+    /// Refuse a text on a path whose path curve is not among `members`.
+    fn check_text_paths(&self, members: &[usize]) -> Result<()> {
+        let set: HashSet<usize> = members.iter().copied().collect();
+        let mut checked: HashSet<&str> = HashSet::new();
+        for &ci in members {
+            let Some(link_id) = self.curves.get(ci).and_then(|c| c.link.as_deref()) else { continue };
+            if !checked.insert(link_id) {
+                continue;
+            }
+            let Some(LinkSource::Text { style, .. }) = self.link(link_id).filter(|l| l.kind == LinkKind::Text).map(|l| &l.source) else {
+                continue;
+            };
+            if let Some(path_id) = style.path.as_deref()
+                && self.curve_index(path_id).is_none_or(|pi| !set.contains(&pi))
+            {
+                let curve_id = self.curves.get(ci).map(|c| c.id.as_str()).unwrap_or(link_id);
+                return Err(SketchError::Invalid(format!(
+                    "`{curve_id}` is text on path `{path_id}`: include `{path_id}` in the group, or take the text off it"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `members` with the guide lines of the splines among them.
@@ -1308,6 +1676,11 @@ impl Sketch {
             b.points.retain(|(p, _)| used.contains(p.as_str()) || loose_now.contains(p.as_str()));
             let members: HashSet<&str> = b.curves.iter().map(String::as_str).collect();
             b.radii.retain(|(c, _)| members.contains(c.as_str()));
+            let open_group = b.is_open();
+            b.texts.retain(|t| {
+                self.link(&t.link).is_some_and(|l| l.kind == LinkKind::Text)
+                    && (open_group || b.curves.iter().any(|cid| curves.get(cid.as_str()).and_then(|c| c.link.as_deref()) == Some(t.link.as_str())))
+            });
             b.held.retain(|h| constraints.contains(h.as_str()));
             if let Some(open) = &mut b.open {
                 open.driving.retain(|h| constraints.contains(h.as_str()));
@@ -1370,11 +1743,63 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let mut ids = HashSet::new();
+        let mut claimed_texts = HashSet::new();
         for b in &self.groups {
             if !ids.insert(b.id.as_str()) {
                 return Err(SketchError::Duplicate(b.id.clone()));
             }
             check_group(b)?;
+            for gt in &b.texts {
+                if !claimed_texts.insert(gt.link.as_str()) {
+                    return Err(SketchError::Invalid(format!("text link `{}` is claimed by more than one group entry (`{}`)", gt.link, b.id)));
+                }
+                if !self.link(&gt.link).is_some_and(|l| l.kind == LinkKind::Text) {
+                    return Err(SketchError::Invalid(format!("group `{}` names unknown text link `{}`", b.id, gt.link)));
+                }
+            }
+        }
+        // Only a complete set of member outlines can grant a closed group control of a
+        // text source and unlock its linked points. Open groups are recaptured on close.
+        if !self.groups.is_empty() {
+            let texts: HashSet<&str> = self.links.iter().filter(|l| l.kind == LinkKind::Text).map(|l| l.id.as_str()).collect();
+            let mut outlines: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut sources = HashMap::new();
+            for curve in &self.curves {
+                if let Some(link) = curve.link.as_deref().filter(|id| texts.contains(id)) {
+                    outlines.entry(link).or_default().push(&curve.id);
+                    sources.insert(curve.id.as_str(), link);
+                }
+            }
+            let mut linked_points: HashMap<&str, Vec<&str>> = HashMap::new();
+            for p in &self.points {
+                if let Some(link) = p.link.as_deref().filter(|id| texts.contains(id)) {
+                    linked_points.entry(link).or_default().push(&p.id);
+                }
+            }
+            for b in self.groups.iter().filter(|b| !b.is_open()) {
+                let links: HashSet<&str> = b.texts.iter().map(|t| t.link.as_str()).collect();
+                if b.curves.iter().filter_map(|id| sources.get(id.as_str())).any(|id| !links.contains(id)) {
+                    return Err(SketchError::Invalid(format!("group `{}` has an outline without its text", b.id)));
+                }
+                if links.is_empty() {
+                    continue;
+                }
+                let curves: HashSet<&str> = b.curves.iter().map(String::as_str).collect();
+                let points: HashSet<&str> = b.points.iter().map(|(id, _)| id.as_str()).collect();
+                for link in links {
+                    if let Some(LinkSource::Text { style, .. }) = self.link(link).map(|l| &l.source)
+                        && let Some(path) = style.path.as_deref()
+                        && (!curves.contains(path) || self.curve_index(path).is_none())
+                    {
+                        return Err(SketchError::Invalid(format!("group `{}` does not contain path `{path}` of text `{link}`", b.id)));
+                    }
+                    if !outlines.get(link).is_some_and(|ids| ids.iter().all(|id| curves.contains(id)))
+                        || !linked_points.get(link).is_some_and(|ids| ids.iter().all(|id| points.contains(id)))
+                    {
+                        return Err(SketchError::Invalid(format!("group `{}` does not contain all outlines of text `{link}`", b.id)));
+                    }
+                }
+            }
         }
         // A closed group holds only constraints wholly inside it.
         let kinds: HashMap<&str, &ConstraintKind> = self.constraints.iter().map(|c| (c.id.as_str(), &c.kind)).collect();

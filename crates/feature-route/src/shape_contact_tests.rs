@@ -8,7 +8,8 @@ fn v(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3::new(x, y, z)
 }
 
-/// The scan `closest_contact` did before pruning, with the number of segment distances it took.
+/// Unpruned reference: measure travel between the two closest points, not
+/// between the midpoints of their segments (which can be arbitrarily far apart).
 fn old_closest_contact(shape: &Shape, diameter: f64) -> (Option<Contact>, usize) {
     if !diameter.is_finite() || diameter <= 0.0 {
         return (None, 0);
@@ -16,21 +17,20 @@ fn old_closest_contact(shape: &Shape, diameter: f64) -> (Option<Contact>, usize)
     let mut segments = Vec::new();
     let mut along = 0.0;
     for (s, span) in shape.spans.iter().enumerate() {
-        let h = span.length_mm / span.tangents.len().max(1) as f64;
         for (i, pair) in span.points.windows(2).enumerate() {
-            segments.push(((s, i), pair[0], pair[1], along + 0.5 * h));
-            along += h;
+            segments.push(((s, i), pair[0], pair[1], along));
+            along += (pair[1] - pair[0]).len();
         }
     }
     let mut calls = 0;
     let mut best: Option<Contact> = None;
     for (k, &(first, a0, a1, sa)) in segments.iter().enumerate() {
         for &(second, b0, b1, sb) in segments.iter().skip(k + 1) {
-            if sb - sa <= 2.0 * diameter {
+            if sb + (b1 - b0).len() - sa <= 2.0 * diameter {
                 continue;
             }
             calls += 1;
-            let (distance, at) = segment_distance(a0, a1, b0, b1);
+            let (distance, at) = segment_distance(a0, a1, b0, b1, 2.0 * diameter - (sb - sa));
             if distance < diameter && best.as_ref().is_none_or(|c| distance < c.distance_mm) {
                 best = Some(Contact { first, second, distance_mm: distance, at });
             }
@@ -89,6 +89,16 @@ fn walk(rng: &mut Rng, n: usize, step: f64, snap: f64) -> Vec<Vec3> {
 }
 
 #[test]
+fn a_sharp_fold_can_touch_either_side_of_the_shared_vertex() {
+    // Each side is 10 mm. Backing up and going on 2.5 mm gives 5 mm of
+    // travel and a separation sqrt(0.5²+1.5²) < OD2. The unconstrained
+    // minimum at the shared vertex is *not* a contact.
+    let sh = cable(vec![v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(2.0, 6.0, 0.0)]);
+    let c = sh.closest_contact(2.0).unwrap();
+    assert!((c.distance_mm - 4.0 / 10.0_f64.sqrt()).abs() < 1e-9);
+}
+
+#[test]
 fn random_cables_give_the_scans_contact_bit_for_bit() {
     let mut rng = Rng(7);
     let mut touching = 0;
@@ -118,6 +128,14 @@ fn several_spans_duplicates_and_degenerate_segments_agree() {
         shape.spans.push(cable(walk(&mut rng, 30, 1.0, 0.5)).spans.remove(0));
         same(&shape, 0.5 + 3.0 * rng.next());
     }
+}
+
+#[test]
+fn a_long_step_meeting_its_neighbour_is_not_a_self_contact() {
+    let straight = cable((0..=160).map(|i| v(10.0 * f64::from(i), 0.0, 0.0)).collect());
+    assert!(same(&straight, 2.0).is_none());
+    let folded = cable(vec![v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0), v(100.0, 1.0, 0.0), v(1.0, 1.0, 0.0)]);
+    assert_eq!(same(&folded, 2.0).unwrap().distance_mm, 1.0);
 }
 
 #[test]
