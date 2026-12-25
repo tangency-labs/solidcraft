@@ -12999,9 +12999,13 @@ mod tests {
         run(s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
     }
 
-    /// The feature `name` as the design saves it.
+    /// The feature `name` as the design's `.sc` file has it, which is as its plain JSON has it.
     fn feature_in_file(s: &Session, name: &str) -> Value {
-        let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let saved: Value = serde_json::from_reader(archive.by_name("document.json").unwrap()).unwrap();
+        let plain: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        assert_eq!(saved["features"], plain["features"]);
         saved["features"].as_array().unwrap().iter().find(|f| f["name"] == name).cloned().unwrap()
     }
 

@@ -13,7 +13,7 @@
 //! So a design's file says what they go with, the one distance, the picks and those settings
 //! ([`SavedWith`]), and they are read only with the same. Otherwise they are dropped with a
 //! warning, and the feature builds as the build that changed it showed it. In an open design the
-//! note is never there (`None`): it is written as the design is saved ([`serialize_features`]) and
+//! note is never there (`None`): it is written as the design is saved ([`features_in_file`]) and
 //! taken out as it is read ([`settle`]), so no edit here has to keep it up.
 //!
 //! A thickness that varies is kept only where its sheets are surely the saved ones: made by the
@@ -216,18 +216,25 @@ pub(crate) fn leave_out_dropped(raw: &mut Map<String, Value>, known: &Map<String
     }
 }
 
-/// `Document::features` as a file holds them: each with distances of its picks' own says what they
-/// go with.
-pub(crate) fn serialize_features<S: Serializer>(features: &[Feature], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(features.iter().enumerate().map(|(i, feature)| Saved { feature, earlier: features.get(..i).unwrap_or_default() }))
+/// A design's features as its file holds them, each with distances of its picks' own saying what
+/// they go with. Every writer of a design's file goes through here: a feature written as it stands
+/// in an open design has no note, and a file without one is taken at its word.
+pub fn features_in_file(features: &[Feature]) -> impl Iterator<Item = FeatureInFile<'_>> {
+    features.iter().enumerate().map(|(i, feature)| FeatureInFile { feature, earlier: features.get(..i).unwrap_or_default() })
 }
 
-struct Saved<'a> {
-    feature: &'a Feature,
+/// `Document::features` as a file holds them ([`features_in_file`]).
+pub(crate) fn serialize_features<S: Serializer>(features: &[Feature], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(features_in_file(features))
+}
+
+/// A feature that serializes as a design's file holds it ([`features_in_file`]).
+pub struct FeatureInFile<'a> {
+    pub feature: &'a Feature,
     earlier: &'a [Feature],
 }
 
-impl Serialize for Saved<'_> {
+impl Serialize for FeatureInFile<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Some(note) = own(self.feature, self.earlier).map(|own| own.note()) else { return self.feature.serialize(serializer) };
         let mut noted = self.feature.clone();
