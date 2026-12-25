@@ -14703,8 +14703,17 @@ fn snap_ref(app: &SolveApp, item: &Sel, snap: &solidcraft_engine::snap::SnapPoin
     let kind = match snap.kind {
         SnapKind::Centre => "centre",
         SnapKind::Middle => "middle",
-        // No exact centre of a face's area yet: kept where it was picked.
-        SnapKind::FaceCentre => return Ok(json!({"point": pt(snap.at)})),
+        // Only a face the kernel knows as flat is found again by its centre: a mesh body's stays
+        // where it was picked.
+        SnapKind::FaceCentre => {
+            let flat = |body: &str, index: usize| {
+                crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.planar_face(index).is_some())
+            };
+            match item {
+                Sel::Face { body, index, .. } if flat(body, *index) => "face_centre",
+                _ => return Ok(json!({"point": pt(snap.at)})),
+            }
+        }
         SnapKind::End | SnapKind::Vertex => {
             return match item {
                 Sel::ExternalSketchCurve { sketch, .. } => sketch_point_at(app, *sketch, snap.at)
