@@ -2128,6 +2128,88 @@ fn meetings(body: &Body) -> Result<Vec<Meeting>> {
     Ok(found)
 }
 
+/// A face that runs on from another one past an edge that one shares with a third face.
+struct RunsOn {
+    /// The edge the other two faces share.
+    edge: usize,
+    /// The one of them the face runs on from.
+    from: usize,
+    /// The face that runs on.
+    onto: usize,
+}
+
+/// Where, at `meetings`, the sheet left unsewn runs straight on from one of the two sewn there, as
+/// the second half of a plate runs on from the first past the rib standing between them (#39196).
+/// Stitch sews two sheets of a meeting whichever way they lie, so the plate can come with its rib
+/// sewn to one half and the other half loose. A face runs on from another where its free edges
+/// cover the whole of the shared edge, it lies past that edge, and the two walls `step` thick end
+/// there in one place: their normals, `step` long, differ by no more than the tolerance.
+fn running_on(body: &Body, meetings: &[Meeting], step: f64) -> Result<Vec<RunsOn>> {
+    let r = body.record();
+    let tol = r.edges.iter().map(|e| e.tolerance).fold(r.tolerance.max(1e-6), f64::max);
+    let side = face_sides(r);
+    // Which way a face's boundary runs along an edge at `p`, seen from the side the face faces.
+    let walk = |e: usize, u: &b::EdgeUseRef, p: Vec3| -> Option<Vec3> {
+        let edge = r.edges.get(e)?;
+        let curve = ExactCurve::read(edge.parameters()).ok()?;
+        let (t, _) = nearest_parameter(&curve, edge.interval, p)?;
+        let along = v3(curve.derivative(t)?);
+        Some(if u.upper != side.get(u.face as usize).copied()? { along } else { -along })
+    };
+    let mut found = Vec::new();
+    for (e, edge) in r.edges.iter().enumerate() {
+        let [x, y] = edge.uses.as_slice() else { continue };
+        let points = crate::heal::curve_points(edge.parameters(), edge.interval);
+        let Some(&middle) = points.get(2) else { continue };
+        for m in meetings.iter().filter(|m| m.others.contains(&(x.face as usize)) && m.others.contains(&(y.face as usize))) {
+            let rim: Vec<(usize, &b::EdgeUseRef)> = r
+                .edges
+                .iter()
+                .enumerate()
+                .filter_map(|(k, free)| match free.uses.as_slice() {
+                    [u] if u.face as usize == m.face => Some((k, u)),
+                    _ => None,
+                })
+                .collect();
+            let edges: Vec<usize> = rim.iter().map(|(k, _)| *k).collect();
+            let on = |edges: &[usize], p: Vec3| -> Result<bool> {
+                Ok(!edges.is_empty() && body.closest_to_point(&[], edges, a3(p))?.is_some_and(|c| c.distance <= tol))
+            };
+            let mut covered = true;
+            for &p in &points {
+                covered = covered && on(&edges, p)?;
+            }
+            if !covered {
+                continue;
+            }
+            let mut there = None;
+            for &(k, u) in &rim {
+                if there.is_none() && on(&[k], middle)? {
+                    there = walk(k, u, middle);
+                }
+            }
+            let Some(there) = there else { continue };
+            for u in [x, y] {
+                let from = u.face as usize;
+                // Two faces that face one way lie on the two sides of a line where their
+                // boundaries run along it opposite ways.
+                let mut runs_on = walk(e, u, middle).is_some_and(|w| crate::angle_between_deg(a3(w), a3(there)) > 90.0);
+                for &p in points.iter().skip(1).take(3) {
+                    runs_on = runs_on
+                        && match (body.face_normal_at(from, p).ok().flatten(), body.face_normal_at(m.face, p).ok().flatten()) {
+                            (Some(a), Some(z)) => a.dist(z) * step <= tol,
+                            _ => false,
+                        };
+                }
+                if runs_on {
+                    found.push(RunsOn { edge: e, from, onto: m.face });
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// The refusal of [`thicken`] where more than two sheets meet, at the edge through `at`.
 fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
     let mm = crate::blend::trimmed_mm;
@@ -2141,13 +2223,19 @@ fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
 
 /// [`thicken`] of a body with [`meetings`]: SMLib's thicken of the whole body can leave a wall out
 /// there, or turn one inside out, and say nothing (#37023), so each sheet (the faces joined across
-/// edges two faces share) is thickened on its own and the walls are united. Refused, naming the
+/// edges two faces share) is thickened on its own and the walls are united. Where the sheet left
+/// unsewn runs on from one of two that are sewn ([`running_on`]), the edge those two share does not
+/// join them: the walls of a plate and of the rib on it are each whole, whichever two Stitch
+/// sewed, and no wall is mitred round a corner the plate goes past (#39196). Refused, naming the
 /// edge, where a sheet itself comes back to meet it.
 fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness: f64, symmetric: bool) -> Result<Body> {
     let r = body.record();
+    let runs_on = running_on(body, meetings, if symmetric { thickness.abs() / 2.0 } else { thickness.abs() })?;
     let mut parent: Vec<usize> = (0..r.faces.len()).collect();
-    for edge in &r.edges {
-        if let [x, y] = edge.uses.as_slice() {
+    for (e, edge) in r.edges.iter().enumerate() {
+        if let [x, y] = edge.uses.as_slice()
+            && runs_on.iter().all(|o| o.edge != e)
+        {
             let (a, z) = (root(&mut parent, x.face as usize), root(&mut parent, y.face as usize));
             if let Some(slot) = parent.get_mut(a) {
                 *slot = z;
@@ -2157,9 +2245,18 @@ fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness
     if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| root(&mut parent, o) == root(&mut parent, m.face))) {
         return Err(refused_where_sheets_meet(m.at, "a sheet that comes back to the place"));
     }
-    let mut sheets: std::collections::BTreeMap<usize, Vec<(usize, bool)>> = std::collections::BTreeMap::new();
+    // The sheets that run on from one another first, one after the other: their walls share a whole
+    // end, where a rib's wall can touch one half of its plate along a line only.
+    let mut plates = parent.clone();
+    let mut in_plate = BTreeSet::new();
+    for o in &runs_on {
+        join(&mut plates, o.from, o.onto);
+        in_plate.extend([root(&mut parent, o.from), root(&mut parent, o.onto)]);
+    }
+    let mut sheets: std::collections::BTreeMap<(bool, usize, usize), Vec<(usize, bool)>> = std::collections::BTreeMap::new();
     for f in 0..r.faces.len() {
-        sheets.entry(root(&mut parent, f)).or_default().push((f, false));
+        let sheet = root(&mut parent, f);
+        sheets.entry((!in_plate.contains(&sheet), root(&mut plates, f), sheet)).or_default().push((f, false));
     }
     let mut made: Option<Body> = None;
     for picked in sheets.values() {
@@ -7982,6 +8079,45 @@ mod tests {
             let v = measure(&t).unwrap().volume;
             assert!(!t.is_surface() && rel(v, 2500.0) < 1e-9, "{up}: {v}");
         }
+    }
+
+    /// A 100 × 60 plate cut in two along the slanted line from (60, 0) to (15, 60), 75 long (a
+    /// 3-4-5 triangle's 45 and 60), and a rib 75 × 20 standing on that line, thickened by 1
+    /// (#39196). Stitch sews two of the three, a half of the plate and the rib in some orders and
+    /// both halves in others, and the walls are the same whichever two: the plate's is 100·60 =
+    /// 6000 and the rib's 75·20 = 1500, 7500 where they lie on the two sides of the plate. On one
+    /// side the rib's foot, 75 × 1, stands in the plate's wall but for the corner past the
+    /// plate's side, a triangle of legs 1 and 45/60: 7500 − (75 − 3/8) = 7425.375. Half each way
+    /// the foot is 1 wide about the line, 1/2 deep in the wall, with a triangle of legs 1/2 and
+    /// 3/8 past the plate at each end: 7500 − (75 − 2·3/32)/2 = 7462.59375.
+    #[test]
+    fn thicken_a_plate_and_its_slanted_rib_whichever_two_are_sewn() {
+        let sheet = |plane: Plane, corners: [[f64; 2]; 4]| {
+            let r = Region2 { outer: Loop2::polygon(&corners.map(|[x, y]| Vec2::new(x, y))), holes: vec![] };
+            patch_region(&plane, &r).unwrap()
+        };
+        let a = sheet(Plane::XY, [[0.0, 0.0], [60.0, 0.0], [15.0, 60.0], [0.0, 60.0]]);
+        let d = sheet(Plane::XY, [[60.0, 0.0], [100.0, 0.0], [100.0, 60.0], [15.0, 60.0]]);
+        let along = Plane { origin: Vec3::new(60.0, 0.0, 0.0), x: Vec3::new(-0.6, 0.8, 0.0), y: Vec3::Z };
+        let rib = sheet(along, [[0.0, 0.0], [75.0, 0.0], [75.0, 20.0], [0.0, 20.0]]);
+        let mut to_the_rib = 0;
+        for order in [[&a, &d, &rib], [&a, &rib, &d], [&d, &a, &rib], [&rib, &a, &d], [&rib, &d, &a]] {
+            let s = stitch(&order, 1e-3).unwrap();
+            let r = s.record();
+            let upright = |face: u32| s.planar_face(face as usize).unwrap().normal().z.abs() < 0.5;
+            to_the_rib += r.edges.iter().filter(|e| e.uses.len() == 2 && e.uses.iter().any(|u| upright(u.face))).count();
+            let volume = |thickness: f64, symmetric: bool| {
+                let t = thicken(&s, thickness, symmetric).unwrap();
+                assert!(!t.is_surface() && t.validity().is_empty());
+                measure(&t).unwrap().volume
+            };
+            let mut sides = [volume(1.0, false), volume(-1.0, false)];
+            sides.sort_by(f64::total_cmp);
+            assert!(sides.iter().zip([7425.375, 7500.0]).all(|(&v, w)| rel(v, w) < 1e-9), "{sides:?}");
+            let both = volume(1.0, true);
+            assert!(rel(both, 7462.59375) < 1e-9, "{both}");
+        }
+        assert!(to_the_rib > 0, "no order sewed the rib to the plate");
     }
 
     /// A 100 × 80 floor and a 100 × 50 web standing on its middle, thickened by 3 half each way

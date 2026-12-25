@@ -14087,6 +14087,39 @@ mod tests {
         assert!((a - 101.6 * 101.6).abs() < 1e-3, "the mid-surface of a 4 in square plate, not {a} mm²");
     }
 
+    /// The Midsurface of a 100 × 60 × 4 plate with a 3 mm rib 20 high right across it, along the
+    /// slanted line from (60, 0) to (15, 60), thickened by 1 (#39196): a plate of 6000 mm² and a
+    /// rib 75 long that reaches from the plate's middle at z = 2 to z = 24, 1650 mm². Together
+    /// 7650 mm³ with the plate's wall on the side away from the rib. On the rib's side its foot,
+    /// 75 × 1, stands in the plate's wall but for a corner of legs 1 and 45/60 past the plate's
+    /// side: 7650 − (75 − 3/8) = 7575.375. Half each way the foot is 1/2 deep, with such a corner
+    /// of legs 1/2 and 3/8 at each end: 7650 − (75 − 2·3/32)/2 = 7612.59375.
+    #[test]
+    fn the_midsurface_of_a_plate_with_a_slanted_rib_thickens() {
+        let thickened = |thickness: f64, symmetric: bool| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "B"}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 3], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "L"}));
+            let corners = json!([[73.8, -20.9], [76.2, -19.1], [1.2, 80.9], [-1.2, 79.1], [73.8, -20.9]]);
+            run(&mut s, "sketch.line", json!({"points": corners}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "L", "distance": 21, "operation": "join", "targets": ["B"]}));
+            for y in [-60, 60] {
+                let ends = json!({"corner": [-20, y, -1], "length": 140, "width": 60, "height": 61, "operation": "cut", "targets": ["B"]});
+                run(&mut s, "solid.box", ends);
+            }
+            run(&mut s, "surface.midsurface", json!({"body": "B", "body_name": "Mid", "max_thickness": 7}));
+            run(&mut s, "surface.thicken", json!({"bodies": ["Mid"], "thickness": thickness, "symmetric": symmetric, "body_name": "T"}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+            volume(&s, "T")
+        };
+        let mut sides = [thickened(1.0, false), thickened(-1.0, false)];
+        sides.sort_by(f64::total_cmp);
+        assert!((sides[0] - 7575.375).abs() < 1e-5 && (sides[1] - 7650.0).abs() < 1e-5, "{sides:?}");
+        let both = thickened(1.0, true);
+        assert!((both - 7612.59375).abs() < 1e-5, "{both}");
+    }
+
     /// A point on no face of the body is refused, naming it: the nearest face, however far, is not
     /// unstitched or turned over in its place.
     #[test]
