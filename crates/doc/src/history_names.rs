@@ -158,25 +158,8 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
             *slot = Some(Named { name, verified: false, ..Named::default() });
         }
     }
-    let mut named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
-    // A Stitch named its faces from geometry before it kept its history (#20633), and by their
-    // place where geometry found no face of its bodies under them: a curved face whose two meshes
-    // lay too far apart, or any face of a body sewn where its component is placed. A reference
-    // saved then still finds the face. A flat face where it was on its own body kept its name.
-    if matches!(o.feature.kind, crate::FeatureKind::Stitch { form_seam: None, .. }) {
-        let stayed = |fi: usize| {
-            let [FaceOrigin::Face { operand, face }] = h.faces.get(fi)?.origins.as_slice() else { return None };
-            let before = operands.get(*operand)?.body.as_ref()?.body.planar_face(*face)?;
-            let now = b.body.planar_face(fi)?;
-            Some(now.origin == before.origin && now.x == before.x && now.y == before.y)
-        };
-        for (fi, n) in named.iter_mut().enumerate().filter(|(fi, _)| stayed(*fi) != Some(true)) {
-            let place = format!("F{fid}:face:{fi}");
-            if n.name != place && !n.synonyms.contains(&place) {
-                n.synonyms.push(place);
-            }
-        }
-    }
+    let named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
+    let named = stitched_places(named, b, o, h, &operands);
     let named = pushed_faces(named, o, h, &operands);
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
@@ -206,6 +189,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
     let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
+    let named = stitched_places(named, b, o, h, &operands);
     let named = pushed_faces(named, o, h, &operands);
     let needed_centres = std::cell::Cell::new(false);
     let centres = || {
@@ -227,6 +211,30 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         None => names,
     };
     (!needed_centres.get()).then_some(names)
+}
+
+/// `named` (the faces of the body `b` feature `o` made), those of a Stitch also answering to their
+/// place in the result. A Stitch named its faces from geometry before it kept its history (#20633),
+/// and by their place where geometry found no face of its bodies under them: a curved face whose two
+/// meshes lay too far apart, or any face of a body sewn where its component is placed. A reference
+/// saved then still finds the face. A flat face where it was on its own body kept its name.
+fn stitched_places(mut named: Vec<Named>, b: &ModelBody, o: &NamingOrigin, h: &History, operands: &[OperandNames]) -> Vec<Named> {
+    if !matches!(o.feature.kind, crate::FeatureKind::Stitch { form_seam: None, .. }) {
+        return named;
+    }
+    let stayed = |fi: usize| {
+        let [FaceOrigin::Face { operand, face }] = h.faces.get(fi)?.origins.as_slice() else { return None };
+        let before = operands.get(*operand)?.body.as_ref()?.body.planar_face(*face)?;
+        let now = b.body.planar_face(fi)?;
+        Some(now.origin == before.origin && now.x == before.x && now.y == before.y)
+    };
+    for (fi, n) in named.iter_mut().enumerate().filter(|(fi, _)| stayed(*fi) != Some(true)) {
+        let place = format!("F{}:face:{fi}", o.feature.id);
+        if n.name != place && !n.synonyms.contains(&place) {
+            n.synonyms.push(place);
+        }
+    }
+    named
 }
 
 /// Rebuild retired skin names only while upgrading a saved design.
