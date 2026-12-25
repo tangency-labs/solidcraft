@@ -6864,7 +6864,8 @@ fn an_outline_drawn_twice_a_hair_apart_is_one_area() {
 }
 
 /// Letters drawn twice a tenth of a micron apart: the `d` and the `h` have a side too short to run
-/// along anything by itself, and each is one area with no crumbs, as drawn once.
+/// along anything by itself, and each is one area with no crumbs, as drawn once. The `K` has
+/// straight sides, which are cut exactly where they cross: its two drawings keep their crumbs.
 #[test]
 fn letters_with_a_short_side_drawn_twice_are_one_area_each() {
     for (text, at) in [("Owsd", v(0.0001, -4.7152524090479035e-05)), ("KDh", v(0.0001, -9.9171266631736e-05))] {
@@ -6882,10 +6883,15 @@ fn letters_with_a_short_side_drawn_twice_are_one_area_each() {
         };
         twice.add_link(LinkKind::Text, source, &text_geometry(text, at, 20.0, 0.0).unwrap()).unwrap();
         let (once, twice) = (sorted_areas(&find_profiles(&once)), sorted_areas(&find_profiles(&twice)));
-        assert_eq!(twice.len(), once.len(), "{text}: {twice:?} for {once:?}");
-        for (a, b) in twice.iter().zip(&once) {
-            assert!((a - b).abs() < 1e-6, "{text}: {twice:?} for {once:?}");
+        let (crumbs, areas): (Vec<f64>, Vec<f64>) = twice.iter().partition(|a| **a < 0.01);
+        assert_eq!(areas.len(), once.len(), "{text}: {twice:?} for {once:?}");
+        let mut straight = 0;
+        for (a, b) in areas.iter().zip(&once) {
+            // A tenth of a micron along the K's 80 mm of outline is less than 0.01 mm².
+            straight += usize::from((a - b).abs() >= 1e-6);
+            assert!((a - b).abs() < 0.01, "{text}: {twice:?} for {once:?}");
         }
+        assert_eq!((straight, crumbs.is_empty()), if text == "KDh" { (1, false) } else { (0, true) }, "{text}: {twice:?} for {once:?}");
     }
 }
 

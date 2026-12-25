@@ -981,8 +981,8 @@ fn copies_of_a_drafted_rib_saved_by_0_70_0_open_as_saved_and_say_they_came_out_d
 }
 
 /// A text drawn twice a tenth of a micron apart is a body per letter. The `d` was left out without
-/// a word: the crumbs between its two drawings kept its outline from closing. By itself, drawn
-/// once, it takes 119.307 mm³ at 1 mm high.
+/// a word, with the crumbs between its two drawings beside it. Drawn once, it takes 119.307 mm³ at
+/// 1 mm high.
 #[test]
 fn a_text_drawn_twice_keeps_every_letter() {
     let bodies = |text: &str, places: &[[f64; 2]]| {
@@ -1002,7 +1002,8 @@ fn a_text_drawn_twice_keeps_every_letter() {
         let (once, twice) = (bodies(text, &[[0.0, 0.0]]), bodies(text, &[[0.0, 0.0], at]));
         assert_eq!((once.len(), twice.len()), (letters, letters), "{text}: {twice:?} for {once:?}");
         for (a, b) in twice.iter().zip(&once) {
-            assert!((a - b).abs() < 1e-3, "{text}: {twice:?} for {once:?}");
+            // A tenth of a micron along 80 mm of outline is less than 0.01 mm².
+            assert!((a - b).abs() < 0.01, "{text}: {twice:?} for {once:?}");
         }
         assert!(text != "Owsd" || twice.iter().any(|v| (v - 119.307).abs() < 0.01), "{twice:?}");
     }
