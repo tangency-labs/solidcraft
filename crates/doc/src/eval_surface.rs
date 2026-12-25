@@ -121,6 +121,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
+            let mut tangent_corners = 0;
             if let Some(sk) = sketch {
                 let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
                 // An empty index list means the caller asked only for 3D loops (#741).
@@ -165,7 +166,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     // sews the ones they lie on to the named body for the fill.
                     let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
-                    Ok(kernel::patch_edges_across(&bodies, &edges, &spec)?)
+                    let (patch, report) = kernel::patch_edges_across(&bodies, &edges, &spec)?;
+                    tangent_corners = report.tangent_corners;
+                    say_tangent_corners(tangent_corners, warning);
+                    Ok(patch)
                 })?);
             }
             if made.is_empty() {
@@ -173,7 +177,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             for (k, b) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody::traced_new(name, numbered(b), f.id));
+                let mut body = ModelBody::traced_new(name, numbered(b), f.id);
+                body.tangent_corners = tangent_corners;
+                st.bodies.push(body);
             }
             Ok(())
         }
@@ -2897,6 +2903,20 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
         }
     }
     Ok(reached.iter().all(|r| *r))
+}
+
+/// Adds to `warning` that a patch is only tangent near `corners` of its corners where curvature
+/// was asked ([`kernel::PatchReport::tangent_corners`]): never silent.
+fn say_tangent_corners(corners: usize, warning: &mut Option<String>) {
+    if corners > 0 {
+        let plural = if corners == 1 { "corner" } else { "corners" };
+        append_warning(
+            warning,
+            format!(
+                "Curvature (G2) can't be met at {corners} {plural} where an edge asked only for position (G0) curves differently from the face beside it; the patch is tangent (G1) there."
+            ),
+        );
+    }
 }
 
 /// Builds a new sheet from the model its picks were made in: with `shown_pick`, the bodies where

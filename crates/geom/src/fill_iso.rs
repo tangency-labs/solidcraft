@@ -91,6 +91,9 @@
 //!   - points the fill passes through, located on the last solution (nearest point of any patch)
 //!     and fitted again (Hoschek's parameter correction).
 //!
+//!   At a corner between an edge asking G2 or more and one asking only G0, the G0 edge's own
+//!   curvature must be the neighbour's along it (Meusnier), or no surface is G2 there;
+//!   [`iso_fill_at_edges`] asks no more than G1 near such a corner.
 //!   At a corner where the neighbours' tangent planes disagree no surface is G1 to both, and at
 //!   the centre the spokes' tangency conditions overdetermine the patches: the stations near
 //!   either are fitted but not held to the angle tolerance.
@@ -220,6 +223,11 @@ impl IsoEdge {
         let w = |i: usize| self.weights.as_ref().and_then(|w| w.get(i)).copied().unwrap_or(1.0);
         self.points.iter().enumerate().map(|(i, p)| HPoint::weighted(*p, w(i))).collect()
     }
+
+    /// The homogeneous control points as solidcore's [`RingEdge`] takes them.
+    fn ring_points(&self) -> Vec<[f64; 4]> {
+        self.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect()
+    }
 }
 
 /// What the fill is asked for besides its boundary.
@@ -302,6 +310,9 @@ pub struct Achieved {
     pub jumps: [f64; MAX_CONTINUITY + 1],
     /// The farthest point from the fill.
     pub point_deviation: f64,
+    /// The corners where [`iso_fill_at_edges`] asked no more than G1 of a neighbour asking G2 or
+    /// more, for what the G0 edge there allows; 0 from [`iso_fill`].
+    pub edge_corners: usize,
 }
 
 /// A curve on `[0, 1]`, on homogeneous control points.
@@ -564,7 +575,7 @@ fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool
 /// `form_fill::ring::ring_sides` on the edges' homogeneous points. `None` when the loop has no
 /// length.
 fn ring_sides(edges: &[IsoEdge], corner: &[bool]) -> Option<Vec<Vec<SidePiece>>> {
-    let homogeneous: Vec<Vec<[f64; 4]>> = edges.iter().map(|e| e.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect()).collect();
+    let homogeneous: Vec<Vec<[f64; 4]>> = edges.iter().map(IsoEdge::ring_points).collect();
     let ring: Vec<RingEdge<'_>> = edges.iter().zip(&homogeneous).map(|(e, points)| RingEdge { degree: e.degree, knots: &e.knots, points }).collect();
     let sides = solidcore_nurbs::form_fill::ring::ring_sides(&ring, corner)?;
     Some(sides.into_iter().map(|side| side.into_iter().map(|p| SidePiece { edge: p.edge, range: p.range, at: p.at }).collect()).collect())
@@ -1481,13 +1492,16 @@ fn targets(s: &Station, c: &[Vec3]) -> Vec<f64> {
 
 /// To what order the neighbours agree at each corner of the region (`[k]`: where side `k`
 /// starts), from their conditions at its two edges' ends ([`corner_agreement`]); no cap
-/// (`usize::MAX`) where either edge asks only G0.
+/// (`usize::MAX`) where either edge asks only G0, unless `at_edges`: then a corner between a G0
+/// edge and a neighbour's is capped by what the G0 edge allows there ([`edge_agreement`]), and
+/// `at_edges` counts the corners so capped.
 fn corner_orders(
     edges: &[IsoEdge],
     sides: &[Vec<SidePiece>],
     across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
     size: f64,
     angle_tol: f64,
+    mut at_edges: Option<&mut usize>,
 ) -> SplineResult<Vec<usize>> {
     let n = sides.len();
     let mut out = vec![usize::MAX; n];
@@ -1500,11 +1514,42 @@ fn corner_orders(
         let (end, start) = (last.range[1], first.range[0]);
         let before = across(prev, &[end]).map_err(SplineError::Invalid)?.into_iter().next().flatten();
         let after = across(k, &[start]).map_err(SplineError::Invalid)?.into_iter().next().flatten();
-        if let (Some(x), Some(y), Some(d0), Some(d1)) = (before, after, ea.tangent(end), eb.tangent(start)) {
-            *slot = corner_agreement(&x, &y, [d0, d1], size, angle_tol);
+        match (before, after) {
+            (Some(x), Some(y)) => {
+                if let (Some(d0), Some(d1)) = (ea.tangent(end), eb.tangent(start)) {
+                    *slot = corner_agreement(&x, &y, [d0, d1], size, angle_tol);
+                }
+            }
+            (Some(x), None) if at_edges.is_some() => *slot = edge_agreement(&x, eb, start, size, angle_tol),
+            (None, Some(y)) if at_edges.is_some() => *slot = edge_agreement(&y, ea, end, size, angle_tol),
+            (Some(_) | None, None) | (None, Some(_)) => {}
+        }
+        // Only a G0 edge's cap is counted: two neighbours that disagree are the plain fill's too.
+        if *slot != usize::MAX
+            && (before.is_none() || after.is_none())
+            && let Some(capped) = at_edges.as_deref_mut()
+        {
+            *capped += 1;
         }
     }
     Ok(out)
+}
+
+/// To what order the neighbour `beside` one edge of a corner agrees with the other edge, asked
+/// only G0, at its parameter `t` there. A surface G2 to the neighbour has the neighbour's second
+/// form at the corner, so a curve on it leaving along the unit tangent `d` has the normal
+/// curvature `n·κ = H₂(d, d)` (Meusnier): where the G0 edge's own curvature `κ` differs, once
+/// carried over half the loop's `size` ([`turn`]), no surface holding that edge is G2 there, and
+/// the answer is 1 (solidcore's [`RingEdge::curvature_beside`] measures both). No cap (`usize::MAX`) where they agree, the neighbour asks G1 only, or the
+/// edge leaves the neighbour's tangent plane.
+fn edge_agreement(beside: &Across, edge: &IsoEdge, t: f64, size: f64, angle_tol: f64) -> usize {
+    let Some(jet) = beside.jet else { return usize::MAX };
+    let points = edge.ring_points();
+    let ring = RingEdge { degree: edge.degree, knots: &edge.knots, points: &points };
+    match ring.curvature_beside(t, &jet, beside.normal, beside.leave) {
+        Some(at) if at.out_of_plane <= angle_tol.det_sin() && turn(at.excess, 2, size) > angle_tol => 1,
+        Some(_) | None => usize::MAX,
+    }
 }
 
 /// To what order the neighbours `before` and `after` the loop's corner agree there (where no
@@ -1567,6 +1612,32 @@ pub fn iso_fill(
     edges: &[IsoEdge],
     across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
     spec: &IsoSpec,
+) -> SplineResult<IsoFill> {
+    filled(edges, across, spec, None)
+}
+
+/// [`iso_fill`], also asking no more than G1 near a corner where an edge asked only G0 curves
+/// otherwise than the neighbour beside the other edge does: no surface is G2
+/// there, and asked to be, the fit folds its control net along the G0 edge (#38006). Changes the
+/// fill of a loop with such a corner, so it is the second try where [`iso_fill`]'s is refused.
+pub fn iso_fill_at_edges(
+    edges: &[IsoEdge],
+    across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
+    spec: &IsoSpec,
+) -> SplineResult<IsoFill> {
+    let mut corners = 0;
+    let mut fill = filled(edges, across, spec, Some(&mut corners))?;
+    fill.achieved.edge_corners = corners;
+    Ok(fill)
+}
+
+/// [`iso_fill`], or with `at_edges` [`iso_fill_at_edges`], which counts there the corners it
+/// capped.
+fn filled(
+    edges: &[IsoEdge],
+    across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
+    spec: &IsoSpec,
+    at_edges: Option<&mut usize>,
 ) -> SplineResult<IsoFill> {
     let n = edges.len();
     if !(1..=MAX_ISO_EDGES).contains(&n) {
@@ -1636,7 +1707,7 @@ pub fn iso_fill(
             sides.len()
         )));
     }
-    let corners = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol)?;
+    let corners = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol, at_edges)?;
     // The fill, its spaces refined until it holds what it must; `align` as in [`Quilt::laid`],
     // `heavier` as in [`solve`]: above one, the spaces are not refined.
     // A crown climbs along the spokes, and the join it must keep there ([`joined`]) takes a
