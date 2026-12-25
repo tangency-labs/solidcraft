@@ -958,6 +958,52 @@ fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
     }
 }
 
+/// A pull is given in the world, also while a turned and moved component is active, so the wall
+/// comes out as in a component left in place. It is 45 long and 2 thick at its sketch, 20 above
+/// the plate, and pulled down onto the plate: h below the sketch each side has leaned in by
+/// h tan(2°). Its volume is the integral, 0 to 20, of 45 (2 − 2 h tan(2°)), which is
+/// 45 (2 · 20 − 20² tan(2°)) = 1800 − 18000 tan(2°) = 1171.426 mm³.
+/// Neither turn keeps the pull: half a turn about X makes it point up in the part (read there
+/// without the turn the wall would widen, to 2428.574 mm³) and 35° about (1, 2, 0) tilts it.
+#[test]
+fn rib_and_web_draft_pull_turns_into_a_turned_and_moved_component() {
+    let expected = 45.0 * (2.0 * 20.0 - 20.0 * 20.0 * 2.0_f64.to_radians().det_tan());
+    for (command, normal) in [("solid.rib", true), ("solid.web", false)] {
+        let wall = |turn: Option<(Value, &str)>| {
+            let mut s = Session::default();
+            let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+            let up = if normal { json!([0, 1, 0]) } else { json!([0, 0, 1]) };
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 30, 25], "x_dir": [1, 0, 0], "y_dir": up}, "name": "W"}));
+            run(&mut s, "sketch.line", json!({"points": [[5, 0], [50, 0]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            if let Some((axis, angle)) = turn {
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                let place = json!({"occurrence": part["occurrence"], "translate": [30, 5, 2], "axis": axis, "angle": angle});
+                run(&mut s, "occurrence.move", place);
+                run(&mut s, "component.capture_position", json!({}));
+                run(&mut s, "component.activate", json!({"component": part["component"]}));
+            }
+            // Down onto the plate, as the part is shown.
+            let placed = s.doc.component_transform(part["component"].as_u64().unwrap());
+            let pull = solidcraft_doc::apply_vector(&placed, -Vec3::Z);
+            let mut params = json!({"sketch": "W", "curves": ["l1"], "thickness": 2, "draft": "2 deg", "pull": [pull.x, pull.y, pull.z]});
+            if normal {
+                params["direction"] = json!("normal");
+            }
+            run(&mut s, command, params);
+            body_volume(&s, "Plate") - 60.0 * 60.0 * 5.0
+        };
+        let in_place = wall(None);
+        assert!(rel(in_place, expected) < 1e-7, "{command} in place: {in_place} vs {expected}");
+        for (axis, angle) in [(json!([1, 0, 0]), "180 deg"), (json!([1, 2, 0]), "35 deg")] {
+            let turned = wall(Some((axis, angle)));
+            assert!(rel(turned, expected) < 1e-7, "{command} turned {angle}: {turned} vs {expected}");
+            assert!(rel(turned, in_place) < 1e-7, "{command} turned {angle}: {turned} vs {in_place} in place");
+        }
+    }
+}
+
 #[test]
 fn rib_draft_tapers_both_sides_of_sampled_normal_curves() {
     for (command, curve) in [

@@ -341,7 +341,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     if let Some(d) = &draft {
         check_expr(s, d, Kind::Angle, cmd, "draft")?;
     }
-    let pull = p
+    let mut pull = p
         .get("pull")
         .filter(|v| !v.is_null())
         .map(super::axis_dir_form)
@@ -350,6 +350,10 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         .map(Dir);
     if pull.is_some() && draft.is_none() {
         return Err(bad(cmd, "a pull direction needs a draft angle"));
+    }
+    // Like an explicit stop plane, the pull arrives in world coordinates.
+    if let Some(pull) = &mut pull {
+        super::component::dir_to_active_frame(s, pull);
     }
     let flip = bool_(p, "flip").unwrap_or(false);
     let normal = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
