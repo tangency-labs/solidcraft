@@ -1410,6 +1410,40 @@ fn reaches(g: &Region2, edges: &[Seg2], near: f64) -> std::result::Result<bool, 
     Ok(edges.iter().any(|e| holds(&g.outer, e.start())))
 }
 
+/// What a through cut's outline all but meets (see [`barely_meets`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Beside {
+    /// The hole that the cut feature with this id made.
+    Cut(u64),
+    /// A cut-out of the panel no one cut is known for.
+    CutOut,
+    /// The panel's outline.
+    Outline,
+}
+
+/// What the outline of `cut`, a cut through panel `panel` of `sk` whose material is `own` (both in
+/// the panel's chart), comes within `reach` of without going properly through it: a strip thinner
+/// than `reach` would stay between the two, or they overlap by less than about that. `clear`: the
+/// cut lies clear inside the material. `None` where it meets nothing so; curves no exact form is
+/// known for are not read.
+pub(crate) fn barely_meets(sk: &SurfaceSheet, panel: &str, own: &Region2, cut: &Region2, clear: bool, reach: f64) -> Option<Beside> {
+    let near = |l: &Loop2| l.segs.iter().any(|a| cut.outer.segs.iter().any(|b| near_each_other(a, b, reach).unwrap_or(false)));
+    for hole in own.holes.iter().filter(|h| near(h)) {
+        if !clear {
+            // A sliver's area over half its perimeter is about its width.
+            let filled = Region2 { outer: hole.ccw(), holes: Vec::new() };
+            let shared = planar_regions_boolean(&[filled], std::slice::from_ref(cut), BoolOp::Intersect, 1e-7).unwrap_or_default();
+            if 2.0 * area(&shared) > reach * perimeter(&shared) {
+                continue;
+            }
+        }
+        let made = |segs: &[(Seg2, String, Option<Seg2>)]| same_loop(hole, &Loop2 { segs: segs.iter().map(|(s, ..)| *s).collect() }, 1e-7);
+        let by = sk.holes.iter().find(|r| r.panel == panel && made(&r.segs)).map(|r| r.feature);
+        return Some(by.map_or(Beside::CutOut, Beside::Cut));
+    }
+    (clear && near(&own.outer)).then_some(Beside::Outline)
+}
+
 /// What kind of curve `s` is, for a refusal.
 fn kind(s: &Seg2) -> String {
     match s {

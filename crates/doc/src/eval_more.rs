@@ -5,6 +5,7 @@ use super::*;
 use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
+use crate::sheet_surface_cuts::Beside;
 use cad_geom::det::DetMath;
 use cad_geom::extrude::WallSection;
 use cad_geom::plane_geom::FaceOntoPlane;
@@ -3468,8 +3469,10 @@ fn takes_part(f: &Feature, targets: &[String], b: &ModelBody) -> bool {
 /// loose piece. A footprint through the panel's outline takes what it covers of the panel, the
 /// curves of both kept as drawn; a piece it parts from the panel stays, a loose piece. The
 /// sheets' bodies cut; none, and nothing changed, for any other cut, which the generic path
-/// takes.
+/// takes. A cut that all but meets another and leaves a body that fails the kernel's check is
+/// refused by name (see [`barely_met_refused`]).
 pub(super) fn surface_prism_cut(
+    doc: &Document,
     f: &Feature,
     st: &mut ModelState,
     tools: &[Body],
@@ -3523,12 +3526,14 @@ pub(super) fn surface_prism_cut(
         FeatureKind::Extrude { sketch, .. } => st.sketch(sketch.0),
         _ => None,
     };
-    let mut plans: Vec<(usize, crate::SurfaceSheet)> = Vec::new();
+    let mut plans: Vec<(usize, crate::SurfaceSheet, Option<Beside>)> = Vec::new();
     for (i, sk) in st.surface_sheets.iter().enumerate() {
         let Some(mb) = st.body(&sk.body) else { continue };
         if !takes_part(f, targets, mb) {
             continue;
         }
+        let near_enough = working_tolerance(&mb.body);
+        let mut beside: Option<Beside> = None;
         let body_box = exact_box(&mb.body);
         let reaching: Vec<_> = spans.iter().filter(|s| !boxes_apart(&s.4, &body_box)).collect();
         if reaching.is_empty() {
@@ -3602,6 +3607,11 @@ pub(super) fn surface_prism_cut(
                 if crate::sheet_surface_cuts::cuts_overlap(sk, p, &material, &outline, tol).unwrap_or(true) {
                     return Ok(Vec::new());
                 }
+                if beside.is_none()
+                    && let (Some(own), Some(panel)) = (material.first(), sk.sheet.panels.get(p))
+                {
+                    beside = crate::sheet_surface_cuts::barely_meets(sk, &panel.name, own, &outline, clear, near_enough);
+                }
                 if !clear {
                     // Through the panel's outline: the panel less the footprint, by the planar
                     // boolean, keeps the panel's curves and the tool's as drawn, where the body's cut
@@ -3653,19 +3663,57 @@ pub(super) fn surface_prism_cut(
             }
         }
         crate::sheet_surface_cuts::keep_overhangs(sk, &mut out).map_err(|e| DocError::Invalid(e.to_string()))?;
-        plans.push((i, out));
+        plans.push((i, out, beside));
     }
     let letters = cut_letters(st, f);
     let mut handled = Vec::with_capacity(plans.len());
-    for (i, mut sk) in plans {
+    for (i, mut sk, beside) in plans {
         if let Some(flat) = letters.as_ref().and_then(|(plane, regions)| sk.flat_of(plane, regions)) {
             sk.labels.extend(flat);
         }
-        handled.push(sk.body.clone());
+        let name = sk.body.clone();
+        let was = beside.and_then(|at| Some((at, st.body(&name)?.body.clone())));
         st.surface_sheets.set(i, sk);
         rebuild_surface_sheet(st, i)?;
+        if let Some((at, was)) = was
+            && let Some(now) = st.body(&name)
+        {
+            barely_met_refused(doc, &name, at, &was, &now.body)?;
+        }
+        handled.push(name);
     }
     Ok(handled)
+}
+
+/// How near two points of `body` are one to the kernel's booleans and sew (the record's
+/// tolerance: 10⁻⁶ of the solid's size, at least 10⁻⁵ mm).
+fn working_tolerance(body: &Body) -> f64 {
+    (body.size() * 1e-6).max(1e-5)
+}
+
+/// Refuses a cut of the sheet `name` (its body `was`, and `now` with the cut) that all but meets
+/// `beside` (see [`crate::sheet_surface_cuts::barely_meets`]) where the body then fails the
+/// kernel's check, saying what it meets (#39593). The check at the feature's end refuses the
+/// same body, but names only the test it failed. One that passes stays, and so does one whose
+/// body failed before the cut, which that check says. Nothing is checked where checks are off.
+fn barely_met_refused(doc: &Document, name: &str, beside: Beside, was: &Body, now: &Body) -> Result<()> {
+    if super::EVAL_VALIDATION.get() == kernel::Validation::Off {
+        return Ok(());
+    }
+    let fails = |b: &Body| kernel::failing_check(b).map(|c| c.failure().is_some());
+    if !fails(now)? || fails(was)? {
+        return Ok(());
+    }
+    let other = match beside {
+        Beside::Cut(id) => doc.feature(id).map_or_else(|| format!("another cut in `{name}`"), |f| format!("the cut `{}`", f.name)),
+        Beside::CutOut => format!("another cut in `{name}`"),
+        Beside::Outline => format!("the edge of `{name}`"),
+    };
+    let reach = working_tolerance(was);
+    Err(DocError::Invalid(format!(
+        "the cut all but touches {other}: the two are nearer than the model's tolerance ({reach:.1e} mm), so it can't be built as drawn. \
+         Leave at least {reach:.1e} mm between them, or let them overlap by at least that much"
+    )))
 }
 
 /// Refuses a tapered extrude cut (or intersect) that changes a sheet made from surfaces it targets
@@ -4144,7 +4192,7 @@ pub(super) fn surface_corner_graze_refused(f: &Feature, st: &ModelState, targets
         if !takes_part(f, targets, mb) {
             continue;
         }
-        let reach = (mb.body.size() * 1e-6).max(1e-5);
+        let reach = working_tolerance(&mb.body);
         for p in (0..mb.body.topology().vertex_count()).filter_map(|v| mb.body.vertex_point(v)) {
             let h = (p - plane.origin).dot(n);
             if h < lo - reach || h > hi + reach {
