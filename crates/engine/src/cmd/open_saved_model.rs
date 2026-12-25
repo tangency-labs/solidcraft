@@ -1327,9 +1327,9 @@ fn made_of_saved(
 }
 
 /// The saved bodies that a step now joins or cuts with a piece of a body shown as rebuilt, using the piece
-/// up, where the step or the piece was not built when the design was saved: each with that step's name and that body. `linked` are the
-/// bodies shown as rebuilt because a link made them. Kept as saved, such a body would leave the design
-/// without the piece, so it is shown as rebuilt too.
+/// up, where the step or the piece was not built when the design was saved: each with that step's name
+/// and that body. `linked` are the bodies shown as rebuilt because a link made them. Kept as saved, such
+/// a body would leave the design without the piece, so it is shown as rebuilt too.
 fn uses_up_shown_pieces(
     doc: &Document,
     built: &BTreeSet<u64>,
@@ -1384,9 +1384,11 @@ fn of_a_link(doc: &Document, made: &BTreeMap<String, Made>, name: &str) -> bool 
 /// The design `s` with another name for each piece a Split Body makes now of a linked body under a name
 /// that a body of another step had when the design was saved, and those names: the piece is shown, as
 /// the linked body is, and the other body is kept under its own name. The later steps get the names
-/// they were saved with back, so one that names such a body finds it, not the piece. `None` where no
-/// piece has such a name.
-fn free_piece_names(s: &Session, (model, opened): (&SavedModel, &Document), saved_state: &ModelState) -> Option<(Document, Vec<String>)> {
+/// they were saved with back, so one that names such a body finds it, not the piece. A step before the
+/// one that made that body means the piece, and follows it to its new name; it does so in the copy of
+/// `opened` returned with them too, since that is no edit of the step. `None` where no piece has such a
+/// name.
+fn free_piece_names(s: &Session, (model, opened): (&SavedModel, &Document), saved_state: &ModelState) -> Option<(Document, Document, Vec<String>)> {
     if s.doc.links.is_empty() {
         return None;
     }
@@ -1411,7 +1413,9 @@ fn free_piece_names(s: &Session, (model, opened): (&SavedModel, &Document), save
     let mut taken: BTreeSet<String> = made.keys().chain(then.values().flatten()).chain(stored).cloned().collect();
     let mut doc = (*s.doc).clone();
     let mut pieces: Vec<String> = Vec::new();
-    for step in &s.doc.features {
+    // The steps that mean a piece by its old name, with that name and the new one.
+    let mut means_piece: Vec<(u64, BTreeMap<String, String>)> = Vec::new();
+    for (at, step) in s.doc.features.iter().enumerate() {
         let FeatureKind::Split { body: whole, .. } = &step.kind else { continue };
         let names_now = now(step.id);
         let clashes = |name: &String| then.iter().any(|(id, names)| *id != step.id && names.contains(name));
@@ -1430,6 +1434,11 @@ fn free_piece_names(s: &Session, (model, opened): (&SavedModel, &Document), save
             let Some(free) = (1..=u32::MAX).map(|n| format!("{} ({n})", whole.0)).find(|free| !taken.contains(free)) else { continue };
             taken.insert(free.clone());
             pieces.push(free.clone());
+            let makes_it = |f: &Feature| f.id != step.id && then.get(&f.id).is_some_and(|names| names.contains(name));
+            let maker = s.doc.features.iter().position(makes_it).unwrap_or(at);
+            for user in s.doc.features.iter().take(maker + 1).skip(at + 1) {
+                means_piece.push((user.id, BTreeMap::from([(name.clone(), free.clone())])));
+            }
             *slot = free;
         }
         if let Some(f) = doc.feature_mut(step.id) {
@@ -1448,7 +1457,22 @@ fn free_piece_names(s: &Session, (model, opened): (&SavedModel, &Document), save
             }
         }
     }
-    Some((doc, pieces))
+    let mut opened = opened.clone();
+    for (id, renamed) in &means_piece {
+        let Some(f) = doc.feature_mut(*id) else { continue };
+        f.kind.remap_bodies(renamed);
+        for body in &mut f.participants {
+            if let Some(name) = renamed.get(body.as_str()) {
+                body.clone_from(name);
+            }
+        }
+        if steps.contains(id)
+            && let Some(was) = opened.feature_mut(*id)
+        {
+            was.clone_from(f);
+        }
+    }
+    Some((doc, opened, pieces))
 }
 
 /// Take the bodies `bodies` away at the history marker, with a Remove feature in the component of `step`.
@@ -1573,25 +1597,24 @@ fn keep_bodies(
     built: &BTreeSet<u64>,
     edited: Option<&BeforeEdit<'_>>,
 ) -> (Vec<String>, BTreeMap<String, u64>) {
-    let Some((doc, pieces)) = free_piece_names(s, (model, opened), saved_state) else {
+    let Some((doc, opened, pieces)) = free_piece_names(s, (model, opened), saved_state) else {
         return keep_named_bodies(s, (model, opened), saved_state, built, edited);
     };
-    let (clean, steps) = (!s.document_differs(), s.undo.len());
+    let clean = !s.document_differs();
     let before = Snapshot::of(s, LABEL);
     s.set_doc(doc);
     s.refresh();
-    let rebuilt = s.model.state();
-    let (mut said, bases) = keep_named_bodies(s, (model, opened), saved_state, built, edited);
-    if s.undo.len() <= steps {
+    let (named, rebuilt) = (s.doc.clone(), s.model.state());
+    let (mut said, bases) = keep_named_bodies(s, (model, &opened), saved_state, built, edited);
+    // The step it took, if it kept a body or left one out. A full undo history has no more steps for it.
+    let Some(step) = s.undo.last_mut().filter(|step| Arc::ptr_eq(&step.doc, &named)) else {
         // Nothing is kept: the design stays as it was rebuilt.
         s.set_doc((*before.doc).clone());
         s.refresh();
         return (said, bases);
-    }
+    };
     // Undo gives the rebuilt names back with the rebuilt bodies.
-    if let Some(step) = s.undo.last_mut() {
-        *step = before;
-    }
+    *step = before;
     if s.read_only && clean {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();

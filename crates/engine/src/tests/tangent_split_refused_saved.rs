@@ -202,3 +202,27 @@ fn a_body_that_used_up_a_piece_of_a_linked_board_is_shown_as_rebuilt() {
     let want = [sliver, block + sliver, whole - 2.0 * sliver];
     assert!(shown.len() == 3 && shown.iter().zip(want).all(|(got, want)| rel(got.0, want) < 1e-7), "{shown:?} against {want:?}");
 }
+
+/// #39054: the same linked board, whose piece B (2), the middle, was moved up by 50 before 0.70.0 refused
+/// the split, and its mirror image made since, saved as B (2) too. The piece gets another name beside the
+/// kept mirror image, and the Move, which is before the mirror and so means the piece, still moves it.
+#[test]
+fn a_piece_that_gets_another_name_is_still_moved() {
+    let whole = 700.0 * 60.0 * 7.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/linked-split-refused-piece-moved-then-mirrored-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B (3) (268745.286 mm³) was not in the design"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 4, "{bodies:?}");
+    let is = |name: &str, volume: f64, bottom: f64| {
+        let body = bodies.iter().find(|body| body["name"] == name).unwrap();
+        let (got, at) = (body["volume_mm3"].as_f64().unwrap(), body["bbox"]["min"][2].as_f64().unwrap());
+        assert!(rel(got, volume) < 1e-7 && (at - bottom).abs() < 1e-6, "{name}: {body}");
+    };
+    is("B (3)", whole - 2.0 * 12627.3569559311, 50.0);
+    is("B (2)", whole, -7.0);
+}
