@@ -15,6 +15,10 @@ every total leaves out, are named under the totals with the measurement's warnin
 whose inertia is unknown (a mesh body whose mesh does not close, or a body whose exact
 integration failed), which leave the moment of inertia unknown, are named under it.
 
+**About**, first under **Moment of inertia**, takes the values about the center of mass, or about an
+edge, a round face, an axis or a point picked in the view, as `about` below does. What was picked
+is marked in the view and kept while the window is open, not in the design.
+
 While the window is open it follows the selection: selecting another component placement shows
 that placement, and selecting bodies shows theirs, so two parts are compared without reopening
 it. Selecting nothing, or a face, an edge or a sketch, leaves the window as it is.

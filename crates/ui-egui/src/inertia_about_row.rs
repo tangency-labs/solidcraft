@@ -183,8 +183,7 @@ pub(crate) fn refused(app: &mut SolveApp, error: &str) -> bool {
     }
     let reason = crate::i18n::tr_engine_error(error);
     let reason = reason.strip_prefix("`about`: ").unwrap_or(&reason);
-    about.refused =
-        Some(if reason.contains("picked is no longer there") { tr!("ui.properties.about_gone").to_string() } else { reason.to_string() });
+    about.refused = Some(if reason.contains("picked is no longer there") { tr!("ui.properties.about_gone").to_string() } else { reason.to_string() });
     true
 }
 
@@ -254,7 +253,8 @@ pub(crate) fn act(app: &mut SolveApp, asked: Asked) {
         }
         Asked::Pick => {
             let accept = AXIS_PICKS | VERTICES | CONSTRUCTION_POINTS | ORIGIN;
-            let mut picker = Dialog::new(Kind::InertiaAbout, vec![SelInput::new("ui.properties.about", accept, false).tip("ui.properties.about_tip")]);
+            let mut picker =
+                Dialog::new(Kind::InertiaAbout, vec![SelInput::new("ui.properties.about", accept, false).tip("ui.properties.about_tip")]);
             picker.awaiting_pick = true;
             app.dialog = Some(picker);
         }
@@ -310,34 +310,314 @@ pub(crate) fn reading(app: &SolveApp, total: &Value) -> Option<Reading> {
         return Some(Reading::Nothing);
     };
     Some(Reading::Line(vec![
-        (
-            tr!(app, "ui.properties.about_axis").to_string(),
-            format!("{} g·{unit}²", crate::design_properties::number_text(app, moment * k * k)),
-        ),
+        (tr!(app, "ui.properties.about_axis").to_string(), format!("{} g·{unit}²", crate::design_properties::number_text(app, moment * k * k))),
         (tr!(app, "ui.properties.radius_of_gyration").to_string(), format!("{} {unit}", crate::design_properties::number_text(app, radius * k))),
     ]))
 }
 
-/// The line or point the shown values are about, in the selection's colour over the model.
-pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    if app.menu.props_about.pick.is_none() {
-        return;
-    }
-    let Some((_, reply)) = &app.menu.props else { return };
+/// Where the view marks what the shown values are about.
+#[derive(Clone, Copy, Debug)]
+enum Mark {
+    Point(egui::Pos2),
+    Line([egui::Pos2; 2]),
+}
+
+/// The line the shown values are about, across the model and as far as the view reaches, or the
+/// point; `None` for the centre of mass and for a pick that gives no value.
+fn mark(app: &SolveApp, proj: &Proj) -> Option<Mark> {
+    app.menu.props_about.pick.as_ref()?;
+    let (_, reply) = app.menu.props.as_ref()?;
     let about = &reply["total"]["inertia_about"];
     let read = crate::design_properties::point;
-    let t = solidcraft_theme::Tokens::view();
-    if let Some(at) = read(&about["point"]).and_then(|p| proj.to_screen(p)) {
-        painter.circle(at, 5.0, t.sel_edge, Stroke::new(1.6, t.panel));
+    if let Some(at) = read(&about["point"]) {
+        return proj.to_screen(at).map(Mark::Point);
     }
-    let Some((origin, direction)) = read(&about["axis"]["origin"]).zip(read(&about["axis"]["direction"])) else { return };
+    let (origin, direction) = read(&about["axis"]["origin"]).zip(read(&about["axis"]["direction"]))?;
     let (a, b) = crate::viewport::axis_span(app, &crate::viewport::view_bounds(app), origin, direction);
-    let Some((from, to)) = crate::viewport::line_in_view(&proj.vp, a, b - a) else { return };
-    let ends = (proj.to_screen(a.lerp(b, from.max(0.0))), proj.to_screen(a.lerp(b, to.min(1.0))));
-    if let (Some(p), Some(q)) = ends
-        && from < 1.0
-        && to > 0.0
-    {
-        painter.line_segment([p, q], Stroke::new(2.4, t.sel_edge));
+    let (from, to) = crate::viewport::line_in_view(&proj.vp, a, b - a)?;
+    let (from, to) = (from.max(0.0), to.min(1.0));
+    if from >= to {
+        return None;
+    }
+    Some(Mark::Line([proj.to_screen(a.lerp(b, from))?, proj.to_screen(a.lerp(b, to))?]))
+}
+
+/// Draws [`mark`] in the selection's colour, over the model.
+pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let t = solidcraft_theme::Tokens::view();
+    match mark(app, proj) {
+        Some(Mark::Point(at)) => {
+            painter.circle(at, 5.0, t.sel_edge, Stroke::new(1.6, t.panel));
+        }
+        Some(Mark::Line(ends)) => {
+            painter.line_segment(ends, Stroke::new(2.4, t.sel_edge));
+        }
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use solidcraft_engine::Sel;
+
+    use super::{Asked, Mark};
+    use crate::scenario::Harness;
+
+    /// #10998's block: 40 × 20 × 10 mm, a corner at the origin, 10.32 g; its component and
+    /// placement, with the Properties window open on it.
+    fn block() -> (Harness, u64, u64) {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "long", "expression": "40 mm"})).unwrap();
+        let made = h.app.run("component.create", json!({"name": "Block", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": "long", "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        let (component, occurrence) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+        open(&mut h, component);
+        (h, component, occurrence)
+    }
+
+    fn open(h: &mut Harness, component: u64) {
+        crate::design_properties::open_object(&mut h.app, "component.properties", &json!({"component": component}), String::new());
+        h.frames(2);
+    }
+
+    /// The edge of `body` through `at`, as the view picks it.
+    fn edge(h: &Harness, body: &str, at: [f64; 3]) -> Sel {
+        let at = cad_values::Vec3::from(at);
+        let world = h.app.session.world_state().unwrap();
+        let (index, _) = world.body(body).unwrap().body.nearest_edge(at, 1e-6).unwrap().unwrap();
+        Sel::Edge { body: body.into(), index, point: at }
+    }
+
+    /// Pick `sel` through the row's field.
+    fn pick(h: &mut Harness, sel: Sel) {
+        super::act(&mut h.app, Asked::Pick);
+        let mut picker = h.app.dialog.take().unwrap();
+        picker.pick(&h.app.session, sel);
+        h.app.dialog = Some(picker);
+        h.frames(3);
+        assert!(h.app.dialog.is_none(), "one pick ends the picking");
+    }
+
+    fn about(h: &Harness) -> Value {
+        h.app.menu.props.as_ref().unwrap().1["total"]["inertia_about"].clone()
+    }
+
+    fn near(value: &Value, want: f64) {
+        assert!((value.as_f64().unwrap() - want).abs() < 1e-6 * want, "{value} != {want}");
+    }
+
+    /// Whether the window shows the centre of mass's values.
+    fn shows_centre(h: &Harness) -> bool {
+        h.widget("Principal moments").is_some()
+    }
+
+    fn shows_value(h: &Harness, value: f64, unit: &str) -> bool {
+        h.widget(&format!("{} {unit}", crate::design_properties::number_text(&h.app, value))).is_some()
+    }
+
+    /// #10998: from the dropdown to a click on the bottom edge in the view: its moment (1720 g·mm²)
+    /// and radius of gyration in place of the centre of mass's values, the edge's line marked in
+    /// the view, and nothing changed in the design. The ✕ and Escape go back.
+    #[test]
+    fn an_edge_clicked_in_the_view_gives_its_moment_and_radius_of_gyration() {
+        let (mut h, ..) = block();
+        assert!(shows_centre(&h) && h.widget("About").is_some());
+        let undo = h.app.session.undo.len();
+        let choose = |h: &mut Harness| {
+            let at = h.widget_near("Center of mass", "About").unwrap();
+            h.step(&json!({"click": at})).unwrap();
+            h.step(&json!({"widget": "Edge, axis or point"})).unwrap();
+            h.frames(2);
+        };
+        choose(&mut h);
+        assert!(super::picking(&h.app) && h.widget("click an edge, a round face, an axis or a point").is_some());
+        assert!(shows_centre(&h), "until something is picked");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(!super::picking(&h.app) && h.app.menu.props.is_some(), "Escape ends the picking, not the window");
+
+        choose(&mut h);
+        h.step(&json!({"click": {"world": [20, 0, 0]}})).unwrap();
+        h.frames(3);
+        assert!(!super::picking(&h.app));
+        near(&about(&h)["moment_g_mm2"], 1720.0);
+        for label in ["Picked: Edge of Block", "About this axis", "Radius of gyration"] {
+            assert!(h.widget(label).is_some(), "{label}");
+        }
+        assert!(shows_value(&h, 1720.0, "g·mm²") && shows_value(&h, (500.0f64 / 3.0).sqrt(), "mm"));
+        assert!(!shows_centre(&h) && h.widget("Ixx, Ixy, Ixz").is_none());
+        assert!(h.app.session.selection.is_empty() && h.app.session.undo.len() == undo);
+
+        let rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::projection(&h.app, rect);
+        let Some(Mark::Line([p, q])) = super::mark(&h.app, &proj) else { panic!("the edge's line is marked") };
+        for end in [0.0, 40.0] {
+            let at = proj.to_screen(cad_values::Vec3::new(end, 0.0, 0.0)).unwrap();
+            let off = (p.distance(at) + at.distance(q) - p.distance(q)).abs();
+            assert!(off < 0.1, "x = {end} lies on the marked line: {off}");
+        }
+
+        h.step(&json!({"click": {"handle": "dialog:clear:"}})).unwrap();
+        h.frames(2);
+        assert!(shows_centre(&h) && about(&h).is_null() && super::mark(&h.app, &proj).is_none());
+    }
+
+    /// #10998: a construction axis along the diagonal of the bottom face: 894.4 g·mm².
+    #[test]
+    fn a_construction_axis_and_an_origin_axis_give_their_moments() {
+        let (mut h, ..) = block();
+        let made = json!({"a": {"point": [0, 0, 0]}, "b": {"point": [40, 20, 0]}, "name": "Diagonal"});
+        let feature = h.app.run("construct.axis.two_points", made).unwrap()["feature"].as_u64();
+        pick(&mut h, Sel::Axis { name: "Diagonal".into(), feature });
+        near(&about(&h)["moment_g_mm2"], 894.4);
+        assert!(h.widget("Picked: Diagonal").is_some());
+        assert!(shows_value(&h, 894.4, "g·mm²") && shows_value(&h, (894.4f64 / 10.32).sqrt(), "mm"));
+        pick(&mut h, Sel::Axis { name: "Z".into(), feature: None });
+        near(&about(&h)["moment_g_mm2"], 1720.0 + 10.32 * 500.0);
+        assert!(h.widget("Picked: Z axis").is_some());
+    }
+
+    /// #10998: a vertex gives the tensor about that point, with its own note and Copy matrix.
+    #[test]
+    fn a_vertex_gives_the_tensor_about_it() {
+        let (mut h, ..) = block();
+        pick(&mut h, Sel::Vertex { body: "Block".into(), point: cad_values::Vec3::new(40.0, 20.0, 10.0) });
+        near(&about(&h)["inertia_g_mm2"][0][0], 1720.0);
+        for label in ["Picked: Vertex of Block", "About the picked point, in world axes (g·mm²)", "Ixx, Ixy, Ixz", "Copy matrix"] {
+            assert!(h.widget(label).is_some(), "{label}");
+        }
+        assert!(!shows_centre(&h));
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        assert!(matches!(super::mark(&h.app, &proj), Some(Mark::Point(_))));
+    }
+
+    /// #10998: an edge picked on the second of two placements stays that placement's edge as
+    /// either is moved, and as the part changes size.
+    #[test]
+    fn a_pick_follows_the_placement_it_was_made_on() {
+        let (mut h, component, first) = block();
+        let second = h.app.run("occurrence.copy", json!({"component": component, "translate": [100, 0, 0]})).unwrap()["occurrence"].clone();
+        let copy = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|name| name != "Block").unwrap();
+        crate::design_properties::open_object(&mut h.app, "occurrence.properties", &json!({"occurrence": first}), String::new());
+        h.frames(2);
+        // Along Y at x = 100: 80 mm from the first one's centre, then 180 mm.
+        let sel = edge(&h, &copy, [100.0, 10.0, 0.0]);
+        pick(&mut h, sel);
+        assert!(h.widget(&format!("Picked: Edge of {copy}")).is_some(), "{copy}");
+        near(&about(&h)["moment_g_mm2"], 1462.0 + 10.32 * (80.0 * 80.0 + 25.0));
+        h.app.run("occurrence.move", json!({"occurrence": second, "translate": [100, 0, 0]})).unwrap();
+        h.frames(3);
+        near(&about(&h)["moment_g_mm2"], 1462.0 + 10.32 * (180.0 * 180.0 + 25.0));
+
+        // The far edge along Y, once the block is 60 mm long: at x = 260 of a part of 15.48 g.
+        let sel = edge(&h, &copy, [240.0, 10.0, 0.0]);
+        pick(&mut h, sel);
+        h.app.run("parameters.change", json!({"name": "long", "expression": "60 mm"})).unwrap();
+        h.frames(3);
+        near(&about(&h)["axis"]["origin"][0], 260.0);
+        near(&about(&h)["moment_g_mm2"], 15.48 * ((60.0 * 60.0 + 100.0) / 12.0 + 230.0 * 230.0 + 25.0));
+
+        // Without the second placement there is no such edge, whatever the first one has.
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![second.as_u64().unwrap()] }];
+        h.app.run("selection.delete", json!({})).unwrap();
+        h.frames(3);
+        assert!(h.widget("The picked geometry is no longer there: pick it again").is_some() && about(&h).is_null());
+        assert!(!shows_centre(&h) && h.widget("About this axis").is_none());
+    }
+
+    /// #10998: a pick that is gone after an edit, or that has no axis, says so in the row, which
+    /// then shows no value, not even the centre of mass's. Undo brings the edge back.
+    #[test]
+    fn a_pick_without_a_line_gives_the_reason_and_no_value() {
+        let (mut h, component, _) = block();
+        let sel = edge(&h, "Block", [20.0, 0.0, 0.0]);
+        pick(&mut h, sel);
+        h.app.run("component.activate", json!({"component": component})).unwrap();
+        h.app.run("solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2})).unwrap();
+        h.frames(3);
+        let none = |h: &Harness| {
+            assert!(!shows_centre(h) && h.widget("About this axis").is_none() && h.widget("Ixx, Ixy, Ixz").is_none());
+            assert!(about(h).is_null(), "{}", about(h));
+        };
+        none(&h);
+        assert!(h.widget("Picked: Edge of Block").is_some(), "the row keeps saying what was picked");
+        assert!(h.widget("The picked geometry is no longer there: pick it again").is_some());
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        near(&about(&h)["moment_g_mm2"], 1720.0);
+
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Oval"})),
+            ("sketch.ellipse", json!({"center": [100, 0], "major": [110, 0], "minor_radius": 5})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Oval", "distance": 10, "body_name": "Oval", "operation": "new_body"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let sel = edge(&h, "Oval", [100.0, 5.0, 10.0]);
+        pick(&mut h, sel);
+        none(&h);
+        assert!(h.app.menu.props_about.refused.as_ref().is_some_and(|reason| !reason.is_empty() && h.widget(reason).is_some()));
+    }
+
+    /// #10998: a flat face has no axis, so the field does not take it; a round one is its axis.
+    #[test]
+    fn the_field_takes_a_round_face_and_not_a_flat_one() {
+        let mut h = Harness::new();
+        h.app.run("solid.cylinder", json!({"radius": 8, "height": 10, "body_name": "Pin"})).unwrap();
+        open(&mut h, 0);
+        super::act(&mut h.app, Asked::Pick);
+        let picker = h.app.dialog.take().unwrap();
+        let faces: Vec<Sel> = (0..3)
+            .filter_map(|index| {
+                let hit = crate::viewport::Hit::Face { body: "Pin".into(), index, point: cad_values::Vec3::new(8.0, 0.0, 5.0) };
+                picker.candidate(&h.app.session, &hit)
+            })
+            .collect();
+        let [face] = faces.as_slice() else { panic!("the wall alone: {faces:?}") };
+        pick(&mut h, face.clone());
+        near(&about(&h)["radius_of_gyration_mm"], 32.0f64.sqrt());
+        assert!(h.widget("Picked: Round face of Pin").is_some());
+    }
+
+    /// #10998: a body whose inertia is unknown leaves the value about the pick unknown too, and
+    /// is named, as for the centre of mass.
+    #[test]
+    fn a_body_of_unknown_inertia_is_named_and_leaves_no_value() {
+        let (mut h, ..) = block();
+        pick(&mut h, Sel::Axis { name: "X".into(), feature: None });
+        let (_, reply) = h.app.menu.props.as_mut().unwrap();
+        reply["total"]["inertia_g_mm2"] = Value::Null;
+        reply["total"]["inertia_omitted_bodies"] = json!(["Shell"]);
+        reply["total"]["inertia_about"]["moment_g_mm2"] = Value::Null;
+        reply["total"]["inertia_about"]["radius_of_gyration_mm"] = Value::Null;
+        h.frames(2);
+        assert!(h.widget("Bodies whose mesh does not close: Shell").is_some() && h.widget("Picked: X axis").is_some());
+        assert!(h.widget("About this axis").is_none() && !shows_centre(&h));
+    }
+
+    /// #10998: the window starts with the centre of mass each time it is opened, keeps the pick
+    /// while it stays open and follows the selection, and picks nothing while a tool is open.
+    #[test]
+    fn the_window_starts_with_the_centre_of_mass_each_time() {
+        let (mut h, component, first) = block();
+        let second = h.app.run("occurrence.copy", json!({"component": component, "translate": [100, 0, 0]})).unwrap()["occurrence"].clone();
+        pick(&mut h, Sel::Axis { name: "Z".into(), feature: None });
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![second.as_u64().unwrap()] }];
+        h.frames(3);
+        near(&about(&h)["moment_g_mm2"], 1720.0 + 10.32 * (120.0 * 120.0 + 100.0));
+        open(&mut h, component);
+        assert!(shows_centre(&h) && about(&h).is_null());
+
+        // Closing the window ends the picking with it.
+        super::act(&mut h.app, Asked::Pick);
+        h.frames(2);
+        crate::design_properties::close_object(&mut h.app);
+        assert!(h.app.dialog.is_none());
+        h.app.start("solid.fillet");
+        crate::design_properties::open_object(&mut h.app, "occurrence.properties", &json!({"occurrence": first}), String::new());
+        super::act(&mut h.app, Asked::Pick);
+        assert!(!super::picking(&h.app) && h.app.status.as_ref().is_some_and(|(text, ..)| text == "Finish or cancel what is open first"));
     }
 }
