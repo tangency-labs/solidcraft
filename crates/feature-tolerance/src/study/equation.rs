@@ -13,8 +13,9 @@ pub trait EquationKind {
     fn closing(&self, variables: &[Variable]) -> Result<Closing, ClosingRefusal>;
 
     /// The closing dimension of one assembly, whose parts have these `sizes`: one a variable, in the
-    /// study's order. Called only after [`EquationKind::closing`] accepted the equation.
-    fn value(&self, sizes: &[f64]) -> Result<f64, Unbuilt>;
+    /// study's order. `closing` is what [`EquationKind::closing`] gave for the equation, so that both
+    /// take a variable named several times with the same sensitivity.
+    fn value(&self, closing: &Closing, sizes: &[f64]) -> Result<f64, Unbuilt>;
 
     /// How much work one [`value`](EquationKind::value) is, in terms of a sum (some nanoseconds
     /// each). It bounds how many assemblies a simulation may build.
@@ -52,8 +53,8 @@ impl EquationKind for Equation {
         self.kind().closing(variables)
     }
 
-    fn value(&self, sizes: &[f64]) -> Result<f64, Unbuilt> {
-        self.kind().value(sizes)
+    fn value(&self, closing: &Closing, sizes: &[f64]) -> Result<f64, Unbuilt> {
+        self.kind().value(closing, sizes)
     }
 
     fn steps(&self) -> usize {

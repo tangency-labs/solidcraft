@@ -68,8 +68,10 @@ impl EquationKind for Linear {
     }
     /// A sum always has a value, so parts always go together: a gap below 0 is a requirement's to
     /// judge.
-    fn value(&self, sizes: &[f64]) -> Result<f64, Unbuilt> {
-        let sum = self.terms.iter().try_fold(self.constant, |sum, t| Some(sum + t.coefficient * sizes.get(t.variable)?));
+    fn value(&self, closing: &Closing, sizes: &[f64]) -> Result<f64, Unbuilt> {
+        // A variable that cancels has no part in the sum, whatever its size.
+        let mut moving = closing.influences.iter().filter(|i| i.sensitivity != 0.0);
+        let sum = moving.try_fold(self.constant, |sum, i| Some(sum + i.sensitivity * sizes.get(i.variable)?));
         sum.filter(|value| value.is_finite()).ok_or(Unbuilt::Unsolved)
     }
 

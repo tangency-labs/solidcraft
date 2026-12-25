@@ -164,10 +164,11 @@ pub fn simulate(study: &Study, plan: &Plan, stop: &dyn Fn() -> bool) -> Result<S
         return Err(SimulationRefusal::TooMuchWork { most });
     }
 
-    let result = run(plan, &drawn, &causes, study.variables.iter().map(|v| v.nominal).collect(), closings.len(), stop, &|sizes, attempts| {
-        for ((attempt, dimension), closing) in attempts.iter_mut().zip(&study.closing_dimensions).zip(&closings) {
-            *attempt = match dimension.equation.value(sizes) {
-                Ok(value) => judge(value, dimension.requirement, closing.rounding),
+    let roundings: Vec<_> = closings.iter().map(|closing| Rounding::of(closing, &causes)).collect();
+    let result = run(plan, &drawn, &causes, study.variables.iter().map(|v| v.nominal).collect(), closings.len(), stop, &|parts, attempts| {
+        for (((attempt, dimension), closing), rounding) in attempts.iter_mut().zip(&study.closing_dimensions).zip(&closings).zip(&roundings) {
+            *attempt = match dimension.equation.value(closing, &parts.sizes) {
+                Ok(value) => judge(value, dimension.requirement, || rounding.at(&parts.addends)),
                 Err(why) => Attempt::Unbuilt(why),
             };
         }
@@ -188,6 +189,8 @@ struct Drawn {
     variable: usize,
     column: u32,
     spread: Spread,
+    /// The absolute values of what the mean is added up from.
+    addends: f64,
 }
 
 /// The variables that move a closing dimension, with their processes. One that cancels in each of them
@@ -210,7 +213,8 @@ fn drawn(study: &Study, closings: &[Closing]) -> Result<Vec<Drawn>, SimulationRe
             return Err(SimulationRefusal::SharedDraws { index, name: name(), first });
         }
         let spread = Spread { sigma: shared.own(index, spread.sigma), ..spread };
-        drawn.push(Drawn { variable: index, column, spread });
+        let addends = spread.ends.map_or(spread.mean.abs(), |ends| 0.5 * ends.min.abs() + 0.5 * ends.max.abs());
+        drawn.push(Drawn { variable: index, column, spread, addends });
     }
     Ok(drawn)
 }
@@ -244,29 +248,82 @@ fn causes(study: &Study, drawn: &[Drawn]) -> Result<Vec<Cause>, SimulationRefusa
     Ok(causes)
 }
 
-/// Reaching a limit meets it, also where rounding puts the value a hair past it.
-fn judge(value: f64, requirement: Option<Requirement>, rounding: f64) -> Attempt {
+/// How far rounding may put a closing dimension of drawn parts from the exact one, for the decimals
+/// typed in and the random values and own standard deviations as they are.
+///
+/// [`Closing::rounding`] covers what grows with the fixed length and with the nominal sizes and limits,
+/// and no process: a mean may be far from both. This adds what grows with the drawn sizes. With
+/// `u = 2^-53`, to first order, take a size whose addends (its mean, its own part and those of its `k`
+/// shared effects) come to `a` in absolute values, and a sensitivity of `s` that is off by at most `r`:
+///
+/// - The mean is off by at most `2 u a` and `4 u` times the nominal size and the limit. The latter is
+///   in `Closing::rounding`, which has at least `20 u` for them.
+/// - An own part takes one rounding, a shared one four: `std_dev` and `factor` as stored and two
+///   products. Together with the mean that is at most `4 u a`, and the `1 + k` sums add `(1 + k) u a`.
+/// - The product with `s` and the sums over `n` variables add `(1 + n) u |s| a`, and `r` adds `r a`.
+///
+/// So each variable adds at most `(r + (n + k + 6) u |s|) a`. An equation that is not a sum is taken as
+/// straight near nominal, by its sensitivities.
+struct Rounding {
+    closing: f64,
+    /// Each variable that moves the dimension, with how much it adds for each mm of its addends.
+    drawn: Vec<(usize, f64)>,
+}
+
+impl Rounding {
+    fn of(closing: &Closing, causes: &[Cause]) -> Self {
+        let moving = || closing.influences.iter().filter(|i| i.sensitivity != 0.0);
+        let count = moving().count();
+        let drawn = moving().map(|i| {
+            let shared = causes.iter().filter(|cause| cause.moves.iter().any(|(variable, _)| *variable == i.variable)).count();
+            (i.variable, i.sensitivity_rounding + (count + shared + 6) as f64 * 0.5 * f64::EPSILON * i.sensitivity.abs())
+        });
+        Self { closing: closing.rounding, drawn: drawn.collect() }
+    }
+
+    fn at(&self, addends: &[f64]) -> f64 {
+        self.drawn.iter().filter_map(|(variable, by)| Some(by * addends.get(*variable)?)).fold(self.closing, |sum, by| sum + by)
+    }
+}
+
+/// Reaching a limit meets it, also where rounding puts the value a hair past it. `rounding` is asked
+/// only for a value past a limit.
+fn judge(value: f64, requirement: Option<Requirement>, rounding: impl Fn() -> f64) -> Attempt {
     let Some(Requirement { min, max }) = requirement else { return Attempt::Good(value) };
-    let room = |limit: f64| rounding + limit.abs() * f64::EPSILON;
-    if min.is_some_and(|min| min - value > room(min)) {
+    let outside = |by: f64, limit: f64| by > 0.0 && by > rounding() + limit.abs() * f64::EPSILON;
+    if min.is_some_and(|min| outside(min - value, min)) {
         Attempt::Outside(value, Limit::Lower)
-    } else if max.is_some_and(|max| value - max > room(max)) {
+    } else if max.is_some_and(|max| outside(value - max, max)) {
         Attempt::Outside(value, Limit::Upper)
     } else {
         Attempt::Good(value)
     }
 }
 
-/// Draws the sizes of each attempt into `sizes`, has `build` say how each closing dimension ended,
-/// and counts.
+/// The parts of one attempt, one a variable in the study's order.
+struct Parts {
+    sizes: Vec<f64>,
+    /// The absolute values of what each drawn size is added up from.
+    addends: Vec<f64>,
+}
+
+impl Parts {
+    /// A variable's size and addends.
+    fn of(&mut self, variable: usize) -> Option<(&mut f64, &mut f64)> {
+        self.sizes.get_mut(variable).zip(self.addends.get_mut(variable))
+    }
+}
+
+/// Draws the parts of each attempt, starting from `sizes` for those that are not drawn, has `build` say
+/// how each closing dimension ended, and counts.
 fn run(
     plan: &Plan,
     drawn: &[Drawn],
     causes: &[Cause],
-    mut sizes: Vec<f64>,
+    sizes: Vec<f64>,
     closing_dimensions: usize,
     stop: &dyn Fn() -> bool,
-    build: &dyn Fn(&[f64], &mut [Attempt]),
+    build: &dyn Fn(&Parts, &mut [Attempt]),
 ) -> Result<Simulation, SimulationRefusal> {
     let draws = Draws::new(plan.seed);
     let batch = plan.batch.clamp(1, MAX_BATCH);
@@ -275,6 +332,7 @@ fn run(
     let mut attempts = vec![Attempt::Unbuilt(Unbuilt::Unsolved); closing_dimensions];
     let mut values = vec![Vec::new(); closing_dimensions];
     let mut result = Simulation { assembly: TrialCounts::default(), closing_dimensions: vec![ClosingTrials::default(); closing_dimensions] };
+    let mut parts = Parts { addends: vec![0.0; sizes.len()], sizes };
     let mut first = 0;
     while first < plan.trials {
         if stop() {
@@ -290,18 +348,22 @@ fn run(
         }
         for trial in 0..count {
             for (one, column) in drawn.iter().zip(&columns) {
-                if let (Some(size), Some(draw)) = (sizes.get_mut(one.variable), column.get(trial)) {
-                    *size = one.spread.mean + one.spread.sigma * draw;
+                if let (Some((size, addends)), Some(draw)) = (parts.of(one.variable), column.get(trial)) {
+                    let own = one.spread.sigma * draw;
+                    *size = one.spread.mean + own;
+                    *addends = one.addends + own.abs();
                 }
             }
             for (cause, column) in causes.iter().zip(&cause_columns) {
                 for (variable, by) in &cause.moves {
-                    if let (Some(size), Some(draw)) = (sizes.get_mut(*variable), column.get(trial)) {
-                        *size += by * draw;
+                    if let (Some((size, addends)), Some(draw)) = (parts.of(*variable), column.get(trial)) {
+                        let shared = by * draw;
+                        *size += shared;
+                        *addends += shared.abs();
                     }
                 }
             }
-            build(&sizes, &mut attempts);
+            build(&parts, &mut attempts);
             count_attempts(&attempts, &mut result, &mut values);
         }
         first += count as u64;

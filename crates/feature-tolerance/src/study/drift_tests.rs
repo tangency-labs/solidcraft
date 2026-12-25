@@ -56,7 +56,8 @@ fn a_drift_adds_up_in_full() {
     assert_eq!((r.closing, r.violations), (still.closing, still.violations));
 }
 
-/// In `x - x + y` a drift on `x` cancels with it: the answer is the one for `y` alone, with exact rates.
+/// In `x - x + y` and `0.1 x + 0.2 x - 0.3 x + y` a drift on `x` cancels with it: the answer is the one for
+/// `y` alone, with exact rates.
 #[test]
 fn a_drift_that_cancels_changes_no_prediction() {
     let of = |terms: &[(usize, f64)]| {
@@ -67,21 +68,23 @@ fn a_drift_that_cancels_changes_no_prediction() {
         study.planning_factor = Some(1.5);
         result(&study)
     };
-    let (cancelling, alone) = (of(&[(0, 1.0), (0, -1.0), (1, 1.0)]), of(&[(1, 1.0)]));
-    assert_eq!(cancelling.planning, alone.planning);
-    let (mut spread, mut alone) = (cancelling.spread.unwrap(), alone.spread.unwrap());
-    assert!(spread.all_normal && spread.drift == 0.0);
-    // The insert's limits are three standard deviations away. The rates are equal but for the rounding of `x`,
-    // which the limits allow for.
-    let (rates, rates_alone) = (spread.failures.take().unwrap(), alone.failures.take().unwrap());
-    assert!((rates.outside - 0.002_699_796_063).abs() < 1e-9);
-    close(rates.below, rates_alone.below);
-    close(rates.above, rates_alone.above);
-    close(rates.outside, rates_alone.outside);
-    // Only the row of `x` is more.
-    assert_eq!((spread.shares[0].variable, spread.shares[0].share), (0, 0.0));
-    spread.shares.remove(0);
-    assert_eq!(spread, alone);
+    for terms in [&[(0, 1.0), (0, -1.0), (1, 1.0)][..], &[(0, 0.1), (0, 0.2), (0, -0.3), (1, 1.0)]] {
+        let (cancelling, alone) = (of(terms), of(&[(1, 1.0)]));
+        assert_eq!(cancelling.planning, alone.planning);
+        let (mut spread, mut alone) = (cancelling.spread.unwrap(), alone.spread.unwrap());
+        assert!(spread.all_normal && spread.drift == 0.0);
+        // The insert's limits are three standard deviations away. The rates are equal but for the rounding of `x`,
+        // which the limits allow for.
+        let (rates, rates_alone) = (spread.failures.take().unwrap(), alone.failures.take().unwrap());
+        assert!((rates.outside - 0.002_699_796_063).abs() < 1e-9);
+        close(rates.below, rates_alone.below);
+        close(rates.above, rates_alone.above);
+        close(rates.outside, rates_alone.outside);
+        // Only the row of `x` is more.
+        assert_eq!((spread.shares[0].variable, spread.shares[0].share), (0, 0.0));
+        spread.shares.remove(0);
+        assert_eq!(spread, alone);
+    }
 }
 
 /// A housing of exactly 30, but for a drift of 0.1, less an insert of 29.6 ±0.4 that never leaves its limits:
