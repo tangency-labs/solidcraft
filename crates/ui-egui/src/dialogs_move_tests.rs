@@ -531,14 +531,17 @@ fn a_refusal_keeps_the_distance_typed_in_the_view_in_view() {
     assert!(rect("dialog:notice").is_some(), "the message shows");
     let (body, field) = (rect("dialog:body:viewport").expect("the form"), rect("dialog:widget:X Distance").expect("X Distance"));
     assert!(body.contains_rect(field), "{field:?} in {body:?}");
-    // Tab goes on to Y and then to the angle in the box: the form keeps that value's field.
-    for (value, label) in [(0, "X Distance"), (1, "Y Distance"), (5, "Angle")] {
+    // Tab goes on to Y, to the angle and round to X in the box: the form keeps that value's field
+    // in view, while the message stays as it is.
+    for (value, label) in [(0, "X Distance"), (1, "Y Distance"), (5, "Angle"), (0, "X Distance")] {
         h.app.dialog.as_mut().unwrap().extra.insert("value_field".into(), json!(value));
-        h.frames(3);
+        h.frames(30);
         let (_, kept) = h.ctx.data(|d| d.get_temp::<(u64, egui::Id)>(egui::Id::unique("sc_field_in_use"))).expect("the field to keep");
         let kept = h.ctx.read_response(kept).expect("a field of the form").rect;
         let named = rect(&format!("dialog:widget:{label}")).expect("the value's field");
         assert!(named.expand(1.0).contains(kept.center()), "{label} at {named:?}, not {kept:?}");
+        let body = rect("dialog:body:viewport").expect("the form");
+        assert!(rect("dialog:notice").is_some() && body.contains_rect(kept), "{label} at {kept:?} in {body:?}");
     }
 }
 

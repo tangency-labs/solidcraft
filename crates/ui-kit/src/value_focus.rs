@@ -256,7 +256,8 @@ fn field_in_use_id() -> egui::Id {
 
 /// Note, once the form is drawn, its value field in use while no field of the form has the
 /// keyboard: the value is typed in its box in the view, or the keyboard is still on its way there.
-/// A message that takes the form's room keeps it in view ([`crate::Panel::feature_with_notice`]).
+/// A message that takes the form's room keeps it in view ([`crate::Panel::feature_with_notice`]),
+/// and so does one that stands there when another field is named.
 pub fn note_field_in_use(ctx: &egui::Context, field: egui::Id) {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|data| data.insert_temp(field_in_use_id(), (pass, field)));

@@ -2708,3 +2708,76 @@ fn a_feature_notice_keeps_the_field_typed_elsewhere_in_view() {
         assert_eq!((form.contains_rect(field), offset > 0.0), (scrolls, scrolls), "row {named:?} with one: {field:?} in {form:?}");
     }
 }
+
+/// While a message stands, the field the host names can change: Tab in the box in the view (#39149).
+/// The form follows to one the message covers and back round to the first. Once the user has
+/// scrolled away from the field in use, it stays where it is.
+#[test]
+fn a_feature_notice_follows_the_field_typed_elsewhere() {
+    const ROW: f32 = 28.0;
+    let ctx = crate::test_support::context();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
+    let time = std::cell::Cell::new(0.0);
+    // Where the `named` row is, the form's viewport and its offset, after the wheel moved it by `wheel`.
+    let draw = |named: usize, wheel: f32| {
+        let field = std::cell::Cell::new(egui::Rect::NOTHING);
+        for frame in 0..30 {
+            let over = registry::rect_of("dialog:body:viewport").map(|form| form.center());
+            registry::clear_handles();
+            time.set(time.get() + 0.1);
+            let events = match over.filter(|_| frame < 3 && wheel != 0.0) {
+                Some(over) => vec![
+                    egui::Event::PointerMoved(over),
+                    egui::Event::MouseWheel {
+                        source: egui::MouseWheelSource::Unknown,
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, wheel),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                    },
+                ],
+                None => Vec::new(),
+            };
+            let input = egui::RawInput { screen_rect: Some(vp), time: Some(time.get()), events, ..Default::default() };
+            let _ = crate::test_support::raw_frame(&ctx, input, |_| {
+                DialogButtons::Bottom.publish(&ctx);
+                let side = crate::frame::Side::Right;
+                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                let panel =
+                    Panel::new("Hole", egui::Id::unique("follows"), anchor, vp, side, Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side));
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading =
+                        FeatureOptions { icon: "fillet", title: "Hole", drag_key: "", moved: egui::Vec2::ZERO, docked: anchor, apply_label: None };
+                    let form = |ui: &mut egui::Ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for row in 0..20 {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(100.0, ROW), egui::Sense::hover());
+                            let response = ui.interact(rect, egui::Id::unique("follows_field").with(row), egui::Sense::click());
+                            if row == named {
+                                note_field_in_use(ui.ctx(), response.id);
+                                field.set(rect);
+                            }
+                        }
+                        ComputeStatus { text: None, busy: false, applying: false }
+                    };
+                    let notice = |ui: &mut egui::Ui, _new: bool| {
+                        ui.allocate_exact_size(egui::vec2(ui.available_width(), 100.0), egui::Sense::hover());
+                    };
+                    let keyed = (egui::IdSalt::new("test"), notice);
+                    panel.feature_with_notice(ui, heading, (false, true), None, form, keyed, None::<(f32, fn(&mut egui::Ui))>);
+                });
+            });
+        }
+        (field.get(), registry::rect_of("dialog:body:viewport").unwrap(), registry::count_of("dialog:body:scroll_y").unwrap())
+    };
+    let (field, form, offset) = draw(0, 0.0);
+    assert!(form.contains_rect(field) && offset == 0.0, "the first field shows: {field:?} in {form:?}");
+    for row in [8, 0, 15, 0] {
+        let (field, form, _) = draw(row, 0.0);
+        assert!(form.contains_rect(field), "row {row} is followed: {field:?} in {form:?}");
+    }
+    let (field, form, away) = draw(0, -2000.0);
+    assert!(field.bottom() < form.top() && away > 0.0, "scrolled away from the first field: {field:?} in {form:?}");
+    let (field, form, offset) = draw(1, 0.0);
+    assert!(field.bottom() < form.top() && offset == away, "the next one does not bring the form back: {field:?} in {form:?}");
+}

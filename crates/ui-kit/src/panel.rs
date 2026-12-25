@@ -387,8 +387,9 @@ pub struct StackSlot {
 /// the room it was in: the message's remedy in the form, if the host names one
 /// ([`crate::note_remedy`]), else the field being typed in, else the one the host names
 /// ([`crate::note_field_in_use`]) if it shows in `whole`, the form's room without the message. One
-/// the user scrolled away from stays away.
-fn keep_field_in_view(ui: &Ui, whole: egui::Rect) {
+/// the user scrolled away from stays away. `left`: the field the host named before, if it now names
+/// another one. While that one shows in `whole`, the form follows to the new one wherever it is.
+fn keep_field_in_view(ui: &Ui, whole: egui::Rect, left: Option<egui::Id>) {
     let margin = Tokens::get().space_4;
     if let Some((remedy, align)) = crate::value_focus::remedy(ui.ctx()) {
         ui.scroll_to_rect(remedy.expand(margin), align);
@@ -396,7 +397,9 @@ fn keep_field_in_view(ui: &Ui, whole: egui::Rect) {
     }
     let in_form = |id| ui.ctx().read_response(id).filter(|field| field.layer_id == ui.layer_id() && ui.min_rect().contains_rect(field.rect));
     let typed_in = ui.ctx().memory(|m| m.focused()).and_then(in_form);
-    let field = typed_in.or_else(|| crate::value_focus::field_in_use(ui.ctx()).and_then(in_form).filter(|field| whole.intersects(field.rect)));
+    let follows = left.and_then(in_form).is_some_and(|left| whole.intersects(left.rect));
+    let named = crate::value_focus::field_in_use(ui.ctx()).and_then(in_form);
+    let field = typed_in.or_else(|| named.filter(|field| follows || whole.intersects(field.rect)));
     if let Some(field) = field {
         ui.scroll_to_rect(field.rect.expand(margin), None);
     }
@@ -1093,6 +1096,18 @@ impl<'a> Panel<'a> {
 
     const NO_NOTICE: Option<(egui::IdSalt, fn(&mut Ui, bool))> = None;
 
+    /// The field in use the host named before ([`crate::note_field_in_use`]), if it names another
+    /// one in this pass.
+    fn field_left(&self, ctx: &egui::Context) -> Option<egui::Id> {
+        let named = crate::value_focus::field_in_use(ctx)?;
+        let last = self.id.with("notice_field");
+        ctx.data_mut(|data| {
+            let left = data.get_temp::<egui::Id>(last).filter(|left| *left != named);
+            data.insert_temp(last, named);
+            left
+        })
+    }
+
     /// Standard feature chrome with a message between the scrolling form and the actions: what
     /// the notice draws stays in view however long the form is, and takes no room while it draws
     /// nothing. Key the notice by its message: another one starts at its top, and what draws it is
@@ -1277,8 +1292,11 @@ impl<'a> Panel<'a> {
                                 })
                                 .show(ui, |ui| {
                                     let state = body(ui);
-                                    if notice_grew {
-                                        keep_field_in_view(ui, whole);
+                                    // Tab in the box in the view goes on to a field that a standing
+                                    // message can cover.
+                                    let left = self.field_left(ui.ctx());
+                                    if notice_grew || (notice_height > 0.0 && left.is_some()) {
+                                        keep_field_in_view(ui, whole, left);
                                     }
                                     state
                                 })
