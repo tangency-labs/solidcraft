@@ -6324,8 +6324,41 @@ mod typed_dimension_tests {
 
 #[cfg(test)]
 mod touch_gap_tests {
-    use super::touch_gap;
+    use super::{CurveKind, Partner, Sketch, Vec2, piece_reach, touch_gap, turning_gap};
     use cad_geom::det::DetMath;
+    use solidcraft_geom::prelude::*;
+
+    /// The gap is the same whether the pieces too far away are skipped or every one is walked, along an
+    /// open and a closed fit spline of 40 points, for lines and rounds of all sizes near and far (#39671).
+    #[test]
+    fn skipping_far_pieces_finds_the_same_touch() {
+        for periodic in [false, true] {
+            let mut sk = Sketch::new();
+            let mut pts: Vec<usize> = (0..40)
+                .map(|i| {
+                    let a = f64::from(i) * std::f64::consts::TAU / 40.0;
+                    sk.add_point(Vec2::new(50.0 * a.det_cos(), (30.0 + 8.0 * (5.0 * a).det_sin()) * a.det_sin()), None).unwrap()
+                })
+                .collect();
+            if periodic {
+                pts.push(pts[0]);
+            }
+            let s = sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None, handles: Vec::new() }, None).unwrap();
+            let segs = sk.exact_segs(s).unwrap();
+            assert!(segs.len() > 30);
+            let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
+            for k in 0..300 {
+                let k = f64::from(k);
+                let from = Vec2::new(90.0 * (1.7 * k).det_sin(), 70.0 * (2.9 * k).det_cos());
+                let to = from + Vec2::new((0.37 * k).det_cos(), (0.37 * k).det_sin()) * 20.0;
+                for other in [Partner::Line(from, to), Partner::Round(from, 0.5 + 0.3 * k)] {
+                    let skipping = turning_gap(segs.len(), &at, &|i| piece_reach(&segs[i]), other).unwrap();
+                    let whole = turning_gap(segs.len(), &at, &|_| f64::INFINITY, other).unwrap();
+                    assert!((skipping.abs() - whole.abs()).abs() < 1e-12, "periodic {periodic}, {k}: {skipping} {whole}");
+                }
+            }
+        }
+    }
 
     /// #11535: an open curve that touches the other at its end (the gap y = 9t^2 - 8t^3 starts at
     /// zero with zero slope, and has its interior maximum 1.63 further on) has residual zero.
