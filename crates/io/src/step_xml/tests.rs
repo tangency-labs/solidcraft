@@ -173,11 +173,26 @@ fn units_of_length_by_name() {
 /// A placement with a scale or a mirrored one is no place for a part: the part is left out by name.
 #[test]
 fn a_placement_that_cannot_be_read_leaves_its_part_out() {
-    let scaled = matrix(NO_TURN, "0 0 0").replace("<Translation", "<Scale>2.0</Scale><Translation");
-    for placement in [scaled, matrix("1 0 0", "0 0 0"), matrix(NO_TURN, "0 nan 0"), matrix(NO_TURN, "0 1e999 0"), String::new()] {
-        let top = part("top", &(usage("bolt.1", &placement) + &usage("bolt.2", &matrix(NO_TURN, "0 0 0"))));
+    let scaled = |by: &str| matrix(NO_TURN, "0 0 0").replace("<Translation", &format!("<Scale>{by}</Scale><Translation"));
+    let placed = |placement: &str| {
+        let top = part("top", &(usage("bolt.1", placement) + &usage("bolt.2", &matrix(NO_TURN, "0 0 0"))));
         let bolt = part("bolt", &(shape("bolt.stp") + &occurrence("bolt.1") + &occurrence("bolt.2")));
-        let read = read_ok(&file(&[MM, &top, &bolt, &stored("bolt.stp")].concat()));
+        read_ok(&file(&[MM, &top, &bolt, &stored("bolt.stp")].concat()))
+    };
+    let of_size = placed(&scaled("1"));
+    assert_eq!((of_size.structure.parts[0].children.len(), of_size.warnings), (2, vec![]));
+    for placement in [
+        scaled("2.0"),
+        scaled("NaN"),
+        scaled("inf"),
+        scaled("-inf"),
+        scaled("one"),
+        matrix("1 0 0", "0 0 0"),
+        matrix(NO_TURN, "0 nan 0"),
+        matrix(NO_TURN, "0 1e999 0"),
+        String::new(),
+    ] {
+        let read = placed(&placement);
         assert_eq!(read.structure.parts[0].children.len(), 1, "{placement}");
         assert_eq!(read.warnings, ["1 part was left out because the position can't be read or is not a rigid one: `bolt.1` of `top`"], "{placement}");
     }

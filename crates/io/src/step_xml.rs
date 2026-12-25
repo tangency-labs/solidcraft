@@ -657,7 +657,7 @@ impl<'a> Reading<'a> {
     fn axes(&mut self, node: usize, unit: Option<LengthUnit>) -> Option<Placement> {
         let tree = self.tree;
         let text = |name: &str| tree.child(node, name).and_then(|n| tree.text(n));
-        let scale = text("Scale").map_or(Some(1.0), |s| s.parse::<f64>().ok())?;
+        let [scale] = text("Scale").map_or(Some([1.0]), numbers)?;
         if (scale - 1.0).abs() > 1e-9 {
             return None;
         }
