@@ -3357,6 +3357,48 @@ fn a_scratch_picture_can_be_saved_and_leaves_nothing_behind() {
     assert!(!folder.exists(), "{}", folder.display());
 }
 
+/// A picture the app is still drawing when its call returns keeps its folder: the app saves it
+/// there when it finishes, and `pending` gives that result (#40683). It goes with the next picture
+/// that succeeds; one whose call failed for good goes at once.
+#[test]
+fn a_picture_still_being_drawn_keeps_its_folder_until_a_later_one_succeeds() {
+    solidcraft_engine_app::install();
+    use crate::backend::STILL_RUNNING;
+    use solidcraft_engine::io::vfs;
+    let app = |answer: fn(&str) -> Result<Value, String>| Answers {
+        calls: Vec::new(),
+        answer: Box::new(move |method, p| match method {
+            "ui.render" => answer(p["path"].as_str().unwrap()),
+            "engine.execute" => answer(p["params"]["overlay"].as_str().unwrap()),
+            _ => Ok(json!({})),
+        }),
+    };
+    let path = |b: &Answers| {
+        let (_, p) = b.calls.last().unwrap();
+        p["path"].as_str().or(p["params"]["overlay"].as_str()).unwrap().to_string()
+    };
+    let shot = ("screenshot", json!({"source": "model"}));
+    let compared = ("compare_picture", json!({"reference": "target.png"}));
+    let mut late = Vec::new();
+    for (tool, args) in [&shot, &compared] {
+        let mut b = app(|_| Err(format!("{STILL_RUNNING} it is still running in the app")));
+        assert_eq!(crate::call_tool(&mut b, tool, args)["isError"], true, "{tool}");
+        vfs::write(&path(&b), b"late").unwrap_or_else(|e| panic!("{tool}: {e}"));
+        late.push(path(&b));
+
+        let mut b = app(|_| Err("render failed: no".into()));
+        assert_eq!(crate::call_tool(&mut b, tool, args)["isError"], true, "{tool}");
+        assert!(!std::path::Path::new(&path(&b)).parent().unwrap().exists(), "{tool}");
+        assert!(late.iter().all(|p| vfs::is_file(p)), "{tool}: {late:?}");
+    }
+    let mut b = app(|path| vfs::write(path, b"picture").map(|()| json!({})).map_err(|e| e.to_string()));
+    let r = crate::call_tool(&mut b, shot.0, &shot.1);
+    assert_ne!(r["isError"], true, "{r}");
+    for p in late.iter().chain([&path(&b)]) {
+        assert!(!std::path::Path::new(p).parent().unwrap().exists(), "{p}");
+    }
+}
+
 /// `compare_picture` (#1486): the overlay comes back as an image block and the numbers as text.
 #[test]
 fn compare_picture_returns_the_overlay_as_an_image() {

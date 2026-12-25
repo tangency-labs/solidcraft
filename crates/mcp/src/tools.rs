@@ -4939,7 +4939,8 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
     let mut params = pick(a, &["reference", "view", "camera", "bodies", "crop_px", "crop_fraction", "part_fills_crop", "fit", "rows"]);
     params["overlay"] = json!(path);
     let ran = exec(b, "inspect.compare_picture", params);
-    let png = vfs::read(path, MAX_IMAGE_BYTES);
+    let png = vfs::read(path, MAX_IMAGE_BYTES).map_err(|e| format!("{path}: {e} (is the app on another machine?)"));
+    scratch.done(ran.as_ref().err().map(String::as_str));
     match ran {
         Ok(mut info) => {
             if let Some(obj) = info.as_object_mut() {
@@ -4948,7 +4949,7 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
             match png {
                 Ok(png) => solidcraft_mcp_server::image_result(&png, "image/png", info.to_string()),
                 Err(e) => {
-                    info["overlay_error"] = json!(format!("{path}: {e} (is the app on another machine?)"));
+                    info["overlay_error"] = json!(e);
                     json!({"content": [{"type": "text", "text": info.to_string()}]})
                 }
             }
@@ -4958,6 +4959,17 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
 }
 
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
+    if let Some(path) = str_arg(a, "path").filter(|p| !p.trim().is_empty()) {
+        return capture_to(b, a, path, true);
+    }
+    let scratch = crate::ScratchPicture::new(&format!("shot-{}", SHOT.fetch_add(1, Ordering::Relaxed)))?;
+    let captured = capture_to(b, a, scratch.path(), false);
+    scratch.done(captured.as_ref().err().map(String::as_str));
+    captured
+}
+
+/// [`capture`] through the file `path`, which the reply names when the caller keeps it.
+fn capture_to(b: &mut dyn Backend, a: &Map<String, Value>, path: &str, keep: bool) -> Result<(Vec<u8>, Value), String> {
     // Reject degree-valued FOV upfront with a clear radians suggestion instead of a generic camera failure.
     if let Some(fov) = a.get("camera").and_then(|c| c.get("fov")).and_then(Value::as_f64)
         && (!fov.is_finite() || !(0.0..std::f64::consts::PI).contains(&fov))
@@ -5021,13 +5033,6 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     if a.get("fit").and_then(Value::as_bool) == Some(true) && !str_arg(a, "view").is_some_and(|v| VIEWS.contains(&v) && v != "home") {
         b.call("ui.view", json!({"view": "fit"}))?;
     }
-    let keep = str_arg(a, "path").filter(|p| !p.trim().is_empty()).map(str::to_string);
-    // Held until the reply is made, then deleted.
-    let scratch = match &keep {
-        Some(_) => None,
-        None => Some(crate::ScratchPicture::new(&format!("shot-{}", SHOT.fetch_add(1, Ordering::Relaxed)))?),
-    };
-    let path = scratch.as_ref().map(crate::ScratchPicture::path).or(keep.as_deref()).unwrap_or_default();
     let size = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d).clamp(16, 4096);
     let render = |b: &mut dyn Backend| {
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
@@ -5070,7 +5075,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         _ => (info.get("width").cloned().unwrap_or(Value::Null), info.get("height").cloned().unwrap_or(Value::Null)),
     };
     let bytes = png.len();
-    let mut reply = json!({"source": source, "path": keep, "width": w, "height": h, "bytes": bytes});
+    let mut reply = json!({"source": source, "path": keep.then_some(path), "width": w, "height": h, "bytes": bytes});
     if let Some(why) = fallback {
         reply["fallback"] = json!(format!("the window gave no picture ({why}); this is a model render"));
     }

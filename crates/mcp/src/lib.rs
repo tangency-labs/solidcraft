@@ -187,6 +187,9 @@ fn let_go() {}
 /// folder must survive. Looking up the cached path never creates a folder just to clean it up.
 pub fn cleanup_scratch_dir() {
     if let Some(Some(dir)) = SCRATCH_DIR.get() {
+        if let Ok(mut unsettled) = UNSETTLED.lock() {
+            unsettled.clear();
+        }
         let_go();
         let _ = std::fs::remove_dir(dir);
     }
@@ -194,11 +197,16 @@ pub fn cleanup_scratch_dir() {
 
 /// A picture this server has written, reads back and deletes: a file in a new folder of its own
 /// inside [`scratch_dir`], since on Windows no file can be saved in the held folder itself
-/// ([`remove_at_exit`]). Both go when this is dropped.
+/// ([`remove_at_exit`]). Both go when this is dropped, which [`ScratchPicture::done`] puts off
+/// while the app may still write it.
 pub(crate) struct ScratchPicture {
     folder: Option<PathBuf>,
     path: String,
 }
+
+/// Pictures whose request was still running in the app when its call returned: the app writes them
+/// when it finishes, and `pending` gives that result.
+static UNSETTLED: std::sync::Mutex<Vec<ScratchPicture>> = std::sync::Mutex::new(Vec::new());
 
 impl ScratchPicture {
     /// The place for the picture `<name>.png`; `name` is used once per process. Without a scratch
@@ -214,6 +222,18 @@ impl ScratchPicture {
 
     pub(crate) fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The call that asked for the picture has ended, with this error if it failed. A picture whose
+    /// request may still run is kept until a later one succeeds, since a call waits for the
+    /// request before it, or until the server ends.
+    pub(crate) fn done(self, error: Option<&str>) {
+        let Ok(mut unsettled) = UNSETTLED.lock() else { return };
+        match error {
+            None => unsettled.clear(),
+            Some(e) if e.contains(backend::STILL_RUNNING) => unsettled.push(self),
+            Some(_) => {}
+        }
     }
 }
 
