@@ -783,8 +783,8 @@ fn a_step_xml_part_file_in_another_place_does_not_stand_in_for_a_missing_one() {
 }
 
 /// What a STEP XML file says of a part `Part` whose own shape is in the first of `shapes`, with the
-/// other shapes after it: each is split into the files it lists. To be put in place of the
-/// `DefiningGeometry` of [`step_xml`], and the models and files they refer to.
+/// other shapes after it: each is split into the files it lists. To be put in the part by
+/// [`with_shapes`], and the models and files they refer to.
 fn split_shapes(shapes: &[&[&str]]) -> (String, String) {
     let (mut others, mut objects) = (String::new(), String::new());
     for (i, files) in shapes.iter().enumerate() {
@@ -813,6 +813,13 @@ fn split_shapes(shapes: &[&[&str]]) -> (String, String) {
     (format!("<DefiningGeometry uidRef=\"shape0\"/>{others}"), objects)
 }
 
+/// `xml` with the shapes of [`split_shapes`] in the part `at` of [`step_xml`], which has no file there.
+fn with_shapes(xml: &str, at: usize, shapes: &str) -> String {
+    let view = format!("<PartView uid=\"v{at}\" xsi:type=\"n0:AssemblyDefinition\">");
+    assert!(xml.contains(&view), "{view}");
+    xml.replace(&view, &(view.clone() + shapes))
+}
+
 /// Another shape of a part can be split into files too. It stands in with all of them, and one that
 /// is there as a whole goes before one with a file missing. By hand: the halves are boxes of
 /// 1 × 2 × 3 and 4 × 5 × 6 and the simple shape one of 7 × 8 × 9, all moved by 100 with the part.
@@ -821,8 +828,8 @@ fn a_step_xml_shape_split_into_files_stands_in_whole_or_what_is_missing_is_told(
     let dir = temp_dir("stpx-split");
     let (defining, objects) = split_shapes(&[&["own.stp"], &["half-1.stp", "half-2.stp"], &["simple.stp"]]);
     let placed = [("Part", "part.1", cartesian(NO_TURN, "100 0 0"))];
-    let xml = step_xml("milli metre", &[("Top", "", &placed), ("Part", "unused.stp", &[])], &objects);
-    let path = written(&dir, "top.stpx", &xml.replace("<DefiningGeometry uidRef=\"m1\"/>", &defining));
+    let xml = step_xml("milli metre", &[("Top", "", &placed), ("Part", "", &[])], &objects);
+    let path = written(&dir, "top.stpx", &with_shapes(&xml, 1, &defining));
     let import = || {
         let mut s = Session::default();
         let r = run(&mut s, "file.insert_step", json!({"path": path}));
@@ -903,9 +910,9 @@ fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
     pair_file(&dir, "right.stp", [("Foot", [3.0, 3.0, 1.0], 20.0), ("Ring", [4.0, 4.0, 1.0], 30.0)]);
     box_file(&dir, "block.stp", [5.0, 6.0, 7.0]);
     let (defining, objects) = split_shapes(&[&["left.stp", "right.stp"]]);
-    let import = |parts: &[(&str, &str, &[(&str, &str, String)])], split: &str| {
+    let import = |parts: &[(&str, &str, &[(&str, &str, String)])], split: usize| {
         let xml = step_xml("milli metre", parts, &objects);
-        let path = written(&dir, "top.stpx", &xml.replace(&format!("<DefiningGeometry uidRef=\"{split}\"/>"), &defining));
+        let path = written(&dir, "top.stpx", &with_shapes(&xml, split, &defining));
         let mut s = Session::default();
         let r = run(&mut s, "file.insert_step", json!({"path": path}));
         (s, r)
@@ -929,7 +936,7 @@ fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
 
     // A part of the assembly with the four, moved by 100. The group of the import holds its one place.
     let placed = [("Part", "part.1", cartesian(NO_TURN, "100 0 0"))];
-    let (mut s, r) = import(&[("Top", "", &placed), ("Part", "unused.stp", &[])], "m1");
+    let (mut s, r) = import(&[("Top", "", &placed), ("Part", "", &[])], 1);
     assert_eq!(shown_boxes(&s), boxes(&four(100.0)));
     assert_eq!((groups(&s), &r["rigid_members"], &r["subcomponents"]), (vec![("Part".into(), 4), ("top".into(), 1)], &json!(1), &json!(5)), "{r}");
     assert_eq!(warnings(&r), Vec::<String>::new(), "the assembly has no file of its own");
@@ -943,7 +950,7 @@ fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
 
     // The one assembly at the top is the import's component: its files' four join the block it places.
     let placed = [("Block", "block.1", cartesian(NO_TURN, "0 0 0"))];
-    let (mut s, r) = import(&[("Top", "unused.stp", &placed), ("Block", "block.stp", &[])], "m0");
+    let (mut s, r) = import(&[("Top", "", &placed), ("Block", "block.stp", &[])], 0);
     let [pin, cap, foot, ring] = four(0.0);
     assert_eq!(shown_boxes(&s), boxes(&[block, pin, cap, foot, ring]));
     assert_eq!((groups(&s), &r["rigid_members"], &r["subcomponents"]), (vec![("top".into(), 5)], &json!(5), &json!(5)), "{r}");
@@ -954,7 +961,7 @@ fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
     // In an assembly below the top one they join the import's group too: it holds the block there, and
     // `component.unlock` takes a group only when no other holds something in its component.
     let sub = [("Sub", "sub.1", cartesian(NO_TURN, "100 0 0"))];
-    let (mut s, r) = import(&[("Top", "", &sub), ("Sub", "unused.stp", &placed), ("Block", "block.stp", &[])], "m1");
+    let (mut s, r) = import(&[("Top", "", &sub), ("Sub", "", &placed), ("Block", "block.stp", &[])], 1);
     assert_eq!(shown_boxes(&s), boxes(&[&four(100.0)[..], &[[100.0, 0.0, 0.0, 105.0, 6.0, 7.0]]].concat()));
     assert_eq!((groups(&s), &r["rigid_members"], &r["subcomponents"]), (vec![("top".into(), 6)], &json!(6), &json!(6)), "{r}");
     run(&mut s, "component.unlock", json!({"component": "top"}));
@@ -962,14 +969,14 @@ fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
 
     // Without the block's file there is nothing below that could be there twice.
     std::fs::remove_file(dir.join("block.stp")).unwrap();
-    let (s, r) = import(&[("Top", "unused.stp", &placed), ("Block", "block.stp", &[])], "m0");
+    let (s, r) = import(&[("Top", "", &placed), ("Block", "block.stp", &[])], 0);
     assert_eq!(
         (shown_boxes(&s), warnings(&r)),
         (boxes(&[pin, cap, foot, ring]), vec!["1 part file was not found: `block.stp` (part `Block`)".to_string()])
     );
 
     // A part on its own, with no assembly around it.
-    let (mut s, r) = import(&[("Part", "unused.stp", &[])], "m0");
+    let (mut s, r) = import(&[("Part", "", &[])], 0);
     assert_eq!((groups(&s), &r["rigid_members"], warnings(&r).len()), (vec![("top".into(), 4)], &json!(4), 0), "{r}");
     run(&mut s, "component.unlock", json!({"component": "top"}));
     assert!(groups(&s).is_empty());
@@ -987,8 +994,8 @@ fn deleting_a_step_xml_part_file_leaves_what_else_is_in_its_component() {
     }
     let (defining, objects) = split_shapes(&[&["left.stp", "right.stp"]]);
     let placed = [("Pair", "pair.1", cartesian(NO_TURN, "100 0 0")), ("Lone", "lone.1", cartesian(NO_TURN, "200 0 0"))];
-    let xml = step_xml("milli metre", &[("Top", "own.stp", &placed), ("Pair", "unused.stp", &[]), ("Lone", "lone.stp", &[])], &objects);
-    let path = written(&dir, "top.stpx", &xml.replace("<DefiningGeometry uidRef=\"m1\"/>", &defining));
+    let xml = step_xml("milli metre", &[("Top", "own.stp", &placed), ("Pair", "", &[]), ("Lone", "lone.stp", &[])], &objects);
+    let path = written(&dir, "top.stpx", &with_shapes(&xml, 1, &defining));
     let mut s = Session::default();
     let r = run(&mut s, "file.insert_step", json!({"path": path}));
     let added: Vec<u64> = r["features_added"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect();

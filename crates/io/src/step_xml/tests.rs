@@ -199,8 +199,9 @@ fn a_position_is_in_the_unit_of_its_assembly() {
         (unit.mm, read.warnings)
     };
     assert_eq!(of(&[MM, space, &top, &bolt, &stored("bolt.stp")]), (1000.0, vec![]));
-    assert_eq!(of(&[MM, &top, &bolt, &stored("bolt.stp")]), (1.0, vec![]));
-    let (mm, warnings) = of(&[&top, &bolt, &stored("bolt.stp")]);
+    let dummy = composed("m-dummy", &[]);
+    assert_eq!(of(&[MM, &dummy, &top, &bolt, &stored("bolt.stp")]), (1.0, vec![]));
+    let (mm, warnings) = of(&[&dummy, &top, &bolt, &stored("bolt.stp")]);
     assert_eq!((mm, warnings), (1.0, vec!["the file names no unit of length for 1 position: read as millimetres".to_string()]));
 }
 
@@ -367,6 +368,114 @@ fn another_shape_keeps_its_files_together() {
     assert_eq!(names(&s.parts[0].geometry), ["own.jt"]);
     let others: Vec<_> = s.parts[0].alternatives.iter().map(|files| names(files)).collect();
     assert_eq!(others, [vec!["a.stp", "b.stp"], vec!["own.jt", "c.stp"], vec!["d.stp", "e.stp"], vec!["f.stp"]]);
+}
+
+/// The model `uid`, made of others: each with the type of the relationship to it and what
+/// that has besides.
+fn composed(uid: &str, parts: &[(&str, &str, &str)]) -> String {
+    let related: String = parts
+        .iter()
+        .map(|(model, kind, more)| format!(r#"<RepresentationRelationship uid="r-{uid}-{model}" xsi:type="n0:{kind}">{more}<Related uidRef="{model}"/></RepresentationRelationship>"#))
+        .collect();
+    format!(
+        r#"<RepresentationContext uid="c-{uid}"><Representations><Representation uid="{uid}" xsi:type="n0:ComposedGeometricModel"><Id id="{uid}"/>{related}</Representation></Representations></RepresentationContext>"#
+    )
+}
+
+const SAME: &str = "GeometricRepresentationRelationshipWithSameCoordinateSpace";
+const MOVED: &str = "GeometricRepresentationRelationshipWithCartesianTransformation";
+const BY_FRAMES: &str = "GeometricRepresentationRelationshipWithPlacementTransformation";
+
+/// A piece of a shape with a position of its own there, or a mirrored one, is left out, and told
+/// once for the whole import, also where two shapes have the same model.
+#[test]
+fn a_piece_of_a_shape_in_another_place_is_told() {
+    let of = |parts: &[(&str, &str, &str)]| {
+        let twice = r#"<DefiningGeometry uidRef="m"/><AuxiliaryGeometry><GeometricModel uidRef="m"/></AuxiliaryGeometry>"#;
+        let stored = ["a.stp", "b.stp", "c.stp", "d.stp"].map(stored).concat();
+        let class = r#"<Classification uid="mirror"><Class><ClassString>mirroring</ClassString></Class></Classification>"#;
+        let read =
+            read_ok(&file(&[MM, class, &part("a", twice), &part("b", r#"<DefiningGeometry uidRef="m"/>"#), &composed("m", parts), &stored].concat()));
+        (read.structure.files.into_iter().map(|f| f.path).collect::<Vec<_>>(), read.warnings)
+    };
+    let mirrored = r#"<ClassifiedAs><Classification uidRef="mirror"/></ClassifiedAs>"#;
+    let unused = |files: &str| format!("{files} in the shape of no part: not read: ");
+    let (files, warnings) = of(&[("m-a.stp", SAME, ""), ("m-b.stp", MOVED, ""), ("m-c.stp", SAME, ""), ("m-d.stp", SAME, "")]);
+    assert_eq!(files, ["a.stp", "c.stp", "d.stp"]);
+    assert_eq!(warnings, ["1 model in the shape of a part was left out because it has a position of its own there or is mirrored: `b.stp` of `a`"]);
+    let (files, warnings) = of(&[("m-a.stp", SAME, ""), ("m-b.stp", BY_FRAMES, ""), ("m-c.stp", SAME, mirrored)]);
+    assert_eq!(files, ["a.stp"]);
+    let left_out = "2 models in the shapes of parts were left out because they have a position of their own there or are mirrored: `b.stp` of `a`, `c.stp` of `a`";
+    assert_eq!(warnings, [left_out.to_string(), unused("1 file of a geometric model is") + "`d.stp`"]);
+    let (_, warnings) = of(&[("m-a.stp", SAME, "")]);
+    assert_eq!(warnings, [unused("3 files of geometric models are") + "`b.stp`, `c.stp`, `d.stp`"]);
+}
+
+/// The model of an assembly refers to those of its parts by where they are. They come in as parts:
+/// that is no geometry left out, whether or not the placement names the relationship. In a part that
+/// has no parts of its own it is one, as in the mirrored shape of another part (7.7).
+#[test]
+fn an_ordinary_assembly_has_nothing_to_tell() {
+    let bolt =
+        part("bolt", &(shape("bolt.jt") + r#"<AuxiliaryGeometry><GeometricModel uidRef="m-bolt.stp"/></AuxiliaryGeometry>"# + &occurrence("bolt.1")));
+    let turn = format!("<Transformation><RotationMatrix>{NO_TURN}</RotationMatrix><TranslationVector>1 2 3</TranslationVector></Transformation>");
+    let space = composed("m", &[("m-weld.stp", SAME, ""), ("m-bolt.jt", MOVED, &turn), ("m-bolt.stp", MOVED, &turn)]);
+    let own = r#"<DefiningGeometry uidRef="m"/>"#;
+    let of = |parts: &str| read_ok(&file(&[MM, parts, &bolt, &space, &["weld.stp", "bolt.jt", "bolt.stp"].map(stored).concat()].concat()));
+    for placement in [
+        r#"<RepresentationRelationship uidRef="r-m-m-bolt.jt"/><RepresentationRelationship uidRef="r-m-m-bolt.stp"/>"#.to_string(),
+        r#"<RepresentationRelationship uidRef="r-m-m-bolt.jt"/>"#.to_string(),
+        matrix(NO_TURN, "1 2 3"),
+    ] {
+        let read = of(&part("top", &(own.to_string() + &usage("bolt.1", &placement))));
+        assert_eq!((read.structure.parts.len(), read.warnings), (2, vec![]), "{placement}");
+    }
+    let top = part("top", &usage("bolt.1", &matrix(NO_TURN, "1 2 3")));
+    let read = of(&(top + &part("mirrored", own)));
+    let left_out = "2 models in the shapes of parts were left out because they have a position of their own there or are mirrored: `bolt.jt` of `mirrored`, `bolt.stp` of `mirrored`";
+    assert!(read.warnings.contains(&left_out.to_string()), "{:?}", read.warnings);
+}
+
+/// 7.8.2: a flexible part has another shape in one of its uses.
+#[test]
+fn a_shape_of_one_use_only_is_told() {
+    let bent = |own: &str| occurrence("hose.2").replace("</Occurrence>", &(own.to_string() + "</Occurrence>"));
+    let of = |own: &str, files: &[&str]| {
+        let top = part("top", &(usage("hose.1", &matrix(NO_TURN, "0 0 0")) + &usage("hose.2", &matrix(NO_TURN, "0 0 9"))));
+        let hose = part("hose", &(shape("hose.stp") + &occurrence("hose.1") + &bent(own)));
+        let read = read_ok(&file(&([MM, &top, &hose].concat() + &files.iter().map(|f| stored(f)).collect::<String>())));
+        assert_eq!((read.structure.files.len(), read.structure.parts[0].children.len()), (1, 2));
+        read.warnings
+    };
+    let told = "1 occurrence has a shape for that use only, which is not read: the shape of the part is used: `hose.2`";
+    assert_eq!(of(&shape("bent.stp"), &["hose.stp", "bent.stp"]), [told]);
+    assert_eq!(of(&shape("bent.stp"), &["hose.stp"]), [told], "its model is not in the file");
+    assert_eq!(of(&shape("hose.stp"), &["hose.stp"]), [""; 0]);
+}
+
+/// A reference to a model or a file that is not there leaves a shape without a piece.
+#[test]
+fn a_model_or_a_file_that_is_not_there_is_told() {
+    let without = "1 part names a geometric model or a file that is not in the STEP XML file: `a`";
+    let of = |view: &str, more: &str| {
+        let read = read_ok(&file(&[MM, &part("a", view), more, &stored("a.stp")].concat()));
+        assert_eq!(read.structure.files.len(), 1);
+        (read.warnings, read.skipped.into_iter().collect::<Vec<_>>())
+    };
+    let own = shape("a.stp");
+    assert_eq!(of(&own, ""), (vec![], vec![]));
+    assert_eq!(of(&(own.clone() + &shape("gone.stp")), ""), (vec![without.to_string()], vec![]));
+    let made = r#"<DefiningGeometry uidRef="m"/>"#;
+    assert_eq!(of(made, &composed("m", &[("m-a.stp", SAME, ""), ("m-gone.stp", SAME, "")])), (vec![without.to_string()], vec![]));
+    let no_file = stored("b.stp").replace(r#"<File uid="f-b.stp""#, r#"<File uid="f-other""#);
+    assert_eq!(of(&(own.clone() + &shape("b.stp")), &no_file), (vec![without.to_string()], vec![]));
+    // A model that does not say its file has it from the document of the part (11.1).
+    let by_document = shape("b.stp") + &conforms("f-a.stp");
+    let bare = stored("b.stp").replace(r#"<ExternalFile uidRef="f-b.stp"/>"#, "").replace("m-a.stp", "x");
+    let (warnings, _) = of(&by_document, &bare);
+    assert_eq!(warnings, [""; 0]);
+    let halves = document("d", &[&[&["a.stp", "gone.stp"]]]);
+    assert_eq!(of(&conforms("d"), &halves), (vec![], vec![("DigitalFile".to_string(), 1)]));
 }
 
 /// Geometry at assembly level and a split model: a composed model names others in the same place.

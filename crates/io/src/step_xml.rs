@@ -409,9 +409,81 @@ impl<'a> Reading<'a> {
         if tops.is_empty() {
             return Err(Error::Nothing);
         }
+        self.say_what_is_left_out(&views, &shapes, &used, &placing);
         self.say_what_was_assumed();
         let structure = self.structure(&views, &usages, &shapes, &tops);
         Ok(Read { structure, skipped: self.skipped, warnings: self.warnings })
+    }
+
+    /// Tell of the geometry that is in no shape read, each thing once.
+    fn say_what_is_left_out(&mut self, views: &[View], shapes: &[Shape], used: &HashSet<usize>, placing: &HashSet<usize>) {
+        let tree = self.tree;
+        let occurrences: Vec<usize> = tree.all().filter(|n| tree.name(*n) == "Occurrence").collect();
+        // The model of an assembly can refer to those of the parts placed in it, which bring in their
+        // shapes themselves.
+        let placed = views.iter().enumerate().filter(|(i, _)| used.contains(i)).map(|(_, v)| v.node).chain(occurrences.iter().copied());
+        let of_placed: HashSet<usize> = placed.flat_map(|node| self.models_named(node)).filter_map(|m| self.referred(m)).collect();
+        let (mut moved, mut without, mut reshaped, mut loose) = (Named::default(), Named::default(), Named::default(), Named::default());
+        let mut relations = HashSet::new();
+        let mut of_view = HashSet::new();
+        // The files that are read or that a message names.
+        let mut told = HashSet::new();
+        for (view, shape) in views.iter().zip(shapes) {
+            for file in shape.geometry.iter().chain(shape.alternatives.iter().flatten()) {
+                of_view.insert((view.node, *file));
+                told.insert(*file);
+            }
+            let models = self.models_of(&self.models_named(view.node), placing);
+            // A model without its file is none when a document names the file.
+            if models.missing && (!models.files.is_empty() || shape.geometry.is_empty()) {
+                without.add(|| format!("`{}`", self.label(Some(view))));
+            }
+            let assembly = tree.child(view.node, "ViewOccurrenceRelationship").is_some();
+            for (relation, related) in models.apart {
+                let model = self.referred(related);
+                if (assembly && model.is_some_and(|m| of_placed.contains(&m))) || !relations.insert(relation) {
+                    continue;
+                }
+                let files = self.files_of(&[related], placing);
+                let name = files.first().map(|f| self.file(*f).path).or_else(|| self.id(model?)).unwrap_or_else(|| "unnamed model".into());
+                moved.add(|| format!("`{name}` of `{}`", self.label(Some(view))));
+                told.extend(files);
+            }
+        }
+        // A flexible part has another shape in each use (7.8.2).
+        for occurrence in occurrences {
+            let own = self.models_of(&self.models_named(occurrence), placing);
+            let part = tree.around(occurrence, "PartView").unwrap_or(occurrence);
+            if own.missing || own.files.iter().any(|f| !of_view.contains(&(part, *f))) {
+                reshaped.add(|| format!("`{}`", self.id(occurrence).unwrap_or_else(|| "unnamed occurrence".into())));
+                told.extend(own.files);
+            }
+        }
+        for model in tree.all().filter(|n| tree.name(*n) == "Representation" && is_geometric_model(self.kind(*n))) {
+            if let Some(file) = self.file_of(model).filter(|f| told.insert(*f)) {
+                loose.add(|| format!("`{}`", self.file(file).path));
+            }
+        }
+        if moved.count > 0 {
+            let models = counted(
+                moved.count,
+                "model in the shape of a part was left out because it has a position of its own there or is mirrored",
+                "models in the shapes of parts were left out because they have a position of their own there or are mirrored",
+            );
+            self.warnings.push(format!("{models}: {moved}"));
+        }
+        if without.count > 0 {
+            let parts = counted(without.count, "part names", "parts name");
+            self.warnings.push(format!("{parts} a geometric model or a file that is not in the STEP XML file: {without}"));
+        }
+        if reshaped.count > 0 {
+            let occurrences = counted(reshaped.count, "occurrence has", "occurrences have");
+            self.warnings.push(format!("{occurrences} a shape for that use only, which is not read: the shape of the part is used: {reshaped}"));
+        }
+        if loose.count > 0 {
+            let files = counted(loose.count, "file of a geometric model is", "files of geometric models are");
+            self.warnings.push(format!("{files} in the shape of no part: not read: {loose}"));
+        }
     }
 
     fn say_what_was_assumed(&mut self) {
@@ -804,26 +876,56 @@ impl<'a> Reading<'a> {
         Ok(out)
     }
 
+    /// What names the geometric models of `node` (a view or an occurrence): its own, then the others.
+    fn models_named(&self, node: usize) -> Vec<usize> {
+        let tree = self.tree;
+        let others = tree.each(node, "AuxiliaryGeometry").flat_map(|a| tree.each(a, "GeometricModel"));
+        tree.each(node, "DefiningGeometry").chain(others).collect()
+    }
+
+    /// The file a geometric model is in.
+    fn file_of(&self, model: usize) -> Option<usize> {
+        self.tree.child(model, "ExternalFile").and_then(|f| self.object(f)).filter(|f| self.tree.name(*f) == "File")
+    }
+
+    fn files_of(&self, given: &[usize], placing: &HashSet<usize>) -> Vec<usize> {
+        self.models_of(given, placing).files
+    }
+
     /// The files the geometric models `given` refers to are in: each model's own file, and those of
     /// the models it is made of in the same place (geometry of an assembly, 11.1; a split model).
-    fn files_of(&self, given: &[usize], placing: &HashSet<usize>) -> Vec<usize> {
+    /// With them, what these models name that is not among the files.
+    fn models_of(&self, given: &[usize], placing: &HashSet<usize>) -> Models {
         let tree = self.tree;
+        let mut out = Models { missing: given.iter().any(|g| self.referred(*g).is_none()), ..Default::default() };
         let mut open: Vec<usize> = given.iter().rev().filter_map(|g| self.referred(*g)).collect();
-        let (mut seen, mut files) = (HashSet::new(), Vec::new());
+        let mut seen = HashSet::new();
         while let Some(model) = open.pop() {
             if !seen.insert(model) {
                 continue;
             }
-            files.extend(tree.child(model, "ExternalFile").and_then(|f| self.object(f)).filter(|f| tree.name(*f) == "File"));
-            let parts = tree.each(model, "RepresentationRelationship").filter(|r| {
-                matches!(self.kind(*r), "GeometricRepresentationRelationshipWithSameCoordinateSpace" | "GeneralGeometricRepresentationRelationship")
-                    && !placing.contains(r)
-                    && !self.classified(*r, "mirroring")
-            });
-            let related: Vec<usize> = parts.filter_map(|r| tree.child(r, "Related").and_then(|m| self.referred(m))).collect();
-            open.extend(related.into_iter().rev());
+            let file = self.file_of(model);
+            out.missing |= file.is_none() && self.kind(model).starts_with("External");
+            out.files.extend(file);
+            let mut parts = Vec::new();
+            for relation in tree.each(model, "RepresentationRelationship").filter(|r| !placing.contains(r)) {
+                let Some((related, of)) = tree.child(relation, "Related").and_then(|r| Some((r, self.referred(r)?))) else {
+                    out.missing = true;
+                    continue;
+                };
+                let same = matches!(
+                    self.kind(relation),
+                    "GeometricRepresentationRelationshipWithSameCoordinateSpace" | "GeneralGeometricRepresentationRelationship"
+                );
+                if same && !self.classified(relation, "mirroring") {
+                    parts.push(of);
+                } else if is_geometric_model(self.kind(of)) {
+                    out.apart.push((relation, related));
+                }
+            }
+            open.extend(parts.into_iter().rev());
         }
-        files
+        out
     }
 
     /// The files of each document a view must conform to (11.1, 11.2), together those of one
@@ -855,7 +957,10 @@ impl<'a> Reading<'a> {
                     }
                     newest
                 }
-                _ => Vec::new(),
+                _ => {
+                    self.skip(self.kind(assignment));
+                    Vec::new()
+                }
             });
         }
         out
@@ -869,8 +974,13 @@ impl<'a> Reading<'a> {
         let tree = self.tree;
         let mut out = Vec::new();
         for definition in definitions {
-            let listed = tree.each(definition, "Files").flat_map(|f| tree.each(f, "DigitalFile")).filter_map(|f| self.object(f));
-            let mut files: Vec<usize> = [definition].into_iter().chain(listed).filter(|f| tree.name(*f) == "File").collect();
+            let mut files: Vec<usize> = Some(definition).filter(|d| tree.name(*d) == "File").into_iter().collect();
+            for listed in tree.each(definition, "Files").flat_map(|f| tree.each(f, "DigitalFile")) {
+                match self.object(listed).filter(|f| tree.name(*f) == "File") {
+                    Some(file) => files.push(file),
+                    None => self.skip("DigitalFile"),
+                }
+            }
             files.retain(|file| {
                 let kind = tree.child(*file, "FileType").and_then(|t| self.class(t)).unwrap_or_default();
                 let model = !NO_MODEL.iter().any(|n| n.eq_ignore_ascii_case(&kind));
@@ -1018,6 +1128,17 @@ fn joined(folder: &str, name: &str) -> String {
 fn is_geometric_model(kind: &str) -> bool {
     matches!(kind, "Representation" | "GeometricModel" | "ComposedGeometricModel" | "ExternalGeometricModel")
         || (kind.starts_with("External") && kind.ends_with("ShapeRepresentation"))
+}
+
+/// What geometric models lead to, by element.
+#[derive(Default)]
+struct Models {
+    files: Vec<usize>,
+    /// The relationships to models that are not read with them, because they have a position of their
+    /// own or are mirrored, each with its reference to the model.
+    apart: Vec<(usize, usize)>,
+    /// Whether a model or a file that is named is not there.
+    missing: bool,
 }
 
 /// The files, by element, of a view's shape.
