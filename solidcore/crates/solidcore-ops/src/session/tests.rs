@@ -1370,14 +1370,13 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
 }
 
 /// An operation a choice came into is done again with that choice made otherwise where its answer does
-/// not stand, one choice at a time. Where none stands, the answer is the one made as before there was
-/// a choice, with its own failure's words; it is made last, and only where no try before it was
-/// already as before.
+/// not stand, one choice at a time. Where none stands, the answer is the one with every shared run
+/// kept out if a curve was in doubt so, else the first, with its own failure's words.
 #[test]
 fn an_operation_a_choice_came_into_is_done_again_with_it_made_otherwise() {
     use solidcore::kernel::DoubtfulCurves;
     // How each try chose: the late steps and the lenses in (`s`, `l`) or out, and the curves.
-    let run = |late: bool, lens: bool, right: &[&str]| {
+    let run = |late: bool, lens: bool, curve: bool, right: &[&str]| {
         let mut tries: Vec<String> = Vec::new();
         let answer = settling_choices(
             || {
@@ -1395,6 +1394,9 @@ fn an_operation_a_choice_came_into_is_done_again_with_it_made_otherwise() {
                 if lens && !by.lenses().are_left_out() {
                     by.lenses().note();
                 }
+                if curve {
+                    by.note_shared_run_kept();
+                }
                 let curves = match by.doubtful_curves() {
                     DoubtfulCurves::Measured => "",
                     DoubtfulCurves::SharedRuns => " before",
@@ -1411,17 +1413,24 @@ fn an_operation_a_choice_came_into_is_done_again_with_it_made_otherwise() {
         (answer, tries.join(","))
     };
     let gives = |answer: &str, tries: &str| (answer.to_owned(), tries.to_owned());
-    assert_eq!(run(false, false, &[]), gives("sl", "sl"));
-    assert_eq!(run(true, true, &["sl"]), gives("sl", "sl"));
-    // one choice came into it: made otherwise, all is as before
-    assert_eq!(run(true, false, &["l"]), gives("l", "sl,l"));
-    assert_eq!(run(true, false, &[]), gives("l", "sl,l"));
-    assert_eq!(run(false, true, &[]), gives("s", "sl,s"));
-    // two did
-    assert_eq!(run(true, true, &["l"]), gives("l", "sl,l"));
-    assert_eq!(run(true, true, &["s"]), gives("s", "sl,l,s"));
-    assert_eq!(run(true, true, &[]), gives(" before", "sl,l,s, before"));
-    assert!(CONTACTS.with(|c| c.borrow().chose_as_before()));
+    assert_eq!(run(false, false, false, &[]), gives("sl", "sl"));
+    assert_eq!(run(true, true, true, &["sl"]), gives("sl", "sl"));
+    // one choice came into it
+    assert_eq!(run(true, false, false, &["l"]), gives("l", "sl,l"));
+    assert_eq!(run(true, false, false, &[]), gives("sl", "sl,l"));
+    assert_eq!(run(false, true, false, &[]), gives("sl", "sl,s"));
+    assert_eq!(
+        run(false, false, true, &[]),
+        gives("sl before", "sl,sl before")
+    );
+    // more did
+    assert_eq!(run(true, true, false, &["s"]), gives("s", "sl,l,s"));
+    assert_eq!(run(true, true, false, &[]), gives("sl", "sl,l,s"));
+    assert_eq!(
+        run(true, true, true, &[]),
+        gives("sl before", "sl,l,sl before,s")
+    );
+    assert!(CONTACTS.with(|c| !c.borrow().chose_otherwise()));
 }
 
 /// An operation that settles how it reads its contacts reads them by the choice it is done with, and
@@ -1444,5 +1453,5 @@ fn a_choice_holds_for_every_reading_of_the_contacts() {
         },
         |_| false,
     );
-    assert_eq!((answer, tries), (2, vec![false, true]));
+    assert_eq!((answer, tries), (1, vec![false, true]));
 }

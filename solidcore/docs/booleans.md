@@ -144,9 +144,9 @@ so does the check for a face's side beside an open loop (above) once it puts a f
 one of the three gave something else than there was without it (`LateSteps`, `kernel.rs`) and the boolean
 is then refused, the app does it once more without them. It does the same with the lens two cylinders
 crossing by a hair cut out of each other (`CylinderLenses`) and with a curve in doubt beside a contact
-(`DoubtfulCurves`): each choice that came into the boolean is made otherwise by itself, and where none
-of those results stands, the last one is made with all three as they were before there was a choice,
-and is the answer, a refusal too (`settling_choices`, `session.rs` in `solidcore-ops`).
+(`DoubtfulCurves`): each choice that came into the boolean is made otherwise by itself. Where none of
+those results stands, the answer is the one with every shared run kept out if a curve was in doubt so,
+and the first otherwise, a refusal too (`settling_choices`, `session.rs` in `solidcore-ops`).
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,

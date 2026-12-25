@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, HookTurns, Kernel,
-    KernelOptions, NodeEnds, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, DoubtfulCurves, HookTurns,
+    Kernel, KernelOptions, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -237,12 +237,12 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Whether what this thread's operation has done so far is not what it did before there was a choice
-/// ([`settling_choices`], [`ContactReadings::chose_as_before`]). What it answers then may be valid and
+/// Whether this thread's operation is done in a way it was not before there was a choice
+/// ([`settling_choices`], [`ContactReadings::chose_otherwise`]). What it answers then may be valid and
 /// still not what the operation makes, so a caller can ask more of it than of the answer there was
 /// before.
 pub fn done_again_another_way() -> bool {
-    CONTACTS.with(|c| !c.borrow().chose_as_before())
+    CONTACTS.with(|c| c.borrow().chose_otherwise())
 }
 
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
@@ -344,15 +344,15 @@ fn settled<T>(
 ///
 /// Where one of them came into it and the answer does not stand (`stands`), the operation is done again
 /// with each that did chosen otherwise, one at a time ([`ContactReadings::other_choices`]), and the
-/// first answer that stands is returned. Where none does, it is the answer there was before there was a
-/// choice ([`ContactReadings::choosing_as_before`]), a refusal too, with its own failure's words and code
-/// for [`take_failure_detail`] and [`take_failure_code`]: a caller may act on it, and one that is right
-/// may not stand, where a bound of a face in it can't be proved. So an operation that built before
-/// builds still.
+/// first answer that stands is returned. Where none does, it is the one with every shared run kept out
+/// ([`DoubtfulCurves::SharedRuns`]) if a curve was in doubt so, and the first otherwise, a refusal too,
+/// with its own failure's words and code for [`take_failure_detail`] and [`take_failure_code`]: it is
+/// the answer there was before curves were chosen, which a caller may act on, and one that is right may
+/// not stand, where a bound of a face in it can't be proved.
 ///
-/// `attempt` is to settle all else in it, how contacts are read for one ([`settling_contacts`]): done
-/// as before, it is then all that was done before. `stands` is asked only where a choice came into it.
-/// It is to be `true` for stopped work, which is then passed on and not tried again.
+/// `attempt` is to settle all else in it, how contacts are read for one ([`settling_contacts`]).
+/// `stands` is asked only where a choice came into it. It is to be `true` for stopped work, which is
+/// then passed on and not tried again.
 pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let mut choosing = |by: &ContactReadings| {
@@ -366,22 +366,21 @@ pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -
         answer
     };
     let first = ContactReadings::default();
-    let made = choosing(&first);
+    let mut kept = choosing(&first);
     let others = first.other_choices();
-    if (first.chose_as_before() && others.is_empty()) || stands(&made.0) {
-        return put_back(made);
+    if others.is_empty() || stands(&kept.0) {
+        return put_back(kept);
     }
-    let mut before = first.chose_as_before().then_some(made);
     for other in others {
         let made = choosing(&other);
         if stands(&made.0) {
             return put_back(made);
         }
-        if other.chose_as_before() {
-            before = Some(made);
+        if other.doubtful_curves() == DoubtfulCurves::SharedRuns {
+            kept = made;
         }
     }
-    put_back(before.unwrap_or_else(|| choosing(&ContactReadings::choosing_as_before())))
+    put_back(kept)
 }
 
 /// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew

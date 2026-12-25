@@ -639,7 +639,7 @@ impl ContactReadings {
     }
 
     /// Notes that a shared run was kept.
-    pub(crate) fn note_shared_run_kept(&self) {
+    pub fn note_shared_run_kept(&self) {
         self.doubts
             .fetch_or(Self::SHARED_RUN_KEPT, Ordering::Relaxed);
     }
@@ -689,25 +689,20 @@ impl ContactReadings {
         }
     }
 
-    /// The readings that choose as every operation did before there was a choice.
+    /// Whether what was done with these may be what no operation did before there was a choice: the
+    /// late steps or the lenses are left out, or curves in doubt were dropped otherwise than by
+    /// keeping every shared run out. Of [`DoubtfulCurves::Measured`] that is known once it is done.
     #[must_use]
-    pub fn choosing_as_before() -> Self {
-        Self::default()
-            .with_late_steps(&LateSteps::left_out())
-            .with_lenses(&CylinderLenses::left_out())
-            .with_doubtful_curves(DoubtfulCurves::SharedRuns)
-    }
-
-    /// Whether what was done with these is what [`Self::choosing_as_before`] would have done: known
-    /// once it is done.
-    #[must_use]
-    pub fn chose_as_before(&self) -> bool {
-        let same_curves = match self.doubtful_curves {
-            DoubtfulCurves::Measured => self.other_curves().all(|o| o == DoubtfulCurves::All),
-            DoubtfulCurves::SharedRuns => true,
-            DoubtfulCurves::All => false,
-        };
-        same_curves && !self.late_steps.told() && !self.lenses.any()
+    pub fn chose_otherwise(&self) -> bool {
+        self.late_steps.are_left_out()
+            || self.lenses.are_left_out()
+            || match self.doubtful_curves {
+                DoubtfulCurves::Measured => {
+                    self.other_curves().any(|o| o == DoubtfulCurves::SharedRuns)
+                }
+                DoubtfulCurves::SharedRuns => false,
+                DoubtfulCurves::All => true,
+            }
     }
 
     /// What an operation done with these, every choice as it is made at first, may succeed by
@@ -720,11 +715,9 @@ impl ContactReadings {
         if self.late_steps.told() {
             others.push(first().with_late_steps(&LateSteps::left_out()));
         }
+        others.extend(self.other_curves().map(|c| first().with_doubtful_curves(c)));
         if self.lenses.any() {
             others.push(first().with_lenses(&CylinderLenses::left_out()));
-        }
-        if self.other_curves().any(|o| o == DoubtfulCurves::All) {
-            others.push(first().with_doubtful_curves(DoubtfulCurves::All));
         }
         others
     }
@@ -4034,30 +4027,29 @@ mod tests {
         assert_eq!(offered(false, &[true, false]), [SharedRuns, All]);
     }
 
-    /// Each choice that came into it is made otherwise by itself, and what was done is as before
-    /// there was a choice only where none did.
+    /// Each choice that came into it is made otherwise by itself, and what is done so is looked at
+    /// as something new but where every shared run is kept out, as before there was a choice.
     #[test]
     fn each_choice_that_came_into_it_is_made_otherwise_alone() {
+        use DoubtfulCurves::{All, Measured, SharedRuns};
         let ways = |note: &dyn Fn(&ContactReadings)| {
             let r = ContactReadings::default();
             note(&r);
             let otherwise = |o: &ContactReadings| {
-                (
-                    o.late_steps().are_left_out(),
-                    o.lenses().are_left_out(),
-                    o.doubtful_curves(),
-                )
+                let (late, lens) = (o.late_steps().are_left_out(), o.lenses().are_left_out());
+                assert_eq!(o.chose_otherwise(), o.doubtful_curves() != SharedRuns);
+                (late, lens, o.doubtful_curves())
             };
             let others: Vec<_> = r.other_choices().iter().map(otherwise).collect();
-            (r.chose_as_before(), others)
+            (r.chose_otherwise(), others)
         };
         let late = |r: &ContactReadings| {
             assert_eq!(r.late_steps().settle(1, 0), 1);
         };
-        let late_alone = (true, false, DoubtfulCurves::Measured);
-        let lens_alone = (false, true, DoubtfulCurves::Measured);
-        let all_alone = (false, false, DoubtfulCurves::All);
-        assert_eq!(ways(&|_| ()), (true, vec![]));
+        let late_alone = (true, false, Measured);
+        let lens_alone = (false, true, Measured);
+        let (runs_alone, all_alone) = ((false, false, SharedRuns), (false, false, All));
+        assert_eq!(ways(&|_| ()), (false, vec![]));
         assert_eq!(ways(&late), (false, vec![late_alone]));
         assert_eq!(ways(&|r| r.lenses().note()), (false, vec![lens_alone]));
         assert_eq!(
@@ -4067,14 +4059,13 @@ mod tests {
                 r.note_shared_run_kept();
                 r.note_loose_end(true);
             }),
-            (false, vec![late_alone, lens_alone, all_alone])
+            (true, vec![late_alone, runs_alone, all_alone, lens_alone])
         );
-        assert_eq!(ways(&|r| r.note_shared_run_kept()), (false, vec![]));
-        assert_eq!(ways(&|r| r.note_loose_end(false)), (true, vec![all_alone]));
-        let before = ContactReadings::choosing_as_before();
-        assert_eq!(before.late_steps().settle(1, 0), 0);
-        before.note_shared_run_kept();
-        assert!(before.chose_as_before());
+        assert_eq!(
+            ways(&|r| r.note_shared_run_kept()),
+            (true, vec![runs_alone])
+        );
+        assert_eq!(ways(&|r| r.note_loose_end(false)), (false, vec![all_alone]));
     }
 
     #[test]
