@@ -461,6 +461,19 @@ fn hostile_lines_are_measured_as_they_are_drawn_or_refused_alike() {
 }
 
 #[test]
+fn a_pasted_diameter_uses_the_bundled_outline_without_a_system_font_warning() {
+    let style = TextStyle::default();
+    let draw = |text| text_geometry_styled_with_missing_in(&[], None, text, Vec2::ZERO, 10.0, 0.0, &style, None).unwrap();
+    let (sign, missing) = draw("⌀12");
+    assert!(missing.is_empty());
+    assert_ne!(sign, draw("?12").0);
+    assert_ne!(sign, draw("Ø12").0);
+    let saved = saved_text_geometry_with_missing_in(&[], None, "⌀12", Vec2::ZERO, 10.0, 0.0, &style, None).unwrap();
+    assert!(saved.note.is_none() && saved.missing.is_empty());
+    assert_eq!(saved.geom, sign);
+}
+
+#[test]
 fn missing_glyphs_are_reported_once_in_order_and_formatted_cleanly() {
     let sk = Sketch::new();
     let make_src = |text: &str, font: Option<&str>| LinkSource::Text {
