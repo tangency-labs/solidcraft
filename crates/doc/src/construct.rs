@@ -1278,7 +1278,10 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
         GeoRef::Edge { at, name: Some(name) } => return measured_named_edge(st, *at, name),
         GeoRef::Face { at, name: None, .. } => return measured_face_axis(st, *at),
         GeoRef::Face { at, name: Some(name), body } => {
-            if let Some((body, face)) = crate::name_lookup::named_face_at(st, body.as_ref().map(|b| b.0.as_str()), name, *at) {
+            // As for a feature: on the body it was saved on, else on the one that has the face now.
+            let on = body.as_ref().map(|b| b.0.as_str());
+            let named = |on: Option<&str>| crate::name_lookup::named_face_at(st, on, name, *at);
+            if let Some((body, face)) = named(on).or_else(|| on.and_then(|_| named(None))) {
                 return oriented_axis(line_of_face(body, face)?);
             }
             if body.is_none() && crate::name_lookup::several_bodies_have_face(st, name) {
