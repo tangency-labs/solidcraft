@@ -1586,23 +1586,62 @@ fn step_export_with_pmi_keeps_a_nested_assembly_with_a_turned_part() {
     }
 }
 
+/// #36565 on an assembly opened from a STEP file: a flatness and the hole's ⌀12 put on PartB after
+/// opening it are written on PartB, and the tree is the one the export without PMI writes.
+#[test]
+fn step_export_with_pmi_writes_on_a_part_of_an_opened_assembly() {
+    let (mut s, _) = two_part_fixture();
+    run(&mut s, "occurrence.copy", json!({"component": "PartB", "translate": [0, 100, 0]}));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Parts.step");
+    run(&mut s, "file.export_step", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let part = opened.doc.components.iter().find(|c| c.name == "PartB").unwrap().id;
+    let plane = run(&mut opened, "annotation.plane.add", json!({"component": part, "on": {"view": "top"}}))["plane"].clone();
+    run(
+        &mut opened,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [105, 5, 10]}, "at": [105, 45], "characteristic": "flatness", "tolerance_mm": 0.1, "datums": []}),
+    );
+    let rim = json!([{"edge": [126, 20, 10], "body": "BodyB"}]);
+    run(&mut opened, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [130, 50]}));
+    let plain = export_plain(&mut opened, json!({}));
+    let (pmi, text) = export_pmi(&mut opened, json!({}));
+    assert_eq!(pmi, json!({"datums": 0, "tolerances": 1, "dimensions": 1}));
+    // The opened file is one component of the new design, with its three products below it.
+    assert_eq!(tree_counts(&text), [4, 4, 2, 0, 0]);
+    assert_only_adds_pmi(&text, &plain);
+    let read = solidcraft_kernel::step_import(&text).unwrap();
+    let back = solidcraft_kernel::step_read_pmi(&text, &read.bodies).unwrap().pmi;
+    let solidcraft_kernel::PmiMeasured::Size { items: hole, .. } = &back.dimensions[0].measured else { panic!("a size: {back:?}") };
+    assert!((back.dimensions[0].value - 12.0).abs() < 1e-9, "{back:?}");
+    for item in back.tolerances[0].items.iter().chain(hole) {
+        let solidcraft_kernel::PmiItem::Face(face) = item else { panic!("a face: {item:?}") };
+        assert_eq!(read.bodies[face.body].name, "BodyB");
+    }
+}
+
 /// #36565: what reaches another component is listed with the body it is on, and is on neither part.
 /// On a plane of the design: a datum on PartA, PartB's parallelism to it and the distance between
-/// the two. On a plane of PartA: a flatness of PartB's top. PartA's own flatness is written.
+/// the two. On a plane of PartA: a flatness of PartB's top. A flatness of one of PartB's two copies
+/// is listed too. PartA's own flatness is written.
 #[test]
 fn step_export_with_pmi_lists_what_reaches_another_component() {
     let (mut s, planes) = two_part_fixture();
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "PartB", "translate": [0, 100, 0]}))["occurrence"].clone();
     let root = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}, "name": "Fit"}))["plane"].as_u64().unwrap();
     run(&mut s, "annotation.datum.add", json!({"plane": root, "controls": {"face": [5, 5, 0]}, "at": [0, -5]}));
-    let mut frame = |plane: u64, x: i64, characteristic: &str, datums: Value| {
-        let controls = json!({"face": [x, 5, 10]});
+    let mut frame = |plane: u64, face: Value, characteristic: &str, datums: Value| {
+        let controls = json!({"face": face});
         let params =
-            json!({"plane": plane, "controls": controls, "at": [x, 45], "characteristic": characteristic, "tolerance_mm": 0.2, "datums": datums});
+            json!({"plane": plane, "controls": controls, "at": [0, 45], "characteristic": characteristic, "tolerance_mm": 0.2, "datums": datums});
         run(&mut s, "annotation.frame.add", params)["id"].as_u64().unwrap()
     };
-    let between = frame(root, 105, "parallelism", json!([{"letters": "A"}]));
-    let strayed = frame(planes[0], 105, "flatness", json!([]));
-    let own = frame(planes[0], 5, "flatness", json!([]));
+    let between = frame(root, json!([105, 5, 10]), "parallelism", json!([{"letters": "A"}]));
+    let strayed = frame(planes[0], json!([105, 5, 10]), "flatness", json!([]));
+    let own = frame(planes[0], json!([5, 5, 10]), "flatness", json!([]));
+    let one_copy = frame(planes[1], json!({"point": [105, 105, 10], "path": [copy]}), "flatness", json!([]));
     let ends = json!([{"edge": [40, 5, 10], "body": "BodyA"}, {"edge": [100, 5, 10], "body": "BodyB"}]);
     run(&mut s, "sketch.dimension", json!({"sketch": root, "entities": ends, "text_at": [70, 50]}));
     let gap = s.doc.annotations.plane(root).unwrap().sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
@@ -1612,12 +1651,13 @@ fn step_export_with_pmi_lists_what_reaches_another_component() {
         pmi,
         json!({"datums": 0, "tolerances": 1, "dimensions": 0, "not_written": [
             format!("PartA: ⏥ frame {strayed} on Top: {}", on("BodyB", "PartB")),
+            format!("PartB: ⏥ frame {one_copy} on Top: it is on one placed copy of `BodyB`; a requirement on one copy is not written yet"),
             format!("the design: datum A on Fit: {}", on("BodyA", "PartA")),
             format!("the design: ∥ frame {between} on Fit: {}", on("BodyB", "PartB")),
             format!("the design: dimension {gap} on Fit: {}", on("BodyA", "PartA")),
         ]})
     );
-    assert_eq!((tree_counts(&text), text.matches("SHAPE_ASPECT(").count()), ([3, 2, 2, 0, 0], 1), "{text}");
+    assert_eq!((tree_counts(&text), text.matches("SHAPE_ASPECT(").count()), ([3, 3, 2, 0, 0], 1), "{text}");
     assert!(text.contains(&format!("FLATNESS_TOLERANCE('{own}',")), "{text}");
 }
 
