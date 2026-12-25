@@ -11585,7 +11585,7 @@ fn a_tube_joined_to_a_flared_loft_shells_open_at_both_ends() {
 mod drafts {
     use super::{all_fixes, block, face, order, rel, top, volume, ABC};
     use crate::offset::{draft, draft_with, mark_moved, moved_faces};
-    use crate::{make_box, make_cone, make_cylinder, Contract, Error, Order};
+    use crate::{make_box, make_cone, make_cylinder, Body, Contract, Error, Order};
     use solidcore::geom::attribute::{ids, Attribute, Behavior};
     use solidcore::math::det;
     use solidcore::EntityRef;
@@ -13056,6 +13056,13 @@ mod drafts {
         }
     }
 
+    /// The draft of face `side` of `pin` about its foot, made as SolidCraft makes it: refused, it
+    /// is made once more without the crossings a curve's solve added
+    /// ([`crate::session::settling_crossings`]).
+    fn as_the_app_does(pin: &Body, o: &Order, side: usize, angle: f64) -> crate::Result<()> {
+        crate::session::settling_crossings(|| draft(pin, o, &[side], [0.0; 3], Z, Z, angle))
+    }
+
     /// A pocket in the end that closes is no loss where the cone takes it off: a pin of radius 5,
     /// 10 high, with a pocket down to z = 5, drafted to its tip. Where the pocket is wider than
     /// the cone's radius there, 2.5, its wall lies in what goes, and a frustum is left, volume
@@ -13070,14 +13077,14 @@ mod drafts {
             let pin = crate::boolean::boolean(pin, pocket, crate::BooleanOp::Subtract)
                 .unwrap()
                 .unwrap();
-            let o = order(&pin);
+            let (pin, o) = pin.copy_with_order(&pin.own_order()).unwrap();
             let side = face(&pin, &o, |bx| {
                 let size = bx.max() - bx.min();
                 (size.x - 10.0).abs() < 0.1 && (size.z - 10.0).abs() < 0.1
             });
             // a radius of 1e-11 left
             let angle = atan((5.0 - 1e-11) / 10.0);
-            if let Err(e) = draft(&pin, &o, &[side], [0.0; 3], Z, Z, angle) {
+            if let Err(e) = as_the_app_does(&pin, &o, side, angle) {
                 wrong.push(format!("{wide}: {e:?}"));
                 continue;
             }
@@ -13101,13 +13108,13 @@ mod drafts {
         let pin = crate::boolean::boolean(pin, pocket, crate::BooleanOp::Subtract)
             .unwrap()
             .unwrap();
-        let o = order(&pin);
+        let (pin, o) = pin.copy_with_order(&pin.own_order()).unwrap();
         let side = face(&pin, &o, |bx| {
             let size = bx.max() - bx.min();
             (size.x - 10.0).abs() < 0.1 && (size.z - 10.0).abs() < 0.1
         });
         let angle = atan((5.0 - 1e-11) / 10.0);
-        match draft(&pin, &o, &[side], [0.0; 3], Z, Z, angle) {
+        match as_the_app_does(&pin, &o, side, angle) {
             Ok(()) => {
                 let want = PI * 5.0 * (25.0 + 12.5 + 6.25) / 3.0;
                 let got = volume(&pin);
