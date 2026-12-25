@@ -17438,6 +17438,7 @@ mod chain_order_tests {
         }
         let report = solidcraft_sketch::solve(&mut sketch);
         SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "ChainSketch".into(),
             plane: Plane::XY,
@@ -17470,6 +17471,7 @@ mod chain_order_tests {
         }
         let report = solidcraft_sketch::solve(&mut sketch);
         let ss = SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "ChainSketch".into(),
             plane: Plane::XY,

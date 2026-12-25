@@ -8967,6 +8967,7 @@ mod projection_cache_tests {
         let report = solidcraft_sketch::solve(&mut sk);
         let ends = solidcraft_sketch::loose_ends(&sk);
         state.sketches.push(std::sync::Arc::new(crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 99,
             name: "Sketch3D".into(),
             plane: Plane::XY,

@@ -162,9 +162,19 @@ fn feature_renamed(f: &Feature, model: &Model) -> Option<Feature> {
             *name = parts.join("|") + &number;
         }
     };
-    // The names in lists go with the points in the feature's own order.
     if let Some(fields) = v.as_object_mut() {
         fields.remove("old_cap_names");
+    }
+    each_picked_name(&mut v, faces, &mut rename);
+    let mut new: Feature = serde_json::from_value(v).ok()?;
+    new.old_cap_names = kept.into_iter().collect();
+    (new != *f).then_some(new)
+}
+
+/// [`each_name`] of the saved feature `v`, whose names in lists go with the points in its own order:
+/// `faces`, where its faces were picked, and its edges' own.
+pub(crate) fn each_picked_name(v: &mut Value, faces: Vec<Vec3>, rename: &mut impl FnMut(&mut String, Option<Vec3>)) {
+    if let Some(fields) = v.as_object_mut() {
         let edges: Vec<Option<Vec3>> = fields.get("edges").and_then(Value::as_array).map(|e| e.iter().map(point).collect()).unwrap_or_default();
         for (key, at) in [("face_names", faces.into_iter().map(Some).collect()), ("edge_names", edges)] {
             let Some(Value::Array(names)) = fields.get_mut(key) else { continue };
@@ -174,16 +184,13 @@ fn feature_renamed(f: &Feature, model: &Model) -> Option<Feature> {
                 }
             }
         }
-        fields.iter_mut().filter(|(key, _)| !matches!(key.as_str(), "face_names" | "edge_names")).for_each(|(_, v)| each_name(v, None, &mut rename));
+        fields.iter_mut().filter(|(key, _)| !matches!(key.as_str(), "face_names" | "edge_names")).for_each(|(_, v)| each_name(v, None, rename));
     }
-    let mut new: Feature = serde_json::from_value(v).ok()?;
-    new.old_cap_names = kept.into_iter().collect();
-    (new != *f).then_some(new)
 }
 
 /// Every string in `v`, with the point picked beside it: `at` or `point` of the same object, or of
 /// its `source`.
-fn each_name(v: &mut Value, pick: Option<Vec3>, name: &mut impl FnMut(&mut String, Option<Vec3>)) {
+pub(crate) fn each_name(v: &mut Value, pick: Option<Vec3>, name: &mut impl FnMut(&mut String, Option<Vec3>)) {
     match v {
         Value::String(s) => name(s, pick),
         Value::Array(list) => list.iter_mut().for_each(|v| each_name(v, pick, name)),

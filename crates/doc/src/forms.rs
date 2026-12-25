@@ -887,6 +887,7 @@ mod tests {
         }
         let report = solidcraft_sketch::solve(&mut sketch);
         let solved = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 7,
             name: "Path".into(),
             plane: Plane::XY,
@@ -920,6 +921,7 @@ mod tests {
         sketch.add_circle(Vec2::new(5.0, 0.0), 10.0, None, Some("rim")).unwrap();
         let report = solidcraft_sketch::solve(&mut sketch);
         let solved = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 7,
             name: "Profile".into(),
             plane: Plane::XY,
@@ -968,6 +970,7 @@ mod tests {
         }
         let report = solidcraft_sketch::solve(&mut sketch);
         let solved = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 8,
             name: "Triangle".into(),
             plane: Plane::XY,

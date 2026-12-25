@@ -1453,6 +1453,8 @@ pub struct SolvedSketch {
     pub profiles_3d: Vec<solidcraft_sketch::Profile3D>,
     /// Open and untied ends of its profile curves (where a profile can fail).
     pub ends: solidcraft_sketch::EndReport,
+    /// See [`Feature::guessed_side_names`](crate::Feature::guessed_side_names).
+    pub guessed_side_names: bool,
 }
 
 /// One more placement of a component's sketch than the one it is drawn and edited at: where the
@@ -6509,6 +6511,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        guessed_side_names,
         name_kept_by,
         section_face_order,
         pattern_names_in_order,
@@ -6551,6 +6554,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *guessed_side_names == b.guessed_side_names
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
@@ -12489,6 +12493,7 @@ impl Model {
             feature,
             name: last.name.clone(),
             plane: last.plane,
+            guessed_side_names: last.guessed_side_names,
             profiles: find_profiles(&sketch),
             profiles_3d: solidcraft_sketch::find_planar_3d_profiles(&sketch, last.plane),
             ends: solidcraft_sketch::loose_ends(&sketch),
@@ -13722,24 +13727,34 @@ impl Model {
                                         IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
                                         IMPORT_LAST.with(|l| *l.borrow_mut() = self.import_digests.last.get(&f.id).cloned());
                                         let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
-                                        let r = eval_feature(
-                                            eval_doc,
-                                            vals,
-                                            f,
-                                            &mut next,
-                                            &mut warning,
-                                            &mut import_report,
-                                            &mut repair,
-                                            heal,
-                                            meshes,
-                                            prepared_imports.get(f.id),
-                                            self.import_layouts
-                                                .get(&f.id)
-                                                .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
-                                                .zip(self.results.get(i).filter(|r| r.id == f.id)),
-                                            &ReplayHistory { doc, results: &out, empty: &self.empty },
-                                            Some(&before_states),
-                                        );
+                                        let (notes, mut again) = (warning.clone(), false);
+                                        let r = crate::merged_side_names::retried(eval_doc, &state, f, |f| {
+                                            if std::mem::replace(&mut again, true) {
+                                                next = start_from(&state, &reserved, &self.frame_bodies, &self.import_digests);
+                                                if let Some(points) = &start_faces {
+                                                    next.named_faces.insert(f.id, points.clone());
+                                                }
+                                                (warning, import_report, repair) = (notes.clone(), None, None);
+                                            }
+                                            eval_feature(
+                                                eval_doc,
+                                                vals,
+                                                f,
+                                                &mut next,
+                                                &mut warning,
+                                                &mut import_report,
+                                                &mut repair,
+                                                heal,
+                                                meshes,
+                                                prepared_imports.get(f.id),
+                                                self.import_layouts
+                                                    .get(&f.id)
+                                                    .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
+                                                    .zip(self.results.get(i).filter(|r| r.id == f.id)),
+                                                &ReplayHistory { doc, results: &out, empty: &self.empty },
+                                                Some(&before_states),
+                                            )
+                                        });
                                         IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
                                         IMPORT_LAST.with(|l| *l.borrow_mut() = None);
                                         r
@@ -19082,8 +19097,19 @@ pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 
 /// Persistent names of the edges picked at `pts`, each on the body it lies on (see
 /// [`picked_bodies`]): of the edge a blend takes at each pick (at a vertex where a seam meets a
-/// rim, the rim), else of the nearest edge.
+/// rim, the rim), else of the nearest edge. An edge of a side made from several sketch lines is
+/// named by the one under the point ([`crate::merged_side_names::named_by_line_at`], #35622).
 pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
+    edge_names_with(st, body, pts, crate::merged_side_names::named_by_line_at)
+}
+
+/// [`edge_names_for`], with one name for an edge wherever it is picked: for lists that tell their
+/// edges apart by name.
+pub(crate) fn own_edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
+    edge_names_with(st, body, pts, |_, name, _| name.into())
+}
+
+fn edge_names_with(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3], at_point: fn(&ModelBody, &str, Vec3) -> String) -> Vec<String> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
     let mut out = vec![String::new(); pts.len()];
     let mut done: Vec<usize> = Vec::new();
@@ -19104,8 +19130,8 @@ pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Ve
             Err(_) => crate::naming::edge_names_at(b, &at),
         };
         for (i, n) in idx.into_iter().zip(names) {
-            if let Some(slot) = out.get_mut(i) {
-                *slot = n;
+            if let (Some(slot), Some(p)) = (out.get_mut(i), pts.get(i)) {
+                *slot = at_point(b, &n, *p);
             }
         }
     }
@@ -30759,6 +30785,10 @@ fn thread_target_bodies<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
 /// it to be picked again), or when the frame the faces are looked up in cannot be made. A hole
 /// placed by length expressions is looked up where they evaluate in `vals`, not where it was made.
 fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
+    crate::merged_side_names::retried(doc, state, f, |f| named_face_points(doc, vals, state, f))
+}
+
+fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
     // The feature's stored face names resolve with its own plain marker: the incremental
     // evaluator and the replay both come through here outside `eval_feature`.
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
@@ -32815,17 +32845,18 @@ fn with_tool_lineage<'s>(
     if !before.bodies.iter().any(made_by_step) {
         return unchanged;
     }
-    let mut scratch = input.clone();
-    for b in &mut scratch.bodies {
-        b.made = Made::Before;
-    }
     // The copier's own notes wait while the step runs.
     let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
-    let ran = eval_feature(doc, vals, step, &mut scratch, &mut None, &mut None, &mut None, false, None, None, None, inputs.history, sources);
+    let ran = crate::merged_side_names::retried(doc, input, step, |step| {
+        let mut scratch = input.clone();
+        for b in &mut scratch.bodies {
+            b.made = Made::Before;
+        }
+        eval_feature(doc, vals, step, &mut scratch, &mut None, &mut None, &mut None, false, None, None, None, inputs.history, sources)?;
+        Ok(scratch)
+    });
     JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
-    if ran.is_err() {
-        return unchanged;
-    }
+    let Ok(scratch) = ran else { return unchanged };
     let mut state = before.clone();
     for b in state.bodies.iter_mut().filter(|b| made_by_step(b)) {
         // A lineage names faces by their place in the body, so only the same body takes it: the same
@@ -41032,7 +41063,17 @@ fn eval_sketch(
         solidcraft_sketch::loose_ends(&sk)
     };
     st.sketches.retain(|s| s.feature != f.id);
-    st.sketches.push(Arc::new(SolvedSketch { feature: f.id, name: f.name.clone(), plane, sketch: sk, report, profiles, profiles_3d, ends }));
+    st.sketches.push(Arc::new(SolvedSketch {
+        feature: f.id,
+        name: f.name.clone(),
+        plane,
+        sketch: sk,
+        report,
+        profiles,
+        profiles_3d,
+        ends,
+        guessed_side_names: f.guessed_side_names,
+    }));
     Ok(())
 }
 
@@ -41754,7 +41795,24 @@ fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> 
 /// (the outside of a shaft, the inside of a bore): a hub that sits on its shaft with no play has
 /// its bore on the shaft's own surface, and the bore's pick would otherwise take the shaft's name.
 /// A Thread names a pick on a rim after the cylinder it lies on ([`slot_face_name`]).
+/// A side made from several sketch lines is named by the one under the point
+/// ([`crate::merged_side_names::named_by_line_at`], #35622).
 pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64) -> Result<Vec<String>> {
+    let mut names = names_of_picked_faces(doc, st, kind, comp)?;
+    for (name, p) in names.iter_mut().zip(kind.face_points()).filter(|(name, _)| name.contains(":side:")) {
+        let holds = |b: &&ModelBody| {
+            let face = b.body.face_at_point(p).ok().flatten();
+            face.is_some_and(|f| crate::naming::face_names(b).get(f) == Some(&*name))
+        };
+        if let Some(b) = st.bodies.iter().filter(|b| !b.body.is_mesh()).find(holds) {
+            *name = crate::merged_side_names::named_by_line_at(b, name, p);
+        }
+    }
+    Ok(names)
+}
+
+/// The names [`face_point_names`] starts from: each face's own.
+fn names_of_picked_faces(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64) -> Result<Vec<String>> {
     if let FeatureKind::TransformFace { body, face, .. } = kind {
         let owner = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
         let name = owner.body.face_at_point(face.0)?.and_then(|i| crate::naming::face_names(owner).get(i).cloned());

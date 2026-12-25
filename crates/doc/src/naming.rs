@@ -329,8 +329,8 @@ impl Drop for NameCell {
 
 pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
-    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, is_split_piece_match, legacy_name, locate_edge, locate_face,
-    locate_face_on_body, locate_one, locate_vertex, merged_surface_face, successor_edge,
+    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, edge_called, face_called, face_has_name, faces_with_stem, is_split_piece_match, legacy_name,
+    locate_edge, locate_face, locate_face_on_body, locate_one, locate_vertex, merged_surface_face, successor_edge,
 };
 pub use crate::piece_names::parent_piece;
 
@@ -588,7 +588,7 @@ pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Opt
         return None;
     }
     let face = b.body.face_at(point, (b.body.size() * 1e-3).max(1e-3))?;
-    let names = face_names(b);
+    let names = names(b);
     // A face as the pick named it, whatever later split or copied it.
     let plain = |n: &str| strip_piece(&crate::piece_names::strip_qualifiers(split_instance(n).0)).to_string();
     let topology = b.body.topology();
@@ -608,7 +608,7 @@ pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Opt
         .map(|(e, _)| e as usize)
         .flat_map(|e| topology.edge_faces(e).into_iter().map(move |f| (e, f)))
         .filter(|(e, f)| *f != face && tangent(*e, *f))
-        .filter_map(|(_, f)| names.get(f))
+        .flat_map(|(_, f)| names.faces.get(f).into_iter().chain(names.info.get(f).into_iter().flat_map(|i| &i.synonyms)))
         .map(|n| plain(n))
         .collect();
     let mut found = edge_names
@@ -2396,6 +2396,7 @@ mod tests {
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
         let ss = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "S".into(),
             plane: cad_values::Plane::XY,

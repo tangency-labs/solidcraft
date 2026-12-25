@@ -1,0 +1,201 @@
+//! References of older designs to an extrusion's side by another of the lines at it (#35622).
+//!
+//! A side made from sketch lines that meet a hair off straight has the name of a line at its
+//! middle, guessed, in a design with [`crate::Feature::guessed_side_names`], so a change of size
+//! can give it another line's name. A feature that lost a reference that way is evaluated again
+//! with the name the side has now. Extrusions only, thin ones not: a revolve's, sweep's or loft's
+//! side is not flat in general, and its sketch line alone does not say where it lies.
+
+use cad_values::{Seg2, Vec2, Vec3};
+use solidcraft_geom::prelude::*;
+
+use crate::name_lookup::{on_tolerance, split_top_level_bars};
+use crate::persistent_name::{Base, EdgeName, FaceName, Qualifier, Role, Rounds, Suffix};
+use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, Result};
+
+/// What `run` gives for `f`; where that is a lost reference to a side that is named after another
+/// of its lines in `st`, what it gives with the side's name in its place. A name once replaced is
+/// one a side has, so it is not again.
+pub(crate) fn retried<T>(doc: &Document, st: &ModelState, f: &Feature, mut run: impl FnMut(&Feature) -> Result<T>) -> Result<T> {
+    let mut done = run(f);
+    let mut renamed_to = None;
+    while let Err(DocError::Reselect { reference, .. }) = &done {
+        let Some(next) = renamed(doc, st, renamed_to.as_ref().unwrap_or(f), reference) else { break };
+        done = run(&next);
+        renamed_to = Some(next);
+    }
+    done
+}
+
+/// `f` with its reference `lost` under the names its merged sides have now, each time it is there
+/// after the point picked with it. `None` where one of them has no such point or no such side.
+fn renamed(doc: &Document, st: &ModelState, f: &Feature, lost: &str) -> Option<Feature> {
+    let (mut v, mut found) = (serde_json::to_value(f).ok()?, Vec::new());
+    crate::old_cap_names::each_picked_name(&mut v, f.kind.face_points(), &mut |name, at| {
+        if name == lost {
+            let now = at.and_then(|at| name_now(doc, st, lost, at));
+            found.push(now.is_some());
+            *name = now.unwrap_or_default();
+        }
+    });
+    if found.contains(&true) && !found.contains(&false) { serde_json::from_value(v).ok() } else { None }
+}
+
+/// The name now of the face or edge `lost`, picked at `at`. `None` when none of its sides has another.
+fn name_now(doc: &Document, st: &ModelState, lost: &str, at: Vec3) -> Option<String> {
+    let mut changed = false;
+    let mut side = |feature: u64, curve: &str| {
+        let now = side_now(doc, st, feature, curve, at);
+        changed |= now.is_some();
+        now
+    };
+    let now = if split_top_level_bars(lost).len() > 1 {
+        let mut edge = EdgeName::parse(lost).ok()?;
+        rename_edge(&mut edge, &mut side);
+        edge.to_string()
+    } else {
+        let mut face = FaceName::parse(lost).ok()?;
+        rename_face(&mut face, &mut side);
+        face.to_string()
+    };
+    changed.then_some(now)
+}
+
+fn rename_edge(edge: &mut EdgeName, side: &mut dyn FnMut(u64, &str) -> Option<String>) {
+    edge.faces.iter_mut().for_each(|face| rename_face(face, side));
+    edge.faces.sort_by_cached_key(ToString::to_string);
+}
+
+fn rename_face(face: &mut FaceName, side: &mut dyn FnMut(u64, &str) -> Option<String>) {
+    match &mut face.base {
+        Base::Made { feature, role: Role::Side { profile: None, curve } } => {
+            if let Some(now) = side(feature.0, curve) {
+                *curve = now;
+            }
+        }
+        Base::Blend { rounds: Rounds::Edge(edge), .. } => rename_edge(edge, side),
+        Base::Inner { offsets, .. } => rename_face(offsets, side),
+        _ => {}
+    }
+    for suffix in &mut face.suffixes {
+        if let Suffix::Piece(piece) = suffix {
+            let mut around = piece.around().to_vec();
+            around.iter_mut().for_each(|face| rename_face(face, side));
+            around.sort_by_cached_key(ToString::to_string);
+            if let Some(now) = Qualifier::new(around, piece.tie) {
+                *piece = now;
+            }
+        }
+    }
+}
+
+/// The curve that names the one side of extrusion `feature` that its sketch's line `curve` is
+/// merged into, or ends at a joint of (the line two profiles share, whose middle is nearest to
+/// the side of both). `None` when a side still has the name of `curve`, when no flat side is
+/// there in `st`, or several are, and when another side of the extrusion is nearer to `at`, where
+/// the reference was picked: the line can have gone to another side than the one picked. `None` as
+/// well when the line itself is nearer: the side picked was made from it and is gone.
+fn side_now(doc: &Document, st: &ModelState, feature: u64, curve: &str, at: Vec3) -> Option<String> {
+    let FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &doc.feature(feature)?.kind else { return None };
+    let ss = st.sketch(sketch.0).filter(|ss| ss.guessed_side_names)?;
+    let line = |k: usize| match ss.sketch.segs(k).as_slice() {
+        [Seg2::Line { a, b }] => Some((*a, *b)),
+        _ => None,
+    };
+    let stored = ss.sketch.curves.iter().position(|c| c.id == curve)?;
+    let (a, b) = line(stored)?;
+    let regions = solidcraft_sketch::merge_regions(&crate::eval::select_profiles(ss, profiles).ok()?);
+    let outline: Vec<&Seg2> = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).collect();
+    let chords: Vec<(Vec2, Vec2)> = outline.iter().filter_map(|s| if let Seg2::Line { a, b } = s { Some((*a, *b)) } else { None }).collect();
+    let at = ss.plane.to_local(at);
+    let far = |seg: &Seg2| seg.distance_to(at);
+    let drawn: Vec<(Vec2, Vec2)> =
+        ss.sketch.curves.iter().enumerate().filter(|(k, c)| *k != stored && !c.construction).filter_map(|(k, _)| line(k)).collect();
+    let merged = |(a, b): (Vec2, Vec2), (c, d): (Vec2, Vec2)| cad_geom::numbered::merged_into_chord(a, b, c, d, 1e-6);
+    let ends_at_joint = |chord| {
+        [a, b].iter().any(|end| {
+            let meets = |(p, q): &(Vec2, Vec2)| (*p - *end).len().min((*q - *end).len()) <= 1e-7;
+            drawn.iter().filter(|l| meets(l) && merged(**l, chord)).count() == 2
+        })
+    };
+    let sides: Vec<(Vec2, Vec2)> = chords.iter().copied().filter(|chord| merged((a, b), *chord) || ends_at_joint(*chord)).collect();
+    let mut now: Option<((Vec2, Vec2), String)> = None;
+    for body in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        let names = crate::naming::names(body);
+        for (face, name) in names.faces.iter().enumerate() {
+            let Ok(FaceName { base: Base::Made { feature: made, role: Role::Side { profile: None, curve: own } }, .. }) = FaceName::parse(name)
+            else {
+                continue;
+            };
+            if made.0 != feature {
+                continue;
+            }
+            if own == curve {
+                return None;
+            }
+            let Some(plane) = body.body.planar_face(face) else { continue };
+            let on = |(c, d): (Vec2, Vec2)| [c, d].iter().all(|p| plane.height(ss.plane.to_world(*p)).abs() <= on_tolerance(body));
+            let Some(&side) = sides.iter().find(|side| on(**side)) else { continue };
+            let picked = far(&Seg2::Line { a: side.0, b: side.1 }) - crate::name_lookup::pick_reach(body);
+            // Two sides in one plane are not told apart, nor are two sides the line belongs to.
+            if outline.iter().copied().chain([&Seg2::Line { a, b }]).any(|seg| far(seg) < picked)
+                || chords.iter().filter(|c| on(**c)).count() > 1
+                || now.as_ref().is_some_and(|known| *known != (side, own.clone()))
+            {
+                return None;
+            }
+            now = Some((side, own));
+        }
+    }
+    now.map(|(_, own)| own)
+}
+
+/// `name`, a face or an edge of `b` picked at `p`, with a side made from several sketch lines
+/// named by the one of them `p` lies on. Where a change to the sketch later parts the side, the
+/// name is that of the piece picked. Unchanged where that is not one line for certain.
+pub(crate) fn named_by_line_at(b: &ModelBody, name: &str, p: Vec3) -> String {
+    if !name.contains(":side:") || name.contains('~') {
+        return name.into();
+    }
+    let parts = split_top_level_bars(name);
+    let under: Vec<Option<String>> = parts.iter().map(|part| line_at(b, part, p)).collect();
+    if under.iter().all(Option::is_none) {
+        return name.into();
+    }
+    let mut now: Vec<String> = under.into_iter().zip(parts).map(|(line, part)| line.unwrap_or_else(|| part.into())).collect();
+    now.sort_unstable();
+    now.join("|")
+}
+
+/// The name of side `name` of `b` after its line under `p`. `None` when the body was moved or
+/// copied since the side was made: its sketch is not under it then.
+fn line_at(b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
+    let FaceName { base: Base::Made { feature, role: Role::Side { profile: None, .. } }, suffixes, .. } = FaceName::parse(name).ok()? else {
+        return None;
+    };
+    let names = crate::naming::names(b);
+    let face = names.faces.iter().position(|n| n == name).filter(|f| suffixes.is_empty() && names.verified(*f))?;
+    let synonyms = names.info.get(face).map(|i| &i.synonyms).filter(|s| !s.is_empty())?;
+    let mut body = b;
+    let made = loop {
+        let origin = body.names.origin.as_ref().filter(|_| body.names.copy_source().is_none())?;
+        if origin.feature.id == feature.0 {
+            break origin;
+        }
+        if matches!(origin.feature.kind, FeatureKind::Move { .. } | FeatureKind::Align { .. }) {
+            return None;
+        }
+        body = origin.before.body(&body.name)?;
+    };
+    let FeatureKind::Extrude { sketch, thin: None, .. } = &made.feature.kind else { return None };
+    let ss = made.before.sketch(sketch.0).filter(|ss| !ss.guessed_side_names)?;
+    let prefix = format!("F{}:side:", feature.0);
+    let at = ss.plane.to_local(p);
+    let under = |n: &&str| {
+        let curve = n.strip_prefix(&prefix).and_then(|id| ss.sketch.curves.iter().position(|c| c.id == id));
+        let segs = curve.map(|k| ss.sketch.segs(k));
+        matches!(segs.as_deref(), Some([line @ Seg2::Line { .. }]) if line.distance_to(at) <= crate::name_lookup::pick_reach(b))
+    };
+    let mut lines = std::iter::once(name).chain(synonyms.iter().map(String::as_str)).filter(under);
+    lines.next().filter(|_| lines.next().is_none()).map(Into::into)
+}

@@ -395,6 +395,9 @@ pub(crate) struct ExactSketchCurves<'a> {
     segments: Vec<(&'a str, bool, Vec<Seg2>)>,
     /// Each free-form curve's id (ellipses, conics, splines) and its exact segments.
     free_form: Vec<(&'a str, Vec<Seg2>)>,
+    /// Whether a line merged into a segment that lies a hair off it is one of the segment's curves
+    /// (#35622): not in a sketch of an older design ([`SolvedSketch::guessed_side_names`]).
+    chords: bool,
 }
 
 impl<'a> ExactSketchCurves<'a> {
@@ -403,8 +406,9 @@ impl<'a> ExactSketchCurves<'a> {
     pub(crate) fn new(sketch: &'a SolvedSketch) -> Self {
         let mut segments = Vec::new();
         let mut free_form = Vec::new();
+        let chords = !sketch.guessed_side_names;
         if sketch.sketch.curves.len() > 2000 {
-            return Self { segments, free_form };
+            return Self { segments, free_form, chords };
         }
         for (index, curve) in sketch.sketch.curves.iter().enumerate() {
             if !curve.construction
@@ -434,7 +438,7 @@ impl<'a> ExactSketchCurves<'a> {
             };
             segments.push((curve.id.as_str(), curve.link.is_some(), originals));
         }
-        Self { segments, free_form }
+        Self { segments, free_form, chords }
     }
 
     /// The one free-form sketch curve (an ellipse, conic or spline) a generated segment is a
@@ -541,9 +545,9 @@ impl ExactSketchCurves<'_> {
     /// were drawn over (four squares drawn edge to edge), or one a profile merged from collinear
     /// curves (the outline of several adjacent profiles extruded together), is drawn on all of
     /// them: the set is exact and fixed by the sketch, so its face is named by it (the first its
-    /// name, the others aliases) rather than not at all. With `chords`, a line merged into the
-    /// segment that lies a hair off it is one of them (#35622). Empty when it lies on none.
-    pub(crate) fn find_all_along(&self, generated: &Seg2, chords: bool) -> Vec<String> {
+    /// name, the others aliases) rather than not at all. A line merged into the segment that lies a
+    /// hair off it is one of them, but in an older design (#35622). Empty when it lies on none.
+    pub(crate) fn find_all_along(&self, generated: &Seg2) -> Vec<String> {
         if let Some(id) = self.find_along(generated) {
             return vec![id];
         }
@@ -554,11 +558,9 @@ impl ExactSketchCurves<'_> {
             let (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) = (*original, *generated) else { return false };
             let direction = b - a;
             let scale = direction.len().max((d - c).len()).max(1.);
-            let on_original = direction.cross(c - a).abs() <= 1e-10 * scale * scale && direction.cross(d - a).abs() <= 1e-10 * scale * scale;
-            // Or the drawn line passes `merged_into_chord` against the segment, with a turn of
-            // 1e-6 (#35622).
-            let on_chord = chords && cad_geom::numbered::merged_into_chord(a, b, c, d, 1e-6);
-            if direction.len() <= 1e-12 || !(on_original || on_chord) {
+            let on_line = direction.cross(c - a).abs() <= 1e-10 * scale * scale && direction.cross(d - a).abs() <= 1e-10 * scale * scale;
+            let merged = self.chords && cad_geom::numbered::merged_into_chord(a, b, c, d, 1e-6);
+            if direction.len() <= 1e-12 || !(on_line || merged) {
                 return false;
             }
             let (tc, td) = ((c - a).dot(direction) / direction.len2(), (d - a).dot(direction) / direction.len2());
@@ -573,15 +575,6 @@ impl ExactSketchCurves<'_> {
         };
         let drawn = pick(false);
         if drawn.is_empty() { pick(true) } else { drawn }
-    }
-
-    /// [`find_all_along`](Self::find_all_along)'s curves with chords, and whether they were found
-    /// only as lines merged into a chord that lies on none of them exactly (#35622): 0.70.0 and
-    /// before found no curve for such a segment and guessed its face's name.
-    pub(crate) fn find_all_along_or_chord(&self, generated: &Seg2) -> (Vec<String>, bool) {
-        let all = self.find_all_along(generated, true);
-        let chord = !all.is_empty() && self.find_all_along(generated, false).is_empty();
-        (all, chord)
     }
 }
 
@@ -1118,6 +1111,7 @@ mod tests {
     fn solved(mut sketch: solidcraft_sketch::Sketch) -> SolvedSketch {
         let report = solidcraft_sketch::solve(&mut sketch);
         SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "sources".into(),
             plane: cad_values::Plane::XY,
@@ -1159,7 +1153,7 @@ mod tests {
         use Vec2;
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(2., 4.), p2: Vec2::new(6., -1.), p3: Vec2::new(8., 2.) };
         let trimmed = span.part(0.125, 0.875);
-        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
+        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], chords: false };
         assert_eq!(sources.find_free_form(&trimmed).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&trimmed.reversed()).as_deref(), Some("s1"));
         let Seg2::Cubic { p0, p1, p2, p3 } = trimmed else { panic!("a trimmed cubic remains cubic") };
@@ -1175,7 +1169,7 @@ mod tests {
         // x(t) = 3t(1-t) rounds to 0.75 at the trim. y(t) = 0.375t still separates it from t = 0.5.
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1., 0.125), p2: Vec2::new(1., 0.25), p3: Vec2::new(0., 0.375) };
         let piece = span.part(0.5 + 2_f64.det_powi(-30), 0.875);
-        let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
+        let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], chords: false };
         assert_eq!(sources.find_free_form(&piece).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&piece.reversed()).as_deref(), Some("s1"));
     }
