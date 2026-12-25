@@ -15,7 +15,7 @@ mod pmi;
 pub mod records;
 mod store;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use solidcore_step::read::R;
@@ -342,6 +342,21 @@ impl Side {
     }
 }
 
+/// What one styled item says of the surface it styles.
+struct SurfaceLook {
+    /// The styled item.
+    id: u64,
+    /// The item it styles.
+    item: u64,
+    color: [f32; 3],
+    /// The colour's name in the file, when it has one.
+    name: Option<String>,
+    /// The side the colour is read from.
+    side: Side,
+    /// 1 = opaque, when the style states a transparency.
+    opacity: Option<f32>,
+}
+
 struct Reader {
     ex: Arc<Exchange>,
     units: HashMap<u64, Units>,
@@ -590,7 +605,8 @@ impl Reader {
         let mut repeated = false;
         let mut solid_items = 0;
         let mut faced: Vec<u64> = Vec::new(); // tessellated solids and shells
-        let mut outside_coloured: HashSet<u64> = HashSet::new(); // items with an outside colour
+        let mut styles: Vec<SurfaceLook> = Vec::new();
+        let mut over_riding: BTreeMap<u64, u64> = BTreeMap::new(); // styled item → the one it over-rides
         // The entity map is ordered by id: one walk visits each entity once, in id order.
         for (&id, e) in &ex.entities {
             if solidcore_step::topology::is_solid_item(e.name()) || (tessellated::is_item(e) && !tessellated::is_piece(e)) {
@@ -652,25 +668,16 @@ impl Reader {
                 "STYLED_ITEM" | "OVER_RIDING_STYLED_ITEM" => {
                     if let Some(item) = rf(2) {
                         self.styled_items.insert(id, item);
-                    }
-                    if let Some(item) = rf(2)
-                        && let Some((c, name, side)) =
-                            [Side::Outside, Side::Any].into_iter().find_map(|side| self.find_colour(p.get(1), side).map(|(c, name)| (c, name, side)))
-                    {
-                        if !self.colors.contains_key(&item) {
-                            if let Some(name) = name {
-                                self.color_names.insert(item, name);
-                            }
-                            if side == Side::Outside {
-                                outside_coloured.insert(item);
-                            }
-                        }
-                        self.colors.entry(item).or_insert(c);
-                        // An outside colour is not made see-through by another style's inside.
-                        if (side == Side::Outside || !outside_coloured.contains(&item))
-                            && let Some(t) = self.find_transparency(p.get(1), side)
+                        if e.name() == "OVER_RIDING_STYLED_ITEM"
+                            && let Some(named) = rf(3)
                         {
-                            self.opacity.entry(item).or_insert((1.0 - t).clamp(0.0, 1.0));
+                            over_riding.insert(id, named);
+                        }
+                        if let Some((color, name, side)) =
+                            [Side::Outside, Side::Any].into_iter().find_map(|side| self.find_colour(p.get(1), side).map(|(c, name)| (c, name, side)))
+                        {
+                            let opacity = self.find_transparency(p.get(1), side).map(|t| (1.0 - t).clamp(0.0, 1.0));
+                            styles.push(SurfaceLook { id, item, color, name, side, opacity });
                         }
                     }
                 }
@@ -688,14 +695,20 @@ impl Reader {
                 _ => {}
             }
         }
+        self.read_colours(styles, &over_riding);
         self.solid_items = solid_items;
         self.shown_exactly = tessellated::shown_exactly(ex, &faced, item_reps.keys().copied()).into_iter().collect();
         self.unreadable.extend(self.shown_exactly.keys().map(|item| (*item, None)));
         // An INVISIBILITY record names styled items, representations or layers; a representation
         // hides every item it lists, including the representations it is linked to, and a layer
-        // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it.
+        // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it. A style that over-rides an
+        // invisible one shows the item again, unless a record names it too.
         let mut invisible = HashSet::new();
+        let replaced = self.replaced_styles(&over_riding, over_riding.keys().copied());
         for target in std::mem::take(&mut self.invisible_targets) {
+            if replaced.contains(&target) {
+                continue;
+            }
             let mut queue = vec![self.styled_items.get(&target).copied().unwrap_or(target)];
             let mut seen = HashSet::new();
             while let Some(target) = queue.pop() {
@@ -823,6 +836,82 @@ impl Reader {
                 }
                 self.once = once;
             }
+        }
+    }
+
+    /// The styles that others replace: an `OVER_RIDING_STYLED_ITEM` of `from` replaces the style it
+    /// names on the same item, and the ones that style replaces, whatever order the file has them
+    /// in. A style it names on another item (a face's over its body's) stays that item's. Of styles
+    /// that name each other in a ring one stays, so an item never loses them all.
+    fn replaced_styles(&self, over_riding: &BTreeMap<u64, u64>, from: impl Iterator<Item = u64>) -> HashSet<u64> {
+        let mut replaced = HashSet::new();
+        for id in from {
+            if replaced.contains(&id) {
+                continue;
+            }
+            let mut at = id;
+            while let Some(&named) = over_riding.get(&at)
+                && named != id
+                && self.styled_items.get(&named) == self.styled_items.get(&at)
+                && replaced.insert(named)
+            {
+                at = named;
+            }
+        }
+        replaced
+    }
+
+    /// The colour, its name and the opacity of each styled item, from the file's surface styles in
+    /// id order: the ones an over-riding style replaces are left out, and of several left on one
+    /// item the first counts. A style without a surface colour (a line's, a null style) replaces
+    /// no colour. A part's colour, on its representation, is that of its bodies without their own.
+    fn read_colours(&mut self, styles: Vec<SurfaceLook>, over_riding: &BTreeMap<u64, u64>) {
+        let replaced = self.replaced_styles(over_riding, styles.iter().map(|s| s.id));
+        let mut outside_coloured: HashSet<u64> = HashSet::new(); // items with an outside colour
+        let mut parts: VecDeque<(u64, u64)> = VecDeque::new(); // representation, and the one whose colour it takes
+        for SurfaceLook { id, item, color, name, side, opacity } in styles {
+            if replaced.contains(&id) {
+                continue;
+            }
+            if !self.colors.contains_key(&item) {
+                if let Some(name) = name {
+                    self.color_names.insert(item, name);
+                }
+                if side == Side::Outside {
+                    outside_coloured.insert(item);
+                }
+                if self.reps.contains_key(&item) {
+                    parts.push_back((item, item));
+                }
+            }
+            self.colors.entry(item).or_insert(color);
+            // An outside colour is not made see-through by another style's inside.
+            if (side == Side::Outside || !outside_coloured.contains(&item))
+                && let Some(opacity) = opacity
+            {
+                self.opacity.entry(item).or_insert(opacity);
+            }
+        }
+        // Each coloured representation's own items first, then those of the ones linked to it.
+        let mut seen = HashSet::new();
+        while let Some((rep, part)) = parts.pop_front() {
+            if !seen.insert(rep) {
+                continue;
+            }
+            let Some(color) = self.colors.get(&part).copied() else { continue };
+            for item in self.reps.get(&rep).map(|r| r.0.as_slice()).unwrap_or_default() {
+                if self.colors.contains_key(item) {
+                    continue;
+                }
+                self.colors.insert(*item, color);
+                if let Some(name) = self.color_names.get(&part).cloned() {
+                    self.color_names.insert(*item, name);
+                }
+                if let Some(opacity) = self.opacity.get(&part).copied() {
+                    self.opacity.insert(*item, opacity);
+                }
+            }
+            parts.extend(self.rep_links.get(&rep).into_iter().flatten().map(|linked| (*linked, part)));
         }
     }
 

@@ -14523,6 +14523,110 @@ fn index_walks_the_entities_in_id_order() {
     assert_eq!(rd.colors.get(&5), Some(&[1.0, 0.0, 0.0]));
 }
 
+/// A cube (`#101`) in the representation `#60` with `styles`, read. The cube's records end at
+/// #511.
+fn styled_cube(styles: &str) -> crate::ImportedBody {
+    let rep = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
+    let units = context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    let imp = step_import(&format!("{HEAD}{}{units}{rep}{styles}{TAIL}", cube_entities())).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    imp.bodies.into_iter().next().unwrap()
+}
+
+/// The records of a surface style of colour `rgb` that `#id` gives `item`: an over-riding one when
+/// `over` is the style it names. `more` goes into the side style (`,#90`).
+fn surface_style(id: u64, item: u64, over: Option<u64>, rgb: &str, more: &str) -> String {
+    let [a, b, c, d, e, f, g] = [1, 2, 3, 4, 5, 6, 7].map(|i| id + i);
+    let styled = match over {
+        Some(over) => format!("OVER_RIDING_STYLED_ITEM('',(#{a}),#{item},#{over})"),
+        None => format!("STYLED_ITEM('',(#{a}),#{item})"),
+    };
+    format!(
+        "#{id}={styled};\n#{a}=PRESENTATION_STYLE_ASSIGNMENT((#{b}));\n#{b}=SURFACE_STYLE_USAGE(.BOTH.,#{c});\n#{c}=SURFACE_SIDE_STYLE('',(#{d}{more}));\n#{d}=SURFACE_STYLE_FILL_AREA(#{e});\n#{e}=FILL_AREA_STYLE('',(#{f}));\n#{f}=FILL_AREA_STYLE_COLOUR('',#{g});\n#{g}=COLOUR_RGB('{rgb}',{rgb});\n"
+    )
+}
+
+const RED: &str = "1.,0.,0.";
+const BLUE: &str = "0.,0.,1.";
+const GREEN: &str = "0.,1.,0.";
+
+/// #40822: a style that over-rides another one on the same item replaces it, whichever of the two
+/// has the lower record number: its colour, its name and its transparency. A chain ends at its
+/// last style, a line's style replaces no surface colour, and styles that name each other in a
+/// ring leave the item one of theirs.
+#[test]
+fn an_over_riding_style_replaces_the_one_it_names_in_any_order() {
+    let look = |styles: &str| {
+        let body = styled_cube(styles);
+        let paint = body.body.paint().unwrap();
+        (body.color.unwrap(), paint.name.clone().unwrap(), paint.opacity)
+    };
+    let (red, blue, green) =
+        (([1.0, 0.0, 0.0], RED.to_string(), 1.0), ([0.0, 0.0, 1.0], BLUE.to_string(), 1.0), ([0.0, 1.0, 0.0], GREEN.to_string(), 1.0));
+    // Blue over red with the higher number, then with the lower one.
+    assert_eq!(look(&(surface_style(600, 101, None, RED, "") + &surface_style(620, 101, Some(600), BLUE, ""))), blue);
+    assert_eq!(look(&(surface_style(620, 101, None, RED, "") + &surface_style(600, 101, Some(620), BLUE, ""))), blue);
+    // The replaced style's transparency goes with it.
+    let glass = "#90=SURFACE_STYLE_TRANSPARENT(0.5);\n";
+    assert_eq!(look(&format!("{glass}{}{}", surface_style(600, 101, None, RED, ",#90"), surface_style(620, 101, Some(600), BLUE, ""))), blue);
+    // Three in a chain, the last one in the middle of the numbers.
+    let chain =
+        surface_style(640, 101, None, RED, "") + &surface_style(600, 101, Some(640), BLUE, "") + &surface_style(620, 101, Some(600), GREEN, "");
+    assert_eq!(look(&chain), green);
+    // A line's colour over the surface's, and a colour over that.
+    let line = "#90=OVER_RIDING_STYLED_ITEM('',(#91),#101,#600);\n#91=PRESENTATION_STYLE_ASSIGNMENT((#92));\n#92=CURVE_STYLE('',$,$,#607);\n";
+    assert_eq!(look(&(surface_style(600, 101, None, RED, "") + line)), red);
+    assert_eq!(look(&(surface_style(600, 101, None, RED, "") + line + &surface_style(620, 101, Some(90), BLUE, ""))), blue);
+    // Rings: a style that names itself, and two that name each other.
+    assert_eq!(look(&surface_style(600, 101, Some(600), RED, "")), red);
+    assert_eq!(look(&(surface_style(600, 101, Some(620), RED, "") + &surface_style(620, 101, Some(600), BLUE, ""))), red);
+}
+
+/// #40822: a face's colour wins over its body's, whichever style comes first and names which, and
+/// a body's over the colour of its part, a style on the part's representation or on one linked to
+/// it; a body without a colour has its part's, with its transparency.
+#[test]
+fn a_face_colour_wins_over_the_body_and_a_body_colour_over_the_part() {
+    let cube = cube_entities();
+    let face: u64 = cube.lines().find(|l| l.contains("=ADVANCED_FACE(")).and_then(|l| l.strip_prefix('#')?.split('=').next()?.parse().ok()).unwrap();
+    let look = |styles: &str| {
+        let body = styled_cube(styles);
+        let faces: Vec<_> = body.body.paint().unwrap().faces.iter().map(|f| f.color).collect();
+        (body.color, faces)
+    };
+    let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    // The face's style over-rides the body's: the body keeps its own on the other faces.
+    for (body, over) in [(600, 620), (620, 600)] {
+        let styles = surface_style(body, 101, None, RED, "") + &surface_style(over, face, Some(body), BLUE, "");
+        assert_eq!(look(&styles), (Some(red), vec![blue]), "face style #{over} over body style #{body}");
+    }
+    let linked = "#61=SHAPE_REPRESENTATION('',(),#20);\n#62=SHAPE_REPRESENTATION_RELATIONSHIP('','',#61,#60);\n";
+    for part in [60, 61] {
+        for (body, whole) in [(600, 620), (620, 600)] {
+            let styles = format!("{linked}{}{}", surface_style(body, 101, None, RED, ""), surface_style(whole, part, None, BLUE, ""));
+            assert_eq!(look(&styles), (Some(red), vec![]), "body style #{body}, part style #{whole} on #{part}");
+        }
+        let glass = styled_cube(&format!("{linked}#90=SURFACE_STYLE_TRANSPARENT(0.5);\n{}", surface_style(600, part, None, BLUE, ",#90")));
+        let paint = glass.body.paint().unwrap();
+        assert_eq!((glass.color, paint.opacity, paint.name.as_deref()), (Some(blue), 0.5, Some(BLUE)), "the part's colour on #{part}");
+    }
+}
+
+/// #40822: `INVISIBILITY` on a style ends with a style that over-rides it on the same item, unless
+/// the over-riding one is invisible too; a face's style leaves its body hidden.
+#[test]
+fn an_over_riding_style_shows_the_body_the_replaced_one_hid() {
+    let hidden =
+        |over: &str, named: &str| styled_cube(&format!("{}{over}#90=INVISIBILITY(({named}));\n", surface_style(600, 101, None, RED, ""))).hidden;
+    let null = "#80=PRESENTATION_STYLE_ASSIGNMENT((NULL_STYLE(.NULL.)));\n#70=OVER_RIDING_STYLED_ITEM('',(#80),#101,#600);\n";
+    assert!(hidden("", "#600"));
+    assert!(!hidden(null, "#600"));
+    assert!(hidden(null, "#70") && hidden(null, "#600,#70"));
+    let cube = cube_entities();
+    let face = cube.lines().find(|l| l.contains("=ADVANCED_FACE(")).and_then(|l| l.strip_prefix('#')?.split('=').next()?.parse().ok()).unwrap();
+    assert!(hidden(&surface_style(620, face, Some(600), BLUE, ""), "#600"));
+}
+
 /// Time of a STEP file's structure read less its parse (the index walk and what follows it), on
 /// a public part whose geometry is repeated as unlisted copies (about 18 000 entities a copy).
 /// Run by hand, without other builds running:
