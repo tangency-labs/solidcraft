@@ -45,13 +45,14 @@ pub struct MeshPart {
 ///
 /// # Errors
 /// A hollow that crosses the outside of a part and lies in no other, a shell wound as a hollow
-/// that lies in no part, and cancellation.
+/// that lies in no part, a part so small beside the whole mesh that all its corners are joined
+/// into one, and cancellation.
 pub fn separate_parts(
     k: &Kernel,
     positions: &[Vec3],
     triangles: &[[u32; 3]],
 ) -> std::result::Result<Vec<MeshPart>, ReconstructionError> {
-    let Some(mut mesh) = joined(positions, triangles) else {
+    let Some((mut mesh, folded)) = joined(positions, triangles) else {
         return Ok(Vec::new());
     };
     k.check_cancelled("reconstruct mesh")?;
@@ -63,7 +64,14 @@ pub fn separate_parts(
     if volumes.iter().any(|v| !v.is_finite() || *v == 0.) {
         return Ok(Vec::new());
     }
-    if volumes.iter().sum::<f64>() < 0. {
+    let inside_out = volumes.iter().sum::<f64>() < 0.;
+    if loses_a_part(positions, &folded, inside_out) {
+        return Err(invalid(
+            "one of the separate parts is smaller than a millionth of the whole mesh and would be lost: convert it without the parts far from it",
+        )
+        .into());
+    }
+    if inside_out {
         // The whole mesh is written inside out.
         for triangle in &mut mesh.triangles {
             let [a, b, c] = *triangle;
@@ -95,9 +103,9 @@ pub fn separate_parts(
 }
 
 /// `triangles` over `positions` with corners closer than [`JOIN`] made one (the first of them),
-/// without the facets that no longer have three. `None` where a corner is not there or is not a
-/// finite point.
-fn joined(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<TriMesh> {
+/// and the facets that no longer have three, which are left out of it, over the corners they were
+/// written with. `None` where a corner is not there or is not a finite point.
+fn joined(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<(TriMesh, Vec<[u32; 3]>)> {
     let finite = |p: &Vec3| p.to_array().iter().all(|c| c.is_finite());
     let corners = triangles
         .iter()
@@ -106,11 +114,17 @@ fn joined(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<TriMesh> {
         .collect::<Option<Vec<_>>>()?;
     let grid = JOIN * mesh_size(&corners).max(1e-300);
     let cell = |c: f64| (c / grid + 0.5).floor() as i64;
-    // A corner no facet uses may be no finite point, and is joined to none.
-    let mut cells: Vec<([i64; 3], u32)> = (0u32..)
-        .zip(positions)
-        .filter(|(_, p)| finite(p))
-        .map(|(i, p)| ([cell(p.x), cell(p.y), cell(p.z)], i))
+    // A corner no facet uses is joined to none: it would take the place of one that is used, and
+    // it may be no finite point.
+    let mut used: Vec<u32> = triangles.iter().flatten().copied().collect();
+    used.sort_unstable();
+    used.dedup();
+    let mut cells: Vec<([i64; 3], u32)> = used
+        .into_iter()
+        .filter_map(|i| {
+            let p = positions.get(i as usize)?;
+            Some(([cell(p.x), cell(p.y), cell(p.z)], i))
+        })
         .collect();
     cells.sort_unstable();
     let mut first: Vec<u32> = (0u32..).take(positions.len()).collect();
@@ -120,8 +134,9 @@ fn joined(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<TriMesh> {
             *first.get_mut(i as usize)? = one;
         }
     }
-    let mut kept = Vec::new();
-    for &[a, b, c] in triangles {
+    let (mut kept, mut folded) = (Vec::new(), Vec::new());
+    for &written in triangles {
+        let [a, b, c] = written;
         let (&a, &b, &c) = (
             first.get(a as usize)?,
             first.get(b as usize)?,
@@ -129,19 +144,70 @@ fn joined(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<TriMesh> {
         );
         if a != b && b != c && c != a {
             kept.push([a, b, c]);
+        } else {
+            folded.push(written);
         }
     }
-    Some(TriMesh {
+    let mesh = TriMesh {
         positions: positions.to_vec(),
         triangles: kept,
+    };
+    Some((mesh, folded))
+}
+
+/// Whether a whole part of the mesh lies in the facets [`joined`] left out as `folded`: a closed
+/// shell of them that encloses something, wound as the outsides of the mesh are (`inside_out` or
+/// not). A part that small, beside parts far apart, would be gone without a word, while a sliver
+/// or a speck of a hollow between corners that are kept takes nothing away.
+fn loses_a_part(positions: &[Vec3], folded: &[[u32; 3]], inside_out: bool) -> bool {
+    let mut corner_of = BTreeMap::new();
+    let mut mesh = TriMesh::default();
+    for triangle in folded {
+        // A file that writes each facet's corners on their own writes one corner alike each time.
+        let of = triangle.map(|i| {
+            let p = positions.get(i as usize).copied().unwrap_or(Vec3::ZERO);
+            let next = mesh.positions.len() as u32;
+            *corner_of
+                .entry(p.to_array().map(|c| (c + 0.).to_bits()))
+                .or_insert_with(|| {
+                    mesh.positions.push(p);
+                    next
+                })
+        });
+        let [a, b, c] = of;
+        if a != b && b != c && c != a {
+            mesh.triangles.push(of);
+        }
+    }
+    let Some(shells) = shells_of(&mesh) else {
+        return false;
+    };
+    shells.iter().any(|(shell, closed)| {
+        let corners: Vec<Vec3> = shell
+            .iter()
+            .filter_map(|&i| corners(&mesh, i))
+            .flatten()
+            .collect();
+        let size = mesh_size(&corners);
+        let volume = volume(&mesh, shell);
+        let outward = if inside_out { -volume } else { volume };
+        *closed && outward > 1e-9 * size * size * size
     })
 }
 
-/// The closed shells of `mesh`, each as its triangles, in the order of their first ones. A side
-/// two facets share joins them; one of more facets, where shells touch along an edge, does not.
-/// `None` when some shell does not run along each of its sides as often one way as the other: it
-/// is open, or its facets do not agree on which way is out.
+/// The shells of `mesh` where they are all closed ([`shells_of`]), `None` where one is not.
 fn closed_shells(mesh: &TriMesh) -> Option<Vec<Vec<usize>>> {
+    shells_of(mesh)?
+        .into_iter()
+        .map(|(shell, closed)| closed.then_some(shell))
+        .collect()
+}
+
+/// The shells of `mesh`, each as its triangles, in the order of their first ones, and whether it
+/// is closed: whether it runs along each of its sides as often one way as the other. Else it is
+/// open, or its facets do not agree on which way is out. A side two facets share joins them; one
+/// of more facets, where shells touch along an edge, does not.
+fn shells_of(mesh: &TriMesh) -> Option<Vec<(Vec<usize>, bool)>> {
     // Each facet's sides (the two corners in order, whether the facet runs from the lower one),
     // sorted so that the facets of a side stand together.
     let mut sides: Vec<((u32, u32), bool, usize)> = mesh
@@ -183,12 +249,12 @@ fn closed_shells(mesh: &TriMesh) -> Option<Vec<Vec<usize>>> {
             }
         }
         shell.sort_unstable();
-        shells.push(shell);
+        shells.push((shell, true));
     }
     for side in sides.chunk_by(|x, y| x.0 == y.0) {
         if let [one, other] = side {
             if one.1 == other.1 {
-                return None;
+                shells.get_mut((*shell_of.get(one.2)?)?)?.1 = false;
             }
             continue;
         }
@@ -197,8 +263,8 @@ fn closed_shells(mesh: &TriMesh) -> Option<Vec<Vec<usize>>> {
             let shell = (*shell_of.get(i)?)?;
             *balance.entry(shell).or_default() += if forward { 1 } else { -1 };
         }
-        if balance.values().any(|&b| b != 0) {
-            return None;
+        for (shell, _) in balance.into_iter().filter(|&(_, b)| b != 0) {
+            shells.get_mut(shell)?.1 = false;
         }
     }
     Some(shells)

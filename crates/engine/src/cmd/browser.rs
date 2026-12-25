@@ -4060,16 +4060,20 @@ fn apply_feature_body_renames(
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
-        // So do the solids of a mesh's parts past the first ([`numbers_after`]).
+        // So do the solids of a mesh's parts past the first ([`numbers_after`]). A name asked for
+        // by hand stays, also where it reads as a numbered one (`Block (9)`).
         if !follows.is_empty() && unbuilt.contains(&f.id) {
             // The renames of one call are simultaneous (A -> B with B -> C): each copy follows its
             // own source once, from the name it had before, so a copy of A ends as B's, not C's.
             let before = f.body_names.clone();
+            let asked = f.requested_body_names.clone();
+            let by_hand = |i: usize, stored: &String| asked.get(i).is_some_and(|name| name == stored);
             for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
                 if !*named_elsewhere && numbers_after(f, old) {
                     let renamed: Vec<(usize, String)> = before
                         .iter()
                         .enumerate()
+                        .filter(|(i, stored)| !by_hand(*i, stored))
                         .filter_map(|(i, stored)| copy_number(stored, derived).map(|number| (i, format!("{target} ({number})"))))
                         .collect();
                     if renamed.iter().all(|(i, new)| before.get(*i) == Some(new) || !taken.contains(new)) {

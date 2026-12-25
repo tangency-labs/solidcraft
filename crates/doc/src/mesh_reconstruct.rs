@@ -118,6 +118,10 @@ fn rebuild(positions: &[Vec3], shells: &[&[[u32; 3]]], tolerance: f64, bar: &Bar
             })
         })?);
     }
+    // The kernel does not ask `stop`: a part after a refused one is not built for nothing.
+    if stop() {
+        return Err(cancelled());
+    }
     let mut solids = fitted.iter().map(|f| solid(&f.brep));
     let mut outside = solids.next().ok_or_else(|| KernelError::Internal("a part of the mesh has no shell".into()))?;
     outside.voids = solids.collect();
@@ -142,9 +146,7 @@ fn cancelled() -> KernelError {
 
 /// A refusal of part `k` of `count`, saying which one it is and where: the middle of its corners' box.
 fn of_part(e: KernelError, k: usize, count: usize, positions: &[Vec3]) -> KernelError {
-    let first = positions.first().copied().unwrap_or(Vec3::ZERO);
-    let (lo, hi) = positions.iter().fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
-    let at = (lo + hi) * 0.5;
+    let at = cad_geom::placement3::middle(positions).unwrap_or(Vec3::ZERO);
     let named = |why: String| format!("part {} of {count}, around ({:.1}, {:.1}, {:.1}) mm: {why}", k + 1, at.x, at.y, at.z);
     match e {
         KernelError::Invalid(why) => KernelError::Invalid(named(why)),

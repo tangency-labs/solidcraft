@@ -168,6 +168,49 @@ fn a_corner_no_facet_uses_is_joined_to_none() {
     assert_eq!(volumes(&parts_of(&mesh).unwrap()), [vec![1000.], vec![8.]]);
 }
 
+/// A corner no facet uses and that lies beside one in use does not take its place: the part keeps
+/// the corners it was written with.
+#[test]
+fn a_corner_no_facet_uses_moves_none_beside_it() {
+    let mut mesh = boxes(&[
+        ([0., 0., 0.], [10., 10., 10.], false),
+        ([20., 0., 0.], [22., 2., 2.], false),
+    ]);
+    // A quarter of the distance corners are joined over.
+    mesh.positions.insert(0, Vec3::new(6e-6, 0., 0.));
+    for corner in mesh.triangles.iter_mut().flatten() {
+        *corner += 1;
+    }
+    let parts = parts_of(&mesh).unwrap();
+    assert_eq!(volumes(&parts), [vec![1000.], vec![8.]]);
+    let low = parts[0]
+        .positions
+        .iter()
+        .map(|p| p.length())
+        .fold(f64::INFINITY, f64::min);
+    assert_eq!(low, 0.);
+}
+
+/// A part whose corners are all joined into one, as it is so small beside a mesh of parts far
+/// apart, is refused and not left out: here a box of 0.01 mm beside two of 10 mm a kilometre
+/// apart. So it is in a mesh written inside out. A hollow that small takes nothing away, and a
+/// mesh of one part beside the speck stays whole for its fitter, as before.
+#[test]
+fn a_part_too_small_beside_the_whole_mesh_is_refused_not_left_out() {
+    let one = ([0., 0., 0.], [10., 10., 10.], false);
+    let far = ([1e6, 0., 0.], [1e6 + 10., 10., 10.], false);
+    let speck = ([100., 0., 0.], [100.01, 0.01, 0.01], false);
+    let turned = |(lo, hi, hollow): ([f64; 3], [f64; 3], bool)| (lo, hi, !hollow);
+    for mesh in [[one, speck, far], [one, speck, far].map(turned)] {
+        let why = format!("{:?}", parts_of(&boxes(&mesh)).unwrap_err());
+        assert!(why.contains("would be lost"), "{why}");
+    }
+    let inside = ([5., 5., 5.], [5.01, 5.01, 5.01], true);
+    let parts = parts_of(&boxes(&[one, inside, far])).unwrap();
+    assert_eq!(volumes(&parts), [vec![1000.], vec![1000.]]);
+    assert!(parts_of(&boxes(&[one, speck])).is_ok());
+}
+
 /// A hollow that lies in no part, or crosses the outside of the only part it meets, is refused:
 /// guessing would add or take away material.
 #[test]

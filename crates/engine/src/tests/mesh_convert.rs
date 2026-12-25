@@ -1239,6 +1239,47 @@ fn the_parts_of_a_mesh_take_its_material_and_appearance() {
     assert_eq!(s.doc.appearances.bodies.keys().collect::<Vec<_>>(), ["Mesh"]);
 }
 
+/// #36008: a conversion changed to Reconstruct by an edit tells the parts apart only then, and the
+/// new bodies take the material and the appearance the one body had, as they do in a first
+/// conversion. A look given to one of the parts afterwards stays through a later edit.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_an_edit_tells_apart_take_the_bodys_material_and_appearance() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"standard"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"method":"reconstruct"}}));
+    assert_no_errors(&s);
+    let parts = body_names(&s);
+    assert_eq!(parts, ["Mesh", "Mesh (2)", "Mesh (3)"]);
+    let names = |s: &Session| -> Vec<_> { parts.iter().map(|p| s.doc.appearances.bodies.get(p).map(|l| l.name.clone())).collect() };
+    assert_eq!(names(&s), vec![Some("white".to_string()); 3]);
+    for part in &parts {
+        assert_eq!(s.doc.materials.get(part).map(String::as_str), Some("Steel"), "{part}");
+    }
+    run(&mut s, "appearance.assign", json!({"bodies":["Mesh (2)"],"color":"#ff0000","name":"red"}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tolerance":"0.02 mm"}}));
+    assert_no_errors(&s);
+    assert_eq!(names(&s), ["white", "red", "white"].map(|n| Some(n.to_string())));
+}
+
+/// #36008: a part named by hand as a numbered one (`Mesh (9)`) keeps that name when the mesh gets
+/// another, while the one beside it, still named after the mesh, follows.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_named_by_hand_with_a_number_keeps_its_name() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    run(&mut s, "body.rename", json!({"body":"Mesh (2)","name":"Mesh (9)"}));
+    run(&mut s, "timeline.rollback", json!({"position":1}));
+    run(&mut s, "body.rename", json!({"body":"Mesh","name":"Stand"}));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Stand", "Mesh (9)", "Stand (3)"]);
+}
+
 /// #36008: with the history rolled back to the mesh, its new name reaches every solid still named
 /// after it, not the first alone (#31973). A part with a name of its own keeps it, and so do those
 /// named after the mesh once a later feature names one, which would lose its body.

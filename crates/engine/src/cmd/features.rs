@@ -7959,6 +7959,22 @@ pub(super) fn carry_looks_to_made(s: &mut Session, reply: &Value, body: &str) {
     carry_looks(s, &made);
 }
 
+/// The bodies the mesh conversion `id` makes, in its parts' order; none for another feature.
+pub(super) fn converted_parts(s: &Session, id: u64) -> Vec<String> {
+    let converts = s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::MeshConvert { .. }));
+    let state = s.model.result(id).filter(|r| converts && r.error.is_none() && !r.skipped).map(|r| &r.state);
+    state.into_iter().flat_map(|state| state.bodies.iter()).filter(|b| b.feature == id).map(|b| b.name.clone()).collect()
+}
+
+/// An edit of the mesh conversion `id` can tell more parts apart than it did as `before`: the new
+/// ones take the first one's material and appearance, as they do when a mesh is first converted.
+pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[String]) {
+    let mut parts = converted_parts(s, id).into_iter();
+    let Some(first) = parts.next() else { return };
+    let new: Vec<(String, String)> = parts.filter(|part| !before.contains(part)).map(|part| (part, first.clone())).collect();
+    carry_looks(s, &new);
+}
+
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
 /// material and appearance, as the pieces a cut leaves do (#30359).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
