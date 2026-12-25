@@ -106,11 +106,14 @@ pub struct DistanceView {
     kept: Arc<Mutex<Vec<(Key, State)>>>,
     /// How many times a measurement was kept.
     generation: Arc<AtomicU64>,
+    /// How many times a map was asked for: a stop holds until the next one.
+    asks: Arc<AtomicU64>,
 }
 
 impl DistanceView {
     /// Show `asked`. One that was stopped or failed is tried again.
     pub(super) fn ask(&mut self, asked: MapAsked) {
+        self.asks.fetch_add(1, Ordering::AcqRel);
         self.lock().retain(|(_, state)| !matches!(state, State::Ended(_)));
         if self.asked.as_deref() != Some(&asked) {
             self.asked = Some(Arc::new(asked));
@@ -145,6 +148,14 @@ impl DistanceView {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
+    /// What was measured for `key`, if it is kept.
+    fn done(&self, key: &Key) -> Option<Arc<ShownDistances>> {
+        self.lock().iter().find(|(k, _)| k.same(key)).and_then(|(_, state)| match state {
+            State::Done(shown) => Some(shown.clone()),
+            State::Measuring | State::Ended(_) => None,
+        })
+    }
+
     /// Take the measuring of `key` on: `false` when it is measured, being measured or ended.
     fn take_on(&self, key: &Key) -> bool {
         if self.lock().iter().any(|(k, _)| k.same(key)) {
@@ -155,18 +166,18 @@ impl DistanceView {
     }
 
     /// Measure `a` against `b` for `key`, taken on before, and keep it. A stop is kept as an end
-    /// where `ends`, and else forgotten, so that whoever still shows it measures it.
-    fn measure(&self, key: &Key, a: &ModelBody, b: &ModelBody, ends: bool) -> Result<Arc<ShownDistances>> {
+    /// where `ends` says so once it has stopped, and else forgotten, so that whoever still shows
+    /// it measures it.
+    fn measure(&self, key: &Key, a: &ModelBody, b: &ModelBody, ends: impl FnOnce() -> bool) -> Result<Arc<ShownDistances>> {
         let work = || Ok(measure_shown(a, b, key.asked.clone()));
         let made = solidcraft_kernel::guard(COMMAND, work).map_err(EngineError::from).flatten().map(Arc::new);
-        self.put(
-            key,
-            match &made {
-                Ok(shown) => Some(State::Done(shown.clone())),
-                Err(EngineError::Cancelled(_)) => ends.then_some(State::Ended(None)),
-                Err(e) => Some(State::Ended(Some(e.to_string()))),
-            },
-        );
+        match &made {
+            Ok(shown) => self.put(key, Some(State::Done(shown.clone()))),
+            // Another thread may have measured it meanwhile: that stays.
+            Err(EngineError::Cancelled(_)) if self.done(key).is_some() => {}
+            Err(EngineError::Cancelled(_)) => self.put(key, ends().then_some(State::Ended(None))),
+            Err(e) => self.put(key, Some(State::Ended(Some(e.to_string())))),
+        }
         made
     }
 }
@@ -220,13 +231,7 @@ impl Session {
     /// frame.
     #[must_use]
     pub fn distances_kept(&self) -> Option<Arc<ShownDistances>> {
-        self.with_distance_key(|key, _, _| {
-            self.distances.lock().iter().find(|(k, _)| k.same(&key)).and_then(|(_, state)| match state {
-                State::Done(shown) => Some(shown.clone()),
-                State::Measuring | State::Ended(_) => None,
-            })
-        })
-        .flatten()
+        self.with_distance_key(|key, _, _| self.distances.done(&key)).flatten()
     }
 
     /// The map on now, measured here unless it is kept. One that ended without a result ends so
@@ -241,7 +246,7 @@ impl Session {
                 Some((_, State::Measuring)) | None => {}
             }
             self.distances.put(&key, Some(State::Measuring));
-            self.distances.measure(&key, a, b, false)
+            self.distances.measure(&key, a, b, || false)
         })
         .unwrap_or_else(|| Err(bad(COMMAND, "no such body")))
     }
@@ -301,6 +306,9 @@ impl Session {
     }
 }
 
+/// [`DistanceJob::stopped`] of one not stopped by hand: no count of asks gets there.
+const NOT_STOPPED: u64 = u64::MAX;
+
 /// A map measuring on a worker thread ([`Session::start_distance_job`]).
 #[derive(Debug)]
 pub struct DistanceJob {
@@ -309,20 +317,29 @@ pub struct DistanceJob {
     /// Watches the work: its cancel stops it at the next check.
     pub progress: Arc<Progress>,
     finished: Arc<AtomicBool>,
+    /// The asks there had been ([`DistanceView::asks`]) when it was stopped by hand.
+    stopped: Arc<AtomicU64>,
+    asks: Arc<AtomicU64>,
 }
 
 impl DistanceJob {
     fn start(s: &Session, key: Key) -> Option<DistanceJob> {
         let view = s.distances.clone();
         let st = s.world_state().ok()?;
-        let job = DistanceJob { asked: key.asked.clone(), progress: Arc::new(Progress::default()), finished: Arc::new(AtomicBool::new(false)) };
-        let (progress, finished) = (job.progress.clone(), job.finished.clone());
+        let job = DistanceJob {
+            asked: key.asked.clone(),
+            progress: Arc::new(Progress::default()),
+            finished: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicU64::new(NOT_STOPPED)),
+            asks: view.asks.clone(),
+        };
+        let (progress, finished, stopped) = (job.progress.clone(), job.finished.clone(), job.stopped.clone());
         let (store, taken) = (view.clone(), key.clone());
         let spawned = std::thread::Builder::new().name("compare map".into()).spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 solidcraft_doc::progress::watch_nested(Some(progress), || match (st.body(&key.asked.a), st.body(&key.asked.b)) {
                     (Some(a), Some(b)) => {
-                        let _ = view.measure(&key, a, b, true);
+                        let _ = view.measure(&key, a, b, || stopped.load(Ordering::Acquire) == view.asks.load(Ordering::Acquire));
                     }
                     _ => view.put(&key, None),
                 });
@@ -343,6 +360,13 @@ impl DistanceJob {
 
     /// Stop at the kernel's next check: nothing is coloured until the map is asked for again.
     pub fn cancel(&self) {
+        self.stopped.store(self.asks.load(Ordering::Acquire), Ordering::Release);
+        self.progress.cancel();
+    }
+
+    /// Stop at the kernel's next check, as nobody looks at it now: whoever shows the map again
+    /// measures it.
+    pub fn leave(&self) {
         self.progress.cancel();
     }
 }

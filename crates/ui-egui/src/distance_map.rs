@@ -42,7 +42,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         if m.job.finished() || !wanted {
             let Some(m) = app.distances_measuring.take() else { return };
             if !wanted {
-                m.job.cancel();
+                m.job.leave();
             }
             let outcome = if m.job.progress.is_cancelled() { Outcome::Cancelled } else { Outcome::Done };
             crate::operations::ended(app, &key(&m), outcome);
@@ -320,15 +320,42 @@ mod tests {
     }
 
     /// Esc stops the measuring, and it is not started again until the bodies are compared again.
+    /// One stopped because nobody looks at it is.
     #[test]
     fn escape_stops_the_measuring() {
         let mut h = two_blocks();
-        h.app.run("inspect.compare", json!({"map": {"only": true}, "spacing": 0.05})).unwrap();
-        h.frames(1);
+        let measure = |h: &mut Harness| {
+            h.app.run("inspect.compare", json!({"map": {"only": true}, "spacing": 0.05})).unwrap();
+            let ctx = h.ctx.clone();
+            super::tick(&mut h.app, &ctx);
+        };
+        measure(&mut h);
         assert!(super::cancel(&mut h.app), "Esc's cancel stops it");
         super::settle(&mut h);
         h.frames(3);
         assert!(h.app.distances_measuring.is_none() && h.app.session.distances_kept().is_none());
+        // Asked for again before the worker has stopped: measured again.
+        measure(&mut h);
+        assert!(super::cancel(&mut h.app));
+        h.app.run("inspect.compare", json!({"map": {"only": true}, "spacing": 0.05})).unwrap();
+        super::settle(&mut h);
+        assert!(h.app.session.distances_kept().is_some());
+        // Turned off, or in another tab, it stops too, and goes on once it shows again.
+        h.app.run("inspect.compare", json!({"map": {"only": true}, "spacing": 0.06})).unwrap();
+        let ctx = h.ctx.clone();
+        super::tick(&mut h.app, &ctx);
+        let shown = h.app.session.analysis.take();
+        super::tick(&mut h.app, &ctx);
+        assert!(h.app.distances_measuring.is_none(), "nobody looks at it");
+        h.app.session.analysis = shown;
+        for _ in 0..3000 {
+            super::settle(&mut h);
+            if h.app.session.distances_kept().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(h.app.session.distances_kept().is_some());
         h.app.start("inspect.compare");
         super::settle(&mut h);
         assert!(h.app.session.distances_kept().is_some());
