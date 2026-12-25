@@ -1748,6 +1748,49 @@ fn perpendicular_takes_a_preselected_3d_line_and_a_planar_face() {
     );
     let d = wire_direction(&h, sketch, &line);
     assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 0.999, "line perpendicular to top face: {d:?}");
+    let id = sk.wire_constraints.iter().find(|c| c.kind.wires().contains(&line.as_str())).unwrap().id.clone();
+    h.frames(2);
+    assert!(crate::sketch_tools::glyph_positions().iter().any(|(g, _)| g == &id), "the line shows the constraint's mark");
+}
+
+/// A click on an origin axis holds the line to the axis, not to the origin plane behind it, which
+/// gave the opposite of what was asked, and the line shows the constraint's mark (#39709).
+#[test]
+fn a_click_on_an_origin_axis_holds_a_3d_line_to_the_axis() {
+    for cmd in ["sketch.constraint.parallel", "sketch.constraint.perpendicular"] {
+        let (mut h, sketch) = box_and_3d_sketch("AxisClick");
+        let line = h.app.run("sketch.line3d", json!({"points":[[-20, 5, 4], [-12, 9, 9]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        h.app.set_origin_shown(true);
+        h.app.preferences.origin_axes_across_view = true;
+        h.call("ui.view", json!({"view":"home"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(3);
+        h.app.start(cmd);
+        h.frames(2);
+        h.step(&json!({"click": {"world": [-16.0, 7.0, 6.5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![line.clone()]), "{cmd}: {:?}", h.app.status);
+        h.step(&json!({"click": {"world": [0.0, 0.0, 12.0]}})).unwrap();
+        h.frames(3);
+        let d = wire_direction(&h, sketch, &line);
+        let expected = if cmd == "sketch.constraint.parallel" { 1.0 } else { 0.0 };
+        assert!((d.z.abs() - expected).abs() < 1e-6, "{cmd}: {d:?}, {:?}", h.app.status);
+        let marked = |h: &crate::scenario::Harness| {
+            let state = crate::open_meshing::session_world(&h.app.session);
+            let on_line: Vec<String> = state
+                .sketch(sketch)
+                .unwrap()
+                .sketch
+                .wire_constraints
+                .iter()
+                .filter(|c| c.kind.wires().contains(&line.as_str()))
+                .map(|c| c.id.clone())
+                .collect();
+            let glyphs = crate::sketch_tools::glyph_positions();
+            (on_line.len(), on_line.iter().all(|id| glyphs.iter().any(|(g, _)| g == id)))
+        };
+        assert_eq!(marked(&h), (1, true), "{cmd}");
+    }
 }
 
 #[test]
