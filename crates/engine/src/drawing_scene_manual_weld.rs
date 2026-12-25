@@ -51,7 +51,7 @@ pub(crate) type MeasuredText = BTreeMap<(String, u64), (Vec<TextRun>, Vec<Font>,
 /// Draw a weld symbol with the drawing's lettering height, units and font settings.
 /// Returns the drawn strokes/fills and measured text runs, or `(why, pending)` when refused or
 /// still waiting on a font.
-pub(crate) fn draw_symbol(
+pub fn draw_symbol(
     s: &Session,
     drawing: &Drawing,
     weld_spec: &weld::Weld,

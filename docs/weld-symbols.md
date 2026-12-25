@@ -1,9 +1,15 @@
 # Welding-symbol records (W30b, #7259)
 
 `solidcraft_geom::weld` provides manual welding requirements, semantic text and original local
-symbol geometry. It needs no weldment, bead, model or active document. This foundation stays
-below the UI: no commands, sheet placement, leaders, view attachment or saved drawing schema.
-It does not implement the model-side weldment work in #4003 or symbol families #7257/#7258.
+symbol geometry. It needs no weldment, bead, model or active document. On 2D drawing sheets,
+manual weld annotations are saved per view (`WeldAnnotation`, #33763) and edited via
+`drawing.manual_weld.add`, `drawing.manual_weld.edit`, `drawing.manual_weld.inspect`, and
+`drawing.manual_weld.remove` (plus the interactive manual weld tool in `crates/ui-egui`).
+The drawn convention is resolved at draw time from the drawing's drafting profile (RFC 0025
+§4.6): `asme_y14_5` draws AWS A2.4-2020, and ISO profiles draw ISO 2553-2019 system A with the
+identification line below unless `system_b` is set. Reference lines currently extend only to
+the right (`+x`) from the elbow origin. This does not implement the model-side weldment work
+in #4003, model-weld symbols on drawings in #33890, or symbol families #7257/#7258.
 
 ## Contract
 
