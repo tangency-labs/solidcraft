@@ -8832,6 +8832,34 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A see-through body exported as 3MF comes back see-through: the alpha the export writes
+    /// is read as the body's opacity. An opaque body gets no appearance of its own.
+    #[test]
+    fn a_see_through_body_comes_back_see_through_from_3mf() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-3mf-alpha-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pane.3mf").to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 2, "body_name": "Pane"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 2, "corner": [20, 0, 0], "body_name": "Frame", "operation": "new_body"}))
+            .unwrap();
+        s.execute("appearance.assign", &json!({"bodies": ["Pane"], "color": "#2040c0", "opacity": 0.5})).unwrap();
+        s.execute("appearance.assign", &json!({"bodies": ["Frame"], "color": "#ff0000"})).unwrap();
+        s.execute("file.export", &json!({"path": path})).unwrap();
+
+        let mut t = Session::default();
+        t.execute("file.insert_mesh", &json!({"path": path})).unwrap();
+        let pane = t.doc.appearances.bodies.get("Pane").cloned();
+        assert_eq!(pane.map(|l| (l.color, (l.opacity * 100.0).round())), Some(([32, 64, 192], 50.0)));
+        assert!(!t.doc.appearances.bodies.contains_key("Frame"), "{:?}", t.doc.appearances.bodies);
+        // And the imported design writes it see-through again.
+        t.execute("file.export", &json!({"path": path})).unwrap();
+        let (read, _) = solidcraft_io::read_3mf(&std::fs::read(&path).unwrap()).unwrap();
+        let alpha: Vec<_> = read.iter().map(|o| (o.name.as_str(), (o.transparency * 10.0).round())).collect();
+        assert_eq!(alpha, [("Pane", 5.0), ("Frame", 0.0)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// #1553, #5296: a GLB material has the look's colour (linear, as glTF's factors are),
     /// metallic, roughness and opacity, and a face's own look wins over its body's. A body a
     /// render setup gives Glass is written with glTF's transmission; Glass glTF cannot hold, or
