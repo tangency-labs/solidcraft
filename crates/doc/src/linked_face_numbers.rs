@@ -5,7 +5,7 @@
 //! faces of the two versions by their exact geometry, so each face that is still there keeps its
 //! number wherever it now stands in the file, and a face that is new gets a number no face had.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cad_geom::prelude::*;
 use cad_values::Vec3;
@@ -92,8 +92,13 @@ pub struct Carried {
     /// The numbers of the new version's faces.
     pub numbers: FaceNumbers,
     /// The numbers whose face is not the one it was: it moved or changed size and was found by its
-    /// place in the file, or it is one of several pieces now, or it is gone.
+    /// place in the file, or it is one of several pieces now, or it is gone, or a face it bordered
+    /// is still there and it borders it no longer, with no new face between the two (a step cut
+    /// into a longer part, whose wall stands where the part ended).
     pub changed: Vec<usize>,
+    /// The numbers of two faces that shared an edge and are both still there without one: a round
+    /// lies between them now, or one moved away from the other.
+    pub parted: Vec<(usize, usize)>,
 }
 
 /// The numbers for the faces of `new`, the next version of `old`. `was` are the numbers `old`'s
@@ -107,7 +112,7 @@ pub struct Carried {
 /// `None` when the kernel can't say which faces lie on each other (a mesh body, a failed query).
 pub fn carry(old: &Body, was: &FaceNumbers, old_numbers: &[Option<usize>], new: &Body) -> Option<Carried> {
     if old.same_content(new) {
-        return Some(Carried { numbers: was.clone(), changed: Vec::new() });
+        return Some(Carried { numbers: was.clone(), ..Carried::default() });
     }
     let count = new.face_count();
     let first_free = old_numbers.iter().flatten().map(|n| n.saturating_add(1)).fold(was.next.max(old_numbers.len()), usize::max);
@@ -125,6 +130,16 @@ pub fn carry(old: &Body, was: &FaceNumbers, old_numbers: &[Option<usize>], new: 
             *slot = Some(number);
         }
     }
+    let mut parted = Vec::new();
+    for (a, b, between) in met.parted(old, new) {
+        let (Some(a), Some(b)) = (old_numbers.get(a).copied().flatten(), old_numbers.get(b).copied().flatten()) else { continue };
+        parted.push((a, b));
+        if !between {
+            changed.extend([a, b]);
+        }
+    }
+    changed.sort_unstable();
+    changed.dedup();
     let mut next = first_free;
     let faces = numbers
         .into_iter()
@@ -135,7 +150,7 @@ pub fn carry(old: &Body, was: &FaceNumbers, old_numbers: &[Option<usize>], new: 
             })
         })
         .collect();
-    Some(Carried { numbers: FaceNumbers::new(faces, next), changed })
+    Some(Carried { numbers: FaceNumbers::new(faces, next), changed, parted })
 }
 
 /// Which faces of two bodies lie on one surface and over each other.
@@ -215,6 +230,25 @@ impl Met {
         (only(self.by_new.get(new)?) == Some(face)).then_some((new, false))
     }
 
+    /// The pairs of old faces that share an edge and are both beyond doubt in the new version, but
+    /// share none there, and whether a new face borders both of them there.
+    fn parted(&self, old: &Body, new: &Body) -> Vec<(usize, usize, bool)> {
+        let (was, now) = (bordering(old), bordering(new));
+        let none = HashSet::new();
+        let beside = |face: usize| now.get(face).unwrap_or(&none);
+        let sure = |face: usize| self.partner(face).filter(|(_, sure)| *sure).map(|(new, _)| new);
+        let mut parted = Vec::new();
+        for (a, row) in was.iter().enumerate() {
+            let Some(new_a) = sure(a) else { continue };
+            for b in row.iter().copied().filter(|b| *b > a) {
+                let Some(new_b) = sure(b).filter(|new_b| !beside(new_a).contains(new_b)) else { continue };
+                let new_face = |face: &usize| self.by_new.get(*face).is_some_and(Vec::is_empty);
+                parted.push((a, b, beside(new_a).intersection(beside(new_b)).any(new_face)));
+            }
+        }
+        parted
+    }
+
     /// Whether neither old face `face` nor new face `new` meets any face of the other version.
     fn is_new(&self, face: usize, new: usize) -> bool {
         self.by_old.get(face).is_some_and(Vec::is_empty) && self.by_new.get(new).is_some_and(Vec::is_empty)
@@ -241,6 +275,21 @@ impl Met {
             _ => false,
         }
     }
+}
+
+/// The faces each face of `body` shares an edge with.
+fn bordering(body: &Body) -> Vec<HashSet<usize>> {
+    let mut rows = vec![HashSet::new(); body.face_count()];
+    let query = solidcraft_kernel::query::Query::of(body);
+    for edge in 0..body.edge_count() {
+        let faces = query.edge_faces(edge);
+        for face in &faces {
+            if let Some(row) = rows.get_mut(*face) {
+                row.extend(faces.iter().copied().filter(|other| other != face));
+            }
+        }
+    }
+    rows
 }
 
 /// The one face of `row` that holds the other's inner point and the other way round.
@@ -423,6 +472,34 @@ mod tests {
         let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &new).unwrap();
         assert_eq!(carried.numbers, FaceNumbers::default());
         assert_eq!(carried.changed, [face_at(&old, [60.0, 12.0, 5.0])]);
+    }
+
+    /// The block is longer and a step is cut into it whose wall stands where it ended. The wall lies
+    /// on the old end, so it has its number, but it does not border the bottom as the end did: both
+    /// are said to have changed. A round along the edge lies between its two faces: they are the
+    /// ones they were, only their edge is gone. A hole or a slot takes no edge.
+    #[test]
+    fn a_face_that_lost_its_border_to_one_still_there_has_changed_unless_a_new_face_lies_between() {
+        let old = block([0.0; 3], [40.0, 24.0, 10.0]);
+        let carried = |new: &Body| carry(&old, &FaceNumbers::default(), &numbered(&old), new).unwrap();
+        let (end, bottom) = (face_at(&old, [40.0, 12.0, 5.0]), face_at(&old, [20.0, 12.0, 0.0]));
+        let pair = [(end.min(bottom), end.max(bottom))];
+
+        let longer = block([0.0; 3], [54.0, 24.0, 10.0]);
+        let stepped = cut(&longer, &block([40.0, -1.0, 4.0], [55.0, 25.0, 11.0]));
+        let step = carried(&stepped);
+        assert_eq!(step.numbers.of(face_at(&stepped, [40.0, 12.0, 7.0])), end);
+        assert_eq!(step.parted, pair);
+        assert!(step.changed.contains(&end) && step.changed.contains(&bottom), "{step:?}");
+        assert_eq!(step.changed.len(), 2, "{step:?}");
+
+        let rounded = solidcraft_kernel::fillet(&old, &[Vec3::new(40.0, 12.0, 0.0)], 2.0).unwrap();
+        let round = carried(&rounded);
+        assert_eq!((round.parted.as_slice(), round.changed.as_slice()), (&pair[..], &[][..]));
+
+        let pocketed = cut(&old, &block([15.0, 8.0, 6.0], [25.0, 16.0, 11.0]));
+        let pocket = carried(&pocketed);
+        assert_eq!((pocket.parted, pocket.changed), (Vec::new(), Vec::new()));
     }
 
     /// A block of 20 x 10 x 5 mm whose third wall is a freeform bulge, each outline point through

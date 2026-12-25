@@ -6050,13 +6050,22 @@ fn apply_evaluated_link(
             Some(moved) => vec![(Some(&moved.changed), is_changed), (Some(&moved.unmatched), by_place)],
             None => vec![(None, by_place)],
         };
+        let mut named = std::collections::HashSet::new();
         for (faces, why) in said {
             let numbers = faces.map(|faces| faces.iter().flat_map(|(_, numbers)| numbers.iter().copied()).collect());
             for name in numbered_references(ctx.s, occurrences.as_ref(), comp, link.feature, numbers.as_ref()) {
                 ctx.link_warnings[slot].push(format!("{name} {why}"));
             }
             for (id, name) in features_on_numbered_faces(&ctx.s.doc, link.feature, faces.map(Vec::as_slice)) {
+                named.insert(id);
                 ctx.face_queue.push((slot, id, name, why.clone()));
+            }
+        }
+        // The edge is gone although both its faces are there: a round can find another edge of one.
+        for (id, name) in features_on_parted_faces(&ctx.s.doc, link.feature, moved.as_ref().map_or(&[], |moved| &moved.parted)) {
+            if named.insert(id) {
+                let why = format!("uses an edge of {cname} that is gone in the new file: check that it is still where it belongs");
+                ctx.face_queue.push((slot, id, name, why));
             }
         }
     }
@@ -7230,6 +7239,8 @@ struct MovedFaces {
     changed: NumberedFaces,
     /// The faces of the bodies whose faces could not be matched: they go by their place again.
     unmatched: NumberedFaces,
+    /// The faces that shared an edge and are both still there without one, in pairs by body name.
+    parted: Vec<(String, Vec<(usize, usize)>)>,
 }
 
 /// Give the faces of `import`, the new version of Import `feature`'s linked file, the numbers the
@@ -7320,6 +7331,13 @@ fn carry_face_numbers(
         let (faces, list) = match carried.remove(&k).flatten() {
             Some(carried) => {
                 numbers.push(carried.numbers);
+                if !carried.parted.is_empty() {
+                    let (name, before) = (f.body_names.get(k).cloned().unwrap_or_default(), old_name(old));
+                    if before != name {
+                        moved.parted.push((before, carried.parted.clone()));
+                    }
+                    moved.parted.push((name, carried.parted));
+                }
                 (carried.changed, &mut moved.changed)
             }
             None => {
@@ -7384,6 +7402,25 @@ fn features_on_numbered_faces(doc: &Document, feature: u64, changed: Option<&[(S
         })
         .map(|f| (f.id, f.name.clone()))
         .collect()
+}
+
+/// The features of `doc` that name an edge of Import `feature` by the numbers of its two faces,
+/// one of the pairs `parted` gives by body. A feature limited to other bodies is left out.
+fn features_on_parted_faces(doc: &Document, feature: u64, parted: &[(String, Vec<(usize, usize)>)]) -> Vec<(u64, String)> {
+    if parted.is_empty() {
+        return Vec::new();
+    }
+    let names_one = |f: &solidcraft_doc::Feature| {
+        let Ok(text) = serde_json::to_string(f) else { return false };
+        text.split('"').filter(|name| name.contains('|')).any(|edge| {
+            let faces: Vec<usize> = face_numbers_in(edge, feature).collect();
+            parted.iter().any(|(body, pairs)| {
+                (f.participants.is_empty() || f.participants.iter().any(|p| p == body))
+                    && pairs.iter().any(|(a, b)| faces.contains(a) && faces.contains(b))
+            })
+        })
+    };
+    doc.features.iter().filter(|f| f.id != feature && names_one(f)).map(|f| (f.id, f.name.clone())).collect()
 }
 
 /// The joints and joint origins on occurrences of `comp` that name its linked faces by their
@@ -11382,6 +11419,87 @@ mod tests {
         });
         run(&mut s, "component.update_links", json!({}));
         assert!(feature_error(&s, round).is_some(), "a new face took the number of the one that went");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39268: the block got longer and a step is cut into it whose wall stands where the block
+    /// ended. That wall lies on the old end, but it is not the end: the reply names what is on it.
+    /// The Chamfer's edge, the end's lowest, is gone, and the foot of the step is no place for it
+    /// without a word.
+    #[test]
+    fn features_on_an_end_that_is_a_step_wall_in_the_new_linked_step_file_are_named() {
+        let chamfer = ("solid.chamfer", json!({"edges": [[40, 12, 0]], "distance": 2, "name": "OnTheEnd"}));
+        let draft = ("solid.draft", json!({"faces": [[40, 12, 5]], "neutral": "XY", "angle": "3 deg", "name": "OnTheEnd"}));
+        for (command, params) in [chamfer, draft] {
+            let (dir, step) = step_dir("step");
+            write_step(&step, &|p| step_box(p, 40.0));
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": step}));
+            run(&mut s, command, params);
+            write_step(&step, &|p| {
+                step_box(p, 54.0);
+                run(p, "solid.box", json!({"length": 14, "width": 24, "height": 6, "corner": [40, 0, 4], "operation": "cut"}));
+            });
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert!(update["warnings"].to_string().contains("OnTheEnd"), "{command}: {update}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #39268: the new file rounds an edge. A shell open at one of its two faces stays and nothing is
+    /// said. A round picked on that very edge has lost it, and the reply names it: whatever edge it
+    /// finds instead is not the one it was put on.
+    #[test]
+    fn a_round_on_an_edge_the_new_linked_step_file_rounds_itself_is_named_and_a_shell_beside_it_is_not() {
+        for (command, params, named) in [
+            ("solid.shell", json!({"faces": [[20, 12, 10]], "thickness": 1, "name": "Own"}), false),
+            ("solid.fillet", json!({"edges": [[40, 12, 10]], "radius": 1, "name": "Own"}), true),
+        ] {
+            let (dir, step) = step_dir("own-round");
+            write_step(&step, &|p| step_box(p, 40.0));
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": step}));
+            run(&mut s, command, params);
+            write_step(&step, &|p| {
+                step_box(p, 40.0);
+                run(p, "solid.fillet", json!({"edges": [[40, 12, 10]], "radius": 3}));
+            });
+            let update = run(&mut s, "component.update_links", json!({}));
+            let said = update["warnings"].to_string();
+            assert_eq!(said.contains("Own"), named, "{command}: {update}");
+            if !named {
+                assert_eq!(update["warnings"], json!([]), "{command}: {update}");
+                assert_eq!(in_material(&mut s, &[[20.0, 12.0, 9.5], [20.0, 12.0, 0.5]]), [false, true]);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #39268: a hole that moved and a new slot take no edge from the faces they are in: a shell and
+    /// a round there stay and nothing is said.
+    #[test]
+    fn a_moved_hole_and_a_new_slot_in_a_linked_step_file_leave_the_features_beside_them_unnamed() {
+        let part = |hole: f64, slot: bool| {
+            move |p: &mut Session| {
+                run(p, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Part"}));
+                run(p, "solid.hole", json!({"position": [hole, 20, 20], "diameter": 10}));
+                if slot {
+                    run(p, "solid.box", json!({"length": 6, "width": 20, "height": 4, "corner": [45, 10, 16], "operation": "cut"}));
+                }
+            }
+        };
+        let (dir, step) = step_dir("quiet");
+        write_step(&step, &part(20.0, false));
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": step}));
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 0, 10]], "radius": 3}));
+        run(&mut s, "solid.shell", json!({"faces": [[5, 5, 0]], "thickness": 2}));
+        for (hole, slot) in [(28.0, false), (28.0, true)] {
+            write_step(&step, &part(hole, slot));
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(update["warnings"], json!([]), "hole at {hole}, slot {slot}: {update}");
+            assert_eq!(in_material(&mut s, &[[59.8, 0.2, 10.0], [10.0, 20.0, 0.5], [10.0, 20.0, 19.5]]), [false, false, true]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
