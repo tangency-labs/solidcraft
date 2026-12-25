@@ -2654,13 +2654,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }
         fresh.undo.clear();
         fresh.opened_from_import();
-        // Asked of the session that opens, before the new design's takes its place: a window's
-        // file loader answers at the speed of the read.
-        let answers_checks = s.answers_import_checks();
         s.replace_design(fresh);
-        if answers_checks && solidcraft_io::is_step_path(path) {
-            add_import_check_warnings(s, &mut r);
-        }
         let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
         let r: ImportedFile = reply_from(r, "the import")?;
         return reply(OpenResult::File(OpenedFile {
