@@ -87,7 +87,8 @@ mod tests {
     }
 
     fn apart(p: Vec3, q: Vec3) -> f64 {
-        (p.x - q.x).hypot(p.y - q.y).hypot(p.z - q.z)
+        let [x, y, z] = [p.x - q.x, p.y - q.y, p.z - q.z];
+        (x * x + y * y + z * z).sqrt()
     }
 
     fn tangent(distance: f64) -> ExtendOptions<'static> {
@@ -104,7 +105,7 @@ mod tests {
         let r2 = 2.0_f64.sqrt();
         let sheet = bent_sheet();
         let end = Vec3::new(-2.0 - r2, -2.0 - r2, 5.0);
-        let (half, c) = (7.0 * r2, (4.0 + r2).powi(2) + (10.0 - r2).powi(2) - 144.0);
+        let (half, c) = (7.0 * r2, (4.0 + r2) * (4.0 + r2) + (10.0 - r2) * (10.0 - r2) - 144.0);
         let t = half + (half * half - c).sqrt();
         assert!((t - 21.688).abs() < 1e-3, "{t}");
         for d in [15.0, 21.6] {
