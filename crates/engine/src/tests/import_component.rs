@@ -710,6 +710,62 @@ fn a_step_xml_part_file_that_is_missing_or_elsewhere_is_told_and_the_rest_opens(
     let _ = std::fs::remove_dir_all(&outer);
 }
 
+/// A file is looked for where the STEP XML file says, also in a folder with a longer path than what a
+/// message shows (500 characters). By hand: four folders of 124 characters with `/` between them are
+/// 499, so `/deep` ends at 504, and cut at 500 it is the folder above, where another part has a file
+/// of the same name.
+#[test]
+fn a_step_xml_part_file_in_a_long_folder_is_not_taken_from_the_one_above() {
+    let dir = temp_dir("stpx-long");
+    let above = ["a", "b", "c", "d"].map(|c| c.repeat(124)).join("/");
+    let own = format!("{above}/deep/a.stp");
+    box_file(&dir, &format!("{above}/a.stp"), [1.0, 1.0, 1.0]);
+    box_file(&dir, &own, [2.0, 3.0, 4.0]);
+    let path = written(&dir, "long.stpx", &step_xml("milli metre", &[("Part", own.as_str(), &[])], ""));
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!((shown_boxes(&s), warnings(&r)), (boxes(&[[0.0, 0.0, 0.0, 2.0, 3.0, 4.0]]), vec![]));
+
+    std::fs::remove_file(dir.join(&own)).unwrap();
+    let mut s = Session::default();
+    let e = s.execute("file.insert_step", &json!({"path": path})).unwrap_err().to_string();
+    assert!(e.contains("1 part file was not found: `aaa") && e.contains("/deep/a.stp` (part `Part`)"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A path no file is opened by is not put right, which would make it that of another file: each of
+/// these had one, without its control character or its end.
+#[test]
+fn a_step_xml_path_with_a_control_character_is_told_and_opens_no_other_file() {
+    let dir = temp_dir("stpx-control");
+    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
+    box_file(&dir, "a.stp", [1.0, 1.0, 1.0]);
+    box_file(&dir, "sub/b.stp", [2.0, 2.0, 2.0]);
+    let (deep, long) = ("x/".repeat(64) + "c.stp", "y/".repeat(2_500) + "d.stp");
+    let files = [("Block", "block.stp"), ("Tab", "a&#9;.stp"), ("Line", "su&#10;b/b.stp"), ("Deep", deep.as_str()), ("Long", long.as_str())];
+    let placed: Vec<(&str, &str, String)> = files.iter().map(|(part, _)| (*part, *part, cartesian(NO_TURN, "0 0 0"))).collect();
+    let mut parts: Vec<(&str, &str, &[(&str, &str, String)])> = vec![("Top", "", &placed)];
+    parts.extend(files.iter().map(|(part, file)| (*part, *file, &[][..])));
+    let path = written(&dir, "top.stpx", &step_xml("milli metre", &parts, ""));
+
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(shown_boxes(&s), boxes(&[[0.0, 0.0, 0.0, 10.0, 20.0, 30.0]]), "only the block");
+    let said = warnings(&r);
+    assert_eq!(said.len(), 1, "{said:#?}");
+    for told in [
+        "4 part files were not found: ".to_string(),
+        "`a\u{fffd}.stp` (part `Tab`): a control character in the path".into(),
+        "`su\u{fffd}b/b.stp` (part `Line`): a control character in the path".into(),
+        format!("`{deep}` (part `Deep`): a path that is too deep"),
+        "(part `Long`): a path that is too long".into(),
+    ] {
+        assert!(said[0].contains(&told), "no `{told}` in {said:#?}");
+    }
+    assert!(said[0].chars().count() < 1_500, "a long path is shortened: {said:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Each shape of a part has a position of its own, so another file of the part stands in for its
 /// own only where both are in the same place. By hand, with the part's own box of 1 × 2 × 3 moved by
 /// 100 and the other of 4 × 5 × 6 by 200: the other is never at 100, unless it is said to be there.

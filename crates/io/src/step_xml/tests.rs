@@ -246,29 +246,79 @@ fn a_placement_that_cannot_be_read_leaves_its_part_out() {
     }
 }
 
+/// The file of the one part of an assembly, as `written` has it: a `File` with the uid `f`.
+fn file_of(written: &str) -> File {
+    let model = r#"<RepresentationContext uid="c"><Representations><Representation uid="m" xsi:type="n0:ExternalGeometricModel"><ExternalFile uidRef="f"/></Representation></Representations></RepresentationContext>"#;
+    read_ok(&file(&[&part("a", r#"<DefiningGeometry uidRef="m"/>"#), model, written].concat())).structure.files.remove(0)
+}
+
 #[test]
 fn files_by_every_way_the_practice_names_them() {
-    let path = |file: &str| {
-        let xml = [part("a", r#"<DefiningGeometry uidRef="m"/>"#).as_str(), r#"<RepresentationContext uid="c"><Representations><Representation uid="m" xsi:type="n0:ExternalGeometricModel"><ExternalFile uidRef="f"/></Representation></Representations></RepresentationContext>"#, file].concat();
-        read_ok(&super::tests::file(&xml)).structure.files.remove(0)
-    };
     let item = |source: &str| {
-        path(&format!(r#"<File uid="f" xsi:type="n0:DigitalFile"><Id id="other.stp"/><Locations><ExternalItem uid="i"><Id id="a b.stp"/><Source><IdentifierString>{source}</IdentifierString></Source></ExternalItem></Locations></File>"#)).path
+        file_of(&format!(r#"<File uid="f" xsi:type="n0:DigitalFile"><Id id="other.stp"/><Locations><ExternalItem uid="i"><Id id="a b.stp"/><Source><IdentifierString>{source}</IdentifierString></Source></ExternalItem></Locations></File>"#)).path
     };
     assert_eq!(item("parts/left"), "parts/left/a b.stp");
     assert_eq!(item(r"parts\left\"), r"parts\left/a b.stp");
     assert_eq!(item("parts/a b.stp"), "parts/a b.stp", "a source that is the whole path");
     assert_eq!((item("."), item("/NULL")), ("a b.stp".to_string(), "a b.stp".to_string()));
     assert_eq!(item("../secret"), "../secret/a b.stp", "judged by who opens it, not here");
-    let by_id = path(
+    let by_id = file_of(
         r#"<File uid="f" xsi:type="n0:DigitalFile"><FileFormat uidRef="ff"/><Id><Identifier uid="x" id="a.jt"/></Id></File><FormatProperty uid="ff"><DataFormat><ClassString>ISO 14306 JT</ClassString></DataFormat></FormatProperty>"#,
     );
     assert_eq!(by_id, File { path: "a.jt".into(), format: Some("ISO 14306 JT".into()) });
     let by_location = |external: &str| {
-        path(&format!(r#"<File uid="f" xsi:type="n0:DigitalFile"><FileLocations><FileLocationIdentification uid="l">{external}<SourceId>sub</SourceId><SourceType>URL</SourceType></FileLocationIdentification></FileLocations></File>"#)).path
+        file_of(&format!(r#"<File uid="f" xsi:type="n0:DigitalFile"><FileLocations><FileLocationIdentification uid="l">{external}<SourceId>sub</SourceId><SourceType>URL</SourceType></FileLocationIdentification></FileLocations></File>"#)).path
     };
     assert_eq!(by_location("<ExternalId>a.stp</ExternalId>"), "sub/a.stp");
     assert_eq!(by_location(""), "sub");
+}
+
+/// A path is looked up, not shown, so it is whole by both ways, and so is a name in it. By hand: four
+/// folders of 124 characters with `/` between them are 499, so `/deep` ends at 504, past where a name to
+/// show ends (500). Only of one past 4096 bytes, by which no file is opened, the end can be missing.
+#[test]
+fn a_path_is_whole_where_a_name_is_cut() {
+    let digital = |inner: String| format!(r#"<File uid="f" xsi:type="n0:DigitalFile">{inner}</File>"#);
+    let item = |folder: &str, name: &str| {
+        digital(format!(
+            r#"<Locations><ExternalItem uid="i"><Id id="{name}"/><Source><IdentifierString>{folder}</IdentifierString></Source></ExternalItem></Locations>"#
+        ))
+    };
+    let location = |folder: &str, name: &str| {
+        digital(format!(
+            r#"<FileLocations><FileLocationIdentification uid="l"><ExternalId>{name}</ExternalId><SourceId>{folder}</SourceId><SourceType>URL</SourceType></FileLocationIdentification></FileLocations>"#
+        ))
+    };
+    let folder = ["a", "b", "c", "d"].map(|c| c.repeat(124)).join("/") + "/deep";
+    assert_eq!(folder.len(), 504);
+    let name = "n".repeat(600) + ".stp";
+    let too_long = "y/".repeat(2_500);
+    for by in [&item as &dyn Fn(&str, &str) -> String, &location] {
+        assert_eq!(file_of(&by(&folder, "a.stp")).path, format!("{folder}/a.stp"));
+        assert_eq!(file_of(&by("/NULL", &name)).path, name);
+        assert_eq!(file_of(&by("su&#9;b", "a&#10;.stp")).path, "su\tb/a\n.stp", "judged by who opens it");
+        assert_eq!(file_of(&by(&too_long, "a.stp")).path, too_long[..4097], "still too long");
+    }
+    assert_eq!(file_of(&location(&(folder.clone() + "/a.stp"), "")).path, format!("{folder}/a.stp"), "a source that is the whole path");
+    assert_eq!(file_of(&digital(format!(r#"<Id id="{name}"/>"#))).path, name, "with no location");
+
+    // For a message it is short, and still ends with the name of the file.
+    assert_eq!(shown_path("su\tb/a\n.stp"), "su\u{fffd}b/a\u{fffd}.stp");
+    let (first, last) = (&folder[..250], &folder[254..]);
+    assert_eq!(shown_path(&folder), format!("{first}…{last}"));
+    assert_eq!(shown_path(&folder[..500]), folder[..500]);
+}
+
+/// A word that says what a file is counts as the file has it too: with a character of its own in it, it
+/// is another one. A drawing is no shape, and a part with nothing else is none to read.
+#[test]
+fn a_word_is_compared_as_it_is_written() {
+    let read_as = |kind: &str| {
+        let typed = format!(r#"<File uid="f"><FileType><ClassString>{kind}</ClassString></FileType><Id id="a.stp"/></File>"#);
+        read(file(&[part("a", &conforms("f")), typed].concat()).as_bytes()).map(|read| read.structure.files.len())
+    };
+    assert_eq!(read_as("drawing"), Err(Error::Nothing));
+    assert_eq!(read_as("draw&#9;ing"), Ok(1));
 }
 
 /// 11.1 and 11.2: with the simplified placement a part names its files as documents, straight or

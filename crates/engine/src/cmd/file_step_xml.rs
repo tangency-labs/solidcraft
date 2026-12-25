@@ -15,7 +15,8 @@ use cad_geom::vector::scaled;
 use serde_json::Value;
 use solidcraft_doc::joints::placement_moved;
 use solidcraft_doc::{IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat};
-use solidcraft_io::step_xml::{self, File, Frame, Named, Placement, Structure};
+use solidcraft_io::safe_zip::{MAX_PATH_BYTES, MAX_PATH_PARTS, checked_path};
+use solidcraft_io::step_xml::{self, File, Frame, Named, Placement, Structure, shown_path};
 use solidcraft_io::{StepFeature, vfs};
 
 use super::import::{self, Place, Plan, Slot, Tree};
@@ -88,7 +89,7 @@ impl PartFiles<'_> {
     /// from its part is not.
     fn open(&mut self, file: &File, apart: bool) -> std::result::Result<String, Unread> {
         let unread = |(why, detail): (Why, Option<String>)| (why, file.path.clone(), detail);
-        let below = below_folder(&file.path).map_err(|why| unread((Why::Outside, Some(why.into()))))?;
+        let below = below_folder(&file.path).map_err(|(why, detail)| unread((why, Some(detail.into()))))?;
         let extension = Path::new(&below).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
         match extension.as_str() {
             "stp" | "step" => {}
@@ -190,8 +191,8 @@ impl PartFiles<'_> {
         if let Some(first) = shapes.first().filter(|_| at > 0) {
             self.replaced.add(|| {
                 let (mut read, mut named) = (Named::default(), Named::default());
-                keys.iter().for_each(|key| read.add(|| format!("`{key}`")));
-                first.iter().filter_map(|i| structure.files.get(*i)).for_each(|file| named.add(|| format!("`{}`", file.path)));
+                keys.iter().for_each(|key| read.add(|| format!("`{}`", shown_path(key))));
+                first.iter().filter_map(|i| structure.files.get(*i)).for_each(|file| named.add(|| format!("`{}`", shown_path(&file.path))));
                 format!("{read} in place of {named} (part `{}`)", part.label())
             });
         }
@@ -205,7 +206,7 @@ impl PartFiles<'_> {
             by_why.entry(*why).or_default().add(|| {
                 let one = if parts.count == 1 { "part" } else { "parts" };
                 let detail = detail.as_ref().map(|d| format!(": {d}")).unwrap_or_default();
-                format!("`{path}` ({one} {parts}){detail}")
+                format!("`{}` ({one} {parts}){detail}", shown_path(path))
             });
         }
         by_why.into_iter().map(|(why, files)| format!("{}: {files}", counted(files.count, why.one(), why.many()))).collect()
@@ -218,15 +219,25 @@ fn counted(n: usize, one: &str, many: &str) -> String {
 }
 
 /// The path of a part file below the folder of its STEP XML file, with `/` between folders; an
-/// error, with what is wrong, for a path that leads anywhere else.
-fn below_folder(path: &str) -> std::result::Result<String, &'static str> {
+/// error, with what is wrong, for a path that leads anywhere else, or that no file is opened by. Such a
+/// one is not put right: that could make it the path of another file.
+fn below_folder(path: &str) -> std::result::Result<String, (Why, &'static str)> {
+    if path.len() > MAX_PATH_BYTES {
+        return Err((Why::Missing, "a path that is too long"));
+    }
+    if path.chars().any(char::is_control) {
+        return Err((Why::Missing, "a control character in the path"));
+    }
     if path.contains("://") {
-        return Err("an address, not a file name");
+        return Err((Why::Outside, "an address, not a file name"));
     }
     let path = path.replace('\\', "/");
     // `./parts/a.stp` and `parts/./a.stp` are `parts/a.stp`. What else is odd is for the check.
     let steps: Vec<&str> = path.split('/').filter(|step| *step != ".").collect();
-    solidcraft_io::safe_zip::checked_path(&steps.join("/"))
+    if steps.len() > MAX_PATH_PARTS {
+        return Err((Why::Missing, "a path that is too deep"));
+    }
+    checked_path(&steps.join("/")).map_err(|why| (Why::Outside, why))
 }
 
 /// Where a placement puts a part in its assembly. `None` when it is not a rigid one.
@@ -558,7 +569,7 @@ impl Build<'_> {
                     Tree::Step(&sf.import),
                     false,
                 )
-                .map_err(|e| EngineError::Other(format!("{key}: {e}")))?;
+                .map_err(|e| EngineError::Other(format!("{}: {e}", shown_path(key))))?;
                 placed.components += below.components;
                 if let Some((group, _)) = below.rigid_group {
                     if component == placed.component {
@@ -591,7 +602,7 @@ impl Build<'_> {
         said.extend(by_warning.into_iter().map(|(warning, mut keys)| {
             keys.sort_unstable();
             let mut files = Named::default();
-            keys.iter().for_each(|key| files.add(|| format!("`{key}`")));
+            keys.iter().for_each(|key| files.add(|| format!("`{}`", shown_path(key))));
             format!("{files}: {warning}")
         }));
 
@@ -675,6 +686,16 @@ mod tests {
         ] {
             assert!(below_folder(outside).is_err(), "{outside:?}");
         }
+        // No way out of the folder, but no path of a file either. 64 names and 4096 bytes are the most.
+        let deep = |folders: usize| "a/".repeat(folders) + "a.stp";
+        assert_eq!(below_folder(&deep(63)), Ok(deep(63)));
+        assert_eq!(below_folder(&deep(64)), Err((Why::Missing, "a path that is too deep")));
+        let long = |bytes: usize| "a".repeat(bytes - 4) + ".stp";
+        assert_eq!(below_folder(&long(4096)), Ok(long(4096)));
+        assert_eq!(below_folder(&long(4097)), Err((Why::Missing, "a path that is too long")));
+        assert_eq!(below_folder(&("./".repeat(2048) + "a.stp")), Err((Why::Missing, "a path that is too long")), "not put right");
+        assert_eq!(below_folder("a\u{7f}.stp"), Err((Why::Missing, "a control character in the path")));
+        assert_eq!(below_folder("../a.stp").map_err(|(why, _)| why), Err(Why::Outside));
     }
 
     /// A rotation written with four digits is put right; a scale, a shear and a mirror are no place.

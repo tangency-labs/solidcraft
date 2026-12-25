@@ -23,6 +23,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::safe_zip::MAX_PATH_BYTES;
+
 mod schema;
 mod tree;
 
@@ -35,7 +37,7 @@ pub const MAX_LEVELS: usize = 30;
 pub const MAX_PLACEMENTS: usize = 100_000;
 /// Most files named, each counted for every part that names it.
 const MAX_FILES_NAMED: usize = 1_000_000;
-/// Longest name kept, in characters.
+/// Longest name kept, in characters. A path is no name: it is kept whole.
 const MAX_NAME: usize = 500;
 
 /// Why a file is not read.
@@ -207,7 +209,9 @@ impl LengthUnit {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct File {
     /// Its path as the file writes it: relative to the XML file, with `/` or `\` between folders.
-    /// Not checked in any way.
+    /// Not checked in any way, and whole: a control character stays in it, and one longer than
+    /// [`MAX_PATH_BYTES`], which no file is opened by, ends somewhere past that. For a message there
+    /// is [`shown_path`].
     pub path: String,
     /// The format the file is said to have (`ISO 10303-242`, `ISO 14306 JT`).
     pub format: Option<String>,
@@ -263,10 +267,28 @@ fn is_unset(value: &str) -> bool {
     matches!(value.trim(), "" | "/NULL" | "/ANY" | "/UNSET")
 }
 
-/// A name or an identifier as the file gives it, cut to [`MAX_NAME`]; `None` when it says nothing.
+/// What the file gives as a value, whole: for a path, and for all that is compared. `None` when it
+/// says nothing.
+fn said(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|v| !is_unset(v))
+}
+
+/// A name or an identifier to show, cut to [`MAX_NAME`] and without control characters; `None` when
+/// the file says nothing.
 fn stated(value: Option<&str>) -> Option<String> {
-    let value = value?.trim();
-    (!is_unset(value)).then(|| value.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect())
+    said(value).map(|v| v.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect())
+}
+
+/// `path` for a message: control characters are marked, and of one longer than a name the middle is
+/// left out, so that the file's own name is still there.
+pub fn shown_path(path: &str) -> String {
+    const END: usize = MAX_NAME / 2;
+    let mark = |c: char| if c.is_control() { char::REPLACEMENT_CHARACTER } else { c };
+    if path.chars().nth(MAX_NAME).is_none() {
+        return path.chars().map(mark).collect();
+    }
+    let end = path.char_indices().rev().nth(END - 1).and_then(|(at, _)| path.get(at..)).unwrap_or_default();
+    path.chars().take(END).map(mark).chain(['…']).chain(end.chars().map(mark)).collect()
 }
 
 /// `1 part` or `3 parts`.
@@ -461,7 +483,7 @@ impl<'a> Reading<'a> {
                 }
                 let files = self.files_of(&[related], &inside);
                 moved.add(|| {
-                    let named = files.first().map(|f| self.file(*f).path).or_else(|| self.id(self.referred(related)?));
+                    let named = files.first().map(|f| shown_path(&self.file(*f).path)).or_else(|| self.id(self.referred(related)?));
                     format!("`{}` of `{}`", named.unwrap_or_else(|| "unnamed model".into()), self.label(Some(view)))
                 });
                 told.extend(files);
@@ -480,7 +502,7 @@ impl<'a> Reading<'a> {
         }
         for model in tree.all().filter(|n| tree.name(*n) == "Representation" && is_geometric_model(self.kind(*n))) {
             if let Some(file) = self.file_of(model).filter(|f| told.insert(*f)) {
-                loose.add(|| format!("`{}`", self.file(file).path));
+                loose.add(|| format!("`{}`", shown_path(&self.file(file).path)));
             }
         }
         if moved.count > 0 {
@@ -539,13 +561,18 @@ impl<'a> Reading<'a> {
     /// An identifier (4.6.6): the value of `<Id id="…"/>`, or that of one `Identifier` in it. Of
     /// several, the one for exchange, then the one that identifies the object, then the first.
     fn id(&self, node: usize) -> Option<String> {
+        stated(self.whole_id(node))
+    }
+
+    /// [`Self::id`] as the file has it.
+    fn whole_id(&self, node: usize) -> Option<&'a str> {
         self.identifier(self.tree.child(node, "Id")?)
     }
 
-    /// The identifier written in `holder` (an `Id`, the `Source` of a file).
-    fn identifier(&self, holder: usize) -> Option<String> {
+    /// The identifier written in `holder` (an `Id`, the `Source` of a file), as the file has it.
+    fn identifier(&self, holder: usize) -> Option<&'a str> {
         let tree = self.tree;
-        if let Some(own) = stated(tree.id(holder)) {
+        if let Some(own) = said(tree.id(holder)) {
             return Some(own);
         }
         let role = |i: usize| match self.role(i) {
@@ -553,8 +580,8 @@ impl<'a> Reading<'a> {
             Some(role) if role.eq_ignore_ascii_case("identification information") => 1,
             _ => 2,
         };
-        let given = self.identifiers(holder).filter(|i| stated(tree.id(*i)).is_some());
-        given.min_by_key(|i| role(*i)).and_then(|i| stated(tree.id(i))).or_else(|| stated(tree.text(tree.child(holder, "IdentifierString")?)))
+        let given = self.identifiers(holder).filter(|i| said(tree.id(*i)).is_some());
+        given.min_by_key(|i| role(*i)).and_then(|i| said(tree.id(i))).or_else(|| said(tree.text(tree.child(holder, "IdentifierString")?)))
     }
 
     fn identifiers(&self, holder: usize) -> impl Iterator<Item = usize> + '_ {
@@ -563,12 +590,12 @@ impl<'a> Reading<'a> {
 
     /// The role of an `Identifier`: the first identifier of the class it refers to. That one can
     /// have a role of its own, which is not asked for: a file can lead from role to role in a circle.
-    fn role(&self, identifier: usize) -> Option<String> {
+    fn role(&self, identifier: usize) -> Option<&'a str> {
         let tree = self.tree;
         let class = self.by_uid.get(tree.role(identifier)?)?;
         let id = tree.child(*class, "Id")?;
-        let given = stated(tree.id(id)).or_else(|| self.identifiers(id).find_map(|i| stated(tree.id(i))));
-        given.or_else(|| stated(tree.text(tree.child(id, "IdentifierString")?)))
+        let given = said(tree.id(id)).or_else(|| self.identifiers(id).find_map(|i| said(tree.id(i))));
+        given.or_else(|| said(tree.text(tree.child(id, "IdentifierString")?)))
     }
 
     /// The text of a `Name` (4.6.7): the plain one, or the first of those given by language.
@@ -580,11 +607,12 @@ impl<'a> Reading<'a> {
         text.filter_map(|t| stated(tree.text(t))).next()
     }
 
-    /// The class an element names: the words in it, or the identifier of the `Class` it refers to.
-    fn class(&self, node: usize) -> Option<String> {
+    /// The class an element names: the words in it, or the identifier of the `Class` it refers to. It
+    /// is there to be compared, so as the file has it.
+    fn class(&self, node: usize) -> Option<&'a str> {
         let tree = self.tree;
-        let words = ["ClassString", "ProxyString"].iter().find_map(|name| tree.child(node, name)).and_then(|c| stated(tree.text(c)));
-        words.or_else(|| self.id(self.referred(tree.child(node, "Class")?)?))
+        let words = ["ClassString", "ProxyString"].iter().find_map(|name| tree.child(node, name)).and_then(|c| said(tree.text(c)));
+        words.or_else(|| self.whole_id(self.referred(tree.child(node, "Class")?)?))
     }
 
     /// Whether one of the classifications of `node` is `class` (4.6.5).
@@ -610,8 +638,8 @@ impl<'a> Reading<'a> {
             return Ok(None);
         }
         let (name, prefix) = (word("Name").unwrap_or_default(), word("Prefix"));
-        let known = LengthUnit::of(&name, prefix.as_deref());
-        known.map(Some).ok_or_else(|| Error::UnknownUnit(prefix.unwrap_or_default() + &name))
+        let shown = |word| stated(word).unwrap_or_default();
+        LengthUnit::of(name, prefix).map(Some).ok_or_else(|| Error::UnknownUnit(shown(prefix) + &shown(Some(name))))
     }
 
     /// The unit of length of the coordinate space around `node`, else the file's default (7.3.1).
@@ -1054,7 +1082,7 @@ impl<'a> Reading<'a> {
             }
             files.retain(|file| {
                 let kind = tree.child(*file, "FileType").and_then(|t| self.class(t)).unwrap_or_default();
-                let model = !NO_MODEL.iter().any(|n| n.eq_ignore_ascii_case(&kind));
+                let model = !NO_MODEL.iter().any(|n| n.eq_ignore_ascii_case(kind));
                 if !model {
                     tree::count(&mut self.skipped, &format!("DigitalFile of type {kind}"));
                 }
@@ -1161,31 +1189,38 @@ impl<'a> Reading<'a> {
         out
     }
 
-    /// Where a `DigitalFile` is (9.1): its first location's folder and name, else its identifier.
+    /// Where a `DigitalFile` is (9.1): its first location's folder and name, else its identifier. These
+    /// make a path, and one that is cut or put right can be that of another file.
     fn file(&self, node: usize) -> File {
         let tree = self.tree;
         let format = tree.child(node, "FileFormat").and_then(|f| self.object(f)).and_then(|f| tree.child(f, "DataFormat"));
-        let format = format.and_then(|f| self.class(f));
+        let format = format.and_then(|f| stated(self.class(f)));
         let item = tree.child(node, "Locations").and_then(|l| tree.child(l, "ExternalItem")).and_then(|i| self.object(i));
         let mut folder = item.and_then(|i| tree.child(i, "Source")).and_then(|s| self.identifier(s));
-        let mut name = item.and_then(|i| self.id(i));
+        let mut name = item.and_then(|i| self.whole_id(i));
         if item.is_none()
             && let Some(location) = tree.child(node, "FileLocations").and_then(|l| tree.child(l, "FileLocationIdentification"))
         {
-            let line = |name: &str| tree.child(location, name).and_then(|n| stated(tree.text(n)));
+            let line = |name: &str| tree.child(location, name).and_then(|n| said(tree.text(n)));
             (folder, name) = (line("SourceId"), line("ExternalId"));
             if name.is_none() && folder.is_some() {
                 // Then the source is the whole path.
-                return File { path: folder.unwrap_or_default(), format };
+                (folder, name) = (None, folder);
             }
         }
-        let name = name.or_else(|| self.id(node)).unwrap_or_default();
-        File { path: joined(folder.as_deref().unwrap_or("."), &name), format }
+        let path = joined(folder.unwrap_or("."), name.or_else(|| self.whole_id(node)).unwrap_or_default());
+        // A long path that is written once can be that of any number of files.
+        if tree.steps(path.len()) { File { path, format } } else { File::default() }
     }
 }
 
 /// The path of the file `name` in `folder`. A folder that already ends with the name is the path.
 fn joined(folder: &str, name: &str) -> String {
+    if let Some(long) = [folder, name].into_iter().find(|piece| piece.len() > MAX_PATH_BYTES) {
+        // Too long whatever is before or after it. It is kept as far as it takes to be that.
+        let end = long.char_indices().map(|(at, c)| at + c.len_utf8()).find(|end| *end > MAX_PATH_BYTES);
+        return end.and_then(|end| long.get(..end)).unwrap_or(long).to_string();
+    }
     let inner = folder.trim_end_matches(['/', '\\']);
     let last = inner.rsplit(['/', '\\']).next().unwrap_or_default();
     match inner {

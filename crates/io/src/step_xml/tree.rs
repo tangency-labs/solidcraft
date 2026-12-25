@@ -398,6 +398,12 @@ impl Tree {
         !self.is_exhausted()
     }
 
+    /// [`Self::step`] for `n` steps at once: something that is as long as that.
+    pub fn steps(&self, n: usize) -> bool {
+        self.steps.set(self.steps.get().saturating_add(u64::try_from(n).unwrap_or(u64::MAX)));
+        !self.is_exhausted()
+    }
+
     /// Leave only `steps` of [`MAX_STEPS`] from here on.
     #[cfg(test)]
     pub fn leave_steps(&self, steps: u64) {
