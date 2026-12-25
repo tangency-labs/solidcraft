@@ -4385,7 +4385,8 @@ impl GdtKey {
     fn of(d: &Drawing, view: u64, lettering: &Lettering) -> Self {
         let frames: Vec<_> = d.feature_frames.iter().filter(|f| f.view == view).cloned().collect();
         let datums: Vec<_> = d.datum_features.iter().filter(|x| x.view == view).cloned().collect();
-        let named: BTreeSet<u64> = frames.iter().map(|f| &f.controls).chain(datums.iter().map(|x| &x.controls)).filter_map(|c| c.dimension()).collect();
+        let named: BTreeSet<u64> =
+            frames.iter().map(|f| &f.controls).chain(datums.iter().map(|x| &x.controls)).filter_map(|c| c.dimension()).collect();
         let on = d.dimensions.iter().filter(|r| named.contains(&r.id)).cloned().collect();
         let written = (!frames.is_empty() || !datums.is_empty()).then(|| (d.gdt_standard_in_use(), lettering.clone()));
         GdtKey { frames, datums, on, written }

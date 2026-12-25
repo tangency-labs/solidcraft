@@ -12715,6 +12715,7 @@ fn a_datum_added_to_a_drawn_view_of_another_row_stands_on_that_rows_part() {
     run(&mut s, "drawing.gdt.datum.add", json!({"view": ids::encode(front), "controls": controls, "at": [60, 0]}));
     let shown = settled(&mut s, sheet);
     let right = before.objects.iter().find(|o| o.object == front).unwrap().bounds_mm.max.x;
-    let datum = shown.objects.iter().find(|o| o.kind == ObjectKind::DatumFeature).unwrap_or_else(|| panic!("no datum: {:?}", shown.annotation_failures));
+    let datum =
+        shown.objects.iter().find(|o| o.kind == ObjectKind::DatumFeature).unwrap_or_else(|| panic!("no datum: {:?}", shown.annotation_failures));
     assert!((datum.bounds_mm.min.x - right).abs() < 0.5, "leader ends at {}, the view's edge is at {right}", datum.bounds_mm.min.x);
 }
