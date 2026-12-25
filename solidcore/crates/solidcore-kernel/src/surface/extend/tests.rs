@@ -4506,8 +4506,9 @@ fn a_torus_extended_ruled_turns_round_its_axis_and_runs_straight_along_its_tube(
 /// A torus of radii 20 and 10 over 227.5 degrees of its tube leaves 132.5 open. Extended 24 along the
 /// tube (137.5 degrees) with its ends apart, each side runs on for 0.4999 of that, 66.23675 degrees or
 /// 11.560494, and says so; asked 5, for all of the 5. An offset surface of it is extended as its base
-/// is. The sides round the axis are those of [`Surface::extended_sides`]: a quarter of the 270 open
-/// degrees at most, at the middle of the tube (5 degrees, radius 20 + 10 cos 5) 24 long as asked.
+/// is. The sides round the axis turn as far as takes 24 on the smallest circle, at 118.75 degrees of
+/// the tube: 24 / (20 + 10 cos 118.75) = 90.5 degrees, past a quarter of the 270 open, which measure
+/// that times 20 + 10 cos 5 at the middle of the tube. For 5 a quarter is enough: 5 long as asked.
 #[test]
 fn a_torus_extended_with_its_ends_apart_runs_on_for_less_than_half_of_the_open_tube() {
     use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
@@ -4537,10 +4538,60 @@ fn a_torus_extended_with_its_ends_apart_runs_on_for_less_than_half_of_the_open_t
                     SideExtension::UpToLimit(a) => (a, true),
                     other => panic!("{side:?}: {other:?}"),
                 };
-                let want = if round { asked } else { along };
+                let circle = |tube: f64| 20.0 + 10.0 * det::cos(tube.to_radians());
+                let want = match round {
+                    true if asked > 20.0 => asked / circle(118.75) * circle(5.0),
+                    true => asked,
+                    false => along,
+                };
                 assert!((a.enclosure.mid() - want).abs() < 1e-9, "{side:?}: {a:?}");
                 assert_eq!(capped, want < asked, "{side:?} {asked}");
             }
+        }
+    }
+}
+
+/// A torus of radii 20 and 10 over a quarter turn round its axis and from -40 to 50 degrees of its
+/// tube, carried on 14 round the tube both ways, is a B-spline without its label, whose smallest
+/// circle is 20 + 10 cos 130.2 = 13.5. Asked 42 round the axis with its ends apart (177 degrees
+/// there) each side turns 0.4999 of the 270 open, 134.973 degrees, and stays on the torus.
+#[test]
+fn a_torus_carried_on_before_turns_round_its_axis_as_one_with_its_label() {
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let torus = Surface::from(
+        Torus::create_canonical(
+            &kk,
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            20.0,
+            10.0,
+            TorusOptions::default(),
+            Some(&Extent2d::from_bounds(0.0, -40.0, 90.0, 50.0)),
+        )
+        .unwrap(),
+    );
+    let tube = [BoxSide::VMin, BoxSide::VMax];
+    let once = torus
+        .extended_sides_apart(&kk, &tube, Continuity::Natural, 14.0)
+        .unwrap()
+        .surface;
+    let round = [BoxSide::UMin, BoxSide::UMax];
+    let e = once
+        .extended_sides_apart(&kk, &round, Continuity::Natural, 42.0)
+        .unwrap();
+    let box_uv = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+    let turn = (0.4999 * 270.0_f64).to_radians();
+    for (side, end) in round.into_iter().zip([-turn, 0.5 * PI + turn]) {
+        for t in [0.0, 0.3, 1.0] {
+            let p = e
+                .surface
+                .evaluate_point(&kk, side.point(&box_uv, t))
+                .unwrap();
+            let rho = det::hypot(p.x, p.y);
+            let off = det::hypot(rho - 20.0, p.z) - 10.0;
+            assert!(off.abs() < 1e-9, "{side:?} {t}: {off} off the torus");
+            let away = p - Vec3::new(rho * det::cos(end), rho * det::sin(end), p.z);
+            assert!(away.length() < 1e-8, "{side:?} {t}: {p:?}");
         }
     }
 }

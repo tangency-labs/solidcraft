@@ -175,7 +175,9 @@ impl Surface {
     /// [`Surface::extended_sides`] lets it run on for all of it; for a tube of one arc nine tenths
     /// of that half, short of where the arc's parameters run to infinity. Extended past both sides the
     /// surface then never comes round to itself, so it has every point once, and a point past a
-    /// side is nearer that side round the tube than the other. Every other side, kind and
+    /// side is nearer that side round the tube than the other. Round its axis a cone, cylinder,
+    /// sphere or torus (a revolved circle arc too) runs on likewise, by `distance` along its least
+    /// circle or a little less than half of the turn left open. Every other side, kind and
     /// continuity is extended as [`Surface::extended_sides`] extends it.
     ///
     /// # Errors
@@ -287,7 +289,13 @@ impl Surface {
         {
             return Ok(e);
         }
-        match self.extended_in_turn(k, asked, how, distance, keep.runs) {
+        // a torus carried on before, a B-spline now, reaches as far as one with its label
+        if keep.ends_apart && how == Continuity::Natural {
+            if let Some(form) = super::analytic::TorusForm::read(k, self)? {
+                return form.extended_apart(k, self, asked, distance);
+            }
+        }
+        match self.extended_in_turn(k, asked, how, distance, keep) {
             Err(SolidError::ExtendRefused {
                 operation,
                 refusal: ExtendRefusal::NotExact,
@@ -303,7 +311,7 @@ impl Surface {
                     if tried <= 0.0 {
                         break;
                     }
-                    match self.extended_in_turn(k, asked, how, tried, keep.runs) {
+                    match self.extended_in_turn(k, asked, how, tried, keep) {
                         Ok(e) => {
                             // Below every side's resolution the operation extends nothing.
                             if e.sides.iter().any(|s| {
@@ -335,14 +343,14 @@ impl Surface {
     }
 
     /// The sides of `asked` extended `distance` in turn, each on the box the sides before it
-    /// left; those of a revolved circle arc round its axis to hold `runs`.
+    /// left; those of a revolved circle arc round its axis as `keep` says.
     fn extended_in_turn(
         &self,
         k: &Kernel,
         asked: &[BoxSide],
         how: Continuity,
         distance: f64,
-        runs: &[AxisRun],
+        keep: Keeping<'_>,
     ) -> Result<ExtendedSides> {
         let mut current: Option<Surface> = None;
         // the face: the source's own box. Every extension keeps the source's net bit for bit,
@@ -361,7 +369,7 @@ impl Surface {
         // a revolution of one circle arc: its sides round the axis as a torus's, first (its
         // net, parameters and sides kept, so `on` stays), each measured there in closed form
         let mut turned = [false; 4];
-        if let Some(t) = super::analytic::revolution_turned_on(k, self, asked, distance, runs)? {
+        if let Some(t) = super::analytic::revolution_turned_on(k, self, asked, distance, keep)? {
             for ((done, turned), &by) in sides.iter_mut().zip(&mut turned).zip(&t.sides) {
                 if by != SideExtension::NotAsked {
                     (*done, *turned) = (by, true);

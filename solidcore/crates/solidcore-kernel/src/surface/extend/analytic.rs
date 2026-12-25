@@ -73,7 +73,8 @@
 //! [`SideExtension::UpToLimit`]):
 //! - **round the axis**, no farther than a quarter of the turn the source leaves open (the
 //!   shell's rule for a round, WR-532), so it never laps itself; farther only to hold the runs
-//!   the caller names (**Runs**, below);
+//!   the caller names (**Runs**, below), or for a caller that keeps the ends apart
+//!   ([`apart_reach`]);
 //! - **along the generator**, never past the cone's apex or the sphere's pole, and never past
 //!   the torus's full turn of its tube; for a caller that keeps the tube's two ends apart
 //!   ([`Surface::extended_sides_apart`]), a little less than half of the turn it leaves open
@@ -137,6 +138,9 @@ const TURN: f64 = 2.0 * PI;
 /// are a five-thousandth of it from each other.
 const APART: f64 = 0.4999;
 
+/// Steps along a side round the axis at which its circles are read ([`apart_reach`]).
+const APART_STEPS: u32 = 16;
+
 /// How much of the way to where its parameters run to infinity a torus's last arc is carried on at
 /// most where the ends are to stay apart. The arc, of angle `a`, is a conic about its middle: it
 /// gets to the point opposite that, `PI - a / 2` past its end, at an infinite parameter. A tube
@@ -181,7 +185,8 @@ struct Frame {
     /// The turn a side along a torus's tube runs on for at most, radians: what the tube leaves
     /// open, or [`APART`] of it (0 for the other kinds).
     tube_left: f64,
-    /// Whether the tube's two ends are to stay apart ([`EVEN`]).
+    /// Whether the two ends round the tube, and round the axis, are to stay apart ([`EVEN`],
+    /// [`apart_reach`]).
     ends_apart: bool,
 }
 
@@ -252,7 +257,7 @@ pub(super) fn analytic_extended_sides(
                 size: 0.0,
                 quarter: 0.25 * open,
                 tube_left: 0.0,
-                ends_apart: false,
+                ends_apart: keep.ends_apart,
             },
             Iso::Ruling,
         ),
@@ -273,7 +278,7 @@ pub(super) fn analytic_extended_sides(
                     size: radius,
                     quarter: 0.25 * open,
                     tube_left: 0.0,
-                    ends_apart: false,
+                    ends_apart: keep.ends_apart,
                 },
                 Iso::Meridian { radius },
             )
@@ -325,7 +330,7 @@ pub(super) fn analytic_extended_sides(
 /// `s`, a torus or a surface of revolution whose generator is an arc of one circle, or an
 /// offset surface of one, with its sides round the axis among `asked` extended `distance` as
 /// a torus's are (module docs: up to a quarter of the turn it leaves open, farther to hold
-/// `runs`); its other sides are left [`SideExtension::NotAsked`], for the caller to extend as
+/// the runs of `keep` or where it says the ends are to stay apart); its other sides are left [`SideExtension::NotAsked`], for the caller to extend as
 /// asked. For a torus this is used on non-`Natural` continuities (`Ruled`, `Tangent`, `Curvature`), so its tube sides
 /// extend with the requested continuity just as a revolved circle arc's do. For a revolution,
 /// the torus is read off its generator's circle (`generator_is_circle`, whatever curve the
@@ -341,7 +346,7 @@ pub(super) fn revolution_turned_on(
     s: &Surface,
     asked: &[BoxSide],
     distance: f64,
-    runs: &[AxisRun],
+    keep: Keeping<'_>,
 ) -> Result<Option<ExtendedSides>> {
     let mut offsets = Vec::new();
     let mut carrier = s;
@@ -390,7 +395,7 @@ pub(super) fn revolution_turned_on(
             size: major + minor,
             quarter: 0.25 * open,
             tube_left: 0.0,
-            ends_apart: false,
+            ends_apart: keep.ends_apart,
         };
         return extended_on(
             k,
@@ -398,7 +403,7 @@ pub(super) fn revolution_turned_on(
             (carrier, &offsets),
             form,
             (implicit, frame, None),
-            (open, runs),
+            (open, keep.runs),
             (asked, distance),
         )
         .map(Some);
@@ -460,7 +465,7 @@ pub(super) fn revolution_turned_on(
         size: major + minor,
         quarter: 0.25 * open,
         tube_left: 0.0,
-        ends_apart: false,
+        ends_apart: keep.ends_apart,
     };
     extended_on(
         k,
@@ -468,7 +473,7 @@ pub(super) fn revolution_turned_on(
         (carrier, &offsets),
         form,
         (implicit, frame, None),
-        (open, runs),
+        (open, keep.runs),
         (asked, distance),
     )
     .map(Some)
@@ -669,6 +674,28 @@ impl TorusForm {
         Ok((about.abs(), tube.abs()))
     }
 
+    /// The sides `asked` of `s` extended Natural as [`Self::extended`] does, but with the ends
+    /// round the tube and round the axis apart ([`Keeping::ends_apart`]), as a labelled torus's
+    /// are: a torus carried on once has lost its label, and its next side is to reach as far.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::extended`].
+    pub(super) fn extended_apart(
+        &self,
+        k: &Kernel,
+        s: &Surface,
+        asked: &[BoxSide],
+        distance: f64,
+    ) -> Result<ExtendedSides> {
+        let frame = Frame {
+            tube_left: APART * self.tube_left,
+            ends_apart: true,
+            ..self.frame()
+        };
+        self.extended_in(k, s, asked, distance, frame)
+    }
+
     /// The torus's axis and what its form leaves open.
     fn frame(&self) -> Frame {
         Frame {
@@ -717,13 +744,32 @@ impl TorusForm {
         asked: &[BoxSide],
         distance: f64,
     ) -> Result<Surface> {
+        Ok(self
+            .extended_in(k, s, asked, distance, self.frame())?
+            .surface)
+    }
+
+    /// [`Self::extended`] in `frame`, with what was done at each side.
+    fn extended_in(
+        &self,
+        k: &Kernel,
+        s: &Surface,
+        asked: &[BoxSide],
+        distance: f64,
+        frame: Frame,
+    ) -> Result<ExtendedSides> {
         if !(distance.is_finite() && distance > 0.0) {
             return Err(SolidError::invalid_input(
                 OP,
                 "the distance is not finite and positive",
             ));
         }
-        let mut grown = s.copy(k)?;
+        let mut grown = ExtendedSides {
+            surface: s.copy(k)?,
+            sides: [SideExtension::NotAsked; 4],
+            source: 0.0,
+            extension: 0.0,
+        };
         // round the tube first, as a labelled torus is carried on (`along` says how the asked
         // sides run: an unlabelled form's cannot be read off its kind)
         for (about, left, along) in [
@@ -746,7 +792,7 @@ impl TorusForm {
                 continue;
             }
             let mut offsets = Vec::new();
-            let mut carrier = &grown;
+            let mut carrier = &grown.surface;
             while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
                 offsets.push(o.offset_distance());
                 carrier = o.base_surface();
@@ -754,16 +800,22 @@ impl TorusForm {
             let form = crate::blend::fillet_section::station::as_b_spline(k, carrier)?
                 .ok_or_else(|| SolidError::invalid_input(OP, "the surface has no B-spline form"))?
                 .into_owned();
-            grown = extended_on(
+            let next = extended_on(
                 k,
-                &grown,
+                &grown.surface,
                 (carrier, &offsets),
                 form,
-                (self.implicit, self.frame(), Some(along)),
+                (self.implicit, frame, Some(along)),
                 (self.open, &[]),
                 (&sides, distance),
-            )?
-            .surface;
+            )?;
+            for (done, by) in grown.sides.iter_mut().zip(next.sides) {
+                if by != SideExtension::NotAsked {
+                    *done = by;
+                }
+            }
+            grown.extension = grown.extension.max(next.extension);
+            grown.surface = next.surface;
         }
         Ok(grown)
     }
@@ -843,6 +895,11 @@ fn extended_on(
             Some(along) => along,
             None => continue,
         };
+        let turn = if frame.ends_apart && runs.is_empty() && matches!(iso, Iso::Parallel) {
+            apart_reach(&cur, side, &frame, open, distance)?
+        } else {
+            turn
+        };
         let grown = match (iso, turn) {
             (Iso::Parallel, TurnReach::Past(turn)) => {
                 Some(turn_side(&cur, side, &frame, turn, distance)?)
@@ -893,6 +950,38 @@ fn extended_on(
         sides,
         source: 0.0,
         extension,
+    })
+}
+
+/// How far `side` of `form` round the axis turns for a caller that keeps the two ends apart
+/// ([`Keeping::ends_apart`]): `distance` along the least of the circles its points at
+/// [`APART_STEPS`] steps turn on, no farther than [`APART`] of the turn `open`. A point that far
+/// across the surface from the side turns no farther about the axis. The distance measured at the
+/// side's middle, up to a quarter of `open`, falls short on the circles nearer the axis: where
+/// that quarter holds the turn the side is extended as it always is.
+fn apart_reach(
+    form: &BSplineSurface,
+    side: BoxSide,
+    f: &Frame,
+    open: f64,
+    distance: f64,
+) -> Result<TurnReach> {
+    let dom = knot_box(form)?;
+    let mut least = f64::INFINITY;
+    for i in 0..=APART_STEPS {
+        let at = side.point(&dom, f64::from(i) / f64::from(APART_STEPS));
+        least = least.min(radial(f, form.evaluate_point(at)?).length());
+    }
+    // (a side that ends on the axis asks for all it may have)
+    let turn = if least > 0.0 {
+        (distance / least).min(APART * open)
+    } else {
+        APART * open
+    };
+    Ok(if turn > f.quarter {
+        TurnReach::Past(turn)
+    } else {
+        TurnReach::UpTo(f.quarter)
     })
 }
 

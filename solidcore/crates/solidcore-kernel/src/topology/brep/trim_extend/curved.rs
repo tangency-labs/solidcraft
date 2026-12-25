@@ -648,6 +648,10 @@ fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
 /// by it: a point farther round than half is nearer the face's other side, so [`sides_crossed`]
 /// reads it as past that one, and no trim that reaches it is built. (A tube of one arc runs on for
 /// nine tenths of half: at half its parameters are infinite, and no trim is built close to there.)
+/// Round its axis a cone, cylinder, sphere or torus is kept apart so too, and runs on as far as
+/// `distance` takes it on its smallest circle: a corner on a circle near the axis lies much farther
+/// round than the distance measured at the side's middle, and a line that does not reach its corner
+/// would be left for a geodesic without a word.
 fn grown(
     k: &Kernel,
     s: &Surface,
@@ -2997,9 +3001,9 @@ mod tests {
     }
 
     /// Ten millimetres up the slanted cut (the window's own distance): the half cylinder
-    /// continued round its axis only a quarter of the half turn it leaves open (45 degrees, 7.854
-    /// mm), less than the corner geodesics' reach (20 mm), which now stop at its side and find the
-    /// corners within it. Area `slanted_area(10)`, the corners at z = 15 + 10 sqrt 5 / 2 =
+    /// continued round its axis by a little less than half of the half turn it leaves open (15.7 mm),
+    /// less than the corner geodesics' reach (20 mm), which stop at its side and find the corners
+    /// within it. Area `slanted_area(10)`, the corners at z = 15 + 10 sqrt 5 / 2 =
     /// 26.180. And each side ruling moved 6 round the axis, either side the same: 150 pi + 6 15.
     #[test]
     fn ten_up_the_slant_and_either_side_round_the_axis_grow() {

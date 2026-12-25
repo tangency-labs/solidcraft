@@ -997,7 +997,8 @@ fn a_circle_moves_round_the_tube_from_a_short_stretch_of_it() {
 /// torus's curvature, the meridian's strip from the geodesics square to it (their spread `J` has
 /// J'' = -K J), cut off at the two circles, and the corner between each circle and the moved side,
 /// which runs on along its own geodesic, from the band `(20 + 10 cos t) 10 dt` under it. With one
-/// of the circles left for its geodesic the sheet is smaller by 5 (`d` = 8 on the longer tube).
+/// of the circles left for its geodesic the sheet is smaller by 5 (`d` = 8 on the longer tube), and
+/// by about 32 at 14, where the circle is the smaller one and its corner the farther round the axis.
 #[test]
 fn both_circles_run_on_beside_a_side_most_of_the_way_round_a_tube() {
     let mut k = Kernel::default();
@@ -1011,6 +1012,10 @@ fn both_circles_run_on_beside_a_side_most_of_the_way_round_a_tube() {
         (-5.0, 5.0, 12.0, 20.945_577),
         (-5.0, 5.0, 20.0, 34.914_642),
         (-0.5, 0.5, 12.0, 2.094_397),
+        // the corners 64.80 and 72.62, then 79.76 and 88.20 degrees round the axis: past a quarter
+        // of the 270 the sheet leaves open (67.5)
+        (-120.0, 130.0, 14.0, 650.215_378),
+        (-125.0, 135.0, 15.0, 736.479_514),
     ] {
         let what = format!("{from} to {to}, {d}");
         let own = tube(&k, from, to);
