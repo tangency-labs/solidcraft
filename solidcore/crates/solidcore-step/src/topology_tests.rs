@@ -12483,6 +12483,72 @@ fn issue_33611_offset_of_spline_past_curvature_is_refused() {
             let err_boss = swept::map_surface(&s, &ext_full, TOL, false).unwrap_err();
             assert!(err_boss.contains("fold") || err_boss.contains("curvature"), "boss on face d={d}: {err_boss}");
         }
+
+        // 8. Curved hole edge passing just beside the fold at offset -6 (centre (29.6, 20.3),
+        // radius 3.657860, starting at 4.871049 rad CW): the 32-segment chord dips into the fold,
+        // so adaptive curve refinement from `ext.curves` is required for both two half-circles and
+        // a single full-circle edge.
+        {
+            let data = format!("{header}{basis}#10=OFFSET_SURFACE('',#11,-6., .F.);\n");
+            let exch = parse(&data);
+            let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+            let outer = poly_walk(&s, &[(2.0, 2.0), (38.0, 2.0), (38.0, 28.0), (2.0, 28.0)]);
+            let (cx, cy, r, start) = (29.6_f64, 20.3_f64, 3.657_860_f64, 4.871_049_f64);
+            let hole_pt = |th: f64| v3(s.point(cx + r * solidcore::math::det::cos(th), cy + r * solidcore::math::det::sin(th)).unwrap());
+            // Fit a smooth cubic B-spline on the offset surface along the arc (stays well within TOL).
+            let fit_curve = |a0: f64, a1: f64, segs: usize| -> (solidcore_record::brep::Curve, [f64; 2]) {
+                let params: Vec<f64> = (0..=segs).map(|k| k as f64 / segs as f64).collect();
+                let pts: Vec<[f64; 3]> = (0..=segs)
+                    .map(|k| {
+                        let th = a0 + (a1 - a0) * (k as f64) / (segs as f64);
+                        let p = hole_pt(th);
+                        [p.x, p.y, p.z]
+                    })
+                    .collect();
+                let fit = solidcore_nurbs::interpolation::curve(&params, &pts, 3).unwrap();
+                (solidcore_record::brep::Curve::Spline { knots: fit.knots, points: fit.controls }, [0.0, 1.0])
+            };
+            let sample_32 = |curve: &solidcore_record::brep::Curve, [lo, hi]: [f64; 2]| -> Vec<Vec3> {
+                let ce = crate::kernel::CurveEval::new(curve).unwrap();
+                (0..32).map(|k| ce.point(lo + (hi - lo) * f64::from(k) / 32.0).unwrap()).collect()
+            };
+
+            // Two CW half-circles starting at 4.871049 rad.
+            let c1 = fit_curve(start, start - std::f64::consts::PI, 64);
+            let c2 = fit_curve(start - std::f64::consts::PI, start - std::f64::consts::TAU, 64);
+            let mut hole_half = sample_32(&c1.0, c1.1);
+            hole_half.extend(sample_32(&c2.0, c2.1));
+            hole_half.push(hole_half[0]);
+            let mut pts_half = outer.clone();
+            pts_half.extend_from_slice(&hole_half);
+            // Without `ext.curves`, the 32-segment chord dips into the fold and is refused.
+            let ext_half_coarse =
+                swept::Extent { points: pts_half.clone(), seam: Vec::new(), walks: vec![outer.clone(), hole_half.clone()], curves: Vec::new() };
+            assert!(swept::map_surface(&s, &ext_half_coarse, TOL, false).is_err(), "coarse 32-segment half-circle chord should dip into the fold");
+            // With `ext.curves`, adaptive curve refinement follows the true round edge and accepts.
+            let ext_half = swept::Extent { points: pts_half, seam: Vec::new(), walks: vec![outer.clone(), hole_half], curves: vec![c1, c2] };
+            let mapped_half = swept::map_surface(&s, &ext_half, TOL, false).unwrap().0;
+            assert!(
+                matches!(mapped_half, BSurface::Spline { .. } | BSurface::RationalSpline { .. }),
+                "tight half-circle hole at d=-6: {mapped_half:?}"
+            );
+
+            // Single full CW circle starting at 4.871049 rad (4x larger 32-segment chord dip).
+            let c_full = fit_curve(start, start - std::f64::consts::TAU, 128);
+            let mut hole_full = sample_32(&c_full.0, c_full.1);
+            hole_full.push(hole_full[0]);
+            let mut pts_full = outer.clone();
+            pts_full.extend_from_slice(&hole_full);
+            let ext_full_coarse =
+                swept::Extent { points: pts_full.clone(), seam: Vec::new(), walks: vec![outer.clone(), hole_full.clone()], curves: Vec::new() };
+            assert!(swept::map_surface(&s, &ext_full_coarse, TOL, false).is_err(), "coarse 32-segment full-circle chord should dip into the fold");
+            let ext_full = swept::Extent { points: pts_full, seam: Vec::new(), walks: vec![outer, hole_full], curves: vec![c_full] };
+            let mapped_full = swept::map_surface(&s, &ext_full, TOL, false).unwrap().0;
+            assert!(
+                matches!(mapped_full, BSurface::Spline { .. } | BSurface::RationalSpline { .. }),
+                "tight full-circle hole at d=-6: {mapped_full:?}"
+            );
+        }
     }
 }
 

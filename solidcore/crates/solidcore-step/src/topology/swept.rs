@@ -24,6 +24,7 @@ use solidcore_record::brep::{Curve as BCurve, Surface as BSurface};
 use super::{MAX_NESTING, R, frame, map_bspline_curve, unsupported, v3};
 use crate::assembly::SweptSurface;
 use crate::geom::{Axis1, Curve, P3, Placement, Surface};
+use crate::kernel::CurveEval;
 use solidcore::math::det;
 use solidcore_record::brep::Frame;
 use std::sync::Arc;
@@ -735,13 +736,21 @@ fn segment_intersects_box(a: [f64; 2], b: [f64; 2], [u0, u1, v0, v1]: [f64; 4]) 
     t0 <= t1
 }
 
-/// Whether `(u, v)` lies within `eps2` (squared) of the closed segment `a..=b`.
-fn point_near_segment(u: f64, v: f64, a: [f64; 2], b: [f64; 2], eps2: f64) -> bool {
+/// Distance from `p` to the closed 3D segment `a..=b`.
+fn dist_to_segment_3d(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab = b - a;
+    let len2 = ab.len2();
+    let t = if len2 > 0.0 { ((p - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (a + ab * t).dist(p)
+}
+
+/// Squared distance from `(u, v)` to the closed 2D segment `a..=b`.
+fn dist2_to_segment_2d(u: f64, v: f64, a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len2 = dx * dx + dy * dy;
     let t = if len2 > 0.0 { (((u - a[0]) * dx + (v - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
     let (px, py) = (a[0] + t * dx - u, a[1] + t * dy - v);
-    px * px + py * py <= eps2
+    px * px + py * py
 }
 
 /// A face's trimmed region in base-spline `(u, v)`, bounded by its inverted outer and hole loops.
@@ -749,6 +758,8 @@ fn point_near_segment(u: f64, v: f64, a: [f64; 2], b: [f64; 2], eps2: f64) -> bo
 struct UvLoopRegion {
     /// Closed 2D polylines (`first == last`, at least 4 points each).
     loops: Vec<Vec<[f64; 2]>>,
+    /// Per-loop `[u_min, u_max, v_min, v_max]` bounding box for quick rejection.
+    boxes: Vec<[f64; 4]>,
     /// Squared boundary tolerance in `(u, v)`.
     edge_eps2: f64,
 }
@@ -760,16 +771,32 @@ impl UvLoopRegion {
         }
         let scale = (uv_box[1] - uv_box[0]).max(uv_box[3] - uv_box[2]).max(1.0);
         let eps = 1e-9 * scale;
-        Some(Self { loops, edge_eps2: eps * eps })
+        let boxes = loops
+            .iter()
+            .map(|poly| {
+                let (mut u0, mut u1, mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                for &[u, v] in poly {
+                    u0 = u0.min(u);
+                    u1 = u1.max(u);
+                    v0 = v0.min(v);
+                    v1 = v1.max(v);
+                }
+                [u0 - eps, u1 + eps, v0 - eps, v1 + eps]
+            })
+            .collect();
+        Some(Self { loops, boxes, edge_eps2: eps * eps })
     }
 }
 
 impl solidcore::offset::construction::sheets::FaceRegion for UvLoopRegion {
     fn place(&self, range: [f64; 4], _: &solidcore::offset::construction::sheets::Reach) -> solidcore::offset::construction::sheets::Place {
         use solidcore::offset::construction::sheets::Place;
-        for poly in &self.loops {
-            for (&a, &b) in poly.iter().zip(poly.iter().skip(1)) {
-                if segment_intersects_box(a, b, range) {
+        for (poly, b) in self.loops.iter().zip(&self.boxes) {
+            if range[1] < b[0] || range[0] > b[1] || range[3] < b[2] || range[2] > b[3] {
+                continue;
+            }
+            for (&a, &c) in poly.iter().zip(poly.iter().skip(1)) {
+                if segment_intersects_box(a, c, range) {
                     return Place::Unknown;
                 }
             }
@@ -785,13 +812,16 @@ impl solidcore::offset::construction::sheets::FaceRegion for UvLoopRegion {
 
     fn contains(&self, u: f64, v: f64) -> bool {
         let mut inside = false;
-        for poly in &self.loops {
-            for (&a, &b) in poly.iter().zip(poly.iter().skip(1)) {
-                if point_near_segment(u, v, a, b, self.edge_eps2) {
+        for (poly, b) in self.loops.iter().zip(&self.boxes) {
+            if v < b[2] || v > b[3] || u > b[1] {
+                continue;
+            }
+            for (&a, &c) in poly.iter().zip(poly.iter().skip(1)) {
+                if dist2_to_segment_2d(u, v, a, c) <= self.edge_eps2 {
                     return true;
                 }
-                if (a[1] > v) != (b[1] > v) {
-                    let x_cross = a[0] + (v - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                if (a[1] > v) != (c[1] > v) {
+                    let x_cross = a[0] + (v - a[1]) * (c[0] - a[0]) / (c[1] - a[1]);
                     if u < x_cross {
                         inside = !inside;
                     }
@@ -856,6 +886,7 @@ fn offset_face_uv_region(
     ext: &Extent,
     trim_uv: Option<[f64; 4]>,
     composed: bool,
+    refine_curves: bool,
 ) -> OffsetUvRegion {
     use solidcore::geom::extent2d::Extent2d;
     use solidcore::math::Point3;
@@ -1129,6 +1160,150 @@ fn offset_face_uv_region(
         v_hi = v_hi.max(v);
     };
 
+    if refine_curves && !ext.walks.is_empty() && !ext.curves.is_empty() && ext.seam.is_empty() {
+        const WALK_CURVE_STEPS: usize = 32;
+        const MAX_DEPTH: usize = 10;
+        const MAX_LOOP_PTS: usize = 8192;
+        let chord_tol = (tol * 0.01).clamp(1e-7, 1e-5);
+        let uv_tol = 1e-6 * (su1 - su0).max(sv1 - sv0).max(1.0);
+        let uv_tol2 = uv_tol * uv_tol;
+        let match_eps = (tol * 0.1).max(1e-7);
+        let end_eps = tol.max(1e-4);
+
+        // Precompute `(eval, [lo, hi], key_samples)` for each non-line curve in `ext.curves` so
+        // 32-step curved edge spans in `ext.walks` can be matched (forward or reversed, including
+        // closed full circles) and adaptively subdivided from their exact curves.
+        let mut curved_edges: Vec<(CurveEval, [f64; 2], [Vec3; 5])> = Vec::new();
+        for (curve, [lo, hi]) in &ext.curves {
+            let (lo, hi) = (*lo, *hi);
+            if matches!(curve, BCurve::Line { .. }) {
+                continue;
+            }
+            let Ok(ceval) = CurveEval::new(curve) else {
+                continue;
+            };
+            let at_step = |k: usize| ceval.point(lo + (hi - lo) * (k as f64) / (WALK_CURVE_STEPS as f64));
+            let (Some(p0), Some(p1), Some(pm), Some(p31), Some(p32)) =
+                (at_step(0), at_step(1), at_step(WALK_CURVE_STEPS / 2), at_step(WALK_CURVE_STEPS - 1), at_step(WALK_CURVE_STEPS))
+            else {
+                continue;
+            };
+            curved_edges.push((ceval, [lo, hi], [p0, p1, pm, p31, p32]));
+        }
+
+        let mut uv_loops = Vec::new();
+        for walk in &ext.walks {
+            let mut poly = Vec::new();
+            let mut prev: Option<[f64; 2]> = None;
+            let mut i = 0usize;
+            while i < walk.len() {
+                let matched = if i + WALK_CURVE_STEPS < walk.len() {
+                    let (w0, w1, wm, w31, w32) = (
+                        walk.get(i).copied(),
+                        walk.get(i + 1).copied(),
+                        walk.get(i + WALK_CURVE_STEPS / 2).copied(),
+                        walk.get(i + WALK_CURVE_STEPS - 1).copied(),
+                        walk.get(i + WALK_CURVE_STEPS).copied(),
+                    );
+                    if let (Some(w0), Some(w1), Some(wm), Some(w31), Some(w32)) = (w0, w1, wm, w31, w32) {
+                        curved_edges.iter().find_map(|(ceval, interval, ks)| {
+                            let fwd = w0.dist(ks[0]) <= match_eps
+                                && w1.dist(ks[1]) <= match_eps
+                                && wm.dist(ks[2]) <= match_eps
+                                && w31.dist(ks[3]) <= match_eps
+                                && w32.dist(ks[4]) <= end_eps;
+                            if fwd {
+                                return Some((ceval, *interval, true));
+                            }
+                            let rev = w0.dist(ks[4]) <= match_eps
+                                && w1.dist(ks[3]) <= match_eps
+                                && wm.dist(ks[2]) <= match_eps
+                                && w31.dist(ks[1]) <= match_eps
+                                && w32.dist(ks[0]) <= end_eps;
+                            rev.then_some((ceval, *interval, false))
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((ceval, [lo, hi], forward)) = matched {
+                    let (t_start, t_end) = if forward { (lo, hi) } else { (hi, lo) };
+                    let mut segs: Vec<(f64, Vec3, [f64; 2])> = Vec::new();
+                    for k in 0..=WALK_CURVE_STEPS {
+                        let s = k as f64 / WALK_CURVE_STEPS as f64;
+                        let t = t_start + (t_end - t_start) * s;
+                        let pt = ceval.point(t).or_else(|| walk.get(i + k).copied());
+                        let Some(pt) = pt else {
+                            return OffsetUvRegion::Unknown;
+                        };
+                        let uv = invert(pt, prev).or_else(|| walk.get(i + k).copied().and_then(|wp| invert(wp, prev)));
+                        let Some(uv) = uv else {
+                            return OffsetUvRegion::Unknown;
+                        };
+                        prev = Some(uv);
+                        segs.push((t, pt, uv));
+                    }
+                    let mut stack: Vec<(f64, Vec3, [f64; 2], f64, Vec3, [f64; 2], usize)> = Vec::new();
+                    for pair in segs.windows(2).rev() {
+                        let [a, b] = *pair else { continue };
+                        stack.push((a.0, a.1, a.2, b.0, b.1, b.2, 0));
+                    }
+                    while let Some((t0, p0, uv0, t1, p1, uv1, depth)) = stack.pop() {
+                        let tm = 0.5 * (t0 + t1);
+                        let split = if depth < MAX_DEPTH
+                            && poly.len() < MAX_LOOP_PTS
+                            && let Some(pm) = ceval.point(tm)
+                        {
+                            let hint = [0.5 * (uv0[0] + uv1[0]), 0.5 * (uv0[1] + uv1[1])];
+                            invert(pm, Some(hint)).and_then(|uvm| {
+                                let dev3 = dist_to_segment_3d(pm, p0, p1);
+                                let dev2 = dist2_to_segment_2d(uvm[0], uvm[1], uv0, uv1);
+                                (dev3 > chord_tol || dev2 > uv_tol2).then_some((pm, uvm))
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some((pm, uvm)) = split {
+                            stack.push((tm, pm, uvm, t1, p1, uv1, depth + 1));
+                            stack.push((t0, p0, uv0, tm, pm, uvm, depth + 1));
+                        } else {
+                            record_uv(uv0);
+                            poly.push(uv0);
+                        }
+                    }
+                    i += WALK_CURVE_STEPS;
+                } else {
+                    let Some(&pt) = walk.get(i) else { break };
+                    let Some(uv) = invert(pt, prev) else {
+                        return OffsetUvRegion::Unknown;
+                    };
+                    prev = Some(uv);
+                    record_uv(uv);
+                    poly.push(uv);
+                    i += 1;
+                }
+            }
+            if let (Some(&first), Some(&last)) = (poly.first(), poly.last()) {
+                let du = first[0] - last[0];
+                let dv = first[1] - last[1];
+                if du * du + dv * dv > 1e-24 {
+                    poly.push(first);
+                }
+            }
+            if poly.len() < 4 {
+                return OffsetUvRegion::Unknown;
+            }
+            uv_loops.push(poly);
+        }
+        let Some(uv_box) = intersect_strict_uv_box([su0, su1, sv0, sv1], [u_lo, u_hi, v_lo, v_hi]) else {
+            return OffsetUvRegion::Unknown;
+        };
+        let loops = UvLoopRegion::new(uv_loops, uv_box);
+        return OffsetUvRegion::Bounded { uv_box, loops };
+    }
+
     if !ext.walks.is_empty() && ext.seam.is_empty() {
         let mut uv_loops = Vec::new();
         for walk in &ext.walks {
@@ -1206,28 +1381,44 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64, ext: &Extent, trim_uv: Option<[
     let (p, q) = (degree(u_knots, rows)?, degree(v_knots, cols)?);
     let base = Nurb::new(net, p, q, u_knots.clone(), v_knots.clone()).map_err(|e| format!("an offset spline: {e}"))?;
     let kernel = solidcore::kernel::Kernel::default();
-    match offset_face_uv_region(&kernel, s, &base, p, q, d, tol, ext, trim_uv, composed) {
-        OffsetUvRegion::Bounded { uv_box, loops } => {
-            // A check that fails has found no fold: the offset below then decides alone.
-            let reg = match &loops {
-                Some(region) => certify_regular_on(&kernel, &base, d, Some(uv_box), region, None),
-                None => certify_regular(&kernel, &base, d, Some(uv_box)),
-            };
-            match reg {
-                Ok(Regularity::Regular) | Err(_) => {}
-                Ok(Regularity::Folds { .. }) => {
-                    return Err("an offset spline that folds past its curvature".into());
+    let check_bounded = |uv_box: [f64; 4], loops: &Option<UvLoopRegion>| -> Result<(), &'static str> {
+        // A check that fails has found no fold: the offset below then decides alone.
+        let reg = match loops {
+            Some(region) => certify_regular_on(&kernel, &base, d, Some(uv_box), region, None),
+            None => certify_regular(&kernel, &base, d, Some(uv_box)),
+        };
+        match reg {
+            Ok(Regularity::Regular) | Err(_) => Ok(()),
+            Ok(Regularity::Folds { .. }) => Err("an offset spline that folds past its curvature"),
+            Ok(Regularity::NotCertified) => {
+                let wall = match loops {
+                    Some(region) => least_wall_on(&kernel, &base, d, Some(uv_box), region),
+                    None => least_wall(&kernel, &base, d, Some(uv_box)),
+                };
+                if let Ok(Some(largest)) = wall
+                    && largest <= d.abs() + tol
+                {
+                    return Err("an offset spline that collapses or folds past its curvature");
                 }
-                Ok(Regularity::NotCertified) => {
-                    let wall = match &loops {
-                        Some(region) => least_wall_on(&kernel, &base, d, Some(uv_box), region),
-                        None => least_wall(&kernel, &base, d, Some(uv_box)),
+                Ok(())
+            }
+        }
+    };
+    match offset_face_uv_region(&kernel, s, &base, p, q, d, tol, ext, trim_uv, composed, false) {
+        OffsetUvRegion::Bounded { uv_box, loops } => {
+            if let Err(msg) = check_bounded(uv_box, &loops) {
+                // Before refusing, if curved boundaries were only sampled coarsely (32 chords per
+                // edge), refine them adaptively from `ext.curves` so a chord dipping slightly into
+                // a hole beside a fold does not cause a false refusal.
+                let refined_ok = !ext.curves.is_empty()
+                    && ext.seam.is_empty()
+                    && !composed
+                    && match offset_face_uv_region(&kernel, s, &base, p, q, d, tol, ext, trim_uv, composed, true) {
+                        OffsetUvRegion::Bounded { uv_box: rbox, loops: rloops } => check_bounded(rbox, &rloops).is_ok(),
+                        OffsetUvRegion::Unknown | OffsetUvRegion::WholeSurface => false,
                     };
-                    if let Ok(Some(largest)) = wall
-                        && largest <= d.abs() + tol
-                    {
-                        return Err("an offset spline that collapses or folds past its curvature".into());
-                    }
+                if !refined_ok {
+                    return Err(msg.into());
                 }
             }
         }

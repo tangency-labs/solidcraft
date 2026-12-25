@@ -344,22 +344,12 @@ fn step_offset_spline_with_hole_or_l_outline_around_bend_imports_with_true_volum
         vol
     };
 
-    // Interpolate `pts` (m+1 points) with a clamped cubic B-spline on uniform knots 0..=m.
+    // Interpolate `pts` (m+1 points) with a clamped cubic B-spline on uniform knots 0..=m,
+    // using 3-point quadratic end tangents at t = 0 and t = m.
     let fit_cubic = |pts: &[[f64; 3]]| -> (Vec<[f64; 3]>, Vec<usize>, Vec<f64>) {
         let m = pts.len() - 1;
-        // Natural cubic spline on uniform parameter t = 0..=m gives exact C2 interpolation.
         let mut cpts = vec![[0.0; 3]; m + 3];
         for axis in 0..3 {
-            // Solve tridiagonal system for B-spline control points d[0..=m+2] with natural ends:
-            // d[0] = p[0], d[m+2] = p[m];
-            // at interior i = 1..m: (1/6) d[i] + (4/6) d[i+1] + (1/6) d[i+2] = p[i];
-            // plus not-a-knot / natural end equations:
-            // d[0] - 2 d[1] + d[2] = 0 -> (2/3) d[1] + (1/3) d[2] = p[0] + ... wait:
-            // Clamped uniform cubic B-spline with knots [0,0,0,0, 1, 2, ..., m-1, m,m,m,m]:
-            // Basis at t = 0: N_0 = 1.
-            // Basis at t = 1: N_1(1)=1/4, N_2(1)=7/12, N_3(1)=1/6 (for m >= 3).
-            // Simpler & exact: evaluate cubic basis N_j(i) at each i = 0..=m, plus 2 end-slope
-            // equations d[1] = p[0] + (p[1] - p[0]) / 3 - ... (Bessel tangent at ends).
             let mut ks = vec![0.0; 4];
             for k in 1..m {
                 ks.push(k as f64);
@@ -372,8 +362,7 @@ fn step_offset_spline_with_hole_or_l_outline_around_bend_imports_with_true_volum
             rhs[0] = pts[0][axis];
             mat[n - 1][n - 1] = 1.0;
             rhs[n - 1] = pts[m][axis];
-            // End-tangent rows from 3-point quadratic derivative at t=0 and t=m:
-            // C'(0) = 3 * (d[1] - d[0]) / 1 = (-3 p[0] + 4 p[1] - p[2]) / 2
+            // End-tangent rows: C'(0) = 3 * (d[1] - d[0]) = (-3 p[0] + 4 p[1] - p[2]) / 2.
             mat[1][0] = -3.0;
             mat[1][1] = 3.0;
             rhs[1] = 0.5 * (-3.0 * pts[0][axis] + 4.0 * pts[1][axis] - pts[2][axis]);
