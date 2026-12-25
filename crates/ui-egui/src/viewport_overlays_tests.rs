@@ -264,8 +264,8 @@ fn details_record_scope_preserves_mixed_limits_and_stale_targets_never_move_came
 #[test]
 fn zebra_details_switch_the_pattern_and_place_the_light() {
     use crate::ui_kit::{DetailEvent, DetailValue as V};
+    use cad_values::Vec3;
     use solidcraft_engine::SurfaceAnalysis;
-    use solidcraft_engine::geom::Vec3;
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
