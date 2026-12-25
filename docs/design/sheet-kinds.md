@@ -80,7 +80,7 @@ isn't merged with a note to fix it later.
 h0witzer has ruled on #6748 since. That is the only way it changes, and this is all of it:
 
 - **Added:** a panel curved two ways gets a flat too, flattened as well as it can be, with its stretch stated. A
-  flat that runs over itself gets a note. Walls of one body that run through each other are refused.
+  flat that runs over itself gets a note. Walls of one body that touch or run through each other are refused.
 - **Narrowed:** #6748 kept any pocket as an attribute. Now a cut that stops inside the thickness is cut through,
   unless it is an engraving or a counterbore made on purpose, or comes after Secondary Operations.
 - **Changed:** a ring isn't ripped by itself. The user picks the rip, and until then it has no flat.
@@ -1127,7 +1127,7 @@ the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 4
     routine. Checks 1, 2 and 4. **Stop and look.**
 - **57.** Bends, seams, corners and reliefs, built in space on the masters. One routine asks how close two walls of a
     sheet come (see "Two walls near each other"), and `clear_of_neighbours`, the setbacks each flange works out
-    and the trimming in the corner joins go. It includes step 49. Walls that run through each other are refused.
+    and the trimming in the corner joins go. It includes step 49. Walls that touch or run through each other are refused.
     Check 5. Test cases: #33302, #34134, #34416, #34872, #35402, #35521, #36749, #37042, #37377, #37783, #38424,
     #38678 and #39230.
 - **58.** Cuts and perforation, made on the masters in space: across bends, on curved walls and at a slant. A cut is
