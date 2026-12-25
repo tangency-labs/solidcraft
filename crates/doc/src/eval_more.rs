@@ -883,7 +883,7 @@ fn rib_tool(
             // the end itself: count it from there, or a curve sloping toward the body at its end
             // leaves a hair of a step in the outline, which a draft of the wall cannot follow.
             if depth != Some(h) {
-                h += (from - *q).dot(n);
+                h = cad_geom::plane_geom::run_from_tip(h, *q, from, n);
             }
             // Drop borrowed overlap at a plate corner only for a run to the next face
             // (#22902). A requested depth is independent of the supporting plate.
