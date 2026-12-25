@@ -1,6 +1,8 @@
 //! Inspection: curvature combs and minimum radius on sketch curves (flat and 3D), model edges and faces;
 //! centre of mass of bodies.
 
+use cad_geom::chain::even_steps;
+use cad_geom::curve_joins::{CurveEnd, joins, open_ends};
 use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_doc::construct::{NotExact, read_sketch_curve};
@@ -20,7 +22,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use std::sync::{Arc, atomic::Ordering};
 
 use crate::kernel::api::record::brep::Curve;
-use crate::kernel::curves::{CurveAt, CurveOrder, curve_at};
+use crate::kernel::curves::{CurveAt, CurveOrder, CurveRefused, curve_at};
 use crate::{CombBodyPick, CombCache, CombIssue, CombPick, CombReading, CombView, EngineError, Result, Session};
 
 const COMB_CONTRACT: TypedContract<CurvatureCombParams> = TypedContract::new();
@@ -134,13 +136,14 @@ fn nearest_edge(st: &ModelState, at: Vec3) -> Result<Option<(&ModelBody, usize)>
 fn edge_teeth(body: &ModelBody, edge: usize, density: usize) -> Result<PickRead> {
     let teeth = teeth_exact(&crate::kernel::edge_comb(&body.body, edge, density)?);
     let ends = body.body.edge_exact(edge).map_or_else(Vec::new, |e| curve_ends(&[(e.form.unwrap_or(e.curve), e.interval)]));
-    Ok((teeth, ends))
+    Ok((teeth, Some(PickedEnds { of: Picked::Edge { body: body.name.clone(), edge }, ends })))
 }
 
 /// The teeth and ends of sketch curve `curve` of `ss`, flat or 3D; `None` when the sketch has no
 /// curve of that id. A 3D curve is read as a body edge is: from the exact curve in space, its teeth
 /// on the same side.
 fn sketch_curve_teeth(ss: &SolvedSketch, curve: &str, density: usize) -> Result<Option<PickRead>> {
+    let picked = |ends| Some(PickedEnds { of: Picked::Curve { sketch: ss.feature, curve: curve.into() }, ends });
     if let Some(ci) = ss.sketch.curve_index(curve) {
         let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
         let teeth = teeth_2d(&segs, density).into_iter().map(|(q, k, n)| (ss.plane.to_world(q), k, ss.plane.dir_to_world(n))).collect();
@@ -148,7 +151,7 @@ fn sketch_curve_teeth(ss: &SolvedSketch, curve: &str, density: usize) -> Result<
             Ok((pieces, None)) => curve_ends(&pieces),
             _ => Vec::new(),
         };
-        return Ok(Some((teeth, ends)));
+        return Ok(Some((teeth, picked(ends))));
     }
     if ss.sketch.wire_index(curve).is_none() {
         return Ok(None);
@@ -164,62 +167,70 @@ fn sketch_curve_teeth(ss: &SolvedSketch, curve: &str, density: usize) -> Result<
     // Both ends of each piece: a spline through points can bend differently on the two sides of one.
     let steps = density.div_ceil(pieces.len().max(1)).saturating_sub(1).max(if pieces.len() > 1 { 2 } else { 1 });
     for (piece, [t0, t1]) in &pieces {
-        for t in cad_geom::chain::even_steps(*t0, *t1, steps) {
+        for t in even_steps(*t0, *t1, steps) {
             if let Some(CurveAt::Jet { point, curvature, .. }) =
-                curve_at(piece, t, CurveOrder::Jet).map_err(|e| EngineError::Other(format!("curve `{curve}`: {e}")))?
+                jet_within(piece, [*t0, *t1], t).map_err(|e| EngineError::Other(format!("curve `{curve}`: {e}")))?
             {
                 teeth.push(crate::kernel::CombTooth { at: point, curvature });
             }
         }
     }
-    Ok(Some((teeth_exact(&teeth), curve_ends(&pieces))))
+    Ok(Some((teeth_exact(&teeth), picked(curve_ends(&pieces)))))
 }
 
-/// An end of a picked curve: where it is, the unit direction in which the curve would run on past
-/// it, and the curvature vector there.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct CurveEnd {
-    at: Vec3,
-    onward: Vec3,
-    curvature: Vec3,
+/// `piece` at `t` as its interval has it: at the interval's upper end from below, as a spline cut at
+/// one of its knots can bend differently past it.
+fn jet_within(piece: &Curve, [t0, t1]: [f64; 2], t: f64) -> std::result::Result<Option<CurveAt>, CurveRefused> {
+    curve_at(piece, t, if t >= t0.max(t1) { CurveOrder::JetBelow } else { CurveOrder::Jet })
 }
 
 /// The two ends of a curve given as exact `pieces`, end to end, each with its interval. A closed
 /// curve has none, and an end with no tangent is left out.
 fn curve_ends(pieces: &[(Curve, [f64; 2])]) -> Vec<CurveEnd> {
-    let first = pieces.first().map(|(curve, [t0, t1])| (curve, *t0, t0 > t1));
-    let last = pieces.last().map(|(curve, [t0, t1])| (curve, *t1, t1 > t0));
-    let ends: Vec<CurveEnd> = first
+    let first = pieces.first().map(|(curve, [t0, t1])| (curve, [*t0, *t1], *t0, t0 > t1));
+    let last = pieces.last().map(|(curve, [t0, t1])| (curve, [*t0, *t1], *t1, t1 > t0));
+    let ends = first
         .into_iter()
         .chain(last)
-        .filter_map(|(curve, t, rising)| match curve_at(curve, t, CurveOrder::Jet) {
-            Ok(Some(CurveAt::Jet { point, tangent, curvature })) => {
-                Some(CurveEnd { at: point, onward: if rising { tangent } else { -tangent }, curvature })
-            }
+        .filter_map(|(curve, interval, t, rising)| match jet_within(curve, interval, t) {
+            Ok(Some(CurveAt::Jet { point, tangent, curvature })) => Some(CurveEnd::new(point.into(), tangent.into(), curvature.into(), rising)),
             _ => None,
         })
         .collect();
-    match ends.as_slice() {
-        [start, end] if start.at.dist(end.at) <= PATH_JOIN => Vec::new(),
-        _ => ends,
-    }
+    let along = pieces.iter().flat_map(|(curve, [t0, t1])| {
+        even_steps(*t0, *t1, 4).filter_map(move |t| curve_at(curve, t, CurveOrder::Point).ok().flatten().map(|p| p.point().into()))
+    });
+    open_ends(ends, along, PATH_JOIN)
+}
+
+/// Which curve was picked, however it was picked: two points can lie on one edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Picked {
+    Curve { sketch: u64, curve: String },
+    Edge { body: String, edge: usize },
+}
+
+/// A picked curve's ends, where it can meet others.
+#[derive(Clone, Debug)]
+struct PickedEnds {
+    of: Picked,
+    ends: Vec<CurveEnd>,
 }
 
 /// Where two of the picked `curves` (each its name and ends) meet end to end, as near as a sweep
-/// takes them for one path: the angle one turns from the other running on, and the jump of the
-/// curvature vector. At most [`MAX_COMB_PICKS`] joins, so that many lines from one point stay a
-/// short reply. The same curve picked twice does not meet itself.
-fn curve_joins(curves: &[(&str, &[CurveEnd])]) -> Vec<CurveJoin> {
+/// takes them for one path. At most [`MAX_COMB_PICKS`] joins, so that many lines from one point
+/// stay a short reply. The same curve picked twice does not meet itself.
+fn curve_joins(curves: &[(&str, &PickedEnds)]) -> Vec<CurveJoin> {
     let pairs = curves.iter().enumerate().flat_map(|(i, a)| curves.iter().skip(i + 1).map(move |b| (a, b)));
     pairs
-        .filter(|((_, a), (_, b))| a != b)
-        .flat_map(|(a, b)| a.1.iter().flat_map(move |x| b.1.iter().map(move |y| (a.0, x, b.0, y))))
-        .filter(|(_, x, _, y)| x.at.dist(y.at) <= PATH_JOIN)
-        .map(|(a, x, b, y)| CurveJoin {
-            curves: [a.to_string(), b.to_string()],
-            at: x.at.into(),
-            angle_deg: crate::kernel::angle_between_deg(x.onward.into(), (-y.onward).into()),
-            curvature_jump_per_mm: x.curvature.dist(y.curvature),
+        .filter(|((_, a), (_, b))| a.of != b.of)
+        .flat_map(|((a, x), (b, y))| {
+            joins(&x.ends, &y.ends, PATH_JOIN).into_iter().map(move |join| CurveJoin {
+                curves: [a.to_string(), b.to_string()],
+                at: join.at,
+                angle_deg: join.turn_deg,
+                curvature_jump_per_mm: join.curvature_jump,
+            })
         })
         .take(MAX_COMB_PICKS)
         .collect()
@@ -229,8 +240,8 @@ fn curve_joins(curves: &[(&str, &[CurveEnd])]) -> Vec<CurveJoin> {
 const MAX_COMB_PICKS: usize = 1000;
 
 type Tooth = (Vec3, f64, Vec3);
-/// A curve's teeth, and its ends where it has them.
-type PickRead = (Vec<Tooth>, Vec<CurveEnd>);
+/// A curve's teeth, and its ends unless it is a line across a face.
+type PickRead = (Vec<Tooth>, Option<PickedEnds>);
 type PickCombs = Vec<(String, PickRead)>;
 
 impl CombBodyPick {
@@ -346,7 +357,7 @@ fn pick_teeth(world: &ModelState, pick: &CombPick, body: Option<&ModelBody>, den
             let point = target.coordinates();
             for (k, line) in body.iso_lines(face, *count, solidcraft_doc::display_quality::current())?.iter().enumerate() {
                 let teeth = teeth_exact(&crate::kernel::iso_comb(&body.body, face, line, density)?);
-                out.push((format!("face@{point}#{k}"), (teeth, Vec::new())));
+                out.push((format!("face@{point}#{k}"), (teeth, None)));
             }
             Ok(Some(out))
         }
@@ -538,7 +549,7 @@ fn sample_combs(s: &Session, view: &CombView, world: &Option<Result<Arc<ModelSta
             }
         }
     }
-    let joins = curve_joins(&combs.iter().map(|(id, (_, ends))| (id.as_str(), ends.as_slice())).collect::<Vec<_>>());
+    let joins = curve_joins(&combs.iter().filter_map(|(id, (_, ends))| Some((id.as_str(), ends.as_ref()?))).collect::<Vec<_>>());
     // One scale for all combs: the longest tooth is a fifth of the largest curve's size.
     let kmax = combs.iter().flat_map(|(_, (teeth, _))| teeth.iter().map(|t| t.1.abs())).fold(0.0_f64, f64::max);
     let bounds: Aabb3 = combs.iter().flat_map(|(_, (teeth, _))| teeth.iter().map(|t| t.0)).collect();
@@ -693,7 +704,7 @@ fn minimum_radius_with(
     let world = s.world_state()?;
     let mut items: Vec<(String, Option<(f64, Vec3)>)> = Vec::new();
     // The ends of the curves and edges, the first items.
-    let mut ends: Vec<Vec<CurveEnd>> = Vec::new();
+    let mut ends: Vec<Option<PickedEnds>> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
     if !curves.is_empty() {
         let id = super::sketch_store::target(s, p, cmd)?;
@@ -774,7 +785,7 @@ fn minimum_radius_with(
     }
     let overall = items.iter().filter_map(|i| i.1).min_by(|a, b| a.0.total_cmp(&b.0));
     let unmeasured = notes.len();
-    let joins = curve_joins(&items.iter().zip(&ends).map(|((id, _), ends)| (id.as_str(), ends.as_slice())).collect::<Vec<_>>());
+    let joins = curve_joins(&items.iter().zip(&ends).filter_map(|((id, _), ends)| Some((id.as_str(), ends.as_ref()?))).collect::<Vec<_>>());
     let items = items
         .into_iter()
         .enumerate()
@@ -1282,6 +1293,22 @@ mod tests {
         // The same curve twice doesn't meet itself, and a closed one has no ends.
         let r = s.execute("inspect.curvature_comb", &json!({"curves": [arc, arc]})).unwrap();
         assert!(r.get("joins").is_none(), "{r}");
+        // A line shorter than the reach of a join is open, and starts where the arc does.
+        let short = drawn(&mut s, "sketch.line3d", json!({"points": [tilted(10.0, 0.0), tilted(10.0005, 0.0)]}));
+        let (_, turned, _) = only_join(&s.execute("inspect.curvature_comb", &json!({"curves": [arc, short]})).unwrap());
+        assert!((turned - 90.0).abs() < 1e-6, "{turned} degrees");
+        // Two splines that leave and arrive alike but part in between meet at both ends, whichever
+        // way the second is drawn.
+        let mut points = json!([[0, 50, 0], [5, 55, 0], [10, 60, 0], [20, 60, 9], [30, 60, 0], [35, 55, 0], [40, 50, 0]]);
+        let one = drawn(&mut s, "sketch.spline3d.control_point", json!({"points": points}));
+        points[3] = json!([20, 60, -9]);
+        let two = drawn(&mut s, "sketch.spline3d.control_point", json!({"points": points}));
+        points.as_array_mut().unwrap().reverse();
+        let back = drawn(&mut s, "sketch.spline3d.control_point", json!({"points": points}));
+        for other in [two, back] {
+            let r = s.execute("inspect.curvature_comb", &json!({"curves": [one, other]})).unwrap();
+            assert_eq!(r["joins"].as_array().map(Vec::len), Some(2), "{r}");
+        }
         // Flat curves: a line along the tangent of an arc of radius 5 at its start, (5, 0).
         s.execute("sketch.finish", &json!({})).unwrap();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();

@@ -181,6 +181,13 @@ impl CurveEval {
     /// ([`Intersection::jet`]). `None` where the tangent vanishes, the two surfaces are tangent,
     /// or a value is not finite.
     pub fn jet(&self, t: f64) -> Option<CurveJet> {
+        self.jet_from(t, false)
+    }
+
+    /// [`CurveEval::jet`] from the side of `t` named where `t` is a spline's knot: with `below`,
+    /// that of the span that ends there (the curve arriving at `t`, for a piece of it that ends
+    /// there), else of the span that starts there. A spline need not bend alike on the two.
+    pub fn jet_from(&self, t: f64, below: bool) -> Option<CurveJet> {
         if !t.is_finite() {
             return None;
         }
@@ -201,7 +208,7 @@ impl CurveEval {
                 let (p, d) = self.leader(t)?;
                 (p, d, Vec3::ZERO)
             }
-            CurveEval::Spline(c) => match c.derivatives(t, 2)?.as_slice() {
+            CurveEval::Spline(c) => match c.derivatives_from(t, 2, below)?.as_slice() {
                 [p, d1, d2] => (*p, *d1, *d2),
                 _ => return None,
             },
