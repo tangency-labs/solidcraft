@@ -700,7 +700,11 @@ mod tests {
         };
         let [u, v] = [u_axis, v_axis].map(|a| Vec3::new(a[0], a[1], a[2]));
         let normal = Vec3::new(-2.0, 2.0, -1.0) * (1.0 / 3.0);
-        assert!(u.cross(v).normalized().unwrap().cross(normal).len() < 1e-12, "{u:?} {v:?}");
+        // The plane faces as the patch does. At the middle S_u = 5 (0.7125 e1 + 0.9525 e2) and
+        // S_v = 5 (-0.7125 e1 + 0.9525 e2), so S_u × S_v points along e1 × e2.
+        let (_, su, sv) = surface.derivs([0.5, 0.5]).unwrap();
+        assert!(su.cross(sv).dot(normal) > 0.0);
+        assert!((u.cross(v).normalized().unwrap() - normal).len() < 1e-12, "{u:?} {v:?}");
         assert!((Vec3::new(origin[0], origin[1], origin[2]) - Vec3::new(o[0], o[1], o[2])).dot(normal).abs() < 1e-9);
         let native = solidcraft_smlib::Brep::from_record(record, true).unwrap();
         assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
