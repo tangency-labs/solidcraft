@@ -1968,12 +1968,12 @@ impl Dialog {
                     continuity: [solidcraft_engine::kernel::Continuity::G0; 2],
                 },
                 {
-                    let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
+                    let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::LOFT_RAIL_TIP);
                     vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
                 },
             ),
             "solid.sweep" => Dialog::new(Kind::Sweep { operation: usize::from(has_bodies), opts: crate::dialogs_sweep::SweepOpts::default() }, {
-                let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
+                let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SWEEP_RAIL_TIP);
                 vec![
                     SelInput::new("Profile", PROFILES | PLANAR_FACES, true),
                     SelInput::new("Path", CURVES | EDGES, true).chains(),
