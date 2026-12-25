@@ -4850,6 +4850,11 @@ fn build<'a>(
                 .flat_map(|j| [j.a.occurrence, j.b.occurrence])
                 .skip(nth % 2)
                 .find(|occ| group.contains(occ) && worlds.has(*occ))
+                // A captured position is replayed at every evaluation, from where its part starts.
+                // Holding a part that is inside another of the group moves that other one to it,
+                // which carries the held part along: each evaluation would start from where the
+                // last one ended and move them on again (#32931). The outer one is held instead.
+                .map(|occ| if doc.has_capture_position_timeline() { worlds.outermost_in(occ, &group) } else { occ })
         });
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
