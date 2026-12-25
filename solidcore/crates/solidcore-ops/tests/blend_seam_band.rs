@@ -1526,3 +1526,44 @@ fn a_chamfer_between_two_cylinders_has_its_size_where_a_seam_is_near() {
         );
     }
 }
+
+/// solidcraft#39965: the two edges between two overlapping cylinders chamfered one after the
+/// other, in either order: each adds what it adds alone ([`a_chamfer_between_two_cylinders_has_its_size_where_a_seam_is_near`]).
+/// A ball that touches both cylinders at a point of the first chamfer's line holds the first
+/// chamfer's size, on the far side of the two cylinders from the second edge. It was read as the
+/// room the second one has: at the first one's size and above, the second was refused held at
+/// every point and made with one offset. With a seam on each face between the edges the first
+/// chamfer's line was on another face, and the second right.
+#[test]
+fn a_second_chamfer_between_two_cylinders_has_its_size_after_the_first() {
+    all_fixes();
+    let edges = [[18.5634, 7.4432, 5.0], [18.5634, -7.4432, 5.0]];
+    for (upright, leaning, sizes, adds) in [
+        // a seam between the edges on both: right before too
+        (180.0, 90.0, [4.0, 4.0], 189.274),
+        (0.0, 90.0, [4.0, 4.0], 189.274),
+        (180.0, 180.0, [4.0, 4.0], 189.274),
+        (0.0, 180.0, [2.0, 2.0], 44.509),
+        (0.0, 180.0, [2.0, 4.0], 116.892),
+        (0.0, 180.0, [4.0, 2.0], 116.892),
+        // the part of the issue: a seam near the edge at +Y too
+        (35.128, 35.128, [4.0, 4.0], 189.274),
+    ] {
+        for [first, second] in [[0, 1], [1, 0]] {
+            let b = overlapping_cylinders(upright, leaning);
+            let before = volume(&b);
+            let mut after = before;
+            for (i, size) in [first, second].into_iter().zip(sizes) {
+                let e = edge_within(&b, edges[i], 1e-2);
+                (after, _) = blended_edge(&b, Blend::Chamfer, size, e).unwrap_or_else(|e| {
+                    panic!("seams at {upright} and {leaning}, {sizes:?}, edge {i}: {e}")
+                });
+            }
+            let got = after - before;
+            assert!(
+                (got - adds).abs() < 4e-3,
+                "seams at {upright} and {leaning}, {sizes:?} from edge {first}: added {got}, not {adds}"
+            );
+        }
+    }
+}

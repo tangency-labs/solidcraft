@@ -1,0 +1,1 @@
+offset: a chamfer put back by Move or Offset Faces on the second of two edges between the same two walls has its set size (#39965)

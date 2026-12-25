@@ -862,6 +862,77 @@ impl BallSearch {
             .ball_through_at(k, target, solver, lk, q, max, ratio)?
             .map(|(rho, chord, _)| (rho, chord)))
     }
+
+    /// Whether the ball of radius `rho` that touches face `lk` at `q` and the other face
+    /// ([`Self::ball_through_at`], `t` the filleted edge's parameter beside its centre) rolls in
+    /// another corner between the two surfaces than the filleted edge's. Two surfaces can cross
+    /// more than once (two cylinders side by side, along an edge on either side of them:
+    /// solidcraft#39965), and a ball in either corner touches both. With `n` and `n'` the normals
+    /// toward the ball where it touches faces `lk` and the other, `n x n'` runs along the corner,
+    /// and turns over only through a ball whose normals are parallel, which no wedge holds. So a
+    /// ball rolled from the edge's point at `t` has it the same way as the faces' normals at that
+    /// point, and one with it the other way is not that corner's. `false` where that cannot be
+    /// told.
+    ///
+    /// # Errors
+    /// Those of the evaluations and the drops.
+    fn in_another_corner(
+        &self,
+        k: &Kernel,
+        solver: &mut SolverObject,
+        lk: usize,
+        q: Point3,
+        rho: f64,
+        t: f64,
+    ) -> Result<bool> {
+        let Some((curve, _, _)) = &self.edge else {
+            return Ok(false);
+        };
+        let pv = curve.evaluate(k, t, 1, true, false)?;
+        let (Some(&p), Some(&along)) = (pv.first(), pv.get(1)) else {
+            return Ok(false);
+        };
+        let lj = 1 - lk;
+        let (Some(edge_k), Some(edge_j), Some(ball_k)) = (
+            self.normal_below(k, solver, lk, p)?,
+            self.normal_below(k, solver, lj, p)?,
+            self.normal_below(k, solver, lk, q)?,
+        ) else {
+            return Ok(false);
+        };
+        let Some(ball_j) = self.normal_below(k, solver, lj, q + ball_k * rho)? else {
+            return Ok(false);
+        };
+        let (at_edge, at_ball) = (
+            edge_k.cross(edge_j).dot(along),
+            ball_k.cross(ball_j).dot(along),
+        );
+        Ok(at_edge * at_ball < 0.0)
+    }
+
+    /// The normal toward the ball ([`Self::toward`]) of face `rail`'s surface where `p` drops on
+    /// it; `None` where it drops on no point or the normal is not finite.
+    ///
+    /// # Errors
+    /// Those of the drop and the evaluations.
+    fn normal_below(
+        &self,
+        k: &Kernel,
+        solver: &mut SolverObject,
+        rail: usize,
+        p: Point3,
+    ) -> Result<Option<Vec3>> {
+        let (Some(base), Some(domain)) = (self.bases.get(rail), self.domains.get(rail)) else {
+            return Err(null_defect(RAIL_IS_A_FACE));
+        };
+        k.check_cancelled(OP)?;
+        let foot = base.drop_point::<NoObject>(k, p, domain, &DropPointOptions::default())?;
+        if !foot.success {
+            return Ok(None);
+        }
+        let (_, n) = self.toward(k, solver, rail, foot.result_uv)?;
+        Ok((n.x.is_finite() && n.y.is_finite() && n.z.is_finite()).then_some(n))
+    }
 }
 
 /// `sm_BallThrough(rSolver, lK, crQ, dMax, ..., pdRatio, pdChord)`: the radius `rho` of the
@@ -1708,17 +1779,23 @@ pub fn largest_size_on_its_faces(
                         Some(true) | None => rho,
                     });
                 }
-                Ok(
-                    match search.ball_through(k, &*target, solver, rail, q, max, Some(ratio))? {
-                        Some((rho, chord)) => match station {
-                            // (T-7073) the factor of its own setback it holds there
-                            Some(own) => held_setback(rho, chord).map_or(BIG_DOUBLE, |d| d / own),
-                            None if kind == FitKind::Chord => chord,
-                            None => rho,
-                        },
-                        None => BIG_DOUBLE,
-                    },
-                )
+                let through =
+                    search.ball_through_at(k, &*target, solver, rail, q, max, Some(ratio))?;
+                let Some((rho, chord, at)) = through else {
+                    return Ok(BIG_DOUBLE);
+                };
+                let Some(own) = station else {
+                    return Ok(if kind == FitKind::Chord { chord } else { rho });
+                };
+                // (T-7073) the factor of its own setback it holds there
+                let factor = held_setback(rho, chord).map_or(BIG_DOUBLE, |d| d / own);
+                // (solidcraft#39965) one that refuses the chamfer has to be a ball this chamfer
+                // rolls: where an earlier chamfer of the other corner between the two faces
+                // bounds this one, the ball through its rail is that chamfer's
+                if factor < 1.0 && search.in_another_corner(k, solver, rail, q, rho, at)? {
+                    return Ok(BIG_DOUBLE);
+                }
+                Ok(factor)
             };
             let mut least = BIG_DOUBLE;
             let mut at = 0.0;
