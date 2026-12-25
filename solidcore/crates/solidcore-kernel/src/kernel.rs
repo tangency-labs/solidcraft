@@ -179,6 +179,7 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    doubtful_curves: DoubtfulCurves,
     crossings: AddedCrossings,
     lenses: CylinderLenses,
 }
@@ -455,6 +456,81 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
+    }
+}
+
+/// Which curves of two faces that are tangent, or all but, are dropped: near such a contact
+/// rounding decides which curves the intersection finds, and a boolean may build with one of them
+/// and not without it, or the other way round (not upstream, tangency-labs/solidcraft#39489).
+///
+/// A *shared run* leaves an edge both operands have and returns to it. A *loose end* is a short
+/// curve that stops inside both faces, joined to nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DoubtfulCurves {
+    /// By the angle between the faces: a shared run where they cross at one, a loose end where
+    /// they stay within the tolerance of each other.
+    #[default]
+    Measured,
+    /// Every shared run and no loose end.
+    SharedRuns,
+    /// Every shared run and every loose end.
+    All,
+}
+
+/// How curves in doubt are read ([`DoubtfulCurves`]), and which there were.
+impl ContactReadings {
+    const SHARED_RUN_KEPT: u8 = 1 << 4;
+    const LOOSE_END_DROPPED: u8 = 1 << 5;
+    const LOOSE_END_KEPT: u8 = 1 << 6;
+
+    /// These readings with the curves in doubt dropped by `curves`. They note into the same
+    /// record.
+    #[must_use]
+    pub fn with_doubtful_curves(&self, curves: DoubtfulCurves) -> Self {
+        Self {
+            doubtful_curves: curves,
+            ..self.clone()
+        }
+    }
+
+    /// Which curves in doubt are dropped.
+    #[must_use]
+    pub const fn doubtful_curves(&self) -> DoubtfulCurves {
+        self.doubtful_curves
+    }
+
+    /// Notes that a shared run was kept.
+    pub(crate) fn note_shared_run_kept(&self) {
+        self.given
+            .fetch_or(Self::SHARED_RUN_KEPT, Ordering::Relaxed);
+    }
+
+    /// Notes that a loose end was dropped (`dropped`) or kept.
+    pub(crate) fn note_loose_end(&self, dropped: bool) {
+        let given = if dropped {
+            Self::LOOSE_END_DROPPED
+        } else {
+            Self::LOOSE_END_KEPT
+        };
+        self.given.fetch_or(given, Ordering::Relaxed);
+    }
+
+    /// The choices that would have dropped other curves than [`DoubtfulCurves::Measured`] did, so
+    /// an operation that failed may succeed by one: none where no curve was in doubt.
+    pub fn other_curves(&self) -> impl Iterator<Item = DoubtfulCurves> {
+        let given = self.given.load(Ordering::Relaxed);
+        let has = |bit: u8| given & bit != 0;
+        let (kept, dropped) = (has(Self::SHARED_RUN_KEPT), has(Self::LOOSE_END_DROPPED));
+        [
+            (kept || dropped, DoubtfulCurves::SharedRuns),
+            // (with no loose end, both choices drop the same)
+            (
+                has(Self::LOOSE_END_KEPT) || (kept && dropped),
+                DoubtfulCurves::All,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(differs, other)| differs.then_some(other))
     }
 }
 
@@ -3717,6 +3793,29 @@ mod tests {
             UpstreamFixes::all().flags().count(),
             UpstreamFixes::NAMES.len()
         );
+    }
+
+    /// Each choice that would drop other curves than were dropped is offered, and no other.
+    #[test]
+    fn the_other_choices_of_doubtful_curves_differ_from_the_one_made() {
+        use DoubtfulCurves::{All, SharedRuns};
+        let offered = |run_kept: bool, ends: &[bool]| {
+            let r = ContactReadings::default();
+            if run_kept {
+                r.note_shared_run_kept();
+            }
+            for &dropped in ends {
+                r.note_loose_end(dropped);
+            }
+            r.other_curves().collect::<Vec<_>>()
+        };
+        assert_eq!(offered(false, &[]), []);
+        assert_eq!(offered(true, &[]), [SharedRuns]);
+        assert_eq!(offered(false, &[true]), [SharedRuns]);
+        assert_eq!(offered(false, &[false]), [All]);
+        assert_eq!(offered(true, &[true]), [SharedRuns, All]);
+        assert_eq!(offered(true, &[false]), [SharedRuns, All]);
+        assert_eq!(offered(false, &[true, false]), [SharedRuns, All]);
     }
 
     #[test]
