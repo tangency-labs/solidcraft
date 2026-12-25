@@ -2885,8 +2885,6 @@ fn thin_outline(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<Option
     sketch_profiles(s, p, sketch, cmd).map(Some)
 }
 
-/// A thin extrude's wall from its parameters: along `curves`, or with `outline` (its picked
-/// profiles) along their outline, its `curves` then the curves of that outline.
 /// Resolve `curve_features` entries (sketch ids or names) into deduplicated `FeatureId`s,
 /// preferring the active component and rejecting ambiguous sketch names.
 pub(crate) fn curve_feature_refs(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidcraft_doc::FeatureId>> {
@@ -2924,6 +2922,8 @@ pub(crate) fn curve_feature_refs(s: &Session, p: &Value, cmd: &str) -> Result<Ve
     Ok(ids)
 }
 
+/// A thin extrude's wall from its parameters: along `curves`, or with `outline` (its picked
+/// profiles) along their outline, its `curves` then the curves of that outline.
 fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&ProfileSel>) -> Result<ThinWall> {
     let st = s.model.state();
     let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;

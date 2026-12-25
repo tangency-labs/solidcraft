@@ -88,7 +88,8 @@ pub struct RibParams {
     #[serde(default, deserialize_with = "rib_curves")]
     #[schemars(schema_with = "rib_curves_schema")]
     pub curves: Option<NameList>,
-    /// Upstream sketch features whose eligible drawn curves are followed dynamically on rebuild.
+    /// Upstream sketch features whose eligible drawn curves are followed dynamically on rebuild
+    /// (construction, centerline, infinite, and projected/linked curves are excluded).
     #[serde(default)]
     pub curve_features: Option<super::types::FeatureRefList>,
     /// The wall's thickness: across the sketch plane, or across the curves with `direction:

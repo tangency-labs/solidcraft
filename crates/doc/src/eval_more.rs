@@ -442,11 +442,12 @@ fn walls_before_fitting(
     if total_curves == 0 || total_curves > 1000 {
         return Err(DocError::Invalid("a rib needs 1…1000 sketch curves".into()));
     }
+    let tool_comp = doc.feature(sketch.0).map_or(f.component, |s| s.component);
     let mut tools = Vec::new();
     let mut resolved_names = Vec::new();
     let mut wall_idx = 0usize;
     for (sk_id, src_ss, src_curves) in sources {
-        let mut ss = src_ss.clone();
+        let mut ss = super::sketch_in_feature_frame(doc, src_ss, tool_comp)?;
         // The sketch's normal as the copy carries it: a mirrored plane's own normal points the other
         // way, and a wall on both sides of the sketch would narrow the wrong way.
         let mut normal_there = None;

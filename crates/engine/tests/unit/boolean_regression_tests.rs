@@ -7864,6 +7864,88 @@ fn feature_curve_selection_rib_web_and_thin_extrude() {
         let vol = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
         assert!((vol - (plate_vol + 800.0)).abs() < 1e-1, "expected triangular rib +800 mm³ ({} vs {vol})", plate_vol + 800.0);
     }
+
+    // 4. Cross-component `solid.web` places the secondary sketch's wall where its component is
+    //    shown, and rebuilds it when that component moves afterward.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 120, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+        s.execute("solid.box", &json!({"length": 120, "width": 5, "height": 20, "corner": [0, 0, 5], "operation": "join"})).unwrap();
+        s.execute("solid.box", &json!({"length": 120, "width": 5, "height": 20, "corner": [0, 55, 5], "operation": "join"})).unwrap();
+        let sk_a = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "RootWeb"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[20, 5], [20, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        s.execute("component.create", &json!({"name": "CompB", "activate": true})).unwrap();
+        let sk_b = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "SubWeb"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[20, 5], [20, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("occurrence.ground", &json!({"occurrence": "CompB:1", "grounded": false})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "CompB:1", "translate": [30, 0, 0]})).unwrap();
+
+        let web_id = s
+            .execute("solid.web", &json!({"curve_features": [sk_a, sk_b], "thickness": 4, "depth": 10, "direction": "normal"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let has_mat = |s: &solidcraft_engine::Session, x: f64| {
+            let st = s.model.state();
+            let b = &st.body("Base").unwrap().body;
+            matches!(b.classify_point(Vec3::new(x, 30.0, 10.0)), Ok(solidcraft_kernel::PointClass::Inside))
+        };
+        assert!(has_mat(&s, 20.0), "root web wall must be at x = 20; result={:?}", s.model.result(web_id));
+        assert!(has_mat(&s, 50.0), "CompB web wall must be at x = 50 (20 + 30)");
+        assert!(!has_mat(&s, 80.0), "x = 80 must be empty before second move");
+
+        // Move CompB again after the web was created: wall must follow to x = 80.
+        s.execute("occurrence.move", &json!({"occurrence": "CompB:1", "translate": [30, 0, 0]})).unwrap();
+        assert!(has_mat(&s, 20.0), "root web wall must stay at x = 20");
+        assert!(!has_mat(&s, 50.0), "old CompB wall position x = 50 must now be empty");
+        assert!(has_mat(&s, 80.0), "CompB web wall must move to x = 80");
+    }
+
+    // 5. Missing picked static curve warns and names the curve when `curve_features` is also set.
+    {
+        let mut s = crate::session();
+        let sk = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "WarnSk"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [30, 0]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 20], [30, 20]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let gone_id = s.model.state().sketch(sk).unwrap().sketch.curves[1].id.clone();
+        let ext_id = s
+            .execute(
+                "solid.extrude",
+                &json!({"sketch": sk, "curves": [gone_id], "thin": true, "curve_features": [sk], "thickness": 2, "distance": 10}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        // Delete `gone_id` from WarnSk: feature must warn and name it, keeping the other line.
+        let mut doc = (*s.doc).clone();
+        if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(sk).unwrap().kind {
+            sketch.curves.retain(|c| c.id != gone_id);
+        }
+        s.doc = std::sync::Arc::new(doc);
+        s.model.evaluate(&s.doc);
+        assert!(
+            s.model.result(ext_id).unwrap().warning.as_deref().is_some_and(|w| w.contains(&gone_id)),
+            "expected warning naming missing curve `{gone_id}`: {:?}",
+            s.model.result(ext_id).unwrap().warning
+        );
+    }
 }
 
 /// `solid.living_hinge` `target_features` dynamically tracks upstream body count changes, refuses

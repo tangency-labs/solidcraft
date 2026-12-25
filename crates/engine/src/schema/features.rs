@@ -302,7 +302,8 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub curves: Option<StringList>,
     /// With `thin`: upstream sketch features whose eligible drawn curves are followed dynamically
-    /// on rebuild. Not with `profiles`.
+    /// on rebuild (construction, centerline, infinite, and projected/linked curves are excluded).
+    /// Not with `profiles`.
     #[serde(default)]
     pub curve_features: Option<super::types::FeatureRefList>,
     /// With `thin`: the wall's thickness.

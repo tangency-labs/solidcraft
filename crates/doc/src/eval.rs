@@ -11214,8 +11214,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.drawn_targets(st, f);
         }
         // And a rib, which is built against the bodies where its sketch is drawn (#17655).
-        FeatureKind::Rib { sketch, .. } => {
+        FeatureKind::Rib { sketch, curve_features, .. } => {
             frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
+            for id in curve_features {
+                reads.sketch(doc, id.0);
+            }
             reads.drawn_targets(st, f);
         }
         // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
@@ -23386,8 +23389,13 @@ pub(crate) fn resolve_curve_feature_sketches<'a>(
         if let Some(ss) = st.sketch(primary_sketch) {
             let mut ids = Vec::new();
             for cid in static_curves {
-                if ss.sketch.curve_index(cid).is_some() && seen.insert((primary_sketch, cid.clone())) {
-                    ids.push(cid.clone());
+                if ss.sketch.curve_index(cid).is_some() {
+                    if seen.insert((primary_sketch, cid.clone())) {
+                        ids.push(cid.clone());
+                    }
+                } else {
+                    let target = doc.feature(primary_sketch).map_or_else(|| primary_sketch.to_string(), |g| format!("`{}`", g.name));
+                    append_warning(&mut local_warn, format!("curve `{cid}` of {target} no longer exists and was skipped"));
                 }
             }
             if !ids.is_empty() {
@@ -26053,7 +26061,7 @@ pub fn map_wire(wire: &mut solidcraft_sketch::Wire, matrix: &Mat) {
 /// A feature's sketch as its component sees it: a sketch of another component that is placed
 /// differently is moved through both placements (as `state_in_frame` does for sketches on faces),
 /// so the tool is built where the sketch is shown. The sketch itself when they share a frame.
-fn sketch_in_feature_frame(doc: &Document, sketch: &SolvedSketch, consumer: u64) -> Result<SolvedSketch> {
+pub(super) fn sketch_in_feature_frame(doc: &Document, sketch: &SolvedSketch, consumer: u64) -> Result<SolvedSketch> {
     let owner = doc.feature(sketch.feature).map(|feature| feature.component).unwrap_or(0);
     if owner == consumer || doc.occurrences.is_empty() {
         return Ok(sketch.clone());
