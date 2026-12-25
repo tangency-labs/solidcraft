@@ -1,11 +1,12 @@
 //! Letters with a curve too tight for the kernel, given a sharp corner there. The kernel can cut some
 //! such curves in two by itself (#36745), but only in some directions, and the pieces can fail in a
-//! later cut (#39440): so the corner comes first, and a letter stays as the font draws it where none of
-//! its curves is too tight, or no corner works.
+//! later cut (#39440). So a letter stays as the font draws it where none of its curves is too tight,
+//! where it extrudes whatever way it is turned and a block can be cut with it, or where no corner works.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Ring, TextCorner};
@@ -165,6 +166,10 @@ fn find_corner(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<Cu
     }
     let places = places(loops);
     let parts = parts(loops);
+    let drawn = bodies_everywhere(loops, height, &places)? == Some(parts);
+    if drawn && cuts_a_block(loops, height)? && bodies_everywhere(loops, height, &all_ways())? == Some(parts) {
+        return Ok(None);
+    }
     let (mut uncut, mut upright) = (None, None);
     // (a longer cut often comes out the same: asked once)
     let mut asked: Vec<Vec<Vec<Seg2>>> = Vec::new();
@@ -202,6 +207,21 @@ fn places(loops: &[Vec<Seg2>]) -> Vec<Plane> {
         solidcraft_geom::cubic_widest_placement([p0, p1, p2, p3])
     });
     std::iter::once(Plane::XY).chain(widest.map(|w| Plane { origin: Plane::XY.origin, x: w.x, y: w.y })).collect()
+}
+
+/// The planes a letter with a too tight curve is asked about before it stays as drawn: flat and leaning
+/// alike from all three axes, turned by every 15° up to 165° (half a turn gives the same box). The
+/// kernel cuts such a curve in two beside its tight ends, and that can fail between two directions
+/// it works in (#39440).
+fn all_ways() -> Vec<Plane> {
+    let (half, sixth) = (0.5_f64.sqrt(), 1.0 / 6.0_f64.sqrt());
+    let leaning = (Vec3::new(half, -half, 0.0), Vec3::new(sixth, sixth, -2.0 * sixth));
+    let flat = (Plane::XY.x, Plane::XY.y);
+    let turned = |(x, y): (Vec3, Vec3), turn: f64| {
+        let (sin, cos) = turn.to_radians().det_sin_cos();
+        Plane { origin: Plane::XY.origin, x: x * cos + y * sin, y: y * cos - x * sin }
+    };
+    (0..12).flat_map(|step| [flat, leaning].map(|axes| turned(axes, 15.0 * f64::from(step)))).collect()
 }
 
 /// [`bodies`] on every one of `places`: `None` unless it is the same number on all of them.
