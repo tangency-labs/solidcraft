@@ -4627,6 +4627,20 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                     start_tsp.u_param_type(SrfIndex::Second),
                     start_tsp.uv_deriv(SrfIndex::Second).y,
                 );
+                // Not upstream (tangency-labs/solidcraft#38770): a curve that only touches a
+                // side is met there twice, at the touch and a little further on. From the
+                // touch the second point is on its way; to the touch, the curve ends there
+                // and not at the second point.
+                if !(u0 || u1 || v0 || v1) {
+                    if bends_in_along_side(v.intersector(), p1, next)? {
+                        return Ok(Some(false));
+                    }
+                    if let Some(touch) = touch_past_side_point(v.intersector(), next)? {
+                        if snap_trace_point(v, k, p1, next, touch, None)? {
+                            unlink(&mut v.intersector_mut().start_points, touch);
+                        }
+                    }
+                }
                 !(u0 || u1 || v0 || v1)
             } else {
                 true
@@ -4766,12 +4780,8 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             let side = if prev_on { side } else { Vec2::ZERO };
             (side, p.uv_deriv(s), next_tsp.uv_pos(s) - p.uv_pos(s))
         });
-        let still = EFF_ZERO * (1.0 + size);
         let bends_in = |side: f64, prev_side: f64, prev_d: f64, moved: f64, d: f64| {
-            prev_side == side
-                && prev_d.abs() <= ang_tol
-                && (0.0..=still).contains(&(side * moved))
-                && side * d > ang_tol
+            stays_on_side(size, side, prev_side, prev_d, moved) && side * d > ang_tol
         };
         let crosses =
             |side: f64, d: f64, bends_in: bool| side != 0.0 && d.abs() > ang_tol && !bends_in;
@@ -4831,6 +4841,107 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
 }
 
 // ---- callees ----------------------------------------------------------------------------------
+
+/// Not upstream (tangency-labs/solidcraft#36044): whether a step in a domain of extent `size`
+/// that starts on the side `prev_side`, along it (`prev_d` is its derivative across the side),
+/// is still on that side at its end, having `moved` across it.
+fn stays_on_side(size: f64, side: f64, prev_side: f64, prev_d: f64, moved: f64) -> bool {
+    prev_side == side
+        && prev_d.abs() <= EFF_ZERO_SQRT * (1.0 + size) * 10.0
+        && (0.0..=EFF_ZERO * (1.0 + size)).contains(&(side * moved))
+}
+
+/// Not upstream (tangency-labs/solidcraft#38770): whether the curve runs from `prev` to `next`
+/// along a side of a domain and does not point out of any side `next` is on.
+fn bends_in_along_side(si: &SurfaceIntersector<'_>, prev: TsectId, next: TsectId) -> Result<bool> {
+    let (prev, next) = (si.point(prev)?, si.point(next)?);
+    let mut along = false;
+    for s in [SrfIndex::First, SrfIndex::Second] {
+        let domain = at(&si.uv_domains, s);
+        let size = domain.max_dimension();
+        let tol = EFF_ZERO * (1.0 + size) * 100.0;
+        let (on, side) = domain.is_point_on_boundary(next.uv_pos(s), tol);
+        if !on {
+            continue;
+        }
+        let (prev_on, prev_side) = domain.is_point_on_boundary(prev.uv_pos(s), tol);
+        let prev_side = if prev_on { prev_side } else { Vec2::ZERO };
+        let moved = next.uv_pos(s) - prev.uv_pos(s);
+        let (prev_d, d) = (prev.uv_deriv(s), next.uv_deriv(s));
+        for (side, prev_side, prev_d, moved, d) in [
+            (side.x, prev_side.x, prev_d.x, moved.x, d.x),
+            (side.y, prev_side.y, prev_d.y, moved.y, d.y),
+        ] {
+            if side == 0.0 {
+                continue;
+            }
+            if !stays_on_side(size, side, prev_side, prev_d, moved) || side * d < 0.0 {
+                return Ok(false);
+            }
+            along = true;
+        }
+    }
+    Ok(along)
+}
+
+/// Not upstream (tangency-labs/solidcraft#38770): the start point where the curve through
+/// `at_side` touches the side `at_side` is on, a little further along it ([`touch_beside`]).
+fn touch_past_side_point(si: &SurfaceIntersector<'_>, at_side: TsectId) -> Result<Option<TsectId>> {
+    let from = si.point(at_side)?;
+    for &id in si.start_points.iter().rev() {
+        if id != at_side && touch_beside(si, from, si.point(id)?).is_some_and(|ahead| ahead > 0.0) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// Not upstream (tangency-labs/solidcraft#38770): whether the curve through the crossing `from`
+/// on a side touches that side at the crossing `to`, and how far along `from`'s tangent (less
+/// than 0: against it). Towards the touch the curve leaves the domain at `from`, along the side
+/// within the angle tolerance, and is back on the side at `to`, where it does not point out. In
+/// between it is its chord, and so on the side, well within the tolerance.
+pub(super) fn touch_beside(
+    si: &SurfaceIntersector<'_>,
+    from: &TsectPnt,
+    to: &TsectPnt,
+) -> Option<f64> {
+    if [from, to].map(|p| p.point_type) != [IntersectionPointType::Crossing; 2] {
+        return None;
+    }
+    let tol = si.this_approx_tol_3d;
+    let sign = |x: f64| if x < 0.0 { -1.0 } else { 1.0 };
+    let chord = to.crv_pos() - from.crv_pos();
+    let (gap, ahead) = (chord.length(), chord.dot(from.crv_deriv()));
+    // both tangents towards the touch
+    let heading = sign(ahead);
+    let tangent = from.crv_deriv() * heading;
+    let to_heading = sign(to.crv_deriv().dot(tangent));
+    let turn = (to.crv_deriv() * to_heading - tangent).length();
+    if gap > 100.0 * tol
+        || gap * turn > tol / 100.0
+        || (chord - tangent * ahead.abs()).length() > gap * turn + EFF_ZERO * (1.0 + gap)
+    {
+        return None;
+    }
+    let touches = [SrfIndex::First, SrfIndex::Second].into_iter().any(|s| {
+        let domain = at(&si.uv_domains, s);
+        let size = domain.max_dimension();
+        let ang_tol = EFF_ZERO_SQRT * (1.0 + size) * 10.0;
+        let still = EFF_ZERO * (1.0 + size);
+        let (on, side) = domain.is_point_on_boundary(from.uv_pos(s), still * 100.0);
+        let moved = to.uv_pos(s) - from.uv_pos(s);
+        let (d, to_d) = (from.uv_deriv(s) * heading, to.uv_deriv(s) * to_heading);
+        let touches = |side: f64, d: f64, moved: f64, to_d: f64| {
+            side != 0.0
+                && (-ang_tol..0.0).contains(&(side * d))
+                && moved.abs() <= still
+                && side * to_d >= -still
+        };
+        on && (touches(side.x, d.x, moved.x, to_d.x) || touches(side.y, d.y, moved.y, to_d.y))
+    });
+    touches.then_some(ahead)
+}
 
 /// Result of [`SurfaceIntersector::step_on_torus_cylinder_tacnode`].
 enum TacnodeStep {
@@ -5740,6 +5851,52 @@ mod tests {
         assert_eq!(done((0.0, 0.0), (0.0, -1.0)), Some(true));
         assert_eq!(done((0.5, 1.0), (1.0, 1.0)), Some(true));
         assert_eq!(done((1.0, 0.0), (0.0, 1.0)), Some(true));
+    }
+
+    /// tangency-labs/solidcraft#38770: a curve that touches a side crosses it a second time a
+    /// hair further on. The second point ends no trace that comes from the touch, and one that
+    /// arrives over it ends at the touch; a point well away from the touch is no such pair.
+    #[test]
+    fn a_touch_on_a_side_and_the_crossing_beside_it_are_one_end() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let mut si = intersector(k, &a, &b);
+        // a point at `at` along the side u = 0, with its derivative across the side
+        let mut on_side = |at: f64, du: f64| {
+            let mut p = crossing(&si, 0.0, at);
+            for (s, du) in [(SrfIndex::First, du), (SrfIndex::Second, 0.0)] {
+                *p.uv_pos_mut(s) = Point2::new(if s == SrfIndex::First { 0.0 } else { 0.5 }, at);
+                *p.uv_deriv_mut(s) = Vec2::new(du, 1.0);
+            }
+            *p.crv_pos_mut() = Vec3::new(0.0, at, 0.0);
+            *p.crv_deriv_mut() = Vec3::new(du, 1.0, 0.0).unitize().expect("unit");
+            si.alloc_point(p)
+        };
+        let touch = on_side(0.5, 0.0);
+        let after = on_side(0.5001, 1.0e-6);
+        let before = on_side(0.4999, -1.0e-6);
+        let inside_before = on_side(0.4999, 1.0e-6);
+        let far = on_side(0.2, -1.0e-6);
+
+        assert!(bends_in_along_side(&si, touch, after).expect("touch"));
+        assert!(!bends_in_along_side(&si, touch, before).expect("points out"));
+
+        si.start_points = vec![touch];
+        let found = |id| touch_past_side_point(&si, id).expect("points");
+        assert_eq!(found(before), Some(touch));
+        // it points in, it is past the touch, or it is too far from it
+        assert_eq!(found(inside_before), None);
+        assert_eq!(found(after), None);
+        assert_eq!(found(far), None);
+
+        // the two are kept apart as start points, whichever comes first
+        for (first, second) in [(touch, before), (before, touch)] {
+            let near = |id| si.point(id).expect("point").clone();
+            let pair = [near(first), near(second)];
+            assert!(touch_beside(&si, &pair[0], &pair[1])
+                .or_else(|| touch_beside(&si, &pair[1], &pair[0]))
+                .is_some());
+        }
     }
 
     #[test]

@@ -1835,8 +1835,15 @@ impl<'s> SurfaceIntersector<'s> {
                     // startPoint pair: keep the exact one. (Upstream "replaces" the
                     // bounded target by assigning a local pointer only, so either way
                     // the candidate is not added.)
+                    // Not upstream (tangency-labs/solidcraft#38770): a touch on a side and the
+                    // crossing of the side beside it are two points of the curve.
+                    let gap = start.crv_pos().distance(tsp.crv_pos());
+                    let touch = gap > self.this_approx_tol_3d
+                        && super::p3::touch_beside(self, &start, tsp)
+                            .or_else(|| super::p3::touch_beside(self, tsp, &start))
+                            .is_some();
                     let ang = start.crv_deriv().angle_between(tsp.crv_deriv());
-                    if ang.is_ok_and(|ang_between_rad| ang_between_rad < ang_tol_rad) {
+                    if !touch && ang.is_ok_and(|ang_between_rad| ang_between_rad < ang_tol_rad) {
                         found_match = true;
                         break;
                     }
