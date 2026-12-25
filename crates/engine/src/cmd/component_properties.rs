@@ -11,8 +11,8 @@ use solidcraft_geom::inertia::{self, Tensor3};
 use super::inertia_about::About;
 use crate::params::bad;
 use crate::schema::component::{
-    BodyProperties, BoundingBox, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties,
-    PlacementPose, PlacementRow, PropertiesResult, TotalProperties,
+    BodyProperties, BoundingBox, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties, PlacementPose,
+    PlacementRow, PropertiesResult, TotalProperties,
 };
 use crate::{Result, Session};
 

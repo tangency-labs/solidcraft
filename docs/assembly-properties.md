@@ -117,9 +117,10 @@ in world axes, in g·mm². The `total` object has:
   point, in world axes.
 - `{"axis": …}` with a straight or circular edge (`{"edge": [x, y, z]}`, a point on it), a
   cylinder, cone or torus face (`{"face": [x, y, z]}`), `X`, `Y`, `Z`, a construction axis's name,
-  a sketch line (`{"sketch", "curve"}`) or `{"origin", "dir"}`. The reply is `{axis: {origin, direction}, moment_g_mm2,
-  radius_of_gyration_mm}`: one moment, about that line, the same whichever way it points, and the
-  distance from the line at which the whole mass would have it, √(moment / mass).
+  a sketch line (`{"sketch", "curve"}`) or `{"origin", "dir"}`. The reply is
+  `{axis: {origin, direction}, moment_g_mm2, radius_of_gyration_mm}`: one moment, about that
+  line, the same whichever way it points, and the distance from the line at which the whole mass
+  would have it, √(moment / mass).
 
 A 40 × 20 × 10 mm block of 10.32 g with a corner at the origin, about its bottom edge along X
 (m (20² + 10²) / 3):

@@ -17,8 +17,7 @@ use crate::{Result, Session};
 /// What `about` says when it is neither a point nor an object naming one or an axis.
 const POINT: &str = "`about` must be a point [x, y, z] in mm";
 const FORMS: &str = "`about` must be a point [x, y, z] in mm, {\"axis\": …} or {\"point\": …}";
-const POINT_FORMS: &str =
-    "`about.point` must be a vertex {\"vertex\": [x, y, z]}, a construction point {\"construct_point\": name} or its name, or a point [x, y, z] in mm";
+const POINT_FORMS: &str = "`about.point` must be a vertex {\"vertex\": [x, y, z]}, a construction point {\"construct_point\": name} or its name, or a point [x, y, z] in mm";
 const AXIS_FORMS: &str = "`about.axis` must be X, Y, Z, a construction axis, {\"origin\", \"dir\"}, {\"edge\": [x, y, z]}, {\"face\": [x, y, z]} or {\"sketch\", \"curve\"}";
 
 /// `about` as given, before anything is looked up in the design.
@@ -282,7 +281,10 @@ impl Place<'_> {
     /// Construction geometry where its component stands now.
     fn construction(&self, feature: u64) -> Result<ConstructGeom> {
         self.world()?.construct.iter().find(|c| c.feature == feature).map(|c| c.geom.clone()).ok_or_else(|| {
-            self.refuse(format_args!("`{}` is not in the model now: it is suppressed, rolled back, failed or deleted", self.s.doc.feature_label(feature)))
+            self.refuse(format_args!(
+                "`{}` is not in the model now: it is suppressed, rolled back, failed or deleted",
+                self.s.doc.feature_label(feature)
+            ))
         })
     }
 

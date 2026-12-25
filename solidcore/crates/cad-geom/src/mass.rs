@@ -335,7 +335,10 @@ mod tests {
         let about = |direction| moment_about_line(&inertia, 1.0, centre, Vec3::ZERO, direction);
         assert_eq!(about(Vec3::ZERO), None);
         assert_eq!(about(Vec3::new(f64::NAN, 0.0, 1.0)), None);
-        assert_eq!(moment_about_line(&inertia, f64::INFINITY, centre, Vec3::ZERO, Vec3::X), None);
+        assert_eq!(
+            moment_about_line(&inertia, f64::INFINITY, centre, Vec3::ZERO, Vec3::X),
+            None
+        );
         assert_eq!(radius_of_gyration(1.0, 0.0), None);
         assert_eq!(radius_of_gyration(-1.0, 1.0), None);
         assert_eq!(radius_of_gyration(f64::NAN, 1.0), None);
