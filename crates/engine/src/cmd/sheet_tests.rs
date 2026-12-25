@@ -1585,7 +1585,7 @@ fn an_arc_drawn_between_two_lines_of_a_contour_bends_at_the_rules_radius() {
     let r = run(&mut s, "sheet.flange", json!({"sketch": "C", "curves": ["l1", "a1", "l2", "l3"], "distance": 50}));
     let note = r["warning"].as_str().unwrap_or_default();
     // It starts (5 - 2) tan 45° = 3 mm nearer the corner on each side, more than the 2 mm of the sheet.
-    assert!(note.contains("the arc `a1`, inside R 5.000, is a bend drawn in: it bends at the rule's R 2.000"), "{r}");
+    assert!(note.contains("the arc `a1`, inside R 5.000, is a bend drawn in: it bends at R 2.000"), "{r}");
     assert!(note.contains("the bend starts 3.000 mm nearer the corner than drawn, more than the sheet is thick"), "{r}");
     let (f, [across, length]) = contour_flat(&mut s);
     assert!((across - 50.0).abs() < 1e-6 && (length - (112.0 + 3.0 * PI)).abs() < 1e-6, "{f}");
@@ -1638,8 +1638,10 @@ fn an_arc_that_turns_a_contour_almost_all_the_way_back_stays_as_drawn() {
 }
 
 /// The U's corner drawn at the rule's own radius is a bend, and the part is as drawn: nothing to say.
+/// With a radius typed for the flange the corner bends at that one, whatever the rule's, and the
+/// note says so: R 2 drawn and R 3 typed start the bend 1 tan 45° = 1 mm farther from the corner.
 #[test]
-fn a_bend_drawn_in_at_the_rules_radius_says_nothing() {
+fn a_bend_drawn_in_at_the_radius_it_bends_at_says_nothing() {
     let mut s = Session::default();
     run(&mut s, "sheet.manage_rules", json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "2 mm", "active": true}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
@@ -1651,6 +1653,11 @@ fn a_bend_drawn_in_at_the_rules_radius_says_nothing() {
     assert_eq!(r["warning"].as_str().unwrap_or_default(), "", "{r}");
     let (f, _) = contour_flat(&mut s);
     assert_eq!(f["bends"].as_array().map_or(0, Vec::len), 1, "{f}");
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "sheet.flange", json!({"sketch": "C", "curves": ["l1", "a1", "l2"], "distance": 50, "radius": "3 mm"}));
+    let note = r["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("it bends at R 3.000, so on each side the bend starts 1.000 mm farther from the corner than drawn"), "{r}");
+    assert!(!note.contains("still fits"), "{r}");
 }
 
 /// `sheet-contour-drawn-bend-0.67.1.sc` is the U above, saved with its model by the 0.67.1

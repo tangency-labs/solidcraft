@@ -11,7 +11,7 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
   corners sharp: the rule gives every bend its radius. An arc between two lines whose inside radius
   is under about five thicknesses (DIN 6935's line, where the neutral fiber settles at mid-thickness)
   and which turns at most 150° is read as a corner drawn in: the lines run on to where they meet, which
-  bends at the rule's radius, and the flange says so, with how far the bend starts from where it was
+  bends at the rule's radius (or the one typed for the flange), and the flange says so, with how far the bend starts from where it was
   drawn. Any other arc is a roll that keeps its radius. In a turn past 150° the arc sets how far apart
   its two sides lie, so it stays as drawn.
 - **Tab** (`sheet.tab`) adds a flat piece of material to a sheet from a closed sketch on one of

@@ -4894,9 +4894,10 @@ fn drawn_bends(segs: &[Seg2], curves: &[(String, String)], t: f64, flip: bool) -
 }
 
 /// What a contour flange says of a bend drawn in as the arc `id`, `inside` its inside radius and `turn`
-/// how far it turns (radians): the radius it bends at instead, the rule's, and how far along each side
-/// the bend starts from where the arc did, (`inside` - the rule's) x tan(`turn` / 2). Nothing where the
-/// arc was drawn at the rule's radius: the part is as drawn.
+/// how far it turns (radians): the radius it bends at instead, `rule`'s (the sheet rule's, or the one
+/// typed for the flange), and how far along each side the bend starts from where the arc did,
+/// (`inside` - that radius) x tan(`turn` / 2). Nothing where the arc was drawn at that radius: the
+/// part is as drawn.
 fn drawn_bend_note(id: &str, inside: f64, turn: f64, rule: &ConvertRule) -> Option<String> {
     let moved = (inside - rule.bend_radius) * (turn / 2.0).det_tan();
     if moved.abs() < 5e-4 {
@@ -4905,7 +4906,7 @@ fn drawn_bend_note(id: &str, inside: f64, turn: f64, rule: &ConvertRule) -> Opti
     let way = if moved > 0.0 { "nearer the corner" } else { "farther from the corner" };
     let look = if moved.abs() > rule.thickness { ", more than the sheet is thick: check that the part still fits" } else { "" };
     Some(format!(
-        "the arc `{id}`, inside R {inside:.3}, is a bend drawn in: it bends at the rule's R {:.3}, so on each side the bend starts {:.3} mm {way} than drawn{look}",
+        "the arc `{id}`, inside R {inside:.3}, is a bend drawn in: it bends at R {:.3}, so on each side the bend starts {:.3} mm {way} than drawn{look}",
         rule.bend_radius,
         moved.abs()
     ))
@@ -5147,9 +5148,10 @@ impl SurfaceSheet {
     /// flat has no closed form (#15743). An arc between two lines whose inside radius is short of
     /// `ROLL_FROM` thicknesses, turning at most `DRAWN_BEND_TURNS`, is no panel but a bend drawn in:
     /// the lines run on to their virtual sharp, which bends as any other (see `drawn_bends`), and
-    /// the notes returned say so, one for each such arc drawn at another radius than the rule's. Where two pieces meet, the sheet runs on across a seam
-    /// where their ways there are one, within `SMOOTH` as Convert reads a body's faces; anywhere
-    /// else it bends at the rule's radius, the corner its virtual sharp. Its other edges, the
+    /// the notes returned say so, one for each such arc drawn at another radius than `rule`'s.
+    /// Where two pieces meet, the sheet runs on across a seam where their ways there are one,
+    /// within `SMOOTH` as Convert reads a body's faces; anywhere else it bends at the rule's
+    /// radius, the corner its virtual sharp. Its other edges, the
     /// profile's two long edges and its two ends, are free. And its folded body, built as every
     /// sheet is (see [`SurfaceSheet::build`]). `feature` is the contour flange, `curves` the
     /// sketch curve each piece was drawn on and the piece's key: the curve's id, with the piece's
@@ -5208,7 +5210,8 @@ impl SurfaceSheet {
         // An arc drawn between two lines, short of `ROLL_FROM` thicknesses inside, is a bend drawn
         // in (#34077): the lines run on to their virtual sharp and bend there at the rule's radius,
         // as Convert bends a cylinder modelled between two planes, so a contour comes out as its
-        // walls converted would. Any other arc is a roll that keeps its radius.
+        // walls converted would. Any other arc is a roll that keeps its radius, and so is one that
+        // turns past `DRAWN_BEND_TURNS`, which Convert still bends.
         let (segs, curves, drawn_in) = drawn_bends(segs, curves, rule.thickness, flip);
         let (segs, curves) = (&*segs, &*curves);
         // A symmetric flange runs `width` each way across the plane: from a plane a width back.
