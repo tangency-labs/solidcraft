@@ -7,6 +7,8 @@
 //! the cut block is `x y z - q(r, 0)` and its hollow, open below, is
 //! `(x - 2w)(y - 2w)(z - w) - q(r + w, w)`. The joined one is `x y z + 4/3 pi r^3 - q(r, 0)` and
 //! its closed hollow `(x - 2w)(y - 2w)(z - 2w) + 4/3 pi (r - w)^3 - q(r - w, w)`.
+//!
+//! And a shell of a prism open at its variable round, saved by 0.71.0, which 0.72.0 refused (#39058).
 
 use super::*;
 
@@ -55,4 +57,26 @@ fn a_shell_beside_a_ball_saved_by_0_71_0_opens_as_saved() {
     s.settle_recheck(true);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, CUT[0]);
+}
+
+/// A triangular prism 12 high, 60 along both sides of a corner of 28.6 degrees, that corner rounded
+/// from 4.3025 at the bottom to 7.8807 at the top and left open, shelled 2.5591. Saved by 0.71.0, it
+/// opens as saved with nothing said, and the wall still follows its parameter. 0.72.0 refused the
+/// shell when it was computed again.
+///
+/// The volumes are the solid less its hollow, worked out by hand. The round is a cone about the
+/// balls' centres, tangent to both sides, so a level section leaves out `c r^2` of the corner, `c`
+/// integrated over the angle from the discriminant of the ball's equation along the axis. With `h`
+/// half the corner's angle, the hollow's section is the triangle in by the wall on its three sides,
+/// less `(r - w)^2 / tan h`, plus `(1 / tan h - c) r^2`, from the floor's top to the lid's underside.
+#[test]
+fn a_prism_open_at_its_variable_round_saved_by_0_71_0_opens_silently_and_follows_the_wall() {
+    let mut s = open("prism-open-at-variable-round-0.71.0.sc");
+    holds(&mut s, 5650.3340981949);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "{said:?}");
+    holds(&mut s, 5650.3340981949);
+    run(&mut s, "parameters.change", json!({"name": "wall", "expression": "1.8 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, 4261.939228566);
 }
