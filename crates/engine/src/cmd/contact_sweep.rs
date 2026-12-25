@@ -948,13 +948,7 @@ impl ContactGeometry {
                         for (side, origin) in [&joint.a, &joint.b].into_iter().enumerate() {
                             let frame = doc.origin_world(&state, origin)?;
                             let frame = if side == 0 { joint.offset_frame_a(frame) } else { frame };
-                            let pivot = apply_point(&frame, Vec3::ZERO);
-                            let far = Vec3::new(
-                                (bounds.min.x - pivot.x).abs().max((bounds.max.x - pivot.x).abs()),
-                                (bounds.min.y - pivot.y).abs().max((bounds.max.y - pivot.y).abs()),
-                                (bounds.min.z - pivot.z).abs().max((bounds.max.z - pivot.z).abs()),
-                            );
-                            radius = radius.max(far.len());
+                            radius = radius.max(bounds.farthest_from(apply_point(&frame, Vec3::ZERO)));
                         }
                     }
                 } else {
@@ -1021,14 +1015,6 @@ impl ContactGeometry {
         }
         let bounds = self.bounds(&start.doc)?.union(&end_bounds?);
         let state = start.model.state();
-        let far = |pivot: Vec3| {
-            Vec3::new(
-                (bounds.min.x - pivot.x).abs().max((bounds.max.x - pivot.x).abs()),
-                (bounds.min.y - pivot.y).abs().max((bounds.max.y - pivot.y).abs()),
-                (bounds.min.z - pivot.z).abs().max((bounds.max.z - pivot.z).abs()),
-            )
-            .len()
-        };
         let (mut linear, mut angular, mut radius) = (0.0, 0.0, 0.0_f64);
         for (at, joint) in start_doc.assembly.joints.iter().enumerate().filter(|(_, j)| !j.suppressed) {
             for (index, _) in joint.kind.dofs().iter().enumerate() {
@@ -1041,7 +1027,7 @@ impl ContactGeometry {
                     for (side, origin) in [&joint.a, &joint.b].into_iter().enumerate() {
                         let frame = start_doc.origin_world(&state, origin)?;
                         let frame = if side == 0 { joint.offset_frame_a(frame) } else { frame };
-                        radius = radius.max(far(apply_point(&frame, Vec3::ZERO)));
+                        radius = radius.max(bounds.farthest_from(apply_point(&frame, Vec3::ZERO)));
                     }
                     // The values `end` was read against are these: its pivots are the ones read here.
                     let Some(i) = pivots.iter().position(|(j, _)| *j == at) else { return Ok(None) };
@@ -1050,7 +1036,7 @@ impl ContactGeometry {
                         Err(_) => return pivots.swap_remove(i).1.map(|_| None),
                     };
                     for pivot in ends {
-                        radius = radius.max(far(pivot));
+                        radius = radius.max(bounds.farthest_from(pivot));
                     }
                 } else {
                     linear += delta;
