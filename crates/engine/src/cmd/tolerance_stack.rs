@@ -4,7 +4,7 @@
 //! calculation (worst case, root-sum-square, seeded Monte Carlo) is
 //! [`solidcraft_feature_tolerance::stack`]'s, its statistics `cad_geom::scatter`'s.
 
-use cad_geom::scatter::Distribution;
+use cad_geom::process_spread::ProcessKind;
 use serde_json::Value;
 use solidcraft_feature_tolerance::stack::{self, Row, RowInput, RowShare, Settings, Stack, StackRefusal};
 
@@ -45,19 +45,19 @@ struct ResolvedContributor {
     row: Row,
 }
 
-fn distribution(d: ToleranceDistribution) -> Distribution {
+fn distribution(d: ToleranceDistribution) -> ProcessKind {
     match d {
-        ToleranceDistribution::Normal => Distribution::Normal,
-        ToleranceDistribution::Uniform => Distribution::Uniform,
-        ToleranceDistribution::Triangular => Distribution::Triangular,
+        ToleranceDistribution::Normal => ProcessKind::Normal,
+        ToleranceDistribution::Uniform => ProcessKind::Uniform,
+        ToleranceDistribution::Triangular => ProcessKind::Triangular,
     }
 }
 
-fn reported_distribution(d: Distribution) -> ToleranceDistribution {
+fn reported_distribution(d: ProcessKind) -> ToleranceDistribution {
     match d {
-        Distribution::Normal => ToleranceDistribution::Normal,
-        Distribution::Uniform => ToleranceDistribution::Uniform,
-        Distribution::Triangular => ToleranceDistribution::Triangular,
+        ProcessKind::Normal => ToleranceDistribution::Normal,
+        ProcessKind::Uniform => ToleranceDistribution::Uniform,
+        ProcessKind::Triangular => ToleranceDistribution::Triangular,
     }
 }
 
