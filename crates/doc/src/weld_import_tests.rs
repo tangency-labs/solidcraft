@@ -30,6 +30,16 @@ fn a_file_saved_as_csv_macintosh_reads() {
 }
 
 #[test]
+fn a_pasted_minus_reads_like_a_typed_one() {
+    let typed = "external_id,x_mm,y_mm,z_mm,diameter_mm,top_sheet\nSP-1,-25.5,-4e-1,0,5,A-B\n";
+    let pasted = typed.replace("-25.5,-4e-1", "−25.5,–4e−1").replace("SP-1", "SP−1");
+    let points = read_points(pasted.as_bytes()).unwrap();
+    assert_eq!(points[0].point, [-25.5, -0.4, 0.0]);
+    assert_eq!(points[0].point, read_points(typed.as_bytes()).unwrap()[0].point);
+    assert_eq!(points[0].external_id.as_deref(), Some("SP−1"), "a name keeps its characters");
+}
+
+#[test]
 fn a_point_becomes_a_resistance_spot_with_the_given_diameter_only() {
     let settings = spot_settings([1.0, 2.0, 3.0], 5.0);
     assert_eq!((settings.weld_type.as_str(), settings.process.as_deref()), ("spot", Some("21")));

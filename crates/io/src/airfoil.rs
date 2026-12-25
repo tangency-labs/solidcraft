@@ -380,6 +380,9 @@ mod tests {
         assert_eq!(a.points.len(), pts.len());
         // Both axes scale by the trailing-edge x, 1.00001.
         assert_eq!(a.points[0].y, 0.00105 / 1.00001);
+        // A table copied from a page has real minus signs (#40331).
+        let pasted = read_airfoil(&good.replace('-', "−"), None).unwrap();
+        assert_eq!(pasted.points, read_airfoil(&good, None).unwrap().points);
         // No name line: the coordinates start at once.
         let bare = good.replacen("Quirky\n", "", 1);
         let a = read_airfoil(&bare, None).unwrap();

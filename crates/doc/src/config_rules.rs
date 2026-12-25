@@ -911,6 +911,23 @@ mod tests {
         }
     }
 
+    /// A rule's bare number with a real minus gets the unit it is read in as any other does,
+    /// before the design's unit changes (#40331).
+    #[test]
+    fn a_rule_number_with_a_real_minus_keeps_its_unit() {
+        let kept = |number: &str| {
+            let condition = RuleCondition::Parameter { parameter: "width".into(), operator: RuleOperator::Gt, expression: number.into() };
+            let mut r = rule("limit", condition, RuleEffect::DriveParameter { parameter: "width".into(), expression: number.into() });
+            r.preserve_length_units(&BTreeSet::new(), &BTreeSet::from(["width".to_string()]), "mm");
+            r
+        };
+        assert_eq!(kept("−5"), kept("-5"));
+        let RuleEffect::DriveParameter { expression, .. } = kept("−5").effect else { panic!("a drive") };
+        assert_eq!(expression, "-5 mm");
+        let RuleEffect::DriveParameter { expression, .. } = kept("w − 5").effect else { panic!("a drive") };
+        assert_eq!(expression, "w − 5", "an expression keeps its text");
+    }
+
     #[test]
     fn cross_unit_effective_literals_keep_declared_drive_cycle_checks() {
         let mut doc = Document::new("Cross-unit drive graph");
