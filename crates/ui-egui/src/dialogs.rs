@@ -14463,6 +14463,8 @@ fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::E
 enum Takes {
     /// One plane ([`SelInput::plane`]).
     Plane,
+    /// One direction ([`SelInput::direction`]), but from these kinds.
+    Direction(Accept),
     /// These kinds, for no shared purpose.
     Kinds(Accept),
 }
@@ -14471,6 +14473,7 @@ impl Takes {
     fn input(&self, label: &'static str, many: bool) -> SelInput {
         match self {
             Takes::Plane => SelInput { multi: many, ..SelInput::plane(label) },
+            Takes::Direction(accept) => SelInput { accept: *accept, multi: many, ..SelInput::direction(label) },
             Takes::Kinds(accept) => SelInput::new(label, *accept, many),
         }
     }
@@ -14483,10 +14486,10 @@ impl Takes {
 /// An input that takes any number of picks fills a list parameter: everything picked goes into
 /// it, in the order it was picked. Only the average of points does, and its order means nothing.
 fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&'static str, Takes, &'static str, bool)])> {
-    use Takes::{Kinds, Plane};
+    use Takes::{Direction, Kinds, Plane};
     const POINT: Takes =
         Kinds(selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS | selection::CLOUD_POINTS);
-    // A line with its place, not a direction alone.
+    // Where the line lies counts as well, so it is no direction.
     const LINE: Takes = Kinds(EDGES | AXES);
     const PATH: Takes = Kinds(EDGES | CURVES);
     const CURVE: Takes = Kinds(EDGES | CURVES | AXES);
@@ -14540,7 +14543,7 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         "construct.plane.square_to_line" => (
             "construct.plane.square_to_line",
             "cmd.construct.plane.square_to_line",
-            &[("Line", CURVE, "line", false), ("Point", POINT, "point", false)],
+            &[("Line", Direction(EDGES | CURVES | AXES), "line", false), ("Point", POINT, "point", false)],
         ),
         _ => return None,
     })
