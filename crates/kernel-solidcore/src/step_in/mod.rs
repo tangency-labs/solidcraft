@@ -1379,11 +1379,19 @@ impl Reader {
     /// one body occurrence was read, so only the part it is of is told.
     fn representations(&self, selected: bool) -> Vec<PartShape> {
         let read = self.read_items();
-        let parts = self.alternatives.iter().filter(|p| !selected || p.shapes.iter().any(|s| came_in(s, &read)));
-        parts
-            .flat_map(|p| p.shapes.iter().map(|s| (self.product_name(p.definition), s)))
-            .map(|(part, s)| PartShape { part, name: s.name.clone(), tessellated: s.tessellated, used: came_in(s, &read), items: s.items.clone() })
-            .collect()
+        let mut out = Vec::new();
+        for p in self.alternatives.iter().filter(|p| !selected || p.shapes.iter().any(|s| came_in(s, &read))) {
+            let part = self.product_name(p.definition);
+            out.extend(p.shapes.iter().map(|s| PartShape {
+                definition: p.definition,
+                part: part.clone(),
+                name: s.name.clone(),
+                tessellated: s.tessellated,
+                used: came_in(s, &read),
+                items: s.items.clone(),
+            }));
+        }
+        out
     }
 
     /// Say where a part's exact shape came in though the file calls a mesh its main one, and where

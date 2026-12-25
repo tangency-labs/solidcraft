@@ -283,9 +283,10 @@ pub struct StepImport<B, C> {
 
 impl<B, C> StepImport<B, C> {
     /// Whether `saved`, the product tree a design kept of an earlier import of this file, holds a
-    /// shape this import leaves out as an alternative: a design made before alternatives were read
-    /// has a body for each shape, and keeps them. A tree from before [`StepNode::items`] tells
-    /// only by its number of bodies, and a design that kept no tree is older still.
+    /// shape this import leaves out beside the one it reads for the same part: a design made
+    /// before alternatives were read has a body for each shape, and keeps them. A tree from before
+    /// [`StepNode::items`] tells only by its number of bodies, and a design that kept no tree is
+    /// older still.
     pub fn leaves_out_a_shape_of(&self, saved: &[StepNode]) -> bool {
         fn nodes(tree: &[StepNode]) -> Vec<&StepNode> {
             let mut out: Vec<&StepNode> = tree.iter().collect();
@@ -296,8 +297,7 @@ impl<B, C> StepImport<B, C> {
             }
             out
         }
-        let left_out: BTreeSet<u64> = self.representations.iter().filter(|s| !s.used).flat_map(|s| s.items.iter().copied()).collect();
-        if left_out.is_empty() {
+        if self.representations.iter().all(|s| s.used) {
             return false;
         }
         let saved = nodes(saved);
@@ -305,13 +305,20 @@ impl<B, C> StepImport<B, C> {
             let count = |nodes: &[&StepNode]| nodes.iter().map(|n| n.bodies.len()).sum::<usize>();
             return count(&saved) > count(&nodes(&self.tree));
         }
-        saved.is_empty() || saved.iter().flat_map(|n| &n.items).any(|item| left_out.contains(item))
+        let held: BTreeSet<u64> = saved.iter().flat_map(|n| n.items.iter().copied()).collect();
+        let parts = |used: bool| -> BTreeSet<u64> {
+            let shapes = self.representations.iter().filter(|s| s.used == used);
+            shapes.filter(|s| s.items.iter().any(|item| held.contains(item))).map(|s| s.definition).collect()
+        };
+        saved.is_empty() || !parts(true).is_disjoint(&parts(false))
     }
 }
 
 /// One shape of a part the file gives several shapes of, such as its exact solid and a mesh of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartShape {
+    /// The part's `PRODUCT_DEFINITION` (entity id): the same for each of its shapes.
+    pub definition: u64,
     /// The part's name in the file.
     pub part: String,
     /// The shape's own name in the file (`LOD_1`); empty when it has none.

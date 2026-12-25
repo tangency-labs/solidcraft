@@ -4571,12 +4571,18 @@ fn a_design_saved_with_every_shape_as_a_body_keeps_them() {
     }
     let mut unnamed = now.tree.clone();
     unnamed[0].items.clear();
-    for saved in [&now.tree, &unnamed] {
+    // A design whose mesh stood in for an exact shape no reader of its time could read.
+    let mut only_mesh = now.tree.clone();
+    only_mesh[0].items = vec![770];
+    for saved in [&now.tree, &unnamed, &only_mesh] {
         assert_eq!(read(saved, None).tree, now.tree);
     }
     assert_eq!(read(&then.tree, Some(0)).bodies.len(), 1);
-    // The two reads are kept apart between runs, each with the shapes it lists.
+    // The two reads are kept apart between runs, each with the shapes it lists. One a caller still
+    // holds is not read again, so not kept either.
     use std::sync::atomic::Ordering;
+    let shapes = now.representations.clone();
+    drop(now);
     let store = Arc::new(MemoryStore::default());
     for hits in [0, 2] {
         super::forget_recent_step_imports();
@@ -4588,7 +4594,8 @@ fn a_design_saved_with_every_shape_as_a_body_keeps_them() {
         every.report.checks.wait();
         store.wait_for(2);
         assert_eq!((one.bodies.len(), every.bodies.len(), store.hits.load(Ordering::SeqCst)), (1, 2, hits));
-        assert_eq!((listed(&one), listed(&every)), (listed(&now), vec![("", false, true), ("LOD_1", true, true)]));
+        assert_eq!(one.representations, shapes);
+        assert!(every.representations.is_empty(), "every shape came in as a body of its own");
     }
 }
 

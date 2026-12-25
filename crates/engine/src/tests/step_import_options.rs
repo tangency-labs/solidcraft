@@ -943,9 +943,9 @@ fn a_bar_with_tiny_rounds_saved_open_by_0_70_0_becomes_a_solid() {
     assert!((got - volume).abs() < 1e-8, "{got} against {volume}");
 }
 
-/// The mesh of a 10 mm cube as triangles, a shape `LOD_1` of the part whose exact shape `text`
-/// holds, its ids from #9000 on; with `named`, the file names it an alternative of that shape.
-fn with_cube_mesh(text: &str, named: bool) -> String {
+/// `text` with a box of 12 triangles, between the corners `min` and `max`, as a shape `LOD_1` of
+/// the part whose exact shape it holds; with `named`, the file names it an alternative of that shape.
+fn with_box_mesh(text: &str, [x, y, z]: [f64; 3], [u, v, w]: [f64; 3], named: bool) -> String {
     let ids = |line: &str| -> Vec<u64> {
         line.split('#').skip(1).map(|t| t.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()).collect()
     };
@@ -953,7 +953,8 @@ fn with_cube_mesh(text: &str, named: bool) -> String {
     let given = text.lines().filter(|l| l.contains("SHAPE_DEFINITION_REPRESENTATION(") && !l.contains("CONTEXT_DEPENDENT")).map(ids);
     let shape = given.into_iter().find(|i| i[2] == rep[0]).unwrap()[1];
     let context = rep.last().unwrap();
-    let points = "(0.,0.,0.),(10.,0.,0.),(10.,10.,0.),(0.,10.,0.),(0.,0.,10.),(10.,0.,10.),(10.,10.,10.),(0.,10.,10.)";
+    let corners = [[x, y, z], [u, y, z], [u, v, z], [x, v, z], [x, y, w], [u, y, w], [u, v, w], [x, v, w]];
+    let points = corners.map(|[a, b, c]| format!("({a:?},{b:?},{c:?})")).join(",");
     let triangles = "(1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)";
     let name = if named { "#9005=NAME_ATTRIBUTE('alternative shape representation',#9004);\n" } else { "" };
     let mesh = format!(
@@ -962,6 +963,10 @@ fn with_cube_mesh(text: &str, named: bool) -> String {
     );
     let end = text.rfind("ENDSEC;").unwrap();
     format!("{}{mesh}{}", &text[..end], &text[end..])
+}
+
+fn with_cube_mesh(text: &str, named: bool) -> String {
+    with_box_mesh(text, [0.0; 3], [10.0; 3], named)
 }
 
 /// The bodies' number, their volume in mm³ and their mass in g.
@@ -978,7 +983,7 @@ fn a_part_with_an_alternative_mesh_weighs_once() {
     let dir = std::env::temp_dir().join(format!("solidcraft-step-shapes-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-    let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], "Cube").unwrap();
+    let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], &StepHeader::default()).unwrap();
     let listed =
         json!([{"part": "Cube", "kind": "exact", "status": "used"}, {"part": "Cube", "name": "LOD_1", "kind": "tessellated", "status": "left_out"}]);
     let path = dir.join("cube.step").to_string_lossy().to_string();
@@ -1008,6 +1013,41 @@ fn a_part_with_an_alternative_mesh_weighs_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A pin of diameter 20 mm and height 30 mm given as an exact solid and as a coarse mesh, placed
+/// twice: one component with two occurrences of one body, and one row of two in the bill of
+/// materials. A pin is pi 10^2 30 = 9424.778 mm³.
+#[test]
+fn a_part_with_an_alternative_mesh_is_placed_twice_and_listed_once() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-pins-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pin = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+    let product =
+        |name: &str, bodies, children| ExportProduct { part_number: String::new(), revision: String::new(), name: name.into(), bodies, children };
+    let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+    let products = [
+        product("Pair", Vec::new(), vec![(1, at(0.0), "Pin-1".into()), (1, at(50.0), "Pin-2".into())]),
+        product("Pin", vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], Vec::new()),
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("pins.step").to_string_lossy().to_string();
+    std::fs::write(&path, with_box_mesh(&text, [-7.0, -7.0, 0.0], [7.0, 7.0, 30.0], true)).unwrap();
+    let mut s = Session::default();
+    let reply = run(&mut s, "file.insert_step", json!({"path": path}));
+    let shapes =
+        json!([{"part": "Pin", "kind": "exact", "status": "used"}, {"part": "Pin", "name": "LOD_1", "kind": "tessellated", "status": "left_out"}]);
+    assert_eq!((&reply["representations"], &reply["warnings"]), (&shapes, &json!([])), "{reply}");
+    assert_eq!(body_names(&s), ["Pin"]);
+    let (min, max) = extent(&s);
+    assert!((min[0] + 10.0).abs() < 0.1 && (max[0] - 60.0).abs() < 0.1, "{min:?} {max:?}");
+    let volume = total_volume(&mut s);
+    assert!((volume - 2.0 * std::f64::consts::PI * 3000.0).abs() < 1e-3, "{volume}");
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    let rows: Vec<_> = bom["rows"].as_array().unwrap().iter().map(|r| (r["definition"].to_string(), r["count"].as_u64())).collect();
+    assert!(matches!(rows.as_slice(), [(name, Some(2))] if name.contains("Pin")), "{bom}");
+    println!("two pins: {volume:.3} mm3, {bom}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A design made of such a file when each shape came in as a body keeps both when it is opened and
 /// rebuilt; the file inserted again gives one.
 #[test]
@@ -1015,7 +1055,7 @@ fn a_design_with_both_shapes_of_a_part_keeps_them() {
     let dir = std::env::temp_dir().join(format!("solidcraft-step-both-shapes-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-    let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], "Cube").unwrap();
+    let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], &StepHeader::default()).unwrap();
     // The file without the name is read as it was read with the name before the reader knew it:
     // the design then holds the bodies, tree and names an older one has.
     let path = dir.join("cube.step");
