@@ -17,8 +17,8 @@ use cad_geom::thermal_range::{Span, ThermalEnd, ThermalInput, ThermalLengths, gr
 use thiserror::Error;
 
 use super::{
-    Closing, ClosingDimension, ClosingRefusal, ClosingResult, Equation, EquationKind, Limit, Limits, Linear, MAX_VARIABLES, Requirement, Study,
-    StudyRefusal, Variable, Violation, row, shown,
+    Check, Closing, ClosingDimension, ClosingRefusal, ClosingResult, Equation, EquationKind, Limit, Limits, Linear, MAX_VARIABLES, Requirement,
+    Study, StudyRefusal, Variable, Violation, row, shown,
 };
 
 /// The temperature drawings give sizes at, in °C, unless they say otherwise.
@@ -116,9 +116,9 @@ pub enum TemperatureRefusal {
     Shared(TemperaturesRefusal),
     #[error("`other_temperatures` accepts at most {MAX_OTHER_TEMPERATURES} items")]
     TooManyOthers,
-    #[error("other_temperatures[{index}]: {why}")]
+    #[error("{}: {why}", entry(*.index))]
     Other { index: usize, why: OtherRefusal },
-    #[error("{}: {why}", row("variables", *.index, .name))]
+    #[error("{}: {why}", row(*.index, .name))]
     Variable { index: usize, name: String, why: ExpansionRefusal },
 }
 
@@ -138,7 +138,7 @@ pub enum OtherRefusal {
     NoVariables,
     #[error("the study has no such variable")]
     NoSuchVariable,
-    #[error("other_temperatures[{first}] already gives a temperature for `{}`", shown(.name))]
+    #[error("entry {} already gives a temperature for `{}`", .first + 1, shown(.name))]
     Repeated { first: usize, name: String },
     #[error(transparent)]
     Temperatures(TemperaturesRefusal),
@@ -153,6 +153,12 @@ pub enum ExpansionRefusal {
     OutOfBounds,
     #[error("at the case's temperatures this `per_k` would shrink the dimension to nothing")]
     Vanishes,
+}
+
+/// An entry of [`TemperatureCase::others`] as messages name it, counted from 1.
+#[must_use]
+pub fn entry(index: usize) -> String {
+    format!("`other_temperatures`, entry {}", index.saturating_add(1))
 }
 
 /// Which variables warm together: those with the shared temperature, or those of one entry.
@@ -187,7 +193,9 @@ pub struct Extreme {
     pub growth: Vec<(usize, f64)>,
     /// The study's variables at these temperatures.
     pub variables: Vec<Variable>,
-    /// The requirement's limit on this side, when the value passes it.
+    /// How the value stands to the requirement's limit on this side, if it has one.
+    pub check: Option<Check>,
+    /// The violated limit with the variables behind it.
     pub violation: Option<Violation>,
 }
 
@@ -266,13 +274,13 @@ fn entries(study: &Study, others: &[OtherTemperature]) -> Result<BTreeMap<usize,
         return Err(TemperatureRefusal::TooManyOthers);
     }
     let mut found = BTreeMap::new();
-    for (index, entry) in others.iter().enumerate() {
+    for (index, other) in others.iter().enumerate() {
         let refused = |why| TemperatureRefusal::Other { index, why };
-        check(entry.temperatures).map_err(|why| refused(OtherRefusal::Temperatures(why)))?;
-        if entry.variables.is_empty() {
+        check(other.temperatures).map_err(|why| refused(OtherRefusal::Temperatures(why)))?;
+        if other.variables.is_empty() {
             return Err(refused(OtherRefusal::NoVariables));
         }
-        for &variable in &entry.variables {
+        for &variable in &other.variables {
             let name = &study.variables.get(variable).ok_or_else(|| refused(OtherRefusal::NoSuchVariable))?.name;
             if let Some(first) = found.insert(variable, index) {
                 return Err(refused(OtherRefusal::Repeated { first, name: name.clone() }));
@@ -329,9 +337,9 @@ fn linear(equation: &Equation) -> &Linear {
 }
 
 fn closing_at(study: &Study, lengths: &ThermalLengths, dimension: &ClosingDimension, reference: ClosingResult) -> Result<ClosingAt, ClosingRefusal> {
-    let terms: Vec<linear_range::Term> =
-        linear(&dimension.equation).terms.iter().map(|t| linear_range::Term { input: t.variable, coefficient: t.coefficient }).collect();
-    let range = lengths.range(&terms).ok_or(ClosingRefusal::Overflow)?;
+    let Linear { terms, constant } = linear(&dimension.equation);
+    let terms: Vec<linear_range::Term> = terms.iter().map(|t| linear_range::Term { input: t.variable, coefficient: t.coefficient }).collect();
+    let range = lengths.range(*constant, &terms).ok_or(ClosingRefusal::Overflow)?;
     let influences = &reference.closing.influences;
     // The groups the equation names.
     let mut groups: Vec<Group> = influences
@@ -378,6 +386,7 @@ fn closing_at(study: &Study, lengths: &ThermalLengths, dimension: &ClosingDimens
             temperatures: groups.iter().filter_map(|&g| Some((g, *end.temperatures.get(place(g))?))).collect(),
             growth,
             variables,
+            check: only.checks(&closing).pop(),
             violation: only.violations(&closing).pop(),
         })
     };

@@ -1,28 +1,27 @@
-//! Tolerance studies at other temperatures (`tolerance.study.temperature`, #36599): closing
-//! dimensions of parts that expand, at one shared temperature, at others for single variables or over ranges.
+//! Tolerance studies at other temperatures (`tolerance.study.temperature`, #36599): the gaps of parts
+//! that expand, at one shared temperature, at others for single variables or over ranges.
 //!
-//! Reads the request and writes the reply. The study's rows are read by
+//! Reads the case and writes the reply. The definition is read by
 //! [`tolerance_study`](super::tolerance_study), the calculation is
-//! [`solidcraft_feature_tolerance::study::temperature`]'s.
+//! [`solidcraft_feature_tolerance::study::temperature`]'s, which knows variables by their place.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 use solidcraft_feature_tolerance::study::temperature::{
-    ClosingAt, DEFAULT_REFERENCE, Expansion, Extreme, Group, MAX_OTHER_TEMPERATURES, OtherTemperature, StudyAt, TemperatureCase, TemperatureRefusal,
-    TemperatureUnit, Temperatures, evaluate_at,
+    self, ClosingAt, DEFAULT_REFERENCE, Expansion, Extreme, Group, MAX_OTHER_TEMPERATURES, OtherTemperature, StudyAt, TemperatureCase,
+    TemperatureRefusal, TemperatureUnit, Temperatures, evaluate_at,
 };
-use solidcraft_feature_tolerance::study::{
-    self, ClosingDimension, Limit, MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_VARIABLES, Study, StudyRefusal, Variable,
-};
+use solidcraft_feature_tolerance::study::{self, ClosingDimension, MAX_NAME, MAX_VARIABLES};
 
-use super::{CommandSpec, tolerance_study};
+use super::CommandSpec;
+use super::tolerance_study::{self, Lengths, Variables};
 use crate::params::bad;
-use crate::schema::tolerance_study::{StudyRequirement, StudyRequirementLimit, StudyVariableInput};
+use crate::schema::tolerance_study::{StudyDefinition, StudyMeasureInput, StudyRange};
 use crate::schema::tolerance_study_temperature::{
-    StudyAtReference, StudyClosingTemperature, StudyCrossingValue, StudyExpansion, StudyGrowth, StudyTemperature, StudyTemperatureBound,
-    StudyTemperatureCrossing, StudyTemperatureExtreme, StudyTemperatureOf, StudyTemperatureSide, StudyTemperatureUnit, StudyVariableTemperature,
-    ToleranceStudyTemperatureParams, ToleranceStudyTemperatureReply,
+    StudyAtReference, StudyCrossingValue, StudyExpansion, StudyGrowth, StudyMeasureTemperature, StudyTemperature, StudyTemperatureBound,
+    StudyTemperatureCase, StudyTemperatureCrossing, StudyTemperatureExtreme, StudyTemperatureOf, StudyTemperatureSide, StudyTemperatureUnit,
+    StudyVariableTemperature, ToleranceStudyTemperatureParams, ToleranceStudyTemperatureReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -42,15 +41,11 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyTemperatureReply>)
 .params(
-    "variables and closing_dimensions as in tolerance.study.evaluate, each variable with expansion: {per_k: number per kelvin (0.000012 is 12 µm/(m·K)), note?: source} | none; reference_temperature?: {value, unit: C|F|K} (default 20 °C), temperature?: {value, unit} | {from, to, unit} of all other variables (a range warms them together), other_temperatures?: [{variables: [name], temperature}] (one entry's variables warm together, ranges of two entries vary independently). Give temperature, other_temperatures or both. Limits grow with their dimension. Without expansion data a case that differs from the reference temperature is refused. Refusals name the row. \
-     → all temperatures in °C: satisfied, reference_temperature, variables: [{name, expansion?, min_temperature, max_temperature, nominal_at_min_temperature, nominal_at_max_temperature}], closing_dimensions: [{name, reference: {nominal, min, max}, bound: proven, min|max: {value, nominal, temperatures: [{variables?, temperature}], growth: [{variable, shift}]}, requirement?, satisfied?, violations, crossings: [{limit: min|max, required, value: worst_case|nominal, variables?, temperature, violated: above|below}]}]",
+    "definition: as in tolerance.study.evaluate, with reference_temperature?: {value, unit: C|F|K} (default 20 °C) and for each variable expansion: {per_k: number (0.000012 is 12 µm/(m·K)), note?: source}|\"none\", case: {temperature?: {value, unit}|{from, to, unit} of all other variables (a range warms them together), other_temperatures?: [{variables: [id], temperature}] (one entry's variables warm together, ranges of two entries vary independently)}. Give temperature, other_temperatures or both. Limits grow with their size, a constant does not. Missing expansion data is refused in a case that differs from the reference temperature. Refusals name the row. \
+     → name?, satisfied, reference_temperature, variables: [{id, name, expansion?, min_temperature, max_temperature, nominal_at_min_temperature, nominal_at_max_temperature}], measures: [{id, name, reading?, reference: {nominal, worst_case}, bound: proven, lower|upper: {value, nominal, temperatures: [{variables?, temperature}], growth: [{variable, name, shift}]}, required, margins, status: met|at_limit|violated|open, violations, crossings: [{limit: lower|upper, required, value: worst_case|nominal, variables?, temperature, violated: above|below}]}], in mm and °C",
 )];
 
-fn refused(why: impl Into<TemperatureRefusal>) -> EngineError {
-    bad(CMD, why.into().to_string())
-}
-
-/// A refusal of the rows `tolerance_study` reads, under this command's name.
+/// A refusal of the definition, under this command's name.
 fn renamed(error: EngineError) -> EngineError {
     match error {
         EngineError::BadParams { msg, .. } => bad(CMD, msg),
@@ -58,20 +53,14 @@ fn renamed(error: EngineError) -> EngineError {
     }
 }
 
-fn variable(index: usize, input: &StudyVariableInput) -> Result<Variable> {
-    let mut variable = tolerance_study::variable(index, input).map_err(renamed)?;
-    variable.expansion = match &input.expansion {
-        None => None,
-        Some(StudyExpansion::None(_)) => Some(Expansion::None),
-        Some(StudyExpansion::Typed(typed)) => {
-            if typed.note.as_ref().is_some_and(|note| note.chars().nth(MAX_NAME).is_some()) {
-                let row = study::row("variables", index, &variable.name);
-                return Err(bad(CMD, format!("{row}: `note` must have at most {MAX_NAME} characters")));
-            }
-            Some(Expansion::PerKelvin(typed.per_k))
+fn expansion(input: &StudyExpansion, row: &str) -> Result<Expansion> {
+    match input {
+        StudyExpansion::None(_) => Ok(Expansion::None),
+        StudyExpansion::Typed(typed) if typed.note.as_ref().is_some_and(|note| note.chars().nth(MAX_NAME).is_some()) => {
+            Err(bad(CMD, format!("{row}: `note` must have at most {MAX_NAME} characters")))
         }
-    };
-    Ok(variable)
+        StudyExpansion::Typed(typed) => Ok(Expansion::PerKelvin(typed.per_k)),
+    }
 }
 
 fn celsius(value: f64, unit: StudyTemperatureUnit) -> f64 {
@@ -83,132 +72,132 @@ fn celsius(value: f64, unit: StudyTemperatureUnit) -> f64 {
     unit.to_celsius(value)
 }
 
-/// `row` names the place in the request.
-fn temperatures(input: StudyTemperature, row: &str) -> Result<Temperatures> {
+/// `place` names the entry of the request.
+fn temperatures(input: StudyTemperature, place: &str) -> Result<Temperatures> {
     match (input.value, input.from, input.to) {
         (Some(value), None, None) => Ok(Temperatures::fixed(celsius(value, input.unit))),
         (None, Some(from), Some(to)) => Ok(Temperatures { min: celsius(from, input.unit), max: celsius(to, input.unit) }),
-        _ => Err(bad(CMD, format!("{row}: give `value`, or `from` and `to`"))),
+        _ => Err(bad(CMD, format!("{place}: give `value`, or `from` and `to`"))),
     }
 }
 
-fn case(params: &ToleranceStudyTemperatureParams, by_name: &BTreeMap<&str, usize>) -> Result<TemperatureCase> {
-    let given = params.other_temperatures.as_deref().unwrap_or_default();
-    if params.temperature.is_none() && given.is_empty() {
-        return Err(bad(CMD, "give `temperature`, `other_temperatures` or both"));
+fn case(definition: &StudyDefinition, input: &StudyTemperatureCase) -> Result<TemperatureCase> {
+    let given = input.other_temperatures.as_deref().unwrap_or_default();
+    if input.temperature.is_none() && given.is_empty() {
+        return Err(bad(CMD, "`case`: give `temperature`, `other_temperatures` or both"));
     }
     if given.len() > MAX_OTHER_TEMPERATURES {
-        return Err(refused(TemperatureRefusal::TooManyOthers));
+        return Err(bad(CMD, TemperatureRefusal::TooManyOthers.to_string()));
     }
-    let reference = params.reference_temperature.map_or(DEFAULT_REFERENCE, |t| celsius(t.value, t.unit));
-    let shared = params.temperature.map_or(Ok(Temperatures::fixed(reference)), |t| temperatures(t, "`temperature`"))?;
+    let reference = definition.reference_temperature.map_or(DEFAULT_REFERENCE, |t| celsius(t.value, t.unit));
+    let shared = input.temperature.map_or(Ok(Temperatures::fixed(reference)), |t| temperatures(t, "`temperature`"))?;
+    let ids: BTreeMap<&str, usize> = definition.variables.iter().enumerate().map(|(i, v)| (v.id.as_str(), i)).collect();
     let mut others = Vec::with_capacity(given.len());
-    for (index, entry) in given.iter().enumerate() {
-        let row = format!("other_temperatures[{index}]");
-        if entry.variables.len() > MAX_VARIABLES {
-            return Err(bad(CMD, format!("{row}: `variables` accepts at most {MAX_VARIABLES} items")));
+    for (index, other) in given.iter().enumerate() {
+        let place = temperature::entry(index);
+        if other.variables.len() > MAX_VARIABLES {
+            return Err(bad(CMD, format!("{place}: `variables` accepts at most {MAX_VARIABLES} items")));
         }
-        let find = |name: &String| {
-            let name = name.trim();
-            by_name.get(name).copied().ok_or_else(|| bad(CMD, format!("{row}: the study has no variable `{}`", study::shown(name))))
+        let find = |id: &String| {
+            let found = ids.get(id.as_str()).copied();
+            found.ok_or_else(|| bad(CMD, format!("{place}: variable `{}` is not defined in this study", study::shown(id))))
         };
-        let variables = entry.variables.iter().map(find).collect::<Result<_>>()?;
-        others.push(OtherTemperature { variables, temperatures: temperatures(entry.temperature, &row)? });
+        let variables = other.variables.iter().map(find).collect::<Result<_>>()?;
+        others.push(OtherTemperature { variables, temperatures: temperatures(other.temperature, &place)? });
     }
     Ok(TemperatureCase { reference, shared, others })
 }
 
-fn name(variable: usize, study: &Study) -> Option<String> {
-    study.variables.get(variable).map(|v| v.name.clone())
+/// What the reply says about a definition and its case.
+struct Reply<'a> {
+    definition: &'a StudyDefinition,
+    case: &'a TemperatureCase,
 }
 
-/// The names of the variables a group stands for; `None` for the shared temperature.
-fn names(group: Group, case: &TemperatureCase, study: &Study) -> Option<Vec<String>> {
-    match group {
-        Group::Shared => None,
-        Group::Other(index) => case.others.get(index).map(|o| o.variables.iter().filter_map(|&v| name(v, study)).collect()),
+impl Reply<'_> {
+    fn id(&self, variable: usize) -> Option<String> {
+        self.definition.variables.get(variable).map(|v| v.id.clone())
+    }
+
+    /// The ids of the variables a group stands for; `None` for the shared temperature.
+    fn group(&self, group: Group) -> Option<Vec<String>> {
+        match group {
+            Group::Shared => None,
+            Group::Other(index) => self.case.others.get(index).map(|o| o.variables.iter().filter_map(|&v| self.id(v)).collect()),
+        }
+    }
+
+    fn extreme(&self, extreme: &Extreme) -> StudyTemperatureExtreme {
+        let of = |&(group, temperature): &(Group, f64)| StudyTemperatureOf { variables: self.group(group), temperature };
+        let growth = |&(variable, shift): &(usize, f64)| {
+            Some(StudyGrowth { variable: self.id(variable)?, name: extreme.variables.get(variable)?.name.clone(), shift })
+        };
+        StudyTemperatureExtreme {
+            value: extreme.value,
+            nominal: extreme.nominal,
+            temperatures: extreme.temperatures.iter().map(of).collect(),
+            growth: extreme.growth.iter().filter_map(growth).collect(),
+        }
+    }
+
+    fn measure(&self, input: &StudyMeasureInput, dimension: &ClosingDimension, at: &ClosingAt) -> StudyMeasureTemperature {
+        let cold = &at.reference.closing;
+        let ends = [&at.min, &at.max];
+        let checks: Vec<_> = ends.iter().filter_map(|e| e.check).collect();
+        let violation = |end: &&Extreme| {
+            let variables = Variables { inputs: &self.definition.variables, checked: &end.variables };
+            end.violation.as_ref().map(|v| variables.violation(v))
+        };
+        StudyMeasureTemperature {
+            id: input.id.clone(),
+            name: dimension.name.clone(),
+            reading: input.reading,
+            reference: StudyAtReference { nominal: cold.nominal, worst_case: StudyRange { lower: cold.range.min, upper: cold.range.max } },
+            bound: StudyTemperatureBound::Proven,
+            lower: self.extreme(&at.min),
+            upper: self.extreme(&at.max),
+            required: tolerance_study::sides(&checks, |c| c.required),
+            margins: tolerance_study::sides(&checks, |c| c.margin),
+            status: tolerance_study::status(&checks),
+            violations: ends.iter().filter_map(violation).collect(),
+            crossings: at
+                .crossings
+                .iter()
+                .map(|c| StudyTemperatureCrossing {
+                    limit: tolerance_study::limit(c.limit),
+                    required: c.required,
+                    value: if c.nominal { StudyCrossingValue::Nominal } else { StudyCrossingValue::WorstCase },
+                    variables: self.group(c.group),
+                    temperature: c.temperature,
+                    violated: if c.violated_above { StudyTemperatureSide::Above } else { StudyTemperatureSide::Below },
+                })
+                .collect(),
+        }
     }
 }
 
-fn extreme(extreme: &Extreme, case: &TemperatureCase, study: &Study) -> StudyTemperatureExtreme {
-    StudyTemperatureExtreme {
-        value: extreme.value,
-        nominal: extreme.nominal,
-        temperatures: extreme
-            .temperatures
-            .iter()
-            .map(|&(group, temperature)| StudyTemperatureOf { variables: names(group, case, study), temperature })
-            .collect(),
-        growth: extreme.growth.iter().filter_map(|&(v, shift)| Some(StudyGrowth { variable: name(v, study)?, shift })).collect(),
+fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
+    let ToleranceStudyTemperatureParams { definition, case: temperatures } =
+        serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
+    let (mut study, _) = tolerance_study::read(&definition, &mut Lengths { session: s, parameters: None }).map_err(renamed)?;
+    for (index, (variable, input)) in study.variables.iter_mut().zip(&definition.variables).enumerate() {
+        let row = study::row(index, &variable.name);
+        variable.expansion = input.expansion.as_ref().map(|e| expansion(e, &row)).transpose()?;
     }
-}
-
-fn closing(dimension: &ClosingDimension, at: &ClosingAt, case: &TemperatureCase, study: &Study) -> StudyClosingTemperature {
-    let cold = &at.reference.closing;
-    StudyClosingTemperature {
-        name: dimension.name.clone(),
-        reference: StudyAtReference { nominal: cold.nominal, min: cold.range.min, max: cold.range.max },
-        bound: StudyTemperatureBound::Proven,
-        min: extreme(&at.min, case, study),
-        max: extreme(&at.max, case, study),
-        requirement: dimension.requirement.map(|r| StudyRequirement { min: r.min, max: r.max }),
-        satisfied: dimension.requirement.map(|_| met(at)),
-        violations: [&at.min, &at.max]
-            .into_iter()
-            .filter_map(|e| e.violation.as_ref().map(|v| tolerance_study::violation(v, &e.variables)))
-            .collect(),
-        crossings: at
-            .crossings
-            .iter()
-            .map(|c| StudyTemperatureCrossing {
-                limit: match c.limit {
-                    Limit::Lower => StudyRequirementLimit::Min,
-                    Limit::Upper => StudyRequirementLimit::Max,
-                },
-                required: c.required,
-                value: if c.nominal { StudyCrossingValue::Nominal } else { StudyCrossingValue::WorstCase },
-                variables: names(c.group, case, study),
-                temperature: c.temperature,
-                violated: if c.violated_above { StudyTemperatureSide::Above } else { StudyTemperatureSide::Below },
-            })
-            .collect(),
-    }
-}
-
-fn met(at: &ClosingAt) -> bool {
-    at.min.violation.is_none() && at.max.violation.is_none()
-}
-
-fn evaluate(_: &mut Session, p: &Value) -> Result<Value> {
-    let params: ToleranceStudyTemperatureParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    // Before the rows are looked up, so that a huge request costs no more than reading it.
-    if params.variables.len() > MAX_VARIABLES {
-        return Err(refused(StudyRefusal::TooManyVariables));
-    }
-    if params.closing_dimensions.len() > MAX_CLOSING_DIMENSIONS {
-        return Err(refused(StudyRefusal::TooManyClosingDimensions));
-    }
-    let variables = params.variables.iter().enumerate().map(|(i, v)| variable(i, v)).collect::<Result<Vec<_>>>()?;
-    study::check_variables(&variables).map_err(refused)?;
-    let by_name: BTreeMap<&str, usize> = variables.iter().enumerate().map(|(i, v)| (v.name.as_str(), i)).collect();
-    let closing_dimensions = params
-        .closing_dimensions
-        .iter()
-        .enumerate()
-        .map(|(i, c)| tolerance_study::closing_dimension(i, c, &by_name).map_err(renamed))
-        .collect::<Result<Vec<_>>>()?;
-    let case = case(&params, &by_name)?;
-    let study = Study { variables, closing_dimensions };
-    let StudyAt { variables, closing_dimensions } = evaluate_at(&study, &case).map_err(refused)?;
+    let case = case(&definition, &temperatures)?;
+    let StudyAt { variables, closing_dimensions } = evaluate_at(&study, &case).map_err(|why| bad(CMD, why.to_string()))?;
+    let reply = Reply { definition: &definition, case: &case };
     let reply = ToleranceStudyTemperatureReply {
-        satisfied: closing_dimensions.iter().all(met),
+        name: definition.name.clone(),
+        satisfied: closing_dimensions.iter().all(|at| at.min.violation.is_none() && at.max.violation.is_none()),
         reference_temperature: case.reference,
-        variables: study
+        variables: definition
             .variables
             .iter()
+            .zip(&study.variables)
             .zip(&variables)
-            .zip(&params.variables)
-            .map(|((variable, at), input)| StudyVariableTemperature {
+            .map(|((input, variable), at)| StudyVariableTemperature {
+                id: input.id.clone(),
                 name: variable.name.clone(),
                 expansion: input.expansion.clone(),
                 min_temperature: at.temperatures.min,
@@ -217,8 +206,13 @@ fn evaluate(_: &mut Session, p: &Value) -> Result<Value> {
                 nominal_at_max_temperature: at.nominal_at_max,
             })
             .collect(),
-        closing_dimensions: study.closing_dimensions.iter().zip(&closing_dimensions).map(|(d, at)| closing(d, at, &case, &study)).collect(),
-        param_warnings: Vec::new(),
+        measures: definition
+            .measures
+            .iter()
+            .zip(&study.closing_dimensions)
+            .zip(&closing_dimensions)
+            .map(|((input, dimension), at)| reply.measure(input, dimension, at))
+            .collect(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
 }

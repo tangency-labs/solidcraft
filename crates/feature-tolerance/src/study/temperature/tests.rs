@@ -12,7 +12,7 @@ fn bore_and_shaft(tolerance: f64, requirement: Option<Requirement>) -> Study {
     let terms = vec![Term { variable: 0, coefficient: 1.0 }, Term { variable: 1, coefficient: -1.0 }];
     Study {
         variables: vec![sized("Bore", 100.0, tolerance, 12e-6), sized("Shaft", 99.95, tolerance, 23e-6)],
-        closing_dimensions: vec![ClosingDimension { name: "Gap".into(), equation: Equation::Linear(Linear { terms }), requirement }],
+        closing_dimensions: vec![ClosingDimension { name: "Gap".into(), equation: Equation::Linear(Linear { terms, constant: 0.0 }), requirement }],
     }
 }
 
@@ -86,6 +86,15 @@ fn a_shared_range_and_separate_ranges_differ() {
     assert_eq!(sides, [(Group::Other(0), false), (Group::Other(1), true)]);
 }
 
+/// A fixed length stands for no part: 1 + 100.06 - 100.0649425.
+#[test]
+fn a_fixed_length_does_not_grow() {
+    let mut study = bore_and_shaft(0.0, NOT_NEGATIVE);
+    let Equation::Linear(linear) = &mut study.closing_dimensions[0].equation;
+    linear.constant = 1.0;
+    assert!((gap(&study, &case(Temperatures::fixed(70.0), &[])).min.value - 0.995_057_5).abs() < 1e-12);
+}
+
 /// Two variables of one entry move together, so one of the same size and material cancels out.
 #[test]
 fn variables_of_one_entry_share_its_temperature() {
@@ -124,7 +133,7 @@ fn missing_data_is_not_zero_growth() {
     // The bore stays at the reference temperature here, but the case does not.
     for case in [case(Temperatures::fixed(70.0), &[]), case(COLD, &[(&[1], 20.0, 70.0)])] {
         let refused = evaluate_at(&study, &case).unwrap_err().to_string();
-        assert_eq!(refused, "variables[0] (`Bore`): no expansion data. Enter a value or set it to `none`");
+        assert_eq!(refused, "row 1 `Bore`: no expansion data. Enter a value or set it to `none`");
     }
     study.variables[0].expansion = Some(Expansion::None);
     let hot = gap(&study, &case(Temperatures::fixed(70.0), &[]));
@@ -139,20 +148,20 @@ fn a_refusal_names_the_row() {
     for bad in [f64::NAN, 23.0, -0.0011] {
         let mut study = base.clone();
         study.variables[1].expansion = Some(Expansion::PerKelvin(bad));
-        let why = "variables[1] (`Shaft`): `per_k` must be between -0.001 and 0.001 per kelvin (12 µm/(m·K) is 0.000012)";
+        let why = "row 2 `Shaft`: `per_k` must be between -0.001 and 0.001 per kelvin (12 µm/(m·K) is 0.000012)";
         assert_eq!(said(&study, &case(hot, &[])), why);
     }
     let mut shrinking = base.clone();
     shrinking.variables[0].expansion = Some(Expansion::PerKelvin(-0.001));
-    assert!(said(&shrinking, &case(Temperatures::fixed(1500.0), &[])).starts_with("variables[0] (`Bore`): at the case's temperatures"));
+    assert!(said(&shrinking, &case(Temperatures::fixed(1500.0), &[])).starts_with("row 1 `Bore`: at the case's temperatures"));
 
     let bounds = "a temperature must be between -273.15 °C (absolute zero) and 2000 °C";
     assert_eq!(said(&base, &case(Temperatures::fixed(-274.0), &[])), format!("`temperature`: {bounds}"));
     assert_eq!(said(&base, &case(Temperatures { min: 1.0, max: 0.0 }, &[])), "`temperature`: `from` must be <= `to`");
-    assert_eq!(said(&base, &case(hot, &[(&[0], 0.0, f64::INFINITY)])), format!("other_temperatures[0]: {bounds}"));
-    assert_eq!(said(&base, &case(hot, &[(&[], 0.0, 1.0)])), "other_temperatures[0]: `variables` must name at least 1 variable");
-    assert_eq!(said(&base, &case(hot, &[(&[2], 0.0, 1.0)])), "other_temperatures[0]: the study has no such variable");
-    let twice = "other_temperatures[1]: other_temperatures[0] already gives a temperature for `Bore`";
+    assert_eq!(said(&base, &case(hot, &[(&[0], 0.0, f64::INFINITY)])), format!("`other_temperatures`, entry 1: {bounds}"));
+    assert_eq!(said(&base, &case(hot, &[(&[], 0.0, 1.0)])), "`other_temperatures`, entry 1: `variables` must name at least 1 variable");
+    assert_eq!(said(&base, &case(hot, &[(&[2], 0.0, 1.0)])), "`other_temperatures`, entry 1: the study has no such variable");
+    let twice = "`other_temperatures`, entry 2: entry 1 already gives a temperature for `Bore`";
     assert_eq!(said(&base, &case(hot, &[(&[0], 0.0, 1.0), (&[1, 0], 0.0, 1.0)])), twice);
     let reference = TemperatureCase { reference: f64::NAN, ..case(hot, &[]) };
     assert_eq!(said(&base, &reference), format!("`reference_temperature`: {bounds}"));

@@ -1,4 +1,4 @@
-//! The range of a sum `c1 x1 + c2 x2 + ...` of lengths that grow with temperature, each a member
+//! The range of a sum `c + c1 x1 + c2 x2 + ...` of lengths that grow with temperature, each a member
 //! of a group that has one temperature between two ends.
 //!
 //! A length `x` at the reference temperature is `x (1 + a (T - T0))` at `T`, with its linear
@@ -83,10 +83,10 @@ enum Side {
 }
 
 impl ThermalLengths {
-    /// The range of the sum of `terms` over all temperatures and deviations. `None` when a term or
+    /// The range of `constant`, which does not grow, plus the sum of `terms` over all temperatures and deviations. `None` when a term or
     /// a group does not exist, a length would shrink to nothing, or a number is not finite.
     #[must_use]
-    pub fn range(&self, terms: &[Term]) -> Option<ThermalRange> {
+    pub fn range(&self, constant: f64, terms: &[Term]) -> Option<ThermalRange> {
         // Growth is linear in the temperature, so it is above 0 between two ends where it is.
         for input in &self.inputs {
             let span = self.groups.get(input.group)?;
@@ -94,14 +94,20 @@ impl ThermalLengths {
             growth(input.expansion, self.reference, span.max)?;
         }
         let cold: Vec<Input> = self.inputs.iter().map(|input| input.length).collect();
-        let cold = linear_range(&cold, terms)?;
+        let cold = linear_range(constant, &cold, terms)?;
         Some(ThermalRange {
-            low: self.end(terms, &cold, Side::Low)?,
-            high: self.end(terms, &cold, Side::High)?,
+            low: self.end(constant, terms, &cold, Side::Low)?,
+            high: self.end(constant, terms, &cold, Side::High)?,
         })
     }
 
-    fn end(&self, terms: &[Term], cold: &LinearRange, side: Side) -> Option<ThermalEnd> {
+    fn end(
+        &self,
+        constant: f64,
+        terms: &[Term],
+        cold: &LinearRange,
+        side: Side,
+    ) -> Option<ThermalEnd> {
         // Per group: the slope, the nominal one, and the sum of the parts' sizes for their rounding.
         let mut slopes = vec![[0.0_f64; 3]; self.groups.len()];
         for share in &cold.shares {
@@ -146,7 +152,7 @@ impl ThermalLengths {
                 upper: input.length.upper * factor,
             });
         }
-        let mut sum = linear_range(&lengths, terms)?;
+        let mut sum = linear_range(constant, &lengths, terms)?;
         sum.rounding += self.growth_rounding(terms, &temperatures)?;
         let noise = (terms.len() as f64 + 8.0) * f64::EPSILON;
         let noticeable = |slope: f64, weight: f64| (slope.abs() > noise * weight).then_some(slope);
@@ -248,7 +254,7 @@ mod tests {
             groups: vec![span(70.0, 70.0)],
             temperature_error: 0.0,
         };
-        let r = hot.range(&GAP).unwrap();
+        let r = hot.range(0.0, &GAP).unwrap();
         assert!((r.low.lengths[0].nominal - 100.06).abs() < 1e-12);
         assert!((r.low.lengths[1].nominal - 100.064_942_5).abs() < 1e-12);
         assert!((r.low.sum.min + 0.004_942_5).abs() <= r.low.sum.rounding);
@@ -275,7 +281,7 @@ mod tests {
         };
         let terms = [(0, 1.0), (1, -1.0), (2, -1.0)]
             .map(|(input, coefficient)| Term { input, coefficient });
-        let r = all.range(&terms).unwrap();
+        let r = all.range(0.0, &terms).unwrap();
         assert_eq!(r.low.slopes, [None, None]);
         assert_eq!(r.low.nominal_slopes, [None, None]);
     }
@@ -288,11 +294,11 @@ mod tests {
             groups: vec![span(-80.0, 70.0)],
             temperature_error: 0.0,
         };
-        assert!(with(1e-5, 0).range(&GAP).is_some());
+        assert!(with(1e-5, 0).range(0.0, &GAP).is_some());
         // 1 - 0.01 100 = 0 at the cold end.
-        assert_eq!(with(0.01, 0).range(&GAP), None);
-        assert_eq!(with(f64::NAN, 0).range(&GAP), None);
-        assert_eq!(with(1e-5, 1).range(&GAP), None);
+        assert_eq!(with(0.01, 0).range(0.0, &GAP), None);
+        assert_eq!(with(f64::NAN, 0).range(0.0, &GAP), None);
+        assert_eq!(with(1e-5, 1).range(0.0, &GAP), None);
     }
 
     /// Random sums against every corner of temperatures and deviations, and points between them.
@@ -320,7 +326,7 @@ mod tests {
                     coefficient: draw(-2.0, 2.0),
                 })
                 .to_vec();
-            let r = all.range(&terms).unwrap();
+            let r = all.range(0.0, &terms).unwrap();
             let at = |warm: [f64; 2], stretch: [f64; 4]| -> f64 {
                 terms
                     .iter()
