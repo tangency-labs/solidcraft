@@ -2530,9 +2530,13 @@ mod tests {
         let crate::doc::FeatureKind::Box { width, .. } = &mut s.doc_mut().feature_mut(base).unwrap().kind else { panic!("expected Box") };
         *width = "30 mm".into();
         s.refresh();
+        // The smooth pipe ends short of its cage by a share of its last segment, which grew too: the
+        // body moves by less than the path's 5 mm. It is the design's own before Finish.
+        let followed = end(&s);
+        assert!(followed - before > 4.0 && followed - before < 5.0, "{followed} after {before}");
         s.execute("form.prototype.commit", &json!({})).unwrap();
         assert!(s.forms_prototype.is_none() && s.model.result(feature).unwrap().error.is_none());
-        assert!((end(&s) - before - 5.0).abs() < 0.05, "{} after {before}", end(&s));
+        assert!((end(&s) - followed).abs() < 1e-6, "{} after {followed}", end(&s));
     }
     #[test]
     fn pipe_path_preview_saved_recompute_sculpt_freeze_and_regeneration_are_undoable() {
