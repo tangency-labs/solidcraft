@@ -294,13 +294,13 @@ surface_rebuild
 surface_from_net
   moves: net.control_points[0][0][0], net.control_points[0][0][1], net.control_points[0][0][2], net.control_points[0][1][0], net.control_points[0][1][1], net.control_points[0][1][2], net.control_points[1][0][0], net.control_points[1][0][1], net.control_points[1][0][2], net.control_points[1][1][0], net.control_points[1][1][1], net.control_points[1][1][2]
 edit_face
-  moves: face[0], face[1], face[2], field.vectors[2][0], field.vectors[2][2], field.vectors[3][0], field.vectors[3][2]
+  moves: driven[0].by[0], driven[0].by[1], driven[0].by[2], face[0], face[1], face[2], field.vectors[2][0], field.vectors[2][2], field.vectors[3][0], field.vectors[3][2]
   face points: [0, 0, 0]
 surface_morph
   moves: base_face[0], base_face[1], base_face[2], control_face[0], control_face[1], control_face[2], faces[0][0], faces[0][1], faces[0][2], projection.dir[0], projection.dir[1]
   face points: [0, 0, 0]
 unstitch
-  moves: faces[0][0], faces[0][1], faces[0][2]
+  moves: edges[0][0], edges[0][1], edges[0][2], faces[0][0], faces[0][1], faces[0][2]
 reverse_normal
   moves: faces[0][0], faces[0][1], faces[0][2]
 surface_untrim
@@ -323,6 +323,8 @@ surface_trim_curves
   moves: curves.direction[0], curves.direction[2], keep[0], keep[1], keep[2], keep_more[0][0], keep_more[0][1], keep_more[0][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
 surface_trim_mutual
   moves: keep[0], keep[1], keep[2], keep_with[0][0], keep_with[0][1], keep_with[0][2], keep_with[1][0], keep_with[1][1], keep_with[1][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
+surface_inset
+  moves: keep[0][0], keep[0][1], keep[0][2]
 move
   moves: rotate_axis[1], rotate_axis[2], translate[0], translate[1], translate[2]
 capture_position
