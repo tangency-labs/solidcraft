@@ -92,6 +92,7 @@ crc32fast = { workspace = true }
 png = { workspace = true }
 solidcraft-views = { workspace = true }
 solidcraft-color = { workspace = true }
+solidcraft-display-units = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-feature-forms = { workspace = true }
