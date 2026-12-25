@@ -3,7 +3,7 @@
 //! classification of [`crate::region_place`].
 
 use solidcore_ops::prism;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, PlanarFaceOn, PlaneDirection, RegionPlace, Regions, SectionRegion};
 
 use super::Solidcore;
@@ -40,6 +40,10 @@ impl Regions for Solidcore {
 
     fn plane_section_regions(&self, body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>> {
         crate::plane_section_regions(body, plane, tolerance)
+    }
+
+    fn plane_section_regions_within(&self, body: &Body, plane: &Plane, half_spaces: &[(Vec3, Vec3)], tolerance: f64) -> Result<Vec<Region2>> {
+        crate::plane_section_regions_within(body, plane, half_spaces, tolerance)
     }
 
     fn section_measure(&self, body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<SectionRegion>> {

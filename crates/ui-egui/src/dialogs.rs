@@ -628,8 +628,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 spacing: bool,
                 result: Option<Value>,
                 of: Vec<Sel>,
-                /// The design `result` measured ([`measured_design`]).
-                at: Option<(String, usize, u64)>,
+                /// The design `result` measured ([`measured_design`]), and the section where it
+                /// measured a cut face.
+                at: Option<((String, usize, u64), Vec<solidcraft_engine::SectionPlane>)>,
                 /// The measure chosen in the panel (centre, min or max); `None` follows the result's
                 /// own default (centre where a round item gives one).
                 show: Option<Shown>,
@@ -8125,10 +8126,11 @@ fn fill_cells_between(
 const MEASURE_SPACING_ITEMS: usize = 64;
 
 /// Measure again when the picked items or the design changed (a parameter edited, undo, a script
-/// or an agent), as the quick readout does: the panel never shows the design as it was.
+/// or an agent) or the section a picked cut face is part of, as the quick readout does: the panel
+/// never shows the design as it was.
 fn update_measure(app: &SolveApp, d: &mut Dialog) {
     let items: Vec<Sel> = sels(d, 0).to_vec();
-    let now = Some(measured_design(&app.session));
+    let now = Some((measured_design(&app.session), crate::cut_face::cut_by(&app.session, &items)));
     if let Kind::Measure { result, of, at, labels, .. } = &mut d.kind
         && (*of != items || *at != now)
     {

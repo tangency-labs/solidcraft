@@ -11,6 +11,7 @@ use cad_values::Vec3;
 use egui::{Color32, Pos2};
 use solidcraft_engine::cut_face::CutFace;
 use solidcraft_engine::{SectionPlane, Sel, Session};
+use solidcraft_kernel::Mesh;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -57,14 +58,31 @@ pub(crate) fn hit(app: &SolveApp, plane: &SectionPlane, body: String, point: Vec
     if crate::open_meshing::session_world(&app.session).body(&body).is_none_or(|b| b.body.is_mesh()) {
         return None;
     }
-    let sel = Sel::CutFace { body: body.clone(), plane: plane.id, point };
-    let face = known(&app.session, &sel).map(|f| Arc::as_ptr(&f) as usize);
+    let face = Some(lit(app, &Sel::CutFace { body: body.clone(), plane: plane.id, point })).filter(|f| *f != 0);
     Some(Hit::CutFace { body, plane: plane.id, point, face })
 }
 
-/// The exact face of a picked cut face, once it is found.
-fn known(s: &Session, sel: &Sel) -> Option<Arc<CutFace>> {
-    s.cut_face_ready(sel)?.ok()
+/// The exact face of a picked cut face and the mesh it is drawn as, once both are made.
+fn known(s: &Session, sel: &Sel) -> Option<(Arc<CutFace>, Arc<Mesh>)> {
+    let face = s.cut_face_ready(sel)?.ok()?;
+    let mesh = face.sheet_ready()?.cached_mesh()?;
+    Some((face, mesh))
+}
+
+/// Whether the face of `sel` is still to be found, or to be meshed: a measurement can find a face
+/// without drawing it. An error is an answer too: there is no such face.
+fn unknown(s: &Session, sel: &Sel) -> bool {
+    match s.cut_face_ready(sel) {
+        None => true,
+        Some(Err(_)) => false,
+        Some(Ok(_)) => known(s, sel).is_none(),
+    }
+}
+
+/// What cuts the cut faces among `items`: the section's planes, or nothing without such an item,
+/// which the section leaves as it is. A measurement of `items` holds while these stay the same.
+pub(crate) fn cut_by(s: &Session, items: &[Sel]) -> Vec<SectionPlane> {
+    if items.iter().any(|x| matches!(x, Sel::CutFace { .. })) { s.section_cuts() } else { Vec::new() }
 }
 
 /// `sel`, or the pick of the same cut face already among `items`: two clicks on one cut face are
@@ -76,9 +94,9 @@ pub(crate) fn as_picked(s: &Session, items: &[Sel], sel: Sel) -> Sel {
     items.iter().find(|x| matches!(x, Sel::CutFace { .. }) && s.same_cut_face(x, &sel)).cloned().unwrap_or(sel)
 }
 
-/// Which face is lit for `sel`: the highlight is made again once its exact face is found.
+/// Which face is lit for `sel`: the highlight is made again once its exact face can be drawn.
 pub(crate) fn lit(app: &SolveApp, sel: &Sel) -> usize {
-    known(&app.session, sel).map_or(0, |f| Arc::as_ptr(&f) as usize)
+    known(&app.session, sel).map_or(0, |(f, _)| Arc::as_ptr(&f) as usize)
 }
 
 /// The hovered cut face, as a pick.
@@ -112,14 +130,14 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint();
     }
     drop_gone(app);
+    app.session.keep_cut_faces(picked(app).count());
     let sought = |sel: &Sel| match sel {
         Sel::CutFace { body, plane, .. } => Some(Sought { uid: app.session.uid, revision: app.session.revision, body: body.clone(), plane: *plane }),
         _ => None,
     };
     let next = hovered(app).iter().chain(picked(app)).find_map(|sel| {
         let what = sought(sel).filter(|w| app.cut_faces.gave_up.as_ref() != Some(w))?;
-        // An error is an answer too: there is no such face.
-        app.session.cut_face_ready(sel).is_none().then_some(())?;
+        unknown(&app.session, sel).then_some(())?;
         Some((what, app.session.cut_face_work(sel).ok()?))
     });
     let Some((what, work)) = next else { return };
@@ -173,9 +191,7 @@ fn drop_gone(app: &mut SolveApp) {
 /// Light a cut face: its fill and its outline, exactly on the section's plane, where neither the
 /// section clips them nor the cut's own fill covers them.
 pub(crate) fn light(sc: &mut GpuScene, app: &SolveApp, sel: &Sel, fill: Color32, edge: Color32) {
-    let Some(face) = known(&app.session, sel) else { return };
-    let Some(sheet) = face.sheet_ready() else { return };
-    let mesh = sheet.mesh();
+    let Some((_, mesh)) = known(&app.session, sel) else { return };
     let fill = sc.color(crate::viewport::c4(fill));
     let edge = sc.color(crate::viewport::c4(edge));
     crate::viewport::mesh_faces(&mesh, |_| true, |p, _| sc.trans_tri(p, [0.0; 3], fill));

@@ -40,6 +40,8 @@ struct Key {
     document_id: String,
     doc: usize,
     model_revision: u64,
+    /// The section, for a selection that holds a cut face.
+    cuts: Vec<solidcraft_engine::SectionPlane>,
 }
 
 impl QuickMeasure {
@@ -109,6 +111,7 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let key = Key {
+        cuts: crate::cut_face::cut_by(&app.session, &selection),
         selection,
         document_id: app.session.document_id.clone(),
         doc: std::sync::Arc::as_ptr(&app.session.doc) as usize,
