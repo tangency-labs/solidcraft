@@ -889,9 +889,12 @@ impl Assembly<'_> {
     /// start vertex beside its seam. [`Self::band_seam`] seats one vertex of a band on the seam
     /// through the other as it comes to each face, which leaves a band none to move once both the
     /// faces beside it have their seams. A cylinder's or cone's band moves one all the same, which may
-    /// be a ring's, off its seam. Whether that happens hangs on the order the file lists its faces in. Here every seam is known: from one vertex of the chain, which stays, each seam's
-    /// other vertex is put on the line through the one before it, and the chain's seams are drawn
-    /// again between the vertices where they now are, in the edges they have.
+    /// be a ring's, off its seam. Whether that happens hangs on the order the file lists its faces in.
+    /// Here every seam is known: from one vertex of the chain, which stays, each seam's other vertex
+    /// is put on the line through the one before it, and the chain's seams are drawn again between
+    /// the vertices where they now are, in the edges they have. A vertex within [`ON_SEAM`] of the
+    /// line is put on it too: left there, such gaps add up along the chain, and where it closes on
+    /// itself (a torus of bands) its last seam misses.
     ///
     /// The vertex that stays is one that a seam not drawn here ends at (the file's own, or a
     /// revolution's or spline's on its fixed line), else the nearest a quarter line. A chain that
@@ -969,7 +972,7 @@ impl Assembly<'_> {
                 for w in s.rims() {
                     if seen.insert(w) {
                         if !held.contains(&w) {
-                            self.seat_on_ruling(v, w, s.ax.kind.winds_in(), &s.eval)?;
+                            self.seat_on_ruling(v, w, s.ax.kind.winds_in(), &s.eval, 0.0)?;
                         }
                         placed.push(w);
                     }
@@ -3986,9 +3989,9 @@ impl Assembly<'_> {
     /// torus's circle about its axis (`d` = 1, between rims round its tube).
     /// The vertex's tolerance is raised to cover its move and the ends of the edges that
     /// already meet it, as a new edge's covers its gap.
-    /// A vertex already on the ruling (to 1e-10 mm), or one the surface cannot place there, stays as it is,
+    /// A vertex already on the ruling (to `least` mm), or one the surface cannot place there, stays as it is,
     /// and so does one whose move would put an end of an edge at it over [`super::MAX_TOLERANCE`] away.
-    fn seat_on_ruling(&mut self, va: u32, vb: u32, d: usize, eval: &SurfaceEval) -> R<()> {
+    fn seat_on_ruling(&mut self, va: u32, vb: u32, d: usize, eval: &SurfaceEval, least: f64) -> R<()> {
         let (pa, pb) = (self.vpoint(va)?, self.vpoint(vb)?);
         let Some(qa) = eval.project(pa, None, f64::INFINITY) else { return Ok(()) };
         let Some(mut q) = eval.project(pb, Some(qa), f64::INFINITY) else { return Ok(()) };
@@ -3998,7 +4001,7 @@ impl Assembly<'_> {
         *slot += wrap(ua - *slot);
         let Some(on) = eval.point(q) else { return Ok(()) };
         let gap = on.dist(pb);
-        if !(gap > 1e-10 && gap <= self.tol) {
+        if !(gap > least && gap <= self.tol) {
             return Ok(());
         }
         // The edges already ending at the vertex keep their ends where they were: its tolerance
@@ -4173,7 +4176,7 @@ impl Assembly<'_> {
                     _ => Some(nearer),
                 };
                 if let Some((stays, moved)) = seat {
-                    self.seat_on_ruling(stays, moved, d, eval)?;
+                    self.seat_on_ruling(stays, moved, d, eval, ON_SEAM)?;
                 }
             }
             return self.join_by_seam(fi, la, lb, i, j, ax, eval);

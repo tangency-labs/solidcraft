@@ -2364,6 +2364,38 @@ fn a_ring_band_after_both_its_neighbours_gets_one_seam_line_with_them() {
     }
 }
 
+/// A torus (radii 10 and 3) of four bands, whose circles start 7e-12 radians apart, one after
+/// another round the tube. Each vertex but the last lies within 1e-10 mm of its band's seam, and
+/// the fourth band, back to the first circle, misses one by 2.5e-10 mm with neither free to move.
+/// The seams go on the line at angle 0, the first circle's start. With the vertices within 1e-10 mm
+/// of the line left where they were, the gaps added up to a miss again, and the chain was given up.
+#[test]
+fn a_torus_of_bands_whose_small_gaps_add_up_gets_one_seam_line() {
+    let step = 7e-12;
+    let mut asm = Assembly::new(1e-6, None);
+    let (across, up) = (10.0, 3.0 * std::f64::consts::FRAC_1_SQRT_2);
+    let circles = [(across + up, up), (across - up, up), (across - up, -up), (across + up, -up)];
+    let rims: Vec<(u32, bool)> =
+        circles.iter().zip(1u8..).map(|(&(r, z), id)| add_circle_edge(&mut asm, id.into(), r, z, step * f64::from(id - 1))).collect();
+    for k in 0..4 {
+        let ((low, up_l), (high, up_h)) = (rims[k], rims[(k + 1) % 4]);
+        let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let torus = BSurface::Torus { frame, major_radius: 10.0, minor_radius: 3.0, tube_start: 0.0 };
+        let bounds = vec![Bound::Edges(vec![(low, up_l)]), Bound::Edges(vec![(high, !up_h)])];
+        asm.add_face(10 + k as u64, torus, bounds, None, true).unwrap();
+    }
+    assert_eq!(asm.add_seams(&mut [vec![(0, true), (1, true), (2, true), (3, true)]]), Ok((4, 0)));
+    for e in seams_of(&asm) {
+        let edge = &asm.edges[e];
+        let c = crate::kernel::CurveEval::new(&edge.curve).unwrap();
+        for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
+            let (p, end) = (Vec3::from(asm.vertices[v as usize].point), c.point(t).unwrap());
+            assert!(det::atan2(p.y, p.x).abs() < 1e-13, "edge {e}: {p:?}");
+            assert!(p.dist(end) < 1e-12, "edge {e}: {p:?} against {end:?}");
+        }
+    }
+}
+
 /// #25900: a grooved shaft (r = 10, h = 20, groove rg = 6, g = 4 at z = 8..12) whose two outer
 /// cylindrical lands are written as ONE face with four full-turn circle loops (in scrambled order,
 /// and with shifted start angles on the upper land so `band_seam` splits a rim) splits into one
