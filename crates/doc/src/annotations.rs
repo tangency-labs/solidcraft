@@ -213,7 +213,7 @@ impl LeaderEnd {
 
 /// How many answers [`LeaderEnds`] takes before it lets go of the ones not asked for since it last did:
 /// more than the annotations of a large design, and it holds at most twice as many.
-const KEPT_ENDS: usize = 4096;
+pub(crate) const KEPT_ENDS: usize = 4096;
 
 /// A face's index in its body and the exact point a leader was put at.
 type EndAsked = (usize, [u64; 3]);

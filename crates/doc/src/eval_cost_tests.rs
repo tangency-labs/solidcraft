@@ -21984,6 +21984,40 @@ fn many_cosmetic_threads_edited_many_times_hold_no_body_once_the_model_is_droppe
     assert_eq!(held, 0, "{held} of {} bodies are still held after the model and the design are dropped", seen.len());
 }
 
+/// The ends of annotation leaders are kept for a bounded number of questions, the ones used last, and no
+/// body is held for them.
+#[test]
+fn the_kept_ends_of_annotation_leaders_are_bounded_and_hold_no_body() {
+    use annotations::{KEPT_ENDS, LeaderEnd, leader_ends_asked};
+    let asked = |f: &dyn Fn()| {
+        let before = leader_ends_asked();
+        f();
+        leader_ends_asked() - before
+    };
+    let plate = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let held = plate.weak_identity();
+    assert_eq!(asked(&|| assert!(LeaderEnd::on_face(&plate, 0, Vec3::new(5.0, 5.0, 5.0)).is_some())), 1);
+    assert_eq!(asked(&|| assert!(LeaderEnd::on_face(&plate, 0, Vec3::new(5.0, 5.0, 5.0)).is_some())), 0);
+    drop(plate);
+    assert!(!held.is_alive(), "the kept end holds the body");
+    // The kernel has no exact point on a mesh body, and that answer is kept as any other is.
+    let mesh = kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+    let ask = |i: usize| assert_eq!(LeaderEnd::on_face(&mesh, 0, Vec3::new(i as f64, 0.0, 0.0)), None);
+    assert_eq!(asked(&|| (0..KEPT_ENDS).for_each(ask)), KEPT_ENDS);
+    assert_eq!(asked(&|| (0..KEPT_ENDS).for_each(ask)), 0, "as many as are taken in are all kept");
+    // The first is used all along, so it stays; the second is not, and goes.
+    let more = 3 * KEPT_ENDS;
+    let once_each = asked(&|| {
+        for i in KEPT_ENDS..more {
+            ask(i);
+            ask(0);
+        }
+    });
+    assert_eq!(once_each, more - KEPT_ENDS);
+    assert_eq!(asked(&|| [0, more - 1].into_iter().for_each(ask)), 0);
+    assert_eq!(asked(&|| ask(1)), 1);
+}
+
 /// Saved mesh-picked holes must not be adopted under the new exact face lookup key.
 #[test]
 fn exact_face_lookup_salt_rejects_saved_hole_results_once() {
