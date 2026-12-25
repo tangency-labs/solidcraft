@@ -96,6 +96,22 @@ fn support(doc: &Document, st: &ModelState, f: &Feature, fr: &EndFrame, outer_z:
     Ok(out)
 }
 
+/// The outer plate `p` on the type's end `other`, in the plate coordinates of `fr`, when the two
+/// lie back to back (a splice): the type's own plates are not in the model it is measured on.
+fn facing_plate(fr: &EndFrame, other: &EndFrame, outer_z: f64, p: &PlateNums, tol: f64) -> Option<Region2> {
+    let out = |e: &EndFrame| e.plane.normal() * f64::from(e.hand);
+    let (n, m) = (out(fr), out(other));
+    let (at, theirs) = (fr.plane.origin + n * outer_z, other.plane.origin + m * outer_z);
+    if along(Vec3::ZERO, n, m) > 1e-6 - 1.0 || along(at, n, theirs).abs() > tol {
+        return None;
+    }
+    let flat = |(x, y): (f64, f64)| {
+        let v = theirs + other.plane.x * x + other.plane.y * y;
+        Vec2::new(along(at, fr.plane.x, v), along(at, fr.plane.y, v))
+    };
+    Some(polygon(&[(p.x0, p.y0), (p.x1, p.y0), (p.x1, p.y1), (p.x0, p.y1)].map(flat)))
+}
+
 /// The strips beside contact face `i` of `b` (`face`, in `outer`) that its rounded edges cover:
 /// from each line where an outside radius runs into the face, out by the radius.
 fn rounded_edges(b: &ModelBody, i: usize, face: &[Region2], outer: &Plane, n: Vec3, tol: f64) -> kernel::Result<Vec<Region2>> {
@@ -154,9 +170,10 @@ fn parts_of(outline: &[Region2], keeps: &[(u32, Vec<Region2>)], all: &[Region2],
 
 /// The parts of the plates of `f` with nothing underneath, on `ends` (the ends that take a plate, by
 /// number) in `st`, the state before `f` made any: its end plate `ep`, its face plate `fp`, their
-/// `holes`. What lies under the outer plate counts for both, and each keeps the box
-/// round the member's own outline (straight edges beside a rounded or open section). An error when a plate's numbers make none or the kernel won't read what
-/// lies there.
+/// `holes`. What lies under the outer plate counts for both, a plate of the type back to back
+/// with it included, and each keeps the box round the member's own outline (straight edges beside
+/// a rounded or open section). An error when a plate's numbers make none or the kernel won't read
+/// what lies there.
 #[allow(clippy::too_many_arguments)]
 pub fn unsupported(
     doc: &Document,
@@ -178,7 +195,10 @@ pub fn unsupported(
     // What each end with something underneath keeps: that, and what covers its member.
     let (mut keeps, mut all): (Vec<(u32, Vec<Region2>)>, Vec<Region2>) = (Vec::new(), Vec::new());
     for (number, fr) in ends {
-        let under = support(doc, st, f, fr, outer_z, window, tol)?;
+        let mut under = support(doc, st, f, fr, outer_z, window, tol)?;
+        for plate in ends.iter().filter_map(|(_, other)| facing_plate(fr, other, outer_z, fp.unwrap_or(ep), tol)) {
+            under = combine(&under, &[plate], BoolOp::Union, tol)?;
+        }
         let mut on_plate = 0.0;
         for o in [&outline, &face_outline] {
             on_plate += combine(o, &under, BoolOp::Intersect, tol)?.iter().map(area).sum::<f64>();

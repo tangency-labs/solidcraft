@@ -16,7 +16,7 @@ use crate::{
     SolveApp,
     dialogs::Kind,
     dialogs_end_plate::{EndPlate, set_field},
-    ui_kit::{Button, StatusTone, button, segmented, status_line},
+    ui_kit::{BackingTooltipExt as _, Button, StatusTone, button, segmented, status_line},
 };
 use egui::{Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use serde_json::{Value, json};

@@ -43,12 +43,16 @@ fn end(doc: &Document, st: &ModelState, x: f64, n: u32, turn: f64) -> End {
 fn found(doc: &Document, ends: &[(f64, f64)], plate: Plate) -> Unsupported {
     let st = evaluated(doc);
     let ends: Vec<End> = ends.iter().zip(1..).map(|(&(x, turn), n)| end(doc, &st, x, n, turn)).collect();
+    found_on(doc, &st, &ends, plate)
+}
+
+fn found_on(doc: &Document, st: &ModelState, ends: &[End], plate: Plate) -> Unsupported {
     let vals = doc.evaluation_values();
-    let frames: Vec<(u32, EndFrame)> = ends.iter().map(|e| (e.number, end_frame(doc, &vals, 0, &st, e).unwrap())).collect();
+    let frames: Vec<(u32, EndFrame)> = ends.iter().map(|e| (e.number, end_frame(doc, &vals, 0, st, e).unwrap())).collect();
     let ep = nums(&vals, &plate, &e("16"), &e("0")).unwrap();
     // A connector still to be added: no body is its own.
     let f = Feature { id: 9999, ..doc.features.last().unwrap().clone() };
-    unsupported(doc, &st, &f, &frames, &ep, None, &[], Direction::Inward).unwrap()
+    unsupported(doc, st, &f, &frames, &ep, None, &[], Direction::Inward).unwrap()
 }
 
 fn total(r: &[Region2]) -> f64 {
@@ -98,6 +102,17 @@ fn a_bar_a_millimetre_away_is_no_support_and_strips_under_a_millimetre_dont_coun
     let (doc, _) = post_on(&[[500.0, -60.0, 59.2]]);
     let u = found(&doc, &[(500.0, 0.0)], plate());
     assert!(u.supported && u.removed.is_empty(), "{u:?}");
+}
+
+/// Two posts end to end: each plate lies against the other's, not against the bare post's end.
+#[test]
+fn plates_of_the_type_back_to_back_support_each_other() {
+    let (mut doc, _) = post_on(&[]);
+    add_member(&mut doc, [[500.0, 0.0], [900.0, 0.0]], tube(), "C", json!({}));
+    let st = evaluated(&doc);
+    let ends = [end(&doc, &st, 500.0, 1, 0.0), end_at(&doc, &st, "C", Vec3::X, 500.0, 2)];
+    let u = found_on(&doc, &st, &ends, plate());
+    assert!(u.supported && u.removed.is_empty() && u.partial.is_empty(), "{u:?}");
 }
 
 #[test]
