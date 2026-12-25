@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, HookTurns, Kernel,
+    KernelOptions, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -321,19 +321,36 @@ fn settled<T>(
     settling(first, others, attempt, stands)
 }
 
-/// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection
-/// drew the end of a curve straight at a point where two surfaces touch, though that turned it
-/// away from the curve it runs on into there: then with such ends as traced
-/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). Which answer is returned,
-/// and what `stands` is to be, are as for [`settling_contacts`].
+/// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
+/// the end of a curve in a way in doubt at a point where two surfaces touch. The first try turns
+/// such ends as the releases up to 0.72.0 do ([`HookTurns::ByControlPoint`],
+/// tangency-labs/solidcraft#40041), so what they build comes out the same. The next, where an
+/// end drawn straight was turned away from the curve it runs on into there, has such ends as
+/// traced ([`NodeEnds::Paired`], tangency-labs/solidcraft#36869); the last, where the other way
+/// to turn an end differs, turn them that way ([`HookTurns::ByCurve`]), straight and then as
+/// traced. Which answer is returned, and what `stands` is to be, are as for
+/// [`settling_contacts`].
 pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let crossings = CONTACTS.with(|c| c.borrow().crossings().clone());
-    let readings = ContactReadings::default().with_crossings(&crossings);
+    let by = |turns, ends| {
+        ContactReadings::drawing(ends)
+            .turning(turns)
+            .with_crossings(&crossings)
+    };
+    let readings = by(HookTurns::ByControlPoint, NodeEnds::Straight);
     let first = reading_contacts(readings.clone(), &mut attempt);
-    let paired = readings
-        .turned_a_pair()
-        .then(|| ContactReadings::drawing(NodeEnds::Paired).with_crossings(&crossings));
-    settling(first, paired.into_iter().collect(), attempt, stands).0
+    let (pair, hook) = (readings.turned_a_pair(), readings.hook_in_doubt());
+    let others = [
+        (pair, HookTurns::ByControlPoint, NodeEnds::Paired),
+        (hook, HookTurns::ByCurve, NodeEnds::Straight),
+        (hook && pair, HookTurns::ByCurve, NodeEnds::Paired),
+    ];
+    let others = others
+        .into_iter()
+        .filter(|&(differs, ..)| differs)
+        .map(|(_, turns, ends)| by(turns, ends))
+        .collect();
+    settling(first, others, attempt, stands).0
 }
 
 /// `first`, or where it does not stand the first answer of `attempt` by the readings `others`
