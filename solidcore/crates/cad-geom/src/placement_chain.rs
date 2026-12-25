@@ -274,13 +274,18 @@ fn sin_cos(x: Ivl) -> (Ivl, Ivl) {
     (both(sin, sin_m + slack), both(cos, cos_m + slack))
 }
 
-/// `v` turned about the unit `axis` (Rodrigues' formula).
+/// `v` turned about the unit `axis`: what two forms of Rodrigues' formula share, `v` being either
+/// scaled by the cosine or moved by its difference from 1. The first is tight for a `v` square to
+/// the axis, the second for one along it, which no turn moves.
 fn turned(v: Box3, axis: Box3, sin: Ivl, cos: Ivl) -> Box3 {
-    let along = box3::dot(axis, v) * (Ivl::from(1.0) - cos);
-    box3::add(
-        box3::add(box3::scale(v, cos), box3::scale(box3::cross(axis, v), sin)),
-        box3::scale(axis, along),
-    )
+    let across = box3::cross(axis, v);
+    let sideways = box3::scale(across, sin);
+    let versed = Ivl::from(1.0) - cos;
+    let along = box3::scale(axis, box3::dot(axis, v) * versed);
+    let [ax, ay, az] = box3::add(box3::add(box3::scale(v, cos), sideways), along);
+    let inward = box3::scale(box3::cross(axis, across), versed);
+    let [bx, by, bz] = box3::add(box3::add(v, sideways), inward);
+    [both(ax, bx), both(ay, by), both(az, bz)]
 }
 
 impl Step {
@@ -408,13 +413,10 @@ impl Chain {
             match link {
                 Link::Fixed(place) => {
                     // The third axis must be the one the first two give, or the map reflects.
-                    let right = Rigid3::frame(place.shift, place.x, place.y)
-                        .and_then(|made| Rigid3::frame(made.shift, made.z, place.x))
-                        .zip(Rigid3::frame(place.shift, place.z, place.x))
-                        .is_some_and(|(made, given)| {
-                            let away = made.x - given.x;
-                            [away.x, away.y, away.z].iter().all(|c| c.abs() <= 1e-9)
-                        });
+                    let right = Rigid3::frame(place.shift, place.x, place.y).is_some_and(|made| {
+                        let [x, y, z]: [f64; 3] = (made.z - place.z).into();
+                        [x, y, z].iter().all(|c| c.abs() <= 1e-9)
+                    });
                     if !right {
                         return Err(ChainError::BadPlacement(i));
                     }
@@ -610,15 +612,21 @@ impl Chain {
         };
         let mut by_input = vec![Ivl::from(0.0); self.inputs];
         for (step, before) in steps {
-            let moved = match step {
+            let effect = match step {
                 Step::Fixed { .. } => None,
-                Step::Shift { axis, input, .. } => Some((input, axis)),
-                Step::Turn { axis, input, .. } => Some((input, box3::cross(axis, before))),
+                Step::Shift { axis, input, .. } => Some((input, box3::dot(gradient, axis))),
+                // One triple product read two ways: the second is tight where the axis
+                // is the way the result is read, which such a turn does not change.
+                Step::Turn { axis, input, .. } => {
+                    let moved = box3::dot(gradient, box3::cross(axis, before));
+                    let lever = box3::dot(box3::cross(gradient, axis), before);
+                    Some((input, both(moved, lever)))
+                }
             };
-            if let Some((input, way)) = moved
+            if let Some((input, effect)) = effect
                 && let Some(sum) = by_input.get_mut(input)
             {
-                *sum = sum.add_ulp(box3::dot(gradient, way));
+                *sum = sum.add_ulp(effect);
             }
             gradient = step.gradient(gradient);
         }
@@ -835,7 +843,7 @@ mod tests {
         assert_extreme(&range.highest, 100.1, 0.0);
         assert!(range.highest.at[0].abs() < 1e-5 && range.highest.at[1] == 100.1);
         // 99.9 cos 2.5°
-        assert_extreme(&range.lowest, 99.804_916_306_4, 1e-9);
+        assert_extreme(&range.lowest, 99.804_917_336_027_59, 1e-13);
     }
 
     /// Two 5 mm arms folded to within 10° of closed: 10 |cos(a / 2)| apart, 0 at 180°, where a
@@ -872,9 +880,18 @@ mod tests {
         };
         assert!(range.highest.bound > 100.0 && range.highest.reached <= 100.0);
         assert!(range.highest.gap() < 1e-9, "{range:?}");
-        // A micrometre of room is proved, but not with no work.
         assert!(matches!(check(100.001, 200_000), Verdict::Within(_)));
-        assert!(matches!(check(100.001, 0), Verdict::Undecided(_)));
+        // 100 cos(a - 45°) over 45° ± 5°, a micrometre inside its limit: proved by dividing the
+        // tolerance, and not proved when no work is allowed.
+        let across = Measure::Along(UnitVec3::new(Vec3::new(1.0, 1.0, 0.0)).expect("unit"));
+        let inputs = [degrees(40.0, 50.0), Ivl::from(100.0)];
+        let check = |work: usize| {
+            let limits = Ivl::new(99.0, 100.001);
+            arm.verdict(across, &inputs, limits, Search { gap: 0.0, work })
+                .expect("a verdict")
+        };
+        assert!(matches!(check(0), Verdict::Undecided(_)));
+        assert!(matches!(check(200_000), Verdict::Within(_)));
         // A turn too large to reduce proves only that the end stays on its circle.
         let far = [Ivl::from(1e300), Ivl::from(100.0)];
         let verdict = arm.verdict(along, &far, Ivl::new(-50.0, 50.0), Search::default());
