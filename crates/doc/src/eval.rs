@@ -5635,6 +5635,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved Mirrors and Patterns of features predating copies carried by the Moves made
         // since their sources (#32379) rebuild once.
         "feature-copy-carried-by-moves-32379".hash(&mut h);
+        if doc.features.iter().take_while(|g| g.id != f.id).any(|g| !g.suppressed && matches!(g.kind, FeatureKind::Move { copy: false, .. })) {
+            // Saved Mirrors and Patterns of features after an in-place Move predating touched-body
+            // scoping for untargeted sources (#39643) rebuild once.
+            "feature-copy-touched-bodies-39643".hash(&mut h);
+        }
         if matches!(
             &f.kind,
             FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }
@@ -14808,6 +14813,10 @@ impl Model {
                     }
                     // A Move's record names the bodies it moved (#32379).
                     for b in st.moved.values_mut().flat_map(|r| r.bodies.iter_mut()).filter(|b| b.as_str() == old) {
+                        *b = new.to_string();
+                    }
+                    // A feature's touched-body record names the bodies it changed (#39643).
+                    for b in st.feature_bodies.values_mut().flatten().filter(|b| b.as_str() == old) {
                         *b = new.to_string();
                     }
                     // The names the design must not use again travel with the state (#4957).
@@ -32403,6 +32412,34 @@ fn body_undo_motion(doc: &Document, st: &ModelState, src: &Feature, own: u64, fr
     crate::mat_inverse(&motion)
 }
 
+/// Bodies the copies of untargeted source `g` inside `copier` act on when `scope` names no
+/// explicit participants (#39643): `g`'s own modified bodies that `copier` also modified (so a
+/// sibling source's body does not leak into `g`'s carry), falling back to `copier`'s modified
+/// bodies in `scope`'s default scope (as when `copier` mirrors a cut onto another body), or `g`'s
+/// own modified bodies when `copier` modified none.
+fn copier_cut_scope(st: &ModelState, copier: &Feature, g: &Feature, scope: &Feature) -> Vec<String> {
+    let explicit = effective_participants(st, scope).into_owned();
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    let copier_cuts: Vec<String> = st
+        .feature_body_names(copier.id)
+        .into_iter()
+        .filter(|name| st.body(name).is_some_and(|b| b.feature != copier.id && b.in_default_scope(scope)))
+        .map(str::to_string)
+        .collect();
+    let src_cuts: Vec<String> =
+        st.feature_body_names(g.id).into_iter().filter(|name| st.body(name).is_some_and(|b| b.in_default_scope(scope))).map(str::to_string).collect();
+    let shared: Vec<String> = src_cuts.iter().filter(|n| copier_cuts.contains(n)).cloned().collect();
+    if !shared.is_empty() {
+        shared
+    } else if !copier_cuts.is_empty() {
+        copier_cuts
+    } else {
+        src_cuts
+    }
+}
+
 /// The bodies a Mirror or Pattern of features changes when it is replayed: each source's own, as
 /// [`copy_targets`] takes them (a source's targets before the copier's participants), and a
 /// nested copier's in turn. Empty for any other feature, and below eight levels of nesting.
@@ -32420,8 +32457,8 @@ fn copied_scope(doc: &Document, st: &ModelState, src: &Feature, depth: usize) ->
                 continue;
             }
             if targets.is_empty() {
-                // the copier's participants, as replay takes them; none is every body ("*")
-                let all = effective_participants(st, &scope).into_owned();
+                // the copier's participants, else the bodies this source modified, else every body ("*")
+                let all = copier_cut_scope(st, src, g, &scope);
                 if all.is_empty() { vec!["*".to_string()] } else { all }
             } else {
                 targets
@@ -32440,8 +32477,8 @@ fn copied_scope(doc: &Document, st: &ModelState, src: &Feature, depth: usize) ->
 
 /// The bodies the copies of `g`, one source of copier `copier`, act on, as [`copied_scope`]
 /// takes them for the whole copier: a nested copier's own, a new body's the bodies `copier`
-/// made, else `g`'s targets as replay copies them, or the copier's participants (`"*"`: every
-/// body). Its copies follow the Moves of these alone (#32379 review).
+/// made, else `g`'s targets as replay copies them, or the copier's participants / modified bodies
+/// (`"*"`: every body). Its copies follow the Moves of these alone (#32379 review, #39643).
 fn copy_part_scope(doc: &Document, st: &ModelState, copier: &Feature, g: &Feature) -> Vec<String> {
     let inner = copied_scope(doc, st, g, 1);
     if !inner.is_empty() {
@@ -32454,7 +32491,7 @@ fn copy_part_scope(doc: &Document, st: &ModelState, copier: &Feature, g: &Featur
     if !targets.is_empty() {
         return targets;
     }
-    let all = effective_participants(st, &scope).into_owned();
+    let all = copier_cut_scope(st, copier, g, &scope);
     if all.is_empty() { vec!["*".to_string()] } else { all }
 }
 
@@ -32515,7 +32552,10 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
     } else if !targets.is_empty() {
         targets
     } else {
-        effective_participants(st, src).into_owned()
+        // An untargeted cut, hole, join or blend acts only on the bodies it actually changed,
+        // not every body in its scope (#39643).
+        let touched: Vec<String> = st.feature_body_names(src.id).into_iter().map(str::to_string).collect();
+        if !touched.is_empty() { touched } else { effective_participants(st, src).into_owned() }
     };
     motion_of(doc, st, src, own, from, within, &scope)
 }
