@@ -6,6 +6,7 @@
 
 pub mod assert_tests;
 pub mod curve_on;
+pub(crate) mod kept_loops;
 pub mod p1;
 pub mod p2;
 pub mod p3;

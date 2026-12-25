@@ -145,11 +145,37 @@ impl<T: Clone> core::ops::DerefMut for Shared<T> {
 /// be removed (upstream's `delete` of a topology object, unit `topology.brep_p4`),
 /// which empties its slot for good: ids are never reused, so the ids of the other
 /// items do not change, and iteration skips the empty slots.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// The arena also numbers its writes and keeps, for every slot, the number of the last one
+/// that reached it ([`Arena::unwritten_since`]). Every mutable access goes through
+/// [`Arena::insert`], [`Arena::remove`] or [`Arena::get_mut`], so none is missed. The
+/// numbers are no part of the arena's value: `PartialEq` and `Debug` leave them out.
+#[derive(Clone)]
 pub struct Arena<I, T> {
     items: Vec<Option<T>>,
     live: usize,
+    /// How many writes the arena has had.
+    writes: u64,
+    /// The number of the last write to each slot, slot by slot as `items`.
+    written: Vec<u64>,
     _id: PhantomData<fn() -> I>,
+}
+
+impl<I, T: PartialEq> PartialEq for Arena<I, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items && self.live == other.live
+    }
+}
+
+#[allow(clippy::missing_fields_in_debug)] // the write numbers are not the value
+impl<I, T: core::fmt::Debug> core::fmt::Debug for Arena<I, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Arena")
+            .field("items", &self.items)
+            .field("live", &self.live)
+            .field("_id", &self._id)
+            .finish()
+    }
 }
 
 impl<I, T> Default for Arena<I, T> {
@@ -157,6 +183,8 @@ impl<I, T> Default for Arena<I, T> {
         Self {
             items: Vec::new(),
             live: 0,
+            writes: 0,
+            written: Vec::new(),
             _id: PhantomData,
         }
     }
@@ -174,11 +202,14 @@ impl<I: ArenaId, T> Arena<I, T> {
         })?;
         self.items
             .try_reserve(1)
+            .and_then(|()| self.written.try_reserve(1))
             .map_err(|_| SolidError::InvalidInput {
                 operation: "topology::Arena::insert",
                 reason: "arena cannot grow",
             })?;
         self.items.push(Some(item));
+        self.writes = self.writes.wrapping_add(1);
+        self.written.push(self.writes);
         self.live = self.live.saturating_add(1);
         Ok(I::from_index(index))
     }
@@ -186,6 +217,7 @@ impl<I: ArenaId, T> Arena<I, T> {
     /// Removes the item with id `id` (upstream `delete`) and returns it; `None` if the
     /// id is out of range or already removed. The slot stays empty.
     pub fn remove(&mut self, id: I) -> Option<T> {
+        self.note_write(id);
         let item = self.items.get_mut(id.index() as usize)?.take()?;
         self.live = self.live.saturating_sub(1);
         Some(item)
@@ -200,7 +232,32 @@ impl<I: ArenaId, T> Arena<I, T> {
     /// Mutable access to the item with id `id`.
     #[must_use]
     pub fn get_mut(&mut self, id: I) -> Option<&mut T> {
+        self.note_write(id);
         self.items.get_mut(id.index() as usize)?.as_mut()
+    }
+
+    /// Numbers one write, to the slot of `id`.
+    fn note_write(&mut self, id: I) {
+        self.writes = self.writes.wrapping_add(1);
+        if let Some(last) = self.written.get_mut(id.index() as usize) {
+            *last = self.writes;
+        }
+    }
+
+    /// How many writes the arena has had: a mark for [`Arena::unwritten_since`].
+    #[must_use]
+    pub(crate) const fn write_count(&self) -> u64 {
+        self.writes
+    }
+
+    /// Whether the slot of `id` exists and no write has reached it since the arena had
+    /// `mark` writes ([`Arena::write_count`]). A mutable access that changes nothing counts
+    /// as a write.
+    #[must_use]
+    pub(crate) fn unwritten_since(&self, id: I, mark: u64) -> bool {
+        self.written
+            .get(id.index() as usize)
+            .is_some_and(|&last| last <= mark)
     }
 
     /// Number of items (removed ones not counted).
@@ -1110,6 +1167,11 @@ impl Brep {
     #[must_use]
     pub(crate) fn faces_write_stamp(&self) -> (&Origin, u64) {
         (self.faces.origin(), self.faces.writes())
+    }
+
+    /// (not upstream) The identity of this B-rep value ([`Origin`]): a copy is another.
+    pub(crate) fn origin(&self) -> &Origin {
+        self.faces.origin()
     }
 
     /// (not upstream) The stamps of every field (see [`stamped`]). Two readings are
