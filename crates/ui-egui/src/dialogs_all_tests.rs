@@ -6107,14 +6107,17 @@ fn fields_of_one_purpose_take_the_same_picks() {
     /// with its purpose's constructor (`SelInput::axis`, `SelInput::point`, `SelInput::frame`)
     /// instead of adding it here. Living Hinge's Anchor takes fewer kinds until its command keeps
     /// the point picked. Align's sides take no component for bodies, which follow a frame on their
-    /// own component only, and no sketch point for components.
-    const EXCEPTIONS: [&str; 6] = [
+    /// own component only, and no sketch point for components. Free Move's fields take more: a body,
+    /// which has a frame of its own there, and a point of a 3D sketch curve.
+    const EXCEPTIONS: [&str; 8] = [
         "construct.plane.axis_point: Axis",
         "occurrence.align, frames: From",
         "occurrence.align, frames: To",
         "solid.align, frames: From",
         "solid.align, frames: To",
         "solid.living_hinge: Anchor",
+        "solid.move, Coordinates: Pivot",
+        "solid.move, Coordinates: material.editor.reference",
     ];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
@@ -6163,11 +6166,21 @@ fn fields_of_one_purpose_take_the_same_picks() {
         crate::dialogs_align::frames::configure(&mut align, true);
         fields.extend(align.inputs.into_iter().map(|input| (format!("{command}, frames: {}", input.label), input)));
     }
+    for label in ["Pivot", "material.editor.reference"] {
+        fields.push((format!("solid.move, Coordinates: {label}"), crate::dialogs_move::coordinates::input(label)));
+    }
     let mut frames: Vec<&str> = fields.iter().filter(|(_, input)| input.is_frame()).map(|(field, _)| field.as_str()).collect();
     frames.sort_unstable();
     assert_eq!(
         frames,
-        ["occurrence.align, frames: From", "occurrence.align, frames: To", "solid.align, frames: From", "solid.align, frames: To"],
+        [
+            "occurrence.align, frames: From",
+            "occurrence.align, frames: To",
+            "solid.align, frames: From",
+            "solid.align, frames: To",
+            "solid.move, Coordinates: Pivot",
+            "solid.move, Coordinates: material.editor.reference",
+        ],
         "the fields for a position and a direction"
     );
 

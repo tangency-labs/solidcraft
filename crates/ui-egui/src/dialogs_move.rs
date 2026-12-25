@@ -37,7 +37,8 @@ pub const ROTATE: usize = 2;
 pub const POINT_TO_POINT: usize = 3;
 pub const POINT_TO_POSITION: usize = 4;
 const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNAP_POINTS;
-/// The From, To and Point inputs also take sketch points (2D and 3D) and construction points (#14473).
+/// The Pivot, From, To and Point inputs also take sketch points (2D and 3D) and construction points
+/// (#14473, #39319).
 pub(crate) const PLACEMENT_POINTS: crate::selection::Accept = POINTS | crate::selection::POINTS | EXTERNAL_POINTS | CONSTRUCTION_POINTS;
 
 /// What Move/Copy moves, one kind at a time (the Object row). More kinds can follow these.
@@ -56,7 +57,7 @@ pub fn kind(mode: usize, doc: &solidcraft_engine::doc::Document) -> Kind {
 pub fn inputs(mode: usize) -> Vec<SelInput> {
     let mut v = vec![SelInput::new("Selection", crate::selection::BODY_OR_FEATURE, true)];
     match mode {
-        FREE => v.push(SelInput::new("Pivot", POINTS, false)),
+        FREE => v.push(SelInput::new("Pivot", PLACEMENT_POINTS, false)),
         ROTATE => {
             v.push(SelInput::axis("Axis"));
             // Optional: the axis then runs through this point, as the axis of a circle runs
