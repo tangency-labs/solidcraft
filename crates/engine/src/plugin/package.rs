@@ -107,11 +107,21 @@ pub(super) fn check_remove_tree(root: &Path) -> Result<()> {
 
 pub fn remove(s: &mut Session, id: &str, remove_user_data: bool) -> Result<RemoveResult> {
     if !valid_id(id) {
-        return Err(invalid("invalid plugin id"));
+        // (a plugin id is short, so a long text is cut: it is not one, and need not be echoed whole)
+        let shown: String = id.chars().take(64).collect();
+        let more = if shown.len() < id.len() { "..." } else { "" };
+        return Err(HostError::InvalidInput {
+            field: "id".into(),
+            reason: format!("`{shown}{more}` is not a plugin id: 1 to 64 lowercase letters, digits and dashes, not starting or ending with a dash"),
+        }
+        .into());
     }
     let path = root(s)?.join(id);
     check(&path)?;
-    let meta = std::fs::symlink_metadata(&path).map_err(io)?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => HostError::InvalidInput { field: "id".into(), reason: format!("no plugin `{id}` is installed") }.into(),
+        _ => io(e),
+    })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(invalid("installed package must be a directory, not a symlink"));
     }

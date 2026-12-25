@@ -121,7 +121,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
-            let tools = rib_tools(vals, &shown, f, None)?;
+            let tools = rib_tools(vals, &shown, f)?;
             apply_traced(doc, st, f, tools, feature_op(f).0, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
@@ -377,14 +377,12 @@ pub(super) fn rib_source_tools(vals: &BTreeMap<String, Value>, st: &ModelState, 
     if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
         shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }
-    rib_tools(vals, &shown, src, None)
+    rib_tools(vals, &shown, src)
 }
 
-/// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
-/// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
-/// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
-pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    Ok(rib_walls(vals, st, f, at, &[])?.into_iter().map(|(wall, _)| wall).collect())
+/// The walls of rib `f` where it is drawn ([`rib_walls`]).
+pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
+    rib_walls(vals, st, f, None, &[])?
 }
 
 /// What a copy keeps of one wall of a rib, whichever way the bodies lie at the copy.
@@ -416,23 +414,49 @@ pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
     )
 }
 
-/// [`rib_tools`], each wall with what a copy of it keeps. `own` is that of the rib's own walls,
-/// for a copy. A separate rib or web is one fitted tool, with no side of its own
-/// ([`rib_sides`] reads its walls').
+/// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
+/// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
+/// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
+/// `own` is what a copy keeps of the rib's own walls ([`rib_sides`]). A separate rib or web is one
+/// fitted tool, with no side of its own.
+///
+/// A separate rib or web whose every wall lies entirely inside the part has nothing to make:
+/// `Ok(Err(why))`, so that a copy of it can be left out. A web with only some of its walls
+/// buried is an error, wherever it is.
 pub(super) fn rib_walls(
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
-) -> Result<Vec<(Traced, Option<WallSide>)>> {
+) -> Result<std::result::Result<Vec<Traced>, DocError>> {
     let walls = walls_before_fitting(vals, st, f, at, own)?;
-    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(walls) };
+    let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
-    let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
+    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(Ok(walls)) };
     check_tool_budget(&walls)?;
-    Ok(vec![(fitted_rib_tool(st, walls, curves)?, None)])
+    match fitted_rib_tool(st, walls.clone(), curves) {
+        Ok(tool) => Ok(Ok(vec![tool])),
+        Err(why) => {
+            for wall in &walls {
+                if !wall_consumed(st, wall)? {
+                    return Err(why);
+                }
+            }
+            Ok(Err(why))
+        }
+    }
+}
+
+/// Whether the solids `wall` ends on cut all of it away, as [`fitted_rib_tool`] cuts it.
+fn wall_consumed(st: &ModelState, wall: &Traced) -> Result<bool> {
+    let mut rest = wall.body.clone();
+    for mb in st.bodies.iter().filter(|b| !b.body.is_mesh() && !b.body.is_surface()) {
+        let Some(next) = kernel::boolean(&rest, &mb.body, BoolOp::Cut)? else { return Ok(true) };
+        rest = next;
+    }
+    Ok(false)
 }
 
 /// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
@@ -1569,7 +1593,16 @@ fn convert_to_sheet(
     let to_world = doc.model_body_offset(&mb).map(|offset| crate::mat_mul(&placement, offset)).unwrap_or(placement);
     let plain = crate::sheet_plain_threads::plain_threads(&mb);
     let source = plain.as_ref().map_or(&mb, |(p, _)| p);
-    let conversion = crate::convert_surfaces(source, &values, &picks, faces, engrave, direction == "outside", &to_world)?;
+    let conversion = crate::sheet_surface_convert::convert_surfaces_checked(
+        source,
+        &values,
+        &picks,
+        faces,
+        engrave,
+        direction == "outside",
+        &to_world,
+        f.require_sheet_faces,
+    )?;
     for note in &conversion.notes {
         append_warning(warning, note.clone());
     }
@@ -4762,6 +4795,50 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
         sk.recipes.retain(|(k, _)| *k != key);
         sk.recipes.push((key, recipe));
     }
+}
+
+/// Why an Emboss is refused whose raised material stands apart from the bodies it joins
+/// (#34357): a plate raised from a sketch plane clear of the body, or over a body other than its
+/// targets. `name` is the body it would leave in `n` pieces; `None` for a raised piece that would
+/// be a body of its own. Unlike an Extrude Join, an Emboss has no New Body for a separate piece, so
+/// it is never what was meant.
+fn apart_message(name: Option<&str>, n: usize) -> String {
+    let what = match name {
+        Some(name) => format!("doesn't touch `{name}` and would leave it in {n} separate pieces"),
+        None => "doesn't touch any body and would be a body of its own".to_owned(),
+    };
+    format!("emboss: the raised profile {what}; draw the profile over the body, or pick a Target Face to raise it onto")
+}
+
+/// How many pieces `made` has, when one of them holds none of the material of `olds`, the bodies
+/// an Emboss joined into it: a piece raised clear of them. `None` when every piece holds some.
+/// Asked of each piece, not of the count of pieces before and after: a join that merges two bodies
+/// has one piece fewer, which would hide a piece apart. A piece the kernel cannot intersect counts
+/// as holding some, so the check never refuses an Emboss it cannot decide.
+fn pieces_apart(olds: &[&Body], made: &Body) -> Option<usize> {
+    let pieces = made.lumps().ok()?;
+    if pieces.len() < 2 && !olds.is_empty() {
+        // One piece joined onto the bodies holds them: a Join removes nothing.
+        return None;
+    }
+    let holds = |piece: &Body| olds.iter().any(|old| kernel::boolean(piece, old, BoolOp::Intersect).map_or(true, |hit| hit.is_some()));
+    (!pieces.iter().all(holds)).then_some(pieces.len())
+}
+
+/// Why an Emboss that took the bodies from `before` to `after` would be refused if it were made now
+/// (#34357): its raised profile leaves a piece clear of every body it changed or merged, or makes a
+/// body of its own. `None` when every piece holds material the bodies had. Asked by the commands that
+/// make or edit an Emboss, never by a rebuild: a saved design keeps such a piece, with a warning.
+pub fn emboss_apart(before: &ModelState, after: &ModelState) -> Option<String> {
+    let kept = |b: &ModelBody| after.body(&b.name).is_some_and(|now| now.body.same_shape(&b.body));
+    let olds: Vec<&Body> = before.bodies.iter().filter(|b| !kept(b)).map(|b| &b.body).collect();
+    after.bodies.iter().find_map(|now| {
+        let was = before.body(&now.name);
+        if was.is_some_and(|b| b.body.same_shape(&now.body)) {
+            return None;
+        }
+        pieces_apart(&olds, &now.body).map(|n| apart_message(was.map(|_| now.name.as_str()), n))
+    })
 }
 
 /// Join (`depth > 0`) or cut projected emboss pieces onto `body`, keeping kernel lineage across

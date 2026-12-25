@@ -45,6 +45,24 @@ impl SurfaceDirection {
     }
 }
 
+/// The side of its source curve a [`LinkSource::FaceOffset`] goes to, seen along the curve's
+/// direction with the normal of the face's surface pointing up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceOffsetSide {
+    Left,
+    Right,
+}
+
+/// The side a [`LinkSource::FaceOffset`] keeps, with the face point it was picked by. An older
+/// version that picks another point leaves this as it was, so it counts only while the link still
+/// has that point.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PickedSide {
+    pub side: FaceOffsetSide,
+    pub at: Vec3,
+}
+
 /// What a [`LinkSource::Helix`] is given besides where it starts and ends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,9 +182,11 @@ pub enum LinkSource {
     ConstructionPlane { feature: u64 },
     /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
-    /// own sketch (`direction`, #6994). `whole`: a curve that runs on round the face is kept or
-    /// left out whole, not cut to the side the projection meets first (a design saved by 0.69.0
-    /// or before, whose line across a whole cylinder is a closed ring and stays one).
+    /// own sketch (`direction`, #6994). With `past_edge`, a curve that runs past the face's edge
+    /// goes on along the face's surface continued until the curve ends (#34823); without, it
+    /// stops at the edge. `whole`: a curve that runs on round the face is kept or left out whole,
+    /// not cut to the side the projection meets first (a design saved by 0.69.0 or before, whose
+    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it.
     OnSurface {
         sketch: u64,
         curve: String,
@@ -174,6 +194,8 @@ pub enum LinkSource {
         at: Vec3,
         #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
         direction: SurfaceDirection,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        past_edge: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole: bool,
     },
@@ -190,6 +212,9 @@ pub enum LinkSource {
     /// lying on it. Fitted within `tolerance` mm (none: [`FACE_OFFSET_TOLERANCE`]). 3D curves.
     /// `flip`: from a `SketchCurve`, to the other side of it than `at` (an edge's offset always
     /// goes into the face).
+    /// `side`: from a `SketchCurve`, the side of it that `at` was on when it was picked. The
+    /// offset stays on that side when the curve moves past `at` (#37146). None, or kept for
+    /// another point than `at`: the side `at` is on now, as in a design saved before `side` was.
     FaceOffset {
         body: String,
         at: Vec3,
@@ -199,6 +224,8 @@ pub enum LinkSource {
         tolerance: Option<f64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<PickedSide>,
     },
     /// The outline of a body spun about an axis (world line), laid into the sketch plane.
     Spun { body: String, origin: Vec3, dir: Vec3 },
