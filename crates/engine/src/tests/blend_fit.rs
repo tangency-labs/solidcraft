@@ -25,12 +25,15 @@ fn check_smooth_chain(s: &mut Session, expected: f64) {
 
 #[test]
 fn smooth_variable_radius_keeps_both_legs_of_the_chain() {
-    // Measured with the 0.69.0 release CLI, before the fit split at stations.
+    // The first three: measured with the 0.69.0 release CLI, before the fit split at stations.
     for (r, end, at, mid, expected) in [
         (3.18, 3.38, 0.615, 0.8, 29661.677502),
         (3.2, 3.4, 0.653, 0.8, 29661.353371),
         (3.2, 3.4, 0.703, 0.8, 29661.771484),
-        (2.5, 2.5, 0.703, 1.0, 29678.735995),
+        // Derived without the kernel: the envelope of the balls, integrated along line 42, arc R8
+        // and line 22. The law gives them shares of 42 : 8 sqrt(2) : 22, the arc's by its curve's
+        // speed at the joins; round the arc the ball's centre runs on radius 8 - r.
+        (2.5, 2.5, 0.703, 1.0, 29678.733921),
     ] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length":50, "width":30, "height":20, "operation":"new", "body_name":"P"}));
