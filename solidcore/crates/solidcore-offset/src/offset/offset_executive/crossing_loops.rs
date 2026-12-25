@@ -456,7 +456,7 @@ struct SharedRuns<'a> {
     b: &'a Brep,
     inp: &'a CrossingInputs<'a>,
     cuts: LoopCuts,
-    /// Each node's point, the loops that share a stretch ending there, and whether every such
+    /// Each node's point, the loops that share a stretch ending there, and whether one such
     /// stretch cancels.
     ends: Vec<(Point3, Vec<usize>, bool)>,
 }
@@ -474,7 +474,7 @@ impl SharedRuns<'_> {
     /// run along the same way, and
     /// for one that ends at no vertex of either loop (two curves that part inside both edges);
     /// [`LoopCrossing::ThreeAtOnePoint`] where two stretches of different loops end at one point
-    /// and one of them stays.
+    /// and both stay.
     fn join(
         &mut self,
         kernel: &Kernel,
@@ -563,26 +563,23 @@ impl SharedRuns<'_> {
         Ok(None)
     }
 
-    /// The node of `loops` at `p`, a new one where none is there yet. Stretches that go
-    /// (`cancels`) may end there of any number of loops (two slots two walls apart, both two walls
-    /// from the side of the block, solidcraft#37404): each loop comes to `p` once and leaves it
-    /// once, and what is left of them is joined there as at any end.
+    /// The node of `loops` at `p`, a new one where none is there yet. Where one of the stretches
+    /// that end there goes (`cancels`), any number of loops may meet (two slots two walls apart,
+    /// both two walls from the side of the block, or two that overlap there, solidcraft#37404):
+    /// each loop comes to `p` once and leaves it once, and what is left of them is joined there
+    /// as at any end, or refused where it goes on more than one way.
     fn end_at(&mut self, p: Point3, loops: [usize; 2], cancels: bool) -> Result<i64> {
-        for (i, (q, joined, all_cancel)) in self.ends.iter_mut().enumerate() {
+        for (i, (q, joined, goes)) in self.ends.iter_mut().enumerate() {
             if p.distance(*q) <= self.inp.tol_3d {
-                if loops.iter().any(|l| !joined.contains(l)) {
-                    if !(cancels && *all_cancel) {
-                        return Err(unresolved(LoopCrossing::ThreeAtOnePoint));
+                *goes |= cancels;
+                for l in loops {
+                    if !joined.contains(&l) {
+                        if !*goes {
+                            return Err(unresolved(LoopCrossing::ThreeAtOnePoint));
+                        }
+                        joined.push(l);
                     }
-                    joined.extend(
-                        loops
-                            .iter()
-                            .filter(|l| !joined.contains(l))
-                            .copied()
-                            .collect::<Vec<_>>(),
-                    );
                 }
-                *all_cancel &= cancels;
                 return index_i64(i);
             }
         }
