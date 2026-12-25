@@ -903,7 +903,7 @@ impl SolveApp {
     pub fn file_load_holds(&self) -> bool {
         self.insert_design_options.is_some()
             || (self.preferences.file_operations_wait && self.file_load.busy())
-            || (self.quit_requested && self.file_load.exporting(self.docs.current_tab()))
+            || self.quit_waits_for_export()
     }
 }
 
