@@ -393,10 +393,9 @@ impl<T> Sought<T> {
         Self { want, best: None }
     }
 
-    /// The place `place`, `along` the section and `gap` from the point. A gap counts for more than
-    /// the same distance along, so a place beside the point is never taken for the point itself.
-    fn offer(&mut self, place: T, along: f64, gap: f64) {
-        let off = (along - self.want).abs() + 4.0 * gap;
+    /// The place `place`, `along` the section.
+    fn offer(&mut self, place: T, along: f64) {
+        let off = (along - self.want).abs();
         let same = 1e-9 * self.want.abs().max(1.0);
         if self.best.as_ref().is_none_or(|b| off < b.1 - same) {
             self.best = Some((place, off));
@@ -490,7 +489,7 @@ pub fn space_paired_points(
         if pieces_of(section, run).contains(&point.piece) {
             for (t, gap) in run_passes(&c, at, within) {
                 if gap <= within {
-                    place.offer((r, t), before + measured.to(t), gap);
+                    place.offer((r, t), before + measured.to(t));
                 }
             }
         }
@@ -517,20 +516,27 @@ pub fn space_paired_points(
             for earlier in column.iter().take(r) {
                 want += runs::Measured::new(&earlier.curve)?.total();
             }
-            let mut place: Sought<SectionPoint> = Sought::new(want);
+            let mut places: Vec<(SectionPoint, f64)> = Vec::new();
             for piece in pieces_of(k, run) {
                 let span = sec.spans.get(piece)?;
                 let found = span.nearest(q);
-                let places = if matches!(span, PathSpan::Line { .. }) {
+                let on_piece = if matches!(span, PathSpan::Line { .. }) {
                     vec![found]
                 } else {
                     let on = |t: f64| Some(v3(span.point_at(t)));
                     passes(found, (0.0, 1.0), 2, there, within, on)
                 };
-                for (fraction, gap) in places {
-                    let at = SectionPoint { piece, fraction };
-                    place.offer(at, along_section(k, at)?, gap);
-                }
+                places.extend(
+                    on_piece
+                        .into_iter()
+                        .map(|(fraction, gap)| (SectionPoint { piece, fraction }, gap)),
+                );
+            }
+            // Only where the section is at the point: a place beside it is not the point.
+            let nearest = places.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let mut place: Sought<SectionPoint> = Sought::new(want);
+            for (at, _) in places.iter().filter(|p| p.1 <= nearest.max(within)) {
+                place.offer(*at, along_section(k, *at)?);
             }
             place.best.map(|(at, _)| at)
         })
