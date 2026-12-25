@@ -7376,6 +7376,14 @@ fn path_edges_sent_again_keep_the_edges_they_were_on() {
             assert_eq!(shape(&mut s), before, "{cmd} {width} x {depth} rolled back");
         }
     }
+    // Rolled back, one point of two changed: the other keeps its edge's name.
+    let (mut s, id) = base("solid.pipe");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[70, 60, 20], [100, 30, 20]]}}));
+    let was = names(&s, id);
+    assert_eq!(was.len(), 2);
+    run(&mut s, "timeline.rollback", json!({"position": 0}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[70, 60, 20], [100, 20, 20]]}}));
+    assert_eq!(names(&s, id), [was[0].clone(), String::new()]);
     // A point the edit moved is its own pick: the right edge.
     let (mut s, id) = base("solid.pipe");
     let was = names(&s, id);
