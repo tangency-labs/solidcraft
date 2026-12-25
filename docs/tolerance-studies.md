@@ -44,6 +44,9 @@ without a unit is in mm, whatever unit the design is in.
 - `{"sizes": {"lower": "9.9 mm", "upper": "10.2 mm"}}`: the smallest and the largest size.
 - `"exact"`: the size does not vary.
 
+Sizes are turned into deviations. They are refused if the nominal size is so far from them that the
+difference cannot be worked out to 1e-9 mm.
+
 A coating is a variable of its own. Two coated faces give it a factor of -2.
 
 ## Measures
@@ -96,7 +99,8 @@ keep to it, so a row can be renamed or moved.
 ```
 
 The other changes are `rename`, `move_variable`, `remove_variable`, `add_measure`, `edit_measure`,
-`move_measure` and `remove_measure`.
+`move_measure` and `remove_measure`. The study has to be complete after the last change, not after each:
+a variable can be removed first and its equation replaced after that.
 
 The design saves where a size comes from, never what it came to, so a study cannot answer with an old
 value. `inspect` gives each row a state:
@@ -108,15 +112,16 @@ value. `inspect` gives each row a state:
 | `lost` | the parameter, the drawing dimension or the geometry it measured is gone |
 | `suppressed` | the feature it measures is suppressed |
 | `ambiguous`, `inexact` | the dimension's reference fits several places, or none exactly |
-| `other_state` | the dimension's view is fixed to another configuration, position or exploded view |
+| `other_state` | the dimension's view keeps a configuration, position or exploded view of its own |
 | `unreadable` | the source gives no length, such as a parameter with an error |
 
 Only `fixed` and `linked` rows can be evaluated. Otherwise the refusal names the study, the row and what
 to do. The study can still be edited, and choosing another source repairs the row. An edit is refused only
 for what it makes wrong itself.
 
-All rows are read in one state of the design. A view fixed to another state would mix two assemblies in
-one sum, so its dimensions are refused.
+All rows are read in one state of the design. A view that keeps a configuration, position or exploded
+view of its own could mix two assemblies in one sum, so its dimensions are refused, also while its
+position is the design's. Only a view fixed to the configuration that the design is in is read.
 
 Renaming a parameter renames it in the studies that read it. A parameter a study reads is not deleted:
 the refusal names the study and the row. When a feature is deleted, its own parameters (`d5`) go with it

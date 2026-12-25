@@ -121,6 +121,22 @@ fn a_distance_past_the_largest_double_is_refused() {
     assert_eq!(said(wide, below), "row 1 `Wide`: the sizes at the limits overflowed finite double precision");
 }
 
+/// 9.9 to 10.2 around 10 is -0.1/+0.2. Beside 1e8 doubles are 2^-26 (1.5e-8) apart and 0.1 falls 0.4 of
+/// that from one, 6e-9: too far. Beside 1e7 they are 2^-29 apart and 0.1 falls 0.2 of that from one,
+/// 4e-10. Whole numbers are exact beside both, and none is beside 1e20.
+#[test]
+fn sizes_give_deviations_that_give_them_back() {
+    let r = Limits::between(10.0, 9.9, 10.2).unwrap();
+    assert!((r.lower + 0.1).abs() < 1e-12 && (r.upper - 0.2).abs() < 1e-12, "{r:?}");
+    assert_eq!(Limits::between(1e8, 1.0, 2.0), Ok(Limits { lower: -99_999_999.0, upper: -99_999_998.0 }));
+    let r = Limits::between(1e7, 0.1, 1e7).unwrap();
+    assert!((1e7 + r.lower - 0.1).abs() < 1e-9 && r.upper == 0.0, "{r:?}");
+    assert_eq!(Limits::between(1e8, 0.1, 1e8), Err(VariableRefusal::SizeLost { nominal: 1e8, size: 0.1 }));
+    assert_eq!(Limits::between(1e20, 1e20, 2.0), Err(VariableRefusal::SizeLost { nominal: 1e20, size: 2.0 }));
+    let past = Limits::between(1.5e308, -1.5e308, 0.0).unwrap_err().to_string();
+    assert_eq!(past, "the nominal size (1.5e308) is too far from the size -1.5e308 to work out their difference to 1e-9 mm");
+}
+
 /// Margins of the tracker's example against 0 to 1: -0.3 and -0.1. A limit reached has none left,
 /// a limit left open is not checked.
 #[test]

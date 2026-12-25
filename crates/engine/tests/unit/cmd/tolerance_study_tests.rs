@@ -181,6 +181,23 @@ fn a_distance_past_the_largest_number_is_refused() {
     }
 }
 
+/// Doubles near 1e20 are 16384 apart, so 1 - 1e20 is -1e20 and the size of 1 mm would be read as 0.
+/// Below 1048576 they are at most 2^-33 (1.2e-10) apart: a size beside 1 km is kept.
+#[test]
+fn a_size_lost_beside_its_nominal_size_is_refused() {
+    let sizes = |nominal: &str, lower: &str, upper: &str| {
+        study(json!([size("far", nominal, json!({"sizes": {"lower": lower, "upper": upper}}))]), &[("far", 1.0)], json!(null))
+    };
+    let why = |size: &str| format!("row 1 `far`: the nominal size (1e20) is too far from the size {size} to work out their difference to 1e-9 mm");
+    assert_eq!(refusal(&sizes("1e20 mm", "1 mm", "2 mm")), why("1.0"));
+    assert_eq!(refusal(&sizes("1e20 mm", "2 mm", "1e20 mm")), why("2.0"));
+    let r = run(&sizes("1 km", "0.1 mm", "0.2 mm"));
+    let ends = &r["measures"][0]["worst_case"];
+    for (end, want) in [("lower", 0.1), ("upper", 0.2)] {
+        assert!((ends[end].as_f64().unwrap() - want).abs() < 1.2e-10, "{ends}");
+    }
+}
+
 #[test]
 fn a_refused_study_names_the_row_or_the_measure() {
     let base = gap("0.3 mm", "0.4 mm", json!({"lower": "0 mm"}));

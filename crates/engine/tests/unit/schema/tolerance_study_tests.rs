@@ -57,6 +57,18 @@ fn an_unknown_field_is_refused_in_every_mode() {
     }
 }
 
+/// A field that is missing is named with its place in every mode: with the check off, only the command
+/// itself can say it.
+#[test]
+fn a_missing_field_is_named_with_its_place_in_every_mode() {
+    let mut p = request(&json!("exact"), &json!({"lower": "0 mm"}));
+    p["definition"]["variables"][1].as_object_mut().unwrap().remove("limits");
+    for level in ParamCheck::ALL {
+        let e = session_at(level).execute("tolerance.study.evaluate", &p).unwrap_err().to_string();
+        assert_eq!(e, "invalid parameters for `tolerance.study.evaluate`: `definition.variables[1].limits` is required", "{level:?}");
+    }
+}
+
 /// Each saved-study command's reply matches its schema, and what `inspect` shows can be saved again.
 #[test]
 fn the_saved_study_commands_reply_with_their_schemas() {
@@ -86,4 +98,33 @@ fn the_saved_study_commands_reply_with_their_schemas() {
         run("tolerance.study.inspect", json!({"study": "Fit"}), output_schema_for::<saved::ToleranceStudyInspected>())["definition"],
         definition
     );
+}
+
+/// An id is written as a number while it is numbered, as the studies of today's designs are, and as text
+/// otherwise. Every reply that names a study takes both.
+#[test]
+fn a_study_id_that_is_text_matches_the_reply_schemas() {
+    use crate::schema::parameters::ParamUsersResult;
+    use crate::schema::tolerance_study_saved as saved;
+    let mut s = session_at(ParamCheck::Strict);
+    s.execute("parameters.add", &json!({"name": "bore", "expression": "10 mm"})).unwrap();
+    let mut study = request(&json!("exact"), &json!({"lower": "0 mm"}));
+    study["definition"]["variables"][0]["nominal"] = json!({"expression": "bore"});
+    assert!(s.execute("tolerance.study.create", &study).unwrap()["study"].is_u64());
+    let id = solidcraft_doc::ids::ObjectId::from_random_bits(7);
+    std::sync::Arc::make_mut(&mut s.doc).tolerance_studies[0].id = id;
+    let text = json!(id.encode());
+    let changes = json!([{"op": "rename", "name": "Fit"}]);
+    for (command, p, at, schema) in [
+        ("tolerance.study.list", json!({}), "/studies/0/study", output_schema_for::<saved::ToleranceStudyListed>()),
+        ("tolerance.study.inspect", json!({"study": text}), "/study", output_schema_for::<saved::ToleranceStudyInspected>()),
+        ("tolerance.study.evaluate", json!({"study": text}), "/study", output_schema_for::<ToleranceStudyReply>()),
+        ("tolerance.study.edit", json!({"study": text, "changes": changes}), "/study", output_schema_for::<saved::ToleranceStudyEdited>()),
+        ("parameters.users", json!({"name": "bore"}), "/users/0/study", output_schema_for::<ParamUsersResult>()),
+        ("tolerance.study.remove", json!({"study": text}), "/study", output_schema_for::<saved::ToleranceStudyNamed>()),
+    ] {
+        let r = s.execute(command, &p).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_eq!(r.pointer(at), Some(&text), "{command}: {r}");
+        assert!(conforms(schema.as_value(), schema.as_value(), &r), "{command}: {r}");
+    }
 }

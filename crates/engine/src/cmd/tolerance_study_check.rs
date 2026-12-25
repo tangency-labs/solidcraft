@@ -4,6 +4,7 @@
 
 use solidcraft_doc::drawing_view::Pose;
 use solidcraft_doc::tolerance_study::{LengthPair, NominalSource, StudyLimits, StudyMeasure, StudyRequirement, StudyVariable, ToleranceStudy};
+use solidcraft_feature_tolerance::study::Limits;
 
 use super::tolerance_source::Sources;
 use super::tolerance_study::evaluated;
@@ -50,11 +51,25 @@ fn crossed(lower: &str, upper: &str, sources: &Sources<'_>) -> bool {
     matches!((sources.read(lower), sources.read(upper)), (Ok(lower), Ok(upper)) if lower > upper)
 }
 
+/// Whether all can be read and the deviations from the nominal size cannot be worked out.
+fn sizes_lost(nominal: &NominalSource, sizes: &LengthPair, sources: &mut Sources<'_>) -> bool {
+    matches!(
+        (sources.nominal(nominal), sources.read(&sizes.lower), sources.read(&sizes.upper)),
+        (Ok(nominal), Ok(lower), Ok(upper)) if Limits::between(nominal, lower, upper).is_err()
+    )
+}
+
 fn variable(v: &mut StudyVariable, was: &StudyVariable, sources: &mut Sources<'_>) {
+    let same = v.limits == was.limits;
     if v.nominal == was.nominal && sources.nominal(&v.nominal).is_err() {
         v.nominal = NominalSource::Expression(NOTHING.into());
+    } else if v.nominal == was.nominal
+        && same
+        && let StudyLimits::Sizes(sizes) = &v.limits
+        && sizes_lost(&v.nominal, sizes, sources)
+    {
+        v.limits = StudyLimits::Exact;
     }
-    let same = v.limits == was.limits;
     let (StudyLimits::Deviations(pair) | StudyLimits::Sizes(pair)) = &mut v.limits else { return };
     let texts = was.limits.texts();
     let [lower, upper] = [&pair.lower, &pair.upper].map(|text| was_unreadable(text, &texts, sources));
@@ -74,15 +89,19 @@ fn measure(m: &mut StudyMeasure, was: &StudyMeasure, sources: &Sources<'_>) {
     if m.equation.constant.as_deref().is_some_and(|text| was_unreadable(text, &texts, sources)) {
         m.equation.constant = None;
     }
-    let same = m.requirement == was.requirement;
+    // The target is no part of it: a new one does not cross the limits.
+    let limits = |m: &StudyMeasure| m.requirement.as_ref().map(|r| (r.lower.clone(), r.upper.clone()));
+    let same = limits(m) == limits(was);
     let Some(r) = &mut m.requirement else { return };
     for side in [&mut r.lower, &mut r.upper, &mut r.target] {
         if side.as_deref().is_some_and(|text| was_unreadable(text, &texts, sources)) {
             *side = None;
         }
     }
-    let was_crossed = same && matches!((&r.lower, &r.upper), (Some(lower), Some(upper)) if crossed(lower, upper, sources));
-    if was_crossed || *r == StudyRequirement::default() {
+    if same && matches!((&r.lower, &r.upper), (Some(lower), Some(upper)) if crossed(lower, upper, sources)) {
+        (r.lower, r.upper) = (None, None);
+    }
+    if *r == StudyRequirement::default() {
         m.requirement = None;
     }
 }

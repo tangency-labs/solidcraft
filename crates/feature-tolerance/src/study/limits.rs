@@ -1,5 +1,10 @@
 //! Limits of a dimension and ranges between two values.
 
+use super::VariableRefusal;
+
+/// How closely nominal size plus deviation must give back a size it was worked out from, in mm.
+pub(super) const SIZE_ACCURACY: f64 = 1e-9;
+
 /// One of a dimension's two limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
@@ -30,6 +35,17 @@ impl Limits {
     #[must_use]
     pub fn symmetric(tolerance: f64) -> Self {
         Self { lower: 0.0 - tolerance, upper: tolerance }
+    }
+
+    /// The deviations from `nominal` of a dimension given by its smallest and largest size. Refused
+    /// where a double cannot hold them: 1 - 1e20 is -1e20, which would turn a size of 1 into 0.
+    pub fn between(nominal: f64, smallest: f64, largest: f64) -> Result<Self, VariableRefusal> {
+        let deviation = |size: f64| {
+            let deviation = size - nominal;
+            let kept = (nominal + deviation - size).abs() <= SIZE_ACCURACY;
+            if kept { Ok(deviation) } else { Err(VariableRefusal::SizeLost { nominal, size }) }
+        };
+        Ok(Self { lower: deviation(smallest)?, upper: deviation(largest)? })
     }
 
     #[must_use]

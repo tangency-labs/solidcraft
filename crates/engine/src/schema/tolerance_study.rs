@@ -151,7 +151,7 @@ pub struct ToleranceStudyParams {
     /// The study to evaluate. Nothing is saved.
     #[serde(default)]
     pub definition: Option<StudyDefinition>,
-    /// A saved study instead of a definition, by id (a number) or name.
+    /// A saved study instead of a definition, by id or name.
     #[serde(default)]
     #[schemars(schema_with = "optional_study_schema")]
     pub study: Option<Value>,
@@ -159,7 +159,13 @@ pub struct ToleranceStudyParams {
 
 /// A saved study as parameters name it.
 pub(super) fn study_schema(_: &mut SchemaGenerator) -> Schema {
-    schemars::json_schema!({"description": "A saved study, by id (a number) or name.", "type": ["number", "string"]})
+    schemars::json_schema!({"description": "A saved study, by id or name.", "type": ["number", "string"]})
+}
+
+/// A saved study's id in a reply. An [`ObjectId`] is written as a number while it is numbered, and as
+/// text otherwise.
+pub(super) fn study_id_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"type": ["integer", "string"], "minimum": 0})
 }
 
 /// The same where it may be left out or null.
@@ -341,7 +347,7 @@ pub enum StudyMethod {
 pub struct ToleranceStudyReply {
     /// The saved study's id. Absent when the request held the definition.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<u64>")]
+    #[schemars(schema_with = "study_id_schema")]
     pub study: Option<ObjectId>,
     /// The study's name. Absent when the definition has none.
     #[serde(skip_serializing_if = "Option::is_none")]
