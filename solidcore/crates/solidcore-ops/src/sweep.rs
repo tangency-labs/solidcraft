@@ -5466,6 +5466,54 @@ mod tests {
         }
     }
 
+    /// The block 40 by 20 with an upright groove 10 deep, as wide as `widths` say at the sections
+    /// at 0, 45 and 90 degrees round an axis 60 from its middle.
+    fn grooved_round_a_bend(widths: [f64; 3]) -> Vec<Vec<Curve>> {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        [[1.0, 0.0], [half, half], [0.0, 1.0]]
+            .into_iter()
+            .zip(widths)
+            .map(|([cos, sin], w)| {
+                let corners = [
+                    [40.0, 0.0],
+                    [80.0, 0.0],
+                    [80.0, 20.0],
+                    [60.0 + w / 2.0, 20.0],
+                    [60.0 + w / 2.0, 10.0],
+                    [60.0 - w / 2.0, 10.0],
+                    [60.0 - w / 2.0, 20.0],
+                    [40.0, 20.0],
+                ]
+                .map(|[out, up]| [out * cos, out * sin, up]);
+                let next = corners.into_iter().cycle().skip(1);
+                corners
+                    .into_iter()
+                    .zip(next)
+                    .map(|(start, end)| Curve::Line { start, end })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Round a bend the groove's sides cross at different places along the loft, so no station
+    /// shows it (tangency-labs/solidcraft#40787): with a groove 30, 1 and 1 wide each goes through
+    /// the other by up to 0.55 mm. With 30, 2 and 1 they stay apart, though in a straight line they
+    /// would not. The volumes of the open ones are those of the bodies between the curves through
+    /// the corners (each the quadratic through its three points), summed by hand: 67 711.4 and
+    /// 70 086.7 mm³ to within a hundred-thousandth.
+    #[test]
+    fn a_groove_whose_sides_cross_round_a_bend_is_refused_and_an_open_one_builds() {
+        let message = loft(&grooved_round_a_bend([30.0, 1.0, 1.0]), 2, true)
+            .expect_err("the groove's sides cross")
+            .to_string();
+        assert!(message.contains("walls cross"), "{message}");
+        for (widths, volume) in [([30.0, 2.0, 1.0], 67_711.4), ([10.0, 2.0, 8.0], 70_086.7)] {
+            let body = loft(&grooved_round_a_bend(widths), 2, true).expect("the sides stay apart");
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - volume).abs() < 1.0, "{widths:?}: {got} for {volume}");
+        }
+    }
+
     /// The plate 60 by 30 with a V-groove 15 deep and 30 wide at its mouth, its flat floor `floor`
     /// wide at each of the sections at z = 0, 30 and 60, turned by `degrees` in its sketches, every
     /// corner then rounded to `decimals` places, as a person types it.

@@ -306,6 +306,23 @@ fn a_loft_of_typed_corners_whose_flat_floor_turns_round_saved_by_0_71_0_says_so_
     assert!((volume - 101_624.22).abs() < 0.1, "the saved body is shown: {volume}");
 }
 
+/// `loft-groove-round-a-bend-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: a block 40
+/// by 20 with an upright groove 10 deep, lofted through three sections round a bend of 90 degrees,
+/// the groove 30, 1 and 1 wide. The groove's sides pass through each other by up to 0.55 mm (#40787).
+/// The saved volume is that between the curves through the corners, 68 277.5 summed by hand.
+#[test]
+fn a_loft_round_a_bend_whose_groove_crosses_itself_saved_by_0_72_0_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-groove-round-a-bend-0.72.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(opened.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross")));
+    let volume = run(&mut opened, "inspect.measure", json!({"bodies": ["Loft"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 68_277.5).abs() < 0.5, "the saved body is shown: {volume}");
+}
+
 /// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
 /// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
 /// z = 1016). 0.69.0 spaced its sections by homogeneous control points, so lying at z = 1000 shrank
