@@ -968,12 +968,14 @@ enum Cmd {
     SetInstructions(String),
 }
 
+type LeftBehind = Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>;
+
 pub struct ApiBackend {
     cmds: Option<Sender<Cmd>>,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
     calls: Arc<AtomicU64>,
-    left_behind: Arc<AtomicU64>,
+    left_behind: LeftBehind,
     live_note: Arc<std::sync::Mutex<Option<String>>>,
     mcp: Option<ProcessHandle>,
 }
@@ -996,7 +998,7 @@ impl ApiBackend {
         let handle = mcp.as_ref().map(AgentProcess::handle);
         let calls = Arc::new(AtomicU64::new(0));
         let worker_calls = calls.clone();
-        let left_behind = Arc::new(AtomicU64::new(0));
+        let left_behind = LeftBehind::default();
         let worker_left_behind = left_behind.clone();
         let (cmd_tx, cmd_rx) = channel::<Cmd>();
         let (ev_tx, events) = channel::<Event>();
@@ -1089,8 +1091,8 @@ impl ChatBackend for ApiBackend {
     fn tool_call(&self) -> Option<u64> {
         Some(self.calls.load(Ordering::SeqCst))
     }
-    fn call_left_behind(&self) -> Option<u64> {
-        Some(self.left_behind.load(Ordering::SeqCst)).filter(|call| *call > 0)
+    fn call_left_behind(&self, call: u64) -> bool {
+        self.left_behind.lock().unwrap_or_else(|e| e.into_inner()).contains(&call)
     }
     fn pid(&self) -> Option<u32> {
         self.mcp.as_ref().and_then(ProcessHandle::pid)
@@ -1140,8 +1142,8 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     /// The tool calls sent so far ([`ChatBackend::tool_call`]).
     calls: Arc<AtomicU64>,
-    /// The last call given up on ([`ChatBackend::call_left_behind`]); 0: none.
-    left_behind: Arc<AtomicU64>,
+    /// The calls given up on ([`ChatBackend::call_left_behind`]).
+    left_behind: LeftBehind,
     /// Set once the endpoint refused tools together with a reasoning effort: later requests ask for none.
     no_reasoning: std::cell::Cell<bool>,
     /// Set once an OpenAI-compatible endpoint refused `stream_options`: later requests omit it.
@@ -1265,7 +1267,7 @@ impl Worker {
                 // Its late answer is skipped later (its id no longer matches).
                 if given_up.is_some() || method != "tools/call" {
                     if given_up.is_some() {
-                        self.left_behind.store(self.calls.load(Ordering::SeqCst), Ordering::SeqCst);
+                        self.left_behind.lock().unwrap_or_else(|e| e.into_inner()).insert(self.calls.load(Ordering::SeqCst));
                     }
                     return Err(given_up.unwrap_or(why).into());
                 }
@@ -4737,7 +4739,7 @@ mod tests {
             wake: Arc::new(|| {}),
             cancel: Arc::new(AtomicBool::new(false)),
             calls: Arc::new(AtomicU64::new(0)),
-            left_behind: Arc::new(AtomicU64::new(0)),
+            left_behind: Default::default(),
             no_reasoning: Default::default(),
             no_stream_options: Default::default(),
             no_cache_control: Default::default(),
@@ -4771,7 +4773,7 @@ mod tests {
         let answer = worker.mcp_call("tools/call", json!({"name": "run_script", "arguments": {"source": "while (true) {}"}})).unwrap();
         assert_eq!(answer["content"][0]["text"], "rolled back", "{answer}");
         assert_eq!(answer["isError"], true, "{answer}");
-        assert_eq!(worker.left_behind.load(Ordering::SeqCst), 0, "it answered");
+        assert!(worker.left_behind.lock().unwrap().is_empty(), "it answered");
     }
 
     /// #39579: a call whose time is over is cancelled in the server as well.
@@ -4792,7 +4794,7 @@ mod tests {
         worker.cancel.store(true, Ordering::Relaxed);
         let short = Duration::from_millis(50);
         assert_eq!(worker.mcp_call_within("tools/call", json!({"name": "run_script"}), TOOL_TIMEOUT, short).unwrap_err(), CANCELLED);
-        assert_eq!(worker.left_behind.load(Ordering::SeqCst), 1, "the app hears that the server may still be in it");
+        assert!(worker.left_behind.lock().unwrap().contains(&1), "the app hears that the server may still be in it");
         let start = std::time::Instant::now();
         assert_eq!(worker.mcp_call("tools/list", json!({})).unwrap_err(), CANCELLED);
         assert!(start.elapsed() < STOP_TIMEOUT / 2, "listing the tools has nothing to undo");
