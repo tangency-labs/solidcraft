@@ -82,11 +82,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             *control_rect = Some(response.rect);
         }
         Accessory::Scroll { visible_rows, children } => {
-            return egui::ScrollArea::vertical()
-                .id_salt(id)
-                .max_height(kit::row_height() * visible_rows as f32)
-                .show(ui, |ui| render(ui, children))
-                .inner;
+            // As tall in a window that scrolls itself, where egui would leave it 64 points: one card.
+            let height = kit::row_height() * visible_rows as f32;
+            return egui::ScrollArea::vertical().id_salt(id).max_height(height).min_scrolled_height(height).show(ui, |ui| render(ui, children)).inner;
         }
 
         Accessory::CheckRow { label, items } => {
