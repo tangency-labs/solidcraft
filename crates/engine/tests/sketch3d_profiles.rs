@@ -600,6 +600,38 @@ fn a_patch_stays_on_its_3d_loop_when_another_is_deleted() {
     assert!((area - 400.0).abs() < 1e-9, "picked anew: {area}");
 }
 
+/// Each region that two crossing 3D circles bound takes a patch, and the patch keeps its region when
+/// a loop listed before it is deleted (#39730).
+#[test]
+fn a_crescent_of_two_crossing_3d_circles_takes_a_patch_and_keeps_it() {
+    // Radius 10, centres 8 apart: 200·acos(0.4) − 4·√336, and the disc without it.
+    let (lens, crescent) = (158.534_685_026_188_24, 155.624_580_332_791_08);
+    let mut s = crate::session();
+    loops_sketch(&mut s, "A", &[&square_at(30.0, 0.0)], &[([0.0, 0.0, 20.0], 10.0), ([8.0, 0.0, 20.0], 10.0)]);
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    let areas: Vec<f64> = si["profiles_3d"].as_array().unwrap().iter().map(|p| p["area_mm2"].as_f64().unwrap()).collect();
+    assert_eq!(areas.len(), 4, "{si}");
+    near(areas[1], 400.0, "the square stays the second loop");
+    let regions = [("Lens", 0, lens), ("One", 2, crescent), ("Other", 3, crescent)];
+    for (name, index, _) in regions {
+        run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [index], "body_name": name }));
+    }
+    // The areas are as worked out, and the middles in x are given back: they tell the crescents apart.
+    let middles = |s: &mut Session| {
+        regions.map(|(name, _, want)| {
+            let m = run(s, "inspect.measure", json!({ "bodies": [name] }));
+            let body = &m["bodies"][0];
+            near(body["area_mm2"].as_f64().unwrap_or_else(|| panic!("{m}")), want, name);
+            (body["bbox"]["min"][0].as_f64().unwrap() + body["bbox"]["max"][0].as_f64().unwrap()) / 2.0
+        })
+    };
+    let made = middles(&mut s);
+    assert!((made[0] - 4.0).abs() < 1e-6 && (made[1] - made[2]).abs() > 1.0, "{made:?}");
+    delete(&mut s, &json!(["w1", "w2", "w3", "w4"]));
+    let kept = middles(&mut s);
+    assert!(made.iter().zip(&kept).all(|(a, b)| (a - b).abs() < 1e-6), "{made:?} then {kept:?}");
+}
+
 /// A patch whose own loop is deleted says so, and does not take the loop that is left (#36913).
 #[test]
 fn a_patch_whose_3d_loop_is_deleted_asks_for_its_boundary() {

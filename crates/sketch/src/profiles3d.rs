@@ -14,6 +14,7 @@
 //! Wire points are taken in the sketch's component frame (the frame of the `plane` passed in);
 //! linked World-space wires take no part.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -203,8 +204,13 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
     candidates.sort_by(|x, y| x.n.x.total_cmp(&y.n.x).then(x.n.y.total_cmp(&y.n.y)).then(x.n.z.total_cmp(&y.n.z)).then(x.off.total_cmp(&y.off)));
 
     let mut out: Vec<Profile3D> = Vec::new();
-    let mut seen: HashSet<(i64, i64, i64, i64, String)> = HashSet::new();
-    for cand in &candidates {
+    // The plane (its place in `candidates`) each set of curves was first found bounding a region in.
+    // One plane may hold several regions of the same curves: two circles that cross make a lens and
+    // two crescents (#39730). The ones after the first are listed after every plane's: a saved Patch
+    // keeps its loops by their number, and only the first was listed before.
+    let mut seen: HashMap<(i64, i64, i64, i64, String), usize> = HashMap::new();
+    let mut more: Vec<Profile3D> = Vec::new();
+    for (nth_plane, cand) in candidates.iter().enumerate() {
         let on = |p: Vec3| (cand.n.dot(p) - cand.off).abs() <= MERGE_TOL;
         let edges_on: Vec<&Edge3> = edges.iter().filter(|e| on(nodes.pts[e.a]) && on(nodes.pts[e.b])).collect();
         if edges_on.len() < 3 || !edges_on.iter().any(|e| e.from_wire) {
@@ -347,12 +353,18 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
                     ids.join("|")
                 },
             );
-            if !seen.insert(key) {
-                continue;
-            }
+            let list = match seen.entry(key) {
+                Entry::Vacant(new) => {
+                    new.insert(nth_plane);
+                    &mut out
+                }
+                Entry::Occupied(had) if *had.get() == nth_plane => &mut more,
+                // The same plane again, a rounding away: its regions are listed.
+                Entry::Occupied(_) => continue,
+            };
             let outer_whole = whole(&p.region.outer, &outer);
             let holes_whole = holes.iter().enumerate().map(|(k, ids)| p.region.holes.get(k).is_some_and(|h| whole(h, ids))).collect();
-            out.push(Profile3D {
+            list.push(Profile3D {
                 plane: basis,
                 region: p.region,
                 outer_curves: outer,
@@ -364,6 +376,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
             });
         }
     }
+    out.append(&mut more);
     out
 }
 
