@@ -295,14 +295,15 @@ fn isophotes_bend_but_do_not_break_where_a_rod_meets_its_round_end() {
             assert_eq!(shown(side * 10.0 + Vec3::Z * z), Some(want), "straight along the rod, {step} at {z}");
         }
         assert_eq!(shown(on_cap(0.04) * 10.0), Some(want), "just past the join, {step}");
-        let high = on_cap(0.6);
+        // Here the light's height adds 0.59 bands, about half the way to the same shade again.
+        let high = on_cap(0.3);
         if let Some(turned) = isophote_shade(high, light, stripes) {
             assert_eq!(shown(high * 10.0), Some(turned), "on the round end, {step}");
             bent += usize::from(turned != want);
         }
     }
     assert!(black > 5 && white > 5, "{black} black, {white} white");
-    assert!(bent > 5, "the lines turn away on the round end: {bent} places changed");
+    assert!(bent > 25, "the lines turn away on the round end: {bent} places changed");
 }
 
 /// A 30 mm square facing the view, its values -1 at the left, 1 at the right (0 down the
