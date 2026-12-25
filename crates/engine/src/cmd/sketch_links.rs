@@ -862,6 +862,8 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     let mut others = sk.clone();
     others.links.retain(|l| l.id != link);
     let (src, placement) = super::sketch_project::pick(s, &doc, id, &others, reference, cmd, true, super::sketch_project::PickedIn::Component)?;
+    let wire_ids = |sk: &Sketch| sk.link_wires(&link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect::<Vec<_>>();
+    let before = wire_ids(&sk);
     super::sketch_project::refresh(s, &doc, id, &mut sk);
     let mut scratch = sk.clone();
     let what = src.describe();
@@ -897,7 +899,17 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     let placeless: Vec<_> = sources.iter().map(|s| solidcraft_sketch::WireSource { piece: s.piece.clone(), spans: Vec::new() }).collect();
     sk.set_link_wires_from(&link, &wires, &placeless, &[])?;
     sk.set_link_wire_sources(&link, &sources)?;
-    let update = sk.relink(&link, &geom, &new.curve_edges)?;
+    let mut update = sk.relink(&link, &geom, &new.curve_edges)?;
+    // The 3D curves the new source doesn't make: the 3D constraints and the blends on them would name
+    // curves the sketch no longer has.
+    let now = wire_ids(&sk);
+    let went: Vec<String> = before.into_iter().filter(|w| !now.contains(w)).collect();
+    let on_gone = |c: &&solidcraft_sketch::WireConstraint| c.kind.wires().iter().any(|w| went.iter().any(|gone| gone == w));
+    update.dropped.extend(sk.wire_constraints.iter().filter(on_gone).map(|c| c.id.clone()));
+    for w in &went {
+        sk.drop_wire_constraints_on(w);
+    }
+    sk.release_blends_on(&went);
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     let sk = sketch_store::read(&s.doc, id)?;
