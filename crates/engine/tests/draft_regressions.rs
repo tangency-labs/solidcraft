@@ -80,6 +80,57 @@ fn a_rib_with_its_creases_rounded_saved_by_0_69_0_opens_and_takes_a_new_angle() 
     assert_eq!(marked(&fresh), [true]);
 }
 
+/// A Draft changed in its window keeps the mark it was saved with: the window sends
+/// `timeline.redefine`, which runs `solid.draft` again (bherbruck's review of
+/// tangency-labs/solidcraft#34515, 12-25).
+///
+/// - `draft-rib-fillet-redefined-0.72.0.sc`, saved by the SolidCraft 0.72.0 release CLI from that
+///   review: a rib 17.8 wide and 40.4 long, its sides straight to z = 23.3 under an arc through
+///   z = 32.2, drafted 5° about XY, then the two creases where the drafted sides meet the arc
+///   rounded by 0.4. Redefined to 5.5°, its Fillet still finds the creases, and 0.72.0 rebuilds it
+///   at 18,784.832 mm³.
+/// - `draft-rib-creases-rounded-0.69.0.sc` (above), redefined to 3°: 0.69.0 and 0.72.0 rebuild it
+///   at 33,992.190 mm³.
+///
+/// Both Drafts stay unmarked. Before the fix, each Fillet failed: "the edge at … is smooth: its
+/// faces meet tangentially, so there is nothing to round".
+#[test]
+fn an_older_draft_redefined_in_its_window_keeps_its_rounds_as_they_were() {
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    for (file, faces, angle, want) in [
+        ("draft-rib-fillet-redefined-0.72.0.sc", json!([[12.12, 8.9, 9.32], [12.12, -8.9, 9.32]]), "5.5 deg", 18784.831880810383),
+        ("draft-rib-creases-rounded-0.69.0.sc", json!([[1, 5, 12.8], [1, -5, 12.8]]), "3 deg", 33992.18961870045),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file}: {said}");
+        let params = json!({"faces": faces, "angle": angle, "neutral": "XY"});
+        run(&mut opened, "timeline.redefine", json!({"feature": "Draft1", "command": "solid.draft", "params": params}));
+        let marked: Vec<bool> = opened
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match f.kind {
+                solidcraft_doc::FeatureKind::Draft { rounds_follow, .. } => Some(rounds_follow),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marked, [false], "{file}: still unmarked");
+        let failed: Vec<String> = opened
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| opened.model.result(f.id).and_then(|r| r.error.clone()).map(|e| format!("{}: {e}", f.name)))
+            .collect();
+        assert!(failed.is_empty(), "{file}: {failed:?}");
+        let got = volume(&opened);
+        assert!(near(got, want), "{file} at {angle}: {got} against {want}");
+    }
+}
+
 /// Two tapered extrudes saved by the SolidCraft 0.71.0 release CLI, each a wrong body it gave
 /// without a message (#38852):
 ///
