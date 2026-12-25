@@ -9,7 +9,7 @@
 //! A design whose rebuild matches is left exactly as it opened.
 //! A body an older version kept as saved, because it could not read the feature that makes it, is
 //! there twice once that feature builds again: one of the two is left out
-//! ([`super::kept_body::settle_built_again`]).
+//! ([`super::kept_body::settle_built_again`]), as part of the open, so Undo never brings it back.
 //! A body the rebuild has and the saved model has not is shown, and said.
 //! A step that built when the design was saved and fails now is named. The bodies it works on that
 //! the saved model no longer has, such as the tool of a Combine, were used up by it: a Remove
@@ -952,12 +952,9 @@ impl Session {
     /// kept a body whose feature it could not read and this build makes again
     /// ([`super::kept_body::settle_built_again`]), for a caller that goes on with the rebuild (the
     /// command line's `--in`). To be asked before [`Session::rebuilt_differently`]. Returns what to
-    /// say. It is part of reading the design: no undo step.
+    /// say.
     pub fn leave_out_doubled(&mut self, saved: &SavedModel) -> Vec<String> {
-        let steps = self.undo.len();
-        let said = super::kept_body::settle_built_again(self, saved, &self.doc.clone());
-        self.undo.truncate(steps);
-        said
+        super::kept_body::settle_built_again(self, saved, &self.doc.clone())
     }
 
     /// What came out differently in this design as this build rebuilt it, against `saved`, the
@@ -1017,17 +1014,11 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
         return Vec::new();
     }
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
-    let steps = s.undo.len();
     let mut said = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
-    let settled = s.undo.len() > steps;
     let (opened, built, rebuilt) = (s.doc.clone(), saved.built_features(), s.model.state());
     let new = new_bodies(&opened, &refused_ids(&s.model.results, &built), &saved_state, &rebuilt);
     said.extend(keep_bodies(s, (saved, &opened), &saved_state, &built, None).0);
     said.extend(shown_new(&new, &rebuilt, s, str::to_string));
-    // One undo step for all of it.
-    if settled {
-        s.undo.truncate(steps + 1);
-    }
     said
 }
 
@@ -1799,6 +1790,9 @@ fn taken_ahead(doc: Arc<Document>, model: &solidcraft_doc::Model) -> Option<soli
 #[derive(Clone)]
 struct KeptDesign {
     doc: Document,
+    /// The design without the bodies that were only there twice
+    /// ([`super::kept_body::settle_built_again`]) and before any is kept as saved: what Undo gives.
+    before: Arc<Document>,
     model: solidcraft_doc::Model,
     /// What to say.
     said: Vec<String>,
@@ -1904,7 +1898,8 @@ impl Recheck {
                         (None, Some(saved)) => (keep_saved_model(&mut on, saved), BTreeMap::new()),
                         (None, None) => Default::default(),
                     });
-                    KeptDesign { doc: (*on.doc).clone(), model: on.model, said, first }
+                    let before = on.undo.first().map_or_else(|| on.doc.clone(), |step| step.doc.clone());
+                    KeptDesign { doc: (*on.doc).clone(), before, model: on.model, said, first }
                 });
                 let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
                 let (taken, of) = kept.as_ref().map_or_else(|| (design.clone(), &model), |kept| (Arc::new(kept.doc.clone()), &kept.model));
@@ -2140,6 +2135,12 @@ impl Session {
             if let Some(realigned) = &realigned {
                 self.take_piece_names(realigned);
             }
+            // Undoing the edit gives the design as it opened, each body there once.
+            if let Some(kept) = &kept
+                && kept.before != recheck.doc
+            {
+                self.settle_steps(&recheck.doc, &kept.before);
+            }
             // The next rebuild settles the names of the pieces the edit made, of a join it switched
             // on; those stored now are not looked at again.
             // Edited meanwhile: what was worked out is of the design before the edit, and is not
@@ -2181,7 +2182,8 @@ impl Session {
         // that build's bodies back as this build's model. They are evaluated again instead.
         self.forget_step_evaluations();
         let clean = !self.document_differs();
-        if let Some(KeptDesign { mut doc, model, said, first }) = kept {
+        if let Some(KeptDesign { mut doc, before, model, said, first }) = kept {
+            self.take_settled(before);
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
             // The bodies that differ, kept as saved on the rebuild's thread: one undo step that
@@ -2228,6 +2230,31 @@ impl Session {
             .chain(hardware)
             .chain(to_check)
             .collect()
+    }
+
+    /// Make `settled`, the design as it opened without the bodies that were only there twice, the
+    /// design, in the undo and redo steps too that hold it as it opened (a Hide): it is part of
+    /// opening the design, so no step brings them back. The model is the caller's to take.
+    fn take_settled(&mut self, settled: Arc<Document>) {
+        let mut settled = Arc::unwrap_or_clone(settled);
+        // Named after the file a save gave it meanwhile, as the design is now.
+        settled.name.clone_from(&self.doc.name);
+        if settled == *self.doc {
+            return;
+        }
+        let opened = self.doc.clone();
+        self.set_doc(settled);
+        self.commit_design_token();
+        self.settle_steps(&opened, &self.doc.clone());
+    }
+
+    /// Have the undo and redo steps that hold the design `opened` hold `settled`, the same without
+    /// the bodies that were only there twice ([`Session::take_settled`]).
+    fn settle_steps(&mut self, opened: &Document, settled: &Arc<Document>) {
+        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| !edited(opened, &step.doc)) {
+            step.doc = settled.clone();
+            step.evaluated = None;
+        }
     }
 
     /// Make `model`, a rebuild's, the design's model, evaluated for the design as it is now by

@@ -1184,9 +1184,60 @@ fn a_body_an_older_version_kept_is_there_once_when_its_feature_builds_again() {
         assert_eq!(names, ["Box1", "Fillet1"], "{said}");
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
         assert!(said.contains("Box1 builds Block again") && said.contains("Block Saved Model, is left out"), "{said}");
+        assert!(s.undo.is_empty(), "part of opening the design: nothing to undo");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The clean-up is part of opening the design: with another body kept as saved because it came out
+/// differently, Undo shows that one as rebuilt, and Block is there once still. In a window, so does
+/// undoing a Hide made while the design was still rebuilding.
+#[test]
+fn undo_after_opening_never_brings_a_doubled_body_back() {
+    use solidcraft_doc::{FeatureKind, newer_file::RawFeature};
+    let dir = tempfile::tempdir().unwrap();
+    let boxes = |other: f64| {
+        let mut s = Session::default();
+        let far = json!({"body_name": "Other", "corner": [100, 0, 0], "length": 10, "width": 10, "height": other});
+        s.execute("solid.box", &far).unwrap();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30, "operation": "new"})).unwrap();
+        s
+    };
+    let (first, taller) = (boxes(10.0), boxes(20.0));
+    // An older version that can't read the second box saves its body as a copy; this build reads that
+    // box again, and builds the first one taller.
+    let mut unread = (*first.doc).clone();
+    unread.features[1].kind = FeatureKind::NewerFileFeature { raw: RawFeature(Box::new(json!({"type": "gyroid_lattice"}))) };
+    let mut older = Session::opened(unread, None);
+    crate::cmd::open_saved_model::keep_saved_model(&mut older, &first.model.saved(&first.doc).unwrap());
+    let mut back = (*older.doc).clone();
+    for i in [0, 1] {
+        back.features[i].kind = taller.doc.features[i].kind.clone();
+    }
+    let path = with_stale_model(dir.path(), "both.sc", &back, &older.model.saved(&older.doc).unwrap());
+    let holds = |s: &Session, other: f64, said: &str| {
+        let mut now = volumes(s);
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        let want = [("Block", 6000.0), ("Other", other)];
+        assert!(now.len() == 2 && now.iter().zip(want).all(|(n, w)| n.0 == w.0 && (n.1 - w.1).abs() < 1e-6), "{now:?}: {said}");
+    };
+    for (mut s, said) in opened_both_ways(&path) {
+        holds(&s, 1000.0, &said);
         s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(volumes(&s).len(), 2, "one undo step gives both back");
+        holds(&s, 2000.0, &said);
         assert!(s.undo.is_empty());
+        s.execute("edit.redo", &json!({})).unwrap();
+        holds(&s, 1000.0, &said);
+    }
+
+    let mut window = windowed();
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    window.execute("browser.visibility", &json!({"items": ["Other"], "visible": false})).unwrap();
+    let said = window.settle_recheck(true).join("\n");
+    holds(&window, 1000.0, &said);
+    while !window.undo.is_empty() {
+        window.execute("edit.undo", &json!({})).unwrap();
+        holds(&window, 2000.0, &said);
     }
     crate::wait_for_kept_designs();
 }
@@ -1202,6 +1253,7 @@ fn a_body_an_older_version_kept_hides_one_that_came_out_differently() {
         let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["Box1", "Remove Block", "Block Saved Model"], "{said}");
         assert!(said.contains("hides the rebuilt one") && said.contains("timeline.use_rebuilt"), "{said}");
+        assert!(s.undo.is_empty(), "part of opening the design: nothing to undo");
         s.execute("timeline.use_rebuilt", &json!({})).unwrap();
         assert!((volume(&s, "Block") - 8000.0).abs() < 1e-6 && volumes(&s).len() == 1);
     }
@@ -1239,6 +1291,10 @@ fn an_edit_before_the_rebuild_ended_leaves_one_body_of_the_two() {
     let mut names: Vec<String> = volumes(&s).into_iter().map(|(name, _)| name).collect();
     names.sort();
     assert_eq!(names, ["Block", "Other"], "{said}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let now = volumes(&s);
+    assert!(now.len() == 1 && now[0].0 == "Block" && (now[0].1 - 6000.0).abs() < 1e-6, "the edit undone, Block there once: {now:?}");
+    assert!(s.undo.is_empty());
     crate::wait_for_kept_designs();
 }
 
