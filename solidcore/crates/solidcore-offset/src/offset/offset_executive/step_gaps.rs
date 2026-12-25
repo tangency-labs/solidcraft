@@ -57,6 +57,32 @@ use crate::topology::{vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "offset::offset_executive::step_gaps";
 
+/// Which gaps in an offset face's loops the gap search closes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LoopGaps {
+    /// Those past ten times the edges' tolerance, as the fork does: a narrower one stays, and
+    /// the edge's and its corner's tolerances grow over it.
+    #[default]
+    PastTenTolerances,
+    /// (not upstream, solidcraft#37182) Those past the edges' tolerance, for a shell whose faces
+    /// did not merge with the narrower ones left. Where a chamfer's edge turns slightly just as
+    /// the face beside it bends into a round, the two corners of the inset lie apart by
+    /// `wall tan(turn) tan(22.5 deg)` for a chamfer of 45 degrees, and the inset of the flat face
+    /// has the short edge between them. A corner grown over both of them on the round's inset
+    /// reaches that edge's other end, and the two faces do not merge.
+    PastTolerance,
+}
+
+impl LoopGaps {
+    /// The widest gap left open beside edges of tolerance `edge_tolerance`.
+    fn left_open(self, edge_tolerance: f64) -> f64 {
+        match self {
+            Self::PastTenTolerances => 10.0 * edge_tolerance,
+            Self::PastTolerance => edge_tolerance,
+        }
+    }
+}
+
 /// The gap search's passes per face (the fork's `lGuard`).
 const MAX_GAP_PASSES: usize = 64;
 
@@ -318,6 +344,8 @@ impl OffsetExecutive {
     /// split at the joint (each a defect of the search, `SM_ERR`);
     /// [`crate::error::offset::OffsetFailure::LoopGapUncertified`] where the straight
     /// segment to the gap could not be established within tolerance;
+    /// [`crate::error::offset::OffsetFailure::LoopGapOpen`] where it was measured to miss the
+    /// face's surface (not in a local operation, whose faces' own moves explain a gap);
     /// [`crate::error::offset::OffsetFailure::EdgeVanishes`] where the vertex moved to or past the edge's other
     /// end; those of the evaluations, solves, curve edits
     /// and the split; [`SolidError::InvalidInput`] for missing topology.
@@ -699,7 +727,9 @@ impl OffsetExecutive {
                         let tol_next = b
                             .edge(eu::edge(b, next)?.ok_or_else(|| null("edge use without edge"))?)?
                             .tolerance;
-                        let tol = 10.0 * max2(max2(tol_this, tol_next), approx_tol);
+                        let tol = self
+                            .loop_gaps
+                            .left_open(max2(max2(tol_this, tol_next), approx_tol));
                         let end = point_at(kernel, b, this, 1.0)?;
                         let start = point_at(kernel, b, next, 0.0)?;
                         if end.distance(start) <= tol {
@@ -1249,9 +1279,43 @@ impl OffsetExecutive {
                 notifications,
             )? {
                 Some(c) => (c.clone(), Some(c)),
+                None if crate::query::curve_surface_gap::offset_surface_points_cover_curve(
+                    kernel,
+                    &ext,
+                    &ext_domain,
+                    &chord,
+                    tol,
+                )? =>
+                {
+                    // the straight segment once more, by points of the surface along it
+                    // (#37063): the face carried past its own edge beside a corner where it
+                    // runs to a point, where the bound above encloses nothing
+                    (chord, None)
+                }
                 None => {
                     // The bridge could not be established within tolerance. Refuse here,
-                    // before the result is judged.
+                    // before the result is judged; where the segment is measured to miss the
+                    // surface, by how much and beside which face (#37063).
+                    if self.operation() != OffsetOperation::LocalOperation {
+                        let off = farthest_quarter(kernel, &ext, &ext_domain, &chord, tol)?;
+                        if let Some(off) = off.filter(|off| *off > tol) {
+                            let face = self.original_face(original, f);
+                            // the face across the edge that stops at the gap, else across the
+                            // other edge there (diagnostic: one not found names nothing)
+                            let across = |u: EdgeuseId| {
+                                let e = self.original_edge(original, b, u).ok().flatten()?;
+                                let faces = edge::faces(original, e, None).ok()?;
+                                faces.into_iter().find(|g| Some(*g) != face)
+                            };
+                            let why = OffsetFailure::LoopGapOpen {
+                                face,
+                                beside: across(u).or_else(|| across(other)),
+                                off,
+                                tolerance: tol,
+                            };
+                            return Err(Failure::new(OP, why).into_error());
+                        }
+                    }
                     return Err(self.loop_gap_uncertified(original, f));
                 }
             }
@@ -1489,7 +1553,10 @@ impl OffsetExecutive {
     /// face of one of the faces at `original_vertex`, the plane extended as the face's own
     /// offset is. Its curve runs from the first end to the second, its ends within `tol` of
     /// them, and its control polygon lies within `tol` of the plane, which bounds the curve
-    /// there.
+    /// there. Then a non-planar offset face at the vertex holding both ends, and last
+    /// (#35746) a planar cap of an original edge or of the vertex itself (a step wall from an
+    /// open face's tangent edge to its offset: a round tangent to the open face between two
+    /// curved walls, each wall's offset ending on its section by the step wall's plane).
     ///
     /// Returns `None` where no such plane holds both ends, or no single held open section
     /// through both ends is found ([`held_section`]); a plane whose section is empty
@@ -1542,42 +1609,19 @@ impl OffsetExecutive {
             let Ok(normal) = normal.unitize() else {
                 continue;
             };
-            let off = |p: Point3| (p - origin).dot(normal).abs();
-            if off(from) > tol || off(to) > tol {
-                continue;
-            }
             let surface = surface.clone();
-            let key = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
-            let margin = self.offset_extension_margin(g).max(from.distance(to));
-            let plane_ext = self
-                .get_create_extended_surface(kernel, key, &surface, margin)?
-                .clone();
-            let (curves, status) = crate::intersect::api_intersectors::intersect_surfaces_within(
+            match self.held_plane_section(
                 kernel,
+                original,
+                f,
+                g,
                 ext,
-                &plane_ext,
-                Some(0.25 * tol),
-            );
-            if let Err(e) = status {
-                if e.is_cancelled() {
-                    return Err(e);
-                }
-                if is_no_section(&e) {
-                    // no section of this plane: another plane may still hold both ends
-                    continue;
-                }
-                // the intersection did not complete: whether this plane's section is the
-                // bridge is not known, so the bridge is not established, for that cause
-                return Err(Failure::new(
-                    OP,
-                    OffsetFailure::LoopGapUncertified {
-                        face: self.original_face(original, f),
-                    },
-                )
-                .caused_by(e)
-                .into_error());
-            }
-            match held_section(kernel, &curves, ends, &off, tol)? {
+                &surface,
+                (origin, normal),
+                ends,
+                tol,
+                notifications,
+            )? {
                 Held::One(piece) => return Ok(Some(piece)),
                 Held::Two => return Ok(None),
                 Held::None => {}
@@ -1700,7 +1744,117 @@ impl OffsetExecutive {
                 return Ok(Some(piece));
             }
         }
+        // Third pass (#35746): a planar cap of an original edge at `original_vertex`, which
+        // no face use maps: the step wall from an open face's tangent edge to its offset (a
+        // round tangent to the open face, between two curved walls: each wall's offset
+        // ends on the wall's section by the step wall's plane, an arc no straight segment
+        // spans). Last, so that a face use's plane or surface found above is still taken.
+        let at_edges = crate::topology::vertex::edges(original, v0, None)?;
+        for g in bp1::faces(b, None)? {
+            if g == f {
+                continue;
+            }
+            let of_vertex = self.vertex_to_faces.firsts(g).contains(&v0)
+                || self
+                    .edge_to_faces
+                    .firsts(g)
+                    .iter()
+                    .any(|e| at_edges.contains(e));
+            if !of_vertex {
+                continue;
+            }
+            let Some(surface) = b.face(g)?.surface.as_ref() else {
+                continue;
+            };
+            // a plane within the gap's tolerance over the whole surface (its pseudo box)
+            let planar = surface.is_planar(kernel, tol)?;
+            if !planar.is_planar {
+                continue;
+            }
+            let Ok(normal) = planar.normal.unitize() else {
+                continue;
+            };
+            let surface = surface.clone();
+            match self.held_plane_section(
+                kernel,
+                original,
+                f,
+                g,
+                ext,
+                &surface,
+                (planar.point, normal),
+                ends,
+                tol,
+                notifications,
+            )? {
+                Held::One(piece) => return Ok(Some(piece)),
+                Held::Two => return Ok(None),
+                Held::None => {}
+            }
+        }
         Ok(None)
+    }
+
+    /// [`Self::plane_section_bridge`]'s section of offset face `f`'s extended surface `ext`
+    /// by the plane through `origin` with unit normal `normal`, the surface of offset face
+    /// `g` (as extended): [`Held::None`] where the plane does not hold both `ends` within
+    /// `tol` or has no section, else what [`held_section`] finds.
+    ///
+    /// # Errors
+    ///
+    /// Those of the extension and [`held_section`]; a cancelled intersection;
+    /// [`OffsetFailure::LoopGapUncertified`] caused by the intersection's error where it
+    /// fails other than by finding no section.
+    #[allow(clippy::too_many_arguments)]
+    fn held_plane_section(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        f: FaceId,
+        g: FaceId,
+        ext: &Surface,
+        surface: &Surface,
+        (origin, normal): (Point3, Vec3),
+        ends: [Point3; 2],
+        tol: f64,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<Held> {
+        let [from, to] = ends;
+        let off = |p: Point3| (p - origin).dot(normal).abs();
+        if off(from) > tol || off(to) > tol {
+            return Ok(Held::None);
+        }
+        let key = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
+        let margin = self.offset_extension_margin(g).max(from.distance(to));
+        let plane_ext = self
+            .get_create_extended_surface(kernel, key, surface, margin)?
+            .clone();
+        let (curves, status) = crate::intersect::api_intersectors::intersect_surfaces_within(
+            kernel,
+            ext,
+            &plane_ext,
+            Some(0.25 * tol),
+        );
+        if let Err(e) = status {
+            if e.is_cancelled() {
+                return Err(e);
+            }
+            if is_no_section(&e) {
+                // no section of this plane: another plane may still hold both ends
+                return Ok(Held::None);
+            }
+            // the intersection did not complete: whether this plane's section is the
+            // bridge is not known, so the bridge is not established, for that cause
+            return Err(Failure::new(
+                OP,
+                OffsetFailure::LoopGapUncertified {
+                    face: self.original_face(original, f),
+                },
+            )
+            .caused_by(e)
+            .into_error());
+        }
+        held_section(kernel, &curves, ends, &off, tol)
     }
 
     /// `CloseLoopGap`'s closed edge (fork ccbf77a): when the edge's other vertex is at
@@ -2754,6 +2908,40 @@ fn chord_on_surface(
         exact_offset,
     )?;
     Ok(bound.is_some_and(|g| g <= tol))
+}
+
+/// The largest distance from `ext` (its parameters `ext_domain`) of the three points at the
+/// quarters of `chord`, each from its nearest point found; `None` where one has none.
+///
+/// # Errors
+///
+/// Those of the evaluations and the solves.
+fn farthest_quarter(
+    kernel: &Kernel,
+    ext: &Surface,
+    ext_domain: &Extent2d,
+    chord: &BSplineCurve,
+    tol: f64,
+) -> Result<Option<f64>> {
+    let ivl = chord.natural_interval();
+    let mut farthest = 0.0_f64;
+    for quarter in [0.25, 0.5, 0.75] {
+        let point = chord.evaluate_point(ivl.evaluate(quarter))?;
+        let nearest = global_point_solve_starts(
+            kernel,
+            ext,
+            ext_domain,
+            SolverOperation::Minimize,
+            point,
+            tol,
+            SolutionRequested::Single,
+        )?;
+        let Some(nearest) = nearest.first() else {
+            return Ok(None);
+        };
+        farthest = farthest.max(nearest.solution_value);
+    }
+    Ok(farthest.is_finite().then_some(farthest))
 }
 
 /// Whether intersection error `e` is the typed empty result
@@ -3857,6 +4045,11 @@ impl OffsetExecutive {
         let tol = 10.0 * max2(original.tolerance(), approx_tol);
         let mut corners: BTreeMap<VertexId, CornerSplit> = BTreeMap::new();
         for v0 in bp1::vertices(original, None)? {
+            // a corner no face moves at stays one point, and testing it extends its faces, which
+            // a corner patch may not allow (solidcraft#34784)
+            if self.keeps_vertex(original, v0)? {
+                continue;
+            }
             if let Some(split) = corner_split(original, b, v0, &sheet_of, tol)? {
                 corners.insert(v0, split);
             } else if let Some(split) =
