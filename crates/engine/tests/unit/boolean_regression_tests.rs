@@ -8706,3 +8706,114 @@ fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
         assert!((made - expected).abs() < 1e-5 * expected, "{what}: {made} for {expected}");
     }
 }
+
+/// #39099: Blend Surface, stitched, from one solid slot's rim to that of another above it, turned a
+/// quarter. `blend-ending-on-a-slot-0.71.0.sc` was saved by the 0.71.0 release CLI. The check
+/// refused the sewn body: two of its edges were left narrower than the next step made them. The
+/// design opens as it was saved, and the same blend builds in a new design. With "Certify geometry"
+/// off, as in a new design: with it on, 0.70.0 and 0.71.0 refuse the blend too.
+#[test]
+fn a_blend_that_ends_on_a_slot_builds_as_saved_by_0_71_0() {
+    solidcraft_kernel::rigor::following_designs(blend_that_ends_on_a_slot);
+}
+
+fn blend_that_ends_on_a_slot() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/blend-ending-on-a-slot-0.71.0.sc");
+    let mut opened = crate::session();
+    assert!(!opened.doc.certify_geometry);
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(!reply.to_string().contains("differently"), "{reply}");
+    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let mut new = crate::session();
+    for (sketch, z, body, lines) in [
+        ("SLow", 0.0, "Low", [[[-10.0, -10.0], [10.0, -10.0]], [[10.0, 10.0], [-10.0, 10.0]]]),
+        (
+            "SHigh",
+            40.0,
+            "High",
+            [[[15.042234337, -17.481777999], [15.042234337, 17.481777999]], [[-15.042234337, 17.481777999], [-15.042234337, -17.481777999]]],
+        ),
+    ] {
+        let plane = json!({"origin": [0, 0, z], "normal": [0, 0, 1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        new.execute("sketch.create", &json!({"plane": plane, "name": sketch})).unwrap();
+        let through = if z == 0.0 { [[20.0, 0.0], [-20.0, 0.0]] } else { [[0.0, 32.524012336], [0.0, -32.524012336]] };
+        for (i, line) in lines.iter().enumerate() {
+            new.execute("sketch.line", &json!({"points": line})).unwrap();
+            let arc = json!({"start": line[1], "end": lines[1 - i][0], "through": through[i]});
+            new.execute("sketch.arc.three_point", &arc).unwrap();
+        }
+        new.execute("sketch.finish", &json!({})).unwrap();
+        new.execute("solid.extrude", &json!({"sketch": sketch, "distance": 10, "operation": "new", "body_name": body})).unwrap();
+    }
+    let low = json!([[1, -10, 10], [19.553364891, 2.955202067, 10], [1, 10, 10], [-19.553364891, 2.955202067, 10]]);
+    let high =
+        json!([[15.042234337, 1.7481778, 40], [-4.4452842, 31.852173339, 40], [-15.042234337, 1.7481778, 40], [-4.4452842, -31.852173339, 40]]);
+    let blend = json!({"from": {"body": "Low", "edges": low}, "to": {"body": "High", "edges": high}, "continuity": ["g2", "g0"], "stitch": true});
+    new.execute("surface.blend", &blend).unwrap();
+    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+        let bodies = s.model.state().bodies.clone();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()) && bodies.len() == 1 && bodies[0].is_closed(), "{what}");
+        let made = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
+        assert!((made - 58571.585).abs() < 1e-2, "{what}: {made} mm³");
+    }
+}
+
+/// #39583: a block turned in its plane, with an open slot, cut by and intersected with a tool that
+/// ends flush with the block's far side. The corners are written to 4 decimals, so the tool's wall
+/// parts from the block's by a few 1e-6 mm from the slot on; the one was read as inside the tool and
+/// its partner as before, and the result was refused as not closed. The volumes are those of the
+/// boxes along the turned sides whose corners are rounded: 24 x 18 x 10 less 12 x 18 x 6 and the
+/// slot's 1 x 18 x 2, in two bodies, the smaller 3 x 18 x 2; and 9 x 16 x 12 less the slot's
+/// 3 x 9 x 10. The rounding is worth about 1e-5 of them.
+#[test]
+fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
+    let cut = [
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "A"})),
+        ("sketch.line", json!({"points": [[0.0, 0.0], [22.6924, 7.8136], [16.8322, 24.833], [-5.8602, 17.0193]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "A", "distance": 10, "operation": "new", "body_name": "A"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S0"})),
+        ("sketch.line", json!({"points": [[3.1621, 0.0312], [4.1076, 0.3568], [-2.4037, 19.2671], [-3.3492, 18.9416]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S0", "distance": 3, "operation": "new", "body_name": "S0"})),
+        ("solid.combine", json!({"target": "A", "tools": ["S0"], "operation": "cut"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "B"})),
+        ("sketch.line", json!({"points": [[0.0, 0.0], [11.3462, 3.9068], [5.486, 20.9262], [-5.8602, 17.0193]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "B", "distance": 6, "operation": "new", "body_name": "B"})),
+        ("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"})),
+    ];
+    let intersect = [
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "A"})),
+        ("sketch.line", json!({"points": [[0.0, 0.0], [5.5347, 16.0738], [-2.975, 19.0039], [-8.5097, 2.9301]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "A", "distance": 18, "operation": "new", "body_name": "A"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 4], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S0"})),
+        ("sketch.line", json!({"points": [[1.2711, 0.62], [2.2478, 3.4565], [-8.1529, 7.0378], [-9.1296, 4.2012]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S0", "distance": 15, "operation": "new", "body_name": "S0"})),
+        ("solid.combine", json!({"target": "A", "tools": ["S0"], "operation": "cut"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "B"})),
+        ("sketch.line", json!({"points": [[0.9455, -0.3256], [6.1546, 14.8027], [-3.3006, 18.0584], [-8.5097, 2.9301]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "B", "distance": 12, "operation": "new", "body_name": "B"})),
+        ("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"})),
+    ];
+    let made = |commands: &[(&str, serde_json::Value)]| {
+        let mut s = crate::session();
+        for (name, params) in commands {
+            s.execute(name, params).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        s
+    };
+    let volumes = |s: &Session| {
+        let mut v: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    for (what, s, expected) in [("cut", &made(&cut), vec![108.0, 2880.0]), ("intersect", &made(&intersect), vec![1458.0])] {
+        let got = volumes(s);
+        assert!(got.len() == expected.len(), "{what}: {got:?} for {expected:?}");
+        assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
+    }
+}
