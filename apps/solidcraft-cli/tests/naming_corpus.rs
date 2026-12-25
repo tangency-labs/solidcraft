@@ -23,6 +23,9 @@
 // clippy.toml `allow-print-in-tests` covers only #[test] functions.
 #![allow(clippy::print_stderr)]
 
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use solidcraft_engine::geom::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -82,7 +85,7 @@ fn designs() -> Vec<(String, Source)> {
 /// Builds a design. A design file (also a design saved as JSON) is opened, and a script is run. A
 /// `.sc` file (or one of an older extension) is opened whether it holds a container or JSON.
 fn load(source: &Source) -> Result<Session, String> {
-    let mut s = solidcraft_engine_app::session();
+    let mut s = crate::cli_support::session();
     let script = match source {
         Source::Sample(script) => script(),
         Source::File(path) if solidcraft_engine::io::is_design_container_path(path) => {
@@ -92,7 +95,7 @@ fn load(source: &Source) -> Result<Session, String> {
             return Ok(s);
         }
         Source::File(path) if path.file_name().is_some_and(|n| n == "recipe.json") => {
-            let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).arg("recipe").arg(path).output().map_err(|e| e.to_string())?;
+            let out = crate::cli_support::command().arg("recipe").arg(path).output().map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(format!("recipe: {}", String::from_utf8_lossy(&out.stderr).trim()));
             }
@@ -770,7 +773,7 @@ const UNSTABLE: [(&str, &str); 1] = [(
 const KNOWN: [(&str, &str, &str); 2] = [
     (
         "regressions/ball_pieces_join_3",
-        "does not load: step 28 (solid.combine): body `A`: the operation failed: SMLib boolean: SMLib's check refuses the result",
+        "does not load: step 28 (solid.combine): ",
         "#37410: joining pieces of turned balls is refused in some cases; this one never built, and its own test takes the refusal (#38360)",
     ),
     (

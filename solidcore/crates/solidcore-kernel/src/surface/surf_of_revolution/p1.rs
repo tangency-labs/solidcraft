@@ -122,7 +122,7 @@
 
 use crate::curve::curve::p7::PropertyAnalysisOptions;
 use crate::curve::curve::{Curve, CurveKind, CurvePropertyType};
-use crate::curve::ellipse::p2::{same_point_angles, set_up_polar_conversion};
+use crate::curve::ellipse::p2::{same_point_angles, set_up_polar_conversion_to_scale};
 use crate::curve::ellipse::{Ellipse, EllipseOptions, PolarConversion};
 use crate::error::surface::{AnalyticCheck, SurfaceFailure};
 use crate::error::{ignore_status, ignored, Failure, Result, SolidError};
@@ -381,6 +381,14 @@ pub(crate) fn circle_direction_is_lost(near: f64, far: f64, coordinate: f64) -> 
 }
 
 // ---- the surface -----------------------------------------------------------------------
+
+/// Not upstream (#32353): [`circle_direction_is_lost`] for the start circle of any generator but
+/// a line, whose angles are read through several steps, each rounding: up to 1.4 times one
+/// rounding measured on 1,800 rounds beside slightly wider ones. The far circle is taken from half
+/// the tolerance on, so those steps stay within it.
+pub(crate) fn start_direction_may_be_lost(near: f64, far: f64, coordinate: f64) -> bool {
+    circle_direction_is_lost(near / 2.0, far, coordinate)
+}
 
 /// A surface of revolution (`SmSurfOfRevolution`): `S(u, v) = C(v) + cos(u) A(v) +
 /// sin(u) B(v)` for the generator point `P(v)`, its projection `C(v)` onto the axis,
@@ -662,7 +670,25 @@ impl SurfOfRevolution {
                 SurfaceFailure::GeneratorOnAxis,
             ));
         }
-        let y_vec = y_vec.unitize()?;
+        let mut y_vec = y_vec.unitize()?;
+        // Not upstream (#32353): a product's rounding is a part of its factors' size, so with the
+        // point `h` along the axis and `r` off it, Y is up to `eps h / r` from square to the axis
+        // (2e-8 for 4000 and 2e-5), and the frame's Z, made from X and Y, is tilted from the axis
+        // given by as much. Where that is more than rounding, the part along the axis is taken
+        // out before the product. A cone's tip rounded to `r` near nothing leaves a part of any
+        // length, which still has a direction; with none left, the 45% point gives it
+        if y_vec.dot(z_vec).abs() > EFF_ZERO {
+            let square = |v: Vec3| z_vec.cross(v - z_vec * z_vec.dot(v)).length_and_unit();
+            let mut unit = square(x_vec);
+            if unit.is_none() {
+                let mid = crv_ivl.evaluate(0.45);
+                let mid = first(&gen_evaluate_step(k, &swept_curve, mid, 0)?)?;
+                unit = square(mid - axis_point);
+            }
+            if let Some((_, unit)) = unit {
+                y_vec = unit;
+            }
+        }
 
         // Z vec of rotCoordSystem
         let x_vec = y_vec.cross(z_vec);
@@ -776,16 +802,18 @@ impl SurfOfRevolution {
     }
 
     /// Not upstream: whether `start`, the sweep circle at the generator's start, is too narrow
-    /// for its angles to hold at the far end of a line generator ([`circle_direction_is_lost`]).
-    /// The far radius is read off the generator's ends (their distance from the axis), so no
-    /// other sweep circle is made to decide. Any other generator, and an unbounded line
-    /// (which has no far end), keeps the start circle.
+    /// for its angles to hold at the generator's far end ([`circle_direction_is_lost`], or
+    /// [`start_direction_may_be_lost`] where the generator is no line): a cone
+    /// from near its tip, or the arc of a round that runs round one a hair wider than itself
+    /// (#32353). The far radius is read off the generator's ends (their distance from the
+    /// axis), so no other sweep circle is made to decide. An unbounded generator (which has no
+    /// far end) keeps the start circle.
     fn start_circle_is_too_narrow(&self, k: &Kernel, start: &Curve) -> Result<bool> {
         let (Some(gen), CurveKind::Ellipse(circle)) = (self.gen_curve.as_ref(), start.kind())
         else {
             return Ok(false);
         };
-        if !matches!(gen.kind(), CurveKind::Line(_)) || !gen.is_bounded() {
+        if !gen.is_bounded() {
             return Ok(false);
         }
         let ivl = gen_step_interval(gen)?;
@@ -809,11 +837,12 @@ impl SurfOfRevolution {
             .max_dimension()
             .max(p.max_dimension())
             .max(q.max_dimension());
-        Ok(circle_direction_is_lost(
-            circle.radius().abs(),
-            far,
-            coordinate,
-        ))
+        let lost = if matches!(gen.kind(), CurveKind::Line(_)) {
+            circle_direction_is_lost
+        } else {
+            start_direction_may_be_lost
+        };
+        Ok(lost(circle.radius().abs(), far, coordinate))
     }
 
     /// Whether the angles of `sweep_iso`, a sweep circle of this surface, are its sweep
@@ -937,7 +966,7 @@ impl SurfOfRevolution {
 
     /// Rebuilds the polar converter from the sweep iso curve at the NURB domain's
     /// generator-direction start (or, when that circle is degenerate, at 45% of the
-    /// domain) (`RebuildPolarConverter`); not upstream, for the revolution of a line, from
+    /// domain) (`RebuildPolarConverter`); not upstream, from
     /// the end's circle instead where the start's is too narrow for its angles to hold at
     /// the end ([`circle_direction_is_lost`]). The iso curves are made by `iso` (upstream's
     /// virtual `CreateIsoParametricCurve`: this class's
@@ -985,8 +1014,8 @@ impl SurfOfRevolution {
         };
         let mut sweep_iso = iso(self, k, param, sweep_param)?;
         let mut iso_degenerate = sweep_iso.is_degenerate(k, EFF_ZERO, None)?;
-        // Not upstream: for the revolution of a line (a cone), the end's sweep circle where
-        // the start's is so narrow that its rounding would carry the far end past the
+        // Not upstream: where the generator starts near the axis, the end's sweep circle if the
+        // start's is so narrow that its rounding would carry the far end past the
         // analytic check's tolerance ([`circle_direction_is_lost`]). Both ends of one nappe
         // measure the same angles, but a circle's angle carries the rounding of its points
         // over its radius: a cone's end 3.8e-6 from its apex, 100 mm from the origin, turned
@@ -1073,7 +1102,8 @@ impl SurfOfRevolution {
                 circle.set_step_interval(sweep);
             }
         }
-        let r = set_up_polar_conversion(&mut self.polar, circle, k);
+        // (at the scale used above, so that an end just taken from the sweep is kept: #32353)
+        let r = set_up_polar_conversion_to_scale(&mut self.polar, circle, k, scale);
         self.polar_curve = Some(sweep_iso);
         r
     }
@@ -1419,7 +1449,16 @@ impl SurfOfRevolution {
         // use distance between circle and refFrame centers to get radius and circle center
         let disp = revolution_z_axis.dot(vec_min);
         let circle_center = center + disp * revolution_z_axis;
-        let radius = sqrt((vec_min.length_squared() - disp * disp).abs());
+        let mut radius = sqrt((vec_min.length_squared() - disp * disp).abs());
+        // Not upstream (#32353): that difference rounds in units of `disp^2`, so a circle far
+        // smaller than its distance along the axis from the frame's origin comes out too wide or
+        // with no radius at all (7e-5 at 4000 along the axis reads 7.475e-5, 2e-5 reads 0). Where
+        // it is off by more than a point's rounding, the radius is the length of the part of
+        // `vec_min` square to the axis
+        let square = (vec_min - disp * revolution_z_axis).length();
+        if (radius - square).abs() > EFF_ZERO * (1.0 + vec_min.length()) {
+            radius = square;
+        }
 
         // create the circle using the isoCurve parameterization
         let circle = Ellipse::new_circle(
@@ -2580,6 +2619,7 @@ mod tests {
     use super::*;
     use crate::curve::line::{BoundedLineOptions, Line};
     use crate::math::INFINITE_PARAMETER;
+    use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW};
 
@@ -2734,6 +2774,60 @@ mod tests {
             .create_iso_parametric_curve(&k(), SurfParamType::U, 0.5, None)
             .unwrap();
         assert!(matches!(gen.curve.kind(), CurveKind::BSpline(_)));
+    }
+
+    /// #32353: the profile starts `r` = 2e-5 off the axis, 4000 along it from the axis point, as
+    /// a round of radius 4000 does beside one 2e-5 wider. The axis kept is the one given, and
+    /// the circle its start turns in has radius `r`: both to the rounding of the start point,
+    /// which is `4000 eps` (9e-13). The product with the whole vector tilted the axis by
+    /// `4000 eps / r`, and `sqrt(|v|^2 - 4000^2)` steps by 4e-5.
+    #[test]
+    fn a_profile_starting_near_the_axis_and_far_along_it_keeps_the_axis_and_its_circle() {
+        let (r, h) = (2e-5, 4000.0);
+        // the axis, and a direction square to it
+        let turned = [
+            Vec3::new(2.0, -3.0, 6.0) / 7.0,
+            Vec3::new(3.0, 6.0, 2.0) / 7.0,
+        ];
+        for [z, x] in [[Vec3::Z, Vec3::new(1.0, 0.0, 0.0)], turned] {
+            let mut l = Line::from_points(x * r + z * h, x * h, 3);
+            l.make_nurb().unwrap();
+            let s = SurfOfRevolution::create_canonical(&k(), Curve::from(l), Vec3::ZERO, z, false)
+                .unwrap();
+            let tilt = s.position.z_axis().cross(z).length();
+            assert!(tilt < 4.0 * f64::EPSILON, "the axis turned by {tilt:e}");
+            let iso = s
+                .create_iso_parametric_curve(&k(), SurfParamType::V, 0.0, None)
+                .unwrap();
+            let CurveKind::Ellipse(e) = iso.curve.kind() else {
+                panic!("not a circle");
+            };
+            let off = (e.radius() - r).abs();
+            assert!(off < 4.0 * h * f64::EPSILON, "radius {:e}", e.radius());
+        }
+    }
+
+    /// #32353: a cone whose tip lies on a slanted axis, `h` along it from the axis point. The tip
+    /// rounds to within `h eps` of the axis (1e-10 at 1e6), which leaves its direction from the
+    /// axis to rounding alone, or none at all. Every such cone builds, about the axis given: the
+    /// product with the whole vector tilted it by up to 54 degrees.
+    #[test]
+    fn a_cone_with_its_tip_on_a_slanted_axis_keeps_the_axis() {
+        // the axis, and a direction square to it
+        let z = Vec3::new(2.0, 3.0, 5.0).unitize().unwrap();
+        let x = Vec3::new(3.0, -2.0, 0.0).unitize().unwrap();
+        for p in [Vec3::ZERO, Vec3::new(100_000.1, -200_000.2, 50_000.3)] {
+            for i in 1..=200 {
+                let h = f64::from(i) * 5000.1;
+                let mut l = Line::from_points(p + z * h, p + x * h, 3);
+                l.make_nurb().unwrap();
+                let s = SurfOfRevolution::create_canonical(&k(), Curve::from(l), p, z, false)
+                    .unwrap_or_else(|e| panic!("a tip {h} along the axis: {e:?}"));
+                let tilt = s.position.z_axis().cross(z).length();
+                // the frame is remade where its Y is more than `EFF_ZERO` from square
+                assert!(tilt < 2.0 * EFF_ZERO, "{h}: turned by {tilt:e}");
+            }
+        }
     }
 
     #[test]
@@ -2931,6 +3025,38 @@ mod tests {
         assert!(polar_radius(&s) < 1.0);
         let off = off_the_formula(&k, &s);
         assert!(off < 1.0, "{off:e}");
+    }
+
+    /// An arc that starts a hair off the axis, as a round's section does where it runs round one
+    /// a hair wider (#32353): a quarter circle of radius `r` from `gap` off the axis at `r` along
+    /// it, out to `r + gap`. On its start circle a coordinate's rounding turned the angles by
+    /// `1e-13 / gap`, which put the NURB off the formula at the far end by up to 3 times the
+    /// check's tolerance; its far circle keeps every point within it.
+    #[test]
+    fn an_arc_starting_near_the_axis_measures_its_angles_on_its_far_circle() {
+        let k = k();
+        for (r, gap, h) in [(12.865_881, 1.19e-4, 98.68), (26.860_535, 4.65e-4, 238.28)] {
+            for i in 0..40 {
+                let f = f64::from(i);
+                let at = Vec3::new(1234.5 + 7.31 * f, -777.7 - 5.17 * f, h - r);
+                // in the direction (cos, sin) of a turn of 9 degrees each
+                let (s, c) = det::sin_cos(f * PI / 20.0);
+                let out = Vec3::new(c, s, 0.0);
+                let centre = at + out * gap;
+                let arc = BSplineCurve::create_arc_from_points(
+                    centre,
+                    centre + Vec3::Z * r,
+                    centre + out * r,
+                    NurbCircleParam::Quadratic,
+                )
+                .unwrap();
+                let s =
+                    SurfOfRevolution::create_canonical(&k, arc.into(), at, Vec3::Z, false).unwrap();
+                let off = off_the_formula(&k, &s);
+                assert!(off < 0.1, "{r} {i}: {off:e}");
+                assert!((polar_radius(&s) - r - gap).abs() < 1e-9, "{r} {i}");
+            }
+        }
     }
 
     /// The polar circle is the surface's whole sweep iso, so its angles are the surface's
