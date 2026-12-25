@@ -2230,8 +2230,9 @@ pub fn keep_offset_side(old: &LinkSource, src: &mut LinkSource) {
 /// Curve `curve` of sketch `sketch` now runs the other way along the same path: the offset curves
 /// taken from it keep their place. The side they keep is left or right along the curve, so it is
 /// swapped, and where along the curve each of their 3D curves comes from
-/// ([`solidcraft_sketch::WireSource::spans`]) is told from its other end, so each keeps its id. A curve that follows this one (projected, included or offset from it) turns round with
-/// it, and so do the ones that follow that.
+/// ([`solidcraft_sketch::WireSource::spans`]) is told from its other end, so each keeps its id. A curve
+/// that follows this one (projected, included or offset from it) turns round with it, and so do the
+/// ones that follow that.
 pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
     let mut turned = std::collections::BTreeSet::from([(sketch, curve.to_string())]);
     let mut pending = vec![(sketch, curve.to_string())];
