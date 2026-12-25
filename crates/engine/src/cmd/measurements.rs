@@ -30,7 +30,7 @@ use crate::schema::measurements::{
     MeasurementListParams, MeasurementPick, MeasurementRow, MeasurementState as State, MeasurementValue as Measure,
 };
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{EngineError, Result, Session};
+use crate::{EngineError, Result, Sel, Session};
 
 const ADD: TypedContract<MeasurementAddParams> = TypedContract::new();
 const LIST: TypedContract<MeasurementListParams> = TypedContract::new();
@@ -49,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MeasurementList>)
         .noundo()
         .read_only()
-        .params("→ measurements: [{id, name, value, state: ok|not_now|lost|unchecked, mm? or deg? or mm2? or mm3?, exact?, from?, to?, why?, items}], measured in the design as it is shown now"),
+        .params("→ measurements: [{id, name, value, state: ok|not_now|lost|unchecked, mm? or deg? or mm2? or mm3?, exact?, from?, to?, why?, items: [{type, body, index?, at?, name?, occurrence?, state}]}], measured in the design as it is shown now"),
     CommandSpec::new("measurement.edit", "Edit Kept Measurement", crate::checked!("measurement.edit", edit))
         .icon("edit")
         .contract(&EDIT)
@@ -185,14 +185,20 @@ fn stand(s: &Session, scene: &Scene, item: &MeasuredItem) -> Stand {
     let row = |body: &str, path: &[u64], state: State| MeasurementItem {
         kind: item.kind.clone(),
         body: body.to_string(),
+        index: None,
+        at: None,
         name,
         occurrence: Some(path.to_vec()).filter(|p| !p.is_empty()),
         state,
     };
     match find(s, scene, item) {
         Err((state, why)) => Stand { row: row(&item.body, &item.path, state), pick: Err(why) },
-        Ok(Spot { index, placed, .. }) => Stand {
-            row: row(&placed.world, &placed.path, State::Ok),
+        Ok(Spot { index, at, placed, .. }) => Stand {
+            row: MeasurementItem {
+                index,
+                at: at.map(|p| markups::point(solidcraft_doc::apply_point(&placed.frame, Vec3::from(p)))),
+                ..row(&placed.world, &placed.path, State::Ok)
+            },
             pick: Ok(match index {
                 Some(index) => json!({"type": item.kind, "body": placed.world, "index": index}),
                 None => json!({"type": "body", "name": placed.world}),
@@ -520,6 +526,75 @@ fn edge_picked(shown: &ModelBody, index: Option<usize>, at: Option<Vec3>) -> Opt
     }
 }
 
+/// Why a picked item can't be kept: the design has no lasting way back to it yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotKept {
+    /// A corner, a snap point or a point of a point cloud.
+    Point,
+    /// A sketch's curve, point or region.
+    Sketch,
+    /// A plane, an axis or a construction point, and whatever else is no face, edge or body.
+    Construction,
+    /// A face or an edge of a mesh body.
+    Mesh,
+}
+
+impl Session {
+    /// Why `measurement.add` can't keep the picked `sel` (`None`: it can).
+    pub fn measurement_refusal(&self, sel: &Sel) -> Option<NotKept> {
+        match sel {
+            Sel::Body { .. } => None,
+            Sel::Face { body, .. } | Sel::Edge { body, .. } => {
+                let mesh = self.world_state().is_ok_and(|st| st.body(body).is_some_and(|b| b.body.is_mesh()));
+                mesh.then_some(NotKept::Mesh)
+            }
+            Sel::Vertex { .. } | Sel::PointCloudPoint { .. } => Some(NotKept::Point),
+            Sel::SketchCurve { .. }
+            | Sel::SketchPoint { .. }
+            | Sel::PlacedSketchPoint { .. }
+            | Sel::SketchMidpoint { .. }
+            | Sel::ExternalSketchCurve { .. }
+            | Sel::ExternalSketchPoint { .. }
+            | Sel::SketchConstraint { .. }
+            | Sel::Profile { .. } => Some(NotKept::Sketch),
+            Sel::Plane { .. }
+            | Sel::ConstructionPoint { .. }
+            | Sel::Axis { .. }
+            | Sel::JointOrigin { .. }
+            | Sel::Occurrence { .. }
+            | Sel::Feature { .. }
+            | Sel::Drawing { .. } => Some(NotKept::Construction),
+        }
+    }
+
+    /// The picked `sel` as an item of `measurement.add`: the face or edge measured, and the point
+    /// picked when it lies on it (a click on one half of a wall can stand for the other half).
+    pub fn measurement_item(&self, sel: &Sel) -> std::result::Result<Value, NotKept> {
+        if let Some(why) = self.measurement_refusal(sel) {
+            return Err(why);
+        }
+        let (face, body, index, point) = match sel {
+            Sel::Face { body, index, point } => (true, body, *index, *point),
+            Sel::Edge { body, index, point } => (false, body, *index, *point),
+            Sel::Body { name } => return Ok(json!({"type": "body", "body": name})),
+            _ => return Err(NotKept::Construction),
+        };
+        let mut item = json!({"type": if face { "face" } else { "edge" }, "body": body, "index": index});
+        let on = self.world_state().ok().and_then(|st| {
+            let shown = st.body(body)?;
+            if face {
+                shown.body.point_lies_on_face(index, point, markups::reach(shown)).ok().flatten()
+            } else {
+                edge_picked(shown, Some(index), Some(point)).map(|(_, on)| on)
+            }
+        });
+        if let Some(on) = on {
+            item["at"] = json!(markups::point(on));
+        }
+        Ok(item)
+    }
+}
+
 /// Read a call's parameters, already checked against their contract.
 fn read<T: serde::de::DeserializeOwned>(p: &Value, cmd: &str) -> Result<T> {
     serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))
@@ -593,7 +668,14 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     }
     let scene = Scene::new(s)?;
     // A file written by hand can hold more than a design keeps: the rest is left in the file.
-    let measurements = s.doc.measurements.iter().take(MAX_MEASUREMENTS).map(|m| row(s, &scene, m)).collect::<Result<_>>()?;
+    let mut measurements = Vec::new();
+    for kept in s.doc.measurements.iter().take(MAX_MEASUREMENTS) {
+        // The Measure window lists them beside its thread and stops when the design changes.
+        if solidcraft_doc::progress::cancelled() {
+            return Err(EngineError::Cancelled(CMD.into()));
+        }
+        measurements.push(row(s, &scene, kept)?);
+    }
     reply(MeasurementList { measurements }, CMD)
 }
 

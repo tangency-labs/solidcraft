@@ -116,6 +116,14 @@ pub struct MeasurementItem {
     pub kind: String,
     /// The body as the design shows it now; for one that is not there, its own name.
     pub body: String,
+    /// The face or edge by its index now (`model.faces`, `model.edges`). Absent for a body, and
+    /// for one that is not there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    /// The point of the face or edge that was picked, or the nearest one now (mm), where the
+    /// design shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
     /// The lasting name of the face or edge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
