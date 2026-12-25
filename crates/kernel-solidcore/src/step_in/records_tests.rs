@@ -1018,7 +1018,16 @@ fn own_record_and_body_is_bit_identical_to_the_double_clone_and_check() {
         assert_eq!(body.size.to_bits(), old_body.size.to_bits(), "{name}: size");
         assert_eq!(body.holds_kernel_form(), old_body.holds_kernel_form(), "{name}: kernel form");
         assert_eq!((body.color(), body.paint(), body.face_sources(), body.unchecked_faces()), (None, None, None, Vec::new()), "{name}: bare");
-        assert_ne!(body.solid_id(), src.solid_id(), "{name}: own allocation");
+        // Only ready, checked geometry can be shared. The saved record owns its face storage.
+        if matches!(src.record, crate::body::RecordCell::Ready(_)) && !src.is_mesh() {
+            assert_eq!(body.solid_id(), src.solid_id(), "{name}: share checked geometry");
+        } else {
+            assert_ne!(body.solid_id(), src.solid_id(), "{name}: independently validated geometry");
+        }
+        if !record.faces.is_empty() {
+            assert_ne!(record.faces.as_ptr(), body.record().faces.as_ptr(), "{name}: separate persisted faces");
+            assert_ne!(record.faces.as_ptr(), src.record().faces.as_ptr(), "{name}: separate source faces");
+        }
     }
 }
 
