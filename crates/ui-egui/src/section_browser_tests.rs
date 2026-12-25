@@ -1469,6 +1469,50 @@ fn a_sections_menus_look_at_its_cut() {
     assert!(faces_the_cut(&h, true, home.distance), "a saved section: {:?}", h.app.cam);
 }
 
+/// A section beside the model cuts nothing: with a panel over half of the view, Look At keeps the
+/// same point of its plane however often it is asked, where a cut goes to the free half (#40157).
+#[test]
+fn look_at_a_section_that_cuts_nothing_stays_in_place() {
+    let mut h = front_cut();
+    let view = h.app.viewport.rect.unwrap();
+    let panel = egui::Rect::from_min_max(pos2(view.center().x, view.top()), view.max);
+    let look = |h: &mut Harness| {
+        h.app.viewport.host_windows = Some(vec![panel]);
+        let plane = json!(h.app.session.section[0].id);
+        crate::section_look_at::look_at(&mut h.app, &plane);
+        h.app.cam.target
+    };
+    let start = h.app.cam;
+    let cut = look(&mut h);
+    assert!((cut.x - 20.0).abs() > 1.0, "the cut's middle, x = 20, is off the view's middle: {cut:?}");
+
+    h.app.cam = start;
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 100})).unwrap();
+    for turn in 0..4 {
+        let at = look(&mut h);
+        assert!((at - cad_values::Vec3::new(start.target.x, 100.0, start.target.z)).len() < 1e-6, "turn {turn}: {at:?}");
+    }
+}
+
+/// The arrow keys pick a section as a click on its row does, a saved one too, and stop on the
+/// folder with the pick kept (#40157).
+#[test]
+fn the_arrow_keys_pick_sections() {
+    use crate::section_look_at::{Section, picked};
+    let mut h = front_cut();
+    h.app.run("inspect.section.save", json!({"name": "Middle"})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 10, "add": true})).unwrap();
+    h.frames(3);
+    let (saved, plane) = (Section::Saved("Middle".into()), Section::Plane(h.app.session.section.last().unwrap().id));
+    click(&mut h, "row:Middle");
+    assert_eq!(picked(&h.app), Some(&saved));
+    for (key, now) in [("ArrowDown", &plane), ("ArrowUp", &saved), ("ArrowUp", &saved)] {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+        assert_eq!(picked(&h.app), Some(now), "{key}");
+    }
+}
+
 /// The keys the row's menu stands for act on the section picked: V its eye, Delete the section.
 #[test]
 fn show_hide_and_delete_act_on_the_picked_section() {

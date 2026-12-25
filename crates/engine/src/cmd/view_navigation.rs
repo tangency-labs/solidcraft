@@ -10,7 +10,7 @@ use crate::schema::view_navigation::{
     AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraReply, DisplayToggleParams, DisplayToggleResult,
     FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock, HistoryLayoutParams, HistoryLayoutResult,
     LayoutMode, LayoutParams, LayoutResult, NavigateParams, NavigateResult, NavigationBarParams, NavigationBarResult, NavigationTool,
-    NavigatorParams, NormalToParams, PerspectiveParams, PerspectiveResult, PresetQuality, RenderBrowser, RenderFocus, RenderLive,
+    NavigatorParams, NormalToParams, NormalToReply, PerspectiveParams, PerspectiveResult, PresetQuality, RenderBrowser, RenderFocus, RenderLive,
     RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderSelect, RenderStageParams, RenderStageResult, RibbonTabsOnly,
     RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, TimelinePanelParams, TimelinePanelResult, ToolParams, ToolResult,
     ToolbarResetAll, ToolbarResetAllParams, VisualStyle, VisualStyleParams, VisualStyleResult, ZoomTool,
@@ -228,8 +228,8 @@ CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.
         .noundo()
         .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| NORMAL_TO_NEEDS.into()))
         .contract(&NORMAL_TO_CONTRACT)
-        .output(output_schema_for::<CameraReply>)
-        .params("camera?: Camera (default: current session camera or home view) → camera; Look At the first selected planar face, plane or profile of a finished sketch, centered on the picked point (a profile: its centroid); section?: a plane's id in the Section Analysis, hidden or not, or a saved section's name (its first plane), faced from its open side instead of the selection and centered on what it cuts; repeat while aligned to flip the side; preserves scale and projection"),
+        .output(output_schema_for::<NormalToReply>)
+        .params("camera?: Camera (default: current session camera or home view) → camera; Look At the first selected planar face, plane or profile of a finished sketch, centered on the picked point (a profile: its centroid); section?: a plane's id in the Section Analysis, hidden or not, or a saved section's name (its first plane), faced from its open side instead of the selection and centered on what it cuts (`cuts`: whether it cuts a visible body; if not, the view keeps looking where it did); repeat while aligned to flip the side; preserves scale and projection"),
 CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("view_front").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("view_back").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("view_left").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
@@ -385,9 +385,10 @@ fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(cmd, "invalid camera"))?;
     // A section hides its normal's side, so its cut is seen from there. A plane that cuts nothing
     // keeps the view where it looked, on the plane.
+    let middle = section.and_then(|c| crate::view::section_middle(s, &c));
     let faced = section.map(|c| {
         let looked_at = || cad_values::Plane::from_normal(c.origin, c.normal).map_or(cam.target, |on| on.to_world(on.to_local(cam.target)));
-        (crate::view::section_middle(s, &c).unwrap_or_else(looked_at), c.normal)
+        (middle.unwrap_or_else(looked_at), c.normal)
     });
     let (point, normal) = faced.or(picked).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?;
     // Promoted from viewport::look_at_selection: asking again from the normal side flips it.
@@ -395,7 +396,7 @@ fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
     let mut to = cam.looking_from(direction);
     to.target = point;
     s.camera = Some(to);
-    camera_reply(cmd, to)
+    typed_reply(cmd, NormalToReply { camera: to, cuts: section.map(|_| middle.is_some()), param_warnings: Vec::new() })
 }
 
 // UI-owned settings follow the layout command: validate here, apply in the UI adapter.

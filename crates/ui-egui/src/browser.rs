@@ -542,8 +542,8 @@ struct BodyRevealSource {
     creator: u64,
 }
 
-/// What is picked in the browser (parts, canvases, joints, motion links, timeline folders) and the
-/// timeline's Shift-click range start, parked with their design in its tab slot while another
+/// What is picked in the browser (parts, canvases, joints, motion links, a section, timeline
+/// folders) and the timeline's Shift-click range start, parked with their design in its tab slot while another
 /// design is shown (#6990). They name things by numbers every design reuses, so another design
 /// must never see them; and a design shown only to draw its view window gives them back as they
 /// were.
@@ -554,6 +554,7 @@ pub(crate) struct BrowserPicks {
     canvases: Vec<ObjectId>,
     joints: Vec<u64>,
     links: Vec<usize>,
+    section: Option<(u64, crate::section_look_at::Section)>,
     timeline_groups: Vec<ObjectId>,
     timeline_anchor: Option<String>,
 }
@@ -567,6 +568,7 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
         canvases: std::mem::take(&mut t.picked_canvases),
         joints: std::mem::take(&mut t.picked_joints),
         links: std::mem::take(&mut t.picked_links),
+        section: t.picked_section.take(),
         timeline_groups: std::mem::take(&mut t.picked_timeline_groups),
         timeline_anchor: t.timeline_anchor.take(),
     }
@@ -594,6 +596,7 @@ pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
     t.picked_canvases = picks.canvases;
     t.picked_joints = picks.joints;
     t.picked_links = picks.links;
+    t.picked_section = picks.section;
     t.picked_timeline_groups = picks.timeline_groups;
     t.timeline_anchor = picks.timeline_anchor;
 }
@@ -1455,6 +1458,7 @@ pub(crate) mod class {
     pub(crate) const VIEW: u32 = 10;
     pub(crate) const RENDER: u32 = 11;
     pub(crate) const WELD: u32 = 12;
+    pub(crate) const SECTION: u32 = 13;
 }
 
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
@@ -4814,7 +4818,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
         let key = format!("saved_section:{name}");
         let r = node_row(
             rows,
-            Spec { key: &key, ..Default::default() },
+            Spec { key: &key, item: true, class: class::SECTION, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(shown),
@@ -4849,7 +4853,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
         let plane_key = format!("section_plane:{id}");
         let r = node_row(
             rows,
-            Spec { key: &plane_key, ..Default::default() },
+            Spec { key: &plane_key, item: true, class: class::SECTION, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(shown),

@@ -74,9 +74,16 @@ pub(crate) fn follow_rename(app: &mut SolveApp, old: &str, new: &str) {
 }
 
 /// Turn the view to face `section` (a plane's id, or a saved section's name), its cut in the
-/// middle of the free view; asked again, from the other side. A refusal is on the status line.
+/// middle of the free view; asked again, from the other side. A plane that cuts nothing keeps the
+/// view where it looks. A refusal is on the status line.
 pub(crate) fn look_at(app: &mut SolveApp, section: &Value) {
-    if app.run("view.normal_to", json!({ "camera": app.cam, "section": section })).is_ok() {
+    let Ok(reply) = app.run("view.normal_to", json!({ "camera": app.cam, "section": section })) else { return };
+    if reply["cuts"] == json!(false) {
+        // The view keeps looking where it did. Centring that point again would move the view along
+        // the plane with every turn.
+        app.follow_view_request(true);
+        app.home.open = false;
+    } else {
         app.show_normal_view(None);
     }
 }

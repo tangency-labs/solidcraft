@@ -5972,6 +5972,12 @@ fn look_at_faces_a_section_squarely() {
     s.execute("inspect.section", &json!({"plane":"XZ","at":100})).unwrap();
     let aside = face(&mut s, json!(1), &solidcraft_viewport::Camera { target: Vec3::new(1.0, 2.0, 3.0), ..start });
     assert!(aside.target.dist(Vec3::new(1.0, 100.0, 3.0)) < 1e-9, "{aside:?}");
+    // The reply tells the two apart; without a section it says nothing of a cut.
+    let mut cuts = |params: Value| s.execute("view.normal_to", &params).unwrap().get("cuts").cloned();
+    assert_eq!(cuts(json!({"section": 1})), Some(json!(false)));
+    assert_eq!(cuts(json!({"section": "Middle"})), Some(json!(true)));
+    s.selection = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    assert_eq!(s.execute("view.normal_to", &json!({})).unwrap().get("cuts"), None);
 }
 
 /// Look At on a section that isn't there, or isn't named as one, is refused and leaves the view.

@@ -241,14 +241,29 @@ pub enum FacedSection {
     Saved(String),
 }
 
-/// What the standard views and `view.normal_to` return: the camera after the turn, which the
-/// session keeps as its view.
+/// What the standard views return: the camera after the turn, which the session keeps as its view.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CameraReply {
     /// The camera now.
     #[schemars(with = "CameraParam")]
     #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `view.normal_to` returns: the camera after the turn, which the session keeps as its view.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NormalToReply {
+    /// The camera now.
+    #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
+    pub camera: solidcraft_viewport::Camera,
+    /// With `section`: whether its plane cuts a visible body. The view is centred on that cut, else
+    /// it keeps looking where it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cuts: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
