@@ -45,6 +45,11 @@
 //! 6. `B` is a part of the base itself, and the square of the distance to every point of the inset of
 //!    `A` is convex over the parameters that hold both ([`super::own_inset`]).
 //!
+//! **Where a net stands in for a definition.** A face's pieces can be those of a net fitted to what the
+//! face is (a blend, a swept wall), with a bound for how far the two lie apart and none for how far
+//! their normals turn. The bound counts in every distance here. But 3 to 6 read the tangent planes of
+//! `F`: for such an `F`, or the base of one, 1 and 2 alone are asked (#39522 review).
+//!
 //! **What gap to ask for.** An inset lies the wall from its own face all over, so of the whole wall no
 //! bound could tell it: hulls say less than what they hold. Let the gap be less by `e` and 5 tells it
 //! by pieces of a size `h` with about `h^2 / 8r < e` at a radius `r` of the face, however its net is
@@ -390,6 +395,8 @@ impl FaceClearance {
         if apart(from, to, far) {
             return Ok(Clear::Whole);
         }
+        // (its net's normals are not its own: module docs)
+        let exact = of.face.slack <= 0.0;
         let middle = |p: &Part| {
             let [u0, u1, v0, v1] = p.uv;
             Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1))
@@ -421,7 +428,7 @@ impl FaceClearance {
             if apart(&a, &s, far) {
                 continue;
             }
-            let by = if *above > 0.0 {
+            let by = if exact && *above > 0.0 {
                 beyond((&a, *above, *side), &s, gap, binomials)?
             } else {
                 Beyond::No
@@ -443,12 +450,12 @@ impl FaceClearance {
                 continue;
             }
             let untold = if again { Clear::Inside } else { Clear::Nothing };
-            if !(again && on.is_none()) && leans(&a, &s, *side, deep) {
+            if exact && !(again && on.is_none()) && leans(&a, &s, *side, deep) {
                 let mut inner = true;
                 for leaf in &a.leaves {
                     let tangents = leaf.tangents(binomials)?;
                     let jumps = creases.within(&leaf.piece);
-                    inner = tangents.ahead(leaf, &s, jumps, gap, binomials)?
+                    inner = tangents.ahead(leaf, (&s, own.slack), (jumps, gap), binomials)?
                         || deep > 0.0 && tangents.level((leaf, *side), &s, deep);
                     inner = inner
                         && (*above <= 0.0 || leaf.has_regular_inset((*above, *side), binomials)?);
@@ -847,13 +854,13 @@ impl Tangents {
         Some([(to_u * vv - to_v * uv) / det, (to_v * uu - to_u * uv) / det])
     }
 
-    /// Condition 3 of the module docs: all of `a`, whose tangents these are, ahead of all of `s`.
+    /// Condition 3 of the module docs: all of `a`, whose tangents these are, ahead of all of `s` and of
+    /// what lies within `slack` of it.
     fn ahead(
         &self,
         a: &Leaf,
-        s: &Part,
-        jumps: [f64; 2],
-        gap: f64,
+        (s, slack): (&Part, f64),
+        (jumps, gap): ([f64; 2], f64),
         binomials: &Binomials,
     ) -> Result<bool> {
         let Some([along_u, along_v]) = self.within_plane(centre(&a.piece) - s.centre) else {
@@ -881,6 +888,7 @@ impl Tangents {
             let d = Vec3::new(x, y, z);
             let ahead = a.hull.extent_along(d).0 - s.extent_along(d).1;
             // (a NaN is no proof)
+            let off = off + slack * d.length() * (1.0 + gamma(8));
             if ahead.is_nan() || round_down(ahead) <= off {
                 return Ok(false);
             }
@@ -1205,6 +1213,17 @@ mod tests {
         (d, towards): (f64, Point3),
         gaps: &[f64],
     ) -> Vec<Clear> {
+        fitted_inset_told(k, b, f, (d, towards, 0.0), gaps)
+    }
+
+    /// The same of a face whose net is said to lie within `slack` of what the face is.
+    fn fitted_inset_told(
+        k: &Kernel,
+        b: &mut Brep,
+        f: FaceId,
+        (d, towards, slack): (f64, Point3, f64),
+        gaps: &[f64],
+    ) -> Vec<Clear> {
         use crate::surface::offset_surface::OffsetSurface;
         let mut inset = b.clone_standing_for_self_keeping_definitions().unwrap();
         let base = surface_of(b, f).unwrap();
@@ -1225,7 +1244,16 @@ mod tests {
             .collect();
         moved.sort_by(|(a, _), (b, _)| a.total_cmp(b));
         inset.face_mut(f).unwrap().surface = Some(moved.remove(0).1);
-        let inside = FaceInside::of(k, &inset, f, Point3::ZERO).unwrap();
+        let mut inside = FaceInside::of(k, &inset, f, Point3::ZERO).unwrap();
+        if slack > 0.0 {
+            assert!(
+                inside.above > 0.0,
+                "the inset is held as a surface of its own"
+            );
+            // (as it is made ready for such a net)
+            inside.of.face.slack = slack;
+            inside.lines = None;
+        }
         let ready = FaceClearance::of(k, b, f, Point3::ZERO).unwrap();
         gaps.iter()
             .map(|&gap| {
@@ -1247,6 +1275,27 @@ mod tests {
         let axis = Point3::new(0.0, 0.0, 35.5);
         let told = own_inset_told(&k, &mut b, wall, (3.0, axis), &[2.997, 3.003]);
         assert_eq!(told, [Clear::Whole, Clear::Nothing]);
+    }
+
+    /// #39522 (review): how far the other face may lie from its net counts where one is told to lie
+    /// ahead of the other. The top of a box ends 0.001 before the side of the next box, square to it:
+    /// all of it lies to one side, so none of its inside is a nearest point. With a side that may lie
+    /// 0.01 from its net it may lie on both, and nothing is told.
+    #[test]
+    fn a_face_beside_a_net_is_ahead_of_all_that_the_net_stands_for() {
+        let mut k = Kernel::default();
+        let mut top = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let beside = Point3::new(10.001, 0.0, 0.0);
+        let mut b = create_box(&mut k, beside, 10.0, 10.0, 20.0).unwrap();
+        let f = face_through(&k, &top, Point3::new(5.0, 5.0, 10.0));
+        let side = face_through(&k, &b, Point3::new(10.001, 5.0, 10.0));
+        let inside = FaceInside::of(&k, &top, f, Point3::ZERO).unwrap();
+        for (slack, want) in [(0.0, Clear::Inside), (0.01, Clear::Nothing)] {
+            let mut ready = FaceClearance::of(&k, &b, side, Point3::ZERO).unwrap();
+            ready.of.face.slack = slack;
+            let told = ready.proves_inside(&k, &mut b, (&mut top, &inside), 1.0);
+            assert_eq!(told.unwrap(), want, "a net within {slack}");
+        }
     }
 
     /// A gutter 10 long with a lid at `y = 10`, its one face below that swept from a curve of degree 2
@@ -1285,6 +1334,22 @@ mod tests {
         assert_eq!(told, [Clear::Whole]);
         let told = own_inset_told(&k, &mut b, f, (6.0, inside), &[5.93, 5.999]);
         assert_eq!(told, [Clear::Nothing, Clear::Nothing]);
+    }
+
+    /// #39522 (review): the normals of a net that stands in for a definition tell nothing. The trough
+    /// above is told from its own inset by 4.9 while its net is what the face is. With the net said to
+    /// lie within a nanometre of the face, no bound says how far the normals turn, and the inset is not
+    /// told from it. It was, by the net's own normals.
+    #[test]
+    fn a_net_fitted_to_a_definition_is_not_told_by_its_normals() {
+        let mut k = Kernel::default();
+        let net = [[-10.0, 10.0], [0.0, -10.0], [10.0, 10.0]];
+        let (mut b, f) = gutter(&mut k, &net, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let inside = Point3::new(0.0, 8.0, 5.0);
+        for (slack, want) in [(0.0, Clear::Whole), (1e-6, Clear::Nothing)] {
+            let told = fitted_inset_told(&k, &mut b, f, (4.9, inside, slack), &[4.8]);
+            assert_eq!(told, [want], "a net within {slack}");
+        }
     }
 
     /// #39522: a face with a crease is not told clear of its own inset by how little it bends beside

@@ -21,8 +21,10 @@
 //!
 //! **At a crease** (solidcraft#39522) the two offsets run on to the corner between them, or end
 //! there: a point of the edge where S has the normal `n` and the face across it `m` moves by
-//! `d (n + m) / (1 + n·m)`, and that is what has to lie beyond E'. Where the two go on smoothly it
-//! is `d n` again. So a foot under a wall that leans out keeps its inset, though every point of it
+//! `d (n + m) / (1 + n·m)`, and that has to lie beyond E' as well. Where the two go on smoothly it
+//! is `d n` again. That corner is the one of the two tangent planes: offsets of curved faces meet
+//! beside it, so it only ever keeps a face, and none is left out by it that `d n` would keep
+//! ([`beyond`]). So a foot under a wall that leans out keeps its inset, though every point of it
 //! is within the wall of E: one 3 mm high, under a wall that leans out by 45 degrees, inset by 4 mm
 //! still reaches 0.66 mm above E'. It is read as a last piece where it is parted in two or more
 //! faces with one face above them all, as a strip is once `closing_strips` has split it.
@@ -222,15 +224,16 @@ fn last_piece(
     Ok(None)
 }
 
-/// The point at `t` of the edge that `u` uses, and how far from it the offsets by 1 of the faces of
-/// `u` and of `across` meet; that of the face of `u` alone without `across`. `None` where a normal
+/// The point at `t` of the edge that `u` uses, the normal of the face of `u` there, and how far from
+/// the point the offsets by 1 of the tangent planes of that face and of the one of `across` meet: the
+/// normal again without `across`. `None` where a normal
 /// cannot be read, or the two faces fold back on each other.
 fn corner(
     k: &Kernel,
     b: &mut Brep,
     [u, across]: [Option<EdgeuseId>; 2],
     t: f64,
-) -> Result<Option<(Point3, Vec3)>> {
+) -> Result<Option<(Point3, [Vec3; 2])>> {
     let mut read = |u: Option<EdgeuseId>| -> Result<Option<(Point3, Vec3)>> {
         let Some(u) = u else {
             return Ok(None);
@@ -244,13 +247,27 @@ fn corner(
         return Ok(None);
     };
     if across.is_none() {
-        return Ok(Some((at, n)));
+        return Ok(Some((at, [n, n])));
     }
     let Some((_, m)) = read(across)? else {
         return Ok(None);
     };
     let both = 1.0 + n.dot(m);
-    Ok((both > FOLDED).then(|| (at, (n + m) * (1.0 / both))))
+    Ok((both > FOLDED).then(|| (at, [n, (n + m) * (1.0 / both)])))
+}
+
+/// Whether a point at `depth` under the plane lies beyond the plane's offset by `wall`, moved by
+/// `wall` times each of `moves`: how far the normal there and the corner beside it go along the
+/// plane's own normal. Both have to: the corner of two curved offsets is not that of their tangent
+/// planes. A foot of radius 100 under a groove, both turned about its axis, was left out by the corner
+/// alone where 0.17 mm of its inset by 3.34 still bounds the cavity (#39522 review).
+///
+/// Pinned by `a_corner_leaves_out_no_piece_that_its_normal_keeps`.
+fn beyond(depth: f64, moves: [f64; 2], wall: f64, margin: f64) -> bool {
+    // (a NaN is no proof)
+    moves
+        .into_iter()
+        .all(|along| depth + wall * along <= wall - margin)
 }
 
 /// Whether the plane's offset by `wall` passes the offsets of the whole piece and of its zone, up
@@ -279,12 +296,13 @@ fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> 
             };
             let span = edge::interval(b, e)?;
             for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                let Some((at, moved)) = corner(k, b, [Some(u), across], span.evaluate(part))?
+                let Some((at, moves)) = corner(k, b, [Some(u), across], span.evaluate(part))?
                 else {
                     return Ok(false);
                 };
                 let depth = (end.origin - at).dot(end.normal);
-                if depth + wall * moved.dot(end.normal) > wall - margin {
+                let moves = moves.map(|m| m.dot(end.normal));
+                if !beyond(depth, moves, wall, margin) {
                     return Ok(false);
                 }
             }
@@ -400,5 +418,44 @@ impl RoundEnds {
         let from = b.vertex(from)?.point;
         let nearer = b.vertex(v)?.point.distance(from) <= b.vertex(w)?.point.distance(from);
         Ok(Some(if nearer { over_v } else { over_w }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::beyond;
+
+    /// #39522 (review): the corner of two tangent planes leaves out no piece that the normal alone
+    /// keeps. A cylinder of radius 100 stands on the plane `z = x / 50` and ends at `z = 3` in a groove
+    /// of radius 5, turned about the same axis: its normal there leans up by 4 in 5, so the corner of
+    /// the two tangent planes goes up by half the wall. At `x = -100` the edge is 5 above the plane.
+    /// Inset by 3.34 the two surfaces meet at `z = 7 - sqrt(8.34^2 - 6.34^2)` = 1.5815, and the plane's
+    /// inset is at 1.4075 there: the foot keeps a face, which the corner alone, at `z = 1.33`, took
+    /// away. By 5.5 both have passed it. And a foot under a wall that leans out by 45 degrees, 3 high
+    /// and inset by 4, passes by its normal alone, and is kept by its corner.
+    #[test]
+    fn a_corner_leaves_out_no_piece_that_its_normal_keeps() {
+        let margin = 1e-4;
+        let long = (1.0 + 0.02_f64 * 0.02).sqrt();
+        let normal = [0.02 / long, 0.0, -1.0 / long];
+        // the outward normal at x = -100, and the corner
+        let (n, corner) = ([-1.0, 0.0, 0.0], [-1.0, 0.0, 0.5]);
+        let along = |v: [f64; 3]| v.iter().zip(normal).map(|(a, b)| a * b).sum::<f64>();
+        let moves = [along(n), along(corner)];
+        let depth = 5.0 / long;
+        assert!(
+            beyond(depth, [moves[1]; 2], 3.34, margin),
+            "the corner alone"
+        );
+        assert!(!beyond(depth, moves, 3.34, margin), "the foot has an inset");
+        assert!(beyond(depth, moves, 5.5, margin), "the foot has none");
+
+        // tan(22.5 degrees)
+        let lean = 2.0_f64.sqrt() - 1.0;
+        assert!(beyond(3.0, [0.0; 2], 4.0, margin), "the normal alone");
+        assert!(
+            !beyond(3.0, [0.0, lean], 4.0, margin),
+            "the corner is above"
+        );
     }
 }
