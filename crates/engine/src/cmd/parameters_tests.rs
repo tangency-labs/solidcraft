@@ -3067,6 +3067,46 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
 
+/// The JSON path of every negative zero in `v`.
+fn negative_zeros(v: &Value, at: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Number(n) => {
+            if n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative()) {
+                out.push(at.to_string());
+            }
+        }
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| negative_zeros(x, &format!("{at}[{i}]"), out)),
+        Value::Object(m) => m.iter().for_each(|(k, x)| negative_zeros(x, &format!("{at}.{k}"), out)),
+        _ => {}
+    }
+}
+
+/// A value that works out to negative zero (`-0`, `0 * -3`, the negative of a zero parameter) is reported as 0, not
+/// `-0.0`, by the commands that report parameters and expressions, and in the exported table. Other values read as before.
+#[test]
+fn a_value_that_works_out_to_negative_zero_is_reported_as_zero() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0 mm"}));
+    let mut found = Vec::new();
+    for expression in ["-0", "-0 mm", "0 * -3", "-(5 mm - 5 mm)", "-gap"] {
+        let reply = run(&mut s, "expr.evaluate", json!({"expression": expression}));
+        assert_eq!((reply["ok"].as_bool(), reply["value"].as_f64()), (Some(true), Some(0.0)), "{expression}: {reply}");
+        negative_zeros(&reply, expression, &mut found);
+    }
+    negative_zeros(&run(&mut s, "expr.evaluate", json!({"expression": "-0 deg", "kind": "angle"})), "-0 deg", &mut found);
+    negative_zeros(&run(&mut s, "parameters.add", json!({"name": "back", "expression": "-gap"})), "parameters.add", &mut found);
+    run(&mut s, "parameters.add", json!({"name": "turn", "expression": "-0 deg"}));
+    negative_zeros(&run(&mut s, "parameters.list", json!({})), "parameters.list", &mut found);
+    assert!(found.is_empty(), "negative zero in: {found:?}");
+    let exported = run(&mut s, "parameters.export", json!({}));
+    let text = exported["text"].as_str().unwrap_or_default();
+    assert!(text.lines().any(|l| l.starts_with("back,") && l.ends_with(",0,,false")), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("turn,") && l.ends_with(",0,,false")), "{text}");
+    // Nothing else changes: a value that is not zero reads as it did, and the zero still adds up.
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "-gap + 5 mm"}))["value"], json!(5.0));
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "-0.1 - 0.2"}))["value"], json!(-0.3));
+}
+
 /// #23248: a 10 x `E` rectangle with its two top corners rounded r 1. `E` from 3 to 2 would turn
 /// the rounds' corners over, and from 2 to 2.2 the sketch conflicts. Either change, one value or
 /// in `changes`, is refused with the values as they were, so the solid still matches `E`: the
@@ -3261,6 +3301,30 @@ fn a_mate_conflict_warning_gives_the_gap_in_the_designs_unit_and_undo_is_unchang
     let redone = run(&mut s, "edit.redo", json!({}));
     assert!(redone.get("mate_warnings").is_none(), "{redone}");
     assert_eq!(expr_of(&mut s, "G"), "0.3 in");
+}
+
+#[test]
+fn a_parameter_import_that_leaves_a_mate_in_conflict_says_which_and_by_how_much() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    // Rows that keep every mate (G as it is, and a new parameter): nothing to say.
+    let quiet = run(&mut s, "parameters.import", json!({"text": "name,expression\nG,5 mm\nextra,1 mm\n"}));
+    assert!(quiet.get("mate_warnings").is_none(), "{quiet}");
+    assert_eq!(quiet["imported"], json!(["G", "extra"]), "{quiet}");
+    // D1 wants the block 8 mm off the plate, D2 wants 2: they disagree by 6 mm.
+    let imported = run(&mut s, "parameters.import", json!({"text": "name,expression\nG,8 mm\n"}));
+    let warnings = imported["mate_warnings"].as_array().unwrap_or_else(|| panic!("no mate_warnings in {imported}"));
+    assert_eq!(warnings.len(), 1, "{imported}");
+    let line = warnings[0].as_str().unwrap_or_default();
+    for part in ["D2", "Plate", "Block", "6.0000 mm"] {
+        assert!(line.contains(part), "`{part}` missing from: {line}");
+    }
+    // The import itself stays, as it always has.
+    assert_eq!(expr_of(&mut s, "G"), "8 mm");
+    // Importing the value back puts the mates right, and the reply is silent again.
+    let back = run(&mut s, "parameters.import", json!({"text": "name,expression\nG,5 mm\n"}));
+    assert!(back.get("mate_warnings").is_none(), "{back}");
 }
 
 #[test]

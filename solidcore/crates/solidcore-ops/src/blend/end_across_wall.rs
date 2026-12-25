@@ -13,7 +13,9 @@ use solidcore::blend::end_across_wall::{
 use solidcore::blend::past_opening::edges_through;
 use solidcore::Vec3;
 
-use super::round_into_wall::{blend_through, curve, swept, take_marked, Steps, Through};
+use super::round_into_wall::{
+    blend_through, curve, swept, take_marked, Pieces, Set, Steps, Through,
+};
 use super::{blend_expect, edge_point, Blend, BlendOptions, InTurn, SplitEnds};
 use crate::boolean::boolean;
 use crate::session::with_body;
@@ -102,6 +104,7 @@ pub(super) fn blend_ending_across_wall(
             },
             in_turn: InTurn::No,
             split,
+            pieces: Pieces::Either,
         },
     };
     // the block only where the edge has no vertex to end the round at
@@ -154,7 +157,12 @@ impl Rounds<'_> {
         if block && !self.runs_on(&out, block)? {
             return Ok(None);
         }
-        match blend_through(&out, self.mids, 0, self.tolerance(), self.steps, None)? {
+        // the points are on every piece of the picked edges ([`Self::runs_on`]): none to look for
+        let set = Set {
+            mids: self.mids.to_vec(),
+            picked: Vec::new(),
+        };
+        match blend_through(&out, moved, &set, 0, self.tolerance(), self.steps, None)? {
             Through::Made => {}
             Through::TooLarge { .. } | Through::Refused => return Ok(None),
         }
