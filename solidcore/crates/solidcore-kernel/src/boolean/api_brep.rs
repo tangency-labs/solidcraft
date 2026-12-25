@@ -1391,16 +1391,110 @@ fn merge_boolean_with_driver_in(
     operation: BooleanOperation,
     options: Option<MergeOptions>,
     method: MergeMethod,
-    mut driver: crate::boolean::merge::p3::DependencyMerge,
+    driver: crate::boolean::merge::p3::DependencyMerge,
 ) -> Result<MergeOutcome> {
-    // SmMerge sMerge(*pContext, pBrep1, pBrep2) (or 0, 0, &sOptions): tolerance and
-    // angle 0, both computed by the constructor.
-    use crate::boolean::merge::p3::BooleanDriver;
     // (not upstream) counted, for tests of how many booleans an operation runs
     k.work_counters.add_boolean();
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
     glue_self_touching_edges(k, &mut brep1)?;
     glue_self_touching_edges(k, &mut brep2)?;
+    // (not upstream: #13802, #16349) read-only check for an unattributed full-period
+    // cylinder/cone seam grazing a peer planar face. We always try the merge with the
+    // operands' original seams first so every case that already succeeds keeps its exact
+    // faces and picks; only if that attempt fails or leaves a grazing-seam sliver do we
+    // replay on snapshotted operands with the grazing seam rotated away.
+    let seam_plan = if matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    ) && options.is_none_or(|o| !o.keep_other_brep)
+    {
+        find_grazing_operand_seams(k, &brep1, &brep2, operation)?
+    } else {
+        GrazingSeamPlan::default()
+    };
+    let retry_state = if seam_plan.is_empty() {
+        None
+    } else {
+        let max_input_tol = max_entity_tolerance(&brep1).max(max_entity_tolerance(&brep2));
+        match (driver.fresh_for_retry(), brep1.snapshot(), brep2.snapshot()) {
+            (Some(retry_driver), Ok(s1), Ok(s2)) => Some((
+                retry_driver,
+                s1,
+                s2,
+                k.upstream_ub_passed.clone(),
+                max_input_tol,
+            )),
+            _ => None,
+        }
+    };
+
+    let attempt1 = run_boolean_merge_attempt(k, brep1, brep2, operation, options, method, driver);
+    let Some((retry_driver, s1, s2, saved_ub, max_input_tol)) = retry_state else {
+        return attempt1;
+    };
+    let needs_retry = match &attempt1 {
+        Err(e) if e.is_cancelled() => return attempt1,
+        Err(_) => true,
+        Ok((outcome, _, _)) => {
+            has_grazing_seam_sliver(k, &outcome.result, &seam_plan)?
+                || has_blown_tolerance(&outcome.result, max_input_tol)
+        }
+    };
+    if !needs_retry {
+        return attempt1;
+    }
+
+    let attempt1_ub = k.upstream_ub_passed.clone();
+    k.upstream_ub_passed = saved_ub;
+    let mut retry_b1 = Brep::new();
+    retry_b1.restore(s1);
+    let mut retry_b2 = Brep::new();
+    retry_b2.restore(s2);
+    if !apply_grazing_seam_plan(k, &mut retry_b1, &mut retry_b2, &seam_plan)? {
+        k.upstream_ub_passed = attempt1_ub;
+        return attempt1;
+    }
+    match run_boolean_merge_attempt(
+        k,
+        retry_b1,
+        retry_b2,
+        operation,
+        options,
+        method,
+        retry_driver,
+    ) {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(out2) => {
+            let out2_bad = has_grazing_seam_sliver(k, &out2.0.result, &seam_plan)?
+                || has_blown_tolerance(&out2.0.result, max_input_tol);
+            if attempt1.is_err() || !out2_bad {
+                Ok(out2)
+            } else {
+                k.upstream_ub_passed = attempt1_ub;
+                attempt1
+            }
+        }
+        Err(_) => {
+            k.upstream_ub_passed = attempt1_ub;
+            attempt1
+        }
+    }
+}
+
+/// Runs one boolean merge attempt on `brep1` and `brep2` with `driver` and validates the
+/// solid result.
+fn run_boolean_merge_attempt(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    mut driver: crate::boolean::merge::p3::DependencyMerge,
+) -> Result<MergeOutcome> {
+    // SmMerge sMerge(*pContext, pBrep1, pBrep2) (or 0, 0, &sOptions): tolerance and
+    // angle 0, both computed by the constructor.
+    use crate::boolean::merge::p3::BooleanDriver;
     let primary_orig_slots = u32::try_from(brep1.faces().slot_count()).unwrap_or(u32::MAX);
     let other_orig_slots = u32::try_from(brep2.faces().slot_count()).unwrap_or(u32::MAX);
     let mut primary = Some(brep1);
@@ -1631,6 +1725,534 @@ fn move_seams_off_new_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId]) -> R
         Err(e) if e.is_cancelled() => Err(e),
         Ok(_) | Err(_) => Ok(()),
     }
+}
+
+struct PlannedSeamMove {
+    face: crate::topology::FaceId,
+    seam_edge: EdgeId,
+    angle_dir: crate::nurbs::b_spline_surface::p1::SurfParamType,
+    origin: crate::math::Point3,
+    z: crate::math::Vec3,
+    seam_radial: crate::math::Vec3,
+    tol: f64,
+    angles: Vec<f64>,
+}
+
+#[derive(Default)]
+struct GrazingSeamPlan {
+    primary: Vec<PlannedSeamMove>,
+    other: Vec<PlannedSeamMove>,
+}
+
+impl GrazingSeamPlan {
+    fn is_empty(&self) -> bool {
+        self.primary.is_empty() && self.other.is_empty()
+    }
+}
+
+/// Not upstream (#13802, #16349): read-only pre-scan that finds any plain full-period
+/// cylinder or cone face on either operand whose straight seam edge transversely grazes a
+/// planar face of the other operand, and ranks non-grazing relocation angles for fallback
+/// retry if the untouched merge fails or leaves a grazing-seam sliver.
+///
+/// A seam on a closed periodic surface is an arbitrary parameterisation cut, not a geometric
+/// feature. When it runs nearly parallel to and crosses (or lies within a few tolerances of)
+/// a planar face of the peer transversely — as when a rounded plane misses a cylinder's axis
+/// by ~4.5e-7 rad and drifts 2.35e-5 mm off the seam at one cap — the intersector splits the
+/// seam and either fails or leaves a long near-coincident sliver face between the seam and the
+/// intersection curve. Rotating the seam in place on retry preserves the operand's exact point
+/// set, entity ids, and attributes while growing no tolerance
+/// (`heal::periodic_seams::relocate_full_period_seam`).
+///
+/// A seam lying on a tangent contact with a peer plane is left alone so tangent contacts keep
+/// their unsplit topology (#21104).
+fn find_grazing_operand_seams(
+    k: &Kernel,
+    primary: &Brep,
+    other: &Brep,
+    operation: BooleanOperation,
+) -> Result<GrazingSeamPlan> {
+    let (prefer_outside_primary, prefer_outside_other) = match operation {
+        BooleanOperation::Union => (false, false),
+        BooleanOperation::Difference => (false, true),
+        _ => (true, true),
+    };
+    Ok(GrazingSeamPlan {
+        primary: plan_grazing_seams_against(k, primary, other, prefer_outside_primary)?,
+        other: plan_grazing_seams_against(k, other, primary, prefer_outside_other)?,
+    })
+}
+
+fn apply_grazing_seam_plan(
+    k: &mut Kernel,
+    primary: &mut Brep,
+    other: &mut Brep,
+    plan: &GrazingSeamPlan,
+) -> Result<bool> {
+    let mut moved = false;
+    for (brep, moves) in [(primary, &plan.primary), (other, &plan.other)] {
+        for mv in moves {
+            if brep.face(mv.face).is_err() || brep.edge(mv.seam_edge).is_err() {
+                continue;
+            }
+            match crate::heal::periodic_seams::relocate_full_period_seam(
+                k,
+                brep,
+                mv.face,
+                mv.seam_edge,
+                mv.angle_dir,
+                &mv.angles,
+            ) {
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(true) => moved = true,
+                Ok(false) | Err(_) => {}
+            }
+        }
+    }
+    Ok(moved)
+}
+
+fn max_entity_tolerance(b: &Brep) -> f64 {
+    let e_max = b
+        .edges()
+        .iter()
+        .map(|(_, e)| e.tolerance)
+        .filter(|t| t.is_finite())
+        .fold(0.0_f64, f64::max);
+    let v_max = b
+        .vertices()
+        .iter()
+        .map(|(_, v)| v.tolerance)
+        .filter(|t| t.is_finite())
+        .fold(0.0_f64, f64::max);
+    e_max.max(v_max)
+}
+
+/// Returns `true` if `result` has any edge or vertex whose stored tolerance exceeds
+/// `SmBrep::Test #59` (`1000 * brep.tolerance()`) / `Test #82` (`2000 * brep.tolerance()`)
+/// and `max_input_tol`. Unlike running a full Level 2 check, this reads only the stored
+/// tolerances in `O(E + V)` and never triggers a retry on any cut that `main` passes.
+fn has_blown_tolerance(result: &Brep, max_input_tol: f64) -> bool {
+    let edge_limit = (result.tolerance() * 1000.0).max(max_input_tol);
+    let vert_limit = (result.tolerance() * 2000.0).max(max_input_tol);
+    result
+        .edges()
+        .iter()
+        .any(|(_, e)| e.tolerance.is_finite() && e.tolerance > edge_limit)
+        || result
+            .vertices()
+            .iter()
+            .any(|(_, v)| v.tolerance.is_finite() && v.tolerance > vert_limit)
+}
+
+/// Checks whether a boolean result contains a narrow, elongated sliver face on a cylinder or
+/// cone bordering one of the original grazing seams in `plan` (as left by #16349 when the
+/// intersector splits a grazing seam instead of refusing).
+fn has_grazing_seam_sliver(k: &Kernel, result: &Brep, plan: &GrazingSeamPlan) -> Result<bool> {
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face::p4 as fp4;
+
+    const MAX_SLIVER_RAD: f64 = 0.05;
+    const MIN_ASPECT_RATIO: f64 = 20.0;
+
+    for &f in result.face_list() {
+        let Some(surface) = result.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            continue;
+        };
+        let (cone_origin, cone_x, cone_y) = cone.rev.position.canonical();
+        let cone_z = cone_x.cross(cone_y);
+
+        for mv in plan.primary.iter().chain(plan.other.iter()) {
+            if cone_z.dot(mv.z).abs() < 1.0 - 1e-6 {
+                continue;
+            }
+            let delta = cone_origin - mv.origin;
+            let perp = delta - mv.z * delta.dot(mv.z);
+            if perp.length() > mv.tol * 10.0 + 1e-6 {
+                continue;
+            }
+
+            let seam_tangent = mv.z.cross(mv.seam_radial);
+            let mut min_abs_theta = f64::INFINITY;
+            let mut max_abs_theta = 0.0_f64;
+            let mut v_min = f64::INFINITY;
+            let mut v_max = f64::NEG_INFINITY;
+            let mut r_max = 0.0_f64;
+            let mut has_radial = false;
+
+            for e in fp4::edges(result, f, None, false, None)? {
+                let ed = result.edge(e)?;
+                let Some(curve) = ed.curve.as_ref() else {
+                    continue;
+                };
+                for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let p = curve.evaluate_point(k, ed.interval.evaluate(frac))?;
+                    let dp = p - mv.origin;
+                    let v = dp.dot(mv.z);
+                    v_min = v_min.min(v);
+                    v_max = v_max.max(v);
+                    let rad = dp - mv.z * v;
+                    let r = rad.length();
+                    if r > crate::math::EFF_ZERO {
+                        has_radial = true;
+                        r_max = r_max.max(r);
+                        let theta =
+                            crate::math::det::atan2(rad.dot(seam_tangent), rad.dot(mv.seam_radial))
+                                .abs();
+                        min_abs_theta = min_abs_theta.min(theta);
+                        max_abs_theta = max_abs_theta.max(theta);
+                    }
+                }
+            }
+            if !(has_radial && v_min.is_finite() && v_max.is_finite()) {
+                continue;
+            }
+            let circ_width = r_max * max_abs_theta;
+            let seam_gap = r_max * min_abs_theta;
+            let axial_span = v_max - v_min;
+            let sliver_band = (mv.tol * 100.0).max(2e-3);
+            let seam_touch = (mv.tol * 2.0).max(1e-5);
+            if max_abs_theta < MAX_SLIVER_RAD
+                && circ_width <= sliver_band
+                && seam_gap <= seam_touch
+                && axial_span > circ_width * MIN_ASPECT_RATIO
+                && axial_span > mv.tol * 10.0
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+struct PeerPlane {
+    origin: crate::math::Point3,
+    normal: crate::math::Vec3,
+    bbox: crate::geom::extent3d::Extent3d,
+}
+
+fn clip_segment_to_box(
+    p0: crate::math::Point3,
+    p1: crate::math::Point3,
+    bbox: &crate::geom::extent3d::Extent3d,
+    margin: f64,
+) -> Option<(f64, f64)> {
+    let mut t_lo = 0.0_f64;
+    let mut t_hi = 1.0_f64;
+    for (a, b, lo, hi) in [
+        (p0.x, p1.x, bbox.min.x - margin, bbox.max.x + margin),
+        (p0.y, p1.y, bbox.min.y - margin, bbox.max.y + margin),
+        (p0.z, p1.z, bbox.min.z - margin, bbox.max.z + margin),
+    ] {
+        let d = b - a;
+        if d.abs() <= crate::math::EFF_ZERO {
+            if a < lo || a > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let (t0, t1) = ((lo - a) * inv, (hi - a) * inv);
+            t_lo = t_lo.max(t0.min(t1));
+            t_hi = t_hi.min(t0.max(t1));
+            if t_lo > t_hi {
+                return None;
+            }
+        }
+    }
+    Some((t_lo, t_hi))
+}
+
+fn segment_grazes_plane(
+    p0: crate::math::Point3,
+    p1: crate::math::Point3,
+    dir: crate::math::Vec3,
+    surface_check: Option<(crate::math::Vec3, f64)>,
+    tol: f64,
+    plane: &PeerPlane,
+) -> bool {
+    const MAX_SIN_ANGLE: f64 = 1e-2;
+    let margin = (tol * 10.0).max(1e-4);
+    let box_margin = margin.max(1e-2);
+
+    let Some((t_lo, t_hi)) = clip_segment_to_box(p0, p1, &plane.bbox, box_margin) else {
+        return false;
+    };
+    if plane.normal.dot(dir).abs() >= MAX_SIN_ANGLE {
+        return false;
+    }
+    let seg = p1 - p0;
+    let s_lo = (p0 + seg * t_lo - plane.origin).dot(plane.normal);
+    let s_hi = (p0 + seg * t_hi - plane.origin).dot(plane.normal);
+    let max_offset = s_lo.abs().max(s_hi.abs());
+    if let Some((surf_normal, radius)) = surface_check {
+        if max_offset <= crate::math::EFF_ZERO * 1000.0 {
+            // Exact coincidence over the overlapping span (within `has_near_misses`'s 1e-9
+            // threshold) puts the intersection line directly on the seam with no sliver.
+            return false;
+        }
+        // Analytic tangency test: a plane tangent to the cylinder/cone along this generator
+        // within contact tolerance `tol` both aligns with `±surf_normal` (cross-section
+        // sagitta `radius * (1 - |surf_normal · plane.normal|) <= tol`) and keeps the seam
+        // within `tol` of the plane (`max_offset <= tol`). Any transverse cut — including a
+        // parallel-normal plane sunk deeper than `tol` into the cylinder — fails this test.
+        let sagitta = radius * (1.0 - surf_normal.dot(plane.normal).abs());
+        if sagitta <= tol && max_offset <= tol {
+            return false;
+        }
+    }
+    (s_lo * s_hi <= 0.0) || s_lo.abs().min(s_hi.abs()) <= margin
+}
+
+fn plan_grazing_seams_against(
+    k: &Kernel,
+    a: &Brep,
+    b: &Brep,
+    prefer_outside: bool,
+) -> Result<Vec<PlannedSeamMove>> {
+    use crate::curve::curve::CurveKind;
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::{edge, face::p4 as fp4, vertex};
+    use std::f64::consts::PI;
+
+    // 31 non-zero multiples of PI/16 plus ±PI/32 so even a slim cut wedge has a candidate
+    // generator with both ends strictly inside the removed region.
+    const STEP_16: f64 = PI / 16.0;
+    const STEP_32: f64 = PI / 32.0;
+
+    // Fast pre-scan: collect plain full-period cylinder/cone seam candidates on `a`.
+    struct SeamCandidate {
+        face: crate::topology::FaceId,
+        seam_edge: EdgeId,
+        angle_dir: SurfParamType,
+        origin: crate::math::Point3,
+        x: crate::math::Vec3,
+        y: crate::math::Vec3,
+        z: crate::math::Vec3,
+        seam_radial: crate::math::Vec3,
+        v0: f64,
+        v1: f64,
+        r0: f64,
+        r1: f64,
+        p0: crate::math::Point3,
+        p1: crate::math::Point3,
+        dir: crate::math::Vec3,
+        surf_normal: crate::math::Vec3,
+        tol: f64,
+    }
+
+    let mut candidate_angles = Vec::new();
+    for i in 1..32_u8 {
+        candidate_angles.push(f64::from(i) * STEP_16);
+    }
+    candidate_angles.push(STEP_32);
+    candidate_angles.push(63.0 * STEP_32);
+
+    let mut seam_candidates = Vec::new();
+    for &f in a.face_list() {
+        let Some(surface) = a.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            continue;
+        };
+        let angle_dir = if cone.rev.swap_uv {
+            SurfParamType::V
+        } else {
+            SurfParamType::U
+        };
+        let mut seam_edge = None;
+        for e in fp4::edges(a, f, None, false, None)? {
+            if edge::face_on_both_sides(a, e, f)? {
+                seam_edge = Some(e);
+                break;
+            }
+        }
+        let Some(seam_edge) = seam_edge else {
+            continue;
+        };
+        let (Some(va), Some(vb)) = edge::start_end_vertices(a, seam_edge)? else {
+            continue;
+        };
+        if va == vb {
+            continue;
+        }
+        // Only relocate on a plain full-turn face whose seam vertices each meet only the
+        // seam and one closed circular boundary edge (no features anchored to the seam).
+        if vertex::edges(a, va, None)?.len() != 2 || vertex::edges(a, vb, None)?.len() != 2 {
+            continue;
+        }
+        let edge_rec = a.edge(seam_edge)?;
+        let Some(curve) = edge_rec.curve.as_ref() else {
+            continue;
+        };
+        if !matches!(curve.kind(), CurveKind::Line(_)) {
+            continue;
+        }
+        let p0 = curve.evaluate_point(k, edge_rec.interval.min())?;
+        let p1 = curve.evaluate_point(k, edge_rec.interval.max())?;
+        let Ok(dir) = (p1 - p0).unitize() else {
+            continue;
+        };
+        let (origin, x, y) = cone.rev.position.canonical();
+        let z = x.cross(y);
+        let d0 = p0 - origin;
+        let d1 = p1 - origin;
+        let v0 = d0.dot(z);
+        let v1 = d1.dot(z);
+        let rad0 = d0 - z * v0;
+        let rad1 = d1 - z * v1;
+        let r0 = rad0.length();
+        let r1 = rad1.length();
+        if !(r0.is_finite() && r1.is_finite() && r0.max(r1) > crate::math::EFF_ZERO) {
+            continue;
+        }
+        let Ok(radial) = (if r0 >= r1 { rad0 } else { rad1 }).unitize() else {
+            continue;
+        };
+        let Ok(surf_normal) = z.cross(radial).cross(dir).unitize() else {
+            continue;
+        };
+        seam_candidates.push(SeamCandidate {
+            face: f,
+            seam_edge,
+            angle_dir,
+            origin,
+            x,
+            y,
+            z,
+            seam_radial: radial,
+            v0,
+            v1,
+            r0,
+            r1,
+            p0,
+            p1,
+            dir,
+            surf_normal,
+            tol: edge_rec.tolerance.max(a.tolerance()).max(b.tolerance()),
+        });
+    }
+    if seam_candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Collect planar faces of `b` using their loose (non-memoizing) bounding boxes so
+    // the pre-scan never populates `face_box_memo` or solves edge curves on untouched faces.
+    let mut planes = Vec::new();
+    for &gf in b.face_list() {
+        let Some(surface) = b.face(gf)?.surface.as_ref() else {
+            continue;
+        };
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            continue;
+        };
+        let fbox = crate::query::api_queries::face_bounding_box(k, b, gf, false)?;
+        let (origin, x, y) = plane.position().canonical();
+        let normal = x.cross(y);
+        planes.push(PeerPlane {
+            origin,
+            normal,
+            bbox: fbox,
+        });
+    }
+    if planes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut b_box: Option<crate::geom::extent3d::Extent3d> = None;
+    let mut planned = Vec::new();
+    for cand in seam_candidates {
+        if a.face(cand.face).is_err() || a.edge(cand.seam_edge).is_err() {
+            continue;
+        }
+        if !planes.iter().any(|pl| {
+            segment_grazes_plane(
+                cand.p0,
+                cand.p1,
+                cand.dir,
+                Some((cand.surf_normal, cand.r0.max(cand.r1))),
+                cand.tol,
+                pl,
+            )
+        }) {
+            continue;
+        }
+        let b_box = if let Some(existing) = b_box {
+            existing
+        } else {
+            let mut acc = crate::geom::extent3d::Extent3d::new();
+            for &gf in b.face_list() {
+                let fbox = crate::query::api_queries::face_bounding_box(k, b, gf, false)?;
+                acc = acc.union(&fbox);
+            }
+            b_box = Some(acc);
+            acc
+        };
+        // Score candidate rotation angles: reject any that also graze a peer plane (whether
+        // transversely or tangentially), and prefer angles where both ends of the generator
+        // (and its midpoint) lie on the side removed by the boolean (then farthest from all
+        // peer planes).
+        let in_removed_side = |p: crate::math::Point3| -> bool {
+            let outside_box = p.x < b_box.min.x
+                || p.x > b_box.max.x
+                || p.y < b_box.min.y
+                || p.y > b_box.max.y
+                || p.z < b_box.min.z
+                || p.z > b_box.max.z;
+            if prefer_outside {
+                outside_box
+            } else {
+                !outside_box
+            }
+        };
+        let mut ranked: Vec<(bool, f64, f64)> = Vec::new();
+        for &theta in &candidate_angles {
+            let (sin, cos) = crate::math::det::sin_cos(theta);
+            let radial = cand.x * cos + cand.y * sin;
+            let q0 = cand.origin + cand.z * cand.v0 + radial * cand.r0;
+            let q1 = cand.origin + cand.z * cand.v1 + radial * cand.r1;
+            let Ok(qdir) = (q1 - q0).unitize() else {
+                continue;
+            };
+            if planes
+                .iter()
+                .any(|pl| segment_grazes_plane(q0, q1, qdir, None, cand.tol, pl))
+            {
+                continue;
+            }
+            let mid = q0 + (q1 - q0) * 0.5;
+            let preferred = in_removed_side(q0) && in_removed_side(q1) && in_removed_side(mid);
+            let min_plane_dist = planes
+                .iter()
+                .flat_map(|pl| {
+                    [q0, mid, q1]
+                        .into_iter()
+                        .map(|pt| (pt - pl.origin).dot(pl.normal).abs())
+                })
+                .fold(f64::INFINITY, f64::min);
+            ranked.push((preferred, min_plane_dist, theta));
+        }
+        ranked.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| y.1.total_cmp(&x.1)));
+        let angles: Vec<f64> = ranked.into_iter().map(|(_, _, theta)| theta).collect();
+        if angles.is_empty() {
+            continue;
+        }
+        planned.push(PlannedSeamMove {
+            face: cand.face,
+            seam_edge: cand.seam_edge,
+            angle_dir: cand.angle_dir,
+            origin: cand.origin,
+            z: cand.z,
+            seam_radial: cand.seam_radial,
+            tol: cand.tol,
+            angles,
+        });
+    }
+    Ok(planned)
 }
 
 /// Not upstream (tangency-labs/solidcraft#33627): every face of the result on one of the

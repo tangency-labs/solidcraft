@@ -16735,6 +16735,335 @@ fn cone_slot_cut_has_no_void_sided_sheet() {
     }
 }
 
+/// #13802 / PR #35173 review: cutting a cone in half with a box 1e-6 mm off its axis already
+/// succeeds cleanly without moving the cone's seam. Moving the seam upfront puts a seam on the
+/// surviving half-cone wall, which splits a subsequent top-edge round into two faces and breaks
+/// downstream face deletion and saved 0.69.0 picks. Trying the untouched merge first keeps the
+/// exact `[4, 6, 4]` half-frustum topology (matching `y_cut = 0.0`), the closed-form volume
+/// (`2555.162385 mm³`), and a single round face (`[5, 9, 6]`) when the top edge is filleted.
+#[test]
+fn half_cut_cone_near_seam_keeps_single_wall_and_single_round() {
+    all_fixes();
+    for y_cut in [0.0_f64, 1e-6, -1e-6] {
+        let cone = make_cone([0.0, 0.0, 0.0], 10.0, 8.0, 20.0).unwrap();
+        let cutter = make_box([-100.0, y_cut, -5.0], [200.0, 100.0, 30.0]).unwrap();
+        let cut = boolean(cone, cutter, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("y_cut={y_cut}: half-cut cone refused: {e}"))
+            .expect("half-cut cone leaves a solid");
+        assert_eq!(
+            cut.counts().unwrap(),
+            [4, 6, 4],
+            "y_cut={y_cut}: cut cone must keep 4 faces / 6 edges / 4 vertices without a seam split"
+        );
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "y_cut={y_cut}: {}", report.text);
+
+        // Closed-form volume of frustum (r0 = 10, r1 = 8, h = 20) kept on y <= y_cut:
+        // half-frustum + thin slab of thickness y_cut and average width 2 * (10 + 8) / 2 = 18.
+        let want_vol = 0.5 * (PI / 3.0) * 20.0 * (10.0 * 10.0 + 10.0 * 8.0 + 8.0 * 8.0)
+            + y_cut * 20.0 * (10.0 + 8.0);
+        let cut_vol = cut.volume(1e-7).unwrap();
+        assert!(
+            (cut_vol - want_vol).abs() < 1e-4,
+            "y_cut={y_cut}: cut cone volume {cut_vol} vs closed form {want_vol}"
+        );
+
+        let top_edge = common::edge_at(&cut, [0.0, -8.0, 20.0]);
+        blend(
+            &cut,
+            Blend::Round,
+            &[top_edge],
+            &[0.5],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("y_cut={y_cut}: rounding top edge refused: {e}"));
+        assert_eq!(
+            cut.counts().unwrap(),
+            [5, 9, 6],
+            "y_cut={y_cut}: round on the half-cut cone must be one single face ([5, 9, 6])"
+        );
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "y_cut={y_cut}: {}", report.text);
+
+        let (_, order) = cut.to_record().unwrap();
+        let round_face = cut
+            .face_at(&order, [0.0, -7.855, 19.855], 0.1)
+            .unwrap()
+            .expect("pick single round face at (0, -7.855, 19.855)");
+        assert!(round_face < 5);
+    }
+}
+
+/// #13802 / PR #35173 review (`cone2.json`): a slim tilted box cut grazing a cone's seam already
+/// builds cleanly with 5 faces on `main` (volume `207.343089 mm³`). Turning the seam anyway
+/// leaves a seam running into the surviving upper cone wall and splits the top-edge round into
+/// two faces instead of one. Keeping the untouched 5-face cut preserves the single round face.
+#[test]
+fn slim_cut_cone_near_seam_keeps_single_wall_and_single_round() {
+    all_fixes();
+    let cone = make_cone([0.0, 0.0, 0.0], 5.0, 2.5, 5.0).unwrap();
+    let cutter = make_box([2.0, -5e-6, -5.0], [98.0, 100.0, 15.0]).unwrap();
+    cutter
+        .transform(
+            &solidcore_ops::affine::rotation([0.0, 0.0, 1.5], [1.0, 0.0, 0.0], 1e-4).unwrap(),
+        )
+        .unwrap();
+    let cut = boolean(cone, cutter, BooleanOp::Subtract)
+        .expect("slim cut cone must succeed")
+        .expect("slim cut cone leaves a solid");
+    assert_eq!(
+        cut.counts().unwrap()[0],
+        5,
+        "slim cut cone must keep 5 faces without splitting the surviving cone wall"
+    );
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let vol = cut.volume(1e-7).unwrap();
+    assert!(
+        (vol - 207.343_089).abs() < 1e-4,
+        "slim cut cone volume {vol} vs expected 207.343089"
+    );
+
+    let top_edge = common::edge_at(&cut, [0.0, -2.5, 5.0]);
+    blend(
+        &cut,
+        Blend::Round,
+        &[top_edge],
+        &[0.25],
+        &[],
+        Corners::Filled,
+    )
+    .expect("rounding top edge of slim-cut cone must succeed");
+    assert_eq!(
+        cut.counts().unwrap()[0],
+        6,
+        "round on slim-cut cone must be one single face (6 faces total)"
+    );
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
+/// #13802 / PR #35173 review (`offset.json`): a tall cone revolved around `-Z` (as `solid.cone`
+/// builds it) cut by a slightly tilted box grazing its `+X` seam, rounded along the top rim, and
+/// then extended outward by offsetting its cone wall (`+0.1 mm`). Relocating the seam into the cut
+/// wedge keeps the single `[5, 9, 6]` cut cone and single `[6, 12, 8]` round, and removing
+/// newly-exposed slit edges after `take_off` lets `Offset Face` rebuild cleanly at the relocated
+/// seam angle as well as turned seam angles inside the cut wedge (matching the `+Z`-revolved
+/// geometry's volume and face count).
+#[test]
+fn cut_cone_near_seam_round_and_offset_face() {
+    use solidcore_ops::offset::offset_faces_with;
+    use solidcore_ops::sweep::{revolve, Curve};
+
+    all_fixes();
+
+    let run = |axis_z: f64, pre_rot_rad: Option<f64>| -> ([usize; 3], f64) {
+        let profile = vec![
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [5.0, 0.0, 0.0],
+                end: [2.5, 0.0, 120.0],
+            },
+            Curve::Line {
+                start: [2.5, 0.0, 120.0],
+                end: [0.0, 0.0, 120.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 120.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let cone = revolve(
+            &profile,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, axis_z],
+            2.0 * PI,
+            true,
+        )
+        .unwrap();
+        if let Some(ang) = pre_rot_rad {
+            cone.transform(
+                &solidcore_ops::affine::rotation([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], ang).unwrap(),
+            )
+            .unwrap();
+        }
+        let cone = round_tripped(&cone);
+        let cutter = round_tripped(&make_box([2.0, 0.001, -5.0], [98.0, 100.0, 130.0]).unwrap());
+        cutter
+            .transform(
+                &solidcore_ops::affine::rotation([0.0, 0.0, 120.0], [1.0, 0.0, 0.0], -1e-4)
+                    .unwrap(),
+            )
+            .unwrap();
+        let cutter = round_tripped(&cutter);
+
+        let cut = boolean(cone, cutter, BooleanOp::Subtract)
+            .expect("cut cone near seam must succeed")
+            .expect("cut cone leaves a solid");
+        assert_eq!(cut.counts().unwrap(), [5, 9, 6]);
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "cut invalid: {}", report.text);
+
+        let cut = round_tripped(&cut);
+        let top_edge = common::edge_at(&cut, [0.0, -2.5, 120.0]);
+        blend(
+            &cut,
+            Blend::Round,
+            &[top_edge],
+            &[0.25],
+            &[],
+            Corners::Filled,
+        )
+        .expect("rounding top edge must succeed");
+        assert_eq!(cut.counts().unwrap(), [6, 12, 8]);
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "round invalid: {}", report.text);
+
+        let cut = round_tripped(&cut);
+        let (_, order) = cut.to_record().unwrap();
+        let wall = cut
+            .face_at(&order, [0.0, -3.75, 60.0], 0.1)
+            .unwrap()
+            .expect("pick cone wall");
+        offset_faces_with(&cut, &order, &[wall], 0.1, Contract::Closed)
+            .expect("offsetting cut+rounded cone wall must succeed");
+        let counts = cut.counts().unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "offset invalid: {}", report.text);
+        (counts, cut.volume(1e-7).unwrap())
+    };
+
+    let (counts_pos, v_pos) = run(1.0, Some(PI / 16.0));
+    let (counts_neg_default, v_neg_default) = run(-1.0, None);
+    let (counts_neg_turned, v_neg_turned) = run(-1.0, Some(PI / 8.0));
+    for (label, counts, v) in [
+        ("negZ_default", counts_neg_default, v_neg_default),
+        ("negZ_turned", counts_neg_turned, v_neg_turned),
+    ] {
+        assert_eq!(
+            counts, counts_pos,
+            "{label}: counts {counts:?} differ from +Z reference {counts_pos:?}"
+        );
+        assert!(
+            (v - v_pos).abs() < 1e-3,
+            "{label}: volume {v} differs from +Z reference {v_pos}"
+        );
+    }
+}
+
+/// #13802 / PR #35173 review (`round.json`): a tall half-cut cone (`r0 = 2, r1 = 1.6, h = 71`,
+/// cut by a tilted plane `0.0001 mm` off its axis), rounded along its top rim (`r = 0.1`), and
+/// then offset on the round face itself (`distance = -0.005`, rebuilding the round at `r = 0.105`).
+/// After `take_off`, the trace solver's start section can have a ~`2e-10` residual across the two
+/// radii (just above `create_arc_from_points`'s `EFF_ZERO` check while well inside `center_tol`).
+/// Falling back to `class_section` keeps the arc on the exact torus and rebuilds the 5-face body
+/// at `362.846966 mm³` across seam angles.
+#[test]
+fn half_cut_cone_near_seam_round_and_offset_round() {
+    use solidcore_ops::offset::offset_faces_with;
+    use solidcore_ops::sweep::{revolve, Curve};
+
+    all_fixes();
+
+    let run = |axis_z: f64, pre_rot_rad: Option<f64>| -> f64 {
+        let profile = vec![
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [2.0, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [2.0, 0.0, 0.0],
+                end: [1.6, 0.0, 71.0],
+            },
+            Curve::Line {
+                start: [1.6, 0.0, 71.0],
+                end: [0.0, 0.0, 71.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 71.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let cone = revolve(
+            &profile,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, axis_z],
+            2.0 * PI,
+            true,
+        )
+        .unwrap();
+        if let Some(ang) = pre_rot_rad {
+            cone.transform(
+                &solidcore_ops::affine::rotation([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], ang).unwrap(),
+            )
+            .unwrap();
+        }
+        let cone = round_tripped(&cone);
+        let cutter =
+            round_tripped(&make_box([-100.0, 0.0001, -5.0], [200.0, 100.0, 81.0]).unwrap());
+        cutter
+            .transform(
+                &solidcore_ops::affine::rotation([0.0, 0.0, 35.5], [1.0, 0.0, 0.0], -1e-7).unwrap(),
+            )
+            .unwrap();
+        let cutter = round_tripped(&cutter);
+
+        let cut = boolean(cone, cutter, BooleanOp::Subtract)
+            .expect("half-cut cone near seam must succeed")
+            .expect("half-cut cone leaves a solid");
+        assert_eq!(cut.counts().unwrap(), [4, 6, 4]);
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "cut invalid: {}", report.text);
+
+        let cut = round_tripped(&cut);
+        let top_edge = common::edge_at(&cut, [0.0, -1.6, 71.0]);
+        blend(
+            &cut,
+            Blend::Round,
+            &[top_edge],
+            &[0.1],
+            &[],
+            Corners::Filled,
+        )
+        .expect("rounding top edge must succeed");
+        assert_eq!(cut.counts().unwrap(), [5, 9, 6]);
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "round invalid: {}", report.text);
+
+        let cut = round_tripped(&cut);
+        let (_, order) = cut.to_record().unwrap();
+        let round_f = cut
+            .face_at(&order, [0.0, -1.571, 70.971], 0.05)
+            .unwrap()
+            .expect("pick top round face");
+        offset_faces_with(&cut, &order, &[round_f], -0.005, Contract::Closed)
+            .expect("offsetting top round face must succeed");
+        let cut = round_tripped(&cut);
+        assert_eq!(cut.counts().unwrap(), [5, 9, 6]);
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "offset round invalid: {}", report.text);
+        cut.volume(1e-7).unwrap()
+    };
+
+    let v_pos = run(1.0, Some(PI / 2.0));
+    let v_neg_default = run(-1.0, None);
+    let v_neg_turned = run(-1.0, Some(PI / 4.0));
+    for (label, v) in [
+        ("posZ_90deg", v_pos),
+        ("negZ_default", v_neg_default),
+        ("negZ_turned", v_neg_turned),
+    ] {
+        assert!(
+            (v - 362.846_966).abs() < 1e-4,
+            "{label}: volume {v} vs expected 362.846966"
+        );
+    }
+}
+
 /// A circular loft with its tangent tip just off centre cuts a blind pocket into a box.
 /// The loft's wall meets its whole tip row at one vertex. Its radius at height y in [0, 1]
 /// is sqrt(1 - y²), independent of the tip's lateral shift, so it removes 2π/3 mm³.
