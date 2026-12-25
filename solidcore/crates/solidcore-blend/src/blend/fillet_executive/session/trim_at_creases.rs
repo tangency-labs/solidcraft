@@ -70,6 +70,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
+use super::law_corners::RoundBody;
 use super::{invalid, FilletBody, FilletExecutive, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_cliff_overflow::{
     continued_surface, cut_fillet_at_open_end, section_edge, section_end, section_end_face,
@@ -476,6 +477,24 @@ fn coordinate_scale(p: Point3) -> f64 {
     smos_max(p.x.abs(), smos_max(p.y.abs(), p.z.abs()))
 }
 
+/// Where [`meets_across_at_rail`] reads a target face's normal (not the fork's,
+/// solidcraft#38216).
+///
+/// The rail was found on the face's surface ([`edge_on_surface`]), and the face itself may lie
+/// elsewhere on it. A disc's side is two faces where notches cut it at its seam, and the rail on one
+/// half lies on the other half's cylinder too. Read at the nearest point of that other half, a
+/// round touching the cylinder passes for one that meets it across, and is refused at the seam.
+/// Read on the whole surface at once, some rounds on a spline side with a notch are refused that
+/// the reading at the face builds. So [`FilletSession::trim_at_creases`] reads at the face first,
+/// and on the whole surface only where that trim is refused and a face was read away from the rail.
+#[derive(Default)]
+struct RailReading {
+    /// On the face's whole surface, not at the nearest point of the face.
+    whole_surface: bool,
+    /// A face was read further from the rail than the trim's tolerance.
+    away: bool,
+}
+
 /// An enclosed bound on the distance from every point of `crease` to the line through
 /// `a` and `b` (`None` when it cannot be bounded: see [`hull_points`], or `a` and `b` one
 /// point). A B-spline with positive weights lies in its control points' convex hull, and
@@ -491,6 +510,8 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// edge `e` that `f` holds: at the rail's middle, the two faces' normals are further apart than
 /// the tangency tolerance `tangency_tol` (radians). A chamfer's sheet meets the faces it ends on
 /// across; a round's touches them, and a crease of such a face near the rail is no crossing.
+///
+/// `reading` says where the face's normal is read ([`RailReading`]).
 fn meets_across_at_rail(
     k: &Kernel,
     sheet: &Brep,
@@ -499,18 +520,30 @@ fn meets_across_at_rail(
     target: &Brep,
     f: FaceId,
     tangency_tol: f64,
+    on_tol: f64,
+    reading: &mut RailReading,
 ) -> Result<bool> {
     let curve = edge_curve(k, sheet, e)?;
     let p = curve.evaluate_point(k, edge::interval(sheet, e)?.evaluate(0.5))?;
     let mut normals = [Vec3::default(); 2];
-    for (normal, (b, face)) in normals.iter_mut().zip([(sheet, s), (target, f)]) {
+    for (normal, (b, face, of_target)) in normals
+        .iter_mut()
+        .zip([(sheet, s, false), (target, f, true)])
+    {
         let surface =
             face::p2::surface(b, face)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
-        let domain = face::p2::uv_domain(b, face)?;
+        let domain = if of_target && reading.whole_surface {
+            surface.natural_uv_domain_with_nurb(k)?
+        } else {
+            face::p2::uv_domain(b, face)?
+        };
         let dropped =
             surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
         if !dropped.success {
             return Ok(false);
+        }
+        if of_target && dropped.gap > on_tol {
+            reading.away = true;
         }
         *normal = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
     }
@@ -2613,17 +2646,7 @@ impl SessionObjects<'_> {
         // session stitches and shrinks under its issued identities, including the
         // retained faces recorded by ManagedFace above. Restore those identities on
         // failure too, preserving the boundary construction's original error.
-        let rebound = (|| {
-            let serial = sheet
-                .notify_serial()
-                .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
-            let naming = sheet.naming();
-            p3::rebind_geometry_owners(
-                &mut sheet,
-                |e| crate::topology::scheme_owner_identity(naming, e),
-                |e| p3::topology_ref(serial, e),
-            )
-        })();
+        let rebound = own_sheet_geometry(&mut sheet);
         self.intermediate = Some(sheet);
         bounded.and(rebound)
     }
@@ -3078,8 +3101,14 @@ impl FilletSession<'_> {
 
         // the target is trimmed in place; a failed trim puts it back as it was, from a
         // snapshot that keeps its geometry's owners (#2715: a clone's surfaces have none)
-        let kept = self.objects.target.snapshot()?;
-        let trimmed = self.trim_sheet_into(
+        let mut kept = self.objects.target.snapshot()?;
+        // what a second try starts from: the sheet, and the session's notes and stores
+        let whole_sheet = sheet.snapshot()?;
+        let error = self.executive.error.clone();
+        let records = self.objects.notification_records.clone();
+        let attributes = self.objects.attributes.clone();
+        let mut reading = RailReading::default();
+        let mut trimmed = self.trim_sheet_into(
             k,
             sheet,
             &solvers,
@@ -3089,9 +3118,57 @@ impl FilletSession<'_> {
             &tangency,
             face_tangency,
             &section_ends,
+            &mut reading,
             &mut note,
             &mut site,
         );
+        // Not the fork's (solidcraft#38216): refused with a face read away from the rail, the trim
+        // is tried once more with every face read at the rail ([`RailReading`]). Refused again, the
+        // first refusal is the one given.
+        if reading.away
+            && trimmed
+                .as_ref()
+                .is_err_and(|e| !e.is_unported_or_cancelled())
+        {
+            self.objects.target.restore(kept);
+            kept = self.objects.target.snapshot()?;
+            let first_error = std::mem::replace(&mut self.executive.error, error);
+            let first_records = std::mem::replace(&mut self.objects.notification_records, records);
+            let first_attributes = std::mem::replace(&mut self.objects.attributes, attributes);
+            let mut sheet = Brep::new();
+            sheet.restore(whole_sheet);
+            let mut reading = RailReading {
+                whole_surface: true,
+                away: false,
+            };
+            let (mut second_note, mut second_site) = (None, None);
+            let second = self.trim_sheet_into(
+                k,
+                sheet,
+                &solvers,
+                &faces_of,
+                &blended_edges,
+                &approx,
+                &tangency,
+                face_tangency,
+                &section_ends,
+                &mut reading,
+                &mut second_note,
+                &mut second_site,
+            );
+            match second {
+                Err(e) if !e.is_unported_or_cancelled() => {
+                    self.executive.error = first_error;
+                    self.objects.notification_records = first_records;
+                    self.objects.attributes = first_attributes;
+                }
+                other => {
+                    trimmed = other;
+                    note = second_note;
+                    site = second_site;
+                }
+            }
+        }
         if let Some(refused) = note.take() {
             self.note_refusal(refused);
             if let Some((edge, at)) = site {
@@ -3181,6 +3258,7 @@ impl FilletSession<'_> {
         tangency: &[f64],
         face_tangency: f64,
         section_ends: &[SectionEnd],
+        reading: &mut RailReading,
         note: &mut Option<Refusal>,
         site: &mut Option<(EdgeId, Point3)>,
     ) -> Result<()> {
@@ -3392,6 +3470,8 @@ impl FilletSession<'_> {
                                 self.objects.target,
                                 f,
                                 face_tangency,
+                                on_tol,
+                                reading,
                             )?
                         {
                             held_across.remove(&f);
@@ -3409,6 +3489,8 @@ impl FilletSession<'_> {
                             self.objects.target,
                             f,
                             face_tangency,
+                            on_tol,
+                            reading,
                         )? {
                             held_across.insert(f);
                         }
@@ -4740,6 +4822,24 @@ fn failing_blended_edge(
     Ok(best.map(|(_, edge_id, mid)| (edge_id, mid)))
 }
 
+/// The geometry of the intermediate body `sheet` that a standalone edit bound under the
+/// body's naming scheme, owned under the live session's issued identities again.
+///
+/// # Errors
+///
+/// A body without an issued identity; those of the rebinding.
+pub(super) fn own_sheet_geometry(sheet: &mut Brep) -> Result<()> {
+    let serial = sheet
+        .notify_serial()
+        .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
+    let naming = sheet.naming();
+    p3::rebind_geometry_owners(
+        sheet,
+        |e| crate::topology::scheme_owner_identity(naming, e),
+        |e| p3::topology_ref(serial, e),
+    )
+}
+
 /// [`FilletSession`]'s target edit through its notifications, on its objects alone (for
 /// the session's other steps, which hold other fields of the session meanwhile).
 pub(super) fn with_target_env_of<R>(
@@ -4747,7 +4847,18 @@ pub(super) fn with_target_env_of<R>(
     k: &mut Kernel,
     edit: impl FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>, BrepIdentity<'_>) -> Result<R>,
 ) -> Result<R> {
-    let serial = objects.target_serial;
+    with_body_env_of(objects, k, RoundBody::Target, edit)
+}
+
+/// [`with_target_env_of`] on the target or on the intermediate body: the session's records and
+/// attributes hold both, each under its own issued identities.
+pub(super) fn with_body_env_of<R>(
+    objects: &mut SessionObjects<'_>,
+    k: &mut Kernel,
+    on: RoundBody,
+    edit: impl FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>, BrepIdentity<'_>) -> Result<R>,
+) -> Result<R> {
+    let serial = objects.round_body_serial(on)?;
     let key_of = |entity| p3::topology_ref(serial, entity);
     let keys = |object| match object {
         CacheObject::Brep => key_of(EntityRef::Brep(BrepId::from_index(0))),
@@ -4758,31 +4869,26 @@ pub(super) fn with_target_env_of<R>(
     let identity = BrepIdentity {
         brep_id: BrepId::from_index(
             u32::try_from(serial)
-                .map_err(|_| invalid("target body identity exceeds query domain"))?,
+                .map_err(|_| invalid("edited body identity exceeds query domain"))?,
         ),
         keys: &keys,
         owner_of: &owner_of,
     };
-    let SessionObjects {
-        target,
-        notification_records,
-        attributes,
-        ..
-    } = objects;
-    if k.context.issued_brep_serial(target.notify_identity_slot()) != Some(serial) {
+    let (body, records, attributes) = objects.round_body_parts(on)?;
+    if k.context.issued_brep_serial(body.notify_identity_slot()) != Some(serial) {
         return Err(invalid(
-            "target body belongs to another notification context",
+            "edited body belongs to another notification context",
         ));
     }
     crate::geom::context::Context::with_notification_context(k, |k, context| {
-        p3::seed_records(notification_records, target, &key_of);
+        p3::seed_records(records, body, &key_of);
         let mut env = NotifyEnv {
-            records: notification_records,
+            records,
             attributes,
             context: Some(context),
             key_of: &key_of,
         };
-        edit(k, target, &mut env, identity)
+        edit(k, body, &mut env, identity)
     })?
 }
 

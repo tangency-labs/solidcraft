@@ -200,6 +200,10 @@ drawing.hole_callout              a drawing: tested in crates/engine/tests/unit/
 drawing.image.add                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.inspect                   a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.list                      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.manual_weld.add           a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
+drawing.manual_weld.edit          a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
+drawing.manual_weld.inspect       a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
+drawing.manual_weld.remove        a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
 drawing.note.add                  a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.note.delete               a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.note.edit                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -396,6 +400,7 @@ inspect.machinability             read-only query: tested in crates/engine/tests
 inspect.overhang                  display analysis: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.overhang.report           read-only query: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
+inspect.section.measure           exact read query: solidcore-kernel prism::section_measure, solidcore-ops prism tests and crates/engine/src/tests.rs section measure
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
 inspect.surface_types             display: face colours by surface kind, crates/engine/src/view_display_tests.rs
