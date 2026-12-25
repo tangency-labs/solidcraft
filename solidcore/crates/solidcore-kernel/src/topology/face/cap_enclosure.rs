@@ -1927,7 +1927,7 @@ fn max_dist_to_box_hi(b: Ivl3, p: Point3) -> f64 {
 
 /// A B-spline surface taken apart into its Bézier patches, with what the enclosure reads off
 /// its whole net.
-struct SplinePatches {
+pub(crate) struct SplinePatches {
     grid: Vec<Vec<NurbSurface>>,
     /// Rounding slack of a patch's control points and weights.
     slack_xyz: f64,
@@ -2025,14 +2025,23 @@ impl SplinePatches {
 /// The patches of the one B-spline surface of a pair of faces, taken apart for the first curve
 /// that needs them and kept for the pair's other curves. Use a new one for every pair.
 #[derive(Default)]
-pub(crate) struct PairPatches(Option<Option<SplinePatches>>);
+pub(crate) enum PairPatches {
+    #[default]
+    NotRead,
+    /// The surface has no patches the enclosure can use.
+    Unusable,
+    Read(SplinePatches),
+}
 
 impl PairPatches {
     fn of(&mut self, k: &Kernel, srf: &NurbSurface) -> Result<Option<&SplinePatches>> {
-        if self.0.is_none() {
-            self.0 = Some(SplinePatches::new(k, srf)?);
+        if matches!(self, Self::NotRead) {
+            *self = SplinePatches::new(k, srf)?.map_or(Self::Unusable, Self::Read);
         }
-        Ok(self.0.as_ref().and_then(Option::as_ref))
+        Ok(match self {
+            Self::Read(patches) => Some(patches),
+            Self::NotRead | Self::Unusable => None,
+        })
     }
 }
 
