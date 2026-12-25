@@ -3,6 +3,7 @@
 //! Also what a STEP or an IGES file holds beside the bodies: the curves of sketches.
 #![cfg(feature = "solidcore")]
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_kernel::{measure, step_export, step_import};
@@ -521,16 +522,16 @@ impl IgesFile {
         let entity = &self.0[&entry];
         assert_eq!(entity.status, "00020000", "a member of the group that stands on its own as well");
         let n = self.numbers(entry);
-        let points = |v: &[f64]| v.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>();
+        let points = |v: &[f64]| v.as_chunks::<3>().0.to_vec();
         let (kind, length, points) = match entity.kind {
-            110 => ("LINE", (0..3).map(|i| (n[i + 3] - n[i]).powi(2)).sum::<f64>().sqrt(), points(&n[..6])),
+            110 => ("LINE", (0..3).map(|i| (n[i + 3] - n[i]).det_powi(2)).sum::<f64>().sqrt(), points(&n[..6])),
             // An arc in its own plane, counter-clockwise from its start to its end.
             100 => {
                 let (x, y) = (|i: usize| n[i] - n[1], |i: usize| n[i] - n[2]);
-                let sweep = (y(6).atan2(x(5)) - y(4).atan2(x(3))).rem_euclid(std::f64::consts::TAU);
+                let sweep = (y(6).det_atan2(x(5)) - y(4).det_atan2(x(3))).rem_euclid(std::f64::consts::TAU);
                 let m = self.numbers(entity.transform);
                 let place = |u: f64, v: f64| [0, 1, 2].map(|i| m[4 * i] * u + m[4 * i + 1] * v + m[4 * i + 2] * n[0] + m[4 * i + 3]);
-                ("CIRCLE", sweep * x(3).hypot(y(4)), vec![place(n[3], n[4]), place(n[5], n[6])])
+                ("CIRCLE", sweep * x(3).det_hypot(y(4)), vec![place(n[3], n[4]), place(n[5], n[6])])
             }
             126 => {
                 let (last, degree) = (n[0] as usize, n[1] as usize);
@@ -564,7 +565,7 @@ fn an_iges_file_has_the_curves_of_a_3d_sketch_as_one_named_group() {
     let _ = std::fs::remove_file(&path);
     let refused = s.execute("file.export", &json!({"path": path})).unwrap_err().to_string();
     assert!(refused.contains("no bodies") && !std::path::Path::new(&path).exists(), "{refused}");
-    let mut check = |s: &mut Session, asked: Value, by: f64| {
+    let check = |s: &mut Session, asked: Value, by: f64| {
         let reply = s.execute("file.export", &json!({"path": path, "sketch_curves": asked})).unwrap();
         assert!(reply.get("warnings").is_none(), "{reply}");
         let file = IgesFile::read(&path);
