@@ -534,7 +534,7 @@ pub fn screw_speed_range(
 /// that winds right round the line, as a thread's flanks do, leaves no wide gap) and the most a
 /// normal leans along it (`|n · axis|` of the unit normal, 0 with none: a wall extruded along the
 /// line never leans, a thread's flank does). A point within `1e-12` of the line's scale of it
-/// counts for the distances only; a normal of no length is skipped. `None` for a number that is
+/// counts for the distances and levels only; a normal of no length is skipped. `None` for a number that is
 /// not finite, a direction of no length or no points.
 #[must_use]
 pub fn spread_about_axis(
@@ -549,6 +549,7 @@ pub fn spread_about_axis(
     }
     let [k, e1, e2] = axis_dir.make_unit_ortho_vectors(None).ok()?;
     let (mut near, mut far) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut angles = Vec::new();
     for &p in points {
         if !finite(p) {
@@ -557,6 +558,8 @@ pub fn spread_about_axis(
         let w = p - axis_point;
         let r = k.cross(w).length();
         (near, far) = (near.min(r), far.max(r));
+        let level = w.dot(k);
+        (low, high) = (low.min(level), high.max(level));
         if r > 1e-12 * w.length().max(1.0) {
             angles.push(det::atan2(w.dot(e2), w.dot(e1)).rem_euclid(2.0 * PI));
         }
@@ -584,6 +587,8 @@ pub fn spread_about_axis(
         far,
         gap,
         lean,
+        low,
+        high,
     })
 }
 
@@ -598,6 +603,57 @@ pub struct AxisSpread {
     pub gap: f64,
     /// The most a normal leans along the axis: the greatest `|n · axis|` of the unit normals.
     pub lean: f64,
+    /// The least level of a point along the axis, from the axis point.
+    pub low: f64,
+    /// The greatest.
+    pub high: f64,
+}
+
+/// How much more of the turn than the whole a part of it leaves empty, at least (radians): more
+/// than the spacing of the points a face is sampled at round its axis.
+const PART_GAP: f64 = 0.1;
+
+/// How much two parts of one turn reach over the same stretch of the section, at least, over
+/// the whole's reach: faces that only meet at an end are sampled to within less than this of it.
+const PART_REACH: f64 = 5e-3;
+
+impl AxisSpread {
+    /// Which of `parts`, the points of the faces merged into one face with the points `whole`, are
+    /// parts of one turn of it (tangency-labs/solidcraft#14423): each goes less of the way round
+    /// than the whole, and lies beside another that does, over some of the same stretch of the
+    /// section (levels along the axis and distances from it). How tall the two are does not
+    /// matter. The faces are parts of one surface and share no area, so two over the same
+    /// stretch are at different places round the axis. Faces stacked along the axis only meet at a
+    /// level, and one that goes round as far as the whole is no part of the turn. All about one
+    /// axis from one point, `tol` the model's tolerance.
+    #[must_use]
+    pub fn parts_of_turn(parts: &[AxisSpread], whole: &AxisSpread, tol: f64) -> Vec<bool> {
+        let reach = tol + PART_REACH * ((whole.high - whole.low) + (whole.far - whole.near));
+        // Over some of the same stretch; for two that each stay at one value, at the same one.
+        let over = |a: (f64, f64), b: (f64, f64)| {
+            let shared = a.1.min(b.1) - a.0.max(b.0);
+            let flat = a.1 - a.0 <= reach && b.1 - b.0 <= reach;
+            if flat {
+                shared >= -reach
+            } else {
+                shared > reach
+            }
+        };
+        let less = |p: &AxisSpread| p.gap > whole.gap + PART_GAP;
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                less(p)
+                    && parts.iter().enumerate().any(|(j, q)| {
+                        i != j
+                            && less(q)
+                            && over((p.low, p.high), (q.low, q.high))
+                            && over((p.near, p.far), (q.near, q.far))
+                    })
+            })
+            .collect()
+    }
 }
 
 /// `count` points `radius` from the line through `axis_point` along `axis_dir`, at `level` along

@@ -1,0 +1,1 @@
+offset: Offset Face and Transform Face build where a hole right through a wall that runs all round is cut open by the moved face, at both its mouths (#14423)

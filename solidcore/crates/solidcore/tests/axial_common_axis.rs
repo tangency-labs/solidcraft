@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // test helpers
 use solidcore::geom::axial_section::{
     axial_section, common_axis, holds_axis, points_round_axis, spread_about_axis, AxialPiece,
-    CommonAxis, Revolved,
+    AxisSpread, CommonAxis, Revolved,
 };
 use solidcore::geom::vector3d::Vec3;
 use solidcore::math::det;
@@ -224,6 +224,58 @@ fn circle(n: usize, r: f64, z: f64, half: bool) -> Vec<Vec3> {
             v(1.0 + r * cos, 2.0 + r * sin, z)
         })
         .collect()
+}
+
+/// Bands about one axis merged into one face. Two halves are parts of its turn, as tall as each
+/// other, one taller, or one higher up; so are a half and the two bands a groove leaves of the
+/// other. Two halves stacked end to end are not, nor two that lie at other distances from the axis,
+/// nor a whole band and a half on it, nor a half alone.
+#[test]
+fn parts_of_a_turn_lie_beside_each_other_round_the_axis() {
+    let (o, z) = (v(1.0, 2.0, 0.0), v(0.0, 0.0, 1.0));
+    let band = |r: f64, low: f64, top: f64, half: bool| {
+        let points = [circle(97, r, low, half), circle(97, r, top, half)].concat();
+        spread_about_axis(o, z, &points, &[]).unwrap()
+    };
+    let half = |low, top| band(3.0, low, top, true);
+    let of = |parts: &[AxisSpread], low, top| {
+        AxisSpread::parts_of_turn(parts, &band(3.0, low, top, false), TOL)
+    };
+    assert_eq!(
+        of(&[half(1.0, 5.0), half(1.0, 5.0)], 1.0, 5.0),
+        [true, true]
+    );
+    assert_eq!(
+        of(&[half(1.0, 5.0), half(1.0, 8.0)], 1.0, 8.0),
+        [true, true],
+        "one taller"
+    );
+    assert_eq!(
+        of(&[half(1.0, 5.0), half(3.0, 7.0)], 1.0, 7.0),
+        [true, true],
+        "one higher up"
+    );
+    assert_eq!(
+        of(&[half(1.0, 5.0), half(1.0, 2.0), half(3.0, 5.0)], 1.0, 5.0),
+        [true; 3],
+        "a groove in one"
+    );
+    assert_eq!(
+        of(&[half(1.0, 5.0), half(5.0, 9.0)], 1.0, 9.0),
+        [false, false],
+        "stacked"
+    );
+    assert_eq!(
+        of(&[half(1.0, 5.0), band(2.0, 1.0, 5.0, true)], 1.0, 5.0),
+        [false, false],
+        "nearer the axis"
+    );
+    assert_eq!(
+        of(&[band(3.0, 1.0, 5.0, false), half(5.0, 9.0)], 1.0, 9.0),
+        [false, false],
+        "a half on a whole"
+    );
+    assert_eq!(of(&[half(1.0, 5.0)], 1.0, 5.0), [false], "one alone");
 }
 
 /// Points on a circle about the axis lie at its radius; a full circle of `n` leaves a gap of

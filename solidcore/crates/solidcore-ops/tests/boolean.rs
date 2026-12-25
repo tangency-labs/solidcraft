@@ -1188,6 +1188,39 @@ fn the_box_a_face_is_paired_by_holds_the_face() {
     assert!(proved >= 6, "only {proved} faces had a proved box");
 }
 
+/// A rectangle 10 to 20 out from the z axis and 5 high, turned half a turn each way about it:
+/// the halves unite into the ring one whole turn makes, V = pi (20^2 - 10^2) 5, with its two
+/// planes, two cylinders, four circles and one seam line on each cylinder (4/6/4), the counts
+/// of the ring turned whole.
+#[test]
+fn half_turns_each_way_unite_into_the_ring_a_whole_turn_makes() {
+    all_fixes();
+    let p = |x: f64, z: f64| [x, 0.0, z];
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let section = [
+        line(p(10.0, 0.0), p(20.0, 0.0)),
+        line(p(20.0, 0.0), p(20.0, 5.0)),
+        line(p(20.0, 5.0), p(10.0, 5.0)),
+        line(p(10.0, 5.0), p(10.0, 0.0)),
+    ];
+    let turned =
+        |axis: [f64; 3], angle: f64| revolve(&section, [0.0; 3], axis, angle, true).unwrap();
+    let whole = turned([0.0, 0.0, 1.0], TAU);
+    let u = boolean(
+        turned([0.0, 0.0, 1.0], PI),
+        turned([0.0, 0.0, -1.0], PI),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let want = PI * (400.0 - 100.0) * 5.0;
+    assert!(near(volume(&u), want), "{}, closed form {want}", volume(&u));
+    let report = u.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(whole.counts().unwrap(), [4, 6, 4]);
+    assert_eq!(u.counts().unwrap(), [4, 6, 4]);
+}
+
 #[test]
 fn boxes_touching_along_an_edge_union_to_a_closed_body() {
     all_fixes();
@@ -3869,7 +3902,8 @@ fn sector(widen: f64, rho: f64, c: f64, turn: f64) -> Body {
 /// the union is the two slices touching along the apex edge, V = 2 · r²/2 · 2π/3 · h exactly.
 /// Before, the radial sector read the two walls (closer than 0.001°) as coincident and merged
 /// their corner edges 2.8e-5 apart: not a closed solid. Overlapping slices (`apart` < 0) join
-/// into one solid of V = r²/2 · (4π/3 + apart) · h.
+/// into one solid of V = r²/2 · (4π/3 + apart) · h. A joined solid's two arc walls, on one
+/// cylinder, are one face of 240° (5 faces); its arcs stay two edges each, met at a vertex.
 #[test]
 fn pie_slices_whose_walls_part_beyond_tolerance_join_along_the_apex() {
     all_fixes();
@@ -3890,7 +3924,7 @@ fn pie_slices_whose_walls_part_beyond_tolerance_join_along_the_apex() {
             assert!(near(v, 2.0 * slice), "{apart}: {v}");
         } else {
             assert_eq!(u.solid_count().unwrap(), 1, "{apart}");
-            assert_eq!(u.counts().unwrap(), [6, 12, 8], "{apart}");
+            assert_eq!(u.counts().unwrap(), [5, 11, 8], "{apart}");
             let want = 2.0 * slice + r * r / 2.0 * apart.min(0.0) * h;
             let err = (v - want).abs();
             assert!(
@@ -12002,25 +12036,25 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
                 "{degrees} degrees: vertex {p:?} is inside the bore"
             );
         }
-        // Faces (13): planes for the rod's top and bottom, the ring's bottom and the three
+        // Faces (12): planes for the rod's top and bottom, the ring's bottom and the three
         // straight sides; cylinders for the two R6 neck arcs, the R6 end round above the ring,
-        // the ring's outside in two halves (split at x = 29 and x = 41), and the 4 mm bore,
-        // through rod and ring, in two halves (split at x = 31 and x = 39). Nothing of the
-        // ring's top is left: the ring is the end round's own circle, under the rod.
-        // Loops (15): one per face, plus the bore's hole in the rod's top and the ring's bottom.
+        // the ring's outside, whose two halves (split at x = 29 and x = 41) the join makes one
+        // face with one seam (#14423), and the 4 mm bore, through rod and ring, in two halves
+        // (split at x = 31 and x = 39). Nothing of the ring's top is left: the ring is the end round's own circle, under the rod.
+        // Loops (14): one per face, plus the bore's hole in the rod's top and the ring's bottom.
         // Vertices (20): the outline's six corners at z = 2.5 and at z = -2.5, the bore's two
         // split points at z = 2.5 and z = -3.175, and the ring's two split points at z = -2.5 and
-        // z = -3.175. Edges (31): eight at the top (six outline, two bore halves); nine at
+        // z = -3.175. Edges (30): eight at the top (six outline, two bore halves); nine at
         // z = -2.5 (three lines, two neck arcs, the end round's arc split at x = 41, the ring's
         // circle under the neck split at x = 29); four at the bottom (two halves each of the
-        // ring's outside and the bore); and ten upright (six at the corners, two bore seams, two
-        // ring seams). One shell with one through hole (genus 1), so Euler-Poincare gives
+        // ring's outside and the bore); and nine upright (six at the corners, two bore seams, one
+        // ring seam). One shell with one through hole (genus 1), so Euler-Poincare gives
         // V - E + F - (L - F) = 2 (shells - genus) = 0.
         let record = joined.to_record().unwrap().0;
         let loops: usize = record.faces.iter().map(|f| f.loops.len()).sum();
         let [faces, edges, vertices] = joined.counts().unwrap();
-        assert_eq!(faces, 13, "{degrees} degrees: faces");
-        assert_eq!(loops, 15, "{degrees} degrees: loops");
+        assert_eq!(faces, 12, "{degrees} degrees: faces");
+        assert_eq!(loops, 14, "{degrees} degrees: loops");
         assert_eq!(
             vertices + 2 * faces,
             edges + loops,
@@ -12028,11 +12062,11 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
         );
         assert_eq!(
             [edges, vertices],
-            [31, 20],
+            [30, 20],
             "{degrees} degrees: edges and vertices"
         );
         // Where the curved faces are: every cylinder is upright; the bore's two halves (r = 4),
-        // the end round and the ring's two halves (r = 6) are on the bore's axis; the two R6
+        // the end round and the ring's outside (r = 6) are on the bore's axis; the two R6
         // neck arcs touch the end round from outside, so their axes are 12 mm from it (the
         // points are kept to 1e-6 mm, so the arcs are within 1e-5 of that).
         let mut cylinders = Vec::new();
@@ -12072,7 +12106,6 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
             [
                 [4.0, 0.0],
                 [4.0, 0.0],
-                [6.0, 0.0],
                 [6.0, 0.0],
                 [6.0, 0.0],
                 [6.0, 12.0],

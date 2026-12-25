@@ -248,7 +248,11 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
             return Err(format!("the edges between faces {pair:?} are {x} mm long and {y} mm"));
         }
     }
-    let whole = |m: usize, sum: f64| matches!(coarse.face_area(m), Ok(Some(area)) if (area - sum).abs() <= 1e-5 * area.abs());
+    // A rim moved by the distance two vertices may be apart and still be one changes the area by up
+    // to that times its length: for a round some hundredths of a millimetre wide, more than a
+    // hundred-thousandth of it.
+    let rim = |m: usize| of_coarse.iter().filter(|(pair, _)| pair.contains(&m)).map(|(_, length)| length).sum::<f64>();
+    let whole = |m: usize, sum: f64| matches!(coarse.face_area(m), Ok(Some(area)) if (area - sum).abs() <= 1e-5 * area.abs() + BASE_TOL * rim(m));
     match covered.iter().enumerate().find(|(m, sum)| !whole(*m, **sum)) {
         Some((m, sum)) => Err(format!("the faces on face {m} have an area of {sum}, the face {:?}", coarse.face_area(m).ok().flatten())),
         None => Ok(()),

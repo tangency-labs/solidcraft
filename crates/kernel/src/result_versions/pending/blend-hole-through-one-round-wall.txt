@@ -1,0 +1,1 @@
+blend: a fillet that moves a neighbouring face to end builds where that face cuts open a hole right through a wall that runs all round (#14423)

@@ -892,11 +892,16 @@ mod tests {
                 from,
                 to,
             )?;
-            holed = crate::boolean::api_brep::boolean(
+            // without the cut's own cleanup, which would make one face of the wall's halves
+            holed = crate::boolean::api_brep::boolean_with_options(
                 &mut k,
                 holed,
                 half,
                 crate::geom::a_object::BooleanOperation::Difference,
+                crate::boolean::merge::MergeOptions {
+                    boolean_post_process: false,
+                    ..Default::default()
+                },
             )?
             .result;
         }

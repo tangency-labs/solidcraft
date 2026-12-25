@@ -5369,6 +5369,19 @@ impl OffsetExecutive {
                         false,
                     )?
                     .domain;
+                // Not upstream (solidcraft#14423): that box holds the trims' control points, which
+                // stand off an arc that starts between the quarters of its circle, as one merged
+                // from parts of a turn does, by more than the extension of the plane it lies on.
+                let fits = |trims: &Extent2d| {
+                    trims.is_contained_by(&original_domain, crate::math::EFF_ZERO)
+                        || trims.is_contained_by(&extension_domain, crate::math::EFF_ZERO)
+                };
+                let closer = if fits(&trim_domain) {
+                    None
+                } else {
+                    tight_trim_domain(kernel, &temporary, id)?
+                };
+                let trim_domain = closer.filter(fits).unwrap_or(trim_domain);
                 let mut original_surface =
                     present(original_surface, OP_EXTENDED, OLD_SURFACE_NOT_KEPT)?;
                 // (not upstream, solidcraft#38549: a plane has no end of its own, so one
@@ -6173,9 +6186,14 @@ fn shell_with_rim_clearance(
     faces: &[FaceId],
     splits: OpenSplits,
 ) -> Result<core::result::Result<SimpleShell, Option<SolidError>>> {
-    use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
+    use crate::offset::shell_seams::{join_open_seam_splits, seams_clear_of_loops, Clearance};
     let tori = Clearance::TorusRims(options.offset.distance);
     let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Features)?;
+    // (not upstream, solidcraft#14423) two open faces a seam splits apart are one here
+    let mut open = faces.to_vec();
+    if splits == OpenSplits::Joined {
+        join_open_seam_splits(kernel, &mut source, &mut open, &mut cleared)?;
+    }
     let mut tried = cleared.features;
     let mut refusal = None;
     let mut pole_on_rim = None;
@@ -6196,9 +6214,10 @@ fn shell_with_rim_clearance(
                 r => r?,
             };
             tried = cleared.features;
+            open = faces.to_vec();
         }
         if clearance == tori || (fresh && tried > 0) {
-            let more = match seams_clear_of_loops(kernel, &mut source, faces, tori) {
+            let more = match seams_clear_of_loops(kernel, &mut source, &open, tori) {
                 Err(e) if !e.is_cancelled() => break,
                 r => r?,
             };
@@ -6211,7 +6230,7 @@ fn shell_with_rim_clearance(
         if tried == 0 {
             continue;
         }
-        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
+        match shell_of_cleared(kernel, &mut source, &mut cleared, options, &open, splits) {
             // A ball whose rim another face breaks (at a block's corner) can close about its new
             // axis with a vertex off its faces: the first refusal says more than that body's.
             Ok(made) if fresh => {
@@ -7306,6 +7325,24 @@ fn hold_face_on_plane(
 enum ExtendedDomainChoice {
     Original,
     Extension,
+}
+
+/// The box of face `f`'s UV trims as the curves themselves run
+/// ([`crate::curve::curve::Curve::calculate_tight_bounding_box`]); `None` where the face has no loop
+/// or an edge use no trim.
+fn tight_trim_domain(kernel: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent2d>> {
+    let mut domain: Option<Extent2d> = None;
+    for loopuse in crate::topology::face::p4::upward_loopuses(b, f, false, None)? {
+        for edgeuse in eu::loopuse_edgeuses(b, loopuse)? {
+            let Some(trim) = eu::uv_trim_curve(b, edgeuse)?.0 else {
+                return Ok(None);
+            };
+            let tight = trim.calculate_tight_bounding_box(kernel, &trim.natural_interval())?;
+            let tight = Extent2d::from_extent3d(&tight);
+            domain = Some(domain.map_or(tight, |d| d.union(&tight)));
+        }
+    }
+    Ok(domain)
 }
 
 fn choose_extended_domain(
@@ -10331,13 +10368,31 @@ mod tests {
     }
 
     /// A frustum (r 20 at z = 0 to r 30 at z = 60, drafted about 9.46 degrees) built as
-    /// the union of two half cones, so its side is two faces, and its top face(s).
+    /// the union of two half cones, so its side is two faces, and its top face(s). The union's
+    /// own cleanup would merge the two halves of the side into one face; the plain removal of
+    /// topological edges and vertices keeps each cover within its surface's sweep, so the side
+    /// stays two faces while the halves of the top and bottom merge.
     fn two_half_frustum(k: &mut Kernel) -> (Brep, Vec<FaceId>) {
+        use crate::boolean::merge::MergeOptions;
         use crate::primitive::api_primitives::create_partial_cone;
         let origin = Vec3::new(0.0, 0.0, 0.0);
         let a = create_partial_cone(k, origin, 20.0, 30.0, 60.0, 0.0, 180.0).unwrap();
         let b = create_partial_cone(k, origin, 20.0, 30.0, 60.0, 180.0, 360.0).unwrap();
-        let mut part = crate::boolean::api_brep::boolean_union(k, a, b).unwrap();
+        let options = MergeOptions {
+            boolean_post_process: false,
+            ..MergeOptions::default()
+        };
+        let mut part = crate::boolean::api_brep::boolean_with_options(
+            k,
+            a,
+            b,
+            BooleanOperation::Union,
+            options,
+        )
+        .unwrap()
+        .result;
+        crate::topology::brep::p5::remove_topological_edges_and_vertices(k, &mut part, None, None)
+            .unwrap();
         part.set_key(original_key(EntityRef::Brep(BrepId::from_index(0))).key);
         let top = planar_faces_at_z(k, &part, 60.0);
         (part, top)

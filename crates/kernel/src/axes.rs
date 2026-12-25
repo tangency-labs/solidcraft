@@ -112,6 +112,21 @@ pub fn faces_about_axis(body: &Body, faces: &[usize], on: Vec3, dir: Vec3) -> Re
     }
 }
 
+/// Which of `parts` (each a body and a face of it), the faces merged into face `whole`, were parts
+/// of one turn of it, all where they are in the model: revolved about one axis, each less of the
+/// way round than the whole and beside another of them, however tall. None for planes and spheres.
+///
+/// # Errors
+/// A mesh body, a face that is not there, or the kernel's failure to read one of the faces.
+pub fn parts_of_turn(parts: &[(&Body, usize)], whole: (&Body, usize)) -> Result<Vec<bool>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.parts_of_turn(parts, whole),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("parts_of_turn: {NO_KERNEL}"))),
+    }
+}
+
 /// `count` points `radius` from the line through `on` along `dir`, at `level` along it from `on`,
 /// evenly round it: where to probe the material round a hole. `None` for a number that is not
 /// finite or a `dir` of no length.
