@@ -79,7 +79,9 @@ impl Pick {
             Sel::Face { index, point, .. } => GeoRef::Face { at: own(*point)?, name: name(&naming::face_names(definition), *index), body: None },
             Sel::Vertex { point, .. } => {
                 let mut vertex = GeoRef::Vertex { at: own(*point)?, edges: None };
-                vertex.name_picks_on(&ModelState { bodies: vec![definition.clone()], ..ModelState::default() }, None);
+                let mut alone = ModelState::default();
+                alone.bodies.push(definition.clone());
+                vertex.name_picks_on(&alone, None);
                 vertex
             }
             _ => return None,
