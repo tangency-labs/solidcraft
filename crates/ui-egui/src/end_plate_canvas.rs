@@ -365,6 +365,76 @@ fn paint_outline(painter: &egui::Painter, view: &View, loops: &Value, t: &Tokens
     }
 }
 
+/// Inspect's answer about the parts of the plates with nothing underneath, on the plates' own
+/// sides (over the Mating Surface its own hatching shows).
+fn unsupported(k: &EndPlate) -> Option<&Value> {
+    k.inspect.as_ref().filter(|_| !mating_view(k))?.get("unsupported")
+}
+
+/// The unsupported parts of the face plate (`face`), else the end plate.
+fn unsupported_parts(answer: Option<&Value>, face: bool) -> impl Iterator<Item = &Value> {
+    let parts = answer.and_then(|u| u.get("parts")).and_then(Value::as_array).into_iter().flatten().take(MAX_RUNS);
+    parts.filter(move |p| p["face"].as_bool() == Some(face))
+}
+
+/// A part of the plate with nothing underneath, hatched: red where no end has anything there,
+/// faint where only some don't ([`unsupported_at`] names them).
+fn paint_unsupported(painter: &egui::Painter, view: &View, part: &Value, t: &Tokens) {
+    let everywhere = part["everywhere"].as_bool() == Some(true);
+    let ink = t.error.gamma_multiply(if everywhere { 0.8 } else { 0.35 });
+    for line in part["hatch"].as_array().into_iter().flatten().take(4 * MAX_RUNS) {
+        if let (Some(a), Some(b)) = (point(&line[0]), point(&line[1])) {
+            painter.line_segment([view.screen(a), view.screen(b)], Stroke::new(1.0, ink));
+        }
+    }
+    for lp in part["outline"].as_array().into_iter().flatten().take(MAX_RUNS) {
+        let pts: Vec<Pos2> = lp.as_array().into_iter().flatten().filter_map(point).map(|q| view.screen(q)).collect();
+        painter.add(Shape::closed_line(pts, Stroke::new(1.0, ink)));
+    }
+}
+
+/// `Unsupported at EP-1.1, EP-1.3`: the ends with nothing underneath at `at` (plate mm), where only
+/// some have none.
+fn unsupported_at(k: &EndPlate, at: [f64; 2]) -> Option<String> {
+    use solidcraft_engine::geom::prelude::*;
+    let mark = k.inspect.as_ref()?["mark"].as_str()?;
+    let within = |part: &&Value| {
+        let loops = part["outline"].as_array().into_iter().flatten().map(|lp| {
+            let pts: Vec<_> = lp.as_array().into_iter().flatten().filter_map(point).map(|q| solidcraft_kernel::api::Vec2::new(q[0], q[1])).collect();
+            solidcraft_kernel::api::Loop2::polygon(&pts)
+        });
+        let mut loops = loops.collect::<Vec<_>>().into_iter();
+        loops.next().is_some_and(|outer| {
+            solidcraft_kernel::api::Region2 { outer, holes: loops.collect() }.contains(solidcraft_kernel::api::Vec2::new(at[0], at[1]))
+        })
+    };
+    let mut ends: Vec<u64> = unsupported_parts(unsupported(k), k.face)
+        .filter(|p| p["everywhere"].as_bool() == Some(false))
+        .filter(within)
+        .flat_map(|p| p["ends"].as_array().into_iter().flatten().filter_map(Value::as_u64))
+        .collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let names: Vec<String> = ends.iter().map(|n| format!("{mark}.{n}")).collect();
+    (!names.is_empty()).then(|| tr!("ui.end_plate.unsupported_at", ends = &names.join(", ")).to_string())
+}
+
+/// Remove unsupported areas: greyed, saying why, while no end has anything underneath (one ticked
+/// already can still be unticked).
+fn trim_switch(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
+    let mut on = k.params["trim_unsupported"].as_bool() == Some(true);
+    let can = k.inspect.as_ref().is_some_and(|i| i["unsupported"]["can_trim"].as_bool() == Some(true));
+    let label = tr!(app, "ui.end_plate.trim_unsupported");
+    let response = ui.add_enabled_ui(can || on, |ui| crate::ui_kit::checkbox(ui, label, &mut on)).inner;
+    if response.changed() {
+        // Unticked is said, not left out: an edit that leaves it out keeps the type's.
+        let mut params = k.params.clone();
+        params["trim_unsupported"] = json!(on);
+        commit(k, params, k.face);
+    }
+    response.backing_on_disabled_hover_text(tr!(app, "ui.end_plate.trim_nothing"));
+}
+
 /// The selected hole `i`'s clearance to the nearest area that isn't flat plate on `kind`: a
 /// dimension from its edge toward the nearest point of those areas' runs, and its text,
 /// `26.5 to root radius`.
@@ -776,7 +846,8 @@ struct Guide {
 /// the slot direction a new hole takes while the type has none; `marks`: the centrelines, the hole
 /// numbers and centre marks (not in the dialog's preview); `mating`: the kind of mating face
 /// shown, drawing the Mating Surface over it (its holes, the end plate dashed); `member`: loops of
-/// what the plate faces, drawn in order under the end plate on its own sides ([`member_outline`]).
+/// what the plate faces, drawn in order under the end plate on its own sides ([`member_outline`]); `unsupported`: inspect's parts of the
+/// plates with nothing underneath, hatched ([`paint_unsupported`]).
 struct Drawn<'a> {
     params: &'a Value,
     face: bool,
@@ -785,6 +856,7 @@ struct Drawn<'a> {
     marks: bool,
     mating: Option<&'a Value>,
     member: [Option<&'a Value>; 2],
+    unsupported: Option<&'a Value>,
 }
 
 /// Draw the sketch of `drawn` in `rect`: the selected hole `sel` with its dimensions `shown`, the
@@ -799,7 +871,7 @@ fn paint(
     sel: Option<usize>,
     guide: Option<Guide>,
 ) {
-    let Drawn { params, face, vals, vertical: new_vertical, marks, mating, member } = *drawn;
+    let Drawn { params, face, vals, vertical: new_vertical, marks, mating, member, unsupported } = *drawn;
     let t = Tokens::get();
     let screen = |pts: Vec<[f64; 2]>| pts.into_iter().map(|q| view.screen(q)).collect::<Vec<_>>();
     let all = holes(params, vals);
@@ -842,6 +914,9 @@ fn paint(
         if let Some(q) = inset(&p, p.bottom) {
             painter.extend(Shape::dashed_line(&looped(screen(q)), thin, 4.0, 3.0));
         }
+    }
+    for part in unsupported_parts(unsupported, face) {
+        paint_unsupported(painter, view, part, &t);
     }
     for l in section {
         painter.extend(Shape::dashed_line(&looped(screen(l.clone())), Stroke::new(1.5, t.sketch_construction), 6.0, 3.0));
@@ -1029,6 +1104,11 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
             None => CursorIcon::Default,
         };
         ui.ctx().set_cursor_icon(icon);
+        if drag.is_none()
+            && let Some(ends) = unsupported_at(k, view.plate(at))
+        {
+            response.clone().backing_on_hover_text_at_pointer(ends);
+        }
     }
     let sel = k.canvas.sel;
     let scale = f64::from(view.scale);
@@ -1039,7 +1119,16 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_sm, t.control_fill);
     let kind = shown_answer(k).or_else(|| mating_view(k).then_some(&NO_FACES));
-    let shown = Drawn { params: drawn, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: true, mating: kind, member: member_outline(k) };
+    let shown = Drawn {
+        params: drawn,
+        face: k.face,
+        vals: &vals,
+        vertical: k.canvas.vertical,
+        marks: true,
+        mating: kind,
+        member: member_outline(k),
+        unsupported: unsupported(k),
+    };
     paint(&painter, rect, &view, &shown, &section, &painted, sel, guide);
     // The selected hole's clearance to the nearest area that isn't flat plate.
     if let Some((d, text)) = kind.zip(sel).and_then(|(kind, i)| clearance_dim(drawn, &vals, kind, i, &t)) {
@@ -1276,7 +1365,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
         dims(&k.params, k.face, &section, &vals, None, f64::from(view.scale)).into_iter().filter(|d| matches!(d.key, "w" | "h")).collect();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_sm, t.control_fill);
-    let drawn = Drawn { params: &k.params, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: false, mating: None, member: [None, None] };
+    let drawn = Drawn {
+        params: &k.params,
+        face: k.face,
+        vals: &vals,
+        vertical: k.canvas.vertical,
+        marks: false,
+        mating: None,
+        member: [None, None],
+        unsupported: None,
+    };
     paint(&painter, rect, &view, &drawn, &section, &shown, None, None);
     if let Some(label) = hole_label(k, &vals) {
         let at = rect.left_top() + vec2(t.space_8, t.space_8);
@@ -1351,6 +1449,7 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate, ca
             }
             crate::ui_kit::text(ui, tr!(app, "ui.snap"), crate::ui_kit::Text::Inline);
             ui.allocate_ui(vec2(10.0 * t.space_16, t.control_height), |ui| snap_switch(app, ui, k));
+            trim_switch(app, ui, k);
         });
         strip(app, ui, k, can_apply);
         // The sketch takes what the edge profile and the text beside it leave (as high as they
