@@ -9388,7 +9388,8 @@ mod tests {
                     let before = crate::doc::forms::fits_on_this_thread();
                     let id = s.execute("form.prototype.commit", &params).unwrap()["feature"].as_u64().unwrap();
                     assert_eq!(crate::doc::forms::fits_on_this_thread() - before, 1, "{case}, turned by {angle}");
-                    let record = |s: &Session| format!("{:?}", s.model.state().bodies.iter().find(|b| b.feature == id).unwrap().body.record());
+                    let record =
+                        |s: &Session| format!("{:?}", s.model.state().bodies.iter().find(|b| b.feature == id).unwrap().body.try_record().unwrap());
                     let finished = record(s);
                     for suppressed in [true, false] {
                         s.execute("timeline.suppress", &json!({"feature":id,"suppressed":suppressed})).unwrap();
