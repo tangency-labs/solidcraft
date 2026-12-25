@@ -1878,6 +1878,34 @@ fn inserted_mesh_converts_in_its_owner_from_an_active_ancestor() {
     }
 }
 
+/// #29487: the refusal of a mesh the repair cannot close places the edges left where the view
+/// shows the part, not where its file has it: a 10 mm square sheet whose component is moved by
+/// (100, 20, 5).
+#[test]
+fn a_refused_repair_places_the_open_edges_of_a_moved_part() {
+    let mut stl = String::from("solid sheet\n");
+    for corners in ["vertex 0 0 0\nvertex 10 0 0\nvertex 10 10 0\n", "vertex 0 0 0\nvertex 10 10 0\nvertex 0 10 0\n"] {
+        stl += &format!("facet normal 0 0 1\nouter loop\n{corners}endloop\nendfacet\n");
+    }
+    stl += "endsolid sheet\n";
+    let path = std::env::temp_dir().join(format!("solidcraft-moved-sheet-{}.stl", std::process::id()));
+    std::fs::write(&path, stl).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan"}));
+    std::fs::remove_file(path).unwrap();
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Scan:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Scan:1", "translate": [100, 20, 5], "capture": true}));
+    let body = s.model.state().bodies[0].name.clone();
+    let before = s.doc.to_json();
+    let mut refused = || s.execute("mesh.convert", &json!({"body": body, "repair": true})).unwrap_err().to_string();
+    let error = refused();
+    assert!(error.contains("4 open edges and 0 edges of more than two triangles are left"), "{error}");
+    let places = "from (100, 20, 5) to (100, 30, 5) mm, from (100, 20, 5) to (110, 20, 5) mm, from (100, 30, 5) to (110, 30, 5) mm and 1 more";
+    assert!(error.contains(places), "{error}");
+    assert_eq!(refused(), error);
+    assert_eq!(s.doc.to_json(), before);
+}
+
 #[test]
 fn conversion_from_another_branch_names_the_component_to_activate() {
     let mut s = Session::default();

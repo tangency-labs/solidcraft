@@ -37257,9 +37257,15 @@ fn eval_finger_joint(
 /// Adapt the one SolidCore converter's record to the document body. Recognition and faceted
 /// construction both live below the record boundary; document replay only restores state.
 /// A mesh repaired for Convert Mesh's Repair option, refused with what is still wrong when the
-/// repair cannot close it.
+/// repair cannot close it. `world` places the mesh in the design `doc`, for the places the refusal
+/// names.
 #[cfg(feature = "mesh-convert")]
-fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_feature_mesh_fit::ops::mesh::MeshRepair> {
+fn repair_placed_mesh(
+    doc: &Document,
+    world: &Mat,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+) -> Result<solidcraft_feature_mesh_fit::ops::mesh::MeshRepair> {
     // A cancelled repair stays a cancelled kernel step (the words of the kernel's own), not a
     // refusal of the mesh.
     let repaired = solidcraft_feature_mesh_fit::ops::mesh::repair_mesh(positions, triangles).map_err(|error| {
@@ -37270,38 +37276,72 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_
             DocError::Invalid(error.to_string())
         }
     })?;
-    let report = &repaired.report;
-    if !report.closed() {
-        if report.shells_sharing_edges {
-            return Err(DocError::Invalid(
-                "mesh repair could not close the mesh: closed shells appear to share edges; separate the shells before converting".into(),
-            ));
-        }
-        // One closed surface touching itself along an edge (#33929): where, so it can be found.
-        if let Some([a, b]) = report.first_pinched_edge {
-            let at = |p: Vec3| format!("({}, {}, {})", p.x, p.y, p.z);
-            let edges = match report.pinched_edges {
-                1 => "one edge".to_string(),
-                n => format!("{n} edges, the first"),
-            };
-            return Err(DocError::Invalid(format!(
-                "mesh repair could not close the mesh: it is one closed surface that touches itself along {edges} from {} to {}, where four triangles meet; move the two parts apart there before converting",
-                at(a),
-                at(b)
-            )));
-        }
-        // A lone sheet is said to be one: it is no damage the repair failed at.
-        let sheets = match report.sheets_left_open {
-            0 => String::new(),
-            1 => "; one of its holes is the rim of a part flat to within rounding, which may be a lone sheet or a solid too thin to tell, so it was not closed".to_string(),
-            n => format!("; {n} of its holes are the rims of parts flat to within rounding, which may be lone sheets or solids too thin to tell, so they were not closed"),
-        };
-        return Err(DocError::Invalid(format!(
-            "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left{sheets}",
-            report.open_edges, report.crowded_edges
-        )));
+    if !repaired.report.closed() {
+        return Err(DocError::Invalid(unclosed_mesh(doc, world, &repaired.report)));
     }
     Ok(repaired)
+}
+
+/// [`repair_placed_mesh`] for a mesh that lies in the design as it is, in a millimetre design.
+#[cfg(feature = "mesh-convert")]
+fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_feature_mesh_fit::ops::mesh::MeshRepair> {
+    repair_placed_mesh(&Document::default(), &crate::IDENTITY, positions, triangles)
+}
+
+/// Why a repaired mesh that is still not closed is refused, and where: places are the design's
+/// (`world` takes the mesh there), in the design's own length unit.
+#[cfg(feature = "mesh-convert")]
+fn unclosed_mesh(doc: &Document, world: &Mat, report: &solidcraft_feature_mesh_fit::ops::mesh::RepairReport) -> String {
+    if report.shells_sharing_edges {
+        return "mesh repair could not close the mesh: closed shells appear to share edges; separate the shells before converting".into();
+    }
+    let (unit, _) = doc.design_length(0.0);
+    let number = |v: f64| {
+        // Rounding noise about 0 reads 0, not -0.
+        let (_, text) = doc.design_length(if v.abs() < 5e-7 { 0.0 } else { v });
+        text.strip_suffix(unit.as_str()).unwrap_or(&text).trim_end().to_string()
+    };
+    let at = |p: Vec3| {
+        let p = crate::apply_point(world, p);
+        format!("({}, {}, {})", number(p.x), number(p.y), number(p.z))
+    };
+    let edge = |[a, b]: [Vec3; 2]| format!("from {} to {} {unit}", at(a), at(b));
+    // One closed surface touching itself along an edge (#33929): where, so it can be found.
+    if let Some(first) = report.first_pinched_edge {
+        let edges = match report.pinched_edges {
+            1 => "one edge".to_string(),
+            n => format!("{n} edges, the first"),
+        };
+        return format!(
+            "mesh repair could not close the mesh: it is one closed surface that touches itself along {edges} {}, where four triangles meet; move the two parts apart there before converting",
+            edge(first)
+        );
+    }
+    // A lone sheet is said to be one: it is no damage the repair failed at.
+    let sheets = match report.sheets_left_open {
+        0 => String::new(),
+        1 => "; one of its holes is the rim of a part flat to within rounding, which may be a lone sheet or a solid too thin to tell, so it was not closed".to_string(),
+        n => format!("; {n} of its holes are the rims of parts flat to within rounding, which may be lone sheets or solids too thin to tell, so they were not closed"),
+    };
+    // Where the first few of each kind are, and how many more there are (#29487).
+    let places = |kind: &str, first: &[[Vec3; 2]], count: usize| {
+        if first.is_empty() {
+            return String::new();
+        }
+        let shown = first.iter().map(|ends| edge(*ends)).collect::<Vec<_>>().join(", ");
+        let more = match count.saturating_sub(first.len()) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        format!("; {kind}, in the design's coordinates: {shown}{more}")
+    };
+    format!(
+        "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left{sheets}{}{}",
+        report.open_edges,
+        report.crowded_edges,
+        places("open edges", &report.first_open_edges, report.open_edges),
+        places("edges of more than two triangles", &report.first_crowded_edges, report.crowded_edges)
+    )
 }
 
 #[cfg(all(test, feature = "mesh-convert"))]
@@ -37389,12 +37429,60 @@ mod repair_mesh_tests {
             other => panic!("expected a refusal, got {other:?}"),
         }
     }
+
+    #[test]
+    fn a_refusal_places_the_edges_left_where_the_design_shows_them() {
+        // A 10 mm square sheet, turned 90° about Z and then moved by (100, 0, 5): (x, y, z) is at
+        // (100 - y, x, z + 5). Its first three open edges are, in the mesh's own frame, from the
+        // origin to (0, 10, 0) and to (10, 0, 0), and from (0, 10, 0) to (10, 10, 0).
+        let positions = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.]].map(|[x, y, z]| Vec3::new(x, y, z));
+        let world = [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [100., 0., 5., 1.]];
+        let refusal = |doc: &Document, world: &Mat| match repair_placed_mesh(doc, world, &positions, &[[0, 1, 2], [0, 2, 3]]) {
+            Err(DocError::Invalid(why)) => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        let mut doc = Document::default();
+        let here = refusal(&doc, &crate::IDENTITY);
+        assert!(here.contains("4 open edges and 0 edges of more than two triangles are left"), "{here}");
+        let places = "; open edges, in the design's coordinates: from (0, 0, 0) to (0, 10, 0) mm, from (0, 0, 0) to (10, 0, 0) mm, \
+                      from (0, 10, 0) to (10, 10, 0) mm and 1 more";
+        assert!(here.ends_with(places), "{here}");
+        let moved = refusal(&doc, &world);
+        let places = ": from (100, 0, 5) to (90, 0, 5) mm, from (100, 0, 5) to (100, 10, 5) mm, from (90, 0, 5) to (90, 10, 5) mm and 1 more";
+        assert!(moved.ends_with(places), "{moved}");
+        assert_eq!(refusal(&doc, &world), moved, "the same on every run");
+        // In a centimetre design, the same places in centimetres.
+        doc.units = "cm".into();
+        let moved = refusal(&doc, &world);
+        let places = ": from (10, 0, 0.5) to (9, 0, 0.5) cm, from (10, 0, 0.5) to (10, 1, 0.5) cm, from (9, 0, 0.5) to (9, 1, 0.5) cm and 1 more";
+        assert!(moved.ends_with(places), "{moved}");
+    }
+
+    #[test]
+    fn a_refusal_places_each_kind_of_edge_left() {
+        // What the kernel reports of three triangles on the edge from (0, 0, 0) to (10, 0, 0), only
+        // one of whose six open edges it placed.
+        let at = Vec3::new;
+        let report = solidcraft_feature_mesh_fit::ops::mesh::RepairReport {
+            open_edges: 6,
+            crowded_edges: 1,
+            first_open_edges: vec![[at(0., -10., 0.), at(-1e-9, 0., 0.)]],
+            first_crowded_edges: vec![[at(0., 0., 0.), at(10., 0., 0.)]],
+            ..Default::default()
+        };
+        assert_eq!(
+            unclosed_mesh(&Document::default(), &crate::IDENTITY, &report),
+            "mesh repair could not close the mesh: 6 open edges and 1 edges of more than two triangles are left\
+             ; open edges, in the design's coordinates: from (0, -10, 0) to (0, 0, 0) mm and 5 more\
+             ; edges of more than two triangles, in the design's coordinates: from (0, 0, 0) to (10, 0, 0) mm"
+        );
+    }
 }
 
 /// The mesh Convert Mesh converts with the Repair option: the repaired one.
 #[cfg(feature = "mesh-convert")]
-fn repaired_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
-    let solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. } = repair_mesh(positions, triangles)?;
+fn repaired_mesh(doc: &Document, world: &Mat, positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
+    let solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. } = repair_placed_mesh(doc, world, positions, triangles)?;
     Ok((positions, triangles))
 }
 
@@ -37413,7 +37501,7 @@ fn repair_closes(_: &[Vec3], _: &[[u32; 3]]) -> bool {
 
 /// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
 #[cfg(not(feature = "mesh-convert"))]
-fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
+fn repaired_mesh(_: &Document, _: &Mat, _: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
     Err(DocError::Invalid("Convert Mesh's Repair option is not available in this build".into()))
 }
 
@@ -40472,7 +40560,7 @@ fn eval_feature_kind(
             // Repair first, when asked, then convert the repaired mesh by either method. The mesh as
             // given is only borrowed, for the Standard method to fall back on.
             let given = (positions, triangles);
-            let repaired = if *repair { Some(repaired_mesh(positions, triangles)?) } else { None };
+            let repaired = if *repair { Some(repaired_mesh(doc, &body_world(doc, source), positions, triangles)?) } else { None };
             let (positions, triangles) = match &repaired {
                 Some((positions, triangles)) => (positions.as_slice(), triangles.as_slice()),
                 None => (positions, triangles),
