@@ -37122,6 +37122,11 @@ fn chamfer_with(
     first: impl Into<kernel::FirstFace>,
 ) -> Result<kernel::Body> {
     let first = first.into();
+    // A chamfer whose straight edge keeps its own size beside a round it runs on into is refused
+    // without a search for the size that fits (#40078): each size tried there is proved all along
+    // the round, seconds to minutes of work where it only just fits, and ten or more are tried.
+    let counted = kernel::chains_keeping_own_offsets();
+    let unsearched = || kernel::chains_keeping_own_offsets() != counted;
     let side = match (distance2, angle) {
         (Some(e), _) => Some(kernel::ChamferSide::Distance(val(vals, e, Kind::Length)?)),
         (None, Some(e)) => Some(kernel::ChamferSide::Angle(val(vals, e, Kind::Angle)?)),
@@ -37134,7 +37139,7 @@ fn chamfer_with(
             // smaller scale of its sizes builds, it is refused naming that scale. The cause is
             // read from the wrapper's error, never from the words (#25053).
             Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                if fit_left_to_certified_run() {
+                if fit_left_to_certified_run() || unsearched() {
                     return Err(e.into());
                 }
                 match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
@@ -37153,7 +37158,9 @@ fn chamfer_with(
             }
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
             // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            Err(kernel::KernelError::TooLarge(why))
+                if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off && !unsearched() =>
+            {
                 let why = match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
@@ -37180,6 +37187,10 @@ fn chamfer_with(
             other => other?,
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
+            // an estimate no build confirmed is not named
+            Err(kernel::KernelError::TooLarge(why)) if unsearched() => {
+                return Err(kernel::KernelError::TooLarge(kernel::without_fit_note(&why)).into());
+            }
             Err(kernel::KernelError::TooLarge(why)) => {
                 let hint = kernel::named_fit(&why);
                 return Err(with_largest_fit(why, "distance", || kernel::chamfer_max_why(b, edges, d, hint)).into());
@@ -37189,7 +37200,7 @@ fn chamfer_with(
             // naming no size (#12906). Where a smaller distance builds, it is refused as
             // too large naming that distance; where none does, the failure stands.
             Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                if fit_left_to_certified_run() {
+                if fit_left_to_certified_run() || unsearched() {
                     return Err(e.into());
                 }
                 match kernel::chamfer_max_why(b, edges, d, None) {

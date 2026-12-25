@@ -73,7 +73,9 @@ use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendF
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
-pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
+pub use solidcore::blend::fillet_executive::session::{
+    chains_keeping_own_offsets, take_narrow_rim_chamfer,
+};
 use solidcore::blend::fillet_executive::session::{
     not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
 };
@@ -12233,8 +12235,7 @@ fn chamfer_sides_impl_in(
 /// and is left out.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        chains_keeping_own_offsets, noting_narrow_rims, open_chains_held_stationwise,
-        with_open_chains_one_offset,
+        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
     };
     let (before, own_before) = (open_chains_held_stationwise(), chains_keeping_own_offsets());
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
