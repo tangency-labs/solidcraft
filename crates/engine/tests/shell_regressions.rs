@@ -13,6 +13,7 @@
 //! - in the overhang: `[7.5 + t, 22.5 − t] × [17.5 − t, 17.5 + o − t] × [35 + t, 42.5 − t]`
 //!
 //! The shell's volume is the solid's volume less those three boxes.
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::Session;
 
@@ -981,8 +982,8 @@ fn a_shell_whose_slot_corner_goes_through_another_slot_is_built() {
         commands.push(("solid.shell", json!({"body": "A", "faces": [open], "thickness": 1.0})));
         commands
     };
-    let flat = -(3.0f64).atan2(4.0).to_degrees();
-    let steep = (4.0f64).atan2(3.0).to_degrees();
+    let flat = -3.0f64.det_atan2(4.0).to_degrees();
+    let steep = 4.0f64.det_atan2(3.0).to_degrees();
     let goes_in = part([([10.0, 6.0], 0.0, [20.0, 9.0], -1.0, 22.0), ([9.0, 8.0], flat, [10.0, 8.0], 7.0, 6.0)], [2.0, 22.0, 20.0]);
     let comes_out = part([([9.0, 5.0], 0.0, [16.0, 8.0], -1.0, 22.0), ([9.0, 4.0], steep, [21.0, 9.0], 6.0, 6.0)], [2.0, 22.0, 20.0]);
     for (part, commands, want) in [("goes in", goes_in, 3679.25), ("comes out", comes_out, 40752.25 / 12.0)] {
@@ -1016,8 +1017,8 @@ fn a_shell_whose_slot_corner_goes_through_another_slot_is_built() {
 fn shells_round_slots_that_leave_a_hollow_are_built() {
     // length, width, angle and centre of a slot, its floor and its height
     type Slot = ([f64; 2], f64, [f64; 2], f64, f64);
-    let shallow = (3.0f64).atan2(4.0).to_degrees();
-    let steep = (4.0f64).atan2(3.0).to_degrees();
+    let shallow = 3.0f64.det_atan2(4.0).to_degrees();
+    let steep = 4.0f64.det_atan2(3.0).to_degrees();
     let block = [30.0, 24.0, 20.0];
     let top = [2.0, 22.0, 20.0];
     let parts: [(&str, [f64; 3], &[Slot], [f64; 3], f64, f64); 5] = [
