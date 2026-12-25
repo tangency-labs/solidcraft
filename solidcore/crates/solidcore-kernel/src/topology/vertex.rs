@@ -3602,10 +3602,18 @@ mod tests {
     /// `on_seam` as `PointClassification::set_src_on_seam`: the new vertex's point and
     /// tolerance.
     fn split_beside(x: f64, gap: f64, on_seam: bool) -> (Point3, f64) {
+        split_beside_at(x, gap, on_seam, None)
+    }
+
+    /// [`split_beside`] of an edge at `edge_tol`.
+    fn split_beside_at(x: f64, gap: f64, on_seam: bool, edge_tol: Option<f64>) -> (Point3, f64) {
         use crate::intersect::point_class::{BrepMerge, PointClassType, PointClassification};
         let mut k = Kernel::default();
         let (mut b, _, e) = chain(true, Vec3::new(2.0 * x, 0.0, 0.0), Vec3::Y);
         b.set_editing_enabled(true); // a closed body's edge is not split
+        if let Some(tol) = edge_tol {
+            b.edge_mut(e[0]).unwrap().tolerance = tol;
+        }
         let mut pc = PointClassification::new(ZONE_TOL_3D);
         pc.set_class_object(PointClassType::Edge, Some(Ent(EntityRef::Edge(e[0]))));
         pc.set_t_param(0.5, false);
@@ -3660,6 +3668,20 @@ mod tests {
         }
         let (beside, _) = split_beside(2000.0, 1.5e-9, false);
         assert_eq!(beside.z.to_bits(), 0.0_f64.to_bits(), "{beside:?}");
+    }
+
+    /// An edge at tolerance 0.04, as one read from a file that lies 0.02 beside its face, split
+    /// 0.0199 beside a seam point of the other object: its tolerance covers the seam point's
+    /// neighbourhood, so the new vertex stays on the edge, as it does without the seam. A seam
+    /// point it does not cover (0.05 away) still takes the vertex.
+    #[test]
+    fn a_split_vertex_whose_edge_covers_the_seam_point_stays_on_the_edge() {
+        let loose = Some(0.04);
+        let covered = split_beside_at(46.0, 0.0199, true, loose);
+        assert_eq!(covered, split_beside_at(46.0, 0.0199, false, loose));
+        assert_eq!(covered.0, Vec3::new(46.0, 0.0, 0.0));
+        let (past, _) = split_beside_at(46.0, 0.05, true, loose);
+        assert_eq!(past, Vec3::new(46.0, 0.0, 0.05));
     }
 
     #[test]
