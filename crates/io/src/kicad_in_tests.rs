@@ -3706,7 +3706,7 @@ fn exact_stackup_keeps_inner_foils_inside_a_thinner_typed_board() {
     // With no room for both foils, one beside the other, they are left out with a warning.
     let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(0.05));
     assert!(!meshes.iter().any(|m| m.name.starts_with("Copper In")));
-    assert!(warnings.iter().any(|w| w.contains("thinner than the copper")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("do not fit")), "{warnings:?}");
 }
 
 #[test]
