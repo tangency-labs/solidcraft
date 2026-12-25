@@ -1734,6 +1734,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("cell_editor", |ui, s| {
         cell_editor(ui, ui.scope_id().with("cell"), &mut s.value, "Expression", true);
     }),
+    element!("value_cell_editor", |ui, s| {
+        value_cell_editor(ui, ui.scope_id().with("value cell"), &mut s.value, "Expression", true);
+    }),
     element!("expandable_cell_preview", "gallery:comment-preview", Some("gallery:comment-preview:expand"), |ui, s| {
         expandable_cell_preview(ui, ui.scope_id().with("comment-preview"), &s.value, "gallery:comment-preview");
     }),

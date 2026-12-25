@@ -1,5 +1,6 @@
 //! Presentation of Dimension → Named → Key. All document edits use existing commands.
 use super::*;
+use solidcraft_display_units::typed;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const USED: usize = 7;
@@ -1302,12 +1303,13 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
             }
             let id = ui.make_persistent_id("expression");
             let mut expression = d.editing.get(&r.name).cloned().unwrap_or_else(|| r.expression.clone());
-            let response = ui_kit::cell_editor(ui, id, &mut expression, "Expression", false);
+            let editor = if super::is_text_param(r) { ui_kit::cell_editor } else { ui_kit::value_cell_editor };
+            let response = editor(ui, id, &mut expression, "Expression", false);
             crate::scenario::publish_target(&format!("params:key:{}", r.name), response.rect);
             let completed = complete(ui, &response, &mut expression);
             let mut commit = !completed && (enter_for(ui, response.has_focus() || response.lost_focus()) || response.lost_focus());
             let numeric_text = expression.trim().strip_suffix(&r.unit).unwrap_or(expression.trim()).trim();
-            let mut numeric = numeric_text.parse::<f64>().ok().filter(|v| v.is_finite());
+            let mut numeric = typed(numeric_text).parse::<f64>().ok().filter(|v| v.is_finite());
             if let Some(value) = numeric.as_mut() {
                 let extent = value.abs().max(1.0) * 2.0;
                 if extent.is_finite() {

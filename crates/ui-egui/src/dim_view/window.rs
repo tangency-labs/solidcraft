@@ -392,7 +392,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                             0.0
                         };
                         let field = egui::vec2((row.width() - prefix_w - arrows - t.space_2).max(t.space_24), t.control_height);
-                        let r = ui.allocate_ui(field, |ui| crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false)).inner;
+                        let r = ui.allocate_ui(field, |ui| crate::ui_kit::value_cell_editor(ui, id, &mut e.expr, "", false)).inner;
                         crate::scenario::publish_target("dimwin:value", r.rect);
                         if r.has_focus() {
                             e.selection = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range());
@@ -575,7 +575,7 @@ fn parameter_fields(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, width: f32,
                 ui.spacing_mut().item_spacing.x = t.space_4;
                 crate::ui_kit::text(ui, &tr!("dialog.dimension_parameter", name = name), crate::ui_kit::Text::Inline);
                 let field = egui::vec2(ui.available_width().max(t.space_24), t.control_height);
-                let r = ui.allocate_ui(field, |ui| crate::ui_kit::cell_editor(ui, field_id, &mut text, "", invalid && changed)).inner;
+                let r = ui.allocate_ui(field, |ui| crate::ui_kit::value_cell_editor(ui, field_id, &mut text, "", invalid && changed)).inner;
                 crate::expression_complete::complete(ui, &r, &mut text);
                 r
             })

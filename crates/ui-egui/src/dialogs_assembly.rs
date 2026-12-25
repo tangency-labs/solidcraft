@@ -15,6 +15,7 @@ use crate::ui_kit::BackingTooltipExt as _;
 use cad_values::Vec3;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
+use solidcraft_display_units::typed;
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::cmd::{automatic_joint_name, joint_name_for_kind};
@@ -2054,7 +2055,7 @@ fn offset_swap(m: &[[f64; 2]; 2]) -> Option<[(usize, f64); 2]> {
 
 /// `text` with the sign `s`: as typed, or negated (`-(…)`, undoing one already there).
 fn signed_text(text: &str, s: f64) -> String {
-    let t = text.trim();
+    let t = &*typed(text.trim());
     if t.is_empty() {
         return "0".into();
     }
@@ -2076,7 +2077,7 @@ fn plain_zero(text: &str) -> bool {
 /// The value of a plain number with an optional unit word (`10`, `2.5 mm`, `-1 in`); `None` for
 /// an expression.
 fn plain_number(text: &str) -> Option<f64> {
-    let t = text.trim();
+    let t = &*typed(text.trim());
     let (number, unit) = t.split_at(t.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(t.len()));
     let unit_only = unit.trim().chars().all(|c| c.is_ascii_alphabetic() || c == '"' || c == '\'');
     if unit_only { number.parse::<f64>().ok() } else { None }

@@ -21,6 +21,7 @@ pub const TABLE: Page = Page {
         "CellSelection",
         "SelectionMode",
         "cell_editor",
+        "value_cell_editor",
         "sort_header",
         "Sort",
         "bin_button",
@@ -36,7 +37,7 @@ ui_kit::table_custom(ui, "params", &columns, "No parameters yet", |ui, table| {
     for (name, value) in &mut rows {
         table.row(ui, name, false, |row| {
             row.cell(|ui| ui_kit::text(ui, name, ui_kit::Text::Cell));
-            row.cell(|ui| ui_kit::cell_editor(ui, ui.scope_id().with("value"), value, "", false));
+            row.cell(|ui| ui_kit::value_cell_editor(ui, ui.scope_id().with("value"), value, "", false));
             row.cell(|ui| ui_kit::bin_button(ui, "Delete"));
         });
     }
@@ -45,7 +46,7 @@ ui_kit::table_custom(ui, "params", &columns, "No parameters yet", |ui, table| {
 "#,
     dos: &[
         "Add rows with `add_prompt`, never a tiny +.",
-        "Mark a cell that does not evaluate with `cell_editor`'s invalid flag.",
+        "Edit a value with `value_cell_editor` and words with `cell_editor`; mark a value that does not evaluate with its invalid flag.",
         "Let a column the user can widen use `headers_resizable`.",
     ],
     donts: &[
@@ -88,7 +89,7 @@ ui_kit::table_custom(ui, "params", &columns, "No parameters yet", |ui, table| {
                     let invalid = value.trim().is_empty();
                     table.row(ui, &format!("row{i}"), i == 0, |row| {
                         row.cell(|ui| ui_kit::text(ui, name, ui_kit::Text::Cell));
-                        row.cell(|ui| ui_kit::cell_editor(ui, ui.scope_id().with(("value", i)), value, "Expression", invalid));
+                        row.cell(|ui| ui_kit::value_cell_editor(ui, ui.scope_id().with(("value", i)), value, "Expression", invalid));
                         row.cell(|ui| {
                             if ui_kit::bin_button(ui, "Delete").clicked() {
                                 remove = Some(i);

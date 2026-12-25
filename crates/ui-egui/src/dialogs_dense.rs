@@ -5,6 +5,7 @@ use crate::tool_form::Field;
 #[cfg(test)]
 use crate::ui_kit;
 use crate::ui_kit::parse_number;
+use solidcraft_display_units::typed;
 use solidcraft_engine::kernel::Continuity;
 
 /// The command whose icon and label head a dialog of `kind`, when it has one.
@@ -2061,7 +2062,7 @@ pub(crate) fn angle_step(text: &str, delta: i64, step_deg: f64, max_deg: Option<
 /// The angle that stepped text writes, in degrees: a number with an optional unit, as the
 /// stepping keeps it ("360 deg", "0,5 deg", "6.2 rad"); None for anything else.
 fn degrees(text: &str) -> Option<f64> {
-    let text = text.trim();
+    let text = &*typed(text.trim());
     let split = text.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | ' '))).unwrap_or(text.len());
     let (number, unit) = text.split_at(split);
     let value = parse_number(number)?;

@@ -2,6 +2,7 @@
 //! parameter expressions keep their meaning. The engine and saved geometry remain in mm.
 
 use cad_geom::det::DetMath;
+use solidcraft_display_units::typed;
 use solidcraft_engine::doc::{
     Document,
     expr::{Kind, unit_info},
@@ -209,7 +210,7 @@ pub(crate) fn diameter_of(radius: &str) -> Option<&str> {
 /// stays: a number keeps its unit (`20 mm` and `10 mm`), a size switched before goes back to its
 /// text, and any other expression is wrapped (`(d) / 2`, `2 * (r)`).
 pub(crate) fn scaled(text: &str, twice: bool) -> String {
-    let text = text.trim();
+    let text = &*typed(text.trim());
     let back = if twice { diameter_of(text) } else { inside(text, "2 * (", ")") };
     if let Some(back) = back {
         return back.to_string();
