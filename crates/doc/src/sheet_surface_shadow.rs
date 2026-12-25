@@ -960,7 +960,7 @@ pub(crate) fn shadow(
             pieces.push(Piece(pts, segs, edge.kind.wall()));
         }
     }
-    let (loops, edge) = assemble(&r, pieces, around, sheet_outline)?;
+    let (loops, sheet_edge) = assemble(&r, pieces, around, sheet_outline)?;
     let regions = nest(loops)?;
     // The holes the walls leave in both faces lie within the shadow. A wall that is one face with
     // the sheet's own edge runs on along it: there it bounds the sheet, no hole.
@@ -971,7 +971,7 @@ pub(crate) fn shadow(
                 let at = slab.depth(p).ok_or_else(unread)?.at;
                 let at = Vec2::new(at.x, at.y + if slab.angular() { ((around - at.y) / TAU).round() * TAU } else { 0.0 });
                 let near = regions.iter().any(|g| region_holds(g, at) || outline_distance(g, at) <= near_rim)
-                    || edge.iter().any(|g| outline_distance(g, at) <= near_rim);
+                    || sheet_edge.iter().any(|g| outline_distance(g, at) <= near_rim);
                 if !near {
                     return Err(format!("its walls on {name} overlap in the flat: not supported yet"));
                 }
