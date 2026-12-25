@@ -547,37 +547,53 @@ fn issue_36079_shell_of_filleted_domed_block_and_hexagon_is_valid() {
 #[test]
 fn issue_36079_shell_of_unfilleted_domed_quad_and_tri_prisms_stays_valid() {
     use crate::offset::shell;
+    struct Case<'a> {
+        label: &'a str,
+        pts: &'a [[f64; 2]],
+        h: f64,
+        dome_h: f64,
+        wall: f64,
+        want_vol: f64,
+    }
     all_fixes();
 
-    let cases: &[(&str, &[[f64; 2]], f64, f64, f64, f64)] = &[
-        (
-            "quad",
-            &[
+    let cases = [
+        Case {
+            label: "quad",
+            pts: &[
                 [23.2453645274313, 10.939961792853818],
                 [-13.674952241067276, 18.59629162194504],
                 [-23.2453645274313, -10.939961792853818],
                 [13.674952241067261, -18.596291621945046],
             ],
-            13.187033563182414,
-            4.81405392351334,
-            0.8,
-            2429.803,
-        ),
-        (
-            "tri",
-            &[
+            h: 13.187033563182414,
+            dome_h: 4.81405392351334,
+            wall: 0.8,
+            want_vol: 2429.803,
+        },
+        Case {
+            label: "tri",
+            pts: &[
                 [32.984769980905206, 5.746558964440969],
                 [-22.713217549891446, 19.979239510939735],
                 [-10.271552431013776, -25.725798475380696],
             ],
-            7.916252025175699,
-            3.662909616763427,
-            0.4,
-            1009.488,
-        ),
+            h: 7.916252025175699,
+            dome_h: 3.662909616763427,
+            wall: 0.4,
+            want_vol: 1009.488,
+        },
     ];
 
-    for &(label, pts, h, dome_h, wall, want_vol) in cases {
+    for Case {
+        label,
+        pts,
+        h,
+        dome_h,
+        wall,
+        want_vol,
+    } in cases
+    {
         let base = prism(&polygon(pts, 0.0), h);
         let (rec, _) = base.to_record().unwrap();
         let (b, o) = Body::from_record(&rec, true).unwrap();
