@@ -248,13 +248,17 @@ fn reading_as_given<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// without the crossing cylinders' lenses ([`settling_lenses`]), without the late steps
 /// ([`settling_late_steps`]), or with the curves in doubt dropped otherwise
 /// ([`solidcore::kernel::DoubtfulCurves`]). What it answers then may be valid and still not what
-/// the operation makes, so a caller can ask more of it than of a first answer.
+/// the operation makes, so a caller can ask more of it than of a first answer. Asked after a first
+/// try it is `true` as well where a curve was in doubt in it: dropping such curves by the angle is
+/// itself another way than every shared run kept out, and a wrong body it makes would hide the
+/// refusal a caller acts on.
 pub fn done_again_another_way() -> bool {
     CONTACTS.with(|c| {
         let c = c.borrow();
         c.lenses().are_left_out()
             || c.late_steps().are_left_out()
             || c.doubtful_curves() != solidcore::kernel::DoubtfulCurves::default()
+            || c.other_curves().next().is_some()
     })
 }
 
