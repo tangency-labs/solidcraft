@@ -57,7 +57,7 @@ use solidcore::blend::blend_corner::separate_ends::{
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
     chain_continuation, chains_among, chord_round_at_tangent_end, law_corner_where_it_closes,
-    swallowed_tangent_bridges, BlendRefusal, NotBlendable, SetbackTooShortWhy,
+    only_joins, swallowed_tangent_bridges, BlendRefusal, NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
@@ -9428,17 +9428,16 @@ fn splits_out_at(
         .partition(|(_, picks)| only.is_none_or(|only| only.contains(picks)));
     // the edges at a shared vertex whose splits stay (one with another edge of the body
     // there): a split that runs from it to a vertex whose splits come out stays too, so that a
-    // corner of the body keeps its edges. Where the vertex's two picks run on into each other it
-    // is no corner: the blend passes it as one edge, whatever else ends there, and the split
-    // goes with its other end. Left in, it would cut a pick at that end into pieces, one of
-    // which can be shorter than the blend's corner next to it takes (solidcore#3650)
+    // corner of the body keeps its edges. A vertex that only joins its two picks is no corner,
+    // and there the split goes with its other end. Left in, it would cut a pick at that end into
+    // pieces, one of which can be shorter than the corner next to it takes (solidcore#3650)
     let mut stays: HashSet<EdgeId> = HashSet::new();
-    // in the picks' order, as the test may give an edge use a trim curve it lacks
+    // in the picks' order, as the question may give an edge use a trim curve it lacks
     let mut held: Vec<(VertexId, Vec<usize>)> = held.into_iter().collect();
     held.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-    for (v, at_v) in &held {
-        if !run_on_into_each_other(k, &mut c, &picks, at_v)? {
-            stays.extend(vertex::edges(&c, *v, None)?);
+    for (v, at_v) in held {
+        if !joins_its_picks(k, &mut c, &picks, v, &at_v)? {
+            stays.extend(vertex::edges(&c, v, None)?);
         }
     }
     let mut free: HashSet<EdgeId> = HashSet::new();
@@ -9489,15 +9488,16 @@ fn splits_out_at(
     Ok(Some((c, picks, at, pre_ends)))
 }
 
-/// Whether the picks at places `at` of `picks`, those that share one vertex, are two that run on
-/// into each other there as a tangent chain's edges do ([`chains_among`]).
+/// Whether vertex `v` only joins its picks, those at places `at` of `picks` ([`only_joins`]).
+/// `false` too where the kernel cannot tell: the vertex is then taken for a corner.
 ///
 /// # Errors
-/// Those of [`chains_among`].
-fn run_on_into_each_other(
+/// A cancellation or an unported call.
+fn joins_its_picks(
     k: &Kernel,
     b: &mut Brep,
     picks: &[EdgeId],
+    v: VertexId,
     at: &[usize],
 ) -> solidcore::Result<bool> {
     let &[i, j] = at else {
@@ -9506,8 +9506,10 @@ fn run_on_into_each_other(
     let (Some(&e), Some(&f)) = (picks.get(i), picks.get(j)) else {
         return Ok(false);
     };
-    let chains = chains_among(k, b, &[e, f], BAND_CHAIN_TANGENCY)?;
-    Ok(chains.first() == chains.get(1))
+    match only_joins(k, b, v, [e, f], BAND_CHAIN_TANGENCY) {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        joins => Ok(joins.unwrap_or(false)),
+    }
 }
 
 /// `picks`, one flag per pick left after the cleanups, onto `dropped`, one per asked edge, at

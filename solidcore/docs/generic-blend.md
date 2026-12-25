@@ -1088,8 +1088,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   splits out on a copy, and the vertex with them, so the blend passes it as one edge
   (`without_splits_at_picks`). A vertex where another edge of the body ends keeps its splits, and
   with them the split's other end: it is a corner, and which corner depends on its edges. Not so
-  where the vertex's two picks run on into each other. The blend joins there and makes no corner,
-  so a split that runs from it goes with its other end. Kept, it would cut the pick there in two,
+  where the vertex only joins its two picks: they run on into each other, and the other edges
+  there are smooth. The blend makes no corner there, so a split that runs from it goes with its
+  other end. Kept, it would cut the pick there in two,
   and the piece can be shorter than the corner beside it takes (a rib's back in pieces over its
   foot rounds: the plate's edge has a piece as long as the foot round is wide, and the ball of
   that corner rests past it; solidcore-ops' `tests/blend.rs`,
