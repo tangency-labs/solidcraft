@@ -35,8 +35,10 @@
 //! bound's boxes likewise, at most `FOLD_BOXES`, each halved at most `FOLD_DEPTH` times).
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
+use super::fit_size::{circle_of, support_of, Support};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
@@ -72,6 +74,9 @@ use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "blend::fillet_executive::session::tangent_rollover";
+
+/// The greatest sine between two directions for them to be taken as one.
+const SAME_AXIS: f64 = 1e-9;
 
 /// A reviewed defect of the roll-over ([`BlendFailure::Defect`]), `why` saying why, with
 /// `status` (`SM_ERR`, or `SM_ERR_NULL_POINTER` for upstream's `NER`). Its origin is the
@@ -313,7 +318,7 @@ impl FilletSession<'_> {
                     Some(r) => r.iter().all(Option::is_none),
                     None => !edge_is_curved(k, &*self.objects.target, inputs.edge)?,
                 }
-                && sharp_far_edge(k, &*self.objects.target, inputs)?;
+                && sharp_far_edge(k, &*self.objects.target, inputs, &mut tangency)?;
             let onto_edge_only = sharp && closed.is_some();
             let mut rollovers = if let Some(rollovers) = closed.filter(|_| !sharp) {
                 // the section is every section only on a face beyond that is prismatic
@@ -442,7 +447,9 @@ impl FilletSession<'_> {
         for &face in &inputs.faces {
             // a tangency test that fails (an edge with no mate, as on a sheet) finds no
             // smooth edge, as in the sections' probe ([`sides_wholly_off`])
-            for (e, _) in smooth_edges(k, target, face, inputs.tangency, tangency)? {
+            for &(e, _) in
+                smooth_edges(k, target, face, inputs.tangency, inputs.edge, tangency)?.iter()
+            {
                 if e == inputs.edge {
                     continue;
                 }
@@ -1117,35 +1124,63 @@ fn probe<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// A face's smooth edges, in its order, with what [`smooth_edges`] keeps of each one's test.
+type SmoothEdges = Rc<[(EdgeId, bool)]>;
+
 /// Each edge's tangency test ([`test_manifold_tangent_rollover`], probed) at a tangency
 /// tolerance (its bits), kept for one pass of [`FilletSession::roll_over_tangent_edges`]: the
 /// body does not change in that pass, while every round's tests ask it again of each edge of
 /// the faces beside it (408 rims in one face: each of the face's 1632 edges, once a round, in
 /// two tests: #6478).
 ///
-/// With them, each face's smooth edges at a tolerance ([`smooth_edges`]): a round beside a face of
-/// many edges reads the few the rail may roll over, not all of them each round (#6478).
+/// With them, each face's edges ([`listed`]) and its smooth edges at a tolerance
+/// ([`smooth_edges`]): a round beside a face of many edges reads the few the rail may roll over,
+/// not all of them each round (#6478).
+///
+/// And one copy of the body for the concavity tests, which build edge uses' UV trims: a copy of
+/// the whole body for each round made a plate's blend copy the plate once an edge.
 #[derive(Default)]
 struct Tangency {
     tests: BTreeMap<(EdgeId, u64), Option<(bool, bool)>>,
-    smooth: BTreeMap<(FaceId, u64), Vec<(EdgeId, bool)>>,
+    edges: BTreeMap<FaceId, Rc<[EdgeId]>>,
+    smooth: BTreeMap<(FaceId, u64), SmoothEdges>,
+    copy: Option<Brep>,
 }
 
-/// The edges of `face`, in its edge order, counted as listed ([`Kernel`]'s
-/// `rollover_edge_visits`).
+impl Tangency {
+    /// The pass's copy of `target` for the concavity tests, made at the first.
+    ///
+    /// # Errors
+    /// Those of the geometry copies.
+    fn concavity_copy(&mut self, k: &Kernel, target: &Brep) -> Result<&mut Brep> {
+        if self.copy.is_none() {
+            k.work_counters.add_rollover_body_copy();
+        }
+        copy_of(&mut self.copy, target)
+    }
+}
+
+/// The edges of `face`, in its edge order, listed once in the pass and counted then
+/// ([`Kernel`]'s `rollover_edge_visits`).
 ///
 /// # Errors
 /// Those of listing the face's edges.
-fn listed(k: &Kernel, target: &Brep, face: FaceId) -> Result<Vec<EdgeId>> {
-    let edges = face_p4::edges(target, face, None, false, None)?;
+fn listed(k: &Kernel, target: &Brep, face: FaceId, known: &mut Tangency) -> Result<Rc<[EdgeId]>> {
+    if let Some(made) = known.edges.get(&face) {
+        return Ok(Rc::clone(made));
+    }
+    let edges: Rc<[EdgeId]> = face_p4::edges(target, face, None, false, None)?.into();
     k.work_counters
         .add_rollover_edge_visits(u64::try_from(edges.len()).unwrap_or(u64::MAX));
+    known.edges.insert(face, Rc::clone(&edges));
     Ok(edges)
 }
 
 /// The edges of `face`, in its edge order, whose probed tangency test at `tol` ([`tangency_of`])
 /// finds the faces beside them meeting tangentially, each with the test's opposite-normals
-/// answer: listed once in the pass, as the tests are kept for it.
+/// answer: listed once in the pass, as the tests are kept for it. The round's `own` edge is
+/// left out while no other round has asked for its test: no round rolls over its own edge, so a
+/// test of it that fails is not this round's to report.
 ///
 /// # Errors
 /// Those of listing the face's edges; [`SolidError::Unported`] and a cancellation from the tests.
@@ -1154,19 +1189,28 @@ fn smooth_edges(
     target: &mut Brep,
     face: FaceId,
     tol: f64,
+    own: EdgeId,
     known: &mut Tangency,
-) -> Result<Vec<(EdgeId, bool)>> {
+) -> Result<SmoothEdges> {
     let key = (face, tol.to_bits());
     if let Some(made) = known.smooth.get(&key) {
-        return Ok(made.clone());
+        return Ok(Rc::clone(made));
     }
     let mut made = Vec::new();
-    for e in listed(k, target, face)? {
+    let mut whole = true;
+    for &e in listed(k, target, face, known)?.iter() {
+        if e == own && !known.tests.contains_key(&(e, tol.to_bits())) {
+            whole = false;
+            continue;
+        }
         if let Some((true, opposite)) = tangency_of(k, target, e, tol, known)? {
             made.push((e, opposite));
         }
     }
-    known.smooth.insert(key, made.clone());
+    let made: Rc<[(EdgeId, bool)]> = made.into();
+    if whole {
+        known.smooth.insert(key, Rc::clone(&made));
+    }
     Ok(made)
 }
 
@@ -1254,7 +1298,8 @@ fn rolled_end_unbuilt(
     let mut sides_unbuilt = [false; 2];
     for (rail, &face) in inputs.faces.iter().enumerate() {
         let mut beyond: Vec<FaceId> = Vec::new();
-        for (e, _) in smooth_edges(k, target, face, inputs.tangency, tangency)? {
+        for &(e, _) in smooth_edges(k, target, face, inputs.tangency, inputs.edge, tangency)?.iter()
+        {
             if e == inputs.edge {
                 continue;
             }
@@ -1293,9 +1338,9 @@ fn rolled_end_unbuilt(
         return Ok(None);
     }
     // a convex round only: a concave one whose contact runs off over a sharp cliff is the cliff
-    // overflow's (its test builds edge uses' UV trims: asked on a copy)
-    let mut copy = target.clone_standing_for_self()?;
-    if !edge_bounds_material(&copy, inputs.edge)? || is_concave_edge(k, &mut copy, inputs.edge)? {
+    // overflow's (its test builds edge uses' UV trims: asked on the pass's copy)
+    let copy = tangency.concavity_copy(k, target)?;
+    if !edge_bounds_material(copy, inputs.edge)? || is_concave_edge(k, copy, inputs.edge)? {
         return Ok(None);
     }
     // a side so placed whose rail lies past its face all along the edge
@@ -1353,7 +1398,8 @@ const LIMIT_BISECTIONS: usize = 40;
 /// (`sm_TestManifoldTangentRollover`), has a face beyond that carries the ball at every one
 /// ([`carried`]). The first such edge in the face's edge order is taken. Where both sides roll
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
-/// rolls. The ball is solved only while a side with a tangent edge may still roll over (none
+/// rolls, unless the one side was a ledge rolled off by a hair: then the other rolls alone. The
+/// ball is solved only while a side with a tangent edge may still roll over (none
 /// where neither face has one), a probe that fails finds no rollover ([`probe`]), and the solver
 /// is as before after.
 ///
@@ -1402,7 +1448,7 @@ fn rails_wholly_past(
             } else {
                 &mut *target
             };
-            if carried(k, on, solver, inputs, &sides, trial)? {
+            if carried(k, on, solver, inputs, &sides, trial, true)? {
                 *slot = Some(rollover);
                 break;
             }
@@ -1433,7 +1479,7 @@ fn rails_wholly_past(
                 } else {
                     &mut *target
                 };
-                if carried(k, on, solver, inputs, &sides, trial)? {
+                if carried(k, on, solver, inputs, &sides, trial, true)? {
                     if let Some(slot) = out.get_mut(rail) {
                         *slot = Some(rollover);
                     }
@@ -1449,7 +1495,31 @@ fn rails_wholly_past(
         } else {
             &mut *target
         };
-        if !carried(k, on, solver, inputs, &sides, out)? {
+        if !carried(k, on, solver, inputs, &sides, out, true)? {
+            // rolling the other side can bring the ball back over the ledge: a boss's foot
+            // whose round touches the round of its top rests on the ledge, though beside the
+            // boss's wall carried on it would hang past the rim (#39329). A ledge that is
+            // rolled off only by the angle tolerance ([`rolls_off_coaxial_ledge`]) then is not,
+            // and the other side rolls alone
+            for rail in 0..2 {
+                let (mut ledge, mut other) = (none, out);
+                if let (Some(ledge), Some(other)) = (ledge.get_mut(rail), other.get_mut(rail)) {
+                    *ledge = other.take();
+                }
+                if rolls_off_coaxial_ledge(target, inputs, &ledge)?
+                    && !carried(
+                        k,
+                        copy_of(&mut copy, target)?,
+                        solver,
+                        inputs,
+                        &sides,
+                        ledge,
+                        false,
+                    )?
+                {
+                    return Ok(other);
+                }
+            }
             return Ok(none);
         }
     }
@@ -1509,10 +1579,15 @@ fn own_edge_concave(k: &Kernel, target: &mut Brep, inputs: &Inputs) -> Result<bo
 ///
 /// # Errors
 /// Those of the topology queries and the tangency and convexity tests.
-fn sharp_far_edge(k: &Kernel, target: &Brep, inputs: &Inputs) -> Result<bool> {
-    // its tests build edge uses' UV trims, which a round that does not roll leaves as they were
-    let mut copy = target.clone_standing_for_self()?;
-    let target = &mut copy;
+fn sharp_far_edge(
+    k: &Kernel,
+    target: &Brep,
+    inputs: &Inputs,
+    tangency: &mut Tangency,
+) -> Result<bool> {
+    // its tests build edge uses' UV trims, which a round that does not roll leaves as they were:
+    // asked on the pass's copy
+    let target = tangency.concavity_copy(k, target)?;
     if !own_edge_concave(k, target, inputs)? {
         return Ok(false);
     }
@@ -1560,21 +1635,21 @@ fn sides_wholly_off(
     let ts: Vec<f64> = (0..=SAMPLES)
         .map(|i| ivl.evaluate(f64::from(i) / f64::from(SAMPLES)))
         .collect();
-    // the concavity tests build edge uses' UV trims: asked on a copy, made at the first
+    // the classifications of a side rolling onto an edge build edge uses' UV trims: on a copy
     let mut copy: Option<Brep> = None;
+    // whether the round's own edge is concave, once asked: only then may it roll onto an edge
     let mut concave: Option<bool> = None;
     let mut candidates: [Vec<Rollover>; 2] = [Vec::new(), Vec::new()];
     for (found, &face) in candidates.iter_mut().zip(&inputs.faces) {
-        // (#6478) a chamfer rolls over smooth edges only (below), so it reads just those
-        let edges: Vec<EdgeId> = if inputs.chamfer {
-            smooth_edges(k, target, face, inputs.tangency, tangency)?
-                .into_iter()
-                .map(|(e, _)| e)
-                .collect()
+        // (#6478) a chamfer rolls over smooth edges only, and so does a convex round: each reads
+        // just those
+        let mut smooth_only = inputs.chamfer || concave == Some(false);
+        let edges = if smooth_only {
+            Rc::from([])
         } else {
-            listed(k, target, face)?
+            listed(k, target, face, tangency)?
         };
-        for e in edges {
+        for &e in edges.iter() {
             if e == inputs.edge {
                 continue;
             }
@@ -1587,16 +1662,17 @@ fn sides_wholly_off(
                 continue;
             };
             if !tangent {
-                // a chamfer rolls over smooth edges only (`Inputs::chamfer`)
-                if inputs.chamfer {
-                    continue;
-                }
-                let copy = copy_of(&mut copy, target)?;
+                // the concavity tests build edge uses' UV trims: asked on the pass's copy
+                let copy = tangency.concavity_copy(k, target)?;
                 let own = match concave {
                     Some(c) => c,
                     None => *concave.insert(own_edge_concave(k, copy, inputs)?),
                 };
-                if !own || !convex_far_edge(k, copy, e)? {
+                if !own {
+                    smooth_only = true;
+                    break;
+                }
+                if !convex_far_edge(k, copy, e)? {
                     continue;
                 }
                 found.push(Rollover {
@@ -1608,6 +1684,27 @@ fn sides_wholly_off(
                 });
                 continue;
             }
+            found.push(Rollover {
+                edge: e,
+                face: beyond,
+                opposite_normals,
+                prismatic_beyond: false,
+                onto_edge: false,
+            });
+        }
+        if !smooth_only {
+            continue;
+        }
+        found.clear();
+        for &(e, opposite_normals) in
+            smooth_edges(k, target, face, inputs.tangency, inputs.edge, tangency)?.iter()
+        {
+            if e == inputs.edge {
+                continue;
+            }
+            let Some(&beyond) = edge::faces(target, e, None)?.iter().find(|&&f| f != face) else {
+                continue;
+            };
             found.push(Rollover {
                 edge: e,
                 face: beyond,
@@ -1927,7 +2024,9 @@ fn end_on_far_edge(
 /// every one of `sides`'s sections: solved with each such side's offset surface on its face
 /// beyond's surface (its sign following the normals across the edge), each such side's contact
 /// lies on that face, and that face's offset by the ball does not fold there ([`offset_folds`]).
-/// A trial that fails is not carried ([`probe`]). The solver is as before after.
+/// A trial that fails is not carried ([`probe`]). The solver is as before after. `slight`:
+/// whether a ball may hang past a coaxial ledge by as little as the angle tolerance
+/// ([`rolls_off_coaxial_ledge`]), not the tangency tolerance.
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the trial; those of saving and restoring
@@ -1939,11 +2038,14 @@ fn carried(
     inputs: &Inputs,
     sides: &Sides,
     rollovers: [Option<Rollover>; 2],
+    slight: bool,
 ) -> Result<bool> {
     let saved = solver.base().offsets_data()?;
     let saved_rolled = solver.base().rolled_faces;
     let saved_edges = solver.base().rolled_edges;
-    let trial = probe(carried_rolled(k, target, solver, inputs, sides, rollovers));
+    let trial = probe(carried_rolled(
+        k, target, solver, inputs, sides, rollovers, slight,
+    ));
     solver.base_mut().set_offsets_data(&saved)?;
     solver.base_mut().rolled_faces = saved_rolled;
     solver.base_mut().rolled_edges = saved_edges;
@@ -2026,6 +2128,43 @@ fn in_fan(to: Vec3, n0: Vec3, n1: Vec3, tol: f64) -> Result<bool> {
     Ok(a0 >= tol && a1 >= tol && (a0 + a1 - a01).abs() <= tol)
 }
 
+/// Whether a side of `rollovers` rolls onto the circular rim of a flat ledge square to the
+/// rim's axis, the other face of the filleted edge a circular cylinder about that axis: a
+/// boss's foot on a disc, a whole turn or an arc of one.
+///
+/// # Errors
+/// Those of the topology queries.
+fn rolls_off_coaxial_ledge(
+    target: &Brep,
+    inputs: &Inputs,
+    rollovers: &[Option<Rollover>; 2],
+) -> Result<bool> {
+    let [first, second] = inputs.faces;
+    for (rollover, (ledge, wall)) in rollovers.iter().zip([(first, second), (second, first)]) {
+        let Some(rollover) = rollover.filter(|r| r.onto_edge) else {
+            continue;
+        };
+        let Some(rim) = edge::evaluation_curve(target, rollover.edge)? else {
+            continue;
+        };
+        let Some((centre, axis, _)) = circle_of(&rim) else {
+            continue;
+        };
+        let (Some(Support::Plane(_, normal)), Some(Support::Cylinder(origin, wall_axis, _))) =
+            (support_of(target, ledge)?, support_of(target, wall)?)
+        else {
+            continue;
+        };
+        if normal.cross(axis).length() <= SAME_AXIS
+            && wall_axis.cross(axis).length() <= SAME_AXIS
+            && (origin - centre).cross(axis).length() <= target.tolerance()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// [`carried`]'s trial, which leaves the solver rolled on the faces beyond. A face beyond
 /// without a surface carries nothing; one whose offset by the ball is not proved regular and
 /// not inside out over the face ([`offset_proved_regular`]) neither.
@@ -2040,6 +2179,7 @@ fn carried_rolled(
     inputs: &Inputs,
     sides: &Sides,
     rollovers: [Option<Rollover>; 2],
+    slight: bool,
 ) -> Result<bool> {
     // each rolled side's fan, for an edge the ball rolls onto
     let mut fans: [Option<RolledFan>; 2] = [None, None];
@@ -2104,9 +2244,14 @@ fn carried_rolled(
     // of the fan. The tangency tolerance (10 degrees by default) as the margin only refused a
     // ball a few degrees past the face (the L wall's 6.4 degrees, the lobes' 1.0 at r 6.1),
     // which nothing else builds; there it is the kernel's angle tolerance (`SM_ANG_TOL_RAD`,
-    // 0.5 degrees), as the solver's angle tests take. A ball rolled onto two edges at once keeps
-    // the tangency tolerance, as before.
-    let fan_margin = if sides.onto_edge_only && rollovers.iter().flatten().count() == 1 {
+    // 0.5 degrees), as the solver's angle tests take. The same holds on a flat ledge about a
+    // coaxial wall, the circular case of the straight step (#22150: a ledge 2.5 wide at r 3,
+    // 9.6 degrees past). A ball rolled onto two edges at once keeps the tangency tolerance, as
+    // before.
+    let one_edge = rollovers.iter().flatten().count() == 1;
+    let fan_margin = if one_edge
+        && (sides.onto_edge_only || slight && rolls_off_coaxial_ledge(target, inputs, &rollovers)?)
+    {
         inputs.tangency.min(ANG_TOL_RAD)
     } else {
         inputs.tangency
@@ -4455,9 +4600,7 @@ mod tests {
             .find(|&e| {
                 edge::evaluation_curve(&b, e)
                     .unwrap()
-                    .and_then(|curve| {
-                        crate::blend::fillet_executive::session::fit_size::circle_of(&curve)
-                    })
+                    .and_then(|curve| circle_of(&curve))
                     .is_some_and(|(centre, _, _)| (centre.z - 1.0).abs() < 1e-9)
             })
             .unwrap();
