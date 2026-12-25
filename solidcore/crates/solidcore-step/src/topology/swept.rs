@@ -1162,9 +1162,9 @@ fn offset_face_uv_region(
 
     if refine_curves && !ext.walks.is_empty() && !ext.curves.is_empty() && ext.seam.is_empty() {
         const WALK_CURVE_STEPS: usize = 32;
-        const MAX_DEPTH: usize = 10;
-        const MAX_LOOP_PTS: usize = 8192;
-        let chord_tol = (tol * 0.01).clamp(1e-7, 1e-5);
+        const MAX_DEPTH: usize = 12;
+        const MAX_EDGE_PTS: usize = 32_768;
+        let chord_tol = (tol * 0.1).clamp(1e-6, 1e-5);
         let uv_tol = 1e-6 * (su1 - su0).max(sv1 - sv0).max(1.0);
         let uv_tol2 = uv_tol * uv_tol;
         let match_eps = (tol * 0.1).max(1e-7);
@@ -1250,27 +1250,34 @@ fn offset_face_uv_region(
                         let [a, b] = *pair else { continue };
                         stack.push((a.0, a.1, a.2, b.0, b.1, b.2, 0));
                     }
+                    let mut edge_pts = 0usize;
                     while let Some((t0, p0, uv0, t1, p1, uv1, depth)) = stack.pop() {
                         let tm = 0.5 * (t0 + t1);
-                        let split = if depth < MAX_DEPTH
-                            && poly.len() < MAX_LOOP_PTS
-                            && let Some(pm) = ceval.point(tm)
-                        {
-                            let hint = [0.5 * (uv0[0] + uv1[0]), 0.5 * (uv0[1] + uv1[1])];
-                            invert(pm, Some(hint)).and_then(|uvm| {
-                                let dev3 = dist_to_segment_3d(pm, p0, p1);
-                                let dev2 = dist2_to_segment_2d(uvm[0], uvm[1], uv0, uv1);
-                                (dev3 > chord_tol || dev2 > uv_tol2).then_some((pm, uvm))
-                            })
-                        } else {
-                            None
+                        let Some(pm) = ceval.point(tm) else {
+                            return OffsetUvRegion::Unknown;
                         };
-                        if let Some((pm, uvm)) = split {
-                            stack.push((tm, pm, uvm, t1, p1, uv1, depth + 1));
-                            stack.push((t0, p0, uv0, tm, pm, uvm, depth + 1));
+                        let hint = [0.5 * (uv0[0] + uv1[0]), 0.5 * (uv0[1] + uv1[1])];
+                        let Some(uvm) = invert(pm, Some(hint)) else {
+                            // Midpoint lies off-surface past `tol` (e.g. a real file's edge
+                            // curve slightly outside stated uncertainty): refinement cannot
+                            // certify the true boundary here, so do not refuse.
+                            return OffsetUvRegion::Unknown;
+                        };
+                        let dev3 = dist_to_segment_3d(pm, p0, p1);
+                        let dev2 = dist2_to_segment_2d(uvm[0], uvm[1], uv0, uv1);
+                        if dev3 > chord_tol || dev2 > uv_tol2 {
+                            if depth < MAX_DEPTH && edge_pts < MAX_EDGE_PTS {
+                                stack.push((tm, pm, uvm, t1, p1, uv1, depth + 1));
+                                stack.push((t0, p0, uv0, tm, pm, uvm, depth + 1));
+                            } else {
+                                // Budget exhausted before every chord reached tolerance:
+                                // refinement is incomplete, so do not refuse.
+                                return OffsetUvRegion::Unknown;
+                            }
                         } else {
                             record_uv(uv0);
                             poly.push(uv0);
+                            edge_pts += 1;
                         }
                     }
                     i += WALK_CURVE_STEPS;
@@ -1409,13 +1416,17 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64, ext: &Extent, trim_uv: Option<[
             if let Err(msg) = check_bounded(uv_box, &loops) {
                 // Before refusing, if curved boundaries were only sampled coarsely (32 chords per
                 // edge), refine them adaptively from `ext.curves` so a chord dipping slightly into
-                // a hole beside a fold does not cause a false refusal.
+                // a hole beside a fold does not cause a false refusal. If refinement cannot finish
+                // every chord down to tolerance (point/depth limit or an off-surface midpoint),
+                // `offset_face_uv_region` returns `Unknown` and we defer to `certified_offset`
+                // rather than refusing on a coarse chord.
                 let refined_ok = !ext.curves.is_empty()
                     && ext.seam.is_empty()
                     && !composed
                     && match offset_face_uv_region(&kernel, s, &base, p, q, d, tol, ext, trim_uv, composed, true) {
                         OffsetUvRegion::Bounded { uv_box: rbox, loops: rloops } => check_bounded(rbox, &rloops).is_ok(),
-                        OffsetUvRegion::Unknown | OffsetUvRegion::WholeSurface => false,
+                        OffsetUvRegion::Unknown => true,
+                        OffsetUvRegion::WholeSurface => false,
                     };
                 if !refined_ok {
                     return Err(msg.into());

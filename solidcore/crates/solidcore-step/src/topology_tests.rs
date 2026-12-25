@@ -12542,12 +12542,115 @@ fn issue_33611_offset_of_spline_past_curvature_is_refused() {
             let ext_full_coarse =
                 swept::Extent { points: pts_full.clone(), seam: Vec::new(), walks: vec![outer.clone(), hole_full.clone()], curves: Vec::new() };
             assert!(swept::map_surface(&s, &ext_full_coarse, TOL, false).is_err(), "coarse 32-segment full-circle chord should dip into the fold");
-            let ext_full = swept::Extent { points: pts_full, seam: Vec::new(), walks: vec![outer, hole_full], curves: vec![c_full] };
+            let ext_full = swept::Extent { points: pts_full, seam: Vec::new(), walks: vec![outer.clone(), hole_full], curves: vec![c_full] };
             let mapped_full = swept::map_surface(&s, &ext_full, TOL, false).unwrap().0;
             assert!(
                 matches!(mapped_full, BSurface::Spline { .. } | BSurface::RationalSpline { .. }),
                 "tight full-circle hole at d=-6: {mapped_full:?}"
             );
+
+            // Slightly off-surface edge curve (midpoints > TOL off the offset surface, so
+            // refinement cannot invert every midpoint): must not falsely refuse.
+            let c_off = {
+                let pts: Vec<[f64; 3]> = (0..=128)
+                    .map(|k| {
+                        let th = start - std::f64::consts::TAU * (k as f64) / 128.0;
+                        let p = hole_pt(th);
+                        // Exact at 32-step vertices so the coarse walk matches, slightly off
+                        // surface (2e-4 mm > TOL) at midpoints between them.
+                        let off = if k % 4 == 0 { 0.0 } else { 2e-4 };
+                        [p.x, p.y, p.z + off]
+                    })
+                    .collect();
+                let params: Vec<f64> = (0..=128).map(|k| k as f64 / 128.0).collect();
+                let fit = solidcore_nurbs::interpolation::curve(&params, &pts, 3).unwrap();
+                (solidcore_record::brep::Curve::Spline { knots: fit.knots, points: fit.controls }, [0.0, 1.0])
+            };
+            let mut hole_off = sample_32(&c_off.0, c_off.1);
+            hole_off.push(hole_off[0]);
+            let mut pts_off = outer.clone();
+            pts_off.extend_from_slice(&hole_off);
+            let ext_off = swept::Extent { points: pts_off, seam: Vec::new(), walks: vec![outer, hole_off], curves: vec![c_off] };
+            let mapped_off = swept::map_surface(&s, &ext_off, TOL, false).unwrap().0;
+            assert!(
+                matches!(mapped_off, BSurface::Spline { .. } | BSurface::RationalSpline { .. }),
+                "slightly off-surface edge at d=-6 must not falsely refuse: {mapped_off:?}"
+            );
+        }
+
+        // 9. Ten-times-larger boss (offset -60, rectangle (20, 20)..(380, 280), single full CW
+        // circle hole at (296, 203), radius 36.701823, starting at 4.919767 rad): large hole
+        // needs > 8192 points at fine chord tolerances and must still import cleanly, while a
+        // large hole that leaves the boss on the face is still refused.
+        {
+            let u_knots10: Vec<f64> = [0.0, 0.0, 0.0].into_iter().chain((0..=20).map(|i| 20.0 * i as f64)).chain([400.0, 400.0, 400.0]).collect();
+            let v_knots10: Vec<f64> = [0.0, 0.0, 0.0].into_iter().chain((0..=15).map(|i| 20.0 * i as f64)).chain([300.0, 300.0, 300.0]).collect();
+            let gx10 = greville(&u_knots10);
+            let gy10 = greville(&v_knots10);
+            let mut pts10 = String::new();
+            let mut grid10 = Vec::new();
+            let mut id10 = 20;
+            for &x in &gx10 {
+                let mut ids = Vec::new();
+                for &y in &gy10 {
+                    let (dx, dy) = (x / 10.0 - 30.0, y / 10.0 - 20.0);
+                    let z = 10.0 * (-(x / 10.0 - 20.0) * (x / 10.0 - 20.0) / 160.0 + 3.0 * solidcore::math::det::exp(-(dx * dx + dy * dy) / 12.5));
+                    pts10.push_str(&format!("#{id10}=CARTESIAN_POINT('',({},{},{}));", real(x), real(y), real(z)));
+                    ids.push(format!("#{id10}"));
+                    id10 += 1;
+                }
+                grid10.push(format!("({})", ids.join(",")));
+            }
+            let u_vals10 = (0..=20).map(|i| real(20.0 * i as f64)).collect::<Vec<_>>().join(",");
+            let v_vals10 = (0..=15).map(|i| real(20.0 * i as f64)).collect::<Vec<_>>().join(",");
+            let basis10 = format!(
+                "{pts10}#11=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,.F.,.F.,.F.,({u_mults}),({v_mults}),({u_vals10}),({v_vals10}),.UNSPECIFIED.);",
+                grid10.join(",")
+            );
+            let data10 = format!("{header}{basis10}#10=OFFSET_SURFACE('',#11,-60.,.F.);\n");
+            let exch10 = parse(&data10);
+            let s10 = crate::read::Reader::new(&exch10, crate::read::Units::default()).surface(10).unwrap();
+            let outer10 = poly_walk(&s10, &[(20.0, 20.0), (380.0, 20.0), (380.0, 280.0), (20.0, 280.0)]);
+            let fit_circle10 = |cx: f64, cy: f64, r: f64, start: f64| -> (solidcore_record::brep::Curve, [f64; 2]) {
+                let segs = 128usize;
+                let params: Vec<f64> = (0..=segs).map(|k| k as f64 / segs as f64).collect();
+                let pts: Vec<[f64; 3]> = (0..=segs)
+                    .map(|k| {
+                        let th = start - std::f64::consts::TAU * (k as f64) / (segs as f64);
+                        let p = v3(s10.point(cx + r * solidcore::math::det::cos(th), cy + r * solidcore::math::det::sin(th)).unwrap());
+                        [p.x, p.y, p.z]
+                    })
+                    .collect();
+                let fit = solidcore_nurbs::interpolation::curve(&params, &pts, 3).unwrap();
+                (solidcore_record::brep::Curve::Spline { knots: fit.knots, points: fit.controls }, [0.0, 1.0])
+            };
+            let sample_32 = |curve: &solidcore_record::brep::Curve, [lo, hi]: [f64; 2]| -> Vec<Vec3> {
+                let ce = crate::kernel::CurveEval::new(curve).unwrap();
+                (0..32).map(|k| ce.point(lo + (hi - lo) * f64::from(k) / 32.0).unwrap()).collect()
+            };
+
+            // Regular hole closely surrounding the 10x boss: must import cleanly.
+            let c_big = fit_circle10(296.0, 203.0, 36.701_823, 4.919_767);
+            let mut hole_big = sample_32(&c_big.0, c_big.1);
+            hole_big.push(hole_big[0]);
+            let mut pts_big = outer10.clone();
+            pts_big.extend_from_slice(&hole_big);
+            let ext_big = swept::Extent { points: pts_big, seam: Vec::new(), walks: vec![outer10.clone(), hole_big], curves: vec![c_big] };
+            let mapped_big = swept::map_surface(&s10, &ext_big, 1e-4, false).unwrap().0;
+            assert!(
+                matches!(mapped_big, BSurface::Spline { .. } | BSurface::RationalSpline { .. }),
+                "10x tight full-circle hole at d=-60: {mapped_big:?}"
+            );
+
+            // Large hole shifted away from the boss so the fold stays on the face: still refused.
+            let c_away = fit_circle10(120.0, 120.0, 36.701_823, 4.919_767);
+            let mut hole_away = sample_32(&c_away.0, c_away.1);
+            hole_away.push(hole_away[0]);
+            let mut pts_away = outer10.clone();
+            pts_away.extend_from_slice(&hole_away);
+            let ext_away = swept::Extent { points: pts_away, seam: Vec::new(), walks: vec![outer10, hole_away], curves: vec![c_away] };
+            let err_away = swept::map_surface(&s10, &ext_away, 1e-4, false).unwrap_err();
+            assert!(err_away.contains("fold") || err_away.contains("curvature"), "10x boss still on face: {err_away}");
         }
     }
 }
