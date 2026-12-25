@@ -14494,6 +14494,17 @@ pub(crate) fn named_refill_on_body(s: &Session, body: &str, name: &str, point: V
     named_refill_in(s, Some(body), name, point, false, true)
 }
 
+/// The face `name` on `body` for a window that sends its pick back: at the `saved` point while that
+/// still lies on the face, else at a point that picks the face where it is now. A click lands on
+/// the drawn facets, so a point as near the face as those are drawn lies on it.
+pub(crate) fn named_face_pick(s: &Session, body: &str, name: &str, saved: Vec3) -> Option<Sel> {
+    let st = s.model.state();
+    let source = st.body(body)?;
+    let (index, now) = solidcraft_engine::doc::naming::face_pick_on_body(&st, body, name, saved)?;
+    let point = if now.dist(saved) <= source.display_tol() { saved } else { now };
+    world_sel(s, &st, source, index, point, false)
+}
+
 fn named_refill_in(s: &Session, body: Option<&str>, name: &str, point: Vec3, edge: bool, strict: bool) -> Option<Sel> {
     use solidcraft_engine::doc::naming;
 

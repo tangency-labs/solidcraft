@@ -3823,6 +3823,11 @@ fn wavy_sheet() -> (SolveApp, Vec3) {
     (app, Vec3::new(20.0, 10.0, 20.0))
 }
 
+/// The wavy sheet's one face, picked at its crest. The drawn facets pass a little beside that point.
+fn crest_face(crest: Vec3) -> Sel {
+    Sel::Face { body: "Sheet".into(), index: 0, point: crest }
+}
+
 /// Rebuild Surface sends what its window shows, every value every time: a new one's start values,
 /// each value changed on its own, and Continuity as the command's words. It takes faces only, of
 /// one body, and says what to pick when there are none.
@@ -3830,7 +3835,7 @@ fn wavy_sheet() -> (SolveApp, Vec3) {
 fn rebuild_surface_dialog_defaults_picks_and_values() {
     use crate::dialogs_surface::Surf;
     let (mut app, crest) = wavy_sheet();
-    let face = crate::dialogs::face_sel(&app.session, crest).unwrap();
+    let face = crest_face(crest);
     let mut d = start(&mut app, vec![face.clone()], "surface.rebuild");
     assert_eq!(d.inputs.len(), 1);
     assert_eq!(d.inputs[0].accept, crate::selection::FACES);
@@ -3895,7 +3900,7 @@ fn rebuild_surface_dialog_defaults_picks_and_values() {
 fn rebuild_surface_tolerance_is_a_length_in_the_design_unit() {
     let (mut app, crest) = wavy_sheet();
     app.session.execute("document.units", &json!({"units": "in"})).unwrap();
-    let face = crate::dialogs::face_sel(&app.session, crest).unwrap();
+    let face = crest_face(crest);
     let mut d = start(&mut app, vec![face], "surface.rebuild");
     assert_eq!(apply_commands(&app, &d).unwrap()[0].1["tolerance"], json!("0.002 in"));
     let Kind::Surface(crate::dialogs_surface::Surf::Rebuild { tolerance, .. }) = &mut d.kind else { panic!("expected the Rebuild Surface dialog") };

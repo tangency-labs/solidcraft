@@ -1294,15 +1294,8 @@ fn body_and_faces(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
 /// the saved point while that still lies on it, so OK on an unchanged window sends what was
 /// saved. A face saved without a name, or whose name is gone, is found by its point.
 fn rebuild_face(s: &solidcraft_engine::Session, body: &str, name: Option<&String>, saved: Vec3) -> Option<Sel> {
-    let by_point = crate::dialogs::face_sel_on(s, Some(body), saved);
-    let named = name.filter(|n| !n.is_empty()).and_then(|n| crate::dialogs::named_refill_on_body(s, body, n, saved));
-    match (named, by_point) {
-        (Some(Sel::Face { body, index, point }), Some(Sel::Face { point: exact, .. })) => {
-            let point = if point.dist(exact) <= 1e-6 { exact } else { point };
-            Some(Sel::Face { body, index, point })
-        }
-        (named, by_point) => named.or(by_point),
-    }
+    let named = name.filter(|n| !n.is_empty()).and_then(|n| crate::dialogs::named_face_pick(s, body, n, saved));
+    named.or_else(|| crate::dialogs::face_sel_on(s, Some(body), saved))
 }
 
 /// What a Rebuild Surface window says of its preview, or `None` for another window and while the

@@ -2,7 +2,7 @@
   "en": {
     "help.surface.rebuild": "Replaces whole spline faces with simpler, even ones of the degree and number of spans you choose, staying within a tolerance of the old faces. Use it to clean up an imported or uneven surface before you edit it.",
     "select the faces to rebuild first": "select the faces to rebuild first",
-    "ui.rebuild_continuity_tip": "Keep: the edges to neighbouring faces stay as smooth as they were. Position: the faces still meet there, but a crease may appear.",
+    "ui.rebuild_continuity_tip": "Keep: the edges to neighboring faces stay as smooth as they were. Position: the faces still meet there, but a crease may appear.",
     "ui.rebuild_degree_tip": "How strongly each piece of the new face can curve in this direction. 1 is straight; 3 suits most faces.",
     "ui.rebuild_degree_u": "Degree U",
     "ui.rebuild_degree_v": "Degree V",
@@ -13,6 +13,9 @@
     "ui.rebuild_spans_v": "Spans V",
     "ui.rebuild_tolerance_tip": "How far the new face may be from the old one. A face that can't stay this close is not rebuilt: use more spans or a larger tolerance.",
     "ui.rebuild_within": "The surface moves by at most {distance}"
+  },
+  "en-GB": {
+    "ui.rebuild_continuity_tip": "Keep: the edges to neighbouring faces stay as smooth as they were. Position: the faces still meet there, but a crease may appear."
   },
   "de": {
     "help.surface.rebuild": "Ersetzt ganze Spline-Flächen durch einfachere, gleichmäßige Flächen mit dem gewählten Grad und der gewählten Anzahl von Abschnitten, innerhalb einer Toleranz zu den alten Flächen. Damit bereinigen Sie eine importierte oder ungleichmäßige Fläche, bevor Sie sie bearbeiten.",
