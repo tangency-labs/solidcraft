@@ -3065,13 +3065,9 @@ fn normals_past_an_angle_on_a_holed_block() {
 
 /// The rectangle from (0, 0) to (`x`, `y`) at height 0 as a sheet, its face's normal turned to +z.
 fn level_sheet(x: f64, y: f64) -> (Body, Order) {
-    let corners = [[0.0, 0.0, 0.0], [x, 0.0, 0.0], [x, y, 0.0], [0.0, y, 0.0]];
-    let sides: Vec<SweepCurve> = (0..4)
-        .map(|i| SweepCurve::Line {
-            start: corners[i],
-            end: corners[(i + 1) % 4],
-        })
-        .collect();
+    let (a, b, c, d) = ([0.0; 3], [x, 0.0, 0.0], [x, y, 0.0], [0.0, y, 0.0]);
+    let sides =
+        [(a, b), (b, c), (c, d), (d, a)].map(|(start, end)| SweepCurve::Line { start, end });
     let sheet = planar_faces(&sides).unwrap();
     let order = sheet.own_order();
     (sheet, order)
@@ -3154,6 +3150,7 @@ fn side_distances_of_a_block_are_positive_outside_it() {
 /// The side past a cylinder's rim and over its wall: the wall of the ⌀20 cylinder reads 0.1 at
 /// radius 10.1 all round, across its seam as elsewhere, and -0.1 at radius 9.9.
 #[test]
+#[allow(clippy::disallowed_methods)] // the points' closed form, not ops geometry
 fn side_distances_round_a_cylinder_cross_its_seam() {
     all_fixes();
     let c = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();

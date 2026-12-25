@@ -5,11 +5,10 @@
 //! normals at the foot ([`cad_geom::foot::stand_over`]).
 
 use cad_geom::foot::stand_over;
-use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use solidcore::query::api_queries as q;
-use solidcore::topology::edgeuse::p1::edge_is_lamina;
-use solidcore::topology::{Brep, EdgeId};
+use solidcore::query::free_edges::FreeEdges;
+use solidcore::topology::Brep;
 use solidcore::{Kernel, Point3};
 use solidcore_record::Vec3;
 
@@ -39,32 +38,6 @@ pub struct SideDistance {
 /// The sign of a distance into the material, and of one out of it.
 const INSIDE: f64 = -1.0;
 const OUTSIDE: f64 = 1.0;
-
-/// The free edges of a body with their boxes, to ask whether a point of the faces is on one.
-struct FreeEdges(Vec<(EdgeId, Extent3d)>);
-
-impl FreeEdges {
-    fn of(k: &Kernel, b: &Brep, order: &Order) -> solidcore::Result<Self> {
-        let mut free = Vec::new();
-        for &e in &order.edges {
-            if edge_is_lamina(b, e)? {
-                free.push((e, q::edge_bounding_box(k, b, e, false)?));
-            }
-        }
-        Ok(FreeEdges(free))
-    }
-
-    /// Whether `foot`, a point of the faces, is on a free edge within `tol`. An edge the kernel
-    /// finds no closest point of is not one it is on.
-    fn hold(&self, k: &Kernel, b: &Brep, foot: Point3, tol: f64) -> bool {
-        self.0
-            .iter()
-            .filter(|(_, reach)| reach.contains_point(foot, tol))
-            .any(|(e, _)| {
-                q::edge_closest_point(k, b, *e, foot).is_ok_and(|c| c.closest.distance <= tol)
-            })
-    }
-}
 
 /// One point measured: its distance, and whether its side is still to be told by classifying the
 /// point against the material.
@@ -147,7 +120,7 @@ fn read_sides(
 ) -> Result<Vec<Option<Read>>> {
     let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let faces = q::FacePointCandidates::new(k, b, &order.faces, None).map_err(status)?;
-    let free = FreeEdges::of(k, b, order).map_err(status)?;
+    let free = FreeEdges::of(k, b, &order.edges).map_err(status)?;
     let mut out = Vec::new();
     for (&p, foot) in points.iter().zip(feet) {
         k.check_cancelled("side_distances").map_err(status)?;
@@ -164,10 +137,9 @@ fn read_sides(
                     first.get_or_insert(index);
                     normals.push(Vec3::from(n.value));
                 }
-                Ok(None) => {}
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-                // no normal there (an apex), or no side that faces out: the other faces tell
-                Err(_) => {}
+                // no side that faces out, or no normal there (an apex): the other faces tell
+                Ok(None) | Err(_) => {}
             }
         }
         let stand = stand_over(Vec3::from(p), Vec3::from(foot), &normals);
@@ -190,7 +162,7 @@ fn read_sides(
                 face,
                 beside: past_free && stand.aside > aside,
             },
-            unsure: !stand.agreed && normals.len() > 2 && free.0.is_empty(),
+            unsure: !stand.agreed && normals.len() > 2 && free.is_empty(),
         }));
     }
     Ok(out)

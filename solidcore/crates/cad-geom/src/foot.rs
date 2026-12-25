@@ -59,7 +59,7 @@ pub fn stand_over(point: Vec3, foot: Vec3, normals: &[Vec3]) -> Option<Stand> {
         if best.is_none_or(|(_, least)| aside < least) {
             best = Some((height, aside));
         }
-        sum = sum + n;
+        sum += n;
         over |= height > LEVEL * distance;
         under |= height < -LEVEL * distance;
     }
