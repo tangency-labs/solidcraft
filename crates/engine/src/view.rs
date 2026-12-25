@@ -2529,12 +2529,13 @@ mod tests {
             let px = 2.0 * cam.half_height() / 600.0;
             (img.rgba.chunks(4).map(|p| f64::from(p[3]) / 255.0).sum::<f64>() * px * px, outlines)
         };
-        // The length of the outlines on the plane itself, and whether each point has two ends.
+        // The length of the outlines on the plane itself (they are drawn a hair to its kept side,
+        // `section_nudge`: under 0.01 mm here), and whether each point has two ends.
         let round = |outlines: &[(Vec<Vec3>, bool)]| -> f64 {
             let on: Vec<[Vec3; 2]> = outlines
                 .iter()
                 .filter_map(|l| <[Vec3; 2]>::try_from(l.0.clone()).ok())
-                .filter(|l| l.iter().all(|p| (p.y - 18.0).abs() < 1e-3))
+                .filter(|l| l.iter().all(|p| (p.y - 18.0).abs() < 0.01))
                 .collect();
             for end in on.iter().flatten() {
                 let ends = on.iter().flatten().filter(|p| (**p - *end).len() < 1e-3).count();
