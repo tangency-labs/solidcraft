@@ -26,7 +26,8 @@
 //! meeting nearest an old edge can be the other one, on the far side of where the neighbour would
 //! be tangent to the tube. The nearest is the edge's own where the tube's normal turns less, from
 //! the old edge to the band's end, than the angle the two faces meet at; a face that moves
-//! farther has no band. About one centre circle a wall's own meeting is always the nearer.
+//! farther has no band, nor one beside a wall whose own normal turns along the section too (a
+//! round, a ball, a net). About one centre circle a wall's own meeting is always the nearer.
 //!
 //! ARGUED, as the executive's extension is: the edges' and corners' reaches hold the new face's
 //! boundary, and the face lies between its boundary as the old one did.
@@ -101,7 +102,8 @@ fn angle_of(x: f64) -> f64 {
 }
 
 /// The least angle, in radians, that `own`'s surface meets a face beside it at, as they stand
-/// ([`cosines_along`]): 0 where one is not found.
+/// ([`cosines_along`]): 0 where one is not found, or beside a face that is no plane, cone or
+/// cylinder.
 ///
 /// # Errors
 ///
@@ -112,6 +114,11 @@ fn least_angle(k: &Kernel, b: &Brep, own: FaceId) -> Result<f64> {
         for beside in crate::topology::edge::faces(b, e, None)? {
             if beside == own {
                 continue;
+            }
+            let straight = crate::topology::face::p2::surface(b, beside)?
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_) | SurfaceKind::Cone(_)));
+            if !straight {
+                return Ok(0.0);
             }
             match cosines_along(k, b, e, [own, beside]) {
                 Ok(Some(found)) => cosine = cosine.max(found),

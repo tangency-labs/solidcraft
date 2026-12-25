@@ -9357,7 +9357,8 @@ mod tests {
                         .unwrap()
                 };
                 let clear = |by: f64, z: f64| of(by).clear_of(&k, &flat(z), 1e-6).unwrap();
-                // the lowest point of the new torus within the reach of the old edge
+                // the lowest point of the band: at the lowest angle at which the new torus is within
+                // the reach of the old edge, on the nearer to the centre circle of the old and the new
                 let lowest = |by: f64| {
                     let (sin, cos) = det::sin_cos(low.to_radians());
                     let edge = (12.0 * cos, 12.0 * sin);
@@ -9367,7 +9368,7 @@ mod tests {
                             let (x, z) = (r * c - edge.0, r * s - edge.1);
                             x * x + z * z <= by * by
                         })
-                        .map(|(s, _)| r * s)
+                        .map(|(s, _)| r.min(12.0) * s)
                         .fold(f64::INFINITY, f64::min)
                 };
                 for by in [1.1, 1.5, 3.0] {
