@@ -228,10 +228,11 @@ optional `tolerance_mm` sets the loop-joining tolerance in `1e-6..=1.0` mm (defa
 The reply is `{body, plane: {origin, x_dir, y_dir, normal}, tolerance_mm, regions}`.
 Each region has a counter-clockwise `outer` loop and clockwise `holes` in the
 plane's `(x_dir, y_dir)` frame (`world(u, v) = origin + u * x_dir + v * y_dir`),
-built from exact segments (`line`, `arc`, `cubic`, `conic`, `bezier`). When the
-plane misses the body, `regions` is `[]`. Mesh bodies return an error. Read-only
-plugin entries can call `model.section` through `commands.run` without an extra
-command-group grant.
+built from exact segments (`line`, `arc`, `cubic`, `conic`, `bezier`). Some curved
+cuts are refused because the kernel only returns curves it can read exactly. When
+the plane misses the body, `regions` is `[]`. Mesh bodies return an error.
+Read-only plugin entries can call `model.section` through `commands.run` without
+an extra command-group grant.
 
 ## Installing
 
