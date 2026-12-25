@@ -238,7 +238,7 @@ impl Draft {
             kind: self.kind,
             size,
             length_mm,
-            intermittent: original.and_then(|o| o.intermittent.clone()),
+            intermittent: original.and_then(|o| o.intermittent),
             contour: self.contour,
             gap_mm: if is_groove(self.kind) { original.and_then(|o| o.gap_mm) } else { None },
             angle_deg: if is_groove(self.kind) { original.and_then(|o| o.angle_deg) } else { None },
