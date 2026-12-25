@@ -25,6 +25,11 @@
 //! place looked at is refused if the proof holds there, else left. So a crossing between the
 //! heights looked at can be missed, and is then built as before; a skin whose walls stay apart is
 //! never refused.
+//!
+//! Every point and bound is taken from the surfaces as made, so nothing is assumed of how the skin
+//! spaces its walls along the profile: beside a tangent joint, on a wide arc or on a run of several
+//! pieces, where the judgement before the skin is made ([`crate::sweep::loft_sections`]) needs a
+//! margin.
 
 use crate::error::Result;
 use crate::geom::extent2d::Extent2d;
