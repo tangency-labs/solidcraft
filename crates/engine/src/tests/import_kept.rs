@@ -1,6 +1,42 @@
 use super::*;
 use solidcraft_doc::{FeatureKind, SpoiledImports, with_spoiled_imports};
 
+/// A design holding a STEP file whose solid is sewn from its faces, the sewn body failing the
+/// kernel's check: the first opening failed the import and showed nothing, a later one took the
+/// import kept from the first and showed the body without a word of the check, and Insert refused
+/// the file. Each now gives the body, and says that it needs repair.
+///
+/// The file is two prisms 9 mm high that share one edge, (0, 0) (20, 0) (20, 14) (0, 14) and
+/// (20, 14) (18, 2) (40, 2) (40, 14). Twice the areas of their ends are 2 (280 + 252) mm², and
+/// their sides 9 (68 + √148 + 22 + 12 + 20) mm², √148 being 12.165525: 2271.49 together. One corner of the first is
+/// written 0.005 mm out along x and y, which adds (20 + 14) / 2 · 0.005 at the top and
+/// 2 · 9 / 2 · 0.005 at two sides: 0.13.
+#[test]
+fn a_design_with_a_sewn_step_solid_opens_the_first_time() {
+    let text = include_str!("../../../../tests/step-regressions/two_prisms_overlapping_at_an_edge.step");
+    let exact = 2.0 * (280.0 + 252.0) + 9.0 * (68.0 + 12.165_525 + 54.0) + 0.13;
+    let whole = |s: &Session, how: &str| {
+        let state = s.model.state();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{how}: {:?}", s.model.results);
+        assert_eq!(state.bodies.len(), 1, "{how}");
+        let area = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().area;
+        assert!((area - exact).abs() < 1e-3, "{how}: {area} against {exact}");
+        let said: String = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+        assert!(said.contains("needs repair before it can be modelled"), "{how}: {said}");
+    };
+    let mut doc = Document::default();
+    doc.add_feature(solidcraft_io::step_import_feature(text.as_bytes(), "prisms.step").unwrap().kind, None).unwrap();
+    solidcraft_kernel::forget_recent_step_imports();
+    whole(&Session::new(doc), "opened");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prisms.step");
+    std::fs::write(&path, text).unwrap();
+    solidcraft_kernel::forget_recent_step_imports();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    whole(&s, "inserted");
+}
+
 /// Compute All on a design whose STEP file now reads as a body nothing can use (an edge at
 /// 1.2 mm, over the 1 mm a body's record can hold, as in #37093), or no longer reads: the import
 /// keeps its shape, says so, and what is built on it builds. A second Compute All, a save and a
