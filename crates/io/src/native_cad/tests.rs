@@ -573,11 +573,13 @@ struct Object {
 }
 
 /// The shape an [`Object`] keeps: the block of `block.FCStd` or the finished bracket of
-/// `bracket.FCStd`, told apart by their volumes ([`BLOCK`], [`BRACKET`]).
+/// `bracket.FCStd`, told apart by their volumes ([`BLOCK`], [`BRACKET`]), or a compound that holds
+/// the block twice ([`paired`]).
 #[derive(Clone, Copy)]
 enum Shape {
     Block,
     Bracket,
+    Pair,
 }
 
 /// 10 × 20 × 30 mm³.
@@ -595,6 +597,32 @@ const fn bracket(name: &'static str, visible: Option<bool>) -> Object {
     Object { shape: Some(Shape::Bracket), ..block(name, visible) }
 }
 
+/// The stored shape of a compound that holds the solid of `solid` (a stored shape) twice, 100 mm
+/// apart. Shapes are numbered from the last one back, so the compound, written last, moves every
+/// number on by one.
+fn paired(solid: &str) -> String {
+    let moved = "1\n1 0 0 100\n0 1 0 0\n0 0 1 0\nCurve2ds ";
+    let solid = solid.replacen("Locations 1\n", "Locations 2\n", 1).replacen("Curve2ds ", moved, 1);
+    let (geometry, shapes) = solid.split_once("TShapes 34\n").unwrap();
+    let mut out = format!("{geometry}TShapes 35\n");
+    for line in shapes.trim_end().lines() {
+        // A shape's list of the shapes it is made of: their signed numbers and locations, then a star.
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let list = words.last() == Some(&"*");
+        for (at, word) in words.iter().enumerate() {
+            match (list && at % 2 == 0, word.split_at(1)) {
+                (true, (sign, number)) if !number.is_empty() => out += &format!("{sign}{} ", number.parse::<usize>().unwrap() + 1),
+                _ => out += &format!("{word} "),
+            }
+        }
+        out.push('\n');
+    }
+    // The stored root comes last: the solid's number and location, now those of the compound.
+    let end = out.trim_end().rfind('\n').unwrap() + 1;
+    out.truncate(end);
+    out + "Co\n\n1100000\n+2 0 +2 2 *\n\n+1 0 \n"
+}
+
 /// A FreeCAD file of `objects`, saved with a window (a `GuiDocument.xml`) when one of them has a
 /// view's `Visibility`.
 fn drawn(objects: &[Object]) -> Vec<u8> {
@@ -604,7 +632,9 @@ fn drawn(objects: &[Object]) -> Vec<u8> {
         zip::ZipArchive::new(Cursor::new(file)).unwrap().by_name(name).unwrap().read_to_string(&mut text).unwrap();
         text
     };
-    let shapes = [stored(BLOCK_FCSTD, "Block.Shape.brp"), stored(BRACKET_FCSTD, "Bracket.Shape.brp")];
+    let block = stored(BLOCK_FCSTD, "Block.Shape.brp");
+    let pair = paired(&block);
+    let shapes = [block, stored(BRACKET_FCSTD, "Bracket.Shape.brp"), pair];
     let visibility = |v: Option<bool>| {
         v.map_or_else(String::new, |v| format!(r#"<Property name="Visibility" type="App::PropertyBool"><Bool value="{v}"/></Property>"#))
     };
@@ -682,6 +712,12 @@ fn freecad_hidden_shapes_are_left_out_unless_asked_for() {
         let (bodies, warnings) = brought_in(&file, reader, LeaveOut);
         assert_eq!(bodies, [(BLOCK, false), (BRACKET, false)], "{reader:?}");
         assert!(warnings.len() == 1 && warnings[0].contains("1 hidden shape of 1 object left out"), "{reader:?}: {warnings:?}");
+        // A compound counts as the solids it holds.
+        let file = drawn(&[Object { shape: Some(Shape::Pair), ..block("Pattern", Some(false)) }, bracket("Last", Some(true))]);
+        let (bodies, warnings) = brought_in(&file, reader, LeaveOut);
+        assert_eq!(bodies, [(BRACKET, false)], "{reader:?}");
+        assert!(warnings.len() == 1 && warnings[0].contains("2 hidden shapes of 1 object left out"), "{reader:?}: {warnings:?}");
+        assert_eq!(brought_in(&file, reader, Include).0, [(BLOCK, true), (BLOCK, true), (BRACKET, false)], "{reader:?}");
         // Nothing hidden, nothing to say.
         let all = brought_in(&drawn(&[block("A", None), bracket("B", Some(true))]), reader, LeaveOut);
         assert_eq!(all, (vec![(BLOCK, false), (BRACKET, false)], vec![]), "{reader:?}");
