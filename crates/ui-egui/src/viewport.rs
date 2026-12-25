@@ -80,6 +80,9 @@ mod drag_layer;
 #[path = "viewport_joint_motions.rs"]
 pub(crate) mod joint_motions;
 
+#[path = "viewport_placement_anchor.rs"]
+pub(crate) mod placement_anchor;
+
 /// Active middle, right, or extra mouse-button navigation drag state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ButtonNav {
@@ -133,6 +136,7 @@ pub(crate) struct ViewScenes {
     instanced_at: std::sync::Mutex<std::sync::Arc<std::collections::HashMap<String, (u32, u32)>>>,
     origin_hidden: std::sync::Mutex<Option<OriginHiddenCache>>,
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
+    placement_anchors: placement_anchor::Anchors,
 }
 
 #[cfg(test)]
@@ -206,6 +210,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.instanced_at, &mut vp.instanced_at);
         std::mem::swap(&mut self.origin_hidden, &mut vp.origin_hidden);
         std::mem::swap(&mut self.origin_hidden_postponed, &mut vp.origin_hidden_postponed);
+        std::mem::swap(&mut self.placement_anchors, &mut vp.placement_anchors);
     }
 }
 
@@ -287,6 +292,8 @@ pub struct ViewportState {
     /// and while navigating so orbiting does not raycast bodies along the origin ray every frame.
     origin_hidden: std::sync::Mutex<Option<OriginHiddenCache>>,
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
+    /// Where the labels on placed parts point, for the current view and model state.
+    placement_anchors: placement_anchor::Anchors,
     #[cfg(test)]
     origin_hidden_evals: std::sync::atomic::AtomicUsize,
     /// Membership of the active assembly placement, shared by model and feedback rendering.
@@ -15403,7 +15410,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
     if !flat {
-        crate::edit_in_place::paint_assembly_editing_flags(app, &painter, &proj);
+        crate::edit_in_place::paint_assembly_editing_flags(app, &painter, &proj, navigating);
     }
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press(ui.ctx().viewport_id());

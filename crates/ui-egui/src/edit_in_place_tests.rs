@@ -1218,7 +1218,7 @@ fn painted_assembly_flag_labels(app: &SolveApp) -> Vec<String> {
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
     let ctx = egui::Context::default();
     let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
-        paint_assembly_editing_flags(app, &ui.painter_at(rect), &crate::viewport::projection(app, rect));
+        paint_assembly_editing_flags(app, &ui.painter_at(rect), &crate::viewport::projection(app, rect), false);
     });
     let mut labels: Vec<_> = frame
         .shapes
@@ -1382,6 +1382,69 @@ fn assembly_flags_keep_clear_of_each_other_and_stay_in_the_view() {
     assert!(flag_rect(narrow.center(), size, narrow, &[]).is_none(), "a view narrower than the flag shows none");
     let low = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 12.0));
     assert!(flag_rect(low.center(), size, low, &[]).is_none(), "a view lower than the flag shows none");
+}
+
+#[test]
+fn an_assembly_flag_points_at_a_spot_of_its_part_that_no_other_body_covers() {
+    let mut f = assembly("assembly-flag-covered-middle");
+    let path = f.app.session.doc.first_path(f.plate);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let ctx = egui::Context::default();
+    // The plate fills x 50..60, y 0..20, z 0..30. The eye looks along +Y at its middle.
+    let look = |app: &mut SolveApp, yaw: f64| {
+        app.cam.target = Vec3::new(55.0, 10.0, 15.0);
+        (app.cam.yaw, app.cam.pitch, app.cam.distance) = (yaw, 0.0, 200.0);
+    };
+    let spot = |app: &SolveApp, navigating: bool| {
+        let proj = crate::viewport::projection(app, rect);
+        let middle = proj.to_screen(Vec3::new(55.0, 10.0, 15.0)).unwrap();
+        let shown = egui::Rect::from_points(&[Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 0.0, 30.0)].map(|p| proj.to_screen(p).unwrap()));
+        let names = app.session.occurrence_bodies_shared(&path, true).unwrap();
+        let world = crate::open_meshing::shown_world(app);
+        let own: Vec<_> = (0..world.bodies.len()).filter(|&i| names.contains(&world.bodies[i].name)).collect();
+        assert!(!own.is_empty(), "the plate is drawn");
+        let found = crate::viewport::placement_anchor::Finder::new(app, &proj, &ctx, rect, navigating).spot(&path, &own, middle, shown);
+        // The height at which the plate's near face is met.
+        let height = found.map(|at| {
+            let (o, d) = proj.ray(at);
+            (o - d * (o.y / d.y)).z
+        });
+        (found, middle, height)
+    };
+    fit_once_shown(&mut f.app);
+    look(&mut f.app, 0.0);
+    let (found, middle, _) = spot(&f.app, false);
+    assert_eq!(found, Some(middle), "nothing covers the plate's middle");
+
+    // A wall in front leaves only the plate's foot, below z = 6, to be seen.
+    f.app.run("solid.box", json!({"length": 40, "width": 5, "height": 60, "corner": [35, -20, 6], "operation": "new", "body_name": "Wall"})).unwrap();
+    fit_once_shown(&mut f.app);
+    look(&mut f.app, 0.0);
+    assert_eq!(spot(&f.app, true).0, None, "a moving view casts no rays for a part it has no spot for");
+    let (found, middle, height) = spot(&f.app, false);
+    assert_ne!(found, Some(middle), "the wall covers the middle");
+    let height = height.expect("the plate's foot is in view");
+    assert!((0.0..6.0).contains(&height), "the flag points at the plate below the wall, not at z = {height}");
+
+    // A moving view keeps the spot on the model; the view at rest looks again.
+    look(&mut f.app, 0.02);
+    let moved = spot(&f.app, true).0.expect("the kept spot follows the view");
+    assert_ne!(Some(moved), found);
+    assert!(spot(&f.app, false).0.is_some());
+
+    look(&mut f.app, 0.0);
+    f.app.run("browser.opacity", json!({"percent": 30, "bodies": ["Wall"]})).unwrap();
+    let (found, middle, _) = spot(&f.app, false);
+    assert_eq!(found, Some(middle), "a see-through wall covers nothing");
+    f.app.run("browser.opacity", json!({"percent": 100, "bodies": ["Wall"]})).unwrap();
+    assert_ne!(spot(&f.app, false).0, Some(middle));
+
+    f.app
+        .run("solid.box", json!({"length": 40, "width": 5, "height": 60, "corner": [35, -30, -20], "operation": "new", "body_name": "Screen"}))
+        .unwrap();
+    fit_once_shown(&mut f.app);
+    look(&mut f.app, 0.0);
+    assert_eq!(spot(&f.app, false).0, None, "all of the plate is covered");
 }
 
 #[test]

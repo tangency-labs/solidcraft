@@ -1286,8 +1286,9 @@ fn flag_anchor(center: Option<egui::Pos2>, corners: impl IntoIterator<Item = egu
     shown.is_positive().then(|| shown.center())
 }
 
-/// Mark a placed part's edit state and acknowledge changes applied by the Assistant.
-pub(crate) fn paint_assembly_editing_flags(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+/// Mark a placed part's edit state and acknowledge changes applied by the Assistant. A flag points at
+/// a spot where the view shows its part; at the part's middle when other bodies cover all of it.
+pub(crate) fn paint_assembly_editing_flags(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj, navigating: bool) {
     let mut in_place = crate::documents::assembly_editing_markers(app).peekable();
     let linked = crate::documents::assembly_editing_linked_markers(app);
     let has_in_place = in_place.peek().is_some();
@@ -1302,6 +1303,7 @@ pub(crate) fn paint_assembly_editing_flags(app: &SolveApp, painter: &egui::Paint
     let painter = painter.with_clip_rect(clip);
     let world = crate::open_meshing::shown_world(app);
     let bodies: HashMap<_, _> = world.bodies.iter().enumerate().map(|(i, body)| (body.name.as_str(), (i, body))).collect();
+    let mut finder = crate::viewport::placement_anchor::Finder::new(app, proj, painter.ctx(), clip, navigating);
     let layout = |text: &str| painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(t.font_small), t.text);
     let now = web_time::Instant::now();
     let agent_color = t.icons.agent;
@@ -1317,22 +1319,26 @@ pub(crate) fn paint_assembly_editing_flags(app: &SolveApp, painter: &egui::Paint
             return;
         }
         let Ok(names) = app.session.occurrence_bodies_shared(path, true) else { return };
-        let bounds = names
+        let own: Vec<_> = names
             .iter()
-            .filter_map(|name| bodies.get(name.as_str()))
+            .filter_map(|name| bodies.get(name.as_str()).copied())
             .filter(|(_, body)| app.body_visible(&body.name) && app.display_opacity(&body.name) > 0.0)
-            .fold(Aabb3::EMPTY, |bounds, &(i, body)| {
-                // A joint drag drawn by moving its bodies shows them where this frame draws them.
-                let shown = body.mesh_bounds();
-                let shown = crate::viewport::joint_motions::moved_by(app, i).map_or(shown, |delta| shown.image_bounds(|p| apply_point(&delta, p)));
-                bounds.union(&shown)
-            });
+            .collect();
+        let bounds = own.iter().fold(Aabb3::EMPTY, |bounds, &(i, body)| {
+            // A joint drag drawn by moving its bodies shows them where this frame draws them.
+            let shown = body.mesh_bounds();
+            let shown = crate::viewport::joint_motions::moved_by(app, i).map_or(shown, |delta| shown.image_bounds(|p| apply_point(&delta, p)));
+            bounds.union(&shown)
+        });
         if bounds.is_empty() {
             return;
         }
         let (lo, hi) = (bounds.min, bounds.max);
         let corners = [lo.x, hi.x].into_iter().flat_map(|x| [lo.y, hi.y].into_iter().flat_map(move |y| [lo.z, hi.z].map(|z| Vec3::new(x, y, z))));
-        let Some(anchor) = flag_anchor(proj.to_screen(bounds.center()), corners.filter_map(|corner| proj.to_screen(corner)), clip) else { return };
+        let corners: Vec<_> = corners.filter_map(|corner| proj.to_screen(corner)).collect();
+        let Some(middle) = flag_anchor(proj.to_screen(bounds.center()), corners.iter().copied(), clip) else { return };
+        let own: Vec<_> = own.into_iter().map(|(i, _)| i).collect();
+        let anchor = finder.spot(path, &own, middle, egui::Rect::from_points(&corners).intersect(clip)).unwrap_or(middle);
         let Some(label) = flag_rect(anchor, size, room, &placed) else { return };
         placed.push(label);
         let min = label.min;
