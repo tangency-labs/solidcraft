@@ -21,8 +21,9 @@ use crate::params::{bad, unique_reference};
 use crate::schema::tolerance_study::{StudyClosingInput, StudyEquationInput, StudyRequirement, StudyTermInput, StudyVariableInput};
 use crate::schema::tolerance_study_saved::{
     StudyChange, StudyClosingSet, StudyClosingShown, StudyEquationShown, StudyLinkState, StudyRowNamed, StudyTermShown, StudyVariableSet,
-    StudyVariableShown, ToleranceStudyCreateParams, ToleranceStudyCreated, ToleranceStudyEditParams, ToleranceStudyEdited, ToleranceStudyInspected,
-    ToleranceStudyKeyParams, ToleranceStudyListParams, ToleranceStudyListed, ToleranceStudyRemoved, ToleranceStudySummary,
+    StudyVariableShown, ToleranceStudyCreateParams, ToleranceStudyCreated, ToleranceStudyEditParams, ToleranceStudyEdited,
+    ToleranceStudyInspectParams, ToleranceStudyInspected, ToleranceStudyKeyParams, ToleranceStudyListParams, ToleranceStudyListed,
+    ToleranceStudyRemoved, ToleranceStudySummary,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -43,7 +44,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ToleranceStudyCreated>)
         .params(
             "name?, variables, closing_dimensions (as `tolerance.study.evaluate` takes them, each row with an optional permanent id; every \
-             variable needs its tolerance, 0 for an exact size) or copy_of: id|name (a saved study) → study: id, name, variables and \
+             variable needs its tolerance, 0 for an exact size), cases?: [{id?, name, configuration?: row id|name, pose?: [{joint, values}] | {study, step}, \
+             changes?: [{variable: id|name, nominal? | expression? | drawing_dimension?, tolerance? | plus?/minus?}]}] or copy_of: id|name (a saved study) → study: id, name, variables and \
              closing_dimensions: [{id, name}]. The study is saved with the design. An expression or drawing dimension stays linked: its value \
              is read each time and never saved. One undo step",
         ),
@@ -56,6 +58,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              set: {name?, nominal? | expression? | drawing_dimension?, tolerance? | plus?/minus?}} | {op: remove_variable, variable} | \
              {op: add_closing_dimension, closing_dimension: row, at?} | {op: edit_closing_dimension, closing_dimension: id|name, \
              set: {name?, equation?, requirement?: null removes it}} | {op: remove_closing_dimension, closing_dimension} | \
+             {op: add_case, case: row, at?} | {op: edit_case, case: id|name, set: {name?, configuration?, pose?, changes?}} | {op: remove_case, case} | \
              {op: move, row: id|name, to}] → study, name, changed: [row ids]. All changes or none. One undo step",
         ),
     CommandSpec::new(LIST, "List Tolerance Studies", crate::checked!("tolerance.study.list", list))
@@ -64,16 +67,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&TypedContract::<ToleranceStudyListParams>::new())
         .output(output_schema_for::<ToleranceStudyListed>)
-        .params("→ studies: [{study: id, name, variables, closing_dimensions, lost_rows: how many variables lost their source}]"),
+        .params("→ studies: [{study: id, name, variables, closing_dimensions, lost_rows: how many variables lost their source, cases, lost_cases}]"),
     CommandSpec::new(INSPECT, "Inspect Tolerance Study", crate::checked!("tolerance.study.inspect", inspect))
         .icon("measure")
         .noundo()
         .read_only()
-        .contract(&TypedContract::<ToleranceStudyKeyParams>::new())
+        .contract(&TypedContract::<ToleranceStudyInspectParams>::new())
         .output(output_schema_for::<ToleranceStudyInspected>)
         .params(
-            "study: id|name → study, name, variables: [{id, name, state: fixed|linked|lost|suppressed|ambiguous|inexact|other_state|unreadable, \
-             nominal?: mm now, expression?, drawing_dimension?, plus, minus, reason?}], closing_dimensions: [{id, name, equation, requirement?}]",
+            "study: id|name, case?: id|name (shows the variables in it) → study, name, case?, variables: [{id, name, state: fixed|linked|lost|suppressed|ambiguous|inexact|other_state|unreadable, \
+             nominal?: mm now, expression?, drawing_dimension?, plus, minus, reason?}], closing_dimensions: [{id, name, equation, requirement?}], \
+             cases: [{id, name, state: linked|lost, configuration?, pose?, changes, reason?}]",
         ),
     CommandSpec::new(REMOVE, "Remove Tolerance Study", crate::checked!("tolerance.study.remove", remove))
         .icon("delete")
@@ -268,8 +272,11 @@ fn remove_variable(t: &mut ToleranceStudy, key: &str, cmd: &str) -> Result<Strin
         let StudyEquation::Linear(terms) = &m.equation;
         terms.iter().any(|term| term.variable == gone.id)
     };
-    match t.measures.iter().find(uses) {
-        Some(m) => Err(bad(cmd, format!("`{}` is in the equation of closing dimension `{}`: change that first", gone.name, m.name))),
+    if let Some(m) = t.measures.iter().find(uses) {
+        return Err(bad(cmd, format!("`{}` is in the equation of closing dimension `{}`: change that first", gone.name, m.name)));
+    }
+    match t.cases.iter().find(|c| c.changes.iter().any(|change| change.variable == gone.id)) {
+        Some(c) => Err(bad(cmd, format!("case `{}` changes `{}`: change that first", c.name, gone.name))),
         None => Ok(gone.id),
     }
 }
@@ -305,15 +312,18 @@ fn change(s: &Session, own: usize, t: &mut ToleranceStudy, change: &StudyChange,
             t.cases.remove(at).id
         }
         StudyChange::Move { row, to } => {
-            let rows =
-                t.variables.iter().map(|v| (v.id.as_str(), v.name.as_str())).chain(t.measures.iter().map(|m| (m.id.as_str(), m.name.as_str())));
+            let rows = t.variables.iter().map(|v| (v.id.as_str(), v.name.as_str()));
+            let rows = rows.chain(t.measures.iter().map(|m| (m.id.as_str(), m.name.as_str())));
+            let rows = rows.chain(t.cases.iter().map(|c| (c.id.as_str(), c.name.as_str())));
             let at = find(rows, row, "row", cmd)?;
             let (variables, measures) = (t.variables.len(), t.measures.len());
             let id = t.row_ids().nth(at).map(str::to_owned).unwrap_or_default();
             if at < variables {
-                move_to(&mut t.variables, at, *to)
+                move_to(&mut t.variables, at, *to);
+            } else if at < variables + measures {
+                move_to(&mut t.measures, at - variables, *to);
             } else {
-                move_to(&mut t.measures, at - variables, *to)
+                move_to(&mut t.cases, at - variables - measures, *to);
             }
             id
         }
@@ -321,12 +331,24 @@ fn change(s: &Session, own: usize, t: &mut ToleranceStudy, change: &StudyChange,
     Ok(Some(id))
 }
 
-/// Refuses a source that gives no length now, except one of `kept`: a study with a lost source can
-/// still be renamed, or repaired row by row.
-fn check_sources(s: &Session, rows: &[StudyVariable], kept: &[StudyVariable], cmd: &str) -> Result<()> {
+/// Refuses a source that gives no length now, except one the study `before` reads already: a study
+/// with a lost source can still be renamed, or repaired row by row. A case's own source may need the
+/// case's state of the design, so there only a lost one is refused.
+fn check_sources(s: &Session, t: &ToleranceStudy, before: Option<&ToleranceStudy>, cmd: &str) -> Result<()> {
+    let kept: Vec<&NominalSource> = before.iter().flat_map(|t| t.sources()).map(|(_, source)| source).collect();
     let mut sources = Sources::of_study(s, Pose::Designed);
-    for (i, row) in rows.iter().enumerate().filter(|(_, row)| !kept.iter().any(|k| k.nominal == row.nominal)) {
+    for (i, row) in t.variables.iter().enumerate().filter(|(_, row)| !kept.contains(&&row.nominal)) {
         sources.nominal(&row.nominal).map_err(|e| bad(cmd, format!("{}: {}", study::row("variables", i, &row.name), e.why)))?;
+    }
+    for (i, case) in t.cases.iter().enumerate() {
+        for (c, source) in case.changes.iter().enumerate().filter_map(|(c, change)| Some((c, change.nominal.as_ref()?))) {
+            if !kept.contains(&source)
+                && let Err(e) = sources.nominal(source)
+                && e.state == StudyLinkState::Lost
+            {
+                return Err(bad(cmd, format!("{}: changes[{c}]: {}", study::row("cases", i, &case.name), e.why)));
+            }
+        }
     }
     Ok(())
 }
@@ -348,7 +370,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let name = params.name.as_deref().map(|name| free_name(s, name, None, CREATE)).transpose()?;
     let mut study = match (&params.copy_of, &params.variables, &params.closing_dimensions) {
-        (Some(key), None, None) => {
+        (Some(key), None, None) if params.cases.is_none() => {
             // A copy keeps a source that is lost: it is as good as the study it is made from.
             let from = saved(s, key, CREATE)?;
             let taken = |n: &str| s.doc.tolerance_studies.iter().any(|t| t.name == n);
@@ -360,14 +382,18 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, Some(variables), Some(closing_dimensions)) => {
             let name = name.unwrap_or_else(|| super::motion::free_name("Tolerance Study ", s.doc.tolerance_studies.iter().map(|t| t.name.as_str())));
-            let mut study = ToleranceStudy { id: solidcraft_doc::ids::ObjectId::NIL, name, variables: Vec::new(), measures: Vec::new() };
+            let mut study =
+                ToleranceStudy { id: solidcraft_doc::ids::ObjectId::NIL, name, variables: Vec::new(), measures: Vec::new(), cases: Vec::new() };
             for input in variables {
                 add_variable(&mut study, input, None, CREATE)?;
             }
             for input in closing_dimensions {
                 add_measure(&mut study, input, None, CREATE)?;
             }
-            check_sources(s, &study.variables, &[], CREATE)?;
+            for input in params.cases.iter().flatten() {
+                super::tolerance_study_cases::add(s, &mut study, input, None, CREATE)?;
+            }
+            check_sources(s, &study, None, CREATE)?;
             study
         }
         _ => return Err(bad(CREATE, "give `variables` and `closing_dimensions`, or `copy_of`")),
@@ -380,6 +406,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         name: study.name.clone(),
         variables: study.variables.iter().map(|v| named(&v.id, &v.name)).collect(),
         closing_dimensions: study.measures.iter().map(|m| named(&m.id, &m.name)).collect(),
+        cases: study.cases.iter().map(super::tolerance_study_cases::named).collect(),
         param_warnings: Vec::new(),
     };
     s.doc_mut().tolerance_studies.push(study);
@@ -400,7 +427,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         changed.extend(id.filter(|id| !changed.contains(id)));
     }
     after.validate().map_err(|e| invalid(EDIT, e))?;
-    check_sources(s, &after.variables, &before.variables, EDIT)?;
+    check_sources(s, &after, Some(before), EDIT)?;
     let edited = ToleranceStudyEdited { study: after.id, name: after.name.clone(), changed, param_warnings: Vec::new() };
     // An edit that changes nothing leaves the document shared, or it adds an empty undo step.
     if after != *before
@@ -421,13 +448,14 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let ToleranceStudyListParams {} = crate::schema::read(LIST, p)?;
     let mut sources = Sources::of_study(s, Pose::Designed);
-    let mut lost = |v: &&StudyVariable| sources.nominal(&v.nominal).is_err_and(|e| e.state == StudyLinkState::Lost);
     let summary = |t: &ToleranceStudy| ToleranceStudySummary {
         study: t.id,
         name: t.name.clone(),
         variables: t.variables.len(),
         closing_dimensions: t.measures.len(),
-        lost_rows: t.variables.iter().filter(&mut lost).count(),
+        lost_rows: t.variables.iter().filter(|v| sources.nominal(&v.nominal).is_err_and(|e| e.state == StudyLinkState::Lost)).count(),
+        cases: t.cases.len(),
+        lost_cases: t.cases.iter().filter(|c| super::tolerance_study_cases::lost(s, c, &mut sources).is_some()).count(),
     };
     let studies = s.doc.tolerance_studies.iter().map(summary).collect();
     reply(LIST, ToleranceStudyListed { studies, param_warnings: Vec::new() })
@@ -471,14 +499,29 @@ fn shown_measure(m: &StudyMeasure) -> Result<StudyClosingShown> {
 }
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
-    let params: ToleranceStudyKeyParams = crate::schema::read(INSPECT, p)?;
+    let params: ToleranceStudyInspectParams = crate::schema::read(INSPECT, p)?;
     let study = saved(s, &params.study, INSPECT)?;
+    let read = |s: &Session, t: &ToleranceStudy, pose: &Pose| {
+        let mut sources = Sources::of_study(s, pose.clone());
+        t.variables.iter().map(|v| shown_variable(v, &mut sources)).collect::<Result<Vec<_>>>()
+    };
+    let case = params.case.as_deref().map(|key| super::tolerance_study_cases::case(study, key, INSPECT)).transpose()?;
+    let variables = match case {
+        None => read(s, study, &Pose::Designed)?,
+        Some(case) => {
+            let place = format!("study `{}`, case `{}`", study.name, case.name);
+            let read = |s: &Session| read(s, &study.in_case(case), &case.pose);
+            super::tolerance_study_cases::on_copy(s, case, INSPECT, read).map_err(|e| at_place(e, &place, INSPECT))?.1
+        }
+    };
     let mut sources = Sources::of_study(s, Pose::Designed);
     let shown = ToleranceStudyInspected {
         study: study.id,
         name: study.name.clone(),
-        variables: study.variables.iter().map(|v| shown_variable(v, &mut sources)).collect::<Result<_>>()?,
+        case: case.map(super::tolerance_study_cases::named),
+        variables,
         closing_dimensions: study.measures.iter().map(shown_measure).collect::<Result<_>>()?,
+        cases: study.cases.iter().map(|c| super::tolerance_study_cases::shown(s, c, &mut sources, INSPECT)).collect::<Result<_>>()?,
         param_warnings: Vec::new(),
     };
     reply(INSPECT, shown)

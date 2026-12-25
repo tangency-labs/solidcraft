@@ -81,7 +81,7 @@ renamed or moved. A row is named by its id or name:
 ```
 
 The other changes are `rename`, `remove_variable`, `add_closing_dimension`, `edit_closing_dimension`,
-`remove_closing_dimension` and `move`.
+`remove_closing_dimension`, `add_case`, `edit_case`, `remove_case` and `move`.
 
 ### Links
 
@@ -110,5 +110,30 @@ with it, and the row is lost. The name stays reserved while the study reads it, 
 another dimension by accident.
 
 A design holds at most 200 studies. Every saved length is below 1e9 mm and is saved with its unit.
+
+### Cases
+
+The study itself is the base case, so a simple check needs none. A case saves only what differs: a
+`configuration` (a row of the configuration table), a `pose` (joints at values of their own, or a step of
+a motion study), and `changes` to the nominal size or the limits of single variables. The rest follows
+the study, so a correction is made once.
+
+```json
+"cases": [
+  {"name": "Tighter insert", "changes": [{"variable": "insert", "tolerance": 0.2}]},
+  {"name": "Long, lid open", "configuration": "Long", "pose": [{"joint": "Hinge", "values": [90]}]}
+]
+```
+
+`{"study": "Insert in housing", "case": "Tighter insert"}` evaluates one case. For the example at the top
+the gap is then -0.1 to 0.9 mm: the maximum is met, and the minimum is still missed by 0.1 mm.
+
+A configuration and a pose are put on a copy, so the design never changes. All rows are read on that
+copy. A joint value past its limit is read at the limit; `joints` in the reply has the values used.
+`errors` lists the features that fail in the configuration and not in the design.
+
+`inspect` with a `case` shows the variables as the case reads them. A case whose configuration, joint,
+motion study or source is gone is `lost` and cannot be evaluated; the study and its other cases still can.
+A study has at most 64 cases.
 
 [`inspect.tolerance_stack`](tolerance-stacks.md) remains for chains with coatings and statistics.
