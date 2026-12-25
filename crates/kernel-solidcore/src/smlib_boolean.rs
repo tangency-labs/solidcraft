@@ -145,7 +145,7 @@ mod smlib {
         match at {
             Ok(at) => at.map(|[x, y, z]| {
                 KernelError::Failed(format!(
-                    "SMLib boolean: operation: the result is wrong at ({x}, {y}, {z}), where a side of one body dips through a face of the other and runs flush with it nearby: an intersection was missed"
+                    "SMLib boolean: operation: the result is wrong at ({x}, {y}, {z}), where a side of one body goes through a face of another: an intersection was missed"
                 ))
             }),
             Err(e) => stopped(&e).then_some(e),
