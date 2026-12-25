@@ -224,9 +224,22 @@ fn a_refusal_beside_other_work_keeps_its_code() {
     let expected = refused(1.5).unwrap_err();
     let code = crate::failure::code_for(&expected);
     assert!(code.is_some());
-    for second_refuses in [false, true] {
+    // Another refusal after it takes its place as the thread's last one: its code is lost.
+    let other = || refused(40.0);
+    assert_ne!(other().unwrap_err(), expected);
+    assert_eq!(crate::failure::code_for(&expected), None);
+    let beside = |second_refuses: bool| {
+        crate::intersection::beside(|first| match (first, second_refuses) {
+            (true, _) => refused(1.5),
+            (false, true) => other(),
+            (false, false) => Ok(()),
+        })
+    };
+    // Beside each other, and in turn as where the kernel counts its work.
+    for (second_refuses, counted) in [(false, false), (true, false), (false, true), (true, true)] {
         crate::failure::clear();
-        let [first, second] = crate::intersection::beside(|first| if first || second_refuses { refused(1.5) } else { Ok(()) });
+        let [first, second] =
+            if counted { solidcraft_smlib::stop::within_polls(u64::MAX, || beside(second_refuses)).0 } else { beside(second_refuses) };
         assert_eq!(second.is_err(), second_refuses);
         let first = first.unwrap_err();
         assert_eq!(first, expected);
