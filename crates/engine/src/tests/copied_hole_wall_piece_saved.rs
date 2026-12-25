@@ -62,6 +62,28 @@ fn a_round_on_a_side_0_69_0_named_after_the_line_between_its_two_lines_is_rebuil
     }
 }
 
+/// #35622: the same designs with a right corner or both moved 1 outward. The middle of a side made of two lines is
+/// then on its right line, and the side is guessed to be made from that one (`F2:side:l1`), so the saved edge is
+/// lost. In `merged-side-round-both-0.69.0.sc` the side can also lose its number only (`F2:side:l7`), or the top side
+/// can keep `l7`. The round is made on the bottom side in each, where it was picked. (On the slanted right side it is
+/// 0.0007 mm³ off this volume.)
+#[test]
+fn a_round_of_0_69_0_on_a_merged_side_is_made_again_when_the_side_is_named_after_another_line() {
+    let (low, high) = (json!({"sketch": "S", "point": "l1.start", "to": [46, -43.95]}), json!({"sketch": "S", "point": "l5.end", "to": [46, 24.5]}));
+    for off in ["38e-9", "1e-6", "1e-5", "both"] {
+        for (moved, area, edge) in [(vec![&low, &high], 91.0 * 68.45, 91.0), (vec![&low], 90.5 * 68.45, 91.0), (vec![&high], 90.5 * 68.45, 90.0)] {
+            let file = format!("src/tests/fixtures/merged-side-round-{off}-0.69.0.sc");
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)}));
+            for to in &moved {
+                run(&mut s, "sketch.move_point", (*to).clone());
+            }
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{off}, {moved:?}: {:?}", s.model.results);
+            holds(&mut s, &format!("{off}, {moved:?}"), &[("Body1", area * 6.0 - (1.0 - PI / 4.0) * edge, 7)]);
+        }
+    }
+}
+
 /// A block of 160 by 130 by 20 with a pocket of 40 by `H` = 43.95, 6 deep, and an Offset Face of 1 on the pocket's
 /// bottom side, as `merged-side-offset-0.70.0.sc` was made. That side is three lines whose joints, at x = ±20/3,
 /// are 3.8e-8 off straight. An `H` of 43.45 turns the right line only, which parts the side at x = 20/3.

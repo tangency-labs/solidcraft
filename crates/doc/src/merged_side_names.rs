@@ -44,8 +44,8 @@ fn renamed(doc: &Document, st: &ModelState, f: &Feature, lost: &str) -> Option<F
 /// The name now of the face or edge `lost`, picked at `at`. `None` when none of its sides has another.
 fn name_now(doc: &Document, st: &ModelState, lost: &str, at: Vec3) -> Option<String> {
     let mut changed = false;
-    let mut side = |feature: u64, curve: &str| {
-        let now = side_now(doc, st, feature, curve, at);
+    let mut side = |feature: u64, line: &SideLine| {
+        let now = side_now(doc, st, feature, line, at);
         changed |= now.is_some();
         now
     };
@@ -61,16 +61,21 @@ fn name_now(doc: &Document, st: &ModelState, lost: &str, at: Vec3) -> Option<Str
     changed.then_some(now)
 }
 
-fn rename_edge(edge: &mut EdgeName, side: &mut dyn FnMut(u64, &str) -> Option<String>) {
+/// The curve a side is named after, and the side's number where several are named after it.
+type SideLine = (String, Option<u32>);
+
+fn rename_edge(edge: &mut EdgeName, side: &mut dyn FnMut(u64, &SideLine) -> Option<SideLine>) {
     edge.faces.iter_mut().for_each(|face| rename_face(face, side));
     edge.faces.sort_by_cached_key(ToString::to_string);
 }
 
-fn rename_face(face: &mut FaceName, side: &mut dyn FnMut(u64, &str) -> Option<String>) {
+fn rename_face(face: &mut FaceName, side: &mut dyn FnMut(u64, &SideLine) -> Option<SideLine>) {
     match &mut face.base {
         Base::Made { feature, role: Role::Side { profile: None, curve } } => {
-            if let Some(now) = side(feature.0, curve) {
+            let number = number(&face.suffixes);
+            if let Some((now, its)) = side(feature.0, &(curve.clone(), number)) {
                 *curve = now;
+                face.suffixes.splice(..usize::from(number.is_some()), its.map(Suffix::Numbered));
             }
         }
         Base::Blend { rounds: Rounds::Edge(edge), .. } => rename_edge(edge, side),
@@ -89,20 +94,25 @@ fn rename_face(face: &mut FaceName, side: &mut dyn FnMut(u64, &str) -> Option<St
     }
 }
 
-/// The curve that names the one side of extrusion `feature` that its sketch's line `curve` is
-/// merged into, or ends at a joint of (the line two profiles share, whose middle is nearest to
-/// the side of both). `None` when a side still has the name of `curve`, when no flat side is
-/// there in `st`, or several are, and when another side of the extrusion is nearer to `at`, where
-/// the reference was picked: the line can have gone to another side than the one picked. `None` as
-/// well when the line itself is nearer: the side picked was made from it and is gone.
-fn side_now(doc: &Document, st: &ModelState, feature: u64, curve: &str, at: Vec3) -> Option<String> {
+fn number(suffixes: &[Suffix]) -> Option<u32> {
+    if let Some(Suffix::Numbered(k)) = suffixes.first() { Some(*k) } else { None }
+}
+
+/// The name now of the one side of extrusion `feature` that the sketch's line of `was` is merged
+/// into, or ends at a joint of (the line two profiles share, whose middle is nearest to the side
+/// of both). Such a line can end at a side of its own at both ends: it is the one nearest to `at`,
+/// where the reference was picked. `None` when that side still has the name `was`, when no flat
+/// side is there in `st`, or several are, and when another side of the extrusion is nearer to
+/// `at`: the line can have gone to another side than the one picked. `None` as well when the line
+/// itself is nearer: the side picked was made from it and is gone.
+fn side_now(doc: &Document, st: &ModelState, feature: u64, was: &SideLine, at: Vec3) -> Option<SideLine> {
     let FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &doc.feature(feature)?.kind else { return None };
     let ss = st.sketch(sketch.0).filter(|ss| ss.guessed_side_names)?;
     let line = |k: usize| match ss.sketch.segs(k).as_slice() {
         [Seg2::Line { a, b }] => Some((*a, *b)),
         _ => None,
     };
-    let stored = ss.sketch.curves.iter().position(|c| c.id == curve)?;
+    let stored = ss.sketch.curves.iter().position(|c| c.id == was.0)?;
     let (a, b) = line(stored)?;
     let regions = solidcraft_sketch::merge_regions(&crate::eval::select_profiles(ss, profiles).ok()?);
     let outline: Vec<&Seg2> = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).collect();
@@ -119,35 +129,33 @@ fn side_now(doc: &Document, st: &ModelState, feature: u64, curve: &str, at: Vec3
         })
     };
     let sides: Vec<(Vec2, Vec2)> = chords.iter().copied().filter(|chord| merged((a, b), *chord) || ends_at_joint(*chord)).collect();
-    let mut now: Option<((Vec2, Vec2), String)> = None;
+    let mut now: Option<((Vec2, Vec2), SideLine)> = None;
     for body in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let names = crate::naming::names(body);
         for (face, name) in names.faces.iter().enumerate() {
-            let Ok(FaceName { base: Base::Made { feature: made, role: Role::Side { profile: None, curve: own } }, .. }) = FaceName::parse(name)
+            let Ok(FaceName { base: Base::Made { feature: made, role: Role::Side { profile: None, curve: own } }, suffixes }) = FaceName::parse(name)
             else {
                 continue;
             };
             if made.0 != feature {
                 continue;
             }
-            if own == curve {
-                return None;
-            }
             let Some(plane) = body.body.planar_face(face) else { continue };
             let on = |(c, d): (Vec2, Vec2)| [c, d].iter().all(|p| plane.height(ss.plane.to_world(*p)).abs() <= on_tolerance(body));
             let Some(&side) = sides.iter().find(|side| on(**side)) else { continue };
             let picked = far(&Seg2::Line { a: side.0, b: side.1 }) - crate::name_lookup::pick_reach(body);
-            // Two sides in one plane are not told apart, nor are two sides the line belongs to.
-            if outline.iter().copied().chain([&Seg2::Line { a, b }]).any(|seg| far(seg) < picked)
-                || chords.iter().filter(|c| on(**c)).count() > 1
-                || now.as_ref().is_some_and(|known| *known != (side, own.clone()))
-            {
+            if outline.iter().copied().chain([&Seg2::Line { a, b }]).any(|seg| far(seg) < picked) {
+                continue;
+            }
+            let found = (side, (own, number(&suffixes)));
+            // Two sides in one plane are not told apart, nor are two sides as near.
+            if found.1 == *was || chords.iter().filter(|c| on(**c)).count() > 1 || now.as_ref().is_some_and(|known| *known != found) {
                 return None;
             }
-            now = Some((side, own));
+            now = Some(found);
         }
     }
-    now.map(|(_, own)| own)
+    now.map(|(_, name)| name)
 }
 
 /// `name`, a face or an edge of `b` picked at `p`, with a side made from several sketch lines
