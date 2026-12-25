@@ -174,8 +174,8 @@ impl Cache {
             return None;
         }
         let room = KEPT.saturating_add(self.picked.load(Ordering::Relaxed));
-        let over = (kept.len() + 1).saturating_sub(room);
-        kept.drain(..over.min(kept.len()));
+        let over = (kept.len() + 1).saturating_sub(room).min(kept.len());
+        kept.drain(..over);
         let faces = Faces::default();
         kept.push((cut.clone(), faces.clone()));
         Some(faces)
