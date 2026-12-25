@@ -1835,8 +1835,18 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
 /// copies of a pattern. Never a seam where a round meets a wall tangent (#775). The caller says the
 /// name moved.
 /// `patterned` tells the patterns from the other features that number copies: the corner between a
-/// face and its mirrored half is one part's own.
-pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &[usize], patterned: &dyn Fn(u64) -> bool) -> Option<EdgeHit> {
+/// face and its mirrored half is one part's own. `cut_moved`: the cut moved off the pick and meets
+/// other copies ([`MovedCut::ChoseNone`]). Then an edge between two copies that is nearer than any
+/// corner of the named face's own copy says that the pick was no such corner's: `None`.
+pub fn successor_edge(
+    b: &ModelBody,
+    name: &str,
+    near: Vec3,
+    dir: Vec3,
+    taken: &[usize],
+    patterned: &dyn Fn(u64) -> bool,
+    cut_moved: bool,
+) -> Option<EdgeHit> {
     // A curved edge's `dir` is zero, which is parallel to nothing, not even itself.
     let parallel = |a: Vec3, b: Vec3| cad_geom::affine::directions_parallel(a.into(), b.into(), 1e-3);
     if !parallel(dir, dir) || legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
@@ -1876,13 +1886,12 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
         let (on, merged) = (copy_of(x), faces.info.get(g as usize).map_or(&[] as &[String], |i| i.aliases.as_slice()));
         faces.faces.get(g as usize).into_iter().chain(merged).any(|n| copy_of(n) == on)
     };
-    let own = |f: u32, g: u32| {
-        pairs
-            .iter()
-            .flat_map(|&(x, y)| [x, y])
-            .any(|x| answers(f as usize, x) && made_by(g).is_some_and(|m| crate::persistent_name::made_by(x) == Some(m)) && same_copy(g, x))
+    let own = |f: u32, g: u32, any_copy: bool| {
+        pairs.iter().flat_map(|&(x, y)| [x, y]).any(|x| {
+            answers(f as usize, x) && made_by(g).is_some_and(|m| crate::persistent_name::made_by(x) == Some(m)) && (any_copy || same_copy(g, x))
+        })
     };
-    let named = |fa: u32, fb: u32| own(fa, fb) || own(fb, fa);
+    let named = |fa: u32, fb: u32, any_copy: bool| own(fa, fb, any_copy) || own(fb, fa, any_copy);
     let plane = |f: u32| match solidcraft_kernel::face_surface(&b.body, f as usize) {
         Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) => Some(Vec3::from(normal)),
         _ => None,
@@ -1892,7 +1901,7 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     let mut best: Option<(f64, usize)> = None;
     for i in 0..topology.edge_count() {
         let Some([fa, fb]) = topology.edge_face_pair(i) else { continue };
-        if taken.contains(&i) || !named(fa, fb) || !crease(fa, fb) {
+        if taken.contains(&i) || !named(fa, fb, cut_moved) || !crease(fa, fb) {
             continue;
         }
         // A straight edge along `dir`, read from its exact curve.
@@ -1906,6 +1915,9 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
         }
     }
     let (_, i) = best?;
+    if cut_moved && !topology.edge_face_pair(i).is_some_and(|[fa, fb]| named(fa, fb, false)) {
+        return None;
+    }
     let point = solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()?;
     Some(EdgeHit { edge: i, point, verified: false, on_point: false })
 }
@@ -1939,6 +1951,19 @@ struct CopiedEdge {
     copies: Arc<Vec<usize>>,
 }
 
+/// What a cut that has moved off a lost edge's pick, and meets other copies of the lost edge's face
+/// now, says of that edge ([`edge_on_another_copy`]).
+pub(crate) enum MovedCut {
+    /// The cut chose another copy: the edge is this one.
+    Chose(EdgeHit),
+    /// It chose another copy, whose edge another of the blend's references found: the reference is lost.
+    Taken,
+    /// It chose no copy: the other copies may have met it all along. A wall that moves out leaves the
+    /// slot picked and still meets a deeper one; that slot's own corner takes the edge's place, as when
+    /// the slot is no pattern's copy ([`successor_edge`]).
+    ChoseNone,
+}
+
 /// The edge a cut through one copy of a pattern makes on another copy now (#39363). A toothed
 /// bar is cut through its last tooth, on a plane that follows the pattern's count: with another
 /// count the plane cuts another tooth, and the edge between the cut and a tooth's wall, stored with
@@ -1948,9 +1973,8 @@ struct CopiedEdge {
 ///
 /// `None`: no edge lies between another copy of the one face and the other face, the two named
 /// faces still meet, or the other face's surface has not moved off the pick; the name is lost in
-/// another way. `Some(None)`: a moved cut makes such edges, but the reference is lost. A blend on
-/// the rim of one hole of a row is on that hole, and goes with it. So the edge is taken only when
-/// the cut chose the copy:
+/// another way. A blend on the rim of one hole of a row is on that hole, and goes with it. So the
+/// edge is taken only when the cut chose the copy:
 /// - the cut's surface has moved off the pick `near` (the plate's top that a row of holes opens
 ///   onto stays where it was when one hole goes), and
 /// - the pick, carried straight onto the cut's surface as it is now, lies on exactly one such edge;
@@ -1967,7 +1991,7 @@ pub(crate) fn edge_on_another_copy(
     with_ref: bool,
     taken: &[usize],
     patterned: &dyn Fn(u64) -> bool,
-) -> Option<Option<EdgeHit>> {
+) -> Option<MovedCut> {
     if legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
         return None;
     }
@@ -1984,16 +2008,17 @@ pub(crate) fn edge_on_another_copy(
     let edge = match (under.next(), under.next()) {
         (Some((c, _)), None) => Some(c.edge),
         (None, _) => match (edges.as_slice(), moved.as_slice()) {
-            ([_], [(c, _)]) if with_ref && cuts_one_copy(b, c, reach) => Some(c.edge),
+            ([_], [(c, _)]) if with_ref && cuts_one_copy(b, c, near, reach) => Some(c.edge),
             _ => None,
         },
         _ => None,
     };
-    let hit = edge.filter(|e| !taken.contains(e)).and_then(|edge| {
-        let point = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()?;
-        Some(EdgeHit { edge, point, verified: false, on_point: false })
-    });
-    Some(hit)
+    let Some(edge) = edge else { return Some(MovedCut::ChoseNone) };
+    if taken.contains(&edge) {
+        return Some(MovedCut::Taken);
+    }
+    let Some(point) = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten() else { return Some(MovedCut::Taken) };
+    Some(MovedCut::Chose(EdgeHit { edge, point, verified: false, on_point: false }))
 }
 
 /// The edges between another copy of one face of the lost edge name `wanted` (without its number)
@@ -2072,23 +2097,29 @@ fn onto_surface(b: &ModelBody, face: usize, p: Vec3) -> Option<Vec3> {
 /// further than `reach` from the cut's plane, all to one side. Copies that stand alike to the cut (a
 /// row, or a ring round the cut's own normal) are not told apart by it: the holes of a row through
 /// a stepped plate that end on the lower step do not make the one left on the upper step the hole
-/// that was picked.
-fn cuts_one_copy(b: &ModelBody, c: &CopiedEdge, reach: f64) -> bool {
+/// that was picked. Nor does the cut choose a copy that it would meet at the pick `near` too, moved
+/// back there as it stands: of a ring of slots that opened through a wall, the one that still does when
+/// the wall has moved out is not the one picked.
+fn cuts_one_copy(b: &ModelBody, c: &CopiedEdge, near: Vec3, reach: f64) -> bool {
     let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = solidcraft_kernel::face_surface(&b.body, c.cut) else { return false };
     let normal: [f64; 3] = Vec3::from(normal).into();
     let topology = b.body.topology();
+    let height = |p: Vec3| solidcraft_kernel::lines::line_plane_crossing(p.into(), normal, point.into(), normal);
     // How far each corner of a face is from the plane, along its normal.
     let heights = |face: usize| -> Option<Vec<f64>> {
         let ends = solidcraft_kernel::face_edge_indices(&b.body, face).into_iter().map(|e| topology.edge_vertices(e));
         let corners: Vec<u32> = ends.collect::<Option<Vec<_>>>()?.into_iter().flatten().collect();
-        let height = |v: u32| solidcraft_kernel::lines::line_plane_crossing(b.body.vertex_point(v as usize)?.into(), normal, point.into(), normal);
-        corners.into_iter().map(height).collect()
+        corners.into_iter().map(|v| height(b.body.vertex_point(v as usize)?)).collect()
     };
     let clear = |face: usize| heights(face).is_some_and(|h| !h.is_empty() && (h.iter().all(|h| *h > reach) || h.iter().all(|h| *h < -reach)));
     let slant = |face: usize| match solidcraft_kernel::face_surface(&b.body, face) {
         Some(solidcraft_kernel::FaceSurface::Plane { normal: n, .. }) => cad_geom::affine::direction_cosine(Vec3::from(n).into(), normal),
         _ => None,
     };
+    let (Some(pick), Some(met)) = (height(near), heights(c.copy)) else { return false };
+    if met.iter().any(|h| *h > pick + reach) && met.iter().any(|h| *h < pick - reach) {
+        return false;
+    }
     let Some(cut_slant) = slant(c.copy) else { return false };
     let turned = |face: usize| slant(face).is_some_and(|s| (s - cut_slant).abs() > 1e-3);
     let mut others = c.copies.iter().copied().filter(|&f| f != c.copy).peekable();

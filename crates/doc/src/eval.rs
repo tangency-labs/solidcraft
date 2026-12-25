@@ -19441,7 +19441,10 @@ fn is_pattern(doc: &Document, id: u64) -> bool {
 /// The one body (index) on which the edge named `name`, picked at `p`, is on another copy of a
 /// pattern now (see [`crate::name_lookup::edge_on_another_copy`]).
 fn body_with_edge_on_another_copy(doc: &Document, st: &ModelState, name: &str, p: Vec3, with_ref: bool) -> Option<usize> {
-    let on = |b: &ModelBody| crate::name_lookup::edge_on_another_copy(b, name, p, with_ref, &[], &|id| is_pattern(doc, id)).flatten().is_some();
+    let on = |b: &ModelBody| {
+        let moved = crate::name_lookup::edge_on_another_copy(b, name, p, with_ref, &[], &|id| is_pattern(doc, id));
+        matches!(moved, Some(crate::name_lookup::MovedCut::Chose(_)))
+    };
     let mut hits = st.bodies.iter().enumerate().filter(|(_, b)| on(b)).map(|(i, _)| i);
     hits.next().filter(|_| hits.next().is_none())
 }
@@ -19869,6 +19872,7 @@ fn replaced_blend_edge(
     replaced: &[usize],
     named: &mut Option<Vec<Option<usize>>>,
 ) -> Option<crate::naming::EdgeHit> {
+    use crate::name_lookup::MovedCut;
     let p = edges.get(i)?.0;
     let name = trusted_edge_name(f, i, p)?;
     let saved = f.edge_refs.get(i);
@@ -19879,10 +19883,13 @@ fn replaced_blend_edge(
     let mut taken: Vec<usize> = found.iter().flatten().copied().collect();
     taken.extend_from_slice(replaced);
     let patterned = |id| is_pattern(doc, id);
-    if let Some(copied) = crate::name_lookup::edge_on_another_copy(mb, name, p, saved.is_some(), &taken, &patterned) {
-        return copied;
-    }
-    crate::naming::successor_edge(mb, name, p, saved?.dir, &taken, &patterned)
+    let cut_moved = match crate::name_lookup::edge_on_another_copy(mb, name, p, saved.is_some(), &taken, &patterned) {
+        Some(MovedCut::Chose(hit)) => return Some(hit),
+        Some(MovedCut::Taken) => return None,
+        Some(MovedCut::ChoseNone) => true,
+        None => false,
+    };
+    crate::naming::successor_edge(mb, name, p, saved?.dir, &taken, &patterned, cut_moved)
 }
 
 /// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it

@@ -1124,6 +1124,163 @@ fn a_chamfer_on_a_patterned_slot_moved_off_a_wall_takes_the_slots_own_corner() {
     assert!((got - want).abs() < 1e-6, "{got} mm³, expected {want}");
 }
 
+/// A plate 100 x 63 x 5 ("Plate", its top edge at y = 18) cut below on the line y = v + s x ("Wall"), and
+/// slots from y = -3 to 8 in it. The blend is on slot `picked`, where its right side meets the wall.
+struct SlottedPlate {
+    /// The first slot's left side, the slots' width, their spacing and depth.
+    slot: [f64; 4],
+    picked: u32,
+    blend: &'static str,
+    size: f64,
+}
+
+impl SlottedPlate {
+    fn build(&self, v: f64, s: f64, slots: u32) -> Session {
+        let [x, width, spacing, depth] = self.slot;
+        let mut on = crate::session();
+        run(&mut on, "parameters.add", json!({"name": "v", "expression": format!("{v} mm")}));
+        run(&mut on, "parameters.add", json!({"name": "s", "expression": s.to_string(), "unit": ""}));
+        run(&mut on, "parameters.add", json!({"name": "slots", "expression": slots.to_string(), "unit": ""}));
+        run(&mut on, "solid.box", json!({"length": 100, "width": 63, "height": 5, "corner": [-40, -45, 0], "body_name": "Plate"}));
+        run(&mut on, "sketch.create", json!({"plane": "XY", "name": "WallSketch"}));
+        let points = json!([[-41, -60], [61, -60], [61, "v + s*(61 mm)"], [-41, "v + s*(-41 mm)"]]);
+        run(&mut on, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut on, "sketch.finish", json!({}));
+        run(&mut on, "solid.extrude", json!({"sketch": "WallSketch", "distance": 5, "operation": "cut", "name": "Wall"}));
+        run(&mut on, "sketch.create", json!({"plane": "XY", "name": "SlotSketch"}));
+        run(&mut on, "sketch.line", json!({"points": [[x, -3], [x + width, -3], [x + width, 8], [x, 8]], "closed": true}));
+        run(&mut on, "sketch.finish", json!({}));
+        run(&mut on, "solid.extrude", json!({"sketch": "SlotSketch", "distance": depth, "operation": "cut", "name": "Slot"}));
+        if slots > 1 {
+            let row = json!({"features": ["Slot"], "dir1": [1, 0, 0], "count1": "slots", "spacing1": spacing, "name": "Row"});
+            run(&mut on, "solid.pattern.rectangular", row);
+        }
+        let side = x + f64::from(self.picked) * spacing + width;
+        let mut blend = json!({"body": "Plate", "edges": [[side, v + s * side, depth / 2.0]], "name": "Blend"});
+        blend[if self.blend == "solid.fillet" { "radius" } else { "distance" }] = json!(self.size);
+        run(&mut on, self.blend, blend);
+        on
+    }
+
+    /// The volume with the blend on the picked slot's own corner, or where its side still meets the wall.
+    /// Each slot opens through the wall over its whole width or not at all.
+    fn volume(&self, v: f64, s: f64, slots: u32) -> f64 {
+        let [x, width, spacing, depth] = self.slot;
+        let mut volume = 5.0 * (100.0 * (18.0 - v) - s * (60.0 * 60.0 - 40.0 * 40.0) / 2.0);
+        for k in 0..slots {
+            let left = x + f64::from(k) * spacing;
+            let right = left + width;
+            let open = v + s * left > -3.0;
+            assert_eq!(open, v + s * right > -3.0, "slot {k} opens over its whole width or not at all");
+            let area = if open { width * (8.0 - v) - s * (right * right - left * left) / 2.0 } else { width * 11.0 };
+            volume -= area * depth;
+            if k == self.picked {
+                let square = self.size * self.size;
+                let corner = match (self.blend, open) {
+                    // Two equal sides along the wall, (1, s), and the slot's side, (0, 1), taken off.
+                    ("solid.chamfer", true) => -square / 2.0 / (1.0 + s * s).sqrt(),
+                    ("solid.chamfer", false) => square / 2.0,
+                    ("solid.fillet", false) => (1.0 - std::f64::consts::FRAC_PI_4) * square,
+                    _ => panic!("not drawn"),
+                };
+                volume += corner * depth;
+            }
+        }
+        volume
+    }
+
+    /// Built at `(v, s, slots)` `from`, changed to `to`: the blend is on the same slot, and says so
+    /// when it is on another edge of it.
+    fn check(&self, what: &str, from: (f64, f64, u32), to: (f64, f64, u32)) {
+        let mut on = self.build(from.0, from.1, from.2);
+        assert_eq!(error(&on, "Blend"), None, "{what}");
+        change(&mut on, "v", &format!("{} mm", to.0));
+        change(&mut on, "s", &to.1.to_string());
+        change(&mut on, "slots", &to.2.to_string());
+        assert_eq!(error(&on, "Blend"), None, "{what}");
+        let (got, want) = (volume_of(&on, "Plate"), self.volume(to.0, to.1, to.2));
+        assert!((got - want).abs() < 1e-6, "{what}: {got} mm³, expected {want}");
+        let [x, width, spacing, _] = self.slot;
+        let open = to.0 + to.1 * (x + f64::from(self.picked) * spacing + width) > -3.0;
+        let w = warning(&on, "Blend").unwrap_or_default();
+        assert_eq!(w.contains("took its place"), !open, "{what}: {w}");
+    }
+}
+
+/// The same when the wall moves out and the slots stay (#39753): the picked slot no longer reaches it
+/// while another still does. The wall chose no other slot, so the blend takes the picked slot's own
+/// corner, as with one slot; it does not ask for its edge again, nor move to the slot still open.
+#[test]
+fn a_blend_on_a_patterned_slot_takes_the_slots_own_corner_when_the_wall_moves_off_it() {
+    let chamfer = |slot, picked, size| SlottedPlate { slot, picked, blend: "solid.chamfer", size };
+    let fillet = |slot, picked, size| SlottedPlate { slot, picked, blend: "solid.fillet", size };
+    let row = [0.68, 3.61, 13.35, 3.97];
+    chamfer(row, 1, 0.32).check("the second of two", (1.301, -0.154, 2), (-0.93, -0.154, 2));
+    fillet([-6.0, 4.0, 11.0, 2.5], 0, 0.5).check("the first of three, two still open", (-1.0, 0.2, 3), (-3.0, 0.2, 3));
+    let other = [2.0, 3.0, 9.0, 3.0];
+    chamfer(other, 1, 0.4).check("two more slots at once", (1.0, -0.2, 2), (-1.5, -0.2, 4));
+    fillet(other, 1, 0.4).check("the wall turns too", (0.0, -0.1, 2), (-1.5, -0.2, 2));
+    chamfer(row, 0, 0.32).check("one slot, no pattern", (1.301, -0.154, 1), (-3.2, -0.154, 1));
+    chamfer(row, 1, 0.32).check("both stay open", (1.301, -0.154, 2), (0.8, -0.154, 2));
+}
+
+/// The same for two slots turned 24° from each other. The wall now meets one slot only, as the cut of
+/// #39363's ring of teeth does, but it met that slot before too: the chamfer does not move to it.
+#[test]
+fn a_chamfer_on_a_slot_of_a_ring_does_not_move_to_the_slot_the_wall_still_meets() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "v", "expression": "-24 mm"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": 5, "corner": [-40, -40, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 82, "width": "60 mm + v", "height": 7, "corner": [-41, -60, -1], "operation": "cut", "targets": ["Plate"], "name": "Wall"}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SlotSketch"}));
+    run(&mut s, "sketch.line", json!({"points": [[-2, -30], [2, -30], [2, -18], [-2, -18]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "SlotSketch", "distance": 3, "operation": "cut", "name": "Slot"}));
+    let ring = json!({"features": ["Slot"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 2, "angle": "24 deg", "name": "Ring"});
+    run(&mut s, "solid.pattern.circular", ring);
+    // The turned slot's side x = 2 where it meets y = -24. Its corner lies at y = -26.6.
+    run(&mut s, "solid.chamfer", json!({"body": "Plate", "edges": [[12.874_761_004_416_962, -24, 1.5]], "distance": 0.5, "name": "Bevel"}));
+    change(&mut s, "v", "-29 mm");
+    assert_eq!(error(&s, "Bevel"), None);
+    // 49 of the plate's width is left, 11 of the first slot's length and all 12 of the turned one's.
+    let want = 80.0 * 49.0 * 5.0 - 4.0 * 11.0 * 3.0 - 4.0 * 12.0 * 3.0 + 0.5 * 0.5 * 0.5 * 3.0;
+    let got = volume_of(&s, "Plate");
+    assert!((got - want).abs() < 1e-6, "{got} mm³, expected {want}");
+}
+
+/// A bar of teeth cut on a slanted plane that follows the count: with one tooth more the pick lies
+/// straight over no edge of the cut. The valley beside the picked tooth is nearer than that tooth's own
+/// corner, so the chamfer asks for its edge again: it goes neither to the valley nor past it.
+#[test]
+fn a_chamfer_on_a_slanted_cut_through_a_row_never_moves_to_the_valley() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "count", "expression": "4", "unit": ""}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tooth"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [5, 13], [0, 10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tooth", "distance": 5, "operation": "new"}));
+    let row = json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": "count", "spacing1": 10, "join": true, "name": "Row"});
+    run(&mut s, "solid.pattern.rectangular", row);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "CutSketch"}));
+    // x = 10 count - 2.5 + y / 10
+    let points = json!([["count*10 mm - 3 mm", -5], ["count*10 mm - 0.5 mm", 20], [200, 20], [200, -5]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "CutSketch", "distance": 5, "operation": "cut", "name": "Cut"}));
+    // The cut meets the last tooth's wall, y = 34 - 0.6 x, at y = 11.5 / 1.06.
+    let y = 11.5 / 1.06;
+    run(&mut s, "solid.chamfer", json!({"body": "Body1", "edges": [[37.5 + y / 10.0, y, 2.5]], "distance": 0.3, "name": "Bevel"}));
+    assert_eq!(error(&s, "Bevel"), None);
+    change(&mut s, "count", "5");
+    assert!(reselect(&s, "Bevel").is_some(), "{:?}, {:?}", error(&s, "Bevel"), warning(&s, "Bevel"));
+    change(&mut s, "count", "4");
+    assert_eq!(error(&s, "Bevel"), None);
+}
+
 /// The faces `model.faces` lists for `body`: name, whether it is exact, and centroid.
 fn listed(s: &mut Session, body: &str) -> Vec<(String, bool, [f64; 3])> {
     let v = run(s, "model.faces", json!({"body": body}));
