@@ -84,8 +84,9 @@ fn faces_beside(b: &Brep, f: FaceId, moved: &[FaceId]) -> Result<Vec<FaceId>> {
 /// Whether the plane face `wall`, beside a moved face on `p` and closing at `closing`, is only the
 /// first stretch of a wall that goes on: the face across its far edge leaves its plane to the
 /// side the move does not reach (out of the body for a face moved in, into it for one moved out), and
-/// another face lies on the same plane, facing the same way, past the far edge's middle along `p`'s
-/// normal, beginning further away than `distance` goes.
+/// another face lies on the same plane, facing the same way, past a part of the far edge along `p`'s
+/// normal, beginning further away than `distance` goes. (A part: a notch up to what stands out
+/// leaves the wall in two there, neither past the whole edge.)
 fn goes_on(
     k: &Kernel,
     b: &mut Brep,
@@ -114,7 +115,9 @@ fn goes_on(
             continue;
         };
         // (the wall's edges are lines, so this is a point of the edge)
-        let middle = (vertex::point(b, s)? + vertex::point(b, t)?) * 0.5;
+        let (first, last) = (vertex::point(b, s)?, vertex::point(b, t)?);
+        let middle = (first + last) * 0.5;
+        let (x, y) = (first.dot(along), last.dot(along));
         if leaves_to(k, b, e, across, (middle, aside), tol)?
             && next_stretch(
                 b,
@@ -122,7 +125,7 @@ fn goes_on(
                 plane,
                 p,
                 closing.height,
-                middle.dot(along),
+                [x.min(y), x.max(y)],
                 along,
                 tol,
             )?
@@ -153,7 +156,7 @@ fn leaves_to(
 }
 
 /// How far from `p` the next face on `plane` past the height `from` begins, among those that face the
-/// way `plane` does and reach over the place `at` along the unit direction `along`; `None`
+/// way `plane` does and share a length with `[start, end]` along the unit direction `along`; `None`
 /// where there is none.
 fn next_stretch(
     b: &Brep,
@@ -161,7 +164,7 @@ fn next_stretch(
     plane: consumed::Plane,
     p: consumed::Plane,
     from: f64,
-    at: f64,
+    [start, end]: [f64; 2],
     along: Vec3,
     tol: f64,
 ) -> Result<Option<f64>> {
@@ -192,7 +195,7 @@ fn next_stretch(
             low = low.min(x.dot(along));
             high = high.max(x.dot(along));
         }
-        if past && low < at && at < high && next.is_none_or(|n| begins < n) {
+        if past && low.max(start) + tol < high.min(end) && next.is_none_or(|n| begins < n) {
             next = Some(begins);
         }
     }
@@ -260,7 +263,7 @@ fn prism(
     let mut pairs = Vec::new();
     // the two ends, by their height over `p`
     let mut start = Vec::new();
-    for t in tool.face_list().to_vec() {
+    for &t in tool.face_list() {
         let Some(q) = consumed::plane(&tool, t)? else {
             continue;
         };
@@ -275,7 +278,7 @@ fn prism(
         }
     }
     let mut copies = Vec::new();
-    for t in tool.edge_list().to_vec() {
+    for &t in tool.edge_list() {
         if let Some(middle) = middle_of(k, &tool, t)? {
             copies.push((t, middle));
         }

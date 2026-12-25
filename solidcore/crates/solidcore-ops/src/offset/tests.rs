@@ -8061,6 +8061,94 @@ fn a_top_moved_in_past_a_rod_keeps_what_stands_beside_it() {
     }
 }
 
+/// A notch 4 wide and 3 deep in the side, from the bottom up to z = 5 behind the rod, leaves the side
+/// below the rod in two faces, neither under the middle of the rod: the strip stays whole there too.
+/// It was cut at the top's height, 2146.393 instead of 2162.508 at z = 5.5.
+#[test]
+fn a_top_moved_in_leaves_a_rod_over_a_side_a_notch_cuts_in_two() {
+    all_fixes();
+    let strip = 20.0 * disc_segment(3.0, 2.5);
+    for top in [7.0, 5.5] {
+        let b = crate::boolean::boolean(
+            block_with_a_rod_in_its_side(0.0, 20.0),
+            make_box([8.0, 0.0, 0.0], [4.0, 3.0, 5.0]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let o = order(&b);
+        let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+        offset_faces(&b, &o, &[picked], top - 10.0).unwrap();
+        let (got, want) = (volume(&b), 400.0 * top + strip - 60.0);
+        assert!(rel(got, want) < 1e-9, "top {top}: {got} vs {want}");
+        b.check_solid().unwrap();
+        assert_eq!(b.counts().unwrap(), [14, 34, 22], "top {top}");
+    }
+}
+
+/// The top's far edge rounded 1: the round comes off, the top moves past the rod, and the round goes
+/// back on the edge the prism's end leaves, found by the mark that edge carries.
+#[test]
+fn a_round_follows_a_top_moved_in_past_a_rod() {
+    all_fixes();
+    let b = block_with_a_rod_in_its_side(0.0, 20.0);
+    let far = edge_at(&b, [10.0, 20.0, 10.0]);
+    blend(&b, Blend::Round, &[far], &[1.0], &[], Corners::Filled).unwrap();
+    let o = order(&b);
+    let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+    offset_faces(&b, &o, &[picked], -5.0).unwrap();
+    let want = 2000.0 + 20.0 * disc_segment(3.0, 2.5) - 20.0 * (1.0 - PI / 4.0);
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    b.check_solid().unwrap();
+    assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+}
+
+/// Where a face beside the top does not run along the move (the far edge chamfered 6, so the chamfer
+/// is still there 5 down), the prism is not the move. The rod was cut there too, 1992.384 instead of
+/// 2022.008: refused, the block as it was.
+#[test]
+fn a_top_beside_a_rod_and_a_standing_chamfer_never_cuts_the_rod() {
+    all_fixes();
+    let b = block_with_a_rod_in_its_side(0.0, 20.0);
+    let far = edge_at(&b, [10.0, 20.0, 10.0]);
+    blend(&b, Blend::Chamfer, &[far], &[6.0], &[], Corners::Filled).unwrap();
+    let before = volume(&b);
+    let o = order(&b);
+    let picked = through(&b, &o, [10.0, 8.0, 10.0]);
+    assert!(
+        offset_faces(&b, &o, &[picked], -5.0).is_err(),
+        "{}",
+        volume(&b)
+    );
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
+/// The rod's feet rounded 0.3: the top moved in to a height inside the rod takes its own 5 x 400 and
+/// nothing of the rod or its rounds, or is refused with the block as it was.
+#[test]
+fn a_top_moved_in_past_a_rod_with_rounded_feet_never_cuts_it() {
+    all_fixes();
+    let b = block_with_a_rod_in_its_side(0.0, 20.0);
+    let half = 2.75f64.sqrt();
+    let feet = [6.0 + half, 6.0 - half].map(|z| edge_at(&b, [10.0, 0.0, z]));
+    blend(&b, Blend::Round, &feet, &[0.3; 2], &[], Corners::Filled).unwrap();
+    let before = volume(&b);
+    let o = order(&b);
+    let picked = through(&b, &o, [10.0, 12.0, 10.0]);
+    let moved = offset_faces(&b, &o, &[picked], -5.0);
+    let want = if moved.is_ok() {
+        before - 2000.0
+    } else {
+        before
+    };
+    assert!(
+        rel(volume(&b), want) < 1e-9,
+        "{moved:?}: {} vs {want}",
+        volume(&b)
+    );
+    b.check_solid().unwrap();
+}
+
 /// Moved in past the whole rod, the top would leave the strip loose beside the block: refused, never
 /// another body, and the block stays as it was.
 #[test]
