@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, DifferencedSpans, Dip, Kernel,
+    KernelOptions, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -362,11 +362,23 @@ fn settling<T>(
     (first, Some(false))
 }
 
-/// Runs `f` with this thread's rounds taking a spline face's derivatives from the differences of
-/// its control points on every span ([`ContactReadings::from_differences`]).
-pub(crate) fn with_differences<T>(f: impl FnOnce() -> T) -> T {
+/// Whether this thread is in a blend that [`differencing`] runs.
+pub(crate) fn is_differencing() -> bool {
+    CONTACTS.with(|c| c.borrow().says_differenced())
+}
+
+/// Runs `f` with this thread's blends taking a spline face's derivatives from the differences of
+/// its control points on the spans `spans` ([`DifferencedSpans`]): its answer, and whether one of
+/// its stations was on a sliver span.
+pub(crate) fn differencing<T>(spans: DifferencedSpans, f: impl FnOnce() -> T) -> (T, bool) {
     let own = CONTACTS.with(|c| c.borrow().clone());
-    reading_contacts(own.from_differences(), f)
+    let readings = own.differencing(spans);
+    let answer = reading_contacts(readings.clone(), f);
+    if readings.met_sliver() {
+        // (a blend this one is part of met it too)
+        own.note_sliver();
+    }
+    (answer, readings.met_sliver())
 }
 
 /// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once

@@ -25,7 +25,7 @@ use super::series::{inv_sqrt_scalar, GnScalar, InvSqrtSeries, Ser, Trunc, VSer, 
 use super::shared_profile::StationRule;
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
-use crate::kernel::Kernel;
+use crate::kernel::{DifferencedSpans, Kernel};
 use crate::math::{Point2, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{NurbCell, SurfParamType};
@@ -517,6 +517,11 @@ fn is_sliver_span(u: &[f64], k: usize) -> bool {
     }
 }
 
+/// Whether span (`ku`, `kv`) of `n` is a sliver in either direction ([`is_sliver_span`]).
+fn on_sliver_span(n: &Nurbs, ku: usize, kv: usize) -> bool {
+    is_sliver_span(&n.u, ku) || is_sliver_span(&n.v, kv)
+}
+
 /// Shared body of [`nurbs_partials`] operating on caller-supplied scratch slices (`nu` of
 /// length `>= (lk + 1) * (p + 1)`, `nv` `>= (lk + 1) * (q + 1)`, `net`
 /// `>= (p + 1) * (q + 1)` when `lk > 0`, and `ax`/`ay`/`az`/`w` `>= (lk + 1)^2` when
@@ -524,7 +529,7 @@ fn is_sliver_span(u: &[f64], k: usize) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn nurbs_partials_with_scratch<T: GnScalar>(
     n: &Nurbs,
-    differences: bool,
+    spans: DifferencedSpans,
     ku: usize,
     kv: usize,
     u: T,
@@ -591,7 +596,12 @@ fn nurbs_partials_with_scratch<T: GnScalar>(
     // from the differences themselves (#35734). On any other span the direct sum loses nothing
     // that counts, and it stays: the last digits of every spline face hang on it (#40024).
     let m_stride = lk + 1;
-    if differences || is_sliver_span(&n.u, ku) || is_sliver_span(&n.v, kv) || ku < n.p || kv < n.q {
+    let differenced = match spans {
+        DifferencedSpans::Slivers => on_sliver_span(n, ku, kv),
+        DifferencedSpans::Every => true,
+        DifferencedSpans::None => false,
+    };
+    if differenced || ku < n.p || kv < n.q {
         for a in 0..=lk {
             let m_row = a * m_stride;
             for b in 0..=(lk - a) {
@@ -689,14 +699,14 @@ pub fn nurbs_partials<T: GnScalar>(
     v: T,
     lk: usize,
 ) -> Partials<T> {
-    nurbs_partials_by(n, false, ku, kv, u, v, lk)
+    nurbs_partials_by(n, DifferencedSpans::Slivers, ku, kv, u, v, lk)
 }
 
-/// [`nurbs_partials`], with `differences` its derivatives on every span from the differences of
-/// the control points ([`homogeneous_partial`]), and not on a sliver span alone.
+/// [`nurbs_partials`], its derivatives from the differences of the control points
+/// ([`homogeneous_partial`]) on the spans `spans`.
 fn nurbs_partials_by<T: GnScalar>(
     n: &Nurbs,
-    differences: bool,
+    spans: DifferencedSpans,
     ku: usize,
     kv: usize,
     u: T,
@@ -709,7 +719,7 @@ fn nurbs_partials_by<T: GnScalar>(
         let mut nv = [zero; 4];
         return nurbs_partials_with_scratch(
             n,
-            differences,
+            spans,
             ku,
             kv,
             u,
@@ -734,19 +744,7 @@ fn nurbs_partials_by<T: GnScalar>(
         let mut az = [zero; DIM * DIM];
         let mut w = [zero; DIM * DIM];
         return nurbs_partials_with_scratch(
-            n,
-            differences,
-            ku,
-            kv,
-            u,
-            v,
-            lk,
-            &mut nu,
-            &mut nv,
-            &mut net,
-            &mut ax,
-            &mut ay,
-            &mut az,
+            n, spans, ku, kv, u, v, lk, &mut nu, &mut nv, &mut net, &mut ax, &mut ay, &mut az,
             &mut w,
         );
     }
@@ -760,19 +758,7 @@ fn nurbs_partials_by<T: GnScalar>(
         let mut az = [zero; DIM * DIM];
         let mut w = [zero; DIM * DIM];
         return nurbs_partials_with_scratch(
-            n,
-            differences,
-            ku,
-            kv,
-            u,
-            v,
-            lk,
-            &mut nu,
-            &mut nv,
-            &mut net,
-            &mut ax,
-            &mut ay,
-            &mut az,
+            n, spans, ku, kv, u, v, lk, &mut nu, &mut nv, &mut net, &mut ax, &mut ay, &mut az,
             &mut w,
         );
     }
@@ -786,20 +772,7 @@ fn nurbs_partials_by<T: GnScalar>(
     let mut az = vec![zero; m_len];
     let mut w = vec![zero; m_len];
     nurbs_partials_with_scratch(
-        n,
-        differences,
-        ku,
-        kv,
-        u,
-        v,
-        lk,
-        &mut nu,
-        &mut nv,
-        &mut net,
-        &mut ax,
-        &mut ay,
-        &mut az,
-        &mut w,
+        n, spans, ku, kv, u, v, lk, &mut nu, &mut nv, &mut net, &mut ax, &mut ay, &mut az, &mut w,
     )
 }
 
@@ -931,8 +904,19 @@ pub fn surface_partials_pinned(
         let at = |x: f64, p: f64, side: i32| if side == 0 { x } else { p };
         let ku = sided_span(&n.u, n.p, n.nu, at(uv.x, pin.x, sides[0]), sides[0]);
         let kv = sided_span(&n.v, n.q, n.nv, at(uv.y, pin.y, sides[1]), sides[1]);
-        let differences = k.contact_readings().differences();
-        return Ok(nurbs_partials_by(&n, differences, ku, kv, uv.x, uv.y, lk));
+        let readings = k.contact_readings();
+        if lk > 0 && on_sliver_span(&n, ku, kv) {
+            readings.note_sliver();
+        }
+        return Ok(nurbs_partials_by(
+            &n,
+            readings.differenced(),
+            ku,
+            kv,
+            uv.x,
+            uv.y,
+            lk,
+        ));
     }
     // Evaluate(crUV, lK, lK, lSideU >= 0, lSideV >= 0, TRUE, sD, FALSE): a side, the upper
     // interval of a parameter (FromLeft TRUE) or the lower one (c5b6bb7)

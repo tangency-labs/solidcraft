@@ -179,9 +179,11 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
-    /// Whether a round's stations take a spline face's derivatives from the differences of its
-    /// control points on every span ([`Self::from_differences`]).
-    differences: bool,
+    /// Where a blend's stations take a spline face's derivatives from the differences of its
+    /// control points ([`DifferencedSpans`]); `None` where no blend has said so.
+    differenced: Option<DifferencedSpans>,
+    /// Whether one of them was on a sliver span.
+    on_sliver: Arc<AtomicBool>,
     crossings: AddedCrossings,
 }
 
@@ -403,26 +405,55 @@ impl ContactReadings {
     }
 }
 
-/// How a round's stations take the derivatives of a spline face (not upstream,
-/// tangency-labs/solidcraft#40024).
+/// On which knot spans a blend's stations take a spline face's derivatives from the differences
+/// of its control points, and not from the basis functions' derivatives (not upstream,
+/// tangency-labs/solidcraft#40024). The two differ in their last digits, and some blends build
+/// only with the one or the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DifferencedSpans {
+    /// On a sliver span alone, where the basis functions' derivatives lose the difference of
+    /// nearly equal control points.
+    #[default]
+    Slivers,
+    /// On every span.
+    Every,
+    /// On none.
+    None,
+}
+
 impl ContactReadings {
-    /// These readings with those derivatives from the differences of the face's control points on
-    /// every span, and not on a sliver span alone (`blend::fillet_section::station`). The two
-    /// differ in their last digits, and some rounds build only with the one or the other. They
-    /// note into the same record.
+    /// These readings with those derivatives from differences on the spans `spans`, noting into a
+    /// record of their own whether a station was on a sliver span ([`Self::met_sliver`]).
     #[must_use]
-    pub fn from_differences(&self) -> Self {
+    pub fn differencing(&self, spans: DifferencedSpans) -> Self {
         Self {
-            differences: true,
+            differenced: Some(spans),
+            on_sliver: Arc::default(),
             ..self.clone()
         }
     }
 
-    /// Whether those derivatives are from the differences on every span
-    /// ([`Self::from_differences`]).
+    /// The spans those derivatives are from differences on.
     #[must_use]
-    pub const fn differences(&self) -> bool {
-        self.differences
+    pub fn differenced(&self) -> DifferencedSpans {
+        self.differenced.unwrap_or_default()
+    }
+
+    /// Whether these are from [`Self::differencing`]: a blend tried so, or one it is made of.
+    #[must_use]
+    pub const fn says_differenced(&self) -> bool {
+        self.differenced.is_some()
+    }
+
+    /// Notes that a station was on a sliver span.
+    pub fn note_sliver(&self) {
+        self.on_sliver.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a station was on a sliver span.
+    #[must_use]
+    pub fn met_sliver(&self) -> bool {
+        self.on_sliver.load(Ordering::Relaxed)
     }
 }
 
