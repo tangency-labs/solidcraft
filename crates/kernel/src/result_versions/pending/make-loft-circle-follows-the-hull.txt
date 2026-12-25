@@ -1,1 +1,1 @@
-make: a loft between a circle and an outline whose corners turn back seen from its middle (a comb, a U) pairs the circle with the outline's outer corners, so its walls no longer cross each other (#34009)
+make: a loft between a circle and an outline whose corners turn back seen from its middle (a comb, a U) pairs the circle with the outline's outer corners, so the walls of a comb or a U no longer cross each other (#34009)
