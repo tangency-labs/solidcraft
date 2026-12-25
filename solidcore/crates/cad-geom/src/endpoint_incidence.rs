@@ -77,6 +77,26 @@ impl EndpointIncidence2 {
     }
 }
 
+/// The two of `points` nearest each other, at most `within` apart: their distance and the one
+/// first along x.
+pub fn nearest_pair_within(points: &[Vec2], within: f64) -> Option<(f64, Vec2)> {
+    // Sorted along x, so only points within reach of each other are compared.
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.x.total_cmp(&b.x));
+    sorted
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &a)| {
+            sorted
+                .iter()
+                .skip(i + 1)
+                .take_while(move |b| b.x - a.x <= within)
+                .map(move |&b| (crate::det::hypot(a.x - b.x, a.y - b.y), a))
+        })
+        .filter(|(d, _)| *d <= within)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::EndpointIncidence2;
@@ -156,24 +176,4 @@ mod tests {
             }
         }
     }
-}
-
-/// The two of `points` nearest each other, at most `within` apart: their distance and the one
-/// first along x.
-pub fn nearest_pair_within(points: &[Vec2], within: f64) -> Option<(f64, Vec2)> {
-    // Sorted along x, so only points within reach of each other are compared.
-    let mut sorted = points.to_vec();
-    sorted.sort_by(|a, b| a.x.total_cmp(&b.x));
-    sorted
-        .iter()
-        .enumerate()
-        .flat_map(|(i, &a)| {
-            sorted
-                .iter()
-                .skip(i + 1)
-                .take_while(move |b| b.x - a.x <= within)
-                .map(move |&b| ((a.x - b.x).hypot(a.y - b.y), a))
-        })
-        .filter(|(d, _)| *d <= within)
-        .min_by(|a, b| a.0.total_cmp(&b.0))
 }
