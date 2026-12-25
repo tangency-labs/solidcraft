@@ -307,8 +307,8 @@ fn saving_a_study_refuses_what_it_could_not_evaluate() {
     let many: Vec<Value> = (0..257).map(|i| json!({"id": format!("v{i}"), "nominal": length("1 mm"), "limits": "exact"})).collect();
     for (p, why) in [
         (taken, "there is already a tolerance study `Fit`"),
-        (json!({}), "give a `definition`, or `copy_of`"),
-        (both, "give a `definition`, or `copy_of`"),
+        (json!({}), "give a `definition`, perhaps with `cases`, or `copy_of`"),
+        (both, "give a `definition`, perhaps with `cases`, or `copy_of`"),
         (json!({"copy_of": "Gone"}), "no tolerance study `Gone`"),
         (with("/variables/0/nominal", length("tilt")), "row 1 `Housing span`: `nominal`: "),
         (with("/variables/0/nominal", length("gone")), "row 1 `Housing span`: `nominal`: unknown parameter `gone`"),
