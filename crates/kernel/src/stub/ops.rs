@@ -714,6 +714,14 @@ pub fn unstitch(_body: &Body, _at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)>
     refused("unstitch")
 }
 
+/// A body opened along the picked edges, as solidcore's `surface_ops::unstitch_edges`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn unstitch_edges(_body: &Body, _at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    refused("unstitch edges")
+}
+
 /// The point halfway along the edge each of `picks` takes, as a blend takes it (`blend_edges`),
 /// one per pick and in their order: where a moved copy of the body finds the same edge again. A
 /// pick itself need not: at the vertex two edges share (the halves of a rim a seam splits) it is
@@ -1668,6 +1676,7 @@ pub fn loft_sheet_square_ends(
     _continuity: [Continuity; 2],
     _crown: [f64; 2],
     _homogeneous_spacing: bool,
+    _control_point_ends: bool,
 ) -> Result<Body> {
     refused("loft sheet square ends")
 }

@@ -137,7 +137,8 @@ pub struct StitchParams {
 }
 
 /// Take faces out of a body, each a surface body of its own; the rest stay together under the
-/// body's name. A solid comes apart into surfaces. One undo step.
+/// body's name. A solid comes apart into surfaces. Or, with `edges`, open the body along edges.
+/// One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct UnstitchParams {
@@ -147,8 +148,32 @@ pub struct UnstitchParams {
     /// Points on the faces to take out. Default: every face, each its own surface body.
     #[serde(default)]
     pub faces: Option<FacePoints>,
+    /// Points on edges to open instead of faces to take out.
+    #[serde(default, deserialize_with = "unstitch_edges", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "unstitch_edges_schema")]
+    pub edges: Option<FacePoints>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Unstitch's `edges`: 1 to 10 000 points, with the handler's message for anything else.
+fn unstitch_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Array(points) if !points.is_empty() && points.len() <= MAX_PICKS && points.iter().all(|p| params::vec3(p).is_some()) => {
+            Ok(Some(FacePoints(points)))
+        }
+        _ => Err(D::Error::custom(whole("`edges` must list points on the edges to open"))),
+    }
+}
+
+fn unstitch_edges_schema(generator: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Points on edges to open, each shared by two or more faces: 1 to 10 000. Each becomes an open edge of every face it bounded; the faces stay one body unless the cuts separate them (each set cut off a surface body of its own). Not with `faces`.",
+        "type": "array",
+        "items": point_schema(generator),
+        "minItems": 1,
+        "maxItems": MAX_PICKS
+    })
 }
 
 /// Turn faces of a surface body over, so their normals point the other way. One undo step.
