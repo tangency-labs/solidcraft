@@ -372,7 +372,7 @@ impl<O: Copy + PartialEq> BrepCache<O> {
                 .ok_or_else(|| {
                     SolidError::topology(OP, TopologyFailure::SurfaceWithoutOwningFace)
                 })?;
-            let owner = face_id(b, owner, keys)?;
+            let owner = face_id(b, f, owner, keys)?;
             match face_bounding_box(k, b, owner) {
                 Ok(bbox) => surface_box = bbox,
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -459,7 +459,7 @@ fn resize_edge(
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutCurve))?
         .edge(owner_of)?
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::CurveOwnerUnresolved))?;
-    let owner = edge_id(b, owner, keys)?;
+    let owner = edge_id(b, e, owner, keys)?;
     match crate::query::edge::calculate_bounding_box(
         k,
         b,
@@ -621,8 +621,11 @@ impl crate::intersect::topology_solver::p1::TopologyObjects<CacheObject> for Bre
             return Ok(None);
         }
         let owner = self.curve(object)?.edge(self.owner_of)?;
+        let CacheObject::Curve(holder) = object else {
+            return Err(SolidError::port_invariant(OP, "expected curve handle"));
+        };
         owner
-            .map(|o| edge_id(self.brep, o, self.keys).map(CacheObject::Edge))
+            .map(|o| edge_id(self.brep, holder, o, self.keys).map(CacheObject::Edge))
             .transpose()
     }
     fn edge_curve(&self, object: CacheObject) -> Result<Option<CacheObject>> {
@@ -650,8 +653,11 @@ impl crate::intersect::topology_solver::p1::TopologyObjects<CacheObject> for Bre
     }
     fn surface_face(&self, object: CacheObject) -> Result<Option<CacheObject>> {
         let owner = self.surface(object)?.face()?;
+        let CacheObject::Surface(holder) = object else {
+            return Err(SolidError::port_invariant(OP, "expected surface handle"));
+        };
         owner
-            .map(|o| face_id(self.brep, o, self.keys).map(CacheObject::Face))
+            .map(|o| face_id(self.brep, holder, o, self.keys).map(CacheObject::Face))
             .transpose()
     }
     fn face_surface(&self, object: CacheObject) -> Result<CacheObject> {
@@ -694,11 +700,14 @@ impl crate::intersect::topology_solver::p1::TopologyObjects<CacheObject> for Bre
         }
     }
     fn surface_owner(&self, object: CacheObject) -> Result<Option<CacheObject>> {
+        let CacheObject::Surface(holder) = object else {
+            return Err(SolidError::port_invariant(OP, "expected surface handle"));
+        };
         self.surface(object)?
             .owner()
             .map(|owner| {
                 if owner.type_code == crate::topology::face::p2::TYPE {
-                    face_id(self.brep, owner, self.keys).map(CacheObject::Face)
+                    face_id(self.brep, holder, owner, self.keys).map(CacheObject::Face)
                 } else {
                     Ok(CacheObject::Other(owner))
                 }
@@ -814,22 +823,36 @@ pub fn arena_identity(object: CacheObject) -> object::ObjectRef {
     }
 }
 
+/// The edge `owner` names, for the curve `holder` carries. A curve is nearly always owned by
+/// the edge that carries it, so that one key is compared first; the walk over every edge is
+/// for a curve shared from another.
 fn edge_id(
     b: &Brep,
+    holder: EdgeId,
     owner: object::ObjectRef,
     keys: &dyn Fn(CacheObject) -> object::ObjectRef,
 ) -> Result<EdgeId> {
+    if keys(CacheObject::Edge(holder)) == owner {
+        return Ok(holder);
+    }
     b.edges()
         .iter()
         .find(|(id, _)| keys(CacheObject::Edge(*id)) == owner)
         .map(|(id, _)| id)
         .ok_or_else(|| SolidError::port_invariant(OP, "edge owner is not in source B-rep"))
 }
+/// The face `owner` names, for the surface `holder` carries. A surface is nearly always owned by
+/// the face that carries it, so that one key is compared first; the walk over every face is
+/// for a surface shared from another.
 fn face_id(
     b: &Brep,
+    holder: FaceId,
     owner: object::ObjectRef,
     keys: &dyn Fn(CacheObject) -> object::ObjectRef,
 ) -> Result<FaceId> {
+    if keys(CacheObject::Face(holder)) == owner {
+        return Ok(holder);
+    }
     b.faces()
         .iter()
         .find(|(id, _)| keys(CacheObject::Face(*id)) == owner)
@@ -904,6 +927,55 @@ mod tests {
             objects.curve_edge(CacheObject::Curve(e)),
             Err(SolidError::PortInvariant { .. })
         ));
+    }
+
+    /// An edge's own curve names that edge, whatever the number of edges: one key is
+    /// compared. A curve that names another edge still resolves to that edge.
+    #[test]
+    fn a_curve_owner_is_found_without_walking_the_edges() {
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::intersect::topology_solver::p1::TopologyObjects;
+        use crate::math::Point3;
+        use crate::topology::{BrepId, Edge, Vertex};
+
+        let mut b = Brep::new();
+        let a = b.add_vertex_record(Vertex::default()).unwrap();
+        let z = b.add_vertex_record(Vertex::default()).unwrap();
+        let edges: Vec<_> = (0..100)
+            .map(|_| b.add_edge_record(Edge::new([a, z])).unwrap())
+            .collect();
+        let (first, last) = (edges[0], edges[99]);
+        for (holder, owner) in [(last, last), (first, last)] {
+            let mut curve = Curve::from(
+                Line::create_line_segment(3, Point3::ZERO, Point3::new(1.0, 0.0, 0.0), None)
+                    .unwrap(),
+            );
+            curve.set_owner(Some(arena_identity(CacheObject::Edge(owner))), None);
+            b.edge_mut(holder).unwrap().curve = Some(curve);
+        }
+        let compared = core::cell::Cell::new(0);
+        let keys = |o| {
+            compared.set(compared.get() + 1);
+            arena_identity(o)
+        };
+        let objects = BrepObjects {
+            preparation: None,
+            brep: &b,
+            brep_id: BrepId::from_index(0),
+            cache: None,
+            keys: &keys,
+            owner_of: &|_| None,
+        };
+        assert_eq!(
+            objects.curve_edge(CacheObject::Curve(last)).unwrap(),
+            Some(CacheObject::Edge(last))
+        );
+        assert_eq!(compared.get(), 1);
+        assert_eq!(
+            objects.curve_edge(CacheObject::Curve(first)).unwrap(),
+            Some(CacheObject::Edge(last))
+        );
     }
 
     #[test]

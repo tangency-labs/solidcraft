@@ -1,0 +1,1 @@
+offset: a shell whose offset round ends tangent to the floor at an inner corner is built at every wall, where it was refused at some, and its edges there are no longer cut a few micrometres from the corner (#31615)
