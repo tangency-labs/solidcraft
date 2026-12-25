@@ -257,8 +257,8 @@ pub(crate) fn previewed<'a>(app: &SolveApp, cloud: &'a PointCloud) -> std::borro
     std::borrow::Cow::Owned(cloud)
 }
 
-/// The cloud where the view shows it, for a click: moved by Move/Copy while its window moves it,
-/// else as [`previewed`]. [`gpu_clouds`] builds its records from [`previewed`] alone, as the GPU applies
+/// The cloud where the view shows it, for a click and for the view's depth: moved by Move/Copy
+/// while its window moves it, else as [`previewed`]. [`gpu_clouds`] builds its records from [`previewed`] alone, as the GPU applies
 /// Move/Copy's move itself (`CloudStyle::motion`).
 pub(crate) fn shown<'a>(app: &SolveApp, cloud: &'a PointCloud) -> std::borrow::Cow<'a, PointCloud> {
     let Some(transform) = crate::dialogs_move::cloud_preview(app, cloud.id) else { return previewed(app, cloud) };

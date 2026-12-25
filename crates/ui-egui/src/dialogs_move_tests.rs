@@ -4202,6 +4202,24 @@ fn from_and_to_take_scan_points_only_while_clouds_move() {
     }
 }
 
+/// The view reaches as far as the moved cloud is drawn, so a cloud moved far is not cut off; its
+/// points are not built again for the move, which the GPU makes once.
+#[test]
+fn the_view_reaches_a_moved_cloud_and_draws_it_moved_once() {
+    let (mut h, cloud) = box_and_cloud("depth");
+    open_on_cloud(&mut h.app, cloud);
+    h.frames(2);
+    assert!((crate::viewport::model_bounds(&h.app).max.x - 20.0).abs() < 1e-6);
+    let still = crate::point_clouds::gpu_clouds(&h.app, &h.ctx);
+    assert!(still[0].style.motion.is_none_or(|m| m[3][0] == 0.0));
+    type_x(&mut h, "5000 mm");
+    let bounds = crate::viewport::model_bounds(&h.app);
+    assert!((bounds.max.x - 5010.0).abs() < 1e-6 && bounds.min.x.abs() < 1e-6, "{bounds:?}");
+    let moved = crate::point_clouds::gpu_clouds(&h.app, &h.ctx);
+    assert_eq!(moved[0].version, still[0].version, "the same points");
+    assert_eq!(moved[0].style.motion.unwrap()[3][0], 5000.0);
+}
+
 /// #24384: three clicks on one face are three To points, and the list shows each as its own row,
 /// told apart by where it is; taking one row out leaves the other two.
 #[test]

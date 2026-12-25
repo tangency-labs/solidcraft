@@ -7283,7 +7283,7 @@ pub fn model_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     let bodies = joint_motions::bodies_bounds(app).unwrap_or_else(|| body_tree(app, &body_bounds(app, &st)).union);
     let mut b = bodies.union(&sketch_bounds(app, &st));
     for c in solidcraft_engine::view::shown_point_clouds(&app.session) {
-        for p in c.world_corners().into_iter().flatten() {
+        for p in crate::point_clouds::shown(app, c).world_corners().into_iter().flatten() {
             b.add(p);
         }
     }
