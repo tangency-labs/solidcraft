@@ -4268,10 +4268,11 @@ fn measure_angle(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, angle:
         }
     }
     let Some(at) = to(layout.text) else { return };
-    let own = egui::Rect::from_center_size(at, size);
-    let rect = moved_label(proj, own, labels.offset(0));
+    // As a circle's label: kept in the view, and dragged from where it shows.
+    let on_arc = egui::Rect::from_center_size(at, size);
+    let rect = moved_label(proj, label_in_view(proj, on_arc), labels.offset(0));
     crate::scenario::publish_target("measure:label", rect);
-    if rect != own {
+    if rect != on_arc {
         painter.line_segment([at, rect.clamp(at)], Stroke::new(1.0, t.manipulator));
     }
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);

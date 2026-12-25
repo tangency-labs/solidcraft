@@ -3,6 +3,13 @@
 use crate::ui_kit;
 use solidcraft_ui_intent::form::Readout;
 
+/// The second click of a double-click marks a word, or does nothing: it does not choose a row again,
+/// which would put away what the first one showed.
+fn clicked_again(ui: &egui::Ui) -> bool {
+    let button = egui::PointerButton::Primary;
+    ui.input(|i| i.pointer.button_double_clicked(button) || i.pointer.button_triple_clicked(button))
+}
+
 /// `wrapped` (asked for, not the narrow fallback): a row with no value shows its name alone, as one
 /// line even when it can be chosen.
 fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Readout], chosen: &mut Option<usize>, hovered: &mut Option<usize>) {
@@ -13,9 +20,7 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Reado
         let top = ui.cursor().top();
         if let Some(active) = selected {
             let picker = if name_alone { ui_kit::line_picker } else { ui_kit::list_picker };
-            let response = picker(ui, key, name, *active);
-            // The second click of a double-click marks a word; it does not choose again.
-            if response.clicked() && !response.double_clicked() && !response.triple_clicked() {
+            if picker(ui, key, name, *active).clicked() && !clicked_again(ui) {
                 *chosen = Some(i);
             }
         } else if *copy {
@@ -122,7 +127,7 @@ pub(super) fn show(
             }
             if selected.is_some() {
                 crate::scenario::publish_target(&format!("dialog:list:{key}"), response.rect);
-                if clicked || response.clicked() {
+                if (clicked || response.clicked()) && !clicked_again(ui) {
                     *chosen = Some(i);
                 }
             }
