@@ -21,6 +21,11 @@ use solidcraft_kernel_api::picks::{EdgeBeside, EdgeSought};
 use crate::body::Body;
 use crate::{KernelError, Result};
 
+/// The most edges one fillet or chamfer blends in one step: kernel-api's value, the most points
+/// SMLib's blend takes (#35335).
+pub use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
+const _: () = assert!(MAX_BLEND_EDGES == solidcraft_smlib::MAX_POINTS);
+
 pub(crate) use solidcraft_kernel_api::fit::trimmed_mm;
 pub use solidcraft_kernel_api::fit::{
     BlendFit, blend_too_large, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note,
@@ -179,12 +184,24 @@ pub(crate) fn curve_tangent(c: &Curve, t: f64) -> Option<Vec3> {
 /// built by carrying that face on ([`or_carried_on`]); a boolean of that build fails on the G2
 /// face at some radii, and the refusal stays there.
 pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
+    fillet_g2_removing(body, edges, radius).map(|(b, _)| b)
+}
+
+/// [`fillet_g2`], with the picks whose edges a larger, overflowing round removed whole.
+pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_g2");
     let checked = || crate::checks::fillet_g2(edges, radius);
     body.require_brep("G2 fillet")?;
     checked()?;
-    let plain = crate::blend_smlib::fillet_g2(body, edges, radius).and_then(|b| closed(body, b)).and_then(|b| joined(body, b));
-    or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))
+    let mut gone = Vec::new();
+    let plain = crate::blend_smlib::fillet_g2_removing(body, edges, radius)
+        .and_then(|(b, dropped)| Ok((joined(body, closed(body, b)?)?, dropped)))
+        .map(|(b, dropped)| {
+            gone = dropped;
+            b
+        });
+    let b = or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))?;
+    Ok((b, gone))
 }
 
 /// A sheet's rounds, refused where they leave it with more openings than `input` had: rounding a
@@ -1150,6 +1167,12 @@ fn corner_vertex(body: &Body, faces: &Faces, at: Vec3) -> Option<u32> {
 /// where the rounds would meet, a hole that is no height field over its plane or a patch that
 /// does not meet its neighbours within the tolerances.
 pub fn fillet_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    fillet_g2_corners_removing(body, edges, radius, setbacks).map(|(b, _)| b)
+}
+
+/// [`fillet_g2_corners`], with the picks whose edges a larger, overflowing round removed whole
+/// (only where no corner is set back: a set-back corner keeps every edge).
+pub fn fillet_g2_corners_removing(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<(Body, Vec<Vec3>)> {
     g2_corners(body, edges, radius, setbacks, false)
 }
 
@@ -1159,11 +1182,17 @@ pub fn fillet_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(
 /// curvature-continuous fillet may leave. Without such a corner this is [`fillet_g2`]. Refused
 /// as [`fillet_g2_corners`] is.
 pub fn fillet_g2_with_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    fillet_g2_with_g2_corners_removing(body, edges, radius, setbacks).map(|(b, _)| b)
+}
+
+/// [`fillet_g2_with_g2_corners`], with the picks whose edges are gone, as
+/// [`fillet_g2_corners_removing`] gives them.
+pub fn fillet_g2_with_g2_corners_removing(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<(Body, Vec<Vec3>)> {
     g2_corners(body, edges, radius, setbacks, true)
 }
 
 /// [`fillet_g2_corners`] (circular sections) or [`fillet_g2_with_g2_corners`] (`curvature`).
-fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<Body> {
+fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_g2_corners");
     let checked = || crate::checks::fillet_g2_corners(radius);
     body.require_brep("fillet")?;
@@ -1198,7 +1227,12 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
         corners.push(p);
     }
     if corners.is_empty() {
-        return if curvature { fillet_g2(body, edges, radius) } else { fillet(body, edges, radius) };
+        if curvature {
+            return fillet_g2_removing(body, edges, radius);
+        }
+        // [`fillet`], keeping what it dropped.
+        let (b, gone) = crate::blend_smlib::fillet_removing(body, edges, radius, FilletTurn::Mitre)?;
+        return Ok((closed(body, b)?, gone));
     }
     // Each corner's setback: the one given at its vertex, else the default.
     let reach = body.size() * 0.05 + 1e-3;
@@ -1238,7 +1272,7 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
         return Err(KernelError::Failed(format!("fillet: the G2 corners do not close the body: {}", open_shells.join("; "))));
     }
     let history = corner_history(&sewn, body, &open.sheet, &patches);
-    closed(body, sewn.with_checked_history(history, &crate::record::counts(&[body])))
+    Ok((closed(body, sewn.with_checked_history(history, &crate::record::counts(&[body])))?, Vec::new()))
 }
 
 /// The history of the sewn G2-cornered fillet over `[body]`: the sewing's history (over the
@@ -1294,9 +1328,163 @@ pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) ->
 
 /// [`fillet_max`], with what the search found when nothing builds ([`FitSearch`]). `hint`: the
 /// largest radius the refusal of `radius` named ([`named_fit`]), tried first.
+///
+/// The largest radius that builds may be far wider than the faces beside the edges: its rounds touch
+/// neither, and cut across the body to leave a sliver of it (#38866: 20.36 on a 7 x 5 strip). Where
+/// the search ends on such rounds ([`cuts_across`]) and they leave little of the body ([`SLIVER`]),
+/// the radius is the largest whose rounds stay on
+/// the faces on both sides of their edges, if one builds.
 pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
-    attempts::run("app.fit.fillet_max", || largest_that_fits(radius, hint, |r| fillet_turning(body, edges, r, turn)))
+    let blend = |r: f64| fillet_turning(body, edges, r, turn);
+    attempts::run("app.fit.fillet_max", || {
+        let widest = largest_that_fits(radius, hint, blend)?;
+        let off = match &widest.found {
+            Some((r, rounded)) => leaves_a_sliver(body, rounded)? && cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?,
+            None => false,
+        };
+        if !off {
+            return Ok(widest);
+        }
+        let beside = largest_that_fits(radius, hint, |r| {
+            let rounded = blend(r)?;
+            match contact(body, edges, &rounded)? {
+                Some(Contact::BothSides) => Ok(rounded),
+                _ => Err(too_large("the round runs off the faces beside its edge")),
+            }
+        })?;
+        let tried = widest.tried + beside.tried;
+        let kept = if beside.found.is_some() { beside } else { widest };
+        Ok(FitSearch { tried, ..kept })
+    })
+}
+
+/// The part of a body's volume under which rounds that touch none of its faces leave a sliver of it.
+/// Rounds over narrow facets on a thick body are wider than those facets too, and leave more.
+const SLIVER: f64 = 0.1;
+
+/// Whether `rounded` has less than [`SLIVER`] of the volume of `body`; not where one of them cannot
+/// be measured.
+fn leaves_a_sliver(body: &Body, rounded: &Body) -> Result<bool> {
+    let measured = (crate::measure(body), crate::measure(rounded));
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("the search for the largest size that fits"));
+    }
+    Ok(matches!(measured, (Ok(was), Ok(now)) if now.volume < SLIVER * was.volume))
+}
+
+/// Whether `rounded`, the fillet of `edges` at the radius `r` that a search in steps of `step` ended
+/// on, only cuts across the body: none of its rounds touches a face ([`Contact::Off`]), nor would they
+/// a step smaller. Rounds that would are as wide as their faces, as near as the search comes to it
+/// (four that meet in a point over the middle of a square face), and leave a body to use.
+fn cuts_across(body: &Body, edges: &[Vec3], rounded: &Body, r: f64, step: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<bool> {
+    if contact(body, edges, rounded)? != Some(Contact::Off) {
+        return Ok(false);
+    }
+    // the search's own size, bit for bit
+    let under = ((r / step).round() - 1.0) * step;
+    if under <= 0.0 {
+        return Ok(false);
+    }
+    // built as the search builds its candidates
+    let smaller = solidcore_ops::with_estimated_sizes(|| crate::validation::validating(crate::Validation::EachStep, || blend(under)).0);
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("the search for the largest size that fits"));
+    }
+    match smaller {
+        Ok(smaller) => Ok(contact(body, edges, &smaller)? == Some(Contact::Off)),
+        Err(_) => Ok(true),
+    }
+}
+
+/// Where the rounds of a fillet touch the body: where they run on smoothly into its faces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Contact {
+    /// Nowhere: every contact line has left its face, and the rounds end on sharp edges alone.
+    Off,
+    /// Somewhere, though not every round on both sides of its edge.
+    Partly,
+    /// Every round on both sides of its edge.
+    BothSides,
+}
+
+/// Where the rounds of `edges` touch `body` in `rounded`, its fillet: read from the fillet's history
+/// (a face that comes from no face of the body is a round) and solidcore's exact test of a smooth
+/// edge ([`edges_within`]). A round that runs over the far edge of its face onto a face smooth with
+/// it touches that one, and one that meets the round of an edge it shares no vertex with touches it
+/// (two rounds as wide as half the face between them); the rounds of edges that run on into each
+/// other always join smoothly, which says nothing.
+///
+/// The history does not say which edge a round that took both faces beside it is of (it names
+/// another edge, or none): with one edge picked every round is that edge's, with more such a round
+/// is on no known side. What is left undecided counts as touching. `None` where it cannot be read.
+fn contact(body: &Body, edges: &[Vec3], rounded: &Body) -> Result<Option<Contact>> {
+    match read_contact(body, edges, rounded) {
+        Err(e) if cancelled() || matches!(e, KernelError::Stopped(_)) => Err(e),
+        read => Ok(read.ok().flatten()),
+    }
+}
+
+/// [`contact`]'s work.
+fn read_contact(body: &Body, edges: &[Vec3], rounded: &Body) -> Result<Option<Contact>> {
+    use crate::history::FaceOrigin;
+    let (was, now) = (Faces::of(body)?, Faces::of(rounded)?);
+    let Some(history) = rounded.history().filter(|h| h.faces.len() == now.rec.faces.len()) else { return Ok(None) };
+    let picked: BTreeSet<usize> = crate::blend_smlib::picked_edges(body, edges)?.0.into_iter().collect();
+    // Per face of the result, the edges it is the round of; `None` for a face of the body.
+    let rounds: Vec<Option<BTreeSet<usize>>> = history
+        .faces
+        .iter()
+        .map(|f| {
+            if f.origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. })) {
+                return None;
+            }
+            if picked.len() == 1 {
+                return Some(picked.clone());
+            }
+            let edge = |o: &FaceOrigin| if let FaceOrigin::Edge { operand: 0, edge } = o { Some(*edge) } else { None };
+            Some(f.origins.iter().filter_map(edge).collect())
+        })
+        .collect();
+    if rounds.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let ends = |e: usize| was.rec.edges.get(e).map(|x| x.vertices);
+    let apart = |e: usize, f: usize| matches!((ends(e), ends(f)), (Some(a), Some(b)) if e != f && !a.iter().any(|v| b.contains(v)));
+    // Each edge of the result beside a round, with the round's edges and what it would touch there.
+    let mut beside: Vec<(usize, &BTreeSet<usize>, Option<FaceOrigin>)> = Vec::new();
+    for e in 0..now.rec.edges.len() {
+        let faces: Vec<usize> = now.faces_of(e).into_iter().filter_map(|f| usize::try_from(f).ok()).collect();
+        let [a, b] = faces.as_slice() else { continue };
+        for (round, other) in [(*a, *b), (*b, *a)] {
+            let Some(Some(own)) = rounds.get(round) else { continue };
+            let touches = match rounds.get(other) {
+                Some(Some(others)) => own.iter().all(|&e| others.iter().all(|&f| apart(e, f))),
+                _ => true,
+            };
+            if touches {
+                // a face of several origins is one face
+                beside.push((e, own, history.faces.get(other).and_then(|f| f.origins.iter().min().copied())));
+            }
+        }
+    }
+    let asked: Vec<usize> = beside.iter().map(|(e, ..)| *e).collect::<BTreeSet<_>>().into_iter().collect();
+    let smooth: BTreeSet<usize> =
+        asked.iter().zip(edges_within(rounded, &asked, TANGENT)?).filter(|(_, s)| *s != Some(false)).map(|(e, _)| *e).collect();
+    if smooth.is_empty() {
+        return Ok(Some(Contact::Off));
+    }
+    let mut touched: std::collections::BTreeMap<usize, BTreeSet<Option<FaceOrigin>>> = std::collections::BTreeMap::new();
+    for (_, own, face) in beside.iter().filter(|(e, ..)| smooth.contains(e)) {
+        for &edge in *own {
+            touched.entry(edge).or_default().insert(*face);
+        }
+    }
+    // an edge a larger round took whole has no round to look at
+    let left: Vec<usize> = picked.iter().copied().filter(|e| rounds.iter().flatten().any(|own| own.contains(e))).collect();
+    let known = !left.is_empty() && rounds.iter().flatten().all(|own| !own.is_empty());
+    let both = known && left.iter().all(|e| touched.get(e).is_some_and(|faces| faces.len() > 1));
+    Ok(Some(if both { Contact::BothSides } else { Contact::Partly }))
 }
 
 /// [`fillet_max`] for an equal-distance chamfer of these edges: the largest distance below
@@ -1551,8 +1739,8 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     if !crate::checks::blend_size_ok(distance) {
         return Err(crate::checks::blend_size_refusal(distance, "chamfer size", "chamfer size must be positive"));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     crate::blend_smlib::chamfer(body, edges, distance)
 }
@@ -1594,8 +1782,8 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fi
         }
         _ => {}
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     match (first_directions(body, edges, first, first.along.is_some()), first.along) {
         (Some(firsts), _) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
@@ -2256,8 +2444,8 @@ pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize)
 /// The picked edges' tangent chain as the body's edge indices (the picked edges first, each
 /// once), and how many of those the picks took.
 fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
-    if picks.is_empty() || picks.len() > 1000 || picks.iter().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid("select 1…1000 edges by finite points".into()));
+    if picks.is_empty() || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
     }
     let (seeds, hidden) = crate::blend_smlib::picked_edges(body, picks)?;
     let mut picked: Vec<usize> = Vec::new();
@@ -2460,23 +2648,59 @@ fn cylinders_touch(rec: &Brep, e: usize) -> Option<bool> {
     solidcore_ops::measure::cylinders_touch(surface(a.face)?, surface(b.face)?)
 }
 
+/// Outcome of [`crease_closings_read`]: distinguishes a settled answer (which
+/// [`crate::topo::RunningOn`] may keep) from a transient interruption (`Reentered`, `Cancelled`,
+/// `OutOfFuel`) that a later ask should retry.
+pub(crate) enum CreaseClosings {
+    /// Sorted record vertex indices where a crease closes (empty for a mesh or a body whose
+    /// conversion is refused for good).
+    Known(Vec<usize>),
+    /// The kernel deterministically refused the crease query for this body's record: keep pieces
+    /// apart at candidate vertices, and allow the table to be kept so later hovers do not repeat
+    /// the same rebuild and refusal.
+    Refused,
+    /// The conversion or crease query was interrupted (`Reentered`, `Cancelled`, `OutOfFuel`):
+    /// keep pieces apart for this ask and leave the table incomplete so a later ask retries.
+    Interrupted,
+}
+
 /// The record vertices of `body` where a crease closes, sorted: two edges that are not seams
 /// meet there, between faces that touch there but cross along the edges (the kernel's
 /// [`solidcore_ops::Body::crease_closings`], within [`TANGENT`]). None for a body the kernel
 /// cannot read, or where it cannot answer.
 pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
-    crease_closings_read(body).unwrap_or_default()
+    match crease_closings_read(body) {
+        CreaseClosings::Known(closings) => closings,
+        CreaseClosings::Refused | CreaseClosings::Interrupted => Vec::new(),
+    }
 }
 
-/// [`crease_closings`], with `None` where the query failed (the form's conversion failed now,
-/// the query was cancelled, or the kernel refused it) rather than an empty list: a caller that
-/// keeps what it reads must not keep a failure as "no crease closes". A body with no form for
-/// good (a mesh, a refused conversion) has no closings, every time.
-pub(crate) fn crease_closings_read(body: &Body) -> Option<Vec<usize>> {
+/// [`crease_closings`], distinguishing a settled result ([`CreaseClosings::Known`] or a
+/// deterministic kernel refusal [`CreaseClosings::Refused`]) from a transient interruption
+/// ([`CreaseClosings::Interrupted`]) that a caller caching the table must not keep. A body with
+/// no form for good (a mesh, a refused conversion) has no closings, every time.
+pub(crate) fn crease_closings_read(body: &Body) -> CreaseClosings {
+    if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+        return CreaseClosings::Interrupted;
+    }
     // the form only for this look: the body keeps its record alone (#19629)
-    let Some(form) = body.ops_body_unkept_read().ok()? else { return Some(Vec::new()) };
+    let form = match body.ops_body_unkept_read() {
+        Ok(Some(form)) => form,
+        Ok(None) => return CreaseClosings::Known(Vec::new()),
+        Err(()) => return CreaseClosings::Interrupted,
+    };
     let (ops, order) = &*form;
-    ops.crease_closings(order, TANGENT).map_err(|e| log::debug!("no crease closings: {e}")).ok()
+    match crate::watch::under_stop(|| ops.crease_closings(order, TANGENT)) {
+        Ok(closings) => CreaseClosings::Known(closings),
+        Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
+            log::debug!("no crease closings (interrupted): {e}");
+            CreaseClosings::Interrupted
+        }
+        Err(e) => {
+            log::debug!("no crease closings: {e}");
+            CreaseClosings::Refused
+        }
+    }
 }
 
 /// `body` with each edge cut where its crease turns over ([`solidcore_ops::Body::crease_turns`]):
@@ -5494,13 +5718,70 @@ mod tests {
                 assert!(out.validity().is_empty(), "{:?}", out.validity());
                 assert_eq!(out.crossed_face_loops().unwrap(), 0);
                 assert_eq!(out.face_count(), 7);
-                // Analytic volume: the equal-area section removes (1 - pi/4) r², and its first
-                // moment ∫y dA is 0.0474559669443 r³ (Green's theorem on the section at the
-                // square corner's equal-area thumbweight). Axial length is 40−(left+right)y.
+                // The block is a trapezoid of height 20 with parallel sides 40 and
+                // 40 - 20 (left + right), 20 thick: 16000 - 4000 (left + right). At y in from the
+                // picked edge it is 40 - (left + right) y long, so the round takes off
+                // 40 A - (left + right) M, its section's area A and first moment M = ∫y dA. The
+                // equal-area section has A = (1 - pi/4) r² and M = 0.0474559669443 r³ (Green's
+                // theorem on the section at the square corner's equal-area thumbweight).
                 let removed = 40.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 25.0 - (left + right) * 0.0474559669443 * 125.0;
                 let expected = 16000.0 - 4000.0 * (left + right) - removed;
-                let volume = out.mesh(&crate::MeshTolerance::chord(0.0001)).unwrap().measure().volume;
-                assert!((volume - expected).abs() < 0.05, "{volume} vs {expected}");
+                // Integrated on the exact faces, to 1e-8 of the volume. A mesh's volume is also
+                // wrong where the mesher leaves a face out: without the round's triangles the
+                // case with one square end reads 12636.80 for 13788.36.
+                let volume = crate::measure(&out).unwrap().volume;
+                assert!((volume - expected).abs() < 1e-8 * expected, "{volume} vs {expected}");
+            }
+        }
+    }
+
+    /// The two ends slope by 0.2 and 0.7, so an end met at the other's slope shows in its area.
+    #[test]
+    fn g2_fillet_between_ends_of_two_slopes_meets_each_on_its_own_plane() {
+        let region =
+            Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(40.0, 0.0), Vec2::new(26.0, 20.0), Vec2::new(4.0, 20.0)]), holes: vec![] };
+        let body = crate::extrude(&Plane::XY, &[region], 0.0, 20.0).unwrap().pop().unwrap();
+        let out = fillet_g2(&body, &[Vec3::new(20.0, 0.0, 20.0)], 5.0).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        assert_eq!(out.face_count(), 7);
+        // The block: (40 + 22) / 2 * 20 * 20 = 12400. The section takes A = (1 - pi/4) 25 =
+        // 5.365045915 with first moment M = 0.0474559669443 * 125 = 5.931995868, and at y in from
+        // the edge the block is 40 - 0.9 y long: 40 A - 0.9 M = 214.601836603 - 5.338796281 =
+        // 209.263040321 off, 12190.736959679 left.
+        let volume = crate::measure(&out).unwrap().volume;
+        assert!((volume - 12190.736959679).abs() < 1e-8 * 12190.736959679, "{volume}");
+        // Seen along the edge each end is the 20 x 20 square less A, 394.634954085, and its plane
+        // leans by its slope s: sqrt(1 + s²) times that.
+        let end_area = |towards: f64| {
+            let ends: Vec<usize> =
+                (0..out.face_count()).filter(|&f| out.face_plane_normal(f).unwrap().is_some_and(|n| n.value[0] * towards > 0.5)).collect();
+            assert_eq!(ends.len(), 1, "one flat face towards {towards}: {ends:?}");
+            out.face_area(ends[0]).unwrap().unwrap()
+        };
+        for (towards, slope) in [(-1.0, 0.2f64), (1.0, 0.7)] {
+            let (area, expected) = (end_area(towards), 394.634954085 * (1.0 + slope * slope).sqrt());
+            assert!((area - expected).abs() < 1e-6 * expected, "the end of slope {slope}: {area} vs {expected}");
+        }
+    }
+
+    /// The mesh of a G2 round between sloped ends has every face, the round's too: its volume is
+    /// the exact body's, less what chords of 1e-4 leave out.
+    #[test]
+    fn a_g2_round_between_sloped_ends_is_meshed_whole() {
+        for plane in [Plane::XY, Plane::XZ] {
+            for (left, right) in [(-0.5, -0.5), (0.5, 0.5), (0.0, 0.5), (-0.25, 0.5)] {
+                let region = Region2 {
+                    outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(40.0, 0.0), Vec2::new(40.0 - right * 20.0, 20.0), Vec2::new(left * 20.0, 20.0)]),
+                    holes: vec![],
+                };
+                let body = crate::extrude(&plane, &[region], 0.0, 20.0).unwrap().pop().unwrap();
+                let pick = plane.to_world(Vec2::new(20.0, 0.0)) + plane.normal() * 20.0;
+                let out = fillet_g2(&body, &[pick], 5.0).unwrap();
+                let mesh = out.mesh(&crate::MeshTolerance::chord(0.0001)).unwrap();
+                let left_out: Vec<usize> = (0..out.face_count()).filter(|&f| !mesh.tri_face.iter().any(|&t| t as usize == f)).collect();
+                assert!(left_out.is_empty(), "faces with no triangles: {left_out:?}");
+                let (volume, exact) = (mesh.measure().volume, crate::measure(&out).unwrap().volume);
+                assert!((volume - exact).abs() < 0.05, "{volume} vs {exact}");
             }
         }
     }

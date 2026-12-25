@@ -55,13 +55,13 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, law_corner_where_it_closes, swallowed_tangent_bridges,
-    BlendRefusal, NotBlendable, SetbackTooShortWhy,
+    chain_continuation, chains_among, chord_round_at_tangent_end, law_corner_where_it_closes,
+    swallowed_tangent_bridges, BlendRefusal, NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
-    sphere_seam_turns_off_corners, turn_seams, TurnedSeam,
+    sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges, turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
     faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
@@ -1617,10 +1617,45 @@ struct Made {
 ///
 /// Before all that (T-7759), a round whose chain has a corner on a sphere's seam (a box set
 /// into it on the seam's meridian) is built with the sphere turned about its axis so the seam
-/// leaves the corner ([`sphere_seam_turns_off_corners`], [`pass_turning_corner_seams`]): on the
+/// leaves the corner ([`sphere_seam_turns_off_corners`], [`pass_turning_sphere_seams_first`]): on the
 /// seam, the corner is built lopsided. That pass is kept only where its result is as sound as
 /// the body it was given; otherwise the pass runs as below on `b` as it was.
+///
+/// And before that (solidcraft#36945), a sphere whose seam is one more edge at a pole the chain
+/// reaches, or runs along an unrounded edge there, is turned so its seam runs along an edge of
+/// the chain there
+/// ([`sphere_seam_turns_onto_pole_edges`]), and the rest of this ladder runs on the turned body,
+/// kept on the same terms.
 fn pass(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let one_size_an_edge =
+        matches!(p.section, Section::Round(sizes) if sizes.len() == p.edges.len());
+    let poles = if one_size_an_edge && p.laws.is_empty() {
+        sphere_seam_turns_onto_pole_edges(k, b, p.edges)?
+    } else {
+        Vec::new()
+    };
+    if !poles.is_empty() {
+        let trim = p.trim;
+        let kept = kept_or_put_back(k, stopped, trim, |k, stopped| {
+            crate::attempts::run_nested("ops.pass.turning_pole_sphere_seams", || {
+                pass_turning_sphere_seams_first(k, b, p.clone(), stopped, poles, AfterTurn::Ladder)
+            })
+        })?;
+        if let Some(made) = kept {
+            return Ok(Ok(made));
+        }
+        // the turned pass refused or failed: the pass as below, on `b` as it was
+    }
+    pass_from_seam(k, b, p, stopped)
+}
+
+/// [`pass`] on `b` with no seam turned off a pole.
+fn pass_from_seam(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
@@ -1637,7 +1672,7 @@ fn pass(
         let trim = p.trim;
         let kept = kept_or_put_back(k, stopped, trim, |k, stopped| {
             crate::attempts::run_nested("ops.pass.turning_corner_sphere_seams", || {
-                pass_turning_corner_seams(k, b, p.clone(), stopped, corners)
+                pass_turning_sphere_seams_first(k, b, p.clone(), stopped, corners, AfterTurn::Once)
             })
         })?;
         if let Some(made) = kept {
@@ -1713,19 +1748,30 @@ fn pass(
     Ok(Err(Refused::Error(failed)))
 }
 
-/// (T-7759) The pass with the spheres `turns` turned about their own axes so their seams leave
-/// a chain's corner ([`sphere_seam_turns_off_corners`]): the turned seam crosses chain edges
+/// What runs on the body once [`pass_turning_sphere_seams_first`] has turned it.
+#[derive(Clone, Copy)]
+enum AfterTurn {
+    /// One session pass ([`pass_on`]).
+    Once,
+    /// The pass with its own seam turns ([`pass_from_seam`]).
+    Ladder,
+}
+
+/// (T-7759) The pass with the spheres `turns` turned about their own axes first, so their seams
+/// leave a chain's corner ([`sphere_seam_turns_off_corners`]) or a pole
+/// ([`sphere_seam_turns_onto_pole_edges`]): the turned seam may cross chain edges
 /// between their vertices and splits them ([`turn_seams`]); each piece split off joins the
 /// chain at its edge's size. Kept only where the result is as sound as the body it was given,
 /// as [`pass_turning_seams_sound`]; refused (`SM_ERR`) for a section without one round size an
 /// edge, which the caller does not turn.
 #[allow(deprecated)] // an unsound pass is the kernel's bare `SM_ERR`
-fn pass_turning_corner_seams(
+fn pass_turning_sphere_seams_first(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
     stopped: &mut Stopped,
     turns: Vec<(FaceId, TurnedSeam)>,
+    after: AfterTurn,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     use solidcore::topology::brep::validation;
     let Section::Round(sizes) = p.section else {
@@ -1774,7 +1820,11 @@ fn pass_turning_corner_seams(
                 section: Section::Round(&chain_sizes),
                 ..p
             };
-            let made = pass_on(k, b, q, stopped, &turned, Some(names))?;
+            let made = match after {
+                AfterTurn::Once => pass_on(k, b, q, stopped, &turned, Some(names))?,
+                // a refusal here is dropped by the caller, its names with it
+                AfterTurn::Ladder => pass_from_seam(k, b, q, stopped)?,
+            };
             if made.is_ok() && turned_corner_test() == TurnedCornerTest::Discarded {
                 return Ok(Err(Refused::Error(Error::Status(1001))));
             }
@@ -1820,7 +1870,7 @@ fn kept_or_put_back<T, R>(
     Ok(None)
 }
 
-/// How this crate's unit tests run [`pass_turning_corner_seams`]: as it is, discarded after it
+/// How this crate's unit tests run [`pass_turning_sphere_seams_first`]: as it is, discarded after it
 /// built (as an unsound result is), or not tried at all (the pass as before T-7759).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // set by the unit tests only
@@ -2060,8 +2110,12 @@ fn pass_on(
         // (#34108, [`SplitEnds`])
         s.set_split_ends_at_notches(p.trim.split_ends == SplitEnds::AtNotches);
         // read as the blends are prepared
-        if tolerance_try() == ToleranceTry::Looser {
+        if in_looser_try() {
             s.set_tolerance_factor(LOOSER);
+        }
+        // read as the corners are made
+        if wall_rolls() == WallRolls::Withheld {
+            s.withhold_rolls_past_walls();
         }
         // read as the chamfers are prepared
         s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
@@ -2121,6 +2175,9 @@ fn pass_on(
         let mut step = prepared
             .and_then(|()| s.create_corners(k, None))
             .map(|()| Ok(Vec::new()));
+        if s.rolled_past_a_wall() {
+            note_wall_roll();
+        }
         // a swept turn the corners step refused, with the kernel's reason
         let pass_has_swept =
             p.turn == Turn::Swept || p.edge_turns.iter().any(|(_, et)| et.has_swept());
@@ -4004,6 +4061,23 @@ fn blend_impl_tried(
         }),
         made => made,
     };
+    // a chord round the kernel failed without a reason, with an end where the faces turn
+    // tangent: it flattens out there, which the kernel does not build yet (#37786)
+    let made = match made {
+        Err(
+            e @ Error::BlendFailed {
+                class: solidcore::error::ErrorKind::Failed,
+                ..
+            },
+        ) if kind == Blend::Chord => Err(match chord_at_tangent_end(body, order, edges) {
+            Some(at) => Error::CornerUnsupported {
+                why: Some(CHORD_AT_TANGENT_END.to_owned()),
+                at: Some(at),
+            },
+            None => e,
+        }),
+        made => made,
+    };
     // a failure the kernel gave no reason for (its bare step failure, class `Failed`), of edges
     // whose tangent chain runs on past an end of theirs: the blend cannot end there (the kernel
     // builds such an end only for a round alone, WR-674), so it is refused naming that end, not
@@ -4194,28 +4268,65 @@ fn chain_runs_on(
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Option<(usize, usize)> {
-    let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
-        let mut picked = Vec::new();
-        for &i in edges {
-            match list.get(i) {
-                Some(&e) => picked.push(e),
-                None => return Ok(None),
-            }
-        }
-        let Some((e, _, f)) = chain_continuation(k, b, &picked, BAND_CHAIN_TANGENCY)? else {
+    asked_of_picked("chain_runs_on", body, order, edges, |k, b, list, picked| {
+        let Some((e, _, f)) = chain_continuation(k, b, picked, BAND_CHAIN_TANGENCY)? else {
             return Ok(None);
         };
         let at = |x: EdgeId| list.iter().position(|&y| y == x);
         Ok(at(e).zip(at(f)))
+    })
+}
+
+/// Why a chord round is refused at [`chord_at_tangent_end`].
+const CHORD_AT_TANGENT_END: &str = "the two faces of the edge turn tangent here, and a chord \
+    round keeps its width, so it flattens out towards this point and the radius of its ball \
+    grows without limit; the kernel builds a chord round from the centre of its ball and cannot \
+    build one that flattens out yet";
+
+/// Where one of the edges of `body` at record indices `edges` ends with its two faces tangent,
+/// where a chord round flattens out ([`chord_round_at_tangent_end`], #37786). Asked only of a
+/// blend that has failed, as [`chain_runs_on`].
+fn chord_at_tangent_end(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Option<[f64; 3]> {
+    asked_of_picked(
+        "chord_at_tangent_end",
+        body,
+        order,
+        edges,
+        |k, b, _, picked| Ok(chord_round_at_tangent_end(k, b, picked)?.map(|p| [p.x, p.y, p.z])),
+    )
+}
+
+/// `ask` of a copy of `body`, its edge list and the edges of it at record indices `edges`
+/// (through `order`, or the body's own edge order); `None` where the question cannot be asked.
+fn asked_of_picked<T>(
+    call: &'static str,
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    ask: impl FnOnce(&mut Kernel, &mut Brep, &[EdgeId], &[EdgeId]) -> solidcore::Result<Option<T>>,
+) -> Option<T>
+where
+    Option<T>: crate::session::Answer,
+{
+    let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
+        let picked: Option<Vec<EdgeId>> = edges.iter().map(|&i| list.get(i).copied()).collect();
+        match picked {
+            Some(picked) => ask(k, b, list, &picked),
+            None => Ok(None),
+        }
     };
     match order {
         Some(order) => {
             let (copy, mapped) = body.copy_with_order(order).ok()?;
-            with_body("chain_runs_on", &copy, |k, b| run(k, b, &mapped.edges))
+            with_body(call, &copy, |k, b| run(k, b, &mapped.edges))
                 .ok()
                 .flatten()
         }
-        None => measure_body("chain_runs_on", body, |k, b| {
+        None => measure_body(call, body, |k, b| {
             let list = b.edge_list().to_vec();
             run(k, b, &list)
         })
@@ -4543,6 +4654,78 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
     (made, left)
 }
 
+/// Whether this thread's sessions may roll a round past the end of the wall beside it
+/// ([`FilletSession::withhold_rolls_past_walls`], [`or_refused_at_the_wall`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallRolls {
+    /// Outside [`or_refused_at_the_wall`]: they may.
+    Outside,
+    /// The first try: they may; `true` once one has.
+    Watching(bool),
+    /// The second try: none may.
+    Withheld,
+}
+
+thread_local! {
+    static WALL_ROLLS: std::cell::Cell<WallRolls> =
+        const { std::cell::Cell::new(WallRolls::Outside) };
+}
+
+fn wall_rolls() -> WallRolls {
+    WALL_ROLLS
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(WallRolls::Outside)
+}
+
+/// Notes that a session of this try rolled a round past the end of its wall.
+fn note_wall_roll() {
+    if wall_rolls() == WallRolls::Watching(false) {
+        let _ = WALL_ROLLS.try_with(|c| c.set(WallRolls::Watching(true)));
+    }
+}
+
+/// `run` with the state `state`, put back as it was afterwards; the state `run` left.
+fn with_wall_rolls<T>(state: WallRolls, run: impl FnOnce() -> T) -> (T, WallRolls) {
+    let was = WALL_ROLLS
+        .try_with(|c| c.replace(state))
+        .unwrap_or(WallRolls::Outside);
+    let made = run();
+    let left = WALL_ROLLS
+        .try_with(|c| c.replace(was))
+        .unwrap_or(WallRolls::Outside);
+    (made, left)
+}
+
+/// (SolidCraft #37515) `run`, a whole blend; where it fails after a round rolled past the end
+/// of its wall, `run` again with none doing so, and that result: a blend the roll cannot build
+/// is refused as it is without the roll, as too large with the size that fits where that is why.
+/// A later step than the roll's own proposal can fail (the corners' edges, the trim, the last
+/// check), and the refusal is only known by building without the roll, so the whole blend is run
+/// again: one blend more for such a failure, none otherwise. A blend inside a blend is part of
+/// its try.
+fn or_refused_at_the_wall<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    if wall_rolls() != WallRolls::Outside {
+        return run();
+    }
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match with_wall_rolls(WallRolls::Watching(false), &run) {
+        (Err(e), WallRolls::Watching(true))
+            if !matches!(
+                e,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+            ) =>
+        {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            with_wall_rolls(WallRolls::Withheld, || {
+                crate::attempts::run("ops.blend.without_wall_rolls", &run)
+            })
+            .0
+        }
+        (made, _) => made,
+    }
+}
+
 /// Which try at a blend this thread is in ([`or_at_a_looser_tolerance`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToleranceTry {
@@ -4569,6 +4752,14 @@ fn tolerance_try() -> ToleranceTry {
     TOLERANCE_TRY
         .try_with(std::cell::Cell::get)
         .unwrap_or(ToleranceTry::First)
+}
+
+/// Whether this thread is in a blend's second try, which builds as the releases up to 0.70.0 did:
+/// trims that miss each other at a vertex meet at its UV point, whatever that raises
+/// (tangency-labs/solidcraft#38397). Some blends the first try refuses build only so: a pocket 80 m
+/// long, where the rounds of a corner miss each other by more than the tolerance.
+pub(crate) fn in_looser_try() -> bool {
+    tolerance_try() == ToleranceTry::Looser
 }
 
 /// `run` in the try `state`, the state before put back after it.
@@ -4601,7 +4792,15 @@ fn apart_at_a_corner(e: &Error) -> bool {
 /// the rim of a thickened loft split along its sides, by 8.3e-5 mm where 7.4e-5 mm is allowed.
 /// Only a refused blend comes to it, its result passes the checks every blend's does, and where
 /// it does not build the first refusal stands. A blend inside a blend is part of its try.
+///
+/// A failure after a round rolled past the end of its wall is refused as without that roll, both
+/// tries included ([`or_refused_at_the_wall`]).
 fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    or_refused_at_the_wall(|| tight_then_looser(&run))
+}
+
+/// The two tries of [`or_at_a_looser_tolerance`].
+fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if tolerance_try() != ToleranceTry::Outside {
         return run();
     }
@@ -5866,13 +6065,16 @@ fn blend_routes(
         // round step's top edge and its foot) have no free ends to cross past, so
         // [`crossing_in_turns`] never takes them: the outside round first, then the foot's on
         // it, as a straight step's build. An outside round that reaches past the end of an
-        // inside one beside it (no edge for one of its rails): the inside round first.
+        // inside one beside it (no edge for one of its rails): the inside round first. With an
+        // opening beside them too, the refusal is of the rail that leaves its face there: the
+        // inside round first again, each turn with the routes a round asked alone has, which
+        // take it across the opening.
         Err(refused)
             if ((unmapped_edge.get() && matches!(refused, Error::BlendFailed { .. }))
                 || matches!(
                     refused,
                     Error::TooLarge {
-                        why: Some(RoomReason::BandsOverlap),
+                        why: Some(RoomReason::BandsOverlap | RoomReason::RailLeavesFace),
                         ..
                     }
                 ))
@@ -5894,7 +6096,9 @@ fn blend_routes(
                 edge_turns,
                 split,
             };
-            let (name, sides) = if matches!(refused, Error::TooLarge { .. }) {
+            let refused_for = |reason: RoomReason| matches!(&refused, Error::TooLarge { why: Some(why), .. } if *why == reason);
+            let alone = refused_for(RoomReason::RailLeavesFace);
+            let (name, sides) = if refused_for(RoomReason::BandsOverlap) {
                 (
                     "ops.blend.convex_first_in_turns",
                     [Side::Convex, Side::Concave],
@@ -5905,7 +6109,9 @@ fn blend_routes(
                     [Side::Concave, Side::Convex],
                 )
             };
-            match crate::attempts::run_opt(name, || sides_in_turns(body, asked, options, sides)) {
+            match crate::attempts::run_opt(name, || {
+                sides_in_turns(body, asked, options, sides, alone)
+            }) {
                 Ok(Some(made)) => Ok(made),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     Err(e)
@@ -6161,12 +6367,14 @@ enum Side {
 /// map), outside edges first where the two overlap on the wall between them.
 /// A tangent chain or a shared vertex must never be split between those turns. `None`, `body`
 /// untouched, where the picks are all of one side, a turn is refused, or the turns leave some
-/// of a picked edge sharp ([`left_sharp`]).
+/// of a picked edge sharp ([`left_sharp`]). `alone`: each turn builds as a round asked alone does
+/// ([`Turned::alone`]).
 fn sides_in_turns(
     body: &Body,
     asked: Asked<'_>,
     options: BlendOptions,
     sides: [Side; 2],
+    alone: bool,
 ) -> Result<Option<Blended>> {
     let Asked {
         order,
@@ -6230,7 +6438,7 @@ fn sides_in_turns(
         strips: 0,
         measured: false,
         tag: SIDE_PICKED_ID,
-        alone: false,
+        alone,
     };
     let Some((out, made, seen)) = in_turns(body, turned, &[0, 1])? else {
         return Ok(None);
@@ -11598,9 +11806,11 @@ fn chamfer_sides_impl(
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
-    match chamfer_sides_by_executives(
-        body, order, edges, along, distance, second, contract, in_turn,
-    ) {
+    match or_refused_at_the_wall(|| {
+        chamfer_sides_by_executives(
+            body, order, edges, along, distance, second, contract, in_turn,
+        )
+    }) {
         Err(refused) if equal && in_turn == InTurn::No => {
             let each = vec![distance; edges.len()];
             cut_where_refused(body, order, edges, &each, contract, None, refused).map(|_| ())
@@ -12298,6 +12508,8 @@ fn fillet_variable_chain_once(
     if !law_ok(degree, knots, radii) || edges.is_empty() {
         return Err(Error::Argument);
     }
+    // the first and last radius below are the law's own at its ends
+    let (knots, radii) = FilletLaw::without_idle_ends(degree, knots, radii);
     if law_pinches(degree, knots, radii) {
         return Err(Error::Unsupported(
             "a radius law that is zero inside its edge",
@@ -12506,6 +12718,8 @@ fn fillet_variable_once(
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
+    // the first and last radius below are the law's own at its ends
+    let (knots, radii) = FilletLaw::without_idle_ends(degree, knots, radii);
     if law_pinches(degree, knots, radii) {
         return Err(Error::Unsupported(
             "a radius law that is zero inside its edge",
