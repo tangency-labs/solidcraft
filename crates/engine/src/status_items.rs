@@ -154,6 +154,15 @@ impl StatusItem {
 }
 
 impl Session {
+    /// The number of a choice of an analysis made now, in whichever view of whichever design: later
+    /// choices have higher ones. An agent's comparison takes one when it is asked and shows once
+    /// it has answered ([`Session::show_compared`]).
+    #[must_use]
+    pub fn next_analysis_choice() -> u64 {
+        static CHOICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        CHOICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether shading and Continuity share one slot (the default). This is session
     /// configuration, never design data; SDK clients may choose the legacy independent policy.
     pub fn single_surface_analysis(&self) -> bool {
@@ -212,6 +221,7 @@ impl Session {
     /// After a successful activation, or a clear (`None`), reconcile only chronology and the
     /// explicitly configured sharing policy. No duplicate effect settings are kept here.
     pub(crate) fn status_analysis_changed(&mut self, activated: Option<StatusId>) {
+        self.analysis_choice = Session::next_analysis_choice();
         if let Some(source) = activated
             && self.single_surface_analysis
         {

@@ -10,6 +10,7 @@
     "ui.compare_map_mean": "Mean",
     "ui.compare_map_measuring": "Measuring…",
     "ui.compare_map_not_compared": "Not compared",
+    "ui.compare_map_stopped": "Measuring stopped",
     "ui.compare_map_within": "Within"
   },
   "ar": {
@@ -23,6 +24,7 @@
     "ui.compare_map_mean": "المتوسط",
     "ui.compare_map_measuring": "جارٍ القياس…",
     "ui.compare_map_not_compared": "غير مقارَن",
+    "ui.compare_map_stopped": "توقف القياس",
     "ui.compare_map_within": "ضمن"
   },
   "de": {
@@ -36,6 +38,7 @@
     "ui.compare_map_mean": "Mittelwert",
     "ui.compare_map_measuring": "Wird gemessen…",
     "ui.compare_map_not_compared": "Nicht verglichen",
+    "ui.compare_map_stopped": "Messung angehalten",
     "ui.compare_map_within": "Innerhalb"
   },
   "he": {
@@ -49,6 +52,7 @@
     "ui.compare_map_mean": "ממוצע",
     "ui.compare_map_measuring": "מתבצעת מדידה…",
     "ui.compare_map_not_compared": "לא הושווה",
+    "ui.compare_map_stopped": "המדידה הופסקה",
     "ui.compare_map_within": "עד"
   },
   "ja": {
@@ -62,6 +66,7 @@
     "ui.compare_map_mean": "平均",
     "ui.compare_map_measuring": "測定中…",
     "ui.compare_map_not_compared": "比較対象外",
+    "ui.compare_map_stopped": "測定を停止しました",
     "ui.compare_map_within": "上限距離"
   },
   "ko": {
@@ -75,6 +80,7 @@
     "ui.compare_map_mean": "평균",
     "ui.compare_map_measuring": "측정 중…",
     "ui.compare_map_not_compared": "비교하지 않음",
+    "ui.compare_map_stopped": "측정 중지됨",
     "ui.compare_map_within": "한계 거리"
   },
   "vi": {
@@ -88,6 +94,7 @@
     "ui.compare_map_mean": "Trung bình",
     "ui.compare_map_measuring": "Đang đo…",
     "ui.compare_map_not_compared": "Không so sánh",
+    "ui.compare_map_stopped": "Đã dừng đo",
     "ui.compare_map_within": "Tối đa"
   },
   "zh": {
@@ -101,6 +108,7 @@
     "ui.compare_map_mean": "平均值",
     "ui.compare_map_measuring": "正在测量…",
     "ui.compare_map_not_compared": "未比较",
+    "ui.compare_map_stopped": "测量已停止",
     "ui.compare_map_within": "距离上限"
   }
 }

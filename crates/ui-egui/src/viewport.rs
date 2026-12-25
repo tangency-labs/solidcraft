@@ -1584,12 +1584,7 @@ fn base_scene_key_with_names(
     if thickness.is_some() {
         app.session.thickness_generation().hash(&mut h);
     }
-    // Compare Bodies' map colours one body by its distances and leaves the other out, once they
-    // are measured ([`crate::distance_map`]); its range only changes the colours.
-    if let Some(asked) = app.session.distances_asked() {
-        (&asked.a, &asked.b, app.session.distances_generation()).hash(&mut h);
-        app.session.distances_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
-    }
+    compared_key(app).hash(&mut h);
     // So are the faces Isocurve Analysis shows (their curves follow the bodies, hashed above).
     for pick in &app.session.isocurves {
         pick.body.hash(&mut h);
@@ -2081,6 +2076,15 @@ fn at_display_key(key: u64, display: f64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (key, display.to_bits()).hash(&mut h);
     h.finish()
+}
+
+/// What Compare Bodies' map changes in the scenes and picks: it colours one body by its distances
+/// and leaves the other out, once they are measured ([`crate::distance_map`]). Its range only
+/// changes the colours.
+fn compared_key(app: &SolveApp) -> Option<(&str, &str, u64, Option<usize>)> {
+    let asked = app.session.distances_asked()?;
+    let kept = app.session.distances_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize);
+    Some((&asked.a, &asked.b, app.session.distances_generation(), kept))
 }
 
 /// What a body's display opacity changes in the scenes and picks ([`SolveApp::display_opacity`]).
@@ -7517,6 +7521,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.session.visibility.shown_sketches.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     display_opacity_key(app).hash(&mut h);
+    compared_key(app).hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     for c in solidcraft_engine::view::shown_point_clouds(&app.session) {
         c.id.hash(&mut h);

@@ -225,6 +225,167 @@ fn a_map_leaves_the_design_and_the_reply_as_they_are() {
     assert!(s.analysis.is_some());
 }
 
+/// The bodies of the map on, while it colours the first.
+fn coloured(s: &Session) -> Option<[&str; 2]> {
+    let asked = s.distances_asked()?;
+    s.distances_on(&asked.a).map(|_| [asked.a.as_str(), asked.b.as_str()])
+}
+
+/// The map stays on its two bodies when they are renamed, through undo, redo and a restored
+/// checkpoint too, without measuring them again.
+#[test]
+fn a_map_follows_its_bodies_through_undo_redo_and_checkpoints() {
+    let mut s = two_boxes();
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    map(&mut s, "A", "A (2)", json!({}));
+    let measured = s.distances_kept().expect("measured");
+    run(&mut s, "body.rename", json!({"body": "A", "name": "Old"}));
+    assert_eq!(coloured(&s), Some(["Old", "A (2)"]));
+    run(&mut s, "body.rename", json!({"body": "A (2)", "name": "New"}));
+    for (command, bodies) in
+        [("edit.undo", ["Old", "A (2)"]), ("edit.undo", ["A", "A (2)"]), ("edit.redo", ["Old", "A (2)"]), ("edit.redo", ["Old", "New"])]
+    {
+        run(&mut s, command, json!({}));
+        assert_eq!(coloured(&s), Some(bodies), "{command}");
+        assert!(s.under_distances(bodies[1]), "{command}");
+    }
+    assert!(std::sync::Arc::ptr_eq(&measured, &s.distances_kept().expect("kept")), "the same measurement");
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert_eq!(coloured(&s), Some(["A", "A (2)"]));
+}
+
+/// A body of a second placement keeps its map under its placed name, whether its definition or its
+/// component is renamed, there and back; so does a view that was not shown meanwhile.
+#[test]
+fn a_map_follows_the_names_of_placed_bodies() {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 0, 0.3]}));
+    map(&mut s, "A (K:2)", "A", json!({}));
+    let left = s.inspect();
+    let renamed = |s: &mut Session, id: &str, p: Value, bodies: [&str; 2]| {
+        run(s, id, p.clone());
+        assert_eq!(coloured(s), Some(bodies), "{id} {p}");
+        let shown = s.inspect();
+        s.set_inspect(left.clone());
+        assert_eq!(coloured(s), Some(bodies), "{id} {p}, not shown meanwhile");
+        s.set_inspect(shown);
+    };
+    renamed(&mut s, "body.rename", json!({"body": "A", "name": "Plate"}), ["Plate (K:2)", "Plate"]);
+    renamed(&mut s, "component.rename", json!({"component": component, "name": "Spare"}), ["Plate (Spare:2)", "Plate"]);
+    renamed(&mut s, "edit.undo", json!({}), ["Plate (K:2)", "Plate"]);
+    renamed(&mut s, "edit.undo", json!({}), ["A (K:2)", "A"]);
+    renamed(&mut s, "edit.redo", json!({}), ["Plate (K:2)", "Plate"]);
+}
+
+/// Each view of a design keeps the two bodies it compares, under the names they get while another
+/// view is shown.
+#[test]
+fn each_view_keeps_the_bodies_it_compares() {
+    let mut s = two_boxes();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10.3, "operation": "new", "body_name": "C"}));
+    map(&mut s, "A", "A (2)", json!({}));
+    let first = s.inspect();
+    map(&mut s, "C", "A", json!({}));
+    let second = s.inspect();
+    s.set_inspect(first);
+    assert_eq!(coloured(&s), Some(["A", "A (2)"]));
+    run(&mut s, "body.rename", json!({"body": "A", "name": "Tmp"}));
+    run(&mut s, "body.rename", json!({"body": "C", "name": "A"}));
+    run(&mut s, "body.rename", json!({"body": "Tmp", "name": "C"}));
+    assert_eq!(coloured(&s), Some(["C", "A (2)"]));
+    let first = s.inspect();
+    s.set_inspect(second);
+    assert_eq!(coloured(&s), Some(["A", "C"]));
+    s.set_inspect(first);
+    assert_eq!(coloured(&s), Some(["C", "A (2)"]));
+}
+
+/// The second body is left out of a picture only while the first is drawn there: hidden, or at
+/// 0 %, the first covers nothing.
+#[test]
+fn the_second_body_is_left_out_only_while_the_first_is_drawn() {
+    let mut s = two_boxes();
+    map(&mut s, "A", "A (2)", json!({}));
+    let drawn = |s: &Session| {
+        let st = s.world_state().unwrap();
+        crate::view::visible_body_meshes(s, &st).map(|(_, b)| b.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(&s), ["A"]);
+    run(&mut s, "browser.opacity", json!({"percent": 0, "bodies": ["A"]}));
+    assert_eq!(drawn(&s), ["A (2)"]);
+    run(&mut s, "browser.opacity", json!({"percent": 100, "bodies": ["A"]}));
+    assert_eq!(drawn(&s), ["A"]);
+    run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+    assert_eq!(drawn(&s), ["A (2)"]);
+}
+
+/// The first picture of a map nothing has measured yet has the range fitted to what it measures.
+#[test]
+fn the_first_picture_has_the_fitted_range() {
+    let mut s = two_boxes();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10.3, "operation": "new", "body_name": "C"}));
+    s.show_compare_map(&json!({"a": "C", "b": "A", "map": {"only": true}}));
+    assert!(s.distances_asked().is_some() && s.distances_kept().is_none(), "asked for, not measured");
+    let scene = crate::view::scene(&s, &solidcraft_viewport::Camera::default()).unwrap();
+    let mode = scene.analysis.map(|a| a.mode);
+    let Some(solidcraft_viewport::AnalysisMode::Distance { low, high }) = mode else { panic!("{mode:?}") };
+    assert!((low + 0.3).abs() < 1e-6 && (high - 0.3).abs() < 1e-6, "{low} to {high}");
+}
+
+/// A comparison that is refused or stopped leaves the view as it was: another analysis, or the
+/// map of two other bodies.
+#[test]
+fn a_refused_or_stopped_map_leaves_the_view_as_it_was() {
+    let mut s = two_boxes();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10.3, "operation": "new", "body_name": "C"}));
+    let fails = |s: &mut Session| {
+        let refused = json!({"a": "C", "b": "nope", "map": {"only": true}});
+        assert!(s.execute("inspect.compare", &refused).is_err());
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let asked = json!({"a": "C", "b": "A", "map": {"only": true}});
+        let stopped = solidcraft_doc::progress::watch(progress, || s.execute("inspect.compare", &asked));
+        assert!(stopped.is_err(), "{stopped:?}");
+    };
+    run(&mut s, "inspect.zebra", json!({}));
+    let zebra = s.analysis;
+    fails(&mut s);
+    assert_eq!(s.analysis, zebra);
+    map(&mut s, "A", "A (2)", json!({}));
+    fails(&mut s);
+    assert_eq!(coloured(&s), Some(["A", "A (2)"]));
+}
+
+/// What a copy of the session answered shows in it afterwards, on the same bodies though they were
+/// renamed meanwhile, unless an analysis was chosen since it was asked. Of two answers the one
+/// asked for last stays, whichever comes in first.
+#[test]
+fn an_answer_shows_unless_another_analysis_was_chosen_since() {
+    let mut s = two_boxes();
+    let answered = |s: &Session, a: &str, b: &str| {
+        let choice = Session::next_analysis_choice();
+        let asked = json!({"a": a, "b": b, "map": {"only": true}});
+        let mut copy = s.scratch();
+        run(&mut copy, "inspect.compare", asked.clone());
+        (asked, copy.inspect(), choice)
+    };
+    let first = answered(&s, "A", "A (2)");
+    let second = answered(&s, "A (2)", "A");
+    assert!(s.analysis.is_none(), "nothing shows yet");
+    run(&mut s, "body.rename", json!({"body": "A", "name": "Old"}));
+    s.show_compared(&second.0, &second.1, second.2);
+    assert_eq!(coloured(&s), Some(["A (2)", "Old"]));
+    s.show_compared(&first.0, &first.1, first.2);
+    assert_eq!(coloured(&s), Some(["A (2)", "Old"]), "asked for before the one shown");
+    let late = answered(&s, "Old", "A (2)");
+    run(&mut s, "inspect.zebra", json!({}));
+    let zebra = s.analysis;
+    s.show_compared(&late.0, &late.1, late.2);
+    assert_eq!(s.analysis, zebra, "chosen since");
+}
+
 #[test]
 fn a_pocket_is_material_only_the_plain_box_has() {
     // b has a 10 x 8 x 0.5 pocket in its top: 40 mm³ that only a has.
