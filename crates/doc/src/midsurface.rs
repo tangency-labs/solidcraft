@@ -2151,8 +2151,9 @@ fn rim_of(body: &Body, q: &Query, face: usize, flat: Option<&Flat>, pairs: &[Pai
         return Ok(none());
     }
     // A tray's walls hold every edge of its floor, but leave the middle uncovered.
-    // Use a point inside the trimmed face so the open rim above it still counts.
-    points.extend(inside_point(body, q, face, flat, None, tol));
+    // Use an interior point verified on the exact trimmed face so a polyline scan
+    // cannot miss a thin curved rim (like a narrow tube end) and drop it.
+    points.extend(inside_point(body, q, face, flat, None, tol).filter(|&p| q.face_contains(face, vec3(p), tol)));
     let slack = tol * 100.0;
     // A freeform wall's material is read on its two faces by the kernel, all the points at once
     // first: a wall that holds them all is asked no more. A point it cannot read is not held;
@@ -7938,6 +7939,19 @@ mod tests {
         let all = sheets(&part, &confident(&full)).unwrap();
         assert!((sheet_area(&all) - 15650.0).abs() < 1e-6);
         assert!(report(&full, &all).is_empty());
+
+        // A very thin annular end rim (0.199 / 0.200 mm tube, 0.2 mm long) must stay a covered
+        // rim even when a coarse 2D polyline interior scan lands in the bore.
+        let tube = cut(
+            &solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 0.200, 0.2).unwrap(),
+            &solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -0.1), Vec3::Z, 0.199, 0.4).unwrap(),
+        );
+        let ta = analyze(&tube, &opts(0.01)).unwrap();
+        let tchosen = confident(&ta);
+        let tbuilt = sheets(&tube, &tchosen).unwrap();
+        let tc = completeness(&ta, &tchosen);
+        assert_eq!((tc.paired.len(), tc.rims.len(), tc.reported.len()), (2, 2, 0), "{tc:?}");
+        assert!(report_chosen(&ta, &tchosen, &tbuilt).is_empty());
     }
 
     #[test]
