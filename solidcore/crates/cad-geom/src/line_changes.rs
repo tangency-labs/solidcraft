@@ -70,16 +70,9 @@ impl Work {
 
     /// Takes `steps`, and everything left when they are more than that.
     pub fn spend(&mut self, steps: u64) -> Result<(), TooDetailed> {
-        match self.0.checked_sub(steps) {
-            Some(left) => {
-                self.0 = left;
-                Ok(())
-            }
-            None => {
-                self.0 = 0;
-                Err(TooDetailed)
-            }
-        }
+        let left = self.0.checked_sub(steps);
+        self.0 = left.unwrap_or(0);
+        left.map(|_| ()).ok_or(TooDetailed)
     }
 }
 
@@ -192,6 +185,7 @@ impl Baseline {
     }
 
     /// Moved by `by`.
+    #[must_use]
     pub fn shifted(&self, by: Vec2) -> Baseline {
         Baseline {
             start: self.start + by,
@@ -642,47 +636,40 @@ fn meets_circle(seg: &Seg2, centre: Vec2, radius: f64) -> Vec<f64> {
     if radius <= 0.0 {
         return Vec::new();
     }
-    match *seg {
-        Seg2::Arc {
-            center,
-            radius: own,
-            ..
-        } => {
-            let to = centre - center;
-            let apart = to.len();
-            if apart <= 0.0 {
-                return Vec::new();
-            }
-            let cos = (apart * apart + own * own - radius * radius) / (2.0 * apart * own);
-            at_angles(seg, to.angle(), cos)
+    if let Seg2::Arc {
+        center,
+        radius: own,
+        ..
+    } = *seg
+    {
+        let to = centre - center;
+        let apart = to.len();
+        if apart <= 0.0 {
+            return Vec::new();
         }
-        _ => {
-            let (from, along) = (seg.start() - centre, seg.end() - seg.start());
-            let (a, b) = (along.len2(), from.dot(along));
-            let root = b * b - a * (from.len2() - radius * radius);
-            if a <= 0.0 || root < 0.0 {
-                return Vec::new();
-            }
-            vec![(-b - root.sqrt()) / a, (-b + root.sqrt()) / a]
-        }
+        let cos = (apart * apart + own * own - radius * radius) / (2.0 * apart * own);
+        return at_angles(seg, to.angle(), cos);
     }
+    let (from, along) = (seg.start() - centre, seg.end() - seg.start());
+    let (a, b) = (along.len2(), from.dot(along));
+    let root = b * b - a * (from.len2() - radius * radius);
+    if a <= 0.0 || root < 0.0 {
+        return Vec::new();
+    }
+    vec![(-b - root.sqrt()) / a, (-b + root.sqrt()) / a]
 }
 
 /// Where `seg`, straight or an arc, crosses the line of the points `level` along the unit `across`,
 /// by parameter, parameters past its ends among them.
 fn meets_line(seg: &Seg2, across: Vec2, level: f64) -> Vec<f64> {
-    match *seg {
-        Seg2::Arc { center, radius, .. } => {
-            at_angles(seg, across.angle(), (level - across.dot(center)) / radius)
-        }
-        _ => {
-            let (from, to) = (across.dot(seg.start()), across.dot(seg.end()));
-            if from == to {
-                return Vec::new();
-            }
-            vec![(level - from) / (to - from)]
-        }
+    if let Seg2::Arc { center, radius, .. } = *seg {
+        return at_angles(seg, across.angle(), (level - across.dot(center)) / radius);
     }
+    let (from, to) = (across.dot(seg.start()), across.dot(seg.end()));
+    if from == to {
+        return Vec::new();
+    }
+    vec![(level - from) / (to - from)]
 }
 
 /// The parameters of the arc `seg` at the two angles whose cosine from `angle` is `cos`, those it
@@ -753,24 +740,27 @@ fn goes_on(a: &DrawnLine, b: &DrawnLine, a_out: Vec2, b_out: Vec2, tol: f64) -> 
     }
 }
 
+/// The first line of the group `at` is in, by `of`, each line's one nearer to it: the way there is
+/// shortened as it is read.
+fn first(of: &mut [usize], mut at: usize) -> usize {
+    while let Some(up) = of.get(at).copied().filter(|up| *up != at) {
+        let above = of.get(up).copied().unwrap_or(up);
+        if let Some(slot) = of.get_mut(at) {
+            *slot = above;
+        }
+        at = above;
+    }
+    at
+}
+
 /// `lines` by the whole lines they are pieces of, by place in `lines`.
 fn whole_lines(
     lines: &[DrawnLine],
     tol: f64,
     work: &mut Work,
 ) -> Result<Vec<Vec<usize>>, TooDetailed> {
-    // Each line's group, by the first of it: joined as in a union-find, shortened as it is read.
+    // Each line's group, by the first of it: joined as in a union-find.
     let mut of: Vec<usize> = (0..lines.len()).collect();
-    fn first(of: &mut [usize], mut at: usize) -> usize {
-        while let Some(up) = of.get(at).copied().filter(|up| *up != at) {
-            let above = of.get(up).copied().unwrap_or(up);
-            if let Some(slot) = of.get_mut(at) {
-                *slot = above;
-            }
-            at = above;
-        }
-        at
-    }
     // Both ends of every line: where, the line, and its direction away from there.
     let cell = (2.0 * tol).max(1e-3);
     let mut ends: HashMap<Cell, Vec<(usize, Vec2, Vec2)>> = HashMap::new();
@@ -814,14 +804,14 @@ fn likely_moves(
 ) -> Result<Vec<Vec2>, TooDetailed> {
     let cell = 4.0 * tol;
     // A line's size as a point, the same whichever way it runs, and where it is.
-    let shape = |line: &DrawnLine| match line.seg {
-        Seg2::Arc { center, radius, .. } => (Vec2::new(radius, line.seg.length()), center),
-        _ => {
-            let (a, b) = (line.seg.start(), line.seg.end());
-            let d = b - a;
-            let back = d.x < -tol || (d.x <= tol && d.y < 0.0);
-            (if back { -d } else { d }, a.lerp(b, 0.5))
+    let shape = |line: &DrawnLine| {
+        if let Seg2::Arc { center, radius, .. } = line.seg {
+            return (Vec2::new(radius, line.seg.length()), center);
         }
+        let (a, b) = (line.seg.start(), line.seg.end());
+        let d = b - a;
+        let back = d.x < -tol || (d.x <= tol && d.y < 0.0);
+        (if back { -d } else { d }, a.lerp(b, 0.5))
     };
     let mut alike: HashMap<(u32, Family, Cell), Vec<(Vec2, Vec2)>> = HashMap::new();
     for line in old {

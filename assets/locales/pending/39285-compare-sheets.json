@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.drawing_compare": "Compare Sheets"
+  },
+  "ar": {
+    "cmd.drawing_compare": "مقارنة الأوراق"
+  },
+  "de": {
+    "cmd.drawing_compare": "Blätter vergleichen"
+  },
+  "he": {
+    "cmd.drawing_compare": "השוואת גיליונות"
+  },
+  "ja": {
+    "cmd.drawing_compare": "シートを比較"
+  },
+  "ko": {
+    "cmd.drawing_compare": "시트 비교"
+  },
+  "vi": {
+    "cmd.drawing_compare": "So sánh các tờ"
+  },
+  "zh": {
+    "cmd.drawing_compare": "比较图纸"
+  }
+}

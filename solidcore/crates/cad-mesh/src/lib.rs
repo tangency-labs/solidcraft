@@ -95,6 +95,14 @@ impl Mesh {
         })
     }
 
+    /// Whether its faces are shaded exactly as `other`'s: the same triangles of the same faces, at
+    /// the same places and with the same normals. The edges are not compared.
+    #[must_use]
+    pub fn shades_like(&self, other: &Mesh) -> bool {
+        (&self.triangles, &self.tri_face) == (&other.triangles, &other.tri_face)
+            && (&self.positions, &self.normals) == (&other.positions, &other.normals)
+    }
+
     /// Validate only buffer sizes, finite coordinates, indices and metadata
     /// shape. This performs no geometric measurement or construction.
     #[must_use]
@@ -323,6 +331,25 @@ mod tests {
 
     /// A side two triangles share is listed once, though each triangle has corners of its own
     /// (as a mesh body's display mesh does), and a side of no length is left out.
+    #[test]
+    fn meshes_shade_alike_with_the_same_triangles_whatever_their_edges() {
+        let mesh = fixture();
+        let mut other = mesh.clone();
+        other.edges.clear();
+        assert!(mesh.shades_like(&other));
+        let changes: [fn(&mut Mesh); 4] = [
+            |m| m.positions[0].x += 1e-9,
+            |m| m.normals[0] = -m.normals[0],
+            |m| m.triangles[0].rotate_left(1),
+            |m| m.tri_face[0] += 1,
+        ];
+        for change in changes {
+            let mut other = mesh.clone();
+            change(&mut other);
+            assert!(!mesh.shades_like(&other) && !other.shades_like(&mesh));
+        }
+    }
+
     #[test]
     fn triangle_sides_lists_each_side_once() {
         let (a, b, c, d) = (Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y);
