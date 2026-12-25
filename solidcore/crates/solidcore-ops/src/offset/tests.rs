@@ -15,7 +15,7 @@ use super::{
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
-use crate::{make_box, make_cone, make_cylinder, make_sphere, Body, Contract, Error, Order};
+use crate::{make_box, make_cylinder, make_sphere, Body, Contract, Error, Order};
 use solidcore::math::det;
 
 fn all_fixes() {
@@ -3726,11 +3726,11 @@ fn a_hole_narrower_than_twice_the_move_is_filled() {
         |x: f64, y: f64, r: f64, from: f64| make_cylinder([x, y, from], r, 10.0 - from).unwrap();
     let pocket = || make_box([20.0, 10.0, 5.0], [10.0, 10.0, 5.0]).unwrap();
     let slot = || make_box([5.0, 5.0, 5.0], [3.0, 20.0, 5.0]).unwrap();
-    let sink = || make_cone([10.0, 10.0, 4.0], 0.6, 1.25, 6.0).unwrap();
+    let sink = || crate::make_cone([10.0, 10.0, 4.0], 0.6, 1.25, 6.0).unwrap();
     // the 10 × 10 pocket 5 deep moved by 2: 6 × 6, as deep as it was
     let grown_pocket = 36.0 * 5.0;
     // (the part, the move, the volume left out of the grown block, the faces)
-    let parts: [(&str, Body, f64, f64, usize); 10] = [
+    let parts: Vec<(&str, Body, f64, f64, usize)> = vec![
         (
             "a hole",
             plate_less([bore(10.0, 10.0, 1.5, 0.0)]),
