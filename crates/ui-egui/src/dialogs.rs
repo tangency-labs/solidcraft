@@ -630,7 +630,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 of: Vec<Sel>,
                 /// The design `result` measured ([`measured_design`]), and the section where it
                 /// measured a cut face.
-                at: Option<((String, usize, u64), Vec<solidcraft_engine::SectionPlane>)>,
+                at: Option<((String, usize, u64), Option<crate::cut_face::CutBy>)>,
                 /// The measure chosen in the panel (centre, min or max); `None` follows the result's
                 /// own default (centre where a round item gives one).
                 show: Option<Shown>,
