@@ -106,7 +106,7 @@ use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, CornerShap
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
-use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
+use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{BlendNeighbour, OrientType};
@@ -2993,7 +2993,7 @@ fn match_speed_at_join(first: &Curve, next: &mut Curve) -> Result<()> {
     let ends_at = speed(first, first.natural_interval().max(), true)?;
     let starts_at = speed(next, span.min(), false)?;
     let length = span.length() * (starts_at / ends_at);
-    if length.is_finite() && length > EFF_ZERO {
+    if length.is_finite() && length > crate::math::EFF_ZERO {
         next.scale_knot_vector(span.min(), span.min() + length)?;
     }
     Ok(())
