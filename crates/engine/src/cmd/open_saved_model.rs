@@ -134,14 +134,15 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     }
     let changed = changed_face(a, b, tol).or_else(|| parted_edge(a, b, tol, &mut slides)).map(said).or_else(|| changed_size(a, b, tol));
     // A loose tolerance can hide a changed face. It is stated for the edges and corners, so where
-    // those lie together it is no reason for the faces between them to differ. Where they don't, the
-    // volume tells.
+    // those lie together it is no reason for the faces between them to differ. Where they don't, and
+    // for what a face differs by within [`SNUG`], the volume tells.
     let hidden = || {
+        let told = || changed_volume(a, b).ok().flatten();
         if edges_meet(a, b) {
-            return changed_face(a, b, SNUG).map(said).or_else(|| changed_size(a, b, SNUG));
+            return changed_face(a, b, SNUG).map(said).or_else(|| changed_size(a, b, SNUG)).or_else(told);
         }
         let replaced = other_surfaces(a, b, SNUG).iter().any(|faces| !faces.is_empty());
-        if replaced { changed_volume(a, b).ok().flatten() } else { None }
+        if replaced { told() } else { None }
     };
     let moved = || changed_volume(a, b).unwrap_or_else(|_| Some("an edge between its faces moved".into()));
     changed.or_else(|| if tol > SNUG { hidden() } else { None }).or_else(|| if slides { moved() } else { None })
@@ -3342,7 +3343,9 @@ mod tests {
     }
 
     /// A plate 0.05 mm thicker than it was, less than the 0.1 mm its corners state, is said by its
-    /// volume. The same plate is not, nor is one whose faces come back in another order.
+    /// volume. The same plate is not, nor is one whose faces come back in another order. So is a
+    /// blend between two cylinders whose face is a little fuller, by less than 0.01 mm, between the
+    /// edges it had.
     #[cfg(feature = "solidcore")]
     #[test]
     fn a_loose_tolerance_hides_no_changed_volume_and_makes_none_up() {
@@ -3351,24 +3354,45 @@ mod tests {
             s.execute("solid.box", &json!({"body_name": "Plate", "length": 20, "width": 10, "height": height})).unwrap();
             s
         };
-        let plate_of = |s: &Session| s.model.state().body("Plate").unwrap().clone();
-        let loosened = |s: &Session| {
-            let mut plate = plate_of(s);
-            let mut record = plate.body.record().clone();
+        let body_of = |s: &Session| s.model.state().bodies[0].clone();
+        let loosened = |mut body: solidcraft_doc::ModelBody| {
+            let mut record = body.body.record().clone();
             record.tolerance = 0.1;
             record.edges.iter_mut().for_each(|e| e.tolerance = 0.1);
             record.vertices.iter_mut().for_each(|v| v.tolerance = 0.1);
-            plate.body = solidcraft_kernel::Body::from_record(record).unwrap();
-            plate
+            body.body = solidcraft_kernel::Body::from_record(record).unwrap();
+            body
         };
-        let (saved, thicker) = (loosened(&block(5.0)), plate_of(&block(5.05)));
+        let (saved, thicker) = (loosened(body_of(&block(5.0))), body_of(&block(5.05)));
         assert_eq!(super::body_tolerance(&saved.body), 0.1);
         assert_eq!(difference(&saved, Some(&thicker)).as_deref(), Some("volume 1000.000 mm³ saved, 1010.000 mm³ rebuilt"));
         assert_eq!(difference(&thicker, Some(&saved)).as_deref(), Some("volume 1010.000 mm³ saved, 1000.000 mm³ rebuilt"));
-        assert_eq!(difference(&saved, Some(&plate_of(&block(5.0)))), None);
-        let (holes, reordered) = (loosened(&plate(2, false)), plate_of(&plate(2, true)));
+        assert_eq!(difference(&saved, Some(&body_of(&block(5.0)))), None);
+        let (holes, reordered) = (loosened(body_of(&plate(2, false))), body_of(&plate(2, true)));
         assert!(!super::other_surfaces(&holes.body, &reordered.body, super::SNUG)[0].is_empty(), "the faces in another order");
         assert_eq!(difference(&holes, Some(&reordered)), None);
+        let mut s = Session::default();
+        for (name, radius, z) in [("Low", 10, 0), ("High", 6, 20)] {
+            let cylinder = json!({"body_name": name, "radius": radius, "height": 10, "base": [0, 0, z], "operation": "new"});
+            s.execute("solid.cylinder", &cylinder).unwrap();
+        }
+        let (from, to) = (json!({"body": "Low", "edges": [[10, 0, 10]]}), json!({"body": "High", "edges": [[6, 0, 20]]}));
+        s.execute("surface.blend", &json!({"from": from, "to": to, "stitch": true})).unwrap();
+        let (joined, mut fuller) = (body_of(&s), body_of(&s));
+        let mut record = fuller.body.record().clone();
+        let mut nets = record.faces.iter_mut().filter_map(|f| match &mut f.surface {
+            solidcraft_kernel::api::record::brep::Surface::Spline { points, .. } => Some(points),
+            _ => None,
+        });
+        let net = nets.next().expect("the blend's face");
+        let (i, j) = (net.len() / 2, net[0].len() / 2);
+        net[i][j][2] += 0.02;
+        fuller.body = solidcraft_kernel::Body::from_record(record).unwrap();
+        let loose = loosened(joined.clone());
+        assert!(super::edges_meet(&loose.body, &fuller.body), "the finer comparison is asked");
+        let why = difference(&loose, Some(&fuller)).expect("a fuller blend");
+        assert!(why.starts_with(super::CHANGED_VOLUME), "{why}");
+        assert_eq!(difference(&loose, Some(&joined)), None);
     }
 
     /// #39455: a STEP model of two boxes, 10 x 10 x 5 and 10 x 10 x 7, 3 apart. With the first one's
