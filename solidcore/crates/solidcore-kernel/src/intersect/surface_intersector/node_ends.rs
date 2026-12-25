@@ -68,7 +68,6 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 use crate::nurbs::curve_enclosure::{curve_derivs_over, NurbsCurve};
 use crate::nurbs::knots::Side;
 use crate::offset::construction::sheets::PoleSide;
-use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::surface::surface::exact_pieces::exact_nurbs_surface;
 use crate::surface::surface::p2::{SurfaceKind, TsectCurveType};
 use crate::surface::surface::Surface;
@@ -473,11 +472,11 @@ fn enclose_offset_first_partials(
 }
 
 /// Outward-rounded interval proof of `sup_{t in [lo, hi]} |c3(t) - srf(uv(t))| <= tol_3d` for
-/// an [`OffsetSurface`] whose base (and optional extension) has an exact NURBS net, including
-/// spans reaching a collapsed pole where [`trim_same_parameter_gap_bound_within`] cannot divide
-/// by `|B_u x B_v|` or declines an extensible offset. Returns `Ok(Some(bound))` only when
-/// every subinterval of `[lo, hi]` is proved within `tol_3d`.
-fn offset_span_gap_bound(
+/// any surface (plain or [`OffsetSurface`]) whose base (and optional offset extension) has an
+/// exact NURBS net, including spans reaching a collapsed pole where direct division by
+/// `|B_u x B_v|` fails or an extensible offset is in use. Returns `Ok(Some(bound))` only when
+/// every subinterval of `[lo, hi]` is proved within `tol_3d`. Never falls back to sampled points.
+fn proved_span_gap_bound(
     k: &Kernel,
     srf: &Surface,
     c3: &Curve,
@@ -486,17 +485,34 @@ fn offset_span_gap_bound(
     tol_3d: f64,
     uv_span_hull: [f64; 4],
 ) -> Result<Option<f64>> {
-    let SurfaceKind::OffsetSurface(off) = srf.kind() else {
-        return Ok(None);
+    let (base, d, ext_data) = match srf.kind() {
+        SurfaceKind::OffsetSurface(off) => {
+            let base = off.base_surface();
+            if matches!(base.kind(), SurfaceKind::OffsetSurface(_)) {
+                return Ok(None);
+            }
+            let d = off.offset_distance();
+            if !d.is_finite() {
+                return Ok(None);
+            }
+            let ext =
+                off.with_extended_base_surface(|ext| -> Result<Option<(Nurbs, Extent2d)>> {
+                    let Some(es) = ext else {
+                        return Ok(None);
+                    };
+                    let Some(ebs) = exact_nurbs_surface(k, es)? else {
+                        return Ok(None);
+                    };
+                    let Some(enet) = soft(Nurbs::of(&ebs))? else {
+                        return Ok(None);
+                    };
+                    let edom = es.natural_uv_domain_with_nurb(k)?;
+                    Ok(Some((enet, edom)))
+                })?;
+            (base, d, ext)
+        }
+        _ => (srf, 0.0, None),
     };
-    let base = off.base_surface();
-    if matches!(base.kind(), SurfaceKind::OffsetSurface(_)) {
-        return Ok(None);
-    }
-    let d = off.offset_distance();
-    if !d.is_finite() {
-        return Ok(None);
-    }
     let Some(base_bs) = exact_nurbs_surface(k, base)? else {
         return Ok(None);
     };
@@ -504,21 +520,11 @@ fn offset_span_gap_bound(
         return Ok(None);
     };
     let base_dom = base.natural_uv_domain_with_nurb(k)?;
-    let base_pole = detect_net_pole(&base_net);
-
-    let ext_data = off.with_extended_base_surface(|ext| -> Result<Option<(Nurbs, Extent2d)>> {
-        let Some(es) = ext else {
-            return Ok(None);
-        };
-        let Some(ebs) = exact_nurbs_surface(k, es)? else {
-            return Ok(None);
-        };
-        let Some(enet) = soft(Nurbs::of(&ebs))? else {
-            return Ok(None);
-        };
-        let edom = es.natural_uv_domain_with_nurb(k)?;
-        Ok(Some((enet, edom)))
-    })?;
+    let base_pole = if d == 0.0 {
+        None
+    } else {
+        detect_net_pole(&base_net)
+    };
 
     let (CurveKind::BSpline(c3_bs), CurveKind::BSpline(uv_bs)) = (c3.kind(), uv.kind()) else {
         return Ok(None);
@@ -648,39 +654,6 @@ fn offset_span_gap_bound(
     }
 
     Ok(Some(proved_max))
-}
-
-/// Proved upper bound on `sup_{t in [lo, hi]} |c3(t) - srf(uv(t))|` within `tol_3d` for a
-/// lone pole replacement span (`at_pole && !at_node`): tries the kernel's certified
-/// [`trim_same_parameter_gap_bound_within`] first, and falls back to [`offset_span_gap_bound`]
-/// for offset surfaces (including extensible offsets and collapsed poles). Never falls back
-/// to sampled points.
-fn proved_span_gap_bound(
-    k: &Kernel,
-    srf: &Surface,
-    c3: &Curve,
-    uv: &Curve,
-    [lo, hi]: [f64; 2],
-    tol_3d: f64,
-    uv_span_hull: [f64; 4],
-) -> Result<Option<f64>> {
-    if let Some(bound) = soft(trim_same_parameter_gap_bound_within(
-        k,
-        srf,
-        c3,
-        uv,
-        [lo, hi],
-        tol_3d * 0.01,
-        [tol_3d, tol_3d],
-        Some(256),
-    ))?
-    .flatten()
-    {
-        if bound.is_finite() && bound <= tol_3d {
-            return Ok(Some(bound));
-        }
-    }
-    offset_span_gap_bound(k, srf, c3, uv, [lo, hi], tol_3d, uv_span_hull)
 }
 
 /// Exact `[u_min, u_max, v_min, v_max]` convex hull of the new cubic Bezier span's 4 control
