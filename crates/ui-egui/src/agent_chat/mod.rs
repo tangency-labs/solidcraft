@@ -6065,7 +6065,7 @@ fn pump_tools(app: &mut SolveApp) {
             let working_tab = app.agent_chat.target_tab().unwrap_or(owner_tab);
             if working_tab != active_tab {
                 let lock_ctx = app.docs.slot_for_tab(working_tab).map(|s| LockContext::from_app(app, working_tab, &s.session, Some(owner_tab)));
-                let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
+                let SolveApp { session: shown, agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
                 if let (Some(slot), Some(lock_ctx)) = (docs.slot_for_tab_mut(working_tab), lock_ctx) {
                     pump_tools_for(
                         agent_chat,
@@ -6077,6 +6077,7 @@ fn pump_tools(app: &mut SolveApp) {
                         Some(&mut chat_jobs.held),
                         false,
                         Some(&lock_ctx),
+                        Some(has_unsaved_changes(shown)),
                     );
                 }
                 return;
@@ -6084,7 +6085,7 @@ fn pump_tools(app: &mut SolveApp) {
         } else {
             if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != active_tab) {
                 let lock_ctx = app.docs.slot_for_tab(tab).map(|s| LockContext::from_app(app, tab, &s.session, None));
-                let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
+                let SolveApp { session: shown, agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
                 if let (Some(slot), Some(lock_ctx)) = (docs.slot_for_tab_mut(tab), lock_ctx) {
                     pump_tools_for(
                         agent_chat,
@@ -6096,6 +6097,7 @@ fn pump_tools(app: &mut SolveApp) {
                         Some(&mut chat_jobs.held),
                         false,
                         Some(&lock_ctx),
+                        Some(has_unsaved_changes(shown)),
                     );
                 }
             } else {
@@ -6110,6 +6112,7 @@ fn pump_tools(app: &mut SolveApp) {
                     None,
                     true,
                     Some(&lock_ctx),
+                    None,
                 );
             }
             let bg_fg_idx = if !app.docs.active_dedicated_chat { app.docs.slots_iter_dedicated_targeting(active_tab) } else { None };
@@ -6117,7 +6120,7 @@ fn pump_tools(app: &mut SolveApp) {
                 let lock_ctx = LockContext::from_app(app, active_tab, &app.session, Some(owner_tab));
                 let SolveApp { docs, session, preferences, policy, chat_jobs, .. } = app;
                 if let Some(slot) = docs.slot_mut(slot_idx) {
-                    pump_tools_for(&mut slot.agent_chat, session, preferences, policy, &mut chat_jobs.held, None, None, true, Some(&lock_ctx));
+                    pump_tools_for(&mut slot.agent_chat, session, preferences, policy, &mut chat_jobs.held, None, None, true, Some(&lock_ctx), None);
                 }
             }
             return;
@@ -6126,7 +6129,7 @@ fn pump_tools(app: &mut SolveApp) {
     if !app.preferences.agent_shared_session
         && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != active_tab)
     {
-        let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
+        let SolveApp { session: shown, agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
         if let Some(slot) = docs.slot_for_tab_mut(tab) {
             pump_tools_for(
                 agent_chat,
@@ -6138,13 +6141,31 @@ fn pump_tools(app: &mut SolveApp) {
                 Some(&mut chat_jobs.held),
                 false,
                 None,
+                Some(has_unsaved_changes(shown)),
             );
         }
         return;
     }
     let dedicated_owner = app.agent_chat.dedicated.then_some(active_tab);
     let lock_ctx = LockContext::from_app(app, active_tab, &app.session, dedicated_owner);
-    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, None, true, Some(&lock_ctx));
+    pump_tools_for(
+        &mut app.agent_chat,
+        &mut app.session,
+        &app.preferences,
+        &app.policy,
+        &mut app.chat_jobs.held,
+        None,
+        None,
+        true,
+        Some(&lock_ctx),
+        None,
+    );
+}
+
+/// Whether putting another design in place of `session`'s loses work. An import not changed
+/// since it was opened is all in its file.
+fn has_unsaved_changes(session: &solidcraft_engine::Session) -> bool {
+    session.is_dirty() && !session.unchanged_import()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6158,6 +6179,8 @@ fn pump_tools_for(
     mut document_routed_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
     foreground: bool,
     lock_ctx: Option<&LockContext>,
+    // `None` while `session` is the design shown; else whether the one shown has unsaved changes.
+    shown_unsaved: Option<bool>,
 ) {
     let Some(rx) = chat.tools_rx.take() else { return };
     let configured = preferences.agent_chat_turn_limit;
@@ -6239,11 +6262,16 @@ fn pump_tools_for(
         // An ACP agent has the machine already: it is asked nothing about files, plugin runs or
         // uploads. An endpoint's model, or an agent not known, is (`gate::Reach`).
         let reach = if chat.running_kind == Some(agents::Kind::Acp) { gate::Reach::OwnFiles } else { gate::Reach::AppOnly };
-        let judged = gate::request_as(&req.method, &req.params, undo_left, reach);
+        // A request that names its design replaces the one shown, if it replaces any.
+        let unsaved = match shown_unsaved {
+            Some(shown) if names_document(&req) => shown,
+            _ => has_unsaved_changes(session),
+        };
+        let judged = gate::request_on(&req.method, &req.params, undo_left, reach, unsaved);
         // A question the gate asks is covered only by answers for each command that asks it (a
         // batch's file steps by their own ids), never by an answer for some other batch.
         let (tool, always) = if matches!(judged, gate::Verdict::Ask(_)) {
-            let keys = gate::asking_keys_as(&req.method, &req.params, undo_left, reach);
+            let keys = gate::asking_keys_on(&req.method, &req.params, undo_left, reach, unsaved);
             let always = policy_mode.is_none() && keys.iter().all(|k| agents::always_allowed(preferences, &chat.running_id, k));
             (keys.join("\n"), always)
         } else {
@@ -6627,6 +6655,7 @@ fn poll_shared_agent_chat(app: &mut SolveApp, ctx: &egui::Context) {
                     Some(&mut chat_jobs.held),
                     false,
                     lock_ctx.as_ref(),
+                    Some(has_unsaved_changes(session)),
                 );
             }
         } else {
@@ -6642,7 +6671,7 @@ fn poll_shared_agent_chat(app: &mut SolveApp, ctx: &egui::Context) {
                 Some(target_tab.unwrap_or(active_tab)),
                 true,
             );
-            pump_tools_for(main_chat, session, preferences, policy, &mut chat_jobs.held, None, None, false, lock_ctx.as_ref());
+            pump_tools_for(main_chat, session, preferences, policy, &mut chat_jobs.held, None, None, false, lock_ctx.as_ref(), None);
         }
         drain_shared_caches(main_chat, agent_chat);
         if matches!(main_chat.state(), State::Busy | State::Starting) || !main_chat.held.is_empty() || !main_chat.loading.is_empty() {
@@ -6702,12 +6731,13 @@ fn poll_active_tab_dedicated_chat(app: &mut SolveApp, ctx: &egui::Context) {
                     Some(&mut chat_jobs.held),
                     false,
                     lock_ctx.as_ref(),
+                    Some(has_unsaved_changes(session)),
                 );
             }
         } else {
             release_idle |=
                 poll_background_events(dedicated, session, cam, preferences, policy, &entries, viewport_dark, show_grid, Some(active_tab), true);
-            pump_tools_for(dedicated, session, preferences, policy, &mut chat_jobs.held, None, None, true, lock_ctx.as_ref());
+            pump_tools_for(dedicated, session, preferences, policy, &mut chat_jobs.held, None, None, true, lock_ctx.as_ref(), None);
         }
         drain_shared_caches(dedicated, agent_chat);
         if matches!(dedicated.state(), State::Busy | State::Starting) || !dedicated.held.is_empty() || !dedicated.loading.is_empty() {
@@ -6749,7 +6779,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             let lock_ctx = shared
                 .then(|| app.docs.slot(slot_idx).map(|s| LockContext::from_app(app, owner_tab, &s.session, is_dedicated.then_some(owner_tab))))
                 .flatten();
-            let SolveApp { docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
+            let SolveApp { session: shown, docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
             let Some(slot) = docs.slot_mut(slot_idx) else { continue };
             let target_tab = is_dedicated.then_some(owner_tab);
             let fg_held = (is_dedicated || !preferences.agent_follow_opened_tabs).then_some(control_held);
@@ -6777,6 +6807,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 Some(&mut chat_jobs.held),
                 false,
                 lock_ctx.as_ref(),
+                Some(has_unsaved_changes(shown)),
             );
             if slot.jobs.chat_jobs.has_chat_work() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -6804,7 +6835,18 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 !is_dedicated,
             );
             drain_shared_caches(&mut slot.agent_chat, agent_chat);
-            pump_tools_for(&mut slot.agent_chat, session, preferences, policy, &mut chat_jobs.held, fg_held, None, is_dedicated, lock_ctx.as_ref());
+            pump_tools_for(
+                &mut slot.agent_chat,
+                session,
+                preferences,
+                policy,
+                &mut chat_jobs.held,
+                fg_held,
+                None,
+                is_dedicated,
+                lock_ctx.as_ref(),
+                None,
+            );
             if chat_jobs.has_chat_work() || slot.jobs.chat_jobs.has_chat_work() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
@@ -6816,7 +6858,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             let lock_ctx = shared
                 .then(|| app.docs.slot(target_idx).map(|s| LockContext::from_app(app, working_tab, &s.session, is_dedicated.then_some(owner_tab))))
                 .flatten();
-            let SolveApp { docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
+            let SolveApp { session: shown, docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
             let Some((owner_slot, target_slot)) = docs.slot_pair_mut(slot_idx, target_idx) else { continue };
             take_loaded_on(&mut owner_slot.agent_chat, ctx);
             release_idle |= poll_background_events(
@@ -6842,6 +6884,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 Some(&mut chat_jobs.held),
                 false,
                 lock_ctx.as_ref(),
+                Some(has_unsaved_changes(shown)),
             );
             if target_slot.jobs.chat_jobs.has_chat_work() || owner_slot.jobs.chat_jobs.has_chat_work() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
