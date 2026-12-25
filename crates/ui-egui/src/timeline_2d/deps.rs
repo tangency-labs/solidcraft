@@ -750,6 +750,7 @@ fn collect_point_prereqs(def: &PointDef, prereqs: &mut BTreeSet<u64>, name_to_id
                 collect_geo_prereqs(point, prereqs, name_to_id, body_producers);
             }
         }
+        PointDef::MassCenter { bodies } => prereqs.extend(bodies.iter().filter_map(|body| body_producers.get(body.as_ref()))),
     }
 }
 

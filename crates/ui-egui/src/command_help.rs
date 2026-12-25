@@ -64,6 +64,7 @@ pub const DOCUMENTED: &[&str] = &[
     "construct.point.average",
     "construct.point.center",
     "construct.point.edge_plane",
+    "construct.point.mass_center",
     "construct.point.three_planes",
     "construct.point.two_edges",
     "construct.point.vertex",

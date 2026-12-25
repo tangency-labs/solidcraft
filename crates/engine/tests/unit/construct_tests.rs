@@ -542,7 +542,7 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
             PointDef::Center { of } => (vec!["of"], vec![of]),
             PointDef::EdgeAndPlane { edge, plane, .. } => (vec!["edge", "plane"], vec![edge, plane]),
             PointDef::Average { points } => (vec!["points"; 3], points.iter().collect()),
-            PointDef::AlongPath { .. } => panic!("{command}: a point along a path"),
+            PointDef::AlongPath { .. } | PointDef::MassCenter { .. } => panic!("{command}: not made of picks"),
         };
         assert_eq!(refs.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys, "{command}");
         assert!(refs.iter().zip(&saved).all(|((_, reference), saved)| reference == saved), "{command}: {refs:?}");
