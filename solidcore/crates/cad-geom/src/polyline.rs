@@ -2,14 +2,37 @@
 //! it the point nearest a given one lies (a drawing leader's end on an edge, #22195). Points are
 //! [`Vec3`].
 
-use cad_values::Vec3;
+use cad_values::{Vec2, Vec3};
 
 use crate::affine::distance_along;
-use crate::vec_geom::Vec3Geom;
+use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
 /// The polyline's pieces, each from one point to the next.
 fn pieces(line: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
     line.iter().copied().zip(line.iter().skip(1).copied())
+}
+
+/// The distance from `p` to the segment from `a` to `b`.
+#[must_use]
+pub fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b - a;
+    let l2 = ab.len2();
+    let t = if l2 > 0.0 {
+        ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - (a + ab * t)).len()
+}
+
+/// 1 when `p` is on the left of the segment from `a` to `b` or in line with it, else -1.
+#[must_use]
+pub fn segment_side(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    if (b - a).cross(p - a) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
 }
 
 /// The point `t` of the way along polyline `line` (0 its first point, 1 its last), by length; `None`
@@ -129,9 +152,33 @@ pub fn rail_end_levels(
 
 #[cfg(test)]
 mod tests {
-    use super::{polyline_fraction_at, polyline_point_at};
+    use super::{point_segment_distance, polyline_fraction_at, polyline_point_at, segment_side};
+    use crate::Aabb2;
     use crate::vec_geom::Vec3Geom;
-    use cad_values::Vec3;
+    use cad_values::{Vec2, Vec3};
+
+    /// #38663: how far a point is from a segment and on which side of it, and the distance to a
+    /// box that tells a run of segments is farther off.
+    #[test]
+    fn a_point_beside_a_segment_has_a_distance_and_a_side() {
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0));
+        for (p, distance, side) in [
+            (Vec2::new(4.0, 3.0), 3.0, 1.0),
+            (Vec2::new(4.0, -3.0), 3.0, -1.0),
+            (Vec2::new(13.0, 4.0), 5.0, 1.0),
+            (Vec2::new(-3.0, -4.0), 5.0, -1.0),
+            (Vec2::new(12.0, 0.0), 2.0, 1.0),
+        ] {
+            assert!((point_segment_distance(p, a, b) - distance).abs() < 1e-12);
+            assert!((segment_side(p, a, b) - side).abs() < 1e-12);
+            let mut bounds = Aabb2::EMPTY;
+            assert_eq!(bounds.distance2_to(p), f64::INFINITY);
+            bounds.add(a);
+            bounds.add(b);
+            assert!((bounds.distance2_to(p) - distance * distance).abs() < 1e-12);
+        }
+        assert!((point_segment_distance(Vec2::new(3.0, 4.0), a, a) - 5.0).abs() < 1e-12);
+    }
 
     /// A drawing leader on an edge's polyline (#22195): the fraction of its length nearest a
     /// picked point, and the point a fraction along it, are each other's inverse and measure by

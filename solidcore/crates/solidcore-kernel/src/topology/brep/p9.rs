@@ -1176,6 +1176,7 @@ struct SplitUvInput {
     scaled_zero: f64,
     orientation: OrientType,
     for_tessellation: bool,
+    moved_ends: [f64; 2],
 }
 
 /// `sm_MakeVertexSplitUVTrimCurve` for one original edge use and its new piece.
@@ -1197,6 +1198,7 @@ fn split_uv_trim(k: &Kernel, b: &mut Brep, input: SplitUvInput) -> Result<()> {
         scaled_zero,
         orientation,
         for_tessellation,
+        moved_ends,
     } = input;
     let split = crate::topology::brep::p1::make_vertex_split_uv_trim_curve(
         k,
@@ -1208,6 +1210,7 @@ fn split_uv_trim(k: &Kernel, b: &mut Brep, input: SplitUvInput) -> Result<()> {
         scaled_zero,
         orientation,
         for_tessellation,
+        moved_ends,
     );
     // `error::ignored`, not `native_failure`, on purpose: the edge split must
     // complete even when a trim split fails.
@@ -1811,6 +1814,8 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
             .attributes
             .find_attribute(b.key(), crate::geom::attribute::ids::TESSELLATING)
             .is_some();
+        // (the trims above end at a knot within a pole of the edge's own ends)
+        let moved_ends = [ivl1.min() - interval.min(), ivl2.max() - interval.max()];
         for (old_pair, new_pair) in original_uses.chunks_exact(2).zip(new_uses.chunks_exact(2)) {
             let old1 = *required(old_pair.first(), "missing original pair")?;
             let orientation = b.edgeuse(old1)?.orientation;
@@ -1826,6 +1831,7 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
                         scaled_zero: 100.0 * crate::math::EFF_ZERO * (1.0 + split_parameter.abs()),
                         orientation,
                         for_tessellation,
+                        moved_ends,
                     },
                 )?;
             }
