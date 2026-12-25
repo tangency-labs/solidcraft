@@ -2848,7 +2848,8 @@ fn compact_refused_trim(
 ///
 /// It runs while a boolean's cleanup tests two faces for a cover that grows no tolerance
 /// (`Caches::refit_raising_trims`), and while a boolean runs on an edge whose tolerance is
-/// above [`LOOSE_EDGE`] (`Caches::refit_loose_trims`; tangency-labs/solidcraft#26422): a
+/// above [`LOOSE_EDGE`] (`Caches::refit_loose_trims`; tangency-labs/solidcraft#26422), and
+/// where the raise would take the edge past a limit ([`raise_leaves_a_limit`]): any other
 /// trim built outside a boolean (a read, a transform, an offset) is fitted once, as before.
 /// Fitted at the edge's own tolerance, a trim lies up to that tolerance from the edge, and
 /// `SetUVTrimCurve` raises the edge to twice its distance: each further trim of a loose edge,
@@ -2883,8 +2884,10 @@ fn refit_raising_trim(
     let Some(e) = edge(b, eu)? else {
         return Ok(created);
     };
-    let loose = k.caches.refit_loose_trims.get() && b.edge(e)?.tolerance > LOOSE_EDGE;
-    if !k.caches.refit_raising_trims.get() && !loose {
+    let tol = b.edge(e)?.tolerance;
+    let loose = k.caches.refit_loose_trims.get() && tol > LOOSE_EDGE;
+    let refused = raise_leaves_a_limit(b, tol, 2.0 * created.max_dist_to_surf);
+    if !k.caches.refit_raising_trims.get() && !loose && !refused {
         return Ok(created);
     }
     if b.edge(e)?.tolerance >= 2.0 * created.max_dist_to_surf {
@@ -2977,8 +2980,8 @@ fn refit_raising_trim(
 /// B-rep check's limit: never decreasing in `B`, and at least `B`, up to that limit (past it,
 /// `2 * upstream`, below `B`: the unproved fallback below).
 ///
-/// If the resulting raise would take a recordable edge past the record limit, keep its zone
-/// when it is proved to cover the new trim, rounding, and the other uses of the edge.
+/// If the resulting raise would take an edge past the record limit or the B-rep check's
+/// ([`raise_leaves_a_limit`]), keep its zone when it is proved to cover the new trim, rounding, and the other uses of the edge.
 ///
 /// A `B` above twice `upstream` raises the edge only where the B-rep check accepts the
 /// tolerance it leaves ([`within_edge_tolerance_limit`]); past that, upstream's raise. A bound
@@ -3065,16 +3068,28 @@ pub fn trim_raise_distance(
         Some(bound) if bound < upstream && covers(bound, tol.max(2.0 * bound))? => bound,
         _ => upstream,
     };
-    let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
-    let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
-    if tol > record_zone_limit || 2.0 * distance <= record_zone_limit {
+    if !raise_leaves_a_limit(b, tol, 2.0 * distance) {
         return Ok(distance);
     }
-    // A readable record can keep its existing zone when the bound fits inside it.
+    // An edge within the limit can keep its existing zone when the bound fits inside it.
     let Some(bound) = bound_at(tol)?.filter(|bound| bound.is_finite() && *bound <= tol) else {
         return Ok(distance);
     };
     Ok(if covers(bound, tol)? { 0.0 } else { distance })
+}
+
+/// Not upstream: whether raising an edge of `b` from `tolerance` to `raised` takes it past a limit
+/// it is within: the largest zone a record holds
+/// ([`MAX_TOLERANCE`](crate::curve::from_parameters::MAX_TOLERANCE)), or the largest the B-rep
+/// check accepts ([`within_edge_tolerance_limit`]; #37063: an imported edge at 4.99e-5 on a body
+/// of 5e-8 was raised to twice that, a tolerance the check refuses, for a trim its own zone
+/// covered).
+#[must_use]
+pub fn raise_leaves_a_limit(b: &Brep, tolerance: f64, raised: f64) -> bool {
+    let record =
+        crate::curve::from_parameters::zone_tolerance(crate::curve::from_parameters::MAX_TOLERANCE);
+    (tolerance <= record && raised > record)
+        || (within_edge_tolerance_limit(b, tolerance) && !within_edge_tolerance_limit(b, raised))
 }
 
 /// Not upstream: [`trim_raise_distance`] with "Certify geometry" off ([`Kernel::uncertified`]),
@@ -3093,7 +3108,7 @@ pub fn trim_raise_distance(
 ///   distance of every other UV trim of the edge and of the curve to every other face that
 ///   holds no trim ([`sampled_other_trims_gap`]), as the proof lowers it only where the proved
 ///   distances are covered; otherwise upstream's raise, which covers `2 s`.
-/// - A raise past the record limit keeps a recordable edge's zone where `2 s` and the other
+/// - A raise past the record limit or the check's keeps an edge's zone where `2 s` and the other
 ///   uses' sampled distances are within it, as the proof keeps it; elsewhere the proof decides
 ///   (`None`): no edge is taken past the record limit on a sample.
 ///
@@ -3158,8 +3173,17 @@ fn sampled_trim_raise_distance(
     } else {
         upstream
     };
-    if tol > record_zone_limit || 2.0 * distance <= record_zone_limit {
+    if !raise_leaves_a_limit(b, tol, 2.0 * distance) {
         return Ok(Some(distance));
+    }
+    // (#37063: a raise past what the B-rep check accepts leaves a body it refuses, where it
+    // takes the zone as it is if the gaps it measures are within it: kept on the samples there)
+    if within_edge_tolerance_limit(b, tol)
+        && !within_edge_tolerance_limit(b, 2.0 * distance)
+        && lowered_covers_rounding(b, e, seen, tol)?
+        && sampled_other_trims_gap(k, b, eu)?.is_some_and(|gap| gap <= tol)
+    {
+        return Ok(Some(0.0));
     }
     // (kept on the samples where they fit the zone twice over; else the proof decides, which
     // keeps the zone where the trim's bound itself fits it: an edge read from a file with a

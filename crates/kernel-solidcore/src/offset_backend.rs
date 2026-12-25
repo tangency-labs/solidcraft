@@ -239,12 +239,20 @@ pub(crate) fn run_ordered(
     let (sb, ob) = smlib_operand_ordered(b)?;
     let tagged = sb.tagged(0).map_err(|e| failed(name, "tag", e))?;
     let r = op(&tagged, ob.as_ref()).map_err(|e| refused(name, wall, e))?;
-    finish_run(name, b, &sb, ob, r)
+    finish_run(name, b, &sb, ob, r, &mut None)
 }
 
 /// Bring a tagged operation's result back, with its checked geometry and native origins. `sb`
-/// is the SMLib form `b` keeps ([`smlib_operand_ordered`]).
-fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Result<(Body, Option<History>)> {
+/// is the SMLib form `b` keeps ([`smlib_operand_ordered`]). A result the check refuses is put in
+/// `refused`, with its history.
+fn finish_run(
+    name: &str,
+    b: &Body,
+    sb: &Brep,
+    ob: Option<Order>,
+    r: Brep,
+    refused: &mut Option<(Body, Option<History>)>,
+) -> Result<(Body, Option<History>)> {
     use crate::validation::Step;
     let step = crate::validation::step();
     let (body, or) = body_from_smlib_ordered(&r)?;
@@ -255,18 +263,57 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
         }),
         _ => None,
     };
-    if step == Step::Check {
-        check_result(name, b, sb, &body, &history)?;
+    if step == Step::Check
+        && let Some(e) = check_refusal(name, b, sb, &body, &history)?
+    {
+        *refused = Some((body, history));
+        return Err(e);
     }
     let body = if step == Step::Defer { body.left_unchecked(&format!("SMLib {name}"), &[b]) } else { body };
     Ok((body, history))
 }
 
+/// `body`, a result the check refuses, with the 2D curves in its faces that kink made smooth
+/// ([`crate::tolerance_heal::heal_curve_cusps`]): the kernel drops such a curve from an edge that
+/// runs to a face's pointed corner (#37063). `None` unless it then passes the whole check and
+/// everything but those curves is as it was, so that the history of `body` is the result's.
+fn with_smooth_trims(body: &Body) -> Result<Option<Body>> {
+    use solidcore_record::brep::{Brep as Record, Loop};
+    let same_loop = |a: &Loop, b: &Loop| match (a, b) {
+        (Loop::Edges { edges: a }, Loop::Edges { edges: b }) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a.edge, a.forward) == (b.edge, b.forward))
+        }
+        (a, b) => a == b,
+    };
+    let same = |a: &Record, b: &Record| {
+        a.regions == b.regions
+            && a.shells == b.shells
+            && a.edges == b.edges
+            && a.vertices == b.vertices
+            && a.faces.len() == b.faces.len()
+            && a.faces
+                .iter()
+                .zip(&b.faces)
+                .all(|(a, b)| a.surface == b.surface && a.loops.len() == b.loops.len() && a.loops.iter().zip(&b.loops).all(|(a, b)| same_loop(a, b)))
+    };
+    let healed = match crate::tolerance_heal::heal_curve_cusps(body) {
+        Ok(healed) => healed,
+        Err(e) if crate::smlib_boolean::stopped(&e) => return Err(e),
+        Err(_) => None,
+    };
+    Ok(healed.filter(|(made, heal)| heal.check.is_none() && same(body.record(), made.record())).map(|(made, _)| made))
+}
+
 /// SMLib's check of `body`, the result of `name` on `b` with `history`: an error with its
 /// reason unless it passes, or fails only as `sb`, the input, already does.
 fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>) -> Result<()> {
+    check_refusal(name, b, sb, body, history)?.map_or(Ok(()), Err)
+}
+
+/// The refusal [`check_result`] gives, apart from the errors of the check itself.
+fn check_refusal(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>) -> Result<Option<KernelError>> {
     let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())? else {
-        return Ok(());
+        return Ok(None);
     };
     // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share
     let input = sb.try_clone().and_then(|c| c.check(CheckLevel::All));
@@ -274,11 +321,11 @@ fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<H
     // input came with (solidcore#3653).
     let with_history = history.is_some().then(|| body.clone().with_checked_history(history.clone(), &crate::record::counts(&[b])));
     if crate::validation::accepts_inherited(with_history.as_ref(), &detail, std::slice::from_ref(&input), &[b]) {
-        return Ok(());
+        return Ok(None);
     }
     let input = input.is_ok_and(|c| !c.is_valid());
     let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
-    Err(failed(name, what, detail))
+    Ok(Some(failed(name, what, detail)))
 }
 
 /// `first`, the one-sided or symmetric thicken of the open sheet `b`, or where the check refuses
@@ -400,11 +447,15 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
     // A refusal comes with the kernel's own, where the shell itself was refused.
-    let once = |t: f64, rules: ShellRules| {
+    let once = |t: f64, rules: ShellRules, checked: &std::cell::RefCell<Option<_>>| {
         crate::validation::validating(crate::Validation::EachStep, || {
             let (result, walls) =
                 tagged.shell_faces_with_walls(&opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
-            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
+            let mut refused = None;
+            finish_run("shell", b, &sb, order.clone(), result, &mut refused).map(|made| (made, walls.clone())).map_err(|e| {
+                checked.replace(refused.map(|made| (made, walls)));
+                Box::new((e, None))
+            })
         })
         .0
     };
@@ -413,7 +464,22 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
         done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
     };
-    let by = |t: f64, rules: ShellRules| solidcore_ops::session::settling_node_ends(|| once(t, rules), stands);
+    // Where every way is refused, the last result the check refused is taken with its 2D curves
+    // smoothed, if it then passes.
+    let by = |t: f64, rules: ShellRules| {
+        let checked = std::cell::RefCell::new(None);
+        let done = solidcore_ops::session::settling_node_ends(|| once(t, rules, &checked), stands);
+        match (done, checked.into_inner()) {
+            (Err(refusal), Some(((made, history), walls))) if refusal.1.is_none() && !crate::smlib_boolean::stopped(&refusal.0) => {
+                match with_smooth_trims(&made) {
+                    Ok(Some(made)) => Ok(((made, history), walls)),
+                    Ok(None) => Err(refusal),
+                    Err(e) => Err(Box::new((e, None))),
+                }
+            }
+            (done, _) => done,
+        }
+    };
     // A shell the kernel still refuses is tried last by the rules for a curved wall that touches
     // its neighbours at a corner (solidcore#3776): after every way that builds it without them, so
     // that what builds without them keeps its body. A fast run leaves them to the certified run,
@@ -723,7 +789,7 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
         // (no round is told of here: the kernel extended none)
         Err(e) => return crate::swept_face::instead(NAME, b, &picked.input, distance)?.map(|moved| (moved, picked.input)).ok_or(e),
     };
-    let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+    let (r, h) = finish_run(NAME, b, &sb, order, r, &mut None)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         moved = settled;
@@ -768,7 +834,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
         solidcraft_smlib::trace::exported(&r, b.record());
         return Ok(b.unchanged_step());
     }
-    let (r, h) = finish_run(NAME, b, &sb, Some(order), r)?;
+    let (r, h) = finish_run(NAME, b, &sb, Some(order), r, &mut None)?;
     let mut moved = moved_faces(r, h, b, &[chosen]);
     // Not turned, a flat face moves by the part of the motion along its normal.
     let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
@@ -1002,7 +1068,7 @@ fn draft_picked(
         let face = refused_face(&e).and_then(|f| record_face(order.as_ref(), f, b.face_count()));
         on_face(refused(NAME, None, e), face)
     })?;
-    let (r, h) = finish_run(NAME, b, sb, order, r)?;
+    let (r, h) = finish_run(NAME, b, sb, order, r, &mut None)?;
     Ok(moved_faces(r, h, b, &picked.input))
 }
 
