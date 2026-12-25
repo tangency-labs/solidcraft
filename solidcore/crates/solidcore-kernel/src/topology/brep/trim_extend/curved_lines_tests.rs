@@ -448,7 +448,18 @@ fn a_line_past_a_moved_edge_that_cannot_run_on_makes_no_corner() {
             line: true,
         };
         let at = (on.at)(7.0, 10.0);
-        let met = corner(&k, surface, &dom, at, &carry, tip, 4.0, 1e-6).expect("read");
+        let met = corner(
+            &k,
+            surface,
+            &dom,
+            KnotLines::Met,
+            at,
+            &carry,
+            tip,
+            4.0,
+            1e-6,
+        )
+        .expect("read");
         assert_eq!(met.is_some(), meets);
         if let Some(met) = met {
             assert!((met.point - (on.at)(9.0, 10.0)).length() < 2e-6);
