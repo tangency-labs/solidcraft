@@ -591,7 +591,8 @@ These are the pairs solved in closed form; every other pair is traced.
 | plane/cylinder | oblique | an ellipse | same |
 | plane/cone | oblique, steeper than the semi-angle | an ellipse | same |
 | plane/cone | through the apex, along the axis | two lines | same |
-| plane/cone | parabola or hyperbola section, or parallel off-axis | the general intersector | same |
+| plane/cone | parallel to the axis, within the contact tolerance inside the near rim or the intersection tolerance outside it (faces only) | one hyperbola branch | `section_touching_a_rim` |
+| plane/cone | parabola or hyperbola section, or parallel off-axis anywhere else | the general intersector | same |
 | plane/sphere | \|d\| < R | a circle; a touch point at \|d\| = R | `surface/sphere.rs`, `Sphere::intersect_with_plane` |
 | sphere/sphere | not concentric | a circle, or a touch point | `Sphere::intersect_with_sphere` |
 | sphere/cone or cylinder | centre on the axis | circles of the cone or cylinder | `Sphere::intersect_with_cone` |

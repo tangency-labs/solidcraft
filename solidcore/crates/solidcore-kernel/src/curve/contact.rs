@@ -42,15 +42,21 @@ impl<'a> NativeSupport<'a> {
         }
     }
 
-    /// An analytic ellipse or a native positive-weight B-spline over its actual trim.
+    /// An analytic ellipse, or a hyperbola or a native positive-weight B-spline over its
+    /// actual trim.
     pub(crate) fn curve(curve: &'a Curve, interval: &Extent1d) -> Option<Self> {
         if curve.dim() != 3 {
             return None;
         }
         let geometry = match curve.kind() {
             CurveKind::Ellipse(ellipse) => Geometry::Ellipse(ellipse, RadialSupport::curve(curve)?),
-            CurveKind::BSpline(_) => {
-                let hull = curve.hull_points_over(interval)?;
+            // (a hyperbola is evaluated through its rational B-spline, so it lies in the hull
+            // of that one's control points)
+            CurveKind::BSpline(_) | CurveKind::Hyperbola(_) => {
+                let hull = match curve.kind() {
+                    CurveKind::Hyperbola(h) => h.base().hull_points_over(interval)?,
+                    _ => curve.hull_points_over(interval)?,
+                };
                 if hull.is_empty()
                     || !hull.iter().all(|(p, e)| {
                         [p.x, p.y, p.z, *e].iter().all(|v| v.is_finite()) && *e >= 0.0
@@ -480,5 +486,36 @@ mod tests {
             }
         }
         assert!(apart > 500 && near > 500, "apart {apart}, near {near}");
+    }
+
+    /// #37653: the branch a cone of 60 degrees leaves on a flat `gap` outside its rim,
+    /// against the point the rim starts at, square across from the branch's vertex. The flat
+    /// is the plane of the branch, so the two are proved apart where the gap is over the
+    /// coincidence reach of two zones of 1e-5 (1e-5), and only there.
+    #[test]
+    fn a_hyperbola_is_proved_clear_of_a_point_beside_its_plane() {
+        let k = Kernel::default();
+        let slope = crate::math::det::tan(crate::math::PI / 3.0);
+        for (gap, apart) in [
+            (4.25e-6, false),
+            (0.9e-5, false),
+            (1.05e-5, true),
+            (1.9e-5, true),
+        ] {
+            let d = 5.0 + gap;
+            let interval = Extent1d::from_min_max(-1.0, 1.0);
+            let branch = Curve::from(crate::curve::hyperbola::Hyperbola::new(
+                Point3::new(d, 0.0, -5.0 / slope),
+                Vec3::Z,
+                Vec3::Y,
+                interval,
+                d / slope,
+                d,
+                3,
+            ));
+            let support = NativeSupport::curve(&branch, &interval).unwrap();
+            let start = NativeSupport::point(Point3::new(5.0, 0.0, 0.0));
+            assert_eq!(support.disjoint(&k, 1e-5, &start, 1e-5), apart, "gap {gap}");
+        }
     }
 }
