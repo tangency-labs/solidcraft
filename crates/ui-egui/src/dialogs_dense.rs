@@ -1167,7 +1167,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 d.awaiting_pick = false;
             }
         }
-        Kind::Text(k) => enter |= crate::sketch_text::rows(host, k, &mut d.inputs, &mut d.active),
+        Kind::Text(k) => enter |= crate::sketch_text::rows(host, k, &app.session.doc, &mut d.inputs, &mut d.active),
         Kind::TextMove(k) => enter |= crate::sketch_text_move::rows(host, k),
         Kind::EditParam { name, expr } => {
             enter |= render(
@@ -2069,6 +2069,31 @@ fn degrees(text: &str) -> Option<f64> {
     matches!(kind, solidcraft_engine::doc::expr::Kind::Angle).then(|| value * per_unit * 180.0 / std::f64::consts::PI)
 }
 
+/// Each compact menu covers all eight subsets of the three source axes.
+/// Keep only the command's six booleans with the dialog, even on tool repeat.
+fn align_frame_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    use crate::dialogs_align::frames;
+    let mut on = frames::enabled(d);
+    render(host, [Field::toggle("align_match", tr!("align.match"), &mut on).target("dialog:align:match").with_help(tr!("align.match_tip"))]);
+    frames::configure(d, on);
+    if on {
+        picks_range(host, d, &app.session, 3..5, PickLayout::Inline);
+        let mut enabled = frames::axes(d);
+        let directions = ["U V W", "U", "V", "W", "U V", "U W", "V W", tr!("None")];
+        let masks = [7u8, 1, 2, 4, 3, 5, 6, 0];
+        for (start, id, label) in [(0, "align_travel", tr!("align.travel")), (3, "align_turn", tr!("align.turn"))] {
+            let bits = |m: u8| [m & 1 != 0, m & 2 != 0, m & 4 != 0];
+            let mut selected = masks.iter().position(|m| bits(*m) == enabled[start..start + 3]).unwrap_or(0);
+            render(host, [Field::choice(id, label, &mut selected, &directions).with_help(tr!("align.axes_tip"))]);
+            if let Some(&m) = masks.get(selected) {
+                enabled[start..start + 3].copy_from_slice(&bits(m));
+            }
+        }
+        d.extra.insert("match_axes".into(), json!(enabled));
+    }
+    on
+}
+
 /// Align (#21331): From, To, Flip and Angle on top; the axes, Object Type and the bodies or
 /// components that move besides the From pick's under Options; the snaps under Advanced.
 fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
@@ -2086,13 +2111,16 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
             None => flip_field,
         }],
     );
+    let matching = align_frame_rows(app, d, host);
     // A turn about the target's direction after the move (#6257).
-    let enter = !components && render(host, [Field::expr("angle", "Angle", &mut turn, solidcraft_ui_text::tr_label("none"))]);
+    let may_turn = !matching || crate::dialogs_align::frames::axes(d)[3..].contains(&true);
+    let enter =
+        (!components || matching) && render(host, [Field::expr("angle", "Angle", &mut turn, solidcraft_ui_text::tr_label("none")).enabled(may_turn)]);
     if let Kind::Align { flip, angle, .. } = &mut d.kind {
         (*flip, *angle) = (on, turn);
     }
     if host.expanded("align_options", "Options", false) {
-        if !components {
+        if !components && !matching {
             let [x, y, z] = &mut xyz;
             render(host, [Field::toggle("x", "X", x), Field::toggle("y", "Y", y), Field::toggle("z", "Z", z)]);
         }
@@ -2102,7 +2130,7 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     // Auto takes what each pick is: a face its plane, a round edge or face its circle, a point
     // itself. The snaps only change that for a face (its centre, or a joint origin).
     let snaps = &crate::dialogs_align::SNAPS[..if components { 2 } else { 3 }];
-    if host.expanded("align_advanced", "Advanced", false) {
+    if !matching && host.expanded("align_advanced", "Advanced", false) {
         for (label, key) in [("From Snap", "from_snap"), ("To Snap", "to_snap")] {
             extra_choice(host, &mut d.extra, label, key, key, snaps);
         }
@@ -2483,7 +2511,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     crate::dialogs_sweep::rail_fit_row(host, "lf", rail_fit);
                 }
                 // How smoothly each end meets its section's extrusion (#20545).
-                crate::dialogs_surface::loft_continuity_rows(host, "lf", continuity);
+                crate::dialogs_surface::loft_continuity_rows(host, "lf", continuity, None);
             }
         }
         Kind::Sweep { operation, opts } => {
@@ -3712,6 +3740,114 @@ mod tests {
         match &h.app.session.doc.feature(round).unwrap().kind {
             FeatureKind::Fillet { edges, .. } => assert_eq!(edges.len(), 3, "{edges:?}"),
             k => panic!("{k:?}"),
+        }
+    }
+
+    /// #37850: an object of a pattern or a Mirror that an upstream edit removed. Four 5 x 5 x 40
+    /// posts (1000 mm³ each) along X, patterned 3 along Y or mirrored. With a count of 3 the fourth
+    /// is gone: it is listed apart, first, OK asks before dropping it, and its row's remove button
+    /// takes it out alone. With the third skipped instead, that one stays listed, first, with why,
+    /// and OK applies with it or without it. Either way 3 posts are left: 3 x 3 = 9 with the
+    /// pattern, and 3 x 2 = 6 with the Mirror.
+    #[test]
+    fn edit_feature_marks_a_patterns_missing_body_and_takes_it_out_on_request() {
+        crate::i18n::install();
+        let ok = |h: &mut Harness| {
+            h.step(&json!({"widget":"OK"})).unwrap();
+            for _ in 0..200 {
+                if h.app.dialog.as_ref().is_none_or(|d| d.error.is_some()) {
+                    break;
+                }
+                h.frames(1);
+            }
+        };
+        let volume = |h: &Harness| -> f64 {
+            let state = h.app.session.world_state().unwrap();
+            state.bodies.iter().map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).sum()
+        };
+        let posts = json!(["Post", "Post (2)", "Post (3)", "Post (4)"]);
+        let again = json!({"bodies": posts, "dir1": [0, 1, 0], "count1": 3, "spacing1": 30});
+        for (command, params, total) in
+            [("solid.pattern.rectangular", again, 9000.0), ("solid.mirror", json!({"bodies": posts, "plane": "XZ"}), 6000.0)]
+        {
+            let mut h = Harness::new();
+            h.call("ui.resize", json!({"width":1400,"height":1000}));
+            h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 40, "corner": [0, 1, 0], "body_name": "Post"})).unwrap();
+            let row = |count: u32, skip: &[u32]| json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": count, "spacing1": 20, "skip": skip});
+            h.app.run("solid.pattern.rectangular", row(4, &[])).unwrap();
+            h.app.run(command, params).unwrap();
+            let id = h.app.session.doc.features.last().unwrap().id;
+            let redefine_row = |h: &mut Harness, count: u32, skip: &[u32]| {
+                let p = json!({"feature": "RectangularPattern1", "command": "solid.pattern.rectangular", "params": row(count, skip)});
+                h.app.run("timeline.redefine", p).unwrap();
+            };
+            let listed = |h: &Harness| match &h.app.session.doc.feature(id).unwrap().kind {
+                FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } => bodies.iter().map(|b| b.0.clone()).collect::<Vec<_>>(),
+                k => panic!("{k:?}"),
+            };
+            // The rows drawn under Objects, by the handle each gets.
+            let rows = || (0..9).filter(|k| scenario::rect_of(&format!("dialog:list:Objects:{k}")).is_some()).count();
+
+            // Every body is there: nothing is marked, and the list stays closed.
+            h.app.edit_feature(id);
+            h.frames(4);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert!(d.missing_bodies.is_empty() && d.left_out_bodies.is_empty() && d.listed.is_none(), "{command}");
+            assert_eq!(d.inputs[0].items.len(), 4, "{command}");
+            h.step(&json!({"widget":"Cancel"})).unwrap();
+            h.frames(2);
+
+            // One of the four is skipped: it is still listed, first, and OK keeps it.
+            redefine_row(&mut h, 4, &[3]);
+            h.app.edit_feature(id);
+            h.frames(4);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert!(d.missing_bodies.is_empty(), "{command}: {:?}", d.missing_bodies);
+            assert_eq!((d.listed, rows()), (Some(0), 4), "{command}");
+            let first = d.listed_items(&h.app.session, 0).first().cloned().unwrap();
+            assert_eq!(first, Sel::Body { name: "Post (3)".into() }, "{command}");
+            let (label, detail, tone) = selection_row_parts(&h.app.session, crate::prefs::OriginPlaneNames::default(), d, &d.inputs[0], &first);
+            assert_eq!((label.as_str(), detail.as_deref()), ("Post (3)", Some("skipped in RectangularPattern1")), "{command}");
+            assert_eq!(tone, solidcraft_ui_intent::form::PickTone::Warning, "{command}");
+            ok(&mut h);
+            assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            assert_eq!(listed(&h).len(), 4, "{command}");
+            assert!((volume(&h) - total).abs() < 1e-6 * total, "{command}: {}", volume(&h));
+
+            // One of the four is gone: OK asks first and changes nothing yet.
+            redefine_row(&mut h, 3, &[]);
+            assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_some()), "{command}");
+            h.app.edit_feature(id);
+            h.frames(4);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.missing_bodies, ["Post (4)"], "{command}");
+            assert_eq!(d.inputs[0].items.len(), 3, "{command}");
+            assert_eq!((d.listed, rows()), (Some(0), 4), "{command}");
+            ok(&mut h);
+            // The dialog scrolls the message and its button into view, over some frames.
+            for _ in 0..120 {
+                h.frames(1);
+                if scenario::handle_at("dialog:drop_missing_objects").is_some() {
+                    break;
+                }
+            }
+            let d = h.app.dialog.as_ref().expect("the dialog stays open");
+            assert_eq!(d.error.as_deref(), Some(MISSING_BODIES), "{command}");
+            let button = scenario::rect_of("dialog:drop_missing_objects");
+            assert!(scenario::handle_at("dialog:drop_missing_objects").is_some(), "{command}: the button is at {button:?}");
+            assert!(scenario::handle_at("dialog:create_issue").is_none(), "{command}: guidance, not a failure to report");
+            assert_eq!(listed(&h).len(), 4, "{command}");
+            // Its row's remove button takes that one out, and OK then applies.
+            h.step(&json!({"click":{"handle":"dialog:list:Objects:0:remove"}})).unwrap();
+            h.frames(2);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert!(d.missing_bodies.is_empty() && d.error.is_none(), "{command}: {:?}", d.error);
+            assert_eq!((d.inputs[0].items.len(), rows()), (3, 3), "{command}");
+            ok(&mut h);
+            assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            assert_eq!(listed(&h), ["Post", "Post (2)", "Post (3)"], "{command}");
+            assert_eq!(h.app.session.model.result(id).and_then(|r| r.error.clone()), None, "{command}");
+            assert!((volume(&h) - total).abs() < 1e-6 * total, "{command}: {}", volume(&h));
         }
     }
 

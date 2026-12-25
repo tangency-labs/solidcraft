@@ -12,6 +12,7 @@ mod driven;
 mod extrusion_preview;
 mod freeze;
 mod merge_edge;
+mod net_lines;
 mod objects;
 mod placement;
 mod surface_extrusion;
@@ -22,6 +23,7 @@ pub mod validation;
 
 pub use driven::DrivenShift;
 pub use extrusion_preview::{ExtrusionPreview, ExtrusionResponse};
+pub use net_lines::{NetLine, NetPick};
 pub use objects::Part;
 pub use transform_job::{BrowserTransform, FormTargetSpace, FormTransformJob, FormTransformStamp, PreparedFormTransform};
 pub(crate) use transform_job::{derived_edit_tolerance, qualify_derived_edit};
