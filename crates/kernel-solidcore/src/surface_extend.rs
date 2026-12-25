@@ -107,7 +107,7 @@ use solidcraft_smlib::trim::{Continuation, Measure};
 use crate::body::Body;
 use crate::history::{Change, FaceOrigin, FaceProv};
 use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
-use crate::surface_ruled::{Ruled, RuledCorners, RuledMode};
+use crate::surface_ruled::{Follow, Ruled, RuledCorners, RuledMode, copies_a_face};
 use crate::surface_trim::TrimKeep;
 use crate::surfaces::{Parts, nearest_record_edge};
 use crate::{KernelError, Result, SplitTool, record};
@@ -3055,8 +3055,8 @@ fn face_taken(body: &Body, record: &brep::Brep, edges: &BTreeSet<usize>) -> Resu
 fn law_between(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &Ruled, opts: &ExtendOptions) -> Result<Body> {
     let strips = each_chain(picks, |chain| {
         match opts.limit {
-            ExtendLimit::Distance(d) => off_the_body(body, picks, chain, rule, Some(d))?,
-            ExtendLimit::UpTo(_) => off_the_body(body, picks, chain, rule, None)?,
+            ExtendLimit::Distance(d) => off_the_body(body, picks, chain, rule, runs_for(opts.limit), Some(d))?,
+            ExtendLimit::UpTo(_) => off_the_body(body, picks, chain, rule, runs_for(opts.limit), None)?,
             _ => {}
         }
         match opts.limit {
@@ -3092,7 +3092,7 @@ fn law_between(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &Ruled
 fn law_on_boundary(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &Ruled, limit: ExtendLimit) -> Result<(Body, Vec<usize>)> {
     let along = matches!(rule.mode, RuledMode::Direction(_));
     if along {
-        each_chain(picks, |chain| off_the_body(body, picks, chain, rule, None))?;
+        each_chain(picks, |chain| off_the_body(body, picks, chain, rule, runs_for(limit), None))?;
     }
     let mut met = BTreeSet::new();
     let strips = match limit {
@@ -3240,6 +3240,38 @@ const PROBE_CLEARANCE: f64 = 8.0;
 /// not build (one folding sooner, on a tightly curved edge).
 const PROBE_HALVINGS: usize = 8;
 
+/// The plane a cut by `tool` stops an extension at, a point of it and its normal: a plane's own or
+/// a flat face's. `None` for a curved face and for curves.
+fn flat_target(tool: &SplitTool) -> Option<(Vec3, Vec3)> {
+    match tool {
+        SplitTool::Plane(plane) => Some((plane.origin, plane.normal())),
+        SplitTool::Face { body, face } => match crate::surface_kind::face_surface(body, *face)? {
+            crate::surface_kind::FaceSurface::Plane { normal, point } => Some((point, normal.vec())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// How far from `p` along the unit `along` the plane through a point with a normal lies: 0 where
+/// it is behind, or never met.
+fn run_to(p: Vec3, along: Vec3, (point, normal): (Vec3, Vec3)) -> f64 {
+    let run = (point - p).dot(normal) / along.dot(normal);
+    if run.is_finite() && run > 0.0 { run } else { 0.0 }
+}
+
+/// How far a law strip that goes as far as `limit` says runs from a point of its edge in a unit
+/// direction: its distance, or to the plane its target lies in ([`flat_target`]). 0 where that is
+/// not known before the cut: up to a curved face, curves or a whole body.
+fn runs_for(limit: ExtendLimit<'_>) -> impl Fn(Vec3, Vec3) -> f64 {
+    let (by, flat) = match limit {
+        ExtendLimit::Distance(d) => (d, None),
+        ExtendLimit::UpTo(tool) => (0.0, flat_target(tool)),
+        _ => (0.0, None),
+    };
+    move |p, along| flat.map_or(by, |plane| run_to(p, along, plane))
+}
+
 /// Refuses a law strip off `chain` that would lie on a face of the body itself: off edges between
 /// two faces, an angle that turns it onto the other face beside its edges (the top face the
 /// reference and -90° on a box's top edge lays it on the side face below); along a fixed
@@ -3251,13 +3283,29 @@ const PROBE_HALVINGS: usize = 8;
 /// whether it lies on the body, and shorter ones after it while it does ([`lies_however_short`]).
 /// One that never builds proves nothing, and the strip asked for answers for itself.
 ///
+/// Lying on the body however short it is does not make a strip a copy: where the body bends away
+/// smoothly at the edge (a round off the top, a wall going over into an arc) the distance between
+/// them shrinks with the square of the length, so a short strip only lies closer. So one whose
+/// probes all lie on the body is refused only if its rulings also stay on a face beside the edge,
+/// wherever they are beside it, to second order and as far as `length` says (how far the strip
+/// asked for runs from a point of its edge in a direction, [`runs_for`]:
+/// [`copies_a_face`]).
+///
 /// A face narrower than the probe reaches is passed over by it, so a strip `distance` long,
 /// shorter than the probe, is asked itself the same way, within the body's own modelling
 /// tolerance ([`Body::tolerance`]) and built as closely ([`law_strip_within`]). The point inside
 /// it lies near its edge, where a strip that leaves the face at a small angle is still within the
 /// tolerance of it: it lies on the face only where it would not have left it by its far edge
-/// either ([`runs_along`]).
-fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, distance: Option<f64>) -> Result<()> {
+/// either ([`runs_along`]). It too is a copy only if its rulings stay on a face, by the same angle
+/// and bend, read from nearer the edge.
+fn off_the_body(
+    body: &Body,
+    picks: &LawChains,
+    chain: &LawChain,
+    rule: &Ruled,
+    length: impl Fn(Vec3, Vec3) -> f64,
+    distance: Option<f64>,
+) -> Result<()> {
     let longest = body.size().max(1e-6) * PROBE_REACH;
     let tol = far_tolerance(body.size(), longest);
     let on_a_face = |probe: &Body, _| -> Result<bool> {
@@ -3268,9 +3316,16 @@ fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, 
         }
         Ok(false)
     };
-    let (mut lies, reach) = lies_however_short(longest, tol, true, |r| law_strip(body, picks, chain, rule, r), on_a_face)?;
+    let copies = |within: f64| {
+        let read = Follow { clear: PROBE_CLEARANCE * within, within, reach: longest, tol };
+        copies_a_face(body, &chain.at, &Ruled { distance: longest, ..*rule }, picks.beside.as_ref(), &length, read)
+    };
+    let (lies, reach) = lies_however_short(longest, tol, true, |r| law_strip(body, picks, chain, rule, r), on_a_face)?;
+    let mut copy = lies && copies(tol)?;
     let near = body.tolerance();
-    if let Some(d) = distance.filter(|d| !lies && *d < reach && d / 2.0 > PROBE_CLEARANCE * near) {
+    // The longest strip no probe has answered for: none was clear of the body, or the last one was.
+    let open = if lies { longest } else { reach };
+    if let Some(d) = distance.filter(|d| !copy && *d < open && d / 2.0 > PROBE_CLEARANCE * near) {
         let along_a_face = |strip: &Body, length: f64| -> Result<bool> {
             for f in 0..strip.face_count() {
                 if runs_along(body, chain, strip.point_inside_face(f)?, length, near)? {
@@ -3279,9 +3334,10 @@ fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, 
             }
             Ok(false)
         };
-        (lies, _) = lies_however_short(d, near, false, |r| law_strip_within(body, picks, chain, rule, r, near), along_a_face)?;
+        let (lies, _) = lies_however_short(d, near, false, |r| law_strip_within(body, picks, chain, rule, r, near), along_a_face)?;
+        copy = lies && copies(near)?;
     }
-    if lies {
+    if copy {
         let other = if matches!(rule.mode, RuledMode::Direction(_)) { "direction" } else { "angle or reference face" };
         return Err(KernelError::Invalid(format!("the Angle strip would lie on a face of the body beside the picked edges: use another {other}")));
     }
@@ -3679,6 +3735,7 @@ mod tests {
     use crate::{measure, patch_region};
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use solidcraft_geom::bspline::NurbsSurface;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
 
     /// The neighbouring piece's conversion for the join keeps its errors, as
@@ -6185,7 +6242,8 @@ mod tests {
         // its own reasons, which are not this check's).
         let edges = edges_at(b.record(), b.size(), &at).unwrap();
         let picks = law_chains(b.record(), &at, &edges).unwrap();
-        off_the_body(&b, &picks, &picks.chains[0], &law_rulings(&law_from(0.0, ExtendLimit::Distance(1.0), top)).unwrap(), None).unwrap();
+        let rule = law_rulings(&law_from(0.0, ExtendLimit::Distance(1.0), top)).unwrap();
+        off_the_body(&b, &picks, &picks.chains[0], &rule, |_, _| 3e-4, None).unwrap();
         if let Err(e) = extend_surface_noted(&b, &at, &law_from(0.0, ExtendLimit::Distance(3e-4), top)) {
             assert!(!e.to_string().contains("would lie on a face of the body"), "{e}");
         }
@@ -6212,6 +6270,145 @@ mod tests {
         let turned = [-90.0, 90.0].map(|a| extend_surface_noted(&b, &at, &law_from(a, ExtendLimit::Distance(0.1), floor)));
         let refused = turned.iter().filter(|r| r.as_ref().is_err_and(|e| e.to_string().contains("would lie on a face of the body"))).count();
         assert_eq!((refused, turned.iter().filter(|r| r.is_ok()).count()), (1, 1));
+    }
+
+    /// A box from the origin with its long top edge at its greatest x rounded.
+    fn rounded_box(size: Vec3, radius: f64) -> Body {
+        let b = crate::box_solid(Vec3::ZERO, size).unwrap();
+        crate::fillet(&b, &[Vec3::new(size.x, size.y / 2.0, size.z)], radius).unwrap()
+    }
+
+    /// A wall 12 tall (y = 0, x 0…`width`) going over into a quarter round of `radius` that bends
+    /// toward +y from z = 12 on: a sheet of two faces, tangent at y = 0, z = 12.
+    fn wall_into_arc(width: f64, radius: f64) -> Body {
+        let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 12.0) };
+        let arc = Seg2::Arc { center: Vec2::new(radius, 12.0), radius, start: PI, sweep: -FRAC_PI_2 };
+        let b = crate::extrude_sheet(&Plane::YZ, &[vec![line, arc]], 0.0, width).unwrap();
+        assert_eq!(b.face_count(), 2);
+        b
+    }
+
+    fn on_the_body(r: Result<(Body, Vec<ExtendNote>)>) -> bool {
+        r.is_err_and(|e| e.to_string().contains("would lie on a face of the body"))
+    }
+
+    /// Where a round meets the top face it leaves, the strip off the top at 0° goes straight on
+    /// while the round falls away below it, by d² / 2R: no copy of it, whatever the sizes. Its
+    /// area is the box's width times the length (the reported box: 34.58 × 15.16 = 524.23), also
+    /// 0.1 long (off the round by 0.0003 only) and up to a plane that far on.
+    #[test]
+    fn a_law_strip_straight_on_where_a_round_falls_away_is_built() {
+        for (x, y, z, radius, d) in [
+            (37.89, 34.58, 24.36, 20.14, 15.16),
+            (37.89, 34.58, 24.36, 20.14, 0.1),
+            (20.0, 20.0, 20.0, 5.0, 10.0),
+            (60.0, 25.0, 30.0, 18.0, 7.0),
+            (100.0, 60.0, 40.0, 12.0, 30.0),
+            (200.0, 150.0, 50.0, 45.0, 80.0),
+            (31.0, 47.0, 29.0, 27.0, 3.0),
+        ] {
+            let b = rounded_box(Vec3::new(x, y, z), radius);
+            let at = [Vec3::new(x - radius, y / 2.0, z)];
+            let top = Some(Vec3::new((x - radius) / 2.0, y / 2.0, z));
+            let to = SplitTool::Plane(Plane::from_normal(Vec3::new(x - radius + d, 0.0, 0.0), Vec3::X).unwrap());
+            for limit in [ExtendLimit::Distance(d), ExtendLimit::UpTo(&to)] {
+                let (out, _) = extend_surface_noted(&b, &at, &law_from(0.0, limit, top)).unwrap();
+                assert!(rel(area(&out), y * d) < 1e-9, "{x} x {y} x {z}, radius {radius}: {} not {}", area(&out), y * d);
+                assert!(has_vertex(&out, Vec3::new(x - radius + d, 0.0, z), 1e-6));
+            }
+        }
+    }
+
+    /// A flat wall going over into an arc, off the wall at 0° and a few degrees either side: the
+    /// strip is a plane rectangle, the sheet's width times its length, its far edge at
+    /// 12 + d cos θ, however large the arc.
+    #[test]
+    fn a_law_strip_off_a_wall_going_over_into_an_arc_is_built() {
+        for (width, radius, d) in [(20.0, 8.0, 10.0), (35.0, 25.0, 12.0), (17.0, 60.0, 9.0), (50.0, 140.0, 25.0)] {
+            let b = wall_into_arc(width, radius);
+            let at = [Vec3::new(width / 2.0, 0.0, 12.0)];
+            let wall = Some(Vec3::new(width / 2.0, 0.0, 6.0));
+            for deg in [0.0f64, 0.5, 1.0, 3.0, -0.5, -1.0, -3.0] {
+                let (out, _) = extend_surface_noted(&b, &at, &law_from(deg, ExtendLimit::Distance(d), wall)).unwrap();
+                assert!(rel(area(&out), width * d) < 1e-9, "radius {radius}, {deg}°: {} not {}", area(&out), width * d);
+                let top = measure(&out).unwrap().bbox.max.z;
+                assert!((top - 12.0 - d * deg.to_radians().det_cos()).abs() < 1e-6, "radius {radius}, {deg}°: {top}");
+            }
+        }
+    }
+
+    /// Strips that do lie on the face across their edge stay refused, however short, and also
+    /// longer than that face: down a box's side (20 tall), down a cylinder's wall from its top
+    /// disc, back down the wall from the arc it goes over into (12 tall), and off two edges of a
+    /// rounded box's top where only the one at the flat end is a copy (the other stands inside the
+    /// box, square to the top).
+    #[test]
+    fn a_law_strip_that_is_a_copy_of_a_face_is_refused_however_long() {
+        let refused = |b: &Body, at: &[Vec3], face: Vec3, deg: f64, lengths: &[f64]| {
+            for d in lengths {
+                assert!(on_the_body(extend_surface_noted(b, at, &law_from(deg, ExtendLimit::Distance(*d), Some(face)))), "{deg}°, {d}");
+            }
+        };
+        refused(&cube20(), &[Vec3::new(10.0, 20.0, 20.0)], Vec3::new(10.0, 10.0, 20.0), -90.0, &[0.5, 10.0, 25.0, 300.0]);
+        let can = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        refused(&can, &[Vec3::new(10.0, 0.0, 20.0)], Vec3::new(0.0, 0.0, 20.0), -90.0, &[0.5, 10.0, 30.0]);
+        let on_arc = Vec3::new(10.0, 25.0 - 25.0 * FRAC_PI_4.det_cos(), 12.0 + 25.0 * FRAC_PI_4.det_sin());
+        refused(&wall_into_arc(20.0, 25.0), &[Vec3::new(10.0, 0.0, 12.0)], on_arc, 0.0, &[0.5, 5.0, 20.0]);
+        let b = rounded_box(Vec3::new(40.0, 30.0, 24.0), 20.0);
+        refused(&b, &[Vec3::new(10.0, 0.0, 24.0), Vec3::new(20.0, 15.0, 24.0)], Vec3::new(10.0, 15.0, 24.0), -90.0, &[5.0]);
+    }
+
+    /// A floor with a wall of one spline face on its back edge: flat (y = 20) to z = 10, then
+    /// y = 20 + 5t², z = 10 + 10t. Up the wall 6 or 10 the strip is a copy of it, by a distance or
+    /// up to a plane; 18 long it has left the wall (3.2 off it) and is built, 20 × 18 = 360. On a
+    /// wall that starts with no curvature at the edge (y = 20 + 5 (z / 20)³), 15 long: 300.
+    #[test]
+    fn a_law_strip_up_a_face_that_bends_away_later() {
+        let wall = |knots: Vec<f64>, degree: usize, rows: &[[f64; 2]]| {
+            let points: Vec<Vec3> = rows.iter().flat_map(|r| [Vec3::new(0.0, r[0], r[1]), Vec3::new(20.0, r[0], r[1])]).collect();
+            let s = NurbsSurface::new([1, degree], [vec![0.0, 0.0, 1.0, 1.0], knots], &points, &vec![1.0; points.len()]).unwrap();
+            sewn_up(&floor(&FLOOR), &crate::surfaces::tensor_sheet(&s).unwrap())
+        };
+        let at = [Vec3::new(10.0, 20.0, 0.0)];
+        // Which way is up from the floor depends on its normal.
+        let up = |b: &Body, limit: ExtendLimit| {
+            let f = crate::surfaces::picked_face(b, Vec3::new(10.0, 10.0, 0.0)).unwrap();
+            let n = b.face_normal_at(f, Vec3::new(10.0, 10.0, 0.0)).unwrap().unwrap();
+            extend_surface_noted(b, &at, &law_from(90.0 * n.z.signum(), limit, Some(Vec3::new(10.0, 10.0, 0.0))))
+        };
+        let level = |z: f64| SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, z), Vec3::Z).unwrap());
+        let bent = wall(vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0], 2, &[[20.0, 0.0], [20.0, 5.0], [20.0, 10.0], [20.0, 15.0], [25.0, 20.0]]);
+        for z in [6.0, 10.0] {
+            assert!(on_the_body(up(&bent, ExtendLimit::Distance(z))), "{z}");
+            assert!(on_the_body(up(&bent, ExtendLimit::UpTo(&level(z)))), "up to {z}");
+        }
+        let third = 20.0 / 3.0;
+        let eased = wall(vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], 3, &[[20.0, 0.0], [20.0, third], [20.0, 2.0 * third], [25.0, 20.0]]);
+        for (b, z) in [(&bent, 18.0), (&eased, 15.0)] {
+            for limit in [ExtendLimit::Distance(z), ExtendLimit::UpTo(&level(z))] {
+                let (out, _) = up(b, limit).unwrap();
+                assert!(rel(area(&out), 20.0 * z) < 1e-9, "{} not {}", area(&out), 20.0 * z);
+                assert!(has_vertex(&out, Vec3::new(20.0, 20.0, z), 1e-6));
+            }
+        }
+    }
+
+    /// The reported box at a hundredth and a hundred times its size, and 25 m from the origin:
+    /// the strip off its round is built (its area by the square of the scale), and the one down
+    /// its flat end is still refused.
+    #[test]
+    fn the_check_for_a_copy_goes_with_the_size_and_place_of_the_body() {
+        for (k, from) in [(0.01, Vec3::ZERO), (100.0, Vec3::ZERO), (1.0, Vec3::new(2e4, -1.5e4, 5e3))] {
+            let (size, radius, d) = (Vec3::new(37.89, 34.58, 24.36) * k, 20.14 * k, 15.16 * k);
+            let b = crate::box_solid(from, from + size).unwrap();
+            let b = crate::fillet(&b, &[from + Vec3::new(size.x, size.y / 2.0, size.z)], radius).unwrap();
+            let top = Some(from + Vec3::new((size.x - radius) / 2.0, size.y / 2.0, size.z));
+            let at = [from + Vec3::new(size.x - radius, size.y / 2.0, size.z)];
+            let (out, _) = extend_surface_noted(&b, &at, &law_from(0.0, ExtendLimit::Distance(d), top)).unwrap();
+            assert!(rel(area(&out), 524.2328 * k * k) < 1e-6, "x{k} at {from}: {}", area(&out));
+            let end = [from + Vec3::new((size.x - radius) / 2.0, 0.0, size.z)];
+            assert!(on_the_body(extend_surface_noted(&b, &end, &law_from(-90.0, ExtendLimit::Distance(d), top))), "x{k} at {from}");
+        }
     }
 
     /// A tall thin cylinder (radius 1, 1000 tall), its top rim, the wall the reference, -60°: the
