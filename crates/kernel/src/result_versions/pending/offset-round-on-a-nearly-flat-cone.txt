@@ -1,0 +1,1 @@
+offset: a round put back between a wall and an end that is a cone nearly flat (a revolve whose sketch plane is about 1e-6 off square) is built, as a fillet there is (#39425)

@@ -845,7 +845,22 @@ impl PrimitiveCreation {
                 tangent /= tangent.length();
                 if tangent.is_perpendicular_to(axis, angle_tol) {
                     let zero = scaled_zero2(&ends.start, &ends.end);
-                    let param = line_closest_point(axis_base, axis, ends.start);
+                    // Not upstream (solidcraft#39425): a line that leans a little sweeps a plane
+                    // square to the axis all the same, level with its end farther from it. Taken
+                    // along the line, the plane leant as much, and its rim, meeting the wall on
+                    // the line's side, missed it across the axis by twice the line's rise. A line
+                    // square but for rounding keeps its frame.
+                    let leans = tangent.dot(axis).abs() > EFF_ZERO * axis.length();
+                    let level = if leans && end_dist > start_dist {
+                        ends.end
+                    } else {
+                        ends.start
+                    };
+                    if leans {
+                        let rise = tangent.dot(axis) / axis.length_squared();
+                        tangent = (tangent - axis * rise).unitize()?;
+                    }
+                    let param = line_closest_point(axis_base, axis, level);
                     let origin = axis_base + param * axis;
                     if start_dist > end_dist {
                         tangent *= -1.0;

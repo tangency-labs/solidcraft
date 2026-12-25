@@ -1,0 +1,1 @@
+blend: a round between a wall and an end that is a cone nearly flat (a revolve whose sketch plane is about 1e-6 off square) is built where its section's two feet came out unequally far from its centre by a rounding (#39425)
