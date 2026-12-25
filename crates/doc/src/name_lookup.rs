@@ -3394,20 +3394,18 @@ fn split_face_own_name(n: &str) -> String {
 /// For a face list's stored name that is the own name of a face now split into pieces
 /// ([`name_whole_split_faces`]): each piece, as `(body index, face index, point)`, with a point
 /// clear of the piece's edges nearest the saved pick `p`. `None` for a piece name, a face that is
-/// whole, or pieces on several bodies. The pieces are looked for on `body`, the feature's own, as
-/// they were when the list was named: a cut's tool that is kept has faces of the same name.
+/// whole, or pieces on several bodies. The pieces are looked for on `body` first, the feature's
+/// own, as they were when the list was named: a cut's tool that is kept has faces of the same name.
+/// Then on every body, for a wall that an edit left on another part of a split body.
 pub(crate) fn whole_split_face_points(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<Vec<(usize, usize, Vec3)>> {
     if split_face_own_name(name) != name {
         return None;
     }
-    let own = body.and_then(|n| st.bodies.iter().position(|b| b.name == n));
-    let (bi, pieces) = match own.and_then(|i| Some((i, st.bodies.get(i)?))) {
-        Some((i, b)) => {
-            let one = ModelState { bodies: std::iter::once(b.clone()).collect(), ..ModelState::default() };
-            (i, split_face_pieces(&one, name)?.1)
-        }
-        None => split_face_pieces(st, name)?,
-    };
+    let own = body.and_then(|n| st.bodies.iter().enumerate().find(|(_, b)| b.name == n)).and_then(|(i, b)| {
+        let one = ModelState { bodies: std::iter::once(b.clone()).collect(), ..ModelState::default() };
+        Some((i, split_face_pieces(&one, name)?.1))
+    });
+    let (bi, pieces) = own.or_else(|| split_face_pieces(st, name))?;
     let b = st.bodies.get(bi)?;
     let names = naming::names(b);
     pieces

@@ -2704,3 +2704,23 @@ fn offset_face_on_a_hole_through_two_lugs_works_beside_the_kept_tool() {
         }
     }
 }
+
+/// The same hole in a fork with a long tail: a slit between them is edited to go right through, the
+/// tail keeps the name `Fork`, and both pieces of the wall are on the part that is split off. The
+/// Offset Face made before the edit still widens the hole there.
+#[test]
+fn offset_face_on_a_hole_follows_its_wall_onto_a_part_that_is_split_off() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -10, 0], "length": 40, "width": 20, "height": 20, "operation": "new", "body_name": "Fork"}));
+    run(&mut s, "solid.box", json!({"corner": [-6, -11, 8], "length": 17, "width": 22, "height": 4, "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"base": [2, 0, 0], "radius": 5, "height": 20, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-8, -11, 1], "length": 1, "width": 22, "height": 30, "operation": "cut", "name": "Slit"}));
+    run(&mut s, "solid.offset_face", json!({"body": "Fork", "faces": [[7, 0, 4], [7, 0, 16]], "distance": -0.2}));
+    run(&mut s, "timeline.edit", json!({"feature": "Slit", "set": {"corner": [-8, -11, -1]}}));
+    s.refresh();
+    assert_eq!(failures(&s), Vec::<String>::new());
+    let holed = 5520.0 - 16.0 * std::f64::consts::PI * 5.2 * 5.2;
+    assert!((body_volume(&mut s, "Fork") - 8800.0).abs() < 1e-6, "the tail stays as it is");
+    let total = total_volume(&mut s);
+    assert!((total - 8800.0 - holed).abs() < 1e-6, "{total}");
+}
