@@ -23,11 +23,13 @@
 //!   text, OK: `sketch.dimension` with the plane as the sketch, as a sketch dimension is made. Its
 //!   value is then edited, dragged and toleranced as any shown sketch dimension is.
 
+use std::cell::RefCell;
+
 use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::annotations::AnnotationPlane;
+use solidcraft_engine::doc::annotations::{AnnotationPlane, LeaderEnd};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self as rules, Standard, Style};
 use solidcraft_engine::geom::prelude::*;
@@ -468,6 +470,38 @@ fn leader_end(k: &Tool, sel: &Sel) -> Option<Vec3> {
     }
 }
 
+thread_local! {
+    /// The end on the face picked, as last looked up ([`end_as_placed`]), with the body (by identity,
+    /// held weakly), the face and the point it was looked up for.
+    static FACE_END: RefCell<Option<(solidcraft_kernel::WeakBodyIdentity, usize, Vec3, LeaderEnd)>> = const { RefCell::new(None) };
+    /// How often it was looked up.
+    #[cfg(test)]
+    pub(crate) static FACE_END_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The leader's end for `sel`, the pick in Feature, as the placed one will have it: on a face its exact
+/// point nearest [`leader_end`], which is on the facets the view draws, with the face's normal there
+/// ([`LeaderEnd::on_face`]). The kernel copies the whole body for each look-up, so a face's end is
+/// looked up again only when the pick or its body changed, not at every frame.
+fn end_as_placed(app: &SolveApp, k: &Tool, sel: &Sel) -> Option<LeaderEnd> {
+    let at = leader_end(k, sel)?;
+    let Sel::Face { body, index, .. } = sel else { return Some(LeaderEnd { at, normal: None, face: None }) };
+    let picked = LeaderEnd { at, normal: None, face: Some(*index) };
+    let world = crate::open_meshing::shown_world(app);
+    let Some(body) = world.body(body).map(|b| &b.body) else { return Some(picked) };
+    let known = FACE_END.with(|last| {
+        let last = last.borrow();
+        last.as_ref().filter(|(of, face, near, _)| face == index && *near == at && of.matches(body)).map(|(.., end)| *end)
+    });
+    Some(known.unwrap_or_else(|| {
+        #[cfg(test)]
+        FACE_END_EVALS.with(|n| n.set(n.get() + 1));
+        let end = LeaderEnd::on_face(body, *index, at).unwrap_or(picked);
+        FACE_END.with(|last| *last.borrow_mut() = Some((body.weak_identity(), *index, at, end)));
+        end
+    }))
+}
+
 /// What it controls, as `annotation.*.add` takes it: a face by the point picked on it (where its
 /// leader ends), an edge by its own point. None while Feature is empty.
 fn controls(k: &Tool, inputs: &[SelInput]) -> Option<Value> {
@@ -828,20 +862,14 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     let scale = model_annotations::view_pixels_per_mm(app, proj);
     let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
     let picked = selection::items(&d.inputs, 0).first();
-    let picked_at = picked.and_then(|sel| leader_end(k, sel));
+    let picked_end = picked.and_then(|sel| end_as_placed(app, k, sel));
     // A placed one being edited keeps its own end until Feature picks again.
     let end = match picked {
-        Some(_) => picked_at.and_then(|e| proj.to_screen(e)).map(Into::into),
+        Some(_) => picked_end.and_then(|e| proj.to_screen(e.at)).map(Into::into),
         None => k.editing.and_then(|id| model_annotations::end_of(app, id, proj, painter.clip_rect(), rect)),
     };
     let on_face = match picked {
-        Some(Sel::Face { body, index, .. }) => {
-            // Only a flat face is seen edge-on as a whole.
-            let world = crate::open_meshing::shown_world(app);
-            let flat = world.body(body).and_then(|b| crate::viewport::cover_plane(b, *index));
-            !model_annotations::seen_edge_on(proj, picked_at, flat.map(|plane| plane.normal()))
-        }
-        Some(_) => false,
+        Some(_) => picked_end.is_some_and(|e| e.face.is_some() && !model_annotations::seen_edge_on(proj, Some(e.at), e.normal)),
         None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id, proj)),
     };
     model_annotations::paint_box(painter, rect, end, on_face, kind, &layout, Tokens::get().accent, 1.0, scale);

@@ -178,6 +178,16 @@ pub struct LeaderEnd {
     pub face: Option<usize>,
 }
 
+impl LeaderEnd {
+    /// The end on face `index` of `body` of a leader put at `near`, in the body's frame: the kernel's
+    /// closest point on the face as it is trimmed, and the face's normal there, both exact. None when
+    /// the kernel finds no closest point, as on a mesh body.
+    pub fn on_face(body: &solidcraft_kernel::Body, index: usize, near: Vec3) -> Option<LeaderEnd> {
+        let at = solidcraft_kernel::point_closest(near, body, solidcraft_kernel::Members::Faces(&[index])).ok()??.to;
+        Some(LeaderEnd { at, normal: body.face_normal_at(index, at).ok().flatten(), face: Some(index) })
+    }
+}
+
 /// A datum feature on the model: the drawing datum's content, hosted on a plane.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

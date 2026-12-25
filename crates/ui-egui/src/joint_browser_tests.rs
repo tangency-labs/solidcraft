@@ -1641,6 +1641,47 @@ fn a_frame_on_a_face_seen_edge_on_ends_with_an_arrowhead() {
     }
 }
 
+/// #39544: on a curved face too the tool's preview ends as the placed frame does, by the face's exact normal
+/// where the leader ends. A rod of radius 10 round z, 30 high: from the front the middle of its wall at
+/// (0, -10, 15) has the normal (0, -1, 0), along the look, so a dot, and its outline at (-10, 0, 15) has
+/// (-1, 0, 0), square to the look, so an arrowhead. From above the whole wall is seen as a line, and the first
+/// point has an arrowhead too. Each is picked 0.03 mm inside the wall, as on the flat facets drawn for it, and
+/// its end is looked up once, however the view turns.
+#[test]
+fn a_frame_on_a_curved_face_ends_in_the_preview_as_it_does_once_placed() {
+    let mut h = no_timeline();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "Rod"})).unwrap();
+    let mut frame = |view: &str, at: [f64; 2]| {
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": view}})).unwrap()["plane"].as_u64().unwrap();
+        let wall = json!({"face": [6, 8, 15]});
+        let frame = json!({"plane": plane, "controls": wall, "at": at, "characteristic": "cylindricity", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap()
+    };
+    // Each box is on the side of the rod its leader ends on, so the rod doesn't hide the sign.
+    let (front, top) = (frame("front", [-60.0, 40.0]), frame("top", [20.0, -40.0]));
+    let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
+    let looked_up = || crate::model_gdt::FACE_END_EVALS.with(std::cell::Cell::get);
+    let (outline, middle): ([f64; 3], [f64; 3]) = ([-10.0, 0.0, 15.0], [0.0, -10.0, 15.0]);
+    for (view, frame, end, expected) in [("front", front, middle, "dot"), ("front", front, outline, "arrowhead"), ("top", top, middle, "arrowhead")] {
+        look(&mut h, view);
+        crate::model_gdt::edit(&mut h.app, frame);
+        let wall = crate::open_meshing::shown_world(&h.app).body("Rod").unwrap().body.faces_within(end.into(), 1e-6).unwrap()[0].0;
+        let picked = [end[0] * 0.997, end[1] * 0.997, end[2]];
+        let before = looked_up();
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Face { body: "Rod".into(), index: wall, point: picked.into() }];
+        h.frames(3);
+        look(&mut h, "iso");
+        look(&mut h, view);
+        assert_eq!(leader_sign(&h, accent, end.into()), Some(expected), "the preview at {end:?} from the {view}");
+        assert_eq!(looked_up() - before, 1, "one look-up for the pick at {end:?} from the {view}");
+        let d = h.app.dialog.take().unwrap();
+        let crate::dialogs::Kind::ModelGdt(k) = &d.kind else { panic!("the GD&T tool") };
+        crate::model_gdt::run(&mut h.app, k, &d.inputs).unwrap();
+        look(&mut h, view);
+        assert_eq!(leader_sign(&h, ink, end.into()), Some(expected), "placed at {end:?} from the {view}");
+    }
+}
+
 /// In perspective a point is seen along its own line from the eye (#39544). With the eye at (0, -100, 10)
 /// and the view towards the origin, a plate's top face at z = 10 is level with the eye: a line, though the
 /// view's direction is atan(10 / 100) = 5.7° off it. The parallel view in that direction sees it as a face.

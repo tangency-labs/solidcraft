@@ -2733,19 +2733,16 @@ impl<'a> Lookup<'a> {
         }
     }
 
-    /// [`Document::point_on_face`]: the kernel's closest point on the face as it is trimmed, and the
-    /// face's normal there, both exact. `near` itself when the kernel finds no closest point.
+    /// [`Document::point_on_face`]: [`LeaderEnd::on_face`] where the face stands in the design. `near`
+    /// itself when the kernel finds no closest point.
     fn point_on_face(&mut self, face: &ModelFace, near: Vec3) -> Option<LeaderEnd> {
         let (body, frame) = self.body(&face.body, face.origin_feature, &face.path).ok()?;
         let b = self.state.bodies.get(body)?;
         let (named, _) = faces_named(b, &face.name);
         let &[index] = named.as_slice() else { return None };
-        let found = mat_inverse(&frame)
-            .and_then(|back| solidcraft_kernel::point_closest(apply_point(&back, near), &b.body, solidcraft_kernel::Members::Faces(&named)).ok())
-            .flatten();
+        let found = mat_inverse(&frame).and_then(|back| LeaderEnd::on_face(&b.body, index, apply_point(&back, near)));
         let Some(found) = found else { return Some(LeaderEnd { at: near, normal: None, face: Some(index) }) };
-        let normal = b.body.face_normal_at(index, found.to).ok().flatten();
-        Some(LeaderEnd { at: apply_point(&frame, found.to), normal: normal.map(|n| apply_vector(&frame, n)), face: Some(index) })
+        Some(LeaderEnd { at: apply_point(&frame, found.at), normal: found.normal.map(|n| apply_vector(&frame, n)), ..found })
     }
 
     /// [`Document::whole_round`]: the faces or edges `reference` finds, on its body, are walls of one
