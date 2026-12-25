@@ -5967,7 +5967,7 @@ fn a_cancelled_request_leaves_the_cut_face_to_be_found() {
     stop.stop();
     let mut copy = s.scratch();
     copy.cut_as(&s);
-    let _ = stop.within(|| copy.execute("inspect.measure", &json!({"items": [sel]})));
+    let _ = stop.within(|| copy.cut_face(&sel));
     let face = s.cut_face(&sel).expect("the cut face");
     assert!(face.sheet_ready().is_some());
 }
