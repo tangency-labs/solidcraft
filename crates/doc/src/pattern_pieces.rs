@@ -52,13 +52,28 @@ pub(crate) fn read_inactive<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Op
 }
 
 impl PatternPieces {
-    /// Give the saved pieces and their source the names of the component's copies.
-    pub fn remap_bodies(&mut self, bodies: &BTreeMap<String, String>) {
+    /// The body copied from.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The pieces' saved names.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Give the saved pieces and their source their renamed bodies. Returns whether any name changed.
+    pub fn remap_bodies(&mut self, bodies: &BTreeMap<String, String>) -> bool {
+        let mut changed = false;
         for name in std::iter::once(&mut self.source).chain(&mut self.names) {
-            if let Some(copy) = bodies.get(name.as_str()) {
+            if let Some(copy) = bodies.get(name.as_str())
+                && copy != name
+            {
                 name.clone_from(copy);
+                changed = true;
             }
         }
+        changed
     }
 
     fn same_copies(&self, other: &Self) -> bool {

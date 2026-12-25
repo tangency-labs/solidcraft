@@ -882,3 +882,40 @@ fn a_move_whose_piece_is_gone_says_why() {
         assert!(!said.contains("pieces of"), "{name}: {said}");
     }
 }
+
+/// Renaming the seed body while rolled back before an initially touching joined pattern remaps
+/// the saved piece names as well as `body_names`, so changing the count, reopening, and rolling
+/// forward keeps the renamed copy (`Plate (2)`) instead of reverting to the pre-rename `Block (2)`.
+#[test]
+fn renaming_a_rolled_back_seed_remaps_saved_inactive_pattern_pieces() {
+    for reopen in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "name": "Seed", "body_name": "Block"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 5, "spacing1": 10, "join": true, "skip": [2], "name": "Row"}),
+        );
+        assert_eq!(pieces(&mut s), vec![("Block".to_string(), 0, 1000), ("Block (2)".to_string(), 20, 3000)], "reopen={reopen}");
+        assert!(!row(&s).pattern_names_by_place, "initial touching row stores names without by_place");
+
+        run(&mut s, "timeline.rollback", json!({"feature": "Seed"}));
+        run(&mut s, "body.rename", json!({"body": "Block", "name": "Plate"}));
+        run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": 6}}));
+        let saved = row(&s).inactive_pattern_pieces.as_ref().expect("rolled-back pattern keeps saved pieces");
+        assert_eq!(saved.source(), "Plate", "reopen={reopen}");
+        assert_eq!(saved.names(), ["Plate (2)"], "reopen={reopen}");
+
+        if reopen {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let path = file.path().to_str().unwrap().to_string();
+            run(&mut s, "file.save", json!({"path": path}));
+            let mut reopened = Session::default();
+            run(&mut reopened, "doc.open", json!({"path": path}));
+            s = reopened;
+        }
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        assert_eq!(pieces(&mut s), vec![("Plate".to_string(), 0, 1000), ("Plate (2)".to_string(), 20, 4000)], "reopen={reopen}");
+        assert!(row(&s).inactive_pattern_pieces.is_none(), "reopen={reopen}");
+    }
+}
