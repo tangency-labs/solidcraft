@@ -629,16 +629,23 @@ fn placed(s: &Session, link: &Link, body: &str) -> Option<Mat> {
 
 /// The way from the own place of `body`, which `link` reads, into the frame that `plane`'s sketch is
 /// projected in, its component's. A link with a placement of its own keeps the one it was read at;
-/// any other reads the part where it is in `shown`.
+/// any other reads the part where it is in `shown`, from the placement the component is active at, as
+/// [`super::sketch_project::refresh_detail`] does.
 fn into_plane(s: &Session, shown: &Document, plane: &AnnotationPlane, link: &Link, body: &str) -> Option<Mat> {
-    let doc: &Document = if link.placement.is_some() { &s.doc } else { shown };
     let state = s.model.state();
+    let body = state.body(body)?;
+    let Some(placement) = &link.placement else {
+        let frame = super::sketch_project::owner_frame(s, shown, plane.component);
+        let inverse = solidcraft_doc::mat_inverse(&frame)?;
+        return Some(solidcraft_doc::body_frame_in(shown, plane.component, &frame, &inverse, &[], body));
+    };
     // A frozen link still has the placement it was read at when that is gone: nothing is there then.
-    let at = doc.body_frame_at(state.body(body)?, link_path(link)).ok()?;
-    if let Some(seen) = link.placement.as_ref().and_then(|placement| placement.seen) {
+    let at = s.doc.body_frame_at(body, &placement.source).ok()?;
+    if let Some(seen) = placement.seen {
         return Some(seen);
     }
-    Some(solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(&doc.component_transform(plane.component))?, &at))
+    let author = s.doc.placement_frame(&placement.author).ok()?;
+    Some(solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(&author)?, &at))
 }
 
 /// The distance `kind` measures on `plane`, whose sketch as the model has it now is `sketch`, with the

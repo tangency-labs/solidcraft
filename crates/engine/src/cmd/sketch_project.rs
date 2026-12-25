@@ -1020,7 +1020,9 @@ pub(super) fn placed_candidate<'a>(s: &Session, doc: &'a Document) -> std::borro
     std::borrow::Cow::Owned(placed)
 }
 
-fn owner_frame(s: &Session, doc: &Document, comp: u64) -> solidcraft_doc::Mat {
+/// The frame a sketch of `comp` reads the model in: the active placement of the active component, and
+/// the first of any other.
+pub(super) fn owner_frame(s: &Session, doc: &Document, comp: u64) -> solidcraft_doc::Mat {
     if comp == s.active_component { s.active_component_frame() } else { doc.component_transform(comp) }
 }
 

@@ -3040,7 +3040,9 @@ pub fn resolved_vertex_name(st: &ModelState, r: &Resolved) -> Option<String> {
 /// What `name`, saved with a curve that `link` projected, finds on the link's bodies now, for
 /// [`Sketch::find_kept_dimensions`]: an edge, or the face a section's curve lies on. A split or a
 /// merge since then is followed, and so is a name written in an older form, by the faces the name
-/// holds and never by where they lie. `None` where nothing has the name any more, and on a mesh body.
+/// holds and never by where they lie. A numbered name (`~k`) was one of several edges between its
+/// faces, told apart only by where they lay: the one edge left there may be another of them, so it is
+/// a piece. `None` where nothing has the name any more, and on a mesh body.
 pub fn saved_name_now(st: &ModelState, link: &Link, name: &str) -> Option<NameNow> {
     use crate::name_lookup::{BodyEdges, EdgeMatch};
     link.source.bodies().into_iter().find_map(|body| {
@@ -3052,7 +3054,10 @@ pub fn saved_name_now(st: &ModelState, link: &Link, name: &str) -> Option<NameNo
         } else {
             let edges = BodyEdges::new(body);
             let (found, one) = match edges.matching(name)? {
-                EdgeMatch::Edge(edge) => (vec![edge], true),
+                EdgeMatch::Edge(edge) => {
+                    let numbered = crate::piece_names::strip_edge_number(name).len() != name.len();
+                    (vec![edge], !numbered || edges.name(edge) == Some(name))
+                }
                 EdgeMatch::Pieces(pieces) => (pieces, false),
             };
             (found.into_iter().filter_map(|e| edges.name(e).map(str::to_owned)).collect(), one)
@@ -8305,7 +8310,8 @@ mod projection_cache_tests {
 
     /// #36558: what the name saved with a curve finds on a 10 mm cube now, for an edge and for the face
     /// of a section. A piece of the top told apart by the front, which still bounds the top, is all of
-    /// it now that it is whole; one told apart by a face that is gone may be any part of it.
+    /// it now that it is whole; one told apart by a face that is gone may be any part of it. The second
+    /// of two edges between the top and the side may be gone, and the one there now the first.
     #[test]
     fn a_saved_curves_name_finds_its_edge_or_face_by_the_faces_it_holds() {
         let mut doc = Document::new("saved names");
@@ -8323,6 +8329,7 @@ mod projection_cache_tests {
             (LinkKind::Project, edge.clone(), one(edge)),
             (LinkKind::Project, format!("{top}#[{front}]|{side}"), one(edge)),
             (LinkKind::Project, format!("{top}#[F9:side]|{side}"), Some(NameNow::Pieces(vec![edge.clone()]))),
+            (LinkKind::Project, format!("{edge}~2"), Some(NameNow::Pieces(vec![edge.clone()]))),
             (LinkKind::Project, format!("F9:top|{side}"), None),
             (LinkKind::Intersect, top.clone(), one(&top)),
             (LinkKind::Intersect, format!("{top}#[{front}]"), one(&top)),
