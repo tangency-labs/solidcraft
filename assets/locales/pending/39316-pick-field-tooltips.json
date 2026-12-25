@@ -24,6 +24,9 @@
     "dialog.pick.takes": "Click here, then pick: {kinds}",
     "dialog.pick.vertices": "vertices"
   },
+  "en-GB": {
+    "dialog.pick.snap_points": "centres and midpoints"
+  },
   "ar": {
     "dialog.pick.axes": "محاور",
     "dialog.pick.axis_edges": "حواف مستقيمة ودائرية",
