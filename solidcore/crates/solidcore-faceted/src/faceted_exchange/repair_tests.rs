@@ -261,7 +261,6 @@ fn repaired(points: &[V3], triangles: &[Tri]) -> Repaired {
     repair(points, triangles, NEVER).unwrap()
 }
 
-/// The repaired mesh is closed, faces out and holds `expected` mm³.
 /// Three facets on the edge from (0, 0, 0) to (10, 0, 0): two make a flat sheet, one stands on it.
 const THREE_ON_AN_EDGE: ([V3; 5], [Tri; 3]) = (
     [
@@ -370,6 +369,7 @@ fn a_repair_that_leaves_edges_open_says_where_the_first_are() {
     assert!(closed.closed() && closed.first_open_edges.is_empty());
 }
 
+/// The repaired mesh is closed, faces out and holds `expected` mm³.
 fn assert_solid(r: &Repaired, expected: f64, within: f64) {
     assert!(r.report.closed(), "{:?}", r.report);
     assert!(shown_closed(&r.mesh), "{:?}", r.report);
