@@ -260,6 +260,18 @@ mod tests {
         assert_eq!(read, ["F2:top", "F4:end"]);
     }
 
+    /// Every feature reads back what it was saved with, a sketch too, which has a reader of its own.
+    #[test]
+    fn a_sketch_keeps_its_directions_when_the_design_is_read() {
+        let mut doc = crate::Document::new("Sketch");
+        let plane = crate::PlaneRef::Origin { name: "XY".into() };
+        let id = doc.add_feature(crate::FeatureKind::Sketch { plane, sketch: solidcraft_sketch::Sketch::new() }, None).unwrap();
+        let kept = vec![along_y(&[X, Y, Z])];
+        doc.feature_mut(id).unwrap().piece_axes = kept.clone();
+        let read = crate::Document::from_json(&doc.to_json()).unwrap();
+        assert_eq!(read.feature(id).unwrap().piece_axes, kept);
+    }
+
     const X: [f64; 3] = [1.0, 0.0, 0.0];
     const Y: [f64; 3] = [0.0, 1.0, 0.0];
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
