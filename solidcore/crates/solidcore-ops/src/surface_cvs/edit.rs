@@ -564,6 +564,7 @@ pub fn edit_faces(
             changed: changed.remove(&f).unwrap_or_default(),
             corners: Vec::new(),
             dims: (p.fit.n().saturating_add(1), p.fit.m().saturating_add(1)),
+            in_order: false,
         });
     }
     // the result, built once as the kernel takes it, for every check of it that follows

@@ -115,7 +115,7 @@ pub const THREAD_CLEARANCE_COSMETIC: &str = "a clearance moves a modelled thread
 /// A clearance on a taper pipe thread, whose fit is made by its taper, not a clearance.
 pub const THREAD_CLEARANCE_TAPER: &str = "a taper pipe thread takes no clearance: it seals along its taper, which a clearance would open";
 /// Why a Thread's `offset` is refused with a chamfered tip at its start, by the command and by evaluation.
-pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer only the far end with `tip: both`";
+pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer only the far end with `tip: end`";
 
 /// How far a thread runs along its face.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -753,7 +753,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     let full_depth = (if ends[0] == End::Free { a + ease[0] } else { a }, if ends[1] == End::Free { b - ease[1] } else { b });
     if ask.modeled
         && !taper
-        && let Some(wall) = wall_cut_through(&mb.body, &cyl, if cyl.internal { r_hi } else { r_lo }, full_depth)
+        && let Some(wall) = wall_cut_through(&mb.body, &cyl, if cyl.internal { r_hi } else { r_lo }, full_depth)?
     {
         let m = &thread.designation;
         if !cyl.internal {
@@ -963,13 +963,24 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
 /// (#29912), a tube's bore wider than a shaft's groove reaches in to. The deepest cut one when
 /// several are; `None` when the wall stands clear of the groove wherever it runs. Only faces round
 /// the thread's own axis count: a cross hole or a slot the groove opens into leaves the wall round
-/// it standing.
-fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, along: (f64, f64)) -> Option<f64> {
+/// it standing. When the exact extent is unavailable, the chart outline supplies the axial run;
+/// an unreadable wall is refused rather than treated as clear.
+fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, along: (f64, f64)) -> Result<Option<f64>> {
+    wall_cut_through_with_extent(body, cyl, root, along, |q, f| q.cylinder_axial_extent(f, body.tolerance()))
+}
+
+fn wall_cut_through_with_extent(
+    body: &kernel::Body,
+    cyl: &kernel::CylinderFace,
+    root: f64,
+    along: (f64, f64),
+    mut extent: impl FnMut(&kernel::query::Query<'_>, usize) -> Option<kernel::query::AxialExtent>,
+) -> Result<Option<f64>> {
     use kernel::midsurface::{CylinderFace, axial_range_in};
     if body.is_mesh() {
-        return None;
+        return Ok(None);
     }
-    let region = body.exact_bounds().ok()?;
+    let region = body.exact_bounds()?;
     let tol = (body.size() * 1e-6).max(1e-6);
     let gap_tol = tol * 100.0;
     let arr = |v: Vec3| [v.x, v.y, v.z];
@@ -990,16 +1001,26 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
         // The far side of the wall: a hole's outside holds its material toward the axis, a
         // shaft's bore away from it.
         let query = q.get_or_insert_with(|| solidcraft_feature_sheet_metal::Query::of(body));
-        let Some((chart, material_inward)) = crate::sheet_surface_convert::cylinder_chart_with_side(body, query, f, tol) else { continue };
+        let unreadable = || DocError::Invalid(format!("cannot measure wall face {} to check whether the groove would cut through it", f + 1));
+        let (chart, material_inward) = crate::sheet_surface_convert::cylinder_chart_with_side(body, query, f, tol).ok_or_else(unreadable)?;
         if material_inward != cyl.internal {
             continue;
         }
-        let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in chart.outer.polyline(tol) {
-            (a, b) = (a.min(p.x), b.max(p.x));
-        }
+        // Prefer the same exact boundary query as the picked face: chart sampling can miss
+        // extrema. If it cannot read an edge, retain the chart measurement rather than
+        // silently treating this wall as clear.
+        let [a, b] = if let Some(extent) = extent(query, f) {
+            extent.range
+        } else {
+            let points = chart.outer.polyline(tol);
+            let (a, b) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.x), b.max(p.x)));
+            if !a.is_finite() || !b.is_finite() || a >= b {
+                return Err(unreadable());
+            }
+            [a, b]
+        };
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: material_inward };
-        let Ok([x0, x1]) = axial_range_in(&host, &own, [a, b]) else { continue };
+        let [x0, x1] = axial_range_in(&host, &own, [a, b]).map_err(|_| unreadable())?;
         if x1.min(along.1) - x0.max(along.0) <= gap_tol {
             continue;
         }
@@ -1007,7 +1028,7 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
             cut = Some(radius);
         }
     }
-    cut
+    Ok(cut)
 }
 
 /// The end of the face (0: its start, 1: its end) a thread of limited length starts at: the end
@@ -1543,8 +1564,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         if !*modeled {
             // A cosmetic thread's chamfered ends are cut all the same: the part's ends are what a
             // threaded part has, the thread itself only listed.
-            if *tip != ThreadTip::None {
-                cut_tip(st, &on, (*tip, angle, depth), *cone_tip)?;
+            if *tip != ThreadTip::None
+                && let Some(note) = cut_tip(st, &on, (*tip, angle, depth), *cone_tip)?
+            {
+                *warning = Some(match warning.take() {
+                    Some(w) => format!("{w}; {note}"),
+                    None => note,
+                });
             }
             st.threads.push(on.info);
             continue;
@@ -2009,11 +2035,14 @@ pub(super) fn cut_with_flanks(
     let tips = if tip == ThreadTip::None {
         Vec::new()
     } else {
-        tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper, shift)?
+        let tips = tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper, shift)?;
+        if cone_tip { with_openings(&mb.body, &t, (cyl.start, cyl.end), cyl.radius, tips) } else { tips }
     };
+    let mut kept = None;
     let first = continuous_flanks && (taper.is_none() || !cone_tip);
     if first {
-        input = if cone_tip { chamfer_ends(input, &t, radius, true, &tips)? } else { legacy_chamfer_ends(input, &t, &groove, radius, &tips)? };
+        input =
+            if cone_tip { chamfer_ends(input, &t, radius, true, &tips, &mut kept)? } else { legacy_chamfer_ends(input, &t, &groove, radius, &tips)? };
     }
     let cut_grooves = |ends: [End; 2]| -> Result<(Option<Body>, Body, Option<Body>)> {
         let tool = groove_tool(&t, &groove, drill, cyl, ends, steep, ease, radius, taper, continuous_flanks, start)?;
@@ -2057,7 +2086,7 @@ pub(super) fn cut_with_flanks(
     let nb = if first {
         nb
     } else if cone_tip {
-        chamfer_ends(nb, &t, radius, true, &tips)?
+        chamfer_ends(nb, &t, radius, true, &tips, &mut kept)?
     } else {
         legacy_chamfer_ends(nb, &t, &groove, radius, &tips)?
     };
@@ -2068,13 +2097,16 @@ pub(super) fn cut_with_flanks(
         }
         *slot = mb.remade(nb);
     }
-    Ok(note)
+    Ok(match (note, kept) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    })
 }
 
 /// The chamfered ends of a cosmetic thread ([`tip_ends`]), cut into the stock as a modelled
 /// thread's are, the default depth from the thread's basic groove: the thread is only listed, but
 /// the part's ends are what a threaded part has.
-fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>), cone_tip: bool) -> Result<()> {
+fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>), cone_tip: bool) -> Result<Option<String>> {
     let t = &on.info;
     let groove = match on.groove {
         Some(g) => g,
@@ -2084,15 +2116,17 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let taper = on.taper.map(|d0| (d0, on.from));
     let tips = tip_ends(t, &groove, (on.cyl.start, on.cyl.end), on.ends, (tip, on.from), angle, depth, taper, on.shift)?;
+    let tips = if cone_tip { with_openings(&mb.body, t, (on.cyl.start, on.cyl.end), on.cyl.radius, tips) } else { tips };
+    let mut kept = None;
     let input = if cone_tip {
-        chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips)?
+        chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips, &mut kept)?
     } else {
         legacy_chamfer_ends(mb.traced(), t, &groove, on.cyl.radius, &tips)?
     };
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = mb.remade(input);
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// How deep a chamfered end goes where no standard gives its depth, as a share of the thread's
@@ -2105,12 +2139,43 @@ const TIP_DEPTH_PER_THREAD_DEPTH: f64 = 17.0 / 15.0;
 /// threaded rim builds ([`kernel::chamfer_end`]), the one construction of a thread's chamfered end
 /// and of a chamfer of its rim after it, on a modelled thread's groove and a cosmetic thread's
 /// plain stock alike.
-fn chamfer_ends(mut input: Traced, t: &ThreadInfo, radius: f64, modelled: bool, tips: &[TipEnd]) -> Result<Traced> {
-    for end in tips.iter().filter_map(|e| e.shared(t, radius, modelled)) {
+fn chamfer_ends(mut input: Traced, t: &ThreadInfo, radius: f64, modelled: bool, tips: &[TipEnd], kept: &mut Option<String>) -> Result<Traced> {
+    for tip in tips {
+        let end = match tip.entry(t, radius, modelled) {
+            Entry::Chamfer(end) => end,
+            Entry::Nothing => continue,
+            Entry::Kept => {
+                kept.get_or_insert_with(|| {
+                    format!(
+                        "the {} thread's chamfer was not cut at an end that already opens into a cone whose outer rim is not on a flat end: that cone stays as the entry",
+                        t.designation
+                    )
+                });
+                continue;
+            }
+        };
         let cut = kernel::chamfer_end(&input.body, &end)?;
         input = input.then(cut);
     }
     Ok(input)
+}
+
+/// `tips` with the cone each end already runs out into (a hole's countersink, a shaft's chamfer
+/// made by another feature), where it has one ([`kernel::end_opening`], on the body as it was
+/// before the thread, `radius` its face's): a thread of the current design measures its chamfer
+/// from that cone's outer rim ([`TipEnd::entry`]).
+fn with_openings(body: &Body, t: &ThreadInfo, span: (f64, f64), radius: f64, tips: Vec<TipEnd>) -> Vec<TipEnd> {
+    let k = *t.axis;
+    tips.into_iter()
+        .map(|end| {
+            // Asked at the face's own end, where its countersink's lower rim lies: a tip is cut
+            // only at a free end, which the thread reaches within a thousandth of a pitch of it,
+            // and the query's tolerance can be tighter than that.
+            let face_end = if end.at == t.start { span.0 } else { span.1 };
+            let opening = kernel::end_opening(body, t.axis_point + k * face_end, end.out_dir, radius, t.internal);
+            TipEnd { opening, ..end }
+        })
+        .collect()
 }
 
 /// `input` with each of `tips` cut by its ring ([`tip_cones`]): the ends of a thread of an older
@@ -2125,8 +2190,8 @@ fn legacy_chamfer_ends(mut input: Traced, t: &ThreadInfo, groove: &ThreadGroove,
     Ok(input)
 }
 
-/// The chamfered ends of a thread at the free ends `tip` names (`Start`: the end of the axis
-/// `from`, which must be free; `Both`: each free end), each the chamfer of the end's rim
+/// The chamfered ends of a thread at the free ends `tip` names (`Start` at `from`,
+/// `End` opposite it, `Both` at each free end), each the chamfer of the end's rim
 /// ([`chamfer_ends`]) with its cone `angle` to the axis (default 45°). On a shaft (ISO 4753, chamfered end CH): the material
 /// outside the cone that reaches the diameter d_f = d - 2 `depth` at the face's end, so the last
 /// teeth taper into it. In a hole: the entry's countersink, the material inside the cone that
@@ -2208,7 +2273,7 @@ fn tip_ends(
         return Err(DocError::Invalid("the end the thread starts from is not a free end (material goes on past it, or the thread stops inside the face): chamfer it with `tip: both`, or start the thread from its free end".into()));
     }
     for (side, at, out_dir) in [(0usize, t.start, -k), (1, t.end, k)] {
-        if !free(side) || (tip == ThreadTip::Start && side != from) {
+        if !free(side) || (tip == ThreadTip::Start && side != from) || (tip == ThreadTip::End && side == from) {
             continue;
         }
         any_free = true;
@@ -2228,9 +2293,15 @@ fn tip_ends(
             // diameter's change along the thread.
             crest_slope: if length > 0.0 { (major(1 - side) - here) / (2.0 * length) } else { 0.0 },
             slope: a.det_tan(),
+            opening: None,
         });
     }
     if !any_free {
+        if tip == ThreadTip::End {
+            return Err(DocError::Invalid(
+                "the far end of the thread is not a free end: the thread stops inside the face or meets material beyond it".into(),
+            ));
+        }
         return Err(DocError::Invalid("a chamfered tip needs a free end of the thread (one with no material past it)".into()));
     }
     Ok(out)
@@ -2256,9 +2327,71 @@ struct TipEnd {
     crest_slope: f64,
     /// The tangent of the cone's angle to the axis.
     slope: f64,
+    /// The cone the end already runs out into, where the model has one ([`with_openings`]).
+    opening: Option<kernel::EndOpening>,
+}
+
+/// What a chamfered end comes to ([`TipEnd::entry`]).
+enum Entry {
+    /// The chamfer to cut.
+    Chamfer(kernel::EndChamfer),
+    /// Nothing to cut: the chamfer misses the part, or the cone the end runs out into is already
+    /// as wide.
+    Nothing,
+    /// The cone the end runs out into stays as it is: the chamfer could not be measured from
+    /// where the cone's outer rim lies.
+    Kept,
 }
 
 impl TipEnd {
+    /// The end's chamfer, measured from the cone the end already runs out into where it has one:
+    /// from the cone's outer rim plane, so the chamfer's cone and the existing one both open out
+    /// of that plane and the profile is the wider of the two at each depth, with no step. Where
+    /// the chamfer is nowhere wider (a hole) or narrower (a shaft) than the existing cone it cuts
+    /// nothing. The outer rim must lie on a flat face with air beyond it, flat as far as the
+    /// chamfer's foot (and its margin) reaches by the coaxial circles on that face (a straight edge
+    /// or a step wall nearer the axis is not seen); otherwise (the part goes on past the rim, a
+    /// slanted or curved face, another cone) the existing cone is kept as it is. The wall's
+    /// length and a taper's crest are taken at that plane.
+    fn entry(&self, t: &ThreadInfo, radius: f64, modelled: bool) -> Entry {
+        let Some(open) = self.opening else { return self.shared(t, radius, modelled).map_or(Entry::Nothing, Entry::Chamfer) };
+        // the outer rim's plane out from the end the chamfer is measured from
+        let out = open.rise;
+        let along = if modelled { self.crest_slope * out } else { 0.0 };
+        let moved = TipEnd {
+            at: self.at,
+            out_dir: self.out_dir,
+            room: (self.room + out).max(0.0),
+            foot: self.foot - along,
+            major: self.major - 2.0 * along,
+            minor: self.minor - along,
+            crest_slope: self.crest_slope,
+            slope: self.slope,
+            opening: None,
+        };
+        let Some(mut chamfer) = moved.shared(t, radius, modelled) else { return Entry::Nothing };
+        let (side, wide) = if t.internal { (1.0, chamfer.radius + chamfer.distance) } else { (-1.0, chamfer.radius - chamfer.distance) };
+        // the chamfer's cone and the existing one by their height above the end's plane
+        let own = |h: f64| wide - side * self.slope * (open.rise - h);
+        let existing = |h: f64| if h >= 0.0 { open.rim_radius - side * open.slope * (open.rise - h) } else { radius };
+        let eps = 1e-6 * (1.0 + radius);
+        // the straight sections compared at the outer rim and where the chamfer's cone ends (or at
+        // the end's plane, where it goes on past it)
+        let lowest = (open.rise - chamfer.depth).max(0.0);
+        let cuts = [open.rise, lowest].into_iter().any(|h| side * (own(h) - existing(h)) > eps);
+        if !cuts {
+            return Entry::Nothing;
+        }
+        // the section's margin past the foot is a share of the chamfer's distance
+        match open.flat_to {
+            Some(reach) if !t.internal || wide + 0.25 * chamfer.distance <= reach => {
+                chamfer.centre += self.out_dir * out;
+                Entry::Chamfer(chamfer)
+            }
+            _ => Entry::Kept,
+        }
+    }
+
     /// The end's chamfer as the chamfer of its rim ([`kernel::EndChamfer`]): the crest the
     /// threaded part has at the end (`radius` the face as the thread left it; a modelled
     /// thread's crest is its major or minor diameter there, following its taper, a cosmetic
@@ -2527,6 +2660,36 @@ mod tests {
         assert!(cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false, false).is_ok());
     }
 
+    /// A sleeve's outer radius is 2.9 mm and the groove reaches 3 mm. Losing the
+    /// exact edge curve must still find that wall using its readable chart outline.
+    #[test]
+    fn wall_cut_through_finds_wall_without_an_exact_extent() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let outer = kernel::cylinder(Vec3::ZERO, z, 2.9, 10.0).unwrap();
+        let bore = kernel::cylinder(Vec3::new(0.0, 0.0, -1.0), z, 2.46, 12.0).unwrap();
+        let body = kernel::boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+        let cyl = kernel::cylinder_face_at(&body, Vec3::new(2.46, 0.0, 5.0)).unwrap();
+        // An empty spline cannot be converted to an exact query curve (None),
+        // while the body's chart retains the boundary available to the fallback.
+        let mut record = kernel::query::Query::of(&body).record().clone();
+        for edge in &mut record.edges {
+            edge.curve = cad_values::brep::Curve::Spline { knots: Vec::new(), points: Vec::new() };
+            edge.nurbs = None;
+        }
+        let unreadable = kernel::query::Query::new(&record);
+        let mut checked = false;
+        let wall = wall_cut_through_with_extent(&body, &cyl, 3.0, (1.0, 9.0), |_, f| {
+            let extent = unreadable.cylinder_axial_extent(f, body.tolerance());
+            assert!(extent.is_none());
+            checked = true;
+            extent
+        })
+        .unwrap();
+        assert!(checked, "the coaxial wall must be measured");
+        assert_eq!(wall, Some(2.9));
+        assert_eq!(wall_cut_through(&body, &cyl, 3.0, (1.0, 9.0)).unwrap(), wall);
+    }
+
     /// A modelled thread whose groove reaches through the wall it is cut into is refused, with the
     /// wall's size and what fits, instead of leaving the part a coil (#29912). An M6 hole in a
     /// sleeve 5.8 mm across: M6's groove reaches out to its root, at least the 6 mm major, so it
@@ -2691,6 +2854,412 @@ mod tests {
         let refused = thread_on(&st, 1, at, &ThreadAsk { designation: Some("M6"), class: Some("6H"), ..ask() }).err().map(|e| e.to_string());
         let refused = refused.unwrap_or_default();
         assert!(refused.contains("`M6` on a shaft takes class") && refused.contains("not 6H"), "{refused}");
+    }
+
+    /// The radius about the z axis at height `z` along the ray at `angle`, from point
+    /// classification: of the void going out from the axis through a hole (the first material),
+    /// of the material going out through a shaft (the first air).
+    fn edge_radius(body: &Body, z: f64, angle: f64, shaft: bool) -> f64 {
+        let (cos, sin) = (angle.det_cos(), angle.det_sin());
+        let inside = |r: f64| matches!(body.classify_point(Vec3::new(r * cos, r * sin, z)), Ok(solidcraft_kernel::PointClass::Inside));
+        let step = 0.05;
+        let mut hi = if shaft { 0.5 } else { 2.0 };
+        while hi < 9.0 && inside(hi) == shaft {
+            hi += step;
+        }
+        let mut lo = hi - step;
+        for _ in 0..14 {
+            let mid = 0.5 * (lo + hi);
+            if inside(mid) == shaft {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hi
+    }
+
+    fn void_radius(body: &Body, z: f64, angle: f64) -> f64 {
+        edge_radius(body, z, angle, false)
+    }
+
+    fn solid_radius(body: &Body, z: f64, angle: f64) -> f64 {
+        edge_radius(body, z, angle, true)
+    }
+
+    /// A box `length` long (its end at x = `length` - 10), 20 mm wide, 12 mm high (top at z = 12)
+    /// with a 5 mm hole along z at the origin whose wall is continued up by `profile`, the
+    /// points (radius, z) of its section from the wall's top to z = 13.
+    fn holed_block(profile: &[(f64, f64)], length: f64) -> ModelState {
+        let block = kernel::box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(length - 10.0, 10.0, 12.0)).unwrap();
+        let mut pts = vec![Vec2::new(0.0, -1.0), Vec2::new(2.5, -1.0)];
+        pts.extend(profile.iter().map(|&(r, z)| Vec2::new(r, z)));
+        pts.push(Vec2::new(0.0, 13.0));
+        let tool = turned(&pts);
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Part".into(), kernel::boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap(), 1));
+        st
+    }
+
+    /// A shaft of 5 mm radius from z = 0 whose side is continued up by `profile`, the points
+    /// (radius, z) of its section, the last on its top.
+    fn shaft_with_end(profile: &[(f64, f64)]) -> ModelState {
+        let mut pts = vec![Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0)];
+        pts.extend(profile.iter().map(|&(r, z)| Vec2::new(r, z)));
+        pts.push(Vec2::new(0.0, profile.last().map_or(1.0, |p| p.1)));
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Part".into(), turned(&pts), 1));
+        st
+    }
+
+    /// The solid of revolution of the section `pts` (radius, z) about the z axis.
+    fn turned(pts: &[Vec2]) -> Body {
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let region = Region2 { outer: cad_values::Loop2::polygon(pts), holes: Vec::new() };
+        kernel::revolve(&plane, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().pop().unwrap()
+    }
+
+    /// How a thread is cut in these tests.
+    #[derive(Clone, Copy)]
+    struct Cut {
+        designation: &'static str,
+        tip: ThreadTip,
+        modelled: bool,
+        cone_tip: bool,
+        angle: Option<f64>,
+        depth: f64,
+        from: Option<Vec3>,
+    }
+
+    impl Cut {
+        /// A cosmetic M6 thread, 1 mm deep chamfers at both ends of the current design.
+        fn cosmetic() -> Cut {
+            Cut { designation: "M6", tip: ThreadTip::Both, modelled: false, cone_tip: true, angle: None, depth: 1.0, from: None }
+        }
+
+        fn from(self, at: Vec3) -> Cut {
+            Cut { from: Some(at), ..self }
+        }
+
+        fn designation(self, designation: &'static str) -> Cut {
+            Cut { designation, ..self }
+        }
+
+        fn modelled(self) -> Cut {
+            Cut { modelled: true, ..self }
+        }
+
+        fn without_tips(self) -> Cut {
+            Cut { tip: ThreadTip::None, ..self }
+        }
+
+        fn legacy(self) -> Cut {
+            Cut { cone_tip: false, ..self }
+        }
+
+        fn angle(self, degrees: f64) -> Cut {
+            Cut { angle: Some(degrees.to_radians()), ..self }
+        }
+
+        fn depth(self, depth: f64) -> Cut {
+            Cut { depth, ..self }
+        }
+
+        /// `st` threaded on its cylindrical face at `at`; the body and the feature's note.
+        fn on(self, mut st: ModelState, at: Vec3, hole: bool) -> (Body, Option<String>) {
+            let ask = ThreadAsk {
+                designation: Some(self.designation),
+                tapped: self.modelled && hole,
+                modeled: self.modelled,
+                chamfered: self.tip != ThreadTip::None,
+                from: self.from,
+                ..ask()
+            };
+            let on = thread_on(&st, 1, at, &ask).unwrap();
+            let tip = (self.tip, self.angle, Some(self.depth));
+            let note = if self.modelled {
+                cut_with_flanks(&mut st, on, tip, true, self.cone_tip).unwrap()
+            } else if self.tip != ThreadTip::None {
+                cut_tip(&mut st, &on, tip, self.cone_tip).unwrap()
+            } else {
+                None
+            };
+            (st.bodies[0].body.clone(), note)
+        }
+    }
+
+    const ANGLES: [f64; 3] = [0.0, 1.0, 3.5];
+
+    /// The minor radius a hole's countersink opens from.
+    fn minor_of(designation: &str) -> f64 {
+        let major = if designation == "M5" { 5.0 } else { 6.0 };
+        internal_minor_r(&crate::thread_forms::groove(designation, true).unwrap(), major, major)
+    }
+
+    /// The countersink 90 degrees across to `rim` at the top face (z = 12).
+    fn countersink(rim: f64) -> Vec<(f64, f64)> {
+        vec![(2.5, 12.0 - (rim - 2.5)), (rim, 12.0), (rim + 1.0, 13.0)]
+    }
+
+    /// A thread's chamfered end on a hole already opened by a countersink adds no second cone
+    /// inside it (#33713): the countersink is the entry, so the profile runs from it into the
+    /// thread, as with no chamfer at all. Cosmetic, the radius is the countersink's closed form
+    /// (5 - depth, then the bore's 2.5) at every depth; modelled, the same as the thread cut
+    /// without chamfered ends.
+    #[test]
+    fn a_chamfered_end_adds_no_cone_inside_the_holes_countersink() {
+        let at = Vec3::new(2.5, 0.0, 5.0);
+        let csk = || holed_block(&countersink(5.0), 20.0);
+        let plain = csk().bodies[0].body.clone();
+        let (cosmetic, note) = Cut::cosmetic().on(csk(), at, true);
+        assert!(note.is_none(), "{note:?}");
+        for depth in [0.5, 2.0, 2.4, 2.55, 2.8, 3.1, 6.0] {
+            let want = (5.0_f64 - depth).max(2.5);
+            for angle in ANGLES {
+                let got = void_radius(&cosmetic, 12.0 - depth, angle);
+                assert!((got - want).abs() < 2e-3, "cosmetic, depth {depth}: radius {got}, the countersink alone {want}");
+                assert!((void_radius(&plain, 12.0 - depth, angle) - want).abs() < 2e-3);
+            }
+        }
+        let (with, _) = Cut::cosmetic().modelled().on(csk(), at, true);
+        let (without, _) = Cut::cosmetic().modelled().without_tips().on(csk(), at, true);
+        for depth in [1.0, 2.4, 2.55, 2.8, 3.5] {
+            for angle in ANGLES {
+                let (got, base) = (void_radius(&with, 12.0 - depth, angle), void_radius(&without, 12.0 - depth, angle));
+                assert!((got - base).abs() < 2e-3, "modelled, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}");
+            }
+        }
+    }
+
+    /// The reversed end: a hole opened by a countersink at the bottom face (z = 0) takes the same
+    /// rule, the thread's chamfer there measured from the cone's outer rim, cosmetic and modelled.
+    #[test]
+    fn a_chamfered_end_adds_no_cone_inside_a_countersink_at_the_start_of_the_axis() {
+        let block = kernel::box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 12.0)).unwrap();
+        let pts = [Vec2::new(0.0, -1.0), Vec2::new(6.0, -1.0), Vec2::new(2.5, 2.5), Vec2::new(2.5, 13.0), Vec2::new(0.0, 13.0)];
+        let start = || {
+            let mut st = ModelState::default();
+            st.bodies.push(ModelBody::new("Part".into(), kernel::boolean(&block, &turned(&pts), BoolOp::Cut).unwrap().unwrap(), 1));
+            st
+        };
+        let at = Vec3::new(2.5, 0.0, 5.0);
+        let (cosmetic, note) = Cut::cosmetic().designation("M5").on(start(), at, true);
+        assert!(note.is_none(), "{note:?}");
+        let (with, _) = Cut::cosmetic().designation("M5").modelled().on(start(), at, true);
+        let (without, _) = Cut::cosmetic().designation("M5").modelled().without_tips().on(start(), at, true);
+        for depth in [0.5, 2.0, 2.4, 2.55, 2.8, 3.1] {
+            let want = (5.0_f64 - depth).max(2.5);
+            for angle in ANGLES {
+                let got = void_radius(&cosmetic, depth, angle);
+                assert!((got - want).abs() < 2e-3, "cosmetic, depth {depth}: radius {got}, the countersink alone {want}");
+                let (got, base) = (void_radius(&with, depth, angle), void_radius(&without, depth, angle));
+                assert!((got - base).abs() < 2e-3, "modelled, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}");
+            }
+        }
+    }
+
+    /// A thread whose end is not the face's own end (a taper thread started from the countersunk
+    /// face's top edge, z = 20, while the bore's face ends at the cone's lower rim, z = 18) asks
+    /// for the cone at the face's end: the thread's end plane there is not where the rim is, and
+    /// a chamfered end adds no second cone inside the countersink, cosmetic and modelled.
+    #[test]
+    fn a_thread_started_outside_the_faces_own_end_still_finds_its_countersink() {
+        let block = kernel::box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let pts = [Vec2::new(0.0, -1.0), Vec2::new(9.0, -1.0), Vec2::new(9.0, 18.0), Vec2::new(12.0, 21.0), Vec2::new(0.0, 21.0)];
+        let start = || {
+            let mut st = ModelState::default();
+            st.bodies.push(ModelBody::new("Part".into(), kernel::boolean(&block, &turned(&pts), BoolOp::Cut).unwrap().unwrap(), 1));
+            st
+        };
+        let (at, from) = (Vec3::new(9.0, 0.0, 10.0), Vec3::new(9.0, 0.0, 20.0));
+        for modelled in [false, true] {
+            let cut = |c: Cut| {
+                let c = c.designation("1/2-14 NPT").depth(1.5).from(from);
+                (if modelled { c.modelled() } else { c }).on(start(), at, true).0
+            };
+            let (with, without) = (cut(Cut::cosmetic()), cut(Cut::cosmetic().without_tips()));
+            for depth in [0.5, 1.5, 1.9] {
+                for angle in ANGLES {
+                    let (got, base) = (void_radius(&with, 20.0 - depth, angle), void_radius(&without, 20.0 - depth, angle));
+                    assert!(
+                        (got - base).abs() < 2e-3,
+                        "modelled {modelled}, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A countersink cut by a cone primitive (its rim left in pieces a few 1e-5 mm off their
+    /// circle by the boolean, not a revolved void's exact one) is found all the same, at either
+    /// end of the axis: the chamfered end adds no cone inside it, cosmetic and modelled.
+    #[test]
+    fn a_countersink_cut_by_a_cone_primitive_is_found_with_its_rim_in_pieces() {
+        let block = kernel::box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 12.0)).unwrap();
+        let bore = kernel::cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 2.5, 14.0).unwrap();
+        let drilled = kernel::boolean(&block, &bore, BoolOp::Cut).unwrap().unwrap();
+        let cone = super::super::more::cone(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 6.0, 0.0, 6.0).unwrap();
+        let body = kernel::boolean(&drilled, &cone.body, BoolOp::Cut).unwrap().unwrap();
+        let start = || {
+            let mut st = ModelState::default();
+            st.bodies.push(ModelBody::new("Part".into(), body.clone(), 1));
+            st
+        };
+        let at = Vec3::new(2.5, 0.0, 6.0);
+        let (cosmetic, note) = Cut::cosmetic().designation("M5").on(start(), at, true);
+        assert!(note.is_none(), "{note:?}");
+        let (with, _) = Cut::cosmetic().designation("M5").modelled().on(start(), at, true);
+        let (without, _) = Cut::cosmetic().designation("M5").modelled().without_tips().on(start(), at, true);
+        for depth in [0.5, 2.0, 2.4, 2.55, 2.8, 3.1] {
+            let want = (5.0_f64 - depth).max(2.5);
+            for angle in ANGLES {
+                let got = void_radius(&cosmetic, depth, angle);
+                assert!((got - want).abs() < 2e-3, "cosmetic, depth {depth}: radius {got}, the countersink alone {want}");
+                let (got, base) = (void_radius(&with, depth, angle), void_radius(&without, depth, angle));
+                assert!((got - base).abs() < 2e-3, "modelled, depth {depth}, angle {angle}: radius {got}, without chamfered ends {base}");
+            }
+        }
+    }
+
+    /// An existing cone that is only a small edge break (a 5.4 or 5.6 mm countersink on the hole,
+    /// a 0.2 mm chamfer on the shaft) does not swallow the chamfer asked for: the chamfer is
+    /// measured from the edge break's outer rim, so the requested size is what results, the
+    /// foot of 1 mm depth on the end face. On a bar 4000 mm long as on a short block. A cone that
+    /// is wider than the chamfer (a 3 mm chamfer on the shaft) is left as it is.
+    #[test]
+    fn an_edge_break_does_not_swallow_the_requested_chamfer() {
+        let at = Vec3::new(2.5, 0.0, 5.0);
+        let foot = minor_of("M5") + 1.0;
+        for (length, rim) in [(20.0, 2.7), (20.0, 2.8), (4000.0, 2.8)] {
+            let (body, note) = Cut::cosmetic().designation("M5").on(holed_block(&countersink(rim), length), at, true);
+            assert!(note.is_none(), "{note:?}");
+            for depth in [0.1, 0.25, 0.5, 0.6, 1.0, 3.0] {
+                let want = (foot - depth).max(2.5);
+                let got = void_radius(&body, 12.0 - depth, 0.0);
+                assert!((got - want).abs() < 3e-3, "{length} mm bar, rim {rim}: radius {got} at depth {depth}, the requested chamfer {want}");
+            }
+        }
+        let shaft_at = Vec3::new(5.0, 0.0, 10.0);
+        let (body, note) = Cut::cosmetic().designation("M10").on(shaft_with_end(&[(5.0, 19.8), (4.8, 20.0)]), shaft_at, false);
+        assert!(note.is_none(), "{note:?}");
+        for (z, want) in [(19.95, 4.05), (19.7, 4.3), (19.5, 4.5), (19.2, 4.8), (18.5, 5.0)] {
+            let got = solid_radius(&body, z, 0.0);
+            assert!((got - want).abs() < 3e-3, "shaft with a 0.2 mm chamfer: radius {got} at z {z}, the requested chamfer {want}");
+        }
+        let (body, note) = Cut::cosmetic().designation("M10").on(shaft_with_end(&[(5.0, 18.5), (3.5, 20.0)]), shaft_at, false);
+        assert!(note.is_none(), "{note:?}");
+        for z in [19.9, 19.5, 19.0, 18.7] {
+            let got = solid_radius(&body, z, 0.0);
+            assert!((got - (3.5 + (20.0 - z))).abs() < 3e-3, "shaft with a 1.5 mm chamfer: radius {got} at z {z}, as it was made");
+        }
+    }
+
+    /// Two cones of different angles open out of one plane, and the profile is the wider of them
+    /// at each depth, never stepping: the thread's chamfer at 30 degrees to the axis crosses the
+    /// countersink's 45 degrees, at 60 it stays inside it.
+    #[test]
+    fn a_chamfer_and_a_countersink_of_different_angles_make_the_wider_profile() {
+        let at = Vec3::new(2.5, 0.0, 5.0);
+        let foot = minor_of("M5") + 1.5;
+        for degrees in [30.0_f64, 60.0] {
+            let slope = degrees.to_radians().det_tan();
+            let (body, note) =
+                Cut::cosmetic().designation("M5").angle(degrees).depth(1.5).on(holed_block(&[(2.5, 10.5), (4.0, 12.0), (5.0, 13.0)], 20.0), at, true);
+            assert!(note.is_none(), "{note:?}");
+            let mut last = f64::INFINITY;
+            for i in 1..=24 {
+                let depth = 0.1 * f64::from(i);
+                let want = (4.0_f64 - depth).max(foot - slope * depth).max(2.5);
+                let got = void_radius(&body, 12.0 - depth, 0.0);
+                assert!((got - want).abs() < 3e-3, "{degrees} degrees: radius {got} at depth {depth}, the wider of the two {want}");
+                assert!(got <= last + 1e-3, "{degrees} degrees: the radius grows at depth {depth}: {got} after {last}");
+                last = got;
+            }
+        }
+    }
+
+    /// Where the part goes on past the cone's outer rim, the chamfer cannot be measured from it
+    /// without a new ledge or a notch in the next wall: the cone stays the entry, nothing is cut,
+    /// and the feature says so. A shaft with a pilot, a bore opened to a wider cylinder and a
+    /// two-stage countersink; and a flat shoulder too narrow for the chamfer's foot. A shoulder it
+    /// fits on takes the chamfer from the shoulder's plane. (A shaft's pilot past the cone leaves
+    /// the end closed: no chamfer there, as before.)
+    #[test]
+    fn a_cone_the_part_goes_on_past_stays_the_entry_and_a_shoulder_that_fits_takes_the_chamfer() {
+        let at = Vec3::new(2.5, 0.0, 5.0);
+        let says = |note: &Option<String>| note.as_deref().is_some_and(|n| n.contains("already opens into a cone"));
+        let (kept, note) =
+            Cut::cosmetic().designation("M10").on(shaft_with_end(&[(5.0, 19.0), (4.5, 19.5), (4.5, 22.0)]), Vec3::new(5.0, 0.0, 10.0), false);
+        let (bare, _) = Cut::cosmetic().designation("M10").without_tips().on(
+            shaft_with_end(&[(5.0, 19.0), (4.5, 19.5), (4.5, 22.0)]),
+            Vec3::new(5.0, 0.0, 10.0),
+            false,
+        );
+        // the pilot's material past the cone leaves that end closed, not free: no chamfer there
+        assert!(note.is_none(), "{note:?}");
+        for z in [19.1, 19.3, 19.45, 19.7, 21.0] {
+            assert!((solid_radius(&kept, z, 0.0) - solid_radius(&bare, z, 0.0)).abs() < 2e-3, "pilot at z {z}");
+        }
+        let cases: [(&str, Vec<(f64, f64)>, Vec<f64>); 3] = [
+            ("a bore opened to a wider cylinder", vec![(2.5, 9.8), (2.7, 10.0), (2.7, 13.0)], vec![9.85, 9.95, 10.5]),
+            ("a two-stage countersink", vec![(2.5, 9.5), (3.0, 10.5), (5.0, 12.0), (6.0, 13.0)], vec![9.6, 10.0, 10.4, 11.0]),
+            ("a shoulder too narrow", vec![(2.5, 8.5), (2.8, 8.8), (3.1, 8.8), (3.1, 13.0)], vec![8.6, 8.75, 9.0]),
+        ];
+        for (what, profile, heights) in cases {
+            let (kept, note) = Cut::cosmetic().designation("M5").on(holed_block(&profile, 20.0), at, true);
+            let (bare, _) = Cut::cosmetic().designation("M5").without_tips().on(holed_block(&profile, 20.0), at, true);
+            assert!(says(&note), "{what}: {note:?}");
+            for z in &heights {
+                assert!((void_radius(&kept, *z, 0.0) - void_radius(&bare, *z, 0.0)).abs() < 2e-3, "{what}: radius differs at z {z}");
+            }
+        }
+        // a shoulder (the counterbore's floor at z = 8.8, out to 4.5) the foot fits on
+        let foot = minor_of("M5") + 1.0;
+        let (body, note) = Cut::cosmetic().designation("M5").on(holed_block(&[(2.5, 8.5), (2.8, 8.8), (4.5, 8.8), (4.5, 13.0)], 20.0), at, true);
+        assert!(note.is_none(), "{note:?}");
+        for below in [0.05, 0.3, 0.5, 0.7] {
+            let want = (foot - below).max(2.5);
+            let got = void_radius(&body, 8.8 - below, 0.0);
+            assert!((got - want).abs() < 3e-3, "shoulder: radius {got} at {below} mm below it, the chamfer from its plane {want}");
+        }
+        assert!((void_radius(&body, 9.5, 0.0) - 4.5).abs() < 2e-3);
+    }
+
+    /// A thread saved without `cone_tip` cuts its ends as it always did, countersink or not: its
+    /// ring stays (the step the countersink's own bore leaves), and its faces and names with it.
+    #[test]
+    fn a_thread_of_an_older_design_cuts_its_end_ring_as_before_on_a_countersunk_hole() {
+        let at = Vec3::new(2.5, 0.0, 5.0);
+        let (body, note) = Cut::cosmetic().legacy().on(holed_block(&countersink(5.0), 20.0), at, true);
+        assert!(note.is_none(), "{note:?}");
+        // 0.05 mm below the countersink's end, the chamfer's cone from its foot there
+        let want = minor_of("M6") + 1.0 - 0.05;
+        let got = void_radius(&body, 9.5 - 0.05, 0.0);
+        assert!((got - want).abs() < 3e-3, "legacy ring: radius {got}, the old ring {want}");
+    }
+
+    /// Controls: a plain hole keeps its entry chamfer, and so does a hole with a counterbore (a
+    /// flat shoulder, no cone to run out into), the chamfer on the shoulder.
+    #[test]
+    fn a_chamfered_end_keeps_its_cone_on_a_plain_hole_and_a_counterbore() {
+        let at = Vec3::new(2.5, 0.0, 5.0);
+        for modelled in [false, true] {
+            let cut = if modelled { Cut::cosmetic().modelled() } else { Cut::cosmetic() };
+            let (plain, _) = cut.on(holed_block(&[(2.5, 13.0)], 20.0), at, true);
+            let (bare, _) = cut.without_tips().on(holed_block(&[(2.5, 13.0)], 20.0), at, true);
+            let (counterbored, _) = cut.on(holed_block(&[(2.5, 10.0), (4.5, 10.0), (4.5, 13.0)], 20.0), at, true);
+            for angle in ANGLES {
+                // The cone opens to the minor radius plus the 1 mm depth at the face, 45 degrees.
+                let (cone, wall) = (void_radius(&plain, 11.95, angle), void_radius(&bare, 11.95, angle));
+                assert!(
+                    cone > wall + 0.3 && (3.3..3.5).contains(&cone),
+                    "modelled {modelled}: plain hole {cone} mm at 0.05 mm depth, {wall} without"
+                );
+                let shoulder = void_radius(&counterbored, 9.95, angle);
+                assert!((3.3..3.5).contains(&shoulder), "modelled {modelled}: counterbore's shoulder {shoulder} mm at 0.05 mm below it");
+                assert!((void_radius(&counterbored, 10.5, angle) - 4.5).abs() < 2e-3);
+            }
+        }
     }
 
     /// A hole's countersink opens from the internal thread's minor diameter, its groove's crest

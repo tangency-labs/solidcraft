@@ -5,8 +5,7 @@
 //! than the main one (a pop-out) presenting without waiting for vsync, so it can't halve the main
 //! window's frame rate (#9118), and the blur behind panels, which composes the frame itself
 //! (#8876). [`painter::Painter`] is egui-wgpu 0.37's painter with those (and two small fixes, its
-//! docs list them), and [`runner`] runs the windows on it. The app chooses this runner only when
-//! asked to; eframe stays the default.
+//! docs list them), and [`runner`] runs the windows on it, in every graphics mode of the desktop app.
 
 pub use egui_wgpu;
 pub use egui_wgpu::wgpu;
@@ -167,6 +166,13 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_window_is_clamped_on_its_height() {
+        let (w, h, s) = clamp_surface_extent(2000, 20000, 8192);
+        assert_eq!((w, h), (819, 8192));
+        assert!(s < 1.0);
+    }
+
+    #[test]
     fn extreme_sizes_never_give_zero_or_exceed_the_limit() {
         for (w, h, m) in [(u32::MAX, 1, 8192), (1, u32::MAX, 8192), (u32::MAX, u32::MAX, 16384), (0, 0, 8192), (5000, 3000, 0), (100_000, 3, 2048)] {
             let (cw, ch, s) = clamp_surface_extent(w, h, m);
@@ -311,7 +317,7 @@ mod tests {
         let [(id, whole)] = full.as_slice() else { panic!("expected only font texture in shadow, got {}", full.len()) };
         assert_eq!(*id, font);
         let ImageData::Color(pixels) = &whole.image;
-        assert_eq!(pixels.pixels.iter().filter(|p| **p == Color32::WHITE).count(), 4, "partial glyph patch reached shadow");
+        assert_eq!(pixels.pixels().iter().filter(|p| **p == Color32::WHITE).count(), 4, "partial glyph patch reached shadow");
 
         // Minimized viewport with offscreen capture uploads set, suspends, and defers frees.
         events.lock().unwrap().clear();
@@ -441,7 +447,7 @@ mod tests {
         let [(id, whole)] = full.as_slice() else { panic!("expected only font texture in shadow, got {}", full.len()) };
         assert_eq!(*id, font);
         let ImageData::Color(pixels) = &whole.image;
-        assert_eq!(pixels.pixels.iter().filter(|p| **p == Color32::WHITE).count(), 4, "partial glyph patch reached shadow");
+        assert_eq!(pixels.pixels().iter().filter(|p| **p == Color32::WHITE).count(), 4, "partial glyph patch reached shadow");
 
         // Minimized viewport with offscreen capture still runs the render pass and defers frees.
         let temp = TextureId::Managed(8);

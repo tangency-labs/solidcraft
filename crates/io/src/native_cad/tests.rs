@@ -38,6 +38,13 @@ const KNOB_FCSTD: &[u8] = include_bytes!("fixtures/knob.FCStd");
 /// FreeCAD 26.3).
 const PLATE_FCSTD: &[u8] = include_bytes!("fixtures/plate.FCStd");
 
+/// Two PartDesign bodies that each start from a BaseFeature, a copy of a Part box, saved from
+/// FreeCAD's window: "Bracket" copies the hidden 40 × 20 × 10 mm box "Blank", with a 10 × 10 mm
+/// square padded 25 mm through the base and a 6 mm circle pocketed 4 mm into its top; "Stock"
+/// holds only its BaseFeature, a copy of the shown 10 × 10 × 30 mm box "Bar"
+/// (`fixtures/make_based_fcstd.py`, FreeCAD 1.0.0).
+const BASED_FCSTD: &[u8] = include_bytes!("fixtures/based.FCStd");
+
 /// STEP text, which these importers refuse.
 const STEP_TEXT: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
 
@@ -92,6 +99,102 @@ fn extensions() {
         assert!(!is_native_cad_path(other), "{other}");
     }
     assert!(crate::is_step_path("c.FCStd") && crate::is_step_path("c.3dm"), "read as an Import feature like STEP and IGES");
+    // Creo: parts and assemblies, each version saved as a file of its own.
+    for creo in ["a/Part.PRT", "top.asm", "part.prt.3", "TOP.ASM.12"] {
+        assert!(is_native_cad_path(creo) && crate::is_creo_path(creo) && crate::is_step_path(creo), "{creo}");
+    }
+    for other in ["part.3", "part.step.2", "c.prt.x", "prt"] {
+        assert!(!crate::is_creo_path(other), "{other}");
+    }
+    assert_eq!(crate::creo_unversioned("dir/part.prt.3"), "dir/part.prt");
+    assert_eq!(crate::creo_unversioned("model.step.2"), "model.step.2");
+}
+
+/// cadmpeg's synthetic Creo test files (Apache-2.0, `crates/cadmpeg/src/fixtures/creo`): a solid
+/// tetrahedron of volume 1 × 0.5 × 0.5 / 6 mm³, an assembly placing the part `BRACKET` twice and
+/// the subassembly `SUBASM` once, and a part with no geometry.
+const TETRA_PRT: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/closed_plane_intersection_brep.prt");
+const MEMBERS_ASM: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/assembly_member_table.prt");
+const EMPTY_PRT: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/empty_part.prt");
+
+/// A Creo assembly opened from a folder reads the part it places from the file beside it, the
+/// latest version of it (version 10 holds the tetrahedron, the others nothing), whichever reader is
+/// chosen: two placements of one solid, a component for each.
+#[test]
+fn a_creo_assembly_reads_its_parts_from_its_folder() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-creo-assembly-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("top.asm.4"), MEMBERS_ASM).unwrap();
+    for older in ["bracket.prt", "bracket.prt.1", "bracket.prt.9"] {
+        std::fs::write(dir.join(older), EMPTY_PRT).unwrap();
+    }
+    std::fs::write(dir.join("Bracket.PRT.10"), TETRA_PRT).unwrap();
+    let file = dir.join("top.asm.4").to_string_lossy().to_string();
+    for reader in [crate::StepReader::SolidCraft, crate::StepReader::Cadmpeg] {
+        let sf =
+            crate::step_import_feature_read(MEMBERS_ASM, &file, crate::StepNames::default(), reader).unwrap_or_else(|e| panic!("{reader:?}: {e}"));
+        assert_eq!(sf.import.bodies.len(), 2, "{reader:?}: {:?}", sf.warnings);
+        for b in &sf.import.bodies {
+            let v = solidcraft_kernel::measure(&b.body).unwrap().volume;
+            assert!((v - 1.0 * 0.5 * 0.5 / 6.0).abs() < 1e-9, "{reader:?}: volume {v}");
+            assert_eq!(b.body.face_count(), 4);
+        }
+        assert!(matches!(&sf.kind, solidcraft_doc::FeatureKind::Import { file, records: Some(_), .. } if file == "top.asm"), "{reader:?}");
+        assert!(sf.warnings.iter().any(|w| w.contains("SUBASM.asm") && w.contains("not found")), "{:?}", sf.warnings);
+    }
+    // A folder that is not there holds nothing to read, and the message says so.
+    let e = native_cad_records(MEMBERS_ASM, &dir.join("gone/top.asm").to_string_lossy()).expect_err("no folder");
+    assert!(e.starts_with("top.asm") && e.contains("no files beside the assembly"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An assembly named without a folder is in the current one, and so are its parts: `top.asm`
+/// reads what `./top.asm` does.
+#[test]
+fn a_bare_creo_assembly_name_is_in_the_current_folder() {
+    let folder = |file: &str| creo_folder(file).map(|d| d.to_string_lossy().to_string());
+    assert_eq!(folder("top.asm").as_deref(), Some("."));
+    assert_eq!(folder("./top.asm.3").as_deref(), Some("."));
+    assert_eq!(folder("jobs/top.asm").as_deref(), Some("jobs"));
+    // The parts are looked for there, not refused for want of a folder.
+    let e = native_cad_records(MEMBERS_ASM, "top.asm").expect_err("no parts in this crate's folder");
+    assert!(e.contains("was not found beside the assembly"), "{e}");
+}
+
+/// A caller confined to some folders gets no part from outside them, not even through a link in
+/// the assembly's own folder.
+#[cfg(unix)]
+#[test]
+fn a_creo_assembly_reads_no_part_outside_the_callers_folders() {
+    let root = std::env::temp_dir().join(format!("solidcraft-creo-scope-{}", std::process::id()));
+    let (inside, outside) = (root.join("inside"), root.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("bracket.prt"), TETRA_PRT).unwrap();
+    std::os::unix::fs::symlink(outside.join("bracket.prt"), inside.join("bracket.prt")).unwrap();
+    let file = inside.join("top.asm").to_string_lossy().to_string();
+    assert_eq!(native_cad_records(MEMBERS_ASM, &file).unwrap().records.bodies.len(), 2, "with no limit the link is followed");
+    let scope = crate::vfs::PathScope::new([inside.clone()]);
+    let e = crate::vfs::scoped(Some(scope), || native_cad_records(MEMBERS_ASM, &file)).expect_err("the part is outside");
+    assert!(e.contains("was not found beside the assembly"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A Creo part is read whatever its version number, and a cut one is refused naming the file.
+#[test]
+fn a_creo_part_imports_and_a_cut_one_is_refused() {
+    let sf = crate::step_import_feature_read(TETRA_PRT, "tetra.prt.7", crate::StepNames::default(), crate::StepReader::SolidCraft).unwrap();
+    assert_eq!(sf.import.bodies.len(), 1);
+    assert_eq!(sf.name, "tetra");
+    // The file states no unit: that is the first thing the import says, before cadmpeg's notes.
+    assert!(sf.warnings[0].contains("taken as millimeters"), "{:?}", sf.warnings);
+    let e = native_cad_records(&TETRA_PRT[..TETRA_PRT.len() / 2], "cut.prt").expect_err("cut");
+    assert!(e.starts_with("cut.prt"), "{e}");
+    // Another program's `.prt` says what it is not.
+    for other in [&b"UGII part file of another program"[..], b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\0\0\0\0", b""] {
+        let e = native_cad_records(other, "other.prt").expect_err("not Creo");
+        assert_eq!(e, "other.prt: not a Creo file, though it is named like one");
+    }
 }
 
 #[test]
@@ -385,6 +488,61 @@ fn freecad_hole_on_a_face_keeps_the_saved_solid() {
     assert!(history.features.iter().any(|f| f.pointer("/definition/operation/kind").is_some_and(|k| k == "hole")));
 }
 
+/// #37556: the bracket's file with two drawing views of its Body added to Document.xml, one placed
+/// by a projection group's item. The Body comes in as it does without them, with a warning about
+/// the drawings.
+#[test]
+fn a_freecad_file_with_a_drawing_of_its_body_opens() {
+    use std::io::{Cursor, Read, Write};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(BRACKET_FCSTD)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "Document.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        let views = [("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")];
+        let declared: String = views.iter().zip(3573..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
+        let data: String = views
+            .iter()
+            .map(|(_, n)| {
+                format!(
+                    r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="Source" type="App::PropertyLinkList"><LinkList count="1"><Link value="Bracket"/></LinkList></Property></Properties></Object>"#
+                )
+            })
+            .collect();
+        let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="Bracket"/></ObjectDeps>"#)).collect();
+        let xml = xml
+            .replace(r#"<Objects Count="14" Dependencies="1">"#, r#"<Objects Count="16" Dependencies="1">"#)
+            // The dependencies are listed in the objects' order, before the first of them.
+            .replacen("<Object type=", &format!("{depends}<Object type="), 1)
+            .replace("</Objects>", &format!("{declared}</Objects>"))
+            .replace(r#"<ObjectData Count="14">"#, r#"<ObjectData Count="16">"#)
+            .replace("</ObjectData>", &format!("{data}</ObjectData>"));
+        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(xml.as_bytes()).unwrap();
+    }
+    let bytes = out.finish().unwrap().into_inner();
+    let warned = |sf: &crate::StepFeature| sf.warnings.iter().any(|w| w.contains("drawings are not imported"));
+    for reader in READERS {
+        let plain = read(BRACKET_FCSTD, "bracket.FCStd", reader);
+        // Under the same file name: a lone body is named after its file.
+        let drawn = read(&bytes, "bracket.FCStd", reader);
+        assert_eq!((plain.import.bodies.len(), drawn.import.bodies.len()), (1, 1), "{reader:?}");
+        assert_eq!(drawn.import.bodies[0].name, plain.import.bodies[0].name, "{reader:?}");
+        let volume = solidcraft_kernel::measure(&drawn.import.bodies[0].body).unwrap().volume;
+        assert!((volume - (7840.0 - 50.0 * std::f64::consts::PI)).abs() < 0.05, "{reader:?}: volume {volume}");
+        assert_eq!((warned(&plain), warned(&drawn)), (false, true), "{reader:?}: {:?}", drawn.warnings);
+    }
+    // Its history comes over too.
+    let d = native_cad_design(&bytes, "drawn.FCStd").unwrap();
+    assert_eq!(types(&d), ["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "FilletFeature"]);
+}
+
 /// A PartDesign file's solids are its bodies' own shapes: FreeCAD keeps each pad's, pocket's and
 /// tool's shape hidden in the file, and those are not imported (they were before).
 #[test]
@@ -470,7 +628,7 @@ fn detects_freecad_from_contents() {
 /// The history rebuild reads hostile files without a panic.
 #[test]
 fn hostile_freecad_history_never_panics() {
-    for good in [BRACKET_FCSTD, KNOB_FCSTD] {
+    for good in [BRACKET_FCSTD, KNOB_FCSTD, BASED_FCSTD] {
         for i in (0..good.len()).step_by((good.len() / 40).max(1)) {
             let mut b = good.to_vec();
             b[i] ^= 0x5a;
@@ -495,6 +653,136 @@ fn freecad_patterns_and_mirrors_rebuild() {
     let m = measured(&d);
     assert_eq!(m.len(), 1);
     assert!((m[0].volume - 7818.009).abs() < 0.05, "volume {}", m[0].volume);
+}
+
+/// `m` has `volume` (mm³) and the bounding box from `lo` to `hi` (mm).
+fn measures(m: &solidcraft_kernel::BodyMeasure, volume: f64, lo: [f64; 3], hi: [f64; 3]) -> bool {
+    let (a, b) = (m.bbox.min, m.bbox.max);
+    (m.volume - volume).abs() < 0.05 && [a.x, a.y, a.z, b.x, b.y, b.z].iter().zip(lo.iter().chain(&hi)).all(|(got, want)| (got - want).abs() < 1e-6)
+}
+
+/// A body that starts from a BaseFeature: the base comes in as the solid the file stores for it,
+/// an Import feature, and the pad and the pocket after it are rebuilt on that solid. "Bracket"
+/// has the volume FreeCAD built (8000 + 1500 − 36π mm³) where FreeCAD puts it, 30 mm along y.
+/// "Stock", whose BaseFeature is its last feature, is the 3000 mm³ copy of "Bar" at (60, 30, 0),
+/// beside "Bar" itself. The hidden box "Blank", which "Bracket" copies, is left out with a
+/// warning, as the file's solids come in without it.
+#[test]
+fn freecad_features_rebuild_on_a_base_feature() {
+    let d = native_cad_design(BASED_FCSTD, "based.FCStd").unwrap();
+    let names: Vec<&str> = d.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["BaseFeature", "PostSketch", "Pad", "HoleSketch", "Pocket", "BaseFeature001", "Bar"]);
+    assert_eq!(types(&d), ["BaseFeature", "Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "BaseFeature", "BoxFeature"]);
+    assert_eq!(d.doc.features[0].body_names, ["Bracket"], "the base makes the body FreeCAD calls Bracket");
+    assert_eq!(d.doc.features[5].body_names, ["Stock"]);
+    assert!(matches!(&d.doc.features[0].kind, solidcraft_doc::FeatureKind::Import { file, records: Some(_), .. } if file == "based.FCStd"));
+    assert_eq!(d.warnings, ["Blank: hidden in FreeCAD, where a body starts from a copy of it; left out"]);
+    // The base alone is the box the BaseFeature copies, where the body puts it: not the body's
+    // finished shape, which the pad and the pocket would leave as it is.
+    let mut alone = d.doc.clone();
+    for f in alone.features.iter_mut().skip(1) {
+        f.suppressed = true;
+    }
+    let base = design::evaluate(&alone).unwrap();
+    assert_eq!(base.len(), 1);
+    let base = solidcraft_kernel::measure(&base[0]).unwrap();
+    assert!(measures(&base, 8000.0, [0.0, 30.0, 0.0], [40.0, 50.0, 10.0]), "{base:?}");
+    let m = measured(&d);
+    assert_eq!(m.len(), 3, "{m:?}");
+    let bracket = 9500.0 - 36.0 * std::f64::consts::PI;
+    assert!(m.iter().any(|b| measures(b, bracket, [0.0, 30.0, 0.0], [40.0, 50.0, 25.0])), "Bracket: {m:?}");
+    assert!(m.iter().any(|b| measures(b, 3000.0, [60.0, 30.0, 0.0], [70.0, 40.0, 30.0])), "Stock: {m:?}");
+    assert!(m.iter().any(|b| measures(b, 3000.0, [60.0, 0.0, 0.0], [70.0, 10.0, 30.0])), "Bar: {m:?}");
+}
+
+/// A history that cannot be rebuilt says every feature type that stops it, each with its
+/// features, not only the first: here two types that are not rebuilt, and then a pad with no
+/// profile before one of them, which stops the rebuild first.
+#[test]
+fn every_feature_type_that_is_not_rebuilt_is_named() {
+    let feature = |name: &str, kind: &str| {
+        let id = format!("fcstd:design:feature#{name}");
+        serde_json::json!({"id": id, "name": name, "definition": {"operation": {"kind": kind, "value": {}}}})
+    };
+    let bracket = convert::history("bracket.FCStd", BRACKET_FCSTD).unwrap();
+    let mut history = bracket.clone();
+    for (name, kind, tag) in [
+        ("Hole", "hole", "PartDesign::Hole"),
+        ("Shell", "shell", "PartDesign::Thickness"),
+        ("Hole001", "hole", "PartDesign::Hole"),
+        ("Hole002", "hole", "PartDesign::Hole"),
+    ] {
+        history.features.push(feature(name, kind));
+        history.types.insert(format!("fcstd:design:feature#{name}"), tag.to_string());
+    }
+    let e = design::rebuild(&history, "bracket.FCStd").err().unwrap();
+    assert_eq!(
+        e,
+        "Hole, Hole001 and Hole002: FreeCAD PartDesign::Hole (hole) is not rebuilt yet; Shell: FreeCAD PartDesign::Thickness (shell) is not rebuilt yet"
+    );
+    history.features.push(feature("Hole003", "hole"));
+    history.types.insert("fcstd:design:feature#Hole003".to_string(), "PartDesign::Hole".to_string());
+    let e = design::rebuild(&history, "bracket.FCStd").err().unwrap();
+    assert!(e.starts_with("Hole, Hole001 and 2 more: FreeCAD PartDesign::Hole (hole) is not rebuilt yet; "), "{e}");
+    // A feature of a type that is rebuilt stops it first; the types after it are still named.
+    let mut history = bracket;
+    history.features.extend([feature("Pad001", "extrude"), feature("Hole", "hole"), feature("Pad002", "extrude")]);
+    let e = design::rebuild(&history, "bracket.FCStd").err().unwrap();
+    assert_eq!(e, "Pad001: no profile; Hole: FreeCAD feature (hole) is not rebuilt yet");
+    // A feature that is not rebuilt after a base feature that is.
+    let mut history = convert::history("based.FCStd", BASED_FCSTD).unwrap();
+    history.features.push(feature("Hole", "hole"));
+    let e = design::rebuild(&history, "based.FCStd").err().unwrap();
+    assert_eq!(e, "Hole: FreeCAD feature (hole) is not rebuilt yet");
+}
+
+/// A body starts from its base only when the file stores one solid for the base, and the base is
+/// the body's first solid. What else is refused, saying why.
+#[test]
+fn a_base_feature_that_cannot_start_a_body_is_refused_with_why() {
+    let based = convert::history("based.FCStd", BASED_FCSTD).unwrap();
+    let solid = based.stored.after("fcstd:design:feature#BaseFeature").unwrap().unwrap();
+    assert_eq!(design::one_solid("Base", &solid), Ok(()));
+    let mut none = solid.clone();
+    none.bodies.clear();
+    assert_eq!(design::one_solid("Base", &none).unwrap_err(), "Base: its stored shape could not be read");
+    let mut two = solid.clone();
+    two.bodies.extend(solid.bodies.first().cloned());
+    assert_eq!(design::one_solid("Base", &two).unwrap_err(), "Base: a copied shape of 2 bodies is not rebuilt yet");
+    let mut open = solid.clone();
+    open.bodies[0].sheet = true;
+    assert_eq!(design::one_solid("Base", &open).unwrap_err(), "Base: a copied shape that is not a solid is not rebuilt yet");
+
+    let copy = |name: &str| {
+        let id = format!("fcstd:design:feature#{name}");
+        serde_json::json!({"id": id, "name": name, "definition": {"operation": {"kind": "extract", "value": {}}}})
+    };
+    // A second copy in the body, after the base.
+    let mut history = based.clone();
+    history.features.insert(1, copy("Later"));
+    history.bodies.insert("fcstd:design:feature#Later".to_string(), ("Bracket".to_string(), "Body".to_string()));
+    let e = design::rebuild(&history, "based.FCStd").err().unwrap();
+    assert_eq!(e, "Later: a copied shape after its body's first solid is not rebuilt yet");
+    // The hidden object a body copies is left out whatever its type; a shown one of a type that
+    // is not rebuilt stops the rebuild, named.
+    let retyped = |object: &str| {
+        let mut history = based.clone();
+        let id = format!("fcstd:design:feature#{object}");
+        for f in history.features.iter_mut().filter(|f| f["id"] == id.as_str()) {
+            f["definition"]["operation"] = serde_json::json!({"kind": "stored", "value": {}});
+        }
+        history
+    };
+    let d = design::rebuild(&retyped("Blank"), "based.FCStd").unwrap();
+    assert_eq!(d.warnings, ["Blank: hidden in FreeCAD, where a body starts from a copy of it; left out"]);
+    let e = design::rebuild(&retyped("Bar"), "based.FCStd").err().unwrap();
+    assert_eq!(e, "Bar: FreeCAD feature (stored) is not rebuilt yet");
+    // A copy that starts another body, for which the file stores no shape.
+    let mut history = based;
+    history.features.push(copy("Lone"));
+    history.bodies.insert("fcstd:design:feature#Lone".to_string(), ("Other".to_string(), "Other".to_string()));
+    let e = design::rebuild(&history, "based.FCStd").err().unwrap();
+    assert_eq!(e, "Lone: the file stores no shape for it");
 }
 
 /// In a file saved from FreeCAD's window the tip feature's shape is shown, and so is a binder;
@@ -1168,7 +1456,7 @@ fn galvanometer_solids() -> Vec<(i64, [i64; 6])> {
 fn a_box_exports_to_rhino_and_reads_back() {
     let mut doc = solidcraft_doc::Document::new("Block");
     add_box(&mut doc, cad_values::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
-    let (bytes, warnings) = exported(&doc, "block.3dm", crate::Format::Rhino).unwrap();
+    let (bytes, warnings) = exported(&doc, "block.3dm", crate::Format::RHINO).unwrap();
     assert!(bytes.starts_with(b"3D Geometry File Format "), "{:?}", bytes.get(..32));
     assert!(warnings.is_empty(), "{warnings:?}");
     let name = evaluated(&doc).state().bodies[0].name.clone();
@@ -1197,7 +1485,7 @@ fn rhino_export_keeps_colours_and_writes_a_sphere_as_its_mesh() {
     let names: Vec<String> = evaluated(&doc).state().bodies.iter().map(|b| b.name.clone()).collect();
     doc.appearances.bodies.insert(names[0].clone(), solidcraft_doc::appearance::Look::custom([255, 128, 0], 1.0));
     doc.appearances.bodies.insert(names[1].clone(), solidcraft_doc::appearance::Look::custom([0, 64, 255], 1.0));
-    let (bytes, warnings) = exported(&doc, "parts.3dm", crate::Format::Rhino).unwrap();
+    let (bytes, warnings) = exported(&doc, "parts.3dm", crate::Format::RHINO).unwrap();
     let sphere = &names[1];
     assert!(warnings.iter().any(|w| w.starts_with(&format!("{sphere}: written as its mesh only"))), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.starts_with(&format!("{sphere}: written as a mesh without its name or colour"))), "{warnings:?}");
@@ -1232,7 +1520,7 @@ fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let options =
         crate::CadmpegOptions { hidden: crate::Hidden { bodies: names.iter().cloned().collect(), ..Default::default() }, ..Default::default() };
     let (_, warnings) =
-        cadmpeg_export(&doc, &model.state(), &world, &[], &options, "parts.3dm", crate::MeshQuality::Standard, crate::Format::Rhino).unwrap();
+        cadmpeg_export(&doc, &model.state(), &world, &[], &options, "parts.3dm", crate::MeshQuality::Standard, crate::Format::RHINO).unwrap();
     let shown = |name: &str| warnings.iter().any(|w| w.starts_with(&format!("{name}: hidden, but written shown")));
     assert!(shown(&names[1]), "{warnings:?}");
     assert!(!shown(&names[0]), "{warnings:?}");
@@ -1242,7 +1530,7 @@ fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
 /// shows it, with a warning, and reads back there.
 #[test]
 fn an_assembly_exports_to_rhino_where_the_design_shows_it() {
-    let (bytes, warnings) = exported(&galvanometer(), "galvanometer.3dm", crate::Format::Rhino).unwrap();
+    let (bytes, warnings) = exported(&galvanometer(), "galvanometer.3dm", crate::Format::RHINO).unwrap();
     assert!(warnings.iter().any(|w| w.contains("components and placements are not written")), "{warnings:?}");
     for reader in READERS {
         let sf = read(&bytes, "galvanometer.3dm", reader);
@@ -1257,18 +1545,18 @@ fn an_assembly_exports_to_rhino_where_the_design_shows_it() {
 fn cadmpeg_export_refuses_what_it_cannot_write() {
     let mut doc = solidcraft_doc::Document::new("Block");
     add_box(&mut doc, cad_values::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
-    let e = exported(&doc, "block.FCStd", crate::Format::FreeCad).unwrap_err();
+    let e = exported(&doc, "block.FCStd", crate::Format::FREECAD).unwrap_err();
     assert!(e.contains("FreeCAD files cannot be exported yet"), "{e}");
-    let e = exported(&doc, "block.obj", crate::Format::Obj).unwrap_err();
+    let e = exported(&doc, "block.obj", crate::Format::OBJ).unwrap_err();
     assert!(e.contains("not written through cadmpeg"), "{e}");
     // The plain export says the same of FreeCAD, and sends Rhino to `file.export`.
     let state = evaluated(&doc).state();
     let painted = doc.painted(&state);
-    let e = crate::export(&painted, &[], crate::Format::FreeCad, "Block").unwrap_err().to_string();
+    let e = crate::export(&painted, &[], crate::Format::FREECAD, "Block").unwrap_err().to_string();
     assert!(e.contains("FreeCAD files cannot be exported yet"), "{e}");
-    let e = crate::export(&painted, &[], crate::Format::Rhino, "Block").unwrap_err().to_string();
+    let e = crate::export(&painted, &[], crate::Format::RHINO, "Block").unwrap_err().to_string();
     assert!(e.contains("use file.export"), "{e}");
-    assert!(exported(&solidcraft_doc::Document::new("Empty"), "empty.3dm", crate::Format::Rhino).is_err());
+    assert!(exported(&solidcraft_doc::Document::new("Empty"), "empty.3dm", crate::Format::RHINO).is_err());
     let model = evaluated(&doc);
     let st = model.state();
     assert!(
@@ -1280,13 +1568,13 @@ fn cadmpeg_export_refuses_what_it_cannot_write() {
             &crate::CadmpegOptions::default(),
             "x.3dm",
             crate::MeshQuality::Standard,
-            crate::Format::Rhino
+            crate::Format::RHINO
         )
         .is_err()
     );
     let mut odd = solidcraft_doc::Document::new("\0\u{7}  ");
     add_box(&mut odd, cad_values::Vec3::new(1e9, -1e9, 0.0), [1e-3, 1e6, 1.0], 0);
-    let r = std::panic::catch_unwind(|| exported(&odd, "\0.3dm", crate::Format::Rhino));
+    let r = std::panic::catch_unwind(|| exported(&odd, "\0.3dm", crate::Format::RHINO));
     assert!(r.is_ok(), "an odd design panicked");
 }
 
@@ -1331,26 +1619,25 @@ fn cadmpeg_writes_step_and_iges_that_both_readers_read_back() {
     let (parts, parts_want) = box_and_cylinder();
     let blue = [0.0, 64.0 / 255.0, 1.0];
     for (label, doc, want) in [("parts", parts, parts_want), ("galvanometer", galvanometer(), galvanometer_solids())] {
-        for (file, format) in [("x.step", crate::Format::Step), ("x.igs", crate::Format::Iges)] {
+        for (file, format) in [("x.step", crate::Format::STEP), ("x.igs", crate::Format::IGES)] {
             let (bytes, warnings) = exported(&doc, file, format).unwrap_or_else(|e| panic!("{label} {file}: {e}"));
             let assembly = label == "galvanometer";
             let flattened = warnings.iter().any(|w| w.contains("components and placements are not written"));
-            assert_eq!(flattened, assembly && format == crate::Format::Iges, "{label} {file}: {warnings:?}");
+            assert_eq!(flattened, assembly && format == crate::Format::IGES, "{label} {file}: {warnings:?}");
             // STEP names the components but not the solids; nothing else is reported lost.
             let unnamed = warnings.iter().any(|w| w.contains("the bodies' names are not written"));
-            assert_eq!(unnamed, format == crate::Format::Step, "{label} {file}: {warnings:?}");
+            assert_eq!(unnamed, format == crate::Format::STEP, "{label} {file}: {warnings:?}");
             assert_eq!(warnings.len(), usize::from(flattened) + usize::from(unnamed), "{label} {file}: {warnings:?}");
             let ours = crate::step_import_feature_read(&bytes, file, crate::StepNames::default(), crate::StepReader::SolidCraft).unwrap();
             assert_eq!(solids(&ours), want, "{label} {file}: SolidCraft's reader");
-            let theirs = match format {
-                crate::Format::Step => {
-                    crate::step_import_feature_read(&bytes, file, crate::StepNames::default(), crate::StepReader::Cadmpeg).unwrap()
-                }
-                _ => iges_by_cadmpeg(&bytes),
+            let theirs = if format == crate::Format::STEP {
+                crate::step_import_feature_read(&bytes, file, crate::StepNames::default(), crate::StepReader::Cadmpeg).unwrap()
+            } else {
+                iges_by_cadmpeg(&bytes)
             };
             assert_eq!(solids(&theirs), want, "{label} {file}: cadmpeg's reader");
             let theirs: Vec<_> = theirs.import.bodies.iter().map(|b| (colour_of(b), b.path.clone(), body_box(b))).collect();
-            if format == crate::Format::Step {
+            if format == crate::Format::STEP {
                 assert!(ours.import.schema.contains("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"), "{}", ours.import.schema);
             }
             let ours: Vec<_> = ours.import.bodies.iter().map(|b| (colour_of(b), b.path.clone(), body_box(b))).collect();
@@ -1370,7 +1657,7 @@ fn cadmpeg_writes_step_and_iges_that_both_readers_read_back() {
                         1,
                         "{label} {file} {reader}: only the cylinder is coloured: {bodies:?}"
                     );
-                } else if format == crate::Format::Step {
+                } else if format == crate::Format::STEP {
                     let needles = bodies.iter().filter(|(_, p, _)| p.iter().map(String::as_str).eq(["Galvanometer", "Frame", "Needle"])).count();
                     assert_eq!(needles, 2, "{label} {file} {reader}: {bodies:?}");
                 }
@@ -1396,7 +1683,7 @@ fn cadmpeg_step_keeps_a_faces_own_colour() {
         strict_name: false,
         certificate: None,
     });
-    let (bytes, warnings) = exported(&doc, "x.step", crate::Format::Step).unwrap();
+    let (bytes, warnings) = exported(&doc, "x.step", crate::Format::STEP).unwrap();
     assert!(warnings.iter().all(|w| w.contains("the bodies' names are not written")), "{warnings:?}");
     for reader in [crate::StepReader::SolidCraft, crate::StepReader::Cadmpeg] {
         let read = crate::step_import_feature_read(&bytes, "x.step", crate::StepNames::default(), reader).unwrap();
@@ -1606,4 +1893,20 @@ fn a_polar_pitch_becomes_an_angle_only_where_it_means_the_same() {
     assert_eq!(design::polar_angle(deg(120.0), 4.0), None);
     assert_eq!(design::polar_angle(deg(119.999_999_980_866_68), 4.0), None);
     assert_eq!(design::polar_angle(deg(150.0), 4.0), None);
+}
+
+/// macOS's file dialog goes by a name's last extension, which for `plate.prt.12` is the version.
+#[test]
+fn a_dialog_that_goes_by_the_last_extension_lists_creo_versions() {
+    let listed = |name: &str| {
+        let last = std::path::Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_string();
+        dialog_last_extensions("prt").contains(&last)
+    };
+    for name in ["plate.prt", "plate.prt.1", "plate.prt.12", "plate.prt.99"] {
+        assert!(listed(name), "{name}");
+    }
+    for name in ["plate.prt.bak", "notes.txt", "plate.prt.0"] {
+        assert!(!listed(name), "{name}");
+    }
+    assert_eq!(dialog_last_extensions("step"), ["step"]);
 }

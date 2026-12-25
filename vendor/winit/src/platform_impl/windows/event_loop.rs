@@ -56,7 +56,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
@@ -78,7 +79,7 @@ use crate::event_loop::{ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents, E
 use crate::keyboard::ModifiersState;
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::platform::dark_mode::try_theme;
-use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor};
+use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor, hwnd_dpi};
 use crate::platform_impl::platform::drop_handler::FileDropHandler;
 use crate::platform_impl::platform::icon::WinCursor;
 use crate::platform_impl::platform::ime::ImeContext;
@@ -1563,6 +1564,13 @@ unsafe fn public_window_callback_inner(
             let w = super::loword(lparam as u32) as u32;
             let h = super::hiword(lparam as u32) as u32;
 
+            // SolidCraft: if the window's effective DPI changed while minimized (when Windows may not
+            // deliver `WM_DPICHANGED`), refresh the cached scale factor on restore before emitting
+            // `Resized`.
+            if w > 0 && h > 0 {
+                sync_scale_factor(window, userdata);
+            }
+
             let physical_size = PhysicalSize::new(w, h);
             let event = Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
@@ -2587,6 +2595,13 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
+        // SolidCraft: refresh the cached scale factor when display settings change without a
+        // `WM_DPICHANGED` message reaching this window.
+        WM_DISPLAYCHANGE => {
+            sync_scale_factor(window, userdata);
+            result = ProcResult::DefWindowProc(wparam);
+        },
+
         WM_SETTINGCHANGE => {
             use crate::event::WindowEvent::ThemeChanged;
 
@@ -2993,6 +3008,70 @@ fn takes_suggested_rect(win10_build: Option<u32>, allow_resize: bool) -> bool {
     allow_resize && win10_build.map_or(true, |build| build >= 22000)
 }
 
+/// SolidCraft: returns `Some(live)` when `live` is a usable, positive scale factor that
+/// differs from `cached`; `None` when unchanged or invalid.
+fn reconciled_scale_factor(cached: f64, live: f64) -> Option<f64> {
+    (live.is_finite() && live > 0.0 && live != cached).then_some(live)
+}
+
+/// SolidCraft: returns `Some(requested)` when a `ScaleFactorChanged` callback explicitly wrote
+/// a non-zero inner size different from `current`; `None` when unchanged or zero.
+fn explicit_inner_size_request(
+    current: PhysicalSize<u32>,
+    requested: PhysicalSize<u32>,
+) -> Option<PhysicalSize<u32>> {
+    (requested != current && requested.width > 0 && requested.height > 0).then_some(requested)
+}
+
+/// SolidCraft: reconcile the cached `window_state.scale_factor` against the live window DPI
+/// when Windows changes a window's effective DPI without sending `WM_DPICHANGED` (for example
+/// while minimized, across display sleep/wake, or on `WM_DISPLAYCHANGE`). Emits
+/// `ScaleFactorChanged` without forcing a `SetWindowPos` resize unless the callback explicitly
+/// requests a new size through `inner_size_writer`.
+fn sync_scale_factor(window: HWND, userdata: &WindowData) {
+    if util::is_minimized(window) {
+        return;
+    }
+    let live_dpi = unsafe { hwnd_dpi(window) };
+    let live_scale = dpi_to_scale_factor(live_dpi);
+    let new_scale = {
+        let mut window_state = userdata.window_state_lock();
+        match reconciled_scale_factor(window_state.scale_factor, live_scale) {
+            Some(scale) => {
+                window_state.scale_factor = scale;
+                scale
+            },
+            None => return,
+        }
+    };
+    let current_inner_size = util::WindowArea::Inner
+        .get_rect(window)
+        .map(|r| {
+            PhysicalSize::new(
+                (r.right - r.left).max(0) as u32,
+                (r.bottom - r.top).max(0) as u32,
+            )
+        })
+        .unwrap_or_else(|_| PhysicalSize::new(0, 0));
+    let new_inner_size = Arc::new(Mutex::new(current_inner_size));
+    userdata.send_event(Event::WindowEvent {
+        window_id: RootWindowId(WindowId(window)),
+        event: WindowEvent::ScaleFactorChanged {
+            scale_factor: new_scale,
+            inner_size_writer: InnerSizeWriter::new(Arc::downgrade(&new_inner_size)),
+        },
+    });
+    let requested_inner_size =
+        new_inner_size.lock().map(|size| *size).unwrap_or(current_inner_size);
+    drop(new_inner_size);
+    if let Some(requested) =
+        explicit_inner_size_request(current_inner_size, requested_inner_size)
+    {
+        let window_flags = userdata.window_state_lock().window_flags;
+        window_flags.set_size(window, requested);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3067,6 +3146,33 @@ mod tests {
 
         // Normal focused path uses synchronous state alone.
         assert_eq!(effective_modifiers(true, shift, None, &mut inherited), shift);
+    }
+
+    #[test]
+    fn reconciled_scale_factor_detects_valid_changes_only() {
+        assert_eq!(reconciled_scale_factor(1.0, 1.25), Some(1.25));
+        assert_eq!(reconciled_scale_factor(1.5, 1.0), Some(1.0));
+        assert_eq!(reconciled_scale_factor(1.25, 1.25), None);
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(reconciled_scale_factor(1.0, invalid), None);
+        }
+    }
+
+    #[test]
+    fn hwnd_dpi_null_window_falls_back_to_base_dpi_without_panicking() {
+        assert_eq!(unsafe { hwnd_dpi(0) }, crate::platform_impl::platform::dpi::BASE_DPI);
+    }
+
+    #[test]
+    fn explicit_inner_size_request_applies_only_non_zero_changes() {
+        let current = PhysicalSize::new(1280, 720);
+        assert_eq!(explicit_inner_size_request(current, current), None);
+        assert_eq!(
+            explicit_inner_size_request(current, PhysicalSize::new(1600, 900)),
+            Some(PhysicalSize::new(1600, 900))
+        );
+        assert_eq!(explicit_inner_size_request(current, PhysicalSize::new(0, 900)), None);
+        assert_eq!(explicit_inner_size_request(current, PhysicalSize::new(1600, 0)), None);
     }
 
     #[test]

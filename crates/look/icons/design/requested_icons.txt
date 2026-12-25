@@ -356,7 +356,6 @@ settings_profile	false
 shaft_spline	false
 sheet	false
 sheet_corner_butt	false
-sheet_corner_miter	false
 sheet_corner_overlap	false
 sheet_corner_overlap_flipped	false
 sheet_rules	false
@@ -429,6 +428,8 @@ surface_trim	false
 surface_tspline	false
 surface_tspline_merge	false
 surface_tspline_split	false
+surface_tspline_split_crosswise	false
+surface_tspline_split_lengthwise	false
 surface_unstitch	false
 surface_untrim	false
 svg	false
@@ -448,6 +449,13 @@ undo	false
 unfold	false
 unisolate	false
 update	false
+view_back	false
+view_bottom	false
+view_front	false
+view_iso	false
+view_left	false
+view_right	false
+view_top	false
 warning	false
 web	false
 wedge	false

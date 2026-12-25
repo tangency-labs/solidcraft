@@ -384,7 +384,8 @@ pub fn continuity(cmd: &str, v: Option<&Value>, what: &str, by: kernel::Construc
     kernel::built_by(g, by).map_err(|kernel::api::NotBuilt(why)| bad(cmd, format!("{what}: {why}")))
 }
 
-/// Whether any text in `p` is shaped like a definition, `name = expression` (#4071), so the
+/// Whether any text in `p` is shaped like a definition, `name = expression` (#4071) or
+/// `(name = expression) / 2`, so the
 /// design may hold one to store once the command has run (`Document::define_inline`). Looks at
 /// most a bounded number of values deep into hostile input.
 pub fn has_definition(p: &Value) -> bool {
@@ -394,7 +395,11 @@ pub fn has_definition(p: &Value) -> bool {
         }
         *budget -= 1;
         match v {
-            Value::String(s) => s.len() <= 4096 && s.contains('=') && solidcraft_doc::expr::definition(s).is_some(),
+            Value::String(s) => {
+                use solidcraft_doc::expr::{definition, halved_definition};
+                // Also a radius typed as `(name = expression) / 2`, as a diameter is kept (#34233).
+                s.len() <= 4096 && s.contains('=') && (definition(s).is_some() || halved_definition(s).is_some())
+            }
             Value::Array(a) => a.iter().any(|x| walk(x, budget)),
             Value::Object(o) => o.values().any(|x| walk(x, budget)),
             _ => false,

@@ -448,6 +448,8 @@ pub struct Tree<'a> {
     copies: HashMap<u64, usize>,
     /// The components with a suppressed feature of their own in the timeline (before the marker).
     suppressing: HashSet<u64>,
+    /// The subassemblies that suppressed links switch off ([`switched_off_assemblies`]).
+    assemblies_off: HashSet<u64>,
     /// What one of each definition weighs, by what it stands for.
     weighed: BTreeMap<(u64, Holds), Weighed>,
     /// The materials of what one of each definition stands for, each once, in body order.
@@ -643,17 +645,64 @@ fn copied_parts<'a>(
     copies
 }
 
+/// The features suppressed before the marker.
+fn suppressed_features(doc: &Document) -> impl Iterator<Item = &crate::Feature> + '_ {
+    doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed)
+}
+
+/// The links whose own feature is suppressed, by the linked component: nothing of the linked design
+/// is in the model.
+fn suppressed_links(doc: &Document) -> impl Iterator<Item = (u64, &crate::DesignLink)> + '_ {
+    suppressed_features(doc)
+        .filter_map(|f| doc.links.get_key_value(&f.component).filter(|(_, link)| link.feature == f.id))
+        .map(|(id, link)| (*id, link))
+}
+
 /// The component of each suppressed feature before the marker, including those in linked designs.
 /// A link brings in its parts without their timelines, so it records these ids when it reads the
-/// design. As with local parts, only a leaf without bodies is switched off in the bill of materials.
+/// design; a link that is itself suppressed suppresses every component it brought in. As with local
+/// parts, only a leaf without bodies is switched off in the bill of materials, and a subassembly of
+/// a suppressed link ([`switched_off_assemblies`]).
 pub fn suppressing_components(doc: &Document) -> impl Iterator<Item = u64> + '_ {
-    let own = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component);
+    let own = suppressed_features(doc).map(|f| f.component);
     let linked = doc
         .links
         .values()
         .filter_map(|link| link.tree.as_ref())
         .flat_map(|tree| tree.suppressing.iter().flatten().filter_map(move |id| tree.components.get(id).copied()));
-    own.chain(linked)
+    let whole = suppressed_links(doc).filter_map(|(_, link)| link.tree.as_ref()).flat_map(|tree| tree.components.values().copied());
+    own.chain(linked).chain(whole)
+}
+
+/// The subassemblies that suppressed links switch off: the linked component and those inside it,
+/// each without bodies of its own and placing only what is switched off too. One that also holds a
+/// part this design put there still counts, and so does what it is placed in.
+fn switched_off_assemblies(
+    doc: &Document,
+    children: &HashMap<u64, Vec<Placed>>,
+    bodies: &HashMap<u64, Vec<&ModelBody>>,
+    suppressing: &HashSet<u64>,
+) -> HashSet<u64> {
+    let linked =
+        suppressed_links(doc).flat_map(|(top, link)| std::iter::once(top).chain(link.tree.iter().flat_map(|tree| tree.components.values().copied())));
+    let mut off: HashSet<u64> = linked.filter(|id| children.contains_key(id) && !bodies.contains_key(id)).collect();
+    let mut parents: HashMap<u64, HashSet<u64>> = HashMap::new();
+    let mut counted: Vec<u64> = Vec::new();
+    for &id in &off {
+        for placed in children.get(&id).into_iter().flatten() {
+            let part = placed.member.component;
+            parents.entry(part).or_default().insert(id);
+            let part_off = !children.contains_key(&part) && !bodies.contains_key(&part) && suppressing.contains(&part);
+            if !part_off && !off.contains(&part) {
+                counted.push(part);
+            }
+        }
+    }
+    // What counts makes each subassembly around it count.
+    while let Some(id) = counted.pop() {
+        counted.extend(parents.get(&id).into_iter().flatten().copied().filter(|parent| off.remove(parent)));
+    }
+    off
 }
 
 impl<'a> Tree<'a> {
@@ -677,6 +726,7 @@ impl<'a> Tree<'a> {
         }
         let copies = copied_parts(doc, &children, &mut bodies, &state.surface_sheets);
         let suppressing = suppressing_components(doc).collect();
+        let assemblies_off = switched_off_assemblies(doc, &children, &bodies, &suppressing);
         let values = std::cell::OnceCell::new();
         let amounts = components.values().filter_map(|c| Some((c.id, quantity::amount_in(doc, &values, c.metadata.bom_quantity()?).ok()))).collect();
         Tree {
@@ -686,6 +736,7 @@ impl<'a> Tree<'a> {
             bodies,
             copies,
             suppressing,
+            assemblies_off,
             weighed: BTreeMap::new(),
             made_of: BTreeMap::new(),
             amounts,
@@ -693,11 +744,11 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Component `id` is a part a configuration switches off: it places nothing and has no bodies,
-    /// and a feature of its own is suppressed. Lists leave it out unless they ask for it
-    /// ([`Request::suppressed_parts`]).
+    /// Component `id` is a part a configuration switches off (it places nothing and has no bodies,
+    /// and a feature of its own is suppressed), or a subassembly a suppressed link does. Lists leave
+    /// it out unless they ask for it ([`Request::suppressed_parts`]).
     fn switched_off(&self, id: u64) -> bool {
-        !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
+        self.assemblies_off.contains(&id) || !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
     }
 
     /// How many parts one placement of component `id` stands for: one, and one more for each whole

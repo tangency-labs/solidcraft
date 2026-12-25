@@ -8,15 +8,20 @@
 //! and in the same order, so its results are bit-identical; solidcore's tests pin that.
 //!
 //! It also thins a triangle mesh for drawing ([`simplify`], display levels of detail), which an
-//! application with no kernel needs as much as one with a kernel.
+//! application with no kernel needs as much as one with a kernel, and finds the box, cylinder or
+//! sphere that best stands in for a closed mesh ([`simple_shape`], a robot export's collisions).
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
 pub mod affine;
+pub mod analytic;
 pub mod annotation;
+pub mod arc_bands;
 pub mod arc_fit;
 pub mod arc_plane;
 pub mod axis_geom;
+pub mod bands;
+pub mod bend_side;
 pub mod bezier;
 pub mod blend_groups;
 pub mod box2;
@@ -28,6 +33,7 @@ pub mod chain;
 pub mod chord_step;
 pub mod circle_points;
 pub mod constraint;
+pub mod cover;
 pub mod cylinder;
 pub mod det;
 pub mod dimension;
@@ -40,23 +46,33 @@ pub mod endpoint_incidence;
 pub mod exact;
 pub mod expected_measure;
 pub mod extrude;
+pub mod facet_side;
 pub mod facing;
+pub mod flat_loop;
 pub mod forms;
 pub mod frame;
 pub mod hash;
 pub mod helix;
+pub mod helix_hatch;
+pub mod helix_mesh;
+pub mod hermite;
 pub mod in_line;
 pub mod interval;
 pub mod junction;
+pub mod label_place;
 pub mod lean_geom;
 pub mod loop_close;
 pub mod loop_corner;
 pub mod loop_flatten;
 pub mod loop_lines;
 pub mod mass;
+pub mod mesh_facet;
 pub mod mesh_qualification;
 pub mod mesh_radius;
+pub mod narrow_bump;
 pub mod numbered;
+pub mod offset_ends;
+pub mod opposite_rounds;
 pub mod path;
 pub mod placed_copy;
 pub mod placement3;
@@ -74,15 +90,20 @@ pub mod ribbon;
 pub mod rigid;
 pub mod ring;
 pub mod rolling_circle;
+pub mod round_step;
 pub mod run;
 pub mod sheet_crossing;
 pub mod simple_region;
+pub mod simple_shape;
 pub mod simplify;
 pub mod sketch;
 pub mod space_section;
+pub mod split_curve;
+pub mod stepped_lines;
 pub mod strip;
 pub mod surf;
 pub mod symmetry;
+pub mod tangent_draft;
 pub mod torus_view;
 pub mod values;
 pub mod vec_geom;
