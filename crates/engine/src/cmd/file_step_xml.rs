@@ -531,17 +531,24 @@ mod tests {
         std::fs::write(dir.path().join("cube.stp"), step).unwrap();
         let xml = dir.path().join("a.stpx").to_string_lossy().into_owned();
         let options = super::super::step_options(&solidcraft_derive::json!({}), "doc.open").unwrap();
-        let mut files =
-            PartFiles { xml: &xml, folder: dir.path(), options: &options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Named::default() };
-        let part = |name: &str, path: &str| {
-            let structure = Structure { files: vec![File { path: path.into(), format: None }], ..Default::default() };
-            (structure, step_xml::Part { name: Some(name.into()), geometry: vec![0], ..Default::default() })
+        let apart = HashSet::new();
+        let mut files = PartFiles {
+            xml: &xml,
+            folder: dir.path(),
+            options: &options,
+            apart: &apart,
+            read: HashMap::new(),
+            unread: BTreeMap::new(),
+            replaced: Named::default(),
         };
-        let (structure, first) = part("First", "cube.stp");
-        assert_eq!(files.of_part(&structure, &first), ["cube.stp"]);
+        let one_part = |name: &str, path: &str| Structure {
+            files: vec![File { path: path.into(), format: None }],
+            parts: vec![step_xml::Part { name: Some(name.into()), geometry: vec![0], ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(files.of_part(&one_part("First", "cube.stp"), 0), ["cube.stp"]);
         std::fs::remove_file(dir.path().join("cube.stp")).unwrap();
-        let (structure, second) = part("Second", "./cube.stp");
-        assert_eq!(files.of_part(&structure, &second), ["cube.stp"]);
+        assert_eq!(files.of_part(&one_part("Second", "./cube.stp"), 0), ["cube.stp"]);
         assert!(files.unread().is_empty(), "{:?}", files.unread());
     }
 
@@ -550,8 +557,16 @@ mod tests {
     fn an_alternative_stands_in_for_a_file_that_is_not_read() {
         let folder = Path::new("nowhere");
         let options = super::super::step_options(&solidcraft_derive::json!({}), "doc.open").unwrap();
-        let mut files =
-            PartFiles { xml: "nowhere/a.stpx", folder, options: &options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Named::default() };
+        let apart = HashSet::new();
+        let mut files = PartFiles {
+            xml: "nowhere/a.stpx",
+            folder,
+            options: &options,
+            apart: &apart,
+            read: HashMap::new(),
+            unread: BTreeMap::new(),
+            replaced: Named::default(),
+        };
         let sf = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(1.0, 1.0, 1.0))
             .and_then(|b| {
                 solidcraft_kernel::step_export_bodies(
@@ -562,15 +577,16 @@ mod tests {
             .map(|text| solidcraft_io::step_import_feature(text.as_bytes(), "b.stp").unwrap())
             .unwrap();
         files.read.insert("b.stp".into(), Ok(sf));
+        let part = step_xml::Part { name: Some("B".into()), geometry: vec![0], alternatives: vec![1], ..Default::default() };
+        let alone = step_xml::Part { alternatives: Vec::new(), ..part.clone() };
         let structure = Structure {
             files: ["b.jt", "b.stp"].map(|p| File { path: p.into(), format: Some("some format".into()) }).to_vec(),
+            parts: vec![part, alone],
             ..Default::default()
         };
-        let part = step_xml::Part { name: Some("B".into()), geometry: vec![0], alternatives: vec![1], ..Default::default() };
-        assert_eq!(files.of_part(&structure, &part), ["b.stp"]);
+        assert_eq!(files.of_part(&structure, 0), ["b.stp"]);
         assert_eq!((files.unread(), files.replaced.to_string()), (vec![], "`b.stp` in place of `b.jt` (part `B`)".to_string()));
-        let alone = step_xml::Part { alternatives: Vec::new(), ..part };
-        assert!(files.of_part(&structure, &alone).is_empty());
+        assert!(files.of_part(&structure, 1).is_empty());
         assert_eq!(files.unread(), ["1 part file is in a format that is not read from a STEP XML file yet: `b.jt` (part `B`): some format"]);
     }
 }
