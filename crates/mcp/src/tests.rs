@@ -4215,15 +4215,23 @@ fn a_bridged_screenshot_beside_the_open_design_comes_back() {
     let (addr, _) = scripted_app(|req| match req["method"].as_str() {
         Some("ui.screenshot" | "ui.render") => {
             let path = req["params"]["path"].as_str().unwrap();
-            std::fs::write(path, if path.ends_with("notes.png") { &b"private"[..] } else { b"\x89PNG" }).unwrap();
+            std::fs::write(
+                path,
+                match path {
+                    p if p.ends_with("notes.png") => &b"private"[..],
+                    p if p.ends_with(".jpg") => b"\xff\xd8\xff",
+                    _ => b"\x89PNG",
+                },
+            )
+            .unwrap();
             json!({"ok": true, "result": {"path": path, "width": 64, "height": 48}})
         }
         _ => json!({"ok": true, "result": {}}),
     });
     let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
-    let mut shoot = |scope: vfs::PathScope, path: &str, source: &str| {
+    let shoot = |remote: &mut crate::Remote, scope: vfs::PathScope, path: &str, source: &str| {
         vfs::scoped(Some(scope), || {
-            let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"path": path, "source": source}));
+            let reply = crate::tools::call_tool(remote, "screenshot", &json!({"path": path, "source": source}));
             assert!(vfs::read(&beside, 100).is_err(), "the design's folder did not join");
             assert!(vfs::read(path, 100).is_err(), "the file counts for the one read only");
             reply
@@ -4231,13 +4239,19 @@ fn a_bridged_screenshot_beside_the_open_design_comes_back() {
     };
     let follows = || crate::agent_scope_with(None, []);
     for source in ["window", "model"] {
-        let reply = shoot(follows(), &shot, source);
+        let reply = shoot(&mut remote, follows(), &shot, source);
         assert_ne!(reply["isError"], true, "{source}: {reply}");
         assert!(reply["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"), "{source}: {reply}");
     }
-    let reply = shoot(follows(), &text, "model");
+    let reply = shoot(&mut remote, follows(), &text, "model");
     assert!(reply["isError"] == true && reply.to_string().contains("not a PNG picture"), "{reply}");
-    let reply = shoot(crate::agent_scope_with(None, [other]), &shot, "model");
+    // In the server's own folder the app's other formats still come back.
+    let jpeg = other.join("shot.jpg").to_string_lossy().to_string();
+    let reply = vfs::scoped(Some(crate::agent_scope_with(None, [other.clone()])), || {
+        crate::tools::call_tool(&mut remote, "screenshot", &json!({"path": jpeg, "source": "window"}))
+    });
+    assert_ne!(reply["isError"], true, "{reply}");
+    let reply = shoot(&mut remote, crate::agent_scope_with(None, [other]), &shot, "model");
     assert!(reply["isError"] == true && reply.to_string().contains("outside the folders this agent may use"), "{reply}");
 }
 

@@ -4972,6 +4972,11 @@ impl ReadBack {
         ReadBack(follows.then(|| vfs::destination(path)).flatten())
     }
 
+    /// Whether `path` is read only because the app wrote it: this server's own folders don't hold it.
+    pub(crate) fn needed(&self, path: &str) -> bool {
+        self.0.is_some() && vfs::check(path).is_err()
+    }
+
     pub(crate) fn run<T>(&self, read: impl FnOnce() -> T) -> T {
         match (vfs::current_scope(), &self.0) {
             (Some(scope), Some(file)) => vfs::scoped(Some(scope.with_file_to_read(file)), read),
@@ -5090,10 +5095,16 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     let read = back
         .run(|| vfs::read(&path, MAX_IMAGE_BYTES))
         .map_err(|e| format!("{path}: {e} (is the app on another machine?)"))
-        // The path may name another file here than it does for an app on another machine.
-        .and_then(
-            |png| if png.starts_with(b"\x89PNG") { Ok(png) } else { Err(format!("{path}: not a PNG picture (is the app on another machine?)")) },
-        );
+        // The path may name another file here than it does for an app on another machine, so
+        // outside this server's folders only a picture is handed over. In them the app may have
+        // written another format, by the file's extension.
+        .and_then(|picture| {
+            if picture.starts_with(b"\x89PNG") || !back.needed(&path) {
+                Ok(picture)
+            } else {
+                Err(format!("{path}: not a PNG picture (is the app on another machine?)"))
+            }
+        });
     if keep.is_none() {
         let _ = vfs::remove(&path);
     }
