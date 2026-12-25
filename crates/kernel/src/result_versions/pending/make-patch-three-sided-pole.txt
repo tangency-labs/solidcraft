@@ -1,0 +1,1 @@
+make: a fitted patch on a loop with three corners puts its pole by the loop's shape, not by the order of the picks (#33730)

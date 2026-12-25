@@ -2856,9 +2856,10 @@ mod tests {
         assert_eq!(volumes(&s), [("A".to_string(), 1125.0)]);
     }
 
-    /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch whose edges were picked from the
-    /// one at `first` on, stitched to it when `stitch`.
-    fn capped(first: usize, bow: f64, crown: f64, stitch: bool) -> Session {
+    /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch,
+    /// stitched to it when `stitch`. The body is then turned `thirds` thirds of a turn about its middle, onto its own
+    /// corners and edges.
+    fn capped(thirds: usize, bow: f64, crown: f64, stitch: bool) -> Session {
         let mut s = Session::default();
         let top = 5.0 * 3.0_f64.sqrt();
         let corners = [[0.0, 0.0], [10.0, 0.0], [5.0, top]];
@@ -2878,10 +2879,14 @@ mod tests {
         s.execute("sketch.finish", &json!({})).unwrap();
         s.execute("solid.extrude", &json!({"sketch": "S", "distance": 2, "body_name": "A"})).unwrap();
         s.execute("face.delete", &json!({"faces": [[5.0, top / 3.0, 2.0]], "heal": false})).unwrap();
-        mids.rotate_left(first);
         s.execute("surface.patch", &json!({"body": "A", "edges": mids, "body_name": "P", "continuity": "g1", "crown": crown})).unwrap();
         if stitch {
             s.execute("surface.stitch", &json!({"bodies": ["A", "P"], "body_name": "J"})).unwrap();
+        }
+        if thirds > 0 {
+            let body = if stitch { "J" } else { "P" };
+            let turn = json!({"bodies": [body], "axis": [0, 0, 1], "origin": [5.0, top / 3.0, 0.0], "angle": format!("{} deg", 120 * thirds)});
+            s.execute("solid.move", &turn).unwrap();
         }
         s
     }
@@ -2905,15 +2910,16 @@ mod tests {
         s
     }
 
-    /// The patch's edges picked from another one on: the same corners, edges, area and volume, with the
-    /// crown turned by a third of a turn. That is another shape, alone and stitched to its prism, and
+    /// The crowned body turned by a third of a turn: the same corners, edges, area and volume, with the
+    /// crown turned. An older version made such a crown when the patch's edges were picked from another
+    /// one on; now the hole alone says where it goes (#33730). That is another shape, alone and stitched to its prism, and
     /// where the crown is steep only the centre of mass tells: from a crown of 0.25 between straight
     /// sides, and of 0.3 between these bowed ones. Below that a point looked at on the face does.
     #[test]
     fn a_crowned_patch_turned_by_a_third_of_a_turn_is_another_shape() {
         for (bow, crown, steep) in [(0.0, 0.25, true), (1.0, 0.2, false), (1.0, 0.4, true)] {
             for (stitch, name) in [(false, "P"), (true, "J")] {
-                let [as_picked, again, second, third] = [0, 0, 1, 2].map(|first| capped(first, bow, crown, stitch));
+                let [as_picked, again, second, third] = [0, 0, 1, 2].map(|thirds| capped(thirds, bow, crown, stitch));
                 let differs = |to: &Session| difference(as_picked.model.state().body(name).unwrap(), to.model.state().body(name));
                 assert_eq!(differs(&again), None, "sides bowed by {bow}, crown {crown}, {name}");
                 for turned in [&second, &third] {
