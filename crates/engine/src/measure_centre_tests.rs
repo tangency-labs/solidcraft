@@ -725,6 +725,72 @@ fn a_cylinders_top_circle_is_as_long_as_its_circumference() {
     assert!(close(&r["items"][0]["length_mm"], TAU * 5.0, 1e-9), "{r}");
 }
 
+/// A datum axis has no ends (#37731): the part measures the same beside it wherever it stands
+/// along it, and its farthest point is the one farthest out from the axis.
+#[test]
+fn an_axis_measures_the_same_all_along_it() {
+    let axis = || json!({"type": "axis", "name": "Z"});
+    for z in [0.0, 1e6, -5e6] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [3, 4, z], "length": 3, "width": 4, "height": 5}));
+        let name = body(&s);
+        // The far corner of the box, 6 and 8 across, and the near one, 3 and 4.
+        let corner = |p: [f64; 3]| json!({"type": "vertex", "body": name, "point": p});
+        for (at, d) in [([6.0, 8.0, z + 5.0], 10.0), ([3.0, 4.0, z], 5.0)] {
+            let r = measure(&mut s, vec![axis(), corner(at)]);
+            assert!(close(&r["distance_mm"], d, 1e-6) && close(&r["max"], d, 1e-6), "{r}");
+            assert!(close(&r["from"][0], 0.0, 1e-6) && close(&r["from"][2], at[2], 1e-6), "the axis at the corner's height: {r}");
+            let r = measure(&mut s, vec![corner(at), axis()]);
+            assert!(close(&r["distance_mm"], d, 1e-6) && close(&r["to"][2], at[2], 1e-6), "{r}");
+        }
+        // The upright edge nearest the axis and the face it bounds, and the whole box.
+        let upright = edge(&s, |p| (p.x - 3.0).abs() < 1e-6 && (p.y - 4.0).abs() < 1e-6);
+        let side = flat(&s, |p| (p.x - 3.0).abs() < 1e-6);
+        for (item, near, far) in [(upright, 5.0, 5.0), (side, 5.0, 73.0_f64.sqrt()), (json!({"type": "body", "name": name}), 5.0, 10.0)] {
+            let r = measure(&mut s, vec![axis(), item]);
+            assert!(close(&r["distance_mm"], near, 1e-6) && close(&r["max"], far, 1e-6), "{z}: {r}");
+        }
+    }
+    // A cylinder beside the axis: 20 to its own axis, 15 to its wall and 25 to the far side of it.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 0, 3e6], "radius": 5, "height": 10}));
+    let wall = hole(&s, 5.0);
+    let r = measure(&mut s, vec![axis(), wall]);
+    assert!(close(&r["center_distance"], 20.0, 1e-6) && close(&r["distance_mm"], 15.0, 0.05) && close(&r["max"], 25.0, 0.05), "{r}");
+}
+
+/// An axis measures to an arc's centre, which can lie far along it from the arc itself: an arc of
+/// radius 100 and 10° about the origin has its centre on the X axis, and the same arc about
+/// (5, 7) has it 7 off the axis.
+#[test]
+fn an_axis_reaches_the_centre_of_a_short_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (centre, off) in [([0.0, 0.0], 0.0), ([5.0, 7.0], 7.0)] {
+        let made = run(&mut s, "sketch.arc.center_point", json!({"center": centre, "start": [centre[0] + 100.0, centre[1]], "sweep": 10}));
+        let (axis, arc) = (json!({"type": "axis", "name": "X"}), json!({"type": "sketch_curve", "id": made["curves"][0]}));
+        for (items, on_axis, on_arc) in [(vec![axis.clone(), arc.clone()], "center_from", "center_to"), (vec![arc, axis], "center_to", "center_from")]
+        {
+            let r = measure(&mut s, items);
+            assert!(close(&r["center_distance"], off, 1e-6) && r["measure"] == "center", "{r}");
+            let at = |key: &str, p: [f64; 2]| close(&r[key][0], p[0], 1e-6) && close(&r[key][1], p[1], 1e-6);
+            assert!(at(on_axis, [centre[0], 0.0]) && at(on_arc, centre), "{r}");
+        }
+    }
+}
+
+/// Two axes come nearest where the endless lines do, and have no farthest points; nor have an
+/// axis and a datum plane.
+#[test]
+fn two_axes_and_an_axis_and_a_plane_have_no_farthest_points() {
+    let mut s = Session::default();
+    let axis = |name: &str| json!({"type": "axis", "name": name});
+    let r = measure(&mut s, vec![axis("X"), axis("Z")]);
+    assert!(close(&r["distance_mm"], 0.0, 1e-9) && close(&r["angle_deg"], 90.0, 1e-9) && r.get("max").is_none(), "{r}");
+    let r = measure(&mut s, vec![axis("Z"), json!({"type": "plane", "name": "YZ"})]);
+    assert!(close(&r["distance_mm"], 0.0, 1e-9) && r.get("max").is_none(), "{r}");
+}
+
 /// An elliptic edge is as long as its exact curve, as `model.edges` lists it, and so is the
 /// perimeter of the face it bounds: a curve that is neither a line nor a circle was measured
 /// along the polyline drawn for it, which runs inside it. The prism's top is the ellipse with
@@ -1559,4 +1625,54 @@ fn the_farthest_distance_to_a_datum_plane_is_the_height_above_it() {
     assert!((max(&r) - 43.0).abs() < 0.1, "{r}");
     let r = measure(&mut s, json!({"type": "vertex", "body": "Above", "point": [40, 50, 15]}), plane("XY"));
     assert!((max(&r) - 15.0).abs() < 1e-9, "{r}");
+}
+
+/// An axis, and a sketch line along it, measure to the exact wall, rim and body (#37732). The
+/// cylinder's centre line is sqrt(6² + 8²) = 10 from the Z axis. At radius 10 the axis touches the
+/// wall along z = 2..12, the lower rim at (0, 0, 2) and so the body. At radius 2 each gap is
+/// 10 - 2 = 8, at (6, 8) × 8/10 = (4.8, 6.4). A line along the axis from z = 20 up is
+/// 20 - 2 = 18 above the radius-10 lower rim, and 20 - 12 = 8 above its wall.
+#[test]
+fn an_axis_and_a_sketch_line_measure_to_the_exact_wall_rim_and_body() {
+    for radius in [10.0, 2.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [6, 8, 2], "height": 10, "radius": radius, "body_name": "Roll"}));
+        let rim = json!({"type": "edge", "body": "Roll", "point": [6.0, 8.0 + radius, 2.0]});
+        let wall = json!({"type": "face", "body": "Roll", "point": [6.0, 8.0 + radius, 5.0]});
+        let body = json!({"type": "body", "name": "Roll"});
+        let gap = 10.0 - radius;
+        let axis = json!({"type": "axis", "name": "Z"});
+        for (other, on_rim) in [(&rim, true), (&wall, false), (&body, false)] {
+            for swapped in [false, true] {
+                let items = if swapped { vec![other.clone(), axis.clone()] } else { vec![axis.clone(), other.clone()] };
+                let r = measure(&mut s, items);
+                assert!(close(&r["min"], gap, 1e-7) && close(&r["distance_mm"], gap, 1e-7), "{r}");
+                assert!(r["closest_exact"].is_null(), "{r}");
+                let (from, to): (Vec3, Vec3) = (serde_json::from_value(r["from"].clone()).unwrap(), serde_json::from_value(r["to"].clone()).unwrap());
+                let (on_axis, on_body) = if swapped { (to, from) } else { (from, to) };
+                assert!(on_axis.x.abs() < 1e-7 && on_axis.y.abs() < 1e-7, "{r}");
+                // At radius 2 the body's nearest points run all the way up its wall.
+                if on_rim {
+                    assert!((on_body.z - 2.0).abs() < 1e-7, "{r}");
+                }
+                let k = gap / 10.0;
+                assert!((on_body.x - 6.0 * k).abs() < 1e-6 && (on_body.y - 8.0 * k).abs() < 1e-6, "{r}");
+            }
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [6, 8, 2], "height": 10, "radius": 10, "body_name": "Roll"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 20], [0, 0, 30]]}));
+    let line = json!({"type": "sketch_curve", "id": "w1"});
+    let rim = json!({"type": "edge", "body": "Roll", "point": [6, 18, 2]});
+    let body = json!({"type": "body", "name": "Roll"});
+    for (other, gap) in [(rim, 18.0), (body, 8.0)] {
+        for swapped in [false, true] {
+            let items = if swapped { vec![other.clone(), line.clone()] } else { vec![line.clone(), other.clone()] };
+            let r = measure(&mut s, items);
+            assert!(close(&r["min"], gap, 1e-7), "{r}");
+        }
+    }
 }

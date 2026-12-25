@@ -327,13 +327,12 @@ to the sheet, on a line in the flat chosen so that the edges nearest each other 
 faces) run parallel, the rule's **gap** apart, either side of the plane halfway between the
 flanges. Flanges at 72° get slanted
 ends in the flat; corners that aren't square close the same way, and at 90° it is the corner
-the rule always gave. When one flange meets the corner square to its own bend and the other is more than about
-40° off square, the corner is a butt instead. The flange that is off square keeps the end it
-was drawn with. The other stops the rule's gap past that flange's inner face, so the kept
-end has no slot. A 45° flange beside a 90° wall is this case: the line in the 90° wall is
-45° off square, so that wall keeps its end, and the 45° flange stops back by the sheet's
-thickness plus the gap. A milder difference, such as 90° beside 60°, 75° or 120°, still
-meets as a mitre. A corner that can't be closed (a gap under 0.01 mm, flanges bending
+the rule always gave. Where one flange would end square to its own bend and the other slanted
+by more than about 40°, cutting both back would leave a slot as deep as the sheet is thick, so
+the slanted one covers the other instead: beside a 45° flange, a 90° wall runs on over the
+flange's end, and the flange stops the gap short of the wall's inside face, whichever was made
+first. A 90° wall beside a 60°, 75° or 120° flange is cut back like the flange. A corner that
+can't be closed (a gap under 0.01 mm, flanges bending
 opposite ways, ends that would overlap in the flat pattern) stays open, and the flange feature
 reports a warning saying where. A flange added by a later feature closes the corner with the
 flange already there in the same way: the earlier flange runs on to meet it. To keep a flange
@@ -348,9 +347,7 @@ so parameters work, and each is a feature input of its own (`Edge angle`, `Edge 
 `Height` and `Angle`. The corners between such flanges close like those between equal ones:
 the ends run toward each other the rule's gap apart, either side of the plane halfway between
 the two flanges, and a taller flange's end keeps that line up to its own tip. Flanges at
-different angles made by separate features close their corner the same way, unless one meets
-the corner square to its bend and the other is more than about 40° off square: that corner
-is the butt described above. In the Flange
+different angles made by separate features close their corner the same way. In the Flange
 dialog, picking more than one edge shows a row per edge with an angle and a height box; an
 empty box takes the value above.
 
@@ -655,8 +652,9 @@ drawing is the same part, only its units are different; the bend table's CSV sta
 ```
 
 `"bend_lines"` (default `true`) and `"markings"` (default `true`) keep or leave out the bend
-centre lines and the letters' contours with the bend notes — for a cutter that would cut or etch
-them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
+centre lines and the letters' contours with the notes of bends and formed beads — for a cutter that
+would cut or etch them. The notes beside hardware holes don't follow `"markings"`: they are written
+only when `"hardware_notes": true` asks for them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
 or the Sheet Metal ribbon. The choices apply to that export only.
 
 | Layer | Colour | Line | Holds |
@@ -666,7 +664,7 @@ or the Sheet Metal ribbon. The choices apply to that export only.
 | `TEXT` | 2 yellow | continuous | the letters that text cut through the sheet, with their counters; only with `"text": "cut"`, the default |
 | `ETCH` | 6 magenta | continuous | letters as single contours, to be marked and not cut: `"text": "etch"`, and always text machined to a depth |
 | `BEND_UP`, `BEND_DOWN` | 1 red, 5 blue | `DASHED` | the bend centre lines, by direction |
-| `BEND_NOTES` | 8 grey | continuous | the note beside each bend line, only with `"bend_notes": true` |
+| `BEND_NOTES` | 8 grey | continuous | the note beside each bend line and formed bead, only with `"bend_notes": true` and not with `"markings": false` |
 | `POCKET_…` | 3 green | continuous | pockets, a layer for each depth (see below) |
 | `PERFORATION` | 3 green | continuous | the holes of a perforation field |
 | `HARDWARE` | 8 grey | continuous | the note beside each press-in hardware hole, `M3 nut` or `M4 stud 10 mm`, as high as `note_height`; only with `"hardware_notes": true`, and not with `"layers": "single"` |
