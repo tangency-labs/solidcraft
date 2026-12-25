@@ -8050,6 +8050,11 @@ fn align_object_type_follows_match_axes_and_angle() {
         h.frames(2);
         let d = h.app.dialog.as_ref().unwrap();
         assert!(matches!(d.kind, Kind::Align { components, .. } if components == want), "{what}: the window");
+        assert_eq!(crate::dialogs::align_auto(&h.app.session, d).map(|moves| moves.is_some()), Some(want), "{what}: what moves");
+        // Face to face takes all three axes: with one off, OK says so.
+        if matches!(d.kind, Kind::Align { axes, .. } if axes != [true; 3]) {
+            return;
+        }
         let (cmd, p) = crate::dialogs_align::command(&h.app, d).unwrap();
         assert_eq!(cmd, if want { "occurrence.align" } else { "solid.align" }, "{what}: {p}");
     };

@@ -3907,12 +3907,15 @@ impl Dialog {
     }
 
     /// [`Self::follow_align_from`] when Align's Match, axes or angle changed: they decide with the
-    /// picks, and the rows change them without one.
+    /// picks, and the rows change them without one. The first call only notes them: the type is as
+    /// the dialog opened with it.
     pub(crate) fn follow_align_values(&mut self, s: &Session) {
         let Kind::Align { axes, angle, .. } = &self.kind else { return };
         let now = (crate::dialogs_align::frames::enabled(self), *axes, angle.clone());
-        if self.align_followed.as_ref() != Some(&now) {
-            self.align_followed = Some(now);
+        if self.align_followed.as_ref() == Some(&now) {
+            return;
+        }
+        if self.align_followed.replace(now).is_some() {
             self.follow_align_from(s);
         }
     }
