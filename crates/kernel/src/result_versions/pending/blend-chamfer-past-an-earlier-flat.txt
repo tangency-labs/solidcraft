@@ -1,1 +1,0 @@
-blend: a chamfer of an inside edge ending on an earlier chamfer's flat runs on past it to the other chamfer of its call, so the corner closes in the mitre where a notch was left (#38112)
