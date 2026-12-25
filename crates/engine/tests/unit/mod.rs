@@ -28,6 +28,7 @@ pub(crate) mod large_assembly_tests;
 pub(crate) mod loft_sheet_tests;
 pub(crate) mod measure_surface_tests;
 pub(crate) mod midsurface_samples_tests;
+pub(crate) mod midsurface_steps_tests;
 pub(crate) mod naming_history_tests;
 pub(crate) mod panels {
     #[allow(unused_imports)]
