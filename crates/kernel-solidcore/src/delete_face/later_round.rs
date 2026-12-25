@@ -54,15 +54,15 @@ fn later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> 
 }
 
 /// Whether faces `f` and `g` meet in a crease at the middle of their edge `e`: their outward
-/// normals there are over 45° apart. A round runs on smoothly across its sections, also into a
-/// fitted corner patch, which is a small part of that off at most. An edge whose normals cannot
-/// be read is not taken for a crease.
+/// normals there are over 45° apart ([`solidcore_ops::measure::angle_between_deg`]). A round runs
+/// on smoothly across its sections, also into a fitted corner patch, which is a small part of that
+/// off at most. An edge whose normals cannot be read is not taken for a crease.
 fn turns(body: &Body, e: usize, f: usize, g: usize) -> bool {
     let Some(form) = body.ops_body() else { return false };
     let (ops, order) = &*form;
-    let normal = |face: usize| ops.face_normal_at_edge(order, e, face).ok().map(|n| Vec3::from(n.value));
+    let normal = |face: usize| ops.face_normal_at_edge(order, e, face).ok().map(|n| n.value);
     match (normal(f), normal(g)) {
-        (Some(a), Some(b)) => a.dot(b) < std::f64::consts::FRAC_1_SQRT_2,
+        (Some(a), Some(b)) => solidcore_ops::measure::angle_between_deg(a, b) > 45.0,
         _ => false,
     }
 }

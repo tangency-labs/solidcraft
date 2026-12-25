@@ -16,7 +16,6 @@ use super::{
 use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
 };
-use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
@@ -29,7 +28,7 @@ use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::implicit::{curve_lies_on, curve_off_bound, AnalyticSupport, SupportKind};
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::sweep::skin_flat_walls::flat_spline_plane;
 use crate::topology::brep::p2::{replace_surface, OldSurface};
 use crate::topology::brep::p3::with_kernel_callbacks;
@@ -241,9 +240,10 @@ fn name_supports(k: &mut Kernel, b: &mut Brep, bands: &BTreeMap<FaceId, Band>) -
 }
 
 /// The cylinder, cone, sphere or torus the B-spline `surface` is, at its own parameters, proved on
-/// its control net ([`AnalyticSupport::build`]); `None` where it is none of them.
+/// its control net ([`AnalyticSupport::build`]); `None` where it is none of them, or is not held as
+/// a B-spline: a round's or a ball patch's net only stands for the surface that defines it.
 fn curved_support(k: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
-    let Some(form) = as_b_spline(k, surface)? else {
+    let SurfaceKind::BSpline(form) = surface.kind() else {
         return Ok(None);
     };
     for kind in [
@@ -252,7 +252,7 @@ fn curved_support(k: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
         SupportKind::Sphere,
         SupportKind::Torus,
     ] {
-        let named = AnalyticSupport::derive(k, kind, &form).and_then(|a| a.build(k, form.copy()));
+        let named = AnalyticSupport::derive(k, kind, form).and_then(|a| a.build(k, form.copy()));
         match named {
             Ok(named) => return Ok(Some(named)),
             Err(e) if e.is_cancelled() => return Err(e),
