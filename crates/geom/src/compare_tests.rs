@@ -187,6 +187,55 @@ fn a_line_enters_a_mesh_on_one_side_and_leaves_on_the_other() {
     assert!(tree.crossings(Vec3::new(0.0, 5.0, 7.0), 2).is_empty());
 }
 
+/// Only the deviating samples are kept, and of many of those every second, fourth, ... standing
+/// for the ones dropped: 1000 samples of 0.5 mm² each, 900 of them 3 from the other body, taken
+/// 77 at a time with room for 100. 900 fit at every 16th (57 of them; every 8th are 113), each
+/// standing for 8 mm²; the sums stay those of all the samples.
+#[test]
+fn deviating_samples_past_the_most_kept_stand_for_those_dropped() {
+    let samples: Vec<Sample> = (0..1000)
+        .map(|i| {
+            let distance = if i % 10 == 0 { 0.0 } else { 3.0 };
+            Sample { point: Vec3::new(f64::from(i), 0.0, 0.0), area: 0.5, face: 7, distance, inside: Some(false) }
+        })
+        .collect();
+    let mut some = Taken { most: 100, ..Taken::new(&CompareOptions::default()) };
+    samples.chunks(77).for_each(|part| some.add(part));
+    assert_eq!((some.points(), some.every, some.part.off.len()), (1000, 16, 57));
+    assert!(some.part.off.iter().all(|o| o.w == 8.0 && o.d == 3.0));
+    assert_eq!((some.part.beyond, some.part.weight, some.part.sum, some.part.max), (450.0, 500.0, 1350.0, 3.0));
+    // With room for all, all are kept.
+    let mut all = Taken::new(&CompareOptions::default());
+    all.add(&samples);
+    assert_eq!((all.every, all.part.off.len()), (1, 900));
+}
+
+/// A mesh's samples come in parts of the size asked for, the last one shorter, and are the same
+/// in any: a 10 mm cube at 1 mm.
+#[test]
+fn mesh_samples_in_parts_are_those_given_at_once() {
+    let mesh = cuboid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0));
+    let taken = |about: usize| {
+        let mut parts: Vec<Vec<Sample>> = Vec::new();
+        mesh_samples(&mesh, 1.0, about, &|| false, &mut |part| {
+            parts.push(part);
+            Some(())
+        })
+        .unwrap();
+        parts
+    };
+    let whole = taken(usize::MAX);
+    assert_eq!(whole.len(), 1);
+    let area: f64 = whole[0].iter().map(|s| s.area).sum();
+    assert!((area - 600.0).abs() < 1e-9, "{area}");
+    let parts = taken(100);
+    assert!(parts.len() > 2 && parts[..parts.len() - 1].iter().all(|p| p.len() == 100), "{}", parts.len());
+    let at = |s: &Sample| (s.point, s.area, s.face);
+    assert_eq!(parts.iter().flatten().map(at).collect::<Vec<_>>(), whole[0].iter().map(at).collect::<Vec<_>>());
+    // One that takes no more ends it.
+    assert!(mesh_samples(&mesh, 1.0, 100, &|| false, &mut |_| None).is_none());
+}
+
 /// Samples of two surfaces make the regions as meshes do: a 10 mm cube `a` sampled on its top, and
 /// `b`, the cube with a 2 × 2 × 2 pocket at (3..5, 3..5) in its top, sampled on its top, the
 /// pocket's floor and its four walls. `a`'s top over the pocket lies 2 from `b` (the floor) and
@@ -222,7 +271,13 @@ fn compare_samples_find_the_material_only_one_body_has() {
     }
     // `a`'s points that deviate lie outside `b`; `b`'s lie inside `a`.
     let inside = |from_a: bool, at: &[Vec3], _: &[f64]| Some(vec![Some(!from_a); at.len()]);
-    let c = compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &inside).unwrap();
+    // Taken in parts that end anywhere, as the caller hands them over.
+    let taken = |samples: &[Sample]| {
+        let mut out = Taken::new(&CompareOptions::default());
+        samples.chunks(77).for_each(|part| out.add(part));
+        out
+    };
+    let c = compare_samples(taken(&a), taken(&b), 0.25, &CompareOptions::default(), &serial, &|| false, &inside).unwrap();
     assert_eq!(c.regions.len(), 1, "{:?}", c.regions);
     let r = &c.regions[0];
     assert_eq!(r.side, Side::OnlyInA);
@@ -234,17 +289,17 @@ fn compare_samples_find_the_material_only_one_body_has() {
     assert!((c.a_to_b.beyond_area - 4.0).abs() < 1e-9 && (c.a_to_b.area - 100.0).abs() < 1e-9, "{:?}", c.a_to_b);
     // The same surfaces, both within the tolerance everywhere: identical.
     let flat = top(0, &|_| 0.0);
-    let same = compare_samples(&flat, &flat, 0.25, &CompareOptions::default(), &serial, &|| false, &inside).unwrap();
+    let same = compare_samples(taken(&flat), taken(&flat), 0.25, &CompareOptions::default(), &serial, &|| false, &inside).unwrap();
     assert!(same.regions.is_empty() && same.unlisted == 0);
     // Points whose side cannot be told deviate all the same: in no region, but counted. `a`'s
     // 64 points over the pocket, and `b`'s 64 on its floor and 4 × 64 on its walls.
     let untold = |_: bool, at: &[Vec3], _: &[f64]| Some(vec![None; at.len()]);
-    let c = compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &untold).unwrap();
+    let c = compare_samples(taken(&a), taken(&b), 0.25, &CompareOptions::default(), &serial, &|| false, &untold).unwrap();
     assert_eq!((c.regions.len(), c.unlisted, c.unplaced, c.a_to_b.max), (0, 0, 64 + 64 + 256, 2.0));
     // Points whose measure told their side are not asked about: with `a`'s told, `b`'s 320 are.
     let told: Vec<Sample> = a.iter().map(|s| Sample { inside: Some(false), ..*s }).collect();
-    let c = compare_samples(&told, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &untold).unwrap();
+    let c = compare_samples(taken(&told), taken(&b), 0.25, &CompareOptions::default(), &serial, &|| false, &untold).unwrap();
     assert_eq!((c.regions.len(), c.regions[0].side, c.unplaced), (1, Side::OnlyInA, 64 + 256));
     // A classification that gives up stops the comparison.
-    assert!(compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &|_, _, _| None).is_none());
+    assert!(compare_samples(taken(&a), taken(&b), 0.25, &CompareOptions::default(), &serial, &|| false, &|_, _, _| None).is_none());
 }

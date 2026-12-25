@@ -15,6 +15,7 @@ use solidcraft_geom::Aabb3;
 use solidcraft_geom::compare::{self, CompareOptions, Side};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::{AreaPart, AreaPlace, AreaSample, AreaSamples};
 
 use super::CommandSpec;
 use crate::params::bad;
@@ -189,10 +190,11 @@ fn unread_warning(name: &str, unread: usize) -> Option<String> {
     })
 }
 
-/// One body's surface as the comparison reads it: the body, whether it is closed (read off its
-/// edges), and for a mesh body its own triangles, which are its surface
+/// One body's surface as the comparison reads it: the body with its name, whether it is closed
+/// (read off its edges), and for a mesh body its own triangles, which are its surface
 /// ([`super::mesh::own_triangles`]); a B-rep is read on its exact faces, through the kernel.
 struct Surface<'a> {
+    name: &'a str,
     body: &'a solidcraft_kernel::Body,
     closed: bool,
     mesh_body: Option<MeshBody>,
@@ -211,13 +213,15 @@ impl MeshBody {
     }
 }
 
-/// A surface's samples ([`Surface::samples`]): the spacing used, the points, and how many faces
-/// could not be read.
-type SurfaceRead = (f64, Vec<compare::Sample>, usize);
-
 /// What [`compare_surfaces`] found: the comparison, how many points each surface was read at,
 /// and what each was read without.
 type Compared = (compare::Comparison, [usize; 2], [Gaps; 2]);
+
+/// Points of a surface held at once, about: each part of them is measured, and all but those that
+/// deviate are dropped ([`compare::Taken`]) before the next is read, so the memory a comparison
+/// takes does not grow with the points asked for. A million take about 100 MB, and are enough for
+/// each of the kernel's threads to measure many on its copy of the other body.
+const SAMPLES_AT_ONCE: usize = 1 << 20;
 
 /// Lines a region's volume is sampled along when its cut fails, about (a grid of about 63 each
 /// way across the region's box): each is a ray cast at each body's exact faces, where the
@@ -235,36 +239,88 @@ const DISTANCE_SLACK: f64 = 1e-6;
 impl Surface<'_> {
     fn of(b: &solidcraft_doc::ModelBody) -> Surface<'_> {
         let mesh_body = super::mesh::own_triangles(b).map(|mesh| MeshBody { mesh, tree: std::sync::OnceLock::new() });
-        Surface { body: &b.body, closed: b.is_closed(), mesh_body }
+        Surface { name: &b.name, body: &b.body, closed: b.is_closed(), mesh_body }
     }
 
-    /// Its samples about `spacing` apart (coarser to keep to about `max` of them), with the
-    /// spacing used and how many faces could not be read; `None` once cancelled.
-    fn samples(&self, spacing: f64, max: usize) -> Result<Option<SurfaceRead>> {
-        match &self.mesh_body {
-            None => {
-                let made = self.body.area_samples(spacing, max, solidcraft_kernel::api::AreaPart::ALL)?;
-                let samples = made
-                    .points
-                    .iter()
-                    .map(|p| compare::Sample {
-                        point: Vec3::new(p.point[0], p.point[1], p.point[2]),
-                        area: p.area,
-                        face: u32::try_from(p.face).unwrap_or(u32::MAX),
-                        distance: f64::NAN,
-                        inside: None,
-                    })
-                    .collect();
-                Ok(Some((made.spacing, samples, made.unsampled.len())))
-            }
-            Some(m) => Ok(compare::mesh_samples(&m.mesh, spacing, max, &caller_cancelled).map(|(h, s)| (h, s, 0))),
+    /// An error of the command about this body.
+    fn bad(&self, what: impl std::fmt::Display) -> crate::EngineError {
+        bad("inspect.compare", format!("`{}`: {what}", self.name))
+    }
+
+    /// The spacing its samples lie at: `spacing`, or coarser to keep to about `max` of them; `None`
+    /// once cancelled.
+    fn spacing(&self, spacing: f64, max: usize) -> Result<Option<f64>> {
+        if let Some(m) = &self.mesh_body {
+            return Ok(compare::mesh_spacing(&m.mesh, spacing, max, &caller_cancelled));
+        }
+        // (the kernel says it with the first points)
+        Ok(self.area_samples(spacing, max, AreaPart { from: AreaPlace::default(), about: 1 })?.map(|made| made.spacing))
+    }
+
+    /// A part of the samples of a B-rep's faces; `None` once cancelled.
+    fn area_samples(&self, spacing: f64, max: usize, part: AreaPart) -> Result<Option<AreaSamples>> {
+        match self.body.area_samples(spacing, max, part) {
+            // A query stopped by a cancel is the cancel, not a failure of the body.
+            Err(_) if caller_cancelled() => Ok(None),
+            made => made.map(Some).map_err(|e| self.bad(e)),
         }
     }
 
-    /// The distance from each of `points` to this surface (on a mesh body, at most `cap`; on a
-    /// B-rep, the least to [`DISTANCE_SLACK`]), NaN where the kernel cannot measure it, and whether it
-    /// lies in the body, where a B-rep's nearest face tells that; `None` once cancelled.
-    fn distances(&self, points: &[Vec3], cap: f64) -> Result<Option<Vec<(f64, Option<bool>)>>> {
+    /// Its samples `spacing` apart (at most about `max`: [`Surface::spacing`]), handed to `take`
+    /// about [`SAMPLES_AT_ONCE`] at a time, with how many faces could not be read; `None` once
+    /// cancelled or `take` gives none.
+    fn samples(&self, spacing: f64, max: usize, take: &mut dyn FnMut(Vec<compare::Sample>) -> Result<Option<()>>) -> Result<Option<usize>> {
+        if let Some(m) = &self.mesh_body {
+            let mut failure = None;
+            let all = compare::mesh_samples(&m.mesh, spacing, SAMPLES_AT_ONCE, &caller_cancelled, &mut |part| {
+                take(part).unwrap_or_else(|e| {
+                    failure = Some(e);
+                    None
+                })
+            });
+            return failure.map_or(Ok(all.map(|()| 0)), Err);
+        }
+        let mut unread = 0;
+        let mut next = Some(AreaPlace::default());
+        while let Some(from) = next {
+            let Some(made) = self.area_samples(spacing, max, AreaPart { from, about: SAMPLES_AT_ONCE })? else { return Ok(None) };
+            (next, unread) = (made.next, unread + made.unsampled.len());
+            let sample = |p: AreaSample| compare::Sample {
+                point: Vec3::new(p.point[0], p.point[1], p.point[2]),
+                area: p.area,
+                face: u32::try_from(p.face).unwrap_or(u32::MAX),
+                distance: f64::NAN,
+                inside: None,
+            };
+            if take(made.points.into_iter().map(sample).collect())?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(unread))
+    }
+
+    /// What its samples `spacing` apart show against the surface `to`: each part of them measured
+    /// on it and taken, with how many points were read and what it was read without. `None` once
+    /// cancelled.
+    fn against(&self, to: &Surface<'_>, spacing: f64, max: usize, o: &CompareOptions) -> Result<Option<(compare::Taken, usize, Gaps)>> {
+        let (mut taken, mut read) = (compare::Taken::new(o), 0);
+        let unread = self.samples(spacing, max, &mut |mut part| {
+            read += part.len();
+            let at: Vec<Vec3> = part.iter().map(|s| s.point).collect();
+            let Some(found) = to.distances(&at).map_err(|e| to.bad(format!("measuring distances to it failed: {e}")))? else { return Ok(None) };
+            part.iter_mut().zip(found).for_each(|(s, (d, side))| (s.distance, s.inside) = (d, side));
+            part.retain(|s| !s.distance.is_nan());
+            taken.add(&part);
+            Ok(Some(()))
+        })?;
+        let points = read - taken.points();
+        Ok(unread.map(|faces| (taken, read, Gaps { faces, points })))
+    }
+
+    /// The distance from each of `points` to this surface (on a B-rep, the least to
+    /// [`DISTANCE_SLACK`]), NaN where it cannot be measured, and whether it lies in the body, where
+    /// a B-rep's nearest face tells that; `None` once cancelled.
+    fn distances(&self, points: &[Vec3]) -> Result<Option<Vec<(f64, Option<bool>)>>> {
         if let Some(m) = &self.mesh_body {
             let tree = m.tree();
             let mut out = Vec::with_capacity(points.len());
@@ -272,7 +328,7 @@ impl Surface<'_> {
                 if caller_cancelled() {
                     return Ok(None);
                 }
-                out.extend(chunk.iter().map(|p| (tree.nearest(*p).map_or(cap, |(d, _)| d.min(cap)), None)));
+                out.extend(chunk.iter().map(|p| (tree.nearest(*p).map_or(f64::NAN, |(d, _)| d), None)));
             }
             return Ok(Some(out));
         }
@@ -724,80 +780,50 @@ fn exact_regions(
 
 /// Compare two bodies, one of them at least a B-rep, from points of their surfaces
 /// ([`compare::compare_samples`]): each surface read about `o.spacing` apart (both at the coarser
-/// of the two bodies' spacings, which keep to about `o.max_points` each), each point's distance to
+/// of the two bodies' spacings, which keep to about `max` points each), each point's distance to
 /// the other surface measured, and the points further than the tolerance classified against the
 /// other body, all on the exact faces of a B-rep. With how many points each surface was read at
 /// and what it was read without ([`Gaps`]). `None` once cancelled.
-fn compare_surfaces(cmd: &str, bodies: [(&String, &Surface<'_>); 2], o: &CompareOptions, each: compare::Each) -> Result<Option<Compared>> {
-    let read_at = |h: f64| -> Result<Option<Vec<SurfaceRead>>> {
-        let mut got = Vec::new();
-        for (r, (name, _)) in solidcraft_kernel::map_on_threads(&bodies, 2, |(_, surface)| surface.samples(h, o.max_points)).into_iter().zip(&bodies)
-        {
-            let r = r.ok_or_else(|| bad(cmd, format!("`{name}`: reading its surface failed")))?;
-            // A query stopped by a cancel is the cancel, not a failure of the body.
-            let r = match r {
-                Err(_) if caller_cancelled() => return Ok(None),
-                r => r,
-            };
-            let Some(made) = r.map_err(|e| bad(cmd, format!("`{name}`: {e}")))? else { return Ok(None) };
-            if made.1.is_empty() {
-                return Err(bad(cmd, format!("`{name}` has no surface")));
-            }
-            got.push(made);
-        }
-        Ok(Some(got))
-    };
-    let Some(mut got) = read_at(o.spacing)? else { return Ok(None) };
-    // One spacing for both, the coarser: the samples of the finer are read again at it.
-    let h = got.iter().map(|g| g.0).fold(o.spacing, f64::max);
-    if got.iter().any(|g| g.0 < h) {
-        // Not both readings at once: a large body's holds millions of points.
-        got.clear();
-        let Some(again) = read_at(h)? else { return Ok(None) };
-        got = again;
-    }
-    let Ok([(_, mut sa, unread_a), (_, mut sb, unread_b)]) = <[_; 2]>::try_from(got) else { return Err(bad(cmd, "no such body")) };
-    let points = |samples: &[compare::Sample]| -> Vec<Vec3> { samples.iter().map(|x| x.point).collect() };
-    let (pa, pb) = (points(&sa), points(&sb));
-    let read = [pa.len(), pb.len()];
-    let mut bx = Aabb3::EMPTY;
-    pa.iter().chain(&pb).for_each(|p| bx.add(*p));
-    // A point of an empty mesh's lies as far off as the bodies reach.
-    let cap = bx.diagonal().max(1.0);
+fn compare_surfaces(cmd: &str, bodies: [&Surface<'_>; 2], max: [usize; 2], o: &CompareOptions, each: compare::Each) -> Result<Option<Compared>> {
     let [a, b] = bodies;
-    let measured = solidcraft_kernel::map_on_threads(&[(&pa, b), (&pb, a)], 2, |(at, (_, other))| other.distances(at, cap));
-    let mut unmeasured = [0; 2];
-    for (((samples, d), lost), (name, _)) in [&mut sa, &mut sb].into_iter().zip(measured).zip(&mut unmeasured).zip([b, a]) {
-        let d = d.ok_or_else(|| bad(cmd, format!("`{name}`: measuring distances to it failed")))?;
-        let Some(d) = d.map_err(|e| bad(cmd, format!("`{name}`: measuring distances to it failed: {e}")))? else { return Ok(None) };
-        samples.iter_mut().zip(d).for_each(|(s, (d, side))| (s.distance, s.inside) = (d, side));
-        let all = samples.len();
-        samples.retain(|s| !s.distance.is_nan());
-        *lost = all - samples.len();
-        if samples.is_empty() {
-            return Err(bad(cmd, format!("`{name}`: the kernel could not measure how far the other body's surface lies from it")));
-        }
+    let reads = [(a, b, max[0]), (b, a, max[1])];
+    // One spacing for both, the coarser.
+    let mut h = o.spacing;
+    for (own, (from, _, _)) in solidcraft_kernel::map_on_threads(&reads, 2, |(from, _, max)| from.spacing(o.spacing, *max)).into_iter().zip(&reads) {
+        let Some(own) = own.ok_or_else(|| from.bad("reading its surface failed"))?? else { return Ok(None) };
+        h = h.max(own);
     }
-    let failure = std::sync::Mutex::new(None::<String>);
+    let mut found = Vec::new();
+    for (r, (from, _, _)) in solidcraft_kernel::map_on_threads(&reads, 2, |(from, to, max)| from.against(to, h, *max, o)).into_iter().zip(&reads) {
+        let Some(r) = r.ok_or_else(|| from.bad("measuring its surface failed"))?? else { return Ok(None) };
+        found.push(r);
+    }
+    let Ok([(sa, read_a, gaps_a), (sb, read_b, gaps_b)]) = <[_; 2]>::try_from(found) else { return Err(bad(cmd, "no such body")) };
+    if let Some(empty) = [(a, read_a), (b, read_b)].iter().find(|x| x.1 == 0) {
+        return Err(bad(cmd, format!("`{}` has no surface", empty.0.name)));
+    }
+    if let Some((_, to)) = [(&sa, b), (&sb, a)].iter().find(|x| x.0.points() == 0) {
+        return Err(to.bad("the kernel could not measure how far the other body's surface lies from it"));
+    }
+    let failure = std::sync::Mutex::new(None);
     let inside = |from_a: bool, at: &[Vec3], far: &[f64]| -> Option<Vec<Option<bool>>> {
-        let (name, other) = if from_a { bodies[1] } else { bodies[0] };
+        let other = if from_a { b } else { a };
         match other.inside(at, far) {
             Ok(within) => within,
             Err(_) if caller_cancelled() => None,
             Err(e) => {
                 if let Ok(mut f) = failure.lock() {
-                    *f = Some(format!("`{name}`: classifying the points that deviate failed: {e}"));
+                    *f = Some(other.bad(format!("classifying the points that deviate failed: {e}")));
                 }
                 None
             }
         }
     };
-    let found = compare::compare_samples(&sa, &sb, h, o, each, &caller_cancelled, &inside);
+    let found = compare::compare_samples(sa, sb, h, o, each, &caller_cancelled, &inside);
     if let Some(e) = failure.into_inner().ok().flatten() {
-        return Err(bad(cmd, e));
+        return Err(e);
     }
-    let gaps = [Gaps { faces: unread_a, points: unmeasured[0] }, Gaps { faces: unread_b, points: unmeasured[1] }];
-    Ok(found.map(|c| (c, read, gaps)))
+    Ok(found.map(|c| (c, [read_a, read_b], [gaps_a, gaps_b])))
 }
 
 /// Whether the comparison found no difference: no region, listed or not, no deviating point left
@@ -849,7 +875,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             (c, read, [Gaps::default(); 2])
         }
         _ => {
-            let Some(found) = compare_surfaces(cmd, [(&na, &surfaces[0]), (&nb, &surfaces[1])], &options, &each)? else {
+            let Some(found) = compare_surfaces(cmd, [&surfaces[0], &surfaces[1]], [max_points; 2], &options, &each)? else {
                 return Err(crate::EngineError::Cancelled(cmd.into()));
             };
             found

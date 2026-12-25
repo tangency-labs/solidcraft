@@ -15,7 +15,8 @@
 //! Two B-reps are compared the same way from points of their exact faces ([`compare_samples`]):
 //! the caller samples the faces, measures each point's distance to the other body and tells which
 //! deviating points lie in it, all on the exact geometry, and measures the regions' volumes
-//! itself, from cuts or along lines whose crossings it gives ([`line_volume`]).
+//! itself, from cuts or along lines whose crossings it gives ([`line_volume`]). It hands the
+//! points over in parts ([`Taken`]), of which only the deviating ones are kept.
 
 use crate::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -510,6 +511,28 @@ struct Part {
     face_area: HashMap<u32, f64>,
 }
 
+impl Part {
+    /// Adds one sample to the sums; it comes back where it lies further than `tol` from the other
+    /// surface.
+    fn count(&mut self, s: Sample, tol: f64) -> Option<Off> {
+        let Sample { point: p, area: w, face, distance: d, inside } = s;
+        self.points += 1;
+        if w > 0.0 {
+            *self.face_area.entry(face).or_default() += w;
+        }
+        self.sum += w * d;
+        self.weight += w;
+        if d > self.max {
+            self.max = d;
+            self.at = p;
+        }
+        (d > tol).then(|| {
+            self.beyond += w;
+            Off { p, d, w, face, inside }
+        })
+    }
+}
+
 /// Runs `job` for every index below `n` through `each` and returns the results in order, or
 /// `None` if `stop` fires (skipping any inline fallback for unfinished items).
 fn gather<T: Send + Sync>(n: usize, each: Each, stop: Option<Stop>, job: impl Fn(usize) -> Option<T> + Sync) -> Option<Vec<T>> {
@@ -531,45 +554,44 @@ fn gather<T: Send + Sync>(n: usize, each: Each, stop: Option<Stop>, job: impl Fn
     slots.into_iter().enumerate().map(|(i, s)| s.into_inner().unwrap_or_else(|| if stopped(stop) { None } else { job(i) })).collect()
 }
 
+/// `mesh`'s triangles, [`CHUNK`] at a time, each time with the index of the first.
+fn triangle_chunks(mesh: &Mesh) -> Vec<(usize, &[[u32; 3]])> {
+    mesh.triangles.chunks(CHUNK).enumerate().map(|(k, some)| (k * CHUNK, some)).collect()
+}
+
+/// Calls `f` with every sample of a chunk of `mesh`'s triangles ([`triangle_chunks`]): the point,
+/// the area it stands for and the triangle's face. A corner is shared by the pieces around it:
+/// given once. `None` once `stop` fires.
+fn chunk_samples(mesh: &Mesh, (first, some): (usize, &[[u32; 3]]), h: f64, stop: Option<Stop>, mut f: impl FnMut(Vec3, f64, u32)) -> Option<()> {
+    let mut seen: HashSet<[u64; 3]> = HashSet::new();
+    let mut stack = Vec::new();
+    for (ti, t) in (first..).zip(some) {
+        if (ti & 63) == 0 && stopped(stop) {
+            return None;
+        }
+        let Some(t) = mesh.tri(t).filter(|t| t.iter().all(|p| p.is_finite())) else { continue };
+        let face = mesh.tri_face.get(ti).copied().unwrap_or(0);
+        for_each_sample(&t, h, &mut stack, |p, w| {
+            if w != 0.0 || seen.insert([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]) {
+                f(p, w, face);
+            }
+        });
+    }
+    Some(())
+}
+
 /// How far the samples of `from` lie from the other surface, as `to` measures a point's
 /// distance to it (capped at `cap`).
 fn deviate(from: &Mesh, to: &(dyn Fn(Vec3) -> f64 + Sync), h: f64, tol: f64, cap: f64, each: Each, stop: Option<Stop>) -> Option<Part> {
-    let n = from.triangles.len();
-    let parts = gather(n.div_ceil(CHUNK), each, stop, |k| {
+    let chunks = triangle_chunks(from);
+    let parts = gather(chunks.len(), each, stop, |k| {
         let mut part = Part::default();
-        let mut seen: HashSet<[u64; 3]> = HashSet::new();
-        let mut stack = Vec::new();
-        for ti in k * CHUNK..((k + 1) * CHUNK).min(n) {
-            if (ti & 63) == 0 && stopped(stop) {
-                return None;
+        chunk_samples(from, *chunks.get(k)?, h, stop, |p, w, face| {
+            let d = to(p).min(cap);
+            if let Some(off) = part.count(Sample { point: p, area: w, face, distance: d, inside: None }, tol) {
+                part.off.push(off);
             }
-            let Some(t) = from.triangles.get(ti).and_then(|t| from.tri(t)) else { continue };
-            if !t.iter().all(|p| p.is_finite()) {
-                continue;
-            }
-            let face = from.tri_face.get(ti).copied().unwrap_or(0);
-            for_each_sample(&t, h, &mut stack, |p, w| {
-                // A corner is shared by the pieces around it: measured once.
-                if w == 0.0 && !seen.insert([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]) {
-                    return;
-                }
-                let d = to(p).min(cap);
-                part.points += 1;
-                if w > 0.0 {
-                    *part.face_area.entry(face).or_default() += w;
-                }
-                part.sum += w * d;
-                part.weight += w;
-                if d > part.max {
-                    part.max = d;
-                    part.at = p;
-                }
-                if d > tol {
-                    part.beyond += w;
-                    part.off.push(Off { p, d, w, face, inside: None });
-                }
-            });
-        }
+        })?;
         Some(part)
     })?;
     let mut all = Part::default();
@@ -998,7 +1020,7 @@ pub fn compare_until(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: S
 }
 
 fn compare_inner(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Option<Stop>) -> Option<Comparison> {
-    let tol = if o.tolerance.is_finite() { o.tolerance.max(0.0) } else { 0.01 };
+    let tol = tolerance_of(o);
     let max_points = o.max_points.max(1);
     let h = spacing_for(a, o.spacing, max_points, stop)?.max(spacing_for(b, o.spacing, max_points, stop)?);
     let cap = a.bounds().union(&b.bounds()).diagonal().max(1.0);
@@ -1132,16 +1154,86 @@ pub struct Sample {
     pub inside: Option<bool>,
 }
 
+/// The spacing [`mesh_samples`] of `mesh` are taken at: `spacing`, or coarser so that there are
+/// about `max_points` of them. `None` once `stop` fires.
+pub fn mesh_spacing(mesh: &Mesh, spacing: f64, max_points: usize, stop: Stop) -> Option<f64> {
+    spacing_for(mesh, spacing, max_points.max(1), Some(stop))
+}
+
 /// The samples of a closed mesh's surface as [`compare`] takes them, for [`compare_samples`] (a
 /// mesh body, whose triangles are its surface): the corners of its triangles (once each, standing
-/// for no area) and the centres of pieces at most the spacing across, the spacing coarsened from
-/// `spacing` so that there are about `max_points`; with the spacing used. Their distances are
-/// left NaN for the caller. `None` once `stop` fires.
-pub fn mesh_samples(mesh: &Mesh, spacing: f64, max_points: usize, stop: Stop) -> Option<(f64, Vec<Sample>)> {
-    let h = spacing_for(mesh, spacing, max_points.max(1), Some(stop))?;
-    // Every sample as far off as can be: all of them are kept, each once.
-    let part = deviate(mesh, &|_| f64::INFINITY, h, f64::NEG_INFINITY, f64::INFINITY, &serial, Some(stop))?;
-    Some((h, part.off.into_iter().map(|o| Sample { point: o.p, area: o.w, face: o.face, distance: f64::NAN, inside: None }).collect()))
+/// for no area) and the centres of pieces at most `spacing` across ([`mesh_spacing`]). They go to
+/// `take` in parts of `about` (at least one), their distances left NaN for it to fill. `None`
+/// once `stop` fires or `take` gives none.
+pub fn mesh_samples(mesh: &Mesh, spacing: f64, about: usize, stop: Stop, take: &mut dyn FnMut(Vec<Sample>) -> Option<()>) -> Option<()> {
+    let about = about.max(1);
+    let mut part = Vec::new();
+    // `None` once `take` gave none: the rest of the chunk is passed over.
+    let mut going = Some(());
+    for chunk in triangle_chunks(mesh) {
+        chunk_samples(mesh, chunk, spacing, Some(stop), |point, area, face| {
+            if going.is_none() {
+                return;
+            }
+            part.push(Sample { point, area, face, distance: f64::NAN, inside: None });
+            if part.len() >= about {
+                going = take(std::mem::take(&mut part));
+            }
+        })?;
+        going?;
+    }
+    if part.is_empty() { Some(()) } else { take(part) }
+}
+
+/// The samples of one body for [`compare_samples`], taken in parts ([`Taken::add`]): the sums over
+/// all of them, and those that lie further than the tolerance from the other body. The others are
+/// not kept, and of the deviating ones about [`MAX_OFF`] at most: beyond it every second is
+/// dropped, those left standing for them, as often as it takes.
+pub struct Taken {
+    tol: f64,
+    part: Part,
+    /// The deviating samples kept, at most.
+    most: usize,
+    /// Of the deviating samples every `every`th is kept, `turn` of them met so far.
+    every: usize,
+    turn: usize,
+}
+
+impl Taken {
+    /// None yet, to be compared with `o`'s tolerance.
+    pub fn new(o: &CompareOptions) -> Taken {
+        Taken { tol: tolerance_of(o), part: Part::default(), most: MAX_OFF, every: 1, turn: 0 }
+    }
+
+    /// Takes `samples`, the next of the body's, their distances measured.
+    pub fn add(&mut self, samples: &[Sample]) {
+        for s in samples {
+            let Some(off) = self.part.count(*s, self.tol) else { continue };
+            if self.turn.is_multiple_of(self.every) {
+                self.part.off.push(Off { w: off.w * self.every as f64, ..off });
+            }
+            self.turn += 1;
+            if self.part.off.len() > self.most {
+                let mut at = 0usize;
+                self.part.off.retain_mut(|o| {
+                    o.w *= 2.0;
+                    at += 1;
+                    at % 2 == 1
+                });
+                self.every *= 2;
+            }
+        }
+    }
+
+    /// How many were taken.
+    pub fn points(&self) -> usize {
+        self.part.points
+    }
+}
+
+/// The tolerance `o` asks for, 0.01 mm for one that is no number.
+fn tolerance_of(o: &CompareOptions) -> f64 {
+    if o.tolerance.is_finite() { o.tolerance.max(0.0) } else { 0.01 }
 }
 
 /// Whether points lie in the other body, for [`compare_samples`]: given `true` for points of `a`
@@ -1152,46 +1244,22 @@ pub type Inside<'a> = &'a (dyn Fn(bool, &[Vec3], &[f64]) -> Option<Vec<Option<bo
 
 /// Compare two bodies from points of their surfaces: `a` and `b` are each body's samples, about
 /// `spacing` apart, each with the area it stands for and its distance to the other body, measured
-/// by the caller (on the exact surfaces). Samples further than the tolerance from the other body
+/// by the caller (on the exact surfaces), taken in parts ([`Taken`]). Samples further than the tolerance from the other body
 /// are the deviating surface; `inside` tells which of those lie in the other body, where their
 /// measure did not, and so which body has the material there, as [`compare`] does with a mesh;
 /// they make the regions as there.
 /// The regions' volumes are not measured here (NaN, with their surfaces' box and its centre): the
 /// caller measures them, exactly or with [`line_volume`]. `None` once `stop` fires or `inside`
 /// gives none.
-pub fn compare_samples(a: &[Sample], b: &[Sample], spacing: f64, o: &CompareOptions, each: Each, stop: Stop, inside: Inside) -> Option<Comparison> {
-    let tol = if o.tolerance.is_finite() { o.tolerance.max(0.0) } else { 0.01 };
-    let measured = |samples: &[Sample]| -> Part {
-        let mut part = Part::default();
-        for s in samples {
-            let d = s.distance;
-            part.points += 1;
-            *part.face_area.entry(s.face).or_default() += s.area;
-            part.sum += s.area * d;
-            part.weight += s.area;
-            if d > part.max {
-                part.max = d;
-                part.at = s.point;
-            }
-            if d > tol {
-                part.beyond += s.area;
-                part.off.push(Off { p: s.point, d, w: s.area, face: s.face, inside: s.inside });
-            }
-        }
-        part
-    };
-    let (mut pa, mut pb) = (measured(a), measured(b));
+pub fn compare_samples(a: Taken, b: Taken, spacing: f64, o: &CompareOptions, each: Each, stop: Stop, inside: Inside) -> Option<Comparison> {
+    let tol = tolerance_of(o);
+    let (mut pa, mut pb) = (a.part, b.part);
     let (a_to_b, b_to_a) = (deviation(&pa), deviation(&pb));
     let face_area = [std::mem::take(&mut pa.face_area), std::mem::take(&mut pb.face_area)];
     let (mut pts, mut unplaced) = (Vec::new(), 0);
     for (mut off, from_a) in [(pa.off, true), (pb.off, false)] {
         if stop() {
             return None;
-        }
-        // As many as a mesh's comparison keeps ([`MAX_OFF`]): beyond it, every k-th, standing for k.
-        if off.len() > MAX_OFF {
-            let k = off.len().div_ceil(MAX_OFF);
-            off = off.into_iter().step_by(k).map(|o| Off { w: o.w * k as f64, ..o }).collect();
         }
         // The points whose measure did not tell their side are asked about.
         let (at, far): (Vec<Vec3>, Vec<f64>) = off.iter().filter(|o| o.inside.is_none()).map(|o| (o.p, o.d)).unzip();
