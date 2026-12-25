@@ -16067,7 +16067,10 @@ fn block_with_post_at_its_side(out: f64, y: f64, z0: f64, z1: f64) -> (Body, Ord
 /// plane with the rest of it. The edge has to end at the touch, not where that stretch ends.
 ///
 /// The volumes are the flush post's, which these differ from by less than 1e-6: the block less
-/// its inset, and the post's wall over the block (and under it).
+/// its inset, and the post's wall over the block (and under it). So are the faces, edges and
+/// vertices, counted by hand. In the corner the outside has the block's 12 edges and 8 vertices,
+/// the two touches (each splits an edge of the top), and the post's foot (3 arcs, cut at the
+/// touches and the seam), seam and end; the hollow has as many.
 #[test]
 fn a_post_barely_proud_of_a_blocks_side_shells() {
     all_fixes();
@@ -16085,16 +16088,23 @@ fn a_post_barely_proud_of_a_blocks_side_shells() {
             0.0,
             Some(bottom),
             open + on_hollow,
-            17,
+            [17, 38, 24],
         ),
-        ("corner, closed", 4.0, 0.0, None, closed + on_hollow, 18),
+        (
+            "corner, closed",
+            4.0,
+            0.0,
+            None,
+            closed + on_hollow,
+            [18, 38, 24],
+        ),
         (
             "side, bottom open",
             15.0,
             0.0,
             Some(bottom),
             open + on_hollow,
-            15,
+            [15, 34, 22],
         ),
         (
             "side, through",
@@ -16102,12 +16112,12 @@ fn a_post_barely_proud_of_a_blocks_side_shells() {
             -2.0,
             Some(top),
             open + on_hollow + on_open,
-            20,
+            [20, 48, 30],
         ),
     ];
     let mut wrong = Vec::new();
-    for (what, y, z0, pick, want, faces) in cases {
-        for out in [0.0, 2e-6, 8e-6] {
+    for (what, y, z0, pick, want, topology) in cases {
+        for out in [0.0, 2e-6, 5e-6, 8e-6] {
             let (b, o) = block_with_post_at_its_side(out, y, z0, 22.0);
             let picked: Vec<usize> = pick.iter().map(|&p| through(&b, &o, p)).collect();
             if let Err(e) = shell(&b, &o, &picked, -0.5) {
@@ -16116,11 +16126,11 @@ fn a_post_barely_proud_of_a_blocks_side_shells() {
             }
             b.check_solid().unwrap();
             assert!(b.is_manifold_solid().unwrap(), "{what}, {out:e} proud");
-            let measured = volume(&b);
-            if rel(measured, want) > 1e-9 || b.counts().unwrap()[0] != faces {
+            let (measured, counts) = (volume(&b), b.counts().unwrap());
+            let right = rel(measured, want) <= 1e-9 && counts == topology;
+            if !right {
                 wrong.push(format!(
-                    "{what}, {out:e} proud: {measured} not {want}, {:?}",
-                    b.counts().unwrap()
+                    "{what}, {out:e} proud: {measured} not {want}, {counts:?} not {topology:?}"
                 ));
             }
         }
