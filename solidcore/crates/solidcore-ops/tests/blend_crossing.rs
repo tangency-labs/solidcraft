@@ -2627,3 +2627,79 @@ fn a_slot_boss_with_a_pin_beside_its_foot_is_not_rounded_in_part() {
         assert!(got > whole - 1e-3 && got < whole + pin + 1e-3, "{got}");
     }
 }
+
+/// SolidCraft #40605: a low step (floor at z = 10, wall at `y` and `h` high, `2 r > h`) with a small
+/// boss on its wall, over the foot's rail. The wall's top edge is rounded, then its foot, whose
+/// round touches the first one under the boss. The boss stands on that first round then, a curved
+/// face, and was refused in the foot's round for it. It rises through the round, which its own
+/// walls cut.
+///
+/// By hand: the section's front runs up the foot's round (axis `r` over the floor and
+/// `sqrt((2 r)^2 - (2 r - h)^2)` in front of the top round's) to halfway between the two axes, then
+/// up the top round (axis `r` under the top and `r` behind the wall). The part is that section
+/// along the step's 30, and the boss's column from its end up to the front, by the midpoint rule.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_boss_on_a_step_s_top_round_rises_through_the_foot_s_round() {
+    all_fixes();
+    for (h, r, y, radius, out, at, up) in [
+        // the issue's step and boss
+        (
+            9.7_f64, 8.849_f64, 10.197_f64, 0.436_f64, 0.417_f64, 27.831, 4.33_f64,
+        ),
+        (5.147, 3.392, 8.535, 0.211, 0.228, 23.169, 2.124),
+        (8.234, 6.01, 9.839, 0.209, 0.241, 24.254, 3.334),
+        (8.593, 7.718, 7.962, 0.56, 1.004, 17.343, 2.071),
+        (9.459, 5.576, 7.177, 0.465, 1.447, 22.354, 2.26),
+    ] {
+        let base = make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+        let step = make_box([0.0, y, 10.0], [30.0, 20.0 - y, h]).unwrap();
+        let part = boolean(base, step, BooleanOp::Union).unwrap().unwrap();
+        let boss = built(|k| {
+            let mut c = create_cylinder(k, Vec3::ZERO, radius, out + 3.0)?;
+            let c_ref = Some(TransformObject::Brep(&mut c));
+            api_rotate(k, c_ref, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), -90.0)?;
+            let c_ref = Some(TransformObject::Brep(&mut c));
+            api_translate(k, c_ref, Vec3::new(at, y - out, 10.0 + up))?;
+            Ok(c)
+        });
+        let part = boolean(part, boss, BooleanOp::Union).unwrap().unwrap();
+        let dz = 2.0 * r - h;
+        let foot = y + r - (4.0 * r * r - dz * dz).sqrt();
+        let front = |z: f64| {
+            let (axis, side, from) = if z < h / 2.0 {
+                (foot, 1.0, z - r)
+            } else {
+                (y + r, -1.0, z - (h - r))
+            };
+            let rise = if side < 0.0 { from.max(0.0) } else { from };
+            axis + side * (r * r - rise * rise).max(0.0).sqrt()
+        };
+        let n = 200_000_u32;
+        let share = |i: u32| (f64::from(i) + 0.5) / f64::from(n);
+        let step: f64 = (0..n).map(|i| 20.0 - front(share(i) * h)).sum::<f64>() * h / f64::from(n);
+        let turn = std::f64::consts::PI;
+        let column: f64 = (0..n)
+            .map(|i| {
+                let a = turn * share(i);
+                let reach = front(up - radius * a.cos()) - (y - out);
+                reach.max(0.0) * 2.0 * (radius * a.sin()).powi(2)
+            })
+            .sum::<f64>()
+            * turn
+            / f64::from(n);
+        let want = 30.0 * (200.0 + step) + column;
+
+        let top = edge_at(&part, [0.31, y, 10.0 + h]);
+        blend(&part, Blend::Round, &[top], &[r], &[], Corners::Filled).unwrap();
+        let foot = edge_at(&part, [0.31, y, 10.0]);
+        blend(&part, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("h={h} r={r}: {e:?}"));
+        assert!(
+            part.check(CheckLevel::All).unwrap().is_valid(),
+            "h={h} r={r}"
+        );
+        let got = volume(&part);
+        assert!(rel(got, want) < 1e-7, "h={h} r={r}: {got} (want {want})");
+    }
+}
