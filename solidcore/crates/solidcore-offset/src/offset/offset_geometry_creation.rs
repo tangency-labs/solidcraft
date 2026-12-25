@@ -55,7 +55,8 @@
 //!   Midpoint distance cannot identify a retained curved branch.
 //! - **A curved face moved beside a kept plane (solidcraft#40027).** The edge runs across the
 //!   plane one way as the face moves, so a branch on the other side of the old edge is another
-//!   one, however near (`way_across_kept_plane`, `lies_the_other_way`).
+//!   one, however near, unless it runs round to this side (`way_across_kept_plane`,
+//!   `lies_the_other_way`).
 //! - **Four faces at a vertex (WR-666, the only path).** The fork's
 //!   tangency-labs/smlib@2e1bb8c: the tangency
 //!   tolerance is half a degree, `trim_extended_edge` keeps a near-tangent trim point where
@@ -9830,12 +9831,19 @@ impl OffsetGeometryCreation {
     /// ([`Self::way_across_kept_plane`]), by more than `tol`. `false` where its point nearest
     /// `at` is an open curve's end: it does not pass the middle, and its side is not told.
     ///
+    /// `false` too where the curve, running round `at`, also meets the half-line from `at` along
+    /// `way`, before `old` (the edge's curve over its interval) does again: that far the half-line
+    /// lies in what the edge sweeps, so the curve is the edge's however near its other side is. A
+    /// slanted plane cuts a cone in such a loop: moved out, it goes far on the shallow side, and
+    /// its steep side can then be the nearer one.
+    ///
     /// # Errors
     ///
-    /// Those of the drop and the evaluations.
+    /// Those of the drop, the evaluations, the box and the intersections.
     fn lies_the_other_way(
         k: &Kernel,
         curve: &Curve,
+        (old, old_interval): (&Curve, &Extent1d),
         (at, way): (Point3, Vec3),
         tol: f64,
     ) -> Result<bool> {
@@ -9848,15 +9856,42 @@ impl OffsetGeometryCreation {
         if (point - at).dot(way) >= -tol {
             return Ok(false);
         }
-        if curve.is_closed(k, &whole, tol)? {
-            return Ok(true);
-        }
-        for end in [whole.min(), whole.max()] {
-            if distance(curve.evaluate_point(k, end)?, point) <= tol {
-                return Ok(false);
+        if !curve.is_closed(k, &whole, tol)? {
+            for end in [whole.min(), whole.max()] {
+                if distance(curve.evaluate_point(k, end)?, point) <= tol {
+                    return Ok(false);
+                }
             }
         }
-        Ok(true)
+        // `point` is on the curve, so no point of the curve is farther from `at` than this
+        let reach = distance(point, at)
+            + curve
+                .calculate_tight_bounding_box(k, &whole)?
+                .size()
+                .length();
+        let ahead = Curve::from(BSplineCurve::create_line_segment(3, at, at + way * reach)?);
+        let first = |c: &Curve, interval: &Extent1d| -> Result<Option<f64>> {
+            let roots: SolutionArray<NoObject> = c.global_curve_intersect(
+                k,
+                interval,
+                &ahead,
+                &ahead.natural_interval(),
+                tol,
+                &CurveIntersectOptions::default(),
+            )?;
+            let mut first: Option<f64> = None;
+            for root in roots.as_slice() {
+                let far = (ahead.evaluate_point(k, root.start.param(1)?)? - at).dot(way);
+                if far > tol && first.is_none_or(|f| far < f) {
+                    first = Some(far);
+                }
+            }
+            Ok(first)
+        };
+        let Some(met) = first(curve, &whole)? else {
+            return Ok(true);
+        };
+        Ok(first(old, old_interval)?.is_some_and(|again| again <= met))
     }
 
     /// `MateEdges(ctx, exec, pEdgeuse, pOtherEdgeuse, pOffsetEdgeuse,
@@ -10335,7 +10370,20 @@ impl OffsetGeometryCreation {
             };
             let my_trim = match (my_trim, way) {
                 (Some(_), Some(way))
-                    if Self::lies_the_other_way(k, curve_of(brep, c3)?, way, ssi_tol)? =>
+                    if Self::lies_the_other_way(
+                        k,
+                        curve_of(brep, c3)?,
+                        (
+                            curve_of(
+                                brep,
+                                brep.edge_curve(edge)?
+                                    .ok_or(dangling("edge without curve"))?,
+                            )?,
+                            &brep.edge_interval(edge)?,
+                        ),
+                        way,
+                        ssi_tol,
+                    )? =>
                 {
                     other_side = true;
                     None

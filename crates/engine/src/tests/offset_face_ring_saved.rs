@@ -341,6 +341,36 @@ fn a_wall_moved_beside_another_groove_ends_where_it_did() {
     }
 }
 
+/// #40027: a cone cut by a slanted plane near its tip. Moved out by twice its radius there, the edge
+/// goes far on the cone's shallow side, and its steep side, on the other side of the old edge, is
+/// then nearer the old edge's middle. It is still the edge's: one loop round both.
+///
+/// By hand: the discs of radius `10 - z/2 + 1.79 √1.25` cut off at `x = (z - 18) / 1.2`, summed.
+/// Either way the plane slants, the middle is on the shallow side in one of the two. 0.72.0 gives
+/// the same volumes.
+#[test]
+fn a_cone_moved_out_far_under_a_slanted_plane_keeps_its_edge() {
+    for slope in [1.2, -1.2] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        for line in [[[0.0, 0.0], [10.0, 0.0]], [[10.0, 0.0], [0.2, -19.6]], [[0.2, -19.6], [0.0, -19.6]], [[0.0, -19.6], [0.0, 0.0]]] {
+            run(&mut s, "sketch.line", json!({"points": line}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "T"}));
+        let [left, right] = [-60.0, 60.0].map(|x| [x, -(18.0 + x * slope)]);
+        for line in [[left, right], [right, [60.0, -200.0]], [[60.0, -200.0], [-60.0, -200.0]], [[-60.0, -200.0], left]] {
+            run(&mut s, "sketch.line", json!({"points": line}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 120, "direction": "symmetric", "operation": "cut"}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, 9.5, 1]], "distance": 1.79}));
+        let v = volume(&mut s);
+        assert!((v - 3509.6856).abs() < 5e-3, "{slope}: {v}");
+    }
+}
+
 /// `offset-face-groove-0.72.0.sc`, saved by SolidCraft 0.72.0 (`solidcraft-cli run --save`): the part
 /// of #40027 with its wall moved in by 0.2. 0.72.0 filled the groove and saved 8532.932, with no
 /// error. Opened, it is shown as saved; the rebuild keeps the groove, says it came out differently
