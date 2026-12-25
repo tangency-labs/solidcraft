@@ -333,7 +333,9 @@ fn not_hollowed(
                 None => apart_from_cavity.insert(cavity.clone_standing_for_self()?),
             };
             let explained = beside_nearest(kernel, copy, p, margin)? == Some(!is_shell)
-                || in_sharp_corner(kernel, &mut asked, &walls, &rims, &pairs, p, wall, margin)?;
+                || in_sharp_corner(
+                    kernel, &mut asked, &walls, &rims, &pairs, p, wall, margin, is_shell,
+                )?;
             if !explained {
                 return Ok(Some(p));
             }
@@ -507,6 +509,10 @@ fn past_edge(
 /// wall bends away from that plane, so there what the depth lacks of the distance must fit in
 /// once more. A wall whose normal cannot be read counts as one `p` is not deep behind, and where a
 /// nearest point cannot be solved, nothing is said against the shell.
+///
+/// `strict` (solidcraft#40070) ends the first kind of place where the edge ends at a third wall, on
+/// a plane, that `p` lies a full wall behind: moved in, that wall cuts the corner off there. So a
+/// pocket past the end of a low slot is not taken for the corner between its end and its roof.
 #[allow(clippy::too_many_arguments)]
 fn in_sharp_corner(
     kernel: &mut Kernel,
@@ -517,8 +523,11 @@ fn in_sharp_corner(
     p: Point3,
     wall: f64,
     margin: f64,
+    strict: bool,
 ) -> Result<bool> {
     let clear = wall + margin;
+    // the points on both walls of a corner `p` may lie in, and the planes it is a wall behind
+    let (mut corners, mut behind) = (Vec::new(), Vec::new());
     // the walls `p` is not a full wall behind, their nearest points, and whether `p` lies in
     // front of their plane
     let mut shallow: Vec<(FaceId, Point3, bool)> = Vec::new();
@@ -537,6 +546,9 @@ fn in_sharp_corner(
             depth >= clear && (flat.is_some() || 2.0 * depth >= clear + distance)
         });
         if deep {
+            if strict && flat.is_some() {
+                behind.push(f);
+            }
             continue;
         }
         let in_front = flat.is_some() && depth.is_some_and(|depth| depth <= 0.0);
@@ -553,11 +565,20 @@ fn in_sharp_corner(
             }
             for (on, point) in [(g, foot), (f, other)] {
                 if nearest(kernel, body, on, point)?.is_some_and(|(gap, _)| gap <= margin) {
-                    return Ok(true);
+                    corners.push(point);
                 }
             }
         }
         shallow.push((f, foot, in_front));
+    }
+    for corner in corners {
+        let mut ends = false;
+        for &third in &behind {
+            ends |= nearest(kernel, body, third, corner)?.is_some_and(|(gap, _)| gap <= margin);
+        }
+        if !ends {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
