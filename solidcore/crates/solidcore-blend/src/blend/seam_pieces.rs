@@ -2365,6 +2365,37 @@ fn leaving(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>>
     Ok(d.unitize().ok())
 }
 
+/// Whether the edges `edges` on face `f`, a cone, cylinder or torus, leave a gap round its axis,
+/// one its seam can lie in off all of them ([`turned_about_axis`]; closed edges left out as
+/// there). Read from their enclosing arcs ([`edge_arcs`]), and wider than the kernel's angular
+/// tolerance on either side: two arcs that meet at a vertex have their angles there rounded
+/// apart. No for any other surface, for no such edge, and where an edge's arcs cannot be read.
+///
+/// # Errors
+/// Those of the topology walks and the edges' trimmed B-splines.
+fn leaves_gap(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let position = match surface.kind() {
+        SurfaceKind::Cone(cone) => *cone.rev().position(),
+        SurfaceKind::Torus(torus) => *torus.base().position(),
+        _ => return Ok(false),
+    };
+    let mut arcs = Vec::new();
+    for &e in edges {
+        if !edge::faces(b, e, None)?.contains(&f) || edge::is_closed(b, e)? {
+            continue;
+        }
+        let Some(of_edge) = edge_arcs(k, b, &position, e)? else {
+            return Ok(false);
+        };
+        arcs.extend(of_edge);
+    }
+    let least = 2.0 * k.tolerances.ang_tol_deg.to_radians();
+    Ok(widest_gap(&mut arcs).is_some_and(|(_, width)| width > least))
+}
+
 /// The surface of face `f`, a ball, turned about its axis so that its seam meets the chain
 /// `edges` in the middle of its longest edge on `f`, as far from that edge's ends as it can be.
 /// Not into the gap the chain leaves, as a cone's: the chain round a ball's rim would be one edge
@@ -2442,37 +2473,6 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
         return Ok(None);
     };
     cone_seam_in_vertex_gap(k, b, &[f], &surface)
-}
-
-/// Whether the edges `edges` on face `f`, a cone, cylinder or torus, leave a gap round its axis,
-/// one its seam can lie in off all of them ([`turned_about_axis`]; closed edges left out as
-/// there). Read from their enclosing arcs ([`edge_arcs`]), and wider than the kernel's angular
-/// tolerance on either side: two arcs that meet at a vertex have their angles there rounded
-/// apart. No for any other surface, for no such edge, and where an edge's arcs cannot be read.
-///
-/// # Errors
-/// Those of the topology walks and the edges' trimmed B-splines.
-fn leaves_gap(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<bool> {
-    let Some(surface) = b.face(f)?.surface.as_ref() else {
-        return Ok(false);
-    };
-    let position = match surface.kind() {
-        SurfaceKind::Cone(cone) => *cone.rev().position(),
-        SurfaceKind::Torus(torus) => *torus.base().position(),
-        _ => return Ok(false),
-    };
-    let mut arcs = Vec::new();
-    for &e in edges {
-        if !edge::faces(b, e, None)?.contains(&f) || edge::is_closed(b, e)? {
-            continue;
-        }
-        let Some(of_edge) = edge_arcs(k, b, &position, e)? else {
-            return Ok(false);
-        };
-        arcs.extend(of_edge);
-    }
-    let least = 2.0 * k.tolerances.ang_tol_deg.to_radians();
-    Ok(widest_gap(&mut arcs).is_some_and(|(_, width)| width > least))
 }
 
 #[cfg(test)]
