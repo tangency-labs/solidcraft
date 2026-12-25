@@ -105,18 +105,21 @@ fn ascii_names<'a>(names: &[&'a str]) -> HashMap<&'a str, String> {
     out
 }
 
-/// How many renamed bodies the first of [`renamed_notes`] names: the window shows that one in its
-/// status line.
+/// How many renamed bodies the first of [`renamed_notes`] names. The window's status line shows an
+/// export's first note only, so that one stays short; Messages lists every note.
 const NAMED_FIRST: usize = 3;
 
 /// What the export says of the names it changed: a count with the first [`NAMED_FIRST`], then a
-/// note for each name after those.
+/// note for each name after those. The engine takes `: skipped: ` in a note for a body left out of
+/// the file (as in the notes of [`crate::exact_bodies`]), so a name that holds those words is
+/// quoted with a no-break space after them, which reads the same.
 fn renamed_notes(names: &[&str], renamed: &HashMap<&str, String>) -> Vec<String> {
+    let quoted = |name: &str| format!("`{}`", name.replace(": skipped: ", ": skipped:\u{a0}"));
     let mut said = HashSet::new();
     let pairs: Vec<String> = names
         .iter()
         .filter(|name| said.insert(**name))
-        .filter_map(|name| renamed.get(name).map(|written| format!("`{name}` as `{written}`")))
+        .filter_map(|name| renamed.get(name).map(|written| format!("{} as {}", quoted(name), quoted(written))))
         .collect();
     let (first, rest) = pairs.split_at(pairs.len().min(NAMED_FIRST));
     if first.is_empty() {

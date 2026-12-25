@@ -4249,6 +4249,13 @@ mod tests {
         assert_eq!(written(&["底板", "盖板", "底板"]).0, ["__", "__ (2)", "__"]);
         assert_eq!(written(&["Plate", "Plate", "Lid"]), (["Plate", "Plate", "Lid"].map(String::from).to_vec(), Vec::new()));
 
+        // The engine lists a body as left out of the file by the `: skipped: ` in its note, so a
+        // renamed body whose own name holds those words must not read as one, in any note.
+        let (names, notes) = written(&["ä: skipped: a", "ö: skipped: skipped: b", "ü", "é", "底: skipped: c"]);
+        assert_eq!(names[0], "_: skipped: a");
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes.iter().all(|n| !n.contains(": skipped: ")), "{notes:?}");
+
         // The first note stays short, and every renamed body is named once.
         let many = ["一", "二", "三", "四", "五"];
         let (names, notes) = written(&many);
