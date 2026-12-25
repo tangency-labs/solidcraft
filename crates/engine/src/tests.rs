@@ -12660,6 +12660,111 @@ fn hole_references_with_fractions_saved_by_0_67_1_says_it_came_out_differently()
     assert!((rebuilt[0] - 38.1).abs() < 1e-6 && (rebuilt[1] - 9.525).abs() < 1e-6, "after Undo, hole sits at (38.1, 9.525): {rebuilt:?}");
 }
 
+/// #39671: `tangent-to-spline-0.72.0.sc` was saved by 0.72.0 with three circles of radius 3 mm tangent
+/// to a spline: "Loose" (nothing made from it) and "Pin Sketch" (extruded into Pin) sit 0.5 mm inside
+/// theirs, "Right" touches. Opened now, the saved model shows first; then the open names the two sketches
+/// that moved, once each, and not the third. They are shown as rebuilt; Pin is kept as saved, and Undo
+/// gives the rebuilt one. The same is said where nothing is kept as saved (the command line's `--in`),
+/// where the open waits for the rebuild, and after an edit made before the rebuild ended.
+#[cfg(feature = "solidcore")]
+#[test]
+fn sketches_tangent_to_a_spline_saved_by_0_72_0_are_named_when_they_move() {
+    use solidcraft_geom::Vec2Geom as _;
+    let centre = |s: &Session, sketch: &str| {
+        let state = s.model.state();
+        let sketch = &state.sketches.iter().find(|k| k.name == sketch).unwrap().sketch;
+        sketch.points.iter().find(|p| p.id == "c1.center").unwrap().pos
+    };
+    // How far the circle's rim is from the spline, over 20,000 points of its exact form.
+    let miss = |s: &Session, sketch: &str, y: f64| {
+        let c = centre(s, sketch);
+        let at = |t: f64| {
+            let (u, k) = (1.0 - t, [0.0, 40.0, 40.0, 0.0]);
+            let x = 3.0 * u * u * t * 20.0 + 3.0 * u * t * t * 60.0 + t * t * t * 80.0;
+            (x - c.x).det_hypot(y + 3.0 * u * u * t * k[1] + 3.0 * u * t * t * k[2] - c.y)
+        };
+        ((0..=20_000).map(|i| at(f64::from(i) / 20_000.0)).fold(f64::INFINITY, f64::min) - 3.0).abs()
+    };
+    let pin = |s: &Session| {
+        let body = s.model.state().body("Pin").unwrap().body.clone();
+        let at = solidcraft_kernel::measure(&body).unwrap().centroid;
+        solidcraft_kernel::api::record::Vec2::new(at.x, at.y)
+    };
+    let named = |said: &[String]| {
+        for (sketch, times) in [("Loose came out", 1), ("Pin Sketch came out", 1), ("Right", 0)] {
+            assert_eq!(said.iter().filter(|line| line.starts_with(sketch)).count(), times, "{sketch}: {said:#?}");
+        }
+        assert!(said.iter().filter(|line| line.contains("moved by up to")).all(|line| line.contains("shown as rebuilt")), "{said:#?}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tangent-to-spline-0.72.0.sc");
+    let window = || Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+
+    let mut opened = window();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (loose, saved) = (centre(&opened, "Loose"), pin(&opened));
+    assert!(miss(&opened, "Loose", 0.0) > 0.4 && miss(&opened, "Pin Sketch", 100.0) > 0.4, "shown as 0.72.0 saved it");
+    named(&opened.settle_recheck(true));
+    assert!(centre(&opened, "Loose").dist(loose) > 0.1);
+    for (sketch, y) in [("Loose", 0.0), ("Pin Sketch", 100.0), ("Right", 200.0)] {
+        assert!(miss(&opened, sketch, y) < 1e-5, "{sketch}: {} mm from touching", miss(&opened, sketch, y));
+    }
+    assert!(pin(&opened).dist(saved) < 1e-6, "Pin is kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let now = centre(&opened, "Pin Sketch");
+    assert!(pin(&opened).dist(saved) > 0.1 && pin(&opened).dist(now) < 1e-6, "Undo gives the rebuilt Pin");
+
+    // An open that waits for the rebuild.
+    let mut waited = Session::default();
+    let reply = run(&mut waited, "doc.open", json!({"path": path}));
+    let warnings: Vec<String> = reply["warnings"].as_array().unwrap().iter().filter_map(|w| Some(w.as_str()?.to_string())).collect();
+    named(&warnings);
+
+    // The design edited before the rebuild ended.
+    let mut edited = window();
+    run(&mut edited, "doc.open", json!({"path": path}));
+    run(&mut edited, "solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Box"}));
+    named(&edited.settle_recheck(true));
+
+    // The rebuild taken as it is.
+    let bytes = std::fs::read(&path).unwrap();
+    let (rebuilt, warned) = Session::opened_container_at(&bytes, &path.to_string_lossy(), solidcraft_kernel::Validation::default(), true).unwrap();
+    let saved = solidcraft_io::read_stale_model(&bytes).expect("the model 0.72.0 saved");
+    assert!(warned.iter().all(|line| !line.contains("came out")), "left to the comparison with the saved model: {warned:?}");
+    named(&rebuilt.rebuilt_differently(&saved));
+}
+
+/// #39671: `tangent-to-spline-alone-0.72.0.sc` is "Loose" of the design above and nothing else. A design
+/// with no body is saved without its model, so the open compares the sketch with the one the file stores.
+/// Saved again, it says nothing more.
+#[test]
+fn a_design_of_one_sketch_tangent_to_a_spline_saved_by_0_72_0_says_it_moved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tangent-to-spline-alone-0.72.0.sc");
+    let named = |said: &[String]| {
+        let lines: Vec<&String> = said.iter().filter(|line| line.contains("came out differently")).collect();
+        assert!(matches!(lines.as_slice(), [line] if line.starts_with("Loose came out") && line.contains("moved by up to 0.")), "{said:?}");
+    };
+    let warnings =
+        |reply: &Value| -> Vec<String> { reply["warnings"].as_array().into_iter().flatten().filter_map(|w| Some(w.as_str()?.to_string())).collect() };
+    for windowed in [true, false] {
+        let mut s = Session::default();
+        if windowed {
+            s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        let mut said = warnings(&run(&mut s, "doc.open", json!({"path": path})));
+        said.extend(s.settle_recheck(true));
+        named(&said);
+        let dir = tempfile::tempdir().unwrap();
+        let again = dir.path().join("again.sc");
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut reopened = Session::default();
+        let said = warnings(&run(&mut reopened, "doc.open", json!({"path": again})));
+        assert!(said.iter().all(|line| !line.contains("came out")), "saved by this version: {said:?}");
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, said) = Session::opened_container_at(&bytes, &path.to_string_lossy(), solidcraft_kernel::Validation::default(), true).unwrap();
+    named(&said);
+}
+
 /// A `timeline.edit` that replaces a Hole's To plane with a point on a face makes that point a
 /// face pick again: it takes the face's name, as a hole made to that point does (#8527).
 #[test]

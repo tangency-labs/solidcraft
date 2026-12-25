@@ -600,6 +600,105 @@ fn a_tangent_to_an_ellipse_or_a_conic_touches_and_never_crosses() {
     }
 }
 
+/// How far open curve `c`, read from its exact pieces, is from touching the other curve: the least
+/// `gap` where the gap turns along the curve, or at an end where the two directions agree.
+/// `across(q, u)` is the sine between the curve's direction `u` at `q` and the other curve's.
+fn touch_miss(sk: &Sketch, c: usize, gap: impl Fn(Vec2) -> f64, across: impl Fn(Vec2, Vec2) -> f64) -> f64 {
+    let n = 20_000;
+    let segs = sk.exact_segs(c).unwrap();
+    let at: Vec<(Vec2, Vec2)> = segs
+        .iter()
+        .flat_map(|seg| (0..=n).map(move |i| i as f64 / n as f64).map(move |t| (seg.point_at(t), seg.derivative(t).normalized().unwrap())))
+        .collect();
+    let turns = at.windows(2).filter(|w| across(w[0].0, w[0].1) * across(w[1].0, w[1].1) <= 0.0).map(|w| gap(w[0].0).abs());
+    let ends = [at[0], at[at.len() - 1]].into_iter().filter(|(q, u)| across(*q, *u).abs() < 1e-3).map(|(q, _)| gap(q).abs());
+    turns.chain(ends).fold(f64::INFINITY, f64::min)
+}
+
+/// A control-point spline over `at`, held where it is.
+fn held_control_spline(sk: &mut Sketch, at: &[Vec2]) -> usize {
+    let pts = at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+    for p in &mut sk.points {
+        p.fixed = true;
+    }
+    sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap()
+}
+
+/// A circle tangent to an open spline touches it, however small it is beside the spline's samples:
+/// one of radius 3 mm ended up 0.5 mm inside the spline (#39671).
+#[test]
+fn a_circle_tangent_to_a_spline_touches_it_at_any_size() {
+    let mut wrong = Vec::new();
+    for r in [1.0, 3.0, 6.0, 10.0, 20.0] {
+        for at in [v(-30.0, 20.0), v(100.0, 30.0), v(-10.0, 40.0), v(40.0, 60.0)] {
+            let mut sk = Sketch::new();
+            let s = held_control_spline(&mut sk, &[v(0.0, 0.0), v(20.0, 40.0), v(60.0, 40.0), v(80.0, 0.0)]);
+            let c = sk.add_circle(at, r, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Radius { c, value: r }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: c, b: s }, None).unwrap();
+            let rep = solve(&mut sk);
+            let center = sk.center(c).unwrap();
+            let miss = touch_miss(&sk, s, |q| q.dist(center) - r, |q, u| (q - center).normalized().unwrap_or(Vec2::X).dot(u));
+            if !rep.ok() || miss > 1e-3 {
+                wrong.push(format!("radius {r} from {at:?}: solved {}, {miss:.4} mm from touching, centre {center:?}", rep.ok()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same beside every kind of free-form curve, a weighted cubic spline (no exact pieces) among
+/// them, and within the last of the solver's steps before a spline's end; the tangent takes one
+/// freedom each time (#39671).
+#[test]
+fn a_small_circle_touches_every_kind_of_freeform_curve() {
+    let arch = [v(0.0, 0.0), v(20.0, 40.0), v(60.0, 40.0), v(80.0, 0.0)];
+    let weights = [1.0, 2.0, 1.0, 1.0];
+    for (kind, at) in [
+        ("control spline", v(12.0, 26.0)),
+        ("near the end", v(81.5, 2.2)),
+        ("fit spline", v(12.0, 26.0)),
+        ("weighted spline", v(12.0, 30.0)),
+        ("closed control spline", v(12.0, 26.0)),
+        ("conic", v(12.0, 26.0)),
+        ("ellipse", v(12.0, 26.0)),
+    ] {
+        let mut sk = Sketch::new();
+        let pts: Vec<usize> = arch.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        let curve = match kind {
+            "conic" => CurveKind::Conic { a: pts[0], apex: pts[1], b: pts[3], rho: 0.5 },
+            "ellipse" => CurveKind::Ellipse { c: pts[0], m: pts[3], r: 15.0 },
+            _ => CurveKind::Spline {
+                pts: pts.clone(),
+                control: kind != "fit spline",
+                degree: 3,
+                periodic: kind == "closed control spline",
+                nurbs: (kind == "weighted spline").then(|| Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: weights.to_vec() }),
+                handles: Vec::new(),
+            },
+        };
+        let s = sk.add_curve(curve, None).unwrap();
+        for p in &mut sk.points {
+            p.fixed = true;
+        }
+        sk.curves[s].fixed = true;
+        let c = sk.add_circle(at, 2.0, None, None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c, value: 2.0 }, None).unwrap();
+        let free = solve(&mut sk).dof;
+        sk.add_constraint(ConstraintKind::Tangent { a: c, b: s }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{kind}: {rep:?}");
+        assert_eq!(rep.dof + 1, free, "{kind}: the tangent takes one freedom");
+        let center = sk.center(c).unwrap();
+        let miss = if kind == "weighted spline" {
+            (rational_bezier_tangent_nearest(arch, weights, center).1 - 2.0).abs()
+        } else {
+            touch_miss(&sk, s, |q| q.dist(center) - 2.0, |q, u| (q - center).normalized().unwrap_or(Vec2::X).dot(u))
+        };
+        assert!(miss < 1e-5, "{kind}: {miss} mm from touching, centre {center:?}");
+    }
+}
+
 /// The unit tangent of free-form curve `c` where its exact pieces pass nearest `q`, and the gap
 /// to it.
 fn tangent_nearest(sk: &Sketch, c: usize, q: Vec2) -> (Vec2, f64) {
