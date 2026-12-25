@@ -14808,9 +14808,9 @@ fn a_seam_beside_another_starts_where_that_one_does() {
     use std::f64::consts::PI;
     let volume = PI * (108.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
     let (shaft, ring) = ("CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)");
-    let rims = [(-3.0, 6.0, 0.0), (0.0, 6.0, 3.5e-8), (2.0, 4.0, 2.0e-8)];
+    let rims = [(-3.0, 6.0, -1.0e-8), (0.0, 6.0, 3.5e-8), (2.0, 4.0, 0.0)];
     assert_passes_the_check(&turned_without_seams(&rims, &[shaft, ring]), volume, "the ring on top");
     // the other way up the ring is the first wall
-    let rims = [(-2.0, 4.0, 2.0e-8), (0.0, 6.0, 3.5e-8), (3.0, 6.0, 0.0)];
+    let rims = [(-2.0, 4.0, -1.0e-8), (0.0, 6.0, 3.5e-8), (3.0, 6.0, 0.0)];
     assert_passes_the_check(&turned_without_seams(&rims, &[ring, shaft]), volume, "the ring below");
 }
