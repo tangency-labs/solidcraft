@@ -9,6 +9,8 @@ use crate::det::DetMath;
 use crate::prelude::*;
 use crate::rigid::Rigid3;
 
+use super::special::square_to;
+
 /// A unit axis with two unit directions square to it and to each other, `e1 × e2 = a`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Frame {
@@ -604,15 +606,17 @@ pub(crate) fn profile(curve: &Curve, surf: &Surf) -> Profile {
         Curve::Line { a, d, .. } => {
             let w = a - o;
             let (z0, z1) = (w.dot(ax), d.dot(ax));
-            let (d0, d1, d2) = (w.len2(), 2.0 * w.dot(d), 1.0);
             let z = Fun {
                 c: [z0, z1, 0.0, 0.0, 0.0],
                 trig: false,
             };
             let q = if from_centre {
-                [d0, d1, d2, 0.0, 0.0]
+                [w.len2(), 2.0 * w.dot(d), 1.0, 0.0, 0.0]
             } else {
-                [d0 - z0 * z0, d1 - 2.0 * z0 * z1, d2 - z1 * z1, 0.0, 0.0]
+                // From what is square to the axis: the squared height taken off the squared length
+                // loses the rest where the axis's origin is far along it.
+                let (w, d) = (square_to(w, ax), square_to(d, ax));
+                [w.len2(), 2.0 * w.dot(d), d.len2(), 0.0, 0.0]
             };
             Profile {
                 z,
@@ -622,25 +626,30 @@ pub(crate) fn profile(curve: &Curve, surf: &Surf) -> Profile {
         Curve::Arc { f, r, .. } => {
             let w = f.o - o;
             let (z0, al, be) = (w.dot(ax), r * f.e1.dot(ax), r * f.e2.dot(ax));
-            let d = [
-                w.len2() + r * r,
-                2.0 * r * w.dot(f.e1),
-                2.0 * r * w.dot(f.e2),
-                0.0,
-                0.0,
-            ];
+            // The squared distance from the origin, `w` being the way from it to the centre; with only
+            // what of `w` is square to the axis, the one from the axis, but for the arc's own heights.
+            let from = |w: Vec3| {
+                [
+                    w.len2() + r * r,
+                    2.0 * r * w.dot(f.e1),
+                    2.0 * r * w.dot(f.e2),
+                    0.0,
+                    0.0,
+                ]
+            };
             let z = Fun {
                 c: [z0, al, be, 0.0, 0.0],
                 trig: true,
             };
-            // z² = z0² + (al² + be²)/2 + 2 z0 al cos + 2 z0 be sin + (al² - be²)/2 cos 2s + al be sin 2s
+            // (al cos + be sin)² = (al² + be²)/2 + (al² - be²)/2 cos 2s + al be sin 2s
             let q = if from_centre {
-                d
+                from(w)
             } else {
+                let d = from(square_to(w, ax));
                 [
-                    d[0] - z0 * z0 - 0.5 * (al * al + be * be),
-                    d[1] - 2.0 * z0 * al,
-                    d[2] - 2.0 * z0 * be,
+                    d[0] - 0.5 * (al * al + be * be),
+                    d[1],
+                    d[2],
                     -0.5 * (al * al - be * be),
                     -al * be,
                 ]
@@ -744,6 +753,46 @@ pub(crate) fn along(surf: &Surf, p: &Profile, lo: f64, hi: f64) -> Along {
                 })
             });
             Along { f1: s * f1, k }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The squared distance from an axis along a line and an arc is the same wherever along the axis
+    /// its origin is, however far: only what is square to the axis goes into it.
+    #[test]
+    fn the_distance_from_an_axis_does_not_depend_on_where_its_origin_is() {
+        let line = Curve::Line {
+            a: Vec3::new(-0.5, 0.5, 0.5),
+            d: Vec3::X,
+            len: 1.0,
+        };
+        let arc = Curve::Arc {
+            f: Frame::new(Vec3::new(0.4, -0.3, 0.5), Vec3::new(0.3, 0.2, 1.0)).unwrap(),
+            r: 0.7,
+            span: 2.0,
+        };
+        for from in [0.0, -1e4, 1e6, -1e8] {
+            let axis = Surf {
+                kind: Kind::Cylinder { r: 0.1 },
+                f: Frame::new(Vec3::Z * from, Vec3::Z).unwrap(),
+                sense: 1.0,
+            };
+            for curve in [line, arc] {
+                let q = profile(&curve, &axis).q;
+                for i in 0..=8 {
+                    let s = curve.end() * f64::from(i) / 8.0;
+                    let p = curve.point(s);
+                    let (found, truth) = (q.at(s).0, p.x * p.x + p.y * p.y);
+                    assert!(
+                        (found - truth).abs() < 1e-14,
+                        "origin at {from}, {s} along {curve:?}: {found}, true {truth}"
+                    );
+                }
+            }
         }
     }
 }
