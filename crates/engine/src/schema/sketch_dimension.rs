@@ -398,7 +398,7 @@ pub struct DimensionToleranceParams {
     pub role: Option<RoleParam>,
     /// How many like features it measures (`4×`), 2 to 10000, or null for one. Left out: unchanged.
     #[serde(default, deserialize_with = "super::present")]
-    #[schemars(with = "Option<u32>")]
+    #[schemars(with = "Option<u32>", range(min = 2, max = 10000))]
     pub count: Option<Option<u32>>,
 }
 
