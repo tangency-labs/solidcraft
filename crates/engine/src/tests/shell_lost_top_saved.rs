@@ -164,3 +164,21 @@ fn a_shell_open_at_a_side_that_a_round_runs_into_is_built() {
     let got = volume(&mut s);
     assert!((got - 4909.677).abs() < 0.01, "{got}");
 }
+
+/// A 20 x 22 x 19 block with three slots, one inner edge chamfered 0.5, shelled 2 with the end wall of
+/// a slot open. Past that wall the hollow opens square beside the slot's roof and side: refused as
+/// nearer than the wall, and 7799.125 with the hollow solid before that. Without the chamfer 4175 is
+/// left by hand, from boxes alone. The chamfer leaves 0.125 more material, and its inset takes a
+/// corner of legs 0.6716 more out over a length of 1: 4175 + 0.125 - 0.2255.
+#[test]
+fn a_shell_open_at_the_end_of_a_slot_is_built() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":22,"height":19,"operation":"new","body_name":"A"}));
+    run(&mut s, "solid.box", json!({"corner":[4,9,-3],"length":15,"width":3,"height":5,"operation":"cut","targets":["A"]}));
+    run(&mut s, "solid.box", json!({"corner":[-2,3,0],"length":3,"width":13,"height":13,"operation":"cut","targets":["A"]}));
+    run(&mut s, "solid.box", json!({"corner":[7,-3,-2],"length":10,"width":11,"height":5,"operation":"cut","targets":["A"]}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[0.5,3.0,13.0]],"distance":0.5}));
+    run(&mut s, "solid.shell", json!({"body":"A","faces":[[17.0,4.0,1.5]],"thickness":2}));
+    let got = volume(&mut s);
+    assert!((got - 4174.8995).abs() < 0.01, "{got}");
+}

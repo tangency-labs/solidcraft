@@ -30,7 +30,7 @@ use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
-use crate::offset::offset_executive::reach::{smooth_openings, SmoothOpening};
+use crate::offset::offset_executive::reach::smooth_openings;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::{
@@ -347,7 +347,7 @@ impl FaceSet {
     }
 
     /// Whether faces of this set, walls of `b`, are nearer to `p` than `h`, and every one of them
-    /// only at an edge where it runs into an open face, one of `smooth` ([`on_smooth_rim`]).
+    /// only at an edge past which the hollow opens square, one of `rims` ([`square_rims`]).
     #[allow(clippy::too_many_arguments)]
     fn thin_out(
         &self,
@@ -356,12 +356,16 @@ impl FaceSet {
         live: &LiveBrepObjects<'_, '_>,
         p: Point3,
         h: f64,
-        smooth: &[SmoothOpening],
+        rims: &[(FaceId, EdgeId)],
         within: f64,
     ) -> Result<bool> {
         let near = self.nearer_than(k, live, p, h)?;
         for &(f, foot) in &near {
-            if !on_smooth_rim(k, b, smooth, f, foot, within)? {
+            let mut on_rim = false;
+            for &(_, e) in rims.iter().filter(|rim| rim.0 == f) {
+                on_rim |= closest_point(k, b, e, foot)?.is_some_and(|c| c.distance <= within);
+            }
+            if !on_rim {
                 return Ok(false);
             }
         }
@@ -876,9 +880,10 @@ pub(crate) fn opening_lost(
 /// is not open. A hollow has sharp corners, so each of its points is the wall or more from all
 /// of them. Where a wall of it is cut in the wrong place, the piece too many ends nearer.
 ///
-/// Where a wall runs smoothly into an open face, as a round into an open side, the hollow ends
-/// square to that face along their common edge and the wall there thins out to nothing. So a
-/// point of the hollow whose nearest point on a wall is on such an edge may be nearer.
+/// Where a wall runs smoothly into an open face, as a round into an open side, or turns outward
+/// from it, as the floor of a slot whose end is open, the hollow ends square to the open face along
+/// their common edge ([`square_rims`]). So a point of the hollow whose nearest point on a wall is
+/// on such an edge may be nearer.
 ///
 /// Tested from both sides at the ends, the middle and the quarters of the edges: of every face
 /// of `made` that is not on `b` (and at a point inside it) to the faces of `b`, and of those to
@@ -900,7 +905,7 @@ pub(crate) fn wall_kept(
         }
     }
     let mut read = b.clone_standing_for_self_keeping_definitions()?;
-    let smooth = match smooth_openings(k, &mut read, open, SMOOTH_RIM) {
+    let rims = match square_rims(k, &mut read, open) {
         Ok(found) => found,
         Err(e) if e.is_operation_failure() => return Ok(false),
         Err(e) => return Err(e),
@@ -927,7 +932,7 @@ pub(crate) fn wall_kept(
             if walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
                 continue;
             }
-            if !walls.thin_out(k, b, &objects, p, wall - on, &smooth, on)? {
+            if !walls.thin_out(k, b, &objects, p, wall - on, &rims, on)? {
                 return Ok(false);
             }
         }
@@ -953,7 +958,7 @@ pub(crate) fn wall_kept(
                 return Ok(false);
             }
             for (_, q) in near {
-                if !walls.thin_out(k, b, &objects, q, wall - on, &smooth, on)? {
+                if !walls.thin_out(k, b, &objects, q, wall - on, &rims, on)? {
                     return Ok(false);
                 }
             }
@@ -962,26 +967,54 @@ pub(crate) fn wall_kept(
     Ok(true)
 }
 
-/// The angle in degrees up to which [`wall_kept`] takes a wall as running smoothly into an open
-/// face.
-const SMOOTH_RIM: f64 = 0.1;
+/// The sine of the turn up to which [`square_rims`] takes a wall as running smoothly into an open
+/// face, 0.1 degrees.
+const SMOOTH_RIM: f64 = 1.745e-3;
 
-/// Whether `foot`, a point of the wall `f` of `b`, lies to `within` on an edge where that wall
-/// runs into an open face, one of `smooth`.
-fn on_smooth_rim(
-    k: &Kernel,
-    b: &Brep,
-    smooth: &[SmoothOpening],
-    f: FaceId,
-    foot: Point3,
-    within: f64,
-) -> Result<bool> {
-    for at in smooth.iter().filter(|at| at.wall == f) {
-        if closest_point(k, b, at.edge, foot)?.is_some_and(|c| c.distance <= within) {
-            return Ok(true);
+/// The edges a wall of the solid `b` shares with one of the faces `open` without running to the
+/// inner side of it: past them the inset of the wall has nothing to meet, and the hollow opens
+/// square to the open face. Each edge with its wall.
+///
+/// # Errors
+/// Those of the topology and of evaluating the faces at their edges.
+fn square_rims(k: &Kernel, b: &mut Brep, open: &[FaceId]) -> Result<Vec<(FaceId, EdgeId)>> {
+    let mut found = Vec::new();
+    for e in brep_p1::edges(b, None)? {
+        k.check_cancelled(OP)?;
+        // the uses of the edge on the outer sides of its faces
+        let (mut of_walls, mut of_open) = (Vec::new(), Vec::new());
+        for u in edge::edgeuses(b, e, None, None)? {
+            let (Some(f), on) = (eu1::face(b, u)?, eu1::faceuse(b, u)?) else {
+                continue;
+            };
+            if on.is_some() && on == outer_faceuse(b, f)? {
+                if open.contains(&f) {
+                    of_open.push(u);
+                } else {
+                    of_walls.push((f, u));
+                }
+            }
+        }
+        let ivl = b.edge(e)?.interval;
+        for &(f, wall_use) in &of_walls {
+            for &open_use in &of_open {
+                let mut square = true;
+                for part in [0.05, 0.5, 0.95] {
+                    let t = ivl.evaluate(part);
+                    square &= match (side_at(k, b, wall_use, t)?, side_at(k, b, open_use, t)?) {
+                        (Some((_, _, along_wall)), Some((_, inward, _))) => {
+                            along_wall.dot(inward) <= SMOOTH_RIM
+                        }
+                        _ => false,
+                    };
+                }
+                if square {
+                    found.push((f, e));
+                }
+            }
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// The ends, the middle and the quarters of every edge of face `f` that has a curve.

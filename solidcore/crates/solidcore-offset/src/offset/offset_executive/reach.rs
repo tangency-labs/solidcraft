@@ -70,7 +70,7 @@ mod opening;
 mod opening_sides;
 mod quadric;
 
-pub(in crate::offset) use opening::{opening_crossing, smooth_openings, Held, SmoothOpening};
+pub(in crate::offset) use opening::{opening_crossing, smooth_openings, Held};
 
 const OP: &str = "offset::offset_executive::reach::extension_reach";
 const LOCAL_OP: &str = "offset::offset_executive::reach::local_extension_reach";
