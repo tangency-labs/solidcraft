@@ -312,6 +312,11 @@ pub fn settling_steps_past_sides<T>(
 /// such crossings, and what it answers then is returned, a refusal too: the answer there was before
 /// crossings were added, which a caller may act on.
 ///
+/// Where two faces are tangent, or all but, rounding decides which curves are found beside the
+/// contact (tangency-labs/solidcraft#39489). They are kept or dropped by the angle between the
+/// faces at first; where no answer above stands, the operation runs again by each other choice
+/// ([`solidcore::kernel::DoubtfulCurves`]).
+///
 /// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
 /// to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
@@ -375,7 +380,9 @@ fn settled<T>(
         readings = by(ContactReading::default());
         first = reading_contacts(readings.clone(), &mut *attempt);
     }
-    let others = readings.others().map(by).collect();
+    let mut others: Vec<ContactReadings> = readings.others().map(by).collect();
+    let curves = readings.other_curves();
+    others.extend(curves.map(|c| by(ContactReading::default()).with_doubtful_curves(c)));
     settling(first, others, attempt, stands)
 }
 

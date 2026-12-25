@@ -177,6 +177,7 @@ use super::duplicate_edge_run::{
     drop_duplicate_edge_runs, drop_grazing_edge_spurs, merge_runs_read_on_neighbour_edges,
 };
 use super::edge_along_face::{drop_runs_beside_shared_edges, merge_runs_beside_edges};
+use super::loose_end::drop_curves_with_a_loose_end;
 use super::p1::{
     add_unique, brep_make_edge_in_face, can_imprint, cc_insert_topology_intersections, contains,
     eval_curve_point, face_face_intersect_curves, find_common_elements, ignore_soft,
@@ -1990,6 +1991,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // the error of its own construction takes the curves that face cuts beside it
         // (module docs of `edge_along_face`).
         merge_runs_beside_edges(k, brep, &mut intersections)?;
+
+        // Not upstream (tangency-labs/solidcraft#39489): where two faces run within the
+        // tolerance of each other, a curve that stops inside both is no edge (module docs
+        // of `loose_end`).
+        drop_curves_with_a_loose_end(k, &*brep, &mut intersections, approx_tol)?;
 
         // Not upstream (tangency-labs/solidcraft#36677): where the operands share an edge, the
         // curve of two faces at it that weaves beside it is that edge (same module docs).
