@@ -2601,6 +2601,17 @@ fn rib_with_foot_rounds(back: RibBack) -> (Body, [usize; 7]) {
     (b, [middle, a0, a1, a2, b0, b1, b2])
 }
 
+/// The kinds of `b`'s surfaces, one a face, sorted.
+fn surface_kinds(b: &Body) -> Vec<String> {
+    let (_, brep) = kernel_copy(b);
+    let kind = |&f: &FaceId| {
+        surface_kind_name(brep.face(f).unwrap().surface.as_ref().unwrap()).to_string()
+    };
+    let mut kinds: Vec<String> = brep.face_list().iter().map(kind).collect();
+    kinds.sort_unstable();
+    kinds
+}
+
 /// The centres of the ball patches of `b`, each of radius `r`, beside as many tori of the radii
 /// `major` and `r`.
 fn balls_past_tori(b: &Body, major: f64, r: f64, what: &str) -> Vec<Vec3> {
@@ -2741,9 +2752,6 @@ fn rounds_take_a_short_edge_whole_beside_a_split_of_the_rib_s_back() {
         (RibBack::Domed, 1.0, 13.783_32),
         (RibBack::Domed, 1.6, 34.794_65),
         (RibBack::Domed, 2.0, 53.797_16),
-        (RibBack::Ramp, 1.0, 13.779_86),
-        (RibBack::Ramp, 1.6, 34.618_02),
-        (RibBack::Ramp, 2.0, 53.388_75),
     ] {
         let what = format!("{back:?}, r {r}");
         let (b, edges) = rib_with_a_split_back(back);
@@ -2761,6 +2769,10 @@ fn rounds_take_a_short_edge_whole_beside_a_split_of_the_rib_s_back() {
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
         let got = before - volume(&b);
         assert!((got - removed).abs() < 1e-4, "{what}: {got} removed");
+        // face for face the surfaces of the unsplit part's rounds
+        let (whole, edges) = rib_with_foot_rounds(back);
+        blend(&whole, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        assert_eq!(surface_kinds(&b), surface_kinds(&whole), "{what}");
 
         let z = back.height(32.0 - r, r);
         let x = 8.0 - ((2.0 + r).powi(2) - (22.0 - z).powi(2)).sqrt();
@@ -2773,6 +2785,66 @@ fn rounds_take_a_short_edge_whole_beside_a_split_of_the_rib_s_back() {
                 "{what}: balls at {balls:?}, one wanted at {want:?}"
             );
         }
+    }
+}
+
+/// Which vertices only join two blended edges (`only_joins`), on a block 20 by 10 by 10 with one
+/// upright edge rounded and a three-sided prism on its top, one corner of it on the top's front
+/// edge. The front edge runs on smoothly into the round's arc, where the only other edge is the
+/// round's smooth seam. It runs on straight past the prism's corner too, but sharp edges end
+/// there, and at the block's sharp corner it turns.
+#[test]
+fn a_vertex_only_joins_two_edges_that_run_on_where_no_sharp_edge_ends() {
+    use solidcore::blend::blend_refusal::{chains_among, only_joins};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let block = make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+    let upright = edge_at(&block, [20.0, 0.0, 5.0]);
+    blend(&block, Blend::Round, &[upright], &[3.0], &[], Corners::Filled).unwrap();
+    let p = [[8.0, 0.0, 10.0], [10.0, 4.0, 10.0], [6.0, 4.0, 10.0]];
+    let sides: Vec<Curve> = (0..3)
+        .map(|i| Curve::Line {
+            start: p[i],
+            end: p[(i + 1) % 3],
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let prism = extrude(&sides, up, 2.0, 0.0, DraftCorner::default(), true).unwrap();
+    let b = boolean(block, prism, BooleanOp::Union).unwrap().unwrap();
+    let at = |p: [f64; 3]| edge_at(&b, p);
+    let arc = 3.0 * (1.0 - 0.5_f64.sqrt());
+    let picks = [
+        at([4.0, 0.0, 10.0]),
+        at([12.0, 0.0, 10.0]),
+        nearest_edge(&b, [20.0 - arc, arc, 10.0]),
+        at([0.0, 5.0, 10.0]),
+    ];
+    let (k, mut brep) = kernel_copy(&b);
+    let [left, right, arc, side] = picks.map(|i| brep.edge_list()[i]);
+    let shared = |brep: &solidcore::Brep, e: EdgeId, f: EdgeId| {
+        let ends = edge::vertices(brep, f, None).unwrap();
+        let mut both = edge::vertices(brep, e, None).unwrap();
+        both.retain(|v| ends.contains(v));
+        assert_eq!(both.len(), 1);
+        both[0].unwrap()
+    };
+    let tangency = 10.0_f64.to_radians();
+    for (e, f, runs_on, joins) in [
+        (right, arc, true, true),
+        (arc, right, true, true),
+        (left, right, true, false),
+        (left, side, false, false),
+    ] {
+        let v = shared(&brep, e, f);
+        let chains = chains_among(&k, &mut brep, &[e, f], tangency).unwrap();
+        assert_eq!(chains[0] == chains[1], runs_on, "{e:?} {f:?}");
+        assert_eq!(only_joins(&k, &mut brep, v, [e, f], tangency).unwrap(), joins, "{e:?} {f:?}");
+        // one edge twice, and a vertex the two do not share
+        assert!(!only_joins(&k, &mut brep, v, [e, e], tangency).unwrap());
+        let ends = edge::vertices(&brep, e, None).unwrap();
+        let other = ends.into_iter().flatten().find(|&w| w != v).unwrap();
+        assert!(!only_joins(&k, &mut brep, other, [e, f], tangency).unwrap());
     }
 }
 

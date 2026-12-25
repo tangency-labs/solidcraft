@@ -1,7 +1,7 @@
 //! A blend refused on its edges or corners, as data ([`BlendRefusal`], carried by
 //! [`crate::SolidError::BlendRefused`]), and the queries the refusals rest on: the tangent
-//! chain of edges ([`tangent_chain`], [`chains_among`]), the edge a blended edge runs on into
-//! ([`continuation`]), a round too small to change the part or to build ([`round_too_small`]),
+//! chain of edges ([`tangent_chain`], [`chains_among`]), a vertex that only joins two of them
+//! ([`only_joins`]), the edge a blended edge runs on into ([`continuation`]), a round too small to change the part or to build ([`round_too_small`]),
 //! an end where a chord round flattens out ([`chord_round_at_tangent_end`]),
 //! a variable round of a closed edge whose law ends at another radius ([`law_ends_apart`])
 //! or has a corner where the edge closes ([`law_corner_where_it_closes`])
@@ -251,6 +251,31 @@ pub fn tangent_chain(
         }
     }
     Ok(chain)
+}
+
+/// Whether `vertex` only joins the blended edges `e` and `f`: `e` runs on into `f` there as
+/// [`tangent_chain`] takes the next edge, and every other edge there is smooth, with no blend
+/// edge use. A blend of the two passes such a vertex without a corner. `false` where a sharp
+/// edge ends there too, and for one edge given twice (a closed edge's vertex).
+///
+/// # Errors
+/// Those of [`edge::blend_edgeuse`] and [`continuing_edges`].
+pub fn only_joins(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    [e, f]: [EdgeId; 2],
+    tangency: f64,
+) -> Result<bool> {
+    if e == f || !runs_on_into(k, b, e, tangency, false)?.contains(&(vertex, f)) {
+        return Ok(false);
+    }
+    for x in vertex::edges(b, vertex, None)? {
+        if x != e && x != f && edge::blend_edgeuse(k, b, x)?.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The first edge not in `edges` that one of them runs on into, as [`tangent_chain`] takes
