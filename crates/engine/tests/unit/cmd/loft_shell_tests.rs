@@ -286,11 +286,86 @@ fn shell_on_hole_through_variable_fillet_lowest_point_finishes_cleanly() {
 
     // Thinner shells on the exact same body (both piecewise-linear and smooth variable fillets)
     // build valid closed hollow solids with physically consistent wall volumes.
-    for (smooth, thickness, lo_vol, hi_vol) in [(false, 0.4, 3000.0, 4500.0), (true, 0.84, 7000.0, 9000.0)] {
+    for (smooth, thickness, want_vol) in [(false, 0.4, 3910.04), (true, 0.84, 8044.88)] {
         let mut s = build_part(smooth);
         run(&mut s, "solid.shell", json!({"body": "A", "faces": [], "thickness": thickness}));
         let m = run(&mut s, "inspect.measure", json!({}));
         let vol = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
-        assert!(vol > lo_vol && vol < hi_vol, "smooth={smooth} t={thickness}: vol={vol}");
+        assert!((vol - want_vol).abs() < 0.05, "smooth={smooth} t={thickness}: vol={vol} vs {want_vol}");
+    }
+}
+
+/// Regression cases from PR #40352 review: shells on boxes with one or two variable/smooth
+/// fillets and a cylindrical hole that built on main/0.72.0 must continue to build with the
+/// same volume.
+#[test]
+fn variable_fillet_shells_keep_their_volumes() {
+    let cases: &[(&str, f64, Value)] = &[
+        (
+            "two smooth rounds, hole at low point, 1.148 mm",
+            7248.92,
+            json!([
+                ["solid.box", {"corner": [0, 0, 0], "length": 32.483, "width": 45.59, "height": 28.883, "operation": "new", "body_name": "P"}],
+                ["solid.fillet", {"edges": [[0, 22.795, 28.883]], "radius": 2.369, "body": "P", "type": "variable", "radius2": 1.941, "start": [0, 0, 28.883], "mid": [[0.45, 1.724]], "smooth": true}],
+                ["solid.fillet", {"edges": [[32.483, 22.795, 28.883]], "radius": 2.369, "body": "P", "type": "variable", "radius2": 1.941, "start": [32.483, 0, 28.883], "mid": [[0.45, 1.724]], "smooth": true}],
+                ["solid.cylinder", {"base": [3.513, 20.371, 15.124], "radius": 1.572, "height": 18.759, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}],
+                ["solid.shell", {"faces": [[16.2415, 0, 8.6649]], "thickness": 1.148, "body": "P"}],
+            ]),
+        ),
+        (
+            "one round, hole through it, 0.5 mm",
+            2846.37,
+            json!([
+                ["solid.box", {"corner": [0, 0, 0], "length": 44.376, "width": 36.513, "height": 20.907, "operation": "new", "body_name": "P"}],
+                ["solid.fillet", {"edges": [[0, 18.2565, 20.907]], "radius": 4.33, "body": "P", "type": "variable", "radius2": 1.24, "start": [0, 0, 20.907], "mid": [[0.45, 2.228]], "smooth": false}],
+                ["solid.cylinder", {"base": [4.0018, 17.457, 11.495], "radius": 4.603, "height": 14.412, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}],
+                ["solid.shell", {"faces": [[22.188, 0, 6.2721]], "thickness": 0.5, "body": "P"}],
+            ]),
+        ),
+        (
+            "two rounds, hole in top, open at foot, 0.5 mm",
+            2006.92,
+            json!([
+                ["solid.box", {"corner": [0, 0, 0], "length": 66.272, "width": 20.63, "height": 14.721, "operation": "new", "body_name": "P"}],
+                ["solid.fillet", {"edges": [[0, 10.315, 14.721]], "radius": 1.26, "body": "P", "type": "variable", "radius2": 1.788, "start": [0, 0, 14.721], "mid": [[0.45, 1.219]], "smooth": false}],
+                ["solid.fillet", {"edges": [[66.272, 10.315, 14.721]], "radius": 1.26, "body": "P", "type": "variable", "radius2": 1.788, "start": [66.272, 0, 14.721], "mid": [[0.45, 1.219]], "smooth": false}],
+                ["solid.cylinder", {"base": [33.136, 7.619, 4.312], "radius": 3.182, "height": 15.409, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}],
+                ["solid.shell", {"faces": [[33.136, 10.315, 0]], "thickness": 0.5, "body": "P"}],
+            ]),
+        ),
+        (
+            "two rounds, hole in top, open at foot, 0.8 mm",
+            4129.67,
+            json!([
+                ["solid.box", {"corner": [0, 0, 0], "length": 64.218, "width": 27.985, "height": 18.881, "operation": "new", "body_name": "P"}],
+                ["solid.fillet", {"edges": [[0, 13.9925, 18.881]], "radius": 2.396, "body": "P", "type": "variable", "radius2": 3.783, "start": [0, 0, 18.881], "mid": [[0.45, 2.472]], "smooth": false}],
+                ["solid.fillet", {"edges": [[64.218, 13.9925, 18.881]], "radius": 2.396, "body": "P", "type": "variable", "radius2": 3.783, "start": [64.218, 0, 18.881], "mid": [[0.45, 2.472]], "smooth": false}],
+                ["solid.cylinder", {"base": [32.109, 15.237, 10.622], "radius": 2.516, "height": 13.259, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}],
+                ["solid.shell", {"faces": [[32.109, 13.9925, 0]], "thickness": 0.8, "body": "P"}],
+            ]),
+        ),
+        (
+            "two rounds, hole at low point, 0.232 mm",
+            1958.34,
+            json!([
+                ["solid.box", {"corner": [0, 0, 0], "length": 68.385, "width": 35.607, "height": 23.383, "operation": "new", "body_name": "P"}],
+                ["solid.fillet", {"edges": [[0, 17.8035, 23.383]], "radius": 2.624, "body": "P", "type": "variable", "radius2": 3.489, "start": [0, 0, 23.383], "mid": [[0.45, 2.445]], "smooth": false}],
+                ["solid.fillet", {"edges": [[68.385, 17.8035, 23.383]], "radius": 2.624, "body": "P", "type": "variable", "radius2": 3.489, "start": [68.385, 0, 23.383], "mid": [[0.45, 2.445]], "smooth": false}],
+                ["solid.cylinder", {"base": [6.427, 13.479, 4.377], "radius": 3.803, "height": 24.006, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}],
+                ["solid.shell", {"faces": [[34.1925, 0, 7.0149]], "thickness": 0.232, "body": "P"}],
+            ]),
+        ),
+    ];
+
+    for (label, want_vol, steps) in cases {
+        let mut s = crate::session();
+        for step in steps.as_array().unwrap() {
+            let cmd = step[0].as_str().unwrap();
+            let params = &step[1];
+            s.execute(cmd, params).unwrap_or_else(|e| panic!("{label}: {cmd}: {e}"));
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let vol = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((vol - want_vol).abs() < 0.05, "{label}: vol={vol} vs {want_vol}");
     }
 }
