@@ -3509,8 +3509,10 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     let mut renamed = Vec::new();
     let mut owed = None;
     for (old, target) in olds.iter().zip(&targets) {
-        // A removed body of that name moves aside in the design as evaluated.
-        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == target))) {
+        // A removed or used-up body of that name moves aside in the design as evaluated.
+        if made_past_marker(s, target)
+            || s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == target)))
+        {
             s.finish_renames(&mut owed);
         }
         let before = s.doc.clone();
@@ -3583,8 +3585,8 @@ enum Aside {
 /// it, so a source renamed to such a name would meet the other body there and get a counted name
 /// in its place (#40532).
 ///
-/// A Combine's own target among the `sources` doesn't count: that target and its tool would then
-/// share the name in the Combine itself, which is a case of its own (#39591).
+/// A Combine's own target as the only one of the `sources` doesn't count: that target and its tool
+/// would then share the name in the Combine itself, which is a case of its own (#39591).
 fn used_up_names<'a>(s: &'a Session, sources: &[String], wanted: impl Fn(&str) -> bool) -> std::collections::HashMap<&'a str, usize> {
     let sources: HashSet<&str> = sources.iter().map(String::as_str).collect();
     // Per name: the last feature after which a body has it, and whether a source was ever beside it.
@@ -3609,10 +3611,18 @@ fn used_up_names<'a>(s: &'a Session, sources: &[String], wanted: impl Fn(&str) -
         .filter_map(|(name, (last, _))| {
             let at = s.doc.features.iter().position(|f| f.id == last)? + 1;
             let user = s.doc.features.get(at)?;
-            let own_target = matches!(&user.kind, FeatureKind::Combine { target, .. } if sources.contains(target.0.as_str()));
-            (!own_target).then_some((name, at))
+            let only_own_target = matches!(&user.kind, FeatureKind::Combine { target, .. } if sources.contains(target.0.as_str())
+                && !s.model.results.iter().any(|r| r.state.body(name).is_some()
+                    && r.state.bodies.iter().any(|b| b.name != target.0 && sources.contains(b.name.as_str()))));
+            (!only_own_target).then_some((name, at))
         })
         .collect()
+}
+
+/// Whether a feature past the history marker makes a body called `name`: no result shows that body,
+/// nor a feature that uses it up, until the marker is lifted.
+fn made_past_marker(s: &Session, name: &str) -> bool {
+    s.doc.marker.is_some_and(|at| s.doc.features.iter().skip(at).any(|f| f.body_names.iter().any(|n| n == name)))
 }
 
 /// The history marker at `marker`, and the model built to it.
@@ -3681,19 +3691,30 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
         .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)))
         .map(|(at, _)| at)
         .collect();
+    let (marker, selection, visibility) = (s.doc.marker, s.selection.clone(), s.visibility.clone());
     let at = match holders.first() {
         Some(&at) => at,
         None if !may_move => return Ok(Aside::Free),
-        None => match used_up_names(s, sources, |n| n == name).get(name) {
-            Some(&at) => at,
-            None => return Ok(Aside::Free),
-        },
+        None => {
+            if made_past_marker(s, name) {
+                set_marker(s, None);
+            }
+            let used_up = used_up_names(s, sources, |n| n == name).get(name).copied();
+            let Some(at) = used_up else {
+                if s.doc.marker != marker {
+                    set_marker(s, marker);
+                    s.selection = selection;
+                    s.visibility = visibility;
+                }
+                return Ok(Aside::Free);
+            };
+            at
+        }
     };
     let holder = s.doc.features.get(at).map(|f| f.name.clone()).unwrap_or_default();
     if holders.len() > 1 || !may_move {
         return Ok(Aside::Kept(holder));
     }
-    let (marker, selection, visibility) = (s.doc.marker, s.selection.clone(), s.visibility.clone());
     // Every feature built, those past the marker too, to see every body that ever has the name;
     // and checked: a background check still running may yet fail a feature.
     set_marker(s, None);
@@ -6310,6 +6331,43 @@ mod tests {
         assert_eq!(names(&s), ["A", "D", "B"]);
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
         assert!((volume_of(&mut s, "A") - 1530.0).abs() < 1e-6);
+    }
+
+    /// The Combine's own target and another body renamed together: the used-up body moves aside for
+    /// the other one, and neither takes the name it moved to, so the Combine keeps two bodies.
+    #[test]
+    fn renaming_the_joined_body_and_another_to_a_used_up_name_keeps_the_combine() {
+        for (bodies, joined, other) in [(["D", "A"], "B (3)", "B"), (["A", "D"], "B", "B (3)")] {
+            let mut s = joined_with_a_body_beside(false);
+            run(&mut s, "body.rename", json!({"bodies": bodies, "name": "B"}));
+            assert_eq!(names(&s), [joined, other]);
+            assert_eq!(combined_by(&s, "JoinB"), (joined.to_string(), vec!["B (2)".to_string()]));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()));
+            assert!((volume_of(&mut s, joined) - 1530.0).abs() < 1e-6);
+            assert!((volume_of(&mut s, other) - 1000.0).abs() < 1e-6);
+        }
+    }
+
+    /// With the history marker before the bodies of the Combine, the used-up body moves aside too,
+    /// and the marker, the selection and the later features stay as they were.
+    #[test]
+    fn renaming_a_body_to_a_name_used_up_past_the_marker_moves_the_used_up_body_aside() {
+        for params in [json!({"body": "D", "name": "B"}), json!({"bodies": ["D"], "name": "B"})] {
+            let mut s = joined_with_a_body_beside(true);
+            run(&mut s, "timeline.rollback", json!({"position": 1}));
+            assert_eq!(names(&s), ["D"]);
+            run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "D"}]}));
+            run(&mut s, "body.rename", params);
+            assert_eq!(s.doc.marker, Some(1));
+            assert_eq!(names(&s), ["B"]);
+            assert_eq!(s.selection, vec![crate::Sel::Body { name: "B".into() }]);
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+            assert_eq!(names(&s), ["B", "A"]);
+            assert_eq!(combined_by(&s, "JoinB").1, ["B (2)"]);
+            assert!(s.model.results.iter().all(|r| r.error.is_none()));
+            assert!((volume_of(&mut s, "A") - 1530.0).abs() < 1e-6);
+            assert!((volume_of(&mut s, "B") - 1000.0).abs() < 1e-6);
+        }
     }
 
     /// With a suppressed feature the used-up body can't move aside: another body could have either
