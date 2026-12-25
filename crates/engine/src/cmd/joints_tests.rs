@@ -816,10 +816,11 @@ fn a_joint_value_out_of_range_says_so() {
     assert!(e.contains("a joint value must be a number or an expression") && !e.contains("between"), "{e}");
 }
 
-/// `values` is a list: a lone number or text there used to be dropped, setting the joint to 0 as
-/// the reply said it moved. It is refused by name, and the joint stays where it was.
+/// `values` is a list, or a lone number or text read as a list of one; a `value` beside a `values`
+/// that is no list wins; what cannot be read as a value (`""`, a boolean, an object) is refused
+/// when there is no `value`.
 #[test]
-fn values_that_are_not_a_list_are_refused_not_driven_to_zero() {
+fn values_that_are_not_a_list_are_read_or_refused() {
     let mut s = Session::default();
     leaf(&mut s, "LeafA");
     leaf(&mut s, "LeafB");
@@ -827,24 +828,55 @@ fn values_that_are_not_a_list_are_refused_not_driven_to_zero() {
     run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
     let hinge = json!({"type": "revolute", "a": {"occurrence": "LeafA", "circle": [1, 37, 4]}, "b": {"occurrence": "LeafB", "circle": [1, 37, 4]}, "flip": true, "name": "Hinge"});
     run(&mut s, "joint.create", hinge.clone());
-    run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": [30]}));
     let p = Vec3::new(20.0, 0.0, 0.0);
-    let turned = place(&s, "LeafB", p);
-    for values in [json!(45), json!("45"), json!(true), json!({"angle": 45})] {
-        let e = s.execute("joint.drive", &json!({"joint": "Hinge", "values": values})).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(e.contains("`values` must be a list") && e.contains("`value`"), "{values}: {e}");
-        assert!(near(place(&s, "LeafB", p), turned), "{values}: the joint moved");
+    // Where the joint puts LeafB at a given angle, as `place` measures it.
+    let at = |s: &Session| place(s, "LeafB", p);
+    // A lone number or text moves the joint there (as 0.72.0 took it), not to 0, matching a list.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": [45]}));
+    let at45 = at(&s);
+    for values in [json!(45), json!("45")] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": values}));
+        assert!(near(at(&s), at45), "{values}: expected the joint at 45, got {}", at(&s));
     }
-    // The same on joint.create: no joint is made.
-    let mut t = Session::default();
-    leaf(&mut t, "LeafA");
-    leaf(&mut t, "LeafB");
-    let o = occ(&t, "LeafA");
-    run(&mut t, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
-    let mut made = hinge;
-    made["values"] = json!(30);
-    let e = t.execute("joint.create", &made).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(e.contains("`values` must be a list"), "{e}");
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": [0]}));
+    let at0 = at(&s);
+    for values in [json!(0), json!(0.0), json!("0")] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": values}));
+        assert!(near(at(&s), at0), "{values}: expected the joint at 0, got {}", at(&s));
+    }
+    // A `value` beside a `values` that is no list wins, matching the joint at 45.
+    for values in [json!(3), json!(0), json!(""), json!({})] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": values, "value": 45}));
+        assert!(near(at(&s), at45), "{values}: expected `value` to win, got {}", at(&s));
+    }
+    // What cannot be read as a value is refused when there is no `value`, and the joint stays.
+    let turned = at(&s);
+    for values in [json!(true), json!({"angle": 45}), json!("")] {
+        let e = s.execute("joint.drive", &json!({"joint": "Hinge", "values": values})).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("`values`") && e.contains("`value`"), "{values}: {e}");
+        assert!(near(at(&s), turned), "{values}: the joint moved");
+    }
+    // The same on joint.create: a lone number is made, a `value` wins, and the rest refuse.
+    let make = |values: Value| {
+        let mut t = Session::default();
+        leaf(&mut t, "LeafA");
+        leaf(&mut t, "LeafB");
+        let o = occ(&t, "LeafA");
+        run(&mut t, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+        let mut p = hinge.clone();
+        p["values"] = values;
+        (t, p)
+    };
+    let (mut t, p) = make(json!(30));
+    t.execute("joint.create", &p).unwrap();
+    assert_eq!(t.doc.assembly.joints.last().map(|j| j.values.clone()).unwrap_or_default().as_slice(), &[30.0]);
+    let (mut t, mut p) = make(json!(true));
+    p["value"] = json!(10);
+    t.execute("joint.create", &p).unwrap();
+    assert_eq!(t.doc.assembly.joints.last().map(|j| j.values.clone()).unwrap_or_default().as_slice(), &[10.0]);
+    let (mut t, p) = make(json!(true));
+    let e = t.execute("joint.create", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("`values`"), "{e}");
     assert!(t.doc.assembly.joints.is_empty(), "a refused joint.create left a joint");
 }
 
