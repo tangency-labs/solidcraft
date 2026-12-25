@@ -1025,6 +1025,18 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
             args.targets.into_iter().map(Into::into).collect()
         },
     };
+    // Nothing about the Form changed: Finish closes Form mode and leaves the design, its bodies and
+    // its undo steps alone. One that shows an error goes on, to say it again.
+    if let Some(id) = editing_feature
+        && parts.is_empty()
+        && consumed.is_empty()
+        && matches!(ownership, super::extrude_component::Change::Stay(None))
+        && s.doc.feature(id).is_some_and(|f| f.kind == kind)
+        && s.model.result(id).is_some_and(|r| r.error.is_none())
+    {
+        s.forms_prototype = None;
+        return Ok(json!({"feature":id}));
+    }
     let recaptured = editing_feature
         .and_then(|id| s.doc.feature(id))
         .filter(|feature| form_attachment_changed(&feature.kind, &kind))
@@ -9268,12 +9280,13 @@ mod tests {
                             definition.smooth_star_points = false;
                             s.refresh();
                         }
-                        let saved = s.doc.features[0].kind.clone();
+                        let (saved, steps) = (s.doc.clone(), s.undo.len());
                         s.execute("form.edit", &json!({"feature":id})).unwrap();
                         let before = crate::doc::forms::fits_on_this_thread();
                         s.execute("form.prototype.commit", &json!({})).unwrap();
                         assert_eq!(crate::doc::forms::fits_on_this_thread(), before, "{primitive} {segments:?} unchanged, certify {certify}");
-                        assert_eq!(s.doc.features[0].kind, saved);
+                        assert!(s.forms_prototype.is_none() && *s.doc == *saved, "{primitive} {segments:?}: the design is as it was");
+                        assert_eq!(s.undo.len(), steps, "{primitive} {segments:?}: nothing to undo");
                     }
                 }
             }
