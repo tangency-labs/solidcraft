@@ -5283,6 +5283,24 @@ mod tests {
         assert!(e.contains(super::ENDS_IN_THE_GAP), "{e}");
     }
 
+    /// A hole of radius 2.5 all the way across a 60 x 40 x 10 plate, under a boss (radius 9, 6 high)
+    /// that is taken off. With its axis at 7.5 the hole's highest line lies in the plate's top, which
+    /// closes the gap and only touches it: the boss goes, as where the hole runs lower. What is left
+    /// is the plate less the hole, 24000 - 60 (6.25 pi).
+    #[test]
+    fn a_boss_over_a_hole_that_only_touches_the_plates_top_is_deleted() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let boss = cylinder(Vec3::new(30.0, 20.0, 10.0), Vec3::Z, 9.0, 6.0).unwrap();
+        let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        for z in [7.0, 7.49, 7.5] {
+            let hole = cylinder(Vec3::new(-5.0, 20.0, z), Vec3::X, 2.5, 80.0).unwrap();
+            let body = boolean(&bossed, &hole, BoolOp::Cut).unwrap().unwrap();
+            let faces = picked_faces(&body, &[Vec3::new(39.0, 20.0, 13.0), Vec3::new(30.0, 20.0, 16.0)]);
+            let v = delete_faces(&body, &faces).unwrap_or_else(|e| panic!("{z}: {e}")).volume_at(1e-8).unwrap();
+            assert!((v - (24000.0 - 375.0 * std::f64::consts::PI)).abs() < 1e-3, "{z}: {v}");
+        }
+    }
+
     /// Both chamfers of a tube picked (every blend face there is): the refusal does not ask for
     /// "all the round faces" (#31702).
     #[test]
