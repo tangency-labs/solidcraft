@@ -172,7 +172,7 @@ pub enum NodeEnds {
 /// tangency-labs/solidcraft#39058): at the far end, as upstream does, or at the end being
 /// trimmed; and whether the two ends gave different answers. A face that runs on is not cut
 /// against. Neither end is right for every part: beside a ball or a loft the walls come out
-/// asked at the far end, and other lofts and rounds are refused so. A shell is asked at the far
+/// asked at the far end, and other lofted tubes are refused so. A shell is asked at the far
 /// end, and at the near one only once it is refused. A clone notes into the same record.
 #[derive(Clone, Debug, Default)]
 pub struct EdgeEnds {
