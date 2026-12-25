@@ -2369,7 +2369,9 @@ mod tests {
     /// rounding of its points: a few hundred ulps of their coordinates, under `256 EPSILON
     /// (|centre| + r)`. Revolved about the moved arc's centre, it was `delta` off any sphere,
     /// and the sphere read off it disagreed with it past the surface check's tolerance
-    /// (`SmSurfOfRevolution` test 3 or 8).
+    /// (`SmSurfOfRevolution` test 3 or 8). The generator is given first, second and third;
+    /// second or third, the moved arc comes first, so a sphere about the first arc's centre,
+    /// not the generator's, is `delta` off too.
     #[test]
     fn a_sphere_from_arcs_a_hair_apart_is_its_generators_sphere() {
         use crate::geom::assert_array::{AssertArray, ObjectKey};
@@ -2409,28 +2411,39 @@ mod tests {
                     pole,
                 )
             };
-            let arcs = [generator, up(0.0, 0.0), up(end, delta)];
-            let made = BSplineSurface::create_sphere_from_arcs(&k, &arcs, 1e-6).unwrap();
-            let rounding = 256.0 * f64::EPSILON * (centre.length() + r);
-            let domain = made.sphere.natural_uv_domain();
-            for i in 0..=6 {
-                for j in 0..=6 {
-                    let uv = domain.evaluate(f64::from(i) / 6.0, f64::from(j) / 6.0);
-                    let off = made.sphere.evaluate_point(uv).unwrap().distance(centre) - r;
-                    assert!(
-                        off.abs() <= rounding,
-                        "r {r} at {uv:?}: {off:e} off its sphere"
-                    );
+            let (first, moved) = (up(0.0, 0.0), up(end, delta));
+            let orders = [
+                [generator.clone(), first.clone(), moved.clone()],
+                [moved.clone(), generator.clone(), first.clone()],
+                [moved, first, generator],
+            ];
+            for (order, arcs) in orders.iter().enumerate() {
+                let made = BSplineSurface::create_sphere_from_arcs(&k, arcs, 1e-6).unwrap();
+                let rounding = 256.0 * f64::EPSILON * (centre.length() + r);
+                let domain = made.sphere.natural_uv_domain();
+                for i in 0..=6 {
+                    for j in 0..=6 {
+                        let uv = domain.evaluate(f64::from(i) / 6.0, f64::from(j) / 6.0);
+                        let off = made.sphere.evaluate_point(uv).unwrap().distance(centre) - r;
+                        assert!(
+                            off.abs() <= rounding,
+                            "r {r}, order {order} at {uv:?}: {off:e} off its sphere"
+                        );
+                    }
                 }
+                let found =
+                    crate::surface::sphere::Sphere::is_nurb_surface_sphere(&k, &made.sphere, 1.0)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("r {r}, order {order}: no sphere read off it"));
+                let mut reports = AssertArray::new();
+                let surface = crate::surface::surface::Surface::from(found);
+                let valid = surface.assert_valid(&k, Some(&mut reports), 2, ObjectKey(1));
+                assert!(
+                    valid.unwrap(),
+                    "r {r}, order {order}: {:?}",
+                    reports.reports()
+                );
             }
-            let found =
-                crate::surface::sphere::Sphere::is_nurb_surface_sphere(&k, &made.sphere, 1.0)
-                    .unwrap()
-                    .unwrap_or_else(|| panic!("r {r}: no sphere read off it"));
-            let mut reports = AssertArray::new();
-            let surface = crate::surface::surface::Surface::from(found);
-            let valid = surface.assert_valid(&k, Some(&mut reports), 2, ObjectKey(1));
-            assert!(valid.unwrap(), "r {r}: {:?}", reports.reports());
         }
     }
 
