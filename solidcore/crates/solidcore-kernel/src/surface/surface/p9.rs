@@ -28,7 +28,7 @@
 
 use std::borrow::Cow;
 
-use super::p1::CsiGlobalSolver;
+use super::p1::{CsiGlobalSolver, SolveOperands};
 use super::p2::{merge_double_arrays, Surface, SurfaceKind};
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p3::{local_curve_intersect, PointSolveOptions};
@@ -40,7 +40,8 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{
-    Branch, GlobalSolve, GlobalSolver, PreferredSolution, SolutionPairType, SolverOperation,
+    solve_branch_in_run, Branch, GlobalSolve, GlobalSolver, PreferredSolution, SolutionPairType,
+    SolverOperation, SortedRun,
 };
 use crate::geom::solution_array::{Solution, SolutionObject, SolutionType, SortKey};
 use crate::geom::vector2d::Point2;
@@ -673,44 +674,61 @@ impl<'a, O: SolutionObject + 'a> GlobalSolve<'a, O> for CsiGlobalSolver<'a, '_, 
         let k = self.kernel;
         self.local_solve_branch(k, branch)
     }
+
+    // neither its culls nor its local solves read the list while it is filling
+    fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<O>>> {
+        Some(&mut self.run)
+    }
+
+    /// The shared rule's reach. At a pole of the surface two points are the same however far
+    /// apart their parameters are, so a point there has none: its duplicate may be anywhere in
+    /// the list. The pole rule asks that of both points, so one that is at no pole needs only
+    /// the shared rule.
+    fn first_parameter_reach(&self, solution: &Solution<O>) -> Option<f64> {
+        let surface = self.surface?;
+        if solution.solution_type == SolutionType::SingleValue {
+            let start = &solution.start;
+            let uv = Point2::new(start.param(1).ok()?, start.param(2).ok()?);
+            let at = surface.is_singularity(self.kernel, uv, EFF_ZERO, false);
+            if at.map_or(true, |at| at.singular) {
+                return None;
+            }
+        }
+        GlobalSolver::first_parameter_reach_in(solution, &self.solve_operands())
+    }
+
+    fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
+        solve_branch_in_run(self, branch)
+    }
+
     fn identical_solutions(
         &self,
         first: &Solution<O>,
         second: &Solution<O>,
     ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-        let k = self.kernel;
-        // the solutions name the solve's curve and surface (the trees' owners)
-        if let Some(operands) = &self.operands {
-            super::p5::csi_identical_solutions_in(
-                k,
-                &self.base,
-                self.surface,
-                self.curve,
-                first,
-                second,
-                operands,
-            )
-        } else {
-            let domains = super::p1::SolveOperands {
-                operands: [
-                    super::p5::curve_operand(&self.base, 0, self.curve),
-                    super::p5::surface_operand(&self.base, 1, self.surface_cache, self.surface),
-                ],
-            };
-            super::p5::csi_identical_solutions_in(
-                k,
-                &self.base,
-                self.surface,
-                self.curve,
-                first,
-                second,
-                &domains,
-            )
-        }
+        super::p5::csi_identical_solutions_in(
+            self.kernel,
+            &self.base,
+            self.surface,
+            self.curve,
+            first,
+            second,
+            &self.solve_operands(),
+        )
     }
 }
 
 impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
+    /// The solve's curve and surface (the trees' owners), which the solutions name.
+    fn solve_operands(&self) -> SolveOperands<O> {
+        self.operands.unwrap_or_else(|| SolveOperands {
+            operands: [
+                super::p5::curve_operand(&self.base, 0, self.curve),
+                super::p5::surface_operand(&self.base, 1, self.surface_cache, self.surface),
+            ],
+        })
+    }
+
     /// The tolerance of the edge owning `curve` ([`curve_edge_tolerance`]) through
     /// this solve's face services and curve operand.
     fn curve_edge_tolerance(&self, curve: &Curve) -> Result<Option<f64>> {
@@ -1272,6 +1290,7 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::global_solver::sorted_adds;
     fn plane() -> Surface {
         let net = (0..3)
             .map(|i| {
@@ -1312,6 +1331,70 @@ mod tests {
             .unwrap()
             .is_none());
     }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Obj;
+
+    impl SolutionObject for Obj {
+        fn kind(&self) -> crate::geom::solution_array::ObjectKind {
+            crate::geom::solution_array::ObjectKind::Surface
+        }
+    }
+
+    /// A long list in chunks passes over the solutions far below a new one, but not where the
+    /// surface has a pole (#37409). S(u, v) = (u v, v, 0) has one along v = 0, the point
+    /// (0, 0, 0): the hits (t, u, v) = (0.5, 0.25, 0) and (599.5, 0.75, 0) are both there, so
+    /// they are one, 599 parameter units and hundreds of hits apart. The other 600 hits are at
+    /// (0.5 v, v, 0) for v from 0.5 up in steps of 1/1200, all more than the tolerance 1e-6
+    /// apart.
+    #[test]
+    fn a_chunked_list_still_finds_the_one_point_at_a_pole() {
+        use crate::geom::tree::Tree;
+        let k = Kernel::default();
+        let surface = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let hit = |t: f64, u: f64, v: f64| {
+            let mut s: Solution<Obj> = Solution::new();
+            s.solution_type = SolutionType::SingleValue;
+            s.num_variables = 3;
+            s.start.parameters[..3].copy_from_slice(&[t, u, v]);
+            s
+        };
+        let mut adds: Vec<_> = (0..600_u32)
+            .map(|i| hit(f64::from(i), 0.5, 0.5 + f64::from(i) / 1200.0))
+            .collect();
+        adds.push(hit(0.5, 0.25, 0.0));
+        let mut expected = adds.clone();
+        expected.sort_by(|a, b| a.start.parameters[0].total_cmp(&b.start.parameters[0]));
+        adds.push(hit(599.5, 0.75, 0.0));
+
+        let tree: Tree<Obj> = Tree::from_point(Point3::new(0.0, 0.0, 0.0), 1.0, false);
+        let mut gs = CsiGlobalSolver::new(
+            &k,
+            &tree,
+            &tree,
+            Some(&surface),
+            false,
+            Extent1d::from_min_max(0.0, 600.0),
+            Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        );
+        gs.base.operation = SolverOperation::Intersect;
+        gs.base.tolerance_3d = 1e-6;
+        let key = SortKey::ByAllParameters;
+        let (flat, _) = sorted_adds(&mut gs, false, &adds, key).unwrap();
+        let (chunked, compared) = sorted_adds(&mut gs, true, &adds, key).unwrap();
+        assert_eq!(flat, expected);
+        assert_eq!(chunked, expected);
+        // at most a chunk of 128 for each; the whole list would be 600^2 / 2 = 180,000
+        assert!(compared <= 128 * adds.len(), "{compared} compared");
+    }
+
     #[test]
     fn excessive_split_count_returns_error_before_allocating() {
         let s = plane();
