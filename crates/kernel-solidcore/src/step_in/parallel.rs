@@ -391,6 +391,10 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
                     Some(token) => solidcore_ops::cancel::within(&token, read),
                     None => read(),
                 }?;
+                // Sewn from loose faces, a part's vertices can get more tolerance than a body may
+                // have. A kept import and a saved design read it back at that limit: so does the
+                // file, or its first import is refused and its next one is a sound part.
+                part.body = crate::native::as_stored_within_tolerance_limit(part.body).map_err(|e| Failure { read: true, msg: e.to_string() })?;
                 if let Some(note) = missing_note(&part, &read) {
                     part.body = part.body.with_import_note(note);
                 }
