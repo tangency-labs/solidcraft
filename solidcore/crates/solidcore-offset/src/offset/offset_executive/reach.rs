@@ -4136,6 +4136,151 @@ fn quadric_pair_piece(
     })
 }
 
+/// A piece [`quadric_pair_piece`]'s certificate leaves undecided, no longer than `tolerance`,
+/// bounded from an end whose section is proved, for an edge the certificate leaves without a bound
+/// ([`quadric_pair_edge_again`]).
+///
+/// Two quadrics that touch at a point (a housing and a round, both tangent to the wall
+/// between them where the three meet, drafted) cross along two branches through it. In the
+/// edge's one section through that point the two meetings are one double root, which no
+/// certificate of a regular root proves, in a piece of any size: the pieces on both sides
+/// are proved, ever smaller, and the count runs out before the one between them is.
+///
+/// A piece is bounded here where a meeting is proved, crossing, in the section at one of
+/// its ends: by that meeting's distance (the larger, where both ends are proved) plus the
+/// piece's length. A proved meeting is a common point of the two surfaces, and every edge
+/// point of the piece is within the piece's length of the edge point whose section holds
+/// it. One end is enough, and no more can be asked: beside the touching section the two
+/// meetings are too near each other to tell apart for about a sixth of the tolerance each
+/// way (MEASURED on the drafted pillow's housing and round, in a model of the certificate:
+/// 1e-6 to 2e-6), so the piece that holds it often has one end there.
+///
+/// ARGUED, not proved: no meeting is claimed in the piece's other sections. The piece is
+/// no longer than the tolerance, so its edge points are one point to the B-rep, as the
+/// halving's own stop takes them ([`Slack::Tolerance`]). Two quadrics tangent along the
+/// edge, or apart, have no proved section at all and stay undecided.
+///
+/// An end's point and tangent are enclosed from the middle's and their rates over the piece
+/// (`x(tm + d) ∈ x(tm) + x′ d`). Its section is taken through a point of the point's
+/// enclosure across a vector of the tangent's, as numbers, and the enclosure's radius is
+/// added to the distance: on a curved edge the enclosures are too wide for the certificate
+/// beside the touching section (MEASURED in the same model: that edge is not bounded with
+/// them), and the bound only needs a common point and its distance from an edge point of
+/// the piece. The piece is not marked as crossing.
+///
+/// # Errors
+///
+/// A cancel.
+fn quadric_pair_short_piece(
+    k: &Kernel,
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    a: &Implicit,
+    b: &Implicit,
+    tolerance: f64,
+) -> Result<PieceBound> {
+    // the piece's length: at most its largest speed times the width of its parameters
+    let rate = over.0;
+    let speed = (rate.x.d.square() + rate.y.d.square() + rate.z.d.square()).sqrt();
+    let length = (speed * (Ivl::from(dt.hi) - Ivl::from(dt.lo))).hi;
+    // (a length not a number is not within the tolerance)
+    let short = length <= tolerance;
+    if !short {
+        return Ok(PieceBound::Unknown);
+    }
+    // the section at an end, `d` from the middle: through a point of the end point's
+    // enclosure across a vector of its tangent's, as numbers, and how far the end point may
+    // be from that point
+    let end = |d: f64| -> (quadric::Section, f64) {
+        let d = Ivl::from(d);
+        let enclosed = |piece: Dv, middle: Dv| {
+            [
+                (piece.x, middle.x),
+                (piece.y, middle.y),
+                (piece.z, middle.z),
+            ]
+            .map(|(o, m)| m.v + o.d * d)
+        };
+        let centre = |x: [Ivl; 3]| {
+            let [x, y, z] = x.map(Ivl::mid);
+            Dv::constant(Vec3::new(x, y, z))
+        };
+        let (point, tangent) = (enclosed(over.0, mid.0), enclosed(over.1, mid.1));
+        let off = point
+            .map(|x| (x - Ivl::from(x.mid())).mag())
+            .into_iter()
+            .fold(Ivl::from(0.0), |sum, r| sum + Ivl::from(r).square())
+            .sqrt()
+            .hi;
+        (
+            quadric::Section::edge((centre(point), centre(tangent))),
+            off,
+        )
+    };
+    // a crossing meeting proved in the section: its distance from the end point
+    let proved = |(section, off): (quadric::Section, f64)| -> Result<Option<Ivl>> {
+        let meeting = quadric::meet(k, a, b, section, section, Ivl::from(0.0))?;
+        Ok(meeting
+            .filter(|m| m.transverse)
+            .map(|m| m.distance + Ivl::new(-off, off)))
+    };
+    let (low, high) = (proved(end(dt.lo))?, proved(end(dt.hi))?);
+    let Some(first) = low.or(high) else {
+        return Ok(PieceBound::Unknown);
+    };
+    let second = high.unwrap_or(first);
+    Ok(PieceBound::Value {
+        upper: round_up(first.hi.max(second.hi) + length),
+        lower: first.lo.max(second.lo).max(0.0),
+        crosses: false,
+    })
+}
+
+/// What bounds a piece of an edge's parameters: its point and tangent over the piece and
+/// at its middle, and the piece about its middle.
+type PieceFn<'a> = dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound> + 'a;
+
+/// What bounds an edge by a bound of its pieces ([`edge_interval_maximum`]'s answer: the
+/// bound, whether a piece is apart, whether every piece crosses).
+type EdgeFn<'a> = dyn Fn(&PieceFn<'_>) -> Result<Option<(f64, bool, bool)>> + 'a;
+
+/// The bound of an edge between two quadrics that [`quadric_pair_piece`] leaves without one, taken
+/// again: `edge` bounds the edge by a bound of its pieces ([`edge_interval_maximum`]), here the
+/// certificate's, and where that leaves a piece undecided [`quadric_pair_short_piece`]'s. So two
+/// quadrics that touch in one section of their edge and cross beside it are bounded across it.
+///
+/// `None` as before for an edge still not bounded, and for one no piece of which the
+/// certificate proves on its own: two quadrics tangent all along their edge, crossing or
+/// parting by a rounding from section to section, stay without a bound, though sections
+/// of theirs may be proved.
+///
+/// # Errors
+///
+/// Those of `edge`; a cancel.
+fn quadric_pair_edge_again(
+    k: &Kernel,
+    a: &Implicit,
+    b: &Implicit,
+    tolerance: f64,
+    edge: &EdgeFn<'_>,
+) -> Result<Option<(f64, bool, bool)>> {
+    let certified = std::cell::Cell::new(false);
+    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| -> Result<PieceBound> {
+        Ok(match quadric_pair_piece(k, over, mid, dt, a, b)? {
+            PieceBound::Unknown => quadric_pair_short_piece(k, over, mid, dt, a, b, tolerance)?,
+            bound => {
+                if matches!(bound, PieceBound::Value { upper, .. } if upper.is_finite()) {
+                    certified.set(true);
+                }
+                bound
+            }
+        })
+    };
+    let found = edge(&piece)?;
+    Ok(found.filter(|_| certified.get()))
+}
+
 /// The reach at one edge point (a piece's middle, whose `line` and `q` are point
 /// enclosures): the distance of the meeting nearest the point, from the plan decided there
 /// ([`plan_of`]), the low end of its enclosure: a value the reach takes, so at most its
@@ -5478,6 +5623,9 @@ fn kept_straight_edge_corner(
 /// sides are checked on the root box. Only a section Jacobian whose determinant excludes
 /// zero marks a crossing. An unproved meeting, including an unresolved tangent or
 /// separated pair, remains unknown and is subdivided or refused, never marked apart.
+/// An edge left without a bound so is taken once more, a piece no longer than the tolerance bounded
+/// from an end whose section is proved ([`quadric_pair_edge_again`]): two quadrics that touch in
+/// one section of their edge and cross beside it.
 ///
 /// The move is the largest distance of an edge point from a moved surface beside it,
 /// bounded the same way (a plane's on control points, a quadric's by the mean-value form of
@@ -6281,7 +6429,27 @@ pub fn local_extension_reach_across(
                                     |over, mid, dt| quadric_pair_piece(k, over, mid, dt, a, c);
                                 match pieces(&piece, bounds, pair, surfaces.as_deref()) {
                                     Err(err) if reach_uncertified(&err) => {
-                                        return Err(misses(err)?);
+                                        // a refusal `misses` names stays
+                                        let err = misses(err)?;
+                                        if !reach_uncertified(&err) {
+                                            return Err(err);
+                                        }
+                                        // the two may touch in one section of the edge: its pieces
+                                        // again, a short one the certificate leaves bounded from a
+                                        // proved end; nothing recorded, the record is the first
+                                        // pass's
+                                        let again =
+                                            quadric_pair_edge_again(k, a, c, tolerance, &|f| {
+                                                let unrecorded = &mut EdgeBounds::default();
+                                                edge_interval_maximum(
+                                                    k, b, e, f, tolerance, unrecorded, pair, None,
+                                                )
+                                            })?;
+                                        k.check_cancelled(LOCAL_OP)?;
+                                        match again {
+                                            Some(found) => found,
+                                            None => return Err(err),
+                                        }
                                     }
                                     found => found?,
                                 }
@@ -12045,5 +12213,274 @@ mod tests {
             let found = corner_at(&k, &b, own, vertex, &moved).unwrap();
             assert!(bounds(&b, found.reach, want), "{own:?}: {found:?}");
         }
+    }
+
+    /// The drafted pillow's housing and the round beside it, as the refused run's trace has them
+    /// (the housing R 22.387 about y, the round the cone r = 1 + (62 − z) tan 1° about the vertical
+    /// through (21, 19)), with a straight edge: from the old seam corner (22, 19, 40) along the old
+    /// edge's tangent there, (0, 1, √22) / √23, for 0.008, by its length. Both surfaces are tangent
+    /// to the drafted wall where it meets them, at (R cos 1°, 19, 62 − R + R sin 1°), so they touch
+    /// there and cross along two branches through it; the edge's section through that point is
+    /// 0.003277 along it.
+    ///
+    /// Returns the two surfaces, the edge, that section's parameter and the point's distance
+    /// from the edge in it, 0.383954.
+    fn pillow_seam_edge() -> (Implicit, Implicit, NurbsCurve, f64, f64) {
+        let housing = cone_of(
+            Vec3::new(-1.9354956470589017e-15, -20.0, 39.61263735461325),
+            Vec3::new(0.0, 0.9999999999999999, -0.0),
+            22.38736264538675,
+            0.0,
+        );
+        let round = cone_of(
+            Vec3::new(21.0, 19.0, 62.000000000000014),
+            Vec3::new(0.0, 0.0, -1.0),
+            1.0,
+            0.017455064928217585,
+        );
+        let t = det::tan(1.0_f64.to_radians());
+        let big = 22.0 / (sqrt(1.0 + t * t) - t);
+        let (sine, cosine) = (t / sqrt(1.0 + t * t), 1.0 / sqrt(1.0 + t * t));
+        let touch = Vec3::new(big * cosine, 19.0, 62.0 - big + big * sine);
+        let length = 0.008;
+        let from = Vec3::new(22.0, 19.0, 40.0);
+        let along = Vec3::new(0.0, 1.0, sqrt(22.0)).unitize().unwrap();
+        let to = from + along * length;
+        let edge = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, length, length],
+            pw: vec![from.x, from.y, from.z, 1.0, to.x, to.y, to.z, 1.0],
+        };
+        let at = (touch - from).dot(along);
+        let near = (touch - (from + along * at)).length();
+        (housing, round, edge, at, near)
+    }
+
+    /// The point and tangent of `edge` over the piece from `t0` to `t1` and at its middle,
+    /// and the piece about its middle, as [`interval_maximum`] gives them to a piece's bound.
+    fn piece_of(edge: &NurbsCurve, t0: f64, t1: f64) -> ((Dv, Dv), (Dv, Dv), Ivl) {
+        let tm = 0.5 * (t0 + t1);
+        let over = point_and_tangent(edge, Ivl::new(t0, t1)).unwrap().unwrap();
+        let mid = point_and_tangent(edge, Ivl::from(tm)).unwrap().unwrap();
+        (over, mid, Ivl::checked(t0 - tm, t1 - tm))
+    }
+
+    /// On [`pillow_seam_edge`], the certificate proves no piece that holds the section through the
+    /// point where the housing and the round touch (the two meetings are one double root there). A
+    /// piece no longer than the tolerance is bounded from an end whose section is proved, by the
+    /// meeting's distance there and its own length:
+    ///
+    /// - 0.9 of the tolerance long about that section: both its ends are proved;
+    /// - one that ends on that section, or a tenth of the tolerance from it: by its other end;
+    /// - 1.1 of the tolerance long: not bounded, and nor is one a thousandth of the
+    ///   tolerance long about that section, in which no section is proved.
+    #[test]
+    fn a_piece_no_longer_than_the_tolerance_is_bounded_by_a_proved_end() {
+        let k = Kernel::default();
+        let tolerance = 1e-5;
+        let (housing, round, edge, at, near) = pillow_seam_edge();
+        let certificate = |t0: f64, t1: f64| {
+            let (over, mid, dt) = piece_of(&edge, t0, t1);
+            quadric_pair_piece(&k, over, mid, dt, &housing, &round).unwrap()
+        };
+        let short = |t0: f64, t1: f64| {
+            let (over, mid, dt) = piece_of(&edge, t0, t1);
+            quadric_pair_short_piece(&k, over, mid, dt, &housing, &round, tolerance).unwrap()
+        };
+        let pieces = [
+            (at - 4.5e-6, at + 4.5e-6),
+            (at, at + 8e-6),
+            (at - 8e-6, at),
+            (at - 1e-6, at + 4e-6),
+        ];
+        for (t0, t1) in pieces {
+            assert_eq!(certificate(t0, t1), PieceBound::Unknown, "{t0} {t1}");
+            match short(t0, t1) {
+                PieceBound::Value {
+                    upper,
+                    lower,
+                    crosses: false,
+                } => {
+                    assert!(near <= upper && upper < near + 1.5e-5, "{t0} {t1}: {upper}");
+                    assert!(near - 1e-6 < lower && lower <= upper, "{t0} {t1}: {lower}");
+                }
+                other => panic!("{t0} {t1}: {other:?}"),
+            }
+        }
+        assert_eq!(short(at - 5.5e-6, at + 5.5e-6), PieceBound::Unknown);
+        assert_eq!(short(at - 5e-9, at + 5e-9), PieceBound::Unknown);
+    }
+
+    /// [`pillow_seam_edge`]'s edge had no bound: the pieces beside the section where the two
+    /// surfaces touch are proved ever smaller, and the count runs out. Taken again it is bounded,
+    /// within 1e-4 of the touching point's distance 0.383954: the reach falls along the edge, from
+    /// 0.384009 at its start (MEASURED in floating point), and the bound is within the tolerance of
+    /// that. Not marked as crossing.
+    #[test]
+    fn two_quadrics_that_touch_in_one_section_of_their_edge_are_bounded_across_it() {
+        let k = Kernel::default();
+        let tolerance = 1e-5;
+        let (housing, round, edge, _, near) = pillow_seam_edge();
+        let interval = crate::geom::extent1d::Extent1d::from_raw(0.0, 0.008);
+        let certificate = |over, mid, dt| quadric_pair_piece(&k, over, mid, dt, &housing, &round);
+        assert_eq!(
+            interval_maximum(
+                &k,
+                &edge,
+                interval,
+                &certificate,
+                tolerance,
+                Slack::Tolerance
+            )
+            .unwrap(),
+            None
+        );
+        let again = quadric_pair_edge_again(&k, &housing, &round, tolerance, &|piece| {
+            interval_maximum(&k, &edge, interval, piece, tolerance, Slack::Tolerance)
+        })
+        .unwrap();
+        let Some((reach, false, false)) = again else {
+            panic!("{again:?}")
+        };
+        assert!(
+            near <= reach && reach < near + 1e-4,
+            "{reach} against {near}"
+        );
+    }
+
+    /// What stays without a bound when an edge is taken again:
+    ///
+    /// - a round r 3.5 tangent to a bore r 12 along x = 12, y = 0 (their meeting in every
+    ///   section is a double root: no section is proved), on an axis a rounding off the
+    ///   bore's so that no radical plane takes them, and the same round 1e-3 away;
+    /// - an edge no piece of which the certificate proves on its own, though the sections
+    ///   of a short piece of it are proved ([`pillow_seam_edge`]'s edge, cut down to the
+    ///   0.9 of a tolerance about the section where its surfaces touch).
+    #[test]
+    fn two_quadrics_tangent_along_their_edge_stay_without_a_bound() {
+        let k = Kernel::default();
+        let tolerance = 1e-5;
+        let bore = cone_of(Vec3::ZERO, Vec3::Z, 12.0, 0.0);
+        let line = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![12.0, 0.0, 0.0, 1.0, 12.0, 0.0, 1.0, 1.0],
+        };
+        let whole = crate::geom::extent1d::Extent1d::from_raw(0.0, 1.0);
+        for x in [15.5, 15.501] {
+            for axis in [Vec3::Z, Vec3::new(1.44e-13, 0.0, 1.0)] {
+                let round = cone_of(Vec3::new(x, 0.0, 0.0), axis, 3.5, 0.0);
+                let (over, mid, dt) = piece_of(&line, 0.5, 0.5 + 8e-6);
+                assert_eq!(
+                    quadric_pair_short_piece(&k, over, mid, dt, &bore, &round, tolerance).unwrap(),
+                    PieceBound::Unknown,
+                    "{x} {axis:?}"
+                );
+                let again = quadric_pair_edge_again(&k, &bore, &round, tolerance, &|piece| {
+                    interval_maximum(&k, &line, whole, piece, tolerance, Slack::Tolerance)
+                })
+                .unwrap();
+                assert_eq!(again, None, "{x} {axis:?}");
+            }
+        }
+        let (housing, round, edge, at, _) = pillow_seam_edge();
+        let (over, mid, dt) = piece_of(&edge, at - 4.5e-6, at + 4.5e-6);
+        let only = |piece: &PieceFn<'_>| -> Result<Option<(f64, bool, bool)>> {
+            Ok(match piece(over, mid, dt)? {
+                PieceBound::Value { upper, .. } => Some((upper, false, false)),
+                _ => None,
+            })
+        };
+        assert!(only(&|over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+            quadric_pair_short_piece(&k, over, mid, dt, &housing, &round, tolerance)
+        })
+        .unwrap()
+        .is_some());
+        assert_eq!(
+            quadric_pair_edge_again(&k, &housing, &round, tolerance, &only).unwrap(),
+            None
+        );
+    }
+
+    /// The bored slab's cap given the ball r 1 + 1/64 about (0, −1/64, z + 0.6) or (−1/64, 0, z +
+    /// 0.6), `z` the height of the cap's circle on the bore (r 1 about the z axis): the ball
+    /// touches the bore from inside at one point, 0.6 above the circle, and crosses it on the two
+    /// curves 0.6 ± sin(α / 2) / 4 above the circle, α the angle round the axis from that point. In
+    /// the circle's section through the point the two meetings are one double root, and the edge
+    /// had no certified bound. Taken again it is bounded by the nearer meeting's largest distance,
+    /// 0.6 at the touching point (the nearer is the one proved in each section; the farther is up
+    /// to 0.85 away). Not marked as crossing. The bore's face is reached with no refusal.
+    ///
+    /// A ball much wider than the bore is not bounded so: r 1.25 crosses the bore too fast
+    /// along the circle, and the certificate's pieces beside the touching section run past
+    /// the count before they are short (MEASURED: 16,376 pieces).
+    #[test]
+    fn a_ball_that_touches_a_bore_at_one_point_of_their_edge_is_reached_across_it() {
+        use crate::primitive::api_primitives::{create_cylinder_surface, create_sphere};
+        let mut k = Kernel::default();
+        let (b, bore) = spherical_bored_slab(&mut k, false);
+        let (cap, rim) = bp1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                matches!(
+                    exact_class(&k, b.face(f).unwrap().surface.as_ref().unwrap(), 0.0).unwrap(),
+                    Some(Exact::Quadric(Implicit::Sphere { .. }))
+                )
+            })
+            .find_map(|f| {
+                crate::topology::face::p4::edges(&b, bore, None, false, None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|&e| {
+                        edge::edgeuses(&b, e, None, None)
+                            .unwrap()
+                            .into_iter()
+                            .any(|u| eu::face(&b, u).unwrap() == Some(f))
+                    })
+                    .map(|e| (f, e))
+            })
+            .unwrap();
+        let (start, _) = edge::start_end_vertices(&b, rim).unwrap();
+        let vertex = crate::topology::vertex::point(&b, start.unwrap()).unwrap();
+        // the touching point a quarter turn or so from the circle's vertex
+        let (off, height) = (1.0 / 64.0, vertex.z + 0.6);
+        let centre = if vertex.x.abs() < vertex.y.abs() {
+            Point3::new(-off, 0.0, height)
+        } else {
+            Point3::new(0.0, -off, height)
+        };
+        let ball = create_sphere(&mut k, centre, 1.0 + off).unwrap();
+        let whole = bp1::faces(&ball, None).unwrap()[0];
+        let touching = ball.face(whole).unwrap().surface.clone().unwrap();
+        let same = Surface::from(
+            create_cylinder_surface(&k, Point3::new(0.0, 0.0, -4.0), 1.0, 8.0).unwrap(),
+        );
+        let found = reach_of(&k, &b, bore, &[(cap, &touching), (bore, &same)]);
+        // the bore's own reach is its other circle's: the bore given a surface again and
+        // the cap kept there are met on the farther of their two circles, 2 √8 away, as
+        // before
+        assert!(bounds(&b, found.reach, 2.0 * sqrt(8.0)), "{found:?}");
+        assert!(!found.crossing.contains(&rim), "{found:?}");
+        assert!(!found.apart.contains(&rim), "{found:?}");
+        // the circle itself
+        let form = |surface: &Surface| match exact_class(&k, surface, 0.0).unwrap() {
+            Some(Exact::Quadric(q)) => q,
+            _ => panic!("a quadric"),
+        };
+        let (side, ball) = (form(&same), form(&touching));
+        let of = EdgeQuantity::Meeting(Some(bore.min(cap)), Some(bore.max(cap)));
+        let tolerance = b.tolerance();
+        let again = quadric_pair_edge_again(&k, &side, &ball, tolerance, &|piece| {
+            let unrecorded = &mut EdgeBounds::default();
+            edge_interval_maximum(&k, &b, rim, piece, tolerance, unrecorded, of, None)
+        })
+        .unwrap();
+        let Some((reach, false, false)) = again else {
+            panic!("{again:?}")
+        };
+        assert!((0.6 - 1e-9..=0.6 + 1e-4).contains(&reach), "{reach}");
     }
 }
