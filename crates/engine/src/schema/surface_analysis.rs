@@ -44,6 +44,9 @@ pub enum ZebraPattern {
     /// Equal angles between the surface and the `light`: the stripes stay where they are on the
     /// model as the view turns.
     Isophote,
+    /// The highlight of one straight light, the line through `light.at` along `light.direction`:
+    /// where the surface's normal points at it. It stays where it is on the model too.
+    LightLine,
 }
 
 impl ZebraPattern {
@@ -53,21 +56,58 @@ impl ZebraPattern {
     }
 }
 
-/// The light of Zebra's isophotes.
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+/// The light to draw Zebra's isophotes or light line with.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ZebraLight {
-    /// The way to the light: X, Y, Z or a nonzero direction. A reply gives it normalised.
+pub struct ZebraLightParams {
+    /// X, Y, Z or a nonzero direction: the way to the isophotes' light, the way a light line's
+    /// light runs.
     #[serde(deserialize_with = "light_direction")]
     #[schemars(with = "AxisDir")]
     pub direction: [f64; 3],
+    /// Light line only: a point the light runs through. Default: as far from the middle of the
+    /// visible bodies as their box is across, above them, or in front of them (−Y) for a light
+    /// that runs closer to Z than 45°.
+    #[serde(default)]
+    pub at: Option<Point3>,
+    /// Light line only: how wide the band is on a flat face, more than 0 and less than 1e6 mm; on
+    /// a round it is narrower. Default: a twentieth of the visible bodies' box across.
+    #[serde(default)]
+    pub width: Option<LengthExpr>,
 }
 
-impl ZebraLight {
-    /// The pattern and light a Zebra Analysis shows, as replies give them.
-    pub(crate) fn shown(light: Option<Vec3>) -> (ZebraPattern, Option<ZebraLight>) {
+/// The light Zebra's isophotes or light line are drawn with, as replies give it.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+pub struct ZebraLight {
+    /// Unit length.
+    pub direction: [f64; 3],
+    /// Light line only: a point the light runs through (mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
+    /// Light line only: how wide the band is on a flat face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+}
+
+/// What Zebra shows, as replies give it: the stripes, their pattern and its light. The light line
+/// is one stripe.
+pub(crate) struct ShownZebra {
+    pub(crate) stripes: f64,
+    pub(crate) pattern: ZebraPattern,
+    pub(crate) light: Option<ZebraLight>,
+}
+
+impl ShownZebra {
+    /// Reflected stripes, or the isophotes of a `light`.
+    pub(crate) fn stripes(stripes: f64, light: Option<Vec3>) -> Self {
         let pattern = if light.is_some() { ZebraPattern::Isophote } else { ZebraPattern::Reflection };
-        (pattern, light.map(|direction| ZebraLight { direction: direction.into() }))
+        let light = light.map(|direction| ZebraLight { direction: direction.into(), at: None, width_mm: None });
+        ShownZebra { stripes, pattern, light }
+    }
+
+    pub(crate) fn light_line(direction: Vec3, at: Vec3, width: f64) -> Self {
+        let light = ZebraLight { direction: direction.into(), at: Some(at.into()), width_mm: Some(width) };
+        ShownZebra { stripes: 1.0, pattern: ZebraPattern::LightLine, light: Some(light) }
     }
 }
 
@@ -79,7 +119,7 @@ fn light_direction<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f64; 3], D
 
 /// The light, given as an object: a bare direction is refused by name, not read as the fields of
 /// a light in their order.
-fn light<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ZebraLight>, D::Error> {
+fn light<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ZebraLightParams>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
         light @ Value::Object(_) => serde_json::from_value(light).map(Some).map_err(serde::de::Error::custom),
@@ -91,14 +131,14 @@ fn light<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ZebraLight>, D
 #[schemars(deny_unknown_fields)]
 pub struct ZebraParams {
     /// Stripe frequency across the view, including fractional values. Default 12; 1…200.
-    /// Isophotes: from facing the light to facing away from it.
+    /// Isophotes: from facing the light to facing away from it. A light line is 1.
     #[schemars(range(min = 1.0, max = 200.0))]
     pub stripes: Option<f64>,
     /// What the stripes follow. Default `reflection`.
     pub pattern: Option<ZebraPattern>,
-    /// The light, for `pattern: isophote` only. Default +Z.
+    /// The light, for `pattern: isophote` and `light_line` only. Default +Z.
     #[serde(default, deserialize_with = "light")]
-    pub light: Option<ZebraLight>,
+    pub light: Option<ZebraLightParams>,
     pub clear: Option<bool>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]

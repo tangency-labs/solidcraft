@@ -14,7 +14,7 @@ use serde_json::json;
 use solidcraft_engine::Session;
 use solidcraft_engine::view::{self, Guides, colors};
 use solidcraft_kernel_api::Vec3;
-use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine};
+use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
 
@@ -899,6 +899,55 @@ fn isophotes_run_from_a_flat_face_into_a_round_and_break_at_a_chamfer() {
     let default = picture(&round, &cam).0;
     round.execute("inspect.zebra", &json!({"pattern": "reflection"})).unwrap();
     assert!(picture(&round, &cam).0 == default, "the reflection by name is the default picture");
+}
+
+/// Zebra's light line on a real part, from the command to the picture: on a cylinder of radius 10
+/// the line of a light along Z through (0, 50, 0) stands at x = 0, y = 10, the far side has none,
+/// and a light placed by the command itself draws the same line however the view turns.
+#[test]
+fn a_light_line_stands_where_a_cylinder_faces_the_light() {
+    let Some(c) = capturer() else { return };
+    const SIZE: (u32, u32) = (480, 480);
+    let mut s = session(&[("solid.cylinder", json!({"radius": 10, "height": 20}))]);
+    // The colour of each point the view `cam` sees on the cylinder's side: white or grey.
+    let shown = |s: &Session, cam: &Camera, points: &[Vec3]| -> Vec<bool> {
+        let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+        let scene = view::scene_with_guides(s, cam, &[], guides).unwrap();
+        let img = c.rgba(&scene, cam, SIZE.0, SIZE.1).unwrap();
+        let at = |p: Vec3| {
+            let (x, y, _) = cam.to_screen(p, f64::from(SIZE.0), f64::from(SIZE.1), scene.radius).unwrap();
+            let p = pixels(&img).nth((y as u32 * SIZE.0 + x as u32) as usize).unwrap();
+            assert!(p[..3].iter().all(|&v| v > 225) || p[..3].iter().all(|&v| (50..200).contains(&v)), "neither the line nor the body: {p:?}");
+            p[0] > 225
+        };
+        points.iter().map(|&p| at(p)).collect()
+    };
+    let side = |degrees: f64, z: f64| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        Vec3::new(10.0 * sin, 10.0 * cos, z)
+    };
+    let row = |towards: f64| -> Vec<Vec3> { (-6..=6).flat_map(|k| [3.0, 11.0, 17.0].map(|z| side(towards + 8.0 * f64::from(k), z))).collect() };
+    let home = view::home_camera(&s).unwrap();
+    let from = |view: StandardView| {
+        let mut cam = home;
+        cam.set_view(view);
+        cam
+    };
+    // The band ends where 50 sin(turn) is 10, 11.5 degrees off the light.
+    let one_line: Vec<bool> = (-6i32..=6).flat_map(|k| [k.abs() <= 1; 3]).collect();
+    s.execute("inspect.zebra", &json!({"pattern": "light_line", "light": {"direction": "Z", "at": [0, 50, 0], "width": 20}})).unwrap();
+    assert_eq!(shown(&s, &from(StandardView::Back), &row(0.0)), one_line);
+    assert!(shown(&s, &from(StandardView::Front), &row(180.0)).iter().all(|line| !line), "no line on the far side");
+
+    // By default the light stands in front, 34.6 mm from the axis: a band 1.73 mm wide there ends
+    // 1.4 degrees off the front, from every view.
+    s.execute("inspect.zebra", &json!({"pattern": "light_line"})).unwrap();
+    let front: Vec<bool> = (-6i32..=6).flat_map(|k| [k == 0; 3]).collect();
+    for turn in [-0.4, 0.0, 0.4] {
+        let front_view = from(StandardView::Front);
+        let cam = Camera { yaw: front_view.yaw + turn, pitch: front_view.pitch + 0.2, ..front_view };
+        assert_eq!(shown(&s, &cam, &row(180.0)), front, "turned by {turn}");
+    }
 }
 
 fn colors_of(c: [[f32; 3]; 2]) -> [[u8; 3]; 2] {

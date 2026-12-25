@@ -1736,9 +1736,11 @@ pub struct Frame {
     /// Point clouds and their cells.
     pub clouds: Vec<GpuCloud>,
     /// Surface analysis: (mode: 0 none, 1 zebra, 2 draft, 3 curvature, 4 environment,
-    /// 5 accessibility, 6 values; parameter; scale, the zebra's white share or the values'
-    /// high end; size, or 1 for a zebra of isophotes) and the pull / access / zebra bar direction,
-    /// or the isophotes' light.
+    /// 5 accessibility, 6 values, 9 light line; parameter; scale, the zebra's white share or the
+    /// values' high end; size, or 1 for a zebra of isophotes) and the pull / access / zebra bar
+    /// direction, or the isophotes' light. The light line has half its band's width as the
+    /// parameter, its direction in the direction's place and a point on it in the three values
+    /// left (third, fourth and last).
     pub analysis: [f32; 8],
     /// The analysis colours and the stripe flag ([`analysis_colors`]).
     pub analysis_colors: [f32; 44],
@@ -1900,6 +1902,9 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
             [1.0, stripes as f32, width.clamp(0.05, 0.95) as f32, 0.0, direction.x as f32, direction.y as f32, direction.z as f32, 0.0]
         }
         Some(A::Isophotes { stripes, light }) => [1.0, stripes as f32, 0.5, 1.0, light.x as f32, light.y as f32, light.z as f32, 0.0],
+        Some(A::LightLine { direction: d, through: p, width }) => {
+            [9.0, (width * 0.5) as f32, p.x as f32, p.y as f32, d.x as f32, d.y as f32, d.z as f32, p.z as f32]
+        }
         Some(A::Draft { pull, angle }) => [2.0, angle as f32, 0.0, 0.0, pull.x as f32, pull.y as f32, pull.z as f32, 0.0],
         Some(A::Overhang { direction, angle, plate_level: Some(level) }) => {
             let (sine, cosine) = angle.to_radians().sin_cos();
@@ -8092,6 +8097,16 @@ mod tests {
         assert_eq!(super::analysis_uniform(Some(zebra), None), [1.0, 12.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0]);
         let isophotes = A::Isophotes { stripes: 12.0, light: Vec3::new(0.0, -0.5, 0.25) };
         assert_eq!(super::analysis_uniform(Some(isophotes), None), [1.0, 12.0, 0.5, 1.0, 0.0, -0.5, 0.25, 0.0]);
+    }
+
+    /// The light line is a mode of its own: half the band's width, the light's direction, and the
+    /// point it runs through in the values around it.
+    #[test]
+    fn a_light_line_sends_its_direction_point_and_half_width() {
+        use super::Vec3;
+        use solidcraft_viewport::AnalysisMode as A;
+        let light = A::LightLine { direction: Vec3::new(0.5, 0.25, -1.0), through: Vec3::new(2.0, 50.0, -7.0), width: 5.0 };
+        assert_eq!(super::analysis_uniform(Some(light), None), [9.0, 2.5, 2.0, 50.0, 0.5, 0.25, -1.0, -7.0]);
     }
 
     /// The ambient occlusion sample count rides in the uniform's `ao.y`, beside the radius, kept

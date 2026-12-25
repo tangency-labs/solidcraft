@@ -1,8 +1,8 @@
 //! The surface analysis hooks a surface modeller drives, drawn headless with the viewport's
 //! pipelines: the zebra's bars along a direction of the caller's (+Z stands them upright, as the
 //! picture always was; +X lays them down, turning the stripes a quarter turn) and its white
-//! share; the isophotes, which follow the light and not the view; and a mesh coloured by its
-//! vertices' values. Skipped, with the reason printed, on a
+//! share; the isophotes and the light line, which follow the light and not the view; and a mesh
+//! coloured by its vertices' values. Skipped, with the reason printed, on a
 //! machine without a GPU adapter (`SOLIDCRAFT_REQUIRE_GPU=1` makes that a failure).
 // Display only: drawing, colour and interaction maths that never reaches a design, so the
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
@@ -145,6 +145,95 @@ fn view_of(c: &Capturer, mesh: Mesh, mode: AnalysisMode, cam: Camera) -> impl Fn
         let (x, y, _) = cam.to_screen(p, f64::from(SIDE), f64::from(SIDE), RADIUS)?;
         shade(pixel(&img, x as u32, y as u32))
     }
+}
+
+/// One straight light: the line through `through` along `direction`, and its band's width.
+#[derive(Clone, Copy)]
+struct Light {
+    direction: Vec3,
+    through: Vec3,
+    width: f64,
+}
+
+impl Light {
+    fn mode(self) -> AnalysisMode {
+        AnalysisMode::LightLine { direction: self.direction, through: self.through, width: self.width }
+    }
+
+    /// Whether the light's band lies on surface point `p` with the normal `n`, None where it does
+    /// for a band an eighth narrower and doesn't for one an eighth wider: too near its edge to
+    /// tell in a picture of [`SIDE`] pixels. Written from the definition, not from the shader: a
+    /// ray leaves the surface along its normal, and the nearest it comes to the light counts.
+    fn meets(self, p: Vec3, n: Vec3) -> Option<bool> {
+        let gap = |t: f64| (p + n * t - self.through).cross(self.direction).len();
+        // The gap falls and then rises along the ray, so thirds close in on its least.
+        let (mut near, mut far) = (0.0, 1e3);
+        for _ in 0..200 {
+            let (a, b) = (near + (far - near) / 3.0, far - (far - near) / 3.0);
+            if gap(a) < gap(b) { far = b } else { near = a }
+        }
+        let gap = gap(near) / (0.5 * self.width);
+        ((gap - 1.0).abs() > 0.125).then_some(gap < 1.0)
+    }
+}
+
+/// The view from a standard side.
+fn from(side: StandardView) -> Camera {
+    let mut cam = camera();
+    cam.set_view(side);
+    cam
+}
+
+/// `bodies` seen by `cam`, and the pixel at world point `p`.
+fn pixels_of(c: &Capturer, bodies: Vec<SceneMesh>, clip: Vec<(Vec3, f64)>, light: Light, cam: Camera) -> impl Fn(Vec3) -> [u8; 4] {
+    let analysis = Some(SceneAnalysis { mode: light.mode(), colors: AnalysisColors::DEFAULT });
+    let scene = Scene { meshes: bodies, radius: RADIUS, clip, analysis, ..Default::default() };
+    let img = c.rgba(&scene, &cam, SIDE, SIDE).unwrap();
+    move |p| {
+        let (x, y, _) = cam.to_screen(p, f64::from(SIDE), f64::from(SIDE), RADIUS).unwrap();
+        pixel(&img, x as u32, y as u32)
+    }
+}
+
+fn solid(mesh: Mesh) -> Vec<SceneMesh> {
+    vec![SceneMesh::solid(Arc::new(mesh), Rgb(160, 165, 175))]
+}
+
+/// Whether a pixel is the light line's: white, where the rest of the body is a middle grey.
+fn bright(p: [u8; 4]) -> bool {
+    let white = p[..3].iter().all(|&v| v > 225);
+    assert!(white || p[..3].iter().all(|&v| (50..200).contains(&v)), "neither the line nor the body beside it: {p:?}");
+    white
+}
+
+/// A cylinder of radius 10 about Z from -15 to 15, with its two flat ends.
+fn cylinder() -> Mesh {
+    let around = 192u32;
+    let mut mesh = Mesh::default();
+    let up = Vec3::Z;
+    let ring = |mesh: &mut Mesh, z: f64, r: f64, normal: Option<Vec3>| {
+        for j in 0..=around {
+            let lon = std::f64::consts::TAU * f64::from(j) / f64::from(around);
+            let side = Vec3::new(lon.cos(), lon.sin(), 0.0);
+            mesh.positions.push(side * r + up * z);
+            mesh.normals.push(normal.unwrap_or(side));
+        }
+    };
+    ring(&mut mesh, -15.0, 0.0, Some(-up));
+    ring(&mut mesh, -15.0, 10.0, Some(-up));
+    ring(&mut mesh, -15.0, 10.0, None);
+    ring(&mut mesh, 15.0, 10.0, None);
+    ring(&mut mesh, 15.0, 10.0, Some(up));
+    ring(&mut mesh, 15.0, 0.0, Some(up));
+    for i in [0, 2, 4] {
+        for j in 0..around {
+            let at = |i: u32, j: u32| i * (around + 1) + j;
+            mesh.triangles.push([at(i, j), at(i, j + 1), at(i + 1, j + 1)]);
+            mesh.triangles.push([at(i, j), at(i + 1, j + 1), at(i + 1, j)]);
+        }
+    }
+    mesh.tri_face = vec![0; mesh.triangles.len()];
+    mesh
 }
 
 /// How often the stripes change along the sphere's middle row (`across`) or column, within it.
@@ -304,6 +393,141 @@ fn isophotes_bend_but_do_not_break_where_a_rod_meets_its_round_end() {
     }
     assert!(black > 5 && white > 5, "{black} black, {white} white");
     assert!(bent > 25, "the lines turn away on the round end: {bent} places changed");
+}
+
+/// A cylinder of radius 10 about Z and a light along Z through (0, 50, 0): the highlight is the
+/// straight line x = 0, y = 10, the same width all the way up, and the far side has none. Where
+/// along the light the given point lies makes no difference.
+#[test]
+fn a_light_line_along_a_cylinder_is_one_straight_line_on_the_near_side() {
+    let Some(c) = capturer() else { return };
+    let light = Light { direction: Vec3::Z, through: Vec3::new(0.0, 50.0, 0.0), width: 20.0 };
+    let near = pixels_of(c, solid(cylinder()), Vec::new(), light, from(StandardView::Back));
+    let far = pixels_of(c, solid(cylinder()), Vec::new(), light, from(StandardView::Front));
+    let along = Light { through: Vec3::new(0.0, 50.0, -400.0), ..light };
+    let same = pixels_of(c, solid(cylinder()), Vec::new(), along, from(StandardView::Back));
+    let (mut on, mut off) = (0, 0);
+    for step in -30..=30 {
+        let turn = (f64::from(step) * 2.0).to_radians();
+        let n = Vec3::new(turn.sin(), turn.cos(), 0.0);
+        for z in [-14.0, -8.0, 0.0, 5.0, 14.0] {
+            let p = n * 10.0 + Vec3::Z * z;
+            // The normal's line passes the light at 50 sin(turn), so the band ends at 11.5 degrees.
+            let Some(want) = light.meets(p, n) else { continue };
+            assert_eq!(want, step.abs() <= 5, "{step}");
+            assert_eq!(bright(near(p)), want, "{} degrees off the light at {z}", step * 2);
+            assert_eq!(near(p), same(p), "the point given along the light");
+            assert!(!bright(far(-p)), "no second line on the far side, {step} at {z}");
+            if want { on += 1 } else { off += 1 }
+        }
+    }
+    assert!(on >= 50 && off >= 200, "{on} on the line, {off} beside it");
+}
+
+/// The same cylinder with a light along X at y = 50, z = 7: the arc at z = 7, as wide at the sides
+/// as in the middle, on the half that faces the light. The flat ends stay plain.
+#[test]
+fn a_light_line_across_a_cylinder_is_an_arc_on_the_side_of_the_light() {
+    let Some(c) = capturer() else { return };
+    let light = Light { direction: Vec3::X, through: Vec3::new(0.0, 50.0, 7.0), width: 5.0 };
+    let near = pixels_of(c, solid(cylinder()), Vec::new(), light, from(StandardView::Back));
+    let left = pixels_of(c, solid(cylinder()), Vec::new(), light, from(StandardView::Left));
+    let top = pixels_of(c, solid(cylinder()), Vec::new(), light, from(StandardView::Top));
+    for step in -14..=14 {
+        let turn = (f64::from(step) * 5.0).to_radians();
+        let n = Vec3::new(turn.sin(), turn.cos(), 0.0);
+        for (z, want) in [(-7.0, false), (3.9, false), (5.1, true), (7.0, true), (8.9, true), (10.1, false), (14.0, false)] {
+            let p = n * 10.0 + Vec3::Z * z;
+            assert_eq!(light.meets(p, n), Some(want), "{step} at {z}");
+            assert_eq!(bright(near(p)), want, "{} degrees round at {z}", step * 5);
+        }
+        // Seen from the side the arc runs to where the cylinder turns away from the light.
+        let n = Vec3::new(-turn.cos(), turn.sin(), 0.0);
+        if step != 0 {
+            assert_eq!(bright(left(n * 10.0 + Vec3::Z * 7.0)), step > 0, "{} degrees from the left", step * 5);
+        }
+        assert!(!bright(top(Vec3::new(9.0 * turn.sin(), 0.0, 15.0))), "the flat end is plain");
+    }
+}
+
+/// A flat face square to the light: normal and light run side by side, so the band is the disc
+/// round the place where the light goes through it, and a light beside it leaves it plain. Both
+/// hold as the view turns, though rounding leaves the normal a hair off the light (#2153).
+#[test]
+fn a_flat_face_square_to_the_light_holds_still_while_the_view_turns() {
+    let Some(c) = capturer() else { return };
+    let up = Vec3::new(1.0, -2.0, 3.0).normalized().unwrap();
+    let (u, v) = (Vec3::new(2.0, 1.0, 0.0).normalized().unwrap(), Vec3::new(-3.0, 6.0, 5.0).normalized().unwrap());
+    let tile = || {
+        let corners = [(-15.0, -15.0), (15.0, -15.0), (15.0, 15.0), (-15.0, 15.0)];
+        let positions = corners.iter().map(|&(a, b)| u * a + v * b).collect();
+        solid(Mesh { positions, normals: vec![up; 4], triangles: vec![[0, 1, 2], [0, 2, 3]], tri_face: vec![0; 2], ..Default::default() })
+    };
+    assert!(u.cross(v).dot(up) > 0.999, "seen from its outer side");
+    let grid = || (-14..=14).flat_map(|a| (-14..=14).map(move |b| (f64::from(a), f64::from(b))));
+    let through = Light { direction: up, through: u * 4.0 + v * 3.0 + up * 60.0, width: 12.0 };
+    let beside = Light { through: u * 24.0 + v * 9.0 + up * 60.0, ..through };
+    for step in 0..12 {
+        let cam = Camera { yaw: 0.45 + 0.002 * f64::from(step), pitch: 0.7 + 0.003 * f64::from(step), ..camera() };
+        let (disc, plain) = (pixels_of(c, tile(), Vec::new(), through, cam), pixels_of(c, tile(), Vec::new(), beside, cam));
+        for (a, b) in grid() {
+            let p = u * a + v * b;
+            let off = (a - 4.0).hypot(b - 3.0);
+            if (off - 6.0).abs() > 0.8 {
+                assert_eq!(bright(disc(p)), off < 6.0, "{off} from the light, view {step}");
+            }
+            assert!(!bright(plain(p)), "the light goes past the face, view {step} at {a}, {b}");
+        }
+    }
+}
+
+/// The same place on a sphere has the same colour from two views, one of them in perspective, and
+/// the line is where the definition puts it: a light that neither view looks along or across.
+#[test]
+fn a_light_line_stays_on_the_model_as_the_view_turns() {
+    let Some(c) = capturer() else { return };
+    let front = camera();
+    let turned = Camera { yaw: front.yaw + 0.5, pitch: front.pitch + 0.3, fov: 0.8, ..front };
+    let direction = Vec3::new(2.0, 1.0, 2.0).normalized().unwrap();
+    let light = Light { direction, through: Vec3::new(5.0, -45.0, 20.0), width: 18.0 };
+    let (first, second) = (pixels_of(c, solid(sphere()), Vec::new(), light, front), pixels_of(c, solid(sphere()), Vec::new(), light, turned));
+    let (mut on, mut off) = (0, 0);
+    for n in normals().into_iter().filter(|n| [front, turned].iter().all(|cam| n.dot(cam.back()) > 0.6)) {
+        let p = n * 15.0;
+        let Some(want) = light.meets(p, n) else { continue };
+        let (a, b) = (first(p), second(p));
+        assert_eq!((bright(a), bright(b)), (want, want), "normal {n:?}");
+        assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4), "normal {n:?} is {a:?} in one view, {b:?} in the other");
+        if want { on += 1 } else { off += 1 }
+    }
+    assert!(on > 10 && off > 100, "{on} on the line, {off} beside it");
+}
+
+/// An open sheet has two outer sides: the one that looks to the light has the line, whichever way
+/// the sheet's normals point, and the other has none. A section past the sheet changes neither.
+#[test]
+fn a_light_line_lies_on_the_side_of_a_sheet_that_looks_to_the_light() {
+    let Some(c) = capturer() else { return };
+    let sheet = || {
+        let corners = [(-15.0, -15.0), (15.0, -15.0), (15.0, 15.0), (-15.0, 15.0)];
+        let positions = corners.iter().map(|&(x, z)| Vec3::new(x, 0.0, z)).collect();
+        let mesh = Mesh { positions, normals: vec![-Vec3::Y; 4], triangles: vec![[0, 1, 2], [0, 2, 3]], tri_face: vec![0; 2], ..Default::default() };
+        vec![SceneMesh::sheet(Arc::new(mesh), Rgb(160, 165, 175))]
+    };
+    for clip in [Vec::new(), vec![(Vec3::X, 30.0)]] {
+        for (y, lit_from) in [(-50.0, StandardView::Front), (50.0, StandardView::Back)] {
+            let light = Light { direction: Vec3::Z, through: Vec3::new(3.0, y, 0.0), width: 6.0 };
+            for side in [StandardView::Front, StandardView::Back] {
+                let at = pixels_of(c, sheet(), clip.clone(), light, from(side));
+                for z in [-12.0, 0.0, 12.0] {
+                    for (x, on) in [(-10.0, false), (-1.0, false), (1.0, true), (3.0, true), (5.0, true), (7.0, false)] {
+                        let shown = bright(at(Vec3::new(x, 0.0, z)));
+                        assert_eq!(shown, on && side == lit_from, "light at y {y}, {x} from the {side:?} view, cut {clip:?}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A 30 mm square facing the view, its values -1 at the left, 1 at the right (0 down the

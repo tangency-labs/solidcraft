@@ -2357,6 +2357,10 @@ pub enum SurfaceAnalysis {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         light: Option<Vec3>,
     },
+    /// Zebra's light line: the highlight of one straight light, the line through `at` along
+    /// `direction` (unit length), a band `width` mm wide on a flat face. It stays where it is on
+    /// the model as the view turns.
+    LightLine { direction: Vec3, at: Vec3, width: f64 },
     /// Faces by draft angle to `pull`: past +`angle` green, past −`angle` red, between yellow.
     Draft { pull: Vec3, angle: f64 },
     /// Downward-facing regions past `angle` degrees from vertical in the build `direction`.
@@ -2797,6 +2801,7 @@ impl SurfaceAnalysis {
             // Bars standing upright around the viewer, half white: the picture as it always was.
             SurfaceAnalysis::Zebra { stripes, light: None } => M::Zebra { stripes, direction: Vec3::new(0.0, 0.0, 1.0), width: 0.5 },
             SurfaceAnalysis::Zebra { stripes, light: Some(light) } => M::Isophotes { stripes, light },
+            SurfaceAnalysis::LightLine { direction, at, width } => M::LightLine { direction, through: at, width },
             SurfaceAnalysis::Draft { pull, angle } => M::Draft { pull, angle },
             SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
                 let settings = solidcraft_feature_fabrication::overhang::Settings { direction, angle_deg: angle, angle_tolerance_deg };

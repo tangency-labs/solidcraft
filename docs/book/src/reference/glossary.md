@@ -719,6 +719,21 @@ revision or the copy was changed in the design, and update the copy. A copy from
 - **Elsewhere:** library link, catalog origin.
 - **For translators:** a note of where a copy came from; not a shop receipt or a payment.
 
+### light line
+
+The highlight of one straight light on a surface: the points whose normal, drawn out as a line, meets the light.
+
+It follows the surface and the place of the light, not the eye, so it stays where it is on the
+model as the view turns. Where two faces meet it reads as an *isophote* does: a break
+shows that only their positions fit, a corner that their directions fit too, and a smooth line
+that their curvature fits as well.
+
+- **In SolidCraft:** the Light line pattern in Zebra Analysis's details; `inspect.zebra` takes it
+  as `pattern: light_line`, with the light as the line through `light.at` along `light.direction`.
+- **Don't use:** highlight, which marks what is selected or under the pointer.
+- **Elsewhere:** highlight line.
+- **For translators:** the bright line seen on the surface, not the lamp it comes from.
+
 ### line group
 
 The set of line widths a drawing's lines are drawn in, named by the width of its wide line.

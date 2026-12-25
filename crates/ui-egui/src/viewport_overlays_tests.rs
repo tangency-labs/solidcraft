@@ -295,7 +295,7 @@ fn zebra_details_switch_the_pattern_and_place_the_light() {
     // Choosing an entry of the dropdown sends the choice with its index.
     let pick = |h: &mut Harness, selected: usize| {
         let Some((_, V::Choice { options, .. })) = settings(h).into_iter().find(|(id, _)| id == "pattern") else { panic!("a choice") };
-        assert_eq!(options, ["Reflection", "Isophotes"]);
+        assert_eq!(options, ["Reflection", "Isophotes", "Light line"]);
         crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("pattern".into(), V::Choice { selected, options }));
         h.frames(3);
     };
@@ -312,6 +312,34 @@ fn zebra_details_switch_the_pattern_and_place_the_light() {
     assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 20.0, light: Some(Vec3::X) }), "the light stays");
     let fewer = V::Slider { value: 14.5, min: 1.0, max: 200.0 };
     crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("stripes".into(), fewer));
+
+    // The light line keeps the light's direction and has a width in place of the stripes. The box
+    // is 17.3 mm across, so the band is a twentieth of that.
+    pick(&mut h, 2);
+    assert_eq!(ids(&h), ["pattern", "light", "width"]);
+    let line = |h: &Harness| match h.app.session.analysis {
+        Some(SurfaceAnalysis::LightLine { direction, at, width }) => (direction, at, width),
+        other => panic!("{other:?}"),
+    };
+    let across = 300f64.sqrt();
+    let (direction, at, width) = line(&h);
+    let above = Vec3::new(5.0, 5.0, 5.0 + across);
+    assert!(direction == Vec3::X && (width - across / 20.0).abs() < 1e-9, "{direction:?} {width}");
+    assert!([(at.x, above.x), (at.y, above.y), (at.z, above.z)].iter().all(|(a, w)| (a - w).abs() < 1e-9), "{at:?}");
+    // A new width leaves the light where it is; a new direction finds the light's place anew.
+    let wider = V::Length { value: 2.5, units: "mm".into(), decimals: 2 };
+    h.app.session.doc_mut().units = "in".into();
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("width".into(), wider));
+    assert_eq!(line(&h), (Vec3::X, at, 2.5), "in mm, whatever the design's unit");
+    let along_z = V::Axis { value: [0.0, 0.0, 1.0], current: "Z".into() };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("light".into(), along_z));
+    let (direction, at, width) = line(&h);
+    assert!((direction, width) == (Vec3::Z, 2.5) && (at.y - (5.0 - across)).abs() < 1e-9, "in front of the box: {at:?}");
+    pick(&mut h, 1);
+    assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 12.0, light: Some(Vec3::Z) }), "the stripes start anew");
+    let fewer = V::Slider { value: 14.5, min: 1.0, max: 200.0 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("stripes".into(), fewer));
+    h.frames(3);
 
     pick(&mut h, 0);
     assert_eq!(h.app.session.analysis, zebra(None));
@@ -2202,6 +2230,7 @@ fn live_analysis_status_uses_session_settings_and_declared_clear_without_history
     for (command, params, expected, key) in [
         ("inspect.zebra", json!({"stripes":14.5}), "14.5 stripes", false),
         ("inspect.zebra", json!({"stripes":14.5,"pattern":"isophote"}), "Isophotes · 14.5 stripes", false),
+        ("inspect.zebra", json!({"pattern":"light_line","light":{"direction":"X"}}), "Light line · X", false),
         ("inspect.draft", json!({"pull":[0,0,1],"angle":7.5}), "Z · 7.5°", true),
         ("inspect.environment_map", json!({}), "", false),
         ("inspect.accessibility", json!({"direction":[0,0,1]}), "from Z", true),

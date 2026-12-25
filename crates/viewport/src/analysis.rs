@@ -14,6 +14,11 @@ pub enum AnalysisMode {
     /// length), half white and half black. They follow the normal alone, so they stay where they
     /// are on the model as the view turns.
     Isophotes { stripes: f64, light: Vec3 },
+    /// The highlight of one straight light, the line through `through` along `direction` (world,
+    /// unit length): a band where the line through the surface point along its normal passes the
+    /// light within `width` / 2 (mm), on the side of the face the light is on. It stays where it
+    /// is on the model as the view turns.
+    LightLine { direction: Vec3, through: Vec3, width: f64 },
     /// Faces by draft angle (degrees) to `pull`.
     Draft { pull: Vec3, angle: f64 },
     /// Downward-facing surfaces steeper than `angle` from vertical, in degrees.

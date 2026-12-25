@@ -149,13 +149,13 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
     }
     let command = solidcraft_engine::find_command(&effect.command)?;
     let setting = match effect.setting {
-        StatusSetting::Zebra { stripes, pattern, .. } => {
-            let text = match pattern {
-                ZebraPattern::Reflection => "ui.viewport_status_stripes",
-                ZebraPattern::Isophote => "ui.viewport_status_isophotes",
-            };
-            formatted(text, "count", stripes.to_string())
-        }
+        StatusSetting::Zebra { stripes, pattern, light } => match pattern {
+            ZebraPattern::Reflection => formatted("ui.viewport_status_stripes", "count", stripes.to_string()),
+            ZebraPattern::Isophote => formatted("ui.viewport_status_isophotes", "count", stripes.to_string()),
+            ZebraPattern::LightLine => {
+                formatted("ui.viewport_status_light_line", "direction", light.map(|light| direction(light.direction)).unwrap_or_default())
+            }
+        },
         StatusSetting::Draft { pull, angle_deg } | StatusSetting::Overhang { direction: pull, angle_deg, .. } => {
             Text::User(format!("{} · {angle_deg}°", direction(pull)))
         }
