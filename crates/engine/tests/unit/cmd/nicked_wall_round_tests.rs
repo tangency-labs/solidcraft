@@ -20,9 +20,8 @@ fn volume(s: &mut Session) -> f64 {
 }
 
 /// #40654: a floor 5.1 thick with a wall on it, 45.8 long, and a hole of radius 5 through both, 4.9
-/// from the wall. The round of 6 on the wall's foot builds as in 0.72.0; it was refused, as a floor
-/// that narrows to a point between the wall and the hole. With the round made before the hole the
-/// part is the same.
+/// from the wall. The round of 6 on the wall's foot builds as in 0.72.0; it was refused with
+/// "SMLib's result is not a closed solid". With the round made before the hole the part is the same.
 ///
 /// By hand: the floor and the wall are (60.7 x 5.1 + 21.9 x 21.7) x 45.8 = 35943.84. The hole takes
 /// 25 pi x 5.1 of the floor and, 21.7 high, (25 acos 0.98 - 4.9 sqrt(25 - 4.9^2)) of the wall. The
