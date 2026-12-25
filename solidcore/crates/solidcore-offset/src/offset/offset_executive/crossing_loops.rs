@@ -4733,7 +4733,7 @@ impl OffsetExecutive {
                 Some(i) => round.get(i).copied(),
                 None => round.last().copied(),
             });
-            let after = place.and_then(|i| round.get(i + 1).or(round.first()).copied());
+            let after = place.and_then(|i| round.get(i + 1).or_else(|| round.first()).copied());
             let first = side(surface.evaluate_point(kernel, start)?, before, -1.0)? / per_uv;
             let last = side(surface.evaluate_point(kernel, end)?, after, 1.0)? / per_uv;
             // the direction of travel is (-nv, nu)
