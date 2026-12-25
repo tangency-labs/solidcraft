@@ -409,7 +409,8 @@ pub struct StudyExpectedOutside {
     pub below_ppm: f64,
     /// Above the upper limit of the requirement. 0 without one.
     pub above_ppm: f64,
-    /// Either.
+    /// Either. With `limits_only` variables less than the two added up, as those cannot be at the
+    /// worst for both sides at once.
     pub outside_ppm: f64,
 }
 
@@ -426,15 +427,16 @@ pub struct StudyPrediction {
     pub std_devs: f64,
     /// The statistical range, no wider than bounded processes allow.
     pub range: StudyRange,
-    /// Whether every process is normal. If not, `expected_outside` takes the sum as normal all the
-    /// same and is an estimate.
+    /// Whether every variable has a normal process, which makes `expected_outside` exact. If not, it
+    /// is an estimate that takes other shapes as normal, or with `limits_only` variables an upper
+    /// bound.
     pub all_normal: bool,
     /// The ids of the variables of which only the limits are known.
     pub limits_only: Vec<String>,
     /// What each other variable adds to the variance, in the equation's order.
     pub variance_shares: Vec<StudyVarianceShare>,
-    /// Expected failures; with `limits_only` variables the most there can be. Absent when no limit is
-    /// given.
+    /// Expected failures. With `limits_only` variables each number is the most there can be on its
+    /// own. Absent when no limit is given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_outside: Option<StudyExpectedOutside>,
 }
