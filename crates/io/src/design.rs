@@ -5045,6 +5045,22 @@ mod tests {
         let note = take_last_cache_partial().expect("the save says so");
         assert!(note.contains("unpacked") && note.contains("; 2 features left without a cached state"), "{note}");
 
+        // Read back by this build, with no final state to show; as another build's it is not read.
+        let bytes = write_design_container_with_cache(&self::document(), DesignCompression::Fast, None, Some(&two)).unwrap();
+        let mut reader = DesignContainerReader::new(Cursor::new(&bytes)).unwrap();
+        let (back, standing) = reader.cache_before_document().expect("this build's cache");
+        assert_eq!(standing, CacheStanding::Current);
+        assert!(!back.keeps_final_state() && back.final_state().is_err());
+        assert!(read_design_geometry(&bytes).is_none(), "nothing to show");
+        let mut entries = parts(&bytes);
+        let mut written: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        written["evaluation"] = json!("another build");
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&written).unwrap());
+        let bytes = package(&entries);
+        let mut reader = DesignContainerReader::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(reader.manifest_before_document().map(|(_, standing)| standing), Some(CacheStanding::Stale));
+        assert!(reader.cache_before_document().is_none(), "another build's cache without its final state");
+
         // A model saved while its checks ran is only ever shown: without its final state it is none.
         model.records["unchecked"] = json!(true);
         assert!(native_cache::encode_model(&model, document, space).is_err());
