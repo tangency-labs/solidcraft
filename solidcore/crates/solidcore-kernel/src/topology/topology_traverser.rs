@@ -1129,7 +1129,7 @@ fn shell_connectivity<M: FaceTraversalMarks + ?Sized>(
 }
 
 /// Outcome of bidirectional connectivity check between two vertices in a shell after
-/// removing a wire edge between them (not upstream; indexed-mark deletion path only).
+/// removing a wire edge between them (not upstream).
 pub(crate) enum WireSplitCheck {
     /// `v1` and `v2` remain connected in `shell`.
     Connected,

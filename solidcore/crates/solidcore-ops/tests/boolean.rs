@@ -5589,6 +5589,67 @@ fn a_box_and_a_cylinder_touching_at_a_rim_point_intersect_to_nothing() {
     }
 }
 
+/// A wall `length` long with a section of 1 x 12, its middle at `at` along its lowest edge, which
+/// runs `heading_deg` from +X at the level of `at`: its section turned `turn_deg` about that way.
+/// It is a box with its length along axis `axis`, so that each of the box's edges can be the lowest.
+#[allow(clippy::disallowed_methods)] // the test's own placement, not ops computing geometry
+fn leaning_wall(axis: usize, at: [f64; 3], length: f64, turn_deg: f64, heading_deg: f64) -> Body {
+    let (st, ct) = det::sin_cos(turn_deg.to_radians());
+    let (sh, ch) = det::sin_cos(heading_deg.to_radians());
+    // the section's corner that is lowest when turned
+    let low = [
+        length / 2.0,
+        if st > 0.0 { 0.0 } else { 1.0 },
+        if ct > 0.0 { 0.0 } else { 12.0 },
+    ];
+    let ways = [
+        [ch, sh, 0.0, 0.0],
+        [-sh * ct, ch * ct, st, 0.0],
+        [sh * st, -ch * st, ct, 0.0],
+    ];
+    let (mut origin, mut size, mut matrix) = ([0.0; 3], [0.0; 3], [[0.0; 4]; 4]);
+    for k in 0..3 {
+        let to = (axis + k) % 3;
+        origin[to] = -low[k];
+        size[to] = [length, 1.0, 12.0][k];
+        matrix[to] = ways[k];
+    }
+    matrix[3] = [at[0], at[1], at[2], 1.0];
+    let wall = make_box(origin, size).unwrap();
+    wall.transform(&matrix).unwrap();
+    wall
+}
+
+/// Two leaning walls stand side by side, more than 30 apart, on one level but for a rounding: they
+/// share nothing, and a cut by one leaves the other whole. A line along x from the lowest edge of
+/// the one passes that of the other 1e-10 or 2e-10 off. The kernel's ray along it met one of the
+/// two faces there and not the other, and so put the one wall inside the other: their
+/// intersection was the whole wall.
+#[test]
+fn leaning_walls_standing_side_by_side_share_nothing() {
+    all_fixes();
+    let (mut wrong, mut tried) = (Vec::new(), 0);
+    for (axis, off) in (0..3).flat_map(|k| [-2e-10, -1e-10, 1e-10, 2e-10].map(|d| (k, d))) {
+        for turn in [20.0, 70.0, 110.0, 160.0, 200.0, 250.0, 290.0, 340.0] {
+            // the far wall's lowest edge spans y -20..20 at least, the near one's -10..10
+            for heading in [30.0, 100.0] {
+                let far = || leaning_wall(axis, [100.3, 0.7, 0.0], 80.0, turn, heading);
+                let near_one = || leaning_wall(axis, [0.1, 0.2, off], 20.0, turn, 97.0);
+                for (a, b) in [(far(), near_one()), (near_one(), far())] {
+                    tried += 1;
+                    let r = boolean(a, b, BooleanOp::Intersect).map(|b| b.map(|b| volume(&b)));
+                    if r != Ok(None) {
+                        wrong.push((axis, off, turn, heading, r));
+                    }
+                }
+            }
+        }
+    }
+    let n = wrong.len();
+    wrong.truncate(8);
+    assert!(n == 0, "{n} of {tried}: {wrong:?}");
+}
+
 /// #33591: a tube (bore 7.5, outside 15, z from -27.5 to 0) whose bore's bottom edge has a round
 /// of radius 1, and a box whose side y = 7.5 touches the bore along the line x = 0. The round's
 /// torus (radii 8.5 and 1 about z = -26.5) is a saddle at its inner equator, so that side also
