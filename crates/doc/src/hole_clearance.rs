@@ -62,11 +62,12 @@ pub fn clearance_size_name(size: &str) -> Option<String> {
 /// Whether a clearance hole's bolt size is written out (`M4`, `M4x0.7-6H`, or `M7`, which the
 /// table lacks), not a text parameter or words expression that comes to one (#36051): a size the
 /// table or the thread service reads is the size itself, whatever parameter shares its name, as a
-/// thread's designation is. A parameter's name with no pitch after its `x` (`M4x_size`) is none.
+/// thread's designation is, and so is one with its length (`M6x1x20`). A parameter's name with no
+/// pitch after its `x` (`M4x_size`) is none.
 pub fn is_written_size(size: &str) -> bool {
     let size = size.trim();
     let pitch = size.split_once(['x', 'X']).map(|(_, p)| p);
-    let named = crate::expr::is_name_shaped(size) && pitch.is_some_and(|p| !p.chars().all(|c| c.is_ascii_digit()));
+    let named = crate::expr::is_name_shaped(size) && pitch.is_some_and(|p| !p.chars().all(|c| c.is_ascii_digit() || matches!(c, 'x' | 'X')));
     (clearance_row(size).is_some() && !named) || crate::read_thread(size).is_ok()
 }
 

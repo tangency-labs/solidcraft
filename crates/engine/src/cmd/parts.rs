@@ -2611,8 +2611,10 @@ fn size_in_hole(family: &str, hole: f64, thread: Option<&thread_forms::ScrewThre
     let name = |row: &Value| row.get("size").and_then(Value::as_str).map(str::to_string);
     let of_diameter = |major: f64| rows.iter().find(|row| diameter(row).is_some_and(|d| (d - major).abs() <= 1e-6)).and_then(name);
     // The thread the hole's own feature names is what it is tapped with, whatever drill it came
-    // out at (a reamed or class-tuned bore is off the standard drill).
-    if let Some(thread) = thread.filter(|_| threaded(family) && !barrel)
+    // out at (a reamed or class-tuned bore is off the standard drill). It sizes a part with a
+    // thread of its own, of any standard: its sizes have a pitch.
+    let screw = !barrel && rows.iter().any(|row| row.get("pitch").is_some());
+    if let Some(thread) = thread.filter(|_| screw)
         && let Some(size) = of_diameter(thread.major_diameter)
     {
         return Some(size);
@@ -5313,6 +5315,30 @@ mod tests {
         for (family, x, d, screw) in [("wood_screw", 10.0, 4.5, "4"), ("dowel_pin", 30.0, 12.0, "10"), ("dowel_pin", 50.0, 6.8, "8")] {
             let (made_for, plain) = (size_at(family, x, d / 2.0), size_at(family, x + 60.0, d / 2.0));
             assert!(made_for != screw && made_for == plain, "{family} at {x}: {made_for} beside {plain}");
+        }
+    }
+
+    /// A screw of any standard takes the size of the thread its hole is tapped with, not the
+    /// largest that fits the drill: a GOST screw and bolt at an M8 hole (6.8 mm drill, which M6
+    /// goes through), an inch screw at a 1/4-20 UNC one, which no inch size goes through.
+    #[test]
+    fn a_gost_or_inch_screw_takes_the_size_its_hole_is_tapped_for() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 12, "body_name": "Plate"}));
+        for (x, thread) in [(15.0, "M8"), (45.0, "1/4-20 UNC")] {
+            run(&mut s, "solid.hole", json!({"position": [x, 20, 12], "thread": thread}));
+        }
+        let holes = run(&mut s, "inspect.holes", json!({}))["holes"].clone();
+        let at = |x: f64| {
+            let of = |h: &&Value| (h["center"][0].as_f64().unwrap() - x).abs() < 1e-6;
+            json!([x + holes.as_array().unwrap().iter().find(of).unwrap()["diameter"].as_f64().unwrap() / 2.0, 20.0, 6.0])
+        };
+        for (family, x, size) in
+            [("socket_head_cap_screw_gost", 15.0, "M8"), ("hex_bolt_gost", 15.0, "M8"), ("hex_cap_screw_inch", 45.0, "1/4-20 UNC")]
+        {
+            let r = run(&mut s, "parts.insert", json!({"family": family, "at": at(x)}));
+            assert_eq!(r["size"], size, "{family}: {r}");
+            run(&mut s, "edit.undo", json!({}));
         }
     }
 

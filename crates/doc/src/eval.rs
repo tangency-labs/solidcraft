@@ -22168,15 +22168,15 @@ fn hole_head_diameter(f: &Feature, far: bool) -> Option<&str> {
 }
 
 /// The diameter text of a hole's counterbore or countersink, the near one or the far seat, as its
-/// field holds it (#36051). None for a hole without that recess.
-pub fn hole_recess_text(f: &Feature, far: bool) -> Option<&str> {
-    match &f.kind {
-        FeatureKind::Hole {
-            far: Some(crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. }),
-            ..
-        } if far => Some(w.as_str()),
-        FeatureKind::Hole { hole: HoleKind::Counterbore { cb_diameter: w, .. } | HoleKind::Countersink { cs_diameter: w, .. }, .. } if !far => {
-            Some(w.as_str())
+/// field holds it, and whether it is a countersink (#36051). None for a hole without that recess.
+pub fn hole_recess_text(f: &Feature, far: bool) -> Option<(bool, &str)> {
+    let FeatureKind::Hole { hole, far: seat, .. } = &f.kind else { return None };
+    match (far, hole, seat) {
+        (false, HoleKind::Counterbore { cb_diameter: w, .. }, _) | (true, _, Some(crate::HoleSeat::Counterbore { cb_diameter: w, .. })) => {
+            Some((false, w.as_str()))
+        }
+        (false, HoleKind::Countersink { cs_diameter: w, .. }, _) | (true, _, Some(crate::HoleSeat::Countersink { cs_diameter: w, .. })) => {
+            Some((true, w.as_str()))
         }
         _ => None,
     }

@@ -6577,17 +6577,26 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // with another `head_gap` as its numbers, and leaves out one typed to the head's own size, and
     // neither turns into the other by an OK. A recess given another size, or a new bolt or head,
     // is as the command recorded it; so is one of a hole that had no allowance and no record of
-    // it, an older design's, which takes its first allowance by the window.
+    // it, an older design's, which takes its first allowance by the window. The window sends the
+    // far seat as its sizes: such a hole's far recess as wide as its near one is the head's too.
+    let recess = |f: &Feature, far: bool| {
+        // A bare number is millimetres, which the window writes out.
+        let written = |d: &str| if solidcraft_doc::expr::is_bare_number(d) { format!("{} mm", d.trim()) } else { d.to_string() };
+        solidcraft_doc::hole_recess_text(f, far).map(|(countersink, d)| (countersink, written(d)))
+    };
     let keep = |far: bool| {
         let (FeatureKind::Hole { clearance: Some(was), allowance, .. }, FeatureKind::Hole { clearance: Some(bolt), .. }) = (&old.kind, &new.kind)
         else {
             return None;
         };
+        if (&was.size, &was.head) != (&bolt.size, &bolt.head) || recess(&old, far) != recess(&new, far) {
+            return None;
+        }
         let record = if far { &was.far_head_diameter } else { &was.head_diameter };
-        let same = (&was.size, &was.head) == (&bolt.size, &bolt.head)
-            && solidcraft_doc::hole_recess_text(&old, far) == solidcraft_doc::hole_recess_text(&new, far)
-            && (record.is_some() || allowance.is_some());
-        same.then(|| record.clone())
+        if record.is_some() || allowance.is_some() {
+            return Some(record.clone());
+        }
+        (far && was.head_diameter.is_none() && recess(&old, true) == recess(&old, false)).then(|| bolt.head_diameter.clone())
     };
     let (near, far) = (keep(false), keep(true));
     if let FeatureKind::Hole { clearance: Some(bolt), .. } = &mut new.kind {

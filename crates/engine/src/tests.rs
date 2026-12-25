@@ -10599,7 +10599,9 @@ fn a_head_sized_recess_still_grows_after_its_parameter_is_renamed() {
 ///   0.3 mm (6.1 mm, sent as numbers) grows to 6.3, one typed at the head's 6.5 mm (sent without
 ///   a size, as it is the head's) stays 6.5;
 /// - a hole of an older design, without an allowance or a record of its head's recess, given its
-///   first allowance by the window: 3.6 mm and 6.7 mm.
+///   first allowance by the window, which sends the far seat as its sizes: 3.6 mm, and 6.7 mm on
+///   both sides;
+/// - a recess given as the bare number 6.5, sent back without a size, stays 6.5 mm.
 #[test]
 fn edit_hole_ok_sizes_each_recess_by_what_changed() {
     let mut s = Session::default();
@@ -10616,6 +10618,7 @@ fn edit_hole_ok_sizes_each_recess_by_what_changed() {
     run(&mut s, "solid.hole", with(base(30.0, "normal"), json!({"head_gap": "0.3 mm", "far": "same", "name": "Gap"})));
     run(&mut s, "solid.hole", with(base(50.0, "normal"), with(typed("6.5 mm"), json!({"name": "Typed"}))));
     run(&mut s, "solid.hole", json!({"position": [70, 10, 10], "clearance": "M3", "head": "ISO 4762", "far": "same", "name": "Old"}));
+    run(&mut s, "solid.hole", with(base(90.0, "normal"), json!({"cb_diameter": 6.5, "name": "Bare"})));
     // An older design's hole: no record of its head's recess.
     let id = s.doc.find_feature("Old").unwrap().id;
     if let Some(solidcraft_doc::FeatureKind::Hole { clearance: Some(bolt), .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
@@ -10628,24 +10631,32 @@ fn edit_hole_ok_sizes_each_recess_by_what_changed() {
     redefine(&mut s, "Back", with(base(10.0, "normal"), json!({"far": "same"})));
     redefine(&mut s, "Gap", with(base(30.0, "close"), typed("6.1 mm")));
     redefine(&mut s, "Typed", with(base(50.0, "close"), json!({"far": "same"})));
-    redefine(&mut s, "Old", with(base(70.0, "normal"), json!({"far": "same"})));
+    redefine(&mut s, "Old", with(base(70.0, "normal"), json!({"far": typed("6.5 mm")["far"]})));
+    redefine(&mut s, "Bare", base(90.0, "normal"));
     assert!(feature_problems(&s).is_empty(), "{:?}", feature_problems(&s));
     assert_eq!(
         hole_walls(&mut s),
-        std::collections::BTreeMap::from([(10, vec![3.6, 6.7]), (30, vec![3.4, 6.3]), (50, vec![3.4, 6.5]), (70, vec![3.6, 6.7])])
+        std::collections::BTreeMap::from([
+            (10, vec![3.6, 6.7]),
+            (30, vec![3.4, 6.3]),
+            (50, vec![3.4, 6.5]),
+            (70, vec![3.6, 6.7]),
+            (90, vec![3.6, 6.5])
+        ])
     );
 }
 
 /// #36051: a bolt size is read as before wherever it can't be a parameter's name: `M4x0.7-6H`,
-/// `M4x0.7x20` and `M4X0,7` are M4 (ISO 273 normal fit 4.5 mm).
+/// `M4x0.7x20` and `M4X0,7` are M4 (ISO 273 normal fit 4.5 mm), `M6x1x20` is M6 (6.6 mm).
 #[test]
 fn bolt_sizes_that_name_no_parameter_are_read_as_before() {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10}));
-    for (x, size) in [(10, "M4x0.7-6H"), (30, "M4x0.7x20"), (50, "M4X0,7")] {
+    run(&mut s, "solid.box", json!({"length": 80, "width": 20, "height": 10}));
+    for (x, size) in [(10, "M4x0.7-6H"), (30, "M4x0.7x20"), (50, "M4X0,7"), (70, "M6x1x20")] {
         run(&mut s, "solid.hole", json!({"position": [x, 10, 10], "clearance": size}));
     }
-    assert_eq!(measured_holes(&mut s), std::collections::BTreeMap::from([(10, (4.5, None)), (30, (4.5, None)), (50, (4.5, None))]));
+    let expected = [(10, (4.5, None)), (30, (4.5, None)), (50, (4.5, None)), (70, (6.6, None))];
+    assert_eq!(measured_holes(&mut s), std::collections::BTreeMap::from(expected));
 }
 
 /// #36051: a hole that follows `screw`, which comes to M7 (no ISO 273 hole), given a thread whose
