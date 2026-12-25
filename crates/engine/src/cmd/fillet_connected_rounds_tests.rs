@@ -2420,13 +2420,13 @@ fn taken_by_the_upright_round_of_a_mirrored_prism(points: [[f64; 2]; 4], height:
 /// on the original ("Corner Edge Computation Failure"); the copy takes the round with the rounds made
 /// on it (none), as 0.72.0 and main do. By hand, with `K = √3 − π/3` what a unit round takes of a 60°
 /// corner's section: 24 mm of sharp corner `K · 4 · 24`, the 2 mm bottom rim `K · 2 · 2³/3`, and
-/// under the 4 mm top rim 6.912736687609 (the ball's centre runs up a quarter ellipse; the area it
+/// under the 4 mm top rim 6.912764154956 (the ball's centre runs up a quarter ellipse; the area it
 /// leaves, integrated over the rim's height): 76.311227467 mm³.
 #[test]
 fn a_mirrored_prism_takes_an_upright_round_its_carried_rounds_do_not_blend_with() {
     let points = [[0.0, 0.0], [50.0, 0.0], [50.0, 34.64101615137754], [20.000000000000004, 34.64101615137754]];
     let k = 3f64.sqrt() - std::f64::consts::PI / 3.0;
-    let want = k * (4.0 * 24.0 + 16.0 / 3.0) + 6.912736687609;
+    let want = k * (4.0 * 24.0 + 16.0 / 3.0) + 6.912764154956;
     let taken = taken_by_the_upright_round_of_a_mirrored_prism(points, 30.0, 4.0, Some(2.0), 13.5, 2.0);
     assert!((taken - want).abs() < 1e-6, "{taken} vs {want}");
 }

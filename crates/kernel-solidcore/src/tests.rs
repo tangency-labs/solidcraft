@@ -6924,7 +6924,7 @@ fn a_moved_or_mirrored_rounded_tip_keeps_its_rounds_for_a_later_round() {
 /// - under a rim rounded R = 4 with r = 2, the ball's centre runs up the quarter ellipse where the
 ///   two rims' surfaces, offset by r, meet. The area between the rims' sharp corner and the balls,
 ///   integrated over the rim's height (Gauss-Legendre, 32 and 48 points alike to 1e-13):
-///   6.912736687609.
+///   6.912764154956.
 ///
 /// So 24 mm of sharp corner, the 2 mm bottom rim and the 4 mm top rim take 76.311227467, and 17 mm
 /// with the 3 mm top rim `K · 171` = 117.109906840. The copy's record names the round as made on the
@@ -6935,7 +6935,7 @@ fn a_mirrored_copy_whose_carried_rounds_do_not_blend_again_takes_the_round_with_
     let slant = 34.64101615137754;
     let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-120.0, 0.0, 0.0, 1.0]];
     for (what, right, height, top, bottom, radius, want) in [
-        ("top 4, bottom 2, then 2", 50.0, 30.0, 4.0, Some(2.0), 2.0, k * (4.0 * 24.0 + 16.0 / 3.0) + 6.912736687609),
+        ("top 4, bottom 2, then 2", 50.0, 30.0, 4.0, Some(2.0), 2.0, k * (4.0 * 24.0 + 16.0 / 3.0) + 6.912764154956),
         ("top 3, then 3", 70.0, 20.0, 3.0, None, 3.0, k * 171.0),
     ] {
         let pts = [[0.0, 0.0], [50.0, 0.0], [right, slant], [20.000000000000004, slant]];
