@@ -16,6 +16,9 @@ use std::collections::HashMap;
 #[test]
 #[ignore = "renders full Drawing workspace images for review"]
 fn render_saved_broken_view_on_sheet() {
+    // Every command family, before the first command lookup: this binary doesn't otherwise link
+    // engine-app, so its load-time install (`test-support`) would not run.
+    solidcraft_engine_app::install();
     use serde_json::json;
     let mut h = Harness::new();
     h.app.preferences.workspace_follows_view = false;
@@ -93,6 +96,7 @@ fn render_saved_broken_view_on_sheet() {
 
 #[test]
 fn render_oblique_sample_for_alignment_review() {
+    solidcraft_engine_app::install();
     let mut h = Harness::new();
     h.ctx = egui::Context::default();
     solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);

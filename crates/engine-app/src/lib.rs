@@ -51,7 +51,7 @@ mod install_at_load {
 }
 
 /// [`Session::default`], with every command family installed first: for tests and tools that make
-/// a session without a program's `main` (or `SolveApp::new`) having called [`install`].
+/// a session without a program's `main` having called [`install`].
 pub fn session() -> Session {
     install();
     Session::default()

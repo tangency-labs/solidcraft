@@ -198,6 +198,9 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> Result<(), String> {
+    // Every command family, before the first command lookup: a bench is a program of its own, and
+    // the UI crate no longer installs them.
+    solidcraft_engine_app::install();
     // The scenario harness constructs a large SolveApp. Windows' main thread stack is small.
     std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(run).map_err(|e| e.to_string())?.join().map_err(|_| "benchmark thread failed")?
 }
