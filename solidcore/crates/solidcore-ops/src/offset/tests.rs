@@ -2196,9 +2196,12 @@ fn a_piece_of_a_hole_reached_from_another_side_is_no_reason_to_refuse() {
 /// crossings. 67204.336909 - 166.991985 - 9.8 x 3208.427252 = 35594.758.
 ///
 /// The same part upside down, with the bottom open, has the same volume. With the blind hole 5
-/// deep instead, its wall ends at 9.1 - 4.3 = 4.8: under that the piece is missing, from 4.3 up, so
-/// the shell stays refused.
+/// deep instead, its wall ends at 9.1 - 4.3 = 4.8: under that the piece belongs to the hole's own
+/// wall, from 4.3 up. The body has 1.78 of the blind hole's section more, and the lowest 0.5 of the
+/// cavity is less only the grown rectangle and the parts of the grown disc past its left, 2.66 from
+/// the centre, and past its top, 6.069 from it (the corner is 6.63 off): 415.866572.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_piece_of_a_hole_inside_a_blind_holes_wall_is_judged_from_the_cavitys_floor() {
     all_fixes();
     let cut = |b: Body, tool: Body| {
@@ -2228,13 +2231,12 @@ fn a_piece_of_a_hole_inside_a_blind_holes_wall_is_judged_from_the_cavitys_floor(
     let bottom = open(&b, 0.0);
     shells_to(&b, &[bottom], 4.3, want, "the same upside down");
 
+    let without_blind = 19.841 * 19.429 + disc_segment(6.3, 2.66) + disc_segment(6.3, 6.069);
+    let want = want + 1.78 * PI * 2.8 * 2.8 - 0.5 * (561.532_748_331 - without_blind);
     for (down, z) in [(false, 14.1), (true, 0.0)] {
         let b = part(5.0, down);
-        let before = volume(&b);
-        let made = shell(&b, &order(&b), &[open(&b, z)], -4.3);
-        let said = format!("{made:?}");
-        assert!(said.contains("ComesApartAroundHole"), "{down}: {said}");
-        assert!(rel(volume(&b), before) < 1e-12, "changed");
+        let what = format!("a blind hole that ends above the floor, upside down {down}");
+        shells_to(&b, &[open(&b, z)], 4.3, want, &what);
     }
 }
 
