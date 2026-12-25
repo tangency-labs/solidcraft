@@ -13,7 +13,7 @@
 //! radial sector at an edge and the points of the edges both read either side: an intersection
 //! kept the bands of both walls, a difference dropped both.
 //!
-//! **The proof** ([`piece_witness`]). The two meridians are lines (a cone's or a cylinder's)
+//! **The proof** ([`piece_region`]). The two meridians are lines (a cone's or a cylinder's)
 //! and circles (a sphere's, a torus's), at least one a circle, the axis the cone's or the
 //! torus's. Let `u` be the direction from the circle's centre square to the line, or along the
 //! line of the two circles' centres, to where the two come nearest touching, and `t` the
@@ -57,14 +57,15 @@
 //! a split slices with an open wall, whichever body that is from, and wants the pieces on both
 //! sides of it. Without a solid region in both operands no piece is proved.
 //!
-//! **The class** is that of the point three intersection tolerances (and under half the smaller
-//! radius) off that point of `f` along `u`, on the side away from the other wall: clear of that
-//! wall, and nearer it than a strip's, since the other operand can be a pipe a fraction of a
-//! micrometre thick.
+//! **The class** is the region the other wall's face `g` bounds on the side `f` lies on: `f` is
+//! nearer `g` than any other wall can be, since the other operand can be a pipe a fraction of a
+//! micrometre thick but no thinner than the tolerance. It is read from `g` itself. A ray cast from
+//! a point a hair off `g` can pass the thin band's edges within their tolerance and meet nothing,
+//! and gave the inside of a cone for a point outside it.
 //!
 //! | Rust | What |
 //! |------|------|
-//! | [`piece_witness`] | where a face is such a piece, the point whose class it takes |
+//! | [`piece_region`] | where a face is such a piece, the region of the other operand it lies in |
 //!
 //! Deviations: not upstream. Exact circles only: walls whose axes part by more than a hundredth
 //! of the contact tolerance over their own size do not cross in circles to what the band is deep,
@@ -78,18 +79,18 @@ use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
+use crate::nurbs::knots::Side;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
+use crate::topology::face::p2::face_side_regions;
 use crate::topology::face::p4 as face4;
-use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, Brep, EdgeId, FaceId, RegionId, VertexId};
 
 /// How far two axes may part over the walls' own size and still be one, in contact tolerances:
 /// a hundredth of the least depth of a band, so that the walls cross in circles.
 const COAXIAL: f64 = 0.01;
-
-/// How far off the piece the witness lies, in intersection tolerances: clear of the other wall,
-/// and no further, since the other operand can be a thin pipe.
-const WITNESS_STEP: f64 = 3.0;
 
 /// How near a crossing, in half chords, an edge's points may all lie and not reach into the band.
 const CLEAR: f64 = 0.9;
@@ -389,6 +390,47 @@ impl Between {
         Ok(proved.then_some((middle, out)))
     }
 
+    /// The region that face `g` of `opposite`, the wall beside the one asked for, bounds on that
+    /// wall's side of it, at `t` in the direction `out` from the axis; `None` where the kernel
+    /// gives no normal there.
+    ///
+    /// # Errors
+    ///
+    /// Those of the queries of the face, its surface and its two sides.
+    fn region_beside(
+        &self,
+        k: &Kernel,
+        opposite: &Brep,
+        g: FaceId,
+        t: f64,
+        out: Vec3,
+    ) -> Result<Option<RegionId>> {
+        let Some(surface) = opposite.face(g)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let [_, beside] = &self.arcs;
+        let foot = self.at(t, beside.at(t), out);
+        let further = if self.out { 1.0 } else { -1.0 };
+        let towards = self.at(t, beside.at(t) + further * self.band.radius, out) - foot;
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let normal = surface
+            .drop_point::<NoObject>(k, foot, &domain, &DropPointOptions::default())
+            .and_then(|at| surface.evaluate_normal(k, at.result_uv, Side::Left, Side::Left));
+        let along = match normal {
+            Ok(normal) => normal.dot(towards),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let [above, below] = face_side_regions(opposite, g)?;
+        Ok(if along > 0.0 {
+            above
+        } else if along < 0.0 {
+            below
+        } else {
+            None
+        })
+    }
+
     /// Whether every face of `own` is proved to be a piece of the band ([`Self::proved`]), or
     /// has nothing of the band beside a wall of `opposite` ([`Self::beside`]).
     ///
@@ -475,20 +517,19 @@ impl Between {
 
 /// Where face `f` of `source` is a piece of the thin band along which its wall and a coaxial
 /// wall of `opposite` cross past touching by a hair, and so is every other face of either wall
-/// that lies in that band (the module's proof): the point whose class it takes, three
-/// intersection tolerances off the piece on the side away from that wall; `None` where that is
-/// not proved, or where an operand is a sheet, which has no material for the bands of the two
-/// walls to bound.
+/// that lies in that band (the module's proof): the region of `opposite` it lies in, the one
+/// that wall bounds on the piece's side; `None` where that is not proved, or where an operand is
+/// a sheet, which has no material for the bands of the two walls to bound.
 ///
 /// # Errors
 ///
 /// Those of the queries of the regions, faces, edges, vertices and curves.
-pub(crate) fn piece_witness(
+pub(crate) fn piece_region(
     k: &Kernel,
     source: Operand<'_>,
     f: FaceId,
     opposite: Operand<'_>,
-) -> Result<Option<Point3>> {
+) -> Result<Option<RegionId>> {
     // (a split slices with an open wall)
     if !has_solid_region(source.brep)? || !has_solid_region(opposite.brep)? {
         return Ok(None);
@@ -506,22 +547,16 @@ pub(crate) fn piece_witness(
         let Some((middle, out)) = between.proved(k, source, f, opposite.brep, g)? else {
             continue;
         };
-        let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
-        let step = (WITNESS_STEP * reach).min(0.5 * between.band.radius);
-        let step = if between.out { step } else { -step };
-        let [arc, _] = between.arcs;
-        let height = arc.at(middle) + step;
-        // a band nearer the axis than the step has no witness on its own side of the axis
-        if between.band.point(middle, height).0 <= 0.0 {
-            continue;
-        }
         // the pieces fit together only where they are all read alike
         let Some(beside) = Between::of(k, wall, own) else {
             continue;
         };
         let all = between.all_proved(k, source, opposite.brep)?
             && beside.all_proved(k, opposite, source.brep)?;
-        return Ok(all.then(|| between.at(middle, height, out)));
+        if !all {
+            return Ok(None);
+        }
+        return between.region_beside(k, opposite.brep, g, middle, out);
     }
     Ok(None)
 }

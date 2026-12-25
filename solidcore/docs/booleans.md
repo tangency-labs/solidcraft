@@ -1247,7 +1247,7 @@ What the port does today:
   within the intersection tolerance of the wall (the same torus 1.2e-5 past touching), which is
   taken as lying on the wall before the bands are read; and the cut of a torus 2e-5 deep out of a
   ball.
-  A band can also come in more pieces (`piece_witness`, `boolean/band_pieces.rs`). A torus's
+  A band can also come in more pieces (`piece_region`, `boolean/band_pieces.rs`). A torus's
   seam circle runs along its outer equator, where a coaxial cylinder comes nearest it, so there
   the seam splits the thin band in two; and the seam of each wall is imprinted in the other
   wall's band where the two seams lie apart, which splits it again. No piece has the two whole
@@ -1261,9 +1261,10 @@ What the port does today:
   the smaller radius, and every edge of the face, a circle about the axis or a line or arc from
   one such circle to another, lies between the crossings on its own wall's short arc. A point of
   the band midway between the face's outermost circles must classify into the face, and its foot
-  on the other wall into a face of that wall. The piece takes the class of the point three
-  intersection tolerances off it, away from the other wall (nearer than a strip's: the other
-  operand can be a thin pipe).
+  on the other wall into a face of that wall. The piece lies in the region that
+  face bounds on the piece's side, read from the face's own two sides: a ray cast from a point a
+  hair off the wall can pass the band's edges within their tolerance and meet nothing, and took a
+  point outside a cone for one inside it.
   The proof gives a class only where every face of either wall that lies in the band beside the
   other wall is proved: one piece read by it beside another read by the radial sector can leave
   the sliver between them open. An edge both operands share across the band, such as the end of a

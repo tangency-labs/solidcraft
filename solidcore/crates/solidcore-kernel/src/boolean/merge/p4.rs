@@ -77,7 +77,7 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
-use crate::boolean::band_pieces::{piece_witness, Operand};
+use crate::boolean::band_pieces::{piece_region, Operand};
 use crate::boolean::wall_strips::strip_witness;
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
@@ -3004,12 +3004,12 @@ fn witness(
 /// the region of the point just inside that wall, classified with the boundary solve. `None`
 /// where `f` is no such strip, or the point finds no region. A band between the two circles two
 /// coaxial surfaces of revolution cross in is read the same way (#29896, #34750), and so is
-/// a piece of one, split by a wall's own seam circle or by the walls' seams ([`piece_witness`],
+/// a piece of one, split by a wall's own seam circle or by the walls' seams ([`piece_region`],
 /// #31836); `common` is the common edges of `source` and of `opposite`.
 ///
 /// # Errors
 ///
-/// Those of [`strip_witness`] and [`piece_witness`]; a cancellation or an unported step of the
+/// Those of [`strip_witness`] and [`piece_region`]; a cancellation or an unported step of the
 /// classification.
 fn strip_region(
     source_k: &Kernel,
@@ -3019,8 +3019,7 @@ fn strip_region(
     opposite: &mut Brep,
     common: [&[EdgeId]; 2],
 ) -> Result<Option<RegionId>> {
-    let mut witness = strip_witness(source_k, source, f, opposite)?;
-    if witness.is_none() {
+    let Some(witness) = strip_witness(source_k, source, f, opposite)? else {
         let [own, others] = common;
         let source = Operand {
             brep: source,
@@ -3030,10 +3029,7 @@ fn strip_region(
             brep: opposite,
             common: others,
         };
-        witness = piece_witness(source_k, source, f, opposite)?;
-    }
-    let Some(witness) = witness else {
-        return Ok(None);
+        return piece_region(source_k, source, f, opposite);
     };
     let query = BrepQuery::of_brep(opposite);
     let located = ignored(p1::classify_point_editing_disabled(

@@ -22,6 +22,7 @@ mod smlib {
     use crate::ops::BoolOp;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
+    use solidcore_record::Vec3;
 
     #[cfg(test)]
     thread_local! {
@@ -114,7 +115,7 @@ mod smlib {
             });
             let stands = crate::par::map_on_threads(&unjudged, JUDGED_AT_ONCE, |u| {
                 let [a, b] = &u.operands;
-                passes(Ok(Some(&u.made)), &[a, b])
+                passes(Ok(Some(&u.made)), &[a, b]) && !gained_material(&u.made, a, b, BoolOp::Cut)
             });
             let refused = stands.iter().position(|s| *s != Some(true));
             #[cfg(test)]
@@ -230,13 +231,45 @@ mod smlib {
     /// smaller of the two, which neither can: a ball that touched a ring all round its hole within
     /// the tolerance came back joined to it from an intersection (#31836). Measured as in
     /// [`lost_a_piece`]; a sheet among them, which has no volume, says nothing.
+    ///
+    /// Asked only where a ball of one only just touches or crosses a wall of the other
+    /// ([`a_ball_nearly_touches`]): integrating the volumes takes longer than the cut itself.
     fn gained_material(body: &Body, a: &Body, b: &Body, op: BoolOp) -> bool {
+        if !a_ball_nearly_touches(a, b) {
+            return false;
+        }
         let holds = |b: &Body| b.measured_volume().ok().filter(|v| *v > 0.0);
         let most = match op {
             BoolOp::Intersect => holds(a).zip(holds(b)).map(|(a, b)| a.min(b)),
             _ => holds(a),
         };
         holds(body).zip(most).is_some_and(|(volume, most)| volume > most * (1.0 + LOST))
+    }
+
+    /// How far a ball's radius may be from one that touches a wall, mm, for the boolean to be able
+    /// to miss the circle they cross in: well past the tolerances the kernel meets faces to (0.00001
+    /// and 0.00002 mm) and a ball a tenth of a micrometre off a ring's axis, far below any cut.
+    const NEARLY_TOUCHES: f64 = 1e-3;
+
+    /// Whether a spherical face of `a` or `b` lies on a sphere that only just touches or crosses
+    /// a wall of the other body ([`cad_geom::ball_touch`]), or may: a wall that does not tell
+    /// counts where its box comes as near the sphere's centre as the sphere is large.
+    fn a_ball_nearly_touches(a: &Body, b: &Body) -> bool {
+        use solidcore_record::brep::Surface;
+        [(a, b), (b, a)].into_iter().any(|(balls, walls)| {
+            let walls_of = &walls.kernel_record().faces;
+            balls.kernel_record().faces.iter().any(|ball| {
+                let Surface::Sphere { frame, radius } = &ball.surface else { return false };
+                let asked: Vec<_> =
+                    walls_of.iter().map(|w| cad_geom::ball_touch::ball_nearly_touches(frame.origin, *radius, &w.surface, NEARLY_TOUCHES)).collect();
+                asked.contains(&Some(true))
+                    || asked.contains(&None) && {
+                        let [x, y, z] = frame.origin;
+                        let near = walls.faces_near(Vec3::new(x, y, z), radius + NEARLY_TOUCHES);
+                        near.is_none_or(|near| asked.iter().zip(near).any(|(told, near)| told.is_none() && near))
+                    }
+            })
+        })
     }
 
     /// The refusal of a cut or an intersection that [`gained_material`].

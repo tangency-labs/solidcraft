@@ -929,12 +929,14 @@ impl Witnesses {
 
     /// Not upstream (tangency-labs/solidcraft#31836): a vertex of `result`, a difference or an
     /// intersection that holds no face but the first operand's own (as in
-    /// [`Witnesses::tool_missed`]), that lies past a skin ([`skin_reach_3d`]) of its tolerance
-    /// on the side of the second operand the operation takes away. All of the result is on the
-    /// other side or on the second operand's boundary, so such a vertex shows the operands met
-    /// and the merge took none of it: a ball that touched a ring all round its hole, both its
+    /// [`Witnesses::tool_missed`]), that lies past twice a skin ([`skin_reach_3d`]) of its
+    /// tolerance on the side of the second operand the operation takes away. All of the result is
+    /// on the other side or on the second operand's boundary, so such a vertex shows the operands
+    /// met and the merge took none of it: a ball that touched a ring all round its hole, both its
     /// poles clear of the ring, was their intersection whole. An intersection of at most
     /// [`FEW_VERTICES`] is asked whatever its faces are: the merge can make that ball's face anew.
+    /// A result that is wrong only by a thin band between two walls, at most twice the intersection
+    /// tolerance deep, keeps vertices nearer than that and is let through as before.
     ///
     /// # Errors
     /// Those of [`vertices`].
@@ -959,7 +961,7 @@ impl Witnesses {
         }
         let points: Vec<_> = vertices(k, result)?
             .into_iter()
-            .map(|(p, tol)| (p, skin_reach_3d(tol)))
+            .map(|(p, tol)| (p, skin_reach_3d(skin_reach_3d(tol))))
             .collect();
         let located = locate_points_with_tolerances(k, &check.against, &points);
         Ok(points
