@@ -1414,9 +1414,9 @@ mod tests {
         let homogeneous = vec![[4.0, 0.0, 1.0, 1.0], [4.0 * half, 4.0 * half, half, half], [0.0, 4.0, 1.0, 1.0]];
         let curves = [
             (Curve::Line { start: [1.0, 2.0, 3.0], end: [11.0, 22.0, 23.0] }, [0.0, 1.0]),
-            (Curve::Circle { frame, radius: 10.0 }, quarter),
-            (Curve::Circle { frame, radius: 4.0 }, turn),
-            (Curve::Ellipse { frame, radii: [6.0, 3.0] }, turn),
+            (Curve::Circle { frame: frame.clone(), radius: 10.0 }, quarter),
+            (Curve::Circle { frame: frame.clone(), radius: 4.0 }, turn),
+            (Curve::Ellipse { frame: frame.clone(), radii: [6.0, 3.0] }, turn),
             (Curve::Ellipse { frame, radii: [6.0, 3.0] }, quarter),
             (Curve::Spline { knots, points }, [0.0, 1.0]),
             (Curve::RationalSpline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], homogeneous }, [0.0, 1.0]),
@@ -1452,7 +1452,13 @@ mod tests {
         let mut reader = crate::read::Reader::new(&ex, crate::read::Units::default());
         let read: Vec<_> = members.iter().map(|id| reader.curve(*id).unwrap()).collect();
         for (i, (id, curve)) in members.iter().zip(&set.curves).enumerate() {
-            assert_eq!(ex.get(*id).unwrap().params()[0].as_str(), Some(format!("c{i}").as_str()));
+            // The weighted arc is a complex entity, with its name in a part of its own.
+            let name = format!("c{i}");
+            let named = match ex.get(*id).unwrap().params() {
+                [first, ..] => first.as_str() == Some(&name),
+                [] => text.contains(&format!("REPRESENTATION_ITEM('{name}')")),
+            };
+            assert!(named, "{name}: {text}");
             let bounded = curves::bounded(&curve.curve, curve.interval, MIN_UNCERTAINTY).unwrap();
             assert_eq!(*read[i], bounded.step(), "c{i}");
         }
