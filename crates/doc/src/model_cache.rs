@@ -2928,10 +2928,13 @@ fn cache_adopted_result(
     key.reached
 }
 
-/// Whether `doc` has an in-place Move whose record a later Mirror or Pattern of features reads
-/// (#32379): only such a design needs the Moves' records in its saved model.
+/// Whether `doc` has an in-place Move or an Align whose record a later Mirror or Pattern of features
+/// reads (#32379, #40529): only such a design needs the Moves' records in its saved model.
 fn has_move_read_by_copier(doc: &Document) -> bool {
-    doc.features.iter().enumerate().any(|(at, f)| matches!(f.kind, FeatureKind::Move { copy: false, .. }) && crate::eval::copier_after(doc, at))
+    doc.features
+        .iter()
+        .enumerate()
+        .any(|(at, f)| matches!(f.kind, FeatureKind::Move { copy: false, .. } | FeatureKind::Align { .. }) && crate::eval::copier_after(doc, at))
 }
 
 /// Whether `doc` has a tapped hole whose thread is cut into its wall.

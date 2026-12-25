@@ -2217,8 +2217,8 @@ impl OriginFrames {
     }
 }
 
-/// What an in-place Move did (#32379): the bodies it moved and the motion it gave them, so a
-/// Mirror or Pattern of a feature made before it carries that feature's copies the same way
+/// What an in-place Move (#32379) or an Align (#40529) did: the bodies it moved and the motion it
+/// gave them, so a Mirror or Pattern of a feature made before it carries that feature's copies the same way
 /// ([`moves_since`]), whatever rebuilt those bodies since.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MoveRecord {
@@ -2319,7 +2319,7 @@ pub struct ModelState {
     /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
     /// empty ([`crate::Feature::body_name_slots_left_out`]).
     pub(crate) pattern_left_out: BTreeMap<u64, Vec<usize>>,
-    /// The in-place Moves so far, by feature id ([`MoveRecord`]).
+    /// The in-place Moves and the Aligns so far, by feature id ([`MoveRecord`]).
     pub(crate) moved: BTreeMap<u64, MoveRecord>,
     /// The original slots of the bodies a pattern made when individual copies were omitted.
     pattern_body_layouts: BTreeMap<u64, PatternBodyLayout>,
@@ -5651,6 +5651,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // is added after: from that Move on, the model is evaluated again with the record. A Move
         // no copier follows keeps its saved state.
         "move-records-its-motion-32379".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Align { .. }) && doc.features.iter().position(|g| g.id == f.id).is_some_and(|at| copier_after(doc, at)) {
+        // Saved Aligns predating their record rebuild once in the same case (#40529): the copies
+        // of a feature made before the Align landed where it was drawn.
+        "align-records-its-motion-40529".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()) {
         // Saved Mirrors and Patterns of features predating copies carried by the Moves made

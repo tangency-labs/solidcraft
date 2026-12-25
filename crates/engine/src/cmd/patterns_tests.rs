@@ -12996,6 +12996,87 @@ fn rectangular_pattern_sheet_fold_applies_copies_in_order() {
     assert_eq!(st2.surface_sheets[1].sheet.panels.len(), 2, "second sheet receives the translated fold");
 }
 
+/// #40529: a Pattern of a fold or a cut made before its body was moved or aligned gives the same part
+/// as the Pattern made first and moved with the body. Move recorded its motion for such copies and
+/// Align did not, so after an Align the copy landed where the source was drawn, or was refused.
+#[test]
+fn a_copy_of_an_earlier_feature_follows_a_move_and_an_align_alike() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Part {
+        Fold,
+        Cut,
+    }
+    // What the part holds, once its body is carried by `by` with `cmd` before or after the pattern,
+    // and a hole is then drilled where the carried part has its flat.
+    let made = |part: Part, cmd: &str, by: [f64; 3], carried_first: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let source = match part {
+            Part::Fold => {
+                run(&mut s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Part"}));
+                run(&mut s, "sheet.fold", json!({"points": [[35, 0, 0], [35, 60, 0]], "angle": "90 deg", "fixed": [70, 30, 0], "name": "Source"}))
+            }
+            Part::Cut => {
+                run(&mut s, "solid.extrude", json!({"sketch": "Blank", "distance": 10, "body_name": "Part"}));
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"diameter": 6, "height": 10, "base": [20, 20, 0], "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Source"}),
+                )
+            }
+        };
+        assert!(source["warning"].is_null(), "{source}");
+        let carry = |s: &mut Session| {
+            let params = match cmd {
+                "solid.move" => json!({"bodies": ["Part"], "translate": by}),
+                _ => json!({"bodies": ["Part"], "from": [0, 0, 0], "to": by}),
+            };
+            run(s, cmd, params);
+        };
+        if carried_first {
+            carry(&mut s);
+        }
+        let said = s
+            .execute("solid.pattern.rectangular", &json!({"features": ["Source"], "dir1": [1, 0, 0], "count1": 2, "spacing1": "20 mm"}))
+            .unwrap_or_else(|e| panic!("{cmd} {by:?}, carried first {carried_first}: {e}"));
+        assert!(said["warning"].is_null(), "{said}");
+        if !carried_first {
+            carry(&mut s);
+        }
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 5, "height": 30, "base": [85.0 + by[0], 30.0 + by[1], by[2] - 10.0], "axis": "Z", "operation": "cut", "targets": ["Part"]}),
+        );
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{m}");
+        let b = &m["bodies"][0];
+        let mut got = vec![b["volume_mm3"].as_f64().unwrap()];
+        for v in [&b["center_of_mass"], &b["bbox"]["min"], &b["bbox"]["max"]] {
+            got.extend(v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()));
+        }
+        got
+    };
+    for part in [Part::Fold, Part::Cut] {
+        for cmd in ["solid.move", "solid.align"] {
+            for by in [[10.0, 0.0, 0.0], [0.0, 0.0, 50.0]] {
+                let (first, after) = (made(part, cmd, by, true), made(part, cmd, by, false));
+                assert!(
+                    first.iter().zip(&after).all(|(a, b)| (a - b).abs() < 1e-6 * (1.0 + b.abs())),
+                    "{cmd} {by:?}: carried before the pattern {first:?}, after it {after:?}"
+                );
+                if part == Part::Cut {
+                    // the block less its two holes and the drilled one, worked out by hand
+                    let want = 60_000.0 - 2.0 * 90.0 * PI - 62.5 * PI;
+                    assert!((first[0] - want).abs() < 1e-6 * want, "{cmd} {by:?}: {} against {want}", first[0]);
+                }
+            }
+        }
+    }
+}
+
 /// Regression (#25967): raising a pattern's count parameter after saving/reopening gives the newly
 /// added copies the source body's appearance, including `STYLED_ITEM` entries in STEP export, and
 /// rolls back cleanly with `edit.undo`.

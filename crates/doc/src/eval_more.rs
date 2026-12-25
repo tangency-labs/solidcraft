@@ -162,6 +162,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
                 super::check_same_body_frame(doc, st, &resolved_bodies, "aligned")?;
             }
+            // An Align records what it moved, as an in-place Move does, for the copies of earlier
+            // features (#40529).
+            st.moved.insert(f.id, crate::eval::MoveRecord { bodies: resolved_bodies.iter().map(|n| n.0.clone()).collect(), motion: m });
             for n in &resolved_bodies {
                 let i = st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
                 if let Some(mb) = st.bodies.get_mut(i) {

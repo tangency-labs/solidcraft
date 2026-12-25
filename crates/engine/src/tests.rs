@@ -2540,6 +2540,7 @@ mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
 mod flush_slot_cut_saved;
+mod fold_patterned_after_align_saved;
 mod foot_round_second_try;
 mod g2_setback_corner_saved;
 mod gltf_import;
