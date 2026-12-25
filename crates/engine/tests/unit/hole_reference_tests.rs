@@ -892,7 +892,7 @@ fn copies_of_a_source_in_a_placed_component_follow_a_move_of_its_body() {
                     run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [0, 0, 1], "angle": 90}));
                     let occurrence = s.doc.occurrences[0].id;
                     if turned {
-                        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [1, 0, 0], "angle": 90}));
+                        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [1, 0, 0], "angle": "90 deg"}));
                     }
                     run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [100, 0, 0]}));
                     run(&mut s, "component.activate", json!({"component": 0}));
