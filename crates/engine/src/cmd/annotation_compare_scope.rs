@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::Region2;
 use solidcraft_doc::annotations::annotated_faces;
 use solidcraft_doc::persistent_name::{EdgeName, FaceName, Suffix};
 use solidcraft_doc::{FeatureKind, ModelBody, ModelState, PatternKind, naming};
@@ -173,6 +174,23 @@ impl<'a> Scopes<'a> {
         found
     }
 
+    /// Whether the faces, or edges, two names find lie exactly on each other: one thing made in two
+    /// ways. `kind` is `face` or `edge`.
+    pub fn same_place(&mut self, kind: &str, (before, old): (BodyOf, &str), (after, new): (BodyOf, &str)) -> bool {
+        let Some(pair) = self.pair(before, after) else { return false };
+        let [before, after] = self.states.clone();
+        let (Some(a), Some(b)) = (before.bodies.get(pair.0), after.bodies.get(pair.1)) else { return false };
+        let (Ok(ra), Ok(rb)) = (a.body.try_record(), b.body.try_record()) else { return false };
+        if kind == "edge" {
+            let (names, names_now) = (self.names_of_edges(0, pair.0), self.names_of_edges(1, pair.1));
+            return one_named(&names, old).zip(one_named(&names_now, new)).is_some_and(|(e, f)| same_edge(ra, e, rb, f));
+        }
+        match (annotated_faces(a, old).as_slice(), annotated_faces(b, new).as_slice()) {
+            ([f], [g]) if kind == "face" => same_face(ra, *f, rb, *g) || (self.room() && measure_faces(a, &[*f], b, &[*g]) == Scope::Same),
+            _ => false,
+        }
+    }
+
     /// The names of a body's edges, read once.
     fn names_of_edges(&mut self, side: usize, index: usize) -> Arc<Vec<String>> {
         if let Some(known) = self.edge_names.get(&(side, index)) {
@@ -186,11 +204,7 @@ impl<'a> Scopes<'a> {
     fn compare_edge(&mut self, pair: Pair, name: &str) -> Scope {
         let one_body = self.same_body(pair);
         let (old_names, new_names) = (self.names_of_edges(0, pair.0), self.names_of_edges(1, pair.1));
-        let one = |names: &[String]| {
-            let mut found = names.iter().enumerate().filter(|(_, n)| *n == name).map(|(i, _)| i);
-            found.next().filter(|_| found.next().is_none())
-        };
-        let (Some(e), Some(f)) = (one(&old_names), one(&new_names)) else { return Scope::NotFound };
+        let (Some(e), Some(f)) = (one_named(&old_names, name), one_named(&new_names, name)) else { return Scope::NotFound };
         if one_body && e == f {
             return Scope::Same;
         }
@@ -251,6 +265,12 @@ impl<'a> Scopes<'a> {
     }
 }
 
+/// Where `name` is in `names`, when it is there once.
+fn one_named(names: &[String], name: &str) -> Option<usize> {
+    let mut found = names.iter().enumerate().filter(|(_, n)| *n == name).map(|(i, _)| i);
+    found.next().filter(|_| found.next().is_none())
+}
+
 /// Whether only a number tells the face from another piece of the same face.
 fn numbered(name: &FaceName) -> bool {
     name.suffixes.iter().any(|s| match s {
@@ -281,7 +301,7 @@ fn measure_faces(a: &ModelBody, old: &[usize], b: &ModelBody, new: &[usize]) -> 
         if !from.iter().chain(&to).all(|p| solidcraft_kernel::planar::same_plane(plane, p)) {
             return change(None, None, format!("the face lies on another plane now{pieces}"));
         }
-        let regions = |body: &ModelBody, faces: &[usize]| -> Result<(Vec<solidcraft_geom::Region2>, Vec<Vec3>), String> {
+        let regions = |body: &ModelBody, faces: &[usize]| -> Result<(Vec<Region2>, Vec<Vec3>), String> {
             let on = solidcraft_kernel::planar_faces_on(&body.body, plane, tol).map_err(|e| e.to_string())?;
             let of: Vec<_> = on.into_iter().filter(|f| faces.contains(&f.face)).collect();
             if of.len() != faces.len() {
@@ -290,7 +310,7 @@ fn measure_faces(a: &ModelBody, old: &[usize], b: &ModelBody, new: &[usize]) -> 
             let outward = of.iter().map(|f| f.outward).collect();
             Ok((of.into_iter().flat_map(|f| f.regions).collect(), outward))
         };
-        let cut = |x: &[solidcraft_geom::Region2], y: &[solidcraft_geom::Region2]| {
+        let cut = |x: &[Region2], y: &[Region2]| {
             solidcraft_kernel::planar_regions_boolean(x, y, BoolOp::Cut, tol)
                 .map(|left| left.iter().map(|r| r.area()).sum::<f64>())
                 .map_err(|e| e.to_string())

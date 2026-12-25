@@ -886,7 +886,17 @@ fn where_it_is(a: &Item, b: &Item, scopes: &mut Scopes) -> Vec<CompareCause> {
     if unknown {
         out.push(cause(ComparedPart::Reference, Unresolved, "what it is on has no persistent name to compare by").values(list(a), list(b)));
     } else if other {
-        out.push(cause(ComparedPart::Faces, MovedToOtherFaces, "it is on other faces or edges now").values(list(a), list(b)));
+        // A face made another way (its feature deleted and built again) has another name in the same
+        // place: that isn't a move, and only a person can say that it is the same one.
+        let left = |r: &&Ref| !pairs.iter().any(|(p, _): &(&Ref, &Ref)| std::ptr::eq(*p, *r));
+        let mut lies_there =
+            |r: &Ref| b.refs.iter().any(|o| r.kind == o.kind && scopes.same_place(r.kind, (r.body_of(), &r.name), (o.body_of(), &o.name)));
+        let (change, part, why) = if a.refs.len() == b.refs.len() && a.refs.iter().filter(left).all(&mut lies_there) {
+            (Unresolved, ComparedPart::Identity, "what it is on has another name now and lies exactly where the old one was")
+        } else {
+            (MovedToOtherFaces, ComparedPart::Faces, "it is on other faces or edges now")
+        };
+        out.push(cause(part, change, why).values(list(a), list(b)));
     }
     for (r, o) in pairs {
         let found = match r.kind {

@@ -1205,7 +1205,7 @@ fn annotation_compare_calls_only_comparable_limits_tighter_or_looser() {
     let tighter = frame(&mut s, json!({"tolerance_mm": 0.04}));
     assert_eq!((tighter["change"].as_str(), tighter["causes"][0]["delta"].as_f64()), (Some("tighter"), Some(-0.06)), "{tighter}");
     // A smaller value with the modifier gone too: half as wide says nothing about which is tighter.
-    let modifier = frame(&mut s, json!({"tolerance_mm": 0.05, "material": null}));
+    let modifier = frame(&mut s, json!({"tolerance_mm": 0.05, "material": "none"}));
     assert_eq!(
         (modifier["change"].as_str(), reasons(&modifier)),
         (Some("changed"), vec![reason("material", "changed"), reason("tolerance", "changed")]),
@@ -1240,6 +1240,28 @@ fn annotation_compare_calls_only_comparable_limits_tighter_or_looser() {
     assert_eq!(reasons(&bore), vec![reason("scope", "changed"), reason("nominal", "changed"), reason("tolerance", "changed")], "{bore}");
     let nominal = &bore["causes"][1];
     assert_eq!((nominal["before"].as_f64(), nominal["after"].as_f64(), nominal["delta"].as_f64()), (Some(12.0), Some(14.0), Some(2.0)), "{bore}");
+}
+
+/// An angle's limits are compared and shown in degrees.
+#[test]
+fn annotation_compare_shows_an_angles_limits_in_degrees() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [40, 0, 0], "body": "Box"}], "type": "angle", "text_at": [10, 10], "tolerance": {"plus": 0.5, "minus": 0.25}}),
+    );
+    let id = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let saved = SavedVersion::of(&s, "angle");
+    // 89.75° to 90.5° is 0.75° wide; 89.75° to 91° is 1.25° wide and holds all of it: 0.5° more.
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "tolerance": {"plus": 1, "minus": 0.25}}));
+    let row = compared(&run(&mut s, "annotation.compare", json!({"path": saved.path})), "dimension", id.as_str());
+    assert_eq!((row["change"].as_str(), reasons(&row)), (Some("looser"), vec![reason("tolerance", "looser")]), "{row}");
+    let cause = &row["causes"][0];
+    assert_eq!(cause["before"], json!({"text": "+0.5/-0.25", "upper": 0.5, "lower": -0.25, "max": 90.5, "min": 89.75}), "{row}");
+    assert_eq!(cause["after"], json!({"text": "+1/-0.25", "upper": 1.0, "lower": -0.25, "max": 91.0, "min": 89.75}), "{row}");
+    assert_eq!((cause["delta"].as_f64(), cause["unit"].as_str()), (Some(0.5), Some("deg")), "{row}");
 }
 
 /// Without an id in common, letters, type and faces propose a counterpart; where several fit, all of
@@ -1356,6 +1378,25 @@ fn annotation_compare_lists_added_removed_moved_and_lost_requirements() {
     // The rows come in the order a person needs them: what is open first, what is unchanged last.
     let order: Vec<&str> = reply["rows"].as_array().unwrap().iter().map(|r| r["change"].as_str().unwrap()).collect();
     assert_eq!(order, ["moved_to_other_faces", "added", "removed", "unchanged", "unchanged", "unchanged", "unchanged", "unchanged"], "{reply}");
+
+    // The hole deleted and made again is another face by name, in the very same place: not a move,
+    // and not taken for the same one either.
+    let mut rebuilt = Session::new((*s.doc).clone());
+    let bore = json!({"radius": 6, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": "Hole"});
+    let wall = json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [50, 20], "characteristic": "cylindricity", "tolerance_mm": 0.1});
+    let round = run(&mut rebuilt, "annotation.frame.add", wall)["id"].as_u64().unwrap();
+    let with_round = SavedVersion::of(&rebuilt, "rebuilt");
+    run(&mut rebuilt, "timeline.delete", json!({"feature": "Hole"}));
+    run(&mut rebuilt, "solid.cylinder", bore);
+    run(&mut rebuilt, "annotation.frame.edit", json!({"frame": round, "set": {"controls": {"face": [46, 20, 15]}, "tolerance_mm": 0.05}}));
+    let reply = run(&mut rebuilt, "annotation.compare", json!({"path": with_round.path}));
+    let row = compared(&reply, "frame", round);
+    assert_eq!(
+        (row["change"].as_str(), reasons(&row)),
+        (Some("unresolved"), vec![reason("identity", "unresolved"), reason("tolerance", "changed")]),
+        "{row}"
+    );
+    assert!(row["causes"][0]["why"].as_str().unwrap().contains("exactly where the old one was"), "{row}");
 
     // A body with another name is the same body; a hole that is gone leaves its size open.
     run(&mut s, "body.rename", json!({"body": "Box", "name": "Housing"}));
@@ -1475,6 +1516,19 @@ fn annotation_compare_pages_thousands_of_annotations() {
     assert_eq!((seen.len(), pages), (3007, 4));
     let past = run(&mut s, "annotation.compare", json!({"path": saved.path, "offset": u64::from(u32::MAX)}));
     assert_eq!((past["rows"].clone(), past["next_offset"].is_null(), past["total"].as_u64()), (json!([]), true, Some(3007)));
+    // The same three thousand with other ids: each could be any of them, so all stay open, and a row
+    // names twenty of its candidates.
+    for frame in s.doc_mut().annotations.planes.iter_mut().skip(1).flat_map(|p| &mut p.frames) {
+        frame.id += 500_000;
+    }
+    let open = run(&mut s, "annotation.compare", json!({"path": saved.path, "limit": 1}));
+    assert_eq!(open["counts"], json!([{"change": "unresolved", "count": 6000}, {"change": "unchanged", "count": 7}]));
+    assert_eq!(open["rows"][0]["candidates"].as_array().unwrap().len(), 20);
+    // Someone who stops waiting stops the comparison.
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let stopped = solidcraft_doc::progress::watch(progress, || s.execute("annotation.compare", &json!({"path": saved.path})));
+    assert!(stopped.unwrap_err().to_string().contains("cancelled"));
     fill(&mut s, 20);
     let said = refused(&mut s, "annotation.compare", json!({"path": saved.path}));
     assert!(said.contains("20007") && said.contains("component"), "{said}");
