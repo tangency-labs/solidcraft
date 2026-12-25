@@ -873,8 +873,7 @@ changing the design all drop it.
 A native drag reports its completed CPU pose after the drag's existing solve. Reading does not
 advance the drag. Release clears the preview and keeps the drag's one Undo step; Escape clears
 it without applying it. A drag that already writes each frame to the design (for example, with
-contact sets enabled or uncaptured moves present) has no scratch pose: use the committed joint
-queries for those frames.
+uncaptured moves present) has no scratch pose: use the committed joint queries for those frames.
 
 ### Following the design
 

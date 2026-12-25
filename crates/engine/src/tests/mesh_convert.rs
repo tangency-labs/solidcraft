@@ -2577,6 +2577,28 @@ fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
     assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
 }
 
+/// A mesh body's one facet is the whole mesh, so Extrude and Revolve on a flat side of it blamed a
+/// curved face and pointed at Offset Face, which refuses a mesh body too. They name the mesh body
+/// and Convert Mesh.
+#[test]
+fn extrude_and_revolve_on_a_mesh_face_are_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    let before = s.doc.to_json();
+    for (command, params) in [
+        ("solid.extrude", json!({"face": [5, 10, 30], "distance": 3})),
+        ("solid.extrude", json!({"face": [5, 10, 30], "face_body": "Mesh", "distance": 3, "operation": "new"})),
+        ("solid.extrude", json!({"faces": [[5, 10, 30]], "distance": 3})),
+        ("solid.revolve", json!({"face": [5, 10, 30], "axis": "X"})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(
+            error.contains("`Mesh` is a mesh body, which has no faces; use Convert Mesh to make it a solid first"),
+            "{command} {params}: {error}"
+        );
+        assert_eq!(s.doc.to_json(), before, "{command} {params}");
+    }
+}
+
 /// #33734: Transform Face on a mesh body names it and Convert Mesh, with the body given or not,
 /// rather than blame the picked point. A pick that misses a solid's faces still says so.
 #[test]
