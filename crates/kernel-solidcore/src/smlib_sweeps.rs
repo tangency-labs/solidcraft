@@ -1221,10 +1221,15 @@ mod imp {
                 Some(fold) => body.noting_fold(fold),
                 None => body,
             }),
-            Err(e @ (KernelError::Wrapper { .. } | KernelError::Failed(_))) if !translate => Err(match folding_refusal(plane, pieces, path) {
-                Some(fold) => crate::validation::folded(&fold, &e.to_string()),
-                None => e,
-            }),
+            // A fast run keeps its error: [`folded`]'s kind would leave out the certified run.
+            Err(e @ (KernelError::Wrapper { .. } | KernelError::Failed(_)))
+                if !translate && crate::rigor::rigor() == crate::rigor::Rigor::Certified =>
+            {
+                Err(match folding_refusal(plane, pieces, path) {
+                    Some(fold) => crate::validation::folded(&fold, &e.to_string()),
+                    None => e,
+                })
+            }
             other => other,
         }
     }
