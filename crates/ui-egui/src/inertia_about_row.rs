@@ -17,7 +17,7 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::selection::{AXIS_PICKS, CONSTRUCTION_POINTS, ORIGIN, SelInput, VERTICES};
 use crate::tool_form::{Accessory, Field, render_region};
-use crate::ui_kit;
+use crate::ui_kit::{self, BackingTooltipExt as _};
 use crate::viewport::Proj;
 
 /// What the window's moment of inertia is about: the centre of mass, until something is picked.
@@ -202,7 +202,8 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui) -> Option<Asked> {
     let shown = usize::from(active || about.pick.is_some());
     let mut chosen = shown;
     let tip = tr!(app, "ui.properties.about_tip").to_string();
-    ui_kit::row(ui, &label, |ui| ui_kit::dropdown(ui, "sc_props_inertia_about", &mut chosen, &[&options[0], &options[1]])).on_hover_text(&tip);
+    ui_kit::row(ui, &label, |ui| ui_kit::dropdown(ui, "sc_props_inertia_about", &mut chosen, &[&options[0], &options[1]]))
+        .backing_on_hover_text(&tip);
     if chosen != shown {
         return Some(if chosen == 0 { Asked::CentreOfMass } else { Asked::Pick });
     }
