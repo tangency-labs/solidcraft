@@ -288,6 +288,34 @@ fn a_design_saved_with_the_double_mirror_of_a_hole_says_it_came_out_differently(
     crate::wait_for_kept_designs();
 }
 
+/// #38544: `midsurface-drafted-round-hole-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli
+/// run --save`): a 100 x 6 x 80 wall drafted 1.5 degrees on both sides with a hole of radius 10
+/// through it, and its Midsurface `Mid`. 0.70.0 made the sheet's hole of many short straight edges
+/// inside the circle, so it left the sheet a little too large. It opens as saved, says that Mid came
+/// out differently, and Undo shows this build's sheet: 100 x 80 less a true circle of radius 10,
+/// with the wall's four sides and the hole's two halves for edges.
+#[test]
+fn a_drafted_midsurface_0_70_0_saved_with_a_straight_edged_hole_is_kept_and_told() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/midsurface-drafted-round-hole-0.70.0.sc");
+    let sheet = |s: &Session| {
+        let state = s.model.state();
+        let body = &state.body("Mid").unwrap().body;
+        (solidcraft_kernel::measure(body).unwrap().area, body.edge_count())
+    };
+    let circle = 8000.0 - 100.0 * std::f64::consts::PI;
+    let mut window = windowed();
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    let saved = sheet(&window);
+    assert!(saved.0 > circle + 0.1 && saved.0 < circle + 1.0 && saved.1 > 50, "shown as saved, with straight edges: {saved:?}");
+    let said = window.settle_recheck(true).join(" ");
+    assert!(said.contains("Mid came out differently"), "{said}");
+    assert_eq!(sheet(&window).1, saved.1, "kept as saved");
+    window.execute("edit.undo", &json!({})).unwrap();
+    let rebuilt = sheet(&window);
+    assert!((rebuilt.0 - circle).abs() < 1e-3 && rebuilt.1 == 6, "Undo shows the true circle: {rebuilt:?}");
+    crate::wait_for_kept_designs();
+}
+
 /// A 10 x 20 x 30 `Block` (`w` long) beside a 5 mm cube `Other`, saved by a build that made `Block`
 /// 40 tall: an open here keeps that one. Its path.
 fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {

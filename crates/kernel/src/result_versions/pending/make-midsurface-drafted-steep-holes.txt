@@ -1,0 +1,1 @@
+make: a Midsurface of a drafted wall has the steep round holes whose two openings share nothing, where it was filled over them (#38544)

@@ -114,6 +114,7 @@ pub mod measure;
 pub mod mesh_edit;
 pub mod mesh_fit;
 pub mod mid_joint;
+pub mod mid_outline;
 pub mod mid_sheet;
 pub mod morph;
 pub mod net_sheet;
