@@ -2026,7 +2026,7 @@ pub fn is_inner_shell(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> R
     if let Some(inner) = certified_planar_is_inner_shell(k, b, faceuses)? {
         return Ok(inner);
     }
-    let mut copy = b.clone();
+    let mut copy = b.clone_standing_for_self_keeping_definitions()?;
     let answer = is_inner_shell_rays(k, b, faceuses);
     eprintln!(
         "NEG SIDE {answer:?} of {:?}",
