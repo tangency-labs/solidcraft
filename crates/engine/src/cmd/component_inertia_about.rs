@@ -181,7 +181,7 @@ impl Place<'_> {
     /// The move from `drawn`, the placement of `component` that [`Place::world`] has its sketches
     /// or its construction geometry at, to the placement measured. `None` where they stay as they
     /// are drawn: that is the placement measured, or it is not one of `component` nor inside one.
-    fn from_drawn(&self, component: u64, drawn: &[u64]) -> Option<Mat> {
+    fn moved_from_drawn(&self, component: u64, drawn: &[u64]) -> Option<Mat> {
         let moves = self.s.uncaptured_moves();
         let world = |path: &[u64]| self.s.occurrence_placement_with(path, &moves).ok().filter(|p| p.component == component).map(|p| p.world);
         let (path, measured) = (1..=self.path.len()).filter_map(|n| self.path.get(..n)).find_map(|path| Some((path, world(path)?)))?;
@@ -277,7 +277,7 @@ impl Place<'_> {
                 return Ok((origin, direction));
             }
             let component = self.component_of(sketch);
-            return Ok(match self.from_drawn(component, &self.s.feature_path(component)) {
+            return Ok(match self.moved_from_drawn(component, &self.s.feature_path(component)) {
                 Some(m) => (apply_point(&m, origin), construct::canonical_dir(apply_vector(&m, direction))),
                 None => (origin, direction),
             });
@@ -322,7 +322,7 @@ impl Place<'_> {
             ))
         })?;
         let component = self.component_of(feature);
-        let moved = self.from_drawn(component, &self.s.doc.first_placed_path(component));
+        let moved = self.moved_from_drawn(component, &self.s.doc.first_placed_path(component));
         Ok(moved.map_or_else(|| geom.clone(), |m| geom.placed(&m)))
     }
 
