@@ -1152,6 +1152,70 @@ fn bend_zone_has_one_box_for_both_stretches_and_none_when_removed() {
     assert_eq!(removed["bend_zones"], json!([]), "{removed}");
 }
 
+/// Exercise the reader directly, without building thousands of folded hole walls.
+/// A cut shortens the 100 mm blank to 97. The 256 × 8 holes lie strictly inside
+/// the remaining zone, clear of its center line. Their 8192 edges alone fill the
+/// planar boolean budget, but cannot change any of the four extremes.
+#[test]
+fn bend_zone_on_a_shortened_flat_with_2048_interior_holes() {
+    let f = Flanged::new();
+    assert!((f.length - 100.0).abs() < 1e-7 && f.width > 0.0);
+    let mut material = f.rect([0.0, 97.0], [-10.0, f.width + 10.0]);
+    let pitch = f.width / 20.0;
+    for row in 1..=8 {
+        for col in 0..256 {
+            let x = 1.0 + 0.35 * f64::from(col);
+            let y = pitch * f64::from(row);
+            material.holes.push(f.rect([x, x + 0.15], [y, y + 0.5 * pitch]).outer.reversed());
+        }
+    }
+    let mut sheet = f.sheet;
+    sheet.regions = vec![material];
+    let flat = super::super::surface_flat_json(&sheet).unwrap();
+    assert_eq!(flat["cutouts"].as_array().unwrap().len(), 2048);
+    let zones: Vec<[f64; 4]> = serde_json::from_value(flat["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1);
+    let [x0, x1, y0, y1] = zones[0];
+    assert!(((x1 - x0).max(y1 - y0) - 97.0).abs() < 1e-7);
+    assert!(((x1 - x0).min(y1 - y0) - f.width).abs() < 1e-7);
+}
+
+/// The hole removes the last 30 mm exactly up to both tangent lines. Material
+/// on the other side of those lines shares edges with the zone, but no area.
+#[test]
+fn bend_zone_excludes_contact_along_a_hole() {
+    let f = Flanged::new();
+    let mut material = f.rect([-5.0, 110.0], [-5.0, f.width + 5.0]);
+    material.holes.push(f.rect([70.0, 105.0], [0.0, f.width]).outer.reversed());
+    let mut sheet = f.sheet;
+    sheet.regions = vec![material];
+    let flat = super::super::surface_flat_json(&sheet).unwrap();
+    let zones: Vec<[f64; 4]> = serde_json::from_value(flat["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1);
+    let [x0, x1, y0, y1] = zones[0];
+    assert!(((x1 - x0).max(y1 - y0) - 70.0).abs() < 1e-7, "{zones:?}");
+}
+
+/// The strip 1 ≤ x+y ≤ 9 crosses the radius-5 circle at (-3,4) and (4,-3).
+/// Those crossings give both minima and the circle's turns both maxima.
+/// A separate patch touches the strip only at (8,-7). The reply reflects y.
+#[test]
+fn bend_zone_on_a_diagonal_uses_crossings_and_arc_extremes() {
+    let mut sheet = Flanged::new().sheet;
+    let bend = &mut sheet.bends[0];
+    bend.zone.outer = Loop2::polygon(&[Vec2::new(-9.0, 10.0), Vec2::new(10.0, -9.0), Vec2::new(14.0, -5.0), Vec2::new(-5.0, 14.0)]).ccw();
+    bend.start = Vec2::new(-7.0, 12.0);
+    bend.end = Vec2::new(12.0, -7.0);
+    let touch = Loop2::polygon(&[Vec2::new(8.0, -7.0), Vec2::new(7.0, -9.0), Vec2::new(9.0, -9.0)]).ccw();
+    sheet.regions = vec![Region2 { outer: disc(Vec2::ZERO, 5.0), holes: Vec::new() }, Region2 { outer: touch, holes: Vec::new() }];
+    let flat = super::super::surface_flat_json(&sheet).unwrap();
+    let zones: Vec<[f64; 4]> = serde_json::from_value(flat["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1);
+    for (got, want) in zones[0].into_iter().zip([-3.0, 5.0, -5.0, 3.0]) {
+        assert!((got - want).abs() < 1e-7, "{zones:?}");
+    }
+}
+
 /// A circle of radius `r` round `c`.
 fn disc(c: Vec2, r: f64) -> Loop2 {
     Loop2 { segs: vec![Seg2::Arc { center: c, radius: r, start: 0.0, sweep: PI }, Seg2::Arc { center: c, radius: r, start: PI, sweep: PI }] }.ccw()
