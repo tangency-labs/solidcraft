@@ -1621,6 +1621,12 @@ it. See [plugin panels](plugin-panels.md).
 
 ## Docked panels
 
+Panel presses wait for a feature that is finishing to commit before the entry takes its design
+snapshot, including while Home or a clean view hides the feature dialog. The entry runs once
+against that finished design. Finishing the feature or the panel action preserves Home or the
+clean view if it is shown. A later change while the entry runs
+still refuses its result rather than applying it against a stale snapshot.
+
 Add `"ui@0.1"` alongside `"commands@0.2"`, declare `runtime.ui`, and target `panel-plugin` in
 `crates/craft-plugin/wit/plugin.wit`. The `panel-plugin` world includes `command-plugin`, bringing
 `storage`, `forms` and `design-state` to panel plugins. Plugins that also provide a dialog field hook
@@ -1913,6 +1919,8 @@ beside the built-in tools, so an agent can find and use what a plugin offers wit
   fields unless they allow others with `additionalProperties` or use unsupported schema keywords.
   Composition options do not implicitly close objects. Nothing runs when the arguments don't fit.
   Existing `<plugin>.<entry>` engine calls keep passing inputs through to the plugin unchanged.
+  The call itself takes `approval`, `params`, `ui_event` and `expected_design`, and refuses any
+  other key.
 - **Headless, under existing grants.** A tool call opens none of the plugin's dialogs and runs
   with the grants it was given at install, as one undo step, like any command.
 - **A `read` entry stays read-only.** Whoever runs it, a person or a tool call, the host refuses it
