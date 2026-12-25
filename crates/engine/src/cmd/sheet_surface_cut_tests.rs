@@ -3125,6 +3125,9 @@ fn overlapping_holes_through_a_bend_never_take_the_whole_bend() {
 /// the half away from the bend's middle was kept as a loose piece without the second hole. All three
 /// are cut in any order, at the volumes worked out apart from the kernel. So is a slot that parts
 /// the wall's upper half, which hangs on no bend, from the rest: that half keeps its hole.
+/// `sheet-cut-parts-a-wall-0.72.0.sc` is the part saved by the 0.72.0 release with the first two
+/// holes' material back: it opens as saved, says that it came out differently, and Undo shows it
+/// with all three.
 #[test]
 fn a_cut_that_parts_a_wall_brings_no_earlier_hole_back() {
     let hole = |[x, y, r]: [f64; 3]| json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": "Z", "operation": "cut"});
@@ -3141,9 +3144,20 @@ fn a_cut_that_parts_a_wall_brings_no_earlier_hole_back() {
     let before = exact_volume(&s);
     run(&mut s, "solid.box", json!({"corner": [-1, -1, 15], "length": 102, "width": 4, "height": 2, "operation": "cut"}));
     // The hole is this wide where it leaves the wall, 3.57 mm off its axis.
-    let wide = 2.0 * (3.697_f64.powi(2) - 3.57_f64.powi(2)).sqrt();
+    let wide = 2.0 * (3.697_f64.det_powi(2) - 3.57_f64.det_powi(2)).sqrt();
     let taken = (100.0 - wide) * 2.0 * 2.0;
     assert!((before - exact_volume(&s) - taken).abs() < 0.01, "{} vs {taken}", before - exact_volume(&s));
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-parts-a-wall-0.72.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 16671.7620;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - 16549.9417).abs() < 0.05, "rebuilt: {}", exact_volume(&old));
 }
 
 /// Small holes straight down through a bend, each with its outline a hair from a point where the
