@@ -477,10 +477,13 @@ fn leaves(c: &Curve, start: bool, node: Point3) -> Result<bool> {
     }))
 }
 
-/// Puts the items of `from` in the places of `to`'s.
-fn put<T>(to: &mut [T], from: Vec<T>) {
-    for (old, new) in to.iter_mut().zip(from) {
-        *old = new;
+/// Puts the items of `from` that `moved` names in the places of `to`'s. The rest of `to` stays
+/// itself: a copied curve has lost its owner and edge tolerance.
+fn put<T>(to: &mut [T], from: Vec<T>, moved: &[usize]) {
+    for (i, (old, new)) in to.iter_mut().zip(from).enumerate() {
+        if moved.contains(&i) {
+            *old = new;
+        }
     }
 }
 
@@ -1026,10 +1029,11 @@ fn end_at_near_nodes(
                 )?;
         }
         if all {
-            put(curves_3d, c);
-            put(uv1_curves, u1);
-            put(uv2_curves, u2);
-            put(deviations, d);
+            let moved: Vec<usize> = beside.iter().map(|(ii, _, _)| *ii).collect();
+            put(curves_3d, c, &moved);
+            put(uv1_curves, u1, &moved);
+            put(uv2_curves, u2, &moved);
+            put(deviations, d, &moved);
         }
     }
     Ok(())
@@ -1144,6 +1148,24 @@ mod tests {
         }
         assert!(matches!(soft(Ok(7_u8)), Ok(Some(7))));
         assert!(soft::<u8>(Err(SolidError::cancelled("a stop"))).is_err());
+    }
+
+    /// #39948 review: a group of ends that moves onto a node takes the new curves of its own ends
+    /// only. A curve beside it stays the one it was, with the edge tolerance a copy drops.
+    #[test]
+    fn a_curve_no_end_of_which_moved_stays_itself() {
+        let line = |y: f64| {
+            let points = [0.0, 1.0, 2.0, 3.0].map(|x| Point3::new(x, y, 0.0));
+            let mut c = curve_of(3, &[0.0, 1.0], &points).unwrap();
+            c.set_owner_zone_tol_3d(Some(0.25));
+            c
+        };
+        let mut curves = [line(0.0), line(1.0), line(2.0)];
+        let staged = curves.to_vec();
+        assert!(staged.iter().all(|c| c.owner_zone_tol_3d().is_none()));
+        put(&mut curves, staged, &[2, 0, 2]);
+        let kept = curves.each_ref().map(Curve::owner_zone_tol_3d);
+        assert_eq!(kept, [None, Some(0.25), None]);
     }
 
     /// solidcraft#38458: a line in a face's domain meets the side its direction runs to first, on
