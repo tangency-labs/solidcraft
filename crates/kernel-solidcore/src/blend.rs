@@ -1315,22 +1315,67 @@ pub fn chamfer_max(body: &Body, edges: &[Vec3], distance: f64) -> Result<Option<
 pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_max");
     let blend = |d| chamfer(body, edges, d);
-    // no size named: where the faces say about where the largest lies, the search starts there (#38239)
-    let near = if hint.is_none() { chamfer_estimate(body, edges) } else { None };
-    attempts::run("app.fit.chamfer_max", || match near {
-        Some(near) => largest_that_fits_near(distance, near, blend),
-        None => largest_that_fits(distance, hint, blend),
+    let search = || {
+        let blend = |d| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Never, || blend(d));
+        // no size named: where the faces say about where the largest lies, the search starts there (#38239)
+        let near = if hint.is_none() { chamfer_estimate(body, edges) } else { None };
+        attempts::run("app.fit.chamfer_max", || match near {
+            Some(near) => largest_that_fits_near(distance, near, blend),
+            None => largest_that_fits(distance, hint, blend),
+        })
+    };
+    // Round a post's whole rim the largest size is known from the rim: it is built once, and the
+    // search tries no other size so (#38749). It is run only where a refusal named a larger one.
+    let round = rim_chamfer_size(body, edges).and_then(|size| solidcore_ops::candidate_under(size, distance, 0.0));
+    let Some(size) = round else { return search() };
+    let round = attempts::run("app.fit.rim_chamfer", || only_size(size, blend))?;
+    if round.found.is_none() {
+        return search();
+    }
+    if hint.is_none_or(|hint| hint <= size) {
+        return Ok(round);
+    }
+    let search = search()?;
+    let larger = search.found.as_ref().is_some_and(|(found, _)| *found > size);
+    Ok(if larger { search } else { round })
+}
+
+/// `size` alone tried, as the search's candidates are, by the chamfer round the whole rim.
+fn only_size(size: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+    let blend = |d| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Only, || blend(d));
+    solidcore_ops::with_estimated_sizes(|| {
+        searched(blend, |candidate, refusal| {
+            let (found, smallest_refused) = match candidate(size) {
+                Ok(made) => (Some((size, made)), None),
+                Err(e) if refusal(&e) == solidcore_ops::FitRefusal::Stop => return Err(e),
+                Err(e) => (None, Some((size, e))),
+            };
+            Ok(solidcore_ops::FitSearch { found, smallest_refused, tried: 1 })
+        })
     })
+}
+
+/// The edges `edges` pick, each once, and the body in solidcore's form.
+fn picked_once(body: &Body, edges: &[Vec3]) -> Option<(Vec<usize>, crate::body::OpsForm)> {
+    let (mut picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
+    // several picks along one edge are that edge once
+    picked.sort_unstable();
+    picked.dedup();
+    Some((picked, body.ops_body()?))
+}
+
+/// The largest equal chamfer of these edges round their whole rim, where they are pieces of one on
+/// a post ([`solidcore_ops::rim_chamfer_size`]).
+fn rim_chamfer_size(body: &Body, edges: &[Vec3]) -> Option<f64> {
+    let (picked, form) = picked_once(body, edges)?;
+    let (ops, order) = &*form;
+    solidcore_ops::rim_chamfer_size(ops, order, &picked).ok().flatten()
 }
 
 /// About where the largest equal chamfer of these edges lies, where solidcore works it out from
 /// their faces ([`solidcore_ops::chamfer_size_estimate`]).
 fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
-    let (mut picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
-    // several picks along one edge are that edge once
-    picked.sort_unstable();
-    picked.dedup();
-    let form = body.ops_body()?;
+    let (picked, form) = picked_once(body, edges)?;
     let (ops, order) = &*form;
     solidcore_ops::chamfer_size_estimate(ops, order, &picked).ok().flatten()
 }
@@ -5021,10 +5066,10 @@ mod tests {
 
     /// #38749: a post of radius 2.06 whose top slants 45 degrees, a flat top cutting the slant's rim
     /// short, the rim chamfered 0.882. The chamfer measures from `2.06 / tan(67.5 deg)` = 0.85328 at
-    /// most, and 0.98 of that, 0.83621, is made: 0.8362 in the search's steps of 0.0001. The search finds
-    /// it in two chamfers, where it took 20, most of them next to the bound and minutes in all.
+    /// most, and 0.95 of that, 0.81061, is made: 0.8106 in the search's steps of 0.0001. The search finds
+    /// it in one chamfer, where it took 20, most of them next to the bound and minutes in all.
     #[test]
-    fn the_largest_chamfer_round_a_slanted_post_s_rim_is_found_in_a_few_chamfers() {
+    fn the_largest_chamfer_round_a_slanted_post_s_rim_is_found_in_one_chamfer() {
         let (at, slant) = (Vec3::new(4.7944, 25.591, 0.0), 22.117 - 6.29);
         let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(44.064, 44.642, 22.117)).unwrap();
         let block = super::chamfer(&block, &[Vec3::new(0.0, 22.321, 22.117)], 6.29).unwrap();
@@ -5033,12 +5078,12 @@ mod tests {
         let (x, y) = (2.876477, 24.83922);
         let rim = [Vec3::new(x, y, slant + x)];
         let bound = 2.06 * (2.0_f64.sqrt() - 1.0);
-        let estimate = chamfer_estimate(&body, &rim).expect("a slanted rim on a post");
-        assert!((estimate - 0.98 * bound).abs() < 1e-6, "{estimate}");
+        let estimate = rim_chamfer_size(&body, &rim).expect("a slanted rim on a post");
+        assert!((estimate - 0.95 * bound).abs() < 1e-6, "{estimate}");
         let search = chamfer_max_why(&body, &rim, 0.882, None).unwrap();
         let (size, made) = search.found.unwrap();
-        assert!((size - 0.8362).abs() < 1e-9, "{size}");
-        assert_eq!(search.tried, 2);
+        assert!((size - 0.8106).abs() < 1e-9, "{size}");
+        assert_eq!(search.tried, 1);
         crate::validation::check_kept(&made).unwrap();
     }
 

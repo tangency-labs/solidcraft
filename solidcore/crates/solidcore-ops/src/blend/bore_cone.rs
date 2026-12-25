@@ -97,9 +97,8 @@ pub(super) fn chamfer_through_bore(
 }
 
 /// About where the largest equal chamfer lies of `body`'s edges `edges` (through `order`), where every
-/// one is the rim of a bore through a ball ([`rim_chamfer_estimate_of`]), or all are pieces of a
-/// slanted flat face's rim on a boss ([`super::rim_round`]): where a search for the largest size
-/// starts ([`crate::largest_that_fits_near`]). `None` for any other edges.
+/// one is the rim of a bore through a ball ([`rim_chamfer_estimate_of`]): where a search for the
+/// largest size starts ([`crate::largest_that_fits_near`]). `None` for any other edges.
 ///
 /// # Errors
 /// The kernel's errors from the topology walk.
@@ -108,16 +107,12 @@ pub fn chamfer_size_estimate(
     order: &crate::Order,
     edges: &[usize],
 ) -> Result<Option<f64>> {
-    let through_a_ball = read_body("chamfer_size_estimate", body, |_, b| {
+    read_body("chamfer_size_estimate", body, |_, b| {
         let Some(picked) = picked(b, &order.edges, edges) else {
             return Ok(Ok(None));
         };
         Ok(Ok::<_, Error>(rim_chamfer_estimate_of(b, &picked)?))
-    })??;
-    match through_a_ball {
-        None => super::rim_round::widest_equal(body, order, edges),
-        some => Ok(some),
-    }
+    })?
 }
 
 /// The cut of `snapshot` (a copy of `body`, `seen` its count when copied) by `cone`'s section

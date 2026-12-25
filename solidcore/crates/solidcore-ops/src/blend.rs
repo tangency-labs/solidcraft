@@ -83,7 +83,6 @@ use solidcore::blend::fillet_law::{ProofWork, RunOn};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
-use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
 };
@@ -154,7 +153,8 @@ pub use resize::{
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
 pub use solidcore::blend::fit_search::{
-    fit_step, largest_that_fits, largest_that_fits_near, FitRefusal, FitSearch, FIT_CANDIDATES,
+    candidate_under, fit_step, largest_that_fits, largest_that_fits_near, FitRefusal, FitSearch,
+    FIT_CANDIDATES,
 };
 
 /// A fillet chain removed from a copy, with the input record entities that survive the edit.
@@ -4193,11 +4193,7 @@ fn blend_impl_tried(
         // only so is one that builds. How narrow it came out is not noted: the copy is dropped
         let verified = with_estimated_sizes(|| {
             not_noting_narrow_rims(|| {
-                held_or_one_offset(
-                    &copy,
-                    || build(&copy, mapped.as_ref(), &each),
-                    || round_the_rim(&copy, mapped.as_ref(), &each),
-                )
+                held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each), || Ok(None))
             })
         });
         tried.end(&verified);
@@ -4392,6 +4388,49 @@ fn one_radius(kind: Blend, sizes: &[f64]) -> bool {
         && sizes
             .first()
             .is_some_and(|s| s.is_finite() && *s > 0.0 && sizes.iter().all(|x| x == s))
+}
+
+/// When an equal chamfer whose two ends run into each other is taken round the whole rim
+/// ([`with_rim_chamfers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RimChamfers {
+    /// Where no chamfer that ends on the rim's ends holds the size, as for a size asked.
+    Last,
+    /// No other chamfer is tried.
+    Only,
+    /// None is.
+    Never,
+}
+
+thread_local! {
+    /// The [`with_rim_chamfers`] running on this thread.
+    static RIM_CHAMFERS: std::cell::Cell<RimChamfers> = const { std::cell::Cell::new(RimChamfers::Last) };
+}
+
+/// `f`, with the chamfers it makes on this thread taken round a whole rim as `when` says: for a
+/// search for the largest size that fits. The largest one round a rim is known from the rim
+/// ([`rim_chamfer_size`]) and is tried once; at every other size of the search it would take
+/// seconds more, for the same answer (solidcraft#38749).
+pub fn with_rim_chamfers<T>(when: RimChamfers, f: impl FnOnce() -> T) -> T {
+    struct Restore(RimChamfers);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            RIM_CHAMFERS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(RIM_CHAMFERS.with(|c| c.replace(when)));
+    f()
+}
+
+/// The largest equal distance `body`'s edges `edges` (through `order`) are chamfered at round their
+/// whole rim ([`with_rim_chamfers`]), where they are pieces of a slanted flat face's rim on a boss.
+/// `None` for any other edges, a hole's rim among them, whose wall bounds no such chamfer.
+///
+/// # Errors
+/// The kernel's errors from the copy and the plan of the rim.
+pub fn rim_chamfer_size(body: &Body, order: &crate::Order, edges: &[usize]) -> Result<Option<f64>> {
+    rim_round::widest_equal(body, order, edges)
 }
 
 thread_local! {
@@ -11819,7 +11858,8 @@ fn chamfer_sides_impl_in(
 /// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too,
 /// `round_the_rim`: where the chamfer's two ends run into each other, no blend that ends on them
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
-/// gives nothing or fails, the rest goes as if neither had run.
+/// gives nothing or fails, the rest goes as if neither had run. [`with_rim_chamfers`] leaves out
+/// `round_the_rim` or all the others.
 fn held_or_one_offset<T>(
     body: &Body,
     attempt: impl Fn() -> Result<T>,
@@ -11838,6 +11878,10 @@ fn held_or_one_offset<T>(
             crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt))
         })
     };
+    let rim_chamfers = RIM_CHAMFERS.with(std::cell::Cell::get);
+    if rim_chamfers == RimChamfers::Only {
+        return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
+    }
     let refused = match attempt() {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -11856,6 +11900,9 @@ fn held_or_one_offset<T>(
     let note = crate::session::note();
     let code = crate::session::code_now();
     match crate::attempts::run_opt("ops.blend.chamfer_round_the_rim", || {
+        if rim_chamfers == RimChamfers::Never {
+            return Ok(None);
+        }
         crate::body::expecting_unchanged(body, edits, &round_the_rim)
     }) {
         Ok(Some(round)) => return Ok(round),
