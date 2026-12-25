@@ -64,7 +64,8 @@ variable enclose its nominal size, tighter tolerances alone cannot meet the requ
 
 The limits of a drawing say which parts are accepted. A `process` says which parts are made. The two are
 kept apart: a process changes neither the worst case nor `satisfied`. Give a variable its own `process`, or
-the definition a `default_process` for all variables without one.
+the definition a `default_process` for all variables without one. That one leaves `exact` variables alone,
+as they do not vary.
 
 - `{"from_limits": {}}` (the default) assumes a process centred between the limits. `shape` is `normal`,
   `uniform` or `triangular`. For `normal`, the limits are `sigma_level` standard deviations (3) away.
@@ -84,10 +85,12 @@ deviation is √(0.1² + 0.1333²) = 0.166667 mm, so 99.73 % of the gaps lie wit
 0.9 mm. The insert makes 64 % of the variance and the housing 36 %. About 8,198 of a million gaps are below
 0 and 159 above 1 mm.
 
-A `limits_only` variable moves the `mean` by its whole range. Each number of `expected_outside` is then the
-most there can be on its own, so `outside_ppm` may be less than the two sides added up. `all_normal: false`
-says that the numbers are not exact: other shapes make them an estimate, `limits_only` variables an upper
-bound.
+A `limits_only` variable moves the `mean` by its whole range. Each number of `expected_outside` is then
+taken at the worst mean for it, so `outside_ppm` may be less than the two sides added up.
+
+`all_normal: false` says that the numbers are not exact. With `limits_only` variables they are an upper
+bound, as long as every other variable is normal. A uniform or triangular process makes them an estimate,
+also together with `limits_only` variables: more parts can fail than they say.
 
 The variables are taken as independent of each other unless `shared_effects` says otherwise.
 
