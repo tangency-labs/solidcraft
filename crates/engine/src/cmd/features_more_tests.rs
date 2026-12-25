@@ -3921,7 +3921,7 @@ fn align_follows_a_construction_point() {
     assert_bounds(&mut s, "B", [30., -30., 25.], [40., -10., 35.]);
     // Refused: no such point, a construction plane, and a point of another component.
     let mut s = target();
-    run(&mut s, "construct.plane.offset", json!({"base": "XY", "distance": 5, "name": "Up"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Up"}));
     run(&mut s, "component.create", json!({"name": "Part"}));
     run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 2, 3]}, "name": "Inner"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
