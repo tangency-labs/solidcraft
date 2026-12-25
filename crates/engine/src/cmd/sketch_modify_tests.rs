@@ -13527,7 +13527,7 @@ fn an_outline_of_more_than_500_picked_curves_is_offset() {
     let sides = 600;
     let radius = 300.0;
     let half = std::f64::consts::PI / sides as f64;
-    let outline: Vec<_> = (0..sides).map(|i| (2.0 * half * i as f64).sin_cos()).map(|(y, x)| json!([radius * x, radius * y])).collect();
+    let outline: Vec<_> = (0..sides).map(|i| (2.0 * half * i as f64).det_sin_cos()).map(|(y, x)| json!([radius * x, radius * y])).collect();
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
     let picked: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
@@ -13544,7 +13544,7 @@ fn an_outline_of_more_than_500_picked_curves_is_offset() {
             let (a, b) = sk.curves[sk.curve_index(id).unwrap()].kind.ends().unwrap();
             for p in [a, b] {
                 let out = sk.points[p].pos.len() - radius;
-                assert!(close(out, distance / half.cos()), "{id}: {out} for {distance}");
+                assert!(close(out, distance / half.det_cos()), "{id}: {out} for {distance}");
             }
         }
     };
