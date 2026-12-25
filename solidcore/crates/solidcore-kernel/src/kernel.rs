@@ -167,14 +167,49 @@ pub enum NodeEnds {
     Paired,
 }
 
-/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
-/// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
-/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
+/// Whether a trace that stops just short of the boundary point it was to end on is closed onto
+/// it (not upstream, tangency-labs/solidcraft#36057), and whether one was left short that could
+/// be. A clone notes into the same record, so what an operation's worker threads trace is known
+/// to the caller that made it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TraceEnds {
+    /// Such a trace is closed onto its end point; else it is left as it is, and noted.
+    pub(crate) closed: bool,
+    left_short: Arc<AtomicBool>,
+}
+
+impl TraceEnds {
+    /// Notes that a trace was left short of the end point it could be closed onto.
+    pub(crate) fn note_left_short(&self) {
+        self.left_short.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Which ends of a cut crossing curve an intersection turns onto its branch where the curve was
+/// split at a point the two surfaces touch in, and how its UV curves follow (not upstream,
+/// tangency-labs/solidcraft#30928, #40041). Some joins of a torus and a cylinder that touches it
+/// need the one, and some shells whose offsets meet beside a loft's corner the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HookTurns {
+    /// An end whose curve moves by no more than the trace's tolerance; a UV curve whose end span
+    /// is not the 3D curve's gets its end leg from the turned 3D one.
+    #[default]
+    ByCurve,
+    /// An end whose control point moves by no more than that; every UV curve moves by the drop
+    /// of the 3D control point's move.
+    ByControlPoint,
+}
+
+/// The [`ContactReading`], [`NodeEnds`] and [`HookTurns`] an operation's intersections use, and
+/// what was in doubt: which readings [`ContactReading::Measured`] gave, whether
+/// [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, and whether the
+/// two [`HookTurns`] differed. A clone notes into the same record, so
 /// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
+    hook_turns: HookTurns,
     given: Arc<AtomicU8>,
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
@@ -259,6 +294,7 @@ impl ContactReadings {
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
     const PAIR_TURNED: u8 = 8;
+    const HOOK_IN_DOUBT: u8 = 16;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -302,6 +338,31 @@ impl ContactReadings {
     #[must_use]
     pub const fn node_ends(&self) -> NodeEnds {
         self.node_ends
+    }
+
+    /// These readings with the ends of cut curves turned by `hook_turns`. They note into the same
+    /// record.
+    #[must_use]
+    pub fn turning(self, hook_turns: HookTurns) -> Self {
+        Self { hook_turns, ..self }
+    }
+
+    /// How the ends of cut curves are turned.
+    #[must_use]
+    pub const fn hook_turns(&self) -> HookTurns {
+        self.hook_turns
+    }
+
+    /// Notes that the two [`HookTurns`] turn an end differently.
+    pub(crate) fn note_hook_in_doubt(&self) {
+        self.given.fetch_or(Self::HOOK_IN_DOUBT, Ordering::Relaxed);
+    }
+
+    /// Whether the two [`HookTurns`] turned some end differently, so an operation that failed
+    /// with these may succeed with the other.
+    #[must_use]
+    pub fn hook_in_doubt(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::HOOK_IN_DOUBT != 0
     }
 
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
@@ -467,6 +528,11 @@ pub struct Caches {
     /// each refit of a loose edge's trim at the edge's own tolerance raised it again. Elsewhere
     /// a trim is fitted once, as before. A [`Cell`] as [`Self::refit_raising_trims`].
     pub(crate) refit_loose_trims: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38397): whether two UV trims that miss each other at
+    /// a vertex always meet at the vertex's UV point, their edges' tolerances raised for it, as
+    /// every release up to 0.70.0 did, and not at the end of one of them where that raises
+    /// nothing (`topology::face::p2::meet_at_an_end`). Set by [`Kernel::set_trims_meet_at_vertex`].
+    pub(crate) trims_meet_at_vertex: bool,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -503,11 +569,23 @@ pub struct Caches {
     /// upstream's contact. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a
     /// kernel option.
     pub(crate) loose_vertex_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcore#3776): whether an offset takes its rules for a
+    /// curved wall that touches its neighbours at a corner of four faces: how the corner opens
+    /// (`curved_corner_split`), what closes the gap it leaves (`close_loop_gap`), and which way
+    /// two walls' section runs on through the point where they touch (`run_through_contacts`).
+    /// Set only for a shell's second try after the first was refused
+    /// ([`Kernel::with_touching_wall_rules`]); every shell that builds without them keeps its
+    /// result. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) touching_wall_rules: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#38310): whether a round is run on past an end
     /// where a curved side comes back, and whether one was ([`Kernel::with_rim_reach`]).
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) no_rim_reach: Cell<bool>,
     pub(crate) took_rim_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#36057): whether a trace is closed onto the boundary
+    /// end point it stops just short of, and whether one was left short
+    /// ([`Kernel::with_trace_ends_closed`]). Crate-private: not a kernel option.
+    pub(crate) trace_ends: TraceEnds,
     /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
@@ -527,12 +605,15 @@ impl Default for Caches {
             origin_shift_scale: Cell::new(0.0),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
+            trims_meet_at_vertex: false,
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
+            touching_wall_rules: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
+            trace_ends: TraceEnds::default(),
             contacts: ContactReadings::default(),
         }
     }
@@ -548,21 +629,27 @@ impl Caches {
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
+            trims_meet_at_vertex: self.trims_meet_at_vertex,
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
+            touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
+            trace_ends: self.trace_ends.clone(),
             contacts: self.contacts.clone(),
             ..Self::default()
         };
     }
 }
 
-/// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 93;
+/// How many counters [`WorkCounters`] holds: its size over the 8 bytes of one, as it holds
+/// nothing but `Cell<u64>`s. A written count was raised to the same number by two changes that
+/// each added a counter, and the two merged without a conflict into code that did not compile.
+/// [`WorkCounters::cells`] lists every counter by name, so it compiles only where this is right.
+const COUNTERS: usize = size_of::<WorkCounters>() / 8;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -708,6 +795,10 @@ pub struct WorkCounters {
     tangent_rollover_tests: Cell<u64>,
     fillet_record_visits: Cell<u64>,
     rollover_edge_visits: Cell<u64>,
+    crease_turn_stations: Cell<u64>,
+    rollover_body_copies: Cell<u64>,
+    band_middles_classified: Cell<u64>,
+    band_meet_searches: Cell<u64>,
     meeting_target_reads: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
@@ -1293,6 +1384,32 @@ impl WorkCounters {
         self.rollover_edge_visits.get()
     }
 
+    /// Points at which a blend measured how far the faces beside an edge turn, to find the
+    /// creases a contact may roll past before any round is built. Not the fork's.
+    #[must_use]
+    pub fn crease_turn_stations(&self) -> u64 {
+        self.crease_turn_stations.get()
+    }
+
+    /// Copies of the whole body a blend's roll-over pass made for its concavity tests. Not the fork's.
+    #[must_use]
+    pub fn rollover_body_copies(&self) -> u64 {
+        self.rollover_body_copies.get()
+    }
+
+    /// Middles of a blend's sections classified against the part, to tell whether the blend
+    /// takes all of it. Not the fork's.
+    #[must_use]
+    pub fn band_middles_classified(&self) -> u64 {
+        self.band_middles_classified.get()
+    }
+
+    /// Pairs of bands on one face searched along their edges for the size at which they meet. Not the fork's.
+    #[must_use]
+    pub fn band_meet_searches(&self) -> u64 {
+        self.band_meet_searches.get()
+    }
+
     /// Asked vertices a shell's meeting walk read to know whether every one is joined to its
     /// start (`topology_traverser::shell_meeting_walk`). Not the fork's (#6478).
     #[must_use]
@@ -1575,6 +1692,10 @@ impl WorkCounters {
         self.tangent_rollover_tests.set(0);
         self.fillet_record_visits.set(0);
         self.rollover_edge_visits.set(0);
+        self.crease_turn_stations.set(0);
+        self.rollover_body_copies.set(0);
+        self.band_middles_classified.set(0);
+        self.band_meet_searches.set(0);
         self.meeting_target_reads.set(0);
         self.shells.set(0);
         self.booleans.set(0);
@@ -1679,6 +1800,30 @@ impl WorkCounters {
     pub fn add_rollover_edge_visits(&self, edges: u64) {
         self.rollover_edge_visits
             .set(self.rollover_edge_visits.get().saturating_add(edges));
+    }
+
+    /// Counts one point of a crease measured by a blend.
+    pub fn add_crease_turn_station(&self) {
+        self.crease_turn_stations
+            .set(self.crease_turn_stations.get().saturating_add(1));
+    }
+
+    /// Counts one copy of the body by a blend's roll-over pass.
+    pub fn add_rollover_body_copy(&self) {
+        self.rollover_body_copies
+            .set(self.rollover_body_copies.get().saturating_add(1));
+    }
+
+    /// Counts one section's middle classified against the part.
+    pub fn add_band_middle_classified(&self) {
+        self.band_middles_classified
+            .set(self.band_middles_classified.get().saturating_add(1));
+    }
+
+    /// Counts one pair of bands searched for the size at which they meet.
+    pub fn add_band_meet_search(&self) {
+        self.band_meet_searches
+            .set(self.band_meet_searches.get().saturating_add(1));
     }
 
     /// Counts `reads` of asked vertices by a meeting walk.
@@ -2067,6 +2212,10 @@ impl WorkCounters {
             tangent_rollover_tests,
             fillet_record_visits,
             rollover_edge_visits,
+            crease_turn_stations,
+            rollover_body_copies,
+            band_middles_classified,
+            band_meet_searches,
             meeting_target_reads,
             shells,
             booleans,
@@ -2162,6 +2311,10 @@ impl WorkCounters {
             tangent_rollover_tests,
             fillet_record_visits,
             rollover_edge_visits,
+            crease_turn_stations,
+            rollover_body_copies,
+            band_middles_classified,
+            band_meet_searches,
             meeting_target_reads,
             shells,
             booleans,
@@ -3118,12 +3271,18 @@ impl Kernel {
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
+                // (and trims meet at a vertex as the caller's do)
+                trims_meet_at_vertex: k.caches.trims_meet_at_vertex,
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
                 // (a boolean's workers classify as the boolean does)
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
+                // (an offset's workers offset as the offset does)
+                touching_wall_rules: Cell::new(k.caches.touching_wall_rules.get()),
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
+                // (its workers' traces end as its own do, and note into its record)
+                trace_ends: k.caches.trace_ends.clone(),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
                 ..Caches::default()
@@ -3364,6 +3523,22 @@ impl Kernel {
         out
     }
 
+    /// Runs `f` with the offsets' rules for a curved wall that touches its neighbours at a corner
+    /// of four faces ([`Caches::touching_wall_rules`]), then restores the previous mode, whether
+    /// `f` returns a result or an error.
+    pub fn with_touching_wall_rules<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.touching_wall_rules.replace(true);
+        let r = f(self);
+        self.caches.touching_wall_rules.set(held);
+        r
+    }
+
+    /// Whether an offset takes the rules of [`Kernel::with_touching_wall_rules`].
+    #[must_use]
+    pub fn touching_wall_rules(&self) -> bool {
+        self.caches.touching_wall_rules.get()
+    }
+
     /// Runs `f` with rounds run on past an end where a curved side comes back (`on`) or not,
     /// and gives with its result whether one was; then restores the previous mode
     /// (tangency-labs/solidcraft#38310).
@@ -3387,6 +3562,37 @@ impl Kernel {
         self.caches.took_rim_reach.set(true);
     }
 
+    /// Runs `f` with every trace that stops just short of the boundary point it was to end on
+    /// closed onto it (`closed`) or left as it is, and gives with its result whether one was left
+    /// short; then restores the previous mode (tangency-labs/solidcraft#36057).
+    pub fn with_trace_ends_closed<T>(
+        &mut self,
+        closed: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let ends = TraceEnds {
+            closed,
+            left_short: Arc::default(),
+        };
+        let left_short = Arc::clone(&ends.left_short);
+        let held = std::mem::replace(&mut self.caches.trace_ends, ends);
+        let out = f(self);
+        self.caches.trace_ends = held;
+        (out, left_short.load(Ordering::Relaxed))
+    }
+
+    /// Whether this kernel runs a refused round's second try ([`Self::with_trace_ends_closed`]).
+    #[must_use]
+    pub fn trace_ends_closed(&self) -> bool {
+        self.caches.trace_ends.closed
+    }
+
+    /// Notes for [`Self::with_trace_ends_closed`]'s caller that something was left as traced
+    /// which the second try does: there, a round's corner whose tolerance was not grown.
+    pub fn note_left_short(&self) {
+        self.caches.trace_ends.note_left_short();
+    }
+
     /// How this kernel's intersections read a contact that could be a touching line or a
     /// narrow coincident strip, and where they note what they read ([`ContactReadings`]).
     #[must_use]
@@ -3397,6 +3603,20 @@ impl Kernel {
     /// Reads such contacts by `readings` from now on ([`Kernel::contact_readings`]).
     pub fn set_contact_readings(&mut self, readings: ContactReadings) {
         self.caches.contacts = readings;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#38397): with `always`, two UV trims that miss each
+    /// other at a vertex meet at the vertex's UV point even where that raises an edge's tolerance
+    /// and the end of one of them would not. Off by default. A caller sets it for a whole
+    /// operation: a blend's try at a looser tolerance, which builds as it always has.
+    pub fn set_trims_meet_at_vertex(&mut self, always: bool) {
+        self.caches.trims_meet_at_vertex = always;
+    }
+
+    /// Not upstream: what [`Self::set_trims_meet_at_vertex`] set.
+    #[must_use]
+    pub fn trims_meet_at_vertex(&self) -> bool {
+        self.caches.trims_meet_at_vertex
     }
 
     /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap
