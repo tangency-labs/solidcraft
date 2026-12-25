@@ -874,13 +874,26 @@ fn selection_indices_in(
                         gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
                         continue;
                     }
+                    // A saved walk can name both pieces at a touch even when its set of
+                    // curves names just one (#40159). Check it before discarding repeats.
+                    let repeated = curves.iter().collect::<BTreeSet<_>>().len() != curves.len();
+                    if repeated
+                        && notes.is_some()
+                        && let Some(pieces) = solidcraft_sketch::split_profile_by_curves(&ss.profiles, curves)
+                        && is_analytic_loop(&ss.sketch, curves)
+                    {
+                        for index in pieces {
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                        }
+                        continue;
+                    }
                     // Repeated saved IDs of free curves identify exact graph spans. Their
                     // multiplicity must not silently turn into a whole-source certificate on
                     // resize. Lines, arcs and circles are exempt: how many pieces such a curve is
                     // cut into changes with every line drawn across it (#9368).
-                    if curves.iter().collect::<BTreeSet<_>>().len() != curves.len()
-                        && !is_analytic_loop(&ss.sketch, curves)
-                        && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
+                    if repeated && !is_analytic_loop(&ss.sketch, curves) && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
                     {
                         // A spline cut into more or fewer pieces along the region: the same region.
                         // Only while a feature is evaluated: a command's pick stays exact.
