@@ -2161,6 +2161,53 @@ fn projected_emboss_keeps_a_tilted_profile_that_already_fit() {
     assert_eq!(s.model.state().body("Cone").unwrap().body.shell_count(), 1);
 }
 
+/// #34357: a 90 degree pipe elbow (tube radius 25.4, bend radius 76.2) and a rectangle on a
+/// plane square to its 45 degree line, across the bend's axis from it. Projected along the
+/// sketch normal, the rectangle crosses the tube's inner side, then the outer side picked. Only
+/// the outer side is raised. Without a Target Face the rectangle is raised from its sketch plane,
+/// clear of the elbow, and the Emboss is refused rather than leave a separate plate.
+#[test]
+fn emboss_on_a_pipe_elbow_raises_only_the_picked_side() {
+    use solidcraft_kernel::PointClass;
+
+    let elbow = |w: f64, h: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [-76.2, 0], "radius": 25.4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "axis": "Y", "angle": 90}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [106, 106]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Sketch2", "curve": "l1"}, "t": "0.76", "name": "P"}));
+        run(&mut s, "sketch.create", json!({"plane": "P"}));
+        let (x, y) = (w / 2.0, h / 2.0);
+        run(&mut s, "sketch.line", json!({"points": [[-x, -y], [x, -y], [x, y], [-x, y]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    // 0.5 mm outside the inner side near the elbow's end, and 0.5 mm outside the outer side
+    // under the profile's middle.
+    let points = [Vec3::new(-50.231, 0.0, 2.633), Vec3::new(-72.2, 0.0, 72.2)];
+    let classes = |s: &Session| s.model.state().body("Body1").unwrap().body.classify_points(&points).unwrap();
+    // The added volume, integrated numerically: between the tube's radius and 1 mm out on the
+    // outer side, under the rectangle laid along the sketch normal (30 x 60: as the issue measured).
+    for (w, h, added) in [(45.0, 90.0, 5103.36), (30.0, 60.0, 1949.59)] {
+        let mut s = elbow(w, h);
+        let before = body_volume(&s, "Body1");
+        assert_eq!(classes(&s), [PointClass::Outside; 2]);
+        run(&mut s, "solid.emboss", json!({"sketch": "Sketch3", "depth": "1 mm", "face": [-71.84, 0, 71.84]}));
+        assert_eq!(classes(&s), [PointClass::Outside, PointClass::Inside], "{w} x {h}");
+        assert!(rel(body_volume(&s, "Body1") - before, added) < 2e-3, "{w} x {h}: {}", body_volume(&s, "Body1") - before);
+        assert_eq!(s.model.state().body("Body1").unwrap().body.shell_count(), 1);
+
+        let mut s = elbow(w, h);
+        let e = s.execute("solid.emboss", &json!({"sketch": "Sketch3", "depth": "1 mm"})).unwrap_err().to_string();
+        assert!(e.contains("doesn't touch `Body1`") && e.contains("Target Face"), "{w} x {h}: {e}");
+        assert!(rel(body_volume(&s, "Body1"), before) < 1e-12);
+    }
+}
+
 #[test]
 fn overlapping_text_glyphs_deboss_and_emboss() {
     // #20422: negative letter_spacing crosses curved glyph outlines, leaving vertical self-touching
@@ -7523,27 +7570,34 @@ fn an_emboss_that_works_has_no_warning() {
     }
 }
 
-/// #23375: an Emboss whose raised piece stands apart from the body it joins (the Emboss window
-/// sends the shown body A when B, under the profile, is hidden) leaves A in two pieces, and says
-/// so as an Extrude Join apart does. A Deboss there keeps its own "changed nothing" warning.
+/// #23375, #34357: an Emboss whose raised piece stands apart from the body it joins (the Emboss
+/// window sends the shown body A when B, under the profile, is hidden) would leave A in two
+/// pieces, so it is refused, saying so; A is unchanged. A Deboss there keeps its own "changed
+/// nothing" warning.
 #[test]
-fn an_emboss_apart_from_its_body_says_it_left_two_pieces() {
+fn an_emboss_apart_from_its_body_is_refused() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "A"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [40, 0, 0], "operation": "new", "body_name": "B"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Logo"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [45, 5], "p1": [55, 15]}));
     run(&mut s, "sketch.finish", json!({}));
-    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 1, "mode": "emboss", "targets": ["A"]}));
-    let warning = reply["warning"].as_str().unwrap_or_default();
-    assert!(warning.contains("the joined piece doesn't touch `A`, so `A` is now in 2 separate pieces"), "{reply}");
-    assert!(!warning.contains("New Body"), "Emboss has no New Body: {reply}");
-    assert_eq!(s.model.results.last().and_then(|r| r.warning.as_deref()), reply["warning"].as_str());
-    assert!(rel(body_volume(&s, "A"), 8100.0) < 1e-9 && rel(body_volume(&s, "B"), 8000.0) < 1e-9);
-    run(&mut s, "edit.undo", json!({}));
+    let e = s.execute("solid.emboss", &json!({"sketch": "Logo", "depth": 1, "mode": "emboss", "targets": ["A"]})).unwrap_err().to_string();
+    assert!(e.contains("the raised profile doesn't touch `A` and would leave it in 2 separate pieces"), "{e}");
+    assert!(rel(body_volume(&s, "A"), 8000.0) < 1e-9 && rel(body_volume(&s, "B"), 8000.0) < 1e-9);
     let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 1, "mode": "deboss", "targets": ["A"]}));
     let warning = reply["warning"].as_str().unwrap_or_default();
     assert!(warning.contains("deboss changed nothing") && !warning.contains("separate pieces"), "{reply}");
+
+    // A bar over the gap between A and B merges them, so the join leaves as many pieces as it
+    // found: the square beyond B, clear of both, is still refused.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Bridge"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, 5], "p1": [45, 15]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [70, 5], "p1": [80, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = s.execute("solid.emboss", &json!({"sketch": "Bridge", "depth": 1, "mode": "emboss", "targets": ["A", "B"]})).unwrap_err().to_string();
+    assert!(e.contains("doesn't touch") && e.contains("2 separate pieces"), "{e}");
+    assert!(rel(body_volume(&s, "A"), 8000.0) < 1e-9 && rel(body_volume(&s, "B"), 8000.0) < 1e-9);
 }
 
 /// #23673: a Rib and a raised Cell Grid join as an Emboss does, with no operation to pick, so one
@@ -9784,6 +9838,92 @@ fn align_error(s: &mut Session, p: Value) -> String {
         Ok(r) => panic!("{p} was taken: {r}"),
         Err(e) => e.to_string(),
     }
+}
+
+#[test]
+fn align_frame_match_keeps_the_key_and_saved_local_choices() {
+    // At the target, X follows +Y. The long side runs from y=10 to y=20,
+    // the short side from x=30 to x=26. The older normal-only match keeps X.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"}));
+    let mut p = json!({"bodies":["Tab"], "flip":true, "from_frame":{"occurrence":0,"frame":{"origin":[0,0,0],"x":[1,0,0],"z":[0,0,1]}},
+                       "to_frame":{"occurrence":0,"frame":{"origin":[30,10,5],"x":[0,1,0],"z":[0,0,1]}}});
+    let mut plain = s.scratch();
+    run(&mut plain, "solid.align", p.clone());
+    assert_bounds(&mut plain, "Tab", [30., 10., 5.], [40., 14., 7.]);
+    p["match_axes"] = json!([true, true, true, true, true, true]);
+    let mut full = s.scratch();
+    run(&mut full, "solid.align", p.clone());
+    assert_bounds(&mut full, "Tab", [26., 10., 5.], [30., 20., 7.]);
+    // The old reader must reject a frame constraint instead of quietly
+    // rebuilding the above tab as a normal-only alignment.
+    let saved: Value = serde_json::from_str(&full.doc.to_json()).unwrap();
+    let axes = &saved["features"][1]["axes"];
+    assert_eq!(axes["match_axes"], p["match_axes"]);
+    assert!(serde_json::from_value::<Vec<solidcraft_doc::Dir>>(axes.clone()).is_err());
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&full.doc.to_json()).unwrap());
+    assert_bounds(&mut reopened, "Tab", [26., 10., 5.], [30., 20., 7.]);
+
+    // Source X along +Y. X travel alone changes just world Y.
+    p["from_frame"]["frame"]["x"] = json!([0, 1, 0]);
+    p["to_frame"]["frame"]["x"] = json!([-1, 0, 0]);
+    p["match_axes"] = json!([true, false, false, false, false, false]);
+    let mut slide = s.scratch();
+    run(&mut slide, "solid.align", p.clone());
+    assert_bounds(&mut slide, "Tab", [0., 10., 0.], [10., 14., 2.]);
+    p["match_axes"] = json!([false, false, false, false, false, true]);
+    let mut turn = s.scratch();
+    run(&mut turn, "solid.align", p.clone());
+    assert_bounds(&mut turn, "Tab", [-4., 0., 0.], [0., 10., 2.]);
+    // Put local U along world Z, then turn on U alone. This is the same
+    // quarter turn as above even though the two frame normals now lie in XY.
+    p["from_frame"]["frame"] = json!({"origin":[0,0,0],"x":[0,0,1],"z":[1,0,0]});
+    p["to_frame"]["frame"] = json!({"origin":[30,10,5],"x":[0,0,1],"z":[0,1,0]});
+    p["match_axes"] = json!([false, false, false, true, false, false]);
+    let mut rolled = s.scratch();
+    run(&mut rolled, "solid.align", p.clone());
+    assert_bounds(&mut rolled, "Tab", [-4., 0., 0.], [0., 10., 2.]);
+    let schema = schemars::schema_for!(crate::schema::align::AlignParams);
+    assert_eq!(schema.as_value()["properties"]["match_axes"]["type"], "array");
+    for bad in [json!([false, false, false, false, false, false]), json!([true]), json!("x"), Value::Null] {
+        p["match_axes"] = bad;
+        assert!(s.execute("solid.align", &p).is_err());
+    }
+    assert_bounds(&mut s, "Tab", [0., 0., 0.], [10., 4., 2.]);
+}
+
+#[test]
+fn align_frame_match_recomputes_a_linked_turn_and_rejects_parallel_axes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"run","expression":"10 mm"}));
+    run(&mut s, "sketch.create", json!({"name":"Guide","plane":"XY"}));
+    let sketch = s.active_sketch.unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],["run","10 mm - run"]],"ids":["direction"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"}));
+    run(&mut s, "solid.box", json!({"length":6,"width":12,"height":2,"corner":[17,-4,0],"body_name":"Pad"}));
+    let p = json!({"bodies":["Tab"],
+        "from_frame":{"occurrence":0,"face":[5,2,2],"x":[1,0,0]},
+        "to_frame":{"occurrence":0,"face":[20,2,2],"x":{"reference":{"type":"sketch_line","sketch":sketch,"curve":"direction"}}},
+        "match_axes":[true,true,true,true,true,true]});
+    let top = solidcraft_doc::joints::face_name_at(&s.doc, &s.model.state(), 0, Vec3::new(20., 2., 2.), false).unwrap();
+    for bad in [
+        json!({"occurrence":0,"frame":{"origin":[20,2,2],"x":[0,0,1],"z":[0,0,1]}}),
+        json!({"occurrence":0,"face":[20,2,2],"x":[0,0,1]}),
+        json!({"occurrence":0,"face":[20,2,2],"x":top}),
+        json!({"occurrence":0,"face":[20,2,2],"x":{"face":[20,2,0]}}),
+    ] {
+        let mut attempt = p.clone();
+        attempt["to_frame"] = bad;
+        let error = s.execute("solid.align", &attempt).unwrap_err().to_string();
+        assert!(error.contains("direction"), "{error}");
+        assert_bounds(&mut s, "Tab", [0., 0., 0.], [10., 4., 2.]);
+    }
+    run(&mut s, "solid.align", p);
+    assert_bounds(&mut s, "Tab", [15., 0., 2.], [25., 4., 4.]);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "parameters.change", json!({"name":"run","expression":"0 mm"}));
+    assert_bounds(&mut reopened, "Tab", [18., -3., 2.], [22., 7., 4.]);
 }
 
 /// The start of the move is on the bodies that move: a face or snap picked on another body is
@@ -13111,6 +13251,30 @@ fn a_shelled_half_sphere_saved_by_0_67_1_rebuilds_cleanly() {
     vols.sort_by(f64::total_cmp);
     assert!((vols[0] - want_hollow).abs() < 1e-6 * want_hollow, "hollow: {} vs {want_hollow}", vols[0]);
     assert!((vols[1] - want_solid).abs() < 1e-6 * want_solid, "solid: {} vs {want_solid}", vols[1]);
+}
+
+/// A session that keeps failed features (#34504, Allow acceptance of failed features) keeps a new
+/// fillet that fails, in its failed state with the body as it was before it, and its reply says
+/// why; the design saves and reopens with it failing. Off, the fillet is refused.
+#[test]
+fn a_session_that_keeps_failed_features_keeps_a_new_fillet_that_fails() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let too_big = json!({"edges": [[20, 0, 20]], "radius": 100, "name": "Round"});
+    let before = s.doc.clone();
+    assert!(s.execute("solid.fillet", &too_big).is_err());
+    assert_eq!(s.doc, before, "off, the fillet is refused");
+    s.set_keep_failed_features(true);
+    let reply = run(&mut s, "solid.fillet", too_big);
+    let id = reply["feature"].as_u64().unwrap();
+    let error = reply["error"].as_str().map(str::to_string);
+    assert!(error.is_some(), "{reply}");
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), error);
+    assert_eq!(reply["created_bodies"], json!([]));
+    assert_eq!(reply["changed_bodies"], json!([]));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let round = reopened.doc.find_feature("Round").map(|f| f.id);
+    assert!(round.and_then(|round| reopened.model.result(round)).is_some_and(|r| r.error.is_some()), "it reopens failing");
 }
 
 /// #31189: a triangular tool of the plate's height against its slanted wall, its side along that

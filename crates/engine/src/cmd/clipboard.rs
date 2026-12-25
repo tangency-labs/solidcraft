@@ -150,19 +150,34 @@ pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSe
     names
 }
 
-/// Origin planes become explicit planes so a translation can move them.
-pub(in crate::cmd) fn explicit_planes(p: &mut PlaneRef) {
-    match p {
-        PlaneRef::Origin { name } => {
-            if let Some(plane) = cad_values::Plane::named(name) {
-                *p = PlaneRef::Custom { plane };
-            }
-        }
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            explicit_planes(base)
-        }
-        _ => {}
+fn base_plane(mut plane: &mut PlaneRef) -> &mut PlaneRef {
+    while let PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } =
+        plane
+    {
+        plane = base;
     }
+    plane
+}
+
+/// Origin planes become explicit planes so a translation can move them.
+pub(in crate::cmd) fn explicit_planes(plane: &mut PlaneRef) {
+    let base = base_plane(plane);
+    if let PlaneRef::Origin { name } = base
+        && let Some(plane) = cad_values::Plane::named(name)
+    {
+        *base = PlaneRef::Custom { plane };
+    }
+}
+
+/// The placement slot of a construction plane left behind. It is empty for a live reference.
+/// When the plane comes along, its own move already carries the sketch.
+pub(in crate::cmd) fn external_plane_placement(plane: &mut PlaneRef, came_along: impl Fn(u64) -> bool) -> Option<&mut Option<solidcraft_doc::Mat>> {
+    if let PlaneRef::Construction { feature, placement } = base_plane(plane)
+        && !came_along(feature.0)
+    {
+        return Some(placement);
+    }
+    None
 }
 
 fn paste(s: &mut Session, p: &Value) -> Result<Value> {
@@ -250,7 +265,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     for f in feats {
         let mut kind = f.kind.clone();
         kind.remap_refs(&sketches, &names);
-        let m = solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY));
+        let frame = frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY);
+        let m = solidcraft_doc::mat_mul(&shift, frame);
+        let mut plane_translation = None;
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
         // A Scale's point and directions go with the bodies it scales: with their copies, or
         // nowhere when it is pasted without them.
@@ -280,6 +297,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             author.clone_from(&author_path);
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut kind {
+            if let Some(placement) = external_plane_placement(plane, |id| sketches.values().any(|&copy| copy == id)) {
+                if comp == 0 && f.component != 0 {
+                    *placement = None;
+                }
+                // Keep the requested translation separate from the captured component placement.
+                // It still applies when the sketch enters the root and the placement is released.
+                plane_translation = translate.filter(|&t| t != cad_values::Vec3::ZERO);
+            }
             // Same-design pasted sketch links keep referring to their original definitions.
             // A copy in the root reads them live, like any root sketch. Only the border of a face
             // that was copied too is read from the copy (below).
@@ -292,7 +317,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // Construction planes copied earlier in the selection have already been remapped.
             // Their definitions move too, unlike the external sources of sketch links.
-            solidcraft_doc::reframe_plane_placements(plane, &m, |id| {
+            solidcraft_doc::reframe_plane_placements(plane, if plane_translation.is_some() { frame } else { &m }, |id| {
                 sketches
                     .iter()
                     .find(|(_, mapped)| **mapped == id)
@@ -431,12 +456,22 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift)?;
         }
-        if moved && let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
-            explicit_planes(plane);
-        }
-        if let Some(made) = scaled {
+        if let Some(by) = plane_translation {
+            kind.transform_geometry(frame);
+            if let FeatureKind::Sketch { sketch, .. } = &mut kind {
+                let prior = sketch.plane_translation.unwrap_or(cad_values::Vec3::ZERO);
+                let delta = cad_values::Vec3::from(cad_geom::affine::translated_point(prior.into(), by.into()));
+                if !solidcraft_doc::is_placement(&cad_geom::affine::translation_of(delta.into())) {
+                    return Err(bad(cmd, "invalid sketch plane translation"));
+                }
+                sketch.plane_translation = (delta != cad_values::Vec3::ZERO).then_some(delta);
+            }
+        } else if let Some(made) = scaled {
             kind.transform_geometry_on_bodies(&m, copied_frames.get(&made).unwrap_or(&solidcraft_doc::IDENTITY));
         } else if moved {
+            if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
+                explicit_planes(plane);
+            }
             kind.transform_geometry(&m);
         }
         // A cylinder Emboss finds its face only by the persistent name recorded when it was made

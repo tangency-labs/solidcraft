@@ -481,6 +481,28 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     assert!((volume(&reopened) - expected(3.0)).abs() < 1e-8 * 12000.0);
 }
 
+/// A session that keeps failed features (#34504, Allow acceptance of failed features) keeps an
+/// edit that makes a fillet fail, with the fillet in its failed state, as one undo step; off, the
+/// edit is refused.
+#[test]
+fn a_session_that_keeps_failed_features_keeps_an_edit_that_fails() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2, "name": "Round"}))["feature"].as_u64().unwrap();
+    let edit = json!({"feature": id, "command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 100}});
+    let before = s.doc.clone();
+    assert!(s.execute("timeline.redefine", &edit).is_err());
+    assert_eq!(s.doc, before);
+    s.set_keep_failed_features(true);
+    let reply = run(&mut s, "timeline.redefine", edit);
+    let error = reply["error"].as_str().map(str::to_string);
+    assert!(error.is_some(), "{reply}");
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), error);
+    assert_ne!(s.doc, before, "the edit is kept");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
 #[test]
 fn redefining_a_blend_replaces_persistent_edge_selection_and_survives_resize() {
     let mut s = Session::default();
