@@ -1499,7 +1499,7 @@ fn the_edges_and_corners_of_a_cut_are_clicked_and_measured() {
     let mut h = block_cut_through_its_hole();
     let borders = |h: &Harness| h.app.cut_faces.offered();
     for (n, x) in [(1, 11), (2, 49)] {
-        h.step(&json!({"hover": {"world": [x, 20, 12]}})).unwrap();
+        h.step(&json!({"move": {"world": [x, 20, 12]}})).unwrap();
         wait(&mut h, "the cut face offers its border", |h| borders(h) == n);
     }
     h.step(&json!({"click": {"world": [22, 20, 0]}})).unwrap();
