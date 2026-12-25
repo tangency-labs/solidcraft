@@ -2993,43 +2993,6 @@ fn measure_spacing_rows(app: &SolveApp, host: &mut impl ToolBody, sp: &Value, du
     render(host, [Field::content("spacing_results", crate::tool_form::Content::Report(&rows))]);
 }
 
-/// A single circle's size: the lines any item has, its diameter and radius to choose. The chosen
-/// one is drawn on the circle in the view; clicked again, it is put away.
-fn measure_circle_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value, show: &mut Option<Shown>, dual: bool) {
-    let current = crate::dialogs::shown_circle(r, *show).map(|(which, ..)| which);
-    let choices = [("diameter", Shown::Diameter), ("radius", Shown::Radius)];
-    let rows = crate::quick_measure::item_lines_with_units(app, &r["items"][0], dual)
-        .into_iter()
-        .enumerate()
-        .map(|(k, line)| {
-            let choice = choices.get(k);
-            solidcraft_ui_intent::form::Readout {
-                key: choice.map_or_else(|| format!("measure_item_0_{k}"), |(key, _)| (*key).to_owned()),
-                name: if k == 0 { format!("{}  {line}", tr!("measure.item", number = "1")) } else { line },
-                value: String::new(),
-                secondary: None,
-                copy_text: String::new(),
-                selected: choice.map(|(_, which)| Some(*which) == current),
-                copy: false,
-                flagged: false,
-            }
-        })
-        .collect();
-    let (mut chosen, mut hovered) = (None, None);
-    let lines = crate::tool_form::Accessory::Readouts {
-        namespace: "measure",
-        secondary_label: None,
-        wrapped: true,
-        rows,
-        chosen: &mut chosen,
-        hovered: &mut hovered,
-    };
-    render(host, [Field::accessory("measured_items", lines).with_help(tr!("measure.circle_help"))]);
-    if let Some((_, which)) = chosen.and_then(|k| choices.get(k)) {
-        *show = (current != Some(*which)).then_some(*which);
-    }
-}
-
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]), and for a circle alone,
@@ -3173,6 +3136,43 @@ fn measure_rows(
         *show = Some(*selection);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
+}
+
+/// A single circle's size: the lines any item has, its diameter and radius to choose. The chosen
+/// one is drawn on the circle in the view; clicked again, it is put away.
+fn measure_circle_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value, show: &mut Option<Shown>, dual: bool) {
+    let current = crate::dialogs::shown_circle(r, *show).map(|(which, ..)| which);
+    let choices = [("diameter", Shown::Diameter), ("radius", Shown::Radius)];
+    let rows = crate::quick_measure::item_lines_with_units(app, &r["items"][0], dual)
+        .into_iter()
+        .enumerate()
+        .map(|(k, line)| {
+            let choice = choices.get(k);
+            solidcraft_ui_intent::form::Readout {
+                key: choice.map_or_else(|| format!("measure_item_0_{k}"), |(key, _)| (*key).to_owned()),
+                name: if k == 0 { format!("{}  {line}", tr!("measure.item", number = "1")) } else { line },
+                value: String::new(),
+                secondary: None,
+                copy_text: String::new(),
+                selected: choice.map(|(_, which)| Some(*which) == current),
+                copy: false,
+                flagged: false,
+            }
+        })
+        .collect();
+    let (mut chosen, mut hovered) = (None, None);
+    let lines = crate::tool_form::Accessory::Readouts {
+        namespace: "measure",
+        secondary_label: None,
+        wrapped: true,
+        rows,
+        chosen: &mut chosen,
+        hovered: &mut hovered,
+    };
+    render(host, [Field::accessory("measured_items", lines).with_help(tr!("measure.circle_help"))]);
+    if let Some((_, which)) = chosen.and_then(|k| choices.get(k)) {
+        *show = (current != Some(*which)).then_some(*which);
+    }
 }
 
 /// The rows of a pair's X, Y and Z offsets, in the Measure tool and in quick measurement.
