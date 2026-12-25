@@ -2089,7 +2089,7 @@ impl<'n> RibbonPanels<'n> {
                         selected,
                         family,
                         covers: crate::sketch_families::family(pinned.id)
-                            .filter(|_| !cell && tab == "SKETCH" && panel == "CREATE")
+                            .filter(|_| !cell && tab == "SKETCH" && panel == pinned.panel)
                             .map_or(&[], |f| f.commands),
                         name: action.help.as_ref().map(resolve).unwrap_or_else(|| label.clone()),
                         label,
@@ -2341,7 +2341,7 @@ pub(crate) fn ribbon_button(
     panel: &str,
     c: &'static solidcraft_engine::CommandSpec,
 ) -> (Option<&'static crate::sketch_families::Family>, &'static solidcraft_engine::CommandSpec) {
-    let family = crate::sketch_families::family(c.id).filter(|f| tab == "SKETCH" && panel == "CREATE" && f.commands.first().copied() == Some(c.id));
+    let family = crate::sketch_families::family(c.id).filter(|f| tab == "SKETCH" && panel == c.panel && f.commands.first().copied() == Some(c.id));
     (family, family.and_then(|f| app.preferences.sketch_variants.selected(f)).unwrap_or(c))
 }
 
@@ -2983,7 +2983,11 @@ pub(crate) fn menu_parts(app: &SolveApp, tab: &str, panel: &str, commands: &[&'s
                 items.push(MenuPart::Family { key: family.label, label: family.label, variants });
             }
         }
-        let mut rest = commands.iter().copied().filter(|command| crate::sketch_families::family(command.id).is_none()).peekable();
+        let mut rest = commands
+            .iter()
+            .copied()
+            .filter(|command| !crate::sketch_families::FAMILIES.iter().any(|family| family.commands.contains(&command.id)))
+            .peekable();
         if !items.is_empty() && rest.peek().is_some() {
             items.push(MenuPart::Separator);
         }

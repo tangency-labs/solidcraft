@@ -1,0 +1,58 @@
+{
+  "en": {
+    "cmd.sketch.trim.construction": "Trim to Construction",
+    "help.sketch.trim.construction": "Keeps the trimmed segment as construction geometry. Use it as a guide without dividing the sketch profile.",
+    "sketch.hint.trim-construction": "Trim: click a segment or drag across several to keep them as construction geometry",
+    "sketch.trim.construction_tip": "Keep the trimmed segment as construction geometry",
+    "sketch.trim.delete_tip": "Delete the trimmed segment"
+  },
+  "ar": {
+    "cmd.sketch.trim.construction": "قص وتحويل إلى هندسة مساعدة",
+    "help.sketch.trim.construction": "يحتفظ بالجزء المقصوص كعنصر هندسي مساعد. استخدمه كدليل دون تقسيم مقطع الرسم.",
+    "sketch.hint.trim-construction": "قص: انقر على جزء أو اسحب عبر عدة أجزاء للاحتفاظ بها كعناصر هندسية مساعدة",
+    "sketch.trim.construction_tip": "الاحتفاظ بالجزء المقصوص كعنصر هندسي مساعد",
+    "sketch.trim.delete_tip": "حذف الجزء المقصوص"
+  },
+  "de": {
+    "cmd.sketch.trim.construction": "In Konstruktionsgeometrie trimmen",
+    "help.sketch.trim.construction": "Behält das getrimmte Kurvenstück als Konstruktionsgeometrie bei. Es dient als Hilfslinie, ohne das Skizzenprofil zu teilen.",
+    "sketch.hint.trim-construction": "Trimmen: Ein Kurvenstück anklicken oder über mehrere ziehen, um sie als Konstruktionsgeometrie zu behalten",
+    "sketch.trim.construction_tip": "Getrimmtes Kurvenstück als Konstruktionsgeometrie behalten",
+    "sketch.trim.delete_tip": "Getrimmtes Kurvenstück löschen"
+  },
+  "he": {
+    "cmd.sketch.trim.construction": "גיזום לגאומטריית עזר",
+    "help.sketch.trim.construction": "שומר את הקטע שנגזם כגאומטריית עזר. אפשר להיעזר בו בלי לחלק את פרופיל הסקיצה.",
+    "sketch.hint.trim-construction": "גיזום: לחצו על קטע או גררו על פני כמה קטעים כדי לשמור אותם כגאומטריית עזר",
+    "sketch.trim.construction_tip": "שמירת הקטע שנגזם כגאומטריית עזר",
+    "sketch.trim.delete_tip": "מחיקת הקטע שנגזם"
+  },
+  "ja": {
+    "cmd.sketch.trim.construction": "トリムして補助線に変換",
+    "help.sketch.trim.construction": "トリムした部分をコンストラクションジオメトリとして残します。スケッチのプロファイルを分割せずにガイドとして使用できます。",
+    "sketch.hint.trim-construction": "トリム: 曲線の一部をクリックするか、複数の部分を横切るようにドラッグしてコンストラクションジオメトリとして残します",
+    "sketch.trim.construction_tip": "トリムした部分をコンストラクションジオメトリとして残す",
+    "sketch.trim.delete_tip": "トリムした部分を削除"
+  },
+  "ko": {
+    "cmd.sketch.trim.construction": "구성 형상으로 트림",
+    "help.sketch.trim.construction": "트림한 구간을 구성 형상으로 유지합니다. 스케치 프로파일을 나누지 않고 가이드로 사용할 수 있습니다.",
+    "sketch.hint.trim-construction": "트림: 한 구간을 클릭하거나 여러 구간을 가로질러 드래그하여 구성 형상으로 유지하세요",
+    "sketch.trim.construction_tip": "트림한 구간을 구성 형상으로 유지",
+    "sketch.trim.delete_tip": "트림한 구간 삭제"
+  },
+  "vi": {
+    "cmd.sketch.trim.construction": "Cắt tỉa thành đường dựng hình",
+    "help.sketch.trim.construction": "Giữ đoạn đã cắt tỉa làm đường dựng hình. Dùng đoạn này làm đường dẫn mà không chia biên dạng phác thảo.",
+    "sketch.hint.trim-construction": "Cắt tỉa: nhấp vào một đoạn hoặc kéo qua nhiều đoạn để giữ lại làm đường dựng hình",
+    "sketch.trim.construction_tip": "Giữ đoạn đã cắt tỉa làm đường dựng hình",
+    "sketch.trim.delete_tip": "Xóa đoạn đã cắt tỉa"
+  },
+  "zh": {
+    "cmd.sketch.trim.construction": "修剪为构造几何图形",
+    "help.sketch.trim.construction": "将修剪的线段保留为构造几何图形。可用作参考线，而不会分割草图轮廓。",
+    "sketch.hint.trim-construction": "修剪：单击一个曲线段或拖动划过多个曲线段，将其保留为构造几何图形",
+    "sketch.trim.construction_tip": "将修剪的线段保留为构造几何图形",
+    "sketch.trim.delete_tip": "删除修剪的线段"
+  }
+}
