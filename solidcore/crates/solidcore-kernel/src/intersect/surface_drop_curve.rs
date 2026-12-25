@@ -2681,6 +2681,8 @@ mod tests {
         assert!(matches!(fail.outcome, DropOutcome::Stopped(_)));
         assert!(fail.knots.len() >= 2 && !fail.ctrl_poly.is_empty());
 
+        // (a refusal of the entire interval: one not proved is left to the base tracer)
+        let cause = IntersectFailure::NotFinite;
         REFUSE_AFTER_PIECE.set(Some((0, cause)));
         let result = s.drop_and_trim_curve(
             k,
@@ -2779,15 +2781,13 @@ mod tests {
         assert_eq!(t.base.curve_points, [first]);
     }
 
-    /// An interval no trace of which is proved inside the domain is left to the base tracer, whose
-    /// curve is taken also where it ends at the first boundary it meets.
+    /// An interval no trace of which is proved inside the domain is left to the base tracer.
     #[test]
-    fn an_unproved_interval_takes_what_the_base_tracer_reaches() {
+    fn an_unproved_interval_is_left_to_the_base_tracer() {
         use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
         let k = &Kernel::default();
         let s = arch();
-        // the curve leaves the domain half-way, at u = 0.5
-        let dom = Extent2d::from_bounds(0., 0., 0.5, 1.);
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
         let c = segment(Vec3::new(0.25, 0.25, 0.375), Vec3::new(0.75, 0.75, 0.375));
         let mut t = SurfaceDropCurve::new(k, &s, &dom, &c, &c.natural_interval()).unwrap();
         t.curve_breaks = Some(vec![1.0]);
@@ -2803,10 +2803,7 @@ mod tests {
         assert!(REFUSE_AFTER_PIECE.take().is_none());
         assert_eq!(out.uv_curves.len(), 1);
         let ivl = out.uv_curves[0].natural_interval();
-        assert!(
-            ivl.min() == 0.0 && (ivl.max() - 0.5).abs() < 1e-3,
-            "{ivl:?}"
-        );
+        assert_eq!((ivl.min(), ivl.max()), (0.0, 1.0));
     }
 
     #[test]

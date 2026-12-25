@@ -96,22 +96,20 @@ fn a_face_beside_a_varying_round_is_pressed_and_pulled() {
     as_in_0_70_0(&mut s, "pushed out, an inner corner", 60993.958836955935, 10);
 }
 
+/// The volume (mm³) of `tool`, named `T`, swept by a turn of `angle` round the z axis.
+fn swept(tool: (&str, Value), angle: &str, origin: Value) -> f64 {
+    let mut s = Session::default();
+    run(&mut s, tool.0, tool.1);
+    run(&mut s, "solid.solid_sweep", json!({"tool": "T", "motion": "turn", "angle": angle, "axis": [0, 0, 1], "origin": origin, "body_name": "S"}));
+    let m = run(&mut s, "inspect.measure", json!({"bodies": ["S"]}));
+    m["total"]["volume_mm3"].as_f64().unwrap()
+}
+
 /// A bar beside the axis it is turned round by 1e-10 mm, and a cone turned round a point far below it.
 /// The bar sweeps the ring sector `θ (r₁² − r₀²) / 2` of its section, a circle of radius 3, and the
 /// two half ends.
 #[test]
 fn a_tool_turned_almost_through_its_axis_is_joined() {
-    let swept = |tool: (&str, Value), angle: &str, origin: Value| {
-        let mut s = Session::default();
-        run(&mut s, tool.0, tool.1);
-        run(
-            &mut s,
-            "solid.solid_sweep",
-            json!({"tool": "T", "motion": "turn", "angle": angle, "axis": [0, 0, 1], "origin": origin, "body_name": "S"}),
-        );
-        let m = run(&mut s, "inspect.measure", json!({"bodies": ["S"]}));
-        m["total"]["volume_mm3"].as_f64().unwrap()
-    };
     let bar =
         ("solid.cylinder", json!({"base": [10, 1e-10, 0], "axis": [1, 0, 0], "radius": 3, "height": 8, "operation": "new_body", "body_name": "T"}));
     let got = swept(bar, "30 deg", json!([0, 0, 0]));
@@ -122,6 +120,41 @@ fn a_tool_turned_almost_through_its_axis_is_joined() {
     );
     let got = swept(cone, "-60.49 deg", json!([0, 0, 1e6]));
     assert!(rel(got, 100.63634961090537) < 3e-4, "the cone: {got}");
+}
+
+/// Turned tools with a wall whose short trims are proved by no trace, so that the base tracer makes them.
+/// At height z the tool reaches the radius r over the angle `2 acos(x / r)`, x the least of its section
+/// with that radius, and the sweep over the turn's angle more: the volumes are that integrated over r and z
+/// (to 1e-5), and for the box `h (l w + θ (x₁² + y₁² − x₀² − y₀²) / 2)`.
+#[test]
+fn a_turned_tool_with_unproved_trims_is_joined() {
+    let cone = |base: Value, axis: Value, radius: f64, top: f64, height: f64| {
+        (
+            "solid.cone",
+            json!({"base": base, "axis": axis, "radius": radius, "top_radius": top, "height": height, "operation": "new_body", "body_name": "T"}),
+        )
+    };
+    let tilted = cone(json!([19.1613, -1e-10, 0]), json!([0.982082923, 0, 0.188449284]), 3.1594, 2.3237387, 5.3052);
+    let got = swept(tilted, "51.9334 deg", json!([0, 0, 1e6]));
+    assert!(rel(got, 704.956) < 3e-4, "the tilted cone: {got}");
+    let level = cone(json!([5.2683, 1e-7, 0]), json!([1, 0, 0]), 3.0, 1.4373, 2.8553);
+    let got = swept(level, "-73.2712 deg", json!([0, 0, 1000]));
+    assert!(rel(got, 154.6766) < 3e-4, "the level cone: {got}");
+    let long = cone(
+        json!([13.100110795490599, 9.900787537538938e-11, 1.507599648469375]),
+        json!([0.9711140843097019, 0, 0.23861566431256992]),
+        1.830239483658251,
+        1.1173060509873303,
+        8.16879374787558,
+    );
+    let got = swept(long, "126.42 deg", json!([0, 0, 0]));
+    assert!(rel(got, 948.1638) < 3e-4, "the long cone: {got}");
+    let block = (
+        "solid.box",
+        json!({"corner": [15.772479398299465, 7.630778127093308e-9, 0], "length": 7.730037942845403, "width": 3.041070919025058, "height": 3.6653459764470417, "operation": "new_body", "body_name": "T"}),
+    );
+    let got = swept(block, "-194.02 deg", json!([0, 0, 1e6]));
+    assert!(rel(got, 2027.6684910) < 1e-6, "the box: {got}");
 }
 
 /// `shell-of-block-lofted-to-circle-0.70.0.sc`, saved by SolidCraft 0.70.0: the part of
