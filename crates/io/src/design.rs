@@ -547,7 +547,7 @@ fn write_container(
                         return Err(invalid(format!("import has more than {} bodies", solidcraft_kernel::IMPORT_MAX_BODIES)));
                     }
                     let text = solidcraft_kernel::records_text(r)?;
-                    let rec_blob = blob_reusing(&mut writer, reuse.as_mut(), text.as_bytes(), "records", true)?;
+                    let (rec_blob, copied) = blob_reusing_copied(&mut writer, reuse.as_mut(), text.as_bytes(), "records", true)?;
                     if enforce_record_limits
                         && let Some(name) = rec_blob.as_str()
                         && seen_record_blobs.insert(name.to_owned())
@@ -555,6 +555,10 @@ fn write_container(
                         record_bodies = record_bodies.saturating_add(r.bodies.len());
                         if record_bodies > MAX_RECORD_BODIES {
                             return Err(invalid(format!("imports of more than {} bodies in all", MAX_RECORD_BODIES)));
+                        }
+                        if !copied {
+                            let _: solidcraft_kernel::ImportRecords =
+                                serde_json::from_str(&text).map_err(|e| invalid(format!("import records would not open again: {e}")))?;
                         }
                     }
                     replaced.insert("records".into(), Value::Null);
@@ -989,6 +993,16 @@ fn blob_reusing(
     compressed: bool,
 ) -> Result<Value> {
     writer.blob_reusing(bytes, extension, compressed, reuse.map(|r| &mut r.0)).map_err(IoError::from)
+}
+
+fn blob_reusing_copied(
+    writer: &mut PackageWriter,
+    reuse: Option<&mut PackageReader<Cursor<&[u8]>>>,
+    bytes: &[u8],
+    extension: &str,
+    compressed: bool,
+) -> Result<(Value, bool)> {
+    writer.blob_reusing_copied(bytes, extension, compressed, reuse.map(|r| &mut r.0)).map_err(IoError::from)
 }
 
 impl<R: Read + Seek> PackageReader<R> {
@@ -8184,6 +8198,136 @@ mod tests {
         assert_eq!(stored(&copied), stored(&planted), "the part was copied, not deflated again");
         let (back, back_draft) = read_recovery_container(&copied).unwrap();
         assert_eq!((back.to_json(), back_draft.as_deref()), (doc.to_json(), draft));
+    }
+
+    #[test]
+    fn write_design_container_reusing_recovers_from_damaged_step_and_records_parts() {
+        fn le_u16(b: &[u8], at: usize) -> u16 {
+            u16::from_le_bytes([b[at], b[at + 1]])
+        }
+        fn le_u32(b: &[u8], at: usize) -> u32 {
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        }
+        fn put_u32(b: &mut [u8], at: usize, v: u32) {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        #[derive(Clone, Copy)]
+        enum Damage {
+            BytesChanged,
+            PartCutShort,
+            UncompressedSize(i64),
+            CompressedSize(i64),
+        }
+        fn damage_zip_part(bytes: &[u8], suffix: &str, damage: Damage) -> Vec<u8> {
+            let mut out = bytes.to_vec();
+            let eocd = out.windows(4).rposition(|w| w == b"PK\x05\x06").expect("EOCD");
+            let cd_size = le_u32(&out, eocd + 12) as usize;
+            let cd_offset = le_u32(&out, eocd + 16) as usize;
+            let mut cur = cd_offset;
+            let mut entries = Vec::new();
+            while cur < cd_offset + cd_size {
+                assert_eq!(&out[cur..cur + 4], b"PK\x01\x02");
+                let comp = le_u32(&out, cur + 20) as usize;
+                let uncomp = le_u32(&out, cur + 24) as usize;
+                let nlen = le_u16(&out, cur + 28) as usize;
+                let elen = le_u16(&out, cur + 30) as usize;
+                let clen = le_u16(&out, cur + 32) as usize;
+                let lfh = le_u32(&out, cur + 42) as usize;
+                let name = std::str::from_utf8(&out[cur + 46..cur + 46 + nlen]).unwrap().to_owned();
+                entries.push((cur, comp, uncomp, lfh, name));
+                cur += 46 + nlen + elen + clen;
+            }
+            let &(cd_pos, comp, uncomp, lfh, _) = entries.iter().find(|e| e.4.ends_with(suffix)).expect("target part");
+            assert_eq!(&out[lfh..lfh + 4], b"PK\x03\x04");
+            let lfh_nlen = le_u16(&out, lfh + 26) as usize;
+            let lfh_elen = le_u16(&out, lfh + 28) as usize;
+            let data_start = lfh + 30 + lfh_nlen + lfh_elen;
+            assert!(comp >= 8, "compressed part must be non-trivial ({comp})");
+
+            match damage {
+                Damage::BytesChanged => {
+                    out[data_start + comp / 2] ^= 0x5A;
+                }
+                Damage::PartCutShort => {
+                    let kept = (comp / 2).max(1);
+                    let cut = comp - kept;
+                    put_u32(&mut out, lfh + 18, kept as u32);
+                    put_u32(&mut out, cd_pos + 20, kept as u32);
+                    for &(pos, _, _, other_lfh, _) in &entries {
+                        if other_lfh > lfh {
+                            put_u32(&mut out, pos + 42, (other_lfh - cut) as u32);
+                        }
+                    }
+                    put_u32(&mut out, eocd + 16, (cd_offset - cut) as u32);
+                    out.drain(data_start + kept..data_start + comp);
+                }
+                Damage::UncompressedSize(delta) => {
+                    let edited = u32::try_from((uncomp as i64 + delta).max(1)).unwrap();
+                    put_u32(&mut out, cd_pos + 24, edited);
+                }
+                Damage::CompressedSize(delta) => {
+                    let edited = u32::try_from((comp as i64 + delta).max(1)).unwrap();
+                    put_u32(&mut out, cd_pos + 20, edited);
+                }
+            }
+            out
+        }
+
+        let mut doc = Document::new("Damaged reuse");
+        let step: String = (0..64).map(|i| format!("#{i}=CARTESIAN_POINT('',({i}.0,1.5,0.0));\n")).collect();
+        doc.add_feature(
+            FeatureKind::Import {
+                file: "part.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            None,
+        )
+        .unwrap();
+        let records = Arc::new(tiny_records(8, "FreeCAD"));
+        doc.add_feature(records_import(&records), Some("Records import")).unwrap();
+
+        let saved = write_design_container(&doc).unwrap();
+        let fresh = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, &[]).unwrap();
+        assert_eq!(fresh, saved);
+
+        let damages = [
+            ("bytes changed", Damage::BytesChanged, true),
+            ("cut short", Damage::PartCutShort, true),
+            ("uncompressed size too small", Damage::UncompressedSize(-1), true),
+            ("uncompressed size too large", Damage::UncompressedSize(1), true),
+            ("compressed size too small", Damage::CompressedSize(-4), false),
+            ("compressed size too large", Damage::CompressedSize(4), false),
+        ];
+
+        for suffix in [".step", ".records"] {
+            for (label, damage, exact_match) in damages {
+                let corrupted = damage_zip_part(&saved, suffix, damage);
+                let resaved = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, &corrupted)
+                    .unwrap_or_else(|e| panic!("{suffix} / {label}: save failed: {e}"));
+                assert_eq!(crate::read_design(&resaved).unwrap(), doc, "{suffix} / {label}: reopened design differs");
+                if exact_match {
+                    assert_eq!(resaved, fresh, "{suffix} / {label}: expected byte-for-byte match with fresh save");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_import_record_placement_is_refused_on_save() {
+        let mut records = tiny_records(1, "FreeCAD");
+        records.bodies[0].placement = Some([[f64::NAN, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+        let records = Arc::new(records);
+        let mut doc = Document::new("NaN placement");
+        doc.add_feature(records_import(&records), Some("NaN import")).unwrap();
+
+        let valid_reuse = write_design_container(&doc_with_step_records_and_mesh()).unwrap();
+        let err = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, &valid_reuse).unwrap_err().to_string();
+        assert!(err.contains("import records") || err.contains("would not open again"), "{err}");
+        assert!(write_design_container(&doc).is_err());
     }
 
     /// The model an open keeps for a design is named by what its file holds

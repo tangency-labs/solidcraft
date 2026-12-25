@@ -256,6 +256,19 @@ impl Writer {
         compressed: bool,
         reuse: Option<&mut Reader<R>>,
     ) -> Result<Value, FormatError> {
+        self.blob_reusing_copied(bytes, extension, compressed, reuse).map(|(value, _)| value)
+    }
+
+    /// [`Writer::blob_reusing`], also returning whether the part was reused rather than encoded
+    /// from `bytes` (`true` when `copy_part` copied it from `reuse` or this container already
+    /// held it; `false` when it was newly written here).
+    pub fn blob_reusing_copied<R: Read + Seek>(
+        &mut self,
+        bytes: &[u8],
+        extension: &str,
+        compressed: bool,
+        reuse: Option<&mut Reader<R>>,
+    ) -> Result<(Value, bool), FormatError> {
         let resolved = self
             .resolved
             .checked_add(bytes.len())
@@ -271,7 +284,7 @@ impl Writer {
             self.part_with_digest(&name, bytes, compressed, Some(digest))?;
         }
         self.resolved = resolved;
-        Ok(Value::String(name))
+        Ok((Value::String(name), copied))
     }
 
     /// Copy `name` from `reader` as it is stored there when its entry holds `bytes` stored as
