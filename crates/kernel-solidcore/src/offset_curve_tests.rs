@@ -1436,6 +1436,27 @@ fn an_offset_from_a_slanted_side_goes_into_a_pockets_floor() {
     }
 }
 
+/// The diagonal (0, 0)-(4, 2) of a flat sheet 4 x 2 whose surface ends with it, offset 0.5: a small
+/// step of it leaves the sheet at one end on either side, and the side is told all the same. It moves by
+/// 0.5 (1, -2) / √5 toward (3, 0.5), onto the line y = (x - √5 / 2) / 2, cut at y = 0 and at x = 4; and
+/// about the middle (2, 1) the other way toward (1, 1.5). The middle lies on neither side.
+#[test]
+fn the_side_of_a_line_across_a_whole_sheet_is_told() {
+    let corners = [[0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [0.0, 2.0]].map(|[x, y]| Vec2::new(x, y));
+    let sheet = patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap();
+    let line = [(brep::Curve::Line { start: [0.0, 0.0, 0.0], end: [4.0, 2.0, 0.0] }, [0.0, 1.0])];
+    let to = |x: f64, y: f64| offset_on_face(&sheet, 0, OffsetFrom::Curves(&line), 0.5, Vec3::new(x, y, 0.0), TOL);
+    let root = 5f64.sqrt();
+    for (toward, a, b) in [((3.0, 0.5), (root / 2.0, 0.0), (4.0, 2.0 - root / 4.0)), ((1.0, 1.5), (0.0, root / 4.0), (4.0 - root / 2.0, 2.0))] {
+        let o = to(toward.0, toward.1).unwrap();
+        assert_eq!(o.curves.len(), 1, "{o:?}");
+        let [a, b] = [a, b].map(|(x, y)| Vec3::new(x, y, 0.0));
+        assert!(o.clipped && same_ends(ends(&o.curves[0]), a, b, 1e-3), "{toward:?} {o:?}");
+    }
+    let e = to(2.0, 1.0).unwrap_err().to_string();
+    assert!(e.contains("lies on the curve"), "{e}");
+}
+
 /// A curve that runs over several faces is offset to one side of it all along, the one the point picked
 /// is on where the curve passes it, whichever way round each face is.
 /// - The circle R10 about the middle of a sheet 60 x 40 of two halves that meet at x = 0, offset 2: from
