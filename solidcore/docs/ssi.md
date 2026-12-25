@@ -407,14 +407,6 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
-- **Two branches that nearly cross.** Where a step's normals come within 3 degrees of parallel, the
-  trace looks for a point with parallel normals nearby and steps onto it (`compute_point_values_on`,
-  `p2.rs`). It is a branch point only where the surfaces meet there. Where they are apart by more than
-  a contact's gap (`CONTACT_GAP`, a tenth of the tolerance, the same limit up to which the
-  singular-point splits accept a contact), the two branches pass each other like the arms of a
-  hyperbola, and a step onto the point leads through onto the other arm, on a curve that is then not
-  split. Such a step is refused even where its span keeps within the tolerance (`check_next_span`,
-  `p3.rs`), and the trace goes round on its own arm in shorter steps.
 - **A corner on a knot line.** Across a `C0` knot line where a first derivative jumps (a
   degree-1 profile's corner, a degree-1 surface's crease) the curve's direction in that surface's
   parameters jumps, and every step past the line is solved from the wrong side: the trace stalls a
