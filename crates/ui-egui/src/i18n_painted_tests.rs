@@ -81,8 +81,15 @@ fn english_leaks(language: &str, texts: &BTreeSet<String>, english: &BTreeMap<St
         .filter(|(text, shown)| text != shown)
         .map(|(_, shown)| shown)
         .collect();
-    let headings: BTreeSet<String> =
-        english.values().flatten().map(|id| locale.text(id)).filter(|shown| shown.chars().any(char::is_lowercase)).map(str::to_uppercase).collect();
+    // Only words the language has: one it lacks reads in English, and is no word of its own in capitals either.
+    let headings: BTreeSet<String> = english
+        .values()
+        .flatten()
+        .filter(|id| locale.reading(id).is_some())
+        .map(|id| locale.text(id))
+        .filter(|shown| shown.chars().any(char::is_lowercase))
+        .map(str::to_uppercase)
+        .collect();
     texts
         .iter()
         .filter(|text| !names.contains(*text) || locale.given_name(text) != text.as_str())
@@ -199,4 +206,10 @@ fn the_sweep_reports_english_only_where_a_translation_exists() {
     assert_eq!(ro.text("cmd.appearance_assign"), "Aspect");
     assert_ne!(ro.text("render.frame_aspect"), "Aspect");
     assert!(english_leaks("ro", &["Aspect".to_string()].into(), &english, &BTreeSet::new()).is_empty());
+    // Russian lacks one of English's two Assembly messages, which reads in English there: that makes the English
+    // heading no word of Russian's, while German's own Material is one in capitals too.
+    let ru = solidcraft_ui_text::Locale::for_language("ru");
+    assert_eq!((ru.reading("home.kind_assembly"), ru.text("home.kind_assembly")), (None, "Assembly"));
+    assert_eq!(english_leaks("ru", &["ASSEMBLY".to_string()].into(), &english, &BTreeSet::new()), ["ASSEMBLY"]);
+    assert!(english_leaks("de", &["MATERIAL".to_string()].into(), &english, &BTreeSet::new()).is_empty());
 }

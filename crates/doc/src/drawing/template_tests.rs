@@ -434,16 +434,19 @@ fn a_template_drops_gdt_and_symbols_with_their_views() {
 }
 
 /// A new drawing from a template saved before drawings had a date format (#22084) takes the format
-/// new drawings have; a format the template chose is the new drawing's.
+/// new drawings have; a format the template chose is the new drawing's, the computer's own order too.
 #[test]
 fn a_new_drawing_from_an_older_template_dates_as_a_new_one() {
     use solidcraft_geom::date::DateFormat;
     let mut template = made("iso-a3-part");
-    for (saved, taken) in
-        [(DateFormat::Computer, DateFormat::Iso), (DateFormat::Iso, DateFormat::Iso), (DateFormat::MonthDayYearSlash, DateFormat::MonthDayYearSlash)]
-    {
-        template.dates = saved;
+    for (older, saved, taken) in [
+        (true, DateFormat::Computer, DateFormat::Iso),
+        (false, DateFormat::Computer, DateFormat::Computer),
+        (false, DateFormat::Iso, DateFormat::Iso),
+        (true, DateFormat::MonthDayYearSlash, DateFormat::MonthDayYearSlash),
+    ] {
+        (template.prints_as_saved, template.dates) = (older, saved);
         let drawing = instantiate(&template, "Bracket drawing", &BTreeSet::new(), &mut IdSource::seeded(9)).unwrap();
-        assert_eq!(drawing.dates, taken, "{saved:?}");
+        assert_eq!((drawing.dates, drawing.prints_as_saved), (taken, false), "older {older}: {saved:?}");
     }
 }

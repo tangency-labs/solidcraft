@@ -218,6 +218,53 @@ fn a_newer_drawings_words_go_back_with_the_sheet_this_build_cant_read() {
     assert_eq!(serde_json::from_str::<Value>(&opened.to_json().unwrap()).unwrap()[FIELD], newer[FIELD]);
 }
 
+/// A word a later build added prints the text its file has for it, and goes back into the file as it
+/// came, wherever a word can be; typed over here, it is only the text (#22084).
+#[test]
+fn a_later_builds_word_prints_its_text_and_is_kept() {
+    let mut later: Value = serde_json::from_str(&worded().to_json().unwrap()).unwrap();
+    let sheet = later["sheets"][0]["id"].as_str().unwrap().to_string();
+    let table = later["tables"][0]["id"].as_str().unwrap().to_string();
+    let column = later["tables"][0]["table"]["columns"][0]["name"].as_str().unwrap().to_string();
+    let message = |id: &str, text: &str| json!({"message": id, "text": text});
+    later["sheets"][0]["title_block"]["cells"][0]["label"]["text"] = json!("Inspected by");
+    later[FIELD][format!("{sheet}/title")]["words"] = message("drawing.paper.cell.inspected_by", "Inspected by");
+    later["tables"][0]["table"]["columns"][0]["heading"] = json!("LOT");
+    later[FIELD][format!("{table}/{column}")]["words"] = message("drawing.paper.heading.lot", "LOT");
+    later["sheets"][0]["title_block_overrides"]["general_tolerances"] = json!("See the plan");
+    later[FIELD][format!("{sheet}/general_tolerances")]["value"] = message("drawing.paper.template.plan_note", "See the plan");
+
+    let mut read = Drawing::from_json(&later.to_string()).unwrap();
+    let label = &read.sheets[0].title_block.as_ref().unwrap().cells[0].label.as_ref().unwrap().text;
+    assert_eq!((label.message(), label.otherwise()), (Some("drawing.paper.cell.inspected_by"), Some("Inspected by")));
+    assert_eq!(read.tables.iter().next().unwrap().table.columns[0].heading.otherwise(), Some("LOT"));
+    let again: Value = serde_json::from_str(&read.to_json().unwrap()).unwrap();
+    assert_eq!(again, later, "saved again as it came");
+
+    let typed = Arc::make_mut(&mut read.sheets[0]).title_block.as_mut().unwrap().cells[0].label.as_mut().unwrap();
+    typed.text = PaperText::typed("Checked by");
+    let again: Value = serde_json::from_str(&read.to_json().unwrap()).unwrap();
+    assert_eq!(again["sheets"][0]["title_block"]["cells"][0]["label"]["text"], json!("Checked by"));
+    assert!(again[FIELD][format!("{sheet}/title")].get("words").is_none(), "{again}");
+}
+
+/// A value another release put a field of the same kind into keeps the fields where that release has
+/// them: which of them read the file's name isn't known any more, so none is changed (#22084).
+#[test]
+fn a_file_name_isnt_put_back_over_a_number_added_before_it() {
+    let mut saved: Value = serde_json::from_str(&worded().to_json().unwrap()).unwrap();
+    let cells = saved["sheets"][0]["title_block"]["cells"].as_array_mut().unwrap();
+    let content = cells.iter_mut().find(|cell| cell["name"] == "reference").unwrap()["kind"]["text"]["content"].as_array_mut().unwrap();
+    let number = content[0].clone();
+    assert_eq!(number["field"]["key"], json!("number"), "{number}");
+    content.insert(0, number);
+    let read = Drawing::from_json(&saved.to_string()).unwrap();
+    let cell = read.sheets[0].title_block.as_ref().unwrap().cells.iter().find(|cell| cell.name == "reference").unwrap();
+    let CellKind::Text(reference) = &cell.kind else { panic!("the reference cell is text") };
+    assert!(reference.content.0.iter().all(|part| matches!(part, Part::Field { key, .. } if key == "number")), "{:?}", reference.content);
+    assert_eq!(reference.content.0.len(), 2);
+}
+
 /// The table is sorted by id, each once, with an English text for each.
 #[test]
 fn every_message_has_its_english_once() {

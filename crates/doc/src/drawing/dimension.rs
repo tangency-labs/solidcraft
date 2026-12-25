@@ -163,6 +163,15 @@ fn fraction_shown_mm(mm: f64, units: &str, format: LengthFormat) -> Option<f64> 
     (scale == inch).then(|| rounded_to_fraction(mm * scale, denominator)).flatten().map(|inches| inches / inch)
 }
 
+/// What a length of `mm` reads on paper ([`length_in_format`]), read back in model millimetres: the
+/// fraction or the rounded decimal it is written as; `mm` itself for one no number can show.
+fn length_shown_mm(mm: f64, units: &str, decimals: u8, format: LengthFormat, number: &NumberFormat) -> f64 {
+    fraction_shown_mm(mm, units, format).unwrap_or_else(|| {
+        let (scale, unit) = unit_scale(units);
+        format_value(mm, expr::Kind::Length, unit, decimals, number).map_or(mm, |shown| shown.value / scale)
+    })
+}
+
 /// Whether showing `shown` for `value` leaves `value` outside the shown nominal's tolerance
 /// (`lower` to `upper` from it, all in model millimetres), as [`DimensionWarning::RoundingOutsideTolerance`]
 /// says for a decimal. A nominal rounding doesn't move never warns.
@@ -424,10 +433,11 @@ fn second_limits(lower: f64, upper: f64, units: &str, alternate: &AlternateUnit,
     let mark = second_value(upper, units, alternate, number)?.unit;
     let scale = expr::unit_info(&alternate.unit).map(|(_, scale)| scale)?;
     let step = 10_f64.det_powi(i32::from(alternate.decimals));
-    // A limit already on a step stays there, however its millimetres round.
+    // A limit already on a step stays there, however its millimetres round: only by what the arithmetic
+    // can lose, a thousandth of a step at most, never by a share of a long length.
     let inward = |mm: f64, up: bool| {
         let steps = mm / scale * step;
-        let slack = 1e-9 * steps.abs().max(1.0);
+        let slack = (8.0 * f64::EPSILON * steps.abs()).clamp(1e-9, 1e-3);
         (if up { (steps - slack).ceil() } else { (steps + slack).floor() }) / step * scale
     };
     let (high, low) = (inward(upper, false), inward(lower, true));
@@ -2584,10 +2594,14 @@ impl<'a> Lookup<'a> {
             && !hides_number
             && let Some(nominal) = second(m.value)
         {
-            // The limits a tolerance allows. A fit code's come from ISO 286, so its second value is
-            // the nominal's, after the code.
+            // The limits a tolerance allows. They are the printed number's, not the unrounded one's: 25.44 mm
+            // printed 25.4 ±0.1 allows 25.3 to 25.5. A fit code's come from ISO 286, so its second value
+            // is the nominal's, after the code.
             let limits = match &d.tolerance {
-                Some(DimensionTolerance::PlusMinus { plus, minus }) => Some((m.value - minus, m.value + plus)),
+                Some(DimensionTolerance::PlusMinus { plus, minus }) => {
+                    let printed = length_shown_mm(m.value, units, d.decimals, format, &rules);
+                    Some((printed - minus, printed + plus))
+                }
                 Some(DimensionTolerance::Limits { upper, lower }) => Some((*lower, *upper)),
                 None | Some(DimensionTolerance::Fit { .. }) => None,
             };

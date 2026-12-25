@@ -260,6 +260,11 @@ fn paper_text_is_typed_text_or_a_built_in_message() {
     assert_eq!(built_in, PaperText::built_in("drawing.paper.cell.legal_owner"));
     assert_eq!(serde_json::to_value(&built_in).unwrap(), json!({"message": "drawing.paper.cell.legal_owner"}));
     assert_eq!((typed.saved_bytes(), built_in.saved_bytes()), (11, 30));
+    // One a later build made says what it prints where its id isn't known, which is not saved with it.
+    let later = PaperText::built_in_or("drawing.paper.cell.inspected_by", "Inspected by");
+    assert_eq!((later.message(), later.otherwise(), later.typed_text()), (Some("drawing.paper.cell.inspected_by"), Some("Inspected by"), None));
+    assert_eq!(serde_json::to_value(&later).unwrap(), json!({"message": "drawing.paper.cell.inspected_by"}));
+    assert_eq!((built_in.otherwise(), typed.otherwise()), (None, None));
     for bad in [json!(7), json!(null), json!(["Title"]), json!({"text": "Title"}), json!({"message": 1}), json!({"message": "a", "text": "b"})] {
         let error = read(bad.clone()).unwrap_err().to_string();
         assert!(error.contains("text, or {\"message\": id}") || error.contains("unknown field"), "{bad}: {error}");

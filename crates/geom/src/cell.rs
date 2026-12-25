@@ -286,6 +286,10 @@ enum Words {
 #[serde(try_from = "BTreeMap<String, String>")]
 struct Message {
     message: String,
+    /// What it prints where its id isn't known: the text a later build's file has in its place. Never
+    /// saved here, as the file that keeps a drawing's messages keeps that text itself.
+    #[serde(skip)]
+    otherwise: Option<String>,
 }
 
 /// A built-in message reads only from `{"message": id}`: a derived struct would also read a list
@@ -295,7 +299,7 @@ impl TryFrom<BTreeMap<String, String>> for Message {
 
     fn try_from(mut map: BTreeMap<String, String>) -> std::result::Result<Message, &'static str> {
         match (map.remove("message"), map.is_empty()) {
-            (Some(message), true) => Ok(Message { message }),
+            (Some(message), true) => Ok(Message { message, otherwise: None }),
             _ => Err("a built-in message is {\"message\": id} and nothing else"),
         }
     }
@@ -309,7 +313,12 @@ impl PaperText {
 
     /// The built-in message `id`, printed in the drawing's language.
     pub fn built_in(id: &str) -> PaperText {
-        PaperText(Words::BuiltIn(Message { message: id.to_string() }))
+        PaperText(Words::BuiltIn(Message { message: id.to_string(), otherwise: None }))
+    }
+
+    /// The built-in message `id`, which this build may not know: it prints `text` then.
+    pub fn built_in_or(id: &str, text: &str) -> PaperText {
+        PaperText(Words::BuiltIn(Message { message: id.to_string(), otherwise: Some(text.to_string()) }))
     }
 
     /// The text, when someone typed it.
@@ -324,7 +333,15 @@ impl PaperText {
     pub fn message(&self) -> Option<&str> {
         match &self.0 {
             Words::Typed(_) => None,
-            Words::BuiltIn(Message { message }) => Some(message),
+            Words::BuiltIn(Message { message, .. }) => Some(message),
+        }
+    }
+
+    /// What a message prints where its id isn't known ([`PaperText::built_in_or`]).
+    pub fn otherwise(&self) -> Option<&str> {
+        match &self.0 {
+            Words::Typed(_) => None,
+            Words::BuiltIn(Message { otherwise, .. }) => otherwise.as_deref(),
         }
     }
 
@@ -338,7 +355,7 @@ impl PaperText {
     pub fn check(&self) -> Result<()> {
         match &self.0 {
             Words::Typed(text) => check_label(text),
-            Words::BuiltIn(Message { message }) => {
+            Words::BuiltIn(Message { message, .. }) => {
                 let mut bytes = message.bytes();
                 let id = message.len() <= MAX_MESSAGE_ID_BYTES
                     && bytes.next().is_some_and(|b| b.is_ascii_lowercase())

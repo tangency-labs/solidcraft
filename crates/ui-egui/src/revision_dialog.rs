@@ -17,6 +17,8 @@ use crate::{SolveApp, tr, ui_kit};
 pub struct AddRevision {
     pub description: String,
     pub date: String,
+    /// The drawing's date format its date is written in.
+    pub dates: DateFormat,
     pub designer: String,
     pub checker: String,
     pub error: Option<String>,
@@ -237,6 +239,7 @@ pub fn open_on(app: &mut SolveApp, date: Day) {
     let Some(drawing) = app.session.open_drawing else { return };
     app.revision_dialog = Some(AddRevision {
         date: written(format(app), date),
+        dates: format(app),
         designer: app.preferences.revision_drawn_last.clone(),
         owner: (app.session.uid, drawing),
         ..AddRevision::default()
@@ -268,6 +271,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let dates = format(app);
+    // The drawing's format changed under the window: its day is written in the new one, never read as another
+    // day in it. A text that isn't a day stays.
+    if window.dates != dates {
+        if let Some(day) = window.dates.typed(region().as_deref(), &window.date) {
+            window.date = written(dates, day);
+        }
+        window.dates = dates;
+    }
     let (closed, action) = ui_kit::Window::new(egui::Id::unique(("sc_add_revision", window.owner)), "drawing_revision", tr!("cmd.drawing_revision"))
         .actions(tr!("ui.heading_ok"), tr!("ui.cancel"), None)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))

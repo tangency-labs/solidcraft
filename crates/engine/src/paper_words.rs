@@ -42,7 +42,8 @@ pub use solidcraft_doc::drawing::words::{MESSAGES, english};
 pub fn resolve<'t>(language: &str, text: &'t PaperText) -> Cow<'t, str> {
     match (text.typed_text(), text.message()) {
         (Some(typed), _) => Cow::Borrowed(typed),
-        (None, Some(id)) => Cow::Borrowed(word(language, id)),
+        // A later build's message, which this one doesn't know, prints the text its file has for it.
+        (None, Some(id)) => Cow::Borrowed(translated(language, id).or_else(|| english(id)).or(text.otherwise()).unwrap_or(id)),
         (None, None) => Cow::Borrowed(""),
     }
 }

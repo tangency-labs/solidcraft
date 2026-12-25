@@ -129,9 +129,9 @@ pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_sou
         drawing.format = DRAWING.format_string(DRAWING.current());
         drawing.format_pending = DRAWING.pending_names();
     }
-    // A new drawing has no dates yet, so it takes the format new drawings have rather than what an
-    // older template keeps for its own.
-    if drawing.dates == DateFormat::Computer {
+    // A new drawing has no dates yet, so it takes the format new drawings have rather than what a
+    // template from before there was a choice has for its own. The computer's order someone chose stays.
+    if drawing.prints_as_saved && drawing.dates == DateFormat::Computer {
         drawing.dates = DateFormat::default();
     }
     drawing.prints_as_saved = false;

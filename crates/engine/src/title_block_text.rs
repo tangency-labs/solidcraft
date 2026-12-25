@@ -74,6 +74,11 @@ pub struct Set {
 }
 
 impl Set {
+    /// Whether it draws what `other` does, in the same faces.
+    pub fn same(&self, other: &Set) -> bool {
+        self.runs == other.runs && self.frame == other.frame && self.faces() == other.faces()
+    }
+
     /// The faces it is set in, each once, in order of id: one family name can mean another face once
     /// a font is installed or removed, and that face has another id.
     pub fn faces(&self) -> Vec<[u8; 32]> {

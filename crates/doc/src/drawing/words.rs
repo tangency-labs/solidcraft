@@ -125,6 +125,10 @@ pub(super) struct Aside {
     /// The parts that read the documented component's title, by their place: its name is written there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     title: Vec<usize>,
+    /// What its value reads with those written in: the places are only of this, so a value another
+    /// release has changed keeps what it has there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reads: Option<Content>,
 }
 
 /// A message, and the text written in its place: a text typed over since keeps the text.
@@ -139,18 +143,20 @@ fn key(id: u64, name: &str) -> String {
     format!("{}/{name}", ids::encode(id))
 }
 
-/// Writes `text`'s English in its place when it is a message this build knows.
+/// Writes `text`'s English in its place when it is a message: this build's, or the text a later build
+/// gave one this build doesn't know.
 fn say(text: &mut PaperText) -> Option<Said> {
     let message = text.message()?.to_string();
-    let english = english(&message)?.to_string();
+    let english = english(&message).or(text.otherwise())?.to_string();
     *text = PaperText::typed(english.clone());
     Some(Said { message, text: english })
 }
 
-/// Puts `said`'s message back over the text written in its place.
+/// Puts `said`'s message back over the text written in its place. One a later build made, which this
+/// build doesn't know, prints that text and goes back into the file with it.
 fn unsay(text: &mut PaperText, said: Option<Said>) {
-    if let Some(said) = said.filter(|said| text.typed_text() == Some(said.text.as_str())) {
-        *text = PaperText::built_in(&said.message);
+    if let Some(Said { message, text: written }) = said.filter(|said| text.typed_text() == Some(said.text.as_str())) {
+        *text = if english(&message).is_some() { PaperText::built_in(&message) } else { PaperText::built_in_or(&message, &written) };
     }
 }
 
@@ -220,6 +226,7 @@ pub(super) fn set_aside(d: &Drawing) -> (Cow<'_, Drawing>, Asides) {
                 (aside.align, aside.date_format) = (side(&mut text.align), std::mem::take(&mut text.date_format));
                 aside.file_name = known_for_new(&mut text.content, Source::Drawing, [NUMBER, FILE_NAME]);
                 aside.title = known_for_new(&mut text.content, Source::Component, [NAME, TITLE]);
+                aside.reads = (!aside.file_name.is_empty() || !aside.title.is_empty()).then(|| text.content.clone());
             }
             keep(sheet.id, &cell.name, aside);
         }
@@ -260,8 +267,10 @@ pub(super) fn take_back(d: &mut Drawing, mut asides: Asides) {
             if let CellKind::Text(text) = &mut cell.kind {
                 unside(&mut text.align, aside.align);
                 text.date_format |= aside.date_format;
-                new_for_known(&mut text.content, Source::Drawing, [NUMBER, FILE_NAME], &aside.file_name);
-                new_for_known(&mut text.content, Source::Component, [NAME, TITLE], &aside.title);
+                if aside.reads.as_ref() == Some(&text.content) {
+                    new_for_known(&mut text.content, Source::Drawing, [NUMBER, FILE_NAME], &aside.file_name);
+                    new_for_known(&mut text.content, Source::Component, [NAME, TITLE], &aside.title);
+                }
             }
             if let Some(over) = sheet.title_block_overrides.get_mut(&cell.name) {
                 unsay(over, aside.value);

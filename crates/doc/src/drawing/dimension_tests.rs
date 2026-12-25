@@ -1976,10 +1976,28 @@ fn a_second_unit_rounds_a_tolerance_inward() {
     assert_eq!(limits(25.4, 25.4, "mm", &unit("in", 2)).as_deref(), Some("1.00/1.00"), "a zero range on one");
     assert_eq!(limits(24.9, 25.1, "mm", &unit("mm", 2)), None, "never the first unit");
     assert_eq!(limits(f64::NAN, 25.1, "mm", &unit("in", 3)), None);
+    // A long length at many decimals: on a step still, and never a step further out.
+    assert_eq!(limits(1000.0, 1000.1, "mm", &unit("cm", 8)).as_deref(), Some("100.01000000/100.00000000"));
+    assert_eq!(limits(1000.0 + 1e-7, 1000.1 - 1e-7, "mm", &unit("cm", 7)).as_deref(), Some("100.0099999/100.0000001"));
     let shown = second_limits(24.9, 25.1, "mm", &unit("in", 3), &point).unwrap();
     let mut text = "25 ±0.1".to_owned();
     shown.push_to(&mut text);
     assert_eq!(text, "25 ±0.1 [0.988/0.981 in]");
+}
+
+/// A printed length is read back as it was rounded, to a decimal or a fraction of an inch: a tolerance's
+/// second unit limits are the printed number's (#22084).
+#[test]
+fn a_printed_length_reads_back_as_it_was_rounded() {
+    let point = NumberFormat::default();
+    let decimal = |mm, units, decimals| length_shown_mm(mm, units, decimals, LengthFormat::Decimal, &point);
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a}, not {b}");
+    near(decimal(25.44, "mm", 1), 25.4);
+    near(decimal(25.44, "mm", 2), 25.44);
+    near(decimal(25.44, "in", 2), 25.4);
+    near(decimal(-0.04, "mm", 1), 0.0);
+    near(length_shown_mm(25.9, "in", 3, LengthFormat::FractionalInch { denominator: 16 }, &point), 25.4);
+    assert!(decimal(f64::NAN, "mm", 1).is_nan());
 }
 
 /// An angle's line (#33251) is saved as an angle's edge always was, bare, or as `{"axis": face}`

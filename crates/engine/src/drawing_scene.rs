@@ -4997,7 +4997,8 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 && (inputs.welds.is_empty() || last.lettering == lettering)
                 && last.inputs == inputs
                 && last.cells == cells
-                && last.text.faces() == text.faces()
+                // The block's text whole: a label's words or a date's hint can change with no cell's value.
+                && (Arc::ptr_eq(&last.text, &text) || last.text.same(&text))
                 && last.notes == notes
                 && last.labels == labels
                 && last.tables == tables

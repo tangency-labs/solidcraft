@@ -165,6 +165,29 @@ fn the_windows_date_is_picked_from_a_calendar_in_the_drawings_format() {
     }
 }
 
+/// The drawing's date format changed while the window is open: the window's day is written in the new format
+/// and stays the same day, one that reads as another day there too; a text that is no day stays (#22084).
+#[test]
+fn an_open_windows_date_follows_the_drawings_format() {
+    on_a_computer_in("en-US");
+    let mut h = drawing();
+    h.app.run("drawing.set", json!({"dates": "day_month_year_slash"})).unwrap();
+    open_on(&mut h.app, DAY);
+    h.frames(3);
+    assert_eq!(window_date(&h).as_deref(), Some("02/12/2026"));
+    for (format, want) in
+        [("month_day_year_slash", "12/02/2026"), ("iso", "2026-12-02"), ("computer", "12/02/2026"), ("day_month_year_dot", "02.12.2026")]
+    {
+        h.app.run("drawing.set", json!({"dates": format})).unwrap();
+        h.frames(3);
+        assert_eq!(window_date(&h).as_deref(), Some(want), "{format}");
+    }
+    h.app.revision_dialog.as_mut().unwrap().date = "TBC".into();
+    h.app.run("drawing.set", json!({"dates": "iso"})).unwrap();
+    h.frames(3);
+    assert_eq!(window_date(&h).as_deref(), Some("TBC"));
+}
+
 /// A new drawing's window dates today in ISO's form on every computer, and OK saves it so (#22084).
 #[test]
 fn a_new_drawing_dates_in_iso_whatever_the_computers_region() {

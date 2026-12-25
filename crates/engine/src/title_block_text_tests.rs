@@ -686,6 +686,24 @@ fn the_sheet_page_follows_the_documented_designs_name() {
     assert!(block.items.iter().any(|item| matches!(item, Item::Text(run) if run.text == "Plate")));
 }
 
+/// A change of the drawing's date format shows on the window's sheet at once where there is no date yet: the
+/// format printed under the empty date changes, though no cell's value and no font does (#22084).
+#[test]
+fn an_empty_dates_format_follows_a_change_on_the_windows_sheet() {
+    let (mut s, sheet) = drawing();
+    let shown = |s: &mut Session| {
+        extract(s, sheet).unwrap();
+        while step(s) {}
+        let shown = extract(s, sheet).unwrap();
+        let block = shown.scene.groups.iter().find(|g| g.kind == ObjectKind::TitleBlock).unwrap().clone();
+        let texts = block.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None });
+        texts.filter(|text| text.contains("YYYY")).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&mut s), ["YYYY-MM-DD"]);
+    run(&mut s, "drawing.set", json!({"dates": "day_month_year_slash"}));
+    assert_eq!(shown(&mut s), ["DD/MM/YYYY"]);
+}
+
 /// A value in a script the drawing's font lacks: the window's sheet leaves it to the search's thread
 /// and `step` keeps asking, until it is the sheet an export draws, whichever fonts this computer has.
 /// A second one comes while the first's font is on the sheet: no new face, and it still comes. The
@@ -1463,6 +1481,65 @@ fn a_body_without_a_material_empties_the_mass_and_is_named_by_the_check() {
     run(&mut s, "drawing.create", json!({}));
     let check = run(&mut s, "drawing.check", json!({})).to_string();
     assert!(check.contains("component.mass has no value: no usable material on A, B, C and 2 more\""), "{check}");
+}
+
+/// Check Drawing asks a parts list only for what it shows (#22084): a mass or a material missing from a column
+/// that isn't printed, a row its filter leaves out or a cell typed over is no finding, and a material typed for
+/// the part leaves only its mass missing. "Default" typed for a part is its material, and prints.
+#[test]
+fn the_check_asks_a_parts_list_only_for_what_it_shows() {
+    let mut s = Session::default();
+    for (name, number, x) in [("Plate", "P-1", 0), ("Cover", "P-2", 200)] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 40, "corner": [x, 0, 0], "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": number}));
+    }
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    run(&mut s, "drawing.create", json!({}));
+    let (drawing, sheet) = (s.drawing("test").unwrap().id, s.drawing("test").unwrap().sheets[0].id);
+    let on = solidcraft_doc::ids::encode(sheet);
+    let list = run(&mut s, "drawing.table.add", json!({"sheet": on, "kind": "parts_list"}))["table"].clone();
+    let id = solidcraft_doc::ids::decode(list.as_str().unwrap()).unwrap();
+    let columns = serde_json::to_value(&s.drawing("test").unwrap().tables.by_id(id).unwrap().table.columns).unwrap();
+    // The list's columns but `hidden`, which aren't printed.
+    let without = |hidden: &[&str]| {
+        let mut columns = columns.clone();
+        for column in columns.as_array_mut().unwrap().iter_mut().filter(|column| hidden.iter().any(|name| column["name"] == *name)) {
+            column["printed"] = json!(false);
+        }
+        columns
+    };
+    let found = |s: &mut Session, columns: Value, filter: Value, overrides: Value| -> Vec<String> {
+        run(s, "drawing.table.edit", json!({"table": list, "set": {"columns": columns, "filter": filter, "overrides": overrides}}));
+        let check = run(s, "drawing.check", json!({}));
+        let fields = check["findings"].as_array().unwrap().iter().filter_map(|f| f["field"].as_str());
+        fields.filter(|field| field.starts_with("row.")).map(str::to_owned).collect()
+    };
+    let typed = |columns: &[&str]| columns.iter().map(|column| json!({"row": "P-2", "column": column, "text": "see note"})).collect::<Value>();
+    let (all, every, none) = (without(&[]), json!({}), json!([]));
+    assert_eq!(found(&mut s, all.clone(), every.clone(), none.clone()), ["row.mass"]);
+    assert_eq!(found(&mut s, without(&["mass"]), every.clone(), none.clone()), ["row.material"]);
+    assert_eq!(found(&mut s, without(&["mass", "material"]), every.clone(), none.clone()), [""; 0]);
+    assert_eq!(found(&mut s, all.clone(), json!({"text": [{"column": "name", "contains": "Plate"}]}), none.clone()), [""; 0]);
+    assert_eq!(found(&mut s, all.clone(), json!({"text": [{"column": "name", "contains": "Cover"}]}), none.clone()), ["row.mass"]);
+    assert_eq!(found(&mut s, all.clone(), every.clone(), typed(&["mass"])), ["row.material"]);
+    assert_eq!(found(&mut s, all.clone(), every.clone(), typed(&["mass", "material"])), [""; 0]);
+
+    let material = |s: &mut Session, material: &str| {
+        run(s, "drawing.close", json!({}));
+        run(s, "component.metadata.set", json!({"component": "Cover", "material": material}));
+        run(s, "drawing.open", json!({"drawing": solidcraft_doc::ids::encode(drawing)}));
+    };
+    for name in ["Powder, grade 2", "Default"] {
+        material(&mut s, name);
+        assert_eq!(found(&mut s, without(&["mass"]), every.clone(), none.clone()), [""; 0], "{name} is typed for it");
+        assert_eq!(found(&mut s, all.clone(), every.clone(), none.clone()), ["row.mass"], "{name} gives no mass");
+        let d = s.drawing("test").unwrap().clone();
+        let scene = build(&s, &d, sheet).unwrap().scene;
+        let mut table = scene.groups.iter().filter(|g| g.kind == ObjectKind::PartsList).flat_map(|g| &g.items);
+        assert!(table.any(|item| matches!(item, Item::Text(run) if run.text == name)), "{name} prints");
+    }
 }
 
 /// A drawing saved by 0.69.0 prints "Default" and the mass at the default density, as that release did, and

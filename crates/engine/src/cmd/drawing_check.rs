@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use cad_values::Vec2;
 use serde_json::Value;
-use solidcraft_doc::bom::{self, Tree, Unmade};
+use solidcraft_doc::bom::{Tree, Unmade};
 use solidcraft_doc::drawing::coverage;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::fields::Values;
@@ -23,12 +23,14 @@ use solidcraft_doc::{ModelState, ids};
 use solidcraft_geom::cell::{Part, Warning};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, MAX_RECORDS, ObjectKind, Scene};
+use solidcraft_geom::table::Column;
 use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use crate::drawing_dimension_paper::{path_over, shares_area};
 use crate::drawing_scene::{SheetObject, SheetScene, Status as ViewStatus, TableState, ViewState};
+use crate::drawing_table_paper::parts_of;
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_check::{
@@ -427,27 +429,37 @@ fn no_material(unmade: &Unmade) -> Option<String> {
 }
 
 /// The parts lists on `sheets` that show masses or materials and leave some out, each once: the first row that
-/// does, and the bodies in it.
+/// does, and the bodies in it. Only what the sheet shows is asked: a row its filter leaves out, a column that
+/// isn't printed and a cell typed over have nothing missing.
 fn lists_without_material(s: &Session, d: &Drawing, sheets: &[u64], tree: &mut Tree<'_>) -> Vec<Finding> {
-    fn first(tree: &mut Tree<'_>, rows: &[bom::Row]) -> Option<Unmade> {
-        rows.iter().find_map(|row| Some(tree.unmade_in_row(row)).filter(|unmade| !unmade.is_empty()).or_else(|| first(tree, &row.children)))
-    }
     if d.prints_as_saved {
         return Vec::new();
     }
     let mut out = Vec::new();
     for table in d.tables.iter().filter(|table| sheets.contains(&table.sheet)) {
         let Kind::PartsList(list) = &table.kind else { continue };
-        let shows = |key: &str| {
-            let mut parts = table.table.columns.iter().flat_map(|column| &column.content.0);
-            parts.any(|part| matches!(part, Part::Field { key: read, .. } if read == key))
+        let printing = |field: &str| -> Vec<&str> {
+            let reads = |column: &&Column| column.content.0.iter().any(|part| matches!(part, Part::Field { key, .. } if key == field));
+            table.table.columns.iter().filter(|column| column.printed).filter(reads).map(|column| column.name.as_str()).collect()
         };
-        let Some(field) = ["mass", "material"].into_iter().find(|key| shows(key)) else { continue };
-        if !s.drawn(d, list.of.source).is_ok_and(|on| std::ptr::eq(on, s)) {
+        let asked = ["mass", "material"].map(|field| (field, printing(field)));
+        if asked.iter().all(|(_, columns)| columns.is_empty()) || !s.drawn(d, list.of.source).is_ok_and(|on| std::ptr::eq(on, s)) {
             continue;
         }
-        let Ok(listed) = bom::list_with(tree, &list.request(), false) else { continue };
-        if let Some(why) = first(tree, &listed.rows).as_ref().and_then(no_material) {
+        let Ok((rows, listed)) = parts_of(s, d, (table, list), tree) else { continue };
+        let Ok(shown) = table.table.rows_shown(&rows) else { continue };
+        let shown: HashSet<&str> = shown.into_iter().map(|row| row.key.as_str()).collect();
+        let typed: HashSet<(&str, &str)> = table.table.overrides.iter().map(|over| (over.row.as_str(), over.column.as_str())).collect();
+        let deep = listed.rows_deep();
+        let mut missing = |field: &str, columns: &[&str]| {
+            rows.iter().zip(&deep).find_map(|(row, (_, of))| {
+                let empty = row.fields.get(field).is_none_or(String::is_empty)
+                    && shown.contains(row.key.as_str())
+                    && columns.iter().any(|column| !typed.contains(&(row.key.as_str(), *column)));
+                if empty { no_material(&tree.unmade_in_row(of)) } else { None }
+            })
+        };
+        if let Some((field, why)) = asked.iter().find_map(|(field, columns)| Some((field, missing(field, columns)?))) {
             let why = format!("a row's {field} has no value: {why}");
             out.push(Finding {
                 field: Some(format!("row.{field}")),

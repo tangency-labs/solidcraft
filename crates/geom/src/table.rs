@@ -485,6 +485,11 @@ impl Table {
         Cow::Owned(table)
     }
 
+    /// The ones of `rows` the table shows, in order: those its filter lets through.
+    pub fn rows_shown<'r>(&self, rows: &'r [Row]) -> Result<Vec<&'r Row>> {
+        Ok(self.shown(rows, &mut Budget(0))?.into_iter().map(|(row, _)| row).collect())
+    }
+
     /// The rows the filter lets through, in order, each with its printed cells' text (the filters
     /// read every column), counted against the budget before it is built.
     fn shown<'r>(&self, rows: &'r [Row], budget: &mut Budget) -> Result<Vec<(&'r Row, Vec<Shown>)>> {

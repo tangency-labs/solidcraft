@@ -21,9 +21,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use cad_values::Vec2;
-use solidcraft_doc::bom::{self, Tree};
+use solidcraft_doc::bom::{self, Static, Tree};
 use solidcraft_doc::drawing::balloon::balloons_by_row;
-use solidcraft_doc::drawing::table::{Corner, Kind, Place, SheetTable};
+use solidcraft_doc::drawing::table::{Corner, Kind, PartsList, Place, SheetTable};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::{HAlign, Part};
@@ -218,15 +218,25 @@ pub(crate) fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::res
     // The design it lists, asked as every reader of a source asks: a linked design is refused, never read as this one.
     let s = s.drawn(d, list.of.source).map_err(|why| why.to_string())?;
     let state = s.model.state();
-    let mut tree = Tree::new(&s.doc, &state);
+    parts_of(s, d, (record, list), &mut Tree::new(&s.doc, &state)).map(|(rows, _)| rows)
+}
+
+/// The rows of parts list `list`, `record` of `d`, as [`rows_of`] gives them, of `s`, the design it lists, read in
+/// `tree`; and the list they are from, whose own rows ([`bom::Bom::rows_deep`]) are the first of them, in order.
+pub(crate) fn parts_of(
+    s: &Session,
+    d: &Drawing,
+    (record, list): (&SheetTable, &PartsList),
+    tree: &mut Tree<'_>,
+) -> std::result::Result<(Vec<Row>, bom::Bom), String> {
     let request = bom::Request { mass: shows_mass(&record.table), ..list.request() };
     // With its members, so each balloon finds its row.
-    let mut listed = bom::list_with(&mut tree, &request, true).map_err(|e| e.to_string())?;
+    let mut listed = bom::list_with(tree, &request, true).map_err(|e| e.to_string())?;
     let reading = d.balloons_by_list();
-    let counts: HashMap<String, usize> = balloons_by_row(reading.get(&record.id).map_or(&[], Vec::as_slice), &listed, &tree).into_iter().collect();
+    let counts: HashMap<String, usize> = balloons_by_row(reading.get(&record.id).map_or(&[], Vec::as_slice), &listed, tree).into_iter().collect();
     names_in(d.words_language(), &mut listed.rows);
     if !d.prints_as_saved {
-        made_of_nothing(&mut tree, d, &mut listed.rows);
+        made_of_nothing(tree, d, &mut listed.rows);
     }
     materials_in(d, &mut listed.rows, &mut HashMap::new());
     let hardware = if list.hardware { tree.press_in_hardware(&listed) } else { Vec::new() };
@@ -237,7 +247,7 @@ pub(crate) fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::res
         let count = row.fields.get("item").and_then(|item| counts.get(item)).copied().unwrap_or(0);
         row.fields.insert(BALLOONED.to_string(), count.to_string());
     }
-    Ok(rows)
+    Ok((rows, listed))
 }
 
 /// `rows` and the rows under them, each name as a drawing written in `language` prints it
@@ -259,11 +269,14 @@ fn names_in(language: &str, rows: &mut [bom::Row]) {
 }
 
 /// `rows` and the rows under them without the masses no material was chosen for (#22084), and without
-/// "Default" for a material, as [`crate::paper_words::materials`] says.
+/// "Default" for a material, as [`crate::paper_words::materials`] says. A material typed for the part is what
+/// someone wrote: it stays, whatever it says.
 fn made_of_nothing(tree: &mut Tree<'_>, d: &Drawing, rows: &mut [bom::Row]) {
     for row in rows {
         let unmade = tree.unmade_in_row(row);
-        row.materials = crate::paper_words::materials(d, std::mem::take(&mut row.materials), &unmade);
+        if !row.statics.contains(&Static::Material) {
+            row.materials = crate::paper_words::materials(d, std::mem::take(&mut row.materials), &unmade);
+        }
         if !unmade.is_empty() {
             row.mass = bom::Mass::NotAsked;
         }

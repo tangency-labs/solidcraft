@@ -4,7 +4,8 @@
 //! are in `paper_words` at the drawing's top level, by where they go (`"<sheet id>/title": {"words":
 //! {"message": "drawing.paper.cell.title", "text": "Title"}}`). Text someone typed is only the text.
 //! A cell that reads the name of the drawing's file (`drawing.file_name`, the built-in block's Reference)
-//! is saved there too, by its parts' places (`"file_name": [0]`), and reads the drawing's number to a
+//! is saved there too, by its parts' places (`"file_name": [0]`) in what the value then reads (`"reads"`, so a
+//! value another release changes keeps what it has), and reads the drawing's number to a
 //! release without that field. One that reads the title of what its sheet documents (`component.title`, the
 //! built-in block's Title: the description, else the name) is saved there the same way (`"title": [0]`), and
 //! reads the name to such a release, as the Title always did.
