@@ -1,0 +1,1 @@
+offset: a chamfer put back by Move or Offset Faces whose straight edge runs on into a round has its set size along that edge, or is refused; it was built another size, with no message (#40078)

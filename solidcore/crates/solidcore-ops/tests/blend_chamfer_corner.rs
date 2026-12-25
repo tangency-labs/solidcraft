@@ -3076,7 +3076,6 @@ fn bar_with_a_leaning_rounded_end(lean: f64) -> Body {
 /// (`two_curves`): a line where the spline is flat, then the spline's second half by its Bezier
 /// points, from the knot at the middle of its second and third points.
 fn bar_with_a_leaning_rounded_end_drawn(lean: f64, two_curves: bool) -> Body {
-    use solidcore_ops::BooleanOp;
     let at = |y: f64, z: f64| [-20.0, y, z];
     let line = |start, end| Curve::Line { start, end };
     let top = Curve::Nurbs {
@@ -3105,8 +3104,16 @@ fn bar_with_a_leaning_rounded_end_drawn(lean: f64, two_curves: bool) -> Body {
         line(at(8.0, 0.0), at(-8.0, 0.0)),
         line(at(-8.0, 0.0), at(-8.0, 8.0)),
     ]);
+    leaning_rounded_end(&profile, lean, [-3.644875, 8.0], 2.0)
+}
+
+/// The bar of `profile`, drawn at x = -20, along x to an end that leans `lean` off square, with a
+/// round `radius` on the end's top edge, which passes over `(y, z)`.
+fn leaning_rounded_end(profile: &[Curve], lean: f64, [y, z]: [f64; 2], radius: f64) -> Body {
+    use solidcore_ops::BooleanOp;
+    let line = |start, end| Curve::Line { start, end };
     let bar = extrude(
-        &profile,
+        profile,
         [1.0, 0.0, 0.0],
         40.0,
         0.0,
@@ -3135,8 +3142,8 @@ fn bar_with_a_leaning_rounded_end_drawn(lean: f64, two_curves: bool) -> Body {
     let b = solidcore_ops::boolean::boolean(bar, past, BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    let e = edge_at(&b, [x(-3.644875), -3.644875, 8.0]);
-    blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+    let e = edge_at(&b, [x(y), y, z]);
+    blend(&b, Blend::Round, &[e], &[radius], &[], Corners::Filled).unwrap();
     b
 }
 
@@ -3195,6 +3202,126 @@ fn a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face()
                 "{what}: upright {upright} vs {want}"
             );
         }
+    }
+}
+
+/// What the chamfer `first` along the top and `second` of the edge `y` = -8, `z` = 8 of a bar made
+/// by [`leaning_rounded_end`] takes by the mm of that edge, 5 to 15 from the bar's square end; the
+/// kernel's refusal where it is refused.
+fn taken_along_the_side(
+    before: &Body,
+    first: f64,
+    second: ChamferSecond,
+) -> Result<f64, solidcore_ops::Error> {
+    use solidcore_ops::BooleanOp;
+    let after = before.copy().unwrap();
+    let picked = edge_at(&after, [-10.0, -8.0, 8.0]);
+    let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+    assert_eq!(chain.members.len(), 3, "the chain");
+    chamfer_sides_facing(&after, &chain.members, first, second, [0.0, 0.0, 1.0])?;
+    assert!(after.check(CheckLevel::All).unwrap().is_valid());
+    let within = |b: &Body| {
+        let slab = make_box([-15.0, -9.0, 0.0], [5.0, 18.0, 12.0]).unwrap();
+        solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+            .volume(1e-12)
+            .unwrap()
+    };
+    Ok((within(before) - within(&after)) / 5.0)
+}
+
+/// SolidCraft #40078: a chamfer wider than the round its straight edge runs on into cannot be
+/// built round the arc at its size, and was built with one offset for the whole chain, measured
+/// where the faces meet at another angle: the straight edge, square, came out a fifth, or twenty
+/// times, the size asked, with no message. It takes `a b / 2` by the mm, `b` = `a tan(angle)` for an
+/// angle, or the chamfer is refused.
+#[test]
+fn a_chamfer_running_on_into_a_round_has_its_size_along_the_straight_edge_or_is_refused() {
+    all_fixes();
+    let at = |y: f64, z: f64| [-20.0, y, z];
+    let line = |start, end| Curve::Line { start, end };
+    let profile = [
+        Curve::Nurbs {
+            degree: 2,
+            points: [(-8.0, 8.0), (-3.686, 8.0), (5.271, 8.0), (8.0, 7.5)]
+                .iter()
+                .map(|&(y, z)| [-20.0, y, z, 1.0])
+                .collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+        },
+        line(at(8.0, 7.5), at(8.0, 0.0)),
+        line(at(8.0, 0.0), at(-8.0, 0.0)),
+        line(at(-8.0, 0.0), at(-8.0, 8.0)),
+    ];
+    let angle = |degrees: f64| ChamferSecond::Angle(degrees.to_radians());
+    for (lean, radius, second) in [
+        (-30.0_f64, 1.0, angle(60.0)),
+        (-14.9226, 1.0, angle(60.0)),
+        (-44.0313, 0.5, ChamferSecond::Distance(0.8)),
+        (-44.0313, 0.5, angle(45.0)),
+        (45.0, 3.0, angle(30.0)),
+    ] {
+        let a = 0.8;
+        let b = match second {
+            ChamferSecond::Distance(b) => b,
+            ChamferSecond::Angle(t) => a * det::sin(t) / det::cos(t),
+        };
+        let bar = leaning_rounded_end(&profile, lean.to_radians(), [-3.644875, 8.0], radius);
+        if let Ok(taken) = taken_along_the_side(&bar, a, second) {
+            let want = a * b / 2.0;
+            assert!(
+                (taken - want).abs() < 1e-6,
+                "lean {lean}, round {radius}, {second:?}: {taken} vs {want}"
+            );
+        }
+    }
+}
+
+/// SolidCraft #40078: the same on a bar whose top is an arc through (-8, 8), (0, `h`), (8, 8), so
+/// the straight edge is beside a cylinder. One offset for the chain made the edge 1.26 times, or
+/// 0.41 times, the size asked. The setback on the top is the chord `a` from the edge to its foot, so
+/// by the mm the chamfer takes the triangle of `a` and `b`, which meet at `90 + f - d` degrees (`f`
+/// the arc's slope at the edge, `sin f = 8 / r`; `sin d = a / 2 r`), and the piece between chord and
+/// arc, `r^2 (2 d - sin 2 d) / 2`. Held station by station, with the wedge read at the chamfer's
+/// feet, the edge is under that by up to a fiftieth.
+#[test]
+fn a_chamfer_running_on_into_a_round_has_its_size_beside_a_cylinder() {
+    all_fixes();
+    let at = |y: f64, z: f64| [-20.0, y, z];
+    let line = |start, end| Curve::Line { start, end };
+    for (h, lean, radius, a, b) in [
+        (9.8319_f64, 13.4287_f64, 3.0, 0.4, 0.2),
+        (9.8487, 12.0, 2.0, 0.3, 0.3),
+        (9.82, 0.1, 2.0, 0.586, 0.586),
+        (9.496, 12.0, 2.0, 1.0, 1.0),
+    ] {
+        let r = (64.0 + (h - 8.0) * (h - 8.0)) / (2.0 * (h - 8.0));
+        let f = det::asin(8.0 / r);
+        let half = std::f64::consts::FRAC_PI_2;
+        let profile = [
+            Curve::Arc {
+                center: at(0.0, h - r),
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: r,
+                start: half - f,
+                end: half + f,
+            },
+            line(at(-8.0, 8.0), at(-8.0, 0.0)),
+            line(at(-8.0, 0.0), at(8.0, 0.0)),
+            line(at(8.0, 0.0), at(8.0, 8.0)),
+        ];
+        let bar = leaning_rounded_end(&profile, lean.to_radians(), [0.0, h], radius);
+        let what = format!("h {h}, lean {lean}, round {radius}, {a} x {b}");
+        let taken = taken_along_the_side(&bar, a, ChamferSecond::Distance(b))
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let d = det::asin(a / 2.0 / r);
+        let want = a * b / 2.0 * det::cos(f - d) + r * r / 2.0 * (2.0 * d - det::sin(2.0 * d));
+        assert!(
+            taken < want * (1.0 + 1e-6) && taken > want * 0.98,
+            "{what}: {taken} vs {want}"
+        );
     }
 }
 
