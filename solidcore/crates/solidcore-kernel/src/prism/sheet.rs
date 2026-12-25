@@ -1016,7 +1016,7 @@ fn loop_to_outline(
     if let Some(circle) = full_circle_loop(frame, axis, &lp.segs)? {
         return Ok(vec![circle]);
     }
-    let mut out = Vec::with_capacity(lp.segs.len());
+    let mut out = Vec::new();
     for seg in &lp.segs {
         match *seg {
             Seg2::Line { a, b } => {
@@ -1114,13 +1114,13 @@ pub fn planar_face_outline(
     if read.regions.is_empty() {
         return Err(outline_refused("face has no outer loop"));
     }
-    let mut regions = Vec::with_capacity(read.regions.len());
+    let mut regions = Vec::new();
     for r in &read.regions {
         let outer = loop_to_outline(b, &frame, axis, &r.region.outer, &r.outer)?;
         if r.region.holes.len() != r.holes.len() {
             return Err(outline_refused("unaligned planar boundary data"));
         }
-        let mut holes = Vec::with_capacity(r.region.holes.len());
+        let mut holes = Vec::new();
         for (h, h_sources) in r.region.holes.iter().zip(&r.holes) {
             holes.push(loop_to_outline(b, &frame, axis, h, h_sources)?);
         }
