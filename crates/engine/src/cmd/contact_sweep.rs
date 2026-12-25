@@ -1467,12 +1467,12 @@ pub(super) struct GapWork {
     solid_remaining: usize,
     /// Pairs of bodies (by index) whose solid search ran out: their triangles measure them for the
     /// rest of the sweep, which searching again at every position would only make slower.
-    given_up: GivenUp,
+    pub(super) given_up: GivenUp,
 }
 
 /// Pairs of bodies, by their indices in a [`ContactGeometry`]. The geometries made from one
 /// ([`ContactGeometry::take_pairs`], [`ContactGeometry::only`]) keep its indices.
-type GivenUp = BTreeSet<(usize, usize)>;
+pub(super) type GivenUp = BTreeSet<(usize, usize)>;
 
 impl GapWork {
     pub(super) fn new(budget: usize) -> Self {
@@ -1484,6 +1484,11 @@ impl GapWork {
             solid_remaining: SWEEP_SOLID_GAP_POLLS,
             given_up: GivenUp::new(),
         }
+    }
+
+    /// The same, with the pairs an earlier search over the same bodies gave up on.
+    pub(super) fn after(given_up: GivenUp, budget: usize) -> Self {
+        Self { given_up, ..Self::new(budget) }
     }
 }
 
