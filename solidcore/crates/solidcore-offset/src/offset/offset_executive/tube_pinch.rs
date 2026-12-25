@@ -195,7 +195,8 @@ impl Upright {
             cancel: k.cancel.clone(),
             ..Kernel::default()
         };
-        let mut body = b.clone_standing_for_self()?;
+        // (its surfaces' cache slots its own: a cache made on a turned face must not reach `b`)
+        let mut body = b.clone_for_trial()?;
         transform(&mut kernel, &mut body, &frame.invert(), None, false)?;
         Ok(Self {
             kernel,
