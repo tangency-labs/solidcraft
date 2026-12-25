@@ -9549,15 +9549,18 @@ fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
 #[test]
 fn a_reach_takes_up_the_layout_the_reach_before_carried_on() {
     let (mut s, p0, _) = four_bar();
-    let reach = |s: &mut Session, k: f64| {
+    // Three places of the crank's pin, 20 from its pivot, in turn: each reach moves the linkage, also
+    // the one after an undo.
+    let places = [[-12.0, 16.0], [-16.0, 12.0], [-20.0, 0.0]];
+    let reach = |s: &mut Session, k: usize| {
         super::solve_counts::take_shared();
-        let th = (90.0 + 5.0 * k).to_radians();
-        run(s, "joint.reach", json!({"occurrence": "Coupler", "at": [p0.x, p0.y, p0.z], "point": [20.0 * th.det_cos(), 20.0 * th.det_sin(), p0.z]}));
+        let [x, y] = places[k % places.len()];
+        run(s, "joint.reach", json!({"occurrence": "Coupler", "at": [p0.x, p0.y, p0.z], "point": [x, y, p0.z]}));
         super::solve_counts::take_shared()
     };
-    assert!(reach(&mut s, 1.0).0 >= 1, "the first reach lays the graph out");
-    for k in 2..5 {
-        let (laid, served) = reach(&mut s, f64::from(k));
+    assert!(reach(&mut s, 0).0 >= 1, "the first reach lays the graph out");
+    for k in 1..5 {
+        let (laid, served) = reach(&mut s, k);
         assert_eq!((laid, served > 0), (0, true), "reach {k}: served the layout carried on");
     }
     type Between = fn(&mut Session);
@@ -9595,9 +9598,9 @@ fn a_reach_takes_up_the_layout_the_reach_before_carried_on() {
     ];
     for (k, (what, between)) in between.into_iter().enumerate() {
         between(&mut s);
-        let k = 5.0 + 2.0 * k as f64;
+        let k = 5 + 2 * k;
         assert!(reach(&mut s, k).0 >= 1, "{what}: laid out again");
-        let (laid, served) = reach(&mut s, k + 1.0);
+        let (laid, served) = reach(&mut s, k + 1);
         assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
     }
 }
