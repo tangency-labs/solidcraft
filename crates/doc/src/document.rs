@@ -7545,7 +7545,8 @@ pub struct Feature {
     /// the one its place got first, so a pick on it stays there when a count changes. Each grid
     /// is the feature's own, or its own followed by that of each pattern or mirror among its
     /// sources the copies came through. Empty: numbered through the grids as they are now, as designs
-    /// saved before it are. The session stores them (`Session::keep_copy_places`).
+    /// saved before it are. The session stores them (`Session::keep_copy_places`) while they fit;
+    /// the places of one that doesn't are numbered after these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_places: Vec<Vec<CopyLevel>>,
     /// The component this feature made by inserting a file (STEP, IGES or a mesh file) into the
