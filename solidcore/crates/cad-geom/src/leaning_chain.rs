@@ -8,8 +8,8 @@
 //! cross; curves that run on smoothly stay joined where they were; a free end moves square to its
 //! curve. Every end therefore moves in a straight line and every radius changes evenly, which is
 //! what makes the first height at which two walls touch a root of a linear or a quadratic
-//! equation: the chain clear of itself at the start can only first touch itself where an end
-//! reaches another wall, or where an arc comes to touch a line or another arc.
+//! equation: chains clear of themselves and each other at the start can only first touch where an
+//! end reaches another wall, or where an arc comes to touch a line or another arc.
 
 use std::f64::consts::TAU;
 
@@ -371,32 +371,50 @@ fn drawn_across(a: &Moving, b: &Moving) -> Option<Vec2> {
     }
 }
 
-/// The walls of the open `chain` of lines and arcs (each starting where the one before ends) that
-/// stand on it and lean `run` to its right (to its left when negative) by the far end, one a
-/// curve, in order. A corner between two lines is closed by running both on to where they cross;
-/// with `mitred` unset one that would need that is refused.
+/// [`leaning_chains`] for one chain.
 ///
 /// # Errors
-/// [`LeanRefused`]: a curve or a corner this does not build, or walls that are used up or touch
-/// each other before the far end; of several such heights, the lowest.
+/// As [`leaning_chains`].
 pub fn leaning_walls(
     chain: &[Seg2],
     run: f64,
     mitred: bool,
 ) -> Result<Vec<LeaningWall>, LeanRefused> {
-    if chain.is_empty() || !run.is_finite() {
-        return Err(LeanRefused::Invalid);
-    }
-    let mut walls = chain
-        .iter()
-        .map(|s| moving(s, run))
-        .collect::<Result<Vec<_>, _>>()?;
-    for i in 1..walls.len() {
-        let (before, after) = walls.split_at_mut(i);
-        if let (Some(a), Some(b)) = (before.last_mut(), after.first_mut()) {
-            join(a, b, run, mitred)?;
+    leaning_chains(&[(chain, run)], mitred)
+}
+
+/// The walls that stand on open chains of lines and arcs (each curve starting where the one before
+/// ends) and lean by the far end the given run to their chain's right (to its left when negative):
+/// one a curve, in order, chain after chain. A corner between two lines is closed by running both
+/// on to where they cross; with `mitred` unset one that would need that is refused.
+///
+/// # Errors
+/// [`LeanRefused`]: a curve or a corner this does not build, or walls, of one chain or of two,
+/// that are used up or touch each other before the far end; of several such heights, the lowest.
+pub fn leaning_chains(
+    chains: &[(&[Seg2], f64)],
+    mitred: bool,
+) -> Result<Vec<LeaningWall>, LeanRefused> {
+    let mut walls: Vec<Moving> = Vec::new();
+    // Which chain each wall is of.
+    let mut of: Vec<usize> = Vec::new();
+    for (k, (chain, run)) in chains.iter().enumerate() {
+        if chain.is_empty() || !run.is_finite() {
+            return Err(LeanRefused::Invalid);
+        }
+        for s in *chain {
+            let mut next = moving(s, *run)?;
+            if of.last() == Some(&k)
+                && let Some(before) = walls.last_mut()
+            {
+                join(before, &mut next, *run, mitred)?;
+            }
+            walls.push(next);
+            of.push(k);
         }
     }
+    // Whether wall `j` runs on from wall `i`.
+    let runs_on = |i: usize, j: usize| j == i + 1 && of.get(i) == of.get(j);
     let mut lowest: Option<(f64, LeanRefused)> = None;
     let mut note = |part: f64, why: LeanRefused| {
         if lowest.is_none_or(|(least, _)| part < least) {
@@ -423,7 +441,7 @@ pub fn leaning_walls(
         for (j, b) in walls.iter().enumerate() {
             let [first, last] = &a.ends;
             // An end shared with the wall beside it is where the two are joined.
-            for (end, shared) in [(first, i == j + 1), (last, j == i + 1)] {
+            for (end, shared) in [(first, runs_on(j, i)), (last, runs_on(i, j))] {
                 if i != j
                     && !shared
                     && let Some(part) = end_reaches(end, b)
@@ -432,7 +450,7 @@ pub fn leaning_walls(
                     note(part, LeanRefused::WallsCross { at, part });
                 }
             }
-            if j <= i + 1 {
+            if j <= i || runs_on(i, j) {
                 continue;
             }
             if let Some(at) = drawn_across(a, b) {
@@ -769,6 +787,28 @@ mod tests {
         assert!(at.dist(Vec2::new(0.0, 15.0)) < 1e-5, "{at:?}");
         assert!(leaning_walls(&chain, 4.9, true).is_ok());
         assert!(leaning_walls(&chain, -4.0, true).is_ok(), "away");
+    }
+
+    /// Two lines of two chains, 10 apart and drawn opposite ways, each leaning to its right: toward
+    /// each other they meet halfway, 5 of 8 up; away from each other, or both the same way, never.
+    #[test]
+    fn walls_of_two_chains_that_meet_are_refused_at_that_height() {
+        let low = lines(&[(20.0, 0.0), (0.0, 0.0)]);
+        let high = lines(&[(5.0, 10.0), (30.0, 10.0)]);
+        let lean =
+            |a: f64, b: f64| leaning_chains(&[(low.as_slice(), a), (high.as_slice(), b)], true);
+        let (what, at, part) = event(lean(8.0, 8.0));
+        assert!(what == "cross" && (part - 5.0 / 8.0).abs() < 1e-6, "{part}");
+        assert!((at.y - 5.0).abs() < 1e-6, "{at:?}");
+        assert_eq!(lean(4.9, 4.9).unwrap().len(), 2);
+        assert!(lean(-8.0, -8.0).is_ok() && lean(8.0, -8.0).is_ok());
+        // Two chains that cross as drawn: their walls cross from the start.
+        let across = lines(&[(10.0, -5.0), (10.0, 5.0)]);
+        let (what, _, part) = event(leaning_chains(
+            &[(low.as_slice(), 1.0), (across.as_slice(), 1.0)],
+            true,
+        ));
+        assert_eq!((what, part), ("cross", 0.0));
     }
 
     /// Curves that cross as drawn have walls that cross from the start.

@@ -3047,10 +3047,11 @@ fn whole_runs(pieces: &[crate::smlib_sweeps::Piece]) -> Vec<BTreeSet<usize>> {
 /// lean in), its sharp corners closed by its rule in `corners` (one a region, as each solid
 /// takes its own). Every loop closes: a wall leans away from the inside of its loop, which an
 /// open chain does not have ([`extrude_sheet_tapered_with_open`] takes those). Each region's
-/// solid is built and its caps left out, so what the solid refuses (a taper that closes the region before the far end, a hole that meets the outer
-/// wall) is refused here for the same reason. The walls form one surface body facing out of the
-/// regions; each face comes from the profile segments the solid's wall does, numbered through
-/// the regions in order (each its outer loop, then its holes).
+/// solid is built and its caps left out, so what the solid refuses (a taper that closes the region
+/// before the far end, a hole that meets the outer wall) is refused here for the same reason. The
+/// walls form one surface body facing out of the regions; each face comes from the profile segments
+/// the solid's wall does, numbered through the regions in order (each its outer loop, then its
+/// holes).
 pub fn extrude_sheet_tapered(plane: &Plane, regions: &[Region2], corners: &[crate::DraftCorner], start: f64, end: f64, taper: f64) -> Result<Body> {
     extrude_sheet_tapered_with_open(plane, regions, corners, &[], crate::DraftCorner::default(), start, end, taper)
 }
@@ -3066,9 +3067,10 @@ pub fn extrude_sheet_tapered(plane: &Plane, regions: &[Region2], corners: &[crat
 /// segments, chain after chain.
 ///
 /// # Errors
-/// As [`extrude_sheet_tapered`]; walls of an open chain that are used up before the far end, or
-/// that touch or cross; and as not supported yet a curve that is neither a line nor an arc, an arc
-/// that meets its neighbour at a corner, and a round where the walls part at a corner.
+/// As [`extrude_sheet_tapered`]; walls of open chains that are used up before the far end, or
+/// that touch or cross, in one chain or between two (an open chain's walls are not checked against a
+/// region's); and as not supported yet a curve that is neither a line nor an arc, an arc that meets
+/// its neighbour at a corner, and a round where the walls part at a corner.
 #[allow(clippy::too_many_arguments)]
 pub fn extrude_sheet_tapered_with_open(
     plane: &Plane,
@@ -3138,22 +3140,41 @@ pub fn extrude_sheet_tapered_with_open(
         if !taper.is_finite() || taper.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
             return Err(invalid("taper must be between −90° and 90°"));
         }
-        for chain in open {
-            pieces.push(leaning_walls(&base, chain, first, end - start, taper, corner)?);
-            first += chain.len();
-        }
+        pieces.extend(leaning_sheets(&base, open, first, end - start, taper, corner)?);
     }
     sheet_of(pieces, false, &[])
 }
 
-/// The walls [`extrude_sheet_tapered_with_open`] stands on the open `chain` on `base`, `height`
-/// along its normal, sewn into one sheet, each from its segment numbered from `first` on.
-fn leaning_walls(base: &Plane, chain: &[Seg2], first: usize, height: f64, taper: f64, corner: crate::DraftCorner) -> Result<(Brep, Vec<FaceProv>)> {
-    use cad_geom::leaning_chain::{self, PlacedWall};
+/// The walls [`extrude_sheet_tapered_with_open`] stands on the chains `open` on `base`, `height`
+/// along its normal: each chain's sewn into one sheet, each wall from its segment, numbered from
+/// `first` on, chain after chain.
+fn leaning_sheets(
+    base: &Plane,
+    open: &[Vec<Seg2>],
+    first: usize,
+    height: f64,
+    taper: f64,
+    corner: crate::DraftCorner,
+) -> Result<Vec<(Brep, Vec<FaceProv>)>> {
+    use cad_geom::leaning_chain::{bend, leaning_chains};
+    let run = height.abs() * taper.det_tan();
     // A chain that bends to its right has its outside on its left.
-    let outside = if leaning_chain::bend(chain) < 0.0 { -1.0 } else { 1.0 };
-    let run = outside * height.abs() * taper.det_tan();
-    let walls = leaning_chain::leaning_walls(chain, run, corner != crate::DraftCorner::Round).map_err(|e| lean_refused(e, height))?;
+    let leaning: Vec<(&[Seg2], f64)> = open.iter().map(|c| (c.as_slice(), if bend(c) < 0.0 { -run } else { run })).collect();
+    let walls = leaning_chains(&leaning, corner != crate::DraftCorner::Round).map_err(|e| lean_refused(e, height))?;
+    let mut walls = walls.iter();
+    let mut first = first;
+    let mut sheets = Vec::with_capacity(open.len());
+    for chain in open {
+        let of_chain: Vec<_> = walls.by_ref().take(chain.len()).collect();
+        sheets.push(leaning_sheet(base, &of_chain, first, height)?);
+        first += chain.len();
+    }
+    Ok(sheets)
+}
+
+/// One chain's walls as one sheet ([`leaning_sheets`]).
+fn leaning_sheet(base: &Plane, walls: &[&cad_geom::leaning_chain::LeaningWall], first: usize, height: f64) -> Result<(Brep, Vec<FaceProv>)> {
+    use cad_geom::leaning_chain::PlacedWall;
     let mut pieces = Vec::with_capacity(walls.len());
     for (i, wall) in walls.iter().enumerate() {
         let made = match wall.placed(base, height).ok_or_else(|| invalid("a curve of the chain has no length"))? {
@@ -6486,6 +6507,15 @@ mod tests {
         let u = open_lines(&[(0.0, 40.0), (0.0, 0.0), (20.0, 0.0), (20.0, 40.0)]);
         let e = refused(&u, 15.0, -45.0);
         assert!(e.contains("would cross: one closes") && e.contains("10.000 mm from the start"), "{e}");
+        // Two lines of two chains, 10 apart and drawn opposite ways, lean toward each other.
+        let two = [open_lines(&[(20.0, 0.0), (0.0, 0.0)]), open_lines(&[(0.0, 10.0), (20.0, 10.0)])];
+        let both =
+            |degrees: f64| extrude_sheet_tapered_with_open(&Plane::XY, &[], &[], &two, crate::DraftCorner::default(), 0.0, 8.0, degrees.to_radians());
+        let e = both(45.0).unwrap_err().to_string();
+        assert!(e.contains("would cross at") && e.contains("5.000 mm from the start"), "{e}");
+        let mut from = faces_from(&both(-45.0).unwrap());
+        from.sort();
+        assert_eq!(from, vec![vec![0], vec![1]]);
         // Not built yet: a spline, and a round at a corner whose walls part.
         let e = refused(&three_spans(), 10.0, 10.0);
         assert!(e.contains("not supported yet") && e.contains("(0.000, 0.000)"), "{e}");

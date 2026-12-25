@@ -250,15 +250,16 @@ extrude with Symmetric Offset, are not tapered yet and say so.
 
 **Surface Extrude** takes a taper too (one side only, not To Object or To Next). Closed profiles
 and loops lean as the solid's side walls do. Open curves have an outside as a thin wall's do: a
-positive taper leans the walls away from the side the chain of curves bends toward (out of a U), and
-the walls of a straight line to the right of its first curve as drawn; a negative taper leans
-them the other way. The curves are the section at the start. For example, a 40 mm line drawn
-along +X and extruded 20 mm with `taper: "-5 deg"` gives a flat 803.06 mm² wall whose far edge
-is 1.75 mm to the line's left. The two walls at a corner between lines run on, or are cut, to where
-they meet, a free end moves square to its curve, and an arc's wall is a cone. Walls that would
-cross each other before the far end are refused, saying where and how far up. Splines, an arc that
-meets its neighbour at a corner, and the round corner rule where walls part are not tapered yet
-on open curves and say so.
+positive taper leans the walls away from the side the chain of curves bends toward (out of a U),
+and a straight line's wall to the right of the way it was drawn (several lines in one straight
+run: the way the first one you picked was drawn). A negative taper leans them the other way. The
+curves are the section at the start. For example, a 40 mm line drawn along +X and extruded 20 mm
+with `taper: "-5 deg"` gives a flat 803.06 mm² wall whose far edge is 1.75 mm to the line's
+left. The two walls at a corner between lines run on, or are cut, to where they meet, a free end
+moves square to its curve, and an arc's wall is a cone. Walls that would cross each other before
+the far end, in one chain or between two open chains, are refused, saying where and how far up.
+Splines, an arc that meets its neighbour at a corner, and the round corner rule where walls part
+are not tapered yet on open curves and say so.
 
 **Thin Extrude** (`thin: true` on `solid.extrude`, the Thin Extrude box in its dialog) builds a
 wall of constant thickness along sketch curves instead of filling profiles: open chains (a single
