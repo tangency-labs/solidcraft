@@ -5319,6 +5319,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved converted sheets whose flange on several edges numbered its wings, not named them
         // by the edges they were bent up from (#38345), rebuild once with the features after them.
         "sheet-converted-wings-by-edge-38345".hash(&mut h);
+        // Saved conversions whose free bend end beside a short chamfer was extrapolated past the
+        // chamfer's far endpoint (#40695) rebuild once with the features after them.
+        "sheet-converted-chamfer-40695".hash(&mut h);
     }
     if matches!(
         f.kind,
@@ -5428,7 +5431,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "sheet-bend-end-beside-a-cut-37295".hash(&mut h);
         // And where that cut's inner corner is rounded by about the bend's size.
         "sheet-bend-end-beside-a-rounded-cut-38093".hash(&mut h);
-        // And a flange beside a small chamfered corner staying inside the sheet's end (#40695).
+    }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
+        // Saved edge and path flanges beside a small chamfered corner staying inside the sheet's
+        // end (#40695) rebuild once, so a design that comes out differently says so.
         "sheet-flange-beside-chamfer-40695".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
