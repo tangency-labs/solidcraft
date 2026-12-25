@@ -3810,6 +3810,144 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
     assert_eq!(cmds[0].1, json!({"body":"Sheet", "faces":[], "target":"Target", "edges":[[5.0,0.0,0.0]], "order":"g3"}));
 }
 
+/// A sheet of one B-spline face for Rebuild Surface: the wave through (0, 0), (20, 10), (40, 0)
+/// and (60, 10), pulled up 40 mm, with a point on its first crest.
+fn wavy_sheet() -> (SolveApp, Vec3) {
+    let mut app = app_with(json!([
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "Wave"}},
+        {"command": "sketch.spline.fit_point", "params": {"points": [[0, 0], [20, 10], [40, 0], [60, 10]]}},
+        {"command": "sketch.finish", "params": {}},
+    ]));
+    let curve = app.session.doc.sketch(app.session.doc.features[0].id).unwrap().curves[0].id.clone();
+    app.session.execute("surface.extrude", &json!({"sketch": "Wave", "curves": [curve], "distance": 40, "body_name": "Sheet"})).unwrap();
+    (app, Vec3::new(20.0, 10.0, 20.0))
+}
+
+/// Rebuild Surface sends what its window shows, every value every time: a new one's start values,
+/// each value changed on its own, and Continuity as the command's words. It takes faces only, of
+/// one body, and says what to pick when there are none.
+#[test]
+fn rebuild_surface_dialog_defaults_picks_and_values() {
+    use crate::dialogs_surface::Surf;
+    let (mut app, crest) = wavy_sheet();
+    let face = crate::dialogs::face_sel(&app.session, crest).unwrap();
+    let mut d = start(&mut app, vec![face.clone()], "surface.rebuild");
+    assert_eq!(d.inputs.len(), 1);
+    assert_eq!(d.inputs[0].accept, crate::selection::FACES);
+    assert_eq!(d.inputs[0].items, vec![face]);
+    let (id, sent) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(id, "surface.rebuild");
+    let first = json!({"body": "Sheet", "faces": [[20.0, 10.0, 20.0]], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4},
+        "tolerance": "0.05 mm", "continuity": "keep"});
+    assert_eq!(sent, first);
+
+    type Set = fn(&mut Surf);
+    let changes: [(&str, serde_json::Value, Set); 6] = [
+        ("/degree/u", json!(5), |k| {
+            if let Surf::Rebuild { degree_u, .. } = k {
+                *degree_u = 5
+            }
+        }),
+        ("/degree/v", json!(2), |k| {
+            if let Surf::Rebuild { degree_v, .. } = k {
+                *degree_v = 2
+            }
+        }),
+        ("/spans/u", json!(12), |k| {
+            if let Surf::Rebuild { spans_u, .. } = k {
+                *spans_u = 12
+            }
+        }),
+        ("/spans/v", json!(1), |k| {
+            if let Surf::Rebuild { spans_v, .. } = k {
+                *spans_v = 1
+            }
+        }),
+        ("/tolerance", json!("0.2 mm"), |k| {
+            if let Surf::Rebuild { tolerance, .. } = k {
+                *tolerance = "0.2 mm".into()
+            }
+        }),
+        ("/continuity", json!("g0"), |k| {
+            if let Surf::Rebuild { continuity, .. } = k {
+                *continuity = 1
+            }
+        }),
+    ];
+    for (at, value, set) in changes {
+        let mut changed = d.clone();
+        let Kind::Surface(k) = &mut changed.kind else { panic!("expected the Rebuild Surface dialog") };
+        set(k);
+        let mut expected = first.clone();
+        *expected.pointer_mut(at).unwrap() = value;
+        assert_eq!(apply_commands(&app, &changed).unwrap()[0].1, expected, "{at}");
+    }
+
+    d.inputs[0].items.push(Sel::Face { body: "Other".into(), index: 0, point: Vec3::ZERO });
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), "pick faces of one body");
+    d.inputs[0].items.clear();
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), "select the faces to rebuild first");
+}
+
+/// The tolerance a new Rebuild Surface starts with is a real size, so an inch design starts with
+/// about as much (0.05 mm is 0.00197 in), not with 0.05 in; a bare number typed there is inches.
+#[test]
+fn rebuild_surface_tolerance_is_a_length_in_the_design_unit() {
+    let (mut app, crest) = wavy_sheet();
+    app.session.execute("document.units", &json!({"units": "in"})).unwrap();
+    let face = crate::dialogs::face_sel(&app.session, crest).unwrap();
+    let mut d = start(&mut app, vec![face], "surface.rebuild");
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1["tolerance"], json!("0.002 in"));
+    let Kind::Surface(crate::dialogs_surface::Surf::Rebuild { tolerance, .. }) = &mut d.kind else { panic!("expected the Rebuild Surface dialog") };
+    *tolerance = "0.1".into();
+    let sent = apply_commands(&app, &d).unwrap().remove(0).1;
+    let mm = app.session.doc.eval(sent["tolerance"].as_str().unwrap(), ValueKind::Length).unwrap();
+    assert!((mm - 2.54).abs() < 1e-9, "{sent}");
+}
+
+/// Edit Feature of a Rebuild Surface: OK on the unchanged window leaves the feature exactly as it
+/// was saved, whichever Continuity it has, and one value changed changes that value alone. The
+/// status after OK gives the distance the engine reports for the feature.
+#[test]
+fn rebuild_surface_reopens_with_its_saved_values() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::{FeatureKind, NetCounts};
+    for continuity in ["keep", "g0"] {
+        let (mut app, crest) = wavy_sheet();
+        let made = app
+            .session
+            .execute(
+                "surface.rebuild",
+                &json!({"body": "Sheet", "faces": [[crest.x, crest.y, crest.z]], "degree": {"u": 3, "v": 2}, "spans": {"u": 8, "v": 3},
+                    "tolerance": "0.5 mm", "continuity": continuity}),
+            )
+            .unwrap();
+        let id = made["feature"].as_u64().unwrap();
+        let saved = app.session.doc.feature(id).unwrap().kind.clone();
+
+        app.edit_feature(id);
+        let d = app.dialog.take().unwrap();
+        let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
+        assert_eq!((command.as_str(), &params["command"]), ("timeline.redefine", &json!("surface.rebuild")), "{params}");
+        crate::dialogs::run_dialog(&mut app, &d).unwrap();
+        assert_eq!(app.session.doc.feature(id).unwrap().kind, saved, "{continuity}: an unchanged OK");
+
+        app.edit_feature(id);
+        let mut d = app.dialog.take().unwrap();
+        let Kind::Surface(Surf::Rebuild { spans_v, .. }) = &mut d.kind else { panic!("expected the Rebuild Surface dialog") };
+        *spans_v = 5;
+        crate::dialogs::run_dialog(&mut app, &d).unwrap();
+        let mut expected = saved;
+        let FeatureKind::SurfaceRebuild { spans, .. } = &mut expected else { panic!("a Rebuild Surface") };
+        *spans = NetCounts { u: 8, v: 5 };
+        assert_eq!(app.session.doc.feature(id).unwrap().kind, expected, "{continuity}: one value changed");
+
+        let bound = app.session.model.result(id).unwrap().state.net_edit_report(id).unwrap().faces[0].bound;
+        let said = crate::dialogs_surface::rebuild_status(&app, id).unwrap();
+        assert!(said.contains(&crate::length_input::shown_at_most(&app.session.doc, bound)), "{said}: {bound}");
+    }
+}
+
 /// A Fair tolerance is a length: a bare value follows the design unit on OK, like Stitch's.
 #[test]
 fn fair_surface_tolerance_is_a_length_in_the_design_unit() {

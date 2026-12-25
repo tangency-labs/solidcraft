@@ -1173,6 +1173,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "ui.pattern_distance_type" if command == "solid.pattern.path" => return None, // Spacing | Extent
         "Target" if command == "mesh.reduce" => return None, // segmented target modes
         "ui.fair_strength" | "ui.fair_iterations" => return None,
+        "ui.rebuild_degree_u" | "ui.rebuild_degree_v" | "ui.rebuild_spans_u" | "ui.rebuild_spans_v" => return None,
         "Size" if matches!(command, "solid.cylinder" | "solid.sphere" | "solid.cone") => return None, // Diameter | Radius
         "Continuity" | "Start continuity" | "End continuity" | "Corners" | "Cells" | "Profile" => return None,
         "Operation" if command == "solid.mirror" => return None,
@@ -2463,6 +2464,11 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
+form_case!(
+    surface_rebuild,
+    "surface.rebuild",
+    ["ui.rebuild_degree_u", "ui.rebuild_degree_v", "ui.rebuild_spans_u", "ui.rebuild_spans_v", "Tolerance", "Continuity"]
+);
 form_case!(surface_fillet, "surface.fillet", ["Type", "Radius", "ui.trim"]);
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);

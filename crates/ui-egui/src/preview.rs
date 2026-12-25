@@ -1965,6 +1965,16 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     {
         b.report = Some(serde_json::json!({ "may_need_core": cores }));
     }
+    // A Rebuild Surface, new or edited, says how far its faces can have moved.
+    if b.report.is_none()
+        && let Some((_, r)) = cmds.iter().zip(&p.replies).find(|((c, q), _)| {
+            c == "surface.rebuild" || c == "timeline.redefine" && q.get("command").and_then(Value::as_str) == Some("surface.rebuild")
+        })
+        && let Some(id) = r.get("feature").and_then(Value::as_u64)
+        && let Some(within) = result(id).and_then(|st| crate::dialogs_surface::rebuilt_within(st, id))
+    {
+        b.report = Some(serde_json::json!({ (crate::dialogs_surface::REBUILT_WITHIN): within }));
+    }
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());
     b.members = crate::dialogs_frame::member_bodies(&p);

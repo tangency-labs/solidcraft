@@ -66,7 +66,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         )),
     CommandSpec::new("surface.rebuild", "Rebuild Surface", crate::checked!("surface.rebuild", rebuild))
         .begins_edit()
-        .icon("surface_fair")
+        .at("SURFACE", "MODIFY")
+        .icon("surface_rebuild")
         .contract(&REBUILD_CONTRACT)
         .output(output_schema_for::<RebuildResult>)
         .params(concat!(

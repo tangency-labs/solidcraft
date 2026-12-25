@@ -1307,10 +1307,15 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let edited = (id == "timeline.redefine" && reply["rolled_back"] != json!(true))
             .then(|| crate::tools::result_note(&reply).map(str::to_string))
             .flatten();
+        let feature = reply.get("feature").and_then(Value::as_u64);
         app.command_completed(&id, Ok(reply))?;
+        // How far a rebuilt surface's faces can have moved, for a new feature and an edited one.
+        let rebuilt = feature
+            .filter(|_| matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Rebuild { .. })))
+            .and_then(|id| crate::dialogs_surface::rebuild_status(app, id));
         if let Some(error) = failed {
             app.set_localized_status(tr!("ui.kept_failed_feature", error = &crate::i18n::tr_diagnostic(&error)), true);
-        } else if let Some(why) = stop.or(offset).or(edited) {
+        } else if let Some(why) = stop.or(offset).or(edited).or(rebuilt) {
             app.set_status(why, false);
         }
     }
@@ -7125,6 +7130,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     // says which features may need a core.
     if let Some(note) = parting_draft_core_note(app, d) {
         render_region(ui, [Field::content("may_need_core", Content::Note(&note))]);
+    }
+    // A Rebuild Surface says how far its faces can have moved, before OK.
+    if let Some(note) = crate::dialogs_surface::rebuild_note(app, d) {
+        render_region(ui, [Field::status("rebuild_within", &note)]);
     }
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
