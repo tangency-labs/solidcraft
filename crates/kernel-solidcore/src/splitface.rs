@@ -482,7 +482,7 @@ fn wire_patches(w: &SweptCurve, reach: &Aabb3) -> Result<Vec<Patch>> {
     };
     let line = |a: Vec3, b: Vec3, out: &mut Vec<Patch>| -> Result<()> {
         // Of an open curve, a line square to the sweep: its strip over the span is a plane's box.
-        let square = !closed && (b - a).dot(w.along).abs() <= 1e-9 * (b - a).len();
+        let square = !closed && cs::slant(a3(b - a), dir) <= 1e-9 * (b - a).len();
         if w.span.is_some() && !square {
             // Leaning to the sweep, the strip over the span is no box of a plane's parameters.
             return bezier(&[[a.x, a.y, a.z, 1.0], [b.x, b.y, b.z, 1.0]], out);
@@ -1133,8 +1133,8 @@ fn sides_at_curve(split: &Body, faces: &[usize], w: &SweptCurve) -> Result<Optio
     let (step, lies) = ((split.size() * 1e-3).max(1e-5), (split.size() * 1e-4).max(1e-6));
     let mut met = vec![[false; 2]; faces.len()];
     for (p, travel) in points {
-        let Some(left) = w.along.cross(travel).normalized() else { continue };
-        for (k, at) in [p + left * step, p - left * step].into_iter().enumerate() {
+        let Some(sides) = solidcore_ops::curve_sweep::beside(a3(p), a3(travel), a3(w.along), step) else { continue };
+        for (k, at) in sides.map(v3).into_iter().enumerate() {
             for (f, met) in faces.iter().zip(&mut met) {
                 if !met[k] && unless_stopped(split.point_lies_on_face(*f, at, lies))?.flatten().is_some() {
                     met[k] = true;

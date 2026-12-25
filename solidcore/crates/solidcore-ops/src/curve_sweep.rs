@@ -163,6 +163,13 @@ pub fn past_span(points: &[[f64; 3]], dir: [f64; 3], span: [f64; 2], p: [f64; 3]
     k::past_span(&points, vec(dir), span, vec(p))
 }
 
+/// The points `step` to the left and to the right of a curve at `at`, as the sweep sees it
+/// ([`k::beside`]); `None` for a curve that runs along the sweep.
+#[must_use]
+pub fn beside(at: [f64; 3], travel: [f64; 3], dir: [f64; 3], step: f64) -> Option<[[f64; 3]; 2]> {
+    k::beside(vec(at), vec(travel), vec(dir), step).map(|sides| sides.map(arr))
+}
+
 /// How far an open curve's end at `from` must run on to pass the box ([`k::reach_past`]).
 #[must_use]
 pub fn reach_past(box_min: [f64; 3], box_max: [f64; 3], from: [f64; 3]) -> f64 {
