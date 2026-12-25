@@ -2224,6 +2224,11 @@ fn open_names_a_drawing_template_and_says_how_to_use_it() {
     let error = Session::default().execute("doc.open", &json!({"path": written["path"]})).unwrap_err().to_string();
     assert!(error.contains("drawing template, not a design") && error.contains("Apply Drawing Template"), "{error}");
     assert!(!error.contains("export STEP") && !error.contains("importer plugin") && !error.contains(".scdwg name"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": written["path"]})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("--allow-path") && !refused.contains("drawing template"), "{refused}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
