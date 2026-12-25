@@ -75,6 +75,33 @@ fn measurements_that_run_out_in_a_stretch_too_close_leave_it_open() {
     assert_eq!((&r["certain"], &r["pairs"][0]["too_close"]), (&json!(true), &json!([[12.0, 28.0]])), "with enough of them: {r}");
 }
 
+/// Measurements that run out before the first position of the least gap is found leave `at` open. A
+/// cube (x and y 0 to 10) slides 100 mm along x beside a rail that starts at x 11, y 11. At 0 they are
+/// √2 mm apart, corner to corner, and from 1 on 1 mm. Their boxes show that they come no nearer, so
+/// only that place is left to look for: with nothing to spend on it, `at` is 100, the end of the step.
+#[test]
+fn measurements_that_run_out_before_the_first_position_of_the_least_gap_leave_it_open() {
+    let mut s = Session::default();
+    block(&mut s, "Carriage", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Bed"}));
+    run(&mut s, "solid.box", json!({"length": 200, "width": 10, "height": 10, "corner": [11, 11, 0], "body_name": "Rail"}));
+    let o = occurrence(&s, "Carriage");
+    let p = json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 100, "gap_tolerance": 0.01});
+    let is = |v: &Value, want: f64, by: f64| (v.as_f64().unwrap() - want).abs() <= by;
+    let limit = pose_counts::MeasurementLimitGuard::set(0);
+    let r = run(&mut s, SWEEP, p.clone());
+    let pair = &r["pairs"][0];
+    assert!(is(&pair["min_clearance"], 1.0, 1e-6) && is(&pair["min_clearance_at_least"], 1.0, 1e-5), "{r}");
+    assert_eq!((&pair["at"], &r["certain"], &pair["certain"]), (&json!(100.0), &json!(false), &json!(false)), "{r}");
+    assert!(pair["uncertain"].as_str().unwrap().contains("before `at`"), "{r}");
+    drop(limit);
+    let r = run(&mut s, SWEEP, p);
+    let pair = &r["pairs"][0];
+    assert!(is(&pair["min_clearance"], 1.0, 1e-6) && is(&pair["at"], 1.0, 0.01), "with enough of them: {r}");
+    assert_eq!((&r["certain"], &pair["certain"]), (&json!(true), &json!(true)), "with enough of them: {r}");
+}
+
 /// Two solids whose gap only their display triangles gave are not measured there, and never
 /// certain, though the positions beside it show that nothing was missed. A 10 mm cube slides along
 /// x past a post of radius 5 about (53, 18), 18 - 10 - 5 = 3 mm away. At 0 it is

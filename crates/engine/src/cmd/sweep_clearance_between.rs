@@ -108,7 +108,8 @@ pub(super) struct Between {
     pub at_most: Option<f64>,
     /// The stretches where the pair is closer than the clearance, in sweep order.
     pub too_close: Vec<[f64; 2]>,
-    /// Why the least gap or a stretch is not known to the tolerance. `None`: it is.
+    /// Why the least gap, the first position it is reached at or a stretch is not known to the
+    /// tolerance. `None`: it is.
     pub uncertain: Option<&'static str>,
     /// Every gap was measured on exact faces.
     pub exact: bool,
@@ -630,16 +631,17 @@ impl Track {
                 out.push((why, (p.at + q.at) / 2.0));
             }
         }
-        let first = self.first_least(least);
-        if let Some([p, q]) = first.and_then(|k| self.points.get(k.checked_sub(1)?..=k))
-            && let Some(travel) = self.travel(p, q)
-        {
-            let mid = (p.at + q.at) / 2.0;
-            if travel > aim.tolerance && mid != p.at && mid != q.at {
-                out.push((Halve::First, mid));
-            }
-        }
+        out.extend(self.before_first(aim, least).map(|mid| (Halve::First, mid)));
         out
+    }
+
+    /// The middle of the stretch that ends at the first position as near as `least`, while that is
+    /// longer than the tolerance: the pair may come as near before that position.
+    fn before_first(&self, aim: Aim, least: f64) -> Option<f64> {
+        let first = self.first_least(least)?;
+        let [p, q] = self.points.get(first.checked_sub(1)?..=first)? else { return None };
+        let mid = (p.at + q.at) / 2.0;
+        (self.travel(p, q)? > aim.tolerance && mid != p.at && mid != q.at).then_some(mid)
     }
 
     /// The first position as near as `least`, as nearly as a gap is measured.
@@ -705,6 +707,8 @@ impl Track {
         } else if off > aim.tolerance / 2.0 {
             // The other half is left to the travel between two positions.
             Some("measured on triangles that stand off the faces by more than half the tolerance")
+        } else if least.is_some_and(|least| self.before_first(aim, least).is_some()) {
+            Some("the measurements or the time ran out before the first position of the least gap was found: they may come as near before `at`")
         } else {
             None
         };

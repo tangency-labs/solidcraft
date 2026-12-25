@@ -263,7 +263,9 @@ pub struct SweepPair {
     /// The least distance between them over the positions tried, in mm (0 when they overlap or
     /// touch); `null` when no position could be measured.
     pub min_clearance: Option<f64>,
-    /// The first position, along the sweep, where `min_clearance` is reached.
+    /// The first position tried, along the sweep, where `min_clearance` is reached. With
+    /// `gap_tolerance` and `certain`, the one tried before it is at most `gap_tolerance` of travel
+    /// away.
     pub at: Option<f64>,
     /// Where the two bodies are nearest at `at`: the point on `a`, in world coordinates (as
     /// `inspect.clearance`'s `near[].from`). Absent when they overlap there or it is not known.
@@ -306,7 +308,7 @@ pub struct SweepPair {
     /// way, and a stretch of up to three times that length may be missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub too_close: Option<Vec<[f64; 2]>>,
-    /// With `gap_tolerance`: whether the least gap and the stretches are known to it. False too
+    /// With `gap_tolerance`: whether the least gap, `at` and the stretches are known to it. False too
     /// where they may come free for ten times `gap_tolerance` or more within a stretch of
     /// `too_close`: a long one is looked at in a limited number of places. False as well where a gap
     /// measured on triangles stays so near `clearance`, for more than `gap_tolerance` of travel,
