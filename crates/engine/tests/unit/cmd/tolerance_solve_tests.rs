@@ -184,7 +184,7 @@ fn an_evaluation_takes_no_notice_of_adjust() {
 #[test]
 fn choices_are_expressions() {
     let mut session = crate::session();
-    session.execute("param.set", &json!({"name": "stock", "expr": "0.5 mm"})).unwrap();
+    session.execute("parameters.add", &json!({"name": "stock", "expression": "0.5 mm"})).unwrap();
     let r = session.execute("tolerance.study.solve", &shim(0.0, &json!({"choices": ["stock", "stock / 2"]}), "setting")).unwrap();
     near(&r["answer"]["best"], 0.25);
 }
