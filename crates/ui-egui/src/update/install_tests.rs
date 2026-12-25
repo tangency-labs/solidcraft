@@ -348,7 +348,7 @@ fn windows_installer_is_followed_by_the_new_version() {
     assert_eq!(
         out.last().unwrap(),
         &concat!(
-            "Wait-Process -Id 4321 -Timeout 120 -ErrorAction SilentlyContinue; ",
+            "Wait-Process -Id 4321 -ErrorAction SilentlyContinue; ",
             r#"$p = Start-Process -FilePath 'msiexec' -ArgumentList '/i','"C:\Users\a b\Temp\solidcraft-update\x.msi"','/passive','REBOOT=ReallySuppress' -Wait -PassThru; "#,
             r"Set-Content -LiteralPath 'C:\Users\a b\Temp\solidcraft-update-result.txt' -Value ('{0} {1}' -f $p.ExitCode, (Get-Item -LiteralPath 'C:\Program Files\SolidCraft\it''s.exe').LastWriteTimeUtc.Ticks); ",
             r"Start-Process -FilePath 'C:\Program Files\SolidCraft\it''s.exe'"
