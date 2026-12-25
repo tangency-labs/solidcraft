@@ -972,6 +972,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let mut part = (**source).clone();
     part.name = stem.to_string();
     part.marker = None;
+    // What was asked of the Assistant about this design is not the part file's (#33142).
+    part.design_notes = Default::default();
     take_part_properties(source, comp, &mut part.metadata);
     part.features.retain(|f| sc.inside.contains(&f.id) || sc.carried.contains(&f.id));
     // A name may be used again after Remove. Follow each body from the feature that created it.
@@ -1270,6 +1272,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
         view.moves.retain(|(o, _)| !inner.contains(o));
     }
     s.visibility.hidden_sketches.retain(|f| !sc.inside.contains(f));
+    s.visibility.hidden_sketch_copies.retain(|f, _| !sc.inside.contains(f));
     s.visibility.shown_sketches.retain(|f| !sc.inside.contains(f));
     s.visibility.hidden_occurrences.retain(|p| !p.iter().any(|o| inner.contains(o)));
     if !s.visibility.opacity.is_empty() {
@@ -1789,7 +1792,11 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
     }
     let mut stack: Vec<std::path::PathBuf> = s.design_path().into_iter().map(|own| absolute(Path::new(own))).collect();
     match bring_history(s, comp, link, &mut stack, &mut out) {
-        Ok(next) => {
+        Ok(mut next) => {
+            // Break Link selects nothing of its own (bringing the history in selects the component,
+            // as a paste does): what was picked stays, less what it removed.
+            next.selection = next.surviving_picks(&s.selection);
+            next.selection_all_bodies = s.selection_all_bodies;
             s.accept_computed(next)?;
             out.history = true;
         }
@@ -1894,6 +1901,7 @@ fn open_linked(
     let bytes = super::read_linked_file(&file, s.design_path(), false).map_err(|p| p.reason)?;
     let (doc, saved) = super::parse_design_bytes(&super::Source::File(file.clone()), &bytes).map_err(|e| e.to_string())?;
     let mut part = Session::opened_at_validating(doc, saved.as_ref(), Some(&shown), s.validation());
+    out.notices.extend(super::super::kept_body::settle_linked(&mut part, &bytes).into_iter().map(|note| format!("{shown}: {note}")));
     if let Some(row) = link.configuration {
         if part.doc.configs.row_identity(row) != link.configuration_identity {
             let why = super::configuration_mismatch(&part.doc, row);
@@ -3065,6 +3073,34 @@ mod tests {
         assert_eq!(out["parameters"], json!(["w"]), "{out}");
         run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
         assert!((total_volume(&s) - (64.0 + 1500.0)).abs() < 1e-6, "{}", total_volume(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Break Link computed on a copy of the design, as the window computes it beside itself, finds
+    /// the linked file from the design's folder, though a copy has no file of its own, and both of
+    /// the links inside that file.
+    #[test]
+    fn break_link_computed_on_a_copy_finds_the_files_beside_the_design() {
+        let dir = folder("break-beside");
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        let mut middle = Session::default();
+        for (name, x) in [("one", 0), ("two", 100)] {
+            let part = dir.join("parts").join(format!("{name}.sc"));
+            save_part(&part, "20 mm");
+            run(&mut middle, "component.insert_design", json!({"path": part, "translate": [x, 0, 0]}));
+        }
+        run(&mut middle, "file.save", json!({"path": dir.join("middle.sc")}));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": dir.join("middle.sc")}));
+        run(&mut s, "file.save", json!({"path": dir.join("whole.sc")}));
+        let before = shapes(&s);
+        let prepared = s.scratch().compute_commands(&[("component.break_link".into(), json!({"component": "middle"}))], None).unwrap();
+        let replies = s.accept_commands(prepared).unwrap();
+        let out = &replies[0].1;
+        assert_eq!((&out["history"], &out["warnings"], &out["path"]), (&json!(true), &json!([]), &json!("middle.sc")), "{out}");
+        assert_eq!(out["nested_links"].as_array().map(Vec::len), Some(2), "{out}");
+        assert!(s.doc.links.is_empty() && s.path.is_some());
+        assert_eq!(shapes(&s), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4355,6 +4391,54 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "doc.open", json!({"path": dir.join("Plate.scprt")}));
         assert!(part.doc.param("plate_h").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #33142 (review): a design's notes hold what its author asked the Assistant, so they stay with
+    /// that design: a component saved to its own file leaves them behind, and a linked or packaged
+    /// part brings none of its own along. A package of the design keeps the design's own, except one
+    /// without history, whose features they name.
+    #[test]
+    fn design_notes_do_not_pass_from_one_design_to_another() {
+        use solidcraft_doc::design_notes::DesignNote;
+        let dir = folder("design-notes");
+        let record = |s: &mut Session, request: &str| {
+            run(s, "design_notes.record", json!({"on": true}));
+            s.doc_mut().design_notes.push(DesignNote { request: request.into(), added: vec![1], ..DesignNote::default() });
+        };
+        let requests = |path: &Path| -> Vec<String> {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            assert!(!s.doc.design_notes.entries.is_empty() || !s.doc.design_notes.record, "nor does it start recording by itself");
+            s.doc.design_notes.entries.iter().map(|e| e.request.clone()).collect()
+        };
+        let none = Vec::<String>::new();
+        let (mut s, ..) = assembly();
+        record(&mut s, "about the assembly");
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        run(&mut s, "component.save_part", json!({"component": "Plate"}));
+        assert_eq!(requests(&dir.join("Plate.scprt")), none, "the part file has none of the assembly's");
+        assert_eq!(s.doc.design_notes.entries.len(), 1, "which keeps its own");
+        let copy = dir.join("copy.sc");
+        run(&mut s, "file.save_as", json!({"path": copy}));
+        assert_eq!(requests(&copy), ["about the assembly"], "Save As is the same design");
+
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 4, "width": 4, "height": 4}));
+        record(&mut p, "about the part");
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut host = Session::default();
+        run(&mut host, "component.insert_design", json!({"path": part}));
+        assert!(host.doc.design_notes.is_empty(), "a linked part's stay in its own file");
+        record(&mut host, "about the host");
+        run(&mut host, "file.save", json!({"path": dir.join("host.sc")}));
+        let (package, flat) = (dir.join("package.sc"), dir.join("flat.sc"));
+        run(&mut host, "file.package", json!({"path": package}));
+        assert_eq!(requests(&package), ["about the host"], "the package is this design, with the part's history but not its notes");
+        let out = run(&mut host, "file.package", json!({"path": flat, "keep_history": false}));
+        assert_eq!(requests(&flat), none);
+        assert!(out["left_out"].to_string().contains("saved notes"), "and it says so: {out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
