@@ -15512,6 +15512,215 @@ fn plugin_panels_commit_only_number_fires_once_on_enter_and_drag_stop() {
     assert_eq!(actions[1].1.value, Some(UiValue::Number(12.0)));
 }
 
+/// CodeRabbit finding 1 on #40130: focusing a `commit_only` field without editing it lets host
+/// updates show through and sends nothing on blur.
+#[test]
+fn plugin_panels_commit_only_clean_focus_adopts_host_update_and_does_not_send_stale_on_blur() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.layout.nodes = vec![Node {
+        widget: Widget::Form(FormSpec {
+            bind: "/f".into(),
+            fields: vec![
+                Field {
+                    key: "q".into(),
+                    label: "Query".into(),
+                    kind: FieldKind::Text,
+                    choices: Vec::new(),
+                    on_change: Some("set_q".into()),
+                    commit_only: true,
+                },
+                Field {
+                    key: "n".into(),
+                    label: "Size".into(),
+                    kind: FieldKind::Number,
+                    choices: Vec::new(),
+                    on_change: Some("set_n".into()),
+                    commit_only: true,
+                },
+            ],
+        }),
+    }];
+    panel
+        .data
+        .set_data(&[Datum { path: "/f/q".into(), value: UiValue::Text("A".into()) }, Datum { path: "/f/n".into(), value: UiValue::Number(6.0) }])
+        .unwrap();
+    panel.data.merge_frame();
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let frame = |panel: &solidcraft_engine::plugin::PanelSnapshot, actions: &mut Vec<(String, UiEvent)>, events| {
+        crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| super::plugin::draw(ui, panel, 0, actions, "mm", 0))
+    };
+    frame(&panel, &mut actions, Vec::new());
+    let text_at = crate::scenario::rect_of("dialog:control:Query").unwrap().center();
+    let num_at = crate::scenario::rect_of("dialog:widget:Size").unwrap().center();
+    let outside = egui::pos2(num_at.x, num_at.y + 120.0);
+
+    // Focus the text field without typing, update host "A" -> "B", then blur: 0 actions.
+    frame(&panel, &mut actions, crate::test_support::pointer(text_at, true));
+    frame(&panel, &mut actions, crate::test_support::pointer(text_at, false));
+    panel.data.set_data(&[Datum { path: "/f/q".into(), value: UiValue::Text("B".into()) }]).unwrap();
+    panel.data.merge_frame();
+    let output = frame(&panel, &mut actions, Vec::new());
+    assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == "B"), "clean focused text adopts host update");
+    frame(&panel, &mut actions, crate::test_support::pointer(outside, true));
+    frame(&panel, &mut actions, crate::test_support::pointer(outside, false));
+    assert!(actions.is_empty(), "blurring a clean focused text field after host update must not fire: {actions:?}");
+
+    // Same for a clean focused numeric field: host updates 6.0 -> 8.0, blur fires nothing and shows 8.0.
+    frame(&panel, &mut actions, crate::test_support::pointer(num_at, true));
+    frame(&panel, &mut actions, crate::test_support::pointer(num_at, false));
+    panel.data.set_data(&[Datum { path: "/f/n".into(), value: UiValue::Number(8.0) }]).unwrap();
+    panel.data.merge_frame();
+    frame(&panel, &mut actions, Vec::new());
+    frame(&panel, &mut actions, crate::test_support::pointer(outside, true));
+    frame(&panel, &mut actions, crate::test_support::pointer(outside, false));
+    assert!(actions.is_empty(), "blurring a clean focused number field after host update must not fire: {actions:?}");
+    let output = frame(&panel, &mut actions, Vec::new());
+    let shown: Vec<_> = crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect();
+    assert!(shown.iter().any(|text| text == "8" || text == "8.0"), "clean focused number shows host update 8: {shown:?}");
+}
+
+/// CodeRabbit finding 3 on #40130: a clamped/normalized response or a failed/settled panel run
+/// clears the pending `commit_only` draft so the field does not stay stuck displaying the rejected
+/// value.
+#[test]
+fn plugin_panels_commit_only_settles_clamped_and_failed_submissions() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.layout.nodes = vec![Node {
+        widget: Widget::Form(FormSpec {
+            bind: "/p".into(),
+            fields: vec![
+                Field {
+                    key: "dia".into(),
+                    label: "Dia".into(),
+                    kind: FieldKind::Number,
+                    choices: Vec::new(),
+                    on_change: Some("set_dia".into()),
+                    commit_only: true,
+                },
+                Field {
+                    key: "tag".into(),
+                    label: "Tag".into(),
+                    kind: FieldKind::Text,
+                    choices: Vec::new(),
+                    on_change: Some("set_tag".into()),
+                    commit_only: true,
+                },
+            ],
+        }),
+    }];
+    panel
+        .data
+        .set_data(&[Datum { path: "/p/dia".into(), value: UiValue::Number(6.0) }, Datum { path: "/p/tag".into(), value: UiValue::Text("ok".into()) }])
+        .unwrap();
+    panel.data.merge_frame();
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let frame = |panel: &solidcraft_engine::plugin::PanelSnapshot, actions: &mut Vec<(String, UiEvent)>, events| {
+        crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| super::plugin::draw(ui, panel, 0, actions, "mm", 0))
+    };
+    let key = |k| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&panel, &mut actions, Vec::new());
+    let num_at = crate::scenario::rect_of("dialog:widget:Dia").unwrap().center();
+    let text_at = crate::scenario::rect_of("dialog:control:Tag").unwrap().center();
+
+    // Submit 12, plugin clamps to 10: field settles to 10 and follows later updates (15).
+    frame(&panel, &mut actions, crate::test_support::pointer(num_at, true));
+    frame(&panel, &mut actions, crate::test_support::pointer(num_at, false));
+    frame(&panel, &mut actions, vec![egui::Event::Text("12".into())]);
+    frame(&panel, &mut actions, vec![key(egui::Key::Enter)]);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].1.value, Some(UiValue::Number(12.0)));
+    panel.data.set_data(&[Datum { path: "/p/dia".into(), value: UiValue::Number(10.0) }]).unwrap();
+    panel.data.merge_frame();
+    let output = frame(&panel, &mut actions, Vec::new());
+    let shown: Vec<_> = crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect();
+    assert!(shown.iter().any(|text| text == "10" || text == "10.0"), "clamped 10 must replace pending 12: {shown:?}");
+    panel.data.set_data(&[Datum { path: "/p/dia".into(), value: UiValue::Number(15.0) }]).unwrap();
+    panel.data.merge_frame();
+    let output = frame(&panel, &mut actions, Vec::new());
+    let shown: Vec<_> = crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect();
+    assert!(shown.iter().any(|text| text == "15" || text == "15.0"), "subsequent host update must not be hidden: {shown:?}");
+
+    // Submit "bad", command fails (source stays "ok") and panel run settles: field reverts to "ok".
+    super::plugin::set_panel_settle_for_test(&ctx, 1, false);
+    frame(&panel, &mut actions, crate::test_support::pointer(text_at, true));
+    frame(&panel, &mut actions, crate::test_support::pointer(text_at, false));
+    frame(&panel, &mut actions, vec![egui::Event::Text("bad".into())]);
+    frame(&panel, &mut actions, vec![key(egui::Key::Enter)]);
+    assert_eq!(actions.len(), 2);
+    // While run is still in flight, pending "okbad" remains displayed.
+    super::plugin::set_panel_settle_for_test(&ctx, 1, true);
+    let output = frame(&panel, &mut actions, Vec::new());
+    assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == "okbad"));
+    // Once the failed run settles with no change to source, field reverts to "ok".
+    super::plugin::set_panel_settle_for_test(&ctx, 2, false);
+    let output = frame(&panel, &mut actions, Vec::new());
+    assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == "ok"), "failed run must revert pending draft to source");
+}
+
+/// CodeRabbit finding 2 on #40130: switching tabs while a `commit_only` field has unsent edits
+/// commits `on_change` once without needing the hidden tab to render again.
+#[test]
+fn plugin_panels_commit_only_commits_dirty_draft_on_tab_switch() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.layout.root = 0;
+    panel.panel.layout.nodes = vec![
+        Node { widget: Widget::Tabs(vec![Tab { label: "Edit".into(), child: 1 }, Tab { label: "Other".into(), child: 2 }]) },
+        Node {
+            widget: Widget::Form(FormSpec {
+                bind: "/t".into(),
+                fields: vec![Field {
+                    key: "name".into(),
+                    label: "Name".into(),
+                    kind: FieldKind::Text,
+                    choices: Vec::new(),
+                    on_change: Some("set_name".into()),
+                    commit_only: true,
+                }],
+            }),
+        },
+        Node { widget: Widget::Text("Second tab".into()) },
+    ];
+    panel.data.set_data(&[Datum { path: "/t/name".into(), value: UiValue::Text("old".into()) }]).unwrap();
+    panel.data.merge_frame();
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let frame = |panel: &solidcraft_engine::plugin::PanelSnapshot, actions: &mut Vec<(String, UiEvent)>, events| {
+        crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| super::plugin::draw(ui, panel, 0, actions, "mm", 0))
+    };
+    frame(&panel, &mut actions, Vec::new());
+    let text_at = crate::scenario::rect_of("dialog:control:Name").unwrap().center();
+
+    // Focus the field in Tab 0 and type "new" without pressing Enter.
+    frame(&panel, &mut actions, crate::test_support::pointer(text_at, true));
+    frame(&panel, &mut actions, crate::test_support::pointer(text_at, false));
+    frame(&panel, &mut actions, vec![egui::Event::Text("new".into())]);
+    assert!(actions.is_empty(), "typing before tab switch must not fire: {actions:?}");
+
+    // Switch directly to Tab 1 (hiding Tab 0 before its widget can see lost_focus).
+    let output = frame(&panel, &mut actions, Vec::new());
+    let tab_other = crate::test_support::text_shapes(&output).find(|shape| shape.galley.job.text == "Other").expect("Other tab label").pos;
+    let tab_click = egui::pos2(tab_other.x + 8.0, tab_other.y + 6.0);
+    frame(&panel, &mut actions, crate::test_support::pointer(tab_click, true));
+    frame(&panel, &mut actions, crate::test_support::pointer(tab_click, false));
+    let output = frame(&panel, &mut actions, Vec::new());
+    assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == "Second tab"));
+    assert_eq!(actions.len(), 1, "switching tabs commits dirty draft once: {actions:?}");
+    assert_eq!(actions[0].1.value, Some(UiValue::Text("oldnew".into())));
+
+    // Returning to Tab 0 without further edits must not emit a duplicate event.
+    let tab_edit = crate::test_support::text_shapes(&output).find(|shape| shape.galley.job.text == "Edit").expect("Edit tab label").pos;
+    let edit_click = egui::pos2(tab_edit.x + 8.0, tab_edit.y + 6.0);
+    frame(&panel, &mut actions, crate::test_support::pointer(edit_click, true));
+    frame(&panel, &mut actions, crate::test_support::pointer(edit_click, false));
+    frame(&panel, &mut actions, Vec::new());
+    assert_eq!(actions.len(), 1, "returning to Tab 0 must not double-fire: {actions:?}");
+}
+
 /// A number keeps its own newest value while the plugin still works on an older one (#33497): the
 /// next step or digit goes on from what the field shows. Leaving the field shows the plugin's value.
 #[test]
