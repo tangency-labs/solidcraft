@@ -108,7 +108,9 @@ pub struct InterferenceParams {
     /// or a placed body name. Occurrence names take precedence. Default: none.
     #[serde(default)]
     pub exclude_pairs: Option<Vec<[ExcludeRef; 2]>>,
-    /// How many samples, from 2 to 1000 (rounded). Default: the study's steps + 1.
+    /// How many samples, from 2 to 1000 (rounded). Default: the study's steps + 1, at most
+    /// 1000. With fewer than the study's steps + 1, however long it is, not every step is
+    /// checked (the reply's `note`).
     #[serde(default, deserialize_with = "interference_samples", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "interference_samples_schema")]
     pub samples: Option<f64>,
@@ -412,6 +414,10 @@ pub struct MotionInterference {
     /// Every sample was checked and no two parts collide. Never true when `truncated`, or
     /// when a cable could not be built at a sample (`unbuilt`).
     pub clear: bool,
+    /// Present when the study is played at fewer poses than its steps + 1 (`samples`, at most
+    /// 1000): how many, so not every step is checked, also when `clear`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the order they first collide.
     pub collisions: Vec<CollidingPair>,
     /// The Cable features (`route.body`) that could not be built at some samples, where the
