@@ -2215,6 +2215,30 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(())
     }
 
+    /// Not upstream: of the final vertices of the definitions `vds` in B-reps 1 and 2, those the
+    /// B-rep had before the imprint (the definition's classification found the vertex). The
+    /// imprint made every other one (a vertex loop, or the split of an edge). Read before any is
+    /// glued: a definition takes over the vertex that stays, and its own classification does not
+    /// say where that one came from.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted definition.
+    fn own_final_vertices(&self, vds: &[Option<VertexDefId>]) -> Result<[Vec<O>; 2]> {
+        let mut own = [Vec::new(), Vec::new()];
+        for &vd in vds.iter().flatten() {
+            let def = self
+                .vertex_def(vd)
+                .ok_or(dangling("vertex definition is deleted"))?;
+            for (which, own) in [1, 2].into_iter().zip(&mut own) {
+                if def.brep_point_classif(which).point_class() == PointClassType::Vertex {
+                    own.extend(def.final_vertex(which));
+                }
+            }
+        }
+        Ok(own)
+    }
+
     /// `SmProtoTopologyManager::GlueCoincidentBrepVertices()`: glues the final
     /// vertices of the vertex definitions of each proto vertex, squeezing or deleting
     /// the short edges between them, and drops the definitions that referred to what
@@ -2293,6 +2317,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 continue;
             }
 
+            let [own1, own2] = self.own_final_vertices(&vds)?;
+
             // Glue the first VD to all others.
             let vd1 = vds
                 .first()
@@ -2303,6 +2329,26 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // Keep track deleted Vertices and corresponding VD
             let mut deleted_v1: Vec<Option<O>> = vec![None; num_vds];
             let mut deleted_v2: Vec<Option<O>> = vec![None; num_vds];
+
+            // Not upstream (#18274, #38184): per B-rep and definition, read before any vertex of
+            // this proto vertex is glued: the final vertex, where it is, and whether it is that
+            // B-rep's own at the end of a seam edge. B-rep 1 is glued through before B-rep 2, so
+            // by then what the rule for the vertex that stays asks of the other B-rep is gone.
+            let mut before: [Vec<Option<(O, Point3, bool)>>; 2] = [Vec::new(), Vec::new()];
+            for ((which, own), side) in [1, 2].into_iter().zip([&own1, &own2]).zip(&mut before) {
+                for slot in &vds {
+                    let vertex = slot
+                        .and_then(|vd| self.vertex_def(vd))
+                        .and_then(|def| def.final_vertex(which));
+                    side.push(match vertex {
+                        Some(v) => {
+                            let on_seam = own.contains(&v) && ends_seam(&*brep, v)?;
+                            Some((v, brep.vertex_point(v)?, on_seam))
+                        }
+                        None => None,
+                    });
+                }
+            }
 
             // Not upstream (tangency-labs/solidcraft#37090): compute the connected component
             // of `vd1` under the pre-glue `dist <= xs` relation in each B-rep (capped at
@@ -2446,20 +2492,50 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     let edges = brep.vertex_common_edges(v1, v2)?;
                     // Not upstream (#18274): the vertex that stays is
                     // the first definition's, unless only the other is the operand's own
-                    // vertex at the end of a seam edge (its definition found it on that
-                    // vertex): a seam's vertex keeps its place on the seam
+                    // vertex at the end of a seam edge (a definition found it there,
+                    // `own_final_vertices`): a seam's vertex keeps its place on the seam
                     // (`resolve_vertex_definition`), and the edges of the one squeezed or
                     // glued away come to it.
-                    let on_seam = |s: &Self, vd: VertexDefId, v: O| -> Result<bool> {
-                        let def = s
-                            .vertex_def(vd)
-                            .ok_or(dangling("vertex definition is deleted"))?;
-                        Ok(
-                            def.brep_point_classif(which).point_class() == PointClassType::Vertex
-                                && ends_seam(&*brep, v)?,
-                        )
+                    // Not upstream (#38184): the same for the vertex that stands for a seam's
+                    // vertex of the other B-rep. The two become one vertex of the result, so
+                    // of two vertices the imprint made here (each at its definition's
+                    // position) the one placed on that seam stays. The first one made stayed
+                    // before: the end of a closed rim's own curve, beside the seam by up to
+                    // the rim's tolerance, took the place of the rim's vertex on the seam.
+                    // Both definitions can have that seam's vertex: the end of the rim's
+                    // curve is on the rim's edge, within the tolerance of its vertex, so the
+                    // imprint split nothing there and took the vertex. Then the nearer of the
+                    // two vertices to it stays.
+                    let [before1, before2] = &before;
+                    let (own_vertices, here, there) = if which == 1 {
+                        (&own1, before1, before2)
+                    } else {
+                        (&own2, before2, before1)
                     };
-                    let keep_second = on_seam(self, vd2, v2)? && !on_seam(self, vd1, v1)?;
+                    let was = |v: O| here.iter().flatten().find(|b| b.0 == v).copied();
+                    let on_own_seam = |v: O| was(v).is_some_and(|(_, _, on_seam)| on_seam);
+                    // the seam's vertex of the other B-rep that a definition with `v` has
+                    let stands_for = |v: O| {
+                        here.iter().zip(there).find_map(|(h, t)| match (h, t) {
+                            (Some(h), Some(t)) if h.0 == v && t.2 => Some(*t),
+                            _ => None,
+                        })
+                    };
+                    let keep_second = if on_own_seam(v1) || on_own_seam(v2) {
+                        !on_own_seam(v1)
+                    } else if own_vertices.contains(&v1) || own_vertices.contains(&v2) {
+                        false
+                    } else {
+                        match (stands_for(v1), stands_for(v2)) {
+                            (None, Some(_)) => true,
+                            (Some((seam, at, _)), Some((other_seam, _, _))) => {
+                                let off = |v: O| was(v).map(|(_, p, _)| p.distance(at));
+                                seam == other_seam
+                                    && matches!((off(v1), off(v2)), (Some(a), Some(b)) if b < a)
+                            }
+                            _ => false,
+                        }
+                    };
                     let (keep, gone) = if keep_second { (v2, v1) } else { (v1, v2) };
                     let mut merge_away =
                         |s: &mut Self, deleted_v: &mut [Option<O>]| -> Result<()> {
@@ -4967,7 +5043,7 @@ mod tests {
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::surface::surface::Surface;
     use crate::surface::volume::Volume;
-    use crate::topology::Brep;
+    use crate::topology::{Brep, VertexId};
 
     /// An intersector without relationships has no mated pair to unlink.
     #[test]
@@ -5011,6 +5087,8 @@ mod tests {
         /// The points `brep_point_3d_classify` was asked about: vertex `1000 + i` is at
         /// `points[i]`.
         points: Vec<Point3>,
+        /// A B-rep, its vertex at the end of a seam edge, and the handles that stand for it.
+        seam: Option<(Brep, VertexId, Vec<H>)>,
         /// The face of each use of any edge.
         use_faces: Vec<Option<H>>,
     }
@@ -5036,12 +5114,17 @@ mod tests {
                 deleted: Vec::new(),
                 closed_loop: None,
                 points: Vec::new(),
+                seam: None,
                 use_faces: Vec::new(),
             }
         }
     }
 
     impl ClassGeometry<H> for Pool {
+        fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
+            let (b, v, handles) = self.seam.as_ref()?;
+            handles.contains(&o).then_some((b, EntityRef::Vertex(*v)))
+        }
         fn curve(&self, o: H) -> Option<&Curve> {
             (o.1 == ClassObjectKind::Curve)
                 .then(|| self.curves.get(o.0))
@@ -5464,6 +5547,124 @@ mod tests {
         assert_eq!(pool.glued, vec![(vtx(0), vtx(1))]);
         // the second definition, whose B-rep 1 vertex is gone, is deleted
         assert_eq!(m.proto_vertex(pv).unwrap().vertex_definitions().len(), 1);
+    }
+
+    /// Three definitions of one proto vertex: the imprint made both vertices of A; B found B-rep
+    /// 2's own vertex at the end of a seam, and C found B-rep 1's. A takes B's two vertices over
+    /// first. Then C's vertex stays in B-rep 1, and in B-rep 2 the seam's vertex that A has from
+    /// B, not the one the imprint made for C.
+    #[test]
+    fn glue_keeps_a_seam_vertex_taken_over_from_another_definition() {
+        let mut k = Kernel::default();
+        let cylinder = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            1.0,
+            2.0,
+        )
+        .unwrap();
+        let on_seam = cylinder
+            .vertices()
+            .ids()
+            .find(|&v| crate::topology::vertex::ends_seam_edge(&cylinder, v).unwrap())
+            .unwrap();
+        let [a1, a2, b1, b2, c1, c2] = [10, 11, 12, 13, 14, 15].map(vtx);
+        let mut pool = Pool::new();
+        pool.seam = Some((cylinder, on_seam, vec![b2, c1]));
+        let b = H(100, ClassObjectKind::Other);
+        let e = Brep::new();
+        let mut m = ProtoTopologyManager::new(&k, (b, &e), (b, &e), b, 1e-5, 1e-3, -1.0).unwrap();
+        let p = Point3::new(0.0, 0.0, 0.0);
+        let pv = m.new_proto_vertex(p, 1e-5).unwrap();
+        m.add_proto_vertex(pv);
+        let r = region_pc(H(50, ClassObjectKind::Region));
+        for (v1, v2, found) in [(a1, a2, None), (b1, b2, Some(2)), (c1, c2, Some(1))] {
+            let mut vd = VertexDefinition::new(&k, &pool, &r, &r, p, 1e-5, 1e-6, None).unwrap();
+            vd.set_final_vertex(1, Some(v1));
+            vd.set_final_vertex(2, Some(v2));
+            if let Some(which) = found {
+                let own = vd.final_vertex(which);
+                vd.set_src_topo(which, PointClassType::Vertex, own).unwrap();
+            }
+            let id = m.insert_vertex_definition(vd).unwrap();
+            m.add_vertex_definition(pv, id).unwrap();
+        }
+
+        m.glue_coincident_brep_vertices(&mut k, &mut pool, &mut NoMates)
+            .unwrap();
+        // (the vertex that stays, the one glued away), B-rep 1 through before B-rep 2
+        assert_eq!(pool.glued, [(b1, a1), (c1, b1), (b2, a2), (b2, c2)]);
+        let left = m.proto_vertex(pv).unwrap().vertex_definitions().to_vec();
+        assert_eq!(left.len(), 1);
+        let def = m.vertex_def(left[0]).unwrap();
+        assert_eq!(
+            (def.final_vertex(1), def.final_vertex(2)),
+            (Some(c1), Some(b2))
+        );
+    }
+
+    /// Two definitions that both have B-rep 2's own vertex at the end of a seam: B found it, and
+    /// A, 4e-7 beside it, was on the edge that ends there, so the imprint took it instead of
+    /// splitting the edge. Of the two vertices the imprint made in B-rep 1, B's is at the seam's
+    /// vertex (distance 0) and A's 4e-7 from it: B's stays, whichever definition is first.
+    #[test]
+    fn glue_keeps_the_nearer_vertex_to_a_seam_vertex_both_definitions_have() {
+        for a_first in [true, false] {
+            let mut k = Kernel::default();
+            let cylinder = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                1.0,
+                2.0,
+            )
+            .unwrap();
+            let on_seam = cylinder
+                .vertices()
+                .ids()
+                .find(|&v| crate::topology::vertex::ends_seam_edge(&cylinder, v).unwrap())
+                .unwrap();
+            // the pool's vertex 1000 + i is at `points[i]`
+            let [a1, b1, seam] = [1000, 1001, 1002].map(vtx);
+            let on = Point3::new(0.0, 0.0, 0.0);
+            let beside = Point3::new(4e-7, 0.0, 0.0);
+            let mut pool = Pool::new();
+            pool.points = vec![beside, on, on];
+            pool.seam = Some((cylinder, on_seam, vec![seam]));
+            let b = H(100, ClassObjectKind::Other);
+            let e = Brep::new();
+            let mut m =
+                ProtoTopologyManager::new(&k, (b, &e), (b, &e), b, 1e-5, 1e-3, -1.0).unwrap();
+            let pv = m.new_proto_vertex(on, 1e-5).unwrap();
+            m.add_proto_vertex(pv);
+            let r = region_pc(H(50, ClassObjectKind::Region));
+            let mut defs = [
+                (a1, beside, PointClassType::Edge, edg(7)),
+                (b1, on, PointClassType::Vertex, seam),
+            ];
+            if !a_first {
+                defs.reverse();
+            }
+            for (v1, p, class, object) in defs {
+                let mut vd = VertexDefinition::new(&k, &pool, &r, &r, p, 1e-5, 1e-6, None).unwrap();
+                vd.set_final_vertex(1, Some(v1));
+                vd.set_final_vertex(2, Some(seam));
+                vd.set_src_topo(2, class, Some(object)).unwrap();
+                let id = m.insert_vertex_definition(vd).unwrap();
+                m.add_vertex_definition(pv, id).unwrap();
+            }
+
+            m.glue_coincident_brep_vertices(&mut k, &mut pool, &mut NoMates)
+                .unwrap();
+            // (the vertex that stays, the one glued away)
+            assert_eq!(pool.glued, [(b1, a1)], "A first: {a_first}");
+            let left = m.proto_vertex(pv).unwrap().vertex_definitions().to_vec();
+            assert_eq!(left.len(), 1);
+            let def = m.vertex_def(left[0]).unwrap();
+            assert_eq!(
+                (def.final_vertex(1), def.final_vertex(2)),
+                (Some(b1), Some(seam))
+            );
+        }
     }
 
     #[test]
