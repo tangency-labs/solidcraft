@@ -10,7 +10,7 @@ use super::CommandSpec;
 use crate::params::{bad, bool_, expr, str_, string_list};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
-use crate::{Result, SectionPlane, Session};
+use crate::{Result, SectionPlane, SectionState, Session};
 use solidcraft_doc::saved_sections::{MAX_SAVED_SECTIONS, SavedSection, SavedSectionPlane};
 const SECTION: TypedContract<contract::SectionParams> = TypedContract::new();
 const SAVE: TypedContract<contract::SectionSaveParams> = TypedContract::new();
@@ -90,6 +90,25 @@ pub static COMMANDS: &[CommandSpec] = &[
          (null when the section is off, or for remove, hide, show and folder), planes: [{id, origin, normal, hidden, slice?}], every plane \
          of the section by id, and folder: null, or while the folder is hidden the ids that come back with it",
     )];
+
+impl Session {
+    /// The section `inspect.section` with `params` leaves when `on_show` is the section on show,
+    /// or `on_show` when it refuses them: an open dialog's cut, worked out at each step of a drag.
+    /// It cuts the model as it is shown. Run as a command it reads a model brought up to date
+    /// first: a whole evaluation of the design, thrown away with the copy it ran on, at each step.
+    pub fn section_preview(&self, on_show: SectionState, params: &Value) -> SectionState {
+        let (copy, made) = self.section_tried(&on_show, params);
+        if made { copy.section_state() } else { on_show }
+    }
+
+    /// The copy [`Session::section_preview`] tries the change on, and whether it was made.
+    pub(crate) fn section_tried(&self, on_show: &SectionState, params: &Value) -> (Session, bool) {
+        let mut copy = self.scratch();
+        copy.set_section_state(on_show.clone());
+        let made = section(&mut copy, params).is_ok();
+        (copy, made)
+    }
+}
 
 fn section(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section";
