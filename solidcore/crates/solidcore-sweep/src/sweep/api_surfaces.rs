@@ -643,10 +643,11 @@ fn refuse_crossing_walls(
 /// Where every control row of every wall is the first row's shape, moved and scaled by one signed
 /// number for the whole outline ([`outline_scales`]), so is the outline at every parameter u
 /// across the sections, with a scale that is a mean of the rows' scales and continuous in u. The
-/// first section's scale is 1. A station where the outline is turned about its centre, its scale
-/// below zero and its size clear of `near`, therefore has a place before it where the scale is
-/// zero: there all walls meet in one point, and the solid is pinched in two. Rows that are not one
-/// shape prove nothing, and their skin is kept.
+/// first section's scale is 1. A place where the outline is turned about its centre, its scale
+/// below zero and its size clear of `near` ([`turns_about_a_point`]), therefore has a place before
+/// it where the scale is zero: there all walls meet in one point, and the solid is pinched in two.
+/// One wall shows it for all, as they share their scales. Rows that are not one shape prove
+/// nothing, and their skin is kept.
 fn refuse_outline_through_a_point(k: &Kernel, nets: &[BSplineSurface], near: f64) -> Result<()> {
     let mut outline: Option<Vec<f64>> = None;
     for net in nets {
@@ -671,9 +672,8 @@ fn refuse_outline_through_a_point(k: &Kernel, nets: &[BSplineSurface], near: f64
     if outline.is_none_or(|scales| scales.iter().all(|&r| r > 0.0)) {
         return Ok(());
     }
-    for station in 1..WALL_STATIONS {
-        k.check_cancelled(OP_SKIN_PRIMITIVE)?;
-        if nets.iter().all(|net| turned_at(net, station, near)) {
+    for net in nets {
+        if turns_about_a_point(k, net, near)? {
             return Err(SolidError::invalid_input(
                 OP_SKIN_PRIMITIVE,
                 "loft walls pass through one point between sections: lower the continuity at the ends, space the sections more evenly or add an intermediate section",
@@ -744,20 +744,50 @@ fn outline_scales(s: &BSplineSurface, near: f64) -> Option<(Vec<f64>, f64)> {
     Some((scales, size))
 }
 
-/// Whether the profile curve of `s` at `station` is the first section's turned about a point: its
-/// scale against that section below zero, its size clear of `near` and of the rounding.
-fn turned_at(s: &BSplineSurface, station: i32, near: f64) -> bool {
+/// The most pieces [`turns_about_a_point`] looks at before it proves nothing.
+const TURN_PIECES: usize = 1 << 12;
+
+/// Whether a profile curve of `s` is the first section's turned about a point: its scale against
+/// that section below zero, its size clear of `near` and of the rounding.
+///
+/// The curve at each parameter of a piece of `s` across the sections is a mean of the piece's
+/// control rows, so a piece none of whose rows is turned has no turned curve. Any other piece is
+/// halved, and its first row, a curve of `s` itself, is looked at. No dip is too narrow to be
+/// found. A dip that only just reaches the limit may use up [`TURN_PIECES`]: it proves nothing.
+fn turns_about_a_point(k: &Kernel, s: &BSplineSurface, near: f64) -> Result<bool> {
     let domain = s.natural_uv_domain();
-    let whole = (domain.min().y, domain.max().y);
-    let shape = |at: i32| {
-        let (row, slack) = station_row(s, whole, at)?;
-        Some((row_shape(&row)?, slack))
+    let (lo, hi) = (domain.min(), domain.max());
+    let rows_over = |a: f64, b: f64| s.piece_points(&Extent2d::from_bounds(a, lo.y, b, hi.y));
+    let Some(first) = rows_over(lo.x, hi.x).and_then(|(rows, _)| row_shape(rows.first()?)) else {
+        return Ok(false);
     };
-    let Some(((first, _), (row, slack))) = shape(0).zip(shape(station)) else {
-        return false;
-    };
-    first.len() == row.len()
-        && scale_of(&first, &row).is_some_and(|(scale, size)| scale * size < -4.0 * near.max(slack))
+    let mut open = vec![(lo.x, hi.x)];
+    let mut looked = 0;
+    while let Some((a, b)) = open.pop() {
+        k.check_cancelled(OP_SKIN_PRIMITIVE)?;
+        looked += 1;
+        if looked > TURN_PIECES {
+            return Ok(false);
+        }
+        let Some((rows, slack)) = rows_over(a, b) else {
+            return Ok(false);
+        };
+        let turned = |row: &Vec<Vec3>| {
+            row_shape(row)
+                .filter(|shape| shape.len() == first.len())
+                .and_then(|shape| scale_of(&first, &shape))
+                .is_some_and(|(scale, size)| scale * size < -4.0 * near.max(slack))
+        };
+        if rows.first().is_some_and(turned) {
+            return Ok(true);
+        }
+        let middle = 0.5 * (a + b);
+        if a < middle && middle < b && rows.iter().any(turned) {
+            open.push((middle, b));
+            open.push((a, middle));
+        }
+    }
+    Ok(false)
 }
 
 /// [`create_skin_primitive`], also returning which of `curves_3d` each side face was

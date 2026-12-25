@@ -3953,6 +3953,30 @@ fn a_loft_whose_wall_passes_through_its_axis_is_refused() {
     }
 }
 
+/// Three circles about the z axis at 0, 10 and 13.5 with a G3 end, their radii 5 less and then 1
+/// more. The straight ways are √125 and √13.25 long, which with the six conditions of the test
+/// above gives one quartic up to its knot, whatever number is added to all three radii: from 8 it
+/// falls to -7.3415, at 0.266 of the way. From 15.325 it falls to -0.0165 there and is below zero
+/// over a fiftieth of the way, between two of 32 even steps, at which it is 0.015 or more: the wall
+/// passes through its axis all the same. From 16.34 it keeps a neck of radius 1 and builds.
+#[test]
+fn a_loft_whose_wall_dips_through_its_axis_for_a_short_way_is_refused() {
+    let end = LoftEnd::Square {
+        weight: 1.0,
+        order: 3,
+        by_control_points: false,
+    };
+    let rings = |r: f64| {
+        [(0.0, r), (10.0, r - 5.0), (13.5, r - 4.0)]
+            .map(|(z, r)| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r)])
+    };
+    let message = loft_with_ends(&rings(15.325), true, [LoftEnd::Free, end], false)
+        .expect_err("the wall passes through the axis")
+        .to_string();
+    assert!(message.contains("through one point"), "{message}");
+    lofted(&rings(16.34), [LoftEnd::Free, end]);
+}
+
 /// A square end that fixes more derivatives (G2 and G3, #20545): where the straight way from
 /// each point to the next section is square to the planes, it leaves at the straight way's speed
 /// with no bend and no change of bend, so it meets every condition, and the interpolant of each
