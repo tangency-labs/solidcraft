@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_doc::expr;
 use solidcraft_kernel::{FaceSurface, FaceSurfaceKind};
 use solidcraft_sketch::CurveKind;
 
@@ -430,14 +431,16 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let definitions = s.model.state();
     let st = s.world_state()?;
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
-    if !want.is_empty() && selected.len() != want.len() {
+    // A name given twice is one body, as in the other body lists: only a name no body has is refused.
+    if want.iter().any(|name| !selected.iter().any(|b| &b.name == name)) {
         // A body its feature failed to build is named by the feature's error, not as unknown
         // (a Cable body at a pose its sweep failed at, #30248).
-        let missing = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name));
-        let failed = missing.into_iter().find_map(|name| {
+        let missing_names: Vec<&String> = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name)).collect();
+        let failed = missing_names.iter().copied().find_map(|name| {
             unbuilt_body(s, name).map(|(feature, error)| format!("body `{name}` is not built: feature `{feature}` failed: {error}"))
         });
-        return Err(bad(cmd, failed.unwrap_or_else(|| "unknown body name".into())));
+        let unknown = missing_names.first().map(|name| format!("unknown body name `{name}`")).unwrap_or_else(|| "unknown body name".into());
+        return Err(bad(cmd, failed.unwrap_or(unknown)));
     }
     if let Some((region, inside)) = region {
         let bounds_list: Vec<solidcraft_kernel::Result<solidcraft_geom::Aabb3>> = if selected.len() > 1 {
@@ -914,6 +917,12 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let history = bool_(p, "history").unwrap_or(false);
     let st = s.model.state();
     let (vals, perr) = s.doc.param_values();
+    // A parameter's own unit is that of the first parameter of its name, as
+    // `param_display_value` finds it, looked up without a search of the list per row.
+    let mut units: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for p in &s.doc.params {
+        units.entry(p.name.as_str()).or_insert(p.unit.as_str());
+    }
     let params: Vec<DocumentParam> = s
         .doc
         .params
@@ -922,7 +931,11 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             name: p.name.clone(),
             expression: p.expr.clone(),
             unit: p.unit.clone(),
-            value: vals.get(&p.name).map(|v| v.v),
+            value: vals.get(&p.name).map(|v| expr::round_reported(expr::reported_value(*v))),
+            display_value: vals.get(&p.name).map(|v| {
+                let unit = units.get(p.name.as_str()).copied().unwrap_or(p.unit.as_str());
+                expr::round_reported(expr::value_in_unit(*v, unit))
+            }),
             model: p.model,
             comment: p.comment.clone(),
             error: perr.get(&p.name).cloned(),
@@ -976,7 +989,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                     warning,
                     note,
                     notice,
-                    ms: r.map(|r| r.ms),
+                    ms: r.and_then(solidcraft_doc::FeatureResult::time_ms),
                 })
             })
             .collect();
@@ -1146,7 +1159,7 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_kernel::points::{ClassifiedPoint as KernelPoint, PointNormalFace};
 
     let cmd = "inspect.classify_points";
-    let args: ClassifyPointsParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: ClassifyPointsParams = crate::schema::read(cmd, p)?;
     if args.body.is_empty() || args.body.len() > 512 {
         return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
     }
@@ -1267,7 +1280,8 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
                     .filter(|c| c.is_finite())
                     .unwrap_or(f.centroid)
                     .into(),
-                plane_normal: f.plane_normal.map(Into::into),
+                // `+ 0.0` turns a negative zero (a flat face's normal has two unused axes) into a plain zero.
+                plane_normal: f.plane_normal.map(|n| <[f64; 3]>::from(n).map(|c| c + 0.0)),
                 point: spot.map(|x| x.point.into()),
                 cylinder,
                 surface_type,
@@ -2077,7 +2091,7 @@ fn face_kernel_info(s: &mut Session, p: &Value) -> Result<Value> {
     let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, face, found));
     let feature_time = |id: u64| {
         let name = s.doc.feature(id)?.name.clone();
-        Some(KernelFeatureTime { id, name, ms: s.model.result(id).map(|r| r.ms) })
+        Some(KernelFeatureTime { id, name, ms: s.model.result(id).and_then(solidcraft_doc::FeatureResult::time_ms) })
     };
     let made_by = name.as_deref().and_then(made_by_feature).and_then(feature_time);
     let body_built_by = feature_time(b.feature);

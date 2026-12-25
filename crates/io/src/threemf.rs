@@ -2,9 +2,10 @@
 //! `[Content_Types].xml`, `_rels/.rels` and the model part `3D/3dmodel.model`.
 //!
 //! Writing: one mesh object per body (shared vertices, outward winding), named after the body,
-//! one build item each, colours as base materials. Objects with face tags also carry, per
-//! triangle, the B-rep face it lies on (`ft:face`, SolidCraft's face-tag namespace; spec:
-//! docs/formats/3mf-face-tags.md) and are written at full `f64`
+//! one build item each, colours as base materials. A body that is another one moved ([`MeshCopy`])
+//! is an object that places the other's mesh with a component transform. Objects with face tags
+//! also carry, per triangle, the B-rep face it lies on (`ft:face`, SolidCraft's face-tag
+//! namespace; spec: docs/formats/3mf-face-tags.md) and are written at full `f64`
 //! precision so the receiver gets the tessellation exactly. Reading: every build item becomes one mesh
 //! (components flattened with their transforms), converted to millimetres. Components and build
 //! items may name an object in another model part of the package (`p:path`, the 3MF Production
@@ -40,6 +41,8 @@ const MAX_ELEMENTS: usize = 20_000_000;
 const MAX_MODEL_RECORDS: usize = 3 * solidcraft_doc::MAX_PLACEMENTS;
 const MAX_COMPONENT_DEPTH: usize = 16;
 const MAX_XML_DEPTH: usize = 256;
+/// A number in a transform reaches less than this.
+const MAX_TRANSFORM: f64 = 1e12;
 
 const CORE_NS: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
 const MODEL_REL: &str = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel";
@@ -83,6 +86,35 @@ impl MeshObject {
     /// No colour, see-through or face look of its own.
     fn plain(&self) -> bool {
         self.color.is_none() && self.transparency <= 0.0 && self.looks.is_empty()
+    }
+}
+
+/// An object written as another object's mesh, moved ([`write_3mf_placed`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MeshCopy {
+    /// The index of the object whose mesh it is, which is no copy itself.
+    pub of: usize,
+    /// The rigid motion from that object to this one, as 3MF writes a transform.
+    pub transform: [f64; 12],
+}
+
+impl MeshCopy {
+    /// Object `of` moved by the column-major matrix `m`. `None` when `m` is no rotation and
+    /// translation: slicers differ in how they read a mirroring transform, so a mirrored body
+    /// keeps a mesh of its own.
+    pub(crate) fn new(of: usize, m: &solidcraft_doc::Mat) -> Option<Self> {
+        // Moving no mesh at all only asks whether the matrix is a rigid motion.
+        solidcraft_kernel::placed_mesh(&solidcraft_geom::Mesh::default(), m)?;
+        let [x, y, z, t] = m;
+        // `+ 0.0` turns -0 into 0.
+        let transform = [x[0], x[1], x[2], y[0], y[1], y[2], z[0], z[1], z[2], t[0], t[1], t[2]].map(|v| v + 0.0);
+        transform.iter().all(|v| v.abs() < MAX_TRANSFORM).then_some(MeshCopy { of, transform })
+    }
+
+    /// The component that places the mesh, its numbers in the shortest form that reads back exactly.
+    fn component(&self) -> String {
+        let t = self.transform.map(|v| v.to_string()).join(" ");
+        format!("    <component objectid=\"{}\" transform=\"{t}\"/>\n", self.of + 2)
     }
 }
 
@@ -547,6 +579,20 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
 /// fewer than two objects is not made: those objects are built on their own, as every object not
 /// in a part is.
 pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)], parts_as: PartsAs) -> String {
+    model_xml_placed(objects, &BTreeMap::new(), parts, metadata, parts_as)
+}
+
+/// [`model_xml_parts_as`], with `copies`: the objects, by index, that are another object's mesh
+/// moved. Of such an object only the name is read; it is written as an object of that name with
+/// that mesh as its one component, or in a part as a component of the part. With copies, parts
+/// are written as components.
+fn model_xml_placed(
+    objects: &[MeshObject],
+    copies: &BTreeMap<usize, MeshCopy>,
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    parts_as: PartsAs,
+) -> String {
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let ft = if objects.iter().any(MeshObject::tagged) { format!(" xmlns:ft=\"{FACE_TAGS_NS}\"") } else { String::new() };
@@ -568,8 +614,12 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
     if colored {
         x.push_str("  <basematerials id=\"1\">\n");
         let mut n = 0usize;
-        for o in objects {
+        for (k, o) in objects.iter().enumerate() {
             first.push(n);
+            // a copy has the colours of the mesh it places
+            if copies.contains_key(&k) {
+                continue;
+            }
             let _ =
                 writeln!(x, "   <base name=\"{}\" displaycolor=\"{}\"/>", esc(&o.name), display(o.color.unwrap_or([0.7, 0.7, 0.7]), o.transparency));
             n += 1;
@@ -599,7 +649,8 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
         }
         kept_parts.push((name, kept));
     }
-    let one_mesh = |members: &[usize]| parts_as == PartsAs::OneMesh && members.iter().all(|&k| objects.get(k).is_some_and(|o| !o.tagged()));
+    let one_mesh =
+        |members: &[usize]| parts_as == PartsAs::OneMesh && copies.is_empty() && members.iter().all(|&k| objects.get(k).is_some_and(|o| !o.tagged()));
     let mut merged = vec![false; objects.len()];
     for (_, kept) in kept_parts.iter().filter(|(_, kept)| one_mesh(kept)) {
         for &k in kept {
@@ -609,8 +660,9 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
         }
     }
     for (k, o) in objects.iter().enumerate() {
-        // a member of a part written as one mesh is written in that part's object only
-        if merged.get(k).copied().unwrap_or(false) {
+        // a member of a part written as one mesh is written in that part's object only, and a
+        // copy after the meshes (a component refers back)
+        if merged.get(k).copied().unwrap_or(false) || copies.contains_key(&k) {
             continue;
         }
         let id = k + 2;
@@ -643,6 +695,12 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
         }
         x.push_str("    </triangles>\n   </mesh>\n  </object>\n");
     }
+    for (k, copy) in copies {
+        if let (Some(o), Some(false)) = (objects.get(*k), in_part.get(*k)) {
+            let _ = writeln!(x, "  <object id=\"{}\" type=\"model\" name=\"{}\">", k + 2, esc(&o.name));
+            let _ = writeln!(x, "   <components>\n{}   </components>\n  </object>", copy.component());
+        }
+    }
     // Each part an object after the meshes it names (a component refers back), built in their
     // place; the meshes in it are not built on their own.
     let mut built: Vec<usize> = Vec::new();
@@ -655,7 +713,12 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
             let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\">", esc(name));
             x.push_str("   <components>\n");
             for &k in kept {
-                let _ = writeln!(x, "    <component objectid=\"{}\"/>", k + 2);
+                match copies.get(&k) {
+                    Some(copy) => x.push_str(&copy.component()),
+                    None => {
+                        let _ = writeln!(x, "    <component objectid=\"{}\"/>", k + 2);
+                    }
+                }
             }
             x.push_str("   </components>\n  </object>\n");
         }
@@ -737,6 +800,19 @@ pub fn write_3mf_parts_as(
     thumbnail: Option<&[u8]>,
     parts_as: PartsAs,
 ) -> Result<Vec<u8>> {
+    write_3mf_placed(objects, &BTreeMap::new(), parts, metadata, thumbnail, parts_as)
+}
+
+/// [`write_3mf_parts_as`], with the objects that are another object's mesh moved
+/// ([`model_xml_placed`]).
+pub(crate) fn write_3mf_placed(
+    objects: &[MeshObject],
+    copies: &BTreeMap<usize, MeshCopy>,
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    thumbnail: Option<&[u8]>,
+    parts_as: PartsAs,
+) -> Result<Vec<u8>> {
     if objects.is_empty() {
         return Err(IoError::Empty);
     }
@@ -753,7 +829,7 @@ pub fn write_3mf_parts_as(
     let rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"{MODEL_REL}\"/>\n{thumbnail_rel}</Relationships>\n"
     );
-    let model = model_xml_parts_as(objects, parts, metadata, parts_as);
+    let model = model_xml_placed(objects, copies, parts, metadata, parts_as);
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let package = [("[Content_Types].xml", content_types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", model.as_bytes())];
     for (name, data) in package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))) {
@@ -944,7 +1020,7 @@ fn parse_xf(s: Option<&String>) -> Result<Xf> {
     let Some(s) = s else { return Ok(IDENTITY) };
     let v: Vec<f64> = s
         .split_whitespace()
-        .map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite() && x.abs() < 1e12))
+        .map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite() && x.abs() < MAX_TRANSFORM))
         .collect::<Option<_>>()
         .ok_or_else(|| IoError::Invalid(format!("3MF: bad transform `{s}`")))?;
     let mut m = IDENTITY;
@@ -1008,7 +1084,8 @@ struct Object {
 #[derive(Default)]
 struct Model {
     objects: BTreeMap<u32, Object>,
-    materials: HashMap<u32, Vec<Option<[f32; 3]>>>,
+    /// Each base material's colour and alpha, as bytes.
+    materials: HashMap<u32, Vec<Option<[u8; 4]>>>,
     build: Vec<Ref>,
     /// The slice stacks of the slice extension, which are not read: their `vertex` elements are
     /// 2D points of a layer, not the vertices of a mesh.
@@ -1031,10 +1108,20 @@ impl Package {
     }
 }
 
-/// A `displaycolor` (`#RRGGBB` or `#RRGGBBAA`, sRGB) as 0–1 fractions; its alpha isn't read.
+/// A `displaycolor` (`#RRGGBB` or `#RRGGBBAA`, sRGB) as bytes, opaque without an alpha.
+fn rgba(s: &str) -> Option<[u8; 4]> {
+    let ([r, g, b], a) = solidcraft_color::hex::parse(s.trim())?;
+    Some([r, g, b, a.unwrap_or(u8::MAX)])
+}
+
+/// A colour channel byte as a 0–1 fraction.
+fn fraction(v: u8) -> f32 {
+    f32::from(v) / 255.0
+}
+
+#[cfg(test)]
 fn color(s: &str) -> Option<[f32; 3]> {
-    let (rgb, _) = solidcraft_color::hex::parse(s.trim())?;
-    Some(rgb.map(|v| f32::from(v) / 255.0))
+    rgba(s).map(|[r, g, b, _]| [r, g, b].map(fraction))
 }
 
 fn unit_mm(u: &str) -> Option<f64> {
@@ -1144,7 +1231,7 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
             b"base" => {
                 if let Some(g) = cur_mat.and_then(|g| m.materials.get_mut(&g)) {
                     let a = attrs(e);
-                    g.push(a.get("displaycolor").and_then(|c| color(c)));
+                    g.push(a.get("displaycolor").and_then(|c| rgba(c)));
                 }
             }
             b"object" => {
@@ -1363,8 +1450,11 @@ fn flatten<'a>(
         }
         out.triangles.push(if flip { [q[0], q[2], q[1]] } else { q });
     }
-    if out.color.is_none() {
-        out.color = o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten()));
+    if out.color.is_none()
+        && let Some([r, g, b, a]) = o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten()))
+    {
+        out.color = Some([r, g, b].map(fraction));
+        out.transparency = 1.0 - fraction(a);
     }
     stack.push((part, id));
     for c in &o.components {
@@ -1638,6 +1728,44 @@ pub(crate) mod tests {
         assert_eq!(model_xml_parts_as(&tagged, &parts, &[], PartsAs::OneMesh), model_xml_parts(&tagged, &parts, &[]));
     }
 
+    /// #34441: a copy is an object of its own name whose component is the mesh it repeats, moved;
+    /// in a part it is a component of the part. Neither adds a mesh or a colour. The motion is a
+    /// quarter turn about Z and a move by (100, 0.1, -3): (x, y, z) goes to
+    /// (100 - y, x + 0.1, z - 3).
+    #[test]
+    fn a_copy_places_the_mesh_it_repeats() {
+        let turn = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.1, -3.0, 1.0]];
+        let mut red = tetra("Red");
+        red.color = Some([1.0, 0.0, 0.0]);
+        let named = |name: &str| MeshObject { name: name.into(), ..Default::default() };
+        // the copy comes before the mesh it repeats: the mesh is still written first
+        let objects = [named("Copy <1>"), red.clone(), tetra("Lid"), named("Red:2"), named("Lid:2")];
+        let copies: BTreeMap<usize, MeshCopy> = [(0, 1), (3, 1), (4, 2)].into_iter().map(|(k, of)| (k, MeshCopy::new(of, &turn).unwrap())).collect();
+        let parts = [("Box:2".to_string(), vec![3, 4])];
+        let x = model_xml_placed(&objects, &copies, &parts, &[], PartsAs::Components);
+        assert_eq!((x.matches("<mesh>").count(), x.matches("<base ").count()), (2, 2), "{x}");
+        assert!(x.contains("<component objectid=\"3\" transform=\"0 1 0 -1 0 0 0 0 1 100 0.1 -3\"/>"), "{x}");
+        let bytes = write_3mf_placed(&objects, &copies, &parts, &[], None, PartsAs::Components).unwrap();
+        let (read, warnings) = read_3mf(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(read.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Copy <1>", "Red", "Lid", "Box:2"]);
+        let moved: Vec<Vec3> = red.positions.iter().map(|p| Vec3::new(100.0 - p.y, p.x + 0.1, p.z - 3.0)).collect();
+        assert_eq!((&read[0].positions, &read[0].triangles, read[0].color), (&moved, &red.triangles, red.color));
+        assert_eq!((&read[1].positions, read[1].color, read[2].color), (&red.positions, red.color, None));
+        assert_eq!((read[3].positions.len(), read[3].triangles.len()), (8, 8));
+
+        // A mirroring, a scaling and a move no reader takes are no copy.
+        let mut mirror = turn;
+        mirror[2][2] = -1.0;
+        let mut twice = solidcraft_doc::IDENTITY;
+        twice[0][0] = 2.0;
+        let mut far = solidcraft_doc::IDENTITY;
+        far[3][0] = 1e12;
+        for m in [mirror, twice, far] {
+            assert_eq!(MeshCopy::new(0, &m), None, "{m:?}");
+        }
+    }
+
     /// A see-through object writes its alpha; triangles of faces with colours of their own
     /// point at their entries.
     #[test]
@@ -1651,6 +1779,19 @@ pub(crate) mod tests {
         assert!(model.contains("displaycolor=\"#2040BF80\""), "{model}");
         assert!(model.contains("displaycolor=\"#FF0000\""), "{model}");
         assert_eq!(model.matches("p1=\"1\"").count(), 1, "{model}");
+    }
+
+    /// The alpha a see-through object is written with reads back as its transparency.
+    #[test]
+    fn a_see_through_colour_reads_back_see_through() {
+        let mut t = tetra("T");
+        t.color = Some([1.0, 0.0, 0.0]);
+        t.transparency = 0.5;
+        let mut solid = tetra("S");
+        solid.color = Some([0.0, 1.0, 0.0]);
+        let (read, _) = read_3mf(&write_3mf(&[t, solid]).unwrap()).unwrap();
+        assert!((read[0].transparency - 0.5).abs() < 0.01, "{}", read[0].transparency);
+        assert_eq!((read[0].color, read[1].color, read[1].transparency), (Some([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), 0.0));
     }
 
     /// A display colour reads as `#RRGGBB` or `#RRGGBBAA` with spaces around it, and nothing
