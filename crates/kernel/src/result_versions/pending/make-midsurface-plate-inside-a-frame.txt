@@ -1,0 +1,1 @@
+make: Midsurface covers a plate once inside a closed frame of walls standing on it, where the sheet of the plate outside lay over the one inside (#38576)
