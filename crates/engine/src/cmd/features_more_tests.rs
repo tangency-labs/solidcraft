@@ -1030,6 +1030,34 @@ fn an_outline_drawn_twice_saved_by_0_70_0_keeps_its_area_without_the_crumbs() {
     assert!(edited.0 == 1 && (edited.1 - 2.0 * 99.1331941).abs() < 2e-4, "{edited:?}");
 }
 
+/// `splines-across-a-block-0.70.0.sc` was saved by SolidCraft 0.70.0: a 66.796 x 42.579 rectangle with
+/// a spline drawn twice across it, up to 0.003 mm apart, extruded 1 mm with every area. 0.70.0 missed
+/// an area and saved one body of 1355.84042 mm3. Now the whole rectangle is found, under other names.
+/// The saved body stays as it was, and the body more is shown and named.
+#[test]
+fn a_block_missing_an_area_saved_by_0_70_0_keeps_its_body_and_names_the_new_one() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/splines-across-a-block-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = s.model.state().body("Body1").unwrap().clone();
+    let size = |body: &solidcraft_doc::ModelBody| solidcraft_kernel::measure(&body.body).unwrap().volume;
+    assert!((size(&saved) - 1355.84042).abs() < 1e-4, "{}", size(&saved));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(said.contains("Body1 (2) (2844.107 mm³) was not in the design when it was saved"), "{said}");
+    let state = s.model.state();
+    assert_eq!(super::open_saved_model::difference(&saved, state.body("Body1")), None);
+    assert_eq!(state.bodies.len(), 2);
+    // The rectangle 1 mm high.
+    let whole = 66.796 * 42.579;
+    let new = size(state.body("Body1 (2)").unwrap());
+    assert!((new - whole).abs() < 1e-2, "{new} for {whole}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - whole).abs() < 1e-2, "{rebuilt} for {whole}");
+}
+
 #[test]
 fn rib_draft_refuses_bad_angles_and_directions_without_adding_a_wall() {
     let mut s = bracket();
