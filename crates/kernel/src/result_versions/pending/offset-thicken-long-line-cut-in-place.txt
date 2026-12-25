@@ -1,0 +1,1 @@
+offset: a wall on a short piece of a very long line, as Surface Extend leaves one, starts and ends at the edge's own corners (#38685)
