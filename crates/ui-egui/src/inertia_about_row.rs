@@ -266,10 +266,12 @@ pub(crate) fn act(app: &mut SolveApp, asked: Asked) {
 }
 
 /// A frame of the picking, whose dialog `d` was taken out of the app: it ends with a pick, with
-/// Escape, or with the window.
-pub(crate) fn picking_frame(app: &mut SolveApp, d: Dialog, escape: bool) {
+/// Escape, or with the window. The window is drawn later in the frame and closes on Escape too,
+/// so the key that ends the picking goes no further.
+pub(crate) fn picking_frame(app: &mut SolveApp, ctx: &egui::Context, d: Dialog, escape: bool) {
     if escape {
         app.esc_handled = true;
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         return;
     }
     if app.menu.props.is_none() && app.menu.props_measuring.is_none() {
@@ -439,7 +441,8 @@ mod tests {
         assert!(super::picking(&h.app) && h.widget("click an edge, a round face, an axis or a point").is_some());
         assert!(shows_centre(&h), "until something is picked");
         h.step(&json!({"key": "Escape"})).unwrap();
-        assert!(!super::picking(&h.app) && h.app.menu.props.is_some(), "Escape ends the picking, not the window");
+        assert!(!super::picking(&h.app), "Escape ends the picking");
+        assert!(h.app.menu.props.is_some() && shows_centre(&h), "and not the window");
 
         choose(&mut h);
         h.step(&json!({"click": {"world": [20, 0, 0]}})).unwrap();
@@ -523,8 +526,7 @@ mod tests {
         near(&about(&h)["moment_g_mm2"], 15.48 * ((60.0 * 60.0 + 100.0) / 12.0 + 230.0 * 230.0 + 25.0));
 
         // Without the second placement there is no such edge, whatever the first one has.
-        h.app.session.selection = vec![Sel::Occurrence { path: vec![second.as_u64().unwrap()] }];
-        h.app.run("selection.delete", json!({})).unwrap();
+        h.app.run("selection.delete", json!({"occurrences": [second]})).unwrap();
         h.frames(3);
         assert!(h.widget("The picked geometry is no longer there: pick it again").is_some() && about(&h).is_null());
         assert!(!shows_centre(&h) && h.widget("About this axis").is_none());

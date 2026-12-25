@@ -8617,7 +8617,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // The Properties window draws the field of this pick.
     if matches!(d.kind, Kind::InertiaAbout) {
-        crate::inertia_about_row::picking_frame(app, d, escape_pressed && !app.esc_handled && escape_routed_here);
+        crate::inertia_about_row::picking_frame(app, ctx, d, escape_pressed && !app.esc_handled && escape_routed_here);
         return;
     }
     // The T-spline cage editor shows no card: it works on the canvas and its menu, and closes
