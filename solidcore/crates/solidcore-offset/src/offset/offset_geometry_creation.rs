@@ -948,6 +948,13 @@ pub trait OffsetExecutive<O> {
     fn is_local_operation(&self) -> bool {
         false
     }
+    /// Not upstream (solidcraft#39008): whether this is a local operation in which a direction
+    /// before the move and the one that corresponds to it after are never opposite, so that
+    /// comparing them tells which way faces cross and edges run: no face is turned by a right
+    /// angle or more.
+    fn tells_directions(&self) -> bool {
+        self.is_local_operation()
+    }
     /// Whether a local operation replaces this original face's support.
     fn moves_face_surface(&self, face: O) -> bool {
         let _ = face;
@@ -1855,7 +1862,7 @@ fn runs_at<O: ClassObject>(
     let [Some(first), second] = uses else {
         return Ok(None);
     };
-    if !executive.is_local_operation() {
+    if !executive.tells_directions() {
         return Ok(None);
     }
     if let (Some(second), [Some(uv), Some(other_uv)]) = (second, uvs) {
@@ -1934,7 +1941,7 @@ fn crosses_the_other_way<O: ClassObject + SolutionObject>(
     interval: &Extent1d,
     sine: f64,
 ) -> Result<bool> {
-    if !executive.is_local_operation() || brep.edgeuse_radial(uses[0])? != Some(uses[1]) {
+    if !executive.tells_directions() || brep.edgeuse_radial(uses[0])? != Some(uses[1]) {
         return Ok(false);
     }
     let edge = brep
@@ -8000,7 +8007,8 @@ impl OffsetGeometryCreation {
             // ends) stays where it is on its own surface, whose parameters the move keeps. Nearest
             // the old point the curve has the other pole, once the sphere has moved past its radius.
             if solutions.is_empty()
-                && executive.is_local_operation()
+                && executive.tells_directions()
+                && collapsed_across.is_empty()
                 && off_adj_eus.is_empty()
                 && tan_eus.is_empty()
             {
@@ -8385,7 +8393,7 @@ impl OffsetGeometryCreation {
                     _ => None,
                 };
                 let onward = match (onward, own_span) {
-                    (None, Some(own)) if !inverted && executive.is_local_operation() => {
+                    (None, Some(own)) if !inverted && executive.tells_directions() => {
                         match brep.edgeuse_vertex(base_edgeuse)? {
                             Some(start) => Self::own_end(
                                 k,
@@ -8498,7 +8506,7 @@ impl OffsetGeometryCreation {
         start: f64,
         sine: f64,
     ) -> Result<Option<bool>> {
-        if !executive.is_local_operation() || brep.edgeuse_radial(uses[0])? != Some(uses[1]) {
+        if !executive.tells_directions() || brep.edgeuse_radial(uses[0])? != Some(uses[1]) {
             return Ok(None);
         }
         let edge = brep

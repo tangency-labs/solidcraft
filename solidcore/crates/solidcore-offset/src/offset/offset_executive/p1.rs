@@ -308,6 +308,8 @@ pub struct OffsetExecutive {
     /// Not upstream (#36429): whether a local operation carries a torus that stays on round its
     /// tube ([`super::reach::carries_round`]).
     pub(super) carries_round: bool,
+    /// Not upstream (solidcraft#39008): [`Self::set_turned_over`].
+    pub(super) turned_over: bool,
     /// Not upstream (#38089): whether a local operation's reach reads a face held as a net that is
     /// a torus as that torus ([`Self::read_tori`]).
     reads_tori: bool,
@@ -486,6 +488,7 @@ impl OffsetExecutive {
             covered_recesses: Vec::new(),
             moved_faces: Vec::new(),
             carries_round: false,
+            turned_over: false,
             reads_tori: false,
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
@@ -1178,6 +1181,7 @@ impl OffsetExecutive {
                 &mut self.edge_bounds,
                 self.carries_round,
                 self.reads_tori,
+                self.turned_over,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
                 self.crossing_edgeuses
@@ -1197,6 +1201,13 @@ impl OffsetExecutive {
             self.faceuse_extension_reaches.insert(faceuse, reach);
         }
         Ok(())
+    }
+
+    /// Not upstream (solidcraft#39008): a local operation turns a face by a right angle or more.
+    /// A direction before the move and the same one after it may then be opposite, so which way
+    /// two faces cross, or an edge runs, is not told by comparing them.
+    pub(crate) fn set_turned_over(&mut self) {
+        self.turned_over = true;
     }
 
     pub(crate) fn set_thread_reach(

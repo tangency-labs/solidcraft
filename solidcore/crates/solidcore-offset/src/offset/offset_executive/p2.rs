@@ -106,6 +106,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
 use crate::query::trim_onto_domain::trim_onto_domain;
 
+use crate::topology::brep::local_operation::{MovedSupport, Moves};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3 as bp3;
 use crate::topology::brep::p4::{shrink_geometry, stitch_faces_with_context};
@@ -5855,7 +5856,26 @@ pub fn local_operation_simple(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
 ) -> Result<()> {
-    local_operation_simple_for_thread(kernel, b, faces, surfaces, false).map(drop)
+    local_operation_simple_for_thread(kernel, b, faces, surfaces, Moves::default()).map(drop)
+}
+
+/// (not upstream) [`local_operation_simple`] of one face onto its support moved
+/// ([`crate::topology::brep::local_operation::transformed_face_surface`]).
+///
+/// # Errors
+///
+/// Those of [`local_operation_simple`].
+pub fn local_operation_moved(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    onto: MovedSupport,
+) -> Result<()> {
+    let how = Moves {
+        turned_over: onto.turned_over,
+        ..Moves::default()
+    };
+    local_operation_simple_for_thread(kernel, b, &[face], vec![onto.surface], how).map(drop)
 }
 
 /// [`local_operation_simple`], and whether it moved a skin of the body over another whole
@@ -5866,7 +5886,7 @@ pub(crate) fn local_operation_simple_swallowing(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
 ) -> Result<bool> {
-    local_operation_simple_for_thread(kernel, b, faces, surfaces, false)
+    local_operation_simple_for_thread(kernel, b, faces, surfaces, Moves::default())
 }
 
 pub(crate) fn local_operation_simple_for_thread(
@@ -5874,7 +5894,7 @@ pub(crate) fn local_operation_simple_for_thread(
     b: &mut Brep,
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
-    rounded_seam_joined: bool,
+    how: Moves,
 ) -> Result<bool> {
     if crate::topology::brep::local_operation::contract_complete_cone(kernel, b, faces, &surfaces)?
         .is_some()
@@ -5902,7 +5922,7 @@ pub(crate) fn local_operation_simple_for_thread(
         faces,
         surfaces,
         &mut notifications,
-        rounded_seam_joined,
+        how,
     );
     b.set_key(saved_key);
     result

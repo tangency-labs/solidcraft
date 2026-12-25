@@ -8311,6 +8311,105 @@ fn a_turned_groove_moves_down_past_the_height_of_its_ends() {
     }
 }
 
+/// solidcraft#39008: `b`'s face at `at`, moved up `up` and turned about its own centre at height
+/// `centre`, about z or about a line square to it: each turn takes the face's support onto
+/// itself, so the part is the one moved without it.
+fn turned_as_it_moves(make: &dyn Fn() -> Body, at: [f64; 3], centre: f64, up: f64, want: f64) {
+    let turns = [
+        ([0.0, 0.0, 1.0], 0.0),
+        ([0.0, 0.0, 1.0], 100.0),
+        ([0.0, 0.0, 1.0], 180.0),
+        ([1.0, 0.0, 0.0], 180.0),
+        ([1.0, 1.0, 0.0], 180.0),
+    ];
+    for (axis, degrees) in turns {
+        let b = make();
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        let face = through(&b, &o, at);
+        let angle = f64::to_radians(degrees);
+        let moved = transform_face(
+            &b,
+            &o,
+            face,
+            [0.0, 0.0, up],
+            [0.0, 0.0, centre],
+            axis,
+            angle,
+        );
+        let label = format!("up {up}, turned {degrees} about {axis:?}");
+        assert!(moved.unwrap(), "{label}");
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{label}: {got} vs {want}");
+        assert_eq!(b.counts().unwrap(), counts, "{label}");
+        b.check_solid().unwrap();
+    }
+}
+
+/// solidcraft#39008: a turn of 100 degrees or more that a face makes as it moves turned the
+/// directions its edges are told by, and the right crossing was taken for the other one: a ball
+/// on a pin, turned 100 degrees about the pin and moved down 5, lost two thirds of itself without
+/// a message. Here also a dome, turned over, whose seam then ended at the far pole, and a turned
+/// groove.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+#[test]
+fn a_face_turned_onto_itself_as_it_moves_is_only_moved() {
+    all_fixes();
+    // a ball of radius 9 about z = 24 on a pin of radius 4 that stands on z = 0
+    let ball_on_pin = || {
+        crate::boolean::boolean(
+            make_cylinder([0.0; 3], 4.0, 20.0).unwrap(),
+            make_sphere([0.0, 0.0, 24.0], 9.0).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let c = 65f64.sqrt();
+    let ball = 4.0 / 3.0 * PI * 729.0 - PI * (9.0 - c).powi(2) * (18.0 + c) / 3.0;
+    for up in [2.0, -5.0] {
+        let want = ball + PI * 16.0 * (24.0 + up - c);
+        turned_as_it_moves(&ball_on_pin, [0.0, 9.0, 24.0], 24.0, up, want);
+    }
+    // the ball of radius 10 about z = 12 cut to a pin of radius 6 that stands on z = 10
+    let dome = || {
+        crate::boolean::boolean(
+            make_sphere([0.0, 0.0, 12.0], 10.0).unwrap(),
+            make_cylinder([0.0, 0.0, 10.0], 6.0, 30.0).unwrap(),
+            crate::BooleanOp::Intersect,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    // (its rim at z = 20, and the cap over it 2 high)
+    let cap = PI * 4.0 * 28.0 / 3.0;
+    let at = [1.2, 1.6, 12.0 + 96f64.sqrt()];
+    for up in [2.0, 9.0] {
+        turned_as_it_moves(&dome, at, 12.0, up, PI * 36.0 * (10.0 + up) + cap);
+    }
+    // the groove of `a_turned_groove_moves_down_past_the_height_of_its_ends`
+    let hollow = |z: f64| 2.0 * PI * 25.0 * (16.0 * z - 48.0 - 100.0 * 0.8_f64.asin());
+    let groove = || {
+        let cut = |a, b| {
+            crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let ring = cut(
+            make_cylinder([0.0; 3], 33.0, 56.0).unwrap(),
+            make_cylinder([0.0, 0.0, -1.0], 17.0, 58.0).unwrap(),
+        );
+        cut(
+            ring,
+            crate::make_torus([0.0, 0.0, 59.0], 25.0, 10.0).unwrap(),
+        )
+    };
+    let at = [15.0, 20.0, 49.0];
+    for up in [-3.0, -9.0] {
+        turned_as_it_moves(&groove, at, 59.0, up, hollow(59.0 + up));
+    }
+}
+
 /// solidcraft#39008: a ball's hollow (radius 21) in the end of a pin of radius 20, cut deeper
 /// past the height of the ball's centre over its rim. Two circles of the ball lie on the pin's
 /// side; at just twice that height the wrong one comes to lie on the old rim. With `z` the rim's

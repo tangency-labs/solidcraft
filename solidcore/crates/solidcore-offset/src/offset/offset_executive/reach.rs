@@ -5240,6 +5240,7 @@ pub fn local_extension_reach(
         bounds,
         true,
         false,
+        false,
     )
 }
 
@@ -5248,7 +5249,8 @@ pub fn local_extension_reach(
 /// band, the surface met is the band's other neighbour's, which the face's new surface meets
 /// directly once the band is gone (solidcraft#19904). `round`: whether the operation carries
 /// tori on round their tubes ([`carries_round`]). `tori`: whether a face held as a net that is a
-/// torus is read as that torus ([`exact_class_reading`]).
+/// torus is read as that torus ([`exact_class_reading`]). `turned_over`: whether a face is turned
+/// by a right angle or more, so that how the faces crossed before tells nothing.
 ///
 /// # Errors
 ///
@@ -5265,6 +5267,7 @@ pub fn local_extension_reach_across(
     bounds: &mut EdgeBounds,
     round: bool,
     tori: bool,
+    turned_over: bool,
 ) -> Result<Option<LocalReach>> {
     let tangent_sine = det::sin(tangency_tol_radians.abs().min(crate::math::PI / 2.0));
     let tolerance = b.tolerance();
@@ -5321,7 +5324,7 @@ pub fn local_extension_reach_across(
     // a quadric or a torus, read once
     let mut stood: Vec<(FaceId, Option<Implicit>)> = Vec::new();
     let mut standing = |b: &Brep, face: Option<FaceId>| -> Result<Option<Implicit>> {
-        let Some(face) = face else {
+        let Some(face) = face.filter(|_| !turned_over) else {
             return Ok(None);
         };
         if let Some((_, was)) = stood.iter().find(|(f, _)| *f == face) {
