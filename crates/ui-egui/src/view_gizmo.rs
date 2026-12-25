@@ -15,16 +15,15 @@ use solidcraft_engine::geom::MeshGeom;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::{Mesh, Vec3Geom};
 
 use crate::SolveApp;
 use crate::context_menu::act;
 use crate::dialogs::Kind;
-use crate::prefs::{NavigatorStyle, NavigatorTexture};
+use crate::prefs::{NavigatorPosition, NavigatorStyle, NavigatorTexture};
 use crate::selection::{BODIES, SelInput};
-use crate::ui_kit;
 use crate::ui_kit::Item;
 use solidcraft_engine::Sel;
 
@@ -355,7 +354,8 @@ fn snapshot(name: &str, mesh: &Mesh, colour: Option<[u8; 3]>, faces: &BTreeMap<u
 }
 
 /// The menu a right-click on the view navigator opens: Axes and Custom, the current one
-/// marked. Custom opens the Custom View Navigator panel, which sets it on OK.
+/// marked, the corner Position submenu, then Home. Custom opens the Custom View Navigator panel,
+/// which sets it on OK.
 pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
     let mut items: Vec<Item> = NavigatorStyle::ALL
         .into_iter()
@@ -371,6 +371,19 @@ pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
             })
         })
         .collect();
+    // Which corner of the 3D view shows the navigator (#28233): Top left, Top right (default),
+    // Bottom left, Bottom right.
+    let mut position = act("ui.navigatorPositionMenu", tr!(app, "navbar.custom.position"), "move");
+    position.children = NavigatorPosition::ALL
+        .into_iter()
+        .map(|corner| {
+            act("ui.navigatorPosition", app.tr_by_id(corner.label_id()), "move")
+                .with(json!({ "position": corner }))
+                .key(if app.preferences.navigator_position == corner { "current" } else { "" })
+        })
+        .collect();
+    items.push(Item::sep());
+    items.push(position);
     // The design's own Home view (#19972): the camera as it is now, and back to the iso view.
     items.push(Item::sep());
     items.push(act("ui.setHome", "Set Current View as Home", "home"));
@@ -380,7 +393,8 @@ pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
 
 /// Make the camera as it is now the design's Home view (`view.set_home`).
 pub(crate) fn set_home(app: &mut SolveApp) {
-    let done = serde_json::to_value(app.cam).map_err(|e| e.to_string()).and_then(|camera| app.run("view.set_home", json!({ "camera": camera })));
+    let done =
+        serde_json::to_value(app.cam.captured()).map_err(|e| e.to_string()).and_then(|camera| app.run("view.set_home", json!({ "camera": camera })));
     if let Err(e) = done {
         app.set_status(e, true);
     }
@@ -520,31 +534,25 @@ fn picked(inputs: &[SelInput]) -> Option<&str> {
 
 /// The panel's rows under its body input: why a picked body can't be the navigator, the
 /// texture, the arrows and Home.
-pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, form: &mut Form, inputs: &[SelInput]) {
+pub(crate) fn rows(app: &SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody, form: &mut Form, inputs: &[SelInput]) {
     let body = picked(inputs);
     if form.preview.as_ref().map(|(name, _)| name.as_str()) != body {
         form.preview = body.map(|name| (name.to_string(), snapshot_of(&app.session, name)));
     }
+    use crate::tool_form::Field;
+    let mut fields = Vec::new();
     if let Some((_, Err(reason))) = &form.preview {
-        ui_kit::text(ui, solidcraft_ui_text::tr_by_id(reason), ui_kit::Text::Error("view_gizmo_refused"));
+        fields.push(Field::error_status("view_gizmo_refused", solidcraft_ui_text::tr_by_id(reason)));
     }
-    ui_kit::row(ui, tr!("view_gizmo.texture"), |ui| {
-        let mut texture = usize::from(form.texture == NavigatorTexture::Modeled);
-        let changed = ui_kit::segmented(
-            ui,
-            &mut texture,
-            &[tr!("view_gizmo.themed"), solidcraft_ui_text::tr_label("Modeled")],
-            ui_kit::Segments { intrinsic: true, ..Default::default() },
-        );
-        if changed {
-            form.texture = if texture == 1 { NavigatorTexture::Modeled } else { NavigatorTexture::Themed };
-        }
-    });
-    let arrows = ui_kit::checkbox(ui, tr!("view_gizmo.arrows"), &mut form.arrows);
-    crate::scenario::publish_target("view_gizmo:arrows", arrows.rect);
-    let home = ui_kit::checkbox(ui, tr!("view_gizmo.home"), &mut form.home);
-    crate::scenario::publish_target("view_gizmo:home", home.rect);
-    ui_kit::text(ui, tr!("view_gizmo.note"), ui_kit::Text::Note("view_gizmo_note"));
+    let mut modeled = form.texture == NavigatorTexture::Modeled;
+    fields.extend([
+        Field::binary("texture", tr!("view_gizmo.texture"), &mut modeled, [tr!("view_gizmo.themed"), solidcraft_ui_text::tr_label("Modeled")]),
+        Field::toggle("arrows", tr!("view_gizmo.arrows"), &mut form.arrows).target("view_gizmo:arrows"),
+        Field::toggle("home", tr!("view_gizmo.home"), &mut form.home).target("view_gizmo:home"),
+        Field::hint("view_gizmo_note", tr!("view_gizmo.note")),
+    ]);
+    host.show(fields);
+    form.texture = if modeled { NavigatorTexture::Modeled } else { NavigatorTexture::Themed };
 }
 
 /// OK: the custom navigator with the panel's body (or the one it has), texture, arrows and Home.
@@ -605,7 +613,7 @@ mod tests {
     use super::*;
 
     fn box_mesh() -> Arc<Mesh> {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 10})).unwrap();
         s.world_state().unwrap().bodies[0].mesh()
     }
@@ -613,7 +621,7 @@ mod tests {
     #[test]
     fn a_body_at_the_aspect_limit_is_still_accepted_once_packed() {
         let bar = |thin: f64| {
-            let mut s = solidcraft_engine::Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("solid.box", &json!({"length": 50, "width": thin, "height": thin})).unwrap();
             // Turned 45 degrees about its length, so the packing rounds its thin widths.
             let mut mesh = (*s.world_state().unwrap().bodies[0].mesh()).clone();
@@ -645,7 +653,7 @@ mod tests {
             (Some([0, 128, 255]), Some([200, 30, 40]), Some([200, 30, 40]))
         );
         // A box 25 times larger snapshots to the same shape.
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 1000, "width": 500, "height": 250})).unwrap();
         let big = Shape::of("Big", &s.world_state().unwrap().bodies[0].mesh(), None, &BTreeMap::new()).unwrap();
         let bb = big.mesh.bounds();
@@ -758,7 +766,7 @@ mod tests {
 
     #[test]
     fn long_sticks_and_thin_sheets_are_refused_whichever_way_they_lie() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let mesh = |s: &mut solidcraft_engine::Session, params: Value| {
             s.execute("solid.box", &params).unwrap();
             s.world_state().unwrap().bodies.last().unwrap().mesh()
@@ -782,7 +790,7 @@ mod tests {
     #[test]
     fn a_body_at_the_limit_fits_in_a_settings_profile_with_room_to_spare() {
         // A sphere close to the triangle limit: as many points as a smooth body has.
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.sphere", &json!({"radius": 10})).unwrap();
         let mesh = s.world_state().unwrap().bodies[0].mesh();
         let mut big = (*mesh).clone();
@@ -825,11 +833,11 @@ mod tests {
             }
             let rows = items(&h.app, &Target::ViewGizmo);
             let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
-            // Test change: Set as (#6455) and its separator now open the navigator's menu.
+            // Test change: Set as (#6455) opens the navigator's menu and Position (#28233) sits between the types and Home.
             assert_eq!(
                 labels,
-                ["Set as", "", "Axes", "Custom", "", "Set Current View as Home", "Reset Home View"],
-                "Set as, the two types, then Home"
+                ["Set as", "", "Axes", "Custom", "", "Position", "", "Set Current View as Home", "Reset Home View"],
+                "Set as, the two types, Position, then Home"
             );
             let current: Vec<_> = rows.iter().filter(|i| i.shortcut == "current").collect();
             assert_eq!(current.len(), 1);
@@ -840,6 +848,58 @@ mod tests {
         }
         assert_eq!(h.app.session.doc.to_json(), design);
         assert!(!h.app.session.has_selection(), "a right-click on the navigator selects nothing");
+    }
+
+    /// #28233: right-clicking the navigator offers Position (Top left, Top right, Bottom left,
+    /// Bottom right) and picking a corner moves the navigator and persists across restarts.
+    #[test]
+    fn the_navigator_menu_moves_the_navigator_to_each_corner() {
+        use crate::context_menu::{Target, items};
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+        h.settle();
+
+        let open_menu = |h: &mut crate::scenario::Harness| {
+            crate::context_menu::close(&mut h.app);
+            let c = crate::scenario::rect_of("axis_view:outer").expect("the navigator is shown").center();
+            h.call("ui.click", json!({"x": c.x, "y": c.y, "button": "right"}));
+            assert_eq!(h.app.menu.target, Target::ViewGizmo);
+        };
+
+        let rows = items(&h.app, &Target::ViewGizmo);
+        let position = rows.iter().find(|r| r.label == "Position").expect("Position submenu");
+        let corner_labels: Vec<_> = position.children.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(corner_labels, ["Top left", "Top right", "Bottom left", "Bottom right"]);
+        assert_eq!(
+            position.children.iter().find(|c| c.shortcut == "current").map(|c| c.label.as_str()),
+            Some("Top right"),
+            "Top right is marked current by default"
+        );
+
+        let mut centers = Vec::new();
+        for (label, expected) in [
+            ("Top left", NavigatorPosition::TopLeft),
+            ("Top right", NavigatorPosition::TopRight),
+            ("Bottom left", NavigatorPosition::BottomLeft),
+            ("Bottom right", NavigatorPosition::BottomRight),
+        ] {
+            open_menu(&mut h);
+            assert_eq!(h.call("ui.menuPick", json!({"item": label}))["ok"], true, "pick {label}");
+            h.settle();
+            assert_eq!(h.app.preferences.navigator_position, expected);
+            let rows = items(&h.app, &Target::ViewGizmo);
+            let position = rows.iter().find(|r| r.label == "Position").expect("Position submenu");
+            assert_eq!(position.children.iter().find(|c| c.shortcut == "current").map(|c| c.label.as_str()), Some(label));
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&h.app.prefs());
+            assert_eq!(restored.preferences.navigator_position, expected, "{label} persists across restart");
+            centers.push(crate::scenario::rect_of("axis_view:outer").expect("navigator rect").center());
+        }
+        assert!(centers[0].x < centers[1].x, "Top left is left of Top right");
+        assert!(centers[2].x < centers[3].x, "Bottom left is left of Bottom right");
+        assert!(centers[0].y < centers[2].y, "Top left is above Bottom left");
+        assert!(centers[1].y < centers[3].y, "Top right is above Bottom right");
     }
 
     /// The navigator's menu sets the camera as it is now as the design's Home view, and Home goes

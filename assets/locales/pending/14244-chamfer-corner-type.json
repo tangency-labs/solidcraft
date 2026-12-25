@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.chamfer_corner_chamfer": "Chamfer",
+    "ui.chamfer_corner_equal_only": "A chamfered corner is made for equal-distance chamfers only. Chamfers with two distances or an angle meet in a mitre.",
+    "ui.chamfer_corner_mitre": "Mitre",
+    "ui.chamfer_corner_tip": "Where three or more chamfered edges meet at a corner, such as the three edges of a box corner.\nMitre: the chamfers run on until they meet in a point.\nChamfer: the corner itself is cut off by a flat face through the ends of the chamfers."
+  },
+  "ar": {
+    "ui.chamfer_corner_chamfer": "شطف",
+    "ui.chamfer_corner_equal_only": "الركن المشطوف متاح للشطفات متساوية المسافة فقط. الشطفات ذات المسافتين أو ذات الزاوية تلتقي بوصلة مائلة.",
+    "ui.chamfer_corner_mitre": "وصلة مائلة",
+    "ui.chamfer_corner_tip": "حيث تلتقي ثلاث حواف مشطوفة أو أكثر عند ركن، مثل الحواف الثلاث لركن صندوق.\nوصلة مائلة: تمتد الشطفات حتى تلتقي في نقطة.\nشطف: يُقطع الركن نفسه بوجه مستوٍ يمر بنهايات الشطفات."
+  },
+  "de": {
+    "ui.chamfer_corner_chamfer": "Fase",
+    "ui.chamfer_corner_equal_only": "Eine gefaste Ecke gibt es nur für Fasen mit gleichen Abständen. Fasen mit zwei Abständen oder einem Winkel treffen sich auf Gehrung.",
+    "ui.chamfer_corner_mitre": "Gehrung",
+    "ui.chamfer_corner_tip": "Wo drei oder mehr gefaste Kanten an einer Ecke zusammentreffen, etwa die drei Kanten einer Quaderecke.\nGehrung: Die Fasen laufen weiter, bis sie sich in einem Punkt treffen.\nFase: Die Ecke selbst wird durch eine ebene Fläche durch die Enden der Fasen abgeschnitten."
+  },
+  "he": {
+    "ui.chamfer_corner_chamfer": "פאזה",
+    "ui.chamfer_corner_equal_only": "פינה עם פאזה זמינה רק לפאזות במרחקים שווים. פאזות עם שני מרחקים או עם זווית נפגשות במיטר.",
+    "ui.chamfer_corner_mitre": "מיטר",
+    "ui.chamfer_corner_tip": "במקום שבו שלושה מקצועות עם פאזה או יותר נפגשים בפינה, כמו שלושת המקצועות של פינת תיבה.\nמיטר: הפאזות ממשיכות עד שהן נפגשות בנקודה.\nפאזה: הפינה עצמה נחתכת בפאה ישרה העוברת דרך קצות הפאזות."
+  },
+  "ja": {
+    "ui.chamfer_corner_chamfer": "面取り",
+    "ui.chamfer_corner_equal_only": "面取りしたコーナーは、等距離の面取りでのみ作成できます。2 つの距離または角度による面取りは留め継ぎで交わります。",
+    "ui.chamfer_corner_mitre": "留め継ぎ",
+    "ui.chamfer_corner_tip": "面取りした 3 本以上の辺が 1 つのコーナーで交わる場所です（箱の角の 3 本の辺など）。\n留め継ぎ：面取りが延びて 1 点で交わります。\n面取り：面取りの端を通る平らな面で、コーナーそのものを切り落とします。"
+  },
+  "ko": {
+    "ui.chamfer_corner_chamfer": "모따기",
+    "ui.chamfer_corner_equal_only": "모따기한 꼭짓점은 같은 거리의 모따기에서만 만들 수 있습니다. 두 거리나 각도로 만든 모따기는 마이터로 만납니다.",
+    "ui.chamfer_corner_mitre": "마이터",
+    "ui.chamfer_corner_tip": "모따기한 모서리 세 개 이상이 한 꼭짓점에서 만나는 곳입니다(상자 꼭짓점의 세 모서리 등).\n마이터: 모따기가 이어져 한 점에서 만납니다.\n모따기: 모따기 끝을 지나는 평평한 면으로 꼭짓점 자체를 잘라냅니다."
+  },
+  "vi": {
+    "ui.chamfer_corner_chamfer": "Vát mép",
+    "ui.chamfer_corner_equal_only": "Góc vát mép chỉ dùng được cho vát mép có khoảng cách bằng nhau. Vát mép theo hai khoảng cách hoặc theo góc sẽ gặp nhau kiểu vát góc.",
+    "ui.chamfer_corner_mitre": "Vát góc",
+    "ui.chamfer_corner_tip": "Nơi ba cạnh vát mép trở lên gặp nhau tại một góc, chẳng hạn ba cạnh ở góc một khối hộp.\nVát góc: các mặt vát kéo dài đến khi gặp nhau tại một điểm.\nVát mép: chính góc đó được cắt bằng một mặt phẳng đi qua đầu các mặt vát."
+  },
+  "zh": {
+    "ui.chamfer_corner_chamfer": "倒角",
+    "ui.chamfer_corner_equal_only": "倒角角部仅适用于等距倒角。双距离或角度倒角在角部以斜接相交。",
+    "ui.chamfer_corner_mitre": "斜接",
+    "ui.chamfer_corner_tip": "三条或更多倒角边交于一个角的位置，例如长方体一个角上的三条边。\n斜接：各倒角延伸，直到交于一点。\n倒角：用一个经过各倒角端点的平面切去角部本身。"
+  }
+}

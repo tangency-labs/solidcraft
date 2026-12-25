@@ -487,7 +487,7 @@ macro_rules! theme_keys {
             // Not a theme's: the view's middle colour is only ever the user's own (#9230).
             let Tokens {
                 $($one: _,)* $($many: _,)*
-                hover_face_lift: _, viewport_middle: _, analysis: _, icons: _, borders: _,
+                hover_face_lift: _, viewport_middle: _, analysis: _, kernel_kinds: _, icons: _, borders: _,
                 file_action_height: _, file_back_height: _, file_recovery_icon: _, file_grid_gap: _,
                 file_nav_width: _, file_nav_height: _, file_tile_height: _, file_tile_icon: _, file_recent_height: _,
                 file_sample_image_height: _, file_content_inset_x: _, file_content_inset_y: _, file_section_gap: _, font_start_title: _,
@@ -499,7 +499,7 @@ macro_rules! theme_keys {
                 control_height: _,  control_radius: _, form_label_width: _, form_gap_y: _, form_footer_height: _, form_header_height: _,
                 form_card_width: _, form_icon_size: _, form_close_size: _, form_inset: _, form_icon_inset: _, form_section_icon_size: _,
                 form_checkbox_height: _, form_button_height: _, sketch_palette_width: _, sketch_mode_size: _, sketch_mode_radius: _, sketch_mode_border: _,
-                sketch_palette_alpha: _, sketch_mode_tint: _, sketch_footer_icon_size: _, font_section_tracking: _,
+                sketch_palette_alpha: _, sketch_mode_tint: _, sketch_footer_icon_size: _, weight_ring_radius: _, font_section_tracking: _,
                 figure_ground: _, figure_line: _, figure_highlight: _, figure_shadow: _, figure_face_top: _, figure_face_left: _, figure_face_right: _, figure_card: _, figure_white: _, figure_black: _, figure_accent: _, figure_reference: _, figure_axis_x: _, figure_axis_y: _, figure_axis_z: _, figure_ok: _, figure_warn: _, figure_conflict: _, pref_well: _, pref_note: _, pref_note_fill: _, pref_on_accent: _, pref_ok: _, pref_ok_fill: _, pref_disabled: _,
             } = t;
             let IconColors { $($ione: _,)* } = &t.icons;
@@ -513,15 +513,15 @@ theme_keys! {
         file_dim, file_recovery_well, file_background, file_surface, file_border, file_image_tint, file_rail, file_rail_ink, file_rail_hover,
         file_primary, file_primary_ink, file_primary_border, file_recovery, file_recovery_ink, file_recovery_border,
         app_bar, toolbar, panel, panel_header, border, text, text_dim, accent, accent_soft, sketch_accent, error, warning,
-        icon, timeline, hover, sel_face, sel_edge, sel_edge_rim, hover_edge, hover_edge_halo, hover_edge_lit, sel_profile,
-        sel_profile_edge, hover_profile, hover_profile_edge, sel_vertex, origin_plane, origin_plane_edge, origin_plane_hover,
-        origin_point, axis_x, axis_y, axis_z, construction_plane, construction_geom, body, body_edge, isoparm, manipulator, joint_manipulator,
+        icon, timeline, hover, sel_face, sel_face_kept, sel_edge, sel_edge_rim, hover_edge, hover_edge_halo, hover_edge_lit, hover_feature_edge, sel_profile,
+        sel_profile_edge, hover_profile, hover_profile_edge, weld_lit, sel_vertex, origin_plane, origin_plane_edge, origin_plane_hover,
+        origin_point, axis_x, axis_y, axis_z, principal_axis_1, principal_axis_2, principal_axis_3, construction_plane, construction_geom, body, body_edge, isoparm, manipulator, joint_manipulator,
         joint_axis, preview_add, preview_new, preview_sketch, preview_cut, navigator_face, navigator_border, navigator_text, navigator_hover, viewport_top,
         viewport_bottom, grid, grid_major, body_selected, sketch, sketch_fixed, sketch_halo, sketch_locked, sketch_conflict, dimension, dimension_driven,
         sketch_point, sketch_point_free, dialog_bg, dialog_border, chip, section_cap,
         profile_fill, glyph_bg, glyph_edge, glyph_text, overlay, rubber_band, app_bar_text, app_bar_hover, timeline_item,
         timeline_item_error, timeline_marker, field, box_window, box_crossing, sketch_projected, sketch_lost,
-        sketch_construction, sketch_centerline, bend_up, bend_down, paper_white, paper_ink, paper_blueprint, paper_blueprint_ink, paper_prussian_blue, paper_prussian_blue_ink, paper_dark, paper_dark_ink, interference, comb_envelope, comb_teeth,
+        sketch_construction, sketch_centerline, sketch_group, end_plate_mating, bend_up, bend_down, paper_white, paper_ink, paper_blueprint, paper_blueprint_ink, paper_prussian_blue, paper_prussian_blue_ink, paper_dark, paper_dark_ink, interference, comb_envelope, comb_teeth,
         sketch_ink, sketch_soft, surface_fill, surface_ink, surface_soft, mesh_fill, mesh_ink, mesh_soft, form_fill, form_tab_ink, form_soft, sheet_fill, sheet_ink, sheet_soft, render_fill, render_ink, render_soft, tab_on_fill_dark,
         app_bar_separator, surface_accent, mesh_accent, form_accent, render_accent, on_accent, agent_ok, agent_busy, app_bar_hover_subtle,
         app_bar_hover_button, app_bar_hover_strong, app_bar_tab_active,
@@ -584,6 +584,8 @@ pub fn parse(text: &str) -> Result<ThemeFile, String> {
     if text.len() > MAX_BYTES {
         return Err(format!("a theme file is at most {} KiB", MAX_BYTES / 1024));
     }
+    // An editor may put a byte order mark in front; it is not part of the JSON.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let v: Value = serde_json::from_str(text).map_err(|e| format!("not a theme file: {e}"))?;
     from_value(&v)
 }
@@ -1767,6 +1769,12 @@ pub mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn a_theme_file_with_a_byte_order_mark_reads() {
+        let text = json!({"format":FORMAT,"name":"Night","base":"dark"}).to_string();
+        assert_eq!(parse(&format!("\u{feff}{text}")).unwrap(), parse(&text).unwrap());
+    }
 
     #[test]
     fn card_fill_defaults_and_theme_file_colours() {

@@ -34,6 +34,16 @@ macro_rules! design_preferences {
             /// Scales true size on the drawing sheet so 100 % measures 1 mm as 1 mm on this screen, against
             /// a ruler held to the 100 mm bar in Preferences.
             drawing_calibration: f32 = 1.0, PAGE_DESIGN, accept(0.5..=2.0) => slider("ui.sheet_page.calibration", 0.5..=2.0, 0.005, |v| format!("{v:.3}×"), "prefs:drawing_calibration");
+            /// Your colour for a drawing's centre lines, or `None` for the theme's (a theme file's
+            /// `paper_lines`, else SolidCraft's red), on screen and in exports (#18991,
+            /// `crate::drawing_sheet_page::line_colours`).
+            drawing_centre_line_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
+            /// Your colour for a drawing's dimension, extension and leader lines, or `None` for the theme's.
+            drawing_dimension_line_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
+            /// Your colour for the words of a drawing's dimensions and notes, or `None` for the theme's.
+            drawing_dimension_text_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
+            /// Your colour for a drawing's hidden lines, or `None` for the theme's.
+            drawing_hidden_line_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
             /// The on-screen drawing canvas pattern: datum_cloud, grid or none (default none, a plain background).
             drawing_sheet_backdrop: String = "none".into(), PAGE_DESIGN;
             /// The drawing sheet's colour on screen: `auto` (follows the theme: White in a light theme, the
@@ -53,26 +63,30 @@ macro_rules! design_preferences {
             exports_folder: String = String::new(), PAGE_DESIGN;
             /// Fit tolerance for new interactive Forms; saved features retain their tolerance.
             forms_cad_tolerance: f64 = 0.05, PAGE_DESIGN, accept(0.000001..=1.0);
-            /// Focus the Form editor on sculpting controls and the active insertion tool.
-            forms_compact_editor: bool = false, PAGE_DESIGN => check_tr("prefs.forms_compact_editor");
             /// Show submitted Form transforms and their request status beside the viewport.
             forms_drag_feedback: bool = true, PAGE_DESIGN => check_tr("prefs.forms_drag_feedback");
             /// Use qualified native CAD faces for Form clicks on desktop.
             forms_exact_face_picking: bool = false, PAGE_DESIGN => check_tr("prefs.forms_exact_face_picking");
             /// Toggle Form elements without holding a selection modifier.
-            forms_greedy_selection: bool = false, PAGE_DESIGN => check_tr("prefs.forms_greedy_selection");
-            forms_match_adjacent:bool = false, PAGE_DESIGN => check_tr("prefs.forms_match_adjacent");
+            forms_greedy_selection: bool = false, PAGE_DESIGN => check_id_help("prefs.forms_greedy_selection", "prefs.forms_greedy_selection_tip");
+            forms_match_adjacent:bool = false, PAGE_DESIGN => check_id_help("prefs.forms_match_adjacent", "prefs.forms_match_adjacent_tip");
             /// Keep subdivision feedback during a drag; false requests fitted CAD while interacting.
             forms_mesh_while_dragging: bool = true, PAGE_DESIGN => check_tr("prefs.forms_mesh_while_dragging");
             /// Keep selected Form entities and the custom pivot when changing pick filters.
             forms_preserve_selection: bool = false, PAGE_DESIGN => check_tr("prefs.forms_preserve_selection");
             /// Drag empty viewport space to select logical Form elements. False keeps click-only selection.
             forms_region_selection: bool = true, PAGE_DESIGN => check_tr("prefs.forms_region_selection");
-            forms_surface_partition:bool = true, PAGE_DESIGN => check_tr("prefs.forms_surface_partition");
+            forms_surface_partition:bool = true, PAGE_DESIGN => check_id_help("prefs.forms_surface_partition", "prefs.forms_surface_partition_tip");
             /// GLB export writes each component occurrence as a named node holding its part's bodies, so a
             /// viewer can move each part on its own (#5296). Off: every body under the root in world
             /// coordinates, named as the model names it, as SolidCraft 0.40 wrote it.
             glb_export_hierarchy: bool = true, PAGE_DESIGN => check_id_help("ui.glb_export_hierarchy", "ui.glb_export_hierarchy_help");
+            /// Viewport grid level `0` tracks the open design's length unit ([`grid_units`] when off).
+            grid_match_design_unit: bool = true, PAGE_DESIGN;
+            /// How many minor grid steps between major lines (default 10); at least 2.
+            grid_subdivisions: u32 = 10, PAGE_DESIGN, accept(2..=1000);
+            /// Viewport grid level `0` spacing unit when [`grid_match_design_unit`] is off: one of [`UNITS`].
+            grid_units: String = "mm".into(), PAGE_DESIGN;
             /// A STEP part SMLib's check fails is healed of its tolerance-scale defects (edges shorter
             /// than their tolerance, slivers between coincident edges, curve pieces of no length) in the
             /// background once it is imported, and Repair heals a part first (#17689). Off: the part
@@ -82,7 +96,7 @@ macro_rules! design_preferences {
             hide_origin: OriginDisplay = OriginDisplay::default(), PAGE_DESIGN;
             /// Insert Design lists the designs open in other tabs, each inserted with one click, then
             /// Browse… for a file (#8570). Off: it opens the file picker at once, as before.
-            insert_lists_open_designs: bool = true, PAGE_DESIGN => check_id("settings.insert_lists_open_designs");
+            insert_lists_open_designs: bool = true, PAGE_DESIGN => check_id_help("settings.insert_lists_open_designs", "settings.insert_lists_open_designs_tip");
             /// Dragging a part a ball joint holds to a part fixed in place turns it like a trackball: by
             /// the smallest turn about the joint, on a sphere at least the part's size (`joint_drag`,
             /// #13262). Off: the grabbed point goes to the pointer and the part may spin about it, as
@@ -91,9 +105,14 @@ macro_rules! design_preferences {
             joint_moving_first: bool = false, PAGE_DESIGN => check_id_help("settings.joint_moving_first", "settings.joint_moving_first_help");
             /// Decimals shown for lengths and angles.
             length_decimals: u8 = 2, PAGE_DESIGN;
+            /// The decimals masses are shown with, a minimum (`display_units::mass_number`), at most
+            /// as many as a mass shows (#4866).
+            mass_decimals: u8 = 2, PAGE_DESIGN, accept(0..=solidcraft_engine::doc::display_units::MAX_DECIMALS);
+            /// The unit masses are shown in: one of `mass_units` (`g`, `kg` or `lb`, #4866).
+            mass_unit: String = "kg".into(), PAGE_DESIGN;
             /// A saved design's tab and its Browser top row are named after its file, so a Save As or a
             /// renamed file shows (#7267). Off: both show the name stored in the design, as before.
-            names_from_file: bool = true, PAGE_DESIGN => check_id("settings.names_from_file");
+            names_from_file: bool = true, PAGE_DESIGN => check_id_help("settings.names_from_file", "settings.names_from_file_tip");
             /// After a STEP or IGES file opens, offer to stand a Y-up part up (`stand_up`).
             offer_stand_up: bool = true, PAGE_DESIGN => check_tr("ui.offer_to_stand_up_y_up_files");
             /// The X, Y and Z origin axes run through the origin to the edges of the view, both ways, so
@@ -129,14 +148,17 @@ macro_rules! design_preferences {
             /// How the offer is made for a file whose header names no program known to save Y up: a note
             /// over the view (the default), the dialog, or nothing (#7717).
             stand_up_unknown: StandUpUnknown = StandUpUnknown::default(), PAGE_DESIGN;
-            /// Up/Down and the wheel over a focused value field step its plain number (`value_step`,
-            /// #2320). Off by default: the keys move the text cursor and the wheel scrolls, as before.
+            /// STEP assembly export keeps the `:1`, `:2`, ... occurrence index suffix on exported
+            /// occurrence names (the default). Off omits the trailing `:n` suffix so downstream
+            /// CAE/EM tools see clean base names (#31153).
+            step_export_instance_suffix: bool = true, PAGE_DESIGN => check_id_help("ui.step_export_instance_suffix", "ui.step_export_instance_suffix_help");
+            /// Up/Down step the focused number. The wheel steps the number under the pointer.
             step_values: bool = false, PAGE_DESIGN => check_id("ui.step_values");
             /// Default modelling orientation: `z` (Z up) or `y` (Y up) (#3).
             up_axis: String = "z".into(), PAGE_DESIGN;
             /// A design coming back to its tab reads again the linked designs whose files changed since
             /// it last read them. Off: they wait for Update Links, as before.
-            update_changed_links: bool = true, PAGE_DESIGN => check_id("settings.update_changed_links");
+            update_changed_links: bool = true, PAGE_DESIGN => check_id_help("settings.update_changed_links", "settings.update_changed_links_tip");
             /// When SMLib's full check runs while features are computed (`diagnostics.validation`):
             /// `each_feature` (the default) checks the bodies each feature keeps once; `each_step`, as
             /// before, checks after every sweep, boolean and blend; `off` (experimental) never does.
@@ -147,6 +169,8 @@ macro_rules! design_preferences {
             value_boxes_in_view: bool = true, PAGE_DESIGN => check_id("prefs.value_boxes_in_view");
             /// Convention for new Weld graphics; existing weld settings keep their convention.
             weld_symbol_standard: String = "iso2553_2019_a".into(), PAGE_DESIGN;
+            /// With value stepping on, require keyboard focus as well as hover for the wheel.
+            wheel_focused_only: bool = false, PAGE_DESIGN;
         }
     };
 }

@@ -216,7 +216,7 @@ fn stations_along_a_quarter_circle_stay_square_to_it() {
             curves: last.iter().collect(),
         },
     ];
-    let mut made = loft_centerline(&mut k, &sections, &quarter(), true).unwrap();
+    let mut made = loft_centerline(&mut k, &sections, &quarter(), true, false).unwrap();
     assert_eq!(made.crossings, vec![0.0, 1.0]);
     assert!(made.wires >= 18, "{}", made.wires);
     let h = PI / 180.0;
@@ -267,7 +267,7 @@ fn a_straight_centerline_gives_the_plain_loft() {
             b: Point3::new(7.0, 3.0, 20.0),
         }],
     };
-    let mut made = loft_centerline(&mut k, &sections, &path, true).unwrap();
+    let mut made = loft_centerline(&mut k, &sections, &path, true, false).unwrap();
     assert!((made.crossings[0] - 0.2).abs() <= 1e-12 && (made.crossings[1] - 0.6).abs() <= 1e-12);
     let volume =
         solidcore::mass::integrator::properties::brep_volume_default(&k, &mut made.skin.brep, 1e-9)
@@ -376,5 +376,156 @@ fn a_centerline_that_cannot_carry_the_sections_is_refused() {
     assert!(
         back[0] == 1.0 && (back[1] - 0.4).abs() <= 1e-15 && back[2] == 0.0,
         "{back:?}"
+    );
+}
+
+/// One rail through the middles of two circles of radius 5 (T-5169): the quarter circle of
+/// radius 20 from the middle of a circle on XY at the origin to the middle of one square to x at
+/// (20, 0, 20) crosses both planes at their circles' centres, 5 from each outline: it runs
+/// through the middles, either way along it and with the sections either way round. A rail
+/// that crosses a plane on its circle (a guide rail), or outside it, does not.
+#[test]
+fn a_rail_through_the_circles_middles_is_told_from_guide_rails() {
+    use solidcore::math::Point2;
+    use solidcore::prism::profile::{Loop2, Seg2};
+    use solidcore::sweep::loft_rails::centerline::{rail_through_middles, OutlinedPlane};
+
+    let circle = Loop2 {
+        segs: vec![Seg2::Arc {
+            center: Point2::new(0.0, 0.0),
+            radius: 5.0,
+            start: 0.0,
+            sweep: 2.0 * PI,
+        }],
+    };
+    let a = OutlinedPlane {
+        origin: Point3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Y,
+        outline: &circle,
+    };
+    let b = OutlinedPlane {
+        origin: Point3::new(20.0, 0.0, 20.0),
+        x: Vec3::Y,
+        y: Vec3::Z,
+        outline: &circle,
+    };
+    let quarter: Vec<Point3> = (0..=64)
+        .map(|i| {
+            let t = FRAC_PI_2 * f64::from(i) / 64.0;
+            let (s, c) = det::sin_cos(t);
+            Point3::new(20.0 - 20.0 * c, 0.0, 20.0 * s)
+        })
+        .collect();
+    let back: Vec<Point3> = quarter.iter().rev().copied().collect();
+    assert!(rail_through_middles(&[a, b], &quarter));
+    assert!(rail_through_middles(&[a, b], &back));
+    assert!(rail_through_middles(&[b, a], &quarter));
+    let shifted = |dx: f64| -> Vec<Point3> {
+        quarter
+            .iter()
+            .map(|p| Point3::new(p.x + dx, p.y, p.z))
+            .collect()
+    };
+    // Starts on circle a's outline, at (5, 0, 0): a guide rail.
+    assert!(!rail_through_middles(&[a, b], &shifted(5.0)));
+    let guide = [Point3::new(5.0, 0.0, 0.0), Point3::new(20.0, 5.0, 20.0)];
+    assert!(!rail_through_middles(&[a, b], &guide));
+    let outside = [Point3::new(9.0, 0.0, 0.0), Point3::new(20.0, 9.0, 20.0)];
+    assert!(!rail_through_middles(&[a, b], &outside));
+    assert!(!rail_through_middles(&[a], &quarter));
+}
+
+/// A quadratic parabola C(t)=(20t,4t(1-t),0) has speed sqrt(400+(4-8t)^2).
+/// It meets x=10 at exactly half its length by reflection symmetry. Transport preserves
+/// its plane normal, including where the tangent turns back towards the x axis.
+#[test]
+fn a_spline_centerline_uses_exact_crossings_and_planar_transport() {
+    use solidcore::nurbs::{
+        crv_basic::Curve as NurbCurve,
+        math::{CPoint, NOW},
+    };
+    use solidcore::sweep::stations::{stations, Laws, Stop};
+    let c = NurbCurve::new(
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(10.0, 2.0, 0.0, NOW),
+            CPoint::new(20.0, 0.0, 0.0, NOW),
+        ],
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let path = Path {
+        pieces: vec![Piece::Spline(c)],
+    };
+    let k = Kernel::default();
+    let met = path
+        .plane_crossings(Point3::new(10.0, 0.0, 0.0), Vec3::X)
+        .unwrap();
+    assert_eq!(met.len(), 1);
+    assert!((met[0] - 0.5).abs() < 1e-10);
+    let placed = stations(
+        &k,
+        &path,
+        Vec3::new(20.0, 4.0, 0.0),
+        &Laws::default(),
+        &[Stop::At(0.5), Stop::At(1.0)],
+    )
+    .unwrap();
+    assert!(placed[0].at.distance(Point3::new(10.0, 1.0, 0.0)) < 1e-9);
+    // The third column is the transported world z vector.
+    for frame in placed {
+        assert!((frame.m[2] - Vec3::Z).length() < 1e-10);
+    }
+}
+
+#[test]
+fn a_non_g1_spline_centerline_names_its_knot_tangents() {
+    use solidcore::nurbs::{
+        crv_basic::Curve as NurbCurve,
+        math::{CPoint, NOW},
+    };
+    let c = NurbCurve::new(
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(10.0, 0.0, 0.0, NOW),
+            CPoint::new(10.0, 10.0, 0.0, NOW),
+        ],
+        1,
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+    )
+    .unwrap();
+    let err = Path {
+        pieces: vec![Piece::Spline(c)],
+    }
+    .length()
+    .unwrap_err();
+    assert!(reason(&err).contains("non-G1 spline centerline"), "{err}");
+}
+
+#[test]
+fn a_degenerate_spline_centerline_names_its_stationary_span() {
+    use solidcore::nurbs::{
+        crv_basic::Curve as NurbCurve,
+        math::{CPoint, NOW},
+    };
+    let c = NurbCurve::new(
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+        ],
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let err = Path {
+        pieces: vec![Piece::Spline(c)],
+    }
+    .length()
+    .unwrap_err();
+    assert!(
+        reason(&err).contains("degenerate spline centerline"),
+        "{err}"
     );
 }

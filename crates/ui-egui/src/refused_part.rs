@@ -22,10 +22,11 @@ pub(crate) struct RefusedPart {
 }
 
 /// Whether `body` is flagged as needing repair: either the modelling kernel refused it when sent
-/// there, or its import report recorded [`IssueKind::NeedsRepair`].
+/// there, its import report recorded [`IssueKind::NeedsRepair`], or a partial repair left
+/// unresolved SMLib check failures or refusals.
 pub(crate) fn needs_repair(model: &Model, body: &ModelBody) -> bool {
     body.body.smlib_refused().is_some()
-        || (!body.body.is_mesh() && import_defects::body_import_issues(model, body).iter().any(|i| i.kind == IssueKind::NeedsRepair))
+        || (!body.body.is_mesh() && import_defects::body_issues(model, body).iter().any(|i| i.kind == IssueKind::NeedsRepair))
 }
 
 /// The first of `bodies` (names) flagged as needing repair in `st`, falling back to
@@ -106,13 +107,34 @@ fn why_key(part: &RefusedPart) -> &'static str {
 
 /// Ring `body`'s refused `face` in the viewport while this is called each frame.
 pub(crate) fn ring(app: &mut SolveApp, body: &str, face: usize) {
-    if !app.viewport.refused_ring_next.iter().any(|(b, f)| b == body && *f == face) {
-        app.viewport.refused_ring_next.push((body.to_string(), face));
+    ask(app, body, face, false);
+}
+
+/// Ring `body`'s `face` for a refused-faces list's row while this is called each frame: tinted
+/// through the body as well, so a hidden face (a hole's wall) shows from any side.
+pub(crate) fn ring_listed(app: &mut SolveApp, body: &str, face: usize) {
+    ask(app, body, face, true);
+}
+
+fn ask(app: &mut SolveApp, body: &str, face: usize, listed: bool) {
+    if !app.viewport.refused_ring_next.iter().any(|(b, f, l)| b == body && *f == face && *l == listed) {
+        app.viewport.refused_ring_next.push((body.to_string(), face, listed));
     }
 }
 
-/// The faces asked for last frame are the ones ringed now; a change is drawn at once.
+/// The faces asked for when the window was last drawn are the ones ringed now; a change is drawn
+/// at once. Only on a frame's first pass: each pass of a frame draws the window again and asks
+/// again (the asks are cleared as a drawing starts), so its last pass's asks are the ones kept.
 pub(crate) fn next_frame(app: &mut SolveApp, ctx: &egui::Context) {
+    if ctx.current_pass_index() > 0 {
+        return;
+    }
+    // The app's logic can run more than once between two drawings of the window: only a
+    // drawing asks for faces again, so hand over only after one, or a logic run with nothing
+    // asked in between would take the ring away (it blinked while a row stayed under the pointer).
+    if !std::mem::take(&mut app.viewport.refused_ring_drawn) {
+        return;
+    }
     let next = std::mem::take(&mut app.viewport.refused_ring_next);
     if next != app.viewport.refused_ring {
         app.viewport.refused_ring = next;
@@ -120,10 +142,12 @@ pub(crate) fn next_frame(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// Repair the part with the command's defaults (it says why when nothing applies).
+/// Repair the part with the command's defaults (it says why when nothing applies). The repair
+/// checks and heals the whole part, which takes seconds on a large import: it computes off the
+/// window thread when it takes a while, with a Cancel, as a history change does (#34348).
 pub(crate) fn repair(app: &mut SolveApp, body: &str) {
-    if let Err(e) = app.run(REPAIR, json!({ "body": body })) {
-        app.set_status(e, true);
+    if let Err(e) = app.run_heavy(REPAIR, json!({ "body": body })) {
+        app.set_status(crate::friendly_error(REPAIR, &e), true);
     }
 }
 
@@ -159,5 +183,68 @@ mod tests {
         let text = message(&flat, None);
         assert_eq!(text, "Couldn't change Plate. One of its flat faces can't be used for modeling.");
         assert!(!text.contains("SMLib") && !text.contains("SM_ERR"), "{text}");
+    }
+
+    /// A frame whose layout runs twice, the pointer on one row in the first pass and another in the
+    /// second, rings the second row's face alone, never both for a frame; and the app's logic run
+    /// again with no drawing in between keeps the ring (it blinked while a row stayed hovered).
+    #[test]
+    fn a_ring_is_what_the_last_pass_asked_for_and_stays_until_a_drawing_asks_again() {
+        let mut h = crate::scenario::Harness::new();
+        h.frame();
+        let mut passes = 0;
+        let mut output = h.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(h.ctx.content_rect()),
+                time: Some(h.ctx.input(|input| input.time) + 1.0 / 60.0),
+                ..Default::default()
+            },
+            |ui| {
+                passes += 1;
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+                let first = ui.ctx().current_pass_index() == 0;
+                ring(&mut h.app, "Post", if first { 1 } else { 2 });
+                if first {
+                    ui.ctx().request_discard("a layout re-pass with the pointer on another row");
+                }
+            },
+        );
+        output.textures_delta.clear();
+        assert!(passes >= 2, "the frame must repeat its layout");
+        // The next frame's logic hands the last pass's asks over: face 2 alone.
+        let ctx = h.ctx.clone();
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(ctx.content_rect()), time: Some(ctx.input(|i| i.time) + 1.0 / 60.0), ..Default::default() },
+            |ui| next_frame(&mut h.app, ui.ctx()),
+        );
+        output.textures_delta.clear();
+        assert_eq!(h.app.viewport.refused_ring, vec![("Post".to_string(), 2, false)]);
+        // No drawing since: another logic run hands nothing over and the ring stays.
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(ctx.content_rect()), time: Some(ctx.input(|i| i.time) + 1.0 / 60.0), ..Default::default() },
+            |ui| next_frame(&mut h.app, ui.ctx()),
+        );
+        output.textures_delta.clear();
+        assert_eq!(h.app.viewport.refused_ring, vec![("Post".to_string(), 2, false)], "no drawing asked again, so the ring stays");
+    }
+
+    /// A list's row and a part that needs repair, under the pointer in the same frame, are both
+    /// ringed; only the list's ring is marked as the list's, so only it is tinted through the body
+    /// and Repair Part's ring keeps its own look.
+    #[test]
+    fn only_a_list_s_ring_is_marked_as_the_list_s() {
+        let mut h = crate::scenario::Harness::new();
+        h.frame();
+        ring_listed(&mut h.app, "Post", 3);
+        ring(&mut h.app, "Bracket", 0);
+        h.app.viewport.refused_ring_drawn = true;
+        let ctx = h.ctx.clone();
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(ctx.content_rect()), time: Some(ctx.input(|i| i.time) + 1.0 / 60.0), ..Default::default() },
+            |ui| next_frame(&mut h.app, ui.ctx()),
+        );
+        output.textures_delta.clear();
+        assert_eq!(h.app.viewport.refused_ring, vec![("Post".to_string(), 3, true), ("Bracket".to_string(), 0, false)]);
     }
 }

@@ -66,18 +66,29 @@ arguments it prints the CLI's help. An MCP client takes it as command `uvx`, arg
 The package carries no binary. The client (the `solidcraft` command and `sc.session()` alike) runs,
 in this order:
 
-1. `SOLIDCRAFT_CLI`, when it is set;
+1. `SOLIDCRAFT_CLI`, when it is set. Setting `SOLIDCRAFT_CLI=package` (or `SOLIDCRAFT_CLI=pinned`)
+   skips `PATH` and installed apps and uses only this package's own bundled, cached, or downloaded
+   `solidcraft-cli` (pass a path with a separator such as `./package` to point to a file with that
+   name). When a `solidcraft-session serve` daemon is already running, `sc.session()` attaches to
+   that daemon, so set `SOLIDCRAFT_CLI=package` when starting the daemon or use
+   `sc.headless(cli="pinned")`;
 2. the `solidcraft-cli` it downloaded earlier for its own version;
 3. a `solidcraft-cli` on `PATH` (an installed SolidCraft), when it is the same minor version or newer;
-4. otherwise it downloads its own version's `solidcraft-cli` once: this platform's CLI archive from
-   the GitHub release `v<version>` (about 100 MB; about 200 MB for the universal macOS one), checked
+4. the installed app's `solidcraft-cli`, the launcher that runs the app itself as the CLI
+   (`SolidCraft --cli`), when it is the same minor version or newer: in `/Applications` or
+   `~/Applications` on macOS; `/usr/bin`, `/usr/local/bin`, `/snap/bin/solidcraft.cli`,
+   `~/.local/bin` (the AppImage's wrapper) or `~/.nix-profile/bin` on Linux and FreeBSD;
+   `Program Files\SolidCraft` or `%LocalAppData%\Programs\SolidCraft` on Windows. An installed app
+   needs no second copy;
+5. otherwise it downloads its own version's `solidcraft-cli` once: this platform's CLI archive from
+   the GitHub release `v<version>` (about 100 MB), checked
    against that release's `SHA256SUMS.txt` before anything runs (a mismatch is refused and
    deleted). It prints one line to stderr while it does, and keeps the binary in the user cache:
    `~/.cache/solidcraft/cli/<version>/` (or `$XDG_CACHE_HOME`), `~/Library/Caches/solidcraft/cli/<version>/`
    on macOS, `%LOCALAPPDATA%\solidcraft\cli\<version>\` on Windows.
 
-There are archives for Linux x86_64 and aarch64 (glibc), macOS (universal, notarized as released),
-Windows x64, x86 and arm64, and FreeBSD x86_64. `SOLIDCRAFT_NO_DOWNLOAD=1` turns the download off;
+There are archives for Linux x86_64 and aarch64 (glibc), macOS Apple silicon and Intel
+(notarized as released), Windows x64, x86 and arm64, and FreeBSD x86_64. `SOLIDCRAFT_NO_DOWNLOAD=1` turns the download off;
 with nothing else found, the command says what to do instead. `SOLIDCRAFT_DOWNLOAD_URL` names
 another folder holding the release's files (a mirror, or `file://`).
 
@@ -117,7 +128,13 @@ d.call("myplugin.entry", width=3)                   # any command by its id
   `export`, ...). `d.tool(name, **args)` reaches plugin tools, which are only known at run time.
 - `d.changes()` and `d.mark()`: new, changed and removed bodies with volume, bounding box and faces.
 - `sc.headless(design=...)`, `sc.connect("127.0.0.1:PORT")` (the running app, so a person can
-  watch), and `sc.session()`.
+  watch), and `sc.session()`. Pass `cli="pinned"` (or `cli="package"`) to `sc.headless()` or
+  `sc.connect()` to always run this package's own `solidcraft-cli` version, ignoring `PATH`,
+  installed apps, and `SOLIDCRAFT_CLI`.
+- `sc.find_cli(pinned=False)`: returns the `solidcraft-cli` to run using the lookup order above
+  (downloading it once if needed). A bare `SOLIDCRAFT_CLI` command name is returned as set
+  (resolve it with `shutil.which()` before opening or statting it). Pass `pinned=True` to always
+  return the file path of this package's own version so external tools can run the same binary.
 - `solidcraft-session serve` keeps one design across scripts. An agent runs each script as its own
   process, so without it every script would start empty. A script attached to it prints the change
   report when it ends.
@@ -126,6 +143,13 @@ Arguments:
 - **A misspelt keyword fails in Python, where it was written.** Every command with a contract
   declares a closed set of parameters, so its method takes no other keywords. The 20 commands
   without an input schema take any keyword.
+- **To keep an existing setting, omit the keyword.** In both `d.call(...)` and `d.cmd` methods,
+  passing `None` sends JSON `null` when the argument's schema allows it.
+  For example, `d.cmd.drawing.sheet.set(sheet="Sheet 1", dpi=600)` keeps the sheet's scale,
+  while `d.call("drawing.sheet.set", sheet="Sheet 1", scale=None)` clears it. A required
+  argument can also accept `None`, as in `d.cmd.parameters.group.assign(name="width", group=None)`
+  to remove a parameter from its group. For arguments that exclude `null` or have no known
+  schema, the client still omits `None`. The same rules apply to tool arguments.
 - **NumPy arrays and scalars, pandas Series and tuples are sent as plain JSON values.** The client
   imports none of those libraries.
 - **NaN and infinities are refused before the request is sent,** naming the argument.
@@ -137,7 +161,7 @@ later.
 python/
   pyproject.toml, README.md
   src/solidcraft/
-    __init__.py      sc.session(), headless(), connect(), find(), Session, errors
+    __init__.py      sc.session(), headless(), connect(), find(), find_cli(), Session, errors
     __main__.py      solidcraft-session serve | stop | status
     _mcp.py          a minimal MCP client over stdio to `solidcraft-cli mcp --structured`
     _daemon.py       the session daemon: one MCP server shared by scripts over loopback, with a token
@@ -148,6 +172,60 @@ python/
   tests/             pytest against a real headless SolidCraft
   bench/             the experiment below
 ```
+
+### Export a named face selection to STEP
+
+Select the exterior faces of the air box, save them as a Named Selection called `outer`, and
+save the design. Run this example from the directory containing `airbox.sc`. Replace the
+body names with the placed body names in your design.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import solidcraft as sc
+
+group = "outer"
+bodies = ["Air", "Magnet", "Steel"]
+output = Path("airbox.step")
+
+with sc.headless("airbox.sc") as design:
+    placed = design.call("inspect.measure", names_only=True)
+    missing = sorted(set(bodies) - {body["name"] for body in placed["bodies"]})
+    if missing:
+        raise ValueError(f"Unknown placed body names {', '.join(missing)}.")
+
+    restored = design.call("named_selection.apply", selection=group)
+    if restored["skipped"] or not restored["selected"]:
+        raise ValueError(f"{group!r} has missing faces or is empty. Update the selection.")
+
+    selection = design.call("selection.get", detail=True)
+    if selection.get("detail_limit") is not None:
+        raise ValueError(f"{group!r} exceeds the selection detail limit.")
+
+    face_names = {}
+    for item in selection["items"]:
+        if item["type"] != "face" or not item.get("name"):
+            raise ValueError(f"{group!r} must contain only CAD faces with persistent names.")
+        body = item["body"]
+        if body not in bodies:
+            raise ValueError(f"Add {body!r} to the list of bodies to export.")
+        face_names.setdefault(body, {})[item["name"]] = group
+
+    with TemporaryDirectory(dir=output.parent) as temp_dir:
+        candidate = Path(temp_dir) / output.name
+        result = design.call("file.export_step", path=str(candidate), bodies=bodies, face_names=face_names)
+        if skipped := result.get("skipped"):
+            raise ValueError(f"STEP export skipped {', '.join(skipped)}.")
+        candidate.replace(output)
+```
+
+The headless session resolves the saved faces without changing the selection in the desktop app.
+The explicit body list writes a flat STEP file and includes the magnet and steel even though their
+faces are outside the saved selection. Each selected face gets the STEP name `outer`, which
+Netgen can use as a boundary name. The example checks the placed body names before exporting.
+It stages the STEP file in a temporary directory and replaces `airbox.step` only after a complete
+export. If STEP skips a mesh body, the example reports the body's name and discards the temporary file.
 
 ### Transport
 
@@ -187,21 +265,20 @@ solidcraft-cli mcp (tools/list)    ┴─>  cargo xtask python  ->  python/src/s
 4. **Types.** The shared `$defs` become readable aliases (`LengthExpr` becomes `Length`, `PointExpr3`
    becomes `Point3`). Enums become `Literal[...]`, and other schemas map by structure. The docstring
    is the command's documentation, each parameter's description, and the keys of its reply.
-5. **Gaps.** 20 commands that work today have no input schema: the three in
-   `crates/engine/src/schema/unconverted.txt` (`solid.hole`, `solid.loft`, `solid.thread`), and 17
-   that the coverage test only warns about (`drawing.*`, `component.copy_bodies`,
-   `assembly.bom.*`, `file.send_to_slicer`, ...). Their methods take any keyword. Giving them
-   contracts makes their methods typed.
+5. **Gaps.** Methods for commands without an input schema accept arbitrary keyword arguments.
+   The coverage test reports missing schemas. The list of older exceptions in
+   `crates/engine/src/schema/unconverted.txt` is now empty.
 
 At 0.51.0 this gives 898 commands and 27 tools.
 
 ### Tests
 
-- `python/tests/`: seven pytest tests against a real headless SolidCraft (`SOLIDCRAFT_CLI` names the
+- `python/tests/`: pytest tests against a real headless SolidCraft (`SOLIDCRAFT_CLI` names the
   build):
   - every MCP tool in `tools/list` has a method, so a tool added without regenerating fails here;
   - a volume matching its closed form exactly;
   - NumPy values sent as numbers;
+  - omitted arguments and explicit `None` in calls by id and typed methods;
   - mistakes failing where they were written;
   - the change report;
   - `find`;
@@ -223,7 +300,7 @@ Windows. Its `python` job ([releasing.md](releasing.md#python-packages)) makes:
 - **The CLI archives the client downloads**: each platform's released `solidcraft-cli` alone, taken
   from its package rather than rebuilt (the same, signed bytes), with the licence files:
   `solidcraft-cli-<version>-linux-<arch>.tar.gz`, `-freebsd-x86_64.tar.gz`,
-  `-windows-<arch>.zip`. macOS has its notarized `solidcraft-cli-<version>-macos-universal.zip`
+  `-windows-<arch>.zip`. macOS has its notarized `solidcraft-cli-<version>-macos-<arch>.zip`
   already. They are release assets, so `SHA256SUMS.txt` lists them.
 - **Versions** follow PEP 440: `0.52.0`, `0.52.0rc1`, and `0.52.0.dev<date><run><attempt>` for a
   nightly. The bindings keep the release's own version (`RELEASE` in `_generated`), which names the

@@ -116,6 +116,15 @@ pub enum TraceFailure {
         /// The chamfer's distance.
         distance: f64,
     },
+    /// The round fades to nothing at `at` on the edge: the edge's faces touch there (their
+    /// normals agree) and meet at an angle everywhere else, so the round narrows to a point
+    /// at `at`. Its ball's system is singular there and the fading round is not built yet
+    /// ([`ErrorKind::Unsupported`]); status `SM_ERR`. Not upstream (#22694, #12047): the
+    /// edge was refused as smooth.
+    RoundFades {
+        /// The point on the edge where the faces touch.
+        at: [f64; 3],
+    },
     /// The next section of the trace, at curve parameter `t`, has no tangent, so the span
     /// to it cannot be tested ([`ErrorKind::Degenerate`]).
     SectionTangentZero {
@@ -163,10 +172,16 @@ pub enum TraceFailure {
         /// The distance between the two points.
         distance: f64,
     },
-    /// A point on one of a law dip's two circles inverts onto the image of the zone's other
-    /// end, so the circle's ray in the inverted plane has no direction
+    /// A point on one of a law dip's two circles is at one of the zone's ends: it inverts
+    /// onto the image of the other end, or it is the end the zone is inverted about and has
+    /// no image. Either way the circle's ray in the inverted plane has no direction
     /// ([`ErrorKind::Degenerate`]).
     ZoneFootAtPole,
+    /// A point the caller gave the sphere zone (an end or a point on one of its circles) is
+    /// not finite, or the ends are so far apart that the square of their distance is not.
+    /// Checked first: a NaN would pass every later `<=` refusal. The caller's input
+    /// ([`ErrorKind::InvalidInput`]); status `SM_ERR`.
+    ZonePointNotFinite,
     /// A law dip's two circles open a wedge whose cosine `cos` is within the square root of
     /// the effective zero of a half turn, past what the zone's one rational quadratic patch
     /// represents to its accuracy ([`ErrorKind::Unsupported`]).
@@ -204,6 +219,7 @@ impl TraceFailure {
             Self::NoSingleSurfaceFoot { .. } => ErrorKind::NotFound,
             Self::RailKnotsNotRefinable { .. } => ErrorKind::InvalidInput,
             Self::RailPointsDiverged { .. } => ErrorKind::StationDidNotConverge,
+            Self::RoundFades { .. } => ErrorKind::Unsupported,
             Self::SectionTangentZero { .. } => ErrorKind::Degenerate,
             Self::SectionValuesFailed => ErrorKind::Failed,
             Self::SkinningFailed => ErrorKind::Failed,
@@ -215,6 +231,7 @@ impl TraceFailure {
             Self::TraceHasNoPoints => ErrorKind::NotFound,
             Self::ZoneEndsCoincide { .. } => ErrorKind::Degenerate,
             Self::ZoneFootAtPole => ErrorKind::Degenerate,
+            Self::ZonePointNotFinite => ErrorKind::InvalidInput,
             Self::ZoneWedgeNearHalfTurn { .. } => ErrorKind::Unsupported,
             Self::ZoneWeightNotPositive { .. } => ErrorKind::Unsupported,
         }
@@ -240,6 +257,7 @@ impl TraceFailure {
             Self::NoSingleSurfaceFoot { .. } => SM_ERR,
             Self::RailKnotsNotRefinable { .. } => SM_ERR,
             Self::RailPointsDiverged { .. } => SM_ERR,
+            Self::RoundFades { .. } => SM_ERR,
             Self::SectionTangentZero { .. } => SM_ERR,
             Self::SectionValuesFailed => SM_ERR,
             Self::SkinningFailed => SM_ERR,
@@ -251,6 +269,7 @@ impl TraceFailure {
             Self::TraceHasNoPoints => SM_ERR_NULL_POINTER,
             Self::ZoneEndsCoincide { .. } => SM_ERR,
             Self::ZoneFootAtPole => SM_ERR,
+            Self::ZonePointNotFinite => SM_ERR,
             Self::ZoneWedgeNearHalfTurn { .. } => SM_ERR,
             Self::ZoneWeightNotPositive { .. } => SM_ERR,
         }
@@ -312,6 +331,10 @@ impl core::fmt::Display for TraceFailure {
                 f,
                 "the rail points are {gap} apart, more than ten times the distance {distance}"
             ),
+            Self::RoundFades { at: [x, y, z] } => write!(
+                f,
+                "the round fades to nothing at ({x}, {y}, {z}), where the edge's faces touch: a fading round is not built yet"
+            ),
             Self::SectionTangentZero { t } => {
                 write!(f, "the next section's tangent has no length at t = {t}")
             }
@@ -336,8 +359,9 @@ impl core::fmt::Display for TraceFailure {
                 "the sphere zone's two ends are {distance} apart, within the effective zero"
             ),
             Self::ZoneFootAtPole => {
-                f.write_str("a point of the sphere zone's circles inverts onto its other end")
+                f.write_str("a point of the sphere zone's circles is at one of its ends")
             }
+            Self::ZonePointNotFinite => f.write_str("a point of the sphere zone is not finite"),
             Self::ZoneWedgeNearHalfTurn { cos } => write!(
                 f,
                 "the sphere zone's wedge (cosine {cos}) is too near a half turn for one patch"
@@ -391,6 +415,12 @@ mod tests {
             (TraceFailure::TraceHasNoPoints, SM_ERR_NULL_POINTER),
             (TraceFailure::SkinningFailed, SM_ERR),
             (TraceFailure::ChordTooShort { length: 0.0 }, SM_ERR),
+            (
+                TraceFailure::RoundFades {
+                    at: [0.0, 0.0, 30.0],
+                },
+                SM_ERR,
+            ),
         ];
         for (cause, status) in causes {
             let e = SolidError::blend_trace("blend::op", cause);

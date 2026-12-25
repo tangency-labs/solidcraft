@@ -1,7 +1,9 @@
-use solidcore_record::Vec2;
+use crate::tests::{id_of, sheet_of, w23_add_parts_list, w23_assert_table_on_paper};
+use cad_values::Vec2;
 use solidcraft_derive::json;
 
 use super::*;
+use crate::drawing_scene::tests::{reopened, with_the_model};
 use crate::schema::tests::conforms;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -31,14 +33,6 @@ fn assembly() -> Session {
     s.execute("occurrence.copy", &json!({"component": "Bolt", "translate": [0, 50, 0]})).unwrap();
     s.execute("drawing.create", &json!({})).unwrap();
     s
-}
-
-fn sheet_of(s: &Session) -> String {
-    ids::encode(s.drawing("test").unwrap().sheets[0].id)
-}
-
-fn id_of(reply: &Value) -> u64 {
-    ids::decode(reply["table"].as_str().unwrap()).unwrap()
 }
 
 fn inspected(s: &mut Session, id: u64) -> Value {
@@ -305,6 +299,39 @@ fn a_list_of_a_linked_design_is_never_filled_from_this_one() {
     assert_eq!((reply["status"].as_str(), reply["listed"].as_u64()), (Some("failed"), Some(0)), "{reply}");
 }
 
+/// An override may name its row by the part number the row shows: it is saved under that row's key,
+/// so it holds when the list's order changes. One that names no row is kept as given, and said
+/// (#29787).
+#[test]
+fn an_override_names_its_row_by_part_number() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let overrides = json!([{"row": "B-200", "column": "name", "text": "Bolt, M10"}, {"row": "Z-999", "column": "name", "text": "Lost"}]);
+    let reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"overrides": overrides}}));
+    let id = id_of(&reply);
+    let d = s.drawing("test").unwrap();
+    let record = d.tables.by_id(id).unwrap();
+    let rows = crate::drawing_table_paper::rows_of(&s, d, record).unwrap();
+    let bolt = rows.iter().find(|row| row.fields.get("part_number").is_some_and(|number| number == "B-200")).unwrap();
+    let saved: Vec<(&str, &str)> = record.table.overrides.iter().map(|o| (o.row.as_str(), o.text.as_str())).collect();
+    assert_eq!(saved, [(bolt.key.as_str(), "Bolt, M10"), ("Z-999", "Lost")], "{reply}");
+    let said = |reply: &Value| reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+    let warnings = said(&reply);
+    assert_eq!(warnings.iter().filter(|w| w.contains("`Z-999` names no row")).count(), 1, "{reply}");
+    assert!(!warnings.iter().any(|w| w.contains("B-200")), "{reply}");
+
+    // Edit says the same; an override by key, or none given, says nothing.
+    let key = bolt.key.clone();
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"overrides": [{"row": "P-100", "column": "name", "text": "Plate"}]}}));
+    let saved = &s.drawing("test").unwrap().tables.by_id(id).unwrap().table.overrides;
+    assert!(saved.len() == 1 && saved[0].row != "P-100" && saved[0].row != key, "{edited}");
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"overrides": [{"row": key, "column": "name", "text": "Bolt"}]}}));
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"heading": "bottom"}}));
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+}
+
 /// Inspect gives what a placed table shows: its outline (the scene's box round it), each row with its
 /// key and rectangle, a cell an override changed with the value it replaced, named by its column even
 /// past a column that isn't printed, a filter that leaves nothing, and a word wider than its column.
@@ -443,11 +470,12 @@ fn a_word_no_font_can_set_is_left_off_and_says_why() {
     let plain = texts(&s);
     assert_eq!(on_sheet(&s, table).0.why, None);
     let key = inspected(&mut s, table)["rows"][0]["key"].as_str().unwrap().to_string();
-    let overrides = json!([{"row": key, "column": "name", "text": "\u{378}"}]);
+    // U+FFFF, a noncharacter no font maps: Unifont draws a box for unassigned code points (#26297).
+    let overrides = json!([{"row": key, "column": "name", "text": "\u{FFFF}"}]);
     run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"overrides": overrides}}));
     let (state, bounds) = on_sheet(&s, table);
     assert!(state.drawn && !state.failed && bounds.is_some(), "{state:?}");
-    assert!(state.why.as_deref().is_some_and(|why| why.contains('\u{378}') && why.contains("can't set")), "{state:?}");
+    assert!(state.why.as_deref().is_some_and(|why| why.contains('\u{FFFF}') && why.contains("can't set")), "{state:?}");
     assert_eq!(texts(&s) + 1, plain, "only that word goes");
     let scene = s.execute("drawing.scene", &json!({"sheet": ids::encode(sheet)})).unwrap();
     assert_eq!((&scene["tables"][0]["status"], &scene["tables"][0]["drawn"]), (&json!("ok"), &json!(true)), "{scene}");
@@ -493,6 +521,18 @@ fn a_new_list_lists_what_its_sheet_documents() {
     assert_eq!(list["record"]["kind"]["parts_list"]["of"]["component"], json!(bolt), "{list}");
     let named = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"component": "root"}}}));
     assert_eq!(named["record"]["kind"]["parts_list"]["of"]["component"], json!(0), "{named}");
+}
+
+/// A component name two components share is refused as ambiguous, with both ids, not as a name
+/// the design hasn't.
+#[test]
+fn a_list_of_a_component_name_two_components_share_says_so() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let (plate, bolt) = (s.doc.find_component("Plate").unwrap(), s.doc.find_component("Bolt").unwrap());
+    s.doc_mut().components.iter_mut().filter(|c| c.id == plate).for_each(|c| c.name = "Bolt".into());
+    let why = refused(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"component": "Bolt"}}}));
+    assert!(why.contains("ambiguous component `Bolt`") && why.contains(&format!("{}, {}", plate.min(bolt), plate.max(bolt))), "{why}");
 }
 
 /// Placing a list saves what its view shows, once: the same numbers, one numbering however many lists
@@ -554,6 +594,418 @@ fn a_saved_numbering_stays_as_it_is() {
     s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
     run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
     assert_eq!(s.doc.assembly.item_numbers, numbers);
+}
+
+const RENUMBER: &str = "drawing.parts_list.renumber";
+
+/// `drawing.parts_list.renumber` with `p`: its reply, which conforms to the output schema the command declares.
+fn renumber(s: &mut Session, p: Value) -> Value {
+    let reply = s.execute(RENUMBER, &p).unwrap_or_else(|e| panic!("{RENUMBER} {p}: {e}"));
+    let output = crate::find_command(RENUMBER).and_then(|c| c.output).unwrap_or_else(|| panic!("{RENUMBER} declares its output"));
+    let schema = output();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    reply
+}
+
+fn item(item: &str, part_number: &str) -> (String, String) {
+    (item.into(), part_number.into())
+}
+
+/// A reply's rows as (item, part number), in its order: "1.2" for a row under row 1.
+fn replied(reply: &Value) -> Vec<(String, String)> {
+    let rows = reply["rows"].as_array().unwrap();
+    rows.iter().map(|r| (r["item"].to_string().trim_matches('"').to_string(), r["part_number"].as_str().unwrap().to_string())).collect()
+}
+
+/// What parts list `id` prints, row by row, as (item, part number).
+fn shown(s: &Session, id: u64) -> Vec<(String, String)> {
+    let d = s.drawing("test").unwrap().clone();
+    let table = d.tables.by_id(id).unwrap();
+    let sheet = d.sheets.iter().find(|sheet| sheet.id == table.sheet).unwrap();
+    let placed = place(s, &d, table, drawing_space(sheet), &PaperFonts::new(&d.font, &d.language, true)).ok().unwrap();
+    let field = |fields: &std::collections::BTreeMap<String, String>, name: &str| fields.get(name).cloned().unwrap_or_default();
+    placed.rows.iter().map(|row| (field(&row.fields, "item"), field(&row.fields, "part_number"))).collect()
+}
+
+/// [`gapped`]'s list renumbered with the defaults: its gaps closed in the order it shows.
+fn closed() -> Vec<(String, String)> {
+    vec![item("1", "B-200"), item("2", "A-050"), item("3", "G-400")]
+}
+
+/// `assembly`'s parts list, placed when it lists B-200 1 and P-100 2; then, in the model, a Bracket
+/// (A-050, a 10 mm box at x = 100) takes 3, a virtual Grease (G-400) 4, and the Plate deleted leaves
+/// the list at 1, 3, 4 (@sshwarts on #3874). By part number A-050 comes first, so a renumber in list
+/// order moves the rows. The session, the list's id and the Bracket's occurrence.
+fn gapped() -> (Session, u64, u64) {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let bracket = with_the_model(&mut s, |s| {
+        let made = s.execute("component.create", &json!({"name": "Bracket"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Bracket"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.metadata.set", &json!({"component": "Bracket", "part_number": "A-050"})).unwrap();
+        s.execute("component.create", &json!({"name": "Grease", "virtual": true})).unwrap();
+        s.execute("component.metadata.set", &json!({"component": "Grease", "part_number": "G-400"})).unwrap();
+        s.execute("component.delete", &json!({"component": "Plate"})).unwrap();
+        made["occurrence"].as_u64().unwrap()
+    });
+    assert_eq!(shown(&s, list), [item("1", "B-200"), item("3", "A-050"), item("4", "G-400")]);
+    (s, list, bracket)
+}
+
+/// A front view at 1:1 on `sheet`, and a balloon in it on the Bracket's bottom front edge: the balloon's id.
+fn ballooned(s: &mut Session, sheet: &str, bracket: u64) -> String {
+    let view = s.execute("drawing.view.base", &json!({"sheet": sheet, "scale": "1:1"})).unwrap()["view"].clone();
+    let edge = json!({"point": [105, 0, 0], "path": [bracket]});
+    let added = s.execute("drawing.balloon.add", &json!({"view": view, "edge": edge, "at": [60, 40]})).unwrap();
+    added["balloon"].as_str().unwrap().to_string()
+}
+
+/// The item balloon `id` shows.
+fn balloon_item(s: &mut Session, id: &str) -> Value {
+    s.execute("drawing.balloon.inspect", &json!({"balloon": id})).unwrap()["item"].clone()
+}
+
+/// A renumber with its defaults (start 1, step 1, order item) closes the gaps in the order the sheet
+/// shows; balloons on every sheet follow, and nothing is evaluated.
+#[test]
+fn a_parts_list_renumber_closes_its_gaps_and_balloons_follow() {
+    let (mut s, list, bracket) = gapped();
+    let first = sheet_of(&s);
+    let second = s.execute("drawing.sheet.add", &json!({"name": "Sheet 2"})).unwrap()["sheet"].as_str().unwrap().to_string();
+    let balloons = [ballooned(&mut s, &first, bracket), ballooned(&mut s, &second, bracket)];
+    for balloon in &balloons {
+        assert_eq!(balloon_item(&mut s, balloon), json!("3"), "{balloon}");
+    }
+    let (evaluations, model) = (s.evaluations, s.model.state());
+    let reply = renumber(&mut s, json!({}));
+    assert_eq!(replied(&reply), closed(), "{reply}");
+    assert_eq!((&reply["table"], &reply["levels"], &reply["numbered"]), (&json!(ids::encode(list)), &json!("flat"), &json!(true)), "{reply}");
+    assert_eq!(shown(&s, list), closed(), "what the sheet prints");
+    for balloon in &balloons {
+        assert_eq!(balloon_item(&mut s, balloon), json!("2"), "{balloon}: every sheet's balloon reads the new number");
+    }
+    assert_eq!(s.evaluations, evaluations, "item numbers change no geometry");
+    assert!(Arc::ptr_eq(&model, &s.model.state()), "the model isn't evaluated");
+}
+
+/// A renumber is one undo step of the drawing that Ctrl+Z in Drawing takes back and redo puts back;
+/// Design's undo leaves it, a save keeps it, and a renumber changing nothing adds no step.
+#[test]
+fn a_parts_list_renumber_is_one_undo_step_of_the_drawing() {
+    let (mut s, list, _) = gapped();
+    let gaps = shown(&s, list);
+    let (steps, evaluations, model) = (s.undo.len(), s.evaluations, s.model.state());
+    renumber(&mut s, json!({}));
+    assert_eq!(s.undo.len(), steps + 1, "one step");
+    assert_eq!(s.undo.last().map(|step| step.part), Some(s.open_drawing), "a step of the drawing");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, list), gaps, "Ctrl+Z in Drawing puts the numbers back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(shown(&s, list), closed(), "redo renumbers again");
+    assert_eq!(s.evaluations, evaluations, "neither evaluates the model");
+    assert!(Arc::ptr_eq(&model, &s.model.state()));
+
+    // A model step after it, undone in Design, takes only that step.
+    s.model_focus = true;
+    s.execute("component.metadata.set", &json!({"component": "Bolt", "description": "Bolt M6"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let bolt = s.doc.components.iter().find(|c| c.name == "Bolt").unwrap();
+    assert_eq!(bolt.metadata.description(), None, "Design's undo took its own step");
+    assert_eq!(shown(&s, list), closed(), "and left the drawing's renumber");
+    s.model_focus = false;
+
+    let drawing = s.open_drawing.unwrap();
+    let opened = reopened(&mut s, drawing, "renumbered.solidcraft");
+    assert_eq!(shown(&opened, list), closed(), "saved with the design");
+    let steps = s.undo.len();
+    assert_eq!(replied(&renumber(&mut s, json!({}))), closed());
+    assert_eq!(s.undo.len(), steps, "nothing changed, no step");
+}
+
+/// A list whose view has no saved numbers (Design's undo took back the step before it was placed:
+/// the list stays, the numbers go) renumbered from 10: Ctrl+Z in Drawing puts back the numbers it
+/// showed, the view unnumbered again, and redo puts 10 back (CodeRabbit on #22861).
+#[test]
+fn a_first_renumber_of_an_unnumbered_view_is_undone_to_the_numbers_it_showed() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    s.model_focus = true;
+    s.execute("component.metadata.set", &json!({"component": "Bolt", "description": "Bolt M6"})).unwrap();
+    s.model_focus = false;
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    s.model_focus = true;
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.model_focus = false;
+    assert!(s.doc.assembly.item_numbers.is_empty(), "Design's undo took the saved numbers");
+    let before = shown(&s, list);
+    assert_eq!(before, [item("1", "B-200"), item("2", "P-100")]);
+    renumber(&mut s, json!({"start": 10}));
+    let renumbered = [item("10", "B-200"), item("11", "P-100")];
+    assert_eq!(shown(&s, list), renumbered);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, list), before, "Ctrl+Z in Drawing puts back the numbers it showed");
+    assert!(s.doc.assembly.item_numbers.is_empty(), "and the view is unnumbered again");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(shown(&s, list), renumbered, "redo renumbers again");
+}
+
+/// A renumber inside a batch that is coalesced into one undo step (as Move/Copy does) keeps the
+/// views it renumbered: one Ctrl+Z in Drawing puts the numbers back with the batch's other change.
+#[test]
+fn a_renumber_coalesced_into_one_step_is_undone_with_it() {
+    let (mut s, list, _) = gapped();
+    let gaps = shown(&s, list);
+    let steps = s.undo.len();
+    let table = ids::encode(list);
+    let commands = vec![(RENUMBER.to_string(), json!({"table": table})), (EDIT.to_string(), json!({"table": table, "set": {"row_height_mm": 9.0}}))];
+    let mut prepared = s.scratch().compute_commands(&commands, None).unwrap();
+    prepared.coalesce_undo("Renumber and edit");
+    s.accept_commands(prepared).unwrap();
+    assert_eq!((shown(&s, list), s.undo.len()), (closed(), steps + 1), "both commands, one step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, list), gaps, "one Ctrl+Z puts the numbers back");
+    let height = &s.drawing("test").unwrap().tables.by_id(list).unwrap().table.row_height_mm;
+    assert_eq!(*height, 7.0, "and the row height");
+}
+
+/// A drawing undo puts back only the view its renumber changed: a view renumbered in Design since
+/// keeps its numbers, and a part added in between keeps a number of its own.
+#[test]
+fn a_drawing_undo_puts_back_only_the_views_it_renumbered() {
+    let (mut s, flat, _) = gapped();
+    let gaps = shown(&s, flat);
+    let sheet = sheet_of(&s);
+    let top = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"levels": "top"}}})));
+    assert_eq!(replied(&renumber(&mut s, json!({"table": ids::encode(flat)}))), closed());
+    s.model_focus = true;
+    s.execute("assembly.bom.renumber", &json!({"levels": "top", "start": 10})).unwrap();
+    s.execute("component.create", &json!({"name": "Washer", "activate": false})).unwrap();
+    s.execute("component.metadata.set", &json!({"component": "Washer", "part_number": "W-500"})).unwrap();
+    s.model_focus = false;
+    let renumbered = shown(&s, top);
+    assert_eq!(renumbered, [item("10", "A-050"), item("11", "B-200"), item("12", "G-400"), item("13", "W-500")]);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, top), renumbered, "the top view keeps the numbers Design gave it");
+    let back = shown(&s, flat);
+    assert_eq!(back[..3], gaps[..], "the flat view's numbers from before the renumber: {back:?}");
+    let mut numbers: Vec<&str> = back.iter().map(|(n, _)| n.as_str()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    assert_eq!(numbers.len(), back.len(), "no two rows share a number: {back:?}");
+    assert!(back.iter().any(|(_, part_number)| part_number == "W-500"), "the new part keeps a row: {back:?}");
+}
+
+/// A renumber takes a start and a step, the list's order by part number and the list's own view (in
+/// all levels, within each parent), keeps locked rows, and finds its list.
+#[test]
+fn a_parts_list_renumber_takes_start_step_order_and_the_lists_view() {
+    let (mut s, list, _) = gapped();
+    let table = ids::encode(list);
+    let r = renumber(&mut s, json!({"table": table, "start": 10, "step": 5}));
+    assert_eq!(replied(&r), [item("10", "B-200"), item("15", "A-050"), item("20", "G-400")], "{r}");
+    let r = renumber(&mut s, json!({"table": table, "order": "list"}));
+    assert_eq!(replied(&r), [item("1", "A-050"), item("2", "B-200"), item("3", "G-400")], "by part number: {r}");
+    assert_eq!(shown(&s, list), replied(&r));
+    // A locked row keeps its number, and the others skip it.
+    s.execute("assembly.bom.item.set", &json!({"levels": "flat", "row": "2", "locked": true})).unwrap();
+    let r = renumber(&mut s, json!({"table": table, "start": 2}));
+    assert_eq!(replied(&r), [item("2", "B-200"), item("3", "A-050"), item("4", "G-400")], "{r}");
+    let flat = shown(&s, list);
+
+    // A list of all levels: each level numbered on its own, within its parent; the flat view is left alone.
+    with_the_model(&mut s, |s| {
+        s.execute("component.create", &json!({"name": "Frame", "activate": false})).unwrap();
+        s.execute("component.metadata.set", &json!({"component": "Frame", "part_number": "F-600"})).unwrap();
+        s.execute("occurrence.copy", &json!({"component": "Bolt", "parent": "Frame", "translate": [0, 0, 50]})).unwrap();
+    });
+    let sheet = sheet_of(&s);
+    let all = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"levels": "all"}}})));
+    let r = renumber(&mut s, json!({"table": ids::encode(all), "start": 2, "step": 2}));
+    assert_eq!(r["levels"], json!("all"), "{r}");
+    assert_eq!(replied(&r), [item("2", "A-050"), item("4", "B-200"), item("6", "F-600"), item("6.2", "B-200"), item("8", "G-400")], "{r}");
+    assert_eq!(shown(&s, list), flat, "another view's numbers stay");
+
+    // With several lists it needs one named; a sheet with one list gives it.
+    let e = s.execute(RENUMBER, &json!({})).unwrap_err().to_string();
+    assert!(e.contains(&ids::encode(list)) && e.contains(&ids::encode(all)), "names the lists: {e}");
+    let e = s.execute(RENUMBER, &json!({"sheet": sheet})).unwrap_err().to_string();
+    assert!(e.contains(&ids::encode(list)) && e.contains(&ids::encode(all)), "names the sheet's lists: {e}");
+    let second = s.execute("drawing.sheet.add", &json!({"name": "Sheet 2"})).unwrap()["sheet"].as_str().unwrap().to_string();
+    let top = id_of(&run(&mut s, ADD, json!({"sheet": second, "kind": "parts_list", "set": {"list": {"levels": "top"}}})));
+    let r = renumber(&mut s, json!({"sheet": "Sheet 2"}));
+    assert_eq!((&r["table"], &r["levels"]), (&json!(ids::encode(top)), &json!("top")), "the sheet's only list: {r}");
+}
+
+/// What a renumber can't do is refused, with the drawing, the item numbers and the undo steps as
+/// they were. A refusal of one parameter names it; the rest of the wording is the command's own.
+#[test]
+fn hostile_renumbers_are_refused_with_nothing_changed() {
+    assert!(crate::find_command(RENUMBER).is_some_and(|c| c.planned.is_none()), "{RENUMBER} runs, as a command and not a planned entry");
+    let (mut s, list, _) = gapped();
+    let sheet = sheet_of(&s);
+    let table = ids::encode(list);
+    let revisions = ids::encode(id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"}))));
+    let gone = ids::encode(id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}))));
+    run(&mut s, DELETE, json!({"table": gone}));
+    let numbers = s.doc.assembly.item_numbers.clone();
+    let long = "x".repeat(10_000);
+    for (p, named) in [
+        (json!({"table": table, "start": 0}), Some("start")),
+        (json!({"table": table, "start": -1}), Some("start")),
+        (json!({"table": table, "start": 1.5}), Some("start")),
+        (json!({"table": table, "start": "1"}), Some("start")),
+        (json!({"table": table, "start": 1_000_000}), Some("start")),
+        (json!({"table": table, "start": {}}), Some("start")),
+        (json!({"table": table, "step": 0}), Some("step")),
+        (json!({"table": table, "step": [1]}), Some("step")),
+        // Three rows from 999999, or by 999999, pass the highest number.
+        (json!({"table": table, "start": 999_999}), None),
+        (json!({"table": table, "step": 999_999}), None),
+        (json!({"table": table, "order": "up"}), Some("order")),
+        (json!({"table": table, "order": 1}), Some("order")),
+        (json!({"table": table, "colour": "red"}), None),
+        (json!({"table": revisions}), Some("table")),
+        (json!({"table": gone}), Some("table")),
+        (json!({"table": "0000000000000"}), Some("table")),
+        (json!({"table": 5}), Some("table")),
+        (json!({"table": long}), Some("table")),
+        (json!({"sheet": "no such"}), Some("sheet")),
+    ] {
+        let e = refused(&mut s, RENUMBER, p.clone());
+        assert!(named.is_none_or(|key| e.contains(key)), "{p}: {e}");
+        assert_eq!(s.doc.assembly.item_numbers, numbers, "{p}");
+    }
+
+    // A list of a linked design is never numbered from this one.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let linked = d.sources.iter().map(|source| source.id).max().unwrap() + 1;
+    d.sources.push(solidcraft_doc::drawing::Source { id: linked, path: Some("plate.solidcraft".into()) });
+    s.doc_mut().put_drawing(Arc::new(d));
+    let other = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    put_table(&mut s, other, |table| {
+        if let Kind::PartsList(list) = &mut table.kind {
+            list.of.source = linked;
+        }
+    });
+    refused(&mut s, RENUMBER, json!({"table": ids::encode(other)}));
+    assert_eq!(s.doc.assembly.item_numbers, numbers);
+
+    // With no drawing open there is no list to renumber: refused as every drawing command is then.
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    s.execute("drawing.close", &json!({})).unwrap();
+    let drawings = s.doc.drawings.clone();
+    let e = refused(&mut s, RENUMBER, json!({"table": table}));
+    assert!(e.contains("open a drawing first"), "{e}");
+    assert_eq!((&s.doc.drawings, &s.doc.assembly.item_numbers), (&drawings, &numbers));
+    s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+    assert_eq!(replied(&renumber(&mut s, json!({"table": table}))), closed(), "a good call still runs");
+    s.drawing("test").unwrap().validate().unwrap();
+}
+
+/// Seeded random renumbers, from a pool of hostile and good values for each parameter: none panics,
+/// not even inside the command; a refusal says why and changes nothing; a renumber that runs leaves
+/// a valid drawing with every item number from 1 to `MAX_ITEM`, and one undo puts the numbers back.
+/// The seed is fixed, so the run is the same every time, and it must reach both paths.
+#[test]
+fn fuzz_renumber_params_never_panic() {
+    let (mut s, list, _) = gapped();
+    let table = json!(ids::encode(list));
+    let long = json!("9".repeat(10_000));
+    let numbers = [
+        json!(0),
+        json!(-1),
+        json!(1),
+        json!(2),
+        json!(7),
+        json!(999_999),
+        json!(1_000_000),
+        json!(1e308),
+        json!(-1e308),
+        json!(1.5),
+        json!(0.000_000_1),
+        json!(u64::MAX),
+        json!(i64::MIN),
+        json!("1"),
+        json!(""),
+        json!("🙂"),
+        json!("１"),
+        json!(null),
+        json!(true),
+        json!([]),
+        json!({}),
+        long.clone(),
+    ];
+    let orders = [json!("item"), json!("list"), json!("ITEM"), json!(""), json!("🙂"), json!(1), json!(null), long.clone()];
+    let tables = [table.clone(), table, json!("0000000000000"), json!(""), json!(-1), json!(null), long];
+    let (mut made, mut refused) = (0, 0);
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..400 {
+        let mut p = serde_json::Map::new();
+        for (key, pool) in [("start", &numbers[..]), ("step", &numbers[..]), ("order", &orders[..]), ("table", &tables[..])] {
+            if next(3) > 0 {
+                p.insert(key.into(), pool[next(pool.len())].clone());
+            }
+        }
+        let p = Value::Object(p);
+        let before = s.doc.assembly.item_numbers.clone();
+        match s.execute(RENUMBER, &p) {
+            Err(e) => {
+                refused += 1;
+                assert!(!matches!(e, crate::EngineError::Internal(..)), "{p}: it panicked inside: {e}");
+                assert!(!e.to_string().trim().is_empty(), "{p}: a refusal says why");
+                assert_eq!(s.doc.assembly.item_numbers, before, "{p}: refused, nothing changed");
+            }
+            Ok(_) => {
+                made += 1;
+                s.drawing("test").unwrap().validate().unwrap_or_else(|e| panic!("{p}: {e}"));
+                let all = s.doc.assembly.item_numbers.iter().flat_map(|n| n.items.iter().map(|i| i.number)).collect::<Vec<_>>();
+                assert!(all.iter().all(|n| (1..=solidcraft_doc::bom::MAX_ITEM).contains(n)), "{p}: {all:?}");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(s.doc.assembly.item_numbers, before, "{p}: one undo puts the numbers back");
+            }
+        }
+    }
+    println!("fuzz: {made} renumbered, {refused} refused");
+    assert!(made >= 10 && refused >= 10, "the pools reach both paths: {made} renumbered, {refused} refused");
+}
+
+/// Renumber is greyed, saying why, while the drawing has no parts list, and a call is refused with
+/// the same words and nothing changed; a parts list on a sheet turns it on again.
+#[test]
+fn renumber_is_greyed_while_the_drawing_has_no_parts_list() {
+    let (mut s, list, _) = gapped();
+    let spec = crate::find_command(RENUMBER).unwrap();
+    assert_eq!(spec.allowed(&s), Ok(()), "a drawing with a parts list");
+    run(&mut s, DELETE, json!({"table": ids::encode(list)}));
+    let why = spec.allowed(&s).unwrap_err();
+    assert!(why.contains("no parts list"), "{why}");
+    let numbers = s.doc.assembly.item_numbers.clone();
+    let e = refused(&mut s, RENUMBER, json!({}));
+    assert!(e.contains(&why), "{e}");
+    assert_eq!(s.doc.assembly.item_numbers, numbers);
+    let sheet = sheet_of(&s);
+    run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(spec.allowed(&s), Ok(()), "a parts list placed again");
+}
+
+/// A programmatic renumber does its work in the call and opens nothing: no sketch, sheet sketch or edit waits for input after it.
+#[test]
+fn a_programmatic_renumber_opens_no_dialog() {
+    let (mut s, list, _) = gapped();
+    let selection = s.selection.clone();
+    let reply = renumber(&mut s, json!({"table": ids::encode(list)}));
+    assert_eq!(replied(&reply), closed());
+    assert!(s.active_sketch.is_none() && s.active_sheet_sketch.is_none() && s.feature_edit_sketch.is_none(), "nothing waits for input");
+    assert_eq!(s.selection, selection);
 }
 
 /// An edit changes what it names and nothing else, one step, none when nothing changes. A table moves
@@ -664,4 +1116,638 @@ fn a_view_that_cant_be_numbered_still_places_its_list() {
     assert!(reply["warnings"][0].as_str().is_some_and(|w| w.contains("can still move")), "{reply}");
     assert!(s.doc.assembly.item_numbers.is_empty());
     assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
+}
+
+/// A sheet metal plate, 100 x 60 x 2, as the component `Plate` placed once in the design.
+fn sheet_part() -> Session {
+    let mut s = Session::default();
+    let rule = json!({"name": "Test", "thickness": "2 mm", "k_factor": "0.44", "bend_radius": "2 mm", "gap": "0.5 mm", "active": true});
+    s.execute("sheet.manage_rules", &rule).unwrap();
+    s.execute("component.create", &json!({"name": "Plate"})).unwrap();
+    s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"})).unwrap();
+    s.execute("sheet.convert", &json!({"body": "Plate", "face": [50, 30, 2]})).unwrap();
+    s
+}
+
+fn fit(s: &mut Session, p: Value) {
+    s.execute("sheet.hardware", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+}
+
+/// The rows a parts list of the design has (with or without its hardware rows), as (key, name, description, part number, count).
+fn listed_rows(s: &Session, hardware: bool) -> Vec<(String, String, String, String, String)> {
+    let list = PartsList {
+        of: SheetComponent { source: 1, component: 0 },
+        view: Default::default(),
+        group: Default::default(),
+        fold: false,
+        purchased_contents: false,
+        mass: MassFormat::default(),
+        hardware,
+    };
+    let state = s.model.state();
+    let mut tree = solidcraft_doc::bom::Tree::new(&s.doc, &state);
+    let bom = solidcraft_doc::bom::list_with(&mut tree, &list.request(), true).unwrap();
+    let counted = if hardware { tree.press_in_hardware(&bom) } else { Vec::new() };
+    let field = |row: &solidcraft_geom::table::Row, key: &str| row.fields.get(key).cloned().unwrap_or_default();
+    list.rows_with(&bom, "mm", &counted)
+        .iter()
+        .map(|row| (row.key.clone(), field(row, "name"), field(row, "description"), field(row, "part_number"), field(row, "count")))
+        .collect()
+}
+
+/// A parts list counts the press-in hardware of the parts it lists: two M5 flush nuts and one M4 x 10 mm stud
+/// are two rows, each a purchased part with the catalogue part id, counted 2 and 1; a list saved without
+/// the flag has the component's row alone, as it always had.
+#[test]
+fn a_parts_list_counts_the_press_in_hardware_of_its_parts() {
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]}));
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [80, 30, 2]}));
+    fit(&mut s, json!({"kind": "stud", "thread": "M4", "length": "10 mm", "position": [50, 45, 2]}));
+    let without = listed_rows(&s, false);
+    assert_eq!(without.len(), 1, "{without:?}");
+    let rows = listed_rows(&s, true);
+    assert_eq!(&rows[..1], &without[..], "the component's row is first and unchanged");
+    let hardware: Vec<(&str, &str, &str, &str, &str)> =
+        rows[1..].iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.as_str(), r.3.as_str(), r.4.as_str())).collect();
+    assert_eq!(
+        hardware,
+        [("hardware:flush-nut.m5", "Flush nut M5", "M5", "flush-nut.m5", "2"), ("hardware:stud.m4:10", "Stud M4", "M4 \u{d7} 10 mm", "stud.m4", "1"),]
+    );
+}
+
+/// Every copy of a patterned nut is a nut to fit; a nut whose hole a later cut removed is not.
+#[test]
+fn hardware_rows_count_every_pattern_copy_and_skip_a_cut_away_hole() {
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "nut", "thread": "M3", "position": [20, 15, 2], "name": "Nut"}));
+    s.execute("solid.pattern.rectangular", &json!({"features": ["Nut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 15})).unwrap();
+    fit(&mut s, json!({"kind": "stud", "thread": "M4", "length": "10 mm", "position": [70, 40, 2]}));
+    let counts = |s: &Session| listed_rows(s, true).into_iter().skip(1).map(|r| (r.3, r.4)).collect::<Vec<_>>();
+    assert_eq!(counts(&s), [("nut.m3".to_string(), "3".to_string()), ("stud.m4".to_string(), "1".to_string())]);
+    s.execute("solid.box", &json!({"corner": [60, 30, -5], "length": 20, "width": 20, "height": 20, "operation": "cut"})).unwrap();
+    assert_eq!(counts(&s), [("nut.m3".to_string(), "3".to_string())], "the stud's hole is gone");
+}
+
+/// A part placed twice is listed with its hardware twice over.
+#[test]
+fn hardware_rows_multiply_by_the_quantity_of_the_part() {
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]}));
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    s.execute("occurrence.copy", &json!({"component": "Plate", "translate": [0, 100, 0]})).unwrap();
+    let rows = listed_rows(&s, true);
+    assert_eq!(rows[0].4, "2", "{rows:?}");
+    assert_eq!((rows[1].0.as_str(), rows[1].4.as_str()), ("hardware:flush-nut.m5", "2"), "{rows:?}");
+}
+
+/// A part typed as 4 pieces a placement (`bom_quantity`) is four plates, each with its nuts: the
+/// hardware rows count 4 per placement, not 1. A length or a part fraction of a piece counts one.
+#[test]
+fn hardware_rows_multiply_by_the_typed_pieces_of_the_part() {
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]}));
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [80, 30, 2]}));
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    let nuts = |s: &mut Session, quantity: &str| {
+        s.execute("component.metadata.set", &json!({"component": "Plate", "bom_quantity": quantity})).unwrap();
+        listed_rows(s, true).into_iter().find(|r| r.0 == "hardware:flush-nut.m5").map(|r| r.4)
+    };
+    assert_eq!(nuts(&mut s, "4").as_deref(), Some("8"), "4 plates of 2 nuts");
+    s.execute("occurrence.copy", &json!({"component": "Plate", "translate": [0, 100, 0]})).unwrap();
+    assert_eq!(nuts(&mut s, "4").as_deref(), Some("16"), "2 placements of 4 plates of 2 nuts");
+    assert_eq!(nuts(&mut s, "2.5").as_deref(), Some("4"), "a part fraction: each placement one plate");
+    assert_eq!(nuts(&mut s, "1500 mm").as_deref(), Some("4"), "a length: each placement one plate");
+}
+
+/// A new parts list shows its hardware rows; a saved list without the flag does not, and saves no flag.
+#[test]
+fn a_new_parts_list_shows_hardware_and_an_old_one_does_not() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(reply["record"]["kind"]["parts_list"]["press_in_hardware"], json!(true), "{reply}");
+    let table = id_of(&reply);
+    let off = run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"list": {"press_in_hardware": false}}}));
+    assert_eq!(off["record"]["kind"]["parts_list"].get("press_in_hardware"), None, "{off}");
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    let Some(Kind::PartsList(list)) = s.drawing("test").unwrap().tables.by_id(table).map(|t| t.kind.clone()) else { panic!("no list") };
+    assert!(!list.hardware && !saved.contains("press_in_hardware"));
+}
+
+/// The two balloons and revision tag are on the very sheet being exported.
+fn w23_assert_assembly_annotations(s: &Session, balloons: &[u64; 2], tag: u64) {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Seg2;
+
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
+    for &id in balloons {
+        let state = built.balloons.iter().find(|b| b.balloon == id).unwrap();
+        assert!(state.drawn && state.why.is_none(), "{state:?}");
+        assert_eq!(state.row.item(), Some("2"));
+        let group = built.scene.groups.iter().find(|g| g.object == id).unwrap();
+        assert_eq!(group.kind, ObjectKind::Balloon);
+        assert!(group.items.iter().any(|i| matches!(i, Item::Text(run) if run.text == "2")));
+        assert!(group.items.iter().any(|i| matches!(i, Item::Fill { .. })));
+    }
+    let state = built.tags.iter().find(|t| t.tag == tag).unwrap();
+    assert!(state.drawn && state.why.is_none(), "{state:?}");
+    let group = built.scene.groups.iter().find(|g| g.object == tag).unwrap();
+    assert_eq!(group.kind, ObjectKind::RevisionTag);
+    assert!(group.items.iter().any(|i| matches!(i, Item::Text(run) if run.text == "3")));
+    let triangle = group
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Item::Stroke { path, closed: true, .. } => Some(path),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(triangle.len(), 3);
+    let mut centre = Vec2::ZERO;
+    for seg in triangle {
+        let Seg2::Line { a, .. } = seg else { panic!("revision tag is not a triangle") };
+        centre += *a;
+    }
+    assert!(near(centre / 3.0, Vec2::new(200.0, 120.0)), "{centre:?}");
+}
+
+/// Recipes 3, 5 and 6 of #11773 on the W23 assembly sheet, from its command script. An assembly's
+/// drawing starts on A2. The first-level parts list, placed at (330, 250), keeps items 1, 2 and 3 for
+/// BP-100 1, HL-300 2 and SC-M6 4; with the second holder deleted only HL-300 drops to 1, and undo
+/// brings it back. Revision rows 1, 2 and 3 with row 2 deleted leave 1 and 3, next 4, and a tag on 3
+/// at (200, 120) shows 3. Moving the second holder changes none of it, nor the drawing's record. The
+/// sheet exports the same SVG after save and reopen. Every model edit is made with the drawing closed.
+#[test]
+fn the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model() {
+    let (mut s, named) = crate::tests::w23_assembly_sheet();
+    let second = named["second_holder"];
+    let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+
+    exec(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+    let created = exec(&mut s, "drawing.create", json!({}));
+    assert_eq!(created["sheets"][0]["size_mm"], json!([594.0, 420.0]), "an assembly's drawing starts on A2: {created}");
+    let drawing = s.drawing("test").unwrap().id;
+    let sheet = sheet_of(&s);
+    let top =
+        exec(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+    let list = w23_add_parts_list(&mut s, json!("Sheet 1"));
+    let list = list["table"].clone();
+    let list_id = ids::decode(list.as_str().unwrap()).unwrap();
+    let revision_table = id_of(&run(&mut s, ADD, json!({"sheet": "Sheet 1", "kind": "revision"})));
+    let balloons =
+        [(named["first_holder"], [50.0, 10.0, 40.0], [0.0, 60.0]), (second, [50.0, 50.0, 40.0], [40.0, 60.0])].map(|(holder, point, at)| {
+            let reply =
+                exec(&mut s, "drawing.balloon.add", json!({"view": top, "edge": {"point": point, "path": [holder, named["block"]]}, "at": at}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            ids::decode(reply["balloon"].as_str().unwrap()).unwrap()
+        });
+    assert_ne!(balloons[0], balloons[1]);
+    let contract: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/w23-assembly-sheet/cases.json")).unwrap();
+    let assembly: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/w23-assembly-sheet/assembly.json")).unwrap();
+    let recipe = &contract["cases"].as_array().unwrap().iter().find(|c| c["id"] == "W23-AS-03").unwrap()["expect"];
+    let parts_on_paper = |s: &Session, when: &str| {
+        let expected = recipe[when]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let name = assembly["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["command"] == "component.metadata.set" && c["params"]["part_number"] == row["part_number"])
+                    .unwrap()["params"]["component"]
+                    .as_str()
+                    .unwrap();
+                vec![
+                    row["item"].as_str().unwrap().to_owned(),
+                    row["part_number"].as_str().unwrap().to_owned(),
+                    name.to_owned(),
+                    row["description"].as_str().unwrap().to_owned(),
+                    row["quantity"].to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        w23_assert_table_on_paper(s, list_id, &["item", "part_number", "name", "description", "quantity"], &expected);
+    };
+    let revisions_on_paper = |s: &Session, wanted: &[&str]| {
+        let values = [("1", "First issue", "2026-11-03"), ("2", "Withdrawn", "2026-11-04"), ("3", "Holder moved", "2026-11-05")];
+        let expected = wanted
+            .iter()
+            .map(|number| {
+                let (n, description, date) = values.iter().find(|v| v.0 == *number).unwrap();
+                [*n, *description, "BS", *date].map(String::from).to_vec()
+            })
+            .collect::<Vec<_>>();
+        w23_assert_table_on_paper(s, revision_table, &["revision", "description", "designer", "date"], &expected);
+    };
+    parts_on_paper(&s, "rows");
+    let mut rows = Vec::new();
+    for (description, date) in [("First issue", "2026-11-03"), ("Withdrawn", "2026-11-04"), ("Holder moved", "2026-11-05")] {
+        rows.push(exec(&mut s, "drawing.revision.add", json!({"set": {"description": description, "designer": "BS", "date": date}}))["row"].clone());
+    }
+    let three = exec(&mut s, "drawing.inspect", json!({}))["revisions"].clone();
+    let numbers = |r: &Value| r["rows"].as_array().unwrap().iter().map(|r| r["revision"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!((numbers(&three), three["next"].as_str()), (vec!["1".to_string(), "2".into(), "3".into()], Some("4")), "{three}");
+    revisions_on_paper(&s, &["1", "2", "3"]);
+    exec(&mut s, "drawing.revision.delete", json!({"row": rows[1]}));
+    revisions_on_paper(&s, &["1", "3"]);
+    let tag = exec(&mut s, "drawing.revision.tag.add", json!({"row": rows[2], "sheet": sheet, "at": [200.0, 120.0]}))["tag"].clone();
+
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    // The list's items as the drawing has them, its revisions, and the drawing's record.
+    let printed = |s: &mut Session| {
+        let inspect = exec(s, "drawing.inspect", json!({}));
+        let on_list = inspect["parts_lists"].as_array().unwrap().iter().find(|l| l["table"] == list).cloned().unwrap_or_else(|| panic!("{inspect}"));
+        let items: Vec<String> = on_list["ballooned"].as_array().unwrap_or_else(|| panic!("{on_list}")).iter().map(|r| text(&r["item"])).collect();
+        (items, inspect["revisions"].clone(), s.drawing("test").unwrap().to_json().unwrap())
+    };
+    // The first level as the model counts it: item, part number, count. A model read, so with the drawing closed.
+    let counted = |s: &mut Session| {
+        let top = crate::drawing_scene::tests::with_the_model(s, |s| exec(s, "assembly.bom", json!({"levels": "top"})));
+        let rows = top["rows"].as_array().unwrap().iter();
+        rows.map(|r| (text(&r["item"]), r["part_number"].as_str().unwrap().to_string(), r["count"].as_u64().unwrap())).collect::<Vec<_>>()
+    };
+    let on_the_model = crate::drawing_scene::tests::in_the_model;
+    let first_level =
+        |holders: u64| vec![("1".to_string(), "BP-100".to_string(), 1), ("2".into(), "HL-300".into(), holders), ("3".into(), "SC-M6".into(), 4)];
+
+    let tag_id = ids::decode(tag.as_str().unwrap()).unwrap();
+    w23_assert_assembly_annotations(&s, &balloons, tag_id);
+    let (items, revisions, record) = printed(&mut s);
+    assert_eq!(items, ["1", "2", "3"], "the list's items on the sheet");
+    assert_eq!(counted(&mut s), first_level(2), "the hand counts");
+    assert_eq!((numbers(&revisions), revisions["next"].as_str()), (vec!["1".to_string(), "3".into()], Some("4")), "{revisions}");
+    let tags = &revisions["tags"];
+    assert_eq!(
+        (&tags[0]["tag"], &tags[0]["shows"], &tags[0]["lost"], &tags[0]["at"]),
+        (&tag, &json!("3"), &json!(false), &json!([200.0, 120.0])),
+        "{tags}"
+    );
+
+    // The second holder deleted: only HL-300 drops to 1, every item stays; undone, back to 2.
+    on_the_model(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    assert_eq!(counted(&mut s), first_level(1), "the second holder deleted");
+    parts_on_paper(&s, "rows_after_delete");
+    revisions_on_paper(&s, &["1", "3"]);
+    assert_eq!(printed(&mut s), (items.clone(), revisions.clone(), record.clone()), "the drawing as it was");
+    on_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(counted(&mut s), first_level(2), "undone");
+    parts_on_paper(&s, "rows");
+    w23_assert_assembly_annotations(&s, &balloons, tag_id);
+
+    // The second holder moved 30 mm along Y: the list, the revisions, the tag and the record stay.
+    on_the_model(&mut s, "occurrence.move", json!({"occurrence": second, "space": "world", "translate": [0, 30, 0]}));
+    assert_eq!(counted(&mut s), first_level(2));
+    assert_eq!(printed(&mut s), (items.clone(), revisions.clone(), record.clone()), "a model edit leaves the drawing alone");
+
+    // Saved and opened again: the same SVG, list, revisions, tag and record. By kind of line, so the
+    // colours below are written (an export is all black when not asked, #18991).
+    let svg = |s: &mut Session| exec(s, "drawing.export", json!({"sheet": "Sheet 1", "lines": "kinds"}))["svg"].as_str().unwrap().to_string();
+    parts_on_paper(&s, "rows");
+    revisions_on_paper(&s, &["1", "3"]);
+    w23_assert_assembly_annotations(&s, &balloons, tag_id);
+    // Saved, the design takes its file's name, which its title block shows (#19009): the sheet is
+    // exported once it has its name.
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
+    let before = svg(&mut s);
+    // The lists' and the tag's words stay in the ink, as the title block's do; a balloon's number takes the
+    // words' colour, as a note's does (#18989).
+    let ink = "<path fill=\"#000\" stroke=\"none\" d=\"";
+    let [r, g, b] = solidcraft_io::paper::SheetLines::LIGHT.text;
+    let words = format!("<path fill=\"#{r:02X}{g:02X}{b:02X}\" stroke=\"none\" d=\"");
+    for (object, outlines) in [(list_id, ink), (revision_table, ink), (balloons[0], words.as_str()), (balloons[1], words.as_str()), (tag_id, ink)] {
+        let marker = format!("data-object=\"{object}\"");
+        let group = before.split(&marker).nth(1).unwrap_or_else(|| panic!("missing object {object} in SVG")).split("</g>").next().unwrap();
+        assert!(group.contains(outlines), "missing filled outlines for object {object}");
+    }
+    assert_eq!(svg(&mut opened), before, "the same SVG after save and reopen");
+    parts_on_paper(&opened, "rows");
+    revisions_on_paper(&opened, &["1", "3"]);
+    w23_assert_assembly_annotations(&opened, &balloons, tag_id);
+    assert_eq!(printed(&mut opened), (items, revisions, record), "opened again");
+    assert_eq!(counted(&mut opened), first_level(2));
+}
+
+/// With #19179 the assembly can change while its drawing is open. The W23 sheet's
+/// first-level list and both balloons follow the edit without closing or reopening.
+#[test]
+fn the_open_assembly_sheet_follows_a_deleted_holder() {
+    let (mut s, named) = crate::tests::w23_assembly_sheet();
+    let first = named["first_holder"];
+    let second = named["second_holder"];
+    let block = named["block"];
+    let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    exec(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+    let created = exec(&mut s, "drawing.create", json!({}));
+    assert_eq!(created["sheets"][0]["size_mm"], json!([594.0, 420.0]));
+    let open = s.open_drawing;
+    assert!(open.is_some());
+    let sheet = sheet_of(&s);
+    let top = exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+    let list = id_of(&w23_add_parts_list(&mut s, json!(sheet)));
+    let balloons = [(first, [50.0, 10.0, 40.0], [0.0, 60.0]), (second, [50.0, 50.0, 40.0], [40.0, 60.0])].map(|(holder, point, at)| {
+        let reply = exec(
+            &mut s,
+            "drawing.balloon.add",
+            json!({"view": top, "edge": {"point": point, "path": [holder, block]}, "at": at, "parts_list": ids::encode(list)}),
+        );
+        assert_eq!((&reply["status"], &reply["occurrence"]), (&json!("ok"), &json!([holder, block])), "{reply}");
+        reply["balloon"].as_str().unwrap().to_owned()
+    });
+    assert_ne!(balloons[0], balloons[1]);
+    let counts = |holders: &str| [["1", "BP-100", "1"], ["2", "HL-300", holders], ["3", "SC-M6", "4"]].map(|row| row.map(String::from).to_vec());
+    let inspect = |s: &mut Session, balloon: &str| exec(s, "drawing.balloon.inspect", json!({"balloon": balloon}));
+    let check_sheet = |s: &mut Session, holders: &str, lost: bool| {
+        assert_eq!(s.open_drawing, open);
+        w23_assert_table_on_paper(s, list, &["item", "part_number", "quantity"], &counts(holders));
+        let scene = exec(s, "drawing.scene", json!({"sheet": sheet}));
+        for (i, balloon) in balloons.iter().enumerate() {
+            let removed = lost && i == 1;
+            let info = inspect(s, balloon);
+            let word = scene["balloons"].as_array().unwrap().iter().find(|b| b["balloon"] == json!(balloon)).unwrap();
+            let id = ids::decode(balloon).unwrap();
+            let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|g| g["object"] == json!(id)).unwrap();
+            assert_eq!(info["occurrence"], json!([if i == 0 { first } else { second }, block]));
+            assert_eq!(info["status"], if removed { "lost" } else { "ok" });
+            assert_eq!(info["row_status"], if removed { "not_found" } else { "ok" });
+            assert_eq!((&word["status"], &word["row_status"], &word["drawn"]), (&info["status"], &info["row_status"], &json!(true)));
+            assert_eq!(group["kind"], "balloon");
+            let items = group["items"].as_array().unwrap();
+            let text = items.iter().filter(|item| item["kind"] == "text").collect::<Vec<_>>();
+            let fills = items.iter().filter(|item| item["kind"] == "fill").count();
+            if removed {
+                assert!(text.is_empty() && fills == 0, "{group}");
+                assert!(items.iter().any(|item| item["kind"] == "stroke" && item["closed"] == true), "{group}");
+            } else {
+                assert_eq!((&info["item"], &word["item"]), (&json!("2"), &json!("2")));
+                assert_eq!(info["parts_list"], json!(ids::encode(list)));
+                assert_eq!(text.len(), 1);
+                assert_eq!(text[0]["text"], "2");
+                assert_eq!(fills, 1);
+            }
+        }
+        assert_eq!(s.drawing("test").unwrap().balloons.len(), 2);
+    };
+    exec(&mut s, "drawing.update", json!({}));
+    check_sheet(&mut s, "2", false);
+    let before = inspect(&mut s, &balloons[1])["record"].clone();
+    exec(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    assert_eq!(s.open_drawing, open, "the model edit must not close the sheet");
+    exec(&mut s, "drawing.update", json!({}));
+    check_sheet(&mut s, "1", true);
+    assert_eq!(inspect(&mut s, &balloons[1])["record"], before, "the lost balloon keeps its original reference");
+}
+
+/// Unlike the explicit refresh above, this covers automatic refresh without
+/// `drawing.update`, a stale deferred view until refreshed, and dimension state.
+#[test]
+fn the_open_assembly_sheet_tracks_dimensions_in_both_update_modes() {
+    for deferred in [false, true] {
+        let (mut s, named) = crate::tests::w23_assembly_sheet();
+        let first = named["first_holder"];
+        let second = named["second_holder"];
+        let block = named["block"];
+        let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        exec(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+        let created = exec(&mut s, "drawing.create", json!({}));
+        assert_eq!(created["sheets"][0]["size_mm"], json!([594.0, 420.0]));
+        let open = s.open_drawing;
+        assert!(open.is_some());
+        let sheet = sheet_of(&s);
+        let top =
+            exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+        let list = id_of(&w23_add_parts_list(&mut s, json!(sheet)));
+        let balloons = [(first, [50.0, 10.0, 40.0], [0.0, 60.0]), (second, [50.0, 50.0, 40.0], [40.0, 60.0])].map(|(holder, point, at)| {
+            let reply = exec(
+                &mut s,
+                "drawing.balloon.add",
+                json!({"view": top, "edge": {"point": point, "path": [holder, block]}, "at": at, "parts_list": ids::encode(list)}),
+            );
+            assert_eq!((&reply["status"], &reply["occurrence"]), (&json!("ok"), &json!([holder, block])), "{reply}");
+            reply["balloon"].as_str().unwrap().to_owned()
+        });
+        assert_ne!(balloons[0], balloons[1]);
+        let dims = [(first, [50.0, 10.0, 40.0]), (second, [50.0, 50.0, 40.0])].map(|(holder, point)| {
+            let reply =
+                exec(&mut s, "drawing.dimension.add", json!({"view": top, "kind": {"length": {"edge": {"point": point, "path": [holder, block]}}}}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            reply
+        });
+        assert_ne!(dims[0]["dimension"], dims[1]["dimension"]);
+        let check_dims = |s: &mut Session, lost: bool| {
+            for (i, dim) in dims.iter().enumerate() {
+                let read = exec(s, "drawing.dimension.inspect", json!({"dimension": dim["dimension"]}));
+                assert_eq!(read["status"], if lost && i == 1 { "lost" } else { "ok" }, "{read}");
+                assert_eq!(read["record"], dim["record"]);
+                if !lost || i == 0 {
+                    assert_eq!(read["value"], dim["value"]);
+                }
+            }
+        };
+        let counts = |holders: &str| [["1", "BP-100", "1"], ["2", "HL-300", holders], ["3", "SC-M6", "4"]].map(|row| row.map(String::from).to_vec());
+        let inspect = |s: &mut Session, balloon: &str| exec(s, "drawing.balloon.inspect", json!({"balloon": balloon}));
+        let check_sheet = |s: &mut Session, holders: &str, lost: bool| {
+            assert_eq!(s.open_drawing, open);
+            w23_assert_table_on_paper(s, list, &["item", "part_number", "quantity"], &counts(holders));
+            let scene = exec(s, "drawing.scene", json!({"sheet": sheet}));
+            for (i, balloon) in balloons.iter().enumerate() {
+                let removed = lost && i == 1;
+                let info = inspect(s, balloon);
+                let word = scene["balloons"].as_array().unwrap().iter().find(|b| b["balloon"] == json!(balloon)).unwrap();
+                let id = ids::decode(balloon).unwrap();
+                let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|g| g["object"] == json!(id)).unwrap();
+                assert_eq!(info["occurrence"], json!([if i == 0 { first } else { second }, block]));
+                assert_eq!(info["status"], if removed { "lost" } else { "ok" });
+                assert_eq!(info["row_status"], if removed { "not_found" } else { "ok" });
+                assert_eq!((&word["status"], &word["row_status"], &word["drawn"]), (&info["status"], &info["row_status"], &json!(true)));
+                assert_eq!(group["kind"], "balloon");
+                let items = group["items"].as_array().unwrap();
+                let text = items.iter().filter(|item| item["kind"] == "text").collect::<Vec<_>>();
+                let fills = items.iter().filter(|item| item["kind"] == "fill").count();
+                if removed {
+                    assert!(text.is_empty() && fills == 0, "{group}");
+                    assert!(items.iter().any(|item| item["kind"] == "stroke" && item["closed"] == true), "{group}");
+                } else {
+                    assert_eq!((&info["item"], &word["item"]), (&json!("2"), &json!("2")));
+                    assert_eq!(info["parts_list"], json!(ids::encode(list)));
+                    assert_eq!(text.len(), 1);
+                    assert_eq!(text[0]["text"], "2");
+                    assert_eq!(fills, 1);
+                }
+            }
+            assert_eq!(s.drawing("test").unwrap().balloons.len(), 2);
+        };
+        exec(&mut s, "drawing.set", json!({"updates": if deferred {"deferred"} else {"automatic"}}));
+        exec(&mut s, "drawing.update", json!({}));
+        check_sheet(&mut s, "2", false);
+        check_dims(&mut s, false);
+        let before = inspect(&mut s, &balloons[1])["record"].clone();
+        exec(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        assert_eq!(s.open_drawing, open, "the model edit must not close the sheet");
+        let status = exec(&mut s, "drawing.status", json!({}));
+        assert!(status["waiting"].as_u64().unwrap() > 0, "{status}");
+        if deferred {
+            let held = exec(&mut s, "drawing.scene", json!({"sheet": sheet}));
+            assert!(held["out_of_date"].as_array().unwrap().contains(&top), "{held}");
+            exec(&mut s, "drawing.update", json!({}));
+        }
+        check_sheet(&mut s, "1", true);
+        check_dims(&mut s, true);
+        assert_eq!(inspect(&mut s, &balloons[1])["record"], before, "the lost balloon keeps its original reference");
+    }
+}
+
+/// #28974: a second (and third) parts list added to a sheet without an explicit `place` stacks
+/// clear of existing tables on that sheet rather than landing on top of the first, while a list
+/// on another sheet still starts at the corner and an explicit `place` is kept verbatim.
+#[test]
+fn default_placed_tables_keep_clear_of_existing_tables_on_the_sheet() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let first_reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    let second_reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    let third_reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(first_reply["record"]["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}));
+    assert_eq!(second_reply["record"]["place"]["anchor"]["corner"], json!("top_right"));
+    assert_eq!(third_reply["record"]["place"]["anchor"]["corner"], json!("top_right"));
+
+    let (first, second, third) = (id_of(&first_reply), id_of(&second_reply), id_of(&third_reply));
+    let b1 = on_sheet(&s, first).1.expect("first table bounds");
+    let b2 = on_sheet(&s, second).1.expect("second table bounds");
+    let b3 = on_sheet(&s, third).1.expect("third table bounds");
+    let room = Room::on(&s.drawing("test").unwrap().sheets[0], "test").unwrap();
+    for (label, b) in [("first", b1), ("second", b2), ("third", b3)] {
+        assert!(room.holds(&b), "{label} table stays inside drawing space and off title block: {b:?}");
+    }
+    assert!((b1.min.y - b2.max.y - TABLE_GAP_MM).abs() < 1e-6, "second stacks below first by {TABLE_GAP_MM} mm: {b1:?} vs {b2:?}");
+    assert!((b2.min.y - b3.max.y - TABLE_GAP_MM).abs() < 1e-6, "third stacks below second by {TABLE_GAP_MM} mm: {b2:?} vs {b3:?}");
+    assert!((b1.max.x - b2.max.x).abs() < 1e-6 && (b2.max.x - b3.max.x).abs() < 1e-6);
+
+    // A second revision table stacks above the first at the bottom left.
+    let rev1 = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"})));
+    let rev2 = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"})));
+    let r1 = on_sheet(&s, rev1).1.expect("first revision bounds");
+    let r2 = on_sheet(&s, rev2).1.expect("second revision bounds");
+    assert!(room.holds(&r1) && room.holds(&r2), "revision tables stay inside room: {r1:?} {r2:?}");
+    assert!((r2.min.y - r1.max.y - TABLE_GAP_MM).abs() < 1e-6, "second revision stacks above first: {r1:?} vs {r2:?}");
+
+    // An explicit `place` is preserved verbatim even when it matches an existing table.
+    let explicit = run(
+        &mut s,
+        ADD,
+        json!({"sheet": sheet, "kind": "parts_list", "set": {"place": {"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}}}),
+    );
+    assert_eq!(explicit["record"]["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}));
+
+    // Another sheet with no tables yet still starts at top_right [0, 0].
+    let sheet2 = s.execute("drawing.sheet.add", &json!({})).unwrap()["sheet"].as_str().unwrap().to_string();
+    let on_other = run(&mut s, ADD, json!({"sheet": sheet2, "kind": "parts_list"}));
+    assert_eq!(on_other["record"]["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}));
+}
+
+/// #28974: when no vertical room remains above the title block on the right margin, a second
+/// default-placed parts list shifts left along the top edge instead of overlapping the first
+/// table or the title block.
+#[test]
+fn default_placed_parts_list_shifts_left_when_right_column_hits_title_block() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    // Make the first parts list tall enough that a second identical list cannot fit above the title block.
+    let first = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"row_height_mm": 70.0}})));
+    let second = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"row_height_mm": 70.0}})));
+    let b1 = on_sheet(&s, first).1.expect("first tall table bounds");
+    let b2 = on_sheet(&s, second).1.expect("second tall table bounds");
+    let room = Room::on(&s.drawing("test").unwrap().sheets[0], "test").unwrap();
+    assert!(room.holds(&b1) && room.holds(&b2), "both tables fit off the title block: {b1:?} {b2:?}");
+    let shared = b1.intersection(&b2).size();
+    assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {b1:?} vs {b2:?}");
+    assert!((b1.min.x - b2.max.x - TABLE_GAP_MM).abs() < 1e-6, "second shifted left by {TABLE_GAP_MM} mm: {b1:?} vs {b2:?}");
+    assert!((b1.max.y - b2.max.y).abs() < 1e-6, "second stays aligned with the top margin: {b1:?} vs {b2:?}");
+}
+
+/// #26831: on a sheet whose zones move the drawing border in (an explicit ASME standard), tables
+/// added with no `place` are kept clear of one another, of the title block and of the zone strip
+/// in the sheet as it is drawn, not in its stored border.
+#[test]
+fn default_placed_tables_keep_clear_in_an_asme_sheets_drawing_space() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    s.execute("drawing.gdt.standard", &json!({"standard": "asme"})).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let resolved = d.resolved_sheet(&d.sheets[0]).unwrap();
+    let drawn = d.sheet_drawing_space(&d.sheets[0]).unwrap();
+    assert_ne!(drawn, crate::drawing_table_paper::drawing_space(&d.sheets[0]), "the ASME zones move the drawing border in");
+    let room = Room::on(&resolved, "test").unwrap();
+    let mut placed = Vec::new();
+    for (kind, set) in [
+        ("parts_list", json!({"row_height_mm": 70.0})),
+        ("parts_list", json!({"row_height_mm": 70.0})),
+        ("revision", json!({})),
+        ("revision", json!({})),
+    ] {
+        let id = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": kind, "set": set})));
+        let b = on_sheet(&s, id).1.expect("table bounds");
+        assert!(room.holds(&b), "{kind} stays inside the drawn drawing space and off the title block: {b:?} in {drawn:?}");
+        placed.push(b);
+    }
+    for (i, a) in placed.iter().enumerate() {
+        for b in &placed[i + 1..] {
+            let shared = a.intersection(b).size();
+            assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {a:?} vs {b:?}");
+        }
+    }
+}
+
+/// The ribbon's Revision Table puts the drawing's revision table on the sheet it names, at its
+/// bottom left, as `drawing.table.add` with kind `revision` does, in one undo step; a sheet the
+/// drawing hasn't got is refused and changes nothing.
+#[test]
+fn revision_table_puts_the_revision_table_on_the_sheet() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let steps = s.undo.len();
+    let added = run(&mut s, REVISION_TABLE, json!({"sheet": sheet}));
+    assert_eq!(added["record"]["kind"], json!("revision"), "{added}");
+    assert_eq!(added["record"]["place"]["anchor"]["corner"], json!("bottom_left"), "{added}");
+    assert_eq!((s.undo.len(), s.drawing("test").unwrap().tables.len()), (steps + 1, 1));
+    let before = s.drawing("test").unwrap().clone();
+    assert!(refused(&mut s, REVISION_TABLE, json!({"sheet": "Nowhere"})).contains("Nowhere"));
+    assert!(s.execute(REVISION_TABLE, &json!({"sheet": sheet, "kind": "revision"})).is_err(), "it takes only the sheet");
+    assert_eq!(*s.drawing("test").unwrap().clone(), *before);
+}
+
+/// The ribbon's Revision Table (`drawing.revision_table`) puts a revision table on the sheet named,
+/// at the bottom left, as one undo step.
+#[test]
+fn the_ribbons_revision_table_goes_on_the_sheet() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let steps = s.undo.len();
+    let placed = run(&mut s, "drawing.revision_table", json!({"sheet": sheet}));
+    assert_eq!(placed["record"]["kind"], json!("revision"), "{placed}");
+    assert_eq!(placed["record"]["place"]["anchor"]["corner"], json!("bottom_left"), "{placed}");
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
+}
+
+/// A revision table placed with its first row clears the tables already on the sheet with that row
+/// in it: an empty revision table at the bottom left, then the ribbon's Revision Table with a first
+/// row. Both tables list the row, so both are a row taller; the new one stacks a gap above the
+/// first instead of overlapping it by the row it adds.
+#[test]
+fn a_revision_table_with_its_first_row_stacks_clear_of_the_others() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let first = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"})));
+    let row = json!({"description": "First Issue", "date": "16/12/2026", "designer": "R. Brown"});
+    let second = id_of(&run(&mut s, REVISION_TABLE, json!({"sheet": sheet, "first": row})));
+    assert_eq!(s.drawing("test").unwrap().revisions.rows().len(), 1, "the first row is added");
+    let a = on_sheet(&s, first).1.expect("first table bounds");
+    let b = on_sheet(&s, second).1.expect("second table bounds");
+    let shared = a.intersection(&b).size();
+    assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {a:?} vs {b:?}");
+    assert!((b.min.y - a.max.y - TABLE_GAP_MM).abs() < 1e-6, "the second stacks a gap above the first: {a:?} vs {b:?}");
 }

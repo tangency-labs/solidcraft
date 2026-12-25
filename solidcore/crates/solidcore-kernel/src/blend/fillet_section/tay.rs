@@ -12,6 +12,7 @@
 use crate::math::det;
 use core::ops::{Add, Div, Mul, Sub};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::interval::Ivl;
 use super::series::{GnScalar, VSer};
@@ -132,19 +133,19 @@ impl TayScalar for Ivl {
     }
 }
 
-/// `sm_Tay`: a series truncated at `x^TAY`, `c[i]` the coefficient of `x^i`.
+/// `sm_Tay`: a series holding `N` coefficients, `c[i]` the coefficient of `x^i`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Tay<S> {
+pub struct TayN<S, const N: usize> {
     /// The coefficients.
-    pub c: [S; TAY + 1],
+    pub c: [S; N],
 }
 
-impl<S: Ring> Tay<S> {
+impl<S: Ring, const N: usize> TayN<S, N> {
     /// `sm_Tay()`: zero.
     #[must_use]
     pub fn zero() -> Self {
         Self {
-            c: [S::lift(0.0); TAY + 1],
+            c: [S::lift(0.0); N],
         }
     }
 
@@ -171,7 +172,7 @@ impl<S: Ring> Tay<S> {
     }
 }
 
-impl<S: Ring> Ring for Tay<S> {
+impl<S: Ring, const N: usize> Ring for TayN<S, N> {
     /// `sm_Tay(double d)`: the constant d.
     fn lift(d: f64) -> Self {
         let mut r = Self::zero();
@@ -180,7 +181,7 @@ impl<S: Ring> Ring for Tay<S> {
     }
 }
 
-impl<S: Ring> Add for Tay<S> {
+impl<S: Ring, const N: usize> Add for TayN<S, N> {
     type Output = Self;
     fn add(self, b: Self) -> Self {
         let mut r = Self::zero();
@@ -191,7 +192,7 @@ impl<S: Ring> Add for Tay<S> {
     }
 }
 
-impl<S: Ring> Sub for Tay<S> {
+impl<S: Ring, const N: usize> Sub for TayN<S, N> {
     type Output = Self;
     fn sub(self, b: Self) -> Self {
         let mut r = Self::zero();
@@ -202,11 +203,11 @@ impl<S: Ring> Sub for Tay<S> {
     }
 }
 
-impl<S: Ring> Mul for Tay<S> {
+impl<S: Ring, const N: usize> Mul for TayN<S, N> {
     type Output = Self;
     fn mul(self, b: Self) -> Self {
         let mut r = Self::zero();
-        for i in 0..=TAY {
+        for i in 0..N {
             let mut sum = S::lift(0.0);
             for k in 0..=i {
                 sum = sum + self.at(k) * b.at(i - k);
@@ -217,13 +218,13 @@ impl<S: Ring> Mul for Tay<S> {
     }
 }
 
-impl<S: Ring> Div for Tay<S> {
+impl<S: Ring, const N: usize> Div for TayN<S, N> {
     type Output = Self;
     /// `q_i = (a_i - sum_{k=1..i} b_k q_(i-k)) / b_0` (an interval `b_0` holding 0 gives
     /// the whole line).
     fn div(self, b: Self) -> Self {
         let mut r = Self::zero();
-        for i in 0..=TAY {
+        for i in 0..N {
             let mut sum = self.at(i);
             for k in 1..=i {
                 sum = sum - b.at(k) * r.at(i - k);
@@ -236,10 +237,10 @@ impl<S: Ring> Div for Tay<S> {
 
 /// `sm_TaySqrt`: `r_0 = sqrt(y_0)`, `r_i = (y_i - sum_{k=1..i-1} r_k r_(i-k)) / (2 r_0)`.
 #[must_use]
-pub fn tay_sqrt<S: TayScalar>(y: &Tay<S>) -> Tay<S> {
-    let mut r = Tay::zero();
+pub fn tay_sqrt<S: TayScalar, const N: usize>(y: &TayN<S, N>) -> TayN<S, N> {
+    let mut r = TayN::zero();
     r.set(0, y.at(0).sqrt_s());
-    for i in 1..=TAY {
+    for i in 1..N {
         let mut sum = y.at(i);
         for k in 1..i {
             sum = sum - r.at(k) * r.at(i - k);
@@ -248,6 +249,9 @@ pub fn tay_sqrt<S: TayScalar>(y: &Tay<S>) -> Tay<S> {
     }
     r
 }
+
+/// A series with the certificate's usual truncation.
+pub type Tay<S> = TayN<S, { TAY + 1 }>;
 
 /// `sm_TaySinCos`: `sin u` and `cos u`, coefficient by coefficient from
 /// `(sin u)' = cos u u'`, `(cos u)' = -sin u u'`.
@@ -307,6 +311,45 @@ pub fn gn_area_integrand<Z: Ring>(n: usize, t: f64, w: Z) -> Z {
 pub fn gn_area_sum<Z: Ring>(n: usize, w: Z) -> Z {
     let mut sum = Z::lift(0.0);
     for i in 0..=AREA_N {
+        sum = sum + area_term(n, i, w);
+    }
+    sum / Z::lift(3.0 * f64::from(AREA_N))
+}
+
+/// Term `i` of [`gn_area_sum`]: the integrand at node `i` times its Simpson weight.
+fn area_term<Z: Ring>(n: usize, i: i32, w: Z) -> Z {
+    let c = if i == 0 || i == AREA_N {
+        1.0
+    } else if i % 2 != 0 {
+        4.0
+    } else {
+        2.0
+    };
+    Z::lift(c) * gn_area_integrand(n, f64::from(i) / f64::from(AREA_N), w)
+}
+
+/// Node `i`'s factors of [`gn_area_integrand`] that do not depend on w, each formed as the
+/// integrand forms it (`Z::lift(t)`, `u = 1 - t`, `t^(n+1)`, `u^(n+1)`, `t u`, `D^2`), so
+/// [`area_term_at`] over them is [`area_term`], bit for bit.
+#[derive(Clone, Copy, Debug)]
+struct AreaNode<Z> {
+    /// The Simpson weight, lifted.
+    c: Z,
+    /// t, lifted.
+    t: Z,
+    /// `t^(n+1)`.
+    tn: Z,
+    /// `(1 - t)^(n+1)`.
+    un: Z,
+    /// `t (1 - t)`.
+    tu: Z,
+    /// `D^2`, `D = (1 - t)^(n+1) + t^(n+1)`.
+    dd: Z,
+}
+
+impl<Z: Ring> AreaNode<Z> {
+    /// Node `i` of the order-n sum.
+    fn new(n: usize, i: i32) -> Self {
         let c = if i == 0 || i == AREA_N {
             1.0
         } else if i % 2 != 0 {
@@ -314,9 +357,102 @@ pub fn gn_area_sum<Z: Ring>(n: usize, w: Z) -> Z {
         } else {
             2.0
         };
-        sum = sum + Z::lift(c) * gn_area_integrand(n, f64::from(i) / f64::from(AREA_N), w);
+        let one = Z::lift(1.0);
+        let t = Z::lift(f64::from(i) / f64::from(AREA_N));
+        let u = one - t;
+        let tn = pow_n(t, n + 1);
+        let un = pow_n(u, n + 1);
+        let d = un + tn;
+        Self {
+            c: Z::lift(c),
+            t,
+            tn,
+            un,
+            tu: t * u,
+            dd: d * d,
+        }
     }
-    sum / Z::lift(3.0 * f64::from(AREA_N))
+}
+
+/// [`area_term`] from the node's factors that do not depend on w: the same operations on
+/// the same operands, in the same order ([`gn_area_integrand`]'s `w t` and `1 - w`, each
+/// formed twice there, are formed once).
+fn area_term_at<Z: Ring>(n: usize, node: &AreaNode<Z>, w: Z) -> Z {
+    let one = Z::lift(1.0);
+    let wt = w * node.t;
+    let v = one - w;
+    let d1 = v + wt;
+    let d2 = one - wt;
+    let num = v
+        * v
+        * node.tn
+        * node.un
+        * (Z::lift((n + 2) as f64) * d1 * d2 + node.tu * w * (Z::lift(2.0) - w));
+    node.c * (num / (node.dd * d1 * d1 * d2 * d2))
+}
+
+/// The orders whose nodes [`area_nodes`] keeps for the process.
+const KEPT_ORDERS: usize = 8;
+
+/// The nodes of the order-n sum of series ([`AreaNode`]), formed once for the process for
+/// an order below [`KEPT_ORDERS`] (about 1 MB an order), else for this call.
+fn area_nodes(n: usize) -> std::borrow::Cow<'static, [AreaNode<Tay<Ivl>>]> {
+    static KEPT: [OnceLock<Vec<AreaNode<Tay<Ivl>>>>; KEPT_ORDERS] =
+        [const { OnceLock::new() }; KEPT_ORDERS];
+    let form = || {
+        (0..=AREA_N)
+            .map(|i| AreaNode::new(n, i))
+            .collect::<Vec<_>>()
+    };
+    match KEPT.get(n) {
+        Some(kept) => std::borrow::Cow::Borrowed(kept.get_or_init(form).as_slice()),
+        None => std::borrow::Cow::Owned(form()),
+    }
+}
+
+/// The nodes of one item of [`gn_area_sum_shared`].
+const AREA_NODES_PER_ITEM: usize = 128;
+
+/// The most threads [`gn_area_sum_shared`] shares one sum over.
+const AREA_MOST_THREADS: usize = 8;
+
+/// [`gn_area_sum`] of a series in w, its terms worked out from the nodes' factors that do
+/// not depend on w ([`area_nodes`], kept) on threads beside each other
+/// ([`solidcore_par::map`], [`AREA_NODES_PER_ITEM`] nodes an item), then added up on the
+/// calling thread in node order, as [`gn_area_sum`] adds them: the same sum, bit for bit.
+/// Not upstream: a sum of series over a cell of w took about 10 ms on one thread, and a
+/// G^n section certificate's root finding waits for them one after another
+/// ([`GnAreaCells`]). The threads are started for the call and the caller only waits for
+/// them: it may hold a cell's `OnceLock` while it fills it, so it must not take up other
+/// work meanwhile.
+#[must_use]
+pub fn gn_area_sum_shared(n: usize, w: Tay<Ivl>) -> Tay<Ivl> {
+    let nodes = area_nodes(n);
+    // each item's first node
+    let mut items = Vec::new();
+    let mut first = 0;
+    while first < nodes.len() {
+        items.push(first);
+        first += AREA_NODES_PER_ITEM;
+    }
+    let terms = solidcore_par::map("solidcore-area", &items, AREA_MOST_THREADS, |&first| {
+        let end = nodes.len().min(first + AREA_NODES_PER_ITEM);
+        nodes
+            .get(first..end)
+            .unwrap_or_default()
+            .iter()
+            .map(|node| area_term_at(n, node, w))
+            .collect::<Vec<_>>()
+    });
+    if terms.iter().any(Option::is_none) {
+        // an item panicked: the sum on this thread, which panics as it did
+        return gn_area_sum(n, w);
+    }
+    let mut sum = Tay::lift(0.0);
+    for term in terms.into_iter().flatten().flatten() {
+        sum = sum + term;
+    }
+    sum / Tay::lift(3.0 * f64::from(AREA_N))
 }
 
 /// `sm_GnWedgeCos`: the cosine of the angle between the ball's radii to its contacts,
@@ -401,23 +537,86 @@ pub fn gn_invert<S: Ring>(tg: &Tay<S>, d: &Tay<S>, w0: S) -> Tay<S> {
 /// `I^(m)(w) / m!` for every w in it, and the hull of the cells an interval meets holds
 /// them over that interval. An interval off the grid is taken on its own, and I at a
 /// point of w (the root's guess) too: each once, kept by its ends' bits (the same w, the
-/// same sum; f9b133a, smlib#109).
-#[derive(Clone, Debug, Default, PartialEq)]
+/// same sum; f9b133a, smlib#109), an interval's ends first widened to a grid matched to
+/// its width ([`snap_out`], #13383).
+#[derive(Clone, Debug, Default)]
 pub struct GnAreaCells {
     /// `lOrder`: n.
     pub order: usize,
     /// `sE`: the cells' ends.
     pub ends: Vec<f64>,
-    /// `sHave`, `sI`: the cells' series, once computed.
-    pub series: Vec<Option<Tay<Ivl>>>,
+    /// `sHave`, `sI`, `sOff`, `sAt`: the enclosures, one store shared by this one's copies
+    /// (not upstream: the section build's spans certified beside each other read and add to
+    /// one store, [`super::section`]'s `SpanAhead`). Each is worked out once, by the first
+    /// copy that asks for it, from its cell, its interval or its point alone, so which copy
+    /// that was changes no bit of it; a copy asking while another works it out waits for it.
+    memo: Arc<Mutex<AreaMemo>>,
+}
+
+/// One enclosure of [`GnAreaCells`]: empty until the first copy that asks works it out.
+type Slot<T> = Arc<OnceLock<T>>;
+
+/// [`GnAreaCells`]' enclosures, each a slot taken out under the store's lock and filled
+/// outside it.
+#[derive(Debug, Default)]
+struct AreaMemo {
+    /// `sHave`, `sI`: the cells' series.
+    series: Vec<Slot<Tay<Ivl>>>,
     /// `sOff`: the intervals off the grid, by their ends' bits.
-    pub off: BTreeMap<(u64, u64), Tay<Ivl>>,
+    off: BTreeMap<(u64, u64), Slot<Tay<Ivl>>>,
     /// `sAt`: I at points of w, by their bits.
-    pub at: BTreeMap<u64, Ivl>,
+    at: BTreeMap<u64, Slot<Ivl>>,
+}
+
+/// The enclosures a store holds: the cells' series (each or none) and those off the grid
+/// and at points, by their keys.
+type AreaValues = (
+    Vec<Option<Tay<Ivl>>>,
+    BTreeMap<(u64, u64), Tay<Ivl>>,
+    BTreeMap<u64, Ivl>,
+);
+
+impl AreaMemo {
+    /// The enclosures worked out so far.
+    fn values(&self) -> AreaValues {
+        (
+            self.series.iter().map(|s| s.get().copied()).collect(),
+            self.off
+                .iter()
+                .filter_map(|(key, s)| s.get().map(|v| (*key, *v)))
+                .collect(),
+            self.at
+                .iter()
+                .filter_map(|(key, s)| s.get().map(|v| (*key, *v)))
+                .collect(),
+        )
+    }
+}
+
+impl PartialEq for GnAreaCells {
+    /// The same grid and the same enclosures worked out (one store, or two that hold the
+    /// same).
+    fn eq(&self, other: &Self) -> bool {
+        if self.order != other.order || self.ends != other.ends {
+            return false;
+        }
+        if Arc::ptr_eq(&self.memo, &other.memo) {
+            return true;
+        }
+        let mine = self.memo().values();
+        mine == other.memo().values()
+    }
 }
 
 impl GnAreaCells {
-    /// `Init`: `cells` cells over `[lo, hi]`.
+    /// The store, also after a panic on another thread that held it (its lock is only held
+    /// to take out or add a slot).
+    fn memo(&self) -> MutexGuard<'_, AreaMemo> {
+        self.memo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `Init`: `cells` cells over `[lo, hi]`, with a store of its own (copies taken before
+    /// keep the one they share).
     pub fn init(&mut self, n: usize, lo: f64, hi: f64, cells: u16) {
         self.order = n;
         self.ends.clear();
@@ -425,34 +624,85 @@ impl GnAreaCells {
             self.ends
                 .push(lo + (hi - lo) * f64::from(k) / f64::from(cells));
         }
-        self.series = vec![None; usize::from(cells)];
-        self.off.clear();
-        self.at.clear();
+        self.memo = Arc::new(Mutex::new(AreaMemo {
+            series: (0..cells).map(|_| Slot::default()).collect(),
+            ..AreaMemo::default()
+        }));
+    }
+
+    /// Takes in the enclosures `other`, cells on the same grid, worked out and this one has
+    /// not (nothing where they share this one's store). Each is worked out from its cell,
+    /// its interval or its point alone, so either one's is the other's: what this one holds
+    /// afterwards only saves work. Another grid's are left out. Not upstream.
+    pub fn absorb(&mut self, other: &GnAreaCells) {
+        if Arc::ptr_eq(&self.memo, &other.memo)
+            || self.order != other.order
+            || self.ends != other.ends
+        {
+            return;
+        }
+        let (series, off, at) = other.memo().values();
+        let mut mine = self.memo();
+        for (slot, theirs) in mine.series.iter().zip(series) {
+            if let Some(v) = theirs {
+                let _ = slot.set(v);
+            }
+        }
+        for (key, v) in off {
+            let _ = mine.off.entry(key).or_default().set(v);
+        }
+        for (key, v) in at {
+            let _ = mine.at.entry(key).or_default().set(v);
+        }
+    }
+
+    /// How many cells, intervals off the grid and points have their enclosures worked out.
+    #[cfg(test)]
+    fn kept(&self) -> (usize, usize, usize) {
+        let (series, off, at) = self.memo().values();
+        (series.iter().flatten().count(), off.len(), at.len())
     }
 
     /// `At`: I at `w`, an enclosure.
     pub fn at(&mut self, k: &Kernel, w: f64) -> Ivl {
         let order = self.order;
-        *self.at.entry(w.to_bits()).or_insert_with(|| {
+        let slot = Arc::clone(self.memo().at.entry(w.to_bits()).or_default());
+        *slot.get_or_init(|| {
             count_area_sum(k);
             gn_area_sum::<Ivl>(order, Ivl::from(w))
         })
     }
 
-    /// `Over`'s interval off the grid, taken on its own once.
-    fn off_grid(&mut self, k: &Kernel, w: Ivl) -> Tay<Ivl> {
+    /// `Over`'s interval off the grid, taken on its own once, and the interval it is summed
+    /// over: `w` widened by [`snap_out`], or `w` itself where the widened interval would
+    /// reach w = 1 and `w` does not (I's integrand divides by `1 - w + w t` and `1 - w t`,
+    /// which vanish there; the sum over `w` stays finite).
+    fn off_grid(&mut self, k: &Kernel, w: Ivl) -> (Tay<Ivl>, Ivl) {
         let order = self.order;
-        *self
-            .off
-            .entry((w.lo.to_bits(), w.hi.to_bits()))
-            .or_insert_with(|| {
-                count_area_sum(k);
-                gn_area_sum(order, Tay::of_terms(w, Ivl::from(1.0)))
-            })
+        let wide = snap_out(w);
+        let w = if wide.hi >= 1.0 && w.hi < 1.0 {
+            w
+        } else {
+            wide
+        };
+        let key = (w.lo.to_bits(), w.hi.to_bits());
+        let slot = Arc::clone(self.memo().off.entry(key).or_default());
+        let series = *slot.get_or_init(|| {
+            count_area_sum(k);
+            gn_area_sum_shared(order, Tay::of_terms(w, Ivl::from(1.0)))
+        });
+        (series, w)
     }
 
     /// `Over`: the series of I in w over the interval `w`.
     pub fn over(&mut self, k: &Kernel, w: Ivl) -> Tay<Ivl> {
+        self.over_held(k, w).0
+    }
+
+    /// [`Self::over`], and an interval that holds `w` over all of which the series holds
+    /// I's coefficients: off the grid the interval it was summed over (#13383), on the
+    /// grid `w` itself (the cells' hull holds more; the fork's Newton test takes `w`).
+    pub fn over_held(&mut self, k: &Kernel, w: Ivl) -> (Tay<Ivl>, Ivl) {
         let cells = self.ends.len().saturating_sub(1);
         let (Some(&front), Some(&back)) = (self.ends.first(), self.ends.last()) else {
             return self.off_grid(k, w);
@@ -472,17 +722,51 @@ impl GnAreaCells {
                 continue;
             };
             let order = self.order;
-            let Some(slot) = self.series.get_mut(k) else {
+            let Some(slot) = self.memo().series.get(k).map(Arc::clone) else {
                 continue;
             };
-            let sk = *slot.get_or_insert_with(|| {
-                gn_area_sum(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
+            let sk = *slot.get_or_init(|| {
+                gn_area_sum_shared(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
             });
             for (rm, &sm) in r.c.iter_mut().zip(&sk.c) {
                 *rm = if k == k0 { sm } else { rm.hull(sm) };
             }
         }
-        r
+        (r, w)
+    }
+}
+
+/// The exponent bits of an f64: of a positive normal `d` (sign bit clear), they alone are
+/// `2^floor(log2 d)`.
+const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+
+/// An interval of w widened outward to a power-of-two grid matched to its width, so the
+/// near-equal intervals the root's Newton steps and the pieces of one span ask about
+/// (#13383: an edge whose thumbweight hardly varies) share one area sum. The step is
+/// `2^floor(log2 d) / 4`, `d` the width as rounded (`w.hi - w.lo` in f64): a power of two
+/// in `(d / 8, d / 4]`. Each end moves out by less than a step, so the interval grows by
+/// less than half its width (at most 1.5 times as wide), and dividing by the step,
+/// flooring and multiplying back are exact: the result holds `w`, and a sum over it holds
+/// the sums over `w`. The grids of different widths are nested (powers of two), so where
+/// both are widened, an interval inside another widens to one inside the other's widened
+/// interval. A point, an interval with a NaN or infinite end or width, one too narrow for
+/// a normal step, or one whose snapped ends do not hold it is kept as it is.
+fn snap_out(w: Ivl) -> Ivl {
+    let d = w.hi - w.lo;
+    if !(d.is_normal() && d > 0.0 && w.lo.is_finite() && w.hi.is_finite()) {
+        return w;
+    }
+    // 2^floor(log2 d), from the exponent bits (d > 0 and normal), over 4
+    let step = f64::from_bits(d.to_bits() & EXP_MASK) * 0.25;
+    if !step.is_normal() {
+        return w;
+    }
+    let lo = (w.lo / step).floor() * step;
+    let hi = (w.hi / step).ceil() * step;
+    if lo <= w.lo && hi >= w.hi && lo.is_finite() && hi.is_finite() {
+        Ivl::new(lo, hi)
+    } else {
+        w
     }
 }
 
@@ -544,6 +828,33 @@ mod tests {
         }
     }
 
+    /// The sum shared over threads from the kept node factors ([`gn_area_sum_shared`]) is
+    /// the serial sum, bit for bit: as series over points and intervals of w (a cell's sum,
+    /// an interval's off the grid), for orders whose nodes are kept and one whose are not;
+    /// and each node's term from its factors is the integrand's term.
+    #[test]
+    fn shared_area_sum_is_the_serial_sum_bit_for_bit() {
+        let bits = |v: Ivl| (v.lo.to_bits(), v.hi.to_bits());
+        for n in [2, 3, 4, KEPT_ORDERS] {
+            for (lo, hi) in [(-0.3, -0.3), (-0.31, -0.29), (-1.0, 0.5), (0.6, 0.7)] {
+                let series = Tay::of_terms(Ivl::new(lo, hi), Ivl::from(1.0));
+                let serial = gn_area_sum(n, series);
+                let shared = gn_area_sum_shared(n, series);
+                for (a, b) in serial.c.iter().zip(&shared.c) {
+                    assert_eq!(bits(*a), bits(*b), "{n} [{lo}, {hi}]");
+                }
+            }
+        }
+        let w = Tay::of_terms(Ivl::new(-0.31, -0.29), Ivl::from(1.0));
+        for i in [0, 1, 2, AREA_N / 2 + 1, AREA_N - 1, AREA_N] {
+            let a = area_term(3, i, w);
+            let b = area_term_at(3, &AreaNode::new(3, i), w);
+            for (x, y) in a.c.iter().zip(&b.c) {
+                assert_eq!(bits(*x), bits(*y), "node {i}");
+            }
+        }
+    }
+
     #[test]
     fn cells_hold_the_series_over_their_cells() {
         let k = Kernel::default();
@@ -555,21 +866,72 @@ mod tests {
         for (ri, ai) in r.c.iter().zip(&at.c) {
             assert!(ri.lo <= *ai && *ai <= ri.hi);
         }
-        assert!(cells.series.iter().filter(|s| s.is_some()).count() >= 1);
+        assert!(cells.kept().0 >= 1);
         // off the grid: taken on its own
         let off = cells.over(&k, Ivl::new(0.6, 0.7));
         assert!(off.c[0].lo <= gn_area_sum(2, 0.65) && gn_area_sum(2, 0.65) <= off.c[0].hi);
     }
 
+    /// Copies of the cells share what any of them computed (the section build's spans
+    /// certified beside each other): a sum one copy computed is the other's, bit for bit,
+    /// and not computed again. Cells set up apart on the same grid take in each other's
+    /// ([`GnAreaCells::absorb`]); another grid's are left out; `init` starts a store of its
+    /// own, and the copies taken before keep theirs.
+    #[test]
+    fn copies_of_the_cells_share_what_either_computed() {
+        let k = Kernel::default();
+        let bits = |t: &Tay<Ivl>| t.c.map(|c| (c.lo.to_bits(), c.hi.to_bits()));
+        let mut a = GnAreaCells::default();
+        a.init(3, -1.0, 0.5, 8);
+        let mut b = a.clone();
+        let off = a.over(&k, Ivl::new(0.6, 0.7));
+        let at = b.at(&k, -0.4);
+        let cell = b.over(&k, Ivl::new(0.15, 0.3));
+        assert_eq!(k.blend_counts.get().area_sums, 2);
+        assert_eq!(bits(&b.over(&k, Ivl::new(0.6, 0.7))), bits(&off));
+        assert_eq!(a.at(&k, -0.4).lo.to_bits(), at.lo.to_bits());
+        assert_eq!(bits(&a.over(&k, Ivl::new(0.15, 0.3))), bits(&cell));
+        assert_eq!(k.blend_counts.get().area_sums, 2);
+        assert_eq!(a, b);
+        assert_eq!(a.kept(), (1, 1, 1));
+        // set up apart on the same grid: taken in, the same sums, not computed again
+        let mut c = GnAreaCells::default();
+        c.init(3, -1.0, 0.5, 8);
+        let at_c = c.at(&k, -0.6);
+        let off_c = c.over(&k, Ivl::new(0.75, 0.8));
+        a.absorb(&c);
+        let counted = k.blend_counts.get().area_sums;
+        assert_eq!(a.at(&k, -0.6).hi.to_bits(), at_c.hi.to_bits());
+        assert_eq!(bits(&b.over(&k, Ivl::new(0.75, 0.8))), bits(&off_c));
+        assert_eq!(k.blend_counts.get().area_sums, counted);
+        assert_eq!(b.kept(), (1, 2, 2));
+        // another grid's are left out
+        let mut other = GnAreaCells::default();
+        other.init(3, -1.0, 0.25, 8);
+        let _ = other.at(&k, -0.7);
+        a.absorb(&other);
+        assert_eq!(a.kept(), (1, 2, 2));
+        // a store of its own after init; the copy keeps the one it shared
+        a.init(3, -1.0, 0.5, 8);
+        assert_eq!(a.kept(), (0, 0, 0));
+        assert_eq!(b.kept(), (1, 2, 2));
+        assert_ne!(a, b);
+    }
+
     /// f9b133a (smlib#109): an interval off the grid and a point of w are each summed once,
-    /// and a kept sum is the one a fresh sum gives, bit for bit; `Init` forgets them.
+    /// and a kept sum is the one a fresh sum gives, bit for bit; `Init` forgets them. Since
+    /// #13383 an interval is kept by its ends widened to a grid matched to its width
+    /// ([`snap_out`]): the fresh sum is the widened interval's.
     #[test]
     fn sums_off_the_cells_are_kept_by_their_bits() {
         let k = Kernel::default();
         let mut cells = GnAreaCells::default();
         cells.init(3, -1.0, 0.5, 8);
         let off = Ivl::new(0.6, 0.7);
-        let fresh_off = gn_area_sum(3, Tay::of_terms(off, Ivl::from(1.0)));
+        // width 0.1: a step of 2^-6, so [38, 45] steps
+        let wide = snap_out(off);
+        assert_eq!((wide.lo, wide.hi), (38.0 / 64.0, 45.0 / 64.0));
+        let fresh_off = gn_area_sum(3, Tay::of_terms(wide, Ivl::from(1.0)));
         let fresh_at = gn_area_sum::<Ivl>(3, Ivl::from(-0.25));
         for _ in 0..3 {
             assert_eq!(cells.over(&k, off), fresh_off);
@@ -579,13 +941,137 @@ mod tests {
         // inside the grid: the cells', not counted
         let _ = cells.over(&k, Ivl::new(-0.3, -0.2));
         assert_eq!(k.blend_counts.get().area_sums, 2);
-        // another point, and the next ulp of the same interval's end, are other sums
+        // another point is another sum; the next ulp of the same interval's end widens to
+        // the same interval and shares its sum, one past the grid's next step does not
         let _ = cells.at(&k, -0.24);
         let _ = cells.over(&k, Ivl::new(0.6, f64::from_bits(0.7_f64.to_bits() + 1)));
+        assert_eq!(k.blend_counts.get().area_sums, 3);
+        let _ = cells.over(&k, Ivl::new(0.6, 0.71));
         assert_eq!(k.blend_counts.get().area_sums, 4);
         cells.init(3, -1.0, 0.5, 8);
-        assert!(cells.off.is_empty() && cells.at.is_empty());
+        assert_eq!((cells.kept().1, cells.kept().2), (0, 0));
         let _ = cells.at(&k, -0.25);
         assert_eq!(k.blend_counts.get().area_sums, 5);
+    }
+
+    /// #13383: the widened interval holds the interval, grows by at most half its width,
+    /// and keeps a point or an interval with an infinite end as they are; nearby
+    /// intervals of about the same width widen to the same one.
+    #[test]
+    fn snap_out_holds_the_interval_and_shares_nearby_ones() {
+        let cases = [
+            (0.6, 0.7),
+            (-0.5252124045875581, -0.5252124045875555),
+            (-1.0e-300, 1.0e-300),
+            (1.0e10, 1.0e10 + 3.0),
+            (-0.3, -0.2999999),
+        ];
+        for (lo, hi) in cases {
+            let s = snap_out(Ivl::new(lo, hi));
+            assert!(
+                s.lo <= lo && s.hi >= hi,
+                "[{lo}, {hi}] -> [{}, {}]",
+                s.lo,
+                s.hi
+            );
+            assert!(
+                (s.hi - s.lo) <= 1.5 * (hi - lo),
+                "[{lo}, {hi}] grew past half"
+            );
+        }
+        for (lo, hi) in [(0.5, 0.5), (0.0, f64::INFINITY), (f64::NEG_INFINITY, 0.0)] {
+            let s = snap_out(Ivl::new(lo, hi));
+            assert_eq!(
+                (s.lo.to_bits(), s.hi.to_bits()),
+                (lo.to_bits(), hi.to_bits())
+            );
+        }
+        // a few ulps apart, the same width's grid: one interval
+        let a = snap_out(Ivl::new(0.25 + 1.0e-9, 0.25 + 9.0e-9));
+        let b = snap_out(Ivl::new(0.25 + 1.0e-9 + 2.0e-16, 0.25 + 9.0e-9 - 3.0e-16));
+        assert_eq!(
+            (a.lo.to_bits(), a.hi.to_bits()),
+            (b.lo.to_bits(), b.hi.to_bits())
+        );
+    }
+
+    /// #13383: the cases [`snap_out`]'s proof turns on. Kept as they are: a NaN end, a
+    /// width that overflows (`d = inf`), a subnormal width. On its grid already: the same
+    /// interval. The worst growth: a width just over four steps whose low end is just under
+    /// a grid line and high end just over one, six steps wide after (`1.5 d` less a hair).
+    /// Nested: an interval inside another widens inside the other's widened interval.
+    #[test]
+    fn snap_out_keeps_what_it_cannot_widen_and_nests() {
+        let same = |lo: f64, hi: f64| {
+            let s = snap_out(Ivl::new(lo, hi));
+            assert_eq!(
+                (s.lo.to_bits(), s.hi.to_bits()),
+                (lo.to_bits(), hi.to_bits()),
+                "[{lo}, {hi}] -> [{}, {}]",
+                s.lo,
+                s.hi
+            );
+        };
+        same(f64::NAN, 0.5);
+        same(0.5, f64::NAN);
+        same(-1.0e308, 1.0e308);
+        same(0.0, 4.0 * f64::from_bits(1));
+        same(0.5, 0.75);
+        // step 2^-5: lo 2^-5 - 2^-20 floors to 0, hi 5 * 2^-5 + 2^-20 ceils to 6 * 2^-5
+        let nudge = 9.5367431640625e-7; // 2^-20
+        let lo = 0.03125 - nudge;
+        let hi = 0.15625 + nudge;
+        let s = snap_out(Ivl::new(lo, hi));
+        assert_eq!((s.lo, s.hi), (0.0, 0.1875));
+        let grown = (s.hi - s.lo) / (hi - lo);
+        assert!(grown > 1.4999 && grown < 1.5, "{grown}");
+        let nested = [
+            ((0.6, 0.7), (0.61, 0.69)),
+            ((0.6, 0.7), (0.6, 0.6000001)),
+            ((-0.53, -0.52), (-0.5252124045875581, -0.5252124045875555)),
+            (
+                (0.25 + 1.0e-9, 0.25 + 9.0e-9),
+                (0.25 + 2.0e-9, 0.25 + 3.0e-9),
+            ),
+        ];
+        for ((olo, ohi), (ilo, ihi)) in nested {
+            let (o, i) = (snap_out(Ivl::new(olo, ohi)), snap_out(Ivl::new(ilo, ihi)));
+            assert!(
+                o.lo <= i.lo && i.hi <= o.hi,
+                "[{ilo}, {ihi}] -> [{}, {}] not in [{}, {}]",
+                i.lo,
+                i.hi,
+                o.lo,
+                o.hi
+            );
+        }
+    }
+
+    /// #13383: off the cells' grid, an interval whose widened interval would reach w = 1
+    /// (where I's integrand divides by 0) is summed as it is: `[0.82, 0.98]`, width 0.16,
+    /// step 2^-5, would widen to `[0.8125, 1]`. The series is finite, and the interval it
+    /// holds is the one asked. One whose widened interval stays under 1 is widened.
+    #[test]
+    fn sums_off_the_cells_stay_below_one() {
+        let k = Kernel::default();
+        let mut cells = GnAreaCells::default();
+        cells.init(2, -0.6, -0.5, 8);
+        let w = Ivl::new(0.82, 0.98);
+        assert_eq!(snap_out(w).hi, 1.0);
+        let (series, held) = cells.over_held(&k, w);
+        assert_eq!((held.lo, held.hi), (0.82, 0.98));
+        assert!(
+            series
+                .c
+                .iter()
+                .all(|c| c.lo.is_finite() && c.hi.is_finite()),
+            "{series:?}"
+        );
+        let (_, held) = cells.over_held(&k, Ivl::new(0.6, 0.7));
+        assert_eq!((held.lo, held.hi), (38.0 / 64.0, 45.0 / 64.0));
+        // on the grid: the interval asked
+        let on = Ivl::new(-0.58, -0.52);
+        let (_, held) = cells.over_held(&k, on);
+        assert_eq!((held.lo, held.hi), (on.lo, on.hi));
     }
 }

@@ -2,7 +2,7 @@
 //! from `context_menu`, the history strip and browser of a sample design, the continuity rows
 //! of its surface dialogs) and the boards that need a running app. The kit's own gallery,
 //! drawn from plain data, is `ui_kit::gallery`; these are checked with its `check_elements`.
-use crate::dialogs_surface::{continuity_row, continuity_row_explained, continuity_tip};
+use crate::dialogs_surface::{continuity_row, continuity_row_noted, levels};
 use crate::ui_kit::element;
 use crate::ui_kit::gallery::{ELEMENTS, Element, Sample, check_elements, example};
 use crate::ui_kit::*;
@@ -34,10 +34,9 @@ const APP_ELEMENTS: &[Element] = &[
         let mut order = Continuity::G1;
         continuity_row(ui, "Gallery", "gallery_continuity", &mut order, &[Continuity::G0, Continuity::G1, Continuity::G2]);
     }),
-    element!("continuity_row_explained", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
+    element!("continuity_row_noted", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
         let mut order = Continuity::G2;
-        let allowed = [Continuity::G1, Continuity::G2];
-        continuity_row_explained(ui, "Gallery", "gallery_continuity", &mut order, &allowed, &continuity_tip(&allowed));
+        continuity_row_noted(ui, "Gallery", "gallery_continuity", &mut order, &[Continuity::G1, Continuity::G2], Some("Gallery note"));
     }),
     element!("preference_specimens", |ui, _| {
         crate::prefs::figures::scale_specimen(ui, 1.1);
@@ -57,7 +56,7 @@ const APP_ELEMENTS: &[Element] = &[
         });
     }),
     element!("continuity_tip", "dialog:row:Gallery", None, |ui, _| {
-        let tip = continuity_tip(&[Continuity::G0, Continuity::G1]);
+        let tip = crate::dialogs_surface::continuity_help(levels(&[Continuity::G0, Continuity::G1]), None);
         row(ui, "Gallery", |ui| ui.label(tip));
     }),
 ];
@@ -80,6 +79,7 @@ fn navigation_mapping_fixture_uses_the_real_default_rows_and_headerless_columns(
 
 #[test]
 fn app_elements_have_geometry_and_stay_in_their_allocation_in_both_themes() {
+    solidcraft_engine_app::install();
     check_elements(APP_ELEMENTS, crate::fonts::test_context);
 }
 
@@ -332,6 +332,8 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                             name: "Extrude1",
                             icon_accent: crate::workspace::feature_icon_accent(kind, icon),
                             selected: false,
+                            editing: false,
+                            recent: false,
                             hovered: false,
                             dim: false,
                             suppressed: false,
@@ -363,11 +365,11 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                 .values()
                 .flatten()
                 .find_map(|delta| match &delta.image {
-                    egui::ImageData::Color(image) if image.size == [side, side] => Some(image),
+                    egui::ImageData::Color(image) if image.resolution() == [side, side] => Some(image),
                     _ => None,
                 })
                 .expect("the surface must upload its icon texture");
-            let colours: std::collections::HashSet<_> = image.pixels.iter().filter(|pixel| pixel.a() == 255).copied().collect();
+            let colours: std::collections::HashSet<_> = image.pixels().iter().filter(|pixel| pixel.a() == 255).copied().collect();
             assert!(colours.len() >= 2, "{surface}/{icon}/{kind}/{tab}, dark={dark}: opaque artwork is a silhouette");
             let resolved = crate::icon_svg::resolve(icon);
             assert!(!resolved.placeholder, "{icon} needs a master");
@@ -381,7 +383,7 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
             .unwrap();
             if icon == "delete" {
                 assert!(colours.len() >= 3, "{surface}, dark={dark}: preserve the lid, faces and outline colours");
-                let dominant = colours.iter().max_by_key(|colour| image.pixels.iter().filter(|pixel| *pixel == *colour).count()).unwrap();
+                let dominant = colours.iter().max_by_key(|colour| image.pixels().iter().filter(|pixel| *pixel == *colour).count()).unwrap();
                 assert!(
                     dominant.r() > dominant.g() && dominant.r() > dominant.b(),
                     "{surface}, dark={dark}: dominant bin colour must be red, got {dominant:?}"
@@ -396,7 +398,7 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                 let dominant = ["active-1", "active-2", "active-3"]
                     .map(|role| {
                         let colour = crate::icon_svg::role_colour(role, look);
-                        (image.pixels.iter().filter(|pixel| **pixel == colour).count(), colour)
+                        (image.pixels().iter().filter(|pixel| **pixel == colour).count(), colour)
                     })
                     .into_iter()
                     .max_by_key(|(count, _)| *count)

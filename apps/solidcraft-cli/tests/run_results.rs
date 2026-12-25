@@ -44,7 +44,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 fn json_output(output: Output) -> Value {
@@ -54,6 +54,90 @@ fn json_output(output: Output) -> Value {
 
 fn body_count(path: &Path) -> Value {
     json_output(cli().arg("eval").arg(path).output().unwrap())["body_count"].clone()
+}
+
+/// Write to `path` the design of `s` with the model of `built` in it, as another version of
+/// SolidCraft that built the same features so would have saved it.
+fn save_as_another_version(path: &Path, s: &solidcraft_engine::Session, built: &solidcraft_engine::Session) {
+    use std::io::{Cursor, Read as _, Write as _};
+    let saved = built.model.saved(&built.doc).unwrap();
+    let bytes =
+        solidcraft_engine::io::write_design_container_with_cache(&s.doc, solidcraft_engine::io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut out = Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut out);
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+            manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+            manifest["build"] = json!(format!("{}/x86_64-windows", "1".repeat(40)));
+            manifest["app"] = json!("0.1.0-nightly.20200101");
+            data = serde_json::to_vec(&manifest).unwrap();
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap();
+    std::fs::write(path, out.into_inner()).unwrap();
+}
+
+/// `--in` with a design another version saved: a body that comes out differently is said on
+/// stderr and in the JSON report, and the run goes on with the rebuilt body and exits with 0, as
+/// before. One that comes out the same is not mentioned (#36738).
+#[test]
+fn a_design_whose_rebuild_differs_from_its_saved_model_says_so() {
+    let dir = Scratch::new();
+    let block = |height: f64| {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": height})).unwrap();
+        s
+    };
+    let (same, differs) = (dir.0.join("same.sc"), dir.0.join("differs.sc"));
+    save_as_another_version(&same, &block(30.0), &block(30.0));
+    save_as_another_version(&differs, &block(30.0), &block(40.0));
+    let script = dir.0.join("measure.json");
+    std::fs::write(&script, json!({"commands": [{"command": "inspect.measure", "params": {}}]}).to_string()).unwrap();
+    let volume = |report: &Value| report["total"]["volume_mm3"].as_f64().unwrap();
+    // 10 x 20 x 40 as it was saved, 10 x 20 x 30 rebuilt.
+    let what = "volume 8000.000 mm³ saved, 6000.000 mm³ rebuilt";
+
+    for args in [vec!["run", "--in"], vec!["run", "--quiet", "--json-out", "report.json", "--in"], vec!["eval", "--in"], vec!["eval"]] {
+        for (file, said) in [(&same, false), (&differs, true)] {
+            let output = cli().current_dir(&dir.0).args(&args).arg(file).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            let printed = if args.contains(&"--json-out") { std::fs::read(dir.0.join("report.json")).unwrap() } else { output.stdout };
+            let report: Value = serde_json::from_slice(&printed).unwrap();
+            assert!((volume(&report) - 6000.0).abs() < 1e-6, "{args:?}: the rebuilt body is used: {report}");
+            let lines = report["rebuilt_differently"].as_array().cloned().unwrap_or_default();
+            assert_eq!(lines.len(), usize::from(said), "{args:?}: {report}");
+            assert_eq!(stderr.matches("came out differently").count(), usize::from(said), "{args:?}: {stderr}");
+            for line in lines {
+                let line = line.as_str().unwrap();
+                assert!(line.starts_with("Block ") && line.contains(what) && line.ends_with("the rebuilt body is used"), "{line}");
+                assert!(stderr.contains(line), "{args:?}: {stderr}");
+            }
+        }
+    }
+
+    // With a script: the timings report has the field; a bare list of results stays a list.
+    let run = |more: &[&str]| cli().arg("run").arg(&script).arg("--in").arg(&differs).args(more).output().unwrap();
+    let timed = json_output(run(&["--results", "--timings"]));
+    assert_eq!(timed["rebuilt_differently"].as_array().map(Vec::len), Some(1), "{timed}");
+    let listed = run(&["--results"]);
+    assert!(String::from_utf8_lossy(&listed.stderr).contains(what), "{}", String::from_utf8_lossy(&listed.stderr));
+    assert_eq!(json_output(listed).as_array().map(Vec::len), Some(1));
+
+    // Saved by this version, the design has the rebuilt body: nothing is left to say.
+    let again = dir.0.join("again.sc");
+    assert!(cli().args(["run", "--quiet", "--in"]).arg(&differs).arg("--save").arg(&again).output().unwrap().status.success());
+    let reopened = cli().args(["eval", "--in"]).arg(&again).output().unwrap();
+    assert!(!String::from_utf8_lossy(&reopened.stderr).contains("came out differently"), "{}", String::from_utf8_lossy(&reopened.stderr));
+    assert!((volume(&json_output(reopened)) - 6000.0).abs() < 1e-6);
 }
 
 #[test]
@@ -209,7 +293,16 @@ fn a_profile_names_the_feature_and_step_part_of_each_span() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let insert = dir.0.join("insert.json");
     std::fs::write(&insert, json!({"commands": [{"command": "file.insert_step", "params": {"path": part.to_string_lossy()}}]}).to_string()).unwrap();
-    let output = cli().current_dir(&dir.0).arg("run").arg(&insert).args(["--profile-out", "trace.json"]).output().unwrap();
+    // A kept import of the same STEP bytes would be loaded without reading the file, and no
+    // reading spans would be traced: keep this run's imports in the scratch folder.
+    let output = cli()
+        .current_dir(&dir.0)
+        .arg("run")
+        .arg(&insert)
+        .args(["--profile-out", "trace.json"])
+        .env("SOLIDCRAFT_IMPORT_CACHE_DIR", dir.0.join("imports"))
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.0.join("trace.json")).unwrap()).unwrap();
     let spans: Vec<&serde_json::Value> = trace["traceEvents"].as_array().unwrap().iter().filter(|e| e["ph"] == "X").collect();
@@ -236,6 +329,41 @@ fn a_profile_names_the_feature_and_step_part_of_each_span() {
     }
 }
 
+/// Both export paths should attribute the work before the format writer in a CLI trace.
+#[cfg(feature = "profile")]
+#[test]
+fn a_profile_shows_the_preparation_and_writer_of_each_export() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    for (ext, writer) in [("step", "step_export_bodies"), ("stl", "export_mesh")] {
+        let path = dir.0.join(format!("box.{ext}"));
+        let trace_path = dir.0.join(format!("{ext}.json"));
+        let output = cli().arg("run").arg(&script).arg("--out").arg(&path).arg("--profile-out").arg(&trace_path).output().unwrap();
+        assert!(output.status.success(), "{ext}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(std::fs::metadata(path).unwrap().len() > 0);
+        let trace: Value = serde_json::from_slice(&std::fs::read(trace_path).unwrap()).unwrap();
+        let events = trace["traceEvents"].as_array().unwrap();
+        let span = |category: &str, name: &str| {
+            events
+                .iter()
+                .find(|e| e["ph"] == "X" && e["cat"] == category && e["name"] == name)
+                .unwrap_or_else(|| panic!("{ext}: missing {category} {name} in {trace}"))
+        };
+        let contains = |outer: &Value, inner: &Value| {
+            let start = |s: &Value| s["ts"].as_f64().unwrap();
+            let end = |s: &Value| start(s) + s["dur"].as_f64().unwrap();
+            assert_eq!(outer["tid"], inner["tid"], "{ext}: {outer} and {inner}");
+            assert!(start(outer) <= start(inner) && end(inner) <= end(outer), "{ext}: expected {inner} inside {outer}");
+        };
+        let command = span("command", "file.export");
+        let write = span("export", "write");
+        for stage in [span("export", "world_state"), span("export", "painted"), write] {
+            contains(command, stage);
+        }
+        contains(write, span("kernel", writer));
+    }
+}
+
 #[test]
 fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
     let dir = Scratch::new();
@@ -250,6 +378,9 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
         (&["--quality"][..], "--quality needs a value"),
         (&["--quality", "best"][..], "--quality must be standard, fine or finest, not `best`"),
         (&["--quality", "standard", "--quality", "best"][..], "--quality is given more than once"),
+        (&["second.json"][..], "run takes one script or design, and `second.json` is a second one"),
+        // The second file is named before `--params-file` is read, not a read error about it.
+        (&["second.json", "--params-file", "missing.json"][..], "run takes one script or design, and `second.json` is a second one"),
     ];
     for existing in [false, true] {
         let saved = dir.0.join(format!("{existing}.solidcraft"));
@@ -287,6 +418,12 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
             }
         }
     }
+    // A short option before the script is refused as one, not taken for the script.
+    let exported = dir.0.join("short.stl");
+    let output = cli().arg("run").arg("-o").arg(&exported).arg(&script).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("run doesn't take -o"), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!script_saved.exists() && !exported.exists());
 }
 
 #[test]
@@ -298,6 +435,9 @@ fn eval_and_inspect_reject_invalid_options_before_script_execution_or_reporting(
         (&["--in", "--quiet"][..], "--in needs a value"),
         (&["--out", "part.step"][..], "doesn't take --out"),
         (&["--unknown"][..], "doesn't take --unknown"),
+        // `eval edit.json part.sc` measured the script on an empty design: the design goes after --in.
+        (&["part.sc"][..], "takes one script or design, and `part.sc` is a second one; to run a script on a design, give the design with --in"),
+        (&["part.sc", "--params-file", "missing.json"][..], "takes one script or design, and `part.sc` is a second one"),
     ];
     for command in ["eval", "inspect"] {
         for existing in [false, true] {
@@ -345,7 +485,7 @@ fn cli_loads_both_design_encodings_by_contents() {
 /// dropped on open/resave, in either encoding: it opens with a warning, and saving keeps it.
 #[test]
 fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
-    use solidcraft_engine::{Session, doc, io};
+    use solidcraft_engine::{doc, io};
 
     let dir = Scratch::new();
     for version in [33, doc::format::FORMAT] {
@@ -357,7 +497,7 @@ fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
         {
             let source = dir.0.join(format!("experimental-{version}.{extension}"));
             std::fs::write(&source, &bytes).unwrap();
-            let mut session = Session::default();
+            let mut session = crate::cli_support::session();
             // It opens, and the reply says what it is.
             let reply = session.execute("doc.open", &json!({"path": source})).unwrap();
             let notice = reply["newer_file"]["notice"].as_str().unwrap().to_string();
@@ -392,10 +532,10 @@ fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
 /// the rest builds, the reply names it, and the saved file still holds it, under the file's number.
 #[test]
 fn the_cli_opens_a_newer_design_and_saving_keeps_what_it_cant_read() {
-    use solidcraft_engine::{Session, doc, io};
+    use solidcraft_engine::{doc, io};
 
     let dir = Scratch::new();
-    let mut session = Session::default();
+    let mut session = crate::cli_support::session();
     session.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     let mut file: Value = serde_json::from_slice(&io::write_design(&session.doc).unwrap()).unwrap();
     let newer = doc::format::format_string(doc::format::FORMAT + 1);
@@ -485,6 +625,28 @@ fn results_still_save_and_export_the_script_once() {
         assert!(std::fs::metadata(exported).unwrap().len() > 0);
         assert_eq!(body_count(exported), 1);
     }
+}
+
+/// #33370: `run --out part.usdz --purpose distribution` writes the package a phone's viewer opens,
+/// meshes alone with Y up; without `--purpose` the file is the one for CAD, as before. Beside it, a
+/// `--out` in another format is written as before.
+#[test]
+fn run_writes_a_usdz_for_viewers() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    let export = |name: &str, extra: &[&str]| {
+        let (usdz, stl) = (dir.0.join(name), dir.0.join(format!("{name}.stl")));
+        let output = cli().arg("run").arg(&script).args(["--quiet", "--out"]).arg(&usdz).arg("--out").arg(&stl).args(extra).output().unwrap();
+        assert!(output.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(stl_triangles(&stl) > 0);
+        assert_eq!(body_count(&usdz), 1);
+        // The package's layer is text, stored uncompressed.
+        String::from_utf8_lossy(&std::fs::read(&usdz).unwrap()).to_string()
+    };
+    let viewer = export("viewer.usdz", &["--purpose", "distribution"]);
+    assert!(viewer.contains("upAxis = \"Y\"") && viewer.contains("def Mesh") && !viewer.contains("BrepArray"), "{viewer}");
+    let cad = export("cad.usdz", &[]);
+    assert!(cad.contains("upAxis = \"Z\"") && cad.contains("BrepArray"), "{cad}");
 }
 
 /// The triangles of a binary STL: the count after its 80-byte header.
@@ -659,8 +821,10 @@ fn eval_rejects_unknown_options_and_missing_input_values_before_writing_a_report
 #[test]
 fn results_propagate_output_errors() {
     let dir = Scratch::new();
+    let blocked = dir.0.join("blocked");
+    std::fs::write(&blocked, b"not a folder").unwrap();
     for flag in ["--save", "--out"] {
-        let path = dir.0.join("missing").join(if flag == "--save" { "box.solidcraft" } else { "box.stl" });
+        let path = blocked.join(if flag == "--save" { "box.solidcraft" } else { "box.stl" });
         let output = cli().arg("run").arg(dir.script()).arg("--results").arg(flag).arg(&path).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(!output.stderr.is_empty());
@@ -740,7 +904,11 @@ fn snapshot_runs_its_script_on_the_in_design() {
         }
         Err(e) => panic!("{e}"),
     }
-    for (bad, says) in [(["--frobnicate", "1"], "doesn't take --frobnicate"), (["--width", "wide"], "--width must be 16 to 8192")] {
+    for (bad, says) in [
+        (["--frobnicate", "1"], "doesn't take --frobnicate"),
+        (["--width", "wide"], "--width must be 16 to 8192"),
+        (["second.json", "--no-grid"], "snapshot takes one script or design, and `second.json` is a second one"),
+    ] {
         let output = cli().arg("snapshot").arg(&base).arg("--out").arg(dir.0.join("x.png")).args(bad).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains(says), "{}", String::from_utf8_lossy(&output.stderr));
@@ -1103,6 +1271,14 @@ fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_p
     assert!(consumed > 0 && remaining < limit);
     assert_eq!(limit, 200_000_000_000);
     assert_eq!(consumed + remaining, limit);
+    // The reply carries the same figures without `--debug`, beside the run's limits (#26189).
+    let usage = serde_json::from_slice::<Value>(&output.stdout).unwrap()["usage"].clone();
+    assert_eq!((&usage["fuel_consumed"], &usage["fuel_limit"]), (&json!(consumed), &json!(limit)), "{usage}");
+    assert_eq!((&usage["host_calls"], &usage["host_calls_limit"]), (&json!(2), &json!(300)), "{usage}");
+    // The fixture grows its memory by 2048 pages, past the 128 MiB default ceiling, of the 256 MiB it asks for.
+    let (peak, memory_limit) = (usage["memory_peak_bytes"].as_u64().unwrap(), usage["memory_limit_bytes"].as_u64().unwrap());
+    assert!(peak > 128 << 20 && peak <= memory_limit && memory_limit == 256 << 20, "{usage}");
+    assert!(usage["running_ms"].as_u64().unwrap() <= 80000 && usage["deadline_ms"] == 80000, "{usage}");
     let mut bom = vec![0xef, 0xbb, 0xbf];
     bom.extend(json!({"max_memory_mib":512}).to_string().as_bytes());
     std::fs::write(&policy, bom).unwrap();
@@ -1417,4 +1593,92 @@ fn run_param_refuses_malformed_arguments_before_anything_is_written() {
         assert!(!String::from_utf8_lossy(&output.stderr).trim().is_empty(), "{extra:?}");
         assert!(!out.exists(), "{extra:?} wrote a file");
     }
+}
+
+#[test]
+fn pulled_form_acceptance_reopens_as_the_same_editable_solid() {
+    let dir = Scratch::new();
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/acceptance/forms_pulled_box.json");
+    let saved = dir.0.join("pulled-box.solidcraft");
+    let made = json_output(cli().arg("run").arg(recipe).arg("--save").arg(&saved).arg("--results").output().unwrap());
+    assert!(solidcraft_engine::io::is_design_container(&std::fs::read(&saved).unwrap()));
+
+    // The box starts on its top face, with point 0 at the negative X/Y corner.
+    let original = made[0]["points"].as_array().unwrap();
+    let pulled = made[1]["points"].as_array().unwrap();
+    assert_eq!(original.len(), 8);
+    assert_eq!(pulled.len(), 8);
+    assert_eq!(original[0], json!([-4.0, -4.0, 4.0]));
+    assert_eq!(pulled[0], json!([-4.0, -4.0, 5.0]));
+    assert_eq!(&pulled[1..], &original[1..]);
+    let faces = made[1]["faces"].as_array().unwrap();
+    assert_eq!(faces, made[0]["faces"].as_array().unwrap());
+    assert_eq!(faces.len(), 6);
+    assert!(faces.iter().all(|face| face.as_array().unwrap().len() == 4));
+    let feature = made[2]["feature"].as_u64().unwrap();
+
+    // Start a second CLI process from the saved design. Read its body before
+    // opening the Form for editing, since edit mode can roll the timeline back.
+    let inspect = dir.0.join("inspect.json");
+    std::fs::write(
+        &inspect,
+        json!({"commands": [
+            {"command":"inspect.measure","params":{}},
+            {"command":"model.body_features","params":{}},
+            {"command":"form.edit","params":{"feature":feature}},
+            {"command":"form.prototype.inspect","params":{}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let opened = json_output(cli().arg("run").arg(inspect).arg("--in").arg(saved).arg("--results").output().unwrap());
+    let saved_bodies = made[3]["bodies"].as_array().unwrap();
+    let rebuilt_bodies = opened[0]["bodies"].as_array().unwrap();
+    assert_eq!(saved_bodies.len(), 1);
+    assert_eq!(rebuilt_bodies.len(), 1);
+    let (a, b) = (&saved_bodies[0], &rebuilt_bodies[0]);
+    for body in [a, b] {
+        assert_eq!(body["closed"], true);
+        let volume = body["volume_mm3"].as_f64().unwrap();
+        assert!(volume.is_finite() && volume > 0.0);
+    }
+    for field in ["name", "faces", "edges", "vertices", "face_types"] {
+        assert_eq!(a.get(field).unwrap(), b.get(field).unwrap(), "{field} on reopen");
+    }
+    for field in ["volume_mm3", "area_mm2"] {
+        let expected = a[field].as_f64().unwrap();
+        let actual = b[field].as_f64().unwrap();
+        assert!((actual - expected).abs() <= expected.abs() * 1e-9, "{field} changed from {expected} to {actual}");
+    }
+    let history = opened[1]["bodies"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["body"], a["name"]);
+    assert_eq!(history[0]["features"], json!([{"id":feature,"name":"Pulled box"}]));
+    let edit = &opened[3];
+    assert_eq!(edit["active"], true);
+    assert_eq!(edit["editing_feature"], feature);
+    assert_eq!(edit["points"].as_array().unwrap(), pulled);
+    assert_eq!(edit["faces"].as_array().unwrap(), faces);
+}
+
+#[test]
+fn eval_reports_line_contact_notice_for_cylinders_overlapping_by_one_tolerance() {
+    let dir = Scratch::new();
+    let script = dir.0.join("script.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "solid.cylinder", "params": {"radius": 5, "height": 60, "base": [26, 0, -30], "operation": "new", "body_name": "Cyl"}},
+            {"command": "solid.cylinder", "params": {"radius": 5, "height": 60, "base": [35.99999, 0, -30], "operation": "join", "targets": ["Cyl"]}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let evaluated = json_output(cli().arg("eval").arg(&script).output().unwrap());
+    assert_eq!(evaluated["body_count"], 2, "{evaluated}");
+    let row = &evaluated["timeline"][1];
+    assert_eq!(row["notice"]["contact"], "along_line", "{row}");
+    assert_eq!(row["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{row}");
+    assert_eq!(row["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{row}");
+    assert!(evaluated["timeline"][0].get("notice").is_none(), "{evaluated}");
 }

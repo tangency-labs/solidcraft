@@ -5,8 +5,10 @@
 //! An empty template uses the export's default name; `{body}` chooses the body explicitly.
 //! The Send to Slicer file name preference names the file a slicer is sent the same way ([`sent`]).
 
+use std::collections::BTreeSet;
+
 use solidcraft_engine::doc::metadata::{Owner, keys};
-use solidcraft_engine::doc::{FeatureKind, Metadata};
+use solidcraft_engine::doc::{BrowserGroup, FeatureKind, MAX_GROUP_NESTING, Metadata};
 
 /// Placeholder name for the design's name.
 const DESIGN: &str = "design";
@@ -96,15 +98,48 @@ fn is_windows_device(name: &str) -> bool {
     WINDOWS_DEVICES.iter().any(|device| device.eq_ignore_ascii_case(base))
 }
 
-/// The default for an export of `bodies`: use the design name when the selection holds
+/// The default for an export of `bodies`: when they are exactly the bodies of one browser
+/// group, its name (#26224). Otherwise use the design name when the selection holds
 /// the entire design (including a single-body part). A subset of a multi-body design keeps
 /// the first exported body's name. The `{body}` template restores that earlier choice.
 pub(crate) fn default_for_bodies(app: &crate::SolveApp, bodies: &[String]) -> String {
+    if let Some(name) = group_of(&app.session.doc.browser_groups, bodies) {
+        return stem(
+            "{body}",
+            &Names { design: "", body: Some(name), component: None, source: None, metadata: &app.session.doc.metadata },
+            "Untitled",
+        );
+    }
     let all = crate::open_meshing::session_world(&app.session);
     if !bodies.is_empty() && all.bodies.len() == bodies.len() && all.bodies.iter().all(|body| bodies.contains(&body.name)) {
         return safe_design_name(app);
     }
     bodies.first().cloned().unwrap_or_else(|| safe_design_name(app))
+}
+
+/// The name of the body group that holds exactly `bodies`, counting the groups inside it; the
+/// outermost one when a group holds nothing but another.
+fn group_of<'a>(groups: &'a [BrowserGroup], bodies: &[String]) -> Option<&'a str> {
+    let wanted: BTreeSet<&str> = bodies.iter().map(String::as_str).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let depth = |group: &BrowserGroup| {
+        let parent = |g: &BrowserGroup| g.parent.and_then(|id| groups.iter().find(|p| p.id == id));
+        std::iter::successors(parent(group), |g| parent(g)).take(MAX_GROUP_NESTING).count()
+    };
+    let held = |group: &'a BrowserGroup| {
+        let mut keys = BTreeSet::new();
+        let mut open = vec![(group, 0)];
+        while let Some((g, level)) = open.pop() {
+            keys.extend(g.item_keys());
+            if level < MAX_GROUP_NESTING {
+                open.extend(groups.iter().filter(|c| c.parent == Some(g.id)).map(|c| (c, level + 1)));
+            }
+        }
+        keys
+    };
+    groups.iter().filter(|g| g.folder == "bodies" && held(g) == wanted).min_by_key(|g| depth(g)).map(|g| g.name.as_str())
 }
 
 /// Sanitize the design name before using it as a filename fallback. Explicit templates
@@ -174,28 +209,30 @@ pub(crate) fn sent(app: &crate::SolveApp, body: Option<&str>) -> Option<String> 
 }
 
 /// `template` with each `{placeholder}` replaced, in one pass: a value that holds braces itself
-/// (a body named `{revision}`) is kept as it is. Other text in braces is kept as typed.
+/// (a body named `{revision}`) is kept as it is. Other text in braces is kept as typed, and a stray `{` does not hide the placeholders after it.
 fn fill(template: &str, names: &Names) -> String {
     let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some((before, after)) = rest.split_once('{') {
-        out.push_str(before);
-        let Some((name, tail)) = after.split_once('}') else {
-            out.push('{');
-            rest = after;
-            continue;
-        };
-        match names.value(name) {
-            Some(value) => out.push_str(value),
-            None => {
-                out.push('{');
-                out.push_str(name);
-                out.push('}');
+    // `copied`: the start of the text not yet written; `open`: the last `{` not yet closed. One forward pass,
+    // so a long run of `{` before a `}` is not scanned again for each of them.
+    let (mut copied, mut open) = (0, None);
+    for (i, byte) in template.bytes().enumerate() {
+        match (byte, open) {
+            // A `{` while another is open: the earlier one is stray and stays as typed, the text after this one is read again.
+            (b'{', _) => open = Some(i),
+            (b'}', Some(start)) => {
+                out.push_str(&template[copied..start]);
+                let name = &template[start + 1..i];
+                match names.value(name) {
+                    Some(value) => out.push_str(value),
+                    None => out.push_str(&template[start..=i]),
+                }
+                copied = i + 1;
+                open = None;
             }
+            _ => {}
         }
-        rest = tail;
     }
-    out.push_str(rest);
+    out.push_str(&template[copied..]);
     out
 }
 
@@ -244,6 +281,25 @@ mod tests {
         assert_eq!(default_for_bodies(&h.app, &[]), "Bracket_Rev_2_");
         h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4, "body_name": "Base"})).unwrap();
         assert_eq!(default_for_bodies(&h.app, &["Base".into()]), "Bracket_Rev_2_");
+    }
+
+    #[test]
+    fn exactly_a_body_group_is_offered_under_the_groups_name() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x, operation) in [("Base", 0, "new_body"), ("Lid", 10, "new_body"), ("Pin", 20, "new_body")] {
+            let params = json!({"length": 2, "width": 3, "height": 4, "corner": [x, 0, 0], "operation": operation, "body_name": name});
+            h.app.run("solid.box", params).unwrap();
+        }
+        h.app.session.doc_mut().name = "Bracket".into();
+        let bodies = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let group = h.app.run("browser.group", json!({"folder": "bodies", "items": ["Base", "Lid"], "name": "box/lid"})).unwrap();
+        assert!(group["group"].is_u64());
+        let offered = |h: &crate::scenario::Harness, names: &[&str]| default_for_bodies(&h.app, &bodies(names));
+        assert_eq!(offered(&h, &["Lid", "Base"]), "box_lid", "the group, safe as a file name");
+        assert_eq!(offered(&h, &["Base"]), "Base", "part of the group");
+        assert_eq!(offered(&h, &["Base", "Lid", "Pin"]), "Bracket", "more than the group");
+        h.app.run("browser.group", json!({"folder": "bodies", "items": ["Pin"], "name": "container"})).unwrap();
+        assert_eq!(offered(&h, &["Pin"]), "container");
     }
 
     #[test]
@@ -328,6 +384,26 @@ mod tests {
         let m = metadata(json!({"revision": "C"}));
         let names = Names { design: "{body}", body: Some("{revision}"), component: None, source: None, metadata: &m };
         assert_eq!(stem("{design}-{body}-{revision}", &names, "x"), "{body}-{revision}-C");
+    }
+
+    #[test]
+    fn a_stray_brace_does_not_swallow_the_placeholders_after_it() {
+        // #32035: `{design]` (mistyped) once took everything up to the next `}` as one unknown name.
+        let m = metadata(json!({"revision": "C"}));
+        let names = Names { design: "Stand", body: Some("Base"), component: None, source: None, metadata: &m };
+        assert_eq!(stem("{design] {revision}", &names, "x"), "{design] C");
+        assert_eq!(stem("{{design}", &names, "x"), "{Stand");
+        assert_eq!(stem("{body} {nosuch} {", &names, "x"), "Base {nosuch} {");
+    }
+
+    #[test]
+    fn a_long_run_of_open_braces_is_read_in_one_pass() {
+        // A template of 200 000 `{` and one `}` once scanned to that `}` again for every `{`.
+        let names = Names { design: "Stand", body: None, component: None, source: None, metadata: &Metadata::default() };
+        let template = format!("{}{}", "{".repeat(200_000), "}");
+        assert_eq!(fill(&template, &names), template, "kept as typed: the last open brace closes an empty, unknown name");
+        let template = format!("{}design}}", "{".repeat(200_000));
+        assert_eq!(fill(&template, &names), format!("{}Stand", "{".repeat(199_999)));
     }
 
     #[test]

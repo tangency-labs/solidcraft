@@ -1,7 +1,8 @@
 //! TEXT and MTEXT adapter over the real parsed Ent. No parser or glyph layout.
 //! Registration and the production call remain with the parent dxf module owner.
 
-use solidcraft_kernel::api::record::Vec2;
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 
 use super::text_value::{decode_mtext_values, decode_text_value};
 use super::{Ent, MAX_WORK, layered_array_budget, layered_number, layered_required, layered_text};
@@ -87,7 +88,7 @@ fn mtext_placement(entity: &Ent) -> Result<Placement> {
     let (horizontal, vertical) = crate::dxf_out::alignment_from_mtext_attachment(number(entity, 71)?.unwrap_or(1.0))
         .ok_or_else(|| invalid("not supported yet: MTEXT attachment point"))?;
     let vector = match (number(entity, 11)?, number(entity, 21)?) {
-        (Some(x), Some(y)) if x != 0.0 || y != 0.0 => Some(y.atan2(x).to_degrees()),
+        (Some(x), Some(y)) if x != 0.0 || y != 0.0 => Some(y.det_atan2(x).to_degrees()),
         (None, None) => None,
         _ => return Err(invalid("MTEXT direction vector must have two components, not both zero")),
     };
@@ -211,7 +212,7 @@ mod tests {
     fn raw_text_uses_real_decoder_and_second_alignment_point_without_trimming() {
         assert_eq!(
             read(&basic("  %%d %%p %%c \\U+4E2D  ")).unwrap(),
-            DxfShape::Text { at: Vec2::new(1.0, 2.0), height: 3.0, angle_deg: 0.0, text: "  ° ± \u{2205} 中  ".into() }
+            DxfShape::Text { at: Vec2::new(1.0, 2.0), height: 3.0, angle_deg: 0.0, text: "  ° ± ⌀ 中  ".into() }
         );
         for value in ["", "   ", "ASCII braces {}"] {
             assert!(matches!(read(&basic(value)).unwrap(), DxfShape::Text { text, .. } if text == value));

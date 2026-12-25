@@ -28,10 +28,14 @@
 //! refusal is a return value, not out-params. A profile that is one circle drafted
 //! inward past its centre is its cone to the apex, with no far cap (#22149; upstream
 //! offsets the circle past its centre and builds no closed solid).
+//! A wall of the offset method whose generator rail is its generator refined onto the
+//! offset's knots has the generator itself as its edge on the profile plane (#26829;
+//! upstream's edge is the rail, 120 rational cubic spans per quarter of a drafted ellipse);
+//! the face is otherwise made as `CreateFaceFromSurface` makes it.
 
 use super::taper_walls::{
-    circle_closing_at_apex, curvature_keeping_walls, has_corner, lines_and_arcs, CornerRefusal,
-    TaperCornerRefusal, WallsInput,
+    circle_closing_at_apex, curvature_keeping_walls, has_corner, lines_and_arcs, ClosingPart,
+    CornerRefusal, TaperCornerRefusal, WallClosing, WallsInput,
 };
 use super::{as_bspline, PrimitiveCreationAccess};
 use crate::curve::composite_curve::{
@@ -52,9 +56,10 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
-use crate::nurbs::b_spline_surface::p1::BSplineSurface;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
-use crate::primitive::primitive_creation::p3::{ruled_surface_from_offset, OffsetRuleOptions};
+use crate::primitive::primitive_creation::p3::{
+    ruled_wall_from_offset, OffsetRuleOptions, RuledWall,
+};
 use crate::surface::surface::Surface;
 use crate::topology::BrepId;
 
@@ -138,7 +143,7 @@ fn ruled(
     map: Option<OffsetMapAttribute>,
     state: &mut TaperState,
     options: OffsetRuleOptions,
-) -> Result<(BSplineSurface, Option<OffsetMapAttribute>)> {
+) -> Result<RuledWall> {
     let first = current_curve(&state.split, state.links, &state.generators, 0)?;
     let second = current_curve(&state.split, state.links, &state.generators, 1)?;
     let (first_interval, first_rational) = first.ok_or_else(|| {
@@ -150,7 +155,7 @@ fn ruled(
         )
     })?;
     let second_interval = second.map_or_else(Extent1d::new, |(interval, _)| interval);
-    ruled_surface_from_offset(
+    ruled_wall_from_offset(
         k,
         offset_curve,
         map,
@@ -162,6 +167,10 @@ fn ruled(
         options,
     )
 }
+
+/// The side of a face's natural trim loop (`CreateNaturalUVTrimCurves` from the minimum `u`
+/// side) at the surface's maximum `u`: a ruled wall's generator rail.
+const MAX_U_SIDE: usize = 2;
 
 /// The split curves and their marriage state, shared by both ruled-surface passes.
 struct TaperState {
@@ -515,7 +524,7 @@ fn taper(
         // walls that meet across the profile before the far end (#18452): refused at the
         // lowest height where they meet
         if let Some(at) = offset_junction(a.kernel(brep)?, &trimmed, 2.0 * zone_tol)? {
-            let corner = walls_meet(
+            let (corner, share) = walls_meet(
                 a.kernel(brep)?,
                 &composite,
                 direction,
@@ -527,6 +536,7 @@ fn taper(
             return Ok(Some(CornerRefusal {
                 reason: TaperCornerRefusal::WallCloses,
                 corner,
+                closes: WallClosing::below_far_end(share, ClosingPart::Other),
             }));
         }
 
@@ -572,14 +582,22 @@ fn taper(
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     // no ruled surface: skip this offset curve
                     Err(_) => {}
-                    Ok((surface, _)) => {
+                    Ok(RuledWall { surface, rim, .. }) => {
                         // create a face from the ruled surface in the scratch B-rep
                         let surface = Surface::from(surface);
                         // (a B-spline surface just made: never lazy)
                         let domain = surface.natural_uv_domain_if_built();
-                        let mut face = None;
-                        let made = a.surface_face(scratch, surface, domain, &mut face);
-                        made?;
+                        if let Some(rim) = rim {
+                            // SolidCraft change (#26829): the wall's edge on the profile plane
+                            // is the generator itself, not its rail refined onto the offset's
+                            // knots (120 rational cubic spans a quarter of a drafted ellipse)
+                            let rim = Curve::from(rim);
+                            a.surface_face_with_side(scratch, surface, domain, MAX_U_SIDE, rim)?;
+                        } else {
+                            let mut face = None;
+                            let made = a.surface_face(scratch, surface, domain, &mut face);
+                            made?;
+                        }
                     }
                 }
             }
@@ -648,9 +666,20 @@ fn taper(
         for &start in chained.chain_starts.iter().rev() {
             loops.push(rest.split_off(start.min(rest.len())));
         }
+        let mut faces = Vec::new();
         for mut chain in loops.into_iter().rev() {
             // remove short curves and close resulting gaps from chain list
             crvs_cleanup(a.kernel(brep)?, &mut chain, brep_tol)?;
+            faces.push(chain);
+        }
+        if keep_curvature || tangent_planes {
+            // (not in the fork, solidcraft#38852) walls whose section split: one loop can lie in
+            // another (a slot leaning out that closes at its mouth), a hole in its cap. The cap
+            // of all of them together sorts them out
+            let all: Vec<Curve> = faces.into_iter().flatten().collect();
+            faces = if all.is_empty() { vec![] } else { vec![all] };
+        }
+        for chain in faces {
             let mut face = None;
             match a.planar_face(region, chain, brep_tol, &mut face) {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -698,7 +727,7 @@ const MEETING_HALVINGS: u32 = 100;
 /// fraction `f` of the height is the profile offset by `f` of the far end's offset, so the
 /// lowest fraction whose section has such a junction is halved to, until the bracket is
 /// within the B-rep's tolerance `tol` of the height, and the junction there is moved up by
-/// that fraction of `translation`, the height.
+/// that fraction of `translation`, the height; with that fraction.
 fn walls_meet(
     k: &Kernel,
     composite: &CompositeCurve,
@@ -707,7 +736,7 @@ fn walls_meet(
     at: Point3,
     translation: Vec3,
     tol: f64,
-) -> Result<Point3> {
+) -> Result<(Point3, f64)> {
     let height = translation.length();
     let mut f_lo = 0.0;
     let mut f_hi = 1.0;
@@ -733,7 +762,7 @@ fn walls_meet(
             None => f_lo = f,
         }
     }
-    Ok(point + f_hi * translation)
+    Ok((point + f_hi * translation, f_hi))
 }
 
 /// The missing-face fallback: ruled surfaces of the untrimmed offsets in
@@ -789,7 +818,7 @@ fn surface_intersection_method(
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             // no ruled surface: skip this offset curve
             Err(_) => {}
-            Ok((surface, map)) => {
+            Ok(RuledWall { surface, map, .. }) => {
                 let surface = Surface::from(surface);
                 // (a B-spline surface just made: never lazy)
                 let domain = surface.natural_uv_domain_if_built();

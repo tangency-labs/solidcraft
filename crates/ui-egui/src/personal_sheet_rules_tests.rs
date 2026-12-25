@@ -3,10 +3,11 @@
 
 use serde_json::{Value, json};
 
-use super::{INVALID_VALUES, Library, Rule};
+use super::{INVALID_VALUES, Library, NUMBER_WITHOUT_UNIT, Rule};
 use crate::dialogs::Kind;
 use crate::dialogs_sheet::Sm;
 use crate::scenario::Harness;
+use solidcraft_engine::doc::sheet_library as library;
 
 /// A design in `units` with the Sheet Metal Rules manager open and its Personal rules section
 /// unfolded.
@@ -192,6 +193,55 @@ fn a_personal_rule_keeps_its_size_between_inch_and_millimetre_designs() {
     assert!((values.corner_relief - 6.35).abs() < 1e-9, "corner relief {}", values.corner_relief);
 }
 
+/// A number added to a length keeps the unit it was typed in (#39398): `Thickness + 0.02` from an
+/// inch design is 0.02 in more in a millimetre design too, and the same through a rule pack.
+#[test]
+fn a_personal_rule_keeps_a_number_added_to_a_length_between_inch_and_millimetre_designs() {
+    // 0.06 in and 0.02 in are 2.032 mm; 1.5 mm and 0.5 mm are 2 mm.
+    for (from, to, thickness, radius, saved, want) in
+        [("in", "mm", "0.06", "Thickness + 0.02", "Thickness + 0.02 in", 2.032), ("mm", "in", "1.5", "Thickness + 0.5", "Thickness + 0.5 mm", 2.0)]
+    {
+        let mut h = manager(from);
+        type_values(&mut h, [thickness, "0.44", radius, "Thickness", "Thickness * 0.5", "Thickness * 4.0", "0.01", "Thickness"]);
+        save_personal(&mut h, "Shop");
+        assert_eq!(library_json(&h)[0]["bend_radius"], saved);
+        assert_eq!(library_json(&h)[0]["relief_depth"], "Thickness * 0.5", "a factor is no length");
+
+        let mut other = manager_with(to, &h.app.preferences.personal_sheet_rules);
+        choose_personal(&mut other, "Shop");
+        other.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        other.frames(4);
+        let doc = &other.app.session.doc;
+        let radius = doc.rule_values(&doc.param_values().0, &doc.sheet_rule(Some("Shop"))).unwrap().bend_radius;
+        assert!((radius - want).abs() < 1e-9, "{from} to {to}: {radius}");
+
+        let (rules, _) = h.app.preferences.personal_sheet_rules.sheet_rules();
+        let pack = library::RulePack { rules: rules.into_iter().filter_map(library::PackRule::of).collect(), ..Default::default() };
+        for text in [library::write_json(&pack), library::write_csv(&pack)] {
+            let back = library::read(text.as_bytes()).unwrap().pack;
+            assert_eq!((back.rules.len(), back.rules[0].rule.bend_radius.as_str()), (1, saved));
+            assert!(back.rules[0].lengths_without_a_unit().is_empty());
+        }
+    }
+}
+
+/// A design's rule keeps the unit it was typed in when the design's unit changes, so a personal
+/// rule saved from it reads its numbers in that unit, not in the design's new one.
+#[test]
+fn a_personal_rule_saved_from_a_rule_in_another_unit_reads_that_unit() {
+    let mut h = manager("mm");
+    h.app.session.execute("sheet.manage_rules", &json!({"name":"Shop","thickness":"1.5 mm","bend_radius":"Thickness + 0.5","active":true})).unwrap();
+    h.app.run("document.units", json!({ "units": "in" })).unwrap();
+    h.app.start("sheet.manage_rules");
+    h.frames(4);
+    let doc = h.app.session.doc.clone();
+    assert_eq!(Rule::capture(sm(&mut h), "Mine", &doc).unwrap().bend_radius, "Thickness + 0.5 mm");
+    // Typed now, it is in inches.
+    let Sm::Rules { values, .. } = sm(&mut h) else { panic!() };
+    values[2] = "Thickness + 0.25".into();
+    assert_eq!(Rule::capture(sm(&mut h), "Mine", &doc).unwrap().bend_radius, "Thickness + 0.25 in");
+}
+
 #[test]
 fn a_personal_rule_updates_the_design_rule_of_the_same_name() {
     let mut h = manager("mm");
@@ -258,7 +308,20 @@ fn saving_refuses_a_rule_the_design_could_not_use() {
         values[index] = kept;
     }
     assert!(Rule::capture(sm(&mut h), "Good", &doc).is_ok());
+    // A number whose unit can't be written after it for the person.
     let Sm::Rules { values, .. } = sm(&mut h) else { panic!() };
+    let kept = values[2].clone();
+    for (radius, want) in [
+        ("max(Thickness, 1)", Err(NUMBER_WITHOUT_UNIT)),
+        ("(Thickness + 0.02) / Thickness", Err(NUMBER_WITHOUT_UNIT)),
+        ("(Thickness + 0.02 mm) / Thickness", Ok("((Thickness + 0.02 mm) / Thickness) * 1 mm")),
+    ] {
+        let Sm::Rules { values, .. } = sm(&mut h) else { panic!() };
+        values[2] = radius.into();
+        assert_eq!(Rule::capture(sm(&mut h), "Radius", &doc).map(|rule| rule.bend_radius), want.map(String::from), "{radius}");
+    }
+    let Sm::Rules { values, .. } = sm(&mut h) else { panic!() };
+    values[2] = kept;
     values[1] = "1.5".into();
     h.frames(1);
     save_personal(&mut h, "Bad K");
@@ -267,7 +330,7 @@ fn saving_refuses_a_rule_the_design_could_not_use() {
 }
 
 fn personal_sheet_rules_prompt_open(h: &Harness) -> bool {
-    super::name_prompt_open(&h.ctx, h.app.dialog.as_ref())
+    super::name_prompt_open(h.app.dialog.as_ref())
 }
 
 #[test]

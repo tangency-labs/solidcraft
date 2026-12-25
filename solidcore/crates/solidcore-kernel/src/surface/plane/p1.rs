@@ -597,6 +597,13 @@ impl Plane {
             + step_uv.y * self.position.y_axis() * self.uv_scale.y
     }
 
+    /// Not upstream (#29960): the domain [`Plane::evaluate`] clamps `uv` into, the analytic
+    /// domain; `None` where out-of-bounds evaluation is enabled.
+    #[must_use]
+    pub fn evaluation_domain(&self) -> Option<Extent2d> {
+        (!self.base.is_out_of_bounds_enabled()).then_some(self.anal_uv_domain)
+    }
+
     /// The point and partial derivatives at `uv` (`Evaluate`): `D[i][j]` is the
     /// derivative `i` times in `u` and `j` times in `v`; only the point and the first
     /// derivatives are nonzero. `uv` is clamped as in [`Plane::evaluate_point`].
@@ -627,38 +634,47 @@ impl Plane {
             ));
         }
 
-        // local
-        let mut s_uv = uv;
-
-        // when appropriate - clamp uncontained points
-        if !self.base.is_out_of_bounds_enabled() && !self.anal_uv_domain.contains_point(s_uv, 0.0) {
-            s_uv = self.anal_uv_domain.clamp_point(s_uv);
-        }
+        let [point, du, dv] = self.first_partials(uv);
 
         // init output - every entry zero
         let mut d = vec![vec![Vec3::ZERO; highest_v_deriv + 1]; highest_u_deriv + 1];
 
         // position
         if let Some(p) = d.get_mut(0).and_then(|r| r.get_mut(0)) {
-            *p = self.position.origin()
-                + s_uv.x * self.position.x_axis() * self.uv_scale.x
-                + s_uv.y * self.position.y_axis() * self.uv_scale.y;
+            *p = point;
         }
 
         // 1st derivs
         if highest_v_deriv > 0 {
             if let Some(p) = d.get_mut(0).and_then(|r| r.get_mut(1)) {
-                *p = self.position.y_axis() * self.uv_scale.y;
+                *p = dv;
             }
         }
         if highest_u_deriv > 0 {
             if let Some(p) = d.get_mut(1).and_then(|r| r.get_mut(0)) {
-                *p = self.position.x_axis() * self.uv_scale.x;
+                *p = du;
             }
         }
 
         // higher order derivatives already set to zero - no more work to do.
         Ok(d)
+    }
+
+    /// Not upstream: the point, `S_u` and `S_v` that [`Plane::evaluate`] writes at `uv`,
+    /// without its arrays (the model check evaluates planes millions of times).
+    #[must_use]
+    pub fn first_partials(&self, uv: Point2) -> [Vec3; 3] {
+        // when appropriate - clamp uncontained points
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(uv, |domain| domain.clamp_point(uv));
+        [
+            self.position.origin()
+                + s_uv.x * self.position.x_axis() * self.uv_scale.x
+                + s_uv.y * self.position.y_axis() * self.uv_scale.y,
+            self.position.x_axis() * self.uv_scale.x,
+            self.position.y_axis() * self.uv_scale.y,
+        ]
     }
 
     /// [`Plane::evaluate`] (`EvaluateSimple`).
@@ -684,22 +700,16 @@ impl Plane {
 
     /// `SmSurface::Evaluate1stDerivatives(uv, TRUE, TRUE, ..)` of the plane: the point,
     /// `S_u` and `S_v` of [`Plane::evaluate`] (upper half, non-zero tangents).
-    fn evaluate_1st_derivatives(&self, uv: Point2) -> Result<(Point3, Vec3, Vec3)> {
-        let m = self.evaluate(uv, 1, 1, true)?;
-        let at = |i: usize, j: usize| {
-            m.get(i)
-                .and_then(|r| r.get(j))
-                .copied()
-                .unwrap_or(Vec3::ZERO)
-        };
-        Ok((at(0, 0), at(1, 0), at(0, 1)))
+    fn evaluate_1st_derivatives(&self, uv: Point2) -> (Point3, Vec3, Vec3) {
+        let [point, du, dv] = self.first_partials(uv);
+        (point, du, dv)
     }
 
     /// `SmTol::MapTo2d(SmTol3d(tol_3d), uv, *this)`: the 3D tolerance mapped to the
     /// UV space of the plane in the direction of its larger first derivative.
-    fn map_to_2d(&self, tol_3d: f64, uv: Point2) -> Result<f64> {
+    fn map_to_2d(&self, tol_3d: f64, uv: Point2) -> f64 {
         // evaluate SurfacePt = rSurface(rUVTrimCurve(dParam))
-        let (_, du, dv) = self.evaluate_1st_derivatives(uv)?;
+        let (_, du, dv) = self.evaluate_1st_derivatives(uv);
 
         // pick the max 1st deriv direction
         let uv_dir = if du.length_squared() > dv.length_squared() {
@@ -709,7 +719,7 @@ impl Plane {
         };
 
         // pass the call along for Max 1st deriv (yields Min Tol2d value)
-        let (_, du, dv) = self.evaluate_1st_derivatives(uv)?;
+        let (_, du, dv) = self.evaluate_1st_derivatives(uv);
 
         // locals
         let uv_domain = self.natural_uv_domain();
@@ -731,11 +741,11 @@ impl Plane {
 
         // get directional Tol2d value when [dDirU dDirV] is not the zero vector
         let size = sqrt(uv_dir.x * uv_dir.x + uv_dir.y * uv_dir.y);
-        Ok(if size < scaled_zero {
+        if size < scaled_zero {
             min2(scaled_u, scaled_v)
         } else {
             uv_dir.x.abs() / size * scaled_u + uv_dir.y.abs() / size * scaled_v
-        })
+        }
     }
 
     /// The UV coordinates of `point` projected onto the infinite plane
@@ -1050,7 +1060,7 @@ impl Plane {
 
         // when NORMALIZING - only use project solutions within the plane domain
         if operation == SolverOperation::Normalize {
-            let tol_uv = self.map_to_2d(tol3d(distance_tolerance), uv_found)?;
+            let tol_uv = self.map_to_2d(tol3d(distance_tolerance), uv_found);
             if !uv_domain.contains_point(uv_found, tol_uv) {
                 return Ok(solutions); // No answer found
             }
@@ -1273,18 +1283,32 @@ impl Plane {
             let test_start = line_point + t_start * line_vector;
             let start_dist = test_start.distance(plane_start_pt);
 
-            // quit when plane points are not close to line points
-            if start_dist > distance_tolerance {
-                return Ok(solutions);
-            }
-
             // get closest point on Line to trimmed plane end point
             let t_end = line_closest_point(line_point, line_vector, plane_end_pt);
             let test_end = line_point + t_end * line_vector;
             let end_dist = test_end.distance(plane_end_pt);
 
             // quit when plane points are not close to line points
-            if end_dist > distance_tolerance {
+            if start_dist > distance_tolerance || end_dist > distance_tolerance {
+                // Not upstream (solidcraft#38403): nearly parallel is not parallel. A long
+                // line that leaves the plane on one side of the domain and ends on its other
+                // side crosses it in between, and a miss would lose that crossing.
+                let start_height = (test_start - plane_start_pt).dot(plane_normal);
+                let end_height = (test_end - plane_end_pt).dot(plane_normal);
+                if (start_height < 0.0 && end_height > 0.0)
+                    || (start_height > 0.0 && end_height < 0.0)
+                {
+                    let crossing = self.line_crossing(
+                        uv_domain,
+                        line_point,
+                        line_vector,
+                        line_interval,
+                        fire_ray,
+                        distance_tolerance,
+                    );
+                    // too flat to solve for the crossing: the miss, as upstream
+                    return Ok(crossing.unwrap_or(solutions));
+                }
                 return Ok(solutions);
             }
 
@@ -1321,67 +1345,94 @@ impl Plane {
             // set the output
             solutions.add(&sol);
         } else {
-            // Single intersection
-            // Set the curve domain.
-            let mut curve_domain = Extent1d::from_min_max(-1.0e10, 1.0e10);
-            if let Some(i) = line_interval {
-                curve_domain = *i;
-            }
-            if fire_ray {
-                let _ = curve_domain.set_min_max(0.0, BIG_DOUBLE);
-            }
-
-            // u*Pu + v*Pv - t*Lt = (L0 - P0), solved by Cramer's rule.
-            let pu = self.position.x_axis() * self.uv_scale.x;
-            let pv = self.position.y_axis() * self.uv_scale.y;
-            let lt = -line_vector;
-            let diff = line_point - self.position.origin();
-
-            let det = pu.cross(pv).dot(lt);
-            if det.abs() < EFF_ZERO {
-                // the angle test above passed, so a direction or a scale too small to solve
-                // with makes the determinant this small
-                return Err(SolidError::surface(
-                    OP_LINE,
-                    SurfaceFailure::LineCrossingSingular,
-                ));
-            }
-
-            // Cramer's rule:
-            let numer_t = pu.cross(pv).dot(diff); // triple product
-            let t_param = numer_t / det;
-
-            // Check curve param vs. domain.
-            if !curve_domain.contains_value(t_param, 0.0) {
-                return Ok(solutions); // but no solution.
-            }
-
-            let numer_u = diff.cross(pv).dot(lt);
-            let numer_v = pu.cross(diff).dot(lt);
-            let mut uv = Point2::new(numer_u / det, numer_v / det);
-
-            // Eval curve and plane, and check whether they're within tol.
-            let line_pnt = line_point + t_param * line_vector;
-
-            uv = uv_domain.clamp_point(uv);
-            let srf_pnt = self.evaluate_point_fast(uv);
-            let dist = srf_pnt.distance(line_pnt);
-            if dist > distance_tolerance {
-                return Ok(solutions); // but no solution.
-            }
-
-            // Good to go, set up solution and get out.
-            let mut sol = Solution::new();
-            sol.num_variables = 3;
-            sol.num_objects = 0;
-            sol.solution_type = SolutionType::SingleValue;
-            sol.start.solution_value = dist;
-            sol.start.parameters[0] = t_param;
-            sol.start.parameters[1] = uv.x;
-            sol.start.parameters[2] = uv.y;
-            solutions.add(&sol);
+            return self.line_crossing(
+                uv_domain,
+                line_point,
+                line_vector,
+                line_interval,
+                fire_ray,
+                distance_tolerance,
+            );
         }
 
+        Ok(solutions)
+    }
+
+    /// The one crossing of a line that is not parallel to the plane, as
+    /// [`Plane::global_line_intersect`] gives it: Cramer's rule, `uv` clamped to the domain,
+    /// none outside the line's interval or beyond `distance_tolerance`.
+    ///
+    /// # Errors
+    ///
+    /// [`SurfaceFailure::LineCrossingSingular`] for a vanishing determinant.
+    fn line_crossing<O: SolutionObject>(
+        &self,
+        uv_domain: &Extent2d,
+        line_point: Point3,
+        line_vector: Vec3,
+        line_interval: Option<&Extent1d>,
+        fire_ray: bool,
+        distance_tolerance: f64,
+    ) -> Result<SolutionArray<O>> {
+        let mut solutions = SolutionArray::new();
+        // Set the curve domain.
+        let mut curve_domain = Extent1d::from_min_max(-1.0e10, 1.0e10);
+        if let Some(i) = line_interval {
+            curve_domain = *i;
+        }
+        if fire_ray {
+            let _ = curve_domain.set_min_max(0.0, BIG_DOUBLE);
+        }
+
+        // u*Pu + v*Pv - t*Lt = (L0 - P0), solved by Cramer's rule.
+        let pu = self.position.x_axis() * self.uv_scale.x;
+        let pv = self.position.y_axis() * self.uv_scale.y;
+        let lt = -line_vector;
+        let diff = line_point - self.position.origin();
+
+        let det = pu.cross(pv).dot(lt);
+        if det.abs() < EFF_ZERO {
+            // the angle test above passed, so a direction or a scale too small to solve
+            // with makes the determinant this small
+            return Err(SolidError::surface(
+                OP_LINE,
+                SurfaceFailure::LineCrossingSingular,
+            ));
+        }
+
+        // Cramer's rule:
+        let numer_t = pu.cross(pv).dot(diff); // triple product
+        let t_param = numer_t / det;
+
+        // Check curve param vs. domain.
+        if !curve_domain.contains_value(t_param, 0.0) {
+            return Ok(solutions); // but no solution.
+        }
+
+        let numer_u = diff.cross(pv).dot(lt);
+        let numer_v = pu.cross(diff).dot(lt);
+        let mut uv = Point2::new(numer_u / det, numer_v / det);
+
+        // Eval curve and plane, and check whether they're within tol.
+        let line_pnt = line_point + t_param * line_vector;
+
+        uv = uv_domain.clamp_point(uv);
+        let srf_pnt = self.evaluate_point_fast(uv);
+        let dist = srf_pnt.distance(line_pnt);
+        if dist > distance_tolerance {
+            return Ok(solutions); // but no solution.
+        }
+
+        // Good to go, set up solution and get out.
+        let mut sol = Solution::new();
+        sol.num_variables = 3;
+        sol.num_objects = 0;
+        sol.solution_type = SolutionType::SingleValue;
+        sol.start.solution_value = dist;
+        sol.start.parameters[0] = t_param;
+        sol.start.parameters[1] = uv.x;
+        sol.start.parameters[2] = uv.y;
+        solutions.add(&sol);
         Ok(solutions)
     }
 
@@ -2723,6 +2774,51 @@ mod tests {
         assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
     }
 
+    /// solidcraft#38403: a ray 1.089e-6 rad off a plane, 4.5e-5 above it at its start, comes down
+    /// through it after 4.5e-5 / 1.089e-6 = 41.32. Inside the plane's domain that is a crossing,
+    /// not a miss; where the domain ends before it, or for the ray fired the other way, it stays
+    /// a miss, and a line within the tolerance all along stays a coincident stretch.
+    #[test]
+    fn a_ray_almost_along_a_plane_that_comes_through_it_crosses_it() {
+        let p = Plane::new(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-62.0, -62.0, 62.0, 62.0),
+        );
+        let (height, slope) = (4.5e-5, 1.089e-6);
+        let fire = |reach: f64, way: f64, height: f64| {
+            let direction = Vec3::new(way, 0.0, -way * slope);
+            p.global_line_intersect::<NoObject>(
+                &Kernel::default(),
+                NoObject,
+                &Extent2d::from_bounds(-reach, -reach, reach, reach),
+                Point3::new(0.0, 0.0, height),
+                direction,
+                None,
+                true,
+                2e-5,
+            )
+            .unwrap()
+        };
+        let crossing = fire(62.0, 1.0, height);
+        assert_eq!(crossing.len(), 1);
+        let hit = &crossing.as_slice()[0];
+        assert_eq!(hit.solution_type, SolutionType::SingleValue);
+        let t = height / slope;
+        assert!((hit.start.parameters[0] - t).abs() < 1e-8, "{hit:?}");
+        assert!((hit.start.parameters[1] - t).abs() < 1e-8, "{hit:?}");
+        assert_eq!(fire(20.0, 1.0, height).len(), 0);
+        assert_eq!(fire(62.0, -1.0, height).len(), 0);
+        let along = fire(5.0, 1.0, 1e-6);
+        assert_eq!(along.len(), 1);
+        assert_eq!(
+            along.as_slice()[0].solution_type,
+            SolutionType::RangeOfValues
+        );
+    }
+
     /// A line square to a plane whose u and v scales are 1e-7 crosses it at a determinant
     /// of 1e-14, below the kernel's zero: the crossing is singular to solve for, with
     /// upstream's `SM_ERR`; the fast drop refuses an operation it does not take.
@@ -2770,7 +2866,7 @@ mod tests {
             e.surface_failure(),
             Some(&SurfaceFailure::OperationNotTaken)
         );
-        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+        assert_eq!(e.kind(), crate::error::ErrorKind::Unsupported);
     }
 
     #[test]

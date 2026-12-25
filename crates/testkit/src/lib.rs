@@ -11,12 +11,14 @@
 //! builds for wasm. The readers' own hand-written cases stay; they cover particular lies (a
 //! length in a container header) that random changes rarely hit. STEP, IGES and FreeCAD/Rhino
 //! files are read by the kernel, which is moving to solidcore (#1597), and keep their own tests.
+//!
+//! Also [`named_font`]: a font with the names and style a test of the font search needs.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A deterministic xorshift64 stream.
 struct Rng(u64);
@@ -237,9 +239,54 @@ fn count_panics() {
     });
 }
 
-/// The time any one reader call may take on a mutated file (a debug build on a loaded machine:
-/// generous, but far below what unbounded work on a lying count would take).
+/// The CPU time any one reader call may take on a mutated file (generous for a debug build, but
+/// far below what unbounded work on a lying count would take).
 pub const BUDGET: Duration = Duration::from_secs(2);
+
+/// The CPU time the calling thread spends from [`CpuClock::start`], for a test that bounds how
+/// long work takes. A machine busy with other tests stretches wall-clock time many times over
+/// (a 2.5 s bound saw 10 s, a 10 s one 70 s, with every test binary running at once), but not the
+/// time the work itself spends on a CPU. Work handed to other threads is not counted. Where the
+/// thread's CPU time can't be read (Windows, wasm) it is wall-clock time.
+pub struct CpuClock(Mark);
+
+impl CpuClock {
+    pub fn start() -> Self {
+        Self(mark())
+    }
+
+    /// The CPU time spent since [`CpuClock::start`].
+    pub fn elapsed(&self) -> Duration {
+        since(&self.0)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+type Mark = Duration;
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn mark() -> Mark {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Duration::new(u64::try_from(t.tv_sec).unwrap_or(0), u32::try_from(t.tv_nsec).unwrap_or(0))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn since(start: &Mark) -> Duration {
+    mark().saturating_sub(*start)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+type Mark = std::time::Instant;
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn mark() -> Mark {
+    std::time::Instant::now()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn since(start: &Mark) -> Duration {
+    start.elapsed()
+}
 
 /// Run `read` over `inputs`: no panic, within [`BUDGET`], and `read`'s count (triangles,
 /// entities, …) at most `cap`. `read` returns `None` for an error. Panics (the test fails) naming
@@ -253,7 +300,7 @@ pub fn survives(what: &str, inputs: &[Vec<u8>], cap: usize, mut read: impl FnMut
     let mut read_ok = 0;
     for (i, input) in inputs.iter().enumerate() {
         let before = PANICS.with(std::cell::Cell::get);
-        let t = Instant::now();
+        let t = CpuClock::start();
         let r = catch_unwind(AssertUnwindSafe(|| read(input)));
         let took = t.elapsed();
         let head = String::from_utf8_lossy(&input[..input.len().min(120)]).into_owned();
@@ -272,6 +319,39 @@ pub fn survives(what: &str, inputs: &[Vec<u8>], cap: usize, mut read: impl FnMut
         slowest = slowest.max((took, i));
     }
     eprintln!("{what}: {} mutations, {read_ok} read, slowest case {} in {:?}", inputs.len(), slowest.1, slowest.0);
+}
+
+/// The TrueType font `font` with these names (name id, text) and this style, for tests that choose
+/// an installed face by its name. Its outlines stay; the new name table goes at the end of the
+/// file. `None` when it has no `OS/2` or `name` table.
+pub fn named_font(font: &[u8], names: &[(u16, &str)], bold: bool, italic: bool) -> Option<Vec<u8>> {
+    let mut bytes = font.to_vec();
+    let tables = usize::from(u16::from_be_bytes([*bytes.get(4)?, *bytes.get(5)?]));
+    let record = |bytes: &[u8], tag: &[u8]| (0..tables).map(|i| 12 + 16 * i).find(|&r| bytes.get(r..r + 4) == Some(tag));
+    let os2 = record(&bytes, b"OS/2")?;
+    let selection = u32::from_be_bytes(bytes.get(os2 + 8..os2 + 12)?.try_into().ok()?) as usize + 62;
+    let regular = u16::from(!bold && !italic);
+    let flags = u16::from(italic) | (u16::from(bold) << 5) | (regular << 6);
+    bytes.get_mut(selection..selection + 2)?.copy_from_slice(&flags.to_be_bytes());
+    let (mut table, mut text) = (Vec::new(), Vec::new());
+    for part in [0, names.len(), 6 + 12 * names.len()] {
+        table.extend((part as u16).to_be_bytes());
+    }
+    for (id, name) in names {
+        let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for part in [3, 1, 0x409, *id, utf16.len() as u16, text.len() as u16] {
+            table.extend(part.to_be_bytes());
+        }
+        text.extend(utf16);
+    }
+    table.extend(text);
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    let name = record(&bytes, b"name")?;
+    let (offset, length) = (bytes.len() as u32, table.len() as u32);
+    bytes.get_mut(name + 8..name + 12)?.copy_from_slice(&offset.to_be_bytes());
+    bytes.get_mut(name + 12..name + 16)?.copy_from_slice(&length.to_be_bytes());
+    bytes.extend(table);
+    Some(bytes)
 }
 
 #[cfg(test)]

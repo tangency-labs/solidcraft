@@ -54,7 +54,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ComponentMetadataSetResult>)
         .params(
             "component: id or name (not the root: use document.metadata.set, which takes material and finish too); part_number?, description?, revision?: text (empty or null \
-         removes); finish?: text, the part's finish, free (\"powder coat, RAL 9005, matt\", \"zinc plate, clear\", \"#4 brushed\"; empty or null removes it); bom_type?: normal|phantom|reference|purchased|inseparable (empty or null: normal); material?: text, a static \
+         removes); part_number_expression?: a text expression the part number follows as parameters change, as a sketch text's words \
+         (\"'STRIP-' + number(k, 0)\", or a text parameter's name; empty or null removes it and keeps the part number; a part_number \
+         given as text ends it); finish?: text, the part's finish, free (\"powder coat, RAL 9005, matt\", \"zinc plate, clear\", \"#4 brushed\"; empty or null removes it); bom_type?: normal|phantom|reference|purchased|inseparable (empty or null: normal); material?: text, a static \
          material: what its bill of materials rows say it is made of, in place of its bodies' materials (it doesn't change the \
          mass; empty or null clears it); bom_quantity?: an expression, what one placement means in a bill of materials: a \
          number of pieces (\"4\") or a length (\"2.5 m\", \"2 * span + 50 mm\"), evaluated with the design's parameters, above \
@@ -88,7 +90,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          subassemblies) | top (the component's direct children, subassemblies as one row each) | all (as top, each subassembly's \
          own rows listed after it, to any depth: items 1.1, 1.1.1, as in the CSV); show_purchased_contents?: true (in all, a \
          purchased part's contents listed under it too); show_suppressed_parts?: true (a part a configuration switches off, with \
-         no bodies and a suppressed feature of its own, listed as placed; by default it counts nowhere); group_by?: [\"part_number\"] \
+         no bodies and a suppressed feature of its own, or a suppressed linked design with all its parts, listed as placed; by \
+         default it counts nowhere); group_by?: [\"part_number\"] \
          (default; components without a part number get a row per definition) | [\"definition\"]; group_children?: true (a component \
          with a part number is one row, the parts placed inside it listed under it as children: [{item, part_number, description, \
          revision, each, count, definition, material, mass_g?}], not as rows of their own); mass?: true (measures each part: \
@@ -109,7 +112,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          properties, children?, static? ([\"material\"]: a value typed in for the component, shown in place of the worked-out \
          one)}] sorted by part number, total_occurrences (children included), total_mass_g (with mass: \
          what the assembly weighs, measured from the design rather than added up from rows; null when unknown), numbered \
-         (the view's item numbers are saved: assembly.bom.renumber). In a numbered view each level is listed by item number \
+         (the view's item numbers are saved: assembly.bom.renumber), warnings? (older links whose suppressed parts may be \
+         counted until Update Links reads them). In a numbered view each level is listed by item number \
          and a row says provisional (its number not saved yet: a row added since shows the next number at its level, saved \
          by the next change), locked and duplicate when true",
         ),
@@ -243,7 +247,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Object(_)) => return Err(bad(cmd, format!("`values` can hold at most {MAX_KEYS} keys"))),
         Some(_) => return Err(bad(cmd, "`values` must be an object: {key: value, …}")),
     }
-    for k in BOM_KEYS.iter().chain([&MATERIAL, &FINISH]).chain(PART_ONLY.iter()) {
+    for k in BOM_KEYS.iter().chain([&MATERIAL, &FINISH, &solidcraft_doc::metadata::PART_NUMBER_EXPRESSION]).chain(PART_ONLY.iter()) {
         if let Some(v) = p.get(*k) {
             entries.push((k.to_string(), v.clone()));
         }
@@ -274,10 +278,11 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             changed.push(k);
         }
     }
+    super::metadata::built_part_number(cmd, &s.doc, Owner::Component, &mut metadata, &mut changed)?;
     if changed.iter().any(|k| k == BOM_QUANTITY)
         && let Some(text) = metadata.bom_quantity()
     {
-        bom::amount(&s.doc, text).map_err(|e| bad(cmd, format!("`{BOM_QUANTITY}`: {e}")))?;
+        crate::cmd::features::typed(text).and_then(|()| bom::amount(&s.doc, text)).map_err(|e| bad(cmd, format!("`{BOM_QUANTITY}`: {e}")))?;
     }
     // What a virtual component may not hold is `Session::execute`'s check, for every command.
     if metadata.is_virtual() && s.active_component == id {
@@ -523,6 +528,23 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     out.insert("show_purchased_contents".into(), json!(request.purchased_contents));
     out.insert("show_suppressed_parts".into(), json!(request.suppressed_parts));
     out.insert("mass".into(), json!(request.mass));
+    if !request.suppressed_parts && s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.missing_suppressions()) {
+        // Only warn for linked parts in this view. A list of another component may have none.
+        let listed: std::collections::HashSet<_> = list.rows_deep().into_iter().flat_map(|(_, row)| row.components.iter().copied()).collect();
+        let mut warnings = Vec::new();
+        for component in &s.doc.components {
+            let Some(tree) = s.doc.links.get(&component.id).and_then(|link| link.tree.as_ref()) else { continue };
+            if tree.missing_suppressions() && tree.components.values().any(|id| listed.contains(id)) {
+                warnings.push(format!(
+                    "Suppressed parts were not recorded for the linked design `{}`. This list may count them. Run Update Links to read the design again.",
+                    component.name
+                ));
+            }
+        }
+        if !warnings.is_empty() {
+            out.insert("warnings".into(), json!(warnings));
+        }
+    }
     if let Some(path) = str_(p, "path") {
         let format = match str_(p, "format").map(str::to_ascii_lowercase) {
             Some(f) => f,
@@ -592,11 +614,21 @@ pub(super) fn keep_shown_numbers(s: &mut Session, request: &Request) -> solidcra
 }
 
 fn renumbered(s: &mut Session, p: &Value, how: Numbering, cmd: &str) -> Result<(Value, Bom)> {
-    let request = Request { mass: false, ..request(s, p, cmd)? };
+    let request = request(s, p, cmd)?;
+    renumber_view(s, &request, how, cmd)
+}
+
+/// The view `request` lists numbered as `how` says, its numbers saved (only a real change touches
+/// the design), and the view as `assembly.bom` lists it: what `assembly.bom.renumber`,
+/// `assembly.bom.item.set` and `drawing.parts_list.renumber` do.
+pub(super) fn renumber_view(s: &mut Session, request: &Request, how: Numbering, cmd: &str) -> Result<(Value, Bom)> {
+    let request = Request { mass: false, ..*request };
     let state = s.model.state();
     let numbers = bom::number(&mut Tree::new(&s.doc, &state), &request, how).map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(numbers) = numbers {
         save_numbers(s, numbers);
+        // Numbered on purpose: a drawing step's undo puts it back, even to no numbers at all.
+        s.numbered_views.push((request.source, request.view));
     }
     let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
     let reply = json!({"component": request.source, "levels": request.view.as_str(), "numbered": list.numbered,
@@ -604,17 +636,24 @@ fn renumbered(s: &mut Session, p: &Value, how: Numbering, cmd: &str) -> Result<(
     Ok((reply, list))
 }
 
-fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "assembly.bom.renumber";
+/// A renumber as `p`'s `start`, `step` and `order` ask for it, `order` being `default` when not
+/// given: the parameters `assembly.bom.renumber` and `drawing.parts_list.renumber` share.
+pub(super) fn renumbering(p: &Value, default: Order, cmd: &str) -> Result<Numbering> {
     let start = item_number(p, "start", Some(1), cmd)?.unwrap_or(1);
     let step = item_number(p, "step", Some(1), cmd)?.unwrap_or(1);
     let order = match p.get("order") {
-        None | Some(Value::Null) => Order::List,
+        None | Some(Value::Null) => default,
         Some(Value::String(o)) if o == "list" => Order::List,
         Some(Value::String(o)) if o == "item" => Order::Item,
         Some(_) => return Err(bad(cmd, "`order` is list or item")),
     };
-    Ok(renumbered(s, p, Numbering::Renumber { start, step, order }, cmd)?.0)
+    Ok(Numbering::Renumber { start, step, order })
+}
+
+fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "assembly.bom.renumber";
+    let how = renumbering(p, Order::List, cmd)?;
+    Ok(renumbered(s, p, how, cmd)?.0)
 }
 
 fn item_set(s: &mut Session, p: &Value) -> Result<Value> {

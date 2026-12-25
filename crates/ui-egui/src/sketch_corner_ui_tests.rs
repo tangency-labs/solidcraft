@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_engine::sketch::CurveKind;
 
 #[test]
@@ -709,6 +710,117 @@ fn fillet_window_rounds_the_corner_between_two_picked_lines() {
     assert_eq!(sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. })).count(), 1, "{:?}", h.app.status);
 }
 
+/// #35963: a radius that needs the whole of a 5 mm wall removes the wall, and the status line names
+/// it and the constraint that went with it, with an Undo button. A point held on the wall stays held. A radius that leaves a part of it says nothing.
+#[test]
+fn fillet_window_says_which_line_its_radius_used_up() {
+    for (radius, used_up) in [("4.9 mm", false), ("5 mm", true)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[30,0]],"ids":["floor"]})).unwrap();
+        h.app.run("sketch.line", json!({"points":["floor.end",[30,5]],"ids":["wall"]})).unwrap();
+        h.app.run("sketch.point", json!({"point":"on:wall:30,2"})).unwrap();
+        let beside = h.app.run("sketch.point", json!({"point":[26,3]})).unwrap()["point"].clone();
+        h.app.run("sketch.dimension", json!({"entities":[beside,"wall"],"value":4})).unwrap();
+        h.settle();
+        h.step(&json!({"start":"sketch.fillet"})).unwrap();
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![curve_sel("floor"), curve_sel("wall")];
+            let mut k = corner_mod(false, 0, false);
+            if let crate::sketch_modify_ui::Mod::Corner { size, .. } = &mut k {
+                *size = radius.into();
+            }
+            d.kind = crate::dialogs::Kind::SketchModify(k);
+        }
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+        assert_eq!(sketch_curves(&h).iter().any(|(id, _)| id == "wall"), !used_up, "{radius}");
+        assert_eq!(h.app.status_undo, used_up, "{radius}: {:?}", h.app.status);
+        if used_up {
+            let (msg, _, error) = h.app.status.clone().expect("the fillet says what it removed");
+            assert!(!error && msg.contains("line wall") && msg.contains("Dimension") && !msg.contains("Coincident"), "{msg}");
+        }
+    }
+}
+
+/// The status notice's text and whether it offers Undo, as the app describes it now.
+#[track_caller]
+fn status_notice(h: &mut crate::scenario::Harness) -> (String, bool) {
+    let r = h.call("ui.describe", json!({}));
+    let feeds = r["result"]["modules"].as_array().unwrap().iter().filter(|m| m["role"] == "notices");
+    let entry = feeds
+        .flat_map(|m| m["root"]["kind"]["feed"]["entries"].as_array().unwrap())
+        .find(|n| n["id"].as_str().is_some_and(|id| id.contains("/status:")))
+        .unwrap_or_else(|| panic!("no status notice: {r}"));
+    let notice = &entry["kind"]["notice"];
+    let undo = notice["actions"].as_array().unwrap().iter().any(|a| a["kind"]["action"]["action"]["command"]["id"] == "edit.undo");
+    (notice["text"]["user"].as_str().unwrap().to_string(), undo)
+}
+
+/// #35963: Undo takes back the last step of the drawing (or the model) that is open, so the
+/// fillet's notice offers it only while the drawing of its fillet is. With another drawing open, or
+/// another design's tab shown, the button would undo a step of that one.
+#[test]
+fn a_fillets_undo_is_offered_only_in_the_drawing_it_was_made_in() {
+    let mut h = crate::scenario::Harness::new();
+    let other_tab = h.app.docs.current_tab();
+    h.app.run("file.new", json!({"new_tab": true})).unwrap();
+    let tab = h.app.docs.current_tab();
+    assert_ne!(tab, other_tab);
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 5})).unwrap();
+    h.app.run("drawing.create", json!({"name": "B"})).unwrap();
+    let b = h.app.session.open_drawing.unwrap();
+    h.app.run("drawing.set", json!({"name": "B2"})).unwrap();
+    let made = h.app.run("drawing.create", json!({"name": "A"})).unwrap();
+    let a = h.app.session.open_drawing.unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    h.frames(2);
+    h.app.run("drawing.sketch.create", json!({"owner": made["sheets"][0]["id"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[20, 20], [50, 20], [50, 25]], "ids": ["floor", "wall"]})).unwrap();
+    h.app.run("sketch.fillet", json!({"a": "floor", "b": "wall", "radius": 5})).unwrap();
+    let (text, undo) = status_notice(&mut h);
+    assert!(text.contains("line wall") && undo, "{text}");
+    let of = |id: u64| json!({"drawing": solidcraft_engine::doc::ids::encode(id)});
+    h.app.run("drawing.open", of(b)).unwrap();
+    assert_eq!(h.app.session.history_part(), Some(b));
+    let (other, undo) = status_notice(&mut h);
+    assert_eq!(other, text, "what the notice says still holds");
+    assert!(!undo, "Undo would take back a step of the other drawing");
+    h.app.run("drawing.open", of(a)).unwrap();
+    assert!(status_notice(&mut h).1, "back in its drawing, the step it names is the last again");
+    // Another design's tab has a history of its own, and showing it is no command either.
+    assert!(crate::documents::select_tab(&mut h.app, other_tab));
+    h.app.home.open = false;
+    h.frame();
+    let (shown, undo) = status_notice(&mut h);
+    assert_eq!(shown, text);
+    assert!(!undo, "Undo would act on the other design");
+    assert!(crate::documents::select_tab(&mut h.app, tab));
+    h.app.home.open = false;
+    h.frame();
+    assert!(status_notice(&mut h).1);
+}
+
+/// #35963: an id can be a whole sentence. One that reads like an engine message the app translates
+/// is still named as it is, in German too.
+#[test]
+fn a_fillets_notice_keeps_a_line_id_that_reads_like_an_engine_message() {
+    let id = "there is no body to cut or intersect in component 'A'; the tool may overlap 'B' in component 'C' — activate that component or pick the body as a target";
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "de".into();
+    let _language = solidcraft_ui_text::scope("de");
+    assert_ne!(crate::i18n::tr_diagnostic(id), id, "German translates this sentence");
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,0],[30,5]],"ids":["floor", id]})).unwrap();
+    h.app.run("sketch.fillet", json!({"a":"floor","b":id,"radius":5})).unwrap();
+    let (msg, ..) = h.app.status.clone().unwrap();
+    assert!(msg.contains(id), "{msg}");
+}
+
 /// #1824 (review): the Chamfer window takes a corner's two lines the same way.
 #[test]
 fn chamfer_window_cuts_the_corner_between_two_picked_lines() {
@@ -729,6 +841,180 @@ fn chamfer_window_cuts_the_corner_between_two_picked_lines() {
     let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
     assert_eq!(sk.curves.len(), before + 1, "a chamfer line: {:?}", h.app.status);
     assert!(sk.curve_index("left").is_some(), "the third line stays");
+}
+
+/// The active sketch's curves: (id, construction).
+fn sketch_curves(h: &crate::scenario::Harness) -> Vec<(String, bool)> {
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    ss.sketch.curves.iter().map(|c| (c.id.clone(), c.construction)).collect()
+}
+
+/// The active sketch's arcs and its first profile's area.
+fn arcs_and_area(h: &crate::scenario::Harness) -> (usize, f64) {
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    (ss.sketch.curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. })).count(), ss.profiles.first().map_or(0.0, |p| p.area))
+}
+
+/// A Fillet (`chamfer` false) or Chamfer window's settings: size 3, Distance 2 of 2, Angle 30.
+fn corner_mod(chamfer: bool, ctype: usize, flip: bool) -> crate::sketch_modify_ui::Mod {
+    crate::sketch_modify_ui::Mod::Corner { chamfer, ctype, size: "3".into(), distance2: "2".into(), angle: "30".into(), flip }
+}
+
+/// What the corner window would run with `picks` in its Corners row.
+fn corner_commands(
+    h: &crate::scenario::Harness,
+    k: &crate::sketch_modify_ui::Mod,
+    picks: &[solidcraft_engine::Sel],
+) -> Result<Vec<(String, Value)>, String> {
+    let mut inputs = vec![crate::selection::SelInput::new("Corners", crate::selection::SKETCH_POINTS | crate::selection::CURVES, true)];
+    inputs[0].items = picks.to_vec();
+    crate::sketch_modify_ui::commands(&h.app, k, &inputs, &serde_json::Map::new())
+}
+
+fn curve_sel(id: &str) -> solidcraft_engine::Sel {
+    solidcraft_engine::Sel::SketchCurve { id: id.to_string(), sketch: None }
+}
+
+/// #27497: picking the four sides of a centre rectangle (the report's sketch) rounds all four
+/// corners in one step, as picking the four corner points does.
+#[test]
+fn fillet_window_rounds_every_corner_between_picked_lines() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.center", json!({"center":[0,0],"corner":[20,15]})).unwrap();
+    h.frames(2);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"start":"sketch.fillet"})).unwrap();
+    h.frames(2);
+    h.app.fit_view();
+    h.settle();
+    for side in [[10, -15, 0], [20, 5, 0], [-10, 15, 0], [-20, -5, 0]] {
+        h.step(&json!({"click":{"world":side}})).unwrap();
+        h.frames(2);
+    }
+    assert_eq!(dialog_curves(&h).len(), 4, "{:?}", h.app.dialog.as_ref().map(|d| &d.inputs[0].items));
+    set_size(&mut h.app, "3");
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one radius, one undo entry");
+    let (arcs, area) = arcs_and_area(&h);
+    assert_eq!(arcs, 4);
+    assert!((area - (1200.0 - 4.0 * 9.0 * (1.0 - std::f64::consts::PI / 4.0))).abs() < 1e-6, "{area}");
+}
+
+/// #27497: the Chamfer window cuts every corner between picked lines the same way.
+#[test]
+fn chamfer_window_cuts_every_corner_between_picked_lines() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.center", json!({"center":[0,0],"corner":[20,15]})).unwrap();
+    h.frames(2);
+    let (undo, before) = (h.app.session.undo.len(), sketch_curves(&h).len());
+    h.step(&json!({"start":"sketch.chamfer.equal_distance"})).unwrap();
+    h.frames(2);
+    h.app.fit_view();
+    h.settle();
+    for side in [[10, -15, 0], [20, 5, 0], [-10, 15, 0], [-20, -5, 0]] {
+        h.step(&json!({"click":{"world":side}})).unwrap();
+        h.frames(2);
+    }
+    assert_eq!(dialog_curves(&h).len(), 4);
+    set_size(&mut h.app, "3");
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(sketch_curves(&h).len(), before + 4, "a chamfer line at each corner");
+    let (_, area) = arcs_and_area(&h);
+    assert!((area - (1200.0 - 4.0 * 4.5)).abs() < 1e-6, "{area}");
+}
+
+/// #27497: lines picked around a corner that only they end at name the corner exactly as its
+/// point does, for Fillet and for every chamfer type, flipped or not.
+#[test]
+fn picked_lines_name_the_same_corners_as_their_points() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+    h.frames(2);
+    let lines: Vec<_> = sketch_curves(&h).iter().map(|(id, _)| curve_sel(id)).collect();
+    let points: Vec<_> = {
+        let st = h.app.session.world_state().unwrap();
+        let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        (0..sk.points.len())
+            .filter(|pi| corner_curves(sk, *pi, true).is_some())
+            .map(|pi| solidcraft_engine::Sel::SketchPoint { id: sk.points[pi].id.clone() })
+            .collect()
+    };
+    assert_eq!(points.len(), 4);
+    for k in
+        [corner_mod(false, 0, false), corner_mod(true, 0, false), corner_mod(true, 1, false), corner_mod(true, 1, true), corner_mod(true, 2, true)]
+    {
+        let by_lines = corner_commands(&h, &k, &lines);
+        assert_eq!(by_lines, corner_commands(&h, &k, &points), "{k:?}");
+        // And it runs: the three-line pick (a U) takes the two corners between them.
+        let (cmd, params) = corner_commands(&h, &k, &lines[..3]).unwrap().remove(0);
+        assert_eq!(params["points"].as_array().map(Vec::len), Some(2), "{params}");
+        let mut run = crate::scenario::Harness::new();
+        run.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        run.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        run.app.run(&cmd, params).unwrap();
+    }
+}
+
+/// #27497: a corner is where two picked curves end. A centre rectangle's construction
+/// diagonals, picked with its sides, end at the corners too and are set aside there, as for a
+/// picked corner point; a picked line that meets no other is left as it is.
+#[test]
+fn picked_lines_round_only_where_two_of_them_meet() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.center", json!({"center":[0,0],"corner":[20,15]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[40,0],[60,10]],"ids":["apart"]})).unwrap();
+    h.frames(2);
+    let curves = sketch_curves(&h);
+    assert_eq!(curves.iter().filter(|(_, construction)| *construction).count(), 2, "the diagonals: {curves:?}");
+    let all: Vec<_> = curves.iter().map(|(id, _)| curve_sel(id)).collect();
+    let (cmd, params) = corner_commands(&h, &corner_mod(false, 0, false), &all).unwrap().remove(0);
+    assert_eq!(params["points"].as_array().map(Vec::len), Some(4), "{params}");
+    h.app.run(&cmd, params).unwrap();
+    let (arcs, area) = arcs_and_area(&h);
+    assert_eq!(arcs, 4);
+    assert!((area - (1200.0 - 4.0 * 9.0 * (1.0 - std::f64::consts::PI / 4.0))).abs() < 1e-6, "{area}");
+    let st = h.app.session.world_state().unwrap();
+    let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    let apart = sk.curve_index("apart").and_then(|i| sk.shape(i));
+    assert!(
+        matches!(apart, Some(solidcraft_engine::sketch::Shape::Line { a, b }) if a == Vec2::new(40.0, 0.0) && b == Vec2::new(60.0, 10.0)),
+        "{apart:?}"
+    );
+}
+
+/// #27497: several picked lines that make no corner, or three that end at one point (which
+/// names no single corner), are refused with what to pick, for Fillet and Chamfer alike; so is
+/// a pick of points and lines together, as before.
+#[test]
+fn picked_lines_with_no_corner_or_an_unclear_one_are_refused() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[10,0]],"ids":["left"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":["left.end",[20,0]],"ids":["right"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":["left.end",[18,8]],"ids":["diag"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,20],[10,20]],"ids":["u"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,30],[10,30]],"ids":["v"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,40],[10,45]],"ids":["w"]})).unwrap();
+    h.frames(2);
+    let sel = |ids: &[&str]| ids.iter().map(|id| curve_sel(id)).collect::<Vec<_>>();
+    for k in [corner_mod(false, 0, false), corner_mod(true, 0, false)] {
+        for picks in [sel(&["u", "v", "w"]), sel(&["left", "right", "diag"])] {
+            let refused = corner_commands(&h, &k, &picks).expect_err("no single corner");
+            assert!(refused.starts_with("select "), "guidance, not a failure: {refused}");
+        }
+        let mut mixed = sel(&["u", "v", "w"]);
+        mixed.push(solidcraft_engine::Sel::SketchPoint { id: "left.end".into() });
+        assert!(corner_commands(&h, &k, &mixed).is_err());
+    }
 }
 
 /// Corner previews draw the new corner curve and the two shortened sides when a corner is picked.
@@ -1079,7 +1365,7 @@ fn corner_candidates_agree_with_engine_spatial_curve_filter() {
         for id in [&line, &spline, &linked, &"side".to_owned()] {
             let state = crate::open_meshing::session_world(&h.app.session);
             let sk = &state.sketch(sketch).unwrap().sketch;
-            let hit = Hit::SketchCurve { sketch, id: id.clone(), straight: true, point: solidcore_record::Vec3::ZERO, ink_frame: None };
+            let hit = Hit::SketchCurve { sketch, id: id.clone(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None };
             let offered = candidate(h.app.dialog.as_ref().unwrap(), &h.app.session, &hit).is_some();
             // Fillet takes a drawn 3D line, to round the corner it makes with another (#21319).
             let fillet_line = cmd == "sketch.fillet" && *id == line;
@@ -1361,6 +1647,26 @@ fn a_two_point_rectangle_corner_clicked_on_a_projected_edge_stays_on_it() {
     assert_eq!(ss.report.dof, 3, "along the edge, width and height");
 }
 
+#[test]
+fn in_place_vertex_snap_uses_the_position_without_linking_to_a_later_solid() {
+    let mut h = crate::scenario::Harness::new();
+    let id = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":10})).unwrap();
+    h.app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.rectangle.two_point"})).unwrap();
+    for at in [[60, 0, 10], [40, 20, 10]] {
+        h.step(&json!({"move":{"world":at}})).unwrap();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+    }
+    let sk = h.app.session.doc.sketch(id).unwrap();
+    assert_eq!(sk.curves.len(), 4);
+    assert!(sk.links.is_empty());
+    assert!(sk.points.iter().any(|p| p.pos.dist(Vec2::new(60., 0.)) < 1e-6));
+}
+
 /// A 2-Point Rectangle corner clicked on a body's vertex is joined to that vertex, projected.
 #[test]
 fn a_two_point_rectangle_corner_clicked_on_a_body_vertex_is_joined_to_it() {
@@ -1393,6 +1699,50 @@ fn a_two_point_rectangle_corner_clicked_on_a_body_vertex_is_joined_to_it() {
     assert!(!aligned, "no alignment was added for the vertex click: {:?}", sk.constraints);
     assert!(ss.report.ok());
     assert_eq!(ss.report.dof, 4, "width and height, and the free point");
+}
+
+/// #25579: Coincident picking a point of another sketch projects it and ties to the projection.
+#[test]
+fn coincident_takes_a_point_of_another_sketch() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,10],[30,20]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-20,25],"radius":3})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    for at in [[-20, 25, 0], [30, 20, 0]] {
+        h.step(&json!({"move":{"world":at}})).unwrap();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+    }
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let centre = sk.point(sk.resolve_point("c1.center").unwrap()).unwrap();
+    assert!(centre.dist(Vec2::new(30.0, 20.0)) < 1e-6, "the centre went to the other sketch's point: {centre:?} {:?}", sk.constraints);
+}
+
+/// #25579: another sketch's point on an origin axis is picked, not the axis under it.
+#[test]
+fn coincident_takes_a_point_of_another_sketch_lying_on_an_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,10],[30,0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-20,25],"radius":3})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    for at in [[-20, 25, 0], [30, 0, 0]] {
+        h.step(&json!({"move":{"world":at}})).unwrap();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+    }
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let centre = sk.point(sk.resolve_point("c1.center").unwrap()).unwrap();
+    assert!(centre.dist(Vec2::new(30.0, 0.0)) < 1e-6, "the centre went to the point, not onto the axis: {centre:?} {:?}", sk.constraints);
 }
 
 /// With the snap suppress modifier held (Alt by default), a rectangle corner clicked over a line
@@ -1928,7 +2278,7 @@ fn an_edge_center_rectangle_whose_edge_end_lost_its_curve_to_undo_keeps_its_clic
     let pts = h.app.tool.as_ref().unwrap().pts.clone();
     assert!(pts[0].1.is_none(), "the middle is a free click: {pts:?}");
     let clicked = (pts[1].0 - pts[0].0).normalized().unwrap();
-    let off_axis = clicked.y.atan2(clicked.x).to_degrees().abs();
+    let off_axis = clicked.y.det_atan2(clicked.x).to_degrees().abs();
     assert!((1.0..2.0).contains(&off_axis), "the edge is clicked {off_axis} degrees off the X axis");
     h.step(&json!({"move":{"world":[40, 15, 0]}})).unwrap();
     h.step(&json!({"click":{"world":[40, 15, 0]}})).unwrap();

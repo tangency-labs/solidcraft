@@ -27,6 +27,27 @@
 //! tolerance (no event left far from anything it must be related to, unlike C's end on
 //! N, which the event check on N guards).
 //!
+//! C may also touch A's boundary within the tolerance on its way, at a point J inside the
+//! side edge N0 or N: its classification on A then splits it there into two intervals in
+//! A, neither of which runs from E's side to the far side, so neither bounds a strip by
+//! itself (MEASURED on a G2 round's join at the boss's foot: C leaves N0, dips 4.9e-4 into
+//! the band and comes back to N0 within the tolerance after 3.3e-3, then runs 24 mm down
+//! the band to N). A run of consecutive intervals of C in A, each running inside A and each
+//! meeting the next at one parameter of C where both ends are classified on one edge of A,
+//! is then decided as the one interval from the first's start to the last's end (at most
+//! [`MAX_RUN`] intervals; each interval alone is tried first, so a strip one interval bounds
+//! is decided as before). The certificate below holds for it unchanged: C's UV curve over
+//! the run's whole range is one continuous piece of the boundary (one UV curve over one
+//! parameter range, boxed and tied to C by the gap over that range), so the boundary is
+//! still one closed curve. It touches itself where C meets a side piece at J, which cuts it
+//! into lobes: the slab enclosure bounds every point the closed curve encloses, in any
+//! lobe (a vertical line through such a point meets the curve on both sides of it), so the
+//! proof needs no simple curve. Dropping the run also removes J as an event of the pair,
+//! which is safe on the same terms as C's end on N: each junction must lie, at both its
+//! parameters, inside the piece of N0 or N that the event check reads, which then finds no
+//! interval of the intersection ending there other than the run's own (PROVEN by the
+//! checks: a junction on any other edge, or outside its piece, refuses the run).
+//!
 //! The decision is a certificate over A's strip, not a sample. A's surface `S` is its net
 //! (a B-spline face's own surface, or a blend's or sweep's certified net) plus the net's
 //! certified distance from its definition, `ε` (0 for a plain B-spline face). The strip is
@@ -97,7 +118,13 @@
 //!
 //! Deviations: not upstream at all; always on. B is a plane or a cone (a cylinder
 //! included), A a B-spline face (with or without a kept definition) or a procedural
-//! blend; every other pair is intersected as upstream does. No recursion.
+//! blend; or both A and B are planes (tangency-labs/solidcraft#35134), where the affine
+//! signed distance to B's plane is bounded directly from the certified 3D hulls of the
+//! strip's boundary pieces plus [`boundary_slack`] without needing UV trims, after
+//! confirming that the coincident pair imprints each chain edge piece onto B and that the
+//! curve runs inside B's interior, and clearing the abutting end on A of any immediately
+//! adjacent exterior (`Unknown`) overshoot interval on the same curve when the strip is
+//! dropped; every other pair is intersected as upstream does. No recursion.
 
 use crate::curve::curve::p2::Curve;
 use crate::error::Result;
@@ -119,19 +146,22 @@ use crate::query::curve_surface_gap::curve_uv_gap_bound;
 use crate::surface::implicit::{off_surface_bound, AnalyticSupport, Implicit};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
+use crate::topology::brep::p1::uv_copy_3d;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 use crate::EntityRef;
 
-use super::coincident_strip::FacePairIntersection;
+use super::coincident_strip::{boundary_slack, FacePairIntersection, PlanePos};
+use super::p1::can_imprint;
 use super::p2::IntersectorBrepP2;
 
 const OP: &str = "boolean::topology_intersector::curved_strip::drop_strip_crossings";
 
-/// Drops from each face pair that is not coincident every curve interval that runs over a
-/// strip of one face within `tol` of the other face's surface, beside an edge of the first
-/// face that the coincident pair of its neighbour and the other face imprints (module
-/// docs). The interval is removed from both faces' classifications.
+/// Drops from each face pair that is not coincident every curve interval, or run of
+/// intervals of one curve joined on an edge of the first face, that runs over a strip of
+/// one face within `tol` of the other face's surface, beside an edge of the first face that
+/// the coincident pair of its neighbour and the other face imprints (module docs). The
+/// intervals are removed from both faces' classifications.
 ///
 /// Returns the number of intervals dropped.
 ///
@@ -155,7 +185,9 @@ pub(super) fn drop_strip_crossings<O: ClassObject + SolutionObject + Ord>(
     }
     // (decided over the intersection as it stands, then removed: the event check reads
     // every pair)
-    let mut dropped: Vec<[usize; 3]> = Vec::new();
+    // (pair, curve, the first and last interval of each run dropped, and whether A is the
+    // pair's first face)
+    let mut dropped: Vec<([usize; 4], bool)> = Vec::new();
     for (pi, (f1, f2, are_coincident, fi, _)) in intersections.iter().enumerate() {
         if *are_coincident {
             continue;
@@ -165,56 +197,129 @@ pub(super) fn drop_strip_crossings<O: ClassObject + SolutionObject + Ord>(
             let Some(curve_h) = c1.curve() else {
                 continue;
             };
+            let Some(curve) = ClassGeometry::curve(brep, curve_h) else {
+                continue;
+            };
             // the curve's UV curves on the two faces: the surface/surface curve lists
             // hold them beside the 3D curve
             let [cc_3d, cc_uv1, cc_uv2] = &fi.cc_curves;
             let at = cc_3d.iter().position(|&h| Some(h) == c1.curve());
             let uv_on = |list: &[O]| at.and_then(|j| list.get(j).copied());
-            for ll in 0..c1.size().min(c2.size()) {
-                let (i1, i2) = (c1.at(ll)?, c2.at(ll)?);
+            let size = c1.size().min(c2.size());
+            let mut ll = 0;
+            while ll < size {
                 // A is the face the curve runs inside; B the other
-                let sides = [(*f2, *f1, i2, uv_on(cc_uv2)), (*f1, *f2, i1, uv_on(cc_uv1))];
-                for (fa, fb, ia, uv) in sides {
-                    if !shape_fits(ia) {
-                        continue;
+                let sides = [
+                    (*f2, *f1, false, c2, c1, uv_on(cc_uv2)),
+                    (*f1, *f2, true, c1, c2, uv_on(cc_uv1)),
+                ];
+                let mut last = None;
+                // (each side's interval alone first, then the runs)
+                for ((fa, fb, a_is_1, ca, cb, uv), runs) in [false, true]
+                    .into_iter()
+                    .flat_map(|runs| sides.into_iter().map(move |side| (side, runs)))
+                {
+                    let uv = uv.and_then(|c| ClassGeometry::curve(brep, c));
+                    // the interval at `ll` alone, then the runs from it of the curve's
+                    // stretches inside A that meet at a point on an edge of A (module docs)
+                    let mut run = *ca.at(ll)?;
+                    let mut junctions = Vec::new();
+                    let mut lm = ll;
+                    loop {
+                        k.check_cancelled(OP)?;
+                        if shape_fits(&run) && (lm > ll) == runs {
+                            let strip = Strip {
+                                fa,
+                                fb,
+                                a_is_1,
+                                interval: &run,
+                                other_interval: cb.at(ll)?,
+                                curve,
+                                uv,
+                                coincident: &coincident,
+                                all: intersections,
+                                own: [pi, ci, ll, lm],
+                                junctions: &junctions,
+                                tol,
+                            };
+                            if strip.certified(k, brep)? {
+                                last = Some((lm, a_is_1));
+                                break;
+                            }
+                        }
+                        if !runs || lm + 1 >= size || lm + 1 - ll >= MAX_RUN {
+                            break;
+                        }
+                        let next = ca.at(lm + 1)?;
+                        let Some(j) = run_junction(&run, next) else {
+                            break;
+                        };
+                        junctions.push(j);
+                        run.interval =
+                            Extent1d::from_min_max(run.interval.min(), next.interval.max());
+                        run.end = next.end;
+                        lm += 1;
                     }
-                    let (Some(curve), Some(uv)) = (
-                        ClassGeometry::curve(brep, curve_h),
-                        uv.and_then(|c| ClassGeometry::curve(brep, c)),
-                    ) else {
-                        continue;
-                    };
-                    let strip = Strip {
-                        fa,
-                        fb,
-                        interval: ia,
-                        curve,
-                        uv,
-                        coincident: &coincident,
-                        all: intersections,
-                        own: [pi, ci, ll],
-                        tol,
-                    };
-                    if strip.certified(k, brep)? {
-                        dropped.push([pi, ci, ll]);
+                    if last.is_some() {
                         break;
                     }
+                }
+                match last {
+                    Some((lm, a_is_1)) => {
+                        dropped.push(([pi, ci, ll, lm], a_is_1));
+                        ll = lm + 1;
+                    }
+                    None => ll += 1,
                 }
             }
         }
     }
-    for &[pi, ci, ll] in dropped.iter().rev() {
+    let mut count = 0;
+    for &([pi, ci, ll, lm], a_is_1) in dropped.iter().rev() {
         let Some((_, _, _, fi, _)) = intersections.get_mut(pi) else {
             continue;
         };
-        if let Some(c) = fi.cc1.get_mut(ci) {
-            c.remove_at(ll)?;
+        // Clear the abutting end on A of any immediately adjacent exterior (`Unknown`)
+        // interval on the same curve so dropping the strip does not leave a stray
+        // boundary proto-vertex from the overshoot segment (one interval alone; the
+        // neighbours of a run stay as they are).
+        let a_cc = if a_is_1 {
+            fi.cc1.get_mut(ci)
+        } else {
+            fi.cc2.get_mut(ci)
+        };
+        if let (Some(ca), true) = (a_cc, ll == lm) {
+            let dropped_ivl = *ca.at(ll)?;
+            if let Some(prev) = ll.checked_sub(1) {
+                let p = ca.at_mut(prev)?;
+                if p.mid.point_class() == PointClassType::Unknown
+                    && p.interval.max() == dropped_ivl.interval.min()
+                {
+                    p.end = PointClassification::new(tol);
+                }
+            }
+            if let Some(next) = ll.checked_add(1) {
+                if next < ca.size() {
+                    let n = ca.at_mut(next)?;
+                    if n.mid.point_class() == PointClassType::Unknown
+                        && n.interval.min() == dropped_ivl.interval.max()
+                    {
+                        n.start = PointClassification::new(tol);
+                    }
+                }
+            }
         }
-        if let Some(c) = fi.cc2.get_mut(ci) {
-            c.remove_at(ll)?;
+        for l in (ll..=lm).rev() {
+            if let Some(c) = fi.cc1.get_mut(ci) {
+                c.remove_at(l)?;
+            }
+            if let Some(c) = fi.cc2.get_mut(ci) {
+                c.remove_at(l)?;
+            }
+            count += 1;
         }
     }
-    Ok(dropped.len())
+    Ok(count)
 }
 
 /// Test-only seam ([`crate::kernel::StripProbe`]): makes each run the kernel's probe asks
@@ -274,17 +379,55 @@ fn perturbed(_k: &Kernel) -> ([f64; 3], bool) {
 
 /// One candidate: the curve interval `interval` of `curve` as face `fa`'s classification
 /// reads it, with the curve's UV curve `uv` on `fa`, against face `fb`; `all` the whole
-/// intersection and `own` the interval's place in it (pair, curve, interval).
+/// intersection and `own` the interval's place in it (pair, curve, and its first and last
+/// interval). A run of intervals (module docs) is read as the one interval from the
+/// first's start to the last's end, with the points where they meet in `junctions`.
 struct Strip<'a, O> {
     fa: O,
     fb: O,
+    a_is_1: bool,
     interval: &'a CurveInterval<O>,
+    other_interval: &'a CurveInterval<O>,
     curve: &'a Curve,
-    uv: &'a Curve,
+    uv: Option<&'a Curve>,
     coincident: &'a [(O, O)],
     all: &'a [FacePairIntersection<O>],
-    own: [usize; 3],
+    own: [usize; 4],
+    junctions: &'a [Junction<O>],
     tol: f64,
+}
+
+/// Where two intervals of a run meet: the edge of A both classify the point on (as
+/// classified, not yet read on A's B-rep), and its parameters there as each reads it.
+#[derive(Clone, Copy)]
+struct Junction<O> {
+    edge: O,
+    t: [f64; 2],
+}
+
+/// The most intervals one run joins.
+const MAX_RUN: usize = 4;
+
+/// Where interval `a` of a curve meets the next one `b` on face A, when they are one run
+/// (module docs): `a` ends where `b` starts, at the same parameter, both ends classified on
+/// one edge, and `b` runs inside the face. `None` otherwise.
+fn run_junction<O: ClassObject + PartialEq>(
+    a: &CurveInterval<O>,
+    b: &CurveInterval<O>,
+) -> Option<Junction<O>> {
+    let on_edge = |c: &PointClassification<O>| {
+        (c.point_class() == PointClassType::Edge)
+            .then(|| c.object())
+            .flatten()
+    };
+    let (ea, eb) = (on_edge(&a.end)?, on_edge(&b.start)?);
+    let joined = a.interval.max().to_bits() == b.interval.min().to_bits()
+        && ea == eb
+        && b.mid.point_class() == PointClassType::Face;
+    joined.then_some(Junction {
+        edge: ea,
+        t: [a.end.t_param(), b.start.t_param()],
+    })
 }
 
 /// Face A: its B-rep and id, its surface, the surface's net and the net's certified
@@ -302,25 +445,47 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
     /// the tolerance of B (module docs): the edges E beside it are found on the B-rep as
     /// it is and each strip enclosed. Nothing is made on the B-rep.
     fn certified(&self, k: &Kernel, brep: &impl IntersectorBrepP2<O>) -> Result<bool> {
-        let Some(implicit) = brep
+        let Some(fb_surface) = brep
             .face_surface(self.fb)
             .flatten()
             .and_then(|s| ClassGeometry::surface(brep, s))
-            .and_then(AnalyticSupport::of)
-            .map(|s| s.implicit())
         else {
             return Ok(false);
         };
-        // B is a plane or a cone (a cylinder included)
-        if !matches!(implicit, Implicit::Plane { .. } | Implicit::Cone { .. }) {
-            return Ok(false);
-        }
         let Some((b, EntityRef::Face(fa))) = ClassGeometry::topology_entity(brep, self.fa) else {
             return Ok(false);
         };
         let Some(surface) = b.face(fa)?.surface.as_ref() else {
             return Ok(false);
         };
+        if let (Some(pa), Some(pb)) = (
+            PlanePos::from_surface(surface),
+            PlanePos::from_surface(fb_surface),
+        ) {
+            // (one interval alone: a run's junctions are read only below)
+            if !self.junctions.is_empty()
+                || self.other_interval.mid.point_class() != PointClassType::Face
+            {
+                return Ok(false);
+            }
+            for cand in self.candidates(k, brep, b, fa)? {
+                k.check_cancelled(OP)?;
+                if self.planar_strip_beside(k, brep, b, fa, pa, pb, cand)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let Some(uv) = self.uv else {
+            return Ok(false);
+        };
+        let Some(implicit) = AnalyticSupport::of(fb_surface).map(|s| s.implicit()) else {
+            return Ok(false);
+        };
+        // B is a plane or a cone (a cylinder included)
+        if !matches!(implicit, Implicit::Plane { .. } | Implicit::Cone { .. }) {
+            return Ok(false);
+        }
         let Some((net, net_bound)) = net_of(surface) else {
             return Ok(false);
         };
@@ -331,9 +496,9 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             net,
             net_bound,
         };
-        for cand in self.candidates(k, brep, &a)? {
+        for cand in self.candidates(k, brep, b, fa)? {
             k.check_cancelled(OP)?;
-            if self.strip_beside(k, brep, &a, &implicit, cand)? {
+            if self.strip_beside(k, brep, &a, uv, &implicit, cand)? {
                 return Ok(true);
             }
         }
@@ -348,7 +513,8 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         &self,
         k: &Kernel,
         brep: &impl IntersectorBrepP2<O>,
-        a: &FaceA<'_>,
+        b: &Brep,
+        fa: FaceId,
     ) -> Result<Vec<Candidate>> {
         let mut out = Vec::new();
         let ivl = self.interval;
@@ -360,28 +526,24 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         for (x_class, tx, n_class, tn) in ends {
             let x_on = match x_class.point_class() {
                 PointClassType::Vertex => {
-                    match x_class.object().and_then(|o| vertex_of(brep, a.b, o)) {
+                    match x_class.object().and_then(|o| vertex_of(brep, b, o)) {
                         Some(x) => XOn::Vertex(x),
                         None => continue,
                     }
                 }
-                PointClassType::Edge => {
-                    match x_class.object().and_then(|o| edge_of(brep, a.b, o)) {
-                        Some(e) => XOn::Edge(e, x_class.t_param()),
-                        None => continue,
-                    }
-                }
+                PointClassType::Edge => match x_class.object().and_then(|o| edge_of(brep, b, o)) {
+                    Some(e) => XOn::Edge(e, x_class.t_param()),
+                    None => continue,
+                },
                 _ => continue,
             };
             let far = match n_class.point_class() {
-                PointClassType::Edge => {
-                    match n_class.object().and_then(|o| edge_of(brep, a.b, o)) {
-                        Some(n) => Far::Edge(n, n_class.t_param()),
-                        None => continue,
-                    }
-                }
+                PointClassType::Edge => match n_class.object().and_then(|o| edge_of(brep, b, o)) {
+                    Some(n) => Far::Edge(n, n_class.t_param()),
+                    None => continue,
+                },
                 PointClassType::Vertex => {
-                    match n_class.object().and_then(|o| vertex_of(brep, a.b, o)) {
+                    match n_class.object().and_then(|o| vertex_of(brep, b, o)) {
                         Some(v) => Far::Vertex(v),
                         None => continue,
                     }
@@ -390,34 +552,62 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             };
             match x_on {
                 XOn::Vertex(x) => {
-                    for e in vertex::edges(a.b, x, Some(a.fa))? {
+                    for e in vertex::edges(b, x, Some(fa))? {
                         k.check_cancelled(OP)?;
-                        if let Some(v) = self.beside(brep, a, e, x, far)? {
+                        if let Some((chain, v)) = self.beside(k, brep, b, fa, e, x, far)? {
                             out.push(Candidate {
-                                e,
+                                chain,
+                                x,
                                 v,
                                 far,
                                 t: [tx, tn],
                                 e_at_x: None,
+                                near: None,
                             });
                         }
                     }
                 }
                 XOn::Edge(e, te) => {
-                    // (V is either end of E, read as the end away from the other one)
-                    for x in [edge::start_vertex(a.b, e)?, edge::end_vertex(a.b, e)?]
+                    // (V is either end of E, read as the end away from the other one); or,
+                    // when the curve's end lies on an edge N0 of A without B's coincident
+                    // piece across it, the chain starts at an end X of N0 along another
+                    // edge of A there and N0's piece from X to the curve closes the strip
+                    let imprinted = self.imprinted(brep, b, fa, e)?;
+                    for x in [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]
                         .into_iter()
                         .flatten()
                     {
                         k.check_cancelled(OP)?;
-                        if let Some(v) = self.beside(brep, a, e, x, far)? {
-                            out.push(Candidate {
-                                e,
-                                v,
-                                far,
-                                t: [tx, tn],
-                                e_at_x: Some(te),
-                            });
+                        if imprinted {
+                            if let Some((chain, v)) = self.beside(k, brep, b, fa, e, x, far)? {
+                                out.push(Candidate {
+                                    chain,
+                                    x,
+                                    v,
+                                    far,
+                                    t: [tx, tn],
+                                    e_at_x: Some(te),
+                                    near: None,
+                                });
+                            }
+                            continue;
+                        }
+                        for g in vertex::edges(b, x, Some(fa))? {
+                            k.check_cancelled(OP)?;
+                            if g == e || matches!(far, Far::Edge(n, _) if n == e) {
+                                continue;
+                            }
+                            if let Some((chain, v)) = self.beside(k, brep, b, fa, g, x, far)? {
+                                out.push(Candidate {
+                                    chain,
+                                    x,
+                                    v,
+                                    far,
+                                    t: [tx, tn],
+                                    e_at_x: None,
+                                    near: Some((e, te)),
+                                });
+                            }
                         }
                     }
                 }
@@ -426,25 +616,89 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         Ok(out)
     }
 
-    /// E's other end V when `e` may bound the strip ([`Strip::candidates`]).
+    /// The chain E of A's edges from `x` along `e` that the strip may lie beside, and its
+    /// end V, when it may bound the strip ([`Strip::candidates`]): each edge of the chain
+    /// has B's coincident piece across it ([`Strip::imprinted`]), the chain goes on at each
+    /// of its vertices along the one other such edge of A there, and it ends at the first
+    /// vertex V the curve's far end reaches (V itself, or an end of the edge N it lies on,
+    /// N not in the chain). At most [`MAX_CHAIN`] edges; a chain that comes back to a
+    /// vertex it passed, or forks, is none.
+    #[allow(clippy::too_many_arguments)]
     fn beside(
         &self,
+        k: &Kernel,
         brep: &impl IntersectorBrepP2<O>,
-        a: &FaceA<'_>,
+        b: &Brep,
+        fa: FaceId,
         e: EdgeId,
         x: VertexId,
         far: Far,
-    ) -> Result<Option<VertexId>> {
-        let b = a.b;
-        // E's neighbour across it is a face coincident with B in this intersection
-        let faces = edge::faces(b, e, None)?;
-        let Some(&neighbour) = faces.iter().find(|&&f| f != a.fa) else {
-            return Ok(None);
-        };
-        if faces.iter().filter(|&&f| f == a.fa).count() != 1 {
-            return Ok(None);
+    ) -> Result<Option<(Vec<EdgeId>, VertexId)>> {
+        let mut chain: Vec<EdgeId> = Vec::new();
+        let mut passed: Vec<VertexId> = vec![x];
+        let (mut e, mut at) = (e, x);
+        loop {
+            k.check_cancelled(OP)?;
+            if !self.imprinted(brep, b, fa, e)? {
+                return Ok(None);
+            }
+            let Some(v) = edge::other_vertex(b, e, Some(at))? else {
+                return Ok(None);
+            };
+            if passed.contains(&v) || chain.contains(&e) {
+                return Ok(None);
+            }
+            chain.push(e);
+            passed.push(v);
+            let reaches_v = match far {
+                Far::Vertex(w) => w == v,
+                Far::Edge(n, _) => {
+                    !chain.contains(&n)
+                        && (edge::start_vertex(b, n)? == Some(v)
+                            || edge::end_vertex(b, n)? == Some(v))
+                }
+            };
+            if reaches_v {
+                return Ok(Some((chain, v)));
+            }
+            if chain.len() >= MAX_CHAIN {
+                return Ok(None);
+            }
+            // the chain goes on along the one other edge of A at V with B's coincident
+            // piece across it
+            let mut next = None;
+            for g in vertex::edges(b, v, Some(fa))? {
+                if g == e || !self.imprinted(brep, b, fa, g)? {
+                    continue;
+                }
+                if next.replace(g).is_some_and(|h| h != g) {
+                    return Ok(None);
+                }
+            }
+            let Some(g) = next else {
+                return Ok(None);
+            };
+            (e, at) = (g, v);
         }
-        let neighbour_is_coincident = self.coincident.iter().any(|&(g1, g2)| {
+    }
+
+    /// Whether edge `e` of A meets A once and its neighbour across it is a face coincident
+    /// with B in this intersection (E's coincident pair imprints it on B).
+    fn imprinted(
+        &self,
+        brep: &impl IntersectorBrepP2<O>,
+        b: &Brep,
+        fa: FaceId,
+        e: EdgeId,
+    ) -> Result<bool> {
+        let faces = edge::faces(b, e, None)?;
+        let Some(&neighbour) = faces.iter().find(|&&f| f != fa) else {
+            return Ok(false);
+        };
+        if faces.iter().filter(|&&f| f == fa).count() != 1 {
+            return Ok(false);
+        }
+        Ok(self.coincident.iter().any(|&(g1, g2)| {
             let other = if g1 == self.fb {
                 g2
             } else if g2 == self.fb {
@@ -456,24 +710,306 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                 ClassGeometry::topology_entity(brep, other),
                 Some((ob, EntityRef::Face(f))) if core::ptr::eq(ob, b) && f == neighbour
             )
-        });
-        if !neighbour_is_coincident {
-            return Ok(None);
-        }
-        let Some(v) = edge::other_vertex(b, e, Some(x))? else {
-            return Ok(None);
+        }))
+    }
+
+    /// Whether the coincident pair of `e`'s neighbour face across `e` and `self.fb` has
+    /// an imprintable interval running along `e` that covers `piece` in `e`'s parameter
+    /// space.
+    fn coincident_covers_edge_piece(
+        &self,
+        brep: &impl IntersectorBrepP2<O>,
+        b: &Brep,
+        fa: FaceId,
+        e: EdgeId,
+        piece: Extent1d,
+    ) -> Result<bool> {
+        let faces = edge::faces(b, e, None)?;
+        let Some(&neighbour) = faces.iter().find(|&&f| f != fa) else {
+            return Ok(false);
         };
-        if v == x {
-            return Ok(None);
+        if faces.iter().filter(|&&f| f == fa).count() != 1 {
+            return Ok(false);
         }
-        let reaches_v = match far {
-            Far::Vertex(w) => w == v,
-            Far::Edge(n, _) => {
-                n != e
-                    && (edge::start_vertex(b, n)? == Some(v) || edge::end_vertex(b, n)? == Some(v))
+        let e_ivl = b.edge(e)?.interval;
+        let (start_v, end_v) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+        let param_slack = 1.0e-9 * (1.0 + (e_ivl.max() - e_ivl.min()).abs());
+        if !(piece.min().is_finite() && piece.max().is_finite() && param_slack.is_finite()) {
+            return Ok(false);
+        }
+        let param_of = |pc: &PointClassification<O>| -> Option<f64> {
+            match pc.point_class() {
+                PointClassType::Vertex => {
+                    let v = pc.object().and_then(|o| vertex_of(brep, b, o))?;
+                    if Some(v) == start_v && Some(v) != end_v {
+                        Some(e_ivl.min())
+                    } else if Some(v) == end_v && Some(v) != start_v {
+                        Some(e_ivl.max())
+                    } else {
+                        None
+                    }
+                }
+                PointClassType::Edge => {
+                    let oe = pc.object().and_then(|o| edge_of(brep, b, o))?;
+                    (oe == e).then(|| pc.t_param())
+                }
+                _ => None,
             }
         };
-        Ok(reaches_v.then_some(v))
+        for (f1, f2, are_coincident, fi, _) in self.all {
+            if !*are_coincident {
+                continue;
+            }
+            let (other, on_a, on_b) = if *f1 == self.fb {
+                (*f2, &fi.cc2, &fi.cc1)
+            } else if *f2 == self.fb {
+                (*f1, &fi.cc1, &fi.cc2)
+            } else {
+                continue;
+            };
+            if !matches!(
+                ClassGeometry::topology_entity(brep, other),
+                Some((ob, EntityRef::Face(f))) if core::ptr::eq(ob, b) && f == neighbour
+            ) {
+                continue;
+            }
+            for (ac, bc) in on_a.iter().zip(on_b) {
+                for m in 0..ac.size().min(bc.size()) {
+                    let (ai, bi) = (ac.at(m)?, bc.at(m)?);
+                    if ai.mid.point_class() != PointClassType::Edge
+                        || ai.mid.object().and_then(|o| edge_of(brep, b, o)) != Some(e)
+                        || !can_imprint(bi.mid.point_class())
+                    {
+                        continue;
+                    }
+                    let (Some(t0), Some(t1)) = (param_of(&ai.start), param_of(&ai.end)) else {
+                        continue;
+                    };
+                    if !t0.is_finite() || !t1.is_finite() {
+                        continue;
+                    }
+                    let (lo, hi) = (t0.min(t1), t0.max(t1));
+                    if lo <= piece.min() + param_slack && piece.max() <= hi + param_slack {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Certifies a planar strip on planar face `A` (`pa`) against planar face `B` (`pb`)
+    /// directly in 3D from the planes and the certified 3D hulls of the strip's boundary
+    /// pieces (`C`, the chain edges `E`, and any side pieces `N0`, `N`). Because the signed
+    /// distance to `pb` is affine on `pa`, its supremum over the compact planar strip is
+    /// bounded by the maximum over the boundary hulls plus each piece's [`boundary_slack`].
+    #[allow(clippy::too_many_arguments)]
+    fn planar_strip_beside(
+        &self,
+        k: &Kernel,
+        brep: &impl IntersectorBrepP2<O>,
+        b: &Brep,
+        fa: FaceId,
+        pa: PlanePos,
+        pb: PlanePos,
+        cand: Candidate,
+    ) -> Result<bool> {
+        let Candidate {
+            chain,
+            x,
+            v,
+            far,
+            t: [tx, tn],
+            e_at_x: x_inside_e,
+            near,
+        } = cand;
+        if !tx.is_finite() || !tn.is_finite() {
+            return Ok(false);
+        }
+        let sine = pa.unit_normal.cross(pb.unit_normal).length();
+        if !sine.is_finite() {
+            return Ok(false);
+        }
+        let (extra, _) = perturbed(k);
+        let c_piece = Extent1d::from_min_max(tx.min(tn), tx.max(tn));
+        if !planar_piece_within(pa, pb, sine, self.curve, c_piece, 0.0, extra[0], self.tol) {
+            return Ok(false);
+        }
+        let c_x = self.curve.evaluate_point(k, tx)?;
+        let c_far = self.curve.evaluate_point(k, tn)?;
+
+        let mut e_x_end: Option<(Point3, f64)> = None;
+        let mut at = x;
+        for (i, &e) in chain.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let rec = b.edge(e)?;
+            let (Some(e_curve), e_ivl, e_tol) = (rec.curve.as_ref(), rec.interval, rec.tolerance)
+            else {
+                return Ok(false);
+            };
+            let (start, end) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+            let Some(at_start) = end_at(start, end, at) else {
+                return Ok(false);
+            };
+            let (at_param, next_param, next) = if at_start {
+                (e_ivl.min(), e_ivl.max(), end)
+            } else {
+                (e_ivl.max(), e_ivl.min(), start)
+            };
+            let from_param = match (i, x_inside_e) {
+                (0, Some(te)) => te,
+                _ => at_param,
+            };
+            if !(e_ivl.min() <= from_param && from_param <= e_ivl.max()) {
+                return Ok(false);
+            }
+            let Some(next_v) = next else {
+                return Ok(false);
+            };
+            let from_pt = e_curve.evaluate_point(k, from_param)?;
+            let next_pt = e_curve.evaluate_point(k, next_param)?;
+            if !points_meet(
+                next_pt,
+                vertex::point(b, next_v)?,
+                self.tol + vertex::tolerance(b, next_v)?,
+            ) {
+                return Ok(false);
+            }
+            if i == 0 {
+                if x_inside_e.is_none()
+                    && !points_meet(
+                        from_pt,
+                        vertex::point(b, x)?,
+                        self.tol + vertex::tolerance(b, x)?,
+                    )
+                {
+                    return Ok(false);
+                }
+                let meet_tol = if x_inside_e.is_some() {
+                    self.tol + e_tol
+                } else {
+                    self.tol + vertex::tolerance(b, x)?
+                };
+                e_x_end = Some((from_pt, meet_tol));
+            } else if !points_meet(
+                from_pt,
+                vertex::point(b, at)?,
+                self.tol + vertex::tolerance(b, at)?,
+            ) {
+                return Ok(false);
+            }
+            if !(from_param.is_finite()
+                && next_param.is_finite()
+                && e_tol.is_finite()
+                && self.tol.is_finite())
+            {
+                return Ok(false);
+            }
+            let piece =
+                Extent1d::from_min_max(from_param.min(next_param), from_param.max(next_param));
+            if !self.coincident_covers_edge_piece(brep, b, fa, e, piece)? {
+                return Ok(false);
+            }
+            let e_zone = e_tol.max(self.tol);
+            if !planar_piece_within(pa, pb, sine, e_curve, piece, e_zone, extra[0], self.tol) {
+                return Ok(false);
+            }
+            at = next_v;
+        }
+        let (Some((e_x_pt, e_x_tol)), true) = (e_x_end, at == v) else {
+            return Ok(false);
+        };
+
+        match near {
+            None => {
+                if !points_meet(c_x, e_x_pt, e_x_tol) {
+                    return Ok(false);
+                }
+            }
+            Some((n0, t0)) => {
+                if !self.planar_side_piece(k, brep, b, n0, x, t0, c_x, pa, pb, sine, extra[0])? {
+                    return Ok(false);
+                }
+            }
+        }
+        match far {
+            Far::Vertex(_) => {
+                if !points_meet(
+                    c_far,
+                    vertex::point(b, v)?,
+                    self.tol + vertex::tolerance(b, v)?,
+                ) {
+                    return Ok(false);
+                }
+            }
+            Far::Edge(n, tc) => {
+                if !self.planar_side_piece(k, brep, b, n, v, tc, c_far, pa, pb, sine, extra[0])? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Certifies a side edge piece of a planar strip (between vertex `v` and curve end
+    /// `c_end` at parameter `tc` on edge `n`): non-closed, ends meet within tolerance, no
+    /// other event on the piece, and certified within `self.tol` of `pb`.
+    #[allow(clippy::too_many_arguments)]
+    fn planar_side_piece(
+        &self,
+        k: &Kernel,
+        brep: &impl IntersectorBrepP2<O>,
+        b: &Brep,
+        n: EdgeId,
+        v: VertexId,
+        tc: f64,
+        c_end: Point3,
+        pa: PlanePos,
+        pb: PlanePos,
+        sine: f64,
+        extra: f64,
+    ) -> Result<bool> {
+        let rec = b.edge(n)?;
+        let (Some(n_curve), n_ivl, n_tol) = (rec.curve.as_ref(), rec.interval, rec.tolerance)
+        else {
+            return Ok(false);
+        };
+        let (start, end) = (edge::start_vertex(b, n)?, edge::end_vertex(b, n)?);
+        let Some(v_at_start) = end_at(start, end, v) else {
+            return Ok(false);
+        };
+        let (tv, tw, w) = if v_at_start {
+            (n_ivl.min(), n_ivl.max(), end)
+        } else {
+            (n_ivl.max(), n_ivl.min(), start)
+        };
+        if !(n_ivl.min() <= tc
+            && tc <= n_ivl.max()
+            && tv.is_finite()
+            && tc.is_finite()
+            && n_tol.is_finite()
+            && self.tol.is_finite())
+        {
+            return Ok(false);
+        }
+        if !points_meet(
+            n_curve.evaluate_point(k, tv)?,
+            vertex::point(b, v)?,
+            self.tol + vertex::tolerance(b, v)?,
+        ) {
+            return Ok(false);
+        }
+        if !points_meet(n_curve.evaluate_point(k, tc)?, c_end, self.tol + n_tol) {
+            return Ok(false);
+        }
+        let piece = Extent1d::from_min_max(tv.min(tc), tv.max(tc));
+        if self.other_event_on(k, brep, b, n, v, w, tw, piece)? {
+            return Ok(false);
+        }
+        let n_zone = n_tol.max(self.tol);
+        Ok(planar_piece_within(
+            pa, pb, sine, n_curve, piece, n_zone, extra, self.tol,
+        ))
     }
 
     /// Whether the strip beside the candidate's edge E is certified (module docs): the
@@ -486,15 +1022,18 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         k: &Kernel,
         brep: &impl IntersectorBrepP2<O>,
         a: &FaceA<'_>,
+        uv: &Curve,
         implicit: &Implicit,
         cand: Candidate,
     ) -> Result<bool> {
         let Candidate {
-            e,
+            chain,
+            x,
             v,
             far,
             t: [tx, tn],
             e_at_x: x_inside_e,
+            near,
         } = cand;
         let b = a.b;
         let domain = a.net.natural_uv_domain();
@@ -504,62 +1043,118 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         // the gap below is the certificate)
         for t in [tx, tn] {
             let p = self.curve.evaluate_point(k, t)?;
-            if !uv_meets(k, a.surface, self.uv, t, p, self.tol)? {
+            if !uv_meets(k, a.surface, uv, t, p, self.tol)? {
                 return Ok(false);
             }
         }
-        let Some(c_boxes) = piece_boxes(self.uv, Extent1d::from_min_max(c_range[0], c_range[1]))
+        let Some(c_boxes) =
+            piece_boxes(uv, Extent1d::from_min_max(c_range[0], c_range[1]), &domain)?
         else {
             return Ok(false);
         };
         // (the box at the curve's end at X, and at its far end)
         let (c_at_x, c_far) = ends(&c_boxes, tx <= tn);
-        let c_x_uv = uv_at(k, self.uv, tx)?;
-        let c_far_uv = uv_at(k, self.uv, tn)?;
+        let c_x_uv = uv_at(k, uv, tx)?;
+        let c_far_uv = uv_at(k, uv, tn)?;
 
-        // E's trim on A between V and the curve's end at E (A's own boundary there): the
-        // whole edge when that end is E's end X, else the piece from V to the curve's
-        // point on E; checked at the piece's ends (against E's vertex at an end of E,
-        // against E's curve inside it)
-        let e_ivl = b.edge(e)?.interval;
-        let Some(e_trim) = trim_on(b, e, a.fa)? else {
-            return Ok(false);
-        };
-        // (V's end of E by identity: E is not closed, `beside` refuses V = X)
-        let Some(e_v_at_start) = end_at(edge::start_vertex(b, e)?, edge::end_vertex(b, e)?, v)
-        else {
-            return Ok(false);
-        };
-        let (e_v_param, e_end_param) = if e_v_at_start {
-            (e_ivl.min(), e_ivl.max())
-        } else {
-            (e_ivl.max(), e_ivl.min())
-        };
-        let e_x_param = x_inside_e.unwrap_or(e_end_param);
-        if !(e_ivl.min() <= e_x_param && e_x_param <= e_ivl.max()) {
-            return Ok(false);
-        }
-        for t in [e_v_param, e_x_param] {
-            if !trim_meets(k, b, e, a.surface, e_trim, t, self.tol)? {
+        // E's trims on A between the curve's end at E and V (A's own boundary there), edge
+        // by edge along the chain from X: each whole edge, but the first from the curve's
+        // point on it when that end lies on E rather than at X; each piece checked at its
+        // ends (against the edge's vertex at an end, against its curve inside it), and
+        // the junction where two edges of the chain meet (one vertex) closed by a box
+        let mut e_boxes: Vec<Extent2d> = Vec::new();
+        // (the box and UV point at X, and at the end of the chain so far)
+        let mut at_x: Option<(Extent2d, Point2)> = None;
+        let mut at_end: Option<(Extent2d, Point2)> = None;
+        let mut at = x;
+        for (i, &e) in chain.iter().enumerate() {
+            let e_ivl = b.edge(e)?.interval;
+            let Some(e_trim) = trim_on(b, e, a.fa)? else {
+                return Ok(false);
+            };
+            // (the edge's end at the chain so far by identity: `beside` refuses a closed
+            // edge, as it comes back to the vertex it left)
+            let (start, end) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+            let Some(at_start) = end_at(start, end, at) else {
+                return Ok(false);
+            };
+            let (at_param, next_param, next) = if at_start {
+                (e_ivl.min(), e_ivl.max(), end)
+            } else {
+                (e_ivl.max(), e_ivl.min(), start)
+            };
+            let from_param = match (i, x_inside_e) {
+                (0, Some(te)) => te,
+                _ => at_param,
+            };
+            if !(e_ivl.min() <= from_param && from_param <= e_ivl.max()) {
                 return Ok(false);
             }
+            for t in [next_param, from_param] {
+                if !trim_meets(k, b, e, a.surface, e_trim, t, self.tol)? {
+                    return Ok(false);
+                }
+            }
+            let piece =
+                Extent1d::from_min_max(from_param.min(next_param), from_param.max(next_param));
+            let Some(pieces) = piece_boxes(e_trim, piece, &domain)? else {
+                return Ok(false);
+            };
+            let (at_from, at_next) = ends(&pieces, from_param <= next_param);
+            let from_uv = uv_at(k, e_trim, from_param)?;
+            match at_end {
+                None => at_x = Some((at_from, from_uv)),
+                Some((end_box, end_uv)) => {
+                    let Some(j) = junction(end_box, at_from, end_uv, from_uv, &domain) else {
+                        return Ok(false);
+                    };
+                    e_boxes.push(j);
+                }
+            }
+            e_boxes.extend(pieces);
+            at_end = Some((at_next, uv_at(k, e_trim, next_param)?));
+            let Some(next) = next else {
+                return Ok(false);
+            };
+            at = next;
         }
-        let e_piece = Extent1d::from_min_max(e_v_param.min(e_x_param), e_v_param.max(e_x_param));
-        let Some(e_boxes) = piece_boxes(e_trim, e_piece) else {
+        // (the chain ends at V, as `beside` found it)
+        let (Some((e_at_x, e_x_uv)), Some((e_at_v, e_v_uv)), true) = (at_x, at_end, at == v) else {
             return Ok(false);
         };
-        let (e_at_v, e_at_x) = ends(&e_boxes, e_v_param <= e_x_param);
-        let e_v_uv = uv_at(k, e_trim, e_v_param)?;
-        let e_x_uv = uv_at(k, e_trim, e_x_param)?;
 
         let mut boxes: Vec<Extent2d> = Vec::new();
-        // the junction where the curve meets E at X
-        let Some(jx) = junction(c_at_x, e_at_x, c_x_uv, e_x_uv, &domain) else {
-            return Ok(false);
-        };
-        boxes.push(jx);
-        // the piece of N's trim between V and the curve's far end
-        let mut n_piece: Option<(&Curve, &Curve, [f64; 2], f64)> = None;
+        // (the junctions of a run each lie on N0's or N's piece: counted as the sides find them)
+        let mut met = 0;
+        // the pieces of N's trim between V and the curve's far end, and of N0's between X
+        // and the curve's end on N0 (their 3D curves, trims, ranges and tolerances, for the
+        // gaps below)
+        let mut n_pieces: Vec<(&Curve, &Curve, [f64; 2], f64)> = Vec::new();
+        // the junction where the curve meets E at X, or N0's piece between them
+        match near {
+            None => {
+                let Some(jx) = junction(c_at_x, e_at_x, c_x_uv, e_x_uv, &domain) else {
+                    return Ok(false);
+                };
+                boxes.push(jx);
+            }
+            Some((n0, t0)) => {
+                let Some(side) = self.side_piece(k, brep, a, n0, x, t0, &domain)? else {
+                    return Ok(false);
+                };
+                met += side.junctions;
+                let (Some(jx), Some(jc)) = (
+                    junction(side.at_end.0, e_at_x, side.at_end.1, e_x_uv, &domain),
+                    junction(side.at_curve.0, c_at_x, side.at_curve.1, c_x_uv, &domain),
+                ) else {
+                    return Ok(false);
+                };
+                boxes.extend([jx, jc]);
+                boxes.extend(side.boxes);
+                n_pieces.push(side.gap);
+            }
+        }
+        // the junction where the curve meets E at V, or N's piece between them
         match far {
             Far::Vertex(_) => {
                 let Some(jv) = junction(c_far, e_at_v, c_far_uv, e_v_uv, &domain) else {
@@ -568,63 +1163,23 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                 boxes.push(jv);
             }
             Far::Edge(n, tc) => {
-                let rec = b.edge(n)?;
-                let (Some(n_curve), n_ivl, n_tol) =
-                    (rec.curve.as_ref(), rec.interval, rec.tolerance)
-                else {
+                let Some(side) = self.side_piece(k, brep, a, n, v, tc, &domain)? else {
                     return Ok(false);
                 };
-                let Some(n_trim) = trim_on(b, n, a.fa)? else {
+                met += side.junctions;
+                let (Some(jv), Some(jc)) = (
+                    junction(side.at_end.0, e_at_v, side.at_end.1, e_v_uv, &domain),
+                    junction(side.at_curve.0, c_far, side.at_curve.1, c_far_uv, &domain),
+                ) else {
                     return Ok(false);
                 };
-                // V's parameter on N, by identity: an N that starts and ends at V (closed)
-                // has two, and either piece may be the strip's: refused
-                let Some(v_at_start) =
-                    end_at(edge::start_vertex(b, n)?, edge::end_vertex(b, n)?, v)
-                else {
-                    return Ok(false);
-                };
-                let (tv, tw) = if v_at_start {
-                    (n_ivl.min(), n_ivl.max())
-                } else {
-                    (n_ivl.max(), n_ivl.min())
-                };
-                if !(n_ivl.min() <= tc && tc <= n_ivl.max()) {
-                    return Ok(false);
-                }
-                for t in [tv, tc] {
-                    if !trim_meets(k, b, n, a.surface, n_trim, t, self.tol)? {
-                        return Ok(false);
-                    }
-                }
-                let piece = Extent1d::from_min_max(tv.min(tc), tv.max(tc));
-                // no other event on N's piece (module docs)
-                let w = if v_at_start {
-                    edge::end_vertex(b, n)?
-                } else {
-                    edge::start_vertex(b, n)?
-                };
-                if self.other_event_on(k, brep, b, n, v, w, tw, piece)? {
-                    return Ok(false);
-                }
-                let Some(n_boxes) = piece_boxes(n_trim, piece) else {
-                    return Ok(false);
-                };
-                let (n_at_v, n_far) = ends(&n_boxes, tv <= tc);
-                // the junctions where N's piece meets E at V and the curve at its far end
-                let Some(jv) = junction(n_at_v, e_at_v, uv_at(k, n_trim, tv)?, e_v_uv, &domain)
-                else {
-                    return Ok(false);
-                };
-                let Some(jc) = junction(n_far, c_far, uv_at(k, n_trim, tc)?, c_far_uv, &domain)
-                else {
-                    return Ok(false);
-                };
-                boxes.push(jv);
-                boxes.push(jc);
-                boxes.extend(n_boxes);
-                n_piece = Some((n_curve, n_trim, [piece.min(), piece.max()], n_tol));
+                boxes.extend([jv, jc]);
+                boxes.extend(side.boxes);
+                n_pieces.push(side.gap);
             }
+        }
+        if met != self.junctions.len() {
+            return Ok(false);
         }
         boxes.extend(c_boxes);
         boxes.extend(e_boxes);
@@ -647,18 +1202,10 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         // parameters (module docs): the curve within the tolerance, N's piece within it
         // plus N's tolerance
         let floor = 0.01 * self.tol;
-        if !gap_within(
-            k,
-            a,
-            self.curve,
-            self.uv,
-            c_range,
-            self.tol - extra[1],
-            floor,
-        )? {
+        if !gap_within(k, a, self.curve, uv, c_range, self.tol - extra[1], floor)? {
             return Ok(false);
         }
-        if let Some((n_curve, n_trim, range, n_tol)) = n_piece {
+        for (n_curve, n_trim, range, n_tol) in n_pieces {
             if !gap_within(
                 k,
                 a,
@@ -672,6 +1219,77 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             }
         }
         Ok(true)
+    }
+
+    /// The piece of A's edge `n` (a side of the strip, not in the chain) between its end
+    /// `v` at the chain and the curve's end on it at parameter `tc`: `n`'s trim checked at
+    /// the piece's two ends, no other event on the piece, and its boxes; none when any of
+    /// those fails. `v`'s parameter on `n` is read by identity: an `n` that starts and ends
+    /// at `v` (closed) has two, and either piece may be the strip's: none.
+    #[allow(clippy::too_many_arguments)]
+    fn side_piece<'b>(
+        &self,
+        k: &Kernel,
+        brep: &impl IntersectorBrepP2<O>,
+        a: &FaceA<'b>,
+        n: EdgeId,
+        v: VertexId,
+        tc: f64,
+        domain: &Extent2d,
+    ) -> Result<Option<Side<'b>>> {
+        let b = a.b;
+        let rec = b.edge(n)?;
+        let (Some(n_curve), n_ivl, n_tol) = (rec.curve.as_ref(), rec.interval, rec.tolerance)
+        else {
+            return Ok(None);
+        };
+        let Some(n_trim) = trim_on(b, n, a.fa)? else {
+            return Ok(None);
+        };
+        let (start, end) = (edge::start_vertex(b, n)?, edge::end_vertex(b, n)?);
+        let Some(v_at_start) = end_at(start, end, v) else {
+            return Ok(None);
+        };
+        let (tv, tw, w) = if v_at_start {
+            (n_ivl.min(), n_ivl.max(), end)
+        } else {
+            (n_ivl.max(), n_ivl.min(), start)
+        };
+        if !(n_ivl.min() <= tc && tc <= n_ivl.max()) {
+            return Ok(None);
+        }
+        for t in [tv, tc] {
+            if !trim_meets(k, b, n, a.surface, n_trim, t, self.tol)? {
+                return Ok(None);
+            }
+        }
+        let piece = Extent1d::from_min_max(tv.min(tc), tv.max(tc));
+        // the run's junctions on `n`, each inside the piece (module docs)
+        let mut junctions = 0;
+        for j in self.junctions {
+            if edge_of(brep, b, j.edge) != Some(n) {
+                continue;
+            }
+            if !j.t.iter().all(|&t| piece.min() <= t && t <= piece.max()) {
+                return Ok(None);
+            }
+            junctions += 1;
+        }
+        // no other event on the piece (module docs)
+        if self.other_event_on(k, brep, b, n, v, w, tw, piece)? {
+            return Ok(None);
+        }
+        let Some(boxes) = piece_boxes(n_trim, piece, domain)? else {
+            return Ok(None);
+        };
+        let (at_v, at_c) = ends(&boxes, tv <= tc);
+        Ok(Some(Side {
+            at_end: (at_v, uv_at(k, n_trim, tv)?),
+            at_curve: (at_c, uv_at(k, n_trim, tc)?),
+            boxes,
+            gap: (n_curve, n_trim, [piece.min(), piece.max()], n_tol),
+            junctions,
+        }))
     }
 
     /// Whether any interval of the intersection other than this one ends on edge `n` of
@@ -691,17 +1309,36 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
     ) -> Result<bool> {
         for (pi, (_, _, _, fi, _)) in self.all.iter().enumerate() {
             for (ci, (c1, c2)) in fi.cc1.iter().zip(&fi.cc2).enumerate() {
-                for cc in [c1, c2] {
+                // (beside one interval alone, as `drop_strip_crossings` clears those ends;
+                // beside a run every end counts)
+                let same_curve = [pi, ci] == self.own[..2] && self.own[2] == self.own[3];
+                for (side_idx, cc) in [c1, c2].into_iter().enumerate() {
+                    let is_a_side = (side_idx == 0) == self.a_is_1;
                     for ll in 0..cc.size() {
-                        if [pi, ci, ll] == self.own {
+                        let [opi, oci, first, last] = self.own;
+                        if [pi, ci] == [opi, oci] && (first..=last).contains(&ll) {
                             continue;
                         }
                         let ivl = cc.at(ll)?;
-                        for end in [&ivl.start, &ivl.end] {
-                            let at = end_on(brep, b, end);
-                            if event_in_piece(at, n, v, w, tw, piece) {
-                                return Ok(true);
-                            }
+                        let skip_end = same_curve
+                            && is_a_side
+                            && ivl.mid.point_class() == PointClassType::Unknown
+                            && ll.checked_add(1) == Some(self.own[2])
+                            && ivl.interval.max() == self.interval.interval.min();
+                        let skip_start = same_curve
+                            && is_a_side
+                            && ivl.mid.point_class() == PointClassType::Unknown
+                            && self.own[2].checked_add(1) == Some(ll)
+                            && ivl.interval.min() == self.interval.interval.max();
+                        if !skip_start
+                            && event_in_piece(end_on(brep, b, &ivl.start), n, v, w, tw, piece)
+                        {
+                            return Ok(true);
+                        }
+                        if !skip_end
+                            && event_in_piece(end_on(brep, b, &ivl.end), n, v, w, tw, piece)
+                        {
+                            return Ok(true);
                         }
                     }
                 }
@@ -797,10 +1434,48 @@ fn uv_at(k: &Kernel, uv: &Curve, t: f64) -> Result<Point2> {
     Ok(Point2::new(q.x, q.y))
 }
 
+/// Whether `a` and `b` lie within `reach` of each other (`false` on any NaN).
+fn points_meet(a: Point3, b: Point3, reach: f64) -> bool {
+    a.distance(b) <= reach
+}
+
 /// Whether `bound` plus the net's `net_bound`, grown by its roundings, is within `reach`
 /// (not a number is not within).
 fn within(bound: f64, net_bound: f64, reach: f64) -> bool {
     (bound + net_bound) * (1.0 + 4.0 * f64::EPSILON) <= reach
+}
+
+/// Whether every certified 3D hull point `(q, e)` of `curve` over `piece`, with its
+/// [`boundary_slack`] onto `pa` at angle sine `sine` and zone tolerance `zone`, lies
+/// within `reach` of plane `pb` (with test-seam perturbation `extra`). Any missing hull,
+/// non-finite bound or invalid range refuses.
+#[allow(clippy::too_many_arguments)]
+fn planar_piece_within(
+    pa: PlanePos,
+    pb: PlanePos,
+    sine: f64,
+    curve: &Curve,
+    piece: Extent1d,
+    zone: f64,
+    extra: f64,
+    reach: f64,
+) -> bool {
+    let (lo, hi) = (piece.min(), piece.max());
+    if !(lo <= hi && lo.is_finite() && hi.is_finite() && zone.is_finite() && zone >= 0.0) {
+        return false;
+    }
+    let Some(hull) = curve.piece_hull_points(&piece) else {
+        return false;
+    };
+    if hull.is_empty() {
+        return false;
+    }
+    hull.iter().all(|&(q, e)| {
+        let (g, g_round) = pb.signed_distance(q);
+        let slack = boundary_slack(pa, sine, zone, q, e);
+        let bound = g.abs() + g_round + slack;
+        bound.is_finite() && within(bound, extra, reach)
+    })
 }
 
 /// Whether the 3D curve `curve` lies within `reach` of A's surface at its UV curve `uv`'s
@@ -829,15 +1504,38 @@ fn gap_within(
 /// equal slabs in u the strip is enclosed over.
 const PIECES: u32 = 32;
 
+/// The most pieces [`piece_boxes`] halves, over all of one curve's pieces.
+const MAX_SPLITS: u32 = 64;
+
 /// The boxes of the hulls of `uv` over [`PIECES`] equal pieces of `ivl` in parameter
 /// order, each widened by its points' errors: every point of `uv` over `ivl` lies in one.
-/// `None` when a hull cannot be taken or is not finite.
-fn piece_boxes(uv: &Curve, ivl: Extent1d) -> Option<Vec<Extent2d>> {
+/// The hulls are those of a 3D copy of `uv` ([`uv_copy_3d`]: its `u` and `v` at the same
+/// parameters), so a UV curve kept 2D has them too. A piece whose box reaches past the
+/// net's `domain` ([`inside_domain`]) is halved, and its halves' boxes taken in its place,
+/// at most [`MAX_SPLITS`] times: the hull of a shorter piece lies closer to the curve, so a
+/// curve inside the domain whose control polygon reaches past it (a UV curve bending
+/// sharply at its end on the domain's edge) gets boxes inside it. The boxes still hold
+/// every point of `uv` over `ivl` and stay in parameter order. `None` when a hull cannot be
+/// taken or is not finite.
+///
+/// # Errors
+///
+/// Those of the copy.
+fn piece_boxes(uv: &Curve, ivl: Extent1d, domain: &Extent2d) -> Result<Option<Vec<Extent2d>>> {
     let (lo, hi) = (ivl.min(), ivl.max());
     if !(lo <= hi && lo.is_finite() && hi.is_finite()) {
-        return None;
+        return Ok(None);
     }
+    let Some(uv) = uv_copy_3d(uv)? else {
+        return Ok(None);
+    };
+    Ok(hull_boxes(&uv, lo, hi, domain))
+}
+
+/// [`piece_boxes`] of the 3D copy `uv` over `[lo, hi]`.
+fn hull_boxes(uv: &Curve, lo: f64, hi: f64, domain: &Extent2d) -> Option<Vec<Extent2d>> {
     let mut boxes = Vec::new();
+    let mut splits = MAX_SPLITS;
     let mut a = lo;
     for i in 1..=PIECES {
         // (the last piece ends at `hi` exactly: the pieces cover the interval)
@@ -847,22 +1545,48 @@ fn piece_boxes(uv: &Curve, ivl: Extent1d) -> Option<Vec<Extent2d>> {
             lo + (hi - lo) * (f64::from(i) / f64::from(PIECES))
         };
         let b = b.max(a);
-        let mut piece = Extent2d::new();
-        for (q, err) in uv.piece_hull_points(&Extent1d::from_min_max(a, b))? {
-            if !(q.x.is_finite() && q.y.is_finite() && err.is_finite()) {
-                return None;
+        // (the pieces still to box, the next one last: the boxes keep parameter order)
+        let mut pending = vec![(a, b)];
+        while let Some((p, q)) = pending.pop() {
+            let piece = hull_box(uv, p, q)?;
+            let m = 0.5 * (p + q);
+            if splits > 0 && !inside_domain(&piece, domain) && p < m && m < q {
+                splits -= 1;
+                pending.push((m, q));
+                pending.push((p, m));
+            } else {
+                boxes.push(piece);
             }
-            piece.add_point(Point2::new(q.x - err, q.y - err));
-            piece.add_point(Point2::new(q.x + err, q.y + err));
         }
-        let held = piece.min().x <= piece.max().x;
-        if !held {
-            return None;
-        }
-        boxes.push(piece);
         a = b;
     }
     Some(boxes)
+}
+
+/// The box of the hull of the 3D copy `uv` over `[a, b]`, widened by its points' errors;
+/// `None` when the hull cannot be taken or is not finite.
+fn hull_box(uv: &Curve, a: f64, b: f64) -> Option<Extent2d> {
+    let mut piece = Extent2d::new();
+    for (q, err) in uv.piece_hull_points(&Extent1d::from_min_max(a, b))? {
+        if !(q.x.is_finite() && q.y.is_finite() && err.is_finite()) {
+            return None;
+        }
+        piece.add_point(Point2::new(q.x - err, q.y - err));
+        piece.add_point(Point2::new(q.x + err, q.y + err));
+    }
+    (piece.min().x <= piece.max().x).then_some(piece)
+}
+
+/// Whether `box_uv` lies in the net's natural `domain` within the extraction's snapping (it
+/// snaps a bound to a knot within 1e-8: [`net_cut`] widens past it).
+fn inside_domain(box_uv: &Extent2d, domain: &Extent2d) -> bool {
+    let widen = |a: f64| 2.0e-8 * (1.0 + a.abs());
+    let (n_lo, n_hi) = (domain.min(), domain.max());
+    let (lo, hi) = (box_uv.min(), box_uv.max());
+    n_lo.x - widen(n_lo.x) <= lo.x
+        && n_lo.y - widen(n_lo.y) <= lo.y
+        && hi.x <= n_hi.x + widen(n_hi.x)
+        && hi.y <= n_hi.y + widen(n_hi.y)
 }
 
 /// The boxes at a piece's two ends: (at its parameter's start, at its end) when
@@ -952,16 +1676,35 @@ fn strip_within(
     Ok(true)
 }
 
-/// An edge E the strip may lie beside: E, its end V away from the curve's end at E,
-/// the curve's far end, the curve's parameters at its two ends (at E first), and E's
-/// parameter at the curve's end on E when that end lies on E rather than at E's end X.
-#[derive(Clone, Copy)]
+/// The most edges a chain E ([`Strip::beside`]) runs along.
+const MAX_CHAIN: usize = 8;
+
+/// A chain of edges E the strip may lie beside: its edges from the curve's end at E,
+/// the vertex X it starts at (on the first edge's side away from the chain), its end V
+/// away from the curve's end at E, the curve's far end, the curve's parameters at its
+/// two ends (at E first), and the first edge's parameter at the curve's end on it when
+/// that end lies on it rather than at X, or the edge N0 of A at X (not in the chain) and
+/// its parameter when that end lies on N0 instead.
+#[derive(Clone)]
 struct Candidate {
-    e: EdgeId,
+    chain: Vec<EdgeId>,
+    x: VertexId,
     v: VertexId,
     far: Far,
     t: [f64; 2],
     e_at_x: Option<f64>,
+    near: Option<(EdgeId, f64)>,
+}
+
+/// The piece of a side edge N of A ([`Strip::side_piece`]) from its end at the chain to
+/// the curve's end on it: the box and UV point at each of its two ends, the boxes of the
+/// piece, and its 3D curve, trim, range and tolerance (for its gap).
+struct Side<'b> {
+    at_end: (Extent2d, Point2),
+    at_curve: (Extent2d, Point2),
+    boxes: Vec<Extent2d>,
+    gap: (&'b Curve, &'b Curve, [f64; 2], f64),
+    junctions: usize,
 }
 
 /// Where the curve's end at E lies: at a vertex X (an end of the candidate E), or on the
@@ -1039,18 +1782,14 @@ fn net_bound_over(net: &BSplineSurface, box_uv: &Extent2d, implicit: &Implicit) 
 /// `None` where there is none, and for a net whose knots do not meet
 /// [`net_bound_over`]'s conditions (unclamped, non-monotone, non-finite, or an end
 /// multiplicity other than `d + 1`).
-fn net_cut(net: &BSplineSurface, box_uv: &Extent2d) -> Option<NurbSurface> {
+pub fn net_cut(net: &BSplineSurface, box_uv: &Extent2d) -> Option<NurbSurface> {
     let nurb = net.gw_nurb()?;
     let natural = net.natural_uv_domain();
     let (n_lo, n_hi) = (natural.min(), natural.max());
     // (the extraction snaps a bound to a knot within 1e-8: widen past it, and check)
     let widen = |a: f64| 2.0e-8 * (1.0 + a.abs());
     let (lo, hi) = (box_uv.min(), box_uv.max());
-    let inside = n_lo.x - widen(n_lo.x) <= lo.x
-        && n_lo.y - widen(n_lo.y) <= lo.y
-        && hi.x <= n_hi.x + widen(n_hi.x)
-        && hi.y <= n_hi.y + widen(n_hi.y);
-    if !inside {
+    if !inside_domain(box_uv, &natural) {
         return None;
     }
     // (A's points are its surface's over its domain: the box is cut to the domain, the
@@ -1974,6 +2713,14 @@ mod tests {
     ///   middle of its piece ([`Strip::other_event_on`]).
     ///
     /// The union itself goes on with the real drop at the real tolerance.
+    ///
+    /// Since `det` calls the libm crate (#13866) the join's surface/surface intersection no
+    /// longer makes C: the face pairs that are not coincident hold 31 curve intervals where
+    /// they held 32 (MEASURED; `det::sin` and `det::cos` alone account for it), so no run
+    /// finds a curve to drop and every run drops none. The union is the same body either way
+    /// (MEASURED 14 faces, 36 edges and 24 vertices with C dropped and without C), which is
+    /// what the drop is for: C is no event (module docs). The refusals each run checked are
+    /// held by the unit tests above on their own fixtures.
     #[test]
     fn the_strip_drop_keeps_the_curve_when_a_check_refuses() {
         use crate::boolean::api_brep::boolean_union;
@@ -1998,8 +2745,229 @@ mod tests {
             run(5e-6, [0.0; 3], true),
         ];
         k.strip_probe.lock().unwrap().runs = runs;
-        boolean_union(&mut k, body, kept).unwrap();
+        let joined = boolean_union(&mut k, body, kept).unwrap();
         let dropped = core::mem::take(&mut k.strip_probe.lock().unwrap().dropped);
-        assert_eq!(dropped, [1, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(dropped, [0; 7]);
+        assert_eq!(
+            (
+                joined.face_list().len(),
+                joined.edge_list().len(),
+                joined.vertex_list().len()
+            ),
+            (14, 36, 24)
+        );
+    }
+
+    /// A body read from its `.smb` bytes with every fix on, as [`curved_strip_join`]'s.
+    fn read_fixture(k: &mut Kernel, bytes: &[u8]) -> Brep {
+        use crate::geom::attribute::AttributeStore;
+        use crate::topology::api_files::read_brep_from_file;
+        use crate::topology::brep::p10::TopologyEnv;
+        use crate::topology::topology::NotifyRecords;
+        let fresh = Brep::new();
+        let mut store = AttributeStore::new();
+        let mut records = NotifyRecords::new();
+        let key_of = |e| fresh.owner_identity(e);
+        let mut env = TopologyEnv {
+            all_attributes: &[],
+            attributes: &mut store,
+            key_of: &key_of,
+            records: &mut records,
+            next_key: 1 << 50,
+        };
+        let mut b = read_brep_from_file(k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+        b.refresh_cached_topology();
+        b
+    }
+
+    /// tangency-labs/solidcraft#15417: the drop on the joins of the added material of a G2
+    /// round to the body at the boss's foot (the fixtures of
+    /// `tests/wr_614_coincident_strip_crossing.rs`, `g2_band_join_union_is_one_valid_solid`),
+    /// decided on each join's real intersection list (the kernel's test seam). The round A
+    /// leaves the boss's cylinder B at third order along its contact edge, and the
+    /// surface/surface curve of A and B runs inside the band where A lies within the
+    /// tolerance of B.
+    /// - G2 6: the curve runs from A's corner X at one end of the round (z = −24), which an
+    ///   earlier boolean of the same build left 4.9e-3 off the contact line, on a 0.116 long
+    ///   edge between X and the contact line, to A's edge N at the other end (z = 0),
+    ///   1.3e-3 from the contact edge's end V there. E is two edges (that short edge and the contact edge), each with the
+    ///   cylinder's coincident piece across it: the strip beside both is certified and the
+    ///   curve (one interval) dropped. With 1 added to the strip's enclosure, none.
+    /// - G2 7.5: E is one edge, whose trim on A is kept 2D: its hulls are those of a 3D copy,
+    ///   and the curve's two intervals in A are dropped. With 1 added, none.
+    /// - G2 6 with the boss at its constructed radius (tangency-labs/solidcraft#35485): the
+    ///   curve leaves A's edge N0 at the round's top, comes back to it within the tolerance
+    ///   after 3.3e-3 and runs to N at the foot. Neither of its two intervals in A bounds a
+    ///   strip alone (the first has no candidate, the second's piece of N0 holds the first's
+    ///   ends); as one run, joined on N0 inside the piece the event check reads, they are
+    ///   certified beside the contact edge and both dropped. With 1 added, none.
+    #[test]
+    fn a_strip_beside_a_chain_of_edges_or_a_2d_trim_is_dropped() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::kernel::{StripProbeRun, UpstreamFixes};
+        let joins: [(&[u8], &[u8], usize); 3] = [
+            (
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_body_6.smb"
+                )),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_kept_6.smb"
+                )),
+                1,
+            ),
+            (
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_body_7_5.smb"
+                )),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_kept_7_5.smb"
+                )),
+                2,
+            ),
+            (
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_body_6_built_radius.smb"
+                )),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_kept_6_built_radius.smb"
+                )),
+                2,
+            ),
+        ];
+        for (body, kept, want) in joins {
+            let mut k = Kernel {
+                fixes: UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let body = read_fixture(&mut k, body);
+            let kept = read_fixture(&mut k, kept);
+            let run = |extra: [f64; 3]| StripProbeRun {
+                tol: 5e-6,
+                extra,
+                event_on_n: false,
+            };
+            k.strip_probe.lock().unwrap().runs = vec![run([0.0; 3]), run([1.0, 0.0, 0.0])];
+            boolean_union(&mut k, body, kept).unwrap();
+            let dropped = core::mem::take(&mut k.strip_probe.lock().unwrap().dropped);
+            assert_eq!(dropped, [want, 0]);
+        }
+    }
+
+    /// tangency-labs/solidcraft#35134: planar strip boundary bound [`planar_piece_within`]:
+    /// a grazing planar face (`sin θ = 1e-3`) whose edge sits `2e-8` off its own plane
+    /// lies well within `tol = 1e-5` of the other plane; a genuine crossing past `tol`, a
+    /// steep angle where `sin θ · zone` pushes past `tol`, and any non-finite input are
+    /// refused.
+    #[test]
+    fn planar_strip_piece_bound_accepts_grazing_and_refuses_genuine_or_steep_cuts() {
+        use crate::curve::line::Line;
+        use crate::math::Vec3;
+
+        let pb = PlanePos {
+            origin: Point3::ZERO,
+            unit_normal: Vec3::X,
+        };
+        // Grazing plane tilted 1e-3 rad from pb (x = 0)
+        let theta = 1.0e-3_f64;
+        let pa_grazing = PlanePos {
+            origin: Point3::ZERO,
+            unit_normal: Vec3::new(det::cos(theta), 0.0, -det::sin(theta)),
+        };
+        let sine_grazing = pa_grazing.unit_normal.cross(pb.unit_normal).length();
+        // Edge lying on pb (x = 0) from z = 0 to z = 2e-5 (h_a = 2e-8 at z = 2e-5)
+        let edge_grazing = Curve::from(Line::from_points(
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, 2.0e-5),
+            3,
+        ));
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        assert!(planar_piece_within(
+            pa_grazing,
+            pb,
+            sine_grazing,
+            &edge_grazing,
+            ivl,
+            1.0e-5,
+            0.0,
+            1.0e-5
+        ));
+        // Genuine crossing: edge moves 2e-5 off pb -> refused
+        let edge_cut = Curve::from(Line::from_points(
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0e-5, 0.0, 2.0e-5),
+            3,
+        ));
+        assert!(!planar_piece_within(
+            pa_grazing,
+            pb,
+            sine_grazing,
+            &edge_cut,
+            ivl,
+            1.0e-5,
+            0.0,
+            1.0e-5
+        ));
+        // Steep angle (45 deg): sin(theta)*zone (~7.07e-6) + 5e-6 offset > 1e-5 -> refused
+        let pa_steep = PlanePos {
+            origin: Point3::ZERO,
+            unit_normal: Vec3::new(
+                det::cos(core::f64::consts::FRAC_PI_4),
+                0.0,
+                -det::sin(core::f64::consts::FRAC_PI_4),
+            ),
+        };
+        let sine_steep = pa_steep.unit_normal.cross(pb.unit_normal).length();
+        let edge_steep = Curve::from(Line::from_points(
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(5.0e-6, 0.0, 5.0e-6),
+            3,
+        ));
+        assert!(!planar_piece_within(
+            pa_steep,
+            pb,
+            sine_steep,
+            &edge_steep,
+            ivl,
+            1.0e-5,
+            0.0,
+            1.0e-5
+        ));
+        // Non-finite perturbation / zone / reach -> refused
+        assert!(!planar_piece_within(
+            pa_grazing,
+            pb,
+            sine_grazing,
+            &edge_grazing,
+            ivl,
+            f64::NAN,
+            0.0,
+            1.0e-5
+        ));
+        assert!(!planar_piece_within(
+            pa_grazing,
+            pb,
+            sine_grazing,
+            &edge_grazing,
+            ivl,
+            1.0e-5,
+            f64::NAN,
+            1.0e-5
+        ));
+        assert!(!planar_piece_within(
+            pa_grazing,
+            pb,
+            sine_grazing,
+            &edge_grazing,
+            ivl,
+            1.0e-5,
+            0.0,
+            f64::NAN
+        ));
     }
 }

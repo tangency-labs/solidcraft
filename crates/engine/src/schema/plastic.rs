@@ -12,11 +12,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::plastic::{PlasticRule, PlasticValues};
 use solidcraft_geom::Vec3Geom as _;
 
@@ -108,7 +108,17 @@ pub struct ManageRulesParams {
 fn rule_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Value::deserialize(d)? {
         Value::String(name) if !name.trim().is_empty() && name.trim().len() <= MAX_RULE_NAME_BYTES => Ok(Some(name.trim().to_string())),
+        Value::String(name) => Err(D::Error::custom(whole(rule_name_refusal(Some(&name))))),
         _ => Err(D::Error::custom(whole("`name` is required"))),
+    }
+}
+
+/// What `plastic.manage_rules` says of a `name` that is no rule's name: text over the limit says how
+/// long it is, anything else (empty text, a missing name, another type) is a name that was not given.
+pub(crate) fn rule_name_refusal(given: Option<&str>) -> String {
+    match given.map(|name| name.trim().len()) {
+        Some(len) if len > MAX_RULE_NAME_BYTES => format!("`name` is {len} bytes, and a rule's name is at most {MAX_RULE_NAME_BYTES} bytes"),
+        _ => "`name` is required".into(),
     }
 }
 
@@ -514,7 +524,3 @@ pub struct RestParams {
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
-
-#[cfg(test)]
-#[path = "plastic_tests.rs"]
-mod tests;

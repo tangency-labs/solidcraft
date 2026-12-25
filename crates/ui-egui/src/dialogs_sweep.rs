@@ -2,14 +2,15 @@
 //! twist over the path's length, the profile's scale at the end, and guide rails with how they
 //! reshape the profile. Loft and Surface Loft take the same guide rails (#201).
 
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
-use crate::ui_kit::{choice_row, expr_row, expr_row_positive};
+use crate::tool_form::Field;
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::MAX_LOFT_RAILS;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::SolveApp;
 use crate::selection::{AXES, CURVES, EDGES, SelInput};
@@ -69,7 +70,7 @@ impl SweepOpts {
                 o.orientation = DIRECTION;
                 let world = solidcraft_engine::doc::apply_vector(frame, d.0);
                 match world.normalized().and_then(world_axis) {
-                    Some(name) => pick = Some(Sel::Axis { name: name.into() }),
+                    Some(name) => pick = Some(Sel::Axis { name: name.into(), feature: None }),
                     None => o.direction = Some(world),
                 }
             }
@@ -109,15 +110,33 @@ const RAIL_LABELS: &[&str] = &[
     "Rail 16",
 ];
 
-/// The input that picks rail `k`'s curves (from 0), in order along the rail; optional.
-pub fn rail_input(k: usize) -> SelInput {
-    SelInput::new(RAIL_LABELS.get(k).copied().unwrap_or("Rail"), CURVES, true)
+/// What a sweep's rail rows say on hover, as a message id. A sweep's rails run beside its path.
+pub const SWEEP_RAIL_TIP: &str = "ui.sweep_rail_tip";
+/// What a Loft's rail rows say on hover, as a message id: they pick its centerline too.
+pub const LOFT_RAIL_TIP: &str = "ui.loft_rail_tip";
+/// What a Surface Loft's rail rows say on hover, as a message id: with rails or a centerline it
+/// takes fewer kinds of section and end than a Loft.
+pub const SURFACE_LOFT_RAIL_TIP: &str = "ui.surface_loft_rail_tip";
+
+/// The input that picks rail `k`'s curves (from 0), in order along the rail; optional. `tip` is
+/// what its row says on hover (a message id).
+fn rail_input(k: usize, tip: Option<&'static str>) -> SelInput {
+    let mut input = SelInput::new(RAIL_LABELS.get(k).copied().unwrap_or("Rail"), CURVES, true);
+    input.tip = tip;
+    input
 }
 
-/// The inputs that pick a sweep's guide rails: the first rail's curves and the second's, in order
-/// along each rail; both optional.
-pub fn rail_inputs() -> [SelInput; 2] {
-    [rail_input(0), rail_input(1)]
+/// The inputs that pick a sweep's or a loft's first two guide rails: the first rail's curves and
+/// the second's, in order along each rail; both optional. `tip` is what the rows say on hover, and
+/// the rows a loft adds after them say the same ([`grow_rails`]).
+pub fn rail_inputs(tip: &'static str) -> [SelInput; 2] {
+    [rail_input(0, Some(tip)), rail_input(1, Some(tip))]
+}
+
+/// Adds the next rail row to a loft's (the inputs from `first` on), with the first row's hover text.
+fn push_rail(inputs: &mut Vec<SelInput>, first: usize) {
+    let tip = inputs.get(first).and_then(|rail| rail.tip);
+    inputs.push(rail_input(inputs.len().saturating_sub(first), tip));
 }
 
 /// Keeps a loft's rail rows (the inputs from `first` on) as one list that grows as rails are picked
@@ -125,13 +144,13 @@ pub fn rail_inputs() -> [SelInput; 2] {
 /// rows, and at most one empty row at the end beyond the first two.
 pub fn grow_rails(inputs: &mut Vec<SelInput>, first: usize) {
     while inputs.len() < first + 2 {
-        inputs.push(rail_input(inputs.len() - first));
+        push_rail(inputs, first);
     }
     while inputs.len() > first + 2 && inputs[inputs.len() - 1].items.is_empty() && inputs[inputs.len() - 2].items.is_empty() {
         inputs.pop();
     }
     if inputs.last().is_some_and(|input| !input.items.is_empty()) && inputs.len() - first < MAX_LOFT_RAILS {
-        inputs.push(rail_input(inputs.len() - first));
+        push_rail(inputs, first);
     }
 }
 
@@ -140,7 +159,7 @@ pub fn grow_rails(inputs: &mut Vec<SelInput>, first: usize) {
 pub fn fill_rails(inputs: &mut Vec<SelInput>, first: usize, rails: impl IntoIterator<Item = Vec<Sel>>) {
     for (k, items) in rails.into_iter().enumerate() {
         if inputs.len() <= first + k {
-            inputs.push(rail_input(k));
+            push_rail(inputs, first);
         }
         inputs[first + k].items = items;
     }
@@ -152,8 +171,11 @@ pub fn grow_loft_rails(d: &mut crate::dialogs::Dialog) {
     if !matches!(d.kind, crate::dialogs::Kind::Loft { .. } | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Loft { .. })) {
         return;
     }
-    grow_rails(&mut d.inputs, 1);
-    d.active = d.active.min(d.inputs.len() - 1);
+    // Target Bodies stays after the rails.
+    crate::dialogs::targets::without_input(d, |d| {
+        grow_rails(&mut d.inputs, 1);
+        d.active = d.active.min(d.inputs.len().saturating_sub(1));
+    });
     if d.listed.is_some_and(|i| i >= d.inputs.len()) {
         d.listed = None;
     }
@@ -208,27 +230,42 @@ pub fn rail_sels(rails: &[SweepRail], active: Option<u64>) -> Vec<Vec<Sel>> {
 }
 
 /// The option rows; true when Enter was pressed in a field.
-pub fn rows(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str) -> bool {
-    rows_with(ui, o, id, |_| {})
+pub fn rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> bool {
+    orientation_row(host, o, id);
+    advanced_rows(host, o, id)
 }
 
-/// [`rows`] with extra rows between the orientation and the collapsed Advanced section, so the
-/// feature's own rows (such as its operation) stay above the section.
-pub fn rows_with(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str, between: impl FnOnce(&mut egui::Ui)) -> bool {
-    let mut enter = false;
-    choice_row(ui, "Orientation", &format!("{id}_orient"), &mut o.orientation, &ORIENTATIONS);
-    between(ui);
-    crate::ui_kit::section(ui, id, "Advanced", false, |ui| {
-        enter |= expr_row(ui, "Twist", &mut o.twist);
-        enter |= expr_row_positive(ui, "End Scale", &mut o.scale);
-        rail_fit_row(ui, id, &mut o.rail_fit);
-    });
-    enter
+/// The Orientation row, first of [`rows`]: a feature's own rows (its operation) go between it
+/// and [`advanced_rows`], above the collapsed section.
+pub fn orientation_row(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) {
+    render(host, [Field::choice(&format!("{id}_orient"), "Orientation", &mut o.orientation, &ORIENTATIONS)]);
+}
+
+/// The collapsed Advanced section of [`rows`]; true when Enter was pressed in a field.
+pub fn advanced_rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> bool {
+    render(
+        host,
+        [Field::section(
+            id,
+            "Advanced",
+            false,
+            vec![
+                Field::expr("twist", "Twist", &mut o.twist, ""),
+                Field::positive("end_scale", "End Scale", &mut o.scale, ""),
+                rail_fit_field(&format!("{id}_rail_fit"), &mut o.rail_fit),
+            ],
+        )],
+    )
 }
 
 /// The Rail Fit row: `fit` an index into [`RAIL_FITS`].
-pub fn rail_fit_row(ui: &mut egui::Ui, id: &str, fit: &mut usize) {
-    choice_row(ui, "Rail Fit", &format!("{id}_rail_fit"), fit, &RAIL_FITS);
+pub fn rail_fit_row(host: &mut impl ToolBody, id: &str, fit: &mut usize) {
+    render(host, [rail_fit_field(&format!("{id}_rail_fit"), fit)]);
+}
+
+/// The Rail Fit choice, saying on hover what each fit does: `fit` an index into [`RAIL_FITS`].
+fn rail_fit_field<'a>(id: &'a str, fit: &'a mut usize) -> Field<'a> {
+    Field::choice(id, "Rail Fit", fit, &RAIL_FITS).with_help(tr!("ui.rail_fit_tip"))
 }
 
 /// A stored rail fit as an index into [`RAIL_FITS`].
@@ -241,8 +278,8 @@ pub fn rail_fit_index(fit: RailFit) -> usize {
 const RAIL_TYPES: [&str; 2] = ["Guide", "Centerline"];
 
 /// The Rail Type row of the Loft dialog: `rail_type` an index into [`RAIL_TYPES`].
-pub fn rail_type_row(ui: &mut egui::Ui, id: &str, rail_type: &mut usize) {
-    choice_row(ui, "Rail Type", &format!("{id}_rail_type"), rail_type, &RAIL_TYPES);
+pub fn rail_type_row(host: &mut impl ToolBody, id: &str, rail_type: &mut usize) {
+    render(host, [Field::choice(&format!("{id}_rail_type"), "Rail Type", rail_type, &RAIL_TYPES)]);
 }
 
 /// The index into [`RAIL_TYPES`] of a loft that has a centerline, or has none.
@@ -326,7 +363,7 @@ pub fn params(app: &SolveApp, o: &SweepOpts, picked: Option<&Sel>, rails: &[&[Se
         1 => p["orientation"] = json!("parallel"),
         _ => {
             let d = match (picked, o.direction) {
-                (Some(x), _) => crate::dialogs::axis_of(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1,
+                (Some(x), _) => crate::dialogs::picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1,
                 (None, Some(d)) => d,
                 (None, None) => return Err("select a direction (an axis, a sketch line or a straight edge) for the profile to follow".into()),
             };

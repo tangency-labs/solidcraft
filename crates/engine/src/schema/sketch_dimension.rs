@@ -26,6 +26,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use super::check::whole;
+use super::drawing_dimension::ToleranceParam;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::types::{LengthExpr, Point2, Point3};
@@ -90,6 +91,39 @@ impl JsonSchema for DimensionEntities {
     }
 }
 
+/// The circles and arcs `far` names, each as `entities` writes it: an id, or a model edge
+/// `{edge: [x, y, z], body?}`, which stands for its projection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FarEntities(pub Vec<Value>);
+
+impl FarEntities {
+    /// The entries `v` lists, or the handler's message. Whether `entities` has each of them is the
+    /// handler's to check.
+    fn read(v: &Value) -> Result<FarEntities, String> {
+        match v {
+            Value::Array(list) if list.iter().all(|e| e.is_string() || model_ref(e)) => Ok(FarEntities(list.clone())),
+            _ => Err(FAR_FORM.into()),
+        }
+    }
+}
+
+/// What `far` must be, in the handler's words.
+pub(crate) const FAR_FORM: &str = "`far` must list the ids of circles or arcs among `entities`";
+
+impl JsonSchema for FarEntities {
+    fn schema_name() -> Cow<'static, str> {
+        "FarEntities".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let edge = serde_json::json!({
+            "type": "object",
+            "properties": {"edge": generator.subschema_for::<Point3>(), "body": {"type": "string"}},
+            "required": ["edge"]
+        });
+        json_schema!({"type": "array", "items": {"anyOf": [{"type": "string"}, edge]}})
+    }
+}
+
 /// Dimension one or two sketch entities: a length, distance, radius, diameter, angle or ellipse
 /// half-axis, driving the sketch (it adds a parameter) or only measuring (`driven: true`). The
 /// kind follows from the entities, `type` and where `text_at` is. One undo step.
@@ -107,16 +141,16 @@ pub struct SketchDimensionParams {
     #[schemars(with = "SketchTarget")]
     pub sketch: Option<SketchTarget>,
     /// What to measure, in any case: auto (the default: from the entities and where `text_at`
-    /// is), distance, horizontal (or distance_x), vertical (or distance_y), length, radius,
-    /// diameter, major or minor (an ellipse's half-axis), angle, sweep (an arc's angle),
+    /// is), distance (or aligned), horizontal (or distance_x), vertical (or distance_y), length,
+    /// radius, diameter, major or minor (an ellipse's half-axis), angle, sweep (an arc's angle),
     /// arc_length (arclength), overall_length (a slot's overall length), offset. Other text is no
     /// known type: the entities' default measure (a length or a radius), with no choice by
     /// `text_at`.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub kind: Option<String>,
-    /// With type auto or distance: `horizontal` or `vertical` measures along that axis, as
-    /// type does. Any other text is ignored.
+    /// With type auto or distance: `aligned`, `horizontal` or `vertical` measures along that
+    /// orientation regardless of `text_at`. Any other text is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub orientation: Option<String>,
@@ -135,6 +169,12 @@ pub struct SketchDimensionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_at: Option<Point2>,
+    /// Where the dimension's text goes in the form the dimension stores it, relative to the
+    /// dimension (as the Dimension tool's automatic placement sends it): kept as given, so it
+    /// holds when a first dimension scales the sketch. `text_at` still chooses what is measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Point2")]
+    pub text_offset: Option<Point2>,
     /// True to place a driven (reference) dimension: it measures and does not constrain. With
     /// `name`, exposes its measured value as a read-only parameter (#14426). Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +209,14 @@ pub struct SketchDimensionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub half_axes: Option<bool>,
+    /// Entries of `entities` that are circles or arcs (ids, or a model's circular edge written as
+    /// `entities` writes it) to measure to their far edge, the side that faces
+    /// away from the other entity (#26202): from a line, the distance to the far edge; between
+    /// two circles, the far edge of each one named (both: the overall extent); a slot's two caps
+    /// both named: the slot's overall length. Default: none, the near edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FarEntities")]
+    pub far: Option<FarEntities>,
     /// `driven` (any case): when the sketch already determines the dimension, place it as a
     /// driven (reference) dimension instead of refusing it; the reply then has `redundant` and
     /// `determined_by`. Any other text refuses it. Read only when the dimension turns out to be
@@ -176,6 +224,11 @@ pub struct SketchDimensionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub if_redundant: Option<String>,
+    /// The dimension's tolerance or ISO 286 fit code (RFC 0025): `{plus, minus}` deviations or
+    /// `{upper, lower}` limits in the design's units (degrees for an angle), or `{fit: "H7"}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ToleranceParam")]
+    pub tolerance: Option<ToleranceParam>,
 }
 
 fn entities_required(schema: &mut Schema) {
@@ -221,13 +274,16 @@ impl SketchDimensionParams {
         let kind = text(o, "type")?;
         let orientation = text(o, "orientation")?;
         let text_at = typed::<Point2>(o, "text_at")?;
+        let text_offset = typed::<Point2>(o, "text_offset")?;
         let driven = flag(o, "driven", None)?;
         let name = text(o, "name")?;
         let previous_axis = text(o, "previous_axis")?;
         let half_axes = flag(o, "half_axes", Some("`half_axes` must be true or false"))?;
+        let far = given(o, "far").map(FarEntities::read).transpose()?;
         // The sketch is read after the entities; a model reference among them is left to the
         // handler, which looks the sketch up first (see `DimensionEntities::read`).
         let sketch = typed::<SketchTarget>(o, "sketch")?;
+        let tolerance = typed::<ToleranceParam>(o, "tolerance")?;
         let (mut value, mut scale_sketch, mut scale_about_origin, mut if_redundant) = (None, None, None, None);
         // A driven dimension measures: it has no value to read, nothing to scale and nothing it
         // could be redundant with.
@@ -244,13 +300,16 @@ impl SketchDimensionParams {
             orientation,
             value,
             text_at,
+            text_offset,
             driven,
             name,
             scale_sketch,
             scale_about_origin,
             previous_axis,
             half_axes,
+            far,
             if_redundant,
+            tolerance,
         })
     }
 }
@@ -316,6 +375,64 @@ pub struct DimensionResult {
     pub param_warnings: Vec<String>,
 }
 
-#[cfg(test)]
-#[path = "sketch_dimension_tests.rs"]
-mod tests;
+/// Set, change or clear a sketch dimension's tolerance, its role and its count (RFC 0025), without
+/// typing its value again. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DimensionToleranceParams {
+    /// The sketch (default: the one being edited).
+    #[serde(default)]
+    #[schemars(with = "SketchTarget")]
+    pub sketch: Option<SketchTarget>,
+    /// The dimension: its constraint id or its parameter name.
+    pub dimension: String,
+    /// `{plus, minus}` deviations or `{upper, lower}` limits in the design's units (degrees for an
+    /// angle), `{fit: "H7"}`, or null to take the tolerance away. Left out: unchanged.
+    #[serde(default, deserialize_with = "super::present")]
+    #[schemars(with = "Option<ToleranceParam>")]
+    pub tolerance: Option<Option<ToleranceParam>>,
+    /// `normal`, `auxiliary` (shown in parentheses) or `exact` (basic, in a box); an auxiliary or
+    /// exact dimension takes no tolerance. Left out: unchanged.
+    #[serde(default)]
+    pub role: Option<RoleParam>,
+    /// How many like features it measures (`4×`), 2 to 10000, or null for one. Left out: unchanged.
+    #[serde(default, deserialize_with = "super::present")]
+    #[schemars(with = "Option<u32>", range(min = 2, max = 10000))]
+    pub count: Option<Option<u32>>,
+}
+
+/// A dimension's role.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleParam {
+    Normal,
+    Auxiliary,
+    Exact,
+}
+
+impl RoleParam {
+    /// The role it names, as a dimension saves it.
+    pub fn role(self) -> solidcraft_sketch::DimensionRole {
+        match self {
+            RoleParam::Normal => solidcraft_sketch::DimensionRole::Normal,
+            RoleParam::Auxiliary => solidcraft_sketch::DimensionRole::Auxiliary,
+            RoleParam::Exact => solidcraft_sketch::DimensionRole::Exact,
+        }
+    }
+}
+
+/// What `sketch.dimension_tolerance` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DimensionToleranceResult {
+    /// The dimension's constraint id.
+    pub dimension: String,
+    /// The tolerance as saved: deviations and limits in mm, or radians for an angle; null for none.
+    pub tolerance: Option<Value>,
+    /// `normal`, `auxiliary` or `exact`.
+    pub role: RoleParam,
+    /// How many like features it measures; null for one.
+    pub count: Option<u32>,
+    /// Whether anything changed.
+    pub changed: bool,
+}

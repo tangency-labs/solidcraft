@@ -1,8 +1,8 @@
 //! Quick measurement in the view's corner (#7000): what the selection measures, computed off the
 //! window thread, shown above History, copied on a click.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -81,7 +81,7 @@ fn a_round_edge_shows_its_diameter_radius_and_circumference() {
     };
     h.app.session.selection = vec![edge(&h, on_rim)];
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("Ø", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
     assert_eq!(rows.get(1), Some(&row("R", crate::prefs::show_mm(&h.app, 5.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
 }
@@ -141,7 +141,7 @@ fn a_point_and_a_plane_show_the_distance_to_the_plane() {
     h.frames(2);
     // (0, 20, 30) lies 30 · cos 45° from a plane through the Y axis tilted 45° either way.
     let vertex = Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 20.0, 30.0) };
-    let plane = Sel::Plane { name: "Tilted".into() };
+    let plane = Sel::Plane { name: "Tilted".into(), feature: None };
     let distance = row("Distance", crate::prefs::show_mm(&h.app, 30.0 * std::f64::consts::FRAC_1_SQRT_2, 1));
     for selection in [vec![vertex.clone(), plane.clone()], vec![plane, vertex]] {
         h.app.session.selection = selection;
@@ -178,7 +178,88 @@ fn several_edges_show_their_count_and_total_length() {
     assert_eq!(readout(&mut h), vec![row("3 edges", crate::prefs::show_mm(&h.app, 30.0, 1))]);
 }
 
-/// Off by default: nothing shows until Preferences › Interface turns it on.
+/// Two edges show their total length as several do, with their distance and angle (#6560).
+#[test]
+fn two_edges_show_their_total_length_with_their_distance() {
+    let mut h = block();
+    h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0)), edge(&h, Vec3::new(0.0, 10.0, 0.0))];
+    let rows = readout(&mut h);
+    assert_eq!(rows.first(), Some(&row("2 edges", crate::prefs::show_mm(&h.app, 30.0, 1))), "{rows:?}");
+    assert!(rows.iter().any(|(l, _)| l == "Distance" || l == "Angle"), "the distance or angle stays: {rows:?}");
+    // A sketch line and an edge are two edges too.
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [30, 40]]})).unwrap();
+    h.app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }, edge(&h, Vec3::new(5.0, 0.0, 0.0))];
+    let rows = readout(&mut h);
+    assert_eq!(rows.first(), Some(&row("2 edges", crate::prefs::show_mm(&h.app, 60.0, 1))), "{rows:?}");
+}
+
+/// A whole circle in the selection more than once is one edge: a rim the kernel has in pieces is
+/// picked as all of them, and each piece measures as the circle. Alone it measures as the circle,
+/// among other edges it counts once (#6560).
+#[test]
+fn a_circle_picked_as_the_pieces_of_its_rim_is_one_edge() {
+    let mut h = harness();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 10})).unwrap();
+    h.frames(2);
+    let (rim, bottom) = {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let m = st.body("Body1").unwrap().mesh();
+        let circle_at = |z: f64| m.edges.iter().enumerate().find(|(_, e)| e.len() > 2 && e.iter().all(|p| (p.z - z).abs() < 1e-9)).expect("a circle");
+        let (index, top) = circle_at(10.0);
+        // Two picks on the one circle, as its two halves would be.
+        let rim = [top[1], top[top.len() / 2]].map(|point| Sel::Edge { body: "Body1".into(), index, point }).to_vec();
+        let (index, circle) = circle_at(0.0);
+        (rim, Sel::Edge { body: "Body1".into(), index, point: circle[1] })
+    };
+    h.app.session.selection = rim.clone();
+    let rows = readout(&mut h);
+    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
+    assert!(!rows.iter().any(|(l, _)| l.contains("edges")), "one edge, not a total: {rows:?}");
+    // With the bottom circle as well: two edges, each circumference once.
+    let mut picks = rim;
+    picks.push(bottom);
+    h.app.session.selection = picks;
+    let total = 2.0 * std::f64::consts::TAU * 5.0;
+    assert_eq!(readout(&mut h), vec![row("2 edges", crate::prefs::show_mm(&h.app, total, 1))]);
+}
+
+#[test]
+fn quick_measurement_controls_share_one_saved_setting() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    let design = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.frames(3);
+    h.step(&json!({"start":"inspect.measure"})).unwrap();
+    h.step(&json!({"click":{"handle":"measure:quick_measure"}})).unwrap();
+    assert!(h.app.preferences.quick_measure);
+    assert!(h.app.dialog.is_some());
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0))];
+    assert_eq!(readout(&mut h), vec![row("Length", crate::prefs::show_mm(&h.app, 10.0, 1))]);
+    let mut restored = crate::SolveApp::new(Default::default(), Default::default());
+    restored.load_prefs(&h.app.prefs());
+    assert!(restored.preferences.quick_measure);
+
+    h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
+    h.step(&json!({"click":{"handle":"view:quick_measure"}})).unwrap();
+    assert!(!h.app.preferences.quick_measure);
+    h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("measure:quick").is_none());
+    h.call("ui.palette", json!({"text":"quickmeasure"}));
+    h.frames(2);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.preferences.quick_measure);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.to_json(), design);
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// The readout stays hidden until the user enables Quick measurement.
 #[test]
 fn quick_measurement_is_off_until_turned_on() {
     assert!(!crate::prefs::Prefs::default().quick_measure);

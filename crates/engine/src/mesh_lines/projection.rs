@@ -1,6 +1,6 @@
 //! Vector hidden-line removal: intersect each projected edge with triangle half planes and
 //! its depth plane, then union occluded parameter intervals. A BVH bounds the candidate work.
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 #[cfg(test)]
 use solidcraft_geom::Mesh;
@@ -246,7 +246,7 @@ pub(super) fn key(p: Vec3, eps: f64) -> [i64; 3] {
 /// owners, a stretch belongs to its nearest visible owner, else its nearest hidden one (owners level
 /// within `eps` go in [`Owner`] order), and ends where that changes; the others there are counted
 /// as covered (`covered` on the drawn line).
-pub(super) fn merge_lines(lines: Vec<Line>, eps: f64) -> Vec<Line> {
+pub(super) fn merge_lines(lines: impl IntoIterator<Item = Line>, eps: f64) -> Vec<Line> {
     type Events = (Vec2, Vec2, Vec<(f64, Option<Owner>, i32, i32, f64)>);
     let mut groups: BTreeMap<[i64; 3], Events> = BTreeMap::new();
     for line in lines {

@@ -63,6 +63,7 @@ use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::point_set::PointContainment;
@@ -71,11 +72,13 @@ use crate::geom::tol::zone_reach_3d;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::math::gamma;
 use crate::surface::surface::p1::map_to_2d;
 use crate::surface::surface::Surface;
+use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::loopuse::{uv_corner_boundaries_with_topology, QueryTopology};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, LoopId, LoopuseId};
 
 /// Upper bound of the steps along one edge use and of the re-evaluations of one step
 /// (upstream's infinite-loop guards).
@@ -193,60 +196,10 @@ fn curve_box_reaches(
     point: Point3,
     reach: f64,
 ) -> bool {
-    use crate::curve::curve::CurveKind;
-    use crate::nurbs::math::NOW;
-    let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut add = |e: Point3| {
-        lo = Point3::new(lo.x.min(e.x), lo.y.min(e.y), lo.z.min(e.z));
-        hi = Point3::new(hi.x.max(e.x), hi.y.max(e.y), hi.z.max(e.z));
-    };
-    match curve.kind() {
-        CurveKind::Line(_) => {
-            for t in [interval.min(), interval.max()] {
-                let Ok(e) = curve.evaluate_point(k, t) else {
-                    return true;
-                };
-                add(e);
-            }
-        }
-        CurveKind::BSpline(c) => {
-            let Some(nurb) = c.nurb.as_ref() else {
-                return true;
-            };
-            let p = nurb.degree();
-            let cpts = nurb.cpts();
-            let well_made = p >= 1
-                && cpts.len() > p
-                && nurb.knots().len() == cpts.len() + p + 1
-                && nurb
-                    .knots()
-                    .windows(2)
-                    .all(|w| matches!(w, [a, b] if a <= b));
-            let domain = c.natural_interval();
-            if !(well_made && interval.min() >= domain.min() && interval.max() <= domain.max()) {
-                return true;
-            }
-            for c in cpts {
-                if !(c.w == NOW || (c.w > 0.0 && c.w.is_finite())) {
-                    return true;
-                }
-                add(c.to_euclid());
-            }
-        }
-        _ => return true,
-    }
-    if ![lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]
-        .iter()
-        .all(|v| v.is_finite())
-    {
+    let Some((lo, hi)) = curve.interval_hull_box(k, interval) else {
         return true;
-    }
-    let apart = |lo: f64, hi: f64, x: f64| {
-        let m = reach + 1e-6 * (1.0 + (hi - lo) + lo.abs().max(hi.abs()) + x.abs());
-        x < lo - m || x > hi + m
     };
-    !(apart(lo.x, hi.x, point.x) || apart(lo.y, hi.y, point.y) || apart(lo.z, hi.z, point.z))
+    !crate::curve::curve::p6::boxes_apart(lo, hi, point, point, reach)
 }
 
 /// `LocalPointSolve(SM_SO_MINIMIZE)` of the test point on a UV trim curve: whether it
@@ -343,7 +296,14 @@ pub fn contains_uv_point(
     uv: Point2,
     tol_3d: f64,
 ) -> Result<UvContainment> {
-    contains_uv_point_with_topology(k, &mut QueryTopology::Mutable(b), l, surface, uv, tol_3d)
+    contains_uv_point_with_topology(
+        k,
+        &mut QueryTopology::Mutable(b.into()),
+        l,
+        surface,
+        uv,
+        tol_3d,
+    )
 }
 
 /// Shared containment walk, with lazy trim creation limited to mutable topology.
@@ -456,390 +416,420 @@ pub(crate) fn contains_uv_point_with_topology(
         tol_uv = EFF_ZERO * 100.0;
     }
 
-    // Locals:
-    let mut accum: i32 = 0; // This is the main result: 0, 4 or -4 when done.
-    let mut this_quad_num: i32 = 0; // Quadrant numbers: 0-3 going CCW.
-    let mut this_param = 0.0;
-    // Uninitialised upstream; first written by the walk of an edge use longer than
-    // SM_EFF_ZERO.
-    let mut this_uv = Vec3::UNDEF;
+    // (not upstream, #12063) an edge use whose trim lies, with every point the walk can
+    // evaluate on it, in the open quadrant around the point that the walk is already in
+    // (`far_quadrant`), farther than the UV tolerance from it in both coordinates, adds no
+    // quadrant change and cannot be on the boundary, so it is not stepped along (the drop
+    // onto its edge curve is still tried first, as before). Only the quadrant of its end
+    // carries over: when the next edge use starts in another quadrant, the chord test
+    // there needs the end point the walk would have reached, and the walk starts over,
+    // stepping along every edge use. A face whose outer loop holds n edge uses,
+    // classified at n points, stepped along n^2 trims (a gear's teeth joined onto a blank).
+    let mut skip_far = true;
+    'walk: loop {
+        // Locals:
+        let mut accum: i32 = 0; // This is the main result: 0, 4 or -4 when done.
+        let mut this_quad_num: i32 = 0; // Quadrant numbers: 0-3 going CCW.
+        let mut this_param = 0.0;
+        // Uninitialised upstream; first written by the walk of an edge use longer than
+        // SM_EFF_ZERO.
+        let mut this_uv = Vec3::UNDEF;
 
-    // Start with the end of the final Edgeuse.
-    let mut last_end_edge = edge_of(b, last_eu)?;
-    let mut last_end_param = {
-        let ivl = b.edge(last_end_edge)?.interval;
-        if eu1::orientation(b, last_eu)? == OrientType::Same {
-            ivl.max()
-        } else {
-            ivl.min()
-        }
-    };
-    if !b.ensure_trim_curve(k, last_eu)? {
-        // stat != SM_SUCCESS || pThisUVCurve == NULL
-        return Ok(UvContainment::of(PointContainment::Unknown));
-    }
-    let mut last_end_uv = {
-        let last_trim = eu1::uv_trim_curve(b, last_eu)?
-            .0
-            .ok_or_else(|| null("ContainsUVPoint: edge use without UV trim curve"))?;
-        // (status ignored upstream, leaving sLastEndUV undefined; the fork answers
-        // SM_POC_UNKNOWN, tangency-labs/smlib 7a35f33)
-        match last_trim.evaluate_point(k, last_end_param) {
-            Ok(p) => p,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => return Ok(UvContainment::of(PointContainment::Unknown)),
-        }
-    };
-    let mut last_end_quad_num = calc_quad_num(uv_pt, last_end_uv);
-
-    // Now start the outer loop, on Edgeuses.
-    for &this_eu in &eus {
-        let this_edge = edge_of(b, this_eu)?;
-
-        // low work: see if TgtPoint is on this EdgeCurve
-        // (not upstream) only where the curve's box, grown by the edge's tolerance, reaches
-        // the point: the drop finds the point only within that tolerance of the curve
-        // ([`curve_box_reaches`]). Upstream copies and drops onto every edge of the loop, so
-        // a face of n edges classified at n points made n^2 drops.
-        let on_edge_curve = {
-            let edge = b.edge(this_edge)?;
-            let curve = edge
-                .curve
-                .as_ref()
-                .ok_or_else(|| null("ContainsUVPoint: edge without curve"))?;
-            // (not upstream, #18235) the point is on the edge within the edge's tolerance
-            // read at the tolerance or a rounding of the copies past it, as the contact
-            // and coincidence rules read a distance (`zone_reach_3d`); upstream's drop
-            // takes only a point closer than the tolerance
-            let reach = zone_reach_3d(edge.tolerance, point_3d.max_dimension());
-            if curve_box_reaches(k, curve, &edge.interval, point_3d, reach) {
-                k.work_counters.add_containment_edge_drop();
-                // the drop builds the edge curve's cache at the edge's tolerance
-                // (SmTol::GetApproxTol3d(&m_crCurve) reads pEdge->GetTolerance() through the
-                // owner)
-                let mut curve = curve.clone_for_evaluation()?;
-                curve.set_owner_zone_tol_3d(Some(edge.tolerance));
-                drop_on_edge(k, &curve, &edge.interval, point_3d, reach)?
+        // Start with the end of the final Edgeuse.
+        let mut last_end_edge = edge_of(b, last_eu)?;
+        let mut last_end_param = {
+            let ivl = b.edge(last_end_edge)?.interval;
+            if eu1::orientation(b, last_eu)? == OrientType::Same {
+                ivl.max()
             } else {
-                None
+                ivl.min()
             }
         };
-        if let Some(param) = on_edge_curve {
-            // TgtPoint is on EdgeCurve - set output and return
-            return Ok(UvContainment::on(this_edge, param));
-        }
-
-        if !b.ensure_trim_curve(k, this_eu)? {
-            // we can't work
+        if !b.ensure_trim_curve(k, last_eu)? {
+            // stat != SM_SUCCESS || pThisUVCurve == NULL
             return Ok(UvContainment::of(PointContainment::Unknown));
         }
-        let trim = eu1::uv_trim_curve(b, this_eu)?
-            .0
-            .ok_or_else(|| null("ContainsUVPoint: edge use without UV trim curve"))?;
-
-        // Grab some info about this EU and its uv curve (the edge as the creation left
-        // it).
-        let orient = eu1::orientation(b, this_eu)?;
-        let domain = b.edge(this_edge)?.interval;
-        let (mut prev_param, end_param) = if orient == OrientType::Opposite {
-            (domain.max(), domain.min())
-        } else {
-            (domain.min(), domain.max())
+        let mut last_end_uv = {
+            let last_trim = eu1::uv_trim_curve(b, last_eu)?
+                .0
+                .ok_or_else(|| null("ContainsUVPoint: edge use without UV trim curve"))?;
+            // (status ignored upstream, leaving sLastEndUV undefined; the fork answers
+            // SM_POC_UNKNOWN, tangency-labs/smlib 7a35f33)
+            match last_trim.evaluate_point(k, last_end_param) {
+                Ok(p) => p,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => return Ok(UvContainment::of(PointContainment::Unknown)),
+            }
         };
+        let mut last_end_quad_num = calc_quad_num(uv_pt, last_end_uv);
+        // whether the edge use before was not stepped along: `last_end_edge`,
+        // `last_end_param` and `last_end_uv` are then not its end, only the quadrant is
+        let mut stale_end = false;
 
-        // These have to do with step size:
-        // (dDefaultParamStep: every step below overwrites it, so it is never used)
-        let _default_param_step = domain.length() / trim.number_control_points()? as f64;
-        let min_param_step = domain.length() / 1000.0;
-        let max_param_step = domain.length() / 20.0;
-        let curve_is_linear = trim.is_linear(k, tol_uv, false)?.linear;
+        // Now start the outer loop, on Edgeuses.
+        for &this_eu in &eus {
+            let this_edge = edge_of(b, this_eu)?;
 
-        // Eval info for start point of this EU.
-        let mut pt_der = [Vec3::UNDEF; 2];
-        let Some((mut prev_uv, mut prev_uv_tan, mut prev_uv_tan_len)) =
-            or_unknown(eval_with_tangent(k, trim, prev_param, orient, &mut pt_der))?
-        else {
-            return Ok(UvContainment::of(PointContainment::Unknown));
-        };
-        let (prev_vec, mut prev_dist) = unit_from(uv_pt, prev_uv);
-        let mut prev_cos = prev_vec.dot(prev_uv_tan);
-
-        // Note: if dPrevDist < tol, then this uv pt is on the edge.
-        if prev_dist < tol_uv {
-            // We should refine the point.
-            let Ok(sol) = local_minimize(k, trim, &domain, uv_pt, tol_uv, prev_param)? else {
-                return Ok(UvContainment::of(PointContainment::Unknown));
+            // low work: see if TgtPoint is on this EdgeCurve
+            // (not upstream) only where the curve's box, grown by the edge's tolerance, reaches
+            // the point: the drop finds the point only within that tolerance of the curve
+            // ([`curve_box_reaches`]). Upstream copies and drops onto every edge of the loop, so
+            // a face of n edges classified at n points made n^2 drops.
+            let on_edge_curve = {
+                let edge = b.edge(this_edge)?;
+                let curve = edge
+                    .curve
+                    .as_ref()
+                    .ok_or_else(|| null("ContainsUVPoint: edge without curve"))?;
+                // (not upstream, #18235) the point is on the edge within the edge's tolerance
+                // read at the tolerance or a rounding of the copies past it, as the contact
+                // and coincidence rules read a distance (`zone_reach_3d`); upstream's drop
+                // takes only a point closer than the tolerance
+                let reach = zone_reach_3d(edge.tolerance, point_3d.max_dimension());
+                if curve_box_reaches(k, curve, &edge.interval, point_3d, reach) {
+                    k.work_counters.add_containment_edge_drop();
+                    // the drop builds the edge curve's cache at the edge's tolerance
+                    // (SmTol::GetApproxTol3d(&m_crCurve) reads pEdge->GetTolerance() through the
+                    // owner)
+                    let mut curve = curve.clone_for_evaluation()?;
+                    curve.set_owner_zone_tol_3d(Some(edge.tolerance));
+                    drop_on_edge(k, &curve, &edge.interval, point_3d, reach)?
+                } else {
+                    None
+                }
             };
-            if let Some(sol) = sol {
-                // since the guess was good enough - we expect the refined solution to
-                // be as good or better
-                if sol.start.solution_value <= tol_uv {
-                    // return the refined answer.
-                    return Ok(UvContainment::on(this_edge, sol.start.param(0)?));
-                }
-            }
-            // Should not arrive here... (inconsistent classification; continue)
-        }
-
-        // Calculate the initial quadrant.
-        let mut prev_quad_num = calc_quad_num(uv_pt, prev_uv);
-
-        // Check here for non-closed loops.
-        let delta = prev_quad_num - last_end_quad_num;
-
-        // Check for and accumulate any change in quadrant.
-        if delta != 0 {
-            // First check 'on'.
-            let (seg_dist, seg_param) =
-                line_point_distance(last_end_uv, prev_uv - last_end_uv, uv_pt);
-            if seg_dist <= tol_uv && seg_param > -EFF_ZERO && seg_param < 1.0 + EFF_ZERO {
-                // On. Return closer end point.
-                return Ok(if seg_param <= 0.5 {
-                    UvContainment::on(last_end_edge, last_end_param)
-                } else {
-                    UvContainment::on(this_edge, prev_param)
-                });
+            if let Some(param) = on_edge_curve {
+                // TgtPoint is on EdgeCurve - set output and return
+                return Ok(UvContainment::on(this_edge, param));
             }
 
-            if delta == 1 || delta == -3 {
-                accum += 1;
-            } else if delta == -1 || delta == 3 {
-                accum -= 1;
-            } else {
-                // +- 2: diagonal.  Here, we're just shooting from one point to the
-                // next, so treat it as a straight line. See whether we're heading CW
-                // or CCW around the test point: use a cross product.
-                let cross = (prev_uv - last_end_uv).cross(uv_pt - last_end_uv);
-                if cross.z > 0.0 {
-                    accum += 2; // CCW
-                } else {
-                    accum -= 2; // CW
-                }
+            if skip_far && far_quadrant(k, b, this_eu, uv_pt, tol_uv) == Some(last_end_quad_num) {
+                stale_end = true;
+                continue;
             }
-        } // end check for change from end of last curve
 
-        // A flag to be used in this next loop:
-        let mut did_local_solve_last_time = false;
-
-        // Now step along this Edgeuse.
-        let mut loop_count1 = 0;
-        while (end_param - prev_param).abs() > EFF_ZERO {
-            loop_count1 += 1;
-            if loop_count1 > MAX_LOOP_COUNT {
-                // Infinite Loop.
+            if !b.ensure_trim_curve(k, this_eu)? {
+                // we can't work
                 return Ok(UvContainment::of(PointContainment::Unknown));
             }
+            k.work_counters.add_loop_walk_edge_use();
+            let trim = eu1::uv_trim_curve(b, this_eu)?
+                .0
+                .ok_or_else(|| null("ContainsUVPoint: edge use without UV trim curve"))?;
 
-            // Get the parameter for the next sample point.
-            let param_step = if curve_is_linear {
-                // For straight lines, we can shoot right to the end.
-                (end_param - prev_param).abs()
+            // Grab some info about this EU and its uv curve (the edge as the creation left
+            // it).
+            let orient = eu1::orientation(b, this_eu)?;
+            let domain = b.edge(this_edge)?.interval;
+            let (mut prev_param, end_param) = if orient == OrientType::Opposite {
+                (domain.max(), domain.min())
             } else {
-                // When we're far from the test point, we can take bigger steps.
-                // Also increase step size if we're moving away from the test point:
-                // a fraction of the distance to the test point, from 1/4 (directly
-                // towards) through 1/2 (perpendicular) to 1 (directly away).
-                // Fraction = 1/8 cos^2  +  3/8 cos  +  1/2.
-                let frac = prev_cos * (prev_cos + 3.0) / 8.0 + 0.5;
-                let move_dist = frac * prev_dist;
-                let mut param_step = move_dist / prev_uv_tan_len;
-
-                if param_step < min_param_step {
-                    param_step = min_param_step;
-                }
-                if param_step > max_param_step {
-                    param_step = max_param_step;
-                }
-                param_step
+                (domain.min(), domain.max())
             };
 
-            // Got param step, set dThisParam
-            if orient == OrientType::Same {
-                this_param = prev_param + param_step;
-                if this_param > end_param {
-                    this_param = end_param;
-                }
-            } else {
-                this_param = prev_param - param_step;
-                if this_param < end_param {
-                    this_param = end_param;
-                }
-            }
+            // These have to do with step size:
+            // (dDefaultParamStep: every step below overwrites it, so it is never used)
+            let _default_param_step = domain.length() / trim.number_control_points()? as f64;
+            let min_param_step = domain.length() / 1000.0;
+            let max_param_step = domain.length() / 20.0;
+            let curve_is_linear = trim.is_linear(k, tol_uv, false)?.linear;
 
-            // Here we have the next candidate curve parameter, for a step. Evaluate
-            // the curve and get all of the state variables we need; when a better
-            // value is found, come back here (upstream `goto Got_dThisParam`).
-            let mut loop_count2 = 0;
-            let (this_uv_tan, this_uv_tan_len, this_dist, this_cos) = loop {
-                loop_count2 += 1;
-                if loop_count2 > MAX_LOOP_COUNT {
-                    // Infinite Loop2.
-                    return Ok(UvContainment::of(PointContainment::Unknown));
-                }
+            // Eval info for start point of this EU.
+            let mut pt_der = [Vec3::UNDEF; 2];
+            let Some((mut prev_uv, mut prev_uv_tan, mut prev_uv_tan_len)) =
+                or_unknown(eval_with_tangent(k, trim, prev_param, orient, &mut pt_der))?
+            else {
+                return Ok(UvContainment::of(PointContainment::Unknown));
+            };
+            let (prev_vec, mut prev_dist) = unit_from(uv_pt, prev_uv);
+            let mut prev_cos = prev_vec.dot(prev_uv_tan);
 
-                let Some((uv_at, this_uv_tan, this_uv_tan_len)) =
-                    or_unknown(eval_with_tangent(k, trim, this_param, orient, &mut pt_der))?
-                else {
+            // Note: if dPrevDist < tol, then this uv pt is on the edge.
+            if prev_dist < tol_uv {
+                // We should refine the point.
+                let Ok(sol) = local_minimize(k, trim, &domain, uv_pt, tol_uv, prev_param)? else {
                     return Ok(UvContainment::of(PointContainment::Unknown));
                 };
-                this_uv = uv_at;
-                let (this_vec, this_dist) = unit_from(uv_pt, this_uv);
-                let this_cos = this_vec.dot(this_uv_tan);
+                if let Some(sol) = sol {
+                    // since the guess was good enough - we expect the refined solution to
+                    // be as good or better
+                    if sol.start.solution_value <= tol_uv {
+                        // return the refined answer.
+                        return Ok(UvContainment::on(this_edge, sol.start.param(0)?));
+                    }
+                }
+                // Should not arrive here... (inconsistent classification; continue)
+            }
 
-                // A check for too big a step: if the direction changed by more than,
-                // say, 90 degrees. But, if the curve is linear, and it doubles back on
-                // itself (it happens), we don't have to step along, can just shoot to
-                // the end. [Fillet regression 2:237]
-                if !curve_is_linear
-                    && prev_uv_tan.dot(this_uv_tan) < 0.0
-                    // Cusps happen.  In case of a turnaround in a very short interval,
-                    // just continue on with the next parameter value.
-                    && (this_param - prev_param).abs() > min_param_step
-                {
-                    this_param = (this_param + prev_param) / 2.0;
-                    continue;
+            // Calculate the initial quadrant.
+            let mut prev_quad_num = calc_quad_num(uv_pt, prev_uv);
+
+            // Check here for non-closed loops.
+            let delta = prev_quad_num - last_end_quad_num;
+            if delta != 0 && stale_end {
+                // the chord from the end of an edge use not stepped along: start over
+                skip_far = false;
+                continue 'walk;
+            }
+            stale_end = false;
+
+            // Check for and accumulate any change in quadrant.
+            if delta != 0 {
+                // First check 'on'.
+                let (seg_dist, seg_param) =
+                    line_point_distance(last_end_uv, prev_uv - last_end_uv, uv_pt);
+                if seg_dist <= tol_uv && seg_param > -EFF_ZERO && seg_param < 1.0 + EFF_ZERO {
+                    // On. Return closer end point.
+                    return Ok(if seg_param <= 0.5 {
+                        UvContainment::on(last_end_edge, last_end_param)
+                    } else {
+                        UvContainment::on(this_edge, prev_param)
+                    });
                 }
 
-                // Here we need to check whether this segment contains the test point.
-                let mut check_on_curve = false;
-
-                // If we do check on-curve, we will use dSegParam to find a guess
-                // parameter for LocalPointSolve.
-                let mut seg_param = 0.5; // just in case nothing else sets it...
-
-                // First, if the current point equals the test point:
-                if this_dist <= tol_uv {
-                    check_on_curve = true;
-                    seg_param = 1.0; // end of segment
-                }
-
-                // If the previous point was approaching and this point is receding:
-                if !check_on_curve
-                    && !did_local_solve_last_time
-                    && (prev_cos < -0.001 && this_cos > 0.001)
-                {
-                    let (seg_dist, sp) = line_point_distance(prev_uv, this_uv - prev_uv, uv_pt);
-                    seg_param = sp;
-
-                    // Check whether we should check whether the pt is on the curve.
-                    check_on_curve = seg_dist <= tol_uv;
-
-                    // tidy up a projection exterior to the line segment
-                    seg_param = seg_param.clamp(0.0, 1.0);
-
-                    // Check whether this curve segment could possibly reach the test pt.
-                    if !check_on_curve && !curve_is_linear {
-                        // Extend start & end tangents to see whether they could reach
-                        // as far as the test point.
-
-                        // We know that dPrevCos < 0...
-                        let chk_pt = prev_uv
-                            + prev_uv_tan * prev_uv_tan_len * (this_param - prev_param).abs();
-                        let (chk_pt_dist, _) =
-                            line_point_distance(prev_uv, this_uv - prev_uv, chk_pt);
-                        check_on_curve = chk_pt_dist >= seg_dist;
-
-                        // ... and that dThisCos > 0.
-                        if !check_on_curve {
-                            // Try other end of segment.
-                            let chk_pt = this_uv
-                                - this_uv_tan * this_uv_tan_len * (this_param - prev_param).abs();
-                            let (chk_pt_dist, _) =
-                                line_point_distance(prev_uv, this_uv - prev_uv, chk_pt);
-                            check_on_curve = chk_pt_dist >= seg_dist;
-                        }
-                    } // end more-detailed check for possible on-curve.
-                } // end cosine-change check, for passing the test point.
-
-                did_local_solve_last_time = false;
-
-                if check_on_curve {
-                    // We have a very good guess parameter for a local solve.
-                    let guess_t = prev_param + seg_param * (this_param - prev_param);
-
-                    // Interval: between prev pt and this pt.  Loosen up a bit.
-                    let mut crv_ivl = Extent1d::default();
-                    crv_ivl.add_value(prev_param);
-                    crv_ivl.add_value(this_param);
-                    crv_ivl.expand_absolute(EFF_ZERO);
-
-                    let Ok(sol) = local_minimize(k, trim, &crv_ivl, uv_pt, tol_uv, guess_t)? else {
-                        return Ok(UvContainment::of(PointContainment::Unknown));
-                    };
-                    if let Some(sol) = sol {
-                        if sol.start.solution_value <= tol_uv {
-                            return Ok(UvContainment::on(this_edge, sol.start.param(0)?));
-                        }
-
-                        // We have a local min/max to the curve: do another point at
-                        // the solution value, to avoid the case where the test point
-                        // is between the segment chord and the actual curve. The
-                        // solution will have a cosine of zero: use that fact to avoid
-                        // getting stuck.
-                        let solve_t = sol.start.param(0)?;
-                        if crv_ivl.contains_value(solve_t, 0.0001) {
-                            this_param = solve_t;
-                            did_local_solve_last_time = true;
-                            continue;
-                        }
-                    } // end if bFoundAnswer
-                } // end LocalPointSolve check for test pt on curve
-
-                // Got the next sample point, find its quadrant.
-                this_quad_num = calc_quad_num(uv_pt, this_uv);
-                let delta = this_quad_num - prev_quad_num;
-
-                // Check for and accumulate any change in quadrant.
-                if delta == 0 {
-                } else if delta == 1 || delta == -3 {
+                if delta == 1 || delta == -3 {
                     accum += 1;
                 } else if delta == -1 || delta == 3 {
                     accum -= 1;
                 } else {
-                    // +- 2: diagonal. Just take a smaller step; is doesn't have to be
-                    // much smaller.
-                    this_param = prev_param + 0.75 * (this_param - prev_param);
-                    continue;
+                    // +- 2: diagonal.  Here, we're just shooting from one point to the
+                    // next, so treat it as a straight line. See whether we're heading CW
+                    // or CCW around the test point: use a cross product.
+                    let cross = (prev_uv - last_end_uv).cross(uv_pt - last_end_uv);
+                    if cross.z > 0.0 {
+                        accum += 2; // CCW
+                    } else {
+                        accum -= 2; // CW
+                    }
                 }
-                break (this_uv_tan, this_uv_tan_len, this_dist, this_cos);
-            };
+            } // end check for change from end of last curve
 
-            // Update This/Prev data.
-            prev_param = this_param;
-            prev_uv = this_uv;
-            prev_uv_tan = this_uv_tan;
-            prev_uv_tan_len = this_uv_tan_len;
-            prev_dist = this_dist;
-            prev_cos = this_cos;
-            prev_quad_num = this_quad_num;
-        } // end while stepping along this EU
+            // A flag to be used in this next loop:
+            let mut did_local_solve_last_time = false;
 
-        // Update the last-end stuff, for checking non-closed loops.
-        last_end_edge = this_edge;
-        last_end_param = this_param;
-        last_end_uv = this_uv;
-        last_end_quad_num = this_quad_num;
-    } // end loop on all EU's
+            // Now step along this Edgeuse.
+            let mut loop_count1 = 0;
+            while (end_param - prev_param).abs() > EFF_ZERO {
+                loop_count1 += 1;
+                if loop_count1 > MAX_LOOP_COUNT {
+                    // Infinite Loop.
+                    return Ok(UvContainment::of(PointContainment::Unknown));
+                }
 
-    // Check the result: iAccum
-    if accum == 0 {
-        return Ok(UvContainment::of(PointContainment::Outside));
-    } else if accum == 4 || accum == -4 {
-        return Ok(inside(accum));
+                // Get the parameter for the next sample point.
+                let param_step = if curve_is_linear {
+                    // For straight lines, we can shoot right to the end.
+                    (end_param - prev_param).abs()
+                } else {
+                    // When we're far from the test point, we can take bigger steps.
+                    // Also increase step size if we're moving away from the test point:
+                    // a fraction of the distance to the test point, from 1/4 (directly
+                    // towards) through 1/2 (perpendicular) to 1 (directly away).
+                    // Fraction = 1/8 cos^2  +  3/8 cos  +  1/2.
+                    let frac = prev_cos * (prev_cos + 3.0) / 8.0 + 0.5;
+                    let move_dist = frac * prev_dist;
+                    let mut param_step = move_dist / prev_uv_tan_len;
+
+                    if param_step < min_param_step {
+                        param_step = min_param_step;
+                    }
+                    if param_step > max_param_step {
+                        param_step = max_param_step;
+                    }
+                    param_step
+                };
+
+                // Got param step, set dThisParam
+                if orient == OrientType::Same {
+                    this_param = prev_param + param_step;
+                    if this_param > end_param {
+                        this_param = end_param;
+                    }
+                } else {
+                    this_param = prev_param - param_step;
+                    if this_param < end_param {
+                        this_param = end_param;
+                    }
+                }
+
+                // Here we have the next candidate curve parameter, for a step. Evaluate
+                // the curve and get all of the state variables we need; when a better
+                // value is found, come back here (upstream `goto Got_dThisParam`).
+                let mut loop_count2 = 0;
+                let (this_uv_tan, this_uv_tan_len, this_dist, this_cos) = loop {
+                    loop_count2 += 1;
+                    if loop_count2 > MAX_LOOP_COUNT {
+                        // Infinite Loop2.
+                        return Ok(UvContainment::of(PointContainment::Unknown));
+                    }
+
+                    let Some((uv_at, this_uv_tan, this_uv_tan_len)) =
+                        or_unknown(eval_with_tangent(k, trim, this_param, orient, &mut pt_der))?
+                    else {
+                        return Ok(UvContainment::of(PointContainment::Unknown));
+                    };
+                    this_uv = uv_at;
+                    let (this_vec, this_dist) = unit_from(uv_pt, this_uv);
+                    let this_cos = this_vec.dot(this_uv_tan);
+
+                    // A check for too big a step: if the direction changed by more than,
+                    // say, 90 degrees. But, if the curve is linear, and it doubles back on
+                    // itself (it happens), we don't have to step along, can just shoot to
+                    // the end. [Fillet regression 2:237]
+                    if !curve_is_linear
+                        && prev_uv_tan.dot(this_uv_tan) < 0.0
+                        // Cusps happen.  In case of a turnaround in a very short interval,
+                        // just continue on with the next parameter value.
+                        && (this_param - prev_param).abs() > min_param_step
+                    {
+                        this_param = (this_param + prev_param) / 2.0;
+                        continue;
+                    }
+
+                    // Here we need to check whether this segment contains the test point.
+                    let mut check_on_curve = false;
+
+                    // If we do check on-curve, we will use dSegParam to find a guess
+                    // parameter for LocalPointSolve.
+                    let mut seg_param = 0.5; // just in case nothing else sets it...
+
+                    // First, if the current point equals the test point:
+                    if this_dist <= tol_uv {
+                        check_on_curve = true;
+                        seg_param = 1.0; // end of segment
+                    }
+
+                    // If the previous point was approaching and this point is receding:
+                    if !check_on_curve
+                        && !did_local_solve_last_time
+                        && (prev_cos < -0.001 && this_cos > 0.001)
+                    {
+                        let (seg_dist, sp) = line_point_distance(prev_uv, this_uv - prev_uv, uv_pt);
+                        seg_param = sp;
+
+                        // Check whether we should check whether the pt is on the curve.
+                        check_on_curve = seg_dist <= tol_uv;
+
+                        // tidy up a projection exterior to the line segment
+                        seg_param = seg_param.clamp(0.0, 1.0);
+
+                        // Check whether this curve segment could possibly reach the test pt.
+                        if !check_on_curve && !curve_is_linear {
+                            // Extend start & end tangents to see whether they could reach
+                            // as far as the test point.
+
+                            // We know that dPrevCos < 0...
+                            let chk_pt = prev_uv
+                                + prev_uv_tan * prev_uv_tan_len * (this_param - prev_param).abs();
+                            let (chk_pt_dist, _) =
+                                line_point_distance(prev_uv, this_uv - prev_uv, chk_pt);
+                            check_on_curve = chk_pt_dist >= seg_dist;
+
+                            // ... and that dThisCos > 0.
+                            if !check_on_curve {
+                                // Try other end of segment.
+                                let chk_pt = this_uv
+                                    - this_uv_tan
+                                        * this_uv_tan_len
+                                        * (this_param - prev_param).abs();
+                                let (chk_pt_dist, _) =
+                                    line_point_distance(prev_uv, this_uv - prev_uv, chk_pt);
+                                check_on_curve = chk_pt_dist >= seg_dist;
+                            }
+                        } // end more-detailed check for possible on-curve.
+                    } // end cosine-change check, for passing the test point.
+
+                    did_local_solve_last_time = false;
+
+                    if check_on_curve {
+                        // We have a very good guess parameter for a local solve.
+                        let guess_t = prev_param + seg_param * (this_param - prev_param);
+
+                        // Interval: between prev pt and this pt.  Loosen up a bit.
+                        let mut crv_ivl = Extent1d::default();
+                        crv_ivl.add_value(prev_param);
+                        crv_ivl.add_value(this_param);
+                        crv_ivl.expand_absolute(EFF_ZERO);
+
+                        let Ok(sol) = local_minimize(k, trim, &crv_ivl, uv_pt, tol_uv, guess_t)?
+                        else {
+                            return Ok(UvContainment::of(PointContainment::Unknown));
+                        };
+                        if let Some(sol) = sol {
+                            if sol.start.solution_value <= tol_uv {
+                                return Ok(UvContainment::on(this_edge, sol.start.param(0)?));
+                            }
+
+                            // We have a local min/max to the curve: do another point at
+                            // the solution value, to avoid the case where the test point
+                            // is between the segment chord and the actual curve. The
+                            // solution will have a cosine of zero: use that fact to avoid
+                            // getting stuck.
+                            let solve_t = sol.start.param(0)?;
+                            if crv_ivl.contains_value(solve_t, 0.0001) {
+                                this_param = solve_t;
+                                did_local_solve_last_time = true;
+                                continue;
+                            }
+                        } // end if bFoundAnswer
+                    } // end LocalPointSolve check for test pt on curve
+
+                    // Got the next sample point, find its quadrant.
+                    this_quad_num = calc_quad_num(uv_pt, this_uv);
+                    let delta = this_quad_num - prev_quad_num;
+
+                    // Check for and accumulate any change in quadrant.
+                    if delta == 0 {
+                    } else if delta == 1 || delta == -3 {
+                        accum += 1;
+                    } else if delta == -1 || delta == 3 {
+                        accum -= 1;
+                    } else {
+                        // +- 2: diagonal. Just take a smaller step; is doesn't have to be
+                        // much smaller.
+                        this_param = prev_param + 0.75 * (this_param - prev_param);
+                        continue;
+                    }
+                    break (this_uv_tan, this_uv_tan_len, this_dist, this_cos);
+                };
+
+                // Update This/Prev data.
+                prev_param = this_param;
+                prev_uv = this_uv;
+                prev_uv_tan = this_uv_tan;
+                prev_uv_tan_len = this_uv_tan_len;
+                prev_dist = this_dist;
+                prev_cos = this_cos;
+                prev_quad_num = this_quad_num;
+            } // end while stepping along this EU
+
+            // Update the last-end stuff, for checking non-closed loops.
+            last_end_edge = this_edge;
+            last_end_param = this_param;
+            last_end_uv = this_uv;
+            last_end_quad_num = this_quad_num;
+        } // end loop on all EU's
+
+        // Check the result: iAccum
+        if accum == 0 {
+            return Ok(UvContainment::of(PointContainment::Outside));
+        } else if accum == 4 || accum == -4 {
+            return Ok(inside(accum));
+        }
+
+        // It's common for uv points to have 'exactly' the same u or v value as the input
+        // point.  In that case, a single bit of noise can change the quadrant
+        // classification by one. So we'll allow a one-quadrant error here.
+        if accum == 1 || accum == -1 {
+            return Ok(UvContainment::of(PointContainment::Outside));
+        } else if accum == 3 || accum == -3 || accum == 5 || accum == -5 {
+            return Ok(inside(accum));
+        }
+
+        // This is an error.  The only bit-noise error should be at the start/end of the
+        // loop, and it can't be off by two.
+        return Ok(UvContainment::of(PointContainment::Unknown));
     }
-
-    // It's common for uv points to have 'exactly' the same u or v value as the input
-    // point.  In that case, a single bit of noise can change the quadrant
-    // classification by one. So we'll allow a one-quadrant error here.
-    if accum == 1 || accum == -1 {
-        return Ok(UvContainment::of(PointContainment::Outside));
-    } else if accum == 3 || accum == -3 || accum == 5 || accum == -5 {
-        return Ok(inside(accum));
-    }
-
-    // This is an error.  The only bit-noise error should be at the start/end of the
-    // loop, and it can't be off by two.
-    Ok(UvContainment::of(PointContainment::Unknown))
 }
 
 /// Not upstream: the UV box that holds every point [`contains_uv_point`] evaluates on a
@@ -898,8 +888,6 @@ pub(crate) struct WindingHull {
 impl WindingHull {
     /// The hull of loop `l` of `b`, or `None` where the conditions above do not hold.
     pub(crate) fn of(k: &Kernel, b: &Brep, l: LoopId) -> Option<Self> {
-        use crate::curve::curve::CurveKind;
-        use crate::nurbs::math::NOW;
         let lu = b.loop_(l).ok()?.loopuse?;
         let fu = b.loopuse(lu).ok()?.faceuse?;
         let f = b.faceuse(fu).ok()?.face?;
@@ -908,87 +896,17 @@ impl WindingHull {
         let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
         let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
         for &eu in &eus {
-            let edge = b.edge(edge_of(b, eu).ok()?).ok()?;
-            // the walk steps along an edge use only while its parameters are more than
-            // SM_EFF_ZERO apart (its own test, computed as it computes it); one that does
-            // not step carries the previous `this_uv` (undefined on the first) into the
-            // next edge use's chord, a point outside the box
-            if (edge.interval.max() - edge.interval.min()).abs() <= EFF_ZERO {
-                return None;
-            }
-            let curve = edge.curve.as_ref()?;
-            if !matches!(
-                curve.kind(),
-                CurveKind::BSpline(_) | CurveKind::Line(_) | CurveKind::Ellipse(_)
-            ) {
-                return None;
-            }
-            // the walk's copy of the curve for evaluation can only fail, for these three
-            // kinds, on its nesting check: the check alone, without the copy (an
-            // ellipse's copy rebuilds its NURB, for every loop of every point a face
-            // classifies)
-            Surface::check_curve_evaluation_copy_depth(curve, 0).ok()?;
-            eu1::orientation(b, eu).ok()?;
-            let failed = b
-                .edgeuse(eu)
-                .ok()?
-                .drop_curve_fail
-                .as_deref()
-                .is_some_and(|f| f.fail_status != crate::error::SM_SUCCESS);
-            if failed {
-                return None;
-            }
-            let trim_curve = eu1::uv_trim_curve(b, eu).ok()?.0?;
-            let trim = match trim_curve.kind() {
-                CurveKind::BSpline(trim) => trim,
-                CurveKind::Line(_) => {
-                    // a line's points over the widened interval lie between its points
-                    // at the widened interval's ends
-                    let widened = with_solve_slack(&edge.interval);
-                    for t in [widened.min(), widened.max()] {
-                        let e = trim_curve.evaluate_point(k, t).ok()?;
-                        if !(e.x.is_finite() && e.y.is_finite()) {
-                            return None;
-                        }
-                        lo = Point2::new(lo.x.min(e.x), lo.y.min(e.y));
-                        hi = Point2::new(hi.x.max(e.x), hi.y.max(e.y));
-                    }
-                    continue;
-                }
-                _ => return None,
-            };
-            let nurb = trim.nurb.as_ref()?;
-            let p = nurb.degree();
-            let cpts = nurb.cpts();
-            let well_made = p >= 1
-                && cpts.len() > p
-                && nurb.knots().len() == cpts.len() + p + 1
-                && nurb
-                    .knots()
-                    .windows(2)
-                    .all(|w| matches!(w, [a, b] if a <= b));
-            let domain = trim.natural_interval();
-            let within = edge.interval.min() >= domain.min()
-                && edge.interval.max() <= domain.max()
-                && in_hull_domain(nurb, &edge.interval);
-            if !(well_made && within && evaluates_everywhere(nurb.knots(), p))
-                || trim.is_out_of_bounds_enabled()
-            {
-                return None;
-            }
-            for c in cpts {
-                if !(c.w == NOW || (c.w > 0.0 && c.w.is_finite())) {
-                    return None;
-                }
-                let e = c.to_euclid();
-                if !(e.x.is_finite() && e.y.is_finite()) {
-                    return None;
-                }
-                lo = Point2::new(lo.x.min(e.x), lo.y.min(e.y));
-                hi = Point2::new(hi.x.max(e.x), hi.y.max(e.y));
-            }
+            let (a, z) = edge_use_hull(k, b, eu)?;
+            lo = Point2::new(lo.x.min(a.x), lo.y.min(a.y));
+            hi = Point2::new(hi.x.max(z.x), hi.y.max(z.y));
         }
         (lo.x <= hi.x && lo.y <= hi.y).then_some(Self { lo, hi, face: f })
+    }
+
+    /// The UV hull's lower and upper corners `(lo, hi)`.
+    #[must_use]
+    pub(crate) const fn bounds(&self) -> (Point2, Point2) {
+        (self.lo, self.hi)
     }
 
     /// Whether `uv` lies outside the hull in `u` or `v` by more than an evaluation's
@@ -999,6 +917,25 @@ impl WindingHull {
     /// first test; such a point is never excluded).
     pub(crate) fn excludes(&self, uv: Point2, on_domain_side: bool) -> bool {
         !on_domain_side && self.excludes_by(uv, 0.0)
+    }
+
+    /// The hull as a rectangle of `domain`, or `None` where it reaches out of it by more than
+    /// an evaluation's rounding, or has no size in `u` or `v`.
+    pub(crate) fn within(
+        &self,
+        domain: &crate::geom::extent2d::Extent2d,
+    ) -> Option<crate::geom::extent2d::Extent2d> {
+        let clamped = |lo: f64, hi: f64, min: f64, max: f64| {
+            let pad = 1e-6 * (max - min);
+            (lo >= min - pad && hi <= max + pad && hi - lo > 2.0 * pad)
+                .then(|| (lo.max(min), hi.min(max)))
+        };
+        let (u0, u1) = clamped(self.lo.x, self.hi.x, domain.u_min(), domain.u_max())?;
+        let (v0, v1) = clamped(self.lo.y, self.hi.y, domain.v_min(), domain.v_max())?;
+        Some(crate::geom::extent2d::Extent2d::from_points(
+            Point2::new(u0, v0),
+            Point2::new(u1, v1),
+        ))
     }
 
     /// Whether `uv` lies outside the hull in `u` or `v` by more than `margin` and an
@@ -1015,6 +952,137 @@ impl WindingHull {
         };
         out(self.lo.x, self.hi.x, uv.x) || out(self.lo.y, self.hi.y, uv.y)
     }
+}
+
+/// Not upstream (#12063): the quadrant ([`calc_quad_num`] around `origin`) that holds every
+/// point the walk of [`contains_uv_point`] can evaluate on edge use `eu`'s trim
+/// ([`edge_use_hull`]), each farther than `tol_uv` and an evaluation's rounding (`1e-6` of
+/// the box's size and of the coordinates, as [`WindingHull::excludes`]) from `origin` in
+/// both `u` and `v`; `None` where the box is not so placed or not known.
+///
+/// Stepping along such an edge use from a walk already in that quadrant changes no
+/// quadrant number and adds nothing to the winding count, and no test of the walk finds the
+/// point on it: every step's point, every chord between two of them and every local solve's
+/// point lies in the box, farther than `tol_uv` from `origin`, so none of the on-boundary
+/// tests (`dPrevDist < tol`, a point or a chord within `tol`, a solve's distance within
+/// `tol`) passes. The quadrant of its end is the box's. The trim's evaluations cannot fail
+/// ([`edge_use_hull`]); what is left out is a walk's own give-up on such a trim (a local
+/// solve that fails, or more than 1000 steps), where it answered unknown.
+fn far_quadrant(k: &Kernel, b: &Brep, eu: EdgeuseId, origin: Point3, tol_uv: f64) -> Option<i32> {
+    let (lo, hi) = edge_use_hull(k, b, eu)?;
+    if !(origin.x.is_finite() && origin.y.is_finite() && tol_uv.is_finite()) {
+        return None;
+    }
+    let margin = |lo: f64, hi: f64, x: f64| {
+        tol_uv + 1e-6 * (1.0 + (hi - lo) + lo.abs().max(hi.abs()) + x.abs())
+    };
+    let (mu, mv) = (margin(lo.x, hi.x, origin.x), margin(lo.y, hi.y, origin.y));
+    let right = lo.x > origin.x + mu;
+    let left = hi.x < origin.x - mu;
+    let above = lo.y > origin.y + mv;
+    let below = hi.y < origin.y - mv;
+    match (right, left, above, below) {
+        (true, _, true, _) => Some(0),
+        (_, true, true, _) => Some(1),
+        (_, true, _, true) => Some(2),
+        (true, _, _, true) => Some(3),
+        _ => None,
+    }
+}
+
+/// The UV box `(lo, hi)` of every point the walk of [`contains_uv_point`] evaluates on
+/// edge use `eu`'s trim, or `None` where the conditions of [`WindingHull`] fail for it: the
+/// edge's interval is longer than `SM_EFF_ZERO` (the walk steps along it), its curve is a
+/// B-spline, a line or an ellipse that copies for evaluation, the use has an orientation
+/// and an existing UV trim with no recorded drop failure (so `GetOrCreateUVTrimCurve`
+/// builds nothing and succeeds), and that trim is a line (its points at the widened
+/// interval's ends) or a B-spline that evaluates everywhere over the widened interval,
+/// within the convex hull of its control points (their box).
+fn edge_use_hull(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Option<(Point2, Point2)> {
+    use crate::curve::curve::CurveKind;
+    use crate::nurbs::math::NOW;
+    let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
+    let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let edge = b.edge(edge_of(b, eu).ok()?).ok()?;
+    // the walk steps along an edge use only while its parameters are more than
+    // SM_EFF_ZERO apart (its own test, computed as it computes it); one that does
+    // not step carries the previous `this_uv` (undefined on the first) into the
+    // next edge use's chord, a point outside the box
+    if (edge.interval.max() - edge.interval.min()).abs() <= EFF_ZERO {
+        return None;
+    }
+    let curve = edge.curve.as_ref()?;
+    if !matches!(
+        curve.kind(),
+        CurveKind::BSpline(_) | CurveKind::Line(_) | CurveKind::Ellipse(_)
+    ) {
+        return None;
+    }
+    // the walk's copy of the curve for evaluation can only fail, for these three
+    // kinds, on its nesting check: the check alone, without the copy (an
+    // ellipse's copy rebuilds its NURB, for every loop of every point a face
+    // classifies)
+    Surface::check_curve_evaluation_copy_depth(curve, 0).ok()?;
+    eu1::orientation(b, eu).ok()?;
+    let failed = b
+        .edgeuse(eu)
+        .ok()?
+        .drop_curve_fail
+        .as_deref()
+        .is_some_and(|f| f.outcome != crate::surface::surface::p2::DropOutcome::Dropped);
+    if failed {
+        return None;
+    }
+    let trim_curve = eu1::uv_trim_curve(b, eu).ok()?.0?;
+    let trim = match trim_curve.kind() {
+        CurveKind::BSpline(trim) => trim,
+        CurveKind::Line(_) => {
+            // a line's points over the widened interval lie between its points
+            // at the widened interval's ends
+            let widened = with_solve_slack(&edge.interval);
+            for t in [widened.min(), widened.max()] {
+                let e = trim_curve.evaluate_point(k, t).ok()?;
+                if !(e.x.is_finite() && e.y.is_finite()) {
+                    return None;
+                }
+                lo = Point2::new(lo.x.min(e.x), lo.y.min(e.y));
+                hi = Point2::new(hi.x.max(e.x), hi.y.max(e.y));
+            }
+            return Some((lo, hi));
+        }
+        _ => return None,
+    };
+    let nurb = trim.nurb.as_ref()?;
+    let p = nurb.degree();
+    let cpts = nurb.cpts();
+    let well_made = p >= 1
+        && cpts.len() > p
+        && nurb.knots().len() == cpts.len() + p + 1
+        && nurb
+            .knots()
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a <= b));
+    let domain = trim.natural_interval();
+    let within = edge.interval.min() >= domain.min()
+        && edge.interval.max() <= domain.max()
+        && in_hull_domain(nurb, &edge.interval);
+    if !(well_made && within && evaluates_everywhere(nurb.knots(), p))
+        || trim.is_out_of_bounds_enabled()
+    {
+        return None;
+    }
+    for c in cpts {
+        if !(c.w == NOW || (c.w > 0.0 && c.w.is_finite())) {
+            return None;
+        }
+        let e = c.to_euclid();
+        if !(e.x.is_finite() && e.y.is_finite()) {
+            return None;
+        }
+        lo = Point2::new(lo.x.min(e.x), lo.y.min(e.y));
+        hi = Point2::new(hi.x.max(e.x), hi.y.max(e.y));
+    }
+    (lo.x <= hi.x && lo.y <= hi.y).then_some((lo, hi))
 }
 
 /// The most boxes [`trim_boxes`] or [`edge_curve_boxes`] makes in one call: past this the
@@ -1373,18 +1441,27 @@ impl WalkExclusion {
     ///   parameters ([`drop_cannot_reach`]) and from the undefined point. Edge curves of
     ///   other kinds (whose drops may answer from an analytic replacement) keep the walk.
     pub(crate) fn excludes(&self, k: &Kernel, b: &Brep, l: LoopId) -> bool {
-        let Some(hull) = WindingHull::of(k, b, l) else {
-            return false;
-        };
-        if hull.face != self.face || !hull.excludes_by(self.uv, self.tol_uv) {
-            return false;
-        }
         let Some(lu) = b.loop_(l).ok().and_then(|lp| lp.loopuse) else {
             return false;
         };
+        let Some(fu) = b.loopuse(lu).ok().and_then(|lu| lu.faceuse) else {
+            return false;
+        };
+        let Some(f) = b.faceuse(fu).ok().and_then(|fu| fu.face) else {
+            return false;
+        };
+        if f != self.face || b.face(f).ok().and_then(|r| r.surface.as_ref()).is_none() {
+            return false;
+        }
         let Ok(eus) = eu1::loopuse_edgeuses(b, lu) else {
             return false;
         };
+        let Some(hull) = winding_hull_of_edgeuses(k, b, f, &eus) else {
+            return false;
+        };
+        if !hull.excludes_by(self.uv, self.tol_uv) {
+            return false;
+        }
         eus.iter().all(|&eu| {
             edge_of(b, eu)
                 .and_then(|e| b.edge(e))
@@ -1393,88 +1470,537 @@ impl WalkExclusion {
     }
 }
 
+/// Computes a [`WindingHull`] from an already-listed slice of edge uses of `f` (avoiding a
+/// second `loopuse_edgeuses` allocation when the caller also inspects the edges in 3D).
+fn winding_hull_of_edgeuses(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    eus: &[EdgeuseId],
+) -> Option<WindingHull> {
+    let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
+    let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &eu in eus {
+        let (a, z) = edge_use_hull(k, b, eu)?;
+        lo = Point2::new(lo.x.min(a.x), lo.y.min(a.y));
+        hi = Point2::new(hi.x.max(z.x), hi.y.max(z.y));
+    }
+    (lo.x <= hi.x && lo.y <= hi.y).then_some(WindingHull { lo, hi, face })
+}
+
+/// Certified 3D segment box `[lo, hi]` for a well-conditioned `Line` over `interval`:
+/// direction length in `[1e-6, 1e6]`, scale magnitude in `[1e-9, 1e9]`, and finite
+/// non-degenerate NURB/analytic domain lengths `> 1e-6`. Under these conditions
+/// `Line::convert_t_from_nurbs_to_step` and `convert_t_from_step_to_nurbs` are exact linear
+/// inverses, so `Line::drop_point_fast` clamps into `interval` and `contains_uv_point`'s
+/// `curve_box_reaches` skips the drop outside `[lo, hi]` grown by `zone_reach_3d`.
+/// Degenerate/extreme lines return `None` and fall back to infinite-line bounds.
+fn line_segment_drop_box(
+    line: &crate::curve::line::Line,
+    interval: &Extent1d,
+) -> Option<(Point3, Point3)> {
+    let c = line.canonical_unit();
+    let v_len = c.vector.length();
+    let nurb_len = line.natural_interval().length();
+    let dom_ok = !line.is_bounded()
+        || (c.domain.min().is_finite() && c.domain.max().is_finite() && c.domain.length() > 1e-6);
+    if !(v_len.is_finite()
+        && (1e-6..=1e6).contains(&v_len)
+        && c.scale.is_finite()
+        && (1e-9..=1e9).contains(&c.scale.abs())
+        && nurb_len.is_finite()
+        && nurb_len > 1e-6
+        && dom_ok
+        && interval.min().is_finite()
+        && interval.max().is_finite()
+        && interval.min() <= interval.max())
+    {
+        return None;
+    }
+    let p0 = line.evaluate_point(interval.min());
+    let p1 = line.evaluate_point(interval.max());
+    let coords = [p0.x, p0.y, p0.z, p1.x, p1.y, p1.z];
+    if !coords.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let lo = Point3::new(p0.x.min(p1.x), p0.y.min(p1.y), p0.z.min(p1.z));
+    let hi = Point3::new(p0.x.max(p1.x), p0.y.max(p1.y), p0.z.max(p1.z));
+    Some((lo, hi))
+}
+
+/// Certified 3D control-point box `[lo, hi]` for an `Ellipse` edge whose NURB has positive
+/// finite weights, out-of-bounds disabled, and `edge.interval` inside `[U[p], U[n]]`
+/// (`in_hull_domain`).
+fn ellipse_drop_box(edge: &crate::topology::Edge) -> Option<(Point3, Point3)> {
+    use crate::curve::curve::CurveKind;
+    use crate::nurbs::math::NOW;
+    let CurveKind::Ellipse(e) = edge.curve.as_ref()?.kind() else {
+        return None;
+    };
+    let base = e.base();
+    let nurb = base.nurb.as_ref()?;
+    let positive = nurb
+        .cpts()
+        .iter()
+        .all(|c| c.w == NOW || (c.w > 0.0 && c.w.is_finite()));
+    if !positive || base.is_out_of_bounds_enabled() || !in_hull_domain(nurb, &edge.interval) {
+        return None;
+    }
+    let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for c in nurb.cpts() {
+        let p = c.to_euclid();
+        lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    let coords = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
+    if !(coords.iter().all(|x| x.is_finite()) && lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+/// Certified 3D box `(lo, hi, tol)` bounding every point a drop onto `edge` can accept, or
+/// `None` when no finite certified box exists (non-finite/negative tolerance, degenerate
+/// line, unclamped/decreasing-knot ellipse, or non-Line/Ellipse curve kind).
+fn edge_drop_box(edge: &crate::topology::Edge) -> Option<(Point3, Point3, f64)> {
+    use crate::curve::curve::CurveKind;
+    if !(edge.tolerance.is_finite() && edge.tolerance >= 0.0) {
+        return None;
+    }
+    let curve = edge.curve.as_ref()?;
+    let (lo, hi) = match curve.kind() {
+        CurveKind::Line(line) => line_segment_drop_box(line, &edge.interval)?,
+        CurveKind::Ellipse(_) => ellipse_drop_box(edge)?,
+        _ => return None,
+    };
+    Some((lo, hi, edge.tolerance))
+}
+
+/// Whether `point` lies provably outside `[lo, hi]` grown by `zone_reach_3d(tol, |point|)`
+/// plus evaluation-rounding slack, and farther than that reach from `Vec3::UNDEF`.
+fn drop_box_cannot_reach(lo: Point3, hi: Point3, tol: f64, point: Point3) -> bool {
+    let coords = [
+        lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, point.x, point.y, point.z,
+    ];
+    if !(coords.iter().all(|c| c.is_finite()) && tol.is_finite() && tol >= 0.0) {
+        return false;
+    }
+    let size = coords.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+    let reach =
+        zone_reach_3d(tol, point.max_dimension()) + 1e-6 * (1.0 + (hi - lo).length() + size);
+    if !reach.is_finite() {
+        return false;
+    }
+    let out = |lo: f64, hi: f64, x: f64| x < lo - reach || x > hi + reach;
+    let off_box = out(lo.x, hi.x, point.x) || out(lo.y, hi.y, point.y) || out(lo.z, hi.z, point.z);
+    off_box && point.distance(Vec3::UNDEF) > reach
+}
+
 /// Not upstream: whether the walk's drop of `point` on `edge`'s curve (`DropPoint`,
 /// [`SolverOperation::Intersect`] at the edge's tolerance) cannot succeed, decided from
 /// the curve's own data (not `CalculateBoundingBox`, whose Bézier refinement of a single
 /// span assumes a clamped curve):
-/// - a line: no box. Its drop (`DropPointFast`) measures the distance to its infinite
-///   line, and keeps it when the foot's parameter, converted from STEP to NURB, lies in
-///   the interval: a conversion that need not invert the evaluation's (found in review: a
-///   line whose NURB domain is within `SM_EFF_ZERO` maps NURB parameters to themselves
-///   but STEP parameters back with its scale, so a point far past the segment dropped at
-///   distance 0). No geometric bound is taken (reviews found a direction shorter than
-///   `SM_EFF_ZERO`, which `line_point_distance` takes for a point, and directions whose
-///   norm underflows or overflows): the drop's distance is one of three values, its
-///   `line_point_distance` or the distance to its point at either end of the interval,
-///   and each is computed here with the same functions on the same inputs, bit for bit,
-///   so the drop fails exactly when all three are at least the tolerance;
-/// - an ellipse: it evaluates and solves through one NURB, which clamps a parameter into
-///   its knot range; with positive weights and every parameter the drop can evaluate in
-///   `[U[p], U[n]]` ([`in_hull_domain`]), its points lie in the box of all its control
-///   points (the convex hull property), so `point` must lie farther than the tolerance
-///   (and an evaluation's rounding) from that box, and from [`Vec3::UNDEF`] (where a
-///   failed evaluation leaves it).
+/// - a well-conditioned line (`line_segment_drop_box`): outside its finite segment box grown
+///   by `zone_reach_3d` and rounding slack (matching `contains_uv_point`'s `curve_box_reaches`),
+///   or farther than `edge.tolerance` from its infinite line and both ends;
+/// - any other line (tiny/extreme direction, scale, or NURB domain): infinite-line distance
+///   and both endpoint distances all at least `edge.tolerance`;
+/// - an ellipse: control-point convex hull box when weights are positive, out-of-bounds is
+///   off, and `edge.interval` lies in `[U[p], U[n]]` ([`in_hull_domain`]).
 ///
 /// Other curves give `false`.
 fn drop_cannot_reach(edge: &crate::topology::Edge, point: Point3) -> bool {
     use crate::curve::curve::CurveKind;
-    use crate::nurbs::math::NOW;
     let Some(curve) = edge.curve.as_ref() else {
         return false;
     };
-    let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut add = |p: Vec3| {
-        lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
-        hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
-    };
     match curve.kind() {
         CurveKind::Line(line) => {
-            // the line's drop is `Line::drop_point_fast` alone (an intersect never
-            // errors there, so the global solve returns its answer), and its distance is
-            // one of three values, computed here as it computes them: its
-            // `line_point_distance` from the line's point and vector when the foot's
-            // parameter is not clamped, else the distance to its point at the interval's
-            // start or end (`clamp_value` gives an end exactly). The drop succeeds only
-            // with that distance below the edge's tolerance.
+            if edge.tolerance.is_finite() && edge.tolerance >= 0.0 {
+                if let Some((lo, hi)) = line_segment_drop_box(line, &edge.interval) {
+                    if drop_box_cannot_reach(lo, hi, edge.tolerance, point) {
+                        return true;
+                    }
+                }
+            }
             let c = line.canonical_unit();
             let (unclamped, _) = line_point_distance(c.point, c.vector, point);
             let ends = [edge.interval.min(), edge.interval.max()];
-            return [unclamped]
+            [unclamped]
                 .into_iter()
                 .chain(ends.map(|t| line.evaluate_point(t).distance(point)))
-                .all(|d| d >= edge.tolerance);
+                .all(|d| d >= edge.tolerance)
         }
-        CurveKind::Ellipse(e) => {
-            let base = e.base();
-            let Some(nurb) = base.nurb.as_ref() else {
+        CurveKind::Ellipse(_) => ellipse_drop_box(edge)
+            .is_some_and(|(lo, hi)| drop_box_cannot_reach(lo, hi, edge.tolerance, point)),
+        _ => false,
+    }
+}
+
+/// Cached UV winding hull and 3D edge-drop exclusion boxes for one inner loop of a face.
+struct IndexedInnerLoop {
+    loop_id: LoopId,
+    loopuse_id: LoopuseId,
+    uv_hull: Option<WindingHull>,
+    /// Union of per-edge certified 3D drop boxes plus max edge tolerance when every edge has
+    /// one (`None` routes the loop into the 3D spatial index's `unbounded` bucket).
+    edge_box_3d: Option<(Point3, Point3, f64)>,
+    /// Per-edge certified 3D drop boxes for exact candidate checks without re-walking `Brep`.
+    edge_boxes: Vec<(Point3, Point3, f64)>,
+    /// Whether every edge use of this loop already carries a UV trim curve.
+    has_all_trims: bool,
+}
+
+impl IndexedInnerLoop {
+    fn build(k: &Kernel, b: &Brep, face: FaceId, loop_id: LoopId, loopuse_id: LoopuseId) -> Self {
+        let Ok(eus) = eu1::loopuse_edgeuses(b, loopuse_id) else {
+            return Self {
+                loop_id,
+                loopuse_id,
+                uv_hull: None,
+                edge_box_3d: None,
+                edge_boxes: Vec::new(),
+                has_all_trims: false,
+            };
+        };
+        let has_all_trims = eus
+            .iter()
+            .all(|&eu| eu1::uv_trim_curve(b, eu).is_ok_and(|(trim, _)| trim.is_some()));
+        let uv_hull = winding_hull_of_edgeuses(k, b, face, &eus);
+        let mut edge_boxes = Vec::new();
+        let mut all_boxed = !eus.is_empty();
+        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut max_tol = 0.0_f64;
+        for &eu in &eus {
+            let boxed = edge_of(b, eu)
+                .and_then(|e| b.edge(e))
+                .ok()
+                .and_then(edge_drop_box);
+            if let Some((e_lo, e_hi, e_tol)) = boxed {
+                lo = Point3::new(lo.x.min(e_lo.x), lo.y.min(e_lo.y), lo.z.min(e_lo.z));
+                hi = Point3::new(hi.x.max(e_hi.x), hi.y.max(e_hi.y), hi.z.max(e_hi.z));
+                max_tol = max_tol.max(e_tol);
+                edge_boxes.push((e_lo, e_hi, e_tol));
+            } else {
+                all_boxed = false;
+                edge_boxes.clear();
+                break;
+            }
+        }
+        let edge_box_3d = if all_boxed
+            && [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, max_tol]
+                .iter()
+                .all(|x| x.is_finite())
+            && lo.x <= hi.x
+            && lo.y <= hi.y
+            && lo.z <= hi.z
+        {
+            Some((lo, hi, max_tol))
+        } else {
+            None
+        };
+        Self {
+            loop_id,
+            loopuse_id,
+            uv_hull,
+            edge_box_3d,
+            edge_boxes,
+            has_all_trims,
+        }
+    }
+
+    /// Pre-padded 2D UV hull box (`z = 0..=0`) for [`SpatialIndex`], or `None` (`unbounded`).
+    fn padded_uv_box(&self) -> Option<Extent3d> {
+        let hull = self.uv_hull?;
+        let (lo, hi) = (hull.lo, hull.hi);
+        if ![lo.x, lo.y, hi.x, hi.y].iter().all(|x| x.is_finite()) || lo.x > hi.x || lo.y > hi.y {
+            return None;
+        }
+        let pad_u = 1.01e-6 * (1.0 + (hi.x - lo.x) + lo.x.abs().max(hi.x.abs())) + 1e-12;
+        let pad_v = 1.01e-6 * (1.0 + (hi.y - lo.y) + lo.y.abs().max(hi.y.abs())) + 1e-12;
+        let (min_u, max_u) = (lo.x - pad_u, hi.x + pad_u);
+        let (min_v, max_v) = (lo.y - pad_v, hi.y + pad_v);
+        if ![min_u, max_u, min_v, max_v].iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        Some(Extent3d::from_points(
+            Point3::new(min_u, min_v, 0.0),
+            Point3::new(max_u, max_v, 0.0),
+        ))
+    }
+
+    /// Pre-padded 3D edge-drop box for [`SpatialIndex`] and its padding margin, or `None`.
+    fn padded_edge_box_3d(&self) -> Option<(Extent3d, f64)> {
+        let (lo, hi, max_tol) = self.edge_box_3d?;
+        let box_scale =
+            lo.x.abs()
+                .max(lo.y.abs())
+                .max(lo.z.abs())
+                .max(hi.x.abs())
+                .max(hi.y.abs())
+                .max(hi.z.abs());
+        let pad = max_tol + 1.01e-6 * (1.0 + (hi - lo).length() + box_scale) + 1e-12;
+        let p_lo = Point3::new(lo.x - pad, lo.y - pad, lo.z - pad);
+        let p_hi = Point3::new(hi.x + pad, hi.y + pad, hi.z + pad);
+        if ![p_lo.x, p_lo.y, p_lo.z, p_hi.x, p_hi.y, p_hi.z, pad]
+            .iter()
+            .all(|x| x.is_finite())
+        {
+            return None;
+        }
+        Some((Extent3d::from_points(p_lo, p_hi), pad))
+    }
+
+    /// Exact exclusion test on a candidate loop (using cached UV hull and cached 3D boxes
+    /// without re-walking `Brep` whenever `edge_box_3d` is available).
+    fn is_excluded(&self, b: &Brep, excl: &WalkExclusion) -> bool {
+        let Some(hull) = self.uv_hull else {
+            return false;
+        };
+        if hull.face != excl.face || !hull.excludes_by(excl.uv, excl.tol_uv) {
+            return false;
+        }
+        if self.edge_box_3d.is_some() {
+            self.edge_boxes
+                .iter()
+                .all(|&(lo, hi, tol)| drop_box_cannot_reach(lo, hi, tol, excl.point))
+        } else {
+            let Ok(eus) = eu1::loopuse_edgeuses(b, self.loopuse_id) else {
                 return false;
             };
-            let positive = nurb
-                .cpts()
-                .iter()
-                .all(|c| c.w == NOW || (c.w > 0.0 && c.w.is_finite()));
-            if !positive || base.is_out_of_bounds_enabled() || !in_hull_domain(nurb, &edge.interval)
-            {
-                return false;
-            }
-            for c in nurb.cpts() {
-                add(c.to_euclid());
+            eus.iter().all(|&eu| {
+                edge_of(b, eu)
+                    .and_then(|e| b.edge(e))
+                    .is_ok_and(|edge| drop_cannot_reach(edge, excl.point))
+            })
+        }
+    }
+}
+
+/// One immutable spatial bucket of inner loops in ascending `face::p2::loops` order.
+struct LoopBucket {
+    entries: Vec<IndexedInnerLoop>,
+    uv_index: SpatialIndex,
+    edge3d_index: SpatialIndex,
+    max_pad_3d: f64,
+}
+
+impl LoopBucket {
+    fn new(entries: Vec<IndexedInnerLoop>) -> Self {
+        let mut uv_boxes = Vec::new();
+        let mut edge_boxes = Vec::new();
+        let mut max_pad_3d = 0.0_f64;
+        for entry in &entries {
+            uv_boxes.push(entry.padded_uv_box());
+            if let Some((bbox, pad)) = entry.padded_edge_box_3d() {
+                edge_boxes.push(Some(bbox));
+                max_pad_3d = max_pad_3d.max(pad);
+            } else {
+                edge_boxes.push(None);
             }
         }
-        _ => return false,
+        Self {
+            entries,
+            uv_index: SpatialIndex::new(uv_boxes),
+            edge3d_index: SpatialIndex::new(edge_boxes),
+            max_pad_3d,
+        }
     }
-    let coords = [
-        lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, point.x, point.y, point.z,
-    ];
-    if !(coords.iter().all(|c| c.is_finite()) && edge.tolerance.is_finite()) {
-        return false;
+}
+
+/// Dual 2D UV + 3D edge-drop spatial index over a face's inner loops (not upstream).
+///
+/// By De Morgan's law, an inner loop is excluded iff BOTH its 2D UV [`WindingHull`] AND
+/// every one of its 3D edges' drop boxes exclude the test point. Querying the sorted union
+/// of `uv_index` and `edge3d_index` guarantees zero false exclusions on periodic, seamed,
+/// folded, or tolerant surfaces while visiting O(log M) inner loops on perforated plates.
+/// Incremental appends are held in logarithmic Bentley-Saxe buckets so `N` appends take
+/// `O(N log N)` total work while preserving exact ascending `face::p2::loops` order.
+pub(crate) struct FaceLoopIndex {
+    face: FaceId,
+    outer_loop: Option<LoopId>,
+    outer_is_first: bool,
+    loopuses: Vec<LoopuseId>,
+    buckets: Vec<LoopBucket>,
+    tail: Vec<IndexedInnerLoop>,
+    all_have_trims: bool,
+    stamps: FaceTopologyStamps,
+}
+
+impl FaceLoopIndex {
+    /// Flush threshold for the linear append tail before merging into logarithmic buckets.
+    const TAIL_FLUSH_LEN: usize = 32;
+
+    /// Builds an index over all inner loops of `face`; `None` if the face lacks a surface
+    /// or upward face use or its loops cannot be listed.
+    pub(crate) fn new(k: &Kernel, b: &Brep, face: FaceId) -> Option<Self> {
+        b.face(face).ok()?.surface.as_ref()?;
+        let up_fu = crate::topology::face::p2::upward_faceuse(b, face).ok()??;
+        let outer_loop = crate::topology::face::p2::outer_loops(b, face)
+            .ok()?
+            .first()
+            .copied();
+        let loopuses = b.faceuse(up_fu).ok()?.loopuses.clone();
+        let mut outer_pos = None;
+        let mut all_have_trims = true;
+        let mut indexed = Vec::new();
+        for (idx, &lu) in loopuses.iter().enumerate() {
+            let l = b.loopuse(lu).ok()?.loop_?;
+            if Some(l) == outer_loop {
+                outer_pos = Some(idx);
+                if lacks_uv_trim(b, l) {
+                    all_have_trims = false;
+                }
+            } else {
+                let entry = IndexedInnerLoop::build(k, b, face, l, lu);
+                all_have_trims &= entry.has_all_trims;
+                indexed.push(entry);
+            }
+        }
+        let outer_is_first = outer_loop.is_some() && outer_pos == Some(0);
+        let mut buckets = Vec::new();
+        if !indexed.is_empty() {
+            buckets.push(LoopBucket::new(indexed));
+        }
+        Some(Self {
+            face,
+            outer_loop,
+            outer_is_first,
+            loopuses,
+            buckets,
+            tail: Vec::new(),
+            all_have_trims,
+            stamps: b.face_topology_stamps(),
+        })
     }
-    let size = coords.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
-    let reach = edge.tolerance + 1e-6 * (1.0 + (hi - lo).length() + size);
-    let out = |lo: f64, hi: f64, x: f64| x < lo - reach || x > hi + reach;
-    let off_box = out(lo.x, hi.x, point.x) || out(lo.y, hi.y, point.y) || out(lo.z, hi.z, point.z);
-    off_box && point.distance(Vec3::UNDEF) > reach
+
+    #[must_use]
+    pub(crate) const fn face(&self) -> FaceId {
+        self.face
+    }
+
+    #[must_use]
+    pub(crate) const fn outer_loop(&self) -> Option<LoopId> {
+        self.outer_loop
+    }
+
+    #[must_use]
+    pub(crate) const fn outer_is_first(&self) -> bool {
+        self.outer_is_first
+    }
+
+    #[must_use]
+    pub(crate) fn loopuses(&self) -> &[LoopuseId] {
+        &self.loopuses
+    }
+
+    #[must_use]
+    pub(crate) const fn all_have_trims(&self) -> bool {
+        self.all_have_trims
+    }
+
+    #[must_use]
+    pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
+        self.stamps.matches_all(b)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    /// Advances the cached write stamps after caller-verified edits that left this face's
+    /// loops, edges, vertices, trims, and tolerances untouched.
+    pub(crate) fn advance_stamps(&mut self, b: &Brep) {
+        self.stamps = b.face_topology_stamps();
+    }
+
+    /// Incrementally appends one newly added inner loop use (after caller verified existing
+    /// loop uses, trims, and tolerances are unchanged), flushing the linear tail into
+    /// binary-merged logarithmic buckets so `N` appends take `O(N log N)` total work.
+    pub(crate) fn append_inner_loopuse(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        lu: LoopuseId,
+    ) -> Option<()> {
+        let l = b.loopuse(lu).ok()?.loop_?;
+        if Some(l) == self.outer_loop {
+            return None;
+        }
+        let entry = IndexedInnerLoop::build(k, b, self.face, l, lu);
+        self.all_have_trims &= entry.has_all_trims;
+        self.loopuses.push(lu);
+        self.tail.push(entry);
+        if self.tail.len() >= Self::TAIL_FLUSH_LEN {
+            let batch = core::mem::take(&mut self.tail);
+            self.buckets.push(LoopBucket::new(batch));
+            while self.buckets.len() >= 2 {
+                let should_merge = match (
+                    self.buckets
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|i| self.buckets.get(i)),
+                    self.buckets.last(),
+                ) {
+                    (Some(prev), Some(last)) => {
+                        prev.entries.len() < last.entries.len().saturating_mul(2)
+                    }
+                    _ => false,
+                };
+                if !should_merge {
+                    break;
+                }
+                if let (Some(mut last), Some(mut prev)) = (self.buckets.pop(), self.buckets.pop()) {
+                    prev.entries.append(&mut last.entries);
+                    self.buckets.push(LoopBucket::new(prev.entries));
+                }
+            }
+        }
+        self.stamps = b.face_topology_stamps();
+        Some(())
+    }
+
+    /// Returns inner loops of this face that `excl` does NOT provably exclude, in exact
+    /// ascending `face::p2::loops` order.
+    pub(crate) fn candidate_inner_loops(&self, b: &Brep, excl: &WalkExclusion) -> Vec<LoopId> {
+        let q_uv_pad = excl.tol_uv + 1.01e-6 * excl.uv.x.abs().max(excl.uv.y.abs()) + 1e-12;
+        let q_uv_pt = Point3::new(excl.uv.x, excl.uv.y, 0.0);
+        let q_3d_pad = (gamma(32) + 1.01e-6) * excl.point.max_dimension() + 1e-12;
+        let dist_undef = excl.point.distance(Vec3::UNDEF);
+
+        let mut out = Vec::new();
+        for bucket in &self.buckets {
+            let q_3d_tol = if q_3d_pad.is_finite()
+                && bucket.max_pad_3d.is_finite()
+                && dist_undef > bucket.max_pad_3d + q_3d_pad
+            {
+                q_3d_pad
+            } else {
+                f64::NAN
+            };
+            let mut ordinals = bucket.uv_index.near_point(q_uv_pt, q_uv_pad);
+            ordinals.extend(bucket.edge3d_index.near_point(excl.point, q_3d_tol));
+            ordinals.sort_unstable();
+            ordinals.dedup();
+            for ord in ordinals {
+                if let Some(entry) = bucket.entries.get(ord) {
+                    if !entry.is_excluded(b, excl) {
+                        out.push(entry.loop_id);
+                    }
+                }
+            }
+        }
+        for entry in &self.tail {
+            if !entry.is_excluded(b, excl) {
+                out.push(entry.loop_id);
+            }
+        }
+        out
+    }
 }
 
 /// Not upstream: whether some edge use of loop `l` has no UV trim curve (or the loop's
@@ -1646,6 +2172,102 @@ mod tests {
             .unwrap();
         }
         b
+    }
+
+    /// A one-face B-rep on [`plane`] whose loop is the regular `n`-gon of radius 5 about
+    /// the origin, counter-clockwise, its first corner at `angle`, each edge use with its
+    /// UV trim: [`square`] with `n` sides.
+    fn polygon(n: u32, angle: f64) -> Brep {
+        let corner = |i: u32| {
+            let a = angle + 2.0 * crate::math::PI * f64::from(i % n) / f64::from(n);
+            [
+                5.0 * crate::math::det::cos(a),
+                5.0 * crate::math::det::sin(a),
+            ]
+        };
+        let mut b = square(plane(), true, &[]);
+        let ids = |i: u32| (EdgeuseId::from_index(i % n), VertexId::from_index(i % n));
+        for i in 0..n {
+            let (p, q) = (corner(i), corner(i + 1));
+            let vertex = Vertex {
+                point: Vec3::new(p[0], p[1], 0.0),
+                tolerance: 1e-6,
+                ..Vertex::default()
+            };
+            let edge = Edge {
+                vertices: [ids(i).1, ids(i + 1).1],
+                edgeuses: vec![ids(i).0],
+                interval: Extent1d::from_min_max(0.0, 1.0),
+                tolerance: 1e-6,
+                curve: Some(Curve::from(Line::from_points(
+                    Vec3::new(p[0], p[1], 0.0),
+                    Vec3::new(q[0], q[1], 0.0),
+                    3,
+                ))),
+            };
+            let edgeuse = Edgeuse {
+                edge: Some(EdgeId::from_index(i)),
+                owner: EdgeuseOwner::Loopuse(Some(LoopuseId::from_index(0))),
+                ccw: Some(ids(i + 1).0),
+                cw: Some(ids(i + n - 1).0),
+                orientation: OrientType::Same,
+                uv_trim_curve: Some(trim(p, q)),
+                ..Edgeuse::default()
+            };
+            if i < 4 {
+                *b.vertex_mut(VertexId::from_index(i)).unwrap() = vertex;
+                *b.edge_mut(EdgeId::from_index(i)).unwrap() = edge;
+                *b.edgeuse_mut(EdgeuseId::from_index(i)).unwrap() = edgeuse;
+            } else {
+                b.add_vertex_record(vertex).unwrap();
+                b.add_edge_record(edge).unwrap();
+                b.add_edgeuse_record(edgeuse).unwrap();
+            }
+        }
+        b
+    }
+
+    /// #12063: the walk steps along only the edge uses near the point's quadrant
+    /// boundaries, not every edge use of the loop (a gear's outer loop holds a few edges
+    /// per tooth, and is classified at a few points per tooth), and answers as before.
+    #[test]
+    fn a_walk_steps_along_the_edge_uses_near_the_point_only() {
+        for n in [8, 64, 512] {
+            // a first corner off the axes, so that every edge use but those crossing an
+            // axis through the centre lies in one quadrant of it
+            let mut b = polygon(n, 0.1);
+            let k = Kernel::default();
+            let mut walk = |uv: [f64; 2]| {
+                k.work_counters.reset();
+                let r = contains_uv_point(
+                    &k,
+                    &mut b,
+                    LoopId::from_index(0),
+                    None,
+                    Point2::new(uv[0], uv[1]),
+                    0.0,
+                )
+                .unwrap();
+                (r.containment, k.work_counters.loop_walk_edge_uses())
+            };
+            // the centre: each axis through it crosses the loop twice
+            let (inside, stepped) = walk([0.0, 0.0]);
+            assert_eq!(inside, PointContainment::Inside, "{n}-gon");
+            assert!(stepped <= 4, "{n}-gon: {stepped} edge uses stepped along");
+            // far outside: the axes through it cross the loop at most twice each
+            let (outside, stepped) = walk([20.0, 30.0]);
+            assert_eq!(outside, PointContainment::Outside, "{n}-gon");
+            assert!(stepped <= 4, "{n}-gon: {stepped} edge uses stepped along");
+            // near a side, inside and outside, and on it (its midpoint)
+            let a = 0.1 + crate::math::PI / f64::from(n);
+            let mid = 5.0 * crate::math::det::cos(crate::math::PI / f64::from(n));
+            let at = |r: f64| [r * crate::math::det::cos(a), r * crate::math::det::sin(a)];
+            assert_eq!(walk(at(0.99 * mid)).0, PointContainment::Inside, "{n}-gon");
+            assert_eq!(walk(at(1.01 * mid)).0, PointContainment::Outside, "{n}-gon");
+            let (on, stepped) = walk(at(mid));
+            assert_eq!(on, PointContainment::OnBoundary, "{n}-gon");
+            assert!(stepped <= 6, "{n}-gon: {stepped} edge uses stepped along");
+        }
     }
 
     fn contains(b: &mut Brep, uv: [f64; 2]) -> Result<UvContainment> {

@@ -249,7 +249,7 @@ pub fn same_face_read(current: &str, wanted: &FaceName) -> bool {
 }
 
 /// Whether `name` holds a name inside a name, in either form.
-fn holds_a_name(name: &str) -> bool {
+pub(crate) fn holds_a_name(name: &str) -> bool {
     name.contains(":blend:") || name.contains(":inner:") || name.contains(":blend(") || name.contains(":inner(")
 }
 
@@ -302,7 +302,9 @@ impl FaceName {
         }
     }
 
-    /// Every feature id in the name, in the order the text gives them.
+    /// Every feature id in the name, in the order the text gives them: in the edge or rim a sheet's
+    /// role is named after too, but not in a face a role is only written after (`bottom:F2:top`),
+    /// which a copy may leave as it is (see [`Self::map`]).
     pub fn features(&self) -> Vec<FeatureId> {
         let mut out = Vec::new();
         self.push_features(&mut out);
@@ -311,7 +313,15 @@ impl FaceName {
 
     fn push_features(&self, out: &mut Vec<FeatureId>) {
         match &self.base {
-            Base::Made { feature, .. } | Base::Blend { feature, rounds: Rounds::Index(_) } => out.push(*feature),
+            Base::Made { feature, role } => {
+                out.push(*feature);
+                match role.nested() {
+                    Some((_, NestedRole::Edge(edge))) => edge.faces.iter().for_each(|f| f.push_features(out)),
+                    Some((_, NestedRole::Rim(rim))) => rim.push_features(out),
+                    None => {}
+                }
+            }
+            Base::Blend { feature, rounds: Rounds::Index(_) } => out.push(*feature),
             Base::Blend { feature, rounds: Rounds::Edge(e) } => {
                 out.push(*feature);
                 e.faces.iter().for_each(|f| f.push_features(out));
@@ -359,7 +369,10 @@ impl FaceName {
         body: &mut impl FnMut(&str) -> Option<String>,
     ) -> Option<FaceName> {
         let base = match &self.base {
-            Base::Made { feature, role } => Base::Made { feature: f(*feature, place)?, role: role.clone() },
+            Base::Made { feature, role } => {
+                let feature = f(*feature, place)?;
+                Base::Made { feature, role: role.map_in(place, f, body)? }
+            }
             Base::Blend { feature, rounds } => {
                 let rounds = match rounds {
                     Rounds::Edge(e) => Rounds::Edge(Box::new(e.map_in(place, f, body)?)),
@@ -379,13 +392,80 @@ impl FaceName {
             suffixes.push(match s {
                 Suffix::Copy { feature, instance } => Suffix::Copy { feature: f(*feature, place)?, instance: *instance },
                 Suffix::Piece(q) => {
-                    let around = q.around.iter().map(|a| a.map_in(Place::Qualifier, f, body)).collect::<Option<Vec<_>>>()?;
+                    let mut around = q.around.iter().map(|a| a.map_in(Place::Qualifier, f, body)).collect::<Option<Vec<_>>>()?;
+                    if around.len() > 1 {
+                        around.sort_by_cached_key(ToString::to_string);
+                    }
                     Suffix::Piece(Qualifier { around, tie: q.tie })
                 }
                 Suffix::Numbered(k) => Suffix::Numbered(*k),
             });
         }
         Some(FaceName { base, suffixes })
+    }
+}
+
+/// The opening (`relief(`) and the rest of a role that holds an edge between two faces in
+/// parentheses (see `lineage::sheet_role`).
+fn nested_edge_role(role: &str) -> Option<(&str, &str)> {
+    ["relief(", "side("].iter().find(|opening| role.starts_with(**opening)).map(|opening| role.split_at(opening.len()))
+}
+
+/// What a sheet's role is named after ([`Role::nested`]).
+enum NestedRole {
+    /// The edge between two faces in parentheses.
+    Edge(EdgeName),
+    /// The rim a panel was bent up from.
+    Rim(FaceName),
+}
+
+impl Role {
+    /// The edge or rim the role is named after, with the text before it: the edge of a sheet's
+    /// relief wall or converted rim (`relief(F2:side:l1|F2:side:l2)`), or the rim a panel was bent
+    /// up from (`edge:F2:side:l1`).
+    fn nested(&self) -> Option<(&str, NestedRole)> {
+        let Role::Other(text) = self else { return None };
+        if let Some((opening, rest)) = nested_edge_role(text)
+            && let Some(Ok(edge)) = rest.strip_suffix(')').map(EdgeName::parse)
+        {
+            return Some((opening, NestedRole::Edge(edge)));
+        }
+        let rim = FaceName::parse(text.strip_prefix("edge:")?).ok()?;
+        rim.made_by().is_some().then_some(("edge:", NestedRole::Rim(rim)))
+    }
+
+    /// The role with the names inside it mapped as [`FaceName::map`] does: the edge a sheet's relief
+    /// wall or converted rim is named after, the rim a panel was bent up from, and the face a role
+    /// is written after (`bottom:F2:top`, a converted sheet's side opposite the face it was).
+    fn map_in(
+        &self,
+        place: Place,
+        f: &mut impl FnMut(FeatureId, Place) -> Option<FeatureId>,
+        body: &mut impl FnMut(&str) -> Option<String>,
+    ) -> Option<Role> {
+        let Role::Other(text) = self else { return Some(self.clone()) };
+        match self.nested() {
+            Some((opening, NestedRole::Edge(edge))) => return Some(Role::Other(format!("{opening}{})", edge.map_in(place, f, body)?))),
+            Some((opening, NestedRole::Rim(rim))) => return Some(Role::Other(format!("{opening}{}", rim.map_in(place, f, body)?))),
+            None => {}
+        }
+        // Faces written one after the other (`bottom:F2:top`): the features in them, unless one has no
+        // copy, which leaves the role as it was written. One pass, however many a file holds.
+        if text.contains('(') {
+            return Some(self.clone());
+        }
+        let copied: Option<Vec<String>> = text
+            .split(':')
+            .enumerate()
+            .map(|(k, part)| match part.strip_prefix('F').and_then(lexer::number::<u64>) {
+                Some(id) if k > 0 => f(FeatureId(id), place).map(|id| format!("F{}", id.0)),
+                _ => Some(part.to_string()),
+            })
+            .collect();
+        if let Some(parts) = copied {
+            return Some(Role::Other(parts.join(":")));
+        }
+        Some(self.clone())
     }
 }
 
@@ -396,13 +476,18 @@ impl EdgeName {
         f: &mut impl FnMut(FeatureId, Place) -> Option<FeatureId>,
         body: &mut impl FnMut(&str) -> Option<String>,
     ) -> Option<EdgeName> {
-        let faces = self.faces.iter().map(|x| x.map_in(place, f, body)).collect::<Option<Vec<_>>>()?;
+        let mut faces = self.faces.iter().map(|x| x.map_in(place, f, body)).collect::<Option<Vec<_>>>()?;
+        if faces.len() > 1 {
+            faces.sort_by_cached_key(ToString::to_string);
+        }
         Some(EdgeName { faces, tie: self.tie })
     }
 }
 
 mod lexer;
 mod parser;
+#[cfg(test)]
+pub(crate) use parser::FACE_PARSES;
 #[cfg(test)]
 mod tests;
 mod text;

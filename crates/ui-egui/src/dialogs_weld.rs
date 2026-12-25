@@ -1,39 +1,1123 @@
 //! Adapter from the local weld editor to saved, undoable weld graphic commands.
+use crate::weld_panel::WeldType;
 use crate::{
     SolveApp,
     dialogs::{Dialog, Kind},
-    weld_panel::{Face, Picks, WeldPanelEvent, WeldPanelState},
+    weld_panel::{Face, NoticeKind, Picks, SpotRow, WeldNotice, WeldPanelEvent, WeldPanelState, curved},
 };
 use serde_json::{Value, json};
-use solidcraft_theme::Tokens;
+use solidcraft_engine::Sel;
+use solidcraft_engine::doc::kernel::Body;
+use solidcraft_engine::doc::weld::{WeldPick, WeldSettings};
+use solidcraft_engine::doc::weld_build::{WeldEdit, WeldTask};
+use solidcraft_engine::doc::{ModelBody, ModelState};
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone, Debug, Default)]
 pub struct WeldDialog {
     pub panel: WeldPanelState,
+    /// The weld this panel edits (Edit Weld): OK replaces it, keeping its id and number.
+    pub editing: Option<u64>,
+    /// The type was chosen in the panel (or is the edited weld's): clicks no longer choose it.
+    pub type_chosen: bool,
+    /// The type the clicks chose last, to see the panel choose another.
+    told_type: Option<WeldType>,
+    /// The picks the type was last told from.
+    told_from: String,
+    /// The fillet size the panel last set itself (its default, then the picked sheets'
+    /// thickness, W111) with the picks it was set for: a size the user typed differs, and stays.
+    auto_size: Option<(String, String)>,
+    /// The request the preview was last built for.
+    previewed: String,
+    /// The bead the panel would place, drawn in the view while it is open.
+    pub(crate) preview: Preview,
+    /// Work on the clicks running off the window thread, so the panel never waits for it.
+    jobs: Jobs,
+    /// Why the preview has no bead: shown in red at the top of the panel (not as the dialog's
+    /// refusal, which scrolls the panel down to itself each time it changes).
+    pub(crate) why: Option<String>,
+    /// What the user is told about the bead the preview shows (a size made smaller to fit, a
+    /// root bead left out), under the place of `why`.
+    pub(crate) notes: Vec<String>,
+    /// The groove the plates of the last preview were read as (a butt weld), to see them read
+    /// as another.
+    read_groove: Option<&'static str>,
+    /// The welds placed with this panel while it is open (New weld bead), in order: listed in it,
+    /// each one opened again by a click.
+    made: Vec<u64>,
+    /// Size up to's box is armed: how many picks there were when it was clicked. The pick after
+    /// them is what the weld reaches.
+    size_from: Option<usize>,
+    /// The sketch the last sketch point picked belongs to: the panel offers all its points.
+    point_sketch: Option<u64>,
+    /// The edited weld's saved `start` picks (where its From/To and intermittent lengths start,
+    /// T345): sent back with the picks, never shown as one.
+    start: Option<Value>,
+    /// The edited weld as it was saved, for what the panel has no control for ([`keep_unshown`])
+    /// and the groups its picks were in ([`saved_picks`]).
+    saved: Option<Box<WeldSettings>>,
+    /// One of the view's From/To or intermittent drag arrows is being dragged this frame: the
+    /// preview's beads are lit ghostly yellow while it is (W87).
+    pub(crate) arrow_dragged: bool,
+    /// Where the view drew the From/To arrows' heads on a sketch path that turns, this frame: a
+    /// press there is theirs, not a pick of the curve under them.
+    pub(crate) extent_grips: Vec<egui::Rect>,
+    /// The picks name joints of different types (#24180 W7): the welds one OK makes.
+    mixed: Mixed,
+}
+
+/// A view selection that names joints of different types (#24180 W7, his choice A): the welds it
+/// makes at one OK, each a row of the panel's "Will create" list with its own type's settings.
+/// The highlighted row's settings are the panel's; the others are kept here. Empty for picks of
+/// one type, which the panel takes as one weld as before.
+#[derive(Clone, Debug, Default)]
+struct Mixed {
+    /// Each weld: the indices of its picks in the view's, and its settings while not shown.
+    rows: Vec<(Vec<usize>, WeldPanelState)>,
+    /// The row shown in the panel.
+    at: usize,
+    /// The picks no weld takes, with why.
+    left: Vec<(usize, &'static str)>,
+    /// The picks the rows were split from.
+    from: String,
+}
+
+/// A result coming from another thread: empty until it is done.
+type Slot<T> = Arc<Mutex<Option<T>>>;
+
+/// The work running for the panel, each with the clicks or request it was started for: the type
+/// the clicks mean, and the preview's beads.
+#[derive(Clone, Default)]
+struct Jobs {
+    tell: Option<(String, Slot<Option<&'static str>>)>,
+    /// The welds a selection of several types makes ([`start_splitting`]).
+    split: Option<(String, Slot<Split>)>,
+    build: Option<(String, Slot<Built>)>,
+    /// The ghost corners of the preview built last (pg2 W2), started once its beads are shown.
+    ghosts: Option<(String, Slot<Vec<solidcraft_engine::weld_beads::CornerGhost>>)>,
+    /// A quick stand-in for the preview building, shown until it is done (all around a foot, a
+    /// pass layout: [`solidcraft_engine::weld_beads::weld_stand_in`]).
+    stand_in: Option<(String, Slot<Option<Vec<Body>>>)>,
+    /// The last preview shown and what it was built from: a spot clicked after it builds alone.
+    last: Option<Arc<(solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>, solidcraft_engine::weld_beads::WeldPreview)>>,
+    /// What the curved beads of the preview keep between its builds, and the request building now.
+    editor: Arc<OpenEditor>,
+    /// Since when curved beads are being worked out, until the user is told that they are slow.
+    since: Option<web_time::Instant>,
+    /// The preview building is of curved beads, which Done places before they are ready.
+    drafted: bool,
+    /// The user was told that Done waits for the preview building.
+    told_waiting: bool,
+}
+
+/// How long a weld may build before the user is told that it is slow.
+const SLOW_WELD: std::time::Duration = std::time::Duration::from_secs(20);
+
+// Workers own revision tokens, never the dialog lifetime. Closing the
+// last copy of the editor stops queued branches at the next boundary.
+#[derive(Default)]
+struct OpenEditor(WeldEdit);
+
+impl Drop for OpenEditor {
+    fn drop(&mut self) {
+        self.0.next_task();
+    }
+}
+
+/// A preview worked out off the window thread.
+struct Built {
+    /// The request it was built for: curved beads stop when a newer one comes.
+    task: WeldTask,
+    /// Its beads, what the user is told about them and its path's length, or why there are none.
+    beads: Result<solidcraft_engine::weld_beads::WeldPreview, String>,
+    /// For a butt weld, the shape of the groove the plates are cut to.
+    groove: Option<&'static str>,
+    /// For a fillet, whether its run is closed round the joint (a ring round a stud or a tube).
+    closed: bool,
+    /// For a seam weld, whether it is a stake weld (into a web standing under the skin).
+    stake: bool,
+    /// For a stake weld, its width at the faying surface: the size its symbol carries.
+    stake_size: Option<f64>,
+    /// Why it has no other side on these parts (Other side and Both greyed), if it has none.
+    no_other: Option<&'static str>,
+    /// For a fillet, whether All around would lay nothing more.
+    no_around: bool,
+    /// For a butt weld, whether it joins a T whose stem is cut from one face only.
+    t_one_face: bool,
+    /// What it was built from: the weld and the model.
+    from: (solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>),
+}
+
+impl std::fmt::Debug for Jobs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Jobs")
+    }
+}
+
+/// `work` on its own thread (in place where there are none: the web build, tests).
+fn off_thread<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(work: F) -> Slot<T> {
+    let slot: Slot<T> = Arc::new(Mutex::new(None));
+    let held = Arc::new(Mutex::new(Some(work)));
+    let run = |held: &Mutex<Option<F>>, slot: &Mutex<Option<T>>| {
+        let work = held.lock().ok().and_then(|mut w| w.take());
+        if let Some(work) = work {
+            let out = work();
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(out);
+            }
+        }
+    };
+    #[cfg(not(test))]
+    {
+        let (h, s) = (held.clone(), slot.clone());
+        if std::thread::Builder::new().name("weld-preview".into()).spawn(move || run(&h, &s)).is_ok() {
+            return slot;
+        }
+    }
+    run(&held, &slot);
+    slot
+}
+
+/// The result in `slot`, once there.
+fn take<T>(slot: &Slot<T>) -> Option<T> {
+    slot.lock().ok().and_then(|mut s| s.take())
+}
+
+/// The beads of the weld the panel would place, shared with the view.
+#[derive(Clone, Default)]
+pub(crate) struct Preview(Arc<Mutex<PreviewBeads>>);
+
+/// How the previewed beads look: the colour chosen for them (W68; none: ghost white) and their
+/// process's texture (W73), with the colour of their own again, which the texture tints.
+type Style = (Option<[u8; 3]>, Option<(solidcraft_engine::doc::weld_process::Look, Option<[u8; 3]>)>);
+
+fn style_of(p: &WeldPanelState) -> Style {
+    let colour = crate::weld_panel::symbol::bead_colour(p).unwrap_or(None).or(p.standard_bead);
+    let kind = p.weld_type.info().label.strip_prefix("ui.weld.type.").unwrap_or_default();
+    let look = (!p.plain_texture).then(|| solidcraft_engine::doc::weld_process::look_for(kind, &p.process)).flatten();
+    (colour, look.map(|look| (look, colour)))
+}
+
+/// `bead` in the colour a preview in `style` has.
+fn preview_coloured(bead: Body, style: &Style) -> Body {
+    bead.with_color(Some(style.0.map_or(PREVIEW_WHITE, |c| c.map(|v| f32::from(v) / 255.0))))
+}
+
+/// Give the beads already previewed the look the panel has now: no weld is built again for it.
+fn restyle(state: &mut WeldDialog) {
+    let style = style_of(&state.panel);
+    if let Ok(mut held) = state.preview.0.lock()
+        && held.style != style
+    {
+        for bead in &mut held.beads {
+            bead.body = preview_coloured(bead.body.clone(), &style);
+        }
+        held.style = style;
+        held.generation = held.generation.wrapping_add(1);
+        held.shown = None;
+    }
+}
+
+/// The texture of the open Weld panel's preview bead `name`, and the colour of its own it has; none for any other body.
+pub(crate) fn preview_look(app: &SolveApp, name: &str) -> Option<(solidcraft_engine::doc::weld_process::Look, Option<[u8; 3]>)> {
+    if !name.contains(" preview ") {
+        return None;
+    }
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return None };
+    state.preview.0.lock().ok()?.style.1
+}
+
+/// The path the texture of the open Weld panel's preview bead `name` runs along
+/// ([`solidcraft_engine::Session::weld_course`]).
+pub(crate) fn preview_course(app: &SolveApp, name: &str) -> Option<Arc<solidcraft_engine::weld_beads::Course>> {
+    if !name.contains(" preview ") {
+        return None;
+    }
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return None };
+    state.preview.0.lock().ok()?.course.clone()
+}
+
+#[derive(Default)]
+struct PreviewBeads {
+    beads: Vec<ModelBody>,
+    /// How they look.
+    style: Style,
+    /// The path their texture runs along, for a seam's several bodies.
+    course: Option<Arc<solidcraft_engine::weld_beads::Course>>,
+    /// The ghost corners (pg2 W2): the bead a click on each corner would give there, drawn see
+    /// through with its edges dashed, and those edges.
+    ghosts: Vec<(ModelBody, Vec<Vec<[f64; 3]>>)>,
+    /// A spot not clicked yet, under the pointer, and the hover it was worked out for.
+    spot: Option<Spot>,
+    spot_at: String,
+    /// Counts the changes of `beads`.
+    generation: u64,
+    /// The world last drawn with them: the world, the generation, the world with the beads.
+    shown: Option<(Weak<ModelState>, u64, Arc<ModelState>)>,
+}
+
+/// A spot weld under the pointer before it is clicked: a disc `across` wide lying on the face at
+/// `at`, where the face looks along `normal`. The view paints it over the model
+/// (`viewport::paint_weld_spot`); no body is made for it, so the model is not drawn again each
+/// time the pointer moves.
+#[derive(Clone, Copy)]
+pub(crate) struct Spot {
+    pub(crate) at: [f64; 3],
+    pub(crate) normal: [f64; 3],
+    pub(crate) across: f64,
+}
+
+/// The spot under the pointer while the Weld panel places spot welds.
+pub(crate) fn hover_spot(app: &SolveApp) -> Option<Spot> {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return None };
+    let held = state.preview.0.lock().ok()?;
+    held.spot
+}
+
+impl std::fmt::Debug for Preview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Preview")
+    }
+}
+
+/// The preview's colour: ghost white with a tint of weld blue (placed beads are weld blue).
+const PREVIEW_WHITE: [f32; 3] = [0.72, 0.83, 1.0];
+
+/// How much of the preview bead the view draws: a see-through ghost.
+pub(crate) const PREVIEW_OPACITY: f64 = 0.5;
+
+/// A ghost corner's colour (pg2 W2): white, the other shape a click there gives.
+const GHOST_WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// How much of a ghost corner the view draws: fainter than the preview it lies on.
+pub(crate) const GHOST_OPACITY: f64 = 0.3;
+
+/// Whether `name` is a ghost corner of the open Weld panel's preview ("W1 preview ghost 1").
+pub(crate) fn is_ghost(app: &SolveApp, name: &str) -> bool {
+    name.contains(" preview ghost ") && is_preview(app, name)
+}
+
+/// The edges of the Weld panel's ghost corners, as lines the view draws dashed.
+pub(crate) fn ghost_edges(state: &WeldDialog) -> Vec<Vec<[f64; 3]>> {
+    let Ok(held) = state.preview.0.lock() else { return Vec::new() };
+    held.ghosts.iter().flat_map(|(_, edges)| edges.iter().cloned()).collect()
+}
+
+/// Whether the Weld panel is open: its preview and the placed beads are then drawn but never
+/// picked ([`crate::viewport::weld_ghost`]), so every click goes to the part under them.
+pub(crate) fn is_open(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Weld(_)))
+}
+
+/// The open Weld panel's preview beads by name while one of its drag arrows is being dragged
+/// (W87): the view lights them ghostly yellow, as a weld under the pointer.
+pub(crate) fn dragged_preview(app: &SolveApp) -> Vec<String> {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return Vec::new() };
+    if !state.arrow_dragged {
+        return Vec::new();
+    }
+    state.preview.0.lock().map(|held| held.beads.iter().map(|b| b.name.clone()).collect()).unwrap_or_default()
+}
+
+/// Whether `name` is a bead of the open Weld panel's preview ("W1 preview 1").
+pub(crate) fn is_preview(app: &SolveApp, name: &str) -> bool {
+    name.contains(" preview ") && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Weld(_)))
+}
+
+/// `world` with the bead the open Weld panel would place, if it has one, in the place of the beads
+/// the weld it edits has now.
+pub(crate) fn with_preview(app: &SolveApp, world: Arc<ModelState>) -> Arc<ModelState> {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return world };
+    let Ok(mut held) = state.preview.0.lock() else { return world };
+    if held.beads.is_empty() {
+        return world;
+    }
+    if let Some((w, generation, shown)) = &held.shown
+        && *generation == held.generation
+        && w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &world))
+    {
+        return shown.clone();
+    }
+    let mut st = (*world).clone();
+    if let Some(id) = state.editing {
+        let placed = app.session.weld_bead_names(&[id]);
+        st.bodies.retain(|b| !placed.contains(&b.name));
+    }
+    st.bodies.extend(held.beads.iter().cloned());
+    st.bodies.extend(held.ghosts.iter().map(|(ghost, _)| ghost.clone()));
+    let shown = Arc::new(st);
+    held.shown = Some((Arc::downgrade(&world), held.generation, shown.clone()));
+    shown
+}
+
+/// The weld type a name in weld.create stands for.
+fn type_named(name: &str) -> Option<WeldType> {
+    crate::weld_panel::TYPES.iter().find(|t| t.label.strip_prefix("ui.weld.type.") == Some(name)).map(|t| t.weld_type)
+}
+
+/// The weld type the clicks mean, told on another thread from the model `world`
+/// ([`solidcraft_engine::doc::weld_build::weld_type_for`]): the joint the clicked faces or edges
+/// name, a fillet round a rod, a plug from a hole's wall. Only points clicked: a spot weld.
+fn start_telling(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Option<&'static str>>> {
+    let picks: Vec<(String, usize, bool, [f64; 3])> = items
+        .iter()
+        .filter_map(|sel| match sel {
+            Sel::Face { body, index, point } => Some((body.clone(), *index, false, [point.x, point.y, point.z])),
+            Sel::Edge { body, index, point } => Some((body.clone(), *index, true, [point.x, point.y, point.z])),
+            _ => None,
+        })
+        .collect();
+    if picks.is_empty() {
+        let points = items.iter().any(|s| matches!(s, Sel::Vertex { .. }));
+        return points.then(|| Arc::new(Mutex::new(Some(Some("spot")))));
+    }
+    Some(off_thread(move || {
+        let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let picks: Vec<(&str, usize, bool, [f64; 3])> = picks.iter().map(|(n, i, e, p)| (n.as_str(), *i, *e, *p)).collect();
+        let started = web_time::Instant::now();
+        let told = solidcraft_engine::doc::weld_build::weld_type_for(&parts, &picks);
+        if std::env::var_os("PG_FRAME_TRACE").is_some() {
+            solidcraft_engine::note!("APP weld type told in {:.2} s", started.elapsed().as_secs_f64());
+        }
+        told
+    }))
+}
+
+/// The welds a selection makes ([`solidcraft_engine::doc::weld_build::welds_for`]): each a type
+/// and its picks' indices in the view's, and the picks left out with why.
+type Split = (Vec<(&'static str, Vec<usize>)>, Vec<(usize, &'static str)>);
+
+/// The welds the clicks make, split on another thread from the model `world` (#24180 W7): only
+/// for two picks or more, which may name joints of different types.
+fn start_splitting(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Split>> {
+    // (a pick weld.create does not take is in no weld and never left out)
+    let picks: Vec<(usize, String, usize, bool, [f64; 3])> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(k, sel)| match sel {
+            Sel::Face { body, index, point } => Some((k, body.clone(), *index, false, [point.x, point.y, point.z])),
+            Sel::Edge { body, index, point } => Some((k, body.clone(), *index, true, [point.x, point.y, point.z])),
+            Sel::Vertex { point, .. } => Some((k, String::new(), 0, false, [point.x, point.y, point.z])),
+            _ => None,
+        })
+        .collect();
+    (picks.len() >= 2).then(|| {
+        off_thread(move || {
+            let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+            let named: Vec<(&str, usize, bool, [f64; 3])> = picks.iter().map(|(_, n, i, e, p)| (n.as_str(), *i, *e, *p)).collect();
+            let (welds, left) = solidcraft_engine::doc::weld_build::welds_for(&parts, &named);
+            let item = |i: usize| picks[i].0;
+            let welds = welds.into_iter().map(|(kind, taken)| (kind, taken.into_iter().map(item).collect())).collect();
+            (welds, left.into_iter().map(|(i, why)| (item(i), why)).collect())
+        })
+    })
+}
+
+/// The picks of the weld the panel shows: of a selection of several types, the highlighted
+/// row's only.
+fn row_items(state: &WeldDialog, items: &[Sel]) -> Vec<Sel> {
+    match state.mixed.rows.get(state.mixed.at) {
+        Some((taken, _)) => taken.iter().filter_map(|&i| items.get(i).cloned()).collect(),
+        None => items.to_vec(),
+    }
+}
+
+/// Row `k` of the "Will create" list shown in the panel: the settings shown so far kept with
+/// their row, row `k`'s put in the panel.
+fn show_row(state: &mut WeldDialog, k: usize) {
+    let mixed = &mut state.mixed;
+    if k == mixed.at || k >= mixed.rows.len() {
+        return;
+    }
+    if let Some(row) = mixed.rows.get_mut(mixed.at) {
+        row.1 = state.panel.clone();
+    }
+    mixed.at = k;
+    state.panel = mixed.rows[k].1.clone();
+    state.told_type = Some(state.panel.weld_type);
+}
+
+/// The split of the clicks taken: picks of several types become the rows of the "Will create"
+/// list, each starting from the panel's settings with its own type picked; picks of one type
+/// (or none) are one weld, as before.
+fn take_split(state: &mut WeldDialog, (welds, left): Split) {
+    if welds.len() < 2 {
+        state.mixed = Mixed { from: std::mem::take(&mut state.mixed.from), ..Mixed::default() };
+        return;
+    }
+    let rows: Vec<(Vec<usize>, WeldPanelState)> = welds
+        .into_iter()
+        .filter_map(|(kind, taken)| {
+            let mut panel = state.panel.clone();
+            panel.pick_type(type_named(kind)?);
+            Some((taken, panel))
+        })
+        .collect();
+    state.panel = rows.first().map_or_else(|| state.panel.clone(), |row| row.1.clone());
+    state.told_type = Some(state.panel.weld_type);
+    state.mixed = Mixed { rows, at: 0, left, from: std::mem::take(&mut state.mixed.from) };
+}
+
+/// What the type told for `items` goes by ([`start_telling`]): the faces and edges picked, the
+/// point of the first, and whether points are picked. Another spot clicked on a face already
+/// picked tells nothing new, so the preview does not wait for the type again (150–440 ms a click
+/// on lapped sheets); a click on another face, of any part, is told afresh (an inside corner).
+/// shortcut: the later points on a face picked before are not read, though a face looking across
+/// a gap is read at every point; read them if one face is ever both a lap and a groove wall.
+fn tell_key(items: &[Sel]) -> String {
+    let mut picked: Vec<(&str, usize, bool)> = Vec::new();
+    let mut first = None;
+    for sel in items {
+        let (body, index, edge, point) = match sel {
+            Sel::Face { body, index, point } => (body, *index, false, point),
+            Sel::Edge { body, index, point } => (body, *index, true, point),
+            _ => continue,
+        };
+        first.get_or_insert(point);
+        if !picked.contains(&(body.as_str(), index, edge)) {
+            picked.push((body.as_str(), index, edge));
+        }
+    }
+    let points = items.iter().any(|s| matches!(s, Sel::Vertex { .. }));
+    format!("{picked:?} {first:?} {points}")
+}
+
+/// Show `built` as the preview: its beads ghost white in the view, or why the weld cannot be
+/// placed in red under the panel.
+fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_beads::WeldPreview, String>) {
+    // the builder's words in the design's unit (item 18)
+    let (unit, scale) = (state.panel.unit.0.clone(), state.panel.unit.1);
+    let worded = |text: &str| solidcraft_engine::weld_beads::in_unit(text, &unit, scale);
+    let (beads, course) = match built {
+        Ok(built) => {
+            state.why = None;
+            state.notes = built.notes.iter().map(|n| worded(n)).collect();
+            state.panel.path_length = built.path_length;
+            state.panel.path_run = built.path_run;
+            state.panel.path_course = built.path_course;
+            state.panel.section_runs = built.sections;
+            state.panel.no_corners = !built.beads.is_empty() && built.corners.is_empty();
+            state.panel.preview_corners = built.corners;
+            (built.beads, built.course)
+        }
+        Err(why) => {
+            state.why = Some(worded(&why));
+            state.notes.clear();
+            // (the path's length is kept: how many lengths fit is worked out from it, and with
+            // none no other number typed could be tried)
+            state.panel.path_run = None;
+            state.panel.path_course.clear();
+            state.panel.section_runs.clear();
+            state.panel.preview_corners.clear();
+            state.panel.no_corners = false;
+            (Vec::new(), None)
+        }
+    };
+    show_beads(state, beads, course);
+}
+
+/// `beads` as the preview drawn in the view, in the look the panel has ([`style_of`]), their
+/// texture along `course` for a seam's several bodies.
+fn show_beads(state: &WeldDialog, beads: Vec<Body>, course: Option<Arc<solidcraft_engine::weld_beads::Course>>) {
+    let style = style_of(&state.panel);
+    if let Ok(mut held) = state.preview.0.lock() {
+        // the ghosts were of the corners before: those of these come with their own build
+        held.ghosts.clear();
+        held.beads = beads
+            .into_iter()
+            .enumerate()
+            .map(|(k, bead)| ModelBody::new(format!("{} preview {}", state.panel.number, k + 1), preview_coloured(bead, &style), 0))
+            .collect();
+        held.style = style;
+        held.course = course;
+        held.generation = held.generation.wrapping_add(1);
+        held.shown = None;
+    }
+}
+
+/// Tell the panel whether the fillet previewed runs closed round its joint (a ring round a stud
+/// or a tube): such a weld is all around, with no ends and no other side to choose. The all
+/// around mark follows the read when it changes, so a mark set by hand after that is kept; an
+/// edited weld keeps the mark it was saved with.
+fn read_closed(state: &mut WeldDialog, closed: bool) {
+    if closed != state.panel.closed_run {
+        state.panel.closed_run = closed;
+        if state.editing.is_none() {
+            state.panel.all_around = closed;
+        }
+    }
+}
+
+/// A fillet on sheet metal opens at the sheet's thickness, not at a3 (W111, Alexander 19 Dec):
+/// the leg is the thinnest picked sheet's thickness, so the throat is that over root 2 (an equal-leg
+/// fillet on a square joint). Set only while the size is still the one the panel set itself (its
+/// default, or the last picks' sheet), each time the picks change; picks on no sheet keep it.
+fn sheet_fillet_size(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
+    let shown = |p: &WeldPanelState| if p.size_by_leg { p.size.z.clone() } else { p.size.a.clone() };
+    let key = format!("{items:?}");
+    let (last_key, last) = state.auto_size.get_or_insert_with(|| (String::new(), shown(&state.panel))).clone();
+    if key == last_key || shown(&state.panel) != last {
+        return;
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let model = app.session.model.state();
+    let thickness = items
+        .iter()
+        .filter_map(|s| match s {
+            Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body),
+            _ => None,
+        })
+        .filter_map(|picked| {
+            let b = world.bodies.iter().find(|b| &b.name == picked)?;
+            let name = b.source_name.as_deref().unwrap_or(&b.name);
+            model.surface_sheets.iter().find(|s| s.body == name).map(|s| s.sheet.thickness)
+        })
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .reduce(f64::min);
+    let Some(t) = thickness else {
+        state.auto_size = Some((key, last));
+        return;
+    };
+    let leg = if state.panel.size_by_leg { t } else { t / std::f64::consts::SQRT_2 };
+    let places = if state.panel.unit.1 > 1.0 { 4 } else { 2 };
+    let text = format!("{:.places$}", leg / state.panel.unit.1).trim_end_matches('0').trim_end_matches('.').to_owned();
+    if state.panel.size_by_leg {
+        state.panel.size.z = text.clone();
+    } else {
+        state.panel.size.a = text.clone();
+    }
+    state.auto_size = Some((key, text));
+}
+
+/// As the picks change: the type they mean, unless one was chosen in the panel (before or after
+/// the clicks); then the bead the panel would place, drawn as its preview, or why it cannot be
+/// placed, shown in red. Both are worked out off the window thread; true while they still run.
+fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
+    let items: Vec<Sel> = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+    let Kind::Weld(state) = &mut d.kind else { return false };
+    state.panel.standard_bead = app.preferences.weld_bead_colour;
+    // what it says stands under its boxes: the bead stays as last drawn until they are right
+    if state.panel.spans_problem().is_some() {
+        return false;
+    }
+    if state.editing.is_some() {
+        state.type_chosen = true;
+    }
+    if state.told_type.is_some_and(|t| t != state.panel.weld_type) {
+        state.type_chosen = true;
+    }
+    let from = format!("{items:?}");
+    // picks of several types: the welds one OK makes, a row each (#24180 W7); an edited weld is
+    // one weld
+    if state.editing.is_none() && from != state.mixed.from {
+        state.mixed.from = from.clone();
+        let world = app.session.world_state().ok();
+        state.jobs.split = world.and_then(|world| start_splitting(world, &items)).map(|slot| (from.clone(), slot));
+        if state.jobs.split.is_none() {
+            take_split(state, Split::default());
+        }
+    }
+    let split = state.jobs.split.as_ref().and_then(|(key, slot)| take(slot).map(|s| (key.clone(), s)));
+    if let Some((key, split)) = split {
+        state.jobs.split = None;
+        if key == state.mixed.from {
+            take_split(state, split);
+        }
+    }
+    let from = tell_key(&items);
+    if !state.type_chosen && from != state.told_from {
+        state.told_from = from.clone();
+        state.jobs.tell = app.session.world_state().ok().and_then(|world| start_telling(world, &items)).map(|slot| (from, slot));
+    }
+    let told = state.jobs.tell.as_ref().and_then(|(key, slot)| take(slot).map(|t| (key.clone(), t)));
+    if let Some((key, told)) = told {
+        state.jobs.tell = None;
+        if key == state.told_from
+            && !state.type_chosen
+            && state.mixed.rows.is_empty()
+            && let Some(kind) = told.and_then(type_named)
+        {
+            state.panel.pick_type(kind);
+            state.told_type = Some(kind);
+        }
+    }
+    if state.editing.is_none() && state.panel.weld_type == WeldType::Fillet {
+        sheet_fillet_size(app, state, &items);
+    }
+    if state.jobs.tell.is_some() || state.jobs.split.is_some() {
+        // the preview waits for the type, and for the welds the picks make; OK waits with it
+        d.op_auto.pending = true;
+        return true;
+    }
+    let Ok(p) = request(d) else { return false };
+    let shown = items.clone();
+    // a spot follows the pointer before it is clicked: a disc of its diameter on the face under
+    // the pointer, painted over the view (no weld is built and no body made for it, so it never
+    // lags and the model is not drawn again); the spots already clicked are the built preview
+    let hover = match (&d.kind, &app.viewport.hover) {
+        (Kind::Weld(state), Some(crate::viewport::Hit::Face { body, index, point }))
+            if state.panel.weld_type == WeldType::Spot && state.panel.spot_row.is_none() =>
+        {
+            let snap = |v: f64| (v * 4.0).round() / 4.0;
+            let across = state.panel.mm(&state.panel.size.d).filter(|v| *v > 0.0).unwrap_or(5.0);
+            // the snapped point only says when to redraw: the disc sits at the point on the face
+            Some((body.clone(), *index, [snap(point.x), snap(point.y), snap(point.z)], across, [point.x, point.y, point.z]))
+        }
+        _ => None,
+    };
+    let hover_at = hover.as_ref().map(|(body, index, at, across, _)| format!("{body} {index} {at:?} {across}")).unwrap_or_default();
+    if let Kind::Weld(state) = &d.kind
+        && let Ok(mut held) = state.preview.0.lock()
+        && held.spot_at != hover_at
+    {
+        held.spot = hover.and_then(|(body, index, _, across, at)| {
+            let world = app.session.world_state().ok()?;
+            let part = world.body(&body)?;
+            let normal = part.body.face_normal_at(index, at.into()).ok().flatten()?;
+            Some(Spot { at, normal: [normal.x, normal.y, normal.z], across })
+        });
+        held.spot_at = hover_at;
+    }
+    // the groove's name builds nothing (the bead follows the plates as they are cut), so naming
+    // another groove does not build the same bead again; nor does the symbol drawn for the weld
+    // (it follows the groove read from the plates, which would build every butt weld twice)
+    let key = {
+        let mut asked = p.clone();
+        if let Some(fields) = asked.as_object_mut() {
+            // (on a sketch the groove is what is built)
+            if !matches!(&d.kind, Kind::Weld(state) if state.panel.floating) {
+                fields.remove("groove");
+            }
+            // (nor its colour or texture: the beads previewed take those as they are; nor what only
+            // the symbol, its tail or the lists say, W120)
+            for look in ["symbol", "bead_colour", "plain_texture", "symbol_look", "field_weld", "tail_text", "wps", "filler", "ndt", "density"] {
+                fields.remove(look);
+            }
+        }
+        asked.to_string()
+    };
+    let Kind::Weld(state) = &mut d.kind else { return false };
+    restyle(state);
+    // one preview is worked out at a time: a newer one starts when the one running is done, but
+    // Done does not wait for one no longer asked for: it ends by itself, its beads dropped (W122)
+    if key != state.previewed && d.op_auto.ok_waiting.is_some() && state.jobs.build.take().is_some() {
+        state.jobs.stand_in = None;
+    }
+    let waiting = key != state.previewed && state.jobs.build.is_some();
+    if waiting {
+        // (curved beads stop where they next ask; every other build runs to its end)
+        state.jobs.editor.0.next_task();
+    }
+    if key != state.previewed && state.jobs.build.is_none() {
+        state.previewed = key.clone();
+        state.jobs.since = None;
+        app.session.drop_weld_draft();
+        let plan = if shown.is_empty() { Ok(None) } else { app.session.weld_preview_plan(&p) };
+        match plan {
+            Ok(Some((mut settings, world))) => {
+                let task = state.jobs.editor.0.next_task();
+                // an edited weld's own beads, while nothing but its look changed: not built again,
+                // and Done has nothing to wait for (W120, W122)
+                let standing = state.editing.and_then(|id| app.session.standing_weld_preview(id, &settings, &world));
+                // curved beads take seconds: Done need not wait for them
+                let slow = standing.is_none()
+                    && solidcraft_engine::weld_beads::weld_goes_curved(&settings, &world)
+                    && settings.weld_type == "fillet"
+                    && settings.path.is_none()
+                    && settings.extent.is_none()
+                    && settings.spans.is_none();
+                state.jobs.drafted = slow || standing.is_some();
+                if slow {
+                    app.session.keep_weld_draft(settings.clone(), &world, Vec::new());
+                    state.jobs.since = Some(web_time::Instant::now());
+                }
+                // a weld whose exact build takes seconds shows a quick stand-in first
+                let (quick, on, asked) = (settings.clone(), world.clone(), task.clone());
+                state.jobs.stand_in = standing
+                    .is_none()
+                    .then(|| (key.clone(), off_thread(move || solidcraft_engine::weld_beads::weld_stand_in_for(&asked, &quick, &on))));
+                let last = state.jobs.last.clone();
+                state.jobs.build = Some((
+                    key,
+                    off_thread(move || {
+                        let mut built = Built {
+                            groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
+                            closed: false,
+                            stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
+                            stake_size: solidcraft_engine::weld_beads::weld_stake_size(&settings, &world),
+                            no_other: solidcraft_engine::weld_beads::weld_no_other_side(&settings, &world),
+                            no_around: solidcraft_engine::weld_beads::weld_no_way_around(&settings, &world),
+                            t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
+                            // (the start its From/To or intermittent lengths chose afresh is saved in
+                            // the settings kept with the preview, for OK to place)
+                            beads: standing.map_or_else(
+                                || solidcraft_engine::weld_beads::build_weld_preview_for(&task, &mut settings, &world, last.as_deref()),
+                                Ok,
+                            ),
+                            task,
+                            from: (settings, world),
+                        };
+                        // (read with what the build left out: a side with no bead is not all around)
+                        let notices = built.beads.as_ref().map_or(&[][..], |preview| &preview.notices);
+                        built.closed = solidcraft_engine::weld_beads::weld_runs_closed(&built.from.0, &built.from.1, notices);
+                        built
+                    }),
+                ));
+            }
+            Ok(None) => {
+                show_preview(state, Ok(Default::default()));
+                read_closed(state, false);
+                state.panel.no_other_side = None;
+                state.panel.no_way_around = false;
+                state.panel.t_one_face = false;
+            }
+            Err(why) => show_preview(state, Err(why)),
+        }
+    }
+    // Slow curved beads say so, as any notice, and keep building: nothing stops them.
+    if state.jobs.since.is_some_and(|since| since.elapsed() >= SLOW_WELD) {
+        state.jobs.since = None;
+        app.set_status("This weld takes a while. Press Done to carry on: it finishes in the background.", false);
+    }
+    let quick = state.jobs.stand_in.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
+    if let Some((key, quick)) = quick {
+        state.jobs.stand_in = None;
+        // only while the exact build it stands in for still runs
+        if key == state.previewed
+            && state.jobs.build.as_ref().is_some_and(|(building, _)| *building == key)
+            && let Some(beads) = quick
+        {
+            app.session.show_weld_draft(&beads);
+            show_beads(state, beads, None);
+        }
+    }
+    // (read before the result: a thread that has ended leaves its slot to this panel alone)
+    let ended = state.jobs.build.as_ref().is_some_and(|(_, slot)| Arc::strong_count(slot) == 1);
+    let built = state.jobs.build.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
+    if ended && built.is_none() {
+        // the build broke off with no answer: said, and the next change is previewed again
+        state.jobs.build = None;
+        state.jobs.since = None;
+        app.session.drop_weld_draft();
+        show_preview(state, Err("the weld could not be built: change a setting to try again".into()));
+    }
+    let landed = built.is_some();
+    if let Some((key, built)) = built {
+        state.jobs.build = None;
+        state.jobs.stand_in = None;
+        if key == state.previewed && built.beads.is_err() && !built.task.current() {
+            // (stopped for a change that was taken back since: asked for again, OK waiting for it)
+            state.previewed.clear();
+            d.op_auto.pending = true;
+            return true;
+        }
+        if key == state.previewed {
+            // the corners that turn either way get a ghost of the shape a click gives (pg2 W2):
+            // built once more after the beads are shown, so the preview never waits for it
+            let turned: Vec<([f64; 3], &'static str)> = built.beads.as_ref().map_or(Vec::new(), |preview| {
+                preview.corners.iter().filter(|c| c.2).map(|&(at, now, _, rounds)| (at, state.panel.corner_next(now, rounds))).collect()
+            });
+            state.jobs.ghosts = (!turned.is_empty()).then(|| {
+                let (settings, world) = (built.from.0.clone(), built.from.1.clone());
+                (key.clone(), off_thread(move || solidcraft_engine::weld_beads::weld_corner_ghosts(&settings, &world, &turned)))
+            });
+            // OK places these beads as they are: the weld is not built a second time, which
+            // would hold the window for as long as the preview took
+            state.jobs.last = built.beads.as_ref().ok().map(|preview| Arc::new((built.from.0.clone(), built.from.1.clone(), preview.clone())));
+            state.jobs.since = None;
+            match &built.beads {
+                Ok(preview) => app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone(), preview.notices.clone()),
+                // Done on it is refused with these words, not built again to find them (F9)
+                Err(why) => app.session.keep_weld_refusal(built.from.0, &built.from.1, why.clone()),
+            }
+            // edges picked all round the plates close an edge weld's loop: all around as well
+            let loop_closed = built.beads.as_ref().is_ok_and(|preview| {
+                solidcraft_engine::doc::weld_build::WeldNotice::AllAround.text().is_some_and(|all| preview.notes.contains(&all))
+            });
+            show_preview(state, built.beads);
+            read_closed(state, built.closed || loop_closed);
+            state.panel.stake = built.stake;
+            state.panel.stake_size = built.stake_size;
+            // no other side on these parts: the arrow side, the choice greyed with why (pg2 W2)
+            state.panel.no_other_side = built.no_other;
+            state.panel.no_way_around = built.no_around;
+            if built.no_other.is_some() {
+                state.panel.side = 0;
+                state.panel.both_sides = false;
+            }
+            // a T cut from one face: its side offered, Both greyed (that is a K)
+            state.panel.t_one_face = built.t_one_face;
+            if built.t_one_face {
+                state.panel.both_sides = false;
+            }
+            // the figure shows the groove the plates are cut to: set when the plates read as
+            // another groove than before, so a groove named by hand after that is kept
+            let read = built.groove;
+            state.panel.groove_read = read.is_some();
+            if read != state.read_groove {
+                // an edited weld opens with the groove it was saved with
+                let saved = state.editing.is_some() && state.read_groove.is_none();
+                state.read_groove = read;
+                if !saved && let Some(groove) = read.and_then(|g| solidcraft_engine::doc::weld::ALL_GROOVES.iter().position(|x| *x == g)) {
+                    state.panel.groove = groove;
+                    // an X or a K is cut from both faces to be welded from both (ISO 9692-1:2003
+                    // Table 2 No. 2.5, 2.9): both sides, as read, until set by hand
+                    state.panel.both_sides = matches!(built.groove, Some("x" | "k"));
+                }
+            }
+        }
+    }
+    let ghosts = state.jobs.ghosts.as_ref().and_then(|(key, slot)| take(slot).map(|g| (key.clone(), g)));
+    if let Some((key, ghosts)) = ghosts {
+        state.jobs.ghosts = None;
+        if key == state.previewed
+            && let Ok(mut held) = state.preview.0.lock()
+        {
+            let number = &state.panel.number;
+            held.ghosts = ghosts
+                .into_iter()
+                .enumerate()
+                .map(|(k, g)| (ModelBody::new(format!("{number} preview ghost {}", k + 1), g.body.with_color(Some(GHOST_WHITE)), 0), g.edges))
+                .collect();
+            held.generation = held.generation.wrapping_add(1);
+            held.shown = None;
+        }
+    }
+    // OK waits (op_auto's hold) for the preview built off the window thread and, when it was
+    // waiting, one frame after it lands (the panel may read it into its settings), so it places
+    // those beads instead of building them again on the window thread (F9); drafted curved beads
+    // never hold it (Done places them before they are ready)
+    // (nor for beads being measured, a long chain's: placing them would measure them here, W121)
+    let measuring = app.session.weld_preview_measuring();
+    let hold = waiting || measuring || ((state.jobs.build.is_some() || (landed && d.op_auto.ok_waiting.is_some())) && !state.jobs.drafted);
+    d.op_auto.pending |= hold;
+    let told = hold && d.op_auto.ok_waiting.is_some();
+    if told && !state.jobs.told_waiting {
+        app.set_status("Placing the weld once its bead is ready...", false);
+    }
+    state.jobs.told_waiting = told;
+    hold || state.jobs.build.is_some() || waiting || state.jobs.ghosts.is_some()
 }
 
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::SelInput>)> {
     (id == "weld.create").then(|| {
         let mut state = WeldDialog::default();
         state.panel.number = next_number(app);
-        state.panel.symbol_standard = if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
+        // an inch design's panel shows inches, its starting sizes round numbers of them (item 18)
+        let doc = &app.session.doc;
+        let unit = crate::length_input::unit(doc).to_owned();
+        state.panel.in_unit(unit_of(doc), |mm| crate::length_input::default(doc, mm).trim_end_matches(unit.as_str()).trim().to_owned());
+        state.panel.symbol_standard = if let Some(standard) = &app.session.doc.weld_standard {
+            standard.clone()
+        } else if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
             app.preferences.weld_symbol_standard.clone()
         } else {
             "iso2553_2019_a".into()
         };
-        (Kind::Weld(Box::new(state)), Vec::new())
+        // the type the panel opens with counts as told: choosing another before clicking keeps it
+        state.told_type = Some(state.panel.weld_type);
+        // The faces, edges, vertices and sketch points picked in the view are the weld's picks.
+        // What a second click on a picked face means goes by the weld type ([`collect_for_type`]).
+        use crate::selection::{EDGES, FACES, POINTS, SelInput, VERTICES};
+        let mut picks = SelInput::new("Weld picks", FACES | EDGES | VERTICES | POINTS, true);
+        picks.places = takes_places(state.panel.weld_type);
+        (Kind::Weld(Box::new(state)), vec![picks])
     })
 }
-fn next_number(app: &SolveApp) -> String {
-    format!("W{}", app.session.doc.welds.iter().map(|w| w.number).max().unwrap_or(0).saturating_add(1))
+
+/// The lengths set on their own as weld.create reads them: their starts and lengths are mm, and
+/// a bare number there is the design's unit, so outside a mm design they go with "mm" written.
+fn sections_sent(p: &WeldPanelState) -> Value {
+    let mut sent = json!(p.sections);
+    if p.unit.0 != "mm"
+        && let Some(list) = sent.as_array_mut()
+    {
+        for section in list {
+            for key in ["start", "length"] {
+                if let Some(mm) = section.get(key).and_then(Value::as_f64) {
+                    section[key] = json!(format!("{mm} mm"));
+                }
+            }
+        }
+    }
+    sent
 }
 
-/// Chip strings are display labels, not stable picks. Never turn them into fabricated references.
-pub fn params(state: &WeldDialog) -> Result<Value, String> {
-    let p = &state.panel;
-    if [&p.picks.line, &p.picks.groove, &p.picks.point, &p.picks.hole, &p.picks.ring, &p.picks.area].iter().any(|p| !p.is_empty()) {
-        return Err(tr!("ui.weld.create.local_picks").into());
+/// The design's length unit: its name and its length in mm.
+fn unit_of(doc: &solidcraft_engine::doc::Document) -> (String, f64) {
+    let unit = crate::length_input::unit(doc);
+    (unit.to_owned(), solidcraft_engine::doc::expr::unit_info(unit).map_or(1.0, |(_, scale)| scale))
+}
+
+/// Tell the user what became of welds placed while they were still being worked out, as any
+/// notice is told.
+pub(crate) fn tell_news(app: &mut SolveApp) {
+    use solidcraft_engine::weld_beads::WeldNews;
+    for news in app.session.take_weld_news() {
+        match news {
+            WeldNews::Placed(weld) => app.set_localized_status(format!("{weld} is still being calculated. It finishes in the background."), false),
+            WeldNews::Ready(weld) => app.set_localized_status(format!("{weld} is ready."), false),
+            WeldNews::Failed(weld, why) => {
+                app.set_localized_status_sticky(format!("{weld} has no bead: {why}. Edit it or delete it in the Welds folder."))
+            }
+        }
     }
+}
+
+/// Whether each click on a face is a place of its own for this weld type: the spots on one
+/// sheet, and a stud placed by a click on a flat face. For every other type a face is one pick.
+fn takes_places(kind: WeldType) -> bool {
+    matches!(kind, WeldType::Spot | WeldType::Stud)
+}
+
+/// How the view's clicks are collected for the weld type the panel shows now: places on a face
+/// ([`takes_places`]), or picks that a second click on the same face or edge takes out again
+/// ([`crate::selection::SelInput::toggle`]). Run each time the panel is drawn, so the input never
+/// stays in the mode of the type before; places picked on one face for that type are then one
+/// pick of the face, its first.
+fn collect_for_type(d: &mut Dialog) {
+    let Kind::Weld(state) = &d.kind else { return };
+    let places = takes_places(state.panel.weld_type);
+    // what a click may take for this type: a face is never lost to an edge or a corner near the
+    // pointer where the type has no use for one (a surfacing weld's face); a plug weld takes
+    // the hole's rim too
+    let accept = {
+        use crate::selection::{Accept, EDGES, FACES, POINTS, PROFILES, SKETCH_LINES, VERTICES};
+        const SKETCHED: Accept = SKETCH_LINES | PROFILES;
+        let accept = match state.panel.weld_type {
+            // sketch curves and closed contours too where the type floats: a weld along them with
+            // no part (T79)
+            WeldType::Surfacing => FACES | SKETCHED,
+            WeldType::Plug => FACES | EDGES,
+            // (a saved row's edge)
+            WeldType::Spot if state.panel.spot_row.is_some() => FACES | EDGES | VERTICES | POINTS,
+            WeldType::Spot => FACES | VERTICES | POINTS,
+            WeldType::Stud => FACES | EDGES | VERTICES | POINTS,
+            WeldType::Tack if state.panel.tack_mode == 2 => FACES | EDGES | VERTICES | POINTS,
+            WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Tack => FACES | EDGES | SKETCHED,
+            WeldType::Seam => FACES | EDGES,
+        };
+        // Size up to armed: the weld may reach an edge, a face or a corner
+        if state.size_from.is_some() { accept | EDGES | FACES | VERTICES | POINTS } else { accept }
+    };
+    let Some(input) = d.inputs.first_mut() else { return };
+    input.places = places;
+    input.accept = accept;
+    input.items.retain(|sel| crate::dialogs::fits(accept, sel));
+    if !places {
+        let mut faces = crate::selection::ItemSet::default();
+        input.items.retain(|sel| !matches!(sel, Sel::Face { .. }) || faces.insert(sel));
+    }
+    let floating = input.items.iter().any(|sel| sketched(sel).is_some());
+    let Kind::Weld(state) = &d.kind else { return };
+    // Tangent Chain, offered for a sketch's curves and on from the first one picked; for a fillet's
+    // edges too, off until ticked (a cope's foot on a tube is many edges)
+    let was_floating = state.panel.floating;
+    let on_edges = !floating && state.panel.weld_type == WeldType::Fillet;
+    if floating {
+        if !was_floating || input.chain.is_none() {
+            input.chain = Some(true);
+        }
+    } else if on_edges && !was_floating {
+        input.chain = input.chain.or(Some(false));
+    } else {
+        input.chain = on_edges.then_some(false);
+        input.chain_seeds.clear();
+        input.chain_written.clear();
+    }
+    let tangent_chain = on_edges && input.chain == Some(true);
+    let chain = input.chain.filter(|_| input.items.iter().any(|sel| sketch_curve(sel).is_some()));
+    let none = input.items.is_empty();
+    if let Kind::Weld(state) = &mut d.kind {
+        let p = &mut state.panel;
+        (p.floating, p.sketch_chain) = (floating, if on_edges { Some(tangent_chain) } else { chain });
+        p.tangent_chain = tangent_chain;
+        // what was read of plates no longer picked
+        if none || floating {
+            p.groove_read = false;
+        }
+        if floating {
+            // no joint to go round and no far side of a part: neither is offered (15 Dec)
+            (p.both_sides, p.all_around, p.closed_run) = (false, false, false);
+            // tacks are laid along a sketch by pitch or count
+            if p.weld_type == WeldType::Tack && p.tack_mode == 2 {
+                p.tack_mode = 0;
+            }
+        }
+    }
+}
+
+/// `sel`, and where it is a sketch's curve every curve that carries it on smoothly (Tangent Chain,
+/// [`solidcraft_engine::doc::sketch::Sketch::tangent_chain`]; a 3D curve's,
+/// [`solidcraft_engine::doc::weld_path::wire_tangent_chain`]); a part's edge brings the edges it runs
+/// on into.
+pub(crate) fn tangent_curves(s: &solidcraft_engine::Session, sel: &Sel) -> Vec<Sel> {
+    if matches!(sel, Sel::Edge { .. }) {
+        return crate::dialogs::curve_edges(s, sel);
+    }
+    let alone = vec![sel.clone()];
+    let Some((sketch, id)) = sketch_curve(sel) else { return alone };
+    let state = s.model.state();
+    let Some(solved) = state.sketch(sketch) else { return alone };
+    let sk = &solved.sketch;
+    let tolerance = solidcraft_engine::geom::TANGENT_CHAIN;
+    let chain: Vec<String> = match sk.curve_index(id) {
+        Some(start) => sk.tangent_chain(start, tolerance).into_iter().filter_map(|c| sk.curves.get(c)).map(|c| c.id.clone()).collect(),
+        None => solidcraft_engine::doc::weld_path::wire_tangent_chain(sk, id, tolerance),
+    };
+    alone.into_iter().chain(chain.into_iter().skip(1).map(|id| Sel::ExternalSketchCurve { sketch, id })).collect()
+}
+
+/// The sketch a pick of a floating weld's path is in: a curve of it, or a closed contour.
+fn sketched(sel: &Sel) -> Option<u64> {
+    match sel {
+        Sel::Profile { sketch, .. } => Some(*sketch),
+        _ => sketch_curve(sel).map(|(sketch, _)| sketch),
+    }
+}
+
+/// A sketch curve picked in the view, with its sketch: a floating weld's path (T79).
+fn sketch_curve(sel: &Sel) -> Option<(u64, &str)> {
+    match sel {
+        Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { id, sketch: Some(sketch) } => Some((*sketch, id.as_str())),
+        _ => None,
+    }
+}
+
+/// Takes the last pick out of `input` where another is left: with Tangent Chain on, the edge
+/// clicked last with the edges it brought.
+fn take_last_pick(input: &mut crate::selection::SelInput) -> Option<Sel> {
+    if input.chain != Some(true) {
+        return if input.items.len() >= 2 { input.items.pop() } else { None };
+    }
+    if input.chain_seeds.len() < 2 {
+        return None;
+    }
+    let (pick, _) = input.chain_seeds.pop()?;
+    let left = crate::selection::ItemSet::of(input.chain_seeds.iter().filter_map(|(_, chain)| chain.as_ref()).flatten());
+    input.items.retain(|sel| left.contains(sel));
+    input.chain_written = input.items.clone();
+    Some(pick)
+}
+
+fn next_number(app: &SolveApp) -> String {
+    nth_number(app, 0)
+}
+
+/// The number the `k`-th weld placed after now gets (0: the next).
+fn nth_number(app: &SolveApp, k: usize) -> String {
+    let last = app.session.doc.welds.iter().map(|w| w.number).max().unwrap_or(0);
+    format!("W{}", last.saturating_add(1).saturating_add(k.try_into().unwrap_or(u32::MAX)))
+}
+
+/// The weld's settings without its picks: chip strings are display labels, never references
+/// ([`request`] adds the picks from the dialog's selection).
+pub fn params(state: &WeldDialog) -> Result<Value, String> {
+    panel_params(&state.panel)
+}
+
+/// The settings of the weld the panel `p` describes, without its picks.
+fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
     let weld_type = p.weld_type.info().label.strip_prefix("ui.weld.type.").ok_or_else(|| tr!("ui.weld.create.invalid_type").to_string())?;
     let mut size = serde_json::Map::new();
     for (key, value) in [
@@ -49,78 +1133,954 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         ("e", &p.size.e),
         ("t", &p.size.t),
         ("w", &p.size.w),
+        ("o", &p.size.o),
     ] {
         use crate::weld_panel::WeldType;
         let visible = match p.weld_type {
-            WeldType::Fillet => key == if p.size_by_leg { "z" } else { "a" } || matches!(key, "z1" | "z2" | "s"),
-            WeldType::Butt => key != "s" || p.partial_penetration,
+            WeldType::Fillet => {
+                // sized by its two legs: a leg left empty takes the equal size, so a or z goes
+                // along only while one is empty
+                let legs = p.legs_unequal();
+                let both = legs && !p.size.z1.trim().is_empty() && !p.size.z2.trim().is_empty();
+                match key {
+                    "a" => !p.size_by_leg && !both,
+                    "z" => p.size_by_leg && !both,
+                    "z1" | "z2" => legs,
+                    "s" => true,
+                    "h" => curved(p.face),
+                    _ => false,
+                }
+            }
+            // t: a floating groove's plate thickness (T79)
+            WeldType::Butt => match key {
+                "s" => p.partial_penetration,
+                "t" => p.floating && !p.partial_penetration,
+                // w: a touching mitre's toes (B18)
+                "w" => p.mitre_joint,
+                // a, z: the added fillet's throat or legs (BT08), only with it
+                "a" | "z" => p.add_fillet,
+                _ => true,
+            },
             WeldType::Tack => key == "l" || (key == "e" && p.tack_mode == 0) || (key == "n" && p.tack_mode == 1),
-            WeldType::Seam | WeldType::Surfacing | WeldType::Plug | WeldType::Stud | WeldType::Spot | WeldType::Edge => true,
+            // a row along an edge has its inset, and its pitch or its count
+            WeldType::Spot => match p.spot_row {
+                Some(SpotRow::Count) => key != "e",
+                Some(SpotRow::Pitch) => key != "n",
+                None => !matches!(key, "n" | "o"),
+            },
+            // one smooth layer has no row width
+            WeldType::Surfacing => key != "w" || p.surfacing_rows,
+            WeldType::Seam | WeldType::Plug | WeldType::Stud | WeldType::Edge => true,
         };
-        if visible && solidcraft_engine::doc::weld::size_keys(weld_type).contains(&key) && !value.trim().is_empty() {
+        // a row's inset goes along also when it is empty, which the weld refuses: without it the row
+        // would be laid as single spots
+        if visible && solidcraft_engine::doc::weld::size_keys(weld_type).contains(&key) && (key == "o" || !value.trim().is_empty()) {
             size.insert(key.into(), json!(value));
         }
     }
-    let ends = ["square", "tapered", "rounded"].get(p.ends).copied();
+    // each half's height and the second half's face (W23): only while the switch is on, on a
+    // fillet, and a height only for a half that is not flat (a flat half's draft is kept, unsent)
+    let halves = p.different_halves && p.weld_type == WeldType::Fillet;
+    if halves {
+        // an empty box's height is mm, whatever the design's unit (item 18)
+        let height = |text: &str| if text == crate::weld_panel::HALF_HEIGHT && p.unit.0 != "mm" { format!("{text} mm") } else { text.to_owned() };
+        if curved(p.face) {
+            size.insert("h".into(), json!(height(p.first_height())));
+        }
+        if curved(p.face2) {
+            size.insert("h2".into(), json!(height(p.second_height())));
+        }
+    }
+    use crate::weld_panel::symbol::face_name;
+    // end shapes and a root finish only on the types that build them: one left from another type
+    // shown before is not sent (weld.create refuses it)
+    let shaped = matches!(p.weld_type, WeldType::Fillet | WeldType::Edge);
+    let ends = ["square", "tapered", "rounded"].get(p.ends).copied().filter(|_| shaped).or(Some("square"));
+    // the last end's shape saved only where it differs from the start's (6c)
+    let last_end = ["square", "tapered", "rounded"].get(p.last_end).copied().filter(|_| shaped && p.last_end != p.ends);
     let spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].get(p.spot_look).copied();
-    let root = ["as_welded", "melt_through", "backing_run"].get(p.root).copied().unwrap_or("as_welded");
+    let root = solidcraft_engine::doc::weld::ROOTS.get(p.root).copied().filter(|_| p.weld_type == WeldType::Butt).unwrap_or("as_welded");
     let tack_mode = ["pitch", "count", "points"].get(p.tack_mode).copied().unwrap_or("pitch");
+    // blended toes (a groove weld's cap or a fillet's face) with an overlap of 0 are the plain
+    // convex face
+    let no_overlap = crate::ui_kit::parse_number(&p.overlap).is_some_and(|v| v <= 0.0);
+    let blended = p.blend_toes && matches!(p.weld_type, WeldType::Butt | WeldType::Fillet);
+    let face = if blended && no_overlap { Face::Convex } else { p.face };
+    // the overlap is a blended cap's over the plates, or a surfacing layer's between its rows
+    let overlapped = blended || (p.weld_type == WeldType::Surfacing && p.surfacing_rows);
+    // a weld on both sides is kept as the arrow side with `both_sides`; only a fillet and a
+    // groove weld are built on both
+    let both_sides = p.both_sides && matches!(p.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge);
+    // the other side's own weld, as its panel gives it
+    let other_side = match p.other.as_deref().filter(|_| both_sides) {
+        Some(other) => {
+            let o = panel_params(other)?;
+            // no size given: the type's basic sizes
+            let size = o["size"].as_object().filter(|size| !size.is_empty()).map(|_| o["size"].clone());
+            Some(
+                json!({"weld_type":o["weld_type"],"groove":o["groove"],"penetration":o["penetration"],"face":o["face"],"size_by_leg":o["size_by_leg"],"size":size}),
+            )
+        }
+        None => None,
+    };
     let mut result = json!({
+        "other_side":other_side,
         "weld_type":weld_type, "picks":{}, "size":size,
         "symbol_standard":p.symbol_standard,
-        "groove":solidcraft_engine::doc::weld::GROOVES.get(p.groove).copied().unwrap_or("v"),
+        "groove":p.groove_name(),
         "penetration":if p.partial_penetration {"partial"} else {"full"},
         "root":root,
         "tack_mode":tack_mode,
         "root_gap":(!p.root_gap.trim().is_empty()).then_some(&p.root_gap),
         "add_fillet":p.add_fillet,
-        "face":match p.face {Face::Flat=>"flat",Face::Convex=>"convex",Face::Concave=>"concave"},
+        "face":face_name(face),
         "size_by_leg":p.size_by_leg,
-        "blend_toes":p.blend_toes,
+        "blend_toes":blended && !no_overlap,
         "sheet_picked":p.sheet_picked,
         "tangent_chain":p.tangent_chain,
-        "spans":if p.spans {
-            let count = p.span_count.trim().parse::<u32>().map_err(|_| tr!("ui.weld.create.invalid_spans").to_string())?;
-            Some(json!({"count":count,"length_mm":p.span_length,"pitch_mm":p.span_pitch}))
+        // intermittent lengths on the types that lay them (6b), as many as fit when no count is typed
+        "spans":if p.spans && p.extent_built() {
+            let count = p.span_count_value().ok_or_else(|| tr!("ui.weld.create.invalid_spans").to_string())?;
+            Some(json!({"count":count,"length_mm":p.sent(&p.span_length),"pitch_mm":p.span_pitch_text()}))
         } else {None},
-        "both_sides":p.both_sides,
-        "staggered":p.staggered,
+        // From/To: on the types that build it, with a length typed (an empty start is 0)
+        "extent":(p.extent && p.extent_built() &&!p.extent_length.trim().is_empty()).then(|| {
+            let start = if p.extent_start.trim().is_empty() { "0" } else { p.extent_start.as_str() };
+            json!([start, p.extent_length])
+        }),
+        // the row's lengths set on their own (6d), with the row they belong to; the tacks or
+        // spots left out (pg2-4)
+        "sections":(((p.spans && p.extent_built()) || p.instances_built()) && !p.sections.is_empty()).then(|| sections_sent(p)),
+        "both_sides":both_sides,
+        // staggered: a fillet's intermittent lengths on both sides only (6b)
+        "staggered":p.staggered_shown() && p.staggered,
         "sharp_mitre":p.sharp_mitre,
+        // the choice of the weld type shown (an edge weld's, a fillet's): no other weld takes it
+        // from a hidden panel; a fillet wrapped as it is by default
+        "corners":match p.weld_type {
+            crate::weld_panel::WeldType::Edge => solidcraft_engine::doc::weld::CORNERS.get(p.corners).copied(),
+            crate::weld_panel::WeldType::Fillet if p.fillet_corners == 1 => Some("mitred"),
+            _ => None,
+        },
+        // the corners clicked in the preview (pg2 W2), on the types whose corners turn
+        "corners_at":(matches!(p.weld_type, WeldType::Fillet | WeldType::Edge) && !p.corners_at.is_empty()).then_some(&p.corners_at),
         "merge_crossing":p.merge_crossing,
-        "different_halves":p.different_halves,
         "field_weld":p.field_weld,
         "all_around":p.all_around,
         "passes_shown":p.passes_shown,
+        "passes":passes(p)?,
+        // how the passes are laid: fillet and butt welds only (the section shows for those)
+        "pass_height":(p.passes_shown_for() && !p.pass_height.trim().is_empty()).then_some(&p.pass_height),
+        "passes_vertical":(p.passes_shown_for() && p.passes_vertical == 1).then_some(true),
         "penetration_shown":p.penetration_shown,
-        "side":if p.side == 1 {"other"} else {"arrow"},
+        "side":if p.side == 1 && !both_sides {"other"} else {"arrow"},
         "ends":ends,
+        "last_end":last_end,
         "process":p.process,
         "spot_look":spot_look,
-        "reference_plane":"sketch",
-        "density":(!p.density.trim().is_empty()).then_some(&p.density),
-        "overlap":(!p.overlap.trim().is_empty()).then_some(&p.overlap),
-        "symbol":crate::weld_panel::symbol::record(p).ok()
+        "spots_grouped":p.spots_grouped && p.weld_type == WeldType::Spot,
     });
+    // past serde_json's macro recursion limit for one json!: the rest is added key by key
     if let Some(object) = result.as_object_mut() {
+        // a colour still being typed does not stop the preview: Done refuses it
+        object.insert("symbol_look".into(), json!(crate::weld_panel::symbol::look(p).unwrap_or_else(|_| p.symbol_look.clone())));
+        object.insert("reference_plane".into(), json!("sketch"));
+        object.insert("different_halves".into(), json!(p.different_halves));
+        object.insert("face2".into(), json!(halves.then(|| face_name(p.face2))));
+        object.insert("density".into(), json!((!p.density.trim().is_empty()).then_some(&p.density)));
+        object.insert("overlap".into(), json!((overlapped && !p.overlap.trim().is_empty() && !no_overlap).then_some(&p.overlap)));
+        object.insert("symbol".into(), json!(crate::weld_panel::symbol::record(p).ok()));
+    }
+    // a text of the symbol's tail: one trimmed line, left out when empty
+    fn line(text: &str) -> Option<String> {
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+    if let Some(object) = result.as_object_mut() {
+        // the beads' look; a colour still being typed does not stop the preview: Done refuses it
+        object.insert("bead_colour".into(), json!(crate::weld_panel::symbol::bead_colour(p).unwrap_or(None)));
+        object.insert("plain_texture".into(), json!(p.plain_texture));
+        for (key, text) in [("position", &p.position), ("quality", &p.quality), ("wps", &p.wps), ("tail_text", &p.tail_text), ("filler", &p.filler)] {
+            if let Some(text) = line(text) {
+                object.insert(key.into(), json!(text));
+            }
+        }
+        // the testing methods of a saved weld are kept as they are; the panel edits the note
+        let note = line(&p.ndt_note);
+        if !p.ndt_methods.is_empty() || note.is_some() {
+            object.insert("ndt".into(), json!({"methods":p.ndt_methods,"note":note}));
+        }
+        // a floating weld's angle and side of the sketch (T79); an angle that is no number goes
+        // as typed, for weld.create to refuse
+        if p.floating && p.weld_type.floats() {
+            object.insert("flip_up".into(), json!(p.flip_up));
+            if let Some(text) = line(&p.float_angle).filter(|_| matches!(p.weld_type, WeldType::Fillet | WeldType::Butt)) {
+                object.insert("angle".into(), crate::ui_kit::parse_number(&text).map_or_else(|| json!(text), |v| json!(v)));
+            }
+            // a groove's root face and radius, where it has them; a square or a flare groove none
+            if p.weld_type == WeldType::Butt && p.groove_dims().is_none_or(|d| d.angle.is_some()) {
+                for (key, text) in [("root_face", &p.root_face), ("root_radius", &p.root_radius)] {
+                    if let Some(text) = line(text) {
+                        object.insert(key.into(), json!(text));
+                    }
+                }
+            }
+        }
         object.retain(|key, value| key == "symbol" || !value.is_null());
     }
     Ok(result)
+}
+
+/// The pass layout as typed, root first: one number is that many layers of one pass each,
+/// stacked up through the groove ("3"); a list is the passes in each layer ("1, 2, 3"). Empty:
+/// none given (one pass).
+fn passes(p: &WeldPanelState) -> Result<Option<Vec<u32>>, String> {
+    if !p.passes_shown || p.passes_layout.trim().is_empty() {
+        return Ok(None);
+    }
+    let typed = p
+        .passes_layout
+        .split([',', ' ', ';'])
+        .filter(|t| !t.is_empty())
+        .map(|t| t.parse::<u32>().ok().filter(|&n| n > 0))
+        .collect::<Option<Vec<u32>>>()
+        .ok_or_else(|| tr!("ui.weld.passes_layout.invalid").to_string())?;
+    let layers = if let [layers] = typed[..] { Some(layers) } else { None };
+    Ok(Some(match layers {
+        Some(layers) => vec![1; layers.min(20) as usize],
+        None => typed,
+    }))
+}
+
+/// The group of weld.create's picks a weld type reads.
+fn group_of(state: &WeldDialog) -> &'static str {
+    use crate::weld_panel::{WeldType, WhereKind};
+    if state.panel.weld_type == WeldType::Butt {
+        return "groove";
+    }
+    match state.panel.weld_type.info().kind {
+        WhereKind::Line => "line",
+        WhereKind::Point => "point",
+        WhereKind::Hole => "hole",
+        WhereKind::Ring => "ring",
+        WhereKind::Area => "area",
+    }
+}
+
+/// A pick as weld.create takes it: an edge or face with its body, record index and the point
+/// clicked; a vertex as a fixed point.
+fn pick_of(sel: &Sel) -> Option<Value> {
+    match sel {
+        Sel::Edge { body, index, point } => Some(json!({"edge": [point.x, point.y, point.z], "body": body, "index": index})),
+        Sel::Face { body, index, point } => Some(json!({"face": [point.x, point.y, point.z], "body": body, "index": index})),
+        Sel::Vertex { point, .. } => Some(json!({"point": [point.x, point.y, point.z]})),
+        _ => None,
+    }
+}
+
+/// The picks in the view, each in the group the weld's builder reads it from: a vertex is a fixed
+/// point; a stud's first pick is its stud (`ring`), later picks the face it stands on (`area`).
+fn grouped(state: &WeldDialog, items: &[Sel]) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    for ((sel, group), saved) in items.iter().zip(groups(state, items)).zip(saved_picks(state, items)) {
+        let (Some(mut pick), Some(group)) = (pick_of(sel), group) else { continue };
+        // the id a spot has in the system it came from stays with it
+        if let Some(source) = saved.and_then(|(_, saved)| saved.source.as_ref()) {
+            pick["source"] = json!(source);
+        }
+        if let Some(list) = out.entry(group).or_insert_with(|| json!([])).as_array_mut() {
+            list.push(pick);
+        }
+    }
+    out
+}
+
+/// The group of each pick, as [`grouped`] puts it (none for what weld.create does not take).
+fn groups(state: &WeldDialog, items: &[Sel]) -> Vec<Option<&'static str>> {
+    use crate::weld_panel::WeldType;
+    let mut ring_taken = false;
+    items
+        .iter()
+        .zip(saved_picks(state, items))
+        .map(|(sel, saved)| {
+            pick_of(sel)?;
+            // a pick the edited weld was saved with stays what it was saved as
+            if let Some((group, _)) = saved {
+                ring_taken |= group == "ring";
+                return Some(group);
+            }
+            let body = match sel {
+                Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.as_str()),
+                _ => None,
+            };
+            Some(match (state.panel.weld_type, body) {
+                (_, None) => "point",
+                // the edge a row of spots is laid along
+                (WeldType::Spot, Some(_)) if matches!(sel, Sel::Edge { .. }) => "line",
+                (WeldType::Stud, Some(_)) if ring_taken => "area",
+                (WeldType::Stud, Some(_)) => {
+                    ring_taken = true;
+                    "ring"
+                }
+                // (a backing strip is no longer offered, 8a: a third part stays in the groove)
+                (WeldType::Butt, Some(_)) => "groove",
+                _ => group_of(state),
+            })
+        })
+        .collect()
+}
+
+/// For each of `items`, the pick the edited weld was saved with that it is, and its group: none for
+/// a pick made since, or once the panel shows another weld type. A backing strip's is left out: it
+/// is no longer offered (8a).
+fn saved_picks<'a>(state: &'a WeldDialog, items: &[Sel]) -> Vec<Option<(&'static str, &'a WeldPick)>> {
+    use solidcraft_engine::doc::weld::PICK_KINDS;
+    let saved = state.saved.as_ref().filter(|s| type_named(&s.weld_type) == Some(state.panel.weld_type));
+    // each one once, so two spots at one point keep their own ids
+    let mut left: Vec<(Sel, &'static str, &WeldPick)> = saved
+        .into_iter()
+        .flat_map(|s| s.picks.iter())
+        .filter_map(|(group, picks)| Some((PICK_KINDS.iter().copied().find(|k| *k == group.as_str() && !matches!(*k, "start" | "backing"))?, picks)))
+        .flat_map(|(group, picks)| picks.iter().filter_map(move |pick| Some((sel_of(pick)?, group, pick))))
+        .collect();
+    items
+        .iter()
+        .map(|sel| {
+            let at = left.iter().position(|(saved, ..)| saved == sel)?;
+            let (_, group, pick) = left.remove(at);
+            Some((group, pick))
+        })
+        .collect()
+}
+
+/// A saved pick as the view picks it.
+fn sel_of(pick: &WeldPick) -> Option<Sel> {
+    match (pick.edge, pick.face, pick.point, pick.body.clone(), pick.index) {
+        (Some(at), _, _, Some(body), Some(index)) => Some(Sel::Edge { body, index, point: at.into() }),
+        (_, Some(at), _, Some(body), Some(index)) => Some(Sel::Face { body, index, point: at.into() }),
+        (_, _, Some(at), ..) => Some(Sel::Vertex { body: String::new(), point: at.into() }),
+        _ => None,
+    }
+}
+
+/// The panel's box a pick of `group` is listed in: the plate a stud stands on has its own (1);
+/// everything else is the joint's (0), a surfacing weld's faces (also `area`) included.
+fn role_of(state: &WeldDialog, group: Option<&str>) -> usize {
+    usize::from(state.panel.weld_type == WeldType::Stud && group == Some("area"))
+}
+
+/// The picks of the open Weld panel drawn in a colour of their own in the view, with that
+/// colour: those of a box other than the joint's (whose picks keep the selection colours).
+pub(crate) fn coloured_picks(app: &SolveApp) -> Vec<(Sel, egui::Color32)> {
+    let Some(d) = app.dialog.as_ref() else { return Vec::new() };
+    let (Kind::Weld(state), Some(input)) = (&d.kind, d.inputs.first()) else { return Vec::new() };
+    input
+        .items
+        .iter()
+        .zip(groups(state, &input.items))
+        .filter_map(|(sel, group)| {
+            let role = role_of(state, group);
+            (role > 0).then(|| (sel.clone(), crate::weld_panel::pick_colour(role)))
+        })
+        .collect()
+}
+
+/// The weld.create request the panel stands for: its settings, the picks in the view in the
+/// groups its type reads, and the weld it replaces when editing.
+pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
+    let Kind::Weld(state) = &d.kind else { return Err(tr!("ui.weld.create.invalid_type").into()) };
+    let mut p = params(state)?;
+    keep_unshown(&mut p, state);
+    // a size box left empty takes the type's basic size (as weld.create does for a weld with no
+    // sizes at all), so a weld builds before any size is typed
+    let basic: &[(&str, f64)] = match state.panel.weld_type {
+        WeldType::Fillet => &[("a", 3.0)],
+        // (the face height its empty box shows)
+        WeldType::Butt => &[("h", 1.0)],
+        // (an edge weld with no width typed melts each plate edge at most 2 mm, EDGE_MELT)
+        WeldType::Edge => &[],
+        WeldType::Seam => &[("w", 6.0)],
+        WeldType::Plug => &[],
+        WeldType::Spot | WeldType::Stud => &[("d", 5.0)],
+        // separate rows with no width typed: the row width its empty box shows
+        WeldType::Surfacing if state.panel.surfacing_rows => &[("t", 2.0), ("w", 6.0)],
+        WeldType::Surfacing => &[("t", 2.0)],
+        WeldType::Tack => match state.panel.tack_mode {
+            1 => &[("l", 5.0), ("n", 4.0)],
+            2 => &[("l", 5.0)],
+            _ => &[("l", 5.0), ("e", 40.0)],
+        },
+    };
+    if let Some(size) = p.get_mut("size").and_then(Value::as_object_mut) {
+        let sized = state.panel.weld_type == WeldType::Fillet && ["a", "z", "z1", "z2"].iter().any(|k| size.contains_key(*k));
+        for (key, value) in basic {
+            if !sized && !size.contains_key(*key) {
+                size.insert((*key).into(), json!(value));
+            }
+        }
+        // a floating groove with no plate thickness typed yet: the one its box shows
+        let floats = state.panel.floating && state.panel.weld_type == WeldType::Butt && !state.panel.partial_penetration;
+        if floats && !size.contains_key("t") {
+            size.insert("t".into(), json!(solidcraft_engine::doc::weld_float::basic_depth(state.panel.groove_name())));
+        }
+        // partial penetration with no depth typed yet: a basic depth, so the weld builds
+        if state.panel.weld_type == WeldType::Butt && state.panel.partial_penetration && !size.contains_key("s") {
+            size.insert("s".into(), json!(3.0));
+        }
+        // one unequal leg typed: the weld needs a or z for the other
+        if state.panel.weld_type == WeldType::Fillet
+            && !size.contains_key("a")
+            && !size.contains_key("z")
+            && size.contains_key("z1") != size.contains_key("z2")
+        {
+            size.insert("a".into(), json!(3.0));
+        }
+    }
+    // sketch curves and contours picked: a floating weld along them (T79), all of one sketch, in
+    // pick order
+    let items = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+    if let Some(sketch) = items.iter().find_map(sketched) {
+        if items.iter().filter_map(sketched).any(|other| other != sketch) {
+            return Err(tr!("ui.weld.path.one_sketch").into());
+        }
+        let curves: Vec<&str> = items.iter().filter_map(sketch_curve).map(|(_, id)| id).collect();
+        let profiles: Vec<usize> = items.iter().filter_map(|sel| if let Sel::Profile { index, .. } = sel { Some(*index) } else { None }).collect();
+        p["path"] = json!({"sketch": sketch, "curves": curves, "profiles": profiles});
+    }
+    let mut picks = d.inputs.first().map(|i| grouped(state, &row_items(state, &i.items))).unwrap_or_default();
+    // an edited weld keeps its saved start; one no longer at the joint's end is chosen afresh
+    if let Some(start) = &state.start
+        && !picks.is_empty()
+    {
+        picks.insert("start".into(), start.clone());
+    }
+    if !picks.is_empty() {
+        p["picks"] = Value::Object(picks);
+    }
+    if let Some(id) = state.editing {
+        p["replace"] = json!(id);
+    }
+    Ok(p)
+}
+
+/// What the edited weld was saved with and the panel has no control for, put into the request `p`
+/// as it was saved: an edit changes what the panel shows and nothing else. What belongs to the
+/// weld's type goes when another type is chosen.
+fn keep_unshown(p: &mut Value, state: &WeldDialog) {
+    let Some(s) = state.saved.as_deref() else { return };
+    // (saved lengths are mm, whatever the design's unit)
+    let mm = |v: f64| json!(format!("{v} mm"));
+    p["merge_crossing"] = json!(s.merge_crossing);
+    p["sheet_picked"] = json!(s.sheet_picked);
+    if let Some(treatment) = &s.treatment {
+        p["treatment"] = json!(treatment);
+    }
+    if type_named(&s.weld_type) != Some(state.panel.weld_type) {
+        return;
+    }
+    if let Some(depth) = s.nugget_depth {
+        p["nugget_depth"] = json!(depth);
+    }
+    let mut sizes: Vec<&str> = Vec::new();
+    match state.panel.weld_type {
+        WeldType::Butt => {
+            p["penetration_shown"] = json!(s.penetration_shown);
+            p["add_fillet"] = json!(s.add_fillet);
+            if s.add_fillet {
+                sizes.extend(["a", "z"]);
+            }
+            // (a floating groove's gap has its box)
+            if let Some(gap) = s.root_gap.filter(|_| !state.panel.floating) {
+                p["root_gap"] = mm(gap);
+            }
+        }
+        // drawn only where the weld still has its depth
+        WeldType::Fillet => p["penetration_shown"] = json!(s.penetration_shown && p["size"].get("s").is_some()),
+        WeldType::Edge => {
+            p["penetration_shown"] = json!(s.penetration_shown && p["size"].get("s").is_some());
+            sizes.push("c");
+        }
+        _ => {}
+    }
+    for key in sizes {
+        if let Some(value) = s.size.get(key) {
+            p["size"][key] = mm(*value);
+        }
+    }
+}
+
+/// A pick as its chip in the panel.
+fn chip(sel: &Sel) -> Option<String> {
+    match sel {
+        Sel::Face { body, index, .. } => Some(tr!("ui.weld.pick.face", body = body, index = &index.to_string()).to_string()),
+        Sel::Edge { body, index, .. } => Some(tr!("ui.weld.pick.edge", body = body, index = &index.to_string()).to_string()),
+        Sel::Vertex { point, .. } => Some(format!("{:.1}, {:.1}, {:.1}", point.x, point.y, point.z)),
+        Sel::SketchCurve { id, .. } | Sel::ExternalSketchCurve { id, .. } => Some(id.clone()),
+        Sel::Profile { index, .. } => Some(format!("Contour {}", index + 1)),
+        _ => None,
+    }
+}
+
+/// Show the dialog's picks as the panel's chips, in pick order, in the list the weld type shows;
+/// `removed`: a chip was removed in the panel, so its pick is dropped.
+fn chips(d: &mut Dialog, removed: bool) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    let Some(input) = d.inputs.first_mut() else { return };
+    if removed {
+        let kept = state.panel.pick_list().clone();
+        input.items.retain(|sel| chip(sel).is_some_and(|c| kept.contains(&c)));
+    }
+    let groups = groups(state, &input.items);
+    // where the spots are, for the panel's symbol of a row of them (d ○ n (e))
+    let spot_points: Vec<[f64; 3]> = input
+        .items
+        .iter()
+        .zip(&groups)
+        .filter(|(_, group)| **group == Some("point"))
+        .filter_map(|(sel, _)| match sel {
+            Sel::Edge { point, .. } | Sel::Face { point, .. } | Sel::Vertex { point, .. } => Some([point.x, point.y, point.z]),
+            _ => None,
+        })
+        .collect();
+    let (shown, roles): (Vec<String>, Vec<usize>) =
+        input.items.iter().zip(groups).filter_map(|(sel, group)| Some((chip(sel)?, role_of(state, group)))).unzip();
+    state.panel.picks = Picks::default();
+    *state.panel.pick_list() = shown;
+    state.panel.pick_roles = roles;
+    state.panel.spot_points = spot_points;
+}
+
+/// Edit Weld: the Weld panel opened on weld `id` with its type, sizes, face, groove, side and
+/// process, and its picks picked. OK replaces the weld (same id and number).
+pub(crate) fn edit(app: &mut SolveApp, id: u64) {
+    if !app.session.doc.welds.iter().any(|w| w.id == id) {
+        return;
+    }
+    if app.dialog.is_some() {
+        crate::dialogs::cancel(app);
+    }
+    if let Some(d) = opened_on(app, id) {
+        app.dialog = Some(d);
+        // the click that opened it selected the weld, which would stay lit after Done or Cancel
+        crate::browser::let_go_of_welds(app);
+    }
+}
+
+/// A Weld panel opened on weld `id`, as Edit Weld opens it.
+fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
+    let w = app.session.doc.welds.iter().find(|w| w.id == id).cloned()?;
+    let mut d = Dialog::for_command(app, "weld.create")?;
+    let Kind::Weld(state) = &mut d.kind else { return None };
+    let (s, p) = (&w.settings, &mut state.panel);
+    p.number = w.name();
+    // saved lengths are mm; the panel shows them in the design's unit (item 18)
+    p.unit = unit_of(&app.session.doc);
+    shape_from(p, s);
+    if let Some(overlap) = s.overlap {
+        p.overlap = p.shown(overlap);
+    }
+    // not in the panel (the weld table's): kept as saved when the weld is edited
+    p.density = s.density.map(|density| density.to_string()).unwrap_or_default();
+    // a backing strip is no longer offered (8a): a weld saved on one opens as welded
+    p.root = if solidcraft_engine::doc::weld::BACKING_ROOTS.contains(&s.root.as_str()) {
+        0
+    } else {
+        solidcraft_engine::doc::weld::ROOTS.iter().position(|r| *r == s.root).unwrap_or(p.root)
+    };
+    // a weld on both sides is the arrow side with the flag: the panel's third side choice
+    p.both_sides = s.both_sides;
+    p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
+    p.spots_grouped = s.spots_grouped;
+    p.spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].iter().position(|l| *l == s.spot_look).unwrap_or(p.spot_look);
+    p.tack_mode = ["pitch", "count", "points"].iter().position(|m| *m == s.tack_mode).unwrap_or(p.tack_mode);
+    let look = s.symbol_look.clone().unwrap_or_default();
+    p.symbol_colour = look.colour.map(crate::weld_panel::symbol::hex).unwrap_or_default();
+    p.symbol_look = solidcraft_engine::doc::weld_symbol_place::Look { colour: None, ..look };
+    p.bead_colour = s.bead_colour.map(crate::weld_panel::symbol::hex).unwrap_or_default();
+    p.plain_texture = s.plain_texture;
+    // the other side's own weld, in a panel of its own
+    p.other = s.sides_apart().map(|(_, other)| {
+        let mut panel = (*p).clone();
+        shape_from(&mut panel, &other);
+        Box::new(panel)
+    });
+    // a face set on each half (W23); the switch saved alone builds the one arc, so it opens off
+    let h2 = s.size.get("h2");
+    p.different_halves = s.different_halves && (s.face2.is_some() || h2.is_some());
+    if p.different_halves {
+        p.face2 = s.face2.as_deref().map_or(if curved(p.face) { p.face } else { Face::Flat }, face_named);
+        p.size.h1 = s.size.get("h").map(|&h| p.shown(h)).unwrap_or_default();
+        p.size.h2 = h2.map(|&h| p.shown(h)).unwrap_or_default();
+    }
+    // corners as saved; older designs by their wrap box (wrapped, else mitred)
+    let corners = solidcraft_engine::doc::weld::CORNERS;
+    p.corners = corners.iter().position(|c| *c == s.corners).unwrap_or(if s.wrap_corners { 2 } else { 0 });
+    p.fillet_corners = usize::from(s.corners == "mitred");
+    // the corners clicked one by one, kept through the edit (pg2 W2)
+    p.corners_at = s.corners_at.clone();
+    p.ends = ["square", "tapered", "rounded"].iter().position(|e| *e == s.ends).unwrap_or(p.ends);
+    p.last_end = ["square", "tapered", "rounded"].iter().position(|e| *e == s.last_end.as_deref().unwrap_or(&s.ends)).unwrap_or(p.ends);
+    p.sections = s.sections.clone();
+    if let Some(process) = &s.process {
+        p.process = process.clone();
+    }
+    // the Multiple passes section as saved (pg2 group 5b)
+    p.passes_shown = s.passes_shown;
+    // shortcut: one layer of several passes ([3]) reads back as "3", three layers of one, as the
+    // field types no other form for it; give the field a form for it if a one-layer layout is asked
+    p.passes_layout = s.passes.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    p.pass_height = s.pass_height.map(|h| p.shown(h)).unwrap_or_default();
+    p.passes_vertical = usize::from(s.passes_vertical);
+    // what the Symbol section edits
+    p.symbol_standard = s.symbol_standard.clone();
+    p.field_weld = s.field_weld;
+    p.all_around = s.all_around;
+    p.quality = s.quality.clone().unwrap_or_default();
+    p.position = s.position.clone().unwrap_or_default();
+    p.filler = s.filler.clone().unwrap_or_default();
+    p.wps = s.wps.clone().unwrap_or_default();
+    p.tail_text = s.tail_text.clone().unwrap_or_default();
+    if let Some(ndt) = &s.ndt {
+        p.ndt_note = ndt.note.clone().unwrap_or_default();
+        p.ndt_methods = ndt.methods.clone();
+    }
+    p.extent = s.extent.is_some();
+    if let Some([from, length]) = s.extent {
+        (p.extent_start, p.extent_length) = (p.shown(from), p.shown(length));
+    }
+    // intermittent lengths as saved: count, length and pitch (6b)
+    p.spans = s.spans.is_some();
+    if let Some(r) = &s.spans {
+        (p.span_count, p.span_length, p.span_pitch, p.span_by_gap) = (r.count.to_string(), p.shown(r.length_mm), p.shown(r.pitch_mm), 1);
+        p.respaced();
+    }
+    p.staggered = s.staggered;
+    state.editing = Some(id);
+    state.saved = Some(Box::new(s.clone()));
+    // the saved start is kept apart: it is no pick of the user's
+    state.start = s.picks.get("start").and_then(|start| serde_json::to_value(start).ok());
+    // the groups in the order the builder reads them, so a stud's stud and a butt's plates come first
+    let order = ["ring", "groove", "line", "hole", "point", "area", "backing"];
+    let mut groups: Vec<_> = s.picks.iter().filter(|(g, _)| g.as_str() != "start").collect();
+    groups.sort_by_key(|(g, _)| order.iter().position(|o| *o == g.as_str()).unwrap_or(order.len()));
+    let mut items: Vec<Sel> = groups.into_iter().flat_map(|(_, list)| list).filter_map(sel_of).collect();
+    // a floating weld (T79): its sketch curves and contours, its preparation and its side of the
+    // sketch
+    if let Some(path) = &s.path {
+        items.extend(path.curves.iter().map(|id| Sel::ExternalSketchCurve { sketch: path.sketch, id: id.clone() }));
+        if let Some(solved) = app.session.model.state().sketch(path.sketch) {
+            let found = path.contours.iter().filter_map(|ids| solidcraft_engine::doc::sketch::profile_by_curves(&solved.profiles, ids).ok());
+            items.extend(found.map(|index| Sel::Profile { sketch: path.sketch, index }));
+        }
+        let text = |v: Option<f64>| v.map(|v| p.shown(v)).unwrap_or_default();
+        let lengths = (text(s.root_gap), text(s.root_face), text(s.root_radius));
+        p.floating = true;
+        p.float_angle = s.angle.map(|v| v.to_string()).unwrap_or_default();
+        (p.root_gap, p.root_face, p.root_radius) = lengths;
+        p.flip_up = s.flip_up;
+    }
+    if let Some(input) = d.inputs.first_mut() {
+        // Tangent Chain on, as for a new weld, with the curves saved as they are: only a curve
+        // picked from now on brings its chain
+        if s.path.is_some() {
+            input.chain = Some(true);
+            input.chain_seeds = items.iter().map(|x| (x.clone(), Some(vec![x.clone()]))).collect();
+            input.chain_written = items.clone();
+        }
+        input.items = items;
+    }
+    chips(&mut d, false);
+    Some(d)
+}
+
+/// The face saved as `name` ([`crate::weld_panel::symbol::face_name`]).
+fn face_named(name: &str) -> Face {
+    match name {
+        "standard" => Face::Standard,
+        "flat" => Face::Flat,
+        "concave" => Face::Concave,
+        _ => Face::Convex,
+    }
+}
+
+/// The weld's type, sizes, face and groove from its settings `s` into the panel `p`.
+fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSettings) {
+    use crate::weld_panel::TYPES;
+    if let Some(info) = TYPES.iter().find(|t| t.label.strip_prefix("ui.weld.type.") == Some(s.weld_type.as_str())) {
+        p.pick_type(info.weld_type);
+    }
+    for (key, value) in &s.size {
+        let field = match key.as_str() {
+            "a" => &mut p.size.a,
+            "z" => &mut p.size.z,
+            "z1" => &mut p.size.z1,
+            "z2" => &mut p.size.z2,
+            "h" => &mut p.size.h,
+            "s" => &mut p.size.s,
+            "d" => &mut p.size.d,
+            "n" => &mut p.size.n,
+            "l" => &mut p.size.l,
+            "e" => &mut p.size.e,
+            "t" => &mut p.size.t,
+            "w" => &mut p.size.w,
+            "o" => &mut p.size.o,
+            _ => continue,
+        };
+        // a count stays a count; the lengths in the panel's unit (item 18)
+        *field = if key == "n" { value.to_string() } else { format!("{}", (value / p.unit.1 * 1e6).round() / 1e6) };
+    }
+    // where only the leg or only the throat is saved, the weld is built by that one whatever the
+    // flag says (`fillet_size`): the other's box holds what the panel opens with, not a size of
+    // this weld (#37345)
+    p.size_by_leg = match (s.size.contains_key("z"), s.size.contains_key("a")) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => s.size_by_leg,
+    };
+    // a leg of its own opens a fillet sized by its legs; a row width opens a surfacing layer as
+    // separate rows
+    p.unequal_legs = s.size.contains_key("z1") || s.size.contains_key("z2");
+    p.surfacing_rows = s.size.contains_key("w");
+    // an inset opens a spot weld as a row along its edge
+    p.spot_row = (s.weld_type == "spot" && s.size.contains_key("o")).then(|| if s.size.contains_key("n") { SpotRow::Count } else { SpotRow::Pitch });
+    p.face = face_named(&s.face);
+    p.blend_toes = s.blend_toes;
+    p.groove = solidcraft_engine::doc::weld::ALL_GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
+    p.partial_penetration = s.penetration == "partial";
+}
+
+/// A weld of the list of welds made with this panel, opened in it to be edited: the weld being
+/// set up and not placed yet is dropped; the list stays.
+fn edit_made(app: &SolveApp, d: &mut Dialog, id: u64) {
+    let Kind::Weld(state) = &d.kind else { return };
+    let made = state.made.clone();
+    let Some(mut opened) = opened_on(app, id) else { return };
+    if let Kind::Weld(state) = &mut opened.kind {
+        state.made = made;
+    }
+    *d = opened;
+}
+
+/// The welds made with this panel, for its list: each one's name and type, and whether it is the
+/// one edited now. A weld deleted since (an undo) leaves the list.
+fn list_made(app: &SolveApp, state: &mut WeldDialog) {
+    let welds = &app.session.doc.welds;
+    state.panel.editing = state.editing.is_some();
+    state.made.retain(|id| welds.iter().any(|w| w.id == *id));
+    state.panel.made = state
+        .made
+        .iter()
+        .filter_map(|id| welds.iter().find(|w| w.id == *id))
+        .map(|w| {
+            let kind = type_named(&w.settings.weld_type).map_or(w.settings.weld_type.as_str(), |t| solidcraft_ui_text::tr_by_id(t.info().label));
+            (w.id, format!("{} {kind}", w.name()), state.editing == Some(w.id))
+        })
+        .collect();
+}
+
+/// The "Will create" list of picks of several types (#24180 W7): each weld's number, type and
+/// picks, and whether it is the one the panel shows; then each pick left out with why.
+fn list_rows(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
+    let named = |taken: &[usize]| taken.iter().filter_map(|&i| items.get(i).and_then(chip)).collect::<Vec<_>>().join(", ");
+    let rows: Vec<(String, bool)> = state
+        .mixed
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(k, (taken, panel))| {
+            // (the row shown has its settings in the panel)
+            let shown = if k == state.mixed.at { state.panel.weld_type } else { panel.weld_type };
+            let kind = solidcraft_ui_text::tr_by_id(shown.info().label);
+            (format!("{} {kind} · {}", nth_number(app, k), named(taken)), k == state.mixed.at)
+        })
+        .collect();
+    state.panel.will_create = rows;
+    state.panel.left_out = state.mixed.left.iter().map(|&(i, why)| format!("{}: {why}", named(&[i]))).collect();
+}
+
+/// Size up to's box clicked: the next pick in the view is what the weld reaches (a click on the
+/// box again lets go). The joint must be picked first.
+fn arm_size_up_to(app: &mut SolveApp, d: &mut Dialog) {
+    let count = d.inputs.first().map_or(0, |input| input.items.len());
+    let Kind::Weld(state) = &mut d.kind else { return };
+    if state.size_from.take().is_some() {
+        state.panel.size_target_active = false;
+        return;
+    }
+    if count == 0 {
+        d.refuse(app, "Size up to: pick the joint first, then click this box and pick the edge, face or corner the weld should reach.".into());
+        return;
+    }
+    state.size_from = Some(count);
+    state.panel.size_target_active = true;
+    app.set_status(tr!(app, "ui.weld.pick_in_view").to_string(), false);
+}
+
+/// The fillet's size measured once (T355) up to the pick made since Size up to's box was
+/// clicked (an edge, a face or a corner the weld should reach): the picks before it name the
+/// joint, the number goes into the size box and that pick is taken out of the weld's picks
+/// again, measured or not. A refusal is shown in the builder's words. Nothing is measured when
+/// the box was not armed or a pick was taken out instead: the box just lets go.
+fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    state.panel.size_target_active = false;
+    let armed = state.size_from.take();
+    let target =
+        d.inputs.first_mut().and_then(|input| if armed.is_some_and(|n| input.items.len() > n.max(1)) { take_last_pick(input) } else { None });
+    let Some(target) = target else { return };
+    let key = match &d.kind {
+        Kind::Weld(state) if state.panel.legs_unequal() || state.panel.unequal_legs => "z1",
+        Kind::Weld(state) if state.panel.size_by_leg => "z",
+        _ => "a",
+    };
+    let measured = request(d).and_then(|mut weld| {
+        if let Some(raw) = weld.as_object_mut() {
+            for key in ["replace", "size", "symbol"] {
+                raw.remove(key);
+            }
+        }
+        let pick = pick_of(&target).ok_or_else(|| "Size up to: pick an edge, a face or a corner.".to_owned())?;
+        app.run("weld.size_up_to", json!({"weld": weld, "size": key, "target": pick}))
+    });
+    let value = measured.as_ref().ok().and_then(|v| v.get("value_mm")).and_then(Value::as_f64);
+    match value {
+        Some(value) => {
+            if let Kind::Weld(state) = &mut d.kind {
+                // measured in mm, shown in the panel's unit: to a hundredth of a mm, a ten-thousandth of an inch
+                let places = if state.panel.unit.1 > 1.0 { 4 } else { 2 };
+                let text = format!("{:.places$}", value / state.panel.unit.1);
+                let text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
+                match key {
+                    "z1" => state.panel.size.z1 = text,
+                    "z" => state.panel.size.z = text,
+                    _ => state.panel.size.a = text,
+                }
+            }
+            d.error = None;
+        }
+        None => d.refuse(app, measured.err().unwrap_or_else(|| "Size up to: no size was measured.".to_owned())),
+    }
+    chips(d, false);
+}
+
+/// "All points of this sketch" (pg2 task 8): every lone point of the sketch a point was picked
+/// from, where its sketch puts it now, added as a place of its own (each a chip that can be
+/// taken out again); the ones picked already are kept once.
+fn all_sketch_points(app: &SolveApp, d: &mut Dialog) {
+    let Kind::Weld(state) = &d.kind else { return };
+    let Some(sketch) = state.point_sketch else { return };
+    let points: Vec<_> = crate::viewport::standalone_sketch_points(app).into_iter().filter(|(s, _)| *s == sketch).map(|(_, p)| p).collect();
+    let Some(input) = d.inputs.first_mut() else { return };
+    for point in points {
+        let same = |q: &cad_values::Vec3| {
+            let d = *q - point;
+            d.x * d.x + d.y * d.y + d.z * d.z <= 1e-18
+        };
+        let picked = input.items.iter().any(|sel| matches!(sel, Sel::Vertex { point: q, .. } if same(q)));
+        if !picked {
+            input.items.push(Sel::Vertex { body: String::new(), point });
+        }
+    }
+    chips(d, true);
+}
+
+/// OK on picks of several types (#24180 W7): every weld of the "Will create" list made through
+/// weld.create, each with its row's settings and picks, and all of them taken back by one undo.
+/// A weld that cannot be made stops there with why: the welds made so far stay, and the picks of
+/// the rest stay picked (split again); with none made, the panel shows that weld's row.
+/// `keep_open`: New weld bead, the panel stays open for the next welds. False: the panel closes.
+fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
+    let Kind::Weld(state) = &mut d.kind else { return false };
+    if let Some(row) = state.mixed.rows.get_mut(state.mixed.at) {
+        row.1 = state.panel.clone();
+    }
+    let rows = state.mixed.rows.clone();
+    let (start_doc, start) = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
+    let mut made = Vec::new();
+    let mut failed = None;
+    for (k, row) in rows.iter().enumerate() {
+        if let Kind::Weld(state) = &mut d.kind {
+            state.mixed.at = k;
+            state.panel = row.1.clone();
+        }
+        match request(d).and_then(|p| app.run("weld.create", p)) {
+            Ok(created) => made.extend(created.get("id").and_then(Value::as_u64)),
+            Err(why) => {
+                failed = Some((k, why));
+                break;
+            }
+        }
+    }
+    if made.len() > 1 {
+        let label = app.session.undo.last().map(|s| s.label.clone()).unwrap_or_default();
+        crate::undo_merge::merge_undo(&mut app.session.undo, &start_doc, &start, &label);
+    }
+    let Kind::Weld(state) = &mut d.kind else { return false };
+    for id in &made {
+        if !state.made.contains(id) {
+            state.made.push(*id);
+        }
+    }
+    let rest: Option<Vec<usize>> = match &failed {
+        None if !keep_open => return false,
+        None => Some(Vec::new()),
+        Some((k, _)) => (!made.is_empty()).then(|| rows[*k..].iter().flat_map(|row| row.0.iter().copied()).collect()),
+    };
+    if let Some(rest) = rest {
+        state.mixed = Mixed::default();
+        applied_again(app, state);
+        if let Some(input) = d.inputs.first_mut() {
+            let kept = input.items.iter().enumerate().filter(|(i, _)| rest.contains(i)).map(|(_, sel)| sel.clone()).collect();
+            input.items = kept;
+        }
+    }
+    match failed {
+        Some((_, why)) => d.refuse(app, why),
+        None => d.error = None,
+    }
+    true
 }
 
 /// Handle the same events for the live host and headless lifecycle tests.
 pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -> bool {
     match event {
         WeldPanelEvent::Cancel => return false,
+        WeldPanelEvent::Done | WeldPanelEvent::NewBead if matches!(&d.kind, Kind::Weld(state) if !state.mixed.rows.is_empty()) => {
+            return make_all(app, d, event == WeldPanelEvent::NewBead);
+        }
+        WeldPanelEvent::EditRow(k) => {
+            if let Kind::Weld(state) = &mut d.kind {
+                show_row(state, k);
+            }
+        }
         WeldPanelEvent::Done | WeldPanelEvent::NewBead => {
-            let Kind::Weld(state) = &d.kind else { return true };
-            let result = params(state).and_then(|p| app.run("weld.create", p));
+            let result = request(d).and_then(|p| {
+                if let Kind::Weld(state) = &d.kind {
+                    crate::weld_panel::symbol::look(&state.panel)?;
+                    crate::weld_panel::symbol::bead_colour(&state.panel)?;
+                }
+                app.run("weld.create", p)
+            });
             match result {
-                Ok(_) if event == WeldPanelEvent::Done => return false,
-                Ok(_) => {
+                Ok(created) => {
+                    // what the builder said of the weld just made, from the beads the evaluation
+                    // laid: shown in the panel kept open, or on the status line when it closes
+                    let told = built_notices(app, created["id"].as_u64());
+                    if event == WeldPanelEvent::Done {
+                        tell_on_status(app, &told);
+                        return false;
+                    }
                     if let Kind::Weld(state) = &mut d.kind {
-                        state.panel.picks = Picks::default();
-                        state.panel.notices.clear();
-                        state.panel.number = next_number(app);
+                        if let Some(id) = created.get("id").and_then(Value::as_u64)
+                            && !state.made.contains(&id)
+                        {
+                            state.made.push(id);
+                        }
+                        applied_again(app, state);
+                        state.panel.notices = told;
+                    }
+                    if let Some(input) = d.inputs.first_mut() {
+                        input.items.clear();
                     }
                     d.error = None;
                 }
@@ -128,63 +2088,330 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
             }
         }
         WeldPanelEvent::DefineSymbol => d.refuse(app, tr!(app, "ui.weld.create.symbol_unavailable").into()),
-        WeldPanelEvent::Pick(_) | WeldPanelEvent::PickAgain(_) => d.refuse(app, tr!(app, "ui.weld.create.local_picks").into()),
+        WeldPanelEvent::Pick(_) | WeldPanelEvent::PickAgain(_) => app.set_status(tr!(app, "ui.weld.pick_in_view").to_string(), false),
+        WeldPanelEvent::PicksChanged => chips(d, true),
+        WeldPanelEvent::SketchChain(on) => {
+            d.set_input_chain(&app.session, 0, on);
+            chips(d, false);
+        }
+        WeldPanelEvent::SizeUpTo => arm_size_up_to(app, d),
+        WeldPanelEvent::AllSketchPoints => all_sketch_points(app, d),
+        WeldPanelEvent::EditMade(id) => edit_made(app, d, id),
+        // W17: the edited weld's 3D symbol back to its default place, one undo step (a weld not
+        // made yet has none to reset)
+        WeldPanelEvent::SymbolPlaceReset => {
+            let Kind::Weld(state) = &d.kind else { return true };
+            if let Some(id) = state.editing {
+                match app.run("weld.symbol.place", json!({ "id": id, "reset": true })) {
+                    Ok(_) => d.error = None,
+                    Err(error) => d.refuse(app, error),
+                }
+            }
+        }
         _ => {}
     }
     true
 }
 
-/// Use the same Panel placement and surface as the other tool dialogs.
-pub fn show(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog) {
-    // Undo or a programmatic create can change the next number while the form is open.
+/// After the shared tool host applied the dialog's weld (the production path, whose panel body
+/// emits no Done or New Bead): what the builder said of the weld just made, the design's newest,
+/// from the beads the evaluation laid. Kept open for the next bead (`again`), the panel shows
+/// every notice; closing, the status line tells them all.
+pub(crate) fn applied(app: &mut SolveApp, d: &mut Dialog, again: bool) {
+    // `weld.create` adds the new weld after the others
+    let newest = app.session.doc.welds.last().map(|w| w.id);
+    let told = built_notices(app, newest);
+    if !again {
+        tell_on_status(app, &told);
+    } else if let Kind::Weld(state) = &mut d.kind {
+        state.panel.notices = told;
+    }
+}
+
+/// Every notice of `told` on the status line, in the builder's order (a gap and a hole under the
+/// toe both); nothing when there is none.
+fn tell_on_status(app: &mut SolveApp, told: &[WeldNotice]) {
+    let text = told.iter().filter_map(|n| n.text.as_deref()).collect::<Vec<_>>().join(" ");
+    if !text.is_empty() {
+        app.set_localized_status(text, false);
+    }
+}
+
+/// The shared tool host owns placement, keyboard routing, validation and actions.
+pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody) {
+    // a face or edge clicked again is taken out, except where the type takes places on one face
+    collect_for_type(d);
+    // A bead is drawn like a body but is none: a pick on a bead is dropped.
+    let world = app.session.world_state().unwrap_or_default();
+    if let Some(input) = d.inputs.first_mut() {
+        input.items.retain(|sel| match sel {
+            Sel::Face { body, .. } | Sel::Edge { body, .. } => world.body(body).is_some(),
+            _ => true,
+        });
+        // a sketch point picked is a fixed point where its sketch puts it now
+        let mut sketch_picked = None;
+        for sel in &mut input.items {
+            let Sel::SketchPoint { id } = sel else { continue };
+            let at = id.split_once(':').and_then(|(sketch, point)| {
+                let sketch = sketch.parse::<u64>().ok()?;
+                sketch_picked = Some(sketch);
+                crate::primitive_placement::world_point(&app.session, &Sel::ExternalSketchPoint { sketch, id: point.to_string() })
+            });
+            if let Some(point) = at {
+                *sel = Sel::Vertex { body: String::new(), point };
+            }
+        }
+        let none_left = input.items.is_empty();
+        // (pg2 task 8) all points of that sketch are offered until the picks are cleared
+        if let Kind::Weld(state) = &mut d.kind {
+            if none_left {
+                state.point_sketch = None;
+            } else if sketch_picked.is_some() {
+                state.point_sketch = sketch_picked;
+            }
+            state.panel.sketch_points = state.point_sketch.is_some();
+        }
+    }
+    // Size up to's box armed: only a fillet has it; a pick made since is what the weld reaches
+    if let Kind::Weld(state) = &mut d.kind
+        && state.panel.weld_type != WeldType::Fillet
+    {
+        state.size_from = None;
+        state.panel.size_target_active = false;
+    }
+    let reached = match (&d.kind, d.inputs.first()) {
+        (Kind::Weld(state), Some(input)) => state.size_from.is_some_and(|n| n != input.items.len()),
+        _ => false,
+    };
+    if reached {
+        size_up_to(app, d);
+    }
+    chips(d, false);
+    // a stud picked by its own part (its foot edge or its side) takes its size from that part
+    let stud_picked =
+        d.inputs.first().and_then(|input| input.items.iter().find(|sel| matches!(sel, Sel::Face { .. } | Sel::Edge { .. }))).is_some_and(|sel| {
+            match sel {
+                Sel::Edge { .. } => true,
+                Sel::Face { body, index, .. } => world.body(body).is_some_and(|part| part.body.planar_face(*index).is_none()),
+                _ => false,
+            }
+        });
+    // a butt weld's two faces touching on a mitre (B18): toe width asked for, no concave face
+    let mitre_joint = matches!(&d.kind, Kind::Weld(state) if state.panel.weld_type == WeldType::Butt)
+        && d.inputs.first().is_some_and(|input| {
+            let faces: Vec<(&String, usize)> = input
+                .items
+                .iter()
+                .filter_map(|sel| match sel {
+                    Sel::Face { body, index, .. } => Some((body, *index)),
+                    _ => None,
+                })
+                .collect();
+            match faces[..] {
+                [(a, fa), (b, fb)] if a != b => world
+                    .body(a)
+                    .zip(world.body(b))
+                    .is_some_and(|(pa, pb)| solidcraft_feature_weld::weld_mitre::touching_mitre(&pa.body, fa, &pb.body, fb)),
+                _ => false,
+            }
+        });
     if let Kind::Weld(state) = &mut d.kind {
-        state.panel.number = next_number(app);
+        state.panel.stud_picked = stud_picked;
+        state.panel.mitre_joint = mitre_joint;
     }
-    let t = Tokens::get();
-    let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
-    if !vp.is_finite() || !vp.is_positive() {
-        app.dialog = Some(d);
-        return;
+    if follow_picks(app, d) {
+        // look again for the type or the preview's beads worked out off the window thread
+        // (soon: a preview is often ready within a few milliseconds)
+        host.request_frame_after(std::time::Duration::from_millis(5));
     }
-    let placement = crate::shell::editor_space(app, vp);
-    let side = crate::frame::Side::Right;
-    let top = crate::shell::panel_top(app, placement, placement.bottom(), side);
-    let drag_bounds = crate::shell::tool_drag_rect(app, vp);
-    let docked = egui::pos2(side.anchor_x(placement), top);
-    let moved = crate::frame::dock_offset_of(ctx, side.dialog_offset_key(), d.opened);
-    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
-    let frame = crate::ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
-    let panel = crate::ui_kit::Panel::new(tr!(app, "ui.weld.title"), egui::Id::unique("weld_create_panel"), anchor, drag_bounds, side, frame)
-        .width(t.form_card_width + 2.0 * (t.space_24 + t.space_16));
-    let frame = panel.positioned_frame(ctx);
-    let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
-    let size = egui::vec2(
-        (panel.width.min(drag_bounds.width()) - frame.total_margin().sum().x).max(0.0),
-        (drag_bounds.bottom() - panel.bounded_anchor(ctx).y - gap - frame.total_margin().sum().y).max(0.0),
-    );
-    let mut painted = false;
-    let mut local = if let Kind::Weld(state) = &mut d.kind { std::mem::take(&mut state.panel) } else { WeldPanelState::default() };
-    let response = panel.window(ctx).fixed_size(size).show(ctx, |ui| {
-        painted = ui.is_visible() && !ui.is_sizing_pass();
-        let title = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(size.x, t.form_header_height));
-        crate::frame::drag_dock(ui, title, side.dialog_offset_key(), moved, panel.bounded_anchor(ctx) - docked);
-        crate::weld_panel::show_contents(ui, &mut local, &t, size.y, |ui| crate::dialogs::error_rows(app, ctx, &mut d, ui))
-    });
+    chips(d, false);
+    if let (Kind::Weld(state), Some(input)) = (&mut d.kind, d.inputs.first()) {
+        list_rows(app, state, &input.items);
+    }
     if let Kind::Weld(state) = &mut d.kind {
-        state.panel = local;
+        if state.editing.is_none() {
+            state.panel.number = nth_number(app, state.mixed.at);
+        }
+        list_made(app, state);
+        // why the weld cannot be placed yet, in red above the fields (never scrolls the panel)
+        if let Some(why) = &state.why {
+            host.show([crate::tool_form::Field::warning("weld_why", why)]);
+        }
+        // what the user is told about the bead drawn: a size made smaller to fit, say
+        for (k, note) in state.notes.iter().enumerate() {
+            let id = format!("weld_note_{k}");
+            host.show([crate::tool_form::Field::hint(&id, note)]);
+        }
+        let requested = crate::weld_panel::show_body(host, &mut state.panel);
+        event(app, d, requested);
     }
-    app.viewport.dialog_rect = response.as_ref().filter(|_| painted).map(|r| r.response.rect);
-    if let Some(rect) = app.viewport.dialog_rect {
-        crate::scenario::publish_rect("dialog:window", rect);
-        crate::scenario::publish_rect("dialog:outer", rect);
-        crate::scenario::publish_target("dialog:card", rect);
+    // the pick whose row is under the pointer is lit in the view, as other tools' lists light theirs
+    let hovered = match (&d.kind, d.inputs.first()) {
+        (Kind::Weld(state), Some(input)) => {
+            state.panel.pick_hovered.and_then(|i| input.items.iter().filter(|sel| chip(sel).is_some()).nth(i)).cloned()
+        }
+        _ => None,
+    };
+    let hovered = hovered.map(|sel| (0, sel));
+    if d.list_hover != hovered {
+        d.list_hover = hovered;
+        host.request_frame_after(std::time::Duration::ZERO);
     }
-    let requested = if std::mem::take(&mut d.confirm) { WeldPanelEvent::Done } else { response.and_then(|r| r.inner).unwrap_or_default() };
-    if event(app, &mut d, requested) {
-        app.dialog = Some(d);
+    // the type the clicks or the panel chose in this frame takes the next click its own way
+    collect_for_type(d);
+}
+
+/// The weld symbol's editor, in its own window while it is open.
+pub(crate) fn symbol_window(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    // what the parts cannot build, as the preview found it
+    let found: Vec<String> = state.why.iter().chain(&state.notes).cloned().collect();
+    let requested = crate::weld_panel::symbol_window(ctx, &mut state.panel, &found);
+    if requested != crate::weld_panel::WeldPanelEvent::None {
+        event(app, d, requested);
     }
+}
+
+/// The notices the weld panel words of weld `id`, as its beads were last built (the session's
+/// `weld_notices`, #24180 W19): none when it is not built.
+pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
+    let Some(notices) = id.and_then(|id| app.session.weld_notices(id)) else {
+        return Vec::new();
+    };
+    notices
+        .iter()
+        .filter_map(|n| n.told())
+        .filter_map(|told| {
+            let value = |name: &str| told.values.iter().find(|(n, _)| *n == name).map(|&(_, v)| v);
+            match told.code {
+                "stops_at_gap" => {
+                    let (stretches, length) = (value("stretches")?, value("length")?);
+                    let (stretches, length) = (format!("{stretches:.0}"), format!("{length:.1}"));
+                    let text = tr!(app, "ui.weld.notice.stops_at_gap", stretches = &stretches, length = &length);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.stops_at_gap", text: Some(text), action: None })
+                }
+                "stops_past_fillet_angle" => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let degrees = format!("{:.0}", value("degrees")?);
+                    let text = tr!(app, "ui.weld.notice.stops_past_fillet_angle", degrees = &degrees, source = source);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.stops_past_fillet_angle", text: Some(text), action: None })
+                }
+                "stops_where_leg_leaves_face" => {
+                    let degrees = format!("{:.0}", value("degrees")?);
+                    let text = tr!(app, "ui.weld.notice.stops_where_leg_leaves_face", degrees = &degrees);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.stops_where_leg_leaves_face", text: Some(text), action: None })
+                }
+                "hole_under_toe" => {
+                    let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
+                    let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
+                }
+                "clash" => {
+                    let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
+                    let text = tr!(app, "ui.weld.notice.clash_part", part = part);
+                    Some(WeldNotice { kind: NoticeKind::Clash, message: "ui.weld.notice.clash_part", text: Some(text), action: None })
+                }
+                code @ ("row_end_gap" | "row_inset" | "row_spacing") => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let (value, passes) = (format!("{:.1}", value("value")?), format!("{:.1}", value("passes")?));
+                    let (message, text) = match code {
+                        "row_end_gap" => {
+                            ("ui.weld.notice.row_end_gap", tr!(app, "ui.weld.notice.row_end_gap", value = &value, passes = &passes, source = source))
+                        }
+                        "row_inset" => {
+                            ("ui.weld.notice.row_inset", tr!(app, "ui.weld.notice.row_inset", value = &value, passes = &passes, source = source))
+                        }
+                        _ => {
+                            ("ui.weld.notice.row_spacing", tr!(app, "ui.weld.notice.row_spacing", value = &value, passes = &passes, source = source))
+                        }
+                    };
+                    Some(WeldNotice { kind: NoticeKind::Warn, message, text: Some(text), action: None })
+                }
+                "joints_lost" => {
+                    let why = told.words.iter().find(|(n, _)| *n == "why").map(|(_, w)| w.as_str())?;
+                    let count = format!("{:.0}", value("count")?);
+                    let text = tr!(app, "ui.weld.notice.joints_lost", count = &count, why = why);
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.joints_lost", text: Some(text), action: None })
+                }
+                "concavity_past_standard" => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let (throat, size) = (format!("{:.1}", value("throat")?), format!("{:.1}", value("size")?));
+                    let text = tr!(app, "ui.weld.notice.concavity_past_standard", throat = &throat, size = &size, source = source);
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.concavity_past_standard", text: Some(text), action: None })
+                }
+                "stack_differs" => {
+                    let word = |name: &str| told.words.iter().find(|(n, _)| *n == name).map(|(_, w)| w.as_str());
+                    let (sheets, first) = (word("sheets")?, word("first")?);
+                    let number = |name: &str| value(name).map(|v| format!("{v:.0}"));
+                    let (spot, count) = (number("spot")?, number("count")?);
+                    let (first_spot, first_count) = (number("first_spot")?, number("first_count")?);
+                    let text = tr!(
+                        app,
+                        "ui.weld.notice.stack_differs",
+                        spot = &spot,
+                        sheets = sheets,
+                        count = &count,
+                        first_spot = &first_spot,
+                        first = first,
+                        first_count = &first_count
+                    );
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.stack_differs", text: Some(text), action: None })
+                }
+                "angle_outside_standard" => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let [degrees, least, most] = [value("degrees")?, value("least")?, value("most")?].map(|v| format!("{v:.0}"));
+                    let text = tr!(app, "ui.weld.notice.angle_outside_standard", degrees = &degrees, least = &least, most = &most, source = source);
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.angle_outside_standard", text: Some(text), action: None })
+                }
+                "angle_outside_preparation" => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let [degrees, least, most] = [value("degrees")?, value("least")?, value("most")?].map(|v| format!("{v:.0}"));
+                    let text =
+                        tr!(app, "ui.weld.notice.angle_outside_preparation", degrees = &degrees, least = &least, most = &most, source = source);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.angle_outside_preparation", text: Some(text), action: None })
+                }
+                "row_past_joint" => {
+                    let [built, saved] = [value("built")?, value("saved")?].map(|v| format!("{v:.0}"));
+                    let length = format!("{:.1}", value("length")?);
+                    let text = tr!(app, "ui.weld.notice.row_past_joint", built = &built, saved = &saved, length = &length);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.row_past_joint", text: Some(text), action: None })
+                }
+                "around_ends_flush" => {
+                    let text = tr!(app, "ui.weld.notice.around_ends_flush").to_owned();
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.around_ends_flush", text: Some(text), action: None })
+                }
+                "convex_built_flat" => {
+                    let text = tr!(app, "ui.weld.notice.convex_built_flat").to_owned();
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.convex_built_flat", text: Some(text), action: None })
+                }
+                _ => None,
+            }
+        })
+        // their lengths in the design's unit (item 18)
+        .map(|n| WeldNotice { text: n.text.map(|t| app.session.weld_text(&t)), ..n })
+        .collect()
+}
+
+pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
+    // the next weld is a new one: nothing the edited one was saved with goes along unseen
+    (state.editing, state.saved, state.start) = (None, None, None);
+    state.panel.spot_row = None;
+    state.panel.picks = Picks::default();
+    state.panel.notices.clear();
+    state.panel.number = next_number(app);
+}
+
+#[test]
+fn weld_editor_closure_retires_background_work() {
+    let jobs = Jobs::default();
+    let copy = jobs.clone();
+    let task = jobs.editor.0.next_task();
+    drop(jobs);
+    assert!(task.current());
+    drop(copy);
+    assert!(!task.current());
 }
 
 #[cfg(test)]
 #[path = "dialogs_weld_tests.rs"]
-mod tests;
+pub(crate) mod tests;

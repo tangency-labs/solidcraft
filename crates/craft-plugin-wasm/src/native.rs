@@ -80,6 +80,7 @@ fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, grant
     Ok(())
 }
 include!(concat!(env!("OUT_DIR"), "/panels.rs"));
+include!(concat!(env!("OUT_DIR"), "/panels_v2.rs"));
 include!(concat!(env!("OUT_DIR"), "/exporter.rs"));
 
 /// An exporter reads the design through commands and reports progress as it goes. An import the
@@ -92,6 +93,8 @@ const MAX_IMPORT_FILES: usize = 4096;
 const O_NONBLOCK: i32 = 0o4000;
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 const O_NONBLOCK: i32 = 0x4;
+/// One log message, and all of one call's log messages together (docs/plugin-runtime.md).
+const MAX_LOG_MESSAGE_BYTES: usize = 1024;
 const MAX_LOG_BYTES: usize = 64 * 1024;
 const EPOCH_POLL: Duration = Duration::from_millis(10);
 /// The most components a path inside a granted or input folder may have.
@@ -163,6 +166,11 @@ fn wait_prefix<T>(reply: &mpsc::Receiver<Result<T>>, end: Instant) -> Result<T> 
 
 fn limit(name: &str) -> HostError {
     HostError::LimitExceeded { limit: name.into() }
+}
+/// A byte-size limit the plugin hit. The message names the limit, its value and the size at hand: a
+/// bare limit name never told the author which call to make smaller (#25866).
+fn size_limit(name: &str, max: usize, actual: usize) -> HostError {
+    HostError::LimitExceeded { limit: format!("{name} ({max} bytes): {actual} bytes") }
 }
 /// The deadline passed. [`with_limits`] fills in the enforced deadline.
 fn deadline() -> HostError {
@@ -236,15 +244,17 @@ fn stopped_clock<H: PluginHost>(host: &H) -> Option<Instant> {
 /// A duration budget avoids overflowing an Instant for large user-approved deadlines.
 struct GuestDeadline {
     remaining: Duration,
+    budget_ms: u64,
     running_since: Option<Instant>,
 }
 impl GuestDeadline {
     fn new(milliseconds: u64) -> Self {
-        Self { remaining: Duration::from_millis(milliseconds), running_since: None }
+        Self { remaining: Duration::from_millis(milliseconds), budget_ms: milliseconds, running_since: None }
     }
     /// The budget that is left until `end`: a dialog's source reads and guest hook share one deadline.
     fn until(end: Instant) -> Self {
-        Self { remaining: end.saturating_duration_since(Instant::now()), running_since: None }
+        let remaining = end.saturating_duration_since(Instant::now());
+        Self { remaining, budget_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX), running_since: None }
     }
     fn transition(&mut self, hook: CallHook, now: Instant) {
         if hook.entering_host() {
@@ -254,6 +264,9 @@ impl GuestDeadline {
         } else {
             self.running_since.get_or_insert(now);
         }
+    }
+    fn running_ms(&self) -> u64 {
+        u64::try_from(Duration::from_millis(self.budget_ms).saturating_sub(self.remaining).as_millis()).unwrap_or(u64::MAX)
     }
     fn expired(&self, now: Instant) -> bool {
         self.running_since.map_or(Duration::ZERO, |started| now.saturating_duration_since(started)) >= self.remaining
@@ -288,8 +301,10 @@ struct State<H> {
     created_dirs: Vec<(String, PathBuf)>,
     clock: bool,
     forms: bool,
-    limits: StoreLimits,
+    limits: MemoryLimits,
     execution_limits: Limits,
+    /// Snapshot of Wasmtime fuel at the latest guest-to-host boundary.
+    fuel_remaining: u64,
     failed: Option<HostError>,
     calls: u64,
     max_calls: u64,
@@ -304,6 +319,8 @@ struct State<H> {
 struct ImportState {
     /// The folder of the file being imported, opened by the app's authority.
     dir: Dir,
+    /// Where `dir` is, for the host's check of hidden names.
+    folder: PathBuf,
     /// Prefix snapshot and full size during a read-only dialog hook.
     dialog: Option<(Vec<u8>, u64)>,
     name: String,
@@ -413,7 +430,8 @@ impl<H: PluginHost> commands::Host for State<H> {
     fn run(&mut self, command: String, args: String) -> std::result::Result<String, PluginError> {
         self.check()?;
         if args.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("command JSON size")));
+            let limit = format!("command JSON size ({MAX_JSON_BYTES} bytes): {command} sent {} bytes", args.len());
+            return Err(self.fail(HostError::LimitExceeded { limit }));
         }
         let Some(schema) = self.commands.get(&command) else {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("command {command} is not granted") }));
@@ -428,10 +446,18 @@ impl<H: PluginHost> commands::Host for State<H> {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("edit command {command} from read entry") }));
         }
         let args = serde_json::from_str(&args).map_err(|e| self.fail(HostError::InvalidInput { field: command.clone(), reason: e.to_string() }))?;
-        let result = self.host.run_command(&command, &args).map_err(|e| self.fail(e))?;
+        // A command's own error is an answer the entry can act on, as from a script; the host
+        // left the design as it was (#25682). A refused permission, a limit or a cancel fails the run.
+        let result = self.host.run_command(&command, &args).map_err(|e| match e {
+            HostError::CommandFailed { .. } => wit_error(e),
+            e => self.fail(e),
+        })?;
         let text = serde_json::to_string(&result).map_err(|e| self.fail(trap(e.to_string())))?;
         if text.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("command result size")));
+            // The refusal names the command and both sizes: the plugin author can only make the
+            // call they can see smaller, and the bare limit name never said which this was (#25866).
+            let limit = format!("command result size ({MAX_JSON_BYTES} bytes): {command} returned {} bytes", text.len());
+            return Err(self.fail(HostError::LimitExceeded { limit }));
         }
         Ok(text)
     }
@@ -495,7 +521,7 @@ impl<H: PluginHost> design_state::Host for State<H> {
         let token = self.host.design_token().map_err(|error| self.fail(error))?;
         let text = serde_json::to_string(&token).map_err(|error| self.fail(trap(error.to_string())))?;
         if text.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("design token JSON size")));
+            return Err(self.fail(size_limit("design token JSON size", MAX_JSON_BYTES, text.len())));
         }
         Ok(text)
     }
@@ -506,8 +532,14 @@ impl<H: PluginHost> log::Host for State<H> {
             return;
         }
         self.log_bytes = self.log_bytes.saturating_add(message.len());
-        if message.len() > 1024 || self.log_bytes > MAX_LOG_BYTES {
-            self.fail(limit("log size"));
+        // The two limits are separate and the plugin can only act on the one it hit: a long message
+        // is shortened, a call that logged too much in total is not.
+        if message.len() > MAX_LOG_MESSAGE_BYTES {
+            self.fail(size_limit("log message length", MAX_LOG_MESSAGE_BYTES, message.len()));
+            return;
+        }
+        if self.log_bytes > MAX_LOG_BYTES {
+            self.fail(size_limit("log total bytes", MAX_LOG_BYTES, self.log_bytes));
             return;
         }
         let clean: String = message.chars().filter(|c| !c.is_control()).collect();
@@ -527,6 +559,16 @@ impl<H: PluginHost> log::Host for State<H> {
     }
 }
 impl<H: PluginHost> control::Host for State<H> {
+    fn usage(&mut self) -> control::RunUsage {
+        control::RunUsage {
+            fuel_used: self.execution_limits.fuel.saturating_sub(self.fuel_remaining),
+            fuel_limit: self.execution_limits.fuel,
+            host_calls_used: self.calls,
+            host_calls_limit: self.max_calls,
+            elapsed_ms: self.deadline.running_ms(),
+            deadline_ms: self.deadline.budget_ms,
+        }
+    }
     fn progress(&mut self, fraction: f32, message: String) {
         if self.check().is_err() {
             return;
@@ -580,21 +622,21 @@ impl<H: PluginHost> storage::Host for State<H> {
         }
         self.check()?;
         if data.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("storage write size")));
+            return Err(self.fail(size_limit("storage write size", MAX_JSON_BYTES, data.len())));
         }
         self.host.storage_put_blob(&name, &data, cache, append).map_err(|error| self.storage_error(error))
     }
     fn get_blob(&mut self, plugin: Option<String>, name: String, offset: u64, len: u32) -> std::result::Result<Vec<u8>, PluginError> {
         self.check()?;
         if len as usize > MAX_JSON_BYTES {
-            return Err(self.fail(limit("storage read size")));
+            return Err(self.fail(size_limit("storage read size", MAX_JSON_BYTES, len as usize)));
         }
         self.host.storage_get_blob(plugin.as_deref(), &name, offset, len).map_err(|error| self.storage_error(error))
     }
     fn get_document(&mut self, plugin: Option<String>, offset: u64, len: u32) -> std::result::Result<Vec<u8>, PluginError> {
         self.check()?;
         if len as usize > MAX_JSON_BYTES {
-            return Err(self.fail(limit("storage read size")));
+            return Err(self.fail(size_limit("storage read size", MAX_JSON_BYTES, len as usize)));
         }
         self.host.storage_get_document(plugin.as_deref(), offset, len).map_err(|error| self.storage_error(error))
     }
@@ -639,7 +681,9 @@ impl<H: PluginHost> files::Host for State<H> {
             return Err(wit_error(HostError::InvalidInput { field: "path".into(), reason: "no such file".into() }));
         };
         if bytes.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("file read size")));
+            // The read above stops one byte past the limit, so this says the file is over it rather
+            // than its full size.
+            return Err(self.fail(size_limit("file read size", MAX_JSON_BYTES, bytes.len())));
         }
         Ok(bytes)
     }
@@ -652,7 +696,7 @@ impl<H: PluginHost> files::Host for State<H> {
         self.file_path(&grant, &path, true)?;
         let path: PathBuf = Path::new(&path).components().collect();
         if data.len() > MAX_JSON_BYTES {
-            return Err(self.fail(limit("file write size")));
+            return Err(self.fail(size_limit("file write size", MAX_JSON_BYTES, data.len())));
         }
         let mut created = Vec::new();
         let write = (|| -> std::io::Result<PathBuf> {
@@ -733,15 +777,21 @@ impl<H: PluginHost> State<H> {
         let plain = path.len() <= 4096
             && !relative.as_os_str().is_empty()
             && relative.components().count() <= MAX_PATH_COMPONENTS
-            && relative.components().all(|c| matches!(c, PathComponent::Normal(name) if !name.to_string_lossy().starts_with('.')));
+            && relative.components().all(|c| matches!(c, PathComponent::Normal(_)));
+        let not_plain = || HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") };
         if !plain {
-            return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") }));
+            return Err(self.fail(not_plain()));
         }
         let Some(import) = self.import.as_ref() else {
             return Err(self.fail(HostError::Cancelled));
         };
         if let Err(error) = refuse_links(&import.dir, &relative) {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {error}") }));
+        }
+        // Only now: the host may resolve the path, which follows links, and a link can lead to a
+        // network share.
+        if self.host.hidden_beside_import(&import.folder, &relative) {
+            return Err(self.fail(not_plain()));
         }
         Ok(relative)
     }
@@ -1111,7 +1161,11 @@ pub(super) fn dialog_fields<H: PluginHost + 'static>(
     if !runtime.entries.iter().any(|e| e.name == entry && e.dialog_hook) {
         return (host, Err(component_error("entry has no dialog hook")));
     }
-    runtime.limits.fuel = runtime.limits.fuel.min(ceilings.max_fuel).min(10_000_000);
+    // The hook's fuel is the entry's request within the ceiling, as #26024 says for every hook,
+    // so Max plugin fuel and an approved request both reach it; a fixed 10,000,000 cap here made
+    // the fuel-stop message's advice untrue for a dialog hook (#31381). What keeps a hook short
+    // is its 250 ms deadline below, and the host-call and memory ceilings still apply.
+    runtime.limits.fuel = runtime.limits.fuel.min(ceilings.max_fuel);
     runtime.limits.memory_mib = runtime.limits.memory_mib.min(ceilings.max_memory_mib).min(16);
     runtime.limits.deadline_ms = runtime.limits.deadline_ms.min(250);
     runtime.limits.stack_kib = runtime.limits.stack_kib.map(|kib| kib.min(512));
@@ -1266,8 +1320,12 @@ fn execute<H: PluginHost + 'static>(
     // deadline counts guest (Wasm) running time like every other entry's, so one mechanism covers
     // both. The manifest's host-call budget, already held under the user's ceiling, still applies
     // and a job never has fewer calls than its progress reports need.
-    let (deadline_ms, max_calls) =
-        if entry.job { (options.job_deadline_ms, limits.host_calls.max(MAX_JOB_CALLS as u64)) } else { (limits.deadline_ms, limits.host_calls) };
+    // A dialog hook keeps the dialog deadline and call budget even when its entry is also a job.
+    let (deadline_ms, max_calls) = if entry.job && !dialog {
+        (options.job_deadline_ms, limits.host_calls.max(MAX_JOB_CALLS as u64))
+    } else {
+        (limits.deadline_ms, limits.host_calls)
+    };
     let stopped_at = stopped_clock(&host);
     let state = State {
         host,
@@ -1291,6 +1349,7 @@ fn execute<H: PluginHost + 'static>(
         deadline: GuestDeadline::new(deadline_ms),
         stopped_at,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 10_000),
         import: None,
         panels: runtime.ui.clone(),
@@ -1315,7 +1374,11 @@ fn execute<H: PluginHost + 'static>(
                 } else if runtime.is_exporter() {
                     exporter_bindings::ExporterPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 } else if ui::enabled(runtime) {
-                    panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                    if panel_v2(&engine, &component) {
+                        panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                    } else {
+                        panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                    }
                 } else {
                     // Command hooks may also import design-state or forms; the hook-only WIT world stays unchanged.
                     bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
@@ -1323,7 +1386,13 @@ fn execute<H: PluginHost + 'static>(
                 let guest = dialog_bindings::DialogPlugin::instantiate(&mut store, &component, &linker)?;
                 Ok(guest.craft_plugin_dialog_provider().call_update_fields(&mut store, &entry.name, &params)?.map_err(host_error))
             }
-            Wit::Current if ui::enabled(runtime) => ui::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event),
+            Wit::Current if ui::enabled(runtime) => {
+                if panel_v2(&engine, &component) {
+                    ui_v2::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                } else {
+                    ui::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                }
+            }
             Wit::Current => {
                 let mut linker = Linker::new(&engine);
                 link_host_query(&mut linker, &store.data().granted_capabilities)?;
@@ -1354,13 +1423,25 @@ fn execute<H: PluginHost + 'static>(
                 .map_err(|e| HostError::InvalidInput { field: "result".into(), reason: format!("entry result is not JSON: {e}") })?
         };
         if let Ok(remaining) = store.get_fuel() {
+            let fuel_consumed = limits.fuel.saturating_sub(remaining);
             ::log::debug!(
                 target: "craft_plugin_wasm",
-                "plugin entry completed: entry={}, fuel_consumed={}, fuel_remaining={remaining}, fuel_limit={}",
+                "plugin entry completed: entry={}, fuel_consumed={fuel_consumed}, fuel_remaining={remaining}, fuel_limit={}",
                 entry.name,
-                limits.fuel.saturating_sub(remaining),
                 limits.fuel
             );
+            let state = store.data_mut();
+            let usage = craft_plugin::RunUsage {
+                fuel_consumed,
+                fuel_limit: limits.fuel,
+                host_calls: state.calls,
+                host_calls_limit: state.max_calls,
+                memory_peak_bytes: u64::try_from(state.limits.peak_bytes).unwrap_or(u64::MAX),
+                memory_limit_bytes: u64::try_from(limits.memory_mib).unwrap_or(u64::MAX).saturating_mul(1024 * 1024),
+                running_ms: state.deadline.running_ms(),
+                deadline_ms,
+            };
+            state.host.run_usage(usage);
         }
         Ok(value)
     })();
@@ -1373,15 +1454,50 @@ fn execute<H: PluginHost + 'static>(
     )
 }
 
-fn store_limits(limits: &Limits, table_elements: usize) -> StoreLimits {
-    StoreLimitsBuilder::new()
+fn store_limits(limits: &Limits, table_elements: usize) -> MemoryLimits {
+    let inner = StoreLimitsBuilder::new()
         .memory_size(limits.memory_mib.saturating_mul(1024 * 1024))
         .instances(8)
         .memories(1)
         .tables(2)
         .table_elements(table_elements)
         .trap_on_grow_failure(true)
-        .build()
+        .build();
+    MemoryLimits { inner, peak_bytes: 0 }
+}
+
+/// The store's limits, which also remember the largest linear memory they allowed. A Wasm
+/// memory never shrinks, so that size is the run's peak.
+struct MemoryLimits {
+    inner: StoreLimits,
+    peak_bytes: usize,
+}
+impl wasmtime::ResourceLimiter for MemoryLimits {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        let allowed = self.inner.memory_growing(current, desired, maximum)?;
+        if allowed {
+            self.peak_bytes = self.peak_bytes.max(desired);
+        }
+        Ok(allowed)
+    }
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.inner.memory_grow_failed(error)
+    }
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        self.inner.table_growing(current, desired, maximum)
+    }
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.inner.table_grow_failed(error)
+    }
+    fn instances(&self) -> usize {
+        self.inner.instances()
+    }
+    fn tables(&self) -> usize {
+        self.inner.tables()
+    }
+    fn memories(&self) -> usize {
+        self.inner.memories()
+    }
 }
 
 /// Fuel, memory and the deadline and cancellation checks every epoch tick.
@@ -1391,6 +1507,10 @@ fn prepare_store<H: PluginHost + 'static>(store: &mut Store<State<H>>, limits: &
     store.set_fuel(limits.fuel).map_err(|e| trap(e.to_string()))?;
     store.set_epoch_deadline(1);
     store.call_hook(|mut context, hook| {
+        if hook.entering_host() {
+            let remaining = context.get_fuel()?;
+            context.data_mut().fuel_remaining = remaining;
+        }
         let now = context.data().now();
         context.data_mut().deadline.transition(hook, now);
         Ok(())
@@ -1561,7 +1681,11 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         } else if ui::enabled(runtime)
             || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
         {
-            panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+            if panel_v2(&engine, &component) {
+                panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+            } else {
+                panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+            }
         } else {
             bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         }
@@ -1583,8 +1707,16 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         exporter_bindings::ExporterPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else if ui::enabled(runtime) || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
     {
-        panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
-        panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        if panel_v2(&engine, &component) {
+            panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        } else {
+            panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        }
+        if panel_v2(&engine, &component) {
+            panel_v2_bindings::PanelPluginV2Pre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        } else {
+            panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        }
     } else {
         bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         bindings::CommandPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
@@ -1968,6 +2100,11 @@ fn engine_for(stack_bytes: usize, tier: Tier, parallel: bool, disk: Option<wasmt
     });
     // Wasmtime refuses a Wasm stack larger than its async stack, even for synchronous calls.
     config.async_stack_size(stack_bytes.saturating_add(1 << 20));
+    // No tables for the system unwinder outside Windows, whose ABI needs them (#29796). Only
+    // outside unwinders read them: Wasmtime walks Wasm frames itself, and a host function's panic
+    // is caught before it reaches them. Dropping code removes its tables from libgcc's list, and
+    // a drop on the background compile's thread while the process exits aborted it.
+    config.native_unwind_info(cfg!(windows));
     Engine::new(&config).map_err(|e| trap(e.to_string()))
 }
 
@@ -2101,6 +2238,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         // operation and guest execution share one deadline, including open/stat on a slow mount.
         let dialog_deadline = dialog.then(|| Instant::now() + Duration::from_millis(runtime.limits.deadline_ms));
         let filename = name.clone();
+        let source_folder = folder.clone();
         let open = move || {
             let dir = Dir::open_ambient_dir(&folder, cap_std::ambient_authority())
                 .map_err(|e| HostError::PermissionDenied { permission: format!("source: {}: {e}", folder.display()) })?;
@@ -2135,6 +2273,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         let import = ImportState {
             dialog: prefix,
             dir,
+            folder: source_folder,
             name: name.clone(),
             input_folder: !dialog && request.input_folder && runtime.permissions.input_folder,
             read_bytes: 0,
@@ -2184,6 +2323,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         stopped_at,
         // A large converter has a large indirect-call table.
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 1_000_000),
         import: Some(import),
         panels: None,
@@ -2346,6 +2486,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         deadline: GuestDeadline::new(limits.deadline_ms),
         stopped_at,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 1_000_000),
         import: None,
         panels: None,
@@ -2390,4 +2531,39 @@ pub(crate) mod screen;
 #[cfg(test)]
 mod tests;
 pub(crate) mod ui;
+mod ui_v2 {
+    include!(concat!(env!("OUT_DIR"), "/ui_v2.rs"));
+}
+
+fn panel_v2(engine: &Engine, component: &Component) -> bool {
+    let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
+    component.component_type().exports(engine).any(|(name, _)| name.starts_with(&format!("{package}/ui-provider-v2@")))
+}
+
+pub(crate) fn ui_describe<H: PluginHost + 'static>(
+    host: H,
+    manifest: &Manifest,
+    bytes: &[u8],
+    options: RuntimeOptions,
+) -> (H, Result<craft_plugin::ui::Declarations>) {
+    let prepared = (|| {
+        let runtime = manifest.runtime.as_ref().ok_or_else(|| component_error("no executable runtime"))?;
+        runtime.validate()?;
+        ui::validate_manifest(manifest, runtime)?;
+        if bytes.len() > runtime.max_component_bytes() {
+            return Err(limit("component size"));
+        }
+        if host.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
+        let (engine, component) = compile(bytes, stack_bytes(&runtime.limits, options, false)?)?;
+        Ok(panel_v2(&engine, &component))
+    })();
+    let v2 = match prepared {
+        Ok(v2) => v2,
+        Err(error) => return (host, Err(error)),
+    };
+    if v2 { ui_v2::describe(host, manifest, bytes, options) } else { ui::describe(host, manifest, bytes, options) }
+}
+
 mod v0_1;

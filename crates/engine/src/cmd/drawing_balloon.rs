@@ -47,13 +47,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<BalloonResult>)
         .params(
-            "view: a saved view's id; edge: the edge its arrow points at, a point on it [x, y, z] in the design's frame, {point} or \
+            "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); edge: the edge its arrow points at, a point on it [x, y, z] in the design's frame, {point} or \
              {body, index}, and `path` INSIDE it (not a top-level field), the occurrences its body is placed through, from the top (the part the \
              balloon numbers; at least one; a design of one part has none, so place it as a component first), e.g. \
              edge: {point: [40, 0, 0], path: [3]}; at: [x, y], the balloon's centre on paper in mm from the view's centre; parts_list?: the table it reads \
              (default its sheet's only parts list, else the drawing's); at_edge?: middle (default: the arrow ends on the edge's middle) or \
              picked (it ends at the edge's `point`, kept as a part of the edge's length) → what drawing.balloon.inspect \
-             answers for it. Saved by the edge's name, never the point picked; one on a part its view doesn't draw (its hide or \n             source leaves it out) is refused. One undo step; no model is evaluated.",
+             answers for it. Saved by the edge's name, never the point picked; one on a part its view doesn't draw (its hide or source leaves it out) is refused. One undo step; no model is evaluated.",
         ),
     CommandSpec::new(DELETE, "Delete Balloon", crate::checked!("drawing.balloon.delete", delete)).begins_edit()
         .icon("delete")
@@ -69,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "balloon: its id; set: {at?: [x, y], parts_list?: a table's id, or null to read the only list} → {balloon, changed: [fields]}. What it points at stays: to number another part, add \
+            "balloon: its id; set: {at?: [x, y], the balloon's centre on paper in mm from the view's centre, tip?: [x, y] or null (manual arrow tip on paper in mm from the view's centre, or null to return it to its edge), along?: 0..1 or null, parts_list?: a table's id, or null to read the only list} → {balloon, changed: [fields]}. The part it numbers stays: to number another part, add \
              a new one. One undo step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(REPAIR, "Repair Balloon", crate::checked!("drawing.balloon.repair", repair)).begins_edit()
@@ -104,13 +104,13 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
     let record = s.drawing(ADD)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     let edge = s.doc.edge_reference(&s.model, &request.edge.pick, &request.edge.path).map_err(|why| bad(ADD, why.to_string()))?;
     check_drawn(s, &record, view, [Reference::Edge(&edge)], ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     let along = leader_along(s, &edge, &request.edge.pick, request.at_edge, ADD)?;
-    let balloon = Balloon { id, view, edge, at: request.at, parts_list: request.parts_list.map(|list| list.0), along };
+    let balloon = Balloon { id, view, edge, at: request.at, parts_list: request.parts_list.map(|list| list.0), along, tip: None };
     s.edit_drawing(ADD, |d| {
         d.balloons.add([Arc::new(balloon)]);
         Ok(())
@@ -158,6 +158,14 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             balloon.parts_list = list;
             changed.push("parts_list".to_string());
         }
+        if let Some(along) = request.set.along.filter(|along| *along != balloon.along) {
+            balloon.along = along;
+            changed.push("along".to_string());
+        }
+        if let Some(tip) = request.set.tip.filter(|tip| *tip != balloon.tip) {
+            balloon.tip = tip;
+            changed.push("tip".to_string());
+        }
         Ok(changed)
     })?;
     let reply = EditResult { balloon: ids::encode(id), changed, param_warnings: Vec::new() };
@@ -176,7 +184,7 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
     let now = read.into_iter().next().map(|r| r.status).ok_or_else(unknown)?;
     repair_reference(s, REPAIR, now, |s, copy| {
         let balloon = copy.balloons.index_of(id).and_then(|at| copy.balloons.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
-        Slot::Edge(&mut balloon.edge).take(s, REPAIR, &request.pick)
+        Slot::Edge(&mut balloon.edge).take(s, REPAIR, &request.pick, None)
     })?;
     answer(s, REPAIR, id)
 }

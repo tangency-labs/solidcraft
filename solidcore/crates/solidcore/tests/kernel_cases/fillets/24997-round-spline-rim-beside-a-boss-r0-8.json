@@ -336,27 +336,40 @@
     ],
     "turn": "auto"
    },
-   "error": "too large: the largest Radius that fits is 0.69",
-   "refused_as": "too large: the largest Radius that fits is 0.69"
+   "outputs": [
+    "b9"
+   ]
   }
  ],
  "case": "24997-round-spline-rim-beside-a-boss-r0-8",
  "expected": {
-  "outcome": "refused",
+  "body_count": 1,
+  "outcome": "solid",
   "source": "analytic",
   "sources": [
-   "tangency-labs/solidcraft#24997"
+   "tangency-labs/solidcraft#24997",
+   "tangency-labs/solidcore#3466"
   ],
-  "method": "The largest round whose rail on the top face stays on it is the ball touching the side face and the top at the boss circle's point nearest the rim: that circle is 0.7018786 in from the outline at its nearest (the boss axis 2.6018786 from the outline, minimised over the eight Bezier spans, less 1.9), and a 90-degree rim's rail lies r in, so the bound is 0.7018786, open. R0.8 is past it and must be refused naming a radius under it: 0.69 plus a fit margin at most 0.0118786 (the R0.69 case builds)."
+  "valid_after_reimport": true,
+  "method": "V0 = 25 S + pi 1.9^2 3.8 = 46904.150154 mm3, S = 1874.442151 the outline's area (Green's theorem on the eight cubic Bezier spans, 40-point Gauss-Legendre, exact for their degree-5 integrand). The R0.8 round of the 90-degree rim takes off the section (1 - pi/4) r^2 = 0.137345 swept along the outline at its centroid's offset 0.8 (5/6 - pi/4)/(1 - pi/4) = 0.178710 in: the swept length is L - 2 pi 0.178710, L = 159.823553 the outline's length (the same quadrature), valid as the outline's least radius of curvature, 10.21, is past the round's 0.8 (a closed curve of turning 2 pi offset in by d is 2 pi d shorter). That is 21.796787. Within the boss's column the part is kept: there the round would take off, at in-distance delta from the outline, the height r - sqrt(r^2 - (r - delta)^2) for delta < r, integrated over the boss's disc (polar, 60-point Gauss-Legendre in the radius by 720 angles, delta by Newton on the spans): 0.000120. So V = 46904.150154 - 21.796787 + 0.000120 = 46882.353487; the interval is that within 1e-3.",
+  "volume_mm3": [
+   46882.3525,
+   46882.3545
+  ]
  },
  "expressible": true,
  "operation_expressible": true,
  "records": "24997-round-spline-rim-beside-a-boss-r0-8.bodies.json.gz",
- "result": [],
+ "result": [
+  {
+   "body": "part",
+   "made": "b9"
+  }
+ ],
  "sources": [
   "tangency-labs/solidcraft#24997"
  ],
  "ungraded": [],
- "what": "a 25 mm extrusion of a closed periodic cubic spline outline (eight Bezier spans through (30, 0), (22.7, 15.1), (0, 18), (-22.7, 15.1), (-30, 0), (-19.7, -13.1), (0, -22), (19.7, -13.1), its seam at (30, 0)) with a boss R1.9, 3.8 tall, joined on the top face about (26.8, -1.9), then a round of the top face's outer rim, one closed spline edge. The boss is nearer the rim than tangency-labs/solidcraft#24997 says: the distance from its axis to the outline, minimised over the eight spans (20000 samples a span, then the issue's own spline), is 2.6018786 at the outline point (29.1911, -2.9258), so its base circle comes within 0.7018786 of the rim (the 1.3 mm in the issue is the clearance at y = 0). An R0.8 round's rail on the top would run 0.8 in from the rim, past the boss's base circle for a short arc near (29.19, -2.93): there the top face it rolls on is the boss's foot, so the round runs off its face into the material and is refused, naming the largest radius whose rail stays on the top face, under 0.7018786 (open, so less the fit margin).",
+ "what": "a 25 mm extrusion of a closed periodic cubic spline outline (eight Bezier spans through (30, 0), (22.7, 15.1), (0, 18), (-22.7, 15.1), (-30, 0), (-19.7, -13.1), (0, -22), (19.7, -13.1), its seam at (30, 0)) with a boss R1.9, 3.8 tall, joined on the top face about (26.8, -1.9), then a round of the top face's outer rim, one closed spline edge. The boss is nearer the rim than tangency-labs/solidcraft#24997 says: the distance from its axis to the outline, minimised over the eight spans, is 2.6018786 at the outline point (29.1911, -2.9258), so its base circle comes within 0.7018786 of the rim. An R0.8 round's rail on the top runs 0.8 in from the rim, past the boss's base circle for a short arc near (29.19, -2.93): the round runs off the top into the boss's foot. It was refused there, naming the largest radius whose rail stays on the top (0.69); since tangency-labs/solidcore#3466 the round keeps its radius and the boss's wall, carried on down into the part, cuts it off: the boss stays whole.",
  "why_not": []
 }

@@ -1,6 +1,6 @@
 //! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
-//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop` and
-//! `select.sharp_edges`.
+//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
+//! `select.parallel_edges`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -12,11 +12,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
 
 use super::check::whole;
 use crate::Sel;
@@ -42,7 +42,8 @@ pub enum SelectItem {
 /// both `index` and `point` (even `null`) is read as a [`Sel`], so is any other type; a face or
 /// edge with at most one of them is read as a [`PartialPick`], which reads only `body`, `index`
 /// and `point`.
-pub(crate) fn read_item(value: Value) -> Result<SelectItem, String> {
+#[doc(hidden)]
+pub fn read_item(value: Value) -> Result<SelectItem, String> {
     let kind = value.get("type").and_then(Value::as_str);
     if !matches!(kind, Some("face" | "edge")) || (value.get("index").is_some() && value.get("point").is_some()) {
         return serde_json::from_value(value).map(SelectItem::Exact).map_err(|e| e.to_string());
@@ -86,13 +87,14 @@ impl JsonSchema for SelectItem {
             "description": "What to select, by `type`. Keys a type doesn't read are ignored. A face or edge needs `body` and an `index` or a `point` (both are accepted); the engine finds the other.",
             "anyOf": [
                 variant("body", "A body, by name.", serde_json::json!({"name": text()}), &["name"]),
+                variant("joint_origin", "A named joint origin, by its exact name.", serde_json::json!({"name": text()}), &["name"]),
                 pick("face", "A face of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 pick("edge", "An edge of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 variant("vertex", "A vertex of a body, at a point.", serde_json::json!({"body": text(), "point": point()}), &["body", "point"]),
                 variant("occurrence", "A placed component, by its path of occurrence ids.", serde_json::json!({"path": {"type": "array", "items": count()}}), &["path"]),
                 variant("feature", "A timeline feature, by id.", serde_json::json!({"id": count()}), &["id"]),
                 variant("sketch_curve", "A curve of the active sketch, by id; `sketch` names the sketch it is in.", serde_json::json!({"id": text(), "sketch": {"type": ["integer", "null"], "minimum": 0}}), &["id"]),
-                variant("sketch_point", "A point of the active sketch, by id.", serde_json::json!({"id": text()}), &["id"]),
+                variant("sketch_point", "A point of the active sketch, by id; `sketch` names the sketch it is in.", serde_json::json!({"id": text(), "sketch": {"type": ["integer", "null"], "minimum": 0}}), &["id"]),
                 variant("sketch_midpoint", "The midpoint of a line of the active sketch, by id.", serde_json::json!({"id": text()}), &["id"]),
                 variant("external_sketch_curve", "A curve of another sketch.", serde_json::json!({"sketch": count(), "id": text()}), &["sketch", "id"]),
                 variant("external_sketch_point", "A point of another sketch.", serde_json::json!({"sketch": count(), "id": text()}), &["sketch", "id"]),
@@ -153,6 +155,23 @@ pub struct SameLookParams {
     pub face: Option<usize>,
 }
 
+/// Select every straight edge of a solid body that runs parallel to one straight edge of it (the
+/// edge itself included): four on a box. Directions are the edges' exact lines, never the mesh,
+/// and parallel means within a hundredth of a degree, either way along. `edge` is an edge index of
+/// `body`; both default to the selected edge, so the command runs with no parameters. A curved
+/// edge or a mesh body is refused. What it selects is `select.set`'s own reply. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct ParallelEdgesParams {
+    /// The name of a solid body in the design. Default: the body of the selected edge.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The index of a straight edge of that body. Default: the selected edge.
+    #[serde(default)]
+    pub edge: Option<usize>,
+}
+
 /// Select the sharp edges of solid bodies: every edge between two faces whose outward normals
 /// turn by more than `angle_deg` across it somewhere along it (0 for faces that continue each
 /// other, 90 at a box's corner). The angle is measured on the faces' exact surfaces, never on the
@@ -174,6 +193,50 @@ pub struct SharpEdgesParams {
     /// Add to the current selection instead of replacing it. Default: false.
     #[serde(default)]
     pub add: Option<bool>,
+    /// Which of the sharp edges: `convex` (an outward corner, the edges to break or round),
+    /// `concave` (an inward corner, where faces meet in a valley) or `any`. Sharp edges that
+    /// cannot be classified are in neither and are listed as `unclassified`. Default: any.
+    #[serde(default)]
+    pub convexity: Option<EdgeConvexity>,
+}
+
+/// What `select.sharp_edges` returns: what `select.set` returns, and with a `convexity` the sharp
+/// edges it could not classify.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SharpEdgesResult {
+    /// How many items are selected now.
+    pub selected: usize,
+    /// With `convexity` `convex` or `concave`: the sharp edges the kernel could not classify as
+    /// outward or inward (an edge that bounds no two distinct faces, such as a seam of one face or
+    /// an edge of three or more, one whose adjacent faces cannot be evaluated or disagree, one
+    /// whose sampled stations are all smooth or reverse direction, or one whose query failed). They
+    /// are in neither selection. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unclassified: Vec<UnclassifiedEdge>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A sharp edge `convexity` could not classify.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnclassifiedEdge {
+    /// The body it belongs to.
+    pub body: String,
+    /// Its index, as `model.edges` lists it.
+    pub edge: usize,
+}
+
+/// Which side of a sharp edge the material is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeConvexity {
+    /// An outward corner: the faces' material is on the inside of the turn.
+    Convex,
+    /// An inward corner, where the faces meet in a valley.
+    Concave,
+    /// Both (the default).
+    Any,
 }
 
 /// Select the closed loop of edges around a face that holds one edge (#18094): the edges of that
@@ -215,7 +278,8 @@ pub struct EdgeLoopResult {
 /// `select.all`: in an open sketch it selects every curve of that sketch, construction curves
 /// too, and every point of it that is on no curve; projected geometry and the sketch's origin are
 /// left out. With a drawing open and the model not focused it selects the views, dimensions,
-/// balloons and notes on one of its sheets. Otherwise it selects every shown body. It replaces the selection; refused when that
+/// balloons, notes and tables on one of its sheets; placed images require explicit selection.
+/// Otherwise it selects every shown body. It replaces the selection; refused when that
 /// would be more than 10,000 items. Not an undo step. Ctrl+A (Cmd+A).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -348,7 +412,3 @@ pub struct BoundaryResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "select_tests.rs"]
-mod tests;

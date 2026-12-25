@@ -122,7 +122,7 @@ uniform per member and level for the region, written with `queue.write_buffer` b
 
 ### 3.4 One compositor, per-window state
 
-The renderer has one `frame_compositor`, and `begin_viewport(id)` already says which window is about
+The painter has one `Compositor`, and `begin_viewport(id)` already says which window is about
 to paint. Replace `painting_owner: AtomicBool` with a map `ViewportId -> ViewportBlur`
 (`gpu`, `serial`, `screen`, `markers`, counters). Each window gets its own C and pyramid sized
 to its surface. `BUDGET` is shared across windows; when a new window would exceed it, the

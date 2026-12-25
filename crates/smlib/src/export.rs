@@ -35,6 +35,7 @@
 //!   `VERTEX_TOLERANCE`), never below a floor of 10⁻⁶ of the body's size (at least 10⁻⁵ mm),
 //!   which is the body's; from a library without them, SMLib's intersection tolerance (or the
 //!   floor where larger) for the body, every edge and every vertex.
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
@@ -43,6 +44,7 @@ use std::collections::{HashMap, HashSet};
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
 
+use crate::core::MAX_VALUE;
 use crate::flat::{self, *};
 use crate::history::{Order, Piece};
 use crate::import::Arrays;
@@ -100,15 +102,7 @@ impl Brep {
 
     /// [`Brep::to_native`], with what the mapping kept as SMLib wrote it.
     pub fn to_native_report(&self) -> std::result::Result<(b::Brep, Report), ExportError> {
-        let arrays = self.arrays().map_err(ExportError::Smlib)?;
-        let r = native_ordered(&arrays).and_then(|(mut brep, report, order)| {
-            self.with_definitions(&mut brep, &order)?;
-            Ok((brep, report))
-        });
-        if let Ok((record, _)) = &r {
-            crate::trace::exported(self, record);
-        }
-        r
+        self.to_native_ordered_report().map(|(brep, _, report)| (brep, report))
     }
 
     /// [`Brep::to_native`], with where each of SMLib's faces and edges went in the record's
@@ -122,14 +116,61 @@ impl Brep {
     /// [`Brep::to_native_ordered`], with what the mapping kept as SMLib wrote it and repaired.
     pub fn to_native_ordered_report(&self) -> std::result::Result<(b::Brep, Order, Report), ExportError> {
         let arrays = self.arrays().map_err(ExportError::Smlib)?;
-        let r = native_ordered(&arrays).and_then(|(mut brep, report, order)| {
-            self.with_definitions(&mut brep, &order)?;
-            Ok((brep, order, report))
-        });
+        let r = match native_ordered(&arrays) {
+            Ok((mut brep, report, order)) => {
+                self.with_definitions(&mut brep, &order)?;
+                Ok((brep, order, report))
+            }
+            Err(refused @ ExportError::PcurveTooLarge(_)) => self.exact_offset_record()?.ok_or(refused),
+            Err(refused) => Err(refused),
+        };
         if let Ok((record, _, _)) = &r {
             crate::trace::exported(self, record);
         }
         r
+    }
+
+    /// A large offset screw fit can exceed the evaluator's budget for recreating pcurves from
+    /// flat arrays. Its own record already carries the trims and the exact screw definition.
+    fn exact_offset_record(&self) -> Res<Option<(b::Brep, Order, Report)>> {
+        let body = self.core();
+        let sweeps = crate::core::definition::sweeps(body).map_err(ExportError::Smlib)?;
+        if !sweeps.iter().flatten().any(|definition| definition.normal_offset.is_some()) {
+            return Ok(None);
+        }
+        let (record, canonical) = crate::core::call::ops("offset screw record", || body.to_record()).map_err(ExportError::Smlib)?;
+        let own = body.own_order();
+        let record_faces = canonical.record_faces();
+        let record_edges = canonical.record_edges();
+        let own_edges: HashMap<_, _> = own.edges.iter().enumerate().map(|(index, &edge)| (edge, index)).collect();
+        let faces = own
+            .faces
+            .iter()
+            .map(|face| record_faces.get(face).map(|&index| index as usize).ok_or_else(|| invalid("offset record face order")))
+            .collect::<Res<_>>()?;
+        let edges = own
+            .edges
+            .iter()
+            .map(|edge| record_edges.get(edge).map(|&index| index as usize).ok_or_else(|| invalid("offset record edge order")))
+            .collect::<Res<_>>()?;
+        let pieces = canonical
+            .pieces(&record)
+            .map_err(|error| invalid(format!("offset record edge pieces: {error}")))?
+            .into_iter()
+            .map(|piece| {
+                Ok(Piece {
+                    edge: *own_edges.get(&piece.kernel).ok_or_else(|| invalid("offset record edge piece"))?,
+                    canonical: piece.edge as usize,
+                    faces: piece.faces.into_iter().map(|face| face as usize).collect(),
+                })
+            })
+            .collect::<Res<_>>()?;
+        let report = Report {
+            nurbs_edges: record.edges.iter().filter(|edge| matches!(edge.curve, b::Curve::Spline { .. } | b::Curve::RationalSpline { .. })).count(),
+            split_edges: canonical.split_edges,
+            ..Report::default()
+        };
+        Ok(Some((record, Order { faces, edges, pieces }, report)))
     }
 
     /// [`Brep::to_native_ordered`] of a sheet made only to read a file's trims from
@@ -210,6 +251,8 @@ pub enum ExportError {
     Smlib(super::Error),
     /// SMLib holds something schema 4 (or this mapping) has no record for, named.
     Unsupported(String),
+    /// Reconstructing the flat record's UV trims exceeded the evaluator's budget.
+    PcurveTooLarge(String),
     /// The arrays are malformed or inconsistent.
     Invalid(String),
 }
@@ -219,6 +262,7 @@ impl std::fmt::Display for ExportError {
         match self {
             ExportError::Smlib(e) => write!(f, "SMLib export: {e}"),
             ExportError::Unsupported(what) => write!(f, "SMLib export: not supported yet: {what}"),
+            ExportError::PcurveTooLarge(what) => write!(f, "SMLib export: pcurve: {what}"),
             ExportError::Invalid(what) => write!(f, "SMLib export: {what}"),
         }
     }
@@ -363,12 +407,20 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
         }
         let surface = match kind {
             SURFACE_PLANE => {
-                let f = frame(
-                    v3(flat.f(FACE_PLANE_ORIGIN), i, "plane")?,
-                    v3(flat.f(FACE_PLANE_AXIS), i, "plane")?,
-                    v3(flat.f(FACE_PLANE_REF_DIRECTION), i, "plane")?,
-                );
-                b::Surface::Plane { origin: f.origin, u_axis: f.x_axis, v_axis: f.y_axis }
+                let origin = v3(flat.f(FACE_PLANE_ORIGIN), i, "plane")?;
+                let u_axis = v3(flat.f(FACE_PLANE_REF_DIRECTION), i, "plane")?;
+                let v_axis = v3(flat.f(FACE_PLANE_Y_AXIS), i, "plane")?;
+                let normal = v3(flat.f(FACE_PLANE_AXIS), i, "plane")?;
+                let derived_v_axis = cross(normal, u_axis);
+                // A coordinate-aligned normal can carry roundoff in its zero components.
+                // In that frame the old cross product can leave second-order terms at zero.
+                let axis_aligned = normal.iter().all(|n| n.abs() == 1.0 || n.abs() <= f64::EPSILON);
+                let use_derived = v_axis
+                    .into_iter()
+                    .zip(derived_v_axis)
+                    .all(|(stored, derived)| stored == derived || (axis_aligned && stored == 0.0 && derived.abs() <= f64::EPSILON * f64::EPSILON));
+                let v_axis = if use_derived { derived_v_axis } else { v_axis };
+                b::Surface::Plane { origin, u_axis, v_axis }
             }
             SURFACE_CYLINDER => b::Surface::Cylinder {
                 frame: frame(
@@ -448,12 +500,12 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
 /// `form`, the NURBS the edge runs on over `range`: what [`b::Edge::curve_interval`] reads (an
 /// ellipse's radii scale its axes, not the way its angle turns).
 fn along(f: b::Frame, form: &b::Curve, range: [f64; 2]) -> Res<b::Frame> {
-    let eval = solidcraft_geom::brep::eval::CurveEval::new(form).map_err(|e| invalid(format!("circle NURBS form: {e}")))?;
+    let eval = solidcore_ops::eval_curve::ExactCurve::read(form).map_err(|e| invalid(format!("circle NURBS form: {e}")))?;
     let [t0, t1] = range;
     let (p, q) = (eval.point(t0), eval.point(t0 + 1e-3 * (t1 - t0)));
     let (Some(p), Some(q)) = (p, q) else { return Err(invalid("circle NURBS form")) };
     let (o, x, y) = (Vec3::from(f.origin), Vec3::from(f.x_axis), Vec3::from(f.y_axis));
-    let angle = |s: Vec3| (s - o).dot(y).atan2((s - o).dot(x));
+    let angle = |s: Vec3| (s - o).dot(y).det_atan2((s - o).dot(x));
     let step = (angle(q) - angle(p)).rem_euclid(TAU);
     Ok(if step > std::f64::consts::PI { b::Frame { y_axis: [-f.y_axis[0], -f.y_axis[1], -f.y_axis[2]], ..f } } else { f })
 }
@@ -513,6 +565,20 @@ fn straight_piece(n: &Nurbs, r: [f64; 2], ends: [[f64; 3]; 2]) -> Option<(b::Cur
     let scale = 1.0 / (hi - lo);
     let on = |t: f64| (t - lo) * scale;
     Some((b::Curve::Line { start, end }, [on(r[0]), on(r[1])], [scale, -lo * scale]))
+}
+
+/// An edge on an ellipse whose centre or radii pass the size the flat arrays take back
+/// ([`MAX_VALUE`]), as its own arc between its vertices: a plane almost along a cylinder's axis
+/// (leaning less than about 3·10⁻⁷ on a radius of 300 mm) cuts such an ellipse, and as an ellipse
+/// the edge made the body one that could not be imported again. The arc runs from SMLib's start
+/// to its end on [0, 1], whether or not the arrays give the ellipse its NURBS form (SMLib's own
+/// always do). None for any other ellipse, and for an arc that is not a short one.
+fn far_piece(f: &b::Frame, radii: [f64; 2], flat: View, e: usize) -> Res<Option<b::Curve>> {
+    if !radii.iter().chain(&f.origin).any(|x| x.abs() > MAX_VALUE) {
+        return Ok(None);
+    }
+    let arc = cad_geom::forms::conic_piece(&[f.origin, f.x_axis, f.y_axis], radii, edge_ends(flat, e)?);
+    Ok(arc.map(|arc| b::Curve::RationalSpline { knots: arc.knots, homogeneous: arc.homogeneous }))
 }
 
 /// How a UV trim's parameter (SMLib's edge parameter, as the arrays carry it) becomes the edge
@@ -585,12 +651,13 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 );
                 let radii = [at(flat.f(EDGE_ELLIPSE_X_RADIUS), ellipses, "ellipse")?, at(flat.f(EDGE_ELLIPSE_Y_RADIUS), ellipses, "ellipse")?];
                 ellipses += 1;
-                // Like a circle: on its NURBS form, the trims on it carry over as they are.
-                if forms.get(e) == Some(&1) {
-                    let form = next_nurbs()?.record();
-                    (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0]))
-                } else {
-                    (b::Curve::Ellipse { frame: f, radii }, None, r, None)
+                let form = (forms.get(e) == Some(&1)).then(&mut next_nurbs).transpose()?.map(|n| n.record());
+                match (far_piece(&f, radii, flat, e)?, form) {
+                    // its own arc stands for the ellipse and the form
+                    (Some(piece), _) => (piece, None, [0.0, 1.0], None),
+                    // Like a circle: on its NURBS form, the trims on it carry over as they are.
+                    (None, Some(form)) => (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0])),
+                    (None, None) => (b::Curve::Ellipse { frame: f, radii }, None, r, None),
                 }
             }
             CURVE_NURBS => {
@@ -639,6 +706,17 @@ fn trims(flat: View, n_edgeuses: usize) -> Res<Vec<Option<b::Curve2>>> {
         if o < 2 || n < o {
             return Err(invalid("UV trim order"));
         }
+        if n > b::MAX_SPLINE_CONTROLS {
+            // Longer than the record holds: the trim is left to be computed from its edge on the
+            // face's surface (as an analytic face's is), which the export then checks against it.
+            // A trim up to the record's cap is kept as SMLib gives it: SMLib writes a trim as cubic
+            // Bézier pieces (3 · spans + 1 points), and the kernel builds only straight (u, v)
+            // trims on a spline surface, so dropping a long curved one left its face out.
+            cv += n;
+            kn += n + o;
+            out.push(None);
+            continue;
+        }
         let pts = cvs.get(2 * cv..2 * (cv + n)).ok_or_else(|| invalid("UV trim points"))?;
         let k = knots.get(kn..kn + n + o).ok_or_else(|| invalid("UV trim knots"))?.to_vec();
         let w = match weights {
@@ -662,7 +740,7 @@ fn trims(flat: View, n_edgeuses: usize) -> Res<Vec<Option<b::Curve2>>> {
 
 /// A trim along its edge, its parameter moved onto the edge record's ([`TrimMap`]): one whose
 /// edgeuse runs against the edge (`same` false) reversed exactly (points reversed, knots
-/// t ↦ a + b − t on its domain [a, b], whose ends swap exactly), then the knots mapped. SMLib
+/// t ↦ −t, the inverse of how the arrays reverse it), then the knots mapped. SMLib
 /// keeps a trim on its edge's interval; where the ends differ by the rounding of SMLib's own or
 /// this remap (10⁻⁹ of the interval's magnitude, no floor: a micro edge on knots spanning 10⁻⁷
 /// lies on [0, 6e-12]), or by more but at one point of the edge within its tolerance (`on_edge`:
@@ -682,22 +760,10 @@ fn mapped(
         if same {
             return (knots.to_vec(), points.to_vec());
         }
-        // About the domain [a, b], whose ends swap exactly (as SMLib's `reverse_knots` swaps
-        // them): (a + b) − b is a only to the precision of b, so a start at 4.3e-12 on a domain
-        // ending at 3e-4 came back 1e-20 lower, off the edge's curve where it starts on the
-        // curve's first knot, and the whole solid was refused.
-        let degree = knots.len().saturating_sub(points.len() + 1);
-        let (a, b) = (knots.get(degree).copied().unwrap_or(0.0), knots.get(points.len()).copied().unwrap_or(0.0));
-        let reversed = |t: f64| {
-            if t == a {
-                b
-            } else if t == b {
-                a
-            } else {
-                a + b - t
-            }
-        };
-        (knots.iter().rev().map(|t| reversed(*t)).collect(), points.iter().rev().cloned().collect())
+        // By negation, exact: about the domain [a, b] (a + b − t) moved interior knots by an ulp
+        // and, unless its ends were kept apart, a start at 4.3e-12 on a domain ending at 3e-4
+        // came back 1e-20 lower, off the edge's curve, and the whole solid was refused.
+        (knots.iter().rev().map(|t| -t).collect(), points.iter().rev().cloned().collect())
     }
     // The knots mapped, and the points with them: a knot within the slack of an end of the edge's
     // interval, inside or past it, is that end, and the end spans that leaves without length are
@@ -719,11 +785,55 @@ fn mapped(
         carried_along_edge: &dyn Fn(&b::Curve2) -> bool,
         build: &dyn Fn(&[f64], &[T]) -> b::Curve2,
     ) -> Res<(Vec<f64>, Vec<T>)> {
-        let mut k: Vec<f64> = k.into_iter().map(|t| scale * t + offset).collect();
+        // the largest knot before the remap, for its rounding below
+        let unmapped = k.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+        let k: Vec<f64> = k.into_iter().map(|t| scale * t + offset).collect();
         let n = points.len();
         let degree = k.len().checked_sub(n + 1).ok_or_else(|| invalid("UV trim knots"))?;
         let (a, z) = (at(&k, degree, "UV trim knots")?, at(&k, n, "UV trim knots")?);
-        let rounding = 1e-9 * t0.abs().max(t1.abs());
+        let trim_on = || format!("a UV trim on [{a}, {z}], its edge on [{t0}, {t1}]");
+        if t1 - t0 <= 1e-12 {
+            return Err(invalid(format!("{}: the edge's interval is no longer than SMLib's knot resolution (1e-12)", trim_on())));
+        }
+        // The remap's rounding: 1e-9 of the edge's parameter.
+        let wide = 1e-9 * t0.abs().max(t1.abs());
+        let quarter = 0.25 * (t1 - t0).abs();
+        let mapped = snap(&k, &points, degree, [a, z], [t0, t1], wide, false, 0.0, on_edge, carried_along_edge, build)?;
+        // Where that rounding is wider than the edge's whole interval (a parameter in the tens of
+        // thousands, an edge 0.00002 long: a top face drafted down to 0.00002 wide on a block 60000
+        // long), it snapped both ends of the trim onto its start, a domain without length the
+        // record refuses. Only there the rounding is capped at a quarter of the interval, and a
+        // knot inside the interval is a span of the trim, not a rounding of an end: it is an end
+        // only within the remap's own rounding (`scale * t + offset` in floating point, and its
+        // comparison with the end: a few units of rounding of their magnitudes), or between the
+        // end and the trim's end knot. Every trim this rounding maps onto the edge's interval is
+        // kept as it was, the short edges up to 4e-9 of their parameter included.
+        let spans = |(k, points): &(Vec<f64>, Vec<T>)| k.get(degree) == Some(&t0) && k.get(points.len()) == Some(&t1);
+        if wide <= quarter || spans(&mapped) {
+            return Ok(mapped);
+        }
+        let remapped = 8.0 * f64::EPSILON * (unmapped * scale.abs() + offset.abs() + t0.abs().max(t1.abs()));
+        snap(&k, &points, degree, [a, z], [t0, t1], quarter, true, remapped, on_edge, carried_along_edge, build)
+    }
+
+    /// The knots `k`, already remapped, snapped onto the edge's interval `[t0, t1]` with `rounding`
+    /// as each end's rounding, for [`map`]: `capped`, a knot is an end only within `remapped` or
+    /// between the end and the trim's end knot.
+    #[allow(clippy::too_many_arguments)]
+    fn snap<T: Clone>(
+        k: &[f64],
+        points: &[T],
+        degree: usize,
+        [a, z]: [f64; 2],
+        [t0, t1]: [f64; 2],
+        rounding: f64,
+        capped: bool,
+        remapped: f64,
+        on_edge: &dyn Fn(f64, f64) -> bool,
+        carried_along_edge: &dyn Fn(&b::Curve2) -> bool,
+        build: &dyn Fn(&[f64], &[T]) -> b::Curve2,
+    ) -> Res<(Vec<f64>, Vec<T>)> {
+        let mut k = k.to_vec();
         // Each end's slack: the rounding, or the gap where it is one point of the edge (less
         // than a quarter of the interval, so the two ends' slacks never meet).
         let end = |x: f64, t: f64| {
@@ -737,9 +847,6 @@ fn mapped(
             }
         };
         let trim_on = || format!("a UV trim on [{a}, {z}], its edge on [{t0}, {t1}]");
-        if t1 - t0 <= 1e-12 {
-            return Err(invalid(format!("{}: the edge's interval is no longer than SMLib's knot resolution (1e-12)", trim_on())));
-        }
         let (Some(s0), Some(s1)) = (end(a, t0), end(z, t1)) else {
             // SMLib gives the trim of an edge that runs further off its face than it tolerates
             // on the unit interval, whatever the edge's own parameter is (it reports it as
@@ -752,7 +859,9 @@ fn mapped(
             // not the edge's own unit trim is refused as before.
             let far = |x: f64, t: f64| end(x, t).is_some() || (x - t).abs() >= 0.25 * (t1 - t0).abs();
             if a == 0.0 && z == 1.0 && t1 - t0 > 1e-6 && far(a, t0) && far(z, t1) {
-                let carried: Vec<f64> = k.iter().map(|x| t0 * (1.0 - *x) + t1 * *x).collect();
+                let mut carried: Vec<f64> = k.iter().map(|x| t0 * (1.0 - *x) + t1 * *x).collect();
+                let mut points = points.to_vec();
+                solidcore_ops::pcurve::drop_unsupported_knots(degree, &mut carried, &mut points);
                 if carried_along_edge(&build(&carried, &points)) {
                     return Ok((carried, points));
                 }
@@ -772,7 +881,13 @@ fn mapped(
         // A knot within the rounding of an end is that end, and so is one past the end on the
         // side the trim runs over it, up to the trim's end; a knot inside the edge's interval
         // farther than the rounding stays (moving it would change the curve).
-        let snaps = |x: f64, t: f64, end: f64, slack: f64| (x - t).abs() <= rounding || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= slack);
+        let snaps = |x: f64, t: f64, end: f64, slack: f64| {
+            if capped {
+                (x - t).abs() <= remapped || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= (end - t).abs() + remapped)
+            } else {
+                (x - t).abs() <= rounding || ((x - t) * (end - t) > 0.0 && (x - t).abs() <= slack)
+            }
+        };
         for x in &mut k {
             if snaps(*x, t0, a, s0) {
                 *x = t0;
@@ -780,16 +895,9 @@ fn mapped(
                 *x = t1;
             }
         }
-        let mut points = points;
-        let run_at_start = k.iter().take_while(|x| **x == t0).count();
-        let surplus = run_at_start.saturating_sub(degree + 1).min(n.saturating_sub(degree + 1));
-        k.drain(..surplus);
-        points.drain(..surplus);
-        let run_at_end = k.iter().rev().take_while(|x| **x == t1).count();
-        let n = points.len();
-        let surplus = run_at_end.saturating_sub(degree + 1).min(n.saturating_sub(degree + 1));
-        k.truncate(k.len() - surplus);
-        points.truncate(n - surplus);
+        // The end spans left without length, and any the map's rounding closed inside.
+        let mut points = points.to_vec();
+        solidcore_ops::pcurve::drop_unsupported_knots(degree, &mut k, &mut points);
         Ok((k, points))
     }
     Ok(match trim {
@@ -809,6 +917,16 @@ fn mapped(
     })
 }
 
+/// Whether `trim`, as the arrays carry it, stays within `reach` on its face's `surface` from the
+/// edge record's parameter `t`, the edge's start or end, to its own end past it
+/// ([`solidcore_ops::pcurve::trim_overhang_within`]): `t` taken back through the [`TrimMap`] and,
+/// on a use against its edge (`same` false), through t ↦ −t, where the edge's start is the trim's
+/// last end.
+fn overhang_within(trim: &b::Curve2, surface: &b::Surface, same: bool, [scale, offset]: [f64; 2], start: bool, t: f64, reach: f64) -> bool {
+    let at = (t - offset) / scale;
+    solidcore_ops::pcurve::trim_overhang_within(trim, surface, start == same, if same { at } else { -at }, reach)
+}
+
 /// Whether `trim`, on the edge's interval, lies along the edge: at its ends and four interior
 /// parameters, evenly spaced, the face's `surface` at the trim's point is the edge `curve`'s point
 /// at the same parameter, within `reach` (the edge's tolerance). False where any of them cannot be
@@ -824,7 +942,7 @@ fn along_edge(trim: &b::Curve2, surface: &b::Surface, curve: Option<&solidcore_o
         return false;
     };
     ts.iter().zip(&on_face).all(|(t, p)| match curve.point(*t) {
-        Some(q) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
+        Some(q) => (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt() <= reach,
         None => false,
     })
 }
@@ -888,6 +1006,9 @@ struct Edge {
     reversed: bool,
     /// How SMLib's UV trims of this edge map onto the record's parameter.
     trim_map: TrimMap,
+    /// How far the curve was moved to bring it within the record's size limit, proved by
+    /// [`long_spline`]: added to the edge's tolerance.
+    grown: f64,
 }
 
 /// The schema 4 B-rep of SMLib's flat arrays: mapped, renumbered canonically and validated.
@@ -942,8 +1063,11 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
     {
         return Err(invalid("array lengths"));
     }
+    // How many shells there are is not capped, as in `Brep::validate_built`: these arrays are a body
+    // already in memory, and `b::MAX_SHELLS` bounds a record from outside the kernel. Loose sheets on
+    // their way into a sew are a shell each, thousands for a large Form (#38761).
     let n_shells = flat.i(SHELL_FACEUSE_COUNT).len();
-    if n_shells > 2 * b::MAX_SHELLS || flat.i(SHELL_WIRE_EDGE_COUNT).len() != n_shells || flat.i(SHELL_POINT_TYPE).len() != n_shells {
+    if flat.i(SHELL_WIRE_EDGE_COUNT).len() != n_shells || flat.i(SHELL_POINT_TYPE).len() != n_shells {
         return Err(invalid("shell arrays"));
     }
     if flat.i(SHELL_WIRE_EDGE_COUNT).iter().any(|c| *c != 0) || flat.i(SHELL_POINT_TYPE).iter().any(|c| *c != 0) {
@@ -968,7 +1092,16 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
         let start = index(idx(at(flat.i(EDGE_VERTICES), 2 * e, "edge vertices")?, n_vertices, "edge vertex")?)?;
         let end = index(idx(at(flat.i(EDGE_VERTICES), 2 * e + 1, "edge vertices")?, n_vertices, "edge vertex")?)?;
         let reversed = a > z;
+        // A trace with more control points than the record holds is reduced by knot removal, to
+        // within half the edge's tolerance, which its tolerance then grows by. Its ends, at the
+        // edge's interval, are kept where they are.
+        // Half is a chosen share, not a derived bound: the edge's tolerance (`reach`) is grown by the
+        // proved deviation (`grown`, at most `reach / 2`), so it ends at most 1.5 times what SMLib
+        // reported and the reduction can never double it.
+        let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance);
+        let long_spline::Reduced { curve, nurbs, bound: grown } = long_spline::within_cap(curve, nurbs, [a, z], reach / 2.0)?;
         edges.push(Edge {
+            grown,
             curve,
             nurbs,
             interval: if reversed { [z, a] } else { [a, z] },
@@ -1020,10 +1153,14 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                     (true, Some(map), Some(trim)) => {
                         // The edge's points at two of its parameters lie within its tolerance.
                         let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
-                        let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance);
+                        // The curve is the reduced one: within the edge's tolerance grown by the reduction.
+                        let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance) + edge.grown;
                         let evaluator = solidcore_ops::pcurve::EdgePointEval::new(curve);
-                        let on_edge = |s: f64, t: f64| match evaluator.as_ref().and_then(|c| Some((c.point(s)?, c.point(t)?))) {
-                            Some((p, q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
+                        let on_edge = |s: f64, t: f64| match evaluator.as_ref().map(|c| (c.point(s), c.point(t))) {
+                            Some((Some(p), Some(q))) => (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt() <= reach,
+                            // The trim runs past the end of the edge's spline, which has no point there: the
+                            // same distance, on the face along the trim, which has both.
+                            Some((None, Some(_))) => overhang_within(trim, params, same, map, t == edge.interval[0], t, reach),
                             _ => false,
                         };
                         let carried_along_edge = |carried: &b::Curve2| along_edge(carried, params, evaluator.as_ref(), edge.interval, reach);
@@ -1055,6 +1192,8 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
     // Shells: SMLib's two runtime sides of a closed boundary become one record, its faces as the
     // side in the region that is not material uses them.
     let material = |r: usize| r > 0 && flat.i(REGION_TYPE).get(r) == Some(&0);
+    let any_material = (0..region_shells.len()).any(material);
+    let is_outer = |shell: usize, reg: usize| reg > 0 && region_shells.get(reg).is_some_and(|b| b.start == shell);
     let mut region_of = vec![0usize; n_shells];
     for (r, shells) in region_shells.iter().enumerate() {
         for s in shells.clone() {
@@ -1094,8 +1233,17 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                     let other = if *a == s { *b } else { *a };
                     let (here, there) = (region_of.get(s).copied().unwrap_or(0), region_of.get(other).copied().unwrap_or(0));
                     match (material(here), material(there)) {
-                        (false, true) => Side::Solid(other),
+                        (false, true) => Side::Closed(other),
                         (true, false) => continue,
+                        (false, false) if !any_material => match (is_outer(s, here), is_outer(other, there)) {
+                            (false, true) => Side::Closed(other),
+                            (true, false) => continue,
+                            (true, true) => return Err(unsupported("a face between two bounded void regions")),
+                            (false, false) => {
+                                omitted_faces.insert(f);
+                                continue;
+                            }
+                        },
                         (false, false) => {
                             omitted_faces.insert(f);
                             continue;
@@ -1109,7 +1257,7 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
             let at = match groups.iter().position(|g| g.side == key) {
                 Some(at) => at,
                 None => {
-                    groups.push(Group { side: key, empty: Vec::new(), faces: Vec::new() });
+                    groups.push(Group { side: key, empty: Vec::new(), faces: Vec::new(), from: Vec::new() });
                     groups.len() - 1
                 }
             };
@@ -1118,9 +1266,18 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                 group.empty.push(s);
             }
             group.faces.push((index(f)?, same == agrees));
+            group.from.push(s);
         }
     }
-    let mut regions = record_regions(&region_shells, &region_of, &groups, material)?;
+    let mut regions = match record_regions(&region_shells, &region_of, &groups, material) {
+        Err(refused @ ExportError::Unsupported(_)) => {
+            if !part_pockets(&mut groups, &region_of, &faces)? {
+                return Err(refused);
+            }
+            record_regions(&region_shells, &region_of, &groups, material)?
+        }
+        other => other?,
+    };
     let shells: Vec<Vec<(u32, bool)>> = groups.into_iter().map(|g| g.faces).collect();
     // Shells renumbered in first appearance walking the regions.
     let mut order: Vec<u32> = Vec::new();
@@ -1163,8 +1320,9 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
 /// Which runtime shell a record shell is made from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
-    /// The material side of a closed boundary.
-    Solid(usize),
+    /// The enclosed side of a closed boundary (a material region, or an enclosed void region of
+    /// an all-void closed sheet).
+    Closed(usize),
     /// A sheet's one shell, both uses of each face in it.
     Sheet(usize),
 }
@@ -1175,6 +1333,59 @@ struct Group {
     side: Side,
     empty: Vec<usize>,
     faces: Vec<(u32, bool)>,
+    /// The empty runtime shell each of `faces` is used from.
+    from: Vec<usize>,
+}
+
+/// Closed pockets of empty space that one boundary of material faces together (two cavities
+/// that share an edge: the material keeps one shell round both, each pocket its own), given a
+/// record shell each: every group facing bounded regions only, whose faces from each region
+/// close up by themselves (each edge used an even number of times), is parted by region.
+/// Whether any was.
+fn part_pockets(groups: &mut Vec<Group>, region_of: &[usize], faces: &[Face]) -> Res<bool> {
+    let mut parted = Vec::new();
+    let mut any = false;
+    for g in groups.drain(..) {
+        let mut parts: Vec<(usize, Group)> = Vec::new();
+        for (&face, &s) in g.faces.iter().zip(&g.from) {
+            let region = *region_of.get(s).ok_or_else(|| invalid("shell region"))?;
+            let slot = if let Some(slot) = parts.iter().position(|p| p.0 == region) {
+                slot
+            } else {
+                parts.push((region, Group { side: g.side, empty: Vec::new(), faces: Vec::new(), from: Vec::new() }));
+                parts.len().checked_sub(1).ok_or_else(|| invalid("shell"))?
+            };
+            let part = &mut parts.get_mut(slot).ok_or_else(|| invalid("shell"))?.1;
+            if !part.empty.contains(&s) {
+                part.empty.push(s);
+            }
+            part.faces.push(face);
+            part.from.push(s);
+        }
+        let mut closed = parts.len() > 1 && parts.iter().all(|p| p.0 != 0);
+        for (_, part) in &parts {
+            let mut odd = HashSet::new();
+            for &(f, _) in &part.faces {
+                for l in &faces.get(f as usize).ok_or_else(|| invalid("face"))?.loops {
+                    let Loop::Edges(uses) = l else { continue };
+                    for &(e, _) in uses {
+                        if !odd.remove(&e) {
+                            odd.insert(e);
+                        }
+                    }
+                }
+            }
+            closed &= odd.is_empty();
+        }
+        if closed {
+            any = true;
+            parted.extend(parts.into_iter().map(|p| p.1));
+        } else {
+            parted.push(g);
+        }
+    }
+    *groups = parted;
+    Ok(any)
 }
 
 /// The record's regions, each listing its record shells (`groups` by index), outer first.
@@ -1263,7 +1474,7 @@ fn record_regions(
         let list = |s: usize, listed: &mut Vec<u32>| -> Res<()> {
             for (g, group) in groups.iter().enumerate() {
                 let here = match group.side {
-                    Side::Solid(m) => m == s || group.empty.contains(&s),
+                    Side::Closed(m) => m == s || group.empty.contains(&s),
                     Side::Sheet(a) => a == s,
                 };
                 let id = index(g)?;
@@ -1518,7 +1729,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
             curve: edge.curve.clone(),
             interval: edge.interval,
             vertices,
-            tolerance: tolerances.edge(source),
+            tolerance: tolerances.edge(source) + edge.grown,
             uses,
         });
     }
@@ -1906,7 +2117,10 @@ fn pcurves<'a>(
         }
         uses.push(loop_uses);
     }
-    let mut curves = solidcore_ops::pcurve::pcurves_within(surface, &uses, tolerance, Some(domain)).map_err(|e| invalid(format!("pcurve: {e}")))?;
+    let mut curves = solidcore_ops::pcurve::pcurves_within(surface, &uses, tolerance, Some(domain)).map_err(|error| match error {
+        solidcore_ops::pcurve::Error::TooLarge(detail) => ExportError::PcurveTooLarge(detail),
+        other => invalid(format!("pcurve: {other}")),
+    })?;
     into_domain(surface, domain, &mut curves);
     Ok(curves)
 }
@@ -1915,7 +2129,7 @@ fn pcurves<'a>(
 fn outer_pcurves(face: &Face, outer: &[(u32, bool)], edges: &[Edge], tolerance: f64) -> Res<Vec<b::Curve2>> {
     let geometry = |e: u32| {
         let edge = edges.get(e as usize)?;
-        Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance })
+        Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: tolerance + edge.grown })
     };
     let given = face.given.first().map(std::slice::from_ref).unwrap_or(&[]);
     let curves = pcurves(face.nurbs.as_ref().unwrap_or(&face.surface), face.domain, &[Loop::Edges(outer.to_vec())], given, geometry, tolerance)?;
@@ -2005,6 +2219,8 @@ fn shift(c: &mut b::Curve2, d: usize, by: f64) {
         }),
     }
 }
+
+mod long_spline;
 
 #[cfg(test)]
 mod tests;

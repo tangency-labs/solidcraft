@@ -22,7 +22,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{cache_handle, face_surface_cache, prepare_surface_cache};
+use super::{cache_handle, face_surface_cache, prepare_surface_cache, FaceBuildMarks};
 use crate::curve::curve::Curve;
 use crate::error::query::QueryFailure;
 use crate::error::{EntityRef, Result, SolidError};
@@ -44,7 +44,7 @@ use crate::surface::surface::Surface;
 use crate::surface::surface_cache::face_context::FaceQueries;
 use crate::surface::surface_cache::{SurfaceCache, SurfaceCacheState};
 use crate::topology::brep_cache::{BrepCache, BrepObjects, CacheObject};
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, BrepEdit, FaceId};
 
 const OP: &str = "query::brep::ray::live";
 fn borrow_conflict(_: impl core::fmt::Debug) -> SolidError {
@@ -82,22 +82,32 @@ pub fn solve_mutable_brep_point(
 /// cache made by an earlier ray fire, so each face's cache is made once.
 pub fn solve_mutable_brep_point_kept(
     k: &Kernel,
-    brep: &mut Brep,
+    mut brep: BrepEdit<'_>,
     identity: &BrepIdentity<'_>,
     cache: &BrepCache,
     kept: &KeptFaceCaches,
     point: Point3,
     options: TopologySolveOptions<'_>,
 ) -> Result<SolutionArray<CacheObject>> {
-    let key = FaceCacheKey::of(k, brep);
+    let key = FaceCacheKey::of(k, &brep);
     let caches = kept.take(&key);
     let built_before: Vec<FaceId> = built_faces(&caches).collect();
-    let objects = LiveBrepObjects::with_face_caches(brep, identity, Some(cache), caches);
+    let objects = LiveBrepObjects::with_face_caches(
+        brep.reborrow(),
+        identity,
+        Some(cache),
+        caches,
+        kept.copies.take(),
+    );
     let solved =
         TopologySolver::brep_point_solve(k, &objects, Some(CacheObject::Brep), point, options);
-    let caches = objects.into_face_caches();
+    let (caches, copies) = objects.into_face_caches();
+    kept.copies.set(copies);
+    // (#6478) `built_faces` walks a `BTreeMap` in key order, so `built_before` is sorted: a
+    // binary search, where a scan of it per face made every ray fire quadratic in the faces
+    // with a tree (a plate with many holes, solved once per blend section).
     let built = built_faces(&caches)
-        .filter(|f| !built_before.contains(f))
+        .filter(|f| built_before.binary_search(f).is_err())
         .count();
     kept.put(&key, caches, built);
     solved
@@ -152,6 +162,8 @@ impl FaceCacheKey {
 /// without them, as before.
 pub struct KeptFaceCaches {
     kept: Cell<Option<(FaceCacheKey, FaceCaches)>>,
+    /// The emptied slots of the last solve's evaluation copies, for the next one to fill.
+    copies: Cell<EvaluationCopies>,
     /// How many face cache trees the solves built (a measure only; no result reads it).
     builds: Cell<usize>,
 }
@@ -164,11 +176,19 @@ impl core::fmt::Debug for KeptFaceCaches {
     }
 }
 
+impl Default for KeptFaceCaches {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KeptFaceCaches {
     /// None kept yet.
-    pub(crate) const fn new() -> Self {
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             kept: Cell::new(None),
+            copies: Cell::new(EvaluationCopies::new()),
             builds: Cell::new(0),
         }
     }
@@ -185,6 +205,33 @@ impl KeptFaceCaches {
     fn put(&self, key: &FaceCacheKey, caches: FaceCaches, built: usize) {
         self.kept.set(Some((*key, caches)));
         self.builds.set(self.builds.get().saturating_add(built));
+    }
+
+    /// Keeps the kept caches (and lent copies) of the faces `keep` names only, for a
+    /// B-rep whose other faces' caches no longer fit it: what a face's cache build read
+    /// changed for them (a trim made, a tolerance raised), and for the kept ones it did
+    /// not, so each answers as the cache a build now would make.
+    pub fn retain_faces(&self, mut keep: impl FnMut(FaceId) -> bool) {
+        if let Some((key, mut caches)) = self.kept.take() {
+            let FaceCaches { kept, lent, marks } = &mut caches;
+            kept.retain(|&face, _| keep(face));
+            lent.retain(|face, _| kept.contains_key(face));
+            // (a dropped face's marks go with its cache: the next build marks it afresh)
+            marks.retain(|face, _| kept.contains_key(face));
+            self.kept.set(Some((key, caches)));
+        }
+    }
+
+    /// The faces with a kept cache, in id order.
+    #[must_use]
+    pub fn kept_faces(&self) -> Vec<FaceId> {
+        let kept = self.kept.take();
+        let faces = kept
+            .as_ref()
+            .map(|(_, caches)| caches.kept.keys().copied().collect())
+            .unwrap_or_default();
+        self.kept.set(kept);
+        faces
     }
 
     /// Runs `f` with a [`BrepFaceServices`] seeded from the kept face caches for `(k, brep)`
@@ -219,8 +266,12 @@ impl KeptFaceCaches {
         options: PointClassifyOptions,
     ) -> Result<()> {
         let key = FaceCacheKey::of(k, brep);
-        let caches = self.take(&key);
-        let res = point_classify_live(k, brep, face, uv, pc, options, caches.get(&face));
+        let mut caches = self.take(&key);
+        if let Err(e) = caches.drop_if_stale(brep, face) {
+            self.put(&key, caches, 0);
+            return Err(e);
+        }
+        let res = point_classify_live(k, brep.into(), face, uv, pc, options, caches.get(&face));
         self.put(&key, caches, 0);
         res
     }
@@ -249,49 +300,38 @@ impl<'a, 'i> LiveBrepObjects<'a, 'i> {
         cache: Option<&'a BrepCache>,
     ) -> Result<Self> {
         Ok(Self::with_face_caches(
-            brep,
+            brep.into(),
             identity,
             cache,
             FaceCaches::new(),
+            EvaluationCopies::new(),
         ))
     }
 
     /// [`LiveBrepObjects::new`] with the face caches earlier solves of the same
     /// unchanged B-rep made ([`BrepFaceServices::with_caches`]).
     fn with_face_caches(
-        brep: &'a mut Brep,
+        brep: BrepEdit<'a>,
         identity: &'a BrepIdentity<'i>,
         cache: Option<&'a BrepCache>,
         face_caches: FaceCaches,
+        mut copies: EvaluationCopies,
     ) -> Self {
-        let mut curves: Vec<_> = std::iter::repeat_with(|| None)
-            .take(brep.edges().slot_count())
-            .collect();
-        for (id, edge) in brep.edges().iter() {
-            if let (Some(_), Some(slot)) = (&edge.curve, curves.get_mut(slot_of(id.index()))) {
-                *slot = Some(OnceCell::new());
-            }
-        }
-        let mut surfaces: Vec<_> = std::iter::repeat_with(|| None)
-            .take(brep.faces().slot_count())
-            .collect();
-        for (id, face) in brep.faces().iter() {
-            if let (Some(_), Some(slot)) = (&face.surface, surfaces.get_mut(slot_of(id.index()))) {
-                *slot = Some(OnceCell::new());
-            }
-        }
+        copies.fit(&brep);
         Self {
-            faces: BrepFaceServices::with_caches(brep, face_caches),
+            faces: BrepFaceServices::with_edit(brep, face_caches),
             identity,
             cache,
-            curves,
-            surfaces,
+            copies,
         }
     }
 
-    /// The face caches made so far, for [`LiveBrepObjects::with_face_caches`].
-    fn into_face_caches(self) -> FaceCaches {
-        self.faces.into_caches()
+    /// The face caches made so far and the emptied evaluation copies, for
+    /// [`LiveBrepObjects::with_face_caches`].
+    fn into_face_caches(self) -> (FaceCaches, EvaluationCopies) {
+        let mut copies = self.copies;
+        copies.clear();
+        (self.faces.into_caches(), copies)
     }
 }
 
@@ -301,13 +341,57 @@ pub struct LiveBrepObjects<'a, 'i> {
     faces: BrepFaceServices<'a>,
     identity: &'a BrepIdentity<'i>,
     cache: Option<&'a BrepCache>,
-    /// The evaluation copy of each edge curve, made on first read, by arena slot: `None`
-    /// for a slot without a live edge that has a curve. Boxed, and a vector rather than a
-    /// map, so what every solve builds is one allocation of a pointer per slot.
-    curves: Vec<Option<OnceCell<Box<Curve>>>>,
-    /// The evaluation copy of each face surface, made on first read, by arena slot (as
-    /// `curves`).
-    surfaces: Vec<Option<OnceCell<Box<Surface>>>>,
+    copies: EvaluationCopies,
+}
+
+/// The evaluation copies one solve made of the edge curves and face surfaces it read. A solve
+/// reads a few of them, so what it leaves to the next is the slots alone, emptied where it
+/// filled them: laying them out anew for every solve is a walk over every edge and face.
+#[derive(Default)]
+struct EvaluationCopies {
+    /// The copy of each edge curve, made on first read, by arena slot.
+    curves: Vec<OnceCell<Box<Curve>>>,
+    /// The copy of each face surface, made on first read, by arena slot.
+    surfaces: Vec<OnceCell<Box<Surface>>>,
+    /// The filled slots.
+    filled: RefCell<Vec<CacheObject>>,
+}
+
+impl EvaluationCopies {
+    const fn new() -> Self {
+        Self {
+            curves: Vec::new(),
+            surfaces: Vec::new(),
+            filled: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// One slot for each edge and face slot of `brep`.
+    fn fit(&mut self, brep: &Brep) {
+        self.curves
+            .resize_with(brep.edges().slot_count(), OnceCell::new);
+        self.surfaces
+            .resize_with(brep.faces().slot_count(), OnceCell::new);
+    }
+
+    /// Empties the filled slots.
+    fn clear(&mut self) {
+        while let Some(object) = self.filled.get_mut().pop() {
+            match object {
+                CacheObject::Curve(edge) => {
+                    if let Some(slot) = self.curves.get_mut(slot_of(edge.index())) {
+                        slot.take();
+                    }
+                }
+                CacheObject::Surface(face) => {
+                    if let Some(slot) = self.surfaces.get_mut(slot_of(face.index())) {
+                        slot.take();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// The index of an arena slot in [`LiveBrepObjects`]' copy vectors.
@@ -401,12 +485,14 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
             let CacheObject::Face(face) = face else {
                 return Err(SolidError::invalid_input(OP, "expected face handle"));
             };
-            let mut brep = self.faces.brep.try_borrow_mut().map_err(borrow_conflict)?;
+            // the B-rep lent on: written only where the classification makes a lazy edit
+            // (a face's first trimmed cache, a missing UV trim)
+            let mut door = self.faces.brep.try_borrow_mut().map_err(borrow_conflict)?;
             let mut pc = PointClassification::new(tolerance);
             for tol in [tolerance, tolerance * 100.0] {
-                match crate::query::face::p1::point_3d_classify(
+                match crate::query::face::p1::point_3d_classify_edit(
                     k,
-                    &mut brep,
+                    door.reborrow(),
                     face,
                     point,
                     tol,
@@ -414,7 +500,7 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
                     &mut pc,
                     Point3dClassifyOptions::default(),
                 ) {
-                    Ok(()) => {
+                    Ok(_) => {
                         return Ok(
                             pc.point_class() == crate::intersect::point_class::PointClassType::Face
                         )
@@ -431,21 +517,22 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
             return Err(SolidError::invalid_input(OP, "expected curve handle"));
         };
         let cell = self
+            .copies
             .curves
             .get(slot_of(edge.index()))
-            .and_then(Option::as_ref)
             .ok_or_else(|| SolidError::query(OP, QueryFailure::EdgeWithoutCurve))?;
         if let Some(curve) = cell.get() {
             return Ok(curve.as_ref());
         }
         let copy = self.with_brep(|b| {
-            b.edge(edge)?
-                .curve
-                .as_ref()
+            b.edges()
+                .get(edge)
+                .and_then(|edge| edge.curve.as_ref())
                 .ok_or_else(|| SolidError::query(OP, QueryFailure::EdgeWithoutCurve))?
                 .clone_for_evaluation()
                 .map(Box::new)
         })?;
+        self.copies.filled.borrow_mut().push(object);
         Ok(cell.get_or_init(|| copy).as_ref())
     }
     fn surface(&self, object: CacheObject) -> Result<&Surface> {
@@ -453,21 +540,22 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
             return Err(SolidError::invalid_input(OP, "expected surface handle"));
         };
         let cell = self
+            .copies
             .surfaces
             .get(slot_of(face.index()))
-            .and_then(Option::as_ref)
             .ok_or_else(|| SolidError::query(OP, QueryFailure::FaceWithoutSurface))?;
         if let Some(surface) = cell.get() {
             return Ok(surface.as_ref());
         }
         let copy = self.with_brep(|b| {
-            b.face(face)?
-                .surface
-                .as_ref()
+            b.faces()
+                .get(face)
+                .and_then(|face| face.surface.as_ref())
                 .ok_or_else(|| SolidError::query(OP, QueryFailure::FaceWithoutSurface))?
                 .clone_for_evaluation()
                 .map(Box::new)
         })?;
+        self.copies.filled.borrow_mut().push(object);
         Ok(cell.get_or_init(|| copy).as_ref())
     }
     fn analytic_curve_handle(&self, curve: CacheObject) -> Option<CacheObject> {
@@ -516,7 +604,7 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
             // tolerance growth) stay on the B-rep, as upstream's; they are queries, so
             // the kept face caches stay
             let mut brep = self.faces.brep.try_borrow_mut().map_err(borrow_conflict)?;
-            f(&mut brep, face)
+            f(brep.edit()?, face)
         })())
     }
     fn surface_owner(&self, surface: CacheObject) -> Result<Option<CacheObject>> {
@@ -632,7 +720,8 @@ impl FaceQueries<CacheObject> for LiveSurfaceContext<'_, '_, '_> {
 /// face classifications run on the B-rep with it. Handles are
 /// [`CacheObject::Surface`] of a face; a surface without handle gets its own cache.
 pub struct BrepFaceServices<'a> {
-    brep: RefCell<&'a mut Brep>,
+    /// The B-rep, written only through [`BrepEdit::edit`] (its lazy edits).
+    brep: RefCell<BrepEdit<'a>>,
     caches: RefCell<FaceCaches>,
 }
 
@@ -648,6 +737,9 @@ pub struct FaceCaches {
     /// ([`BrepFaceServices::lend`]): made on first lend, kept while the kept cache is
     /// (which is not replaced once it has its tree).
     lent: BTreeMap<FaceId, Arc<SurfaceCache<CacheObject>>>,
+    /// What each kept cache was built against (#28544): a cache whose marks no longer
+    /// hold is dropped before it is read ([`FaceCaches::drop_if_stale`]).
+    marks: BTreeMap<FaceId, FaceBuildMarks>,
 }
 
 impl FaceCaches {
@@ -679,6 +771,37 @@ impl FaceCaches {
     pub fn clear(&mut self) {
         self.kept.clear();
         self.lent.clear();
+        self.marks.clear();
+    }
+
+    /// Drops the face's kept cache, its lent copy and its marks when the face's trims or
+    /// tolerances are no longer those the cache was built against
+    /// ([`FaceBuildMarks::hold`]): the next read builds it again against the B-rep as it
+    /// is. Not upstream (#28544): upstream keeps the cache until the face itself is edited,
+    /// and another face's UV trim pass can rewrite this face's trims meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    pub(super) fn drop_if_stale(&mut self, b: &Brep, face: FaceId) -> Result<()> {
+        if let Some(marks) = self.marks.get(&face) {
+            if !marks.hold(b, face)? {
+                self.kept.remove(&face);
+                self.lent.remove(&face);
+                self.marks.remove(&face);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records what the face's kept cache was just built against.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    fn mark_built(&mut self, b: &Brep, face: FaceId) -> Result<()> {
+        self.marks.insert(face, FaceBuildMarks::of(b, face)?);
+        Ok(())
     }
 
     /// The face's kept cache, to change in a test (its lent copy is dropped).
@@ -712,6 +835,13 @@ impl<'a> BrepFaceServices<'a> {
     /// B-rep made (see [`FaceCaches`]); the B-rep must not have changed since.
     #[must_use]
     pub fn with_caches(brep: &'a mut Brep, caches: FaceCaches) -> Self {
+        Self::with_edit(BrepEdit::new(brep), caches)
+    }
+
+    /// [`BrepFaceServices::with_caches`] of a lent B-rep: its lazy edits go through
+    /// [`BrepEdit::edit`] (copy on write under [`Brep::with_rollback_on_write`]).
+    #[must_use]
+    pub fn with_edit(brep: BrepEdit<'a>, caches: FaceCaches) -> Self {
         Self {
             brep: RefCell::new(brep),
             caches: RefCell::new(caches),
@@ -747,6 +877,7 @@ impl<'a> BrepFaceServices<'a> {
         face: FaceId,
         map: impl Fn(CacheObject) -> Result<P>,
     ) -> Result<SurfaceCache<P>> {
+        self.drop_if_stale(face)?;
         // (a kept cache without tree, made for `cache_state_mapped`, is made again
         // and built: its first `GetTree`)
         if let Some(cache) = self
@@ -760,15 +891,33 @@ impl<'a> BrepFaceServices<'a> {
         }
         let cache = prepare_surface_cache(
             k,
-            &mut **self.brep.try_borrow_mut().map_err(borrow_conflict)?,
+            self.brep
+                .try_borrow_mut()
+                .map_err(borrow_conflict)?
+                .edit()?,
             face,
         )?;
         let result = cache.map_handles(map)?;
+        self.keep(face, cache)?;
+        Ok(result)
+    }
+
+    /// [`FaceCaches::drop_if_stale`] on this services' B-rep.
+    fn drop_if_stale(&self, face: FaceId) -> Result<()> {
+        let brep = self.brep.try_borrow().map_err(borrow_conflict)?;
         self.caches
             .try_borrow_mut()
             .map_err(borrow_conflict)?
-            .insert(face, cache);
-        Ok(result)
+            .drop_if_stale(&brep, face)
+    }
+
+    /// Keeps `cache`, just built, as the face's, with the marks of what it was built
+    /// against.
+    fn keep(&self, face: FaceId, cache: SurfaceCache<CacheObject>) -> Result<()> {
+        let brep = self.brep.try_borrow().map_err(borrow_conflict)?;
+        let mut caches = self.caches.try_borrow_mut().map_err(borrow_conflict)?;
+        caches.insert(face, cache);
+        caches.mark_built(&brep, face)
     }
 
     /// [`BrepFaceServices::cache`] for a solve that only reads it: the face's lent copy
@@ -778,6 +927,7 @@ impl<'a> BrepFaceServices<'a> {
     /// it has its tree, and the lent copy is only read, so every reader reads what a
     /// copy of its own would hold.
     fn lend(&self, k: &Kernel, face: FaceId) -> Result<LentSurfaceCache<CacheObject>> {
+        self.drop_if_stale(face)?;
         if let Some(lent) = self
             .caches
             .try_borrow()
@@ -812,6 +962,7 @@ impl<'a> BrepFaceServices<'a> {
         face: FaceId,
         map: impl Fn(CacheObject) -> P,
     ) -> Result<SurfaceCacheState<P>> {
+        self.drop_if_stale(face)?;
         if let Some(cache) = self
             .caches
             .try_borrow()
@@ -822,15 +973,15 @@ impl<'a> BrepFaceServices<'a> {
         }
         let cache = face_surface_cache(
             k,
-            &mut **self.brep.try_borrow_mut().map_err(borrow_conflict)?,
+            self.brep
+                .try_borrow_mut()
+                .map_err(borrow_conflict)?
+                .edit()?,
             face,
             false,
         )?;
         let result = cache.mapped_state(map)?;
-        self.caches
-            .try_borrow_mut()
-            .map_err(borrow_conflict)?
-            .insert(face, cache);
+        self.keep(face, cache)?;
         Ok(result)
     }
 
@@ -848,10 +999,14 @@ impl<'a> BrepFaceServices<'a> {
             return Err(SolidError::invalid_input(OP, "expected face handle"));
         };
         let mut pc = PointClassification::new(src_tol);
+        self.drop_if_stale(face)?;
         let caches = self.caches.try_borrow().map_err(borrow_conflict)?;
         let status = point_classify_live(
             k,
-            &mut **self.brep.try_borrow_mut().map_err(borrow_conflict)?,
+            self.brep
+                .try_borrow_mut()
+                .map_err(borrow_conflict)?
+                .reborrow(),
             face,
             uv,
             &mut pc,
@@ -1204,5 +1359,45 @@ impl FaceQueries<CurveFaceObject> for CurveFaceServices<'_, '_> {
             CurveFaceObject::Curve(_) => None,
             CurveFaceObject::Brep(c) => self.0.curve_edge_tolerance(c),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitive::api_primitives::create_box;
+
+    /// A solve hands the next one the slots it was given, emptied: nothing it read is left in
+    /// them, and they are not laid out again.
+    #[test]
+    fn a_solve_leaves_its_evaluation_copies_slots_empty_for_the_next() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let (edge, face) = (
+            b.edges().ids().next().unwrap(),
+            b.faces().ids().next().unwrap(),
+        );
+        let identity = BrepIdentity::default();
+        let mut copies = EvaluationCopies::new();
+        let mut laid_out = None;
+        for _ in 0..3 {
+            let objects = LiveBrepObjects::with_face_caches(
+                (&mut b).into(),
+                &identity,
+                None,
+                FaceCaches::new(),
+                copies,
+            );
+            objects.curve(CacheObject::Curve(edge)).unwrap();
+            objects.surface(CacheObject::Surface(face)).unwrap();
+            assert_eq!(objects.copies.filled.borrow().len(), 2);
+            copies = objects.into_face_caches().1;
+            assert!(copies.curves.iter().all(|slot| slot.get().is_none()));
+            assert!(copies.surfaces.iter().all(|slot| slot.get().is_none()));
+            let slots = (copies.curves.as_ptr(), copies.surfaces.as_ptr());
+            assert_eq!(*laid_out.get_or_insert(slots), slots);
+        }
+        assert_eq!(copies.curves.len(), b.edges().slot_count());
+        assert_eq!(copies.surfaces.len(), b.faces().slot_count());
     }
 }

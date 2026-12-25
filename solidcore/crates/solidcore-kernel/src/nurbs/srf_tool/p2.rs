@@ -38,10 +38,13 @@
 //!   [`SolidError::InvalidInput`]. `N_SrfRemoveOneKnot`'s guard `off > last + 1`
 //!   (an error flag without an error number) also returns `InvalidInput`.
 
+use std::borrow::Cow;
+
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::math::max2;
 use crate::nurbs::basis_basic::find_global_max;
 use crate::nurbs::bezier::{elevation_matrix, srf_elevate_degree};
+use crate::nurbs::crv_tool::p1::{knots_well_spaced, ElevationPlan};
 use crate::nurbs::geom::dist_cpt_cpt_homo;
 use crate::nurbs::knots::{KnotVector, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
@@ -66,7 +69,7 @@ pub struct KnotRemoval {
 }
 
 /// `w[j][i]` from `w[i][j]` (rows of the u direction).
-fn transpose(w: &Net) -> Net {
+fn transpose(w: &[Vec<CPoint>]) -> Net {
     let cols = w.first().map_or(0, Vec::len);
     (0..cols)
         .map(|j| w.iter().filter_map(|row| row.get(j).copied()).collect())
@@ -166,10 +169,11 @@ pub(crate) fn remove_knot_conditional_with_status(
         nt = mlt;
     }
 
-    // Rows in the removal direction, their highest index, degree and knots.
+    // Rows in the removal direction, their highest index, degree and knots (the
+    // removal changes them in place: an owned copy).
     let (mut lines, hi, deg, mut kq, rk) = match dir {
         Direction::U => (transpose(&pw), n, p, up.to_vec(), r),
-        _ => (pw, m, q, vp.to_vec(), s),
+        _ => (pw.into_owned(), m, q, vp.to_vec(), s),
     };
     let a = p.max(q);
     let (removed, error) = remove_conditional_rows(
@@ -623,7 +627,7 @@ pub fn elevate_degree(sur: &Surface, t: usize, dir: Direction) -> Result<Surface
     } = Local::of(sur, OP)?;
 
     let (lines, hi, deg, kn, rk) = match dir {
-        Direction::U => (transpose(&pw), n, p, up, r),
+        Direction::U => (Cow::Owned(transpose(&pw)), n, p, up, r),
         Direction::V => (pw, m, q, vp, s),
         Direction::UV => return Err(SolidError::nurbs(OP, NurbsFailure::CallFailed)),
     };
@@ -643,7 +647,18 @@ pub fn elevate_degree(sur: &Surface, t: usize, dir: Direction) -> Result<Surface
 
     let (qlines, kq) = if t == 0 {
         // No elevation required: copy.
-        (lines, kn.to_vec())
+        (lines.into_owned(), kn.to_vec())
+    } else if !knots_well_spaced(kn.get(..=ix(rk, OP)?).ok_or_else(|| oob(OP))?, degu) {
+        // A very short span: every row as a curve, by blossoms
+        // (`Curve::elevate_degree`).
+        let knots = kn.get(..=ix(rk, OP)?).ok_or_else(|| oob(OP))?;
+        let plan = ElevationPlan::new(knots, degu, t, OP)?;
+        let row_len = ix(hi, OP)? + 1;
+        let mut rows = Vec::new();
+        for row in lines.iter() {
+            rows.push(plan.apply(knots, row.get(..row_len).ok_or_else(|| oob(OP))?, OP)?);
+        }
+        (rows, plan.knots().to_vec())
     } else {
         elevate_rows(
             &lines,
@@ -692,7 +707,7 @@ struct ElevateArgs {
 /// The elevation loop of `N_SrfElevateDegree` for one direction: the new rows
 /// (`hi + 1` points each) and knots from the old rows `pw[row][i]` and knots `up`.
 fn elevate_rows(
-    pw: &Net,
+    pw: &[Vec<CPoint>],
     args: ElevateArgs,
     up: &[f64],
     op: &'static str,
@@ -980,6 +995,36 @@ mod tests {
         assert_eq!(ev.q(), 4);
         assert_eq!(ev.m(), 3 + 2 * 2);
         assert!(max_dist(&s, &ev) < 1e-12);
+    }
+
+    /// Elevation in either direction keeps the surface when two knots are a few
+    /// ulps apart (the curve case: `Curve::elevate_degree`).
+    #[test]
+    fn elevate_keeps_the_surface_when_knots_are_ulps_apart() {
+        let a = 0.5_f64;
+        let b = f64::from_bits(a.to_bits() + 3);
+        let net: Net = (0..7)
+            .map(|i| {
+                (0..7)
+                    .map(|j| {
+                        let (x, y) = (f64::from(i), f64::from(j));
+                        CPoint::new(x, y, det::sin(x * 1.3 - y * 0.7), NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.3, a, b, 1.0, 1.0, 1.0, 1.0];
+        let s = Surface::new(net, 3, 3, u.clone(), u).unwrap();
+        for dir in [Direction::U, Direction::V] {
+            for t in 1..=3 {
+                let e = elevate_degree(&s, t, dir).unwrap();
+                assert!(
+                    max_dist(&s, &e) < 1e-12,
+                    "{dir:?} by {t}: {}",
+                    max_dist(&s, &e)
+                );
+            }
+        }
     }
 
     #[test]

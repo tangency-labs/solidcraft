@@ -186,18 +186,61 @@ fn if_redundant_of(m: &Fields) -> Read<Option<String>> {
     text_of(m, "if_redundant")
 }
 
-/// A model edge `{edge: [x, y, z], body?}` or vertex `{vertex: [x, y, z], body?}`, which
-/// `project_operands` projects into the sketch before the handler reads its operands.
-fn model_pick(v: &Value) -> bool {
-    v.get("edge").is_some() || v.get("vertex").is_some()
+/// A model vertex `{vertex: [x, y, z], body?}` or another sketch's `{sketch, point}`, which
+/// `project_point_array` projects into the sketch before `align_axis` reads its `points`.
+pub(super) fn model_point_pick(v: &Value) -> bool {
+    v.get("vertex").is_some() || (v.get("sketch").is_some() && v.get("point").is_some())
 }
 
-fn model_pick_schema(generator: &mut SchemaGenerator) -> Value {
+fn model_point_pick_schema(generator: &mut SchemaGenerator) -> Value {
     let point = generator.subschema_for::<Point3>();
+    let sketch = generator.subschema_for::<SketchKey>();
     json!({
         "type": "object",
-        "properties": {"edge": point, "vertex": point, "body": {"type": "string"}},
-        "anyOf": [{"required": ["edge"]}, {"required": ["vertex"]}]
+        "properties": {
+            "vertex": point,
+            "body": {"type": "string"},
+            "sketch": sketch,
+            "point": {"type": "string"}
+        },
+        "anyOf": [
+            {"required": ["vertex"]},
+            {"required": ["sketch", "point"]}
+        ]
+    })
+}
+
+/// A model edge `{edge: [x, y, z], body?}`, vertex `{vertex: [x, y, z], body?}`, another sketch's
+/// `{sketch, curve}` or `{sketch, point}`, or an origin axis `{axis: X|Y|Z}`, which
+/// `project_operands` projects into the sketch before the handler reads its operands.
+pub(super) fn model_pick(v: &Value) -> bool {
+    v.get("edge").is_some()
+        || model_point_pick(v)
+        || (v.get("sketch").is_some() && v.get("curve").is_some())
+        || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+}
+
+pub(super) fn model_pick_schema(generator: &mut SchemaGenerator) -> Value {
+    let point = generator.subschema_for::<Point3>();
+    let sketch = generator.subschema_for::<SketchKey>();
+    json!({
+        "type": "object",
+        "properties": {
+            "edge": point,
+            "vertex": point,
+            "body": {"type": "string"},
+            "sketch": sketch,
+            "curve": {"type": "string"},
+            "point": {"type": "string"},
+            "axis": {"type": "string", "enum": ["X", "Y", "Z"]}
+        },
+        "anyOf": [
+            {"required": ["edge"]},
+            {"required": ["vertex"]},
+            {"required": ["sketch", "curve"]},
+            {"required": ["sketch", "point"]},
+            {"required": ["axis"]}
+        ]
     })
 }
 
@@ -290,14 +333,23 @@ pub enum PointOperand {
     ModelMidpoint(Value),
 }
 
+fn external_curve_schema(generator: &mut SchemaGenerator) -> Value {
+    let point = generator.subschema_for::<Point3>();
+    let sketch = generator.subschema_for::<SketchKey>();
+    json!({
+        "type": "object",
+        "properties": {"edge": point, "body": {"type": "string"}, "sketch": sketch, "curve": {"type": "string"}},
+        "anyOf": [{"required": ["edge"]}, {"required": ["sketch", "curve"]}]
+    })
+}
+
 impl JsonSchema for PointOperand {
     fn schema_name() -> Cow<'static, str> {
         "CoincidentOperand".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let model = model_pick_schema(generator);
-        let point = generator.subschema_for::<Point3>();
-        let edge = json!({"type": "object", "properties": {"edge": point, "body": {"type": "string"}}, "required": ["edge"]});
+        let edge = external_curve_schema(generator);
         json_schema!({
             "description": "A sketch point, curve or axis by its id, a model edge or vertex (projected into the sketch first), or a line's middle {\"midpoint\": line_id} or a model edge's middle {\"midpoint\": {\"edge\": [x, y, z], \"body\"?}}.",
             "anyOf": [{"type": "string"}, model, midpoint_schema(), {"type": "object", "properties": {"midpoint": edge}, "required": ["midpoint"]}]
@@ -318,29 +370,36 @@ fn point_operand(v: Option<&Value>) -> Result<Option<PointOperand>, Wrong> {
         Some(v) if model_pick(v) => Ok(Some(PointOperand::Model(v.clone()))),
         Some(v) => match v.get("midpoint") {
             Some(Value::String(line)) => Ok(Some(PointOperand::Midpoint(line.clone()))),
-            Some(edge) if edge.get("edge").is_some() && model_pick(edge) => Ok(Some(PointOperand::ModelMidpoint(edge.clone()))),
+            Some(edge) if (edge.get("edge").is_some() || edge.get("curve").is_some()) && model_pick(edge) => {
+                Ok(Some(PointOperand::ModelMidpoint(edge.clone())))
+            }
             Some(_) => Err(Wrong::Midpoint),
             None => Err(Wrong::Form),
         },
     }
 }
 
-/// One of the two points of `sketch.constraint.horizontal_vertical`'s `points`: a point id or a
-/// line's middle as `{midpoint: line_id}`.
+/// One of the points of `sketch.constraint.horizontal_vertical`'s `points`: a point id, a
+/// model/external reference projected into the sketch first, or a line's middle as
+/// `{midpoint: line_id}` (or `{midpoint: {edge, body?}}`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlignPoint {
     Id(String),
+    Model(Value),
     Midpoint(String),
+    ModelMidpoint(Value),
 }
 
 impl JsonSchema for AlignPoint {
     fn schema_name() -> Cow<'static, str> {
         "AlignPoint".into()
     }
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let model = model_point_pick_schema(generator);
+        let edge = external_curve_schema(generator);
         json_schema!({
-            "description": "A sketch point by its id, or a line's middle {\"midpoint\": line_id} (it reuses the point a Midpoint constraint ties there, or makes one).",
-            "anyOf": [{"type": "string"}, midpoint_schema()]
+            "description": "A sketch point by its id, a model vertex or external sketch point (projected into the sketch first), or a line's middle {\"midpoint\": line_id} (it reuses the point a Midpoint constraint ties there, or makes one).",
+            "anyOf": [{"type": "string"}, model, midpoint_schema(), {"type": "object", "properties": {"midpoint": edge}, "required": ["midpoint"]}]
         })
     }
 }
@@ -348,11 +407,56 @@ impl JsonSchema for AlignPoint {
 fn align_point(v: &Value) -> Read<AlignPoint> {
     match v.get("midpoint") {
         Some(Value::String(line)) => Ok(AlignPoint::Midpoint(line.clone())),
+        Some(edge) if (edge.get("edge").is_some() || edge.get("curve").is_some()) && model_pick(edge) => Ok(AlignPoint::ModelMidpoint(edge.clone())),
         Some(_) => refuse("`midpoint` must be a curve id"),
         None => match v {
             Value::String(id) => Ok(AlignPoint::Id(id.clone())),
+            v if model_point_pick(v) => Ok(AlignPoint::Model(v.clone())),
             _ => refuse("`points` must be a point reference"),
         },
+    }
+}
+
+/// Curve operands for `sketch.constraint.equal`'s `curves`: ids or external references projected
+/// into the sketch first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EqualCurves(pub Vec<Operand>);
+
+impl JsonSchema for EqualCurves {
+    fn schema_name() -> Cow<'static, str> {
+        "EqualCurves".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let item = generator.subschema_for::<Operand>();
+        json_schema!({
+            "description": "A list of curve ids or external edges/curves (projected into the sketch first).",
+            "anyOf": [
+                {"type": "string"},
+                {"type": "array", "items": item, "maxItems": crate::params::MAX_STRING_LIST}
+            ]
+        })
+    }
+}
+
+fn equal_curves_of(m: &Fields, key: &str) -> Read<Option<EqualCurves>> {
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(EqualCurves(vec![Operand::Id(s.clone())]))),
+        Some(Value::Array(items)) => {
+            if items.len() > crate::params::MAX_STRING_LIST {
+                return refuse(format!("`{key}` may list at most {}", crate::params::MAX_STRING_LIST));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    Value::String(s) => out.push(Operand::Id(s.clone())),
+                    v if model_pick(v) => out.push(Operand::Model(v.clone())),
+                    other => return refuse(format!("`{key}` must list names; the entry {} is {other}", i + 1)),
+                }
+            }
+            Ok(Some(EqualCurves(out)))
+        }
+        Some(other) => refuse(format!("`{key}` must be a list of names; it is {other}")),
     }
 }
 
@@ -428,12 +532,27 @@ pub struct Constrained {
     pub determined_by: Option<Vec<String>>,
 }
 
-/// What `sketch.constraint.horizontal_vertical`, `horizontal`, `vertical`, `parallel`, `perpendicular`, `collinear`,
+/// What `sketch.constraint.parallel`, `perpendicular`, `collinear`,
 /// `concentric` and `midpoint` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConstraintResult {
     #[serde(flatten)]
     pub made: Constrained,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What Horizontal/Vertical, Horizontal and Vertical return. A list of more than two
+/// points adds one constraint from the first point to each other point in one undo step.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AxisAlignResult {
+    /// The first constraint's id and redundancy information; `sketch` is the final solve.
+    #[serde(flatten)]
+    pub made: Constrained,
+    /// Every alignment constraint added, in selection order. Absent for a line or two points.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -553,12 +672,16 @@ pub enum EqualMade {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SymmetryResult {
     /// The constraints added: one Symmetric for two points, two for two lines in endpoints mode,
-    /// one SymmetricLines in lines mode, or a Symmetric and an Equal for two circles or arcs.
+    /// one SymmetricLines in lines mode (and when the mode was left out and the ends could not
+    /// mirror), or a Symmetric and an Equal for two circles or arcs.
     /// About a point, one Midpoint constraint for each pair, on
     /// a new construction line (reported in `created`).
     pub constraints: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Says so when the mode was left out and the lines were mirrored because their ends could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -643,11 +766,14 @@ macro_rules! two_operands {
 
 two_operands! {
     /// Make two curves, a curve and a sketch axis, or a curve's end point and another curve,
-    /// tangent. Two different curves are needed.
+    /// tangent. Two different curves are needed. In a 3D sketch, also a drawn 3D curve and a
+    /// 2D curve, a model edge, or a plane.
     TangentParams,
-    a: "A curve's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge, or the end point of a line or an arc (such as `l1.end`): that end then lies on the other curve, and its curve is tangent there (`constraints` lists both).",
-    b: "The other curve or end point, as `a`.",
-    what: "a curve id, or x / y for a sketch axis"
+    a: "A curve's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge, or the end point of a line or an arc (such as `l1.end`): that end then lies on the other curve, and its curve is tangent there (`constraints` lists both). In a 3D sketch also a plane: `xy`, `yz` or `xz`, a construction plane's name, or a planar model face `{face: [x, y, z], body?}`.",
+    b: "The other curve, end point or plane, as `a`.",
+    what: "a curve id, or x / y for a sketch axis",
+    operand: "ParallelOperand",
+    read: parallel_operand_of
 }
 
 two_operands! {
@@ -663,11 +789,13 @@ two_operands! {
 
 two_operands! {
     /// Make two lines, or a line and a sketch axis, perpendicular. Two different lines are
-    /// needed.
+    /// needed. In a 3D sketch, also a drawn 3D line and a plane.
     PerpendicularParams,
-    a: "A line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge.",
-    b: "The other line, as `a`.",
-    what: "a curve id, or x / y for a sketch axis"
+    a: "A line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge. In a 3D sketch also a plane: `xy`, `yz` or `xz`, a construction plane's name, or a planar model face `{face: [x, y, z], body?}`.",
+    b: "The other line or plane, as `a`.",
+    what: "a curve id, or x / y for a sketch axis",
+    operand: "ParallelOperand",
+    read: parallel_operand_of
 }
 
 two_operands! {
@@ -702,10 +830,11 @@ pub struct EqualParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub b: Option<Operand>,
-    /// 2 to 200 lines, circles or arcs, or ellipses (ids), each made equal to the first. When the key is given
-    /// (`null` too), `a` and `b` are ignored, and so is `if_redundant`.
+    /// 2 to 200 lines, circles or arcs, or ellipses (ids or external edges/curves projected into
+    /// the sketch first), each made equal to the first. When the key is given (`null` too), `a` and
+    /// `b` are ignored, and so is `if_redundant`.
     #[serde(default)]
-    pub curves: Option<Names>,
+    pub curves: Option<EqualCurves>,
     /// `refuse` (in any case) refuses the call when the sketch already determines the new
     /// constraint, instead of keeping it as a redundant one (any other text keeps it). Read
     /// only with `a` and `b`, and when the constraint turns out redundant.
@@ -725,7 +854,7 @@ impl<'de> Deserialize<'de> for EqualParams {
         let m = fields(d)?;
         let read = || -> Read<Self> {
             if m.contains_key("curves") {
-                let curves = names_of(&m, "curves")?;
+                let curves = equal_curves_of(&m, "curves")?;
                 if !(2..=200).contains(&curves.as_ref().map_or(0, |c| c.0.len())) {
                     return refuse("`curves` must list 2 to 200 lines, circles/arcs or ellipses");
                 }
@@ -786,7 +915,7 @@ impl<'de> Deserialize<'de> for CoincidentParams {
     }
 }
 
-/// Make a line horizontal or vertical, or two points level (same height) or plumb (one above the
+/// Make a line horizontal or vertical, or points level (same height) or plumb (one above the
 /// other), by `line` or by `points`.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = horizontal_vertical_required)]
@@ -795,13 +924,14 @@ pub struct HorizontalVerticalParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub line: Option<String>,
-    /// Exactly two points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
+    /// Two to 200 distinct points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
     /// `line` is ignored; anything else is ignored, as if the key were left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "[AlignPoint; 2]")]
-    pub points: Option<[AlignPoint; 2]>,
+    #[schemars(with = "Vec<AlignPoint>", length(min = 2, max = 200))]
+    pub points: Option<Vec<AlignPoint>>,
     /// `horizontal` or `vertical` (in any case). Default, and for any other text: horizontal when
-    /// the line or the two points are further apart across than up, else vertical.
+    /// the line or the first two points are further apart across than up, else vertical.
+    /// Every remaining point is aligned along that same direction.
     #[serde(default)]
     pub mode: Option<String>,
     /// `refuse` (in any case) refuses the call when the sketch already determines the new
@@ -832,8 +962,10 @@ fn horizontal_vertical_of(m: &Fields) -> Read<HorizontalVerticalParams> {
     let sketch = sketch_of(m)?;
     let if_redundant = if_redundant_of(m)?;
     if let Some(list) = m.get("points").and_then(Value::as_array) {
-        let [a, b] = list.as_slice() else { return refuse("`points` needs exactly two point references") };
-        let points = Some([align_point(a)?, align_point(b)?]);
+        if !(2..=200).contains(&list.len()) {
+            return refuse("`points` needs 2 to 200 distinct point references");
+        }
+        let points = Some(list.iter().map(align_point).collect::<Read<Vec<_>>>()?);
         return Ok(HorizontalVerticalParams { line: None, points, mode, if_redundant, sketch });
     }
     let line = match m.get("line") {
@@ -845,7 +977,7 @@ fn horizontal_vertical_of(m: &Fields) -> Read<HorizontalVerticalParams> {
 }
 
 /// Make a line horizontal (`sketch.constraint.horizontal`) or vertical
-/// (`sketch.constraint.vertical`), or two points level (same height) or plumb (one above the
+/// (`sketch.constraint.vertical`), or points level (same height) or plumb (one above the
 /// other), by `line` or by `points`: as `sketch.constraint.horizontal_vertical`, with the
 /// direction set by the command instead of by `mode`.
 #[derive(Debug, JsonSchema)]
@@ -855,11 +987,11 @@ pub struct AxisAlignParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub line: Option<String>,
-    /// Exactly two points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
+    /// Two to 200 distinct points: ids, or a line's middle as `{midpoint: line_id}`. When it is a list,
     /// `line` is ignored; anything else is ignored, as if the key were left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "[AlignPoint; 2]")]
-    pub points: Option<[AlignPoint; 2]>,
+    #[schemars(with = "Vec<AlignPoint>", length(min = 2, max = 200))]
+    pub points: Option<Vec<AlignPoint>>,
     /// `refuse` (in any case) refuses the call when the sketch already determines the new
     /// constraint, instead of keeping it as a redundant one (any other text keeps it). Read
     /// only when the constraint turns out redundant.
@@ -985,7 +1117,9 @@ pub struct SymmetryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub point: Option<Operand>,
-    /// Defaults to `endpoints`. Use `lines` with two lines and a symmetry line or sketch axis.
+    /// Use `lines` with two lines and a symmetry line or sketch axis. Left out: `endpoints`,
+    /// except that two lines whose ends cannot mirror (such as lines that keep different
+    /// lengths) are tried as `lines` before the call is refused.
     #[serde(default)]
     pub mode: SymmetryMode,
     /// The sketch (default: the one being edited).
@@ -1061,7 +1195,3 @@ impl<'de> Deserialize<'de> for FixParams {
         read().map_err(D::Error::custom)
     }
 }
-
-#[cfg(test)]
-#[path = "sketch_tests.rs"]
-mod tests;

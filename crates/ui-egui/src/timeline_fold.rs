@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use solidcraft_engine::doc::Component;
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::SolveApp;
 use crate::timeline_folders::Span;
@@ -57,7 +58,7 @@ pub(crate) struct Group {
 /// A feature folder, shown as one chip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Folder {
-    pub id: u64,
+    pub id: ObjectId,
     /// Its features and its folders', by their index in the history; an empty folder's start
     /// and end are where it sits.
     pub start: usize,
@@ -75,7 +76,7 @@ pub(crate) enum Entry {
     Group(Group),
     Folder(Folder),
     /// The joints an open folder holds (an import's rigid group).
-    Joints(u64),
+    Joints(ObjectId),
     /// What the open run or folder at this depth holds came before.
     End(usize),
 }
@@ -121,12 +122,24 @@ impl View {
     /// The features of the components in `within`, or all of them, leaving out those of the
     /// components marked out of the History bar unless `show_hidden` asks for them (#10393).
     pub(crate) fn of(doc: &solidcraft_engine::doc::Document, within: Option<&HashSet<u64>>, show_hidden: bool) -> Self {
+        Self::showing(doc, within, show_hidden, None)
+    }
+
+    /// [`Self::of`], also listing `shared`: features owned outside `within` that changed a body
+    /// one of those components owns (#25288). A feature of a component marked out of the bar
+    /// stays out unless `show_hidden` asks for it.
+    pub(crate) fn showing(
+        doc: &solidcraft_engine::doc::Document,
+        within: Option<&HashSet<u64>>,
+        show_hidden: bool,
+        shared: Option<&HashSet<u64>>,
+    ) -> Self {
         let hides = !show_hidden && doc.components.iter().any(|c| c.history_hidden);
         let shown = (within.is_some() || hides).then(|| {
             doc.features
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| within.is_none_or(|w| w.contains(&f.component)))
+                .filter(|(_, f)| within.is_none_or(|w| w.contains(&f.component) || shared.is_some_and(|ids| ids.contains(&f.id))))
                 .filter(|(_, f)| !hides || !doc.component_history_hidden(f.component))
                 .map(|(i, _)| i)
                 .collect()
@@ -232,7 +245,7 @@ fn chains(components: &[Component]) -> HashMap<u64, Vec<u64>> {
 /// not, or a folder.
 pub(crate) trait Opens {
     fn run(&mut self, component: u64, start: usize, end: usize, deep: bool) -> bool;
-    fn folder(&mut self, id: u64) -> bool;
+    fn folder(&mut self, id: ObjectId) -> bool;
 }
 
 /// The entries for `n` features in `folders`, whose components have these chains (`chains[i]`
@@ -332,6 +345,24 @@ fn is_open(app: &SolveApp, key: &str, unless_clicked: bool) -> bool {
 
 fn set_open(app: &mut SolveApp, key: &str, open: bool) {
     crate::history_folds::set_open(app, key, open);
+}
+
+/// The History bar's features for the component it shows: that component, the components inside
+/// it, and a feature owned elsewhere that changed one of their bodies (#25288). The whole design
+/// when the bar is not narrowed to one component.
+pub(crate) fn component_view(app: &SolveApp) -> View {
+    let doc = &app.session.doc;
+    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
+    let shared = within.as_ref().map(|components| crate::timeline_scope::shared_feature_ids(app, components));
+    View::showing(doc, within.as_ref(), app.tree.history_show_hidden, shared.as_ref())
+}
+
+/// [`component_view`] without the features owned elsewhere: what Clear History and Delete after
+/// marker act on. A cut another component owns shows in this component's bar, but only its own
+/// component deletes it (#25288).
+pub(crate) fn owned_view(app: &SolveApp) -> View {
+    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
+    View::of(&app.session.doc, within.as_ref(), app.tree.history_show_hidden)
 }
 
 /// What tells the bar that its grouped entry structure (`entries`, `folders`, `view`, `within`)
@@ -450,19 +481,22 @@ fn hash_feature_sel(sel: &solidcraft_engine::Sel, h: &mut impl Hasher) -> bool {
             id.hash(h);
             true
         }
-        Sel::Plane { name } => {
+        Sel::Plane { name, feature } => {
             2u8.hash(h);
             name.hash(h);
+            feature.hash(h);
             true
         }
-        Sel::Axis { name } => {
+        Sel::Axis { name, feature } => {
             3u8.hash(h);
             name.hash(h);
+            feature.hash(h);
             true
         }
-        Sel::ConstructionPoint { name } => {
+        Sel::ConstructionPoint { name, feature } => {
             4u8.hash(h);
             name.hash(h);
+            feature.hash(h);
             true
         }
         _ => false,
@@ -530,7 +564,7 @@ fn build_plan(app: &SolveApp, marker: usize) -> HistoryPlan {
     HISTORY_PLAN_BUILT.with(|built| built.set(built.get() + 1));
     let doc = &app.session.doc;
     let within = crate::timeline_scope::shown(app);
-    let view = View::of(doc, within.map(|c| crate::timeline_scope::components_within(app, c)).as_ref(), app.tree.history_show_hidden);
+    let view = component_view(app);
     let n = view.len();
     // Off, the bar shows each feature and starts folders open, as it did before (Preferences >
     // Layout, "Fold the History bar into groups").
@@ -642,7 +676,7 @@ pub(crate) fn history(app: &SolveApp, strip: &Strip) -> History {
 }
 
 /// The folders whose features hold feature `at`, at any depth.
-fn folders_holding(spans: &[Span], at: usize, out: &mut HashSet<u64>) {
+fn folders_holding(spans: &[Span], at: usize, out: &mut HashSet<ObjectId>) {
     for span in spans.iter().filter(|s| s.start <= at && at < s.end) {
         out.insert(span.id);
         folders_holding(&span.children, at, out);
@@ -661,7 +695,7 @@ struct Shown<'a> {
     /// The edited or picked component and those around it.
     focus: &'a [u64],
     /// The folders on the way to it.
-    folders: HashSet<u64>,
+    folders: HashSet<ObjectId>,
 }
 
 impl Opens for Shown<'_> {
@@ -674,7 +708,7 @@ impl Opens for Shown<'_> {
         is_open(self.app, &key(self.app, component, self.view.index(start)), unless_clicked)
     }
 
-    fn folder(&mut self, id: u64) -> bool {
+    fn folder(&mut self, id: ObjectId) -> bool {
         let unless_clicked = self.folders.contains(&id) || !self.app.preferences.history_bar_groups;
         crate::timeline_folders::is_open(self.app, id, unless_clicked)
     }
@@ -753,10 +787,11 @@ pub(crate) fn group_chip(
     strip: &Strip,
 ) -> f32 {
     let name = name(app, group.component);
+    let display_name = crate::i18n::tr_name(&name);
     let state = history.inside(group.start, group.end, group.open);
     let chip = HistoryGroupChip {
         icon: "component",
-        name: &name,
+        name: &display_name,
         count: group.end - group.start,
         open: group.open,
         selected: state.selected,
@@ -777,7 +812,7 @@ pub(crate) fn group_chip(
     };
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .backing_on_hover_text(format!("{name}: {} features, {tip}", group.end - group.start));
+        .backing_on_hover_text(format!("{display_name}: {} features, {tip}", group.end - group.start));
     if response.clicked() {
         fold(app, group, &history.view);
     }
@@ -816,7 +851,7 @@ fn group_menu(app: &mut SolveApp, response: &egui::Response, group: &Group, view
                     .filter_map(|i| features.get(i))
                     .map(|f| json!({"type":"feature","id":f.id}))
                     .collect();
-                app.tree.picked_joints.clear();
+                crate::browser::let_go_of_picks(app);
                 app.tree.picked_timeline_groups.clear();
                 let _ = app.run("select.set", json!({"items":items}));
             }
@@ -834,7 +869,7 @@ fn group_menu(app: &mut SolveApp, response: &egui::Response, group: &Group, view
 mod tests {
     use solidcraft_engine::doc::Component;
 
-    use super::{Entry, FOLD_DEPTH_MAX, FOLD_FROM, FOLD_MIN, Folder, Group, Opens, chains, entries};
+    use super::{Entry, FOLD_DEPTH_MAX, FOLD_FROM, FOLD_MIN, Folder, Group, ObjectId, Opens, chains, entries};
     use crate::timeline_folders::Span;
 
     /// Opens the runs of these components and these folders.
@@ -845,8 +880,8 @@ mod tests {
             self.0.contains(&component)
         }
 
-        fn folder(&mut self, id: u64) -> bool {
-            self.0.contains(&id)
+        fn folder(&mut self, id: ObjectId) -> bool {
+            id.number().is_some_and(|id| self.0.contains(&id))
         }
     }
 
@@ -855,11 +890,11 @@ mod tests {
     }
 
     fn folder(id: u64, start: usize, end: usize, depth: usize, open: bool) -> Entry {
-        Entry::Folder(Folder { id, start, end, depth, open })
+        Entry::Folder(Folder { id: ObjectId::numbered(id), start, end, depth, open })
     }
 
     fn span(id: u64, start: usize, end: usize, joints: usize, children: Vec<Span>) -> Span {
-        Span { id, start, end, joints, children }
+        Span { id: ObjectId::numbered(id), start, end, joints, children }
     }
 
     fn group(component: u64, start: usize, end: usize, depth: usize, open: bool) -> Entry {
@@ -951,7 +986,7 @@ mod tests {
 
         let open = entries(10, &chains, &folders, &mut Open(&[100]));
         let mut expected = vec![Entry::Feature(0), Entry::Feature(1), folder(100, 2, 8, 0, true), Entry::Feature(2), Entry::Feature(3)];
-        expected.extend([folder(101, 4, 6, 1, false), Entry::Feature(6), Entry::Feature(7), Entry::Joints(100), Entry::End(0)]);
+        expected.extend([folder(101, 4, 6, 1, false), Entry::Feature(6), Entry::Feature(7), Entry::Joints(ObjectId::numbered(100)), Entry::End(0)]);
         expected.extend([8, 9].map(Entry::Feature));
         expected.push(folder(102, 10, 10, 0, false));
         assert_eq!(open, expected);

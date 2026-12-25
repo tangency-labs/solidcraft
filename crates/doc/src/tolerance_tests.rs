@@ -7,6 +7,7 @@ use crate::tolerance::{
     DecimalsRow, DimensionWarning, Frame, GeneralTolerance, Indicator, RangeRow, Repeat, Role, Tolerance, TolerancePresentation, ToleranceText,
 };
 use crate::{DocError, Result};
+use cad_geom::det::DetMath;
 
 fn value(nominal: f64, tolerance: Tolerance) -> DimensionValue {
     DimensionValue {
@@ -230,11 +231,11 @@ fn presented_lengths_put_the_unit_last_and_repeat_limit_indicators() {
     v.presentation = TolerancePresentation::Limits;
     assert_eq!(format_presented_dimension(&v, &s, &p, "mm").unwrap().plain(), "1.005/0.995 in");
     v.indicator = Some(Indicator::Diameter);
-    assert_eq!(format_presented_dimension(&v, &s, &p, "mm").unwrap().plain(), "Ø1.005/Ø0.995 in");
-    assert_eq!(format_dimension(&v, &s).unwrap().plain(), "Ø1.005/Ø0.995");
+    assert_eq!(format_presented_dimension(&v, &s, &p, "mm").unwrap().plain(), "⌀1.005/⌀0.995 in");
+    assert_eq!(format_dimension(&v, &s).unwrap().plain(), "⌀1.005/⌀0.995");
     v.tolerance = Tolerance::None;
     v.role = Role::Auxiliary;
-    assert_eq!(format_presented_dimension(&v, &s, &p, "mm").unwrap().plain(), "(Ø1.000 in)");
+    assert_eq!(format_presented_dimension(&v, &s, &p, "mm").unwrap().plain(), "(⌀1.000 in)");
 }
 
 #[test]
@@ -402,10 +403,10 @@ fn roles_frame_text_and_refuse_every_kind_of_tolerance() {
 fn counts_indicators_and_metadata() {
     let mut s = style();
     for (indicator, prefix) in [
-        (Indicator::Diameter, "Ø"),
+        (Indicator::Diameter, "⌀"),
         (Indicator::Radius, "R"),
         (Indicator::Square, "□"),
-        (Indicator::SphericalDiameter, "SØ"),
+        (Indicator::SphericalDiameter, "S⌀"),
         (Indicator::SphericalRadius, "SR"),
     ] {
         let mut v = value(40.0, Tolerance::None);
@@ -447,7 +448,7 @@ fn fits_accept_exact_letter_codes_and_grade_forms() {
                 v.indicator = Some(Indicator::Diameter);
                 let text = format_dimension(&v, &s).unwrap();
                 assert_eq!(text.tolerance, ToleranceText::Code(class.clone()));
-                assert_eq!(text.plain(), format!("Ø25 {class}"));
+                assert_eq!(text.plain(), format!("⌀25 {class}"));
                 assert!(text.warnings.is_empty());
                 v.presentation = TolerancePresentation::Limits;
                 assert_eq!(format_dimension(&v, &s).unwrap(), text);
@@ -703,7 +704,7 @@ fn limits_replace_the_nominal_in_plain_text() {
     v.nominal = 40.4;
     v.count = 4;
     v.indicator = Some(Indicator::Diameter);
-    assert_eq!(format_dimension(&v, &s).unwrap().plain(), "4× Ø40,50/Ø40,35");
+    assert_eq!(format_dimension(&v, &s).unwrap().plain(), "4× ⌀40,50/⌀40,35");
 }
 
 #[test]
@@ -852,10 +853,10 @@ fn legacy_limits_repeat_dimension_indicators() {
     let mut s = style();
     s.tolerance_decimals = 0;
     let cases = [
-        (Some(Indicator::Diameter), 1, 11.0, "Ø12/Ø10"),
-        (Some(Indicator::Diameter), 4, 11.0, "4× Ø12/Ø10"),
-        (Some(Indicator::Diameter), 1, 1.0, "Ø2/Ø0"),
-        (Some(Indicator::SphericalDiameter), 1, 11.0, "SØ12/SØ10"),
+        (Some(Indicator::Diameter), 1, 11.0, "⌀12/⌀10"),
+        (Some(Indicator::Diameter), 4, 11.0, "4× ⌀12/⌀10"),
+        (Some(Indicator::Diameter), 1, 1.0, "⌀2/⌀0"),
+        (Some(Indicator::SphericalDiameter), 1, 11.0, "S⌀12/S⌀10"),
         (None, 1, 11.0, "12/10"),
     ];
     let mut actual = Vec::new();
@@ -867,7 +868,7 @@ fn legacy_limits_repeat_dimension_indicators() {
         let text = format_dimension(&v, &s).unwrap();
         eprintln!("limits input={nominal}±1 indicator={indicator:?} count={count}; expected={expected}; actual={}", text.plain());
         assert_eq!(text.nominal, nominal.to_string());
-        assert!(matches!(&text.tolerance, ToleranceText::Limits { upper, lower } if !upper.contains('Ø') && !lower.contains('Ø')));
+        assert!(matches!(&text.tolerance, ToleranceText::Limits { upper, lower } if !upper.contains('⌀') && !lower.contains('⌀')));
         actual.push(text.plain());
     }
     assert_eq!(actual, cases.map(|(_, _, _, expected)| expected));
@@ -878,9 +879,9 @@ fn legacy_limits_repeat_dimension_indicators() {
     let mut v = value(25.4, Tolerance::Symmetric { deviation: 0.127 });
     v.indicator = Some(Indicator::Diameter);
     v.presentation = TolerancePresentation::Limits;
-    assert_eq!(format_dimension(&v, &s).unwrap().plain(), "Ø1.005/Ø0.995");
+    assert_eq!(format_dimension(&v, &s).unwrap().plain(), "⌀1.005/⌀0.995");
     v.presentation = TolerancePresentation::Deviations;
-    assert_eq!(format_dimension(&v, &s).unwrap().plain(), "Ø1.000 ±0.005");
+    assert_eq!(format_dimension(&v, &s).unwrap().plain(), "⌀1.000 ±0.005");
 }
 
 #[test]
@@ -1123,13 +1124,13 @@ fn general_tolerance_seeded_never_panics_and_is_deterministic() {
         };
         let block = if random(&mut seed).is_multiple_of(2) {
             let linear: Vec<(u8, f64)> = (0..rows)
-                .map(|i| if tidy { (i as u8, 0.5 / 10f64.powi(i as i32)) } else { ((random(&mut seed) % 11) as u8, any(&mut seed, &hostile)) })
+                .map(|i| if tidy { (i as u8, 0.5 / 10f64.det_powi(i as i32)) } else { ((random(&mut seed) % 11) as u8, any(&mut seed, &hostile)) })
                 .collect();
             decimals_block(unit, &linear, angle)
         } else {
             let ranges: Vec<(Option<f64>, f64)> = (0..rows)
                 .map(|i| match tidy {
-                    true => ((i + 1 < rows || random(&mut seed).is_multiple_of(2)).then(|| 100.0 * 10f64.powi(i as i32)), 1.0 + i as f64),
+                    true => ((i + 1 < rows || random(&mut seed).is_multiple_of(2)).then(|| 100.0 * 10f64.det_powi(i as i32)), 1.0 + i as f64),
                     false => ((!random(&mut seed).is_multiple_of(4)).then(|| any(&mut seed, &hostile)), any(&mut seed, &hostile)),
                 })
                 .collect();

@@ -37,14 +37,16 @@ pub struct BoundaryParams {
     pub sketch: Option<IdOrName>,
     /// The loop: 2 to 4 sketch curve ids in loop order, each ending where the next begins and the
     /// last where the first does. Two: the patch spans between them, leaving each along the
-    /// tangent across it. Three or four: the flat patch of the loop, three collapsing the side
-    /// opposite the first curve to the corner there.
+    /// tangent across it. Three or four: the patch of the loop, flat unless crowned, three
+    /// collapsing the side opposite the first curve to the corner there.
     #[serde(default, deserialize_with = "curves")]
     #[schemars(schema_with = "curves_schema")]
     pub curves: Option<Vec<String>>,
     #[serde(default)]
     pub continuity: Option<BoundaryContinuity>,
-    /// With two curves: how full the middle is, without touching a boundary, -0.9 to 3 (default 0).
+    /// How full the middle is, without touching a boundary, -0.9 to 3 (default 0). With three or
+    /// four curves it makes a smooth dome, its highest point the crown times the loop's size along
+    /// the loop plane's normal (its largest component positive).
     #[serde(default, deserialize_with = "crown")]
     #[schemars(schema_with = "crown_schema")]
     pub crown: Option<f64>,
@@ -290,7 +292,3 @@ fn network_schema(generator: &mut SchemaGenerator) -> Schema {
         }
     })
 }
-
-#[cfg(test)]
-#[path = "surface_boundary_tests.rs"]
-mod tests;

@@ -36,12 +36,24 @@ pub(crate) fn ops<T>(call: &'static str, f: impl FnOnce() -> solidcore_ops::Resu
 /// [`ops`] for a call that reads the bodies `inputs`: should it fail while a dump folder is set,
 /// they are left there. They are the caller's bodies, not the copies a consuming call is handed.
 pub(crate) fn ops_on<T>(call: &'static str, inputs: super::dump::Inputs<'_>, f: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
-    ops_as(call, inputs, error, f)
+    ops_once(call, inputs, error, f)
 }
 
 /// [`ops_on`] for a family whose refusals this crate has kinds of its own for: `kind` gives
 /// solidcore-ops' error as this crate's (the family's kinds, then [`error`] for the rest).
+/// Refused with a crossing the kernel added, `f` is run once more without
+/// ([`solidcore_ops::session::settling_crossings`]).
 pub(crate) fn ops_as<T>(
+    call: &'static str,
+    inputs: super::dump::Inputs<'_>,
+    kind: fn(&'static str, solidcore_ops::Error, Option<String>) -> Error,
+    f: impl FnMut() -> solidcore_ops::Result<T>,
+) -> Result<T> {
+    ops_once(call, inputs, kind, || solidcore_ops::session::settling_crossings(f))
+}
+
+/// [`ops_as`] for a call that takes its bodies, so cannot be run again.
+pub(crate) fn ops_once<T>(
     call: &'static str,
     inputs: super::dump::Inputs<'_>,
     kind: fn(&'static str, solidcore_ops::Error, Option<String>) -> Error,
@@ -65,7 +77,7 @@ pub(crate) fn ops_as<T>(
     r.map_err(|ops| {
         // the session's code for the call that failed; for an error solidcore-ops gave before
         // any kernel call, ops' own code of it on this crate's call
-        let code = solidcore_ops::session::take_failure_code().unwrap_or_else(|| solidcore_ops::FailureCode::of_ops(call, &ops));
+        let code = solidcore_ops::session::take_failure_code().unwrap_or_else(|| ops.failure_code(call));
         let e = kind(call, ops, solidcore_ops::session::take_failure_detail());
         // Stopped, it is no failure to look into.
         if !matches!(e, Error::Cancelled(_)) {

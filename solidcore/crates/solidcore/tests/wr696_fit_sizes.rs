@@ -19,7 +19,7 @@
     clippy::indexing_slicing
 )]
 
-use solidcore::blend::fillet_executive::api::fillet_edges;
+use solidcore::blend::fillet_executive::api::{fillet_edges, fillet_edges_rolling_past};
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_executive::{FitKind, NoRoomReason};
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
@@ -122,28 +122,36 @@ fn l_wall(k: &mut Kernel) -> Brep {
     boolean_union(k, floor, wall).unwrap()
 }
 
-/// The L's inner edge rounded 9: its rail on the wall at z = 2 + r leaves the wall's top
-/// past r = 8 (open): fit 8 less a thousand edge tolerances of 1e-5. The fork's build:
-/// 7.9900000000000002.
+/// The L's inner edge rounded 9: its rail on the wall at z = 2 + r would leave the wall's top
+/// past r = 8, so the ball rolls on the wall's sharp top edge (2, y, 10) (#24403's edge
+/// contact) and the round ends on the L's end faces y = 0 and y = 20, where that edge ends
+/// (#24374; it was refused, naming 8 less a thousand edge tolerances of 1e-5, the fork's
+/// 7.9900000000000002). The ball's centre is 9 above the floor (z = 11) and 9 from the edge, at
+/// x = 2 + sqrt 80; the fill's section, between the wall, the floor and the ball's arc from the
+/// edge down to the floor, is 8.5 sqrt 80 - 40.5 asin(sqrt 80 / 9) = 34 sqrt 5 - 40.5 acos(1/9).
+/// Built, valid at every level, one solid, of volume 1120 + 680 sqrt 5 - 810 acos(1/9) (the L
+/// and the section along the edge's 20).
 #[test]
-fn a_concave_round_past_a_wall_fits_where_its_rail_reaches_the_top() {
+fn a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces() {
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+    let want = 1120.0 + 680.0 * 5.0_f64.sqrt() - 810.0 * det::acos(1.0 / 9.0);
+    assert!(
+        (want - 1458.3674216121717).abs() < 1e-9,
+        "closed form {want}"
+    );
     let mut k = kernel();
     let mut b = l_wall(&mut k);
-    let refusal = blend(
-        &mut k,
-        &mut b,
-        &[Point3::new(2.0, 10.0, 2.0)],
-        9.0,
-        1,
-        false,
-    )
-    .expect_err("refused");
-    check(
-        &refusal,
-        NoRoomReason::ConcaveOverflow,
-        FitKind::Radius,
-        8.0 - 0.01,
-        7.9900000000000002,
+    let edge = pick(&k, &b, Point3::new(2.0, 10.0, 2.0));
+    fillet_edges(&mut k, &mut b, &[edge], 9.0, 1, 2, 0.0).unwrap_or_else(|e| panic!("{e:?}"));
+    for level in [CheckLevel::Level0, CheckLevel::Level1, CheckLevel::Level2] {
+        let checked = check_brep(&mut k, &mut b, level).unwrap();
+        assert!(checked.is_valid(), "{level:?}: {:?}", checked.lines());
+    }
+    assert_eq!(lumps(&b), 1, "one solid");
+    let v = volume_of(&k, &mut b);
+    assert!(
+        (v - want).abs() <= 1e-6 * want,
+        "volume {v:.12}, want {want:.12}"
     );
 }
 
@@ -247,20 +255,19 @@ fn two_rounds_on_a_narrow_end_fit_where_their_bands_meet() {
     );
 }
 
-/// `fillet_edges` carries the fit on its refusal: the bridged block's round r9 (part 2's
-/// `BandCutsThePart`), fit 7.8184271464117412 as the fork's build gives it. The bound behind
-/// that number: the band takes all of the bridge where `d(r) = r - sqrt(2 r - 1) = 4`, that
-/// is `r = 5 + 2 sqrt 2`, less a thousand edge tolerances of 1e-5. That is the bound
-/// `wr696_band_cuts.rs` derives for the same body, edge and size, graded to the same 1e-8.
+/// `fillet_edges` carries the fit on its refusal: the bridged block's chamfer 6 (part 2's
+/// `BandCutsThePart`), fit 4.9900000000036382 as the fork's build gives it. The bound behind
+/// that number: the plane takes all of the bridge at setback 5, where it reaches the
+/// bridge's underside, less a thousand edge tolerances of 1e-5 (`wr696_band_cuts.rs`'s
+/// chamfer through the bridge). The round r9 this test used keeps the bridge since #30466.
 #[test]
 fn fillet_edges_returns_the_fit_on_the_refusal() {
     let mut k = kernel();
-    // the round on the continued top, trimmed at its crease
     let block = create_box(&mut k, Point3::ZERO, 20.0, 4.0, 10.0).unwrap();
     let slot = create_box(&mut k, Point3::new(8.0, -1.0, -1.0), 4.0, 6.0, 10.0).unwrap();
     let mut b = boolean_difference(&mut k, block, slot).unwrap();
     let e = pick(&k, &b, Point3::new(2.0, 0.0, 10.0));
-    let err = fillet_edges(&mut k, &mut b, &[e], 9.0, 1, 2, 0.0).expect_err("refused");
+    let err = fillet_edges(&mut k, &mut b, &[e], 6.0, 0, 2, 0.0).expect_err("refused");
     // the refusal's status is unchanged: SM_ERR
     assert_eq!(err.sm_status(), Some(1001));
     let SolidError::FilletRefused { reason, fit, .. } = err else {
@@ -269,14 +276,14 @@ fn fillet_edges_returns_the_fit_on_the_refusal() {
     assert_eq!(reason, Some(NoRoomReason::CutsThePart));
     assert_eq!(fit.kind, FitKind::Radius);
     assert_eq!(fit.edge, Some(e));
-    let closed = 5.0 + 2.0 * 2.0_f64.sqrt() - 0.01;
+    let closed = 5.0 - 0.01;
     assert!(
-        (fit.size - closed).abs() <= 1e-8 * closed,
+        (fit.size - closed).abs() <= 1e-9 * 5.0,
         "{} vs closed form {closed}",
         fit.size
     );
     assert!(
-        (fit.size - 7.8184271464117412).abs() <= 1e-12 * fit.size,
+        (fit.size - 4.9900000000036382).abs() <= 1e-12 * fit.size,
         "{}",
         fit.size
     );
@@ -384,5 +391,30 @@ fn a_round_onto_a_tangent_round_fits_where_its_rail_stays_on_the_top() {
     assert!(
         (v - want).abs() <= 1e-6 * want,
         "volume {v:.12}, want {want:.12}"
+    );
+}
+
+/// Rolling past (how fillets saved before #30466 build), `fillet_edges_rolling_past` carries the
+/// fit on its refusal: the bridged block's round r9 (`BandCutsThePart`), fit 7.8184271464117412
+/// as the fork's build gives it, the bound `r = 5 + 2 sqrt 2` less a thousand edge tolerances.
+#[test]
+fn rolling_past_fillet_edges_returns_the_fit_on_the_refusal() {
+    let mut k = kernel();
+    let block = create_box(&mut k, Point3::ZERO, 20.0, 4.0, 10.0).unwrap();
+    let slot = create_box(&mut k, Point3::new(8.0, -1.0, -1.0), 4.0, 6.0, 10.0).unwrap();
+    let mut b = boolean_difference(&mut k, block, slot).unwrap();
+    let e = pick(&k, &b, Point3::new(2.0, 0.0, 10.0));
+    let err = fillet_edges_rolling_past(&mut k, &mut b, &[e], 9.0, 1, 2, 0.0).expect_err("refused");
+    assert_eq!(err.sm_status(), Some(1001));
+    let SolidError::FilletRefused { reason, fit, .. } = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(reason, Some(NoRoomReason::CutsThePart));
+    assert_eq!(fit.kind, FitKind::Radius);
+    assert_eq!(fit.edge, Some(e));
+    assert!(
+        (fit.size - 7.8184271464117412).abs() <= 1e-12 * fit.size,
+        "{}",
+        fit.size
     );
 }

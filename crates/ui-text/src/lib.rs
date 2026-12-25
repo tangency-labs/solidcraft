@@ -48,6 +48,7 @@ pub const SHARED: &[(&str, &str)] = &[
     ("fr", include_str!("../locales/fr.json")),
     ("gl", include_str!("../locales/gl.json")),
     ("he", include_str!("../locales/he.json")),
+    ("hi", include_str!("../locales/hi.json")),
     ("hr", include_str!("../locales/hr.json")),
     ("hu", include_str!("../locales/hu.json")),
     ("id", include_str!("../locales/id.json")),
@@ -109,6 +110,11 @@ pub struct Catalog {
     packed_table: &'static [u8],
     /// [`Self::packed_table`] inflated, the first time it is read.
     table: OnceLock<Vec<u8>>,
+    /// A second table, deflated, with the texts in reading order ([`Catalog::with_reading`]), or
+    /// empty when [`Self::packed_table`] already holds them so.
+    packed_reading: &'static [u8],
+    /// [`Self::packed_reading`] inflated, the first time it is read.
+    reading_table: OnceLock<Vec<u8>>,
     messages: OnceLock<Messages>,
     /// The messages in display order, for a catalog with right-to-left text (see [`bidi`]).
     shown: OnceLock<Option<Messages>>,
@@ -128,6 +134,8 @@ impl Catalog {
             source,
             packed_table: &[],
             table: OnceLock::new(),
+            packed_reading: &[],
+            reading_table: OnceLock::new(),
             messages: OnceLock::new(),
             shown: OnceLock::new(),
             label_ids: OnceLock::new(),
@@ -149,12 +157,22 @@ impl Catalog {
             source,
             packed_table,
             table: OnceLock::new(),
+            packed_reading: &[],
+            reading_table: OnceLock::new(),
             messages: OnceLock::new(),
             shown: OnceLock::new(),
             label_ids: OnceLock::new(),
             ids: OnceLock::new(),
             ids_fingerprint: OnceLock::new(),
         }
+    }
+
+    /// The catalog with a table of its texts in reading order ([`numbered::encode`], deflated as
+    /// the other is), for one whose table is in display order (right-to-left text) and which
+    /// embeds no JSON: [`Locale::reading`] reads it.
+    pub const fn with_reading(mut self, packed_reading: &'static [u8]) -> Self {
+        self.packed_reading = packed_reading;
+        self
     }
 
     /// The messages in reading order, as the catalog holds them. An invalid catalog is logged and
@@ -191,8 +209,7 @@ impl Catalog {
     fn label_ids(&'static self) -> &'static BTreeMap<&'static str, Vec<&'static str>> {
         self.label_ids.get_or_init(|| {
             let mut ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
-            let labels =
-                self.messages().iter().filter(|(id, text)| !text.contains('{') && !READ_BY_ID_ONLY.iter().any(|prefix| id.starts_with(prefix)));
+            let labels = self.messages().iter().filter(|(id, text)| !text.contains('{') && !is_read_by_id_only(id));
             for (id, text) in labels {
                 ids.entry(text.as_str()).or_default().push(id.as_str());
             }
@@ -214,19 +231,29 @@ impl Catalog {
     /// none. A table that does not inflate is logged and reads as empty, so its messages fall back
     /// to English.
     fn table(&'static self) -> &'static [u8] {
-        self.table.get_or_init(|| {
-            if self.packed_table.is_empty() {
-                return Vec::new();
+        self.table.get_or_init(|| self.inflate(self.packed_table))
+    }
+
+    /// The table that holds the texts in reading order: the second one where there is one.
+    fn reading_table(&'static self) -> &'static [u8] {
+        if self.packed_reading.is_empty() {
+            return self.table();
+        }
+        self.reading_table.get_or_init(|| self.inflate(self.packed_reading))
+    }
+
+    fn inflate(&self, packed: &[u8]) -> Vec<u8> {
+        if packed.is_empty() {
+            return Vec::new();
+        }
+        let mut table = Vec::new();
+        match std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(packed), &mut table) {
+            Ok(_) => table,
+            Err(error) => {
+                log::error!("invalid packed {} message table: {error}", self.id);
+                Vec::new()
             }
-            let mut table = Vec::new();
-            match std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(self.packed_table), &mut table) {
-                Ok(_) => table,
-                Err(error) => {
-                    log::error!("invalid packed {} message table: {error}", self.id);
-                    Vec::new()
-                }
-            }
-        })
+        }
     }
 
     /// The id of `msg`, when it was numbered among this catalog's ids.
@@ -240,12 +267,40 @@ impl Catalog {
     }
 }
 
-/// Id prefixes of messages the interface reads only by id, never by their English text.
+/// Id prefixes (ending in `.`) or exact ids of messages the interface reads only by id,
+/// never by their English text.
 ///
 /// Their words have a narrower meaning than the same English label elsewhere: the weld
-/// panel's "Fillet" is a fillet weld, its "Arc" a welding arc. As label candidates they
-/// sort after `ui.fillet` and `ui.arc` and took their place (#24054).
-const READ_BY_ID_ONLY: &[&str] = &["ui.weld."];
+/// panel's "Fillet" is a fillet weld, its "Arc" a welding arc (#24054), `ui.fit_close` is
+/// a hole clearance fit rather than a Close button, `ui.cell_grid.web` is cell wall width
+/// rather than the Web command, `ui.properties.frame` / `render.stage_frame` are coordinate
+/// or stage frames rather than camera framing, `ui.tab_slot.layout` / `ui.drawing_panel.layout`
+/// are sub-section layouts rather than the Layout tab, `update.button` is the app updater
+/// rather than a document update action, `ui.sheet_jog.measure` (how a jog's offset is
+/// measured) and `ui.model_gdt.measure` (what a model dimension measures) are rows of their
+/// dialogs rather than the Measure command (#28027), and the joint plate's and its fabrication
+/// rules' words are read by id only so its "Arc" (a plate outline) doesn't replace shared
+/// labels (#21885).
+const READ_BY_ID_ONLY: &[&str] = &[
+    "ui.joint_plate_title",
+    "ui.joint_plate.",
+    "ui.joint_rules.",
+    "ui.weld.",
+    "ui.fit_close",
+    "ui.fit_normal",
+    "ui.cell_grid.web",
+    "ui.properties.frame",
+    "ui.sheet_jog.measure",
+    "ui.model_gdt.measure",
+    "render.stage_frame",
+    "ui.tab_slot.layout",
+    "ui.drawing_panel.layout",
+    "update.button",
+];
+
+fn is_read_by_id_only(id: &str) -> bool {
+    READ_BY_ID_ONLY.iter().any(|entry| if entry.ends_with('.') { id.starts_with(entry) } else { id == *entry })
+}
 
 /// The installed catalogs, and the English one among them.
 struct Installed {
@@ -317,23 +372,35 @@ pub const SYSTEM: &str = "system";
 /// Serbian in Latin script, so a system set to `sr-Latn-RS` keeps the Cyrillic `sr` it always had.
 const CHOSEN_BY_HAND: &[&str] = &["sr-Latn"];
 
+/// Catalogs whose script has no bundled font in the web build yet: on `wasm32`, both system
+/// matching and lookup fall back to English so the interface never draws empty boxes.
+const NO_WEB_FONT: &[&str] = &["hi"];
+
 /// Match the system's preferred locale tags against the catalogs: the exact tag first
 /// (`zh-TW`, `pt-BR`, `en-GB`), then the tag's base language (`zh-CN` → `zh`, `de-AT` → `de`),
 /// then English. Legacy `iw` tags resolve as Hebrew (`he`), and a Chinese tag goes by its script
 /// or region instead ([`chinese_catalog`]). Tags come in the system's order of preference; the
 /// first one that matches wins.
 /// A catalog in [`CHOSEN_BY_HAND`] is never picked from the system's tags.
+/// On the web (`wasm32`), a catalog in [`NO_WEB_FONT`] is skipped so browsers stay on English.
 pub fn match_system_tags(tags: &[String]) -> &'static str {
+    match_system_tags_for(tags, cfg!(target_arch = "wasm32"))
+}
+
+fn match_system_tags_for(tags: &[String], web: bool) -> &'static str {
+    let allowed = |id: &str| !(web && NO_WEB_FONT.contains(&id));
     for tag in tags {
         let tag = normalize_legacy_id(tag.trim()).replace('_', "-");
         if let Some(catalog) = chinese_catalog(&tag) {
             return catalog;
         }
-        if let Some(catalog) = locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(&tag) && !CHOSEN_BY_HAND.contains(&catalog.id)) {
+        if let Some(catalog) =
+            locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(&tag) && !CHOSEN_BY_HAND.contains(&catalog.id) && allowed(catalog.id))
+        {
             return catalog.id;
         }
         let base = tag.split('-').next().unwrap_or(&tag);
-        if let Some(catalog) = locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(base)) {
+        if let Some(catalog) = locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(base) && allowed(catalog.id)) {
             return catalog.id;
         }
     }
@@ -373,6 +440,13 @@ pub fn system_language() -> &'static str {
 
 static SYSTEM_LANGUAGE: OnceLock<&'static str> = OnceLock::new();
 
+/// The system's own locale tag, as the OS gives it (`en-AU`, `en_AU.UTF-8`; `navigator.language` in
+/// the browser), for what follows the region rather than the language, such as how a date is
+/// written. `None` when the system gives none.
+pub fn system_locale() -> Option<String> {
+    sys_locale::get_locale()
+}
+
 /// `cfg!(test)` for the tests outside this crate, which link it without that: their harness
 /// calls this first, so the system language reads as English on every PC.
 pub fn pin_system_language() {
@@ -397,7 +471,11 @@ impl Locale {
 
     pub fn for_language(id: &str) -> Self {
         let id = if id == SYSTEM { system_language().to_string() } else { normalize_legacy_id(id.trim()).replace('_', "-") };
-        Self(locales().iter().copied().find(|catalog| catalog.id.eq_ignore_ascii_case(&id)).unwrap_or_else(english))
+        let catalog = locales().iter().copied().find(|catalog| catalog.id.eq_ignore_ascii_case(&id)).unwrap_or_else(english);
+        if cfg!(target_arch = "wasm32") && NO_WEB_FONT.contains(&catalog.id) {
+            return Self(english());
+        }
+        Self(catalog)
     }
 
     /// The catalog this locale reads.
@@ -427,12 +505,13 @@ impl Locale {
     /// only: `None` when the language lacks it. What a design stores, where [`Self::text`] is what
     /// egui draws (right-to-left lines in display order). A catalog that embeds its JSON reads it;
     /// one that left it out (a release build) reads its table, which holds reading order for every
-    /// language but a right-to-left one, so those must embed their JSON.
+    /// language but a right-to-left one, so those need a second table ([`Catalog::with_reading`])
+    /// or their JSON.
     pub fn reading(self, id: &str) -> Option<&'static str> {
         if !self.0.source.is_empty() {
             return self.0.messages().get(id).map(String::as_str);
         }
-        numbered::lookup(self.0.table(), Msg::of(id)?)
+        numbered::lookup(self.0.reading_table(), Msg::of(id)?)
     }
 
     /// The message with the id `id`: in this language, then in English, then the id itself. For
@@ -566,6 +645,12 @@ pub fn resolved_labels() -> ResolvedLabels {
     label_scope(true)
 }
 
+/// Whether this thread is in a [`resolved_labels`] scope, where [`tr_label`] and [`tr_command`]
+/// give their labels back unchanged: a cache of translated labels keys on it with [`language`].
+pub fn labels_resolved() -> bool {
+    RESOLVED_LABELS.with(Cell::get)
+}
+
 /// Restore catalog lookup for content embedded in a surface with pretranslated labels.
 pub fn catalog_labels() -> ResolvedLabels {
     label_scope(false)
@@ -693,9 +778,10 @@ mod tests {
         Catalog::new("de", "Deutsch", r#"{"ui.cancel":"Abbrechen","ui.profile":"Profil","dialog.selected_count":"{count} ausgewählt"}"#);
     static JAPANESE: Catalog = Catalog::new("ja", "日本語", r#"{"document.save_changes":"{name} への変更を保存しますか？"}"#);
     static HEBREW: Catalog = Catalog::new("he", "עברית", r#"{"ui.cancel":"ביטול חלון"}"#);
+    static HINDI: Catalog = Catalog::new("hi", "हिन्दी", r#"{"ui.cancel":"रद्द करें"}"#);
     static CHINESE: Catalog = Catalog::new("zh", "中文", "{}");
     static CHINESE_TRADITIONAL: Catalog = Catalog::new("zh-TW", "繁體中文", "{}");
-    static LOCALES: &[&Catalog] = &[&ENGLISH, &GERMAN, &JAPANESE, &HEBREW, &CHINESE, &CHINESE_TRADITIONAL];
+    static LOCALES: &[&Catalog] = &[&ENGLISH, &GERMAN, &JAPANESE, &HEBREW, &HINDI, &CHINESE, &CHINESE_TRADITIONAL];
 
     fn installed() {
         install(LOCALES);
@@ -874,6 +960,11 @@ mod tests {
         assert!(is_supported("iw"));
         assert_eq!(Locale::for_language("iw").catalog().id, "he");
         assert_eq!(Locale::for_language("iw_IL").catalog().id, "en");
+        assert_eq!(match_system_tags_for(&tags(&["hi-IN"]), false), "hi");
+        assert_eq!(match_system_tags_for(&tags(&["hi"]), false), "hi");
+        assert_eq!(match_system_tags_for(&tags(&["hi-IN"]), true), "en", "web has no Devanagari font yet");
+        assert_eq!(match_system_tags_for(&tags(&["hi"]), true), "en", "web has no Devanagari font yet");
+        assert_eq!(match_system_tags_for(&tags(&["hi-IN", "de-DE"]), true), "de", "web falls through to the next supported tag");
     }
 
     #[test]

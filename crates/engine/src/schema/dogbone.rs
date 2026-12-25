@@ -1,9 +1,9 @@
 //! Contract and result type for `solid.dogbone` (`cmd/dogbone.rs`).
+use cad_values::Vec3;
 use schemars::JsonSchema;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
 
 use super::features::FeatureResult;
 use super::types::{AngleExpr, AxisDir, DogboneSideParam, DogboneStyleParam, EdgeRefs, FaceRefs, FeatureCommon, LengthExpr, feature_common};
@@ -47,7 +47,7 @@ pub struct DogboneParams {
     #[serde(default)]
     pub side: Option<DogboneSideParam>,
     /// The largest corner angle relieved, more than 0 deg and at most 180 deg: corners more open
-    /// are skipped. Default: 90 deg (square and sharper corners).
+    /// by over 0.01 deg are skipped. Default: 90 deg (square and sharper corners).
     #[serde(default)]
     pub max_angle: Option<AngleExpr>,
     /// The bit's axis: picked edges not along it are skipped. Default: any direction (a picked
@@ -88,7 +88,3 @@ pub struct DogboneResult {
     /// The edges and faces skipped, and why.
     pub skipped: Vec<DogboneSkip>,
 }
-
-#[cfg(test)]
-#[path = "dogbone_tests.rs"]
-mod tests;

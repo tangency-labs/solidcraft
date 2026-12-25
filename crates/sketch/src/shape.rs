@@ -3,7 +3,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
-use solidcraft_kernel::api::record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 use crate::model::{ConstraintKind, CurveKind, Sketch};
 
@@ -135,6 +135,20 @@ pub fn intersections_within(x: &Shape, y: &Shape, tol: f64) -> Vec<Vec2> {
         }
         _ => intersections(x, y),
     }
+}
+
+/// Where the copies of two curves that run almost smoothly into each other touch, missing by no
+/// more than `tol` ([`intersections_within`]): only within half the way from their corner to the
+/// far end of either. `first` starts at `starts` and ends at the corner, `second` starts there and
+/// ends at `ends`, and their ends beside the corner are `beside`. Copies whose sources turn back on
+/// themselves there are a gap apart, and can touch by chance far past the ends of short arcs, which
+/// then went almost all the way round.
+pub fn touches_by_corner(first: &Shape, starts: Vec2, beside: (Vec2, Vec2), second: &Shape, ends: Vec2, tol: f64) -> Vec<Vec2> {
+    let corner = (beside.0 + beside.1) * 0.5;
+    let reach = starts.dist(beside.0).min(beside.1.dist(ends)) * 0.5;
+    let mut found = intersections_within(first, second, tol);
+    found.retain(|p| p.dist(corner) < reach);
+    found
 }
 
 /// How close a computed crossing must lie to both bounded curves to count as on them.
@@ -520,10 +534,16 @@ pub fn find_tangent_drag(
 /// Whether two curves in `sk` (line–circle/arc or circle/arc–circle/arc) are geometrically tangent
 /// within `tol`.
 pub fn curves_tangent_within(sk: &Sketch, first: &str, second: &str, tol: f64) -> bool {
+    let (Some(c1), Some(c2)) = (sk.curve_index(first), sk.curve_index(second)) else { return false };
+    curves_tangent_at(sk, c1, c2, tol)
+}
+
+/// [`curves_tangent_within`] for the curves at indices `c1` and `c2` of `sk.curves`, for a caller
+/// that already holds them (no search by id).
+pub(crate) fn curves_tangent_at(sk: &Sketch, c1: usize, c2: usize, tol: f64) -> bool {
     if !tol.is_finite() || tol < 0.0 {
         return false;
     }
-    let (Some(c1), Some(c2)) = (sk.curve_index(first), sk.curve_index(second)) else { return false };
     let (Some(cu1), Some(cu2)) = (sk.curves.get(c1), sk.curves.get(c2)) else { return false };
     let line_circle_ok = |line_c: usize, circ_c: usize| -> bool {
         let Some(CurveKind::Line { a, b }) = sk.curves.get(line_c).map(|c| &c.kind) else { return false };

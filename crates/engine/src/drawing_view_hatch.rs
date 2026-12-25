@@ -14,31 +14,29 @@
 //! - The base spacing is [`SPACING_LINES`] narrow line widths of the view's line group, so a
 //!   heavier line group hatches more openly.
 //! - **The lines come from the drawing's hatcher** ([`Pattern::marks`], #7064), one
-//!   plain family per body. It takes straight-sided outlines, so each cut face's outline is followed
-//!   to within [`FLATTEN_MM`] on paper as a closed polygon, under the line that draws it. A body the hatcher
+//!   plain family per body. Most outlines are followed to within [`FLATTEN_MM`] on paper as a
+//!   closed polygon. Thin-section strokes can also use the hatcher's exact circular boundaries. A body the hatcher
 //!   refuses (a budget, an uncertain contact) is drawn unhatched, and the view says which and why.
 //! - A cut face narrower than its spacing everywhere would get one line at most, so it is painted
-//!   solid instead, as drafting does for thin parts.
+//!   solid by default. A section can opt into clipped lines on these faces.
 
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_4;
 
-use solidcore_record::brep::Loop;
-use solidcore_record::profile::line_family::LineFamily;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_doc::drawing::cutting_line::SectionKind;
+use cad_geom::vec_geom::{run_along, side_on};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::hatch::Pattern;
 use solidcraft_doc::drawing::view::Cut;
-use solidcraft_features_drawing::ops::section_reach::{self as section, JogEdge as Drawn};
+use solidcraft_feature_drawing::ops::section_reach::{self as section, JogEdge as Drawn};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{ArcMap, Similarity2};
-use solidcraft_kernel::api::curves::Curve;
+use solidcraft_geom::{ArcMap, EPS, Similarity2};
+use solidcraft_kernel::api::record::profile::line_family::LineFamily;
 use solidcraft_kernel::hatch::Mark;
-use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin, History};
-use solidcraft_kernel::hlr::SilhouetteClip;
-use solidcraft_kernel::{Body, PlanarPiece};
+use solidcraft_kernel::history::{EdgeOrigin, EdgeProv, FaceOrigin, History};
+use solidcraft_kernel::hlr::{SilhouetteClip, Source};
+use solidcraft_kernel::{Body, EdgeCurveKind, PlanarPiece};
 use solidcraft_viewport::hatch::{CutPart, HATCH_COLOURS, hatches as pick, seed};
 
 use super::{SectionEdges, ShownSet};
@@ -144,7 +142,9 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
         return Hatching::default();
     };
     let (basis, map) = (frame.basis(), frame.paper_map());
-    let offset = cut.line.kind() == SectionKind::Offset;
+    let offset = cut.line.kind().cuts_by_region();
+    // A half section also cuts by region. Only an offset section needs a common phase across legs.
+    let thin_lines = cut.hatch_thin_faces && cut.line.kind() != solidcraft_doc::drawing::cutting_line::SectionKind::Offset;
     let mut out = Hatching::default();
     let mut candidates: Vec<(usize, &solidcraft_doc::ModelBody, &CutFaces)> = Vec::new();
     for (at, shown) in set.bodies.iter().enumerate() {
@@ -166,7 +166,7 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
         let segs = outline(&regions);
         Ok::<_, String>((regions, segs))
     });
-    let mut cut_faces: Vec<(usize, &str, Vec<Region2>)> = Vec::new();
+    let mut cut_faces = Vec::new();
     let mut outlines: Vec<Vec<(Vec3, Vec3)>> = Vec::new();
     for ((at, body, telling), result) in candidates.into_iter().zip(extracted) {
         let (regions, segs) = match result {
@@ -186,30 +186,45 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
         if *telling == CutFaces::InDoubt {
             out.doubted.push((at, DOUBT.into()));
         }
-        cut_faces.push((at, body.name.as_str(), regions));
+        let tolerance_mm = body.body.planar_edges_tolerance() * map.scale();
+        cut_faces.push((at, body.name.as_str(), regions, tolerance_mm));
         outlines.push(segs);
     }
     // The screen's rule picks each hatch from the cut faces' outlines on paper, flat on z = 0.
-    let parts: Vec<CutPart> = cut_faces.iter().zip(&outlines).map(|((_, name, _), segments)| CutPart { seed: seed(name), segments }).collect();
+    let parts: Vec<CutPart> = cut_faces.iter().zip(&outlines).map(|((_, name, _, _), segments)| CutPart { seed: seed(name), segments }).collect();
     let picked = pick(&parts, Vec3::Z);
     let base = SPACING_LINES * LineKind::Thin.width_mm(group);
-    let jobs: Vec<(usize, Vec<Region2>, f64, f64)> = cut_faces
+    let jobs: Vec<_> = cut_faces
         .into_iter()
         .zip(picked)
-        .map(|((shown, _, regions), hatch)| {
+        .map(|((shown, _, regions, tolerance_mm), hatch)| {
             let angle = if hatch.turned() { 3.0 * FRAC_PI_4 } else { FRAC_PI_4 };
             let spacing_mm = base * SPACINGS.get(hatch.colour()).copied().unwrap_or(1.0);
-            (shown, regions, angle, spacing_mm)
+            (shown, regions, angle, spacing_mm, tolerance_mm)
         })
         .collect();
-    let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, angle, spacing_mm)| {
+    let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, angle, spacing_mm, tolerance_mm)| {
+        if thin_lines && regions.iter().any(|region| thin(region, *spacing_mm)) {
+            return (false, thin_face_lines(regions, *angle, *spacing_mm, *tolerance_mm));
+        }
         let filled = regions.iter().all(|r| thin(r, *spacing_mm));
         let strokes = if filled { Ok(Vec::new()) } else { lines_across(regions, *angle, *spacing_mm, offset) };
         (filled, strokes)
     });
-    for ((shown, regions, angle, spacing_mm), result) in jobs.into_iter().zip(hatched) {
+    for ((shown, mut regions, angle, spacing_mm, tolerance_mm), result) in jobs.into_iter().zip(hatched) {
         match result {
-            Some((filled, Ok(strokes))) => out.bodies.push(BodyHatch { shown, angle, spacing_mm, filled, regions, strokes }),
+            Some((filled, Ok(strokes))) => {
+                // Keep the projected source loops closed for callers inspecting the original
+                // cut faces, even when the paper renderer receives only clipped strokes.
+                if filled || thin_lines {
+                    for region in &mut regions {
+                        for ring in std::iter::once(&mut region.outer).chain(&mut region.holes) {
+                            close_fill_loop(ring, tolerance_mm);
+                        }
+                    }
+                }
+                out.bodies.push(BodyHatch { shown, angle, spacing_mm, filled, regions, strokes });
+            }
             Some((_, Err(why))) => out.refused.push((shown, why)),
             None => out.refused.push((shown, "hatch worker failed".into())),
         }
@@ -217,16 +232,116 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
     out
 }
 
+/// Apply the same gap limit to solid paint and clipped strokes, including each hole.
+fn projection_closes(ring: &Loop2, tolerance_mm: f64) -> bool {
+    ring.is_closed(if tolerance_mm.is_finite() { tolerance_mm.max(EPS) } else { EPS })
+}
+
+/// Independently projected edges can miss at a shared vertex. Join those ends within the
+/// body's projection tolerance on paper, leaving any loop with a larger gap for the paper
+/// validator to reject.
+fn close_fill_loop(ring: &mut Loop2, tolerance_mm: f64) {
+    if ring.is_closed(EPS) || !projection_closes(ring, tolerance_mm) {
+        return;
+    }
+    let mut closed = Vec::with_capacity(ring.segs.len());
+    for (seg, next) in ring.segs.iter().zip(ring.segs.iter().cycle().skip(1)) {
+        closed.push(*seg);
+        let (a, b) = (seg.end(), next.start());
+        if a.dist(b) > EPS {
+            closed.push(Seg2::Line { a, b });
+        }
+    }
+    ring.segs = closed;
+}
+
 /// Plain lines at `angle`, `spacing_mm` apart across the cut faces, each followed as a closed
 /// polygon. Offset faces of one body share a phase that gives their boundary vertices clearance.
 fn lines_across(regions: &[Region2], angle: f64, spacing_mm: f64, offset: bool) -> std::result::Result<Vec<Seg2>, String> {
     let polygons: Vec<_> = regions.iter().map(polygonal).collect();
     let origin = if offset { offset_hatch_origin(&polygons, angle, spacing_mm) } else { Vec2::ZERO };
+    clipped_lines(&polygons, angle, spacing_mm, origin)
+}
+
+/// A full turn or one ordered partition of it. The kernel's arc partition check
+/// takes counter-clockwise endpoints. Keep the exact stored centre and radius
+/// and rule out reversals and extra turns before discarding the sweep fields.
+fn full_circle(ring: &Loop2) -> Option<(Vec2, f64)> {
+    use std::f64::consts::TAU;
+
+    let &Seg2::Arc { center, radius, start, sweep } = ring.segs.first()? else { return None };
+    if !center.is_finite() || !radius.is_finite() || radius <= 0.0 || !start.is_finite() {
+        return None;
+    }
+    if ring.segs.len() == 1 {
+        return (sweep.abs() == TAU).then_some((center, radius));
+    }
+    // Match closed_arc_circle's input cap before allocating its endpoint list.
+    if ring.segs.len() > 512 || !ring.is_closed(EPS) {
+        return None;
+    }
+    let mut arcs = Vec::new();
+    for seg in &ring.segs {
+        let &Seg2::Arc { center: c, radius: r, sweep: turn, .. } = seg else { return None };
+        if c != center || r != radius || !turn.is_finite() || turn == 0.0 || turn.abs() >= TAU || turn.is_sign_positive() != sweep.is_sign_positive()
+        {
+            return None;
+        }
+        arcs.push(if turn > 0.0 { (center, seg.start(), seg.end()) } else { (center, seg.end(), seg.start()) });
+    }
+    cad_geom::sketch::closed_arc_circle(&arcs)?;
+    Some((center, radius))
+}
+
+/// Flattening two almost coincident circles independently can make the polygons cross.
+/// A full turn has the same boundary at any seam. Give the clipper its canonical encoding
+/// for discs and concentric rings, retaining the original radii and centre exactly.
+fn circular_boundary(region: &Region2) -> Option<Region2> {
+    let (center, radius) = full_circle(&region.outer)?;
+    let holes = match region.holes.as_slice() {
+        [] => Vec::new(),
+        [hole] => {
+            let (inner, r) = full_circle(hole)?;
+            if inner != center {
+                return None;
+            }
+            vec![Loop2::circle(inner, r).reversed()]
+        }
+        _ => return None,
+    };
+    Some(Region2 { outer: Loop2::circle(center, radius), holes })
+}
+
+/// A small island can fit entirely in a gap of the global pattern. Centre
+/// the pattern on that island only when no stroke crosses it. Clipping is
+/// still done by the regular hatcher, including interior holes.
+fn thin_face_lines(regions: &[Region2], angle: f64, spacing_mm: f64, tolerance_mm: f64) -> std::result::Result<Vec<Seg2>, String> {
+    let mut all = Vec::new();
+    for region in regions {
+        if !region.loops().all(|ring| projection_closes(ring, tolerance_mm)) {
+            return Err("a thin-section outline exceeds the projection tolerance".into());
+        }
+        // Loop2::polyline joins each edge directly to the next start. Once the gaps are
+        // certified, this closes the polygon without adding tiny overlapping return edges.
+        let boundary = circular_boundary(region).unwrap_or_else(|| polygonal(region));
+        let mut lines = clipped_lines(std::slice::from_ref(&boundary), angle, spacing_mm, Vec2::ZERO)?;
+        if lines.is_empty() {
+            lines = clipped_lines(std::slice::from_ref(&boundary), angle, spacing_mm, boundary.bounds().center())?;
+        }
+        if lines.is_empty() {
+            return Err("no reliable thin-section hatch could be drawn".into());
+        }
+        all.extend(lines);
+    }
+    Ok(all)
+}
+
+fn clipped_lines(boundaries: &[Region2], angle: f64, spacing_mm: f64, origin: Vec2) -> std::result::Result<Vec<Seg2>, String> {
     let family = LineFamily { angle, origin, delta_x: 0.0, delta_y: spacing_mm, dashes: Vec::new() };
     let pattern = Pattern { name: "SECTION".into(), description: "A section's plain hatch lines".into(), families: vec![family] };
     let mut out = Vec::new();
-    for polygon in polygons {
-        let marks = pattern.marks(&polygon).map_err(|e| e.to_string())?;
+    for boundary in boundaries {
+        let marks = pattern.marks(boundary).map_err(|e| e.to_string())?;
         out.extend(marks.into_iter().filter_map(|mark| match mark {
             Mark::Line { a, b } => Some(Seg2::Line { a, b }),
             Mark::Dot { .. } => None,
@@ -243,13 +358,13 @@ fn offset_hatch_origin(polygons: &[Region2], angle: f64, spacing_mm: f64) -> Vec
         let start = edge.start();
         [start.x, start.y]
     });
-    let [x, y] = solidcraft_features_drawing::ops::section_reach::hatch_origin([normal.x, normal.y], starts, spacing_mm);
+    let [x, y] = solidcraft_feature_drawing::ops::section_reach::hatch_origin([normal.x, normal.y], starts, spacing_mm);
     Vec2::new(x, y)
 }
 
 /// `region` with each loop followed to within [`FLATTEN_MM`] by straight sides, each starting exactly
 /// where the last one ends; a point repeated in a row once.
-fn polygonal(region: &Region2) -> Region2 {
+pub(crate) fn polygonal(region: &Region2) -> Region2 {
     let ring = |l: &Loop2| {
         let mut points: Vec<Vec2> = l.polyline(FLATTEN_MM).into_vec();
         points.dedup();
@@ -355,7 +470,8 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
     let Some((history, first)) = traced(body).zip(planes.first()) else {
         return joins;
     };
-    let record = body.record();
+    let topology = body.topology();
+    let tolerance = body.tolerance();
     let tol = body.planar_edges_tolerance();
     let corrected = |face: usize| match telling {
         Some(CutFaces::Coplanar(parts)) => parts.get(&face),
@@ -381,15 +497,13 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
             _ => continue,
         };
         let Some((jog_plane, next_leg)) = planes.get(jog).zip(planes.get(jog + 1)) else { continue };
-        let Some(edge_record) = record.edges.get(edge) else { continue };
-        let [start, end] = edge_record.vertices;
-        let Some((start, end)) = record.vertices.get(start as usize).zip(record.vertices.get(end as usize)) else { continue };
+        let Some([start, end]) = topology.edge_vertices(edge) else { continue };
+        let Some((start, end)) = body.vertex_point(start as usize).zip(body.vertex_point(end as usize)) else { continue };
         // The cutting planes meet in a line. A jog can meet an uncut wall on a curve,
         // whose interior can reach heights beyond its endpoints.
-        let (start, end) = (Vec3::from(start.point), Vec3::from(end.point));
-        let line_heights = if leg.is_some() || matches!(edge_record.curve, Curve::Line { .. }) {
+        let line_heights = if leg.is_some() || matches!(body.edge_curve_kind(edge), EdgeCurveKind::Line) {
             // An edge seen end on along the cut's depth draws nothing to omit.
-            let Some(span) = section::depth_span(first, start, end, record.tolerance) else { continue };
+            let Some(span) = section::depth_span(first, start, end, tolerance) else { continue };
             Some(span)
         } else {
             None
@@ -412,7 +526,7 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
     let curve_span = std::cell::OnceCell::new();
     for (jog, edges) in boundaries {
         let sides = edges.iter().filter_map(|edge| Some(edge.cut_side?).map(|side| edge.material.iter().map(move |&span| (side, span)))).flatten();
-        let covered = section::covered_on_both_sides(sides, record.tolerance);
+        let covered = section::covered_on_both_sides(sides, tolerance);
         if covered.is_empty() {
             continue;
         }
@@ -421,7 +535,7 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
         // between the legs and at the heights where both cut material.
         if let Some((plane, next_leg)) = planes.get(jog).zip(planes.get(jog + 1)) {
             let heights = section::depths_from(first, plane, &covered);
-            if let Some(clip) = SilhouetteClip::new(plane.origin, next_leg.origin, first.y, heights, record.tolerance) {
+            if let Some(clip) = SilhouetteClip::new(plane.origin, next_leg.origin, first.y, heights, tolerance) {
                 joins.silhouettes.push(clip);
             }
         }
@@ -436,7 +550,7 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
                     })
                 })
             });
-            match section::jog_edge(span, &covered, record.tolerance) {
+            match section::jog_edge(span, &covered, tolerance) {
                 Drawn::Kept => continue,
                 Drawn::Omitted => {
                     joins.omitted.insert(edge.edge);
@@ -454,6 +568,126 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
 /// The history of `section` over the body and the cutting tool, when it kept one.
 fn traced(section: &Body) -> Option<&History> {
     section.history().filter(|h| h.operands == CUTTER + 1)
+}
+
+/// What a section's cut body draws of the part it was cut from, line by line (#33758). The cut is a
+/// new body whose edges and faces are numbered afresh, but a pick on the view names the part's own,
+/// as every command reads it on the whole part.
+#[derive(Debug, Default)]
+pub(crate) struct PartNames {
+    /// By the cut body's edges: the part's edge each one is a piece of, or the curved face of the part
+    /// whose outline it is where the cut crosses that face.
+    edges: Vec<Option<PartLine>>,
+    /// By the cut body's faces: the part's face each one is a piece of.
+    faces: Vec<Option<usize>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PartLine {
+    Edge(usize),
+    Outline(usize),
+}
+
+impl PartNames {
+    /// What a line of the cut body drawing `source` names on the part: none for a line with nothing
+    /// of the part under it (where the cut meets a flat face, the part's edge seen edge-on is drawn
+    /// there too, and takes the pick), and none at all without the cut's history. Never another line.
+    pub(crate) fn of(&self, source: Source) -> Option<Source> {
+        match source {
+            Source::Edge { edge, tangent } => match self.edges.get(edge).copied().flatten()? {
+                PartLine::Edge(edge) => Some(Source::Edge { edge, tangent }),
+                PartLine::Outline(face) => Some(Source::Silhouette { face }),
+            },
+            Source::Silhouette { face } => self.faces.get(face).copied().flatten().map(|face| Source::Silhouette { face }),
+        }
+    }
+}
+
+/// [`PartNames`] of `section`, read from its history once, as the cut is made: an edge that is a
+/// piece of the part's edge names that edge; an edge the cut made on a curved face of the part names
+/// the face's outline where the view sees the face side on there (its normal square to the cut face's,
+/// as on a cylinder cut through its axis), so the bore's two walls read as the bore does in any other
+/// view. Anything else names nothing.
+pub(super) fn part_names(section: &Body) -> PartNames {
+    #[cfg(test)]
+    part_names_made::count();
+    let Some(history) = traced(section) else { return PartNames::default() };
+    let part_face = |cut: usize| {
+        let mut faces = history.faces.get(cut)?.origins.iter().map(|origin| match origin {
+            FaceOrigin::Face { operand: 0, face } => Some(*face),
+            _ => None,
+        });
+        let first = faces.next()??;
+        faces.all(|face| face == Some(first)).then_some(first)
+    };
+    // The part's edge a cut body's edge is a piece of.
+    let piece = |prov: &EdgeProv| {
+        prov.origins.iter().find_map(|origin| match origin {
+            EdgeOrigin::Edge { operand: 0, edge } => Some(*edge),
+            _ => None,
+        })
+    };
+    // The cut body's edges as points, read only if the cut crosses a wall side on.
+    let mut points: Option<Vec<Vec<Vec3>>> = None;
+    // The line where the cut face `cap` meets `wall`, a face of the part, seen side on: a curved
+    // wall's outline, or a flat wall's own edge that runs furthest along it (all its edges lie on it).
+    let mut cut_line = |edge: usize, wall: usize, cap: usize| -> Option<PartLine> {
+        let across = section.planar_face(cap)?.normal();
+        let points = points.get_or_insert_with(|| section.edge_polylines(OUTLINE_MM).unwrap_or_default());
+        let line = points.get(edge)?;
+        let Some(flat) = section.planar_face(wall) else {
+            let normal = section.face_normal_at(wall, *line.get(line.len() / 2)?).ok()??;
+            return if side_on(normal, across, SIDE_ON) { part_face(wall).map(PartLine::Outline) } else { None };
+        };
+        if !side_on(flat.normal(), across, SIDE_ON) {
+            return None;
+        }
+        let (start, end) = (*line.first()?, *line.last()?);
+        let walls = history.edges.iter().enumerate().filter(|(other, prov)| *other != edge && prov.faces.contains(&wall));
+        // How far each edge of the wall runs along the cut line.
+        let runs = walls.filter_map(|(other, prov)| Some((run_along(start, end, points.get(other)?)?, piece(prov)?)));
+        runs.filter(|(run, _)| *run > OUTLINE_MM).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, part)| PartLine::Edge(part))
+    };
+    let edges = history
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(edge, prov)| {
+            if let Some(part) = piece(prov) {
+                return Some(PartLine::Edge(part));
+            }
+            let &[a, b] = prov.faces.as_slice() else { return None };
+            match (made_by_cut(history, a), made_by_cut(history, b)) {
+                (false, true) => cut_line(edge, a, b),
+                (true, false) => cut_line(edge, b, a),
+                _ => None,
+            }
+        })
+        .collect();
+    let faces = (0..history.faces.len()).map(part_face).collect();
+    PartNames { edges, faces }
+}
+
+/// How far from square to the cut face a wall's normal may be where the cut crosses it, for the line
+/// to be the wall's outline as the section sees it: a cosine, a ten-millionth of a radian.
+const SIDE_ON: f64 = 1e-7;
+
+#[cfg(test)]
+pub(crate) mod part_names_made {
+    use std::cell::Cell;
+
+    thread_local! {
+        static MADE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        MADE.with(|made| made.set(made.get() + 1));
+    }
+
+    /// The [`super::part_names`] read since the last ask.
+    pub(crate) fn take() -> usize {
+        MADE.with(|made| made.replace(0))
+    }
 }
 
 /// Whether face `index` of `body` is planar, lies in `plane` (within `tol`) and faces against its
@@ -477,6 +711,8 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
     let tol = body.planar_edges_tolerance();
     let history = traced(body).filter(|_| matches!(telling, CutFaces::Traced | CutFaces::Coplanar(_)));
     let mut out = Vec::new();
+    // One budget for the big spline nets of every face of the body: its faces share edges and curves.
+    let mut nets = solidcraft_kernel::projection::NET_WORK;
     for index in 0..body.face_count() {
         if let CutFaces::Coplanar(parts) = telling
             && let Some(part) = parts.get(&index)
@@ -493,7 +729,7 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
             continue;
         }
         out.push(
-            face_region(body, index, basis, false)
+            face_region(body, index, basis, false, &mut nets)
                 .ok_or_else(|| format!("a cut face's outline does not lie on its plane to within this part's precision ({tol:.3e} mm)"))?,
         );
     }
@@ -502,27 +738,18 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
 
 /// Read the trimmed face in plane coordinates. Exact curves are required before a Boolean;
 /// a spline sampled for the display hatcher cannot define the material on a jog.
-fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool) -> Option<Region2> {
-    let record = body.record();
-    let face = record.faces.get(index)?;
-    let loops: Vec<&[solidcore_record::brep::OrientedEdge]> = face
-        .loops
-        .iter()
-        .filter_map(|l| match l {
-            Loop::Edges { edges } => Some(edges.as_slice()),
-            Loop::Vertex { .. } => None,
-        })
-        .collect();
-    let edges: Vec<usize> = loops.iter().flat_map(|l| l.iter().map(|e| e.edge as usize)).collect();
-    let read: BTreeMap<usize, Option<Vec<PlanarPiece>>> = edges.iter().copied().zip(body.planar_edges(basis, &edges)).collect();
+fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool, nets: &mut usize) -> Option<Region2> {
+    let loops = body.topology().face_edge_loops(index)?;
+    let edges: Vec<usize> = loops.iter().flat_map(|l| l.iter().map(|&(e, _)| e as usize)).collect();
+    let read: BTreeMap<usize, Option<Vec<PlanarPiece>>> = edges.iter().copied().zip(body.planar_edges_within(basis, &edges, nets)).collect();
     let rings: Option<Vec<Loop2>> = loops
         .iter()
         .map(|l| {
             let mut segs = Vec::new();
-            for used in l.iter() {
-                let pieces = read.get(&(used.edge as usize))?.as_ref()?;
+            for &(edge, forward) in l {
+                let pieces = read.get(&(edge as usize))?.as_ref()?;
                 let mut along: Vec<Seg2> = pieces.iter().map(|piece| piece_segs(piece, exact)).collect::<Option<Vec<_>>>()?.concat();
-                if !used.forward {
+                if !forward {
                     along = along.iter().rev().map(|s| s.reversed()).collect();
                 }
                 segs.extend(along);
@@ -539,6 +766,8 @@ fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool) -> Option<
 fn coplanar_faces(uncut: &Body, section: &Body, planes: &[Plane], history: &History) -> Result<BTreeMap<usize, CoplanarFace>, String> {
     let tol = uncut.planar_edges_tolerance();
     let mut parts = BTreeMap::new();
+    // One budget for each body's big spline nets, over all the faces read.
+    let (mut section_nets, mut uncut_nets) = (solidcraft_kernel::projection::NET_WORK, solidcraft_kernel::projection::NET_WORK);
     for (index, face) in history.faces.iter().enumerate() {
         // A face inherited solely from the body contains no newly cut material. A
         // cutter-only face needs no trimming. Only mixed provenance requires a Boolean.
@@ -560,11 +789,11 @@ fn coplanar_faces(uncut: &Body, section: &Body, planes: &[Plane], history: &Hist
         if own.is_empty() {
             continue;
         }
-        let read = |body: &Body, face| {
-            face_region(body, face, plane, true).ok_or_else(|| "a coplanar section face has an outline that cannot be read exactly".to_owned())
+        let read = |body: &Body, face, nets: &mut usize| {
+            face_region(body, face, plane, true, nets).ok_or_else(|| "a coplanar section face has an outline that cannot be read exactly".to_owned())
         };
-        let cap = read(section, index)?;
-        let walls = own.into_iter().map(|face| read(uncut, face)).collect::<Result<Vec<_>, _>>()?;
+        let cap = read(section, index, &mut section_nets)?;
+        let walls = own.into_iter().map(|face| read(uncut, face, &mut uncut_nets)).collect::<Result<Vec<_>, _>>()?;
         let material =
             solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(&cap), &walls, solidcraft_kernel::BoolOp::Cut, tol.clamp(1e-9, 1.0))
                 .map_err(|e| format!("the original wall could not be separated from the cut face: {e}"))?;
@@ -622,9 +851,25 @@ fn piece_segs(piece: &PlanarPiece, exact: bool) -> Option<Vec<Seg2>> {
     }
 }
 
-/// `region` through the paper map `map`.
+/// `region` through the paper map `map`, flattening any arc whose centre or radius lies past the
+/// paper scene's coordinate bound into chords (#34580).
 fn similar(region: &Region2, map: &Similarity2) -> Region2 {
-    let ring = |l: &Loop2| Loop2 { segs: l.segs.iter().map(|s| s.similar(map)).collect() };
+    let ring = |l: &Loop2| Loop2 {
+        segs: l
+            .segs
+            .iter()
+            .flat_map(|s| {
+                let s = s.similar(map);
+                if super::lines::paper_arc_fits(&s) {
+                    vec![s]
+                } else {
+                    let mut chords = Vec::new();
+                    super::lines::flatten_paper_arc(s, OUTLINE_MM, &mut chords);
+                    chords
+                }
+            })
+            .collect(),
+    };
     Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(ring).collect() }
 }
 
@@ -641,6 +886,108 @@ mod tests {
     use solidcraft_kernel::{BoolOp, boolean, box_solid, half_space};
 
     use super::*;
+
+    #[test]
+    fn thin_section_hatches_cross_strips_and_small_islands() {
+        let region = |x, y, w, h| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x, y), Vec2::new(x + w, y), Vec2::new(x + w, y + h), Vec2::new(x, y + h)]),
+            holes: Vec::new(),
+        };
+        let strip = region(0.0, 0.0, 0.8, 18.0);
+        let island = region(7.0, 1.0, 0.35, 0.35);
+        assert!(thin(&strip, 2.5) && thin(&island, 2.5));
+        let lines = thin_face_lines(&[strip, island], std::f64::consts::FRAC_PI_4, 2.5, EPS).unwrap();
+        assert!(lines.iter().filter(|s| s.start().x < 1.0).count() >= 4);
+        assert!(lines.iter().any(|s| s.start().x > 6.9 && s.end().x > 6.9));
+        assert!(lines.iter().all(|s| s.start().dist(s.end()) > EPS));
+    }
+
+    #[test]
+    fn thin_section_hatches_close_only_tolerated_outer_and_hole_gaps() {
+        let face = |outer_gap, hole_gap| {
+            let ring = |x: f64, y: f64, gap: f64| {
+                let mut ring = Loop2::polygon(&[Vec2::new(-x, -y), Vec2::new(x, -y), Vec2::new(x, y), Vec2::new(-x, y)]);
+                ring.segs[3] = Seg2::Line { a: Vec2::new(-x, y), b: Vec2::new(-x, -y + gap) };
+                ring
+            };
+            Region2 { outer: ring(5.0, 0.5, outer_gap), holes: vec![ring(2.0, 0.25, hole_gap).reversed()] }
+        };
+        let lines = thin_face_lines(&[face(4.8e-5, 4.8e-5)], 0.0, 2.5, 5e-5).unwrap();
+        // The only member at this spacing is y = 0. It crosses material on [-5,-2] and [2,5].
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().any(|s| (s.start().x + 5.0).abs() < EPS && (s.end().x + 2.0).abs() < EPS));
+        assert!(lines.iter().any(|s| (s.start().x - 2.0).abs() < EPS && (s.end().x - 5.0).abs() < EPS));
+        for open in [face(5.1e-5, 0.0), face(0.0, 5.1e-5)] {
+            let why = thin_face_lines(&[open], 0.0, 2.5, 5e-5).unwrap_err();
+            assert!(why.contains("projection tolerance"));
+        }
+    }
+
+    #[test]
+    fn thin_section_hatches_keep_the_exact_annular_gap() {
+        // At 0.05 mm flattening, the 11-gon for R=1.03 has apothem 1.03 cos(pi/11)
+        // below the hole's R=1.00. Its left edge crosses the 10-gon's left vertex.
+        for seam in [0.0, 0.3] {
+            let annulus =
+                Region2 { outer: Loop2::circle_from(Vec2::ZERO, 1.03, seam), holes: vec![Loop2::circle_from(Vec2::ZERO, 1.0, seam).reversed()] };
+            assert!(thin(&annulus, 2.5));
+            let lines = thin_face_lines(&[annulus], 0.0, 2.5, EPS).unwrap();
+            assert_eq!(lines.len(), 2);
+            assert!(lines.iter().any(|s| (s.start().x + 1.03).abs() < EPS && (s.end().x + 1.0).abs() < EPS));
+            assert!(lines.iter().any(|s| (s.start().x - 1.0).abs() < EPS && (s.end().x - 1.03).abs() < EPS));
+        }
+    }
+
+    #[test]
+    fn thin_section_hatches_recognise_only_a_single_continuous_turn() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+        let arc = |radius, start, sweep| Seg2::Arc { center: Vec2::ZERO, radius, start, sweep };
+        let half = |radius| Loop2 { segs: vec![arc(radius, 0.0, PI), arc(radius, PI, PI)] };
+        let quarters = Loop2 { segs: (0..4).map(|i| arc(1.03, 0.3 + f64::from(i) * FRAC_PI_2, FRAC_PI_2)).collect() };
+        for outer in [half(1.03), quarters] {
+            let annulus = Region2 { outer, holes: vec![half(1.0).reversed()] };
+            let lines = thin_face_lines(&[annulus], 0.0, 2.5, EPS).unwrap();
+            assert_eq!(lines.len(), 2);
+            assert!(lines.iter().any(|s| (s.start().x + 1.03).abs() < EPS && (s.end().x + 1.0).abs() < EPS));
+            assert!(lines.iter().any(|s| (s.start().x - 1.0).abs() < EPS && (s.end().x - 1.03).abs() < EPS));
+        }
+
+        let first = arc(1.0, 0.0, PI);
+        for other in [
+            first,
+            arc(1.0, PI, -PI),
+            arc(1.0, PI, PI + TAU),
+            arc(1.0, PI, PI - 1e-6),
+            arc(1.0 + 1e-12, PI, PI),
+            Seg2::Arc { center: Vec2::new(1e-12, 0.0), radius: 1.0, start: PI, sweep: PI },
+            Seg2::Line { a: first.end(), b: first.start() },
+        ] {
+            assert!(full_circle(&Loop2 { segs: vec![first, other] }).is_none(), "{other:?}");
+        }
+        let twice = Loop2 { segs: half(1.0).segs.repeat(2) };
+        assert!(full_circle(&twice).is_none());
+    }
+
+    #[test]
+    fn a_solid_hatch_closes_only_gaps_within_the_projection_tolerance() {
+        let gap = 4.8e-5;
+        let a = Vec2::ZERO;
+        let b = Vec2::new(10.0, 0.0);
+        let c = Vec2::new(10.0, 1.0);
+        let open = Loop2 {
+            segs: vec![Seg2::Line { a, b }, Seg2::Line { a: b + Vec2::new(0.0, gap / 2.0), b: c }, Seg2::Line { a: c, b: a + Vec2::new(gap, 0.0) }],
+        };
+        let mut closed = open.clone();
+        close_fill_loop(&mut closed, 5e-5);
+        assert!(closed.is_closed(EPS));
+        assert_eq!(closed.segs.len(), 5, "join both gaps, including the last to the first");
+
+        let mut refused = open.clone();
+        close_fill_loop(&mut refused, 4e-5);
+        assert_eq!(refused, open);
+        assert!(!refused.is_closed(EPS));
+    }
 
     /// A face whose record lists its hole first (truck does; the record tells the loops apart by
     /// orientation, not order), seen from either side: the region is the 10 mm square less the
@@ -715,7 +1062,7 @@ mod tests {
 
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(320.0, 10.0)], ArrowSide::Left).unwrap();
-        let cut = Cut { parent, line };
+        let mut cut = Cut { parent, line, hatch_thin_faces: false };
         let plane = cut.line.planes(&cut.parent).unwrap().into_iter().next().unwrap();
 
         let mut model_bodies = Vec::new();
@@ -723,7 +1070,7 @@ mod tests {
         let mut cut_map = BTreeMap::new();
         for i in 0..10 {
             let x0 = (i * 30) as f64;
-            // Make two thin strips (solid-filled) and eight full blocks (line-hatched).
+            // The three 0.8 mm strips are filled by default. The other seven are always hatched.
             let width = if i % 4 == 0 { 0.8 } else { 20.0 };
             let raw = box_solid(Vec3::new(x0, 0.0, 0.0), Vec3::new(x0 + width, 20.0, 20.0)).unwrap();
             let (kept, _) = half_space(&raw, &plane, true).unwrap();
@@ -737,7 +1084,15 @@ mod tests {
         let mut state = ModelState::default();
         state.bodies = model_bodies;
         let state = Arc::new(state);
-        let set = ShownSet { state, bodies: shown_bodies, uncut: None, closed: None, cut: cut_map, section_edges: BTreeMap::new() };
+        let set = ShownSet {
+            state,
+            bodies: shown_bodies,
+            uncut: None,
+            closed: None,
+            cut: cut_map,
+            section_edges: BTreeMap::new(),
+            part_names: Default::default(),
+        };
         let frame = ViewFrame::new(plane, "1:1".parse().unwrap(), Vec2::new(150.0, 10.0), Vec2::new(200.0, 150.0)).unwrap();
 
         let parallel = hatches(&set, &cut, &frame, LineGroup::DEFAULT);
@@ -777,5 +1132,17 @@ mod tests {
         assert!(parallel.bodies.len() >= 8, "refused={:?}", parallel.refused);
         assert!(parallel.bodies.iter().any(|b| b.filled));
         assert!(parallel.bodies.iter().any(|b| !b.filled && !b.strokes.is_empty()));
+
+        // Every long strip crosses the unshifted family. Its serial reference can use
+        // ordinary clipping directly, independent of the thin-face phase selection.
+        for body in serial.bodies.iter_mut().filter(|b| b.filled) {
+            body.filled = false;
+            body.strokes = lines_across(&body.regions, body.angle, body.spacing_mm, false).unwrap();
+            assert!(!body.strokes.is_empty());
+        }
+        cut.hatch_thin_faces = true;
+        let opted_in = hatches(&set, &cut, &frame, LineGroup::DEFAULT);
+        assert_eq!(opted_in, serial);
+        assert!(opted_in.bodies.iter().all(|b| !b.filled && !b.strokes.is_empty()));
     }
 }

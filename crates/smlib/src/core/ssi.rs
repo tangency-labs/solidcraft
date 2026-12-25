@@ -17,8 +17,12 @@ pub(crate) type Tool = ops::Patch;
 /// finite as before; a failure of the kernel's in its own words ([`super::call::error`]).
 fn ssi_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
+    if let (Some(status), None) = (e.passed_status(), &detail) {
+        return Error::Status(status);
+    }
     match (e, detail) {
-        (Ops::Status(status), None) => Error::Status(status),
+        // a generic failure named by ops, in its own words
+        (e @ Ops::NoSectorForNewEdgeuse, None) => Error::Refused(e),
         (Ops::Unsupported(ops::CURVE_NOT_BSPLINE), None) => Error::Unsupported,
         (Ops::Refused { reason: ops::POINT_NOT_FINITE, .. }, None) => Error::Solidcore(format!("{call}: {}", ops::POINT_NOT_FINITE)),
         (e, detail) => super::call::error(call, e, detail),

@@ -308,26 +308,21 @@ fn b_spline_part(surface: &Surface) -> Option<&BSplineSurface> {
 
 // ---- control-net helpers ------------------------------------------------------------------
 
-/// The control point `(i, j)` of a net stored row by row with `num_v` points per row,
-/// divided by its weight when the net is rational.
+/// The control point `(i, j)` of a net's `rows` (one per `u`), divided by its weight when
+/// the net is rational.
 pub(super) fn control_point(
-    pts: &[CPoint],
-    num_v: usize,
+    rows: &[Vec<CPoint>],
     i: usize,
     j: usize,
     rational: bool,
 ) -> Result<Point3> {
-    let idx =
-        i.checked_mul(num_v)
-            .and_then(|x| x.checked_add(j))
-            .ok_or(SolidError::invalid_input(
-                OP_CPTS,
-                "control point index overflows",
-            ))?;
-    let c = pts.get(idx).ok_or(SolidError::invalid_input(
-        OP_CPTS,
-        "control point index past the net",
-    ))?;
+    let c = rows
+        .get(i)
+        .and_then(|row| row.get(j))
+        .ok_or(SolidError::invalid_input(
+            OP_CPTS,
+            "control point index past the net",
+        ))?;
     let mut p = Point3::new(c.x, c.y, c.z);
     if rational {
         p /= c.w;
@@ -340,26 +335,23 @@ pub(super) fn control_point(
 /// of the closest point in the square (`[i j] [i+1 j] [i j+1]` and
 /// `[i+1 j+1] [i j+1] [i+1 j]`).
 ///
-/// The control points are stored row by row (`v` fastest), `num_v` per row;
-/// `_num_u` is not used (as upstream).
+/// `cpts` holds one row of control points per `u`.
 ///
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for a square past the net.
 pub fn triangles_dist(
     test_pt: Point3,
-    cpts: &[CPoint],
+    cpts: &[Vec<CPoint>],
     rational: bool,
     i: usize,
     j: usize,
-    _num_u: usize,
-    num_v: usize,
 ) -> Result<(f64, f64, f64)> {
     // get the four corners of this 'square'.
-    let pt00 = control_point(cpts, num_v, i, j, rational)?;
-    let pt10 = control_point(cpts, num_v, i + 1, j, rational)?;
-    let pt01 = control_point(cpts, num_v, i, j + 1, rational)?;
-    let pt11 = control_point(cpts, num_v, i + 1, j + 1, rational)?;
+    let pt00 = control_point(cpts, i, j, rational)?;
+    let pt10 = control_point(cpts, i + 1, j, rational)?;
+    let pt01 = control_point(cpts, i, j + 1, rational)?;
+    let pt11 = control_point(cpts, i + 1, j + 1, rational)?;
 
     let d1 = triangle_point_distance(pt00, pt10, pt01, test_pt)?;
     let d2 = triangle_point_distance(pt11, pt01, pt10, test_pt)?;
@@ -388,13 +380,12 @@ fn scan_control_cells(
         for j in 0..net.v {
             let (distance, lu, lv) = if op == SolverOperation::Signed3dDirectedMaximize {
                 (
-                    control_point(net.points, net.v, i, j, net.rational)?.dot(direction),
+                    control_point(net.points, i, j, net.rational)?.dot(direction),
                     -1.0,
                     -1.0,
                 )
             } else if i + 1 < net.u && j + 1 < net.v {
-                let (d, lu, lv) =
-                    triangles_dist(query, net.points, net.rational, i, j, net.u, net.v)?;
+                let (d, lu, lv) = triangles_dist(query, net.points, net.rational, i, j)?;
                 (if maximize { -d } else { d }, lu, lv)
             } else {
                 continue;
@@ -411,6 +402,171 @@ fn scan_control_cells(
     Ok(best)
 }
 
+/// The most extra starts a minimize takes from the control net (#22991).
+pub(crate) const MAX_NET_STARTS: usize = 8;
+
+/// The control points a net has from which its starts are pruned by span ([`cells_within`]).
+const PRUNED_NET: usize = 256;
+
+/// The knot spans, in each direction, whose control points [`cells_within`] boxes together.
+const SPAN_BLOCK: usize = 16;
+
+/// The cells of the control net no farther from `query` than any of their eight neighbours
+/// (#22991), in scan order; of neighbouring cells at the same distance, the first only. With
+/// `alive`, only those cells are measured ([`cells_within`]).
+fn local_minimum_cells(
+    net: Net<'_>,
+    query: Point3,
+    alive: Option<&[bool]>,
+) -> Result<Vec<CellHit>> {
+    let (cells_u, cells_v) = (net.u.saturating_sub(1), net.v.saturating_sub(1));
+    let index = |i: usize, j: usize| {
+        if i >= cells_u || j >= cells_v {
+            return None;
+        }
+        i.checked_mul(cells_v).and_then(|r| r.checked_add(j))
+    };
+    let mut dist = Vec::new();
+    for i in 0..cells_u {
+        for j in 0..cells_v {
+            let measured =
+                alive.is_none_or(|a| index(i, j).and_then(|x| a.get(x)).copied().unwrap_or(false));
+            dist.push(if measured {
+                triangles_dist(query, net.points, net.rational, i, j)?
+            } else {
+                (f64::INFINITY, 0.0, 0.0)
+            });
+        }
+    }
+    let at = |i: usize, j: usize| index(i, j).and_then(|x| dist.get(x));
+    let mut minima = Vec::new();
+    for i in 0..cells_u {
+        for j in 0..cells_v {
+            let Some(&(distance, lu, lv)) = at(i, j) else {
+                continue;
+            };
+            if !distance.is_finite() {
+                continue;
+            }
+            let nearer = (i.saturating_sub(1)..=i.saturating_add(1)).any(|ni| {
+                (j.saturating_sub(1)..=j.saturating_add(1)).any(|nj| {
+                    (ni, nj) != (i, j)
+                        && at(ni, nj).is_some_and(|n| {
+                            n.0 < distance || (n.0 == distance && (ni, nj) < (i, j))
+                        })
+                })
+            });
+            if !nearer {
+                minima.push(CellHit {
+                    cell: (i, j),
+                    distance,
+                    local: (lu, lv),
+                });
+            }
+        }
+    }
+    Ok(minima)
+}
+
+/// For a net of [`PRUNED_NET`] control points or more, which cells may hold a point of the
+/// surface nearer `query` than `within`: the cells of each block of [`SPAN_BLOCK`] by
+/// [`SPAN_BLOCK`] knot spans whose control points' box is nearer than that (the spans'
+/// patches lie in their hull). `None` for a smaller net
+/// or one without knots.
+fn cells_within(
+    bspl: &BSplineSurface,
+    net: Net<'_>,
+    query: Point3,
+    within: f64,
+) -> Result<Option<Vec<bool>>> {
+    if net.u.saturating_mul(net.v) < PRUNED_NET {
+        return Ok(None);
+    }
+    let Some(nurb) = bspl.gw_nurb() else {
+        return Ok(None);
+    };
+    let (p, q) = nurb.degrees();
+    let spans = |knots: &[f64], deg: usize, n: usize| -> Vec<usize> {
+        (deg..n)
+            .filter(|&s| matches!((knots.get(s), knots.get(s + 1)), (Some(a), Some(b)) if a < b))
+            .collect()
+    };
+    let (cells_u, cells_v) = (net.u.saturating_sub(1), net.v.saturating_sub(1));
+    let mut alive = vec![false; cells_u.saturating_mul(cells_v)];
+    let blocks = |spans: Vec<usize>| -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while let Some(&first) = spans.get(at) {
+            let last = spans
+                .get(at.saturating_add(SPAN_BLOCK - 1))
+                .or_else(|| spans.last())
+                .copied()
+                .unwrap_or(first);
+            out.push((first, last));
+            at = at.saturating_add(SPAN_BLOCK);
+        }
+        out
+    };
+    let v_blocks = blocks(spans(nurb.v_knots(), q, net.v));
+    for (u0, u1) in blocks(spans(nurb.u_knots(), p, net.u)) {
+        for &(v0, v1) in &v_blocks {
+            let mut lo = Point3::new(f64::MAX, f64::MAX, f64::MAX);
+            let mut hi = Point3::new(f64::MIN, f64::MIN, f64::MIN);
+            for i in u0.saturating_sub(p)..=u1 {
+                for j in v0.saturating_sub(q)..=v1 {
+                    let c = control_point(net.points, i, j, net.rational)?;
+                    lo = Point3::new(lo.x.min(c.x), lo.y.min(c.y), lo.z.min(c.z));
+                    hi = Point3::new(hi.x.max(c.x), hi.y.max(c.y), hi.z.max(c.z));
+                }
+            }
+            let gap = Point3::new(
+                (lo.x - query.x).max(query.x - hi.x).max(0.0),
+                (lo.y - query.y).max(query.y - hi.y).max(0.0),
+                (lo.z - query.z).max(query.z - hi.z).max(0.0),
+            );
+            if gap.length() >= within {
+                continue;
+            }
+            for i in u0.saturating_sub(p)..u1.min(cells_u) {
+                for j in v0.saturating_sub(q)..v1.min(cells_v) {
+                    if let Some(a) = i
+                        .checked_mul(cells_v)
+                        .and_then(|r| r.checked_add(j))
+                        .and_then(|x| alive.get_mut(x))
+                    {
+                        *a = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(alive))
+}
+
+/// The UV of the point `local` across control-net square `cell`: the Greville abscissae of
+/// its lower corner, moved towards the next ones by `local` (`FindPolygonTriangleGuess`).
+fn cell_guess(
+    bspl: &BSplineSurface,
+    cell: (usize, usize),
+    local: (f64, f64),
+    (num_u, num_v): (usize, usize),
+) -> Result<Point2> {
+    let (i, j) = cell;
+    let mut uv = Point2::new(
+        bspl.greville_abscissa(SurfParamType::U, i)?,
+        bspl.greville_abscissa(SurfParamType::V, j)?,
+    );
+    if local.0 > EFF_ZERO_SQRT && i + 1 < num_u {
+        let next_greville = bspl.greville_abscissa(SurfParamType::U, i + 1)?;
+        uv.x = uv.x + local.0 * (next_greville - uv.x);
+    }
+    if local.1 > EFF_ZERO_SQRT && j + 1 < num_v {
+        let next_greville = bspl.greville_abscissa(SurfParamType::V, j + 1)?;
+        uv.y = uv.y + local.1 * (next_greville - uv.y);
+    }
+    Ok(uv)
+}
+
 /// Whether the control net is well behaved around control point `(ii, jj)`, so that
 /// the control-net triangle guess cannot be fooled (`WellBehavedControlNet`): no sharp
 /// turn in u or v (cosine below `-0.61`), no coincident interior points, and the u and
@@ -423,7 +579,7 @@ fn scan_control_cells(
 /// [`SolidError::InvalidInput`] for a point past the net.
 pub fn well_behaved_control_net(
     _test_pt: Point3,
-    cpts: &[CPoint],
+    cpts: &[Vec<CPoint>],
     rational: bool,
     ii: usize,
     jj: usize,
@@ -436,12 +592,12 @@ pub fn well_behaved_control_net(
     const COSINE_LIMIT1: f64 = -0.80; // about 143.1 degrees
 
     // Get the mid point.
-    let pt1 = control_point(cpts, num_v, ii, jj, rational)?;
+    let pt1 = control_point(cpts, ii, jj, rational)?;
 
     // First check in u-direction.
     if ii > 0 && ii < num_u.wrapping_sub(1) {
-        let pt0 = control_point(cpts, num_v, ii - 1, jj, rational)?;
-        let pt2 = control_point(cpts, num_v, ii + 1, jj, rational)?;
+        let pt0 = control_point(cpts, ii - 1, jj, rational)?;
+        let pt2 = control_point(cpts, ii + 1, jj, rational)?;
 
         let vec1 = pt1 - pt0;
         let vec2 = pt2 - pt1;
@@ -462,8 +618,8 @@ pub fn well_behaved_control_net(
 
     // Repeat check in v-direction.
     if jj > 0 && jj < num_v.wrapping_sub(1) {
-        let pt0 = control_point(cpts, num_v, ii, jj - 1, rational)?;
-        let pt2 = control_point(cpts, num_v, ii, jj + 1, rational)?;
+        let pt0 = control_point(cpts, ii, jj - 1, rational)?;
+        let pt2 = control_point(cpts, ii, jj + 1, rational)?;
 
         let vec1 = pt1 - pt0;
         let vec2 = pt2 - pt1;
@@ -484,8 +640,8 @@ pub fn well_behaved_control_net(
 
     // Check angle between U and V directions
     if ii < num_u.wrapping_sub(1) && jj < num_v.wrapping_sub(1) {
-        let pt0 = control_point(cpts, num_v, ii + 1, jj, rational)?;
-        let pt2 = control_point(cpts, num_v, ii, jj + 1, rational)?;
+        let pt0 = control_point(cpts, ii + 1, jj, rational)?;
+        let pt2 = control_point(cpts, ii, jj + 1, rational)?;
 
         let vec1 = pt0 - pt1;
         let vec2 = pt2 - pt1;
@@ -711,7 +867,7 @@ impl<'s> SurfPtGlobalSolver<'s> {
         };
 
         let (num_u, num_v, cpts) = bspl
-            .control_points()
+            .control_rows()
             .map_err(|e| chained(OP_TRI, SurfaceFailure::NoControlPoints, e))?;
         let rational = bspl.is_rational();
         let net = Net {
@@ -720,7 +876,7 @@ impl<'s> SurfPtGlobalSolver<'s> {
             v: num_v,
             rational,
         };
-        let index = if cpts.len() >= 256
+        let index = if num_u.saturating_mul(num_v) >= 256
             && cell_index::indexable(b.test_pt)
             && matches!(
                 b.solver_op,
@@ -745,23 +901,14 @@ impl<'s> SurfPtGlobalSolver<'s> {
         best_idx_u = iu;
         best_idx_v = iv;
 
-        // Use the Greville abscissae for the control point indices.
-        let mut uv = Point2::new(
-            bspl.greville_abscissa(SurfParamType::U, best_idx_u)?,
-            bspl.greville_abscissa(SurfParamType::V, best_idx_v)?,
-        );
-
-        // Refine according to the local triangle position.
-        if b.solver_op != SolverOperation::Signed3dDirectedMaximize {
-            if best_local_u > EFF_ZERO_SQRT && best_idx_u < num_u - 1 {
-                let next_greville = bspl.greville_abscissa(SurfParamType::U, best_idx_u + 1)?;
-                uv.x = uv.x + best_local_u * (next_greville - uv.x);
-            }
-            if best_local_v > EFF_ZERO_SQRT && best_idx_v < num_v - 1 {
-                let next_greville = bspl.greville_abscissa(SurfParamType::V, best_idx_v + 1)?;
-                uv.y = uv.y + best_local_v * (next_greville - uv.y);
-            }
-        }
+        // Use the Greville abscissae for the control point indices, refined according to
+        // the local triangle position.
+        let local = if b.solver_op == SolverOperation::Signed3dDirectedMaximize {
+            (0.0, 0.0)
+        } else {
+            (best_local_u, best_local_v)
+        };
+        let uv = cell_guess(bspl, (best_idx_u, best_idx_v), local, (num_u, num_v))?;
 
         Ok(PolygonTriangleGuess {
             uv: b.domain.clamp_point(uv),
@@ -771,6 +918,37 @@ impl<'s> SurfPtGlobalSolver<'s> {
             ave_cpt_dist: shape.average_spacing,
             suspicious: shape.suspicious,
         })
+    }
+
+    /// A start in each local minimum of the control net's distance to the test point
+    /// (#22991), placed in its cell as [`Self::find_polygon_triangle_guess`] places its one
+    /// and clamped to the domain, nearest first ([`local_minimum_cells`]); on a large net,
+    /// only in spans that may hold a point nearer than `within` ([`cells_within`]). On a
+    /// tightly wound surface the nearest cell can lie on the next turn; the others are the
+    /// turns' own. Empty without a B-spline net.
+    pub(crate) fn net_minimum_guesses(&self, within: f64) -> Result<Vec<Point2>> {
+        let b = &self.base;
+        let Some(bspl) = b.b_spline else {
+            return Ok(Vec::new());
+        };
+        let (num_u, num_v, cpts) = bspl
+            .control_rows()
+            .map_err(|e| chained(OP_TRI, SurfaceFailure::NoControlPoints, e))?;
+        let net = Net {
+            points: &cpts,
+            u: num_u,
+            v: num_v,
+            rational: bspl.is_rational(),
+        };
+        let alive = cells_within(bspl, net, b.test_pt, within)?;
+        let mut hits = local_minimum_cells(net, b.test_pt, alive.as_deref())?;
+        hits.sort_by(|x, y| x.distance.total_cmp(&y.distance));
+        hits.into_iter()
+            .map(|hit| {
+                Ok(b.domain
+                    .clamp_point(cell_guess(bspl, hit.cell, hit.local, (num_u, num_v))?))
+            })
+            .collect()
     }
 
     /// Refines the guess of the closest control point `(best_idx_u, best_idx_v)` by
@@ -802,11 +980,11 @@ impl<'s> SurfPtGlobalSolver<'s> {
         }
 
         let (num_u, num_v, cpts) = bspl
-            .control_points()
+            .control_rows()
             .map_err(|e| chained(OP_LEG, SurfaceFailure::NoControlPoints, e))?;
         let rational = bspl.is_rational();
 
-        let best_pt = control_point(&cpts, num_v, best_idx_u, best_idx_v, rational)?;
+        let best_pt = control_point(&cpts, best_idx_u, best_idx_v, rational)?;
 
         let mut uv = Point2::new(
             bspl.greville_abscissa(SurfParamType::U, best_idx_u)?,
@@ -823,22 +1001,10 @@ impl<'s> SurfPtGlobalSolver<'s> {
         let mut down_shift = 0.0;
         let mut up_shift = 0.0;
         if best_idx_u > 0 {
-            down_shift = shift_to(control_point(
-                &cpts,
-                num_v,
-                best_idx_u - 1,
-                best_idx_v,
-                rational,
-            )?);
+            down_shift = shift_to(control_point(&cpts, best_idx_u - 1, best_idx_v, rational)?);
         }
         if best_idx_u < num_u - 1 {
-            up_shift = shift_to(control_point(
-                &cpts,
-                num_v,
-                best_idx_u + 1,
-                best_idx_v,
-                rational,
-            )?);
+            up_shift = shift_to(control_point(&cpts, best_idx_u + 1, best_idx_v, rational)?);
         }
 
         // If it dropped interior to either or both, shift the parameter.
@@ -859,22 +1025,10 @@ impl<'s> SurfPtGlobalSolver<'s> {
         down_shift = 0.0;
         up_shift = 0.0;
         if best_idx_v > 0 {
-            down_shift = shift_to(control_point(
-                &cpts,
-                num_v,
-                best_idx_u,
-                best_idx_v - 1,
-                rational,
-            )?);
+            down_shift = shift_to(control_point(&cpts, best_idx_u, best_idx_v - 1, rational)?);
         }
         if best_idx_v < num_v - 1 {
-            up_shift = shift_to(control_point(
-                &cpts,
-                num_v,
-                best_idx_u,
-                best_idx_v + 1,
-                rational,
-            )?);
+            up_shift = shift_to(control_point(&cpts, best_idx_u, best_idx_v + 1, rational)?);
         }
 
         shift = up_shift - down_shift;
@@ -1011,7 +1165,7 @@ impl<'s> SurfPtGlobalSolver<'s> {
         idx_v: usize,
         num_u: usize,
         num_v: usize,
-        cpts: &[CPoint],
+        cpts: &[Vec<CPoint>],
         rational: bool,
     ) -> Result<(usize, usize)> {
         let mut idx_u = idx_u;
@@ -1032,15 +1186,12 @@ impl<'s> SurfPtGlobalSolver<'s> {
         // Check u-direction.
         if num_u > 2 && (idx_u == 0 || idx_u == num_u - 1) {
             // Check whether it's a seam.
-            let seam_pt = control_point(cpts, num_v, 0, idx_v, rational)?;
-            let other_pt = control_point(cpts, num_v, num_u - 1, idx_v, rational)?;
+            let seam_pt = control_point(cpts, 0, idx_v, rational)?;
+            let other_pt = control_point(cpts, num_u - 1, idx_v, rational)?;
 
             if seam_pt.closer_than(EFF_ZERO, other_pt) {
-                let down_shift = shift(
-                    seam_pt,
-                    control_point(cpts, num_v, num_u - 2, idx_v, rational)?,
-                );
-                let up_shift = shift(seam_pt, control_point(cpts, num_v, 1, idx_v, rational)?);
+                let down_shift = shift(seam_pt, control_point(cpts, num_u - 2, idx_v, rational)?);
+                let up_shift = shift(seam_pt, control_point(cpts, 1, idx_v, rational)?);
 
                 // Lean towards the one that's positive.
                 let diff = up_shift - down_shift;
@@ -1051,15 +1202,12 @@ impl<'s> SurfPtGlobalSolver<'s> {
         // Repeat for v-direction.
         if num_v > 2 && (idx_v == 0 || idx_v == num_v - 1) {
             // Check whether it's a seam.
-            let seam_pt = control_point(cpts, num_v, idx_u, 0, rational)?;
-            let other_pt = control_point(cpts, num_v, idx_u, num_v - 1, rational)?;
+            let seam_pt = control_point(cpts, idx_u, 0, rational)?;
+            let other_pt = control_point(cpts, idx_u, num_v - 1, rational)?;
 
             if seam_pt.closer_than(EFF_ZERO, other_pt) {
-                let down_shift = shift(
-                    seam_pt,
-                    control_point(cpts, num_v, idx_u, num_v - 2, rational)?,
-                );
-                let up_shift = shift(seam_pt, control_point(cpts, num_v, idx_u, 1, rational)?);
+                let down_shift = shift(seam_pt, control_point(cpts, idx_u, num_v - 2, rational)?);
+                let up_shift = shift(seam_pt, control_point(cpts, idx_u, 1, rational)?);
 
                 let diff = up_shift - down_shift;
                 idx_v = if diff >= 0.0 { 0 } else { num_v - 1 };
@@ -2101,15 +2249,26 @@ mod tests {
         CPoint { x, y, z, w: NOW }
     }
 
+    /// A point query on a dense spline must not copy its net: a relief's has half a million
+    /// points, and each guess read it three times.
+    #[test]
+    fn a_nets_rows_are_read_in_place() {
+        let s = bilinear(0.0);
+        let b = b_spline_part(&s).unwrap();
+        let (u, v, rows) = b.control_rows().unwrap();
+        assert!(matches!(rows, std::borrow::Cow::Borrowed(_)));
+        assert_eq!((u, v, rows.concat()), b.control_points().unwrap());
+    }
+
     #[test]
     fn rational_control_strip_prunes_cells_and_preserves_collapsed_triangles() {
         for width in [0.0, 1.0] {
             let points: Vec<_> = (0..257)
-                .flat_map(|i| {
-                    (0..2).map(move |j| {
-                        let w = 1.0 + f64::from(i % 2);
-                        CPoint::new(f64::from(i) * w, f64::from(j) * width * w, 0.0, w)
-                    })
+                .map(|i| {
+                    let w = 1.0 + f64::from(i % 2);
+                    [0.0, width]
+                        .map(|y| CPoint::new(f64::from(i) * w, y * w, 0.0, w))
+                        .to_vec()
                 })
                 .collect();
             let net = Net {
@@ -2124,7 +2283,7 @@ mod tests {
             let hit = index
                 .search(query, net.u, net.v, (0, 0), |i, j| {
                     visits += 1;
-                    triangles_dist(query, &points, true, i, j, net.u, net.v)
+                    triangles_dist(query, &points, true, i, j)
                 })
                 .unwrap();
             assert_eq!(hit.cell, (250, 0));
@@ -2142,11 +2301,11 @@ mod tests {
         // Two overlapping strips at z=0. The far tip of the second rises to z=2,
         // so its block encloses the query while the first block is one unit away.
         let points: Vec<_> = (0..33)
-            .flat_map(|i| {
-                (0..2).map(move |j| {
-                    let x = if i <= 16 { i } else { 32 - i };
-                    cp(f64::from(x), f64::from(j), if i == 32 { 2.0 } else { 0.0 })
-                })
+            .map(|i| {
+                let x = if i <= 16 { i } else { 32 - i };
+                [0.0, 1.0]
+                    .map(|y| cp(f64::from(x), y, if i == 32 { 2.0 } else { 0.0 }))
+                    .to_vec()
             })
             .collect();
         let net = Net {
@@ -2161,7 +2320,7 @@ mod tests {
         let hit = index
             .search(query, net.u, net.v, (0, 0), |i, j| {
                 first.get_or_insert(i);
-                triangles_dist(query, &points, false, i, j, net.u, net.v)
+                triangles_dist(query, &points, false, i, j)
             })
             .unwrap();
         assert_eq!(first, Some(16));
@@ -2303,13 +2462,17 @@ mod tests {
     #[test]
     fn control_net_helpers() {
         // a flat 3 x 3 net
-        let flat: Vec<CPoint> = (0..3)
-            .flat_map(|i| (0..3).map(move |j| cp(f64::from(i), f64::from(j), 0.0)))
+        let flat: Vec<Vec<CPoint>> = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| cp(f64::from(i), f64::from(j), 0.0))
+                    .collect()
+            })
             .collect();
         let t = Point3::new(0.25, 0.25, 1.0);
-        let (d, u, v) = triangles_dist(t, &flat, false, 0, 0, 3, 3).unwrap();
+        let (d, u, v) = triangles_dist(t, &flat, false, 0, 0).unwrap();
         assert!((d - 1.0).abs() < 1e-12 && (u - 0.25).abs() < 1e-12 && (v - 0.25).abs() < 1e-12);
-        assert!(triangles_dist(t, &flat, false, 2, 0, 3, 3).is_err());
+        assert!(triangles_dist(t, &flat, false, 2, 0).is_err());
         for i in 0..3 {
             for j in 0..3 {
                 assert!(well_behaved_control_net(t, &flat, false, i, j, 3, 3).unwrap());
@@ -2317,11 +2480,11 @@ mod tests {
         }
         // a fold in u at the middle point
         let mut folded = flat.clone();
-        folded[7] = cp(0.0, 1.0, 0.0); // point (2, 1) back on (0, 1)
+        folded[2][1] = cp(0.0, 1.0, 0.0); // point (2, 1) back on (0, 1)
         assert!(!well_behaved_control_net(t, &folded, false, 1, 1, 3, 3).unwrap());
         // coincident interior points
         let mut coinc = flat;
-        coinc[4] = coinc[1];
+        coinc[1][1] = coinc[0][1];
         assert!(!well_behaved_control_net(t, &coinc, false, 1, 1, 3, 3).unwrap());
     }
 
@@ -2331,9 +2494,9 @@ mod tests {
         let s = bilinear(0.0);
         // a closed ring of 4 points in u (first == last), 2 in v
         let ring = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)];
-        let pts: Vec<CPoint> = ring
+        let pts: Vec<Vec<CPoint>> = ring
             .iter()
-            .flat_map(|&(x, y)| [cp(x, y, 0.0), cp(x, y, 1.0)])
+            .map(|&(x, y)| vec![cp(x, y, 0.0), cp(x, y, 1.0)])
             .collect();
         // test point near the last leg (towards point 2): prefer the high end
         let g = global(

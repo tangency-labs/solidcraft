@@ -29,31 +29,9 @@ use solidcore_record::Vec3;
 use crate::FacePlan;
 use crate::vec::VecExt as _;
 
-/// A boundary node of a face where its surface has no normal, with the normal it gets.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PoleNode {
-    /// The node's index in [`FacePlan::uv`].
-    pub node: u32,
-    /// What its triangles get there.
-    pub rule: PoleRule,
-}
-
-/// The normal a [`PoleNode`] gets.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PoleRule {
-    /// One copy of the node per incident triangle, with the surface's limit normal along that
-    /// triangle's direction into the pole.
-    Limit {
-        /// The parameter the pole is collapsed along (0: u, 1: v): along it every value is the
-        /// pole point.
-        along: usize,
-        /// How near a pole a point is taken as one: the face's, as the planner classified it.
-        reach: f64,
-    },
-    /// One vertex, with the area-weighted mean of the normals of the face's triangles at the
-    /// pole point: the kernel refused the limit ([`AveragedPole`]).
-    Averaged,
-}
+/// The plan's pole nodes and their rules: data a viewport reads too, in `cad-mesh` (re-exported
+/// here under their old paths).
+pub use cad_mesh::{PoleNode, PoleRule};
 
 /// A pole whose normal is the mean of its triangles' normals, because the kernel refused its
 /// limit normal (see [`crate::PlanStats::averaged_poles`]).
@@ -147,7 +125,7 @@ const TURN: f64 = 1e-6;
 /// their point with another are classified. A point the classifier or the limit refuses keeps
 /// the evaluator's normals.
 fn turning(s: &EvalSurface, f: &FacePlan, reach: f64) -> Vec<u32> {
-    let key = |p: &Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+    let key = |p: &Vec3| [p.x, p.y, p.z].map(|x| if x == 0.0 { 0 } else { x.to_bits() });
     let mut shared = BTreeMap::<[u64; 3], Vec<u32>>::new();
     for (k, p) in (0u32..).zip(&f.fixed) {
         shared.entry(key(p)).or_default().push(k);
@@ -411,4 +389,78 @@ pub(crate) fn apply(
         }
     }
     Ok((kept_p, kept_n, triangles))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore::eval::EvalCurve;
+
+    #[test]
+    fn turning_groups_signed_zero_pole_nodes() {
+        let cone = EvalSurface::Revolved {
+            profile: EvalCurve::new(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0]],
+            ),
+            origin: Vec3::ZERO.into(),
+            axis: Vec3::Z.into(),
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            swap: false,
+        };
+        let tau = std::f64::consts::TAU;
+        let mut face = FacePlan {
+            face: 0,
+            surface: Some(0),
+            uv: vec![
+                [0.0, 0.0],
+                [0.0, tau],
+                [1.0, 0.0],
+                [1.0, tau / 4.0],
+                [1.0, tau / 2.0],
+                [1.0, 3.0 * tau / 4.0],
+                [1.0, tau],
+            ],
+            fixed: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(-0.0, 0.0, 0.0)],
+            triangles: vec![[0, 2, 3], [0, 3, 4], [1, 4, 5], [1, 5, 6]],
+            ..Default::default()
+        };
+        let mut found = turning(&cone, &face, 1e-6);
+        found.sort_unstable();
+        assert_eq!(found, vec![0, 1]);
+
+        split_turning(&cone, &mut face, 1e-6);
+        assert_eq!(face.fixed.len(), 4);
+        assert_eq!(face.uv.len(), 9);
+        assert_eq!(
+            face.triangles,
+            vec![[0, 4, 5], [2, 5, 6], [1, 6, 7], [3, 7, 8]]
+        );
+
+        let pole_ids = [0, 1, 2, 3];
+        let mut normals = Vec::with_capacity(face.triangles.len());
+        for t in &face.triangles {
+            let k = t[0];
+            let q = face.uv[k as usize];
+            let (_, n) = cone.eval(q[0], q[1]).unwrap();
+            let eval_n = solidcore_convert::record_vec3(n);
+            let limit_n = limit_normal(&cone, &face, k, t, 1, &pole_ids, 1e-6).unwrap();
+            assert!(
+                (limit_n - eval_n).len() <= TURN,
+                "triangle {t:?} pole {k} normal mismatch: eval={eval_n:?}, limit={limit_n:?}"
+            );
+            normals.push(eval_n);
+        }
+        assert!(
+            (normals[0] - normals[3]).len() > TURN,
+            "seam-adjacent triangles must have distinct normals: {:?} vs {:?}",
+            normals[0],
+            normals[3]
+        );
+    }
 }

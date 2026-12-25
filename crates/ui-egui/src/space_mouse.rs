@@ -3,8 +3,9 @@
 //! to [`navigate_frame`] once per frame. This module maps them, applies the dead zone and drops
 //! 3DxWare's emulated wheel; the page showing the camera moves it (`navigation::device`), so the
 //! cap does what that page's camera may do. A device with a program of its own can drive the view
-//! through that program instead: the desktop app reads it over the navigation bridge and hands
-//! its motion to [`bridge_frame`], which goes to the same page.
+//! through that program instead: the desktop app reads it over the navigation bridge (or
+//! OpenAxis) and hands it on as a cap's reading through [`cap_shares_frame`], the drag-like
+//! messages of older device apps included ([`drag_travel`]), so every 3D mouse setting applies.
 
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ pub use solidcraft_space_mouse::ButtonSet;
 
 use crate::SolveApp;
 
-pub use solidcraft_space_mouse::{AxisCalibration, Calibration};
+pub use solidcraft_space_mouse::{AxisCalibration, Calibration, Kind, Settle};
 
 /// What a 3Dconnexion device reports at full deflection, in raw units, on every axis.
 pub const FULL_SCALE: i16 = 350;
@@ -26,9 +27,15 @@ pub struct Axes {
 }
 
 impl Axes {
-    /// Some axis is past the dead zone: the cap is being moved.
+    /// The cap is pushed or turned past the dead zone of a reading read as it reports
+    /// ([`DEAD_ZONE`], see [`shares`]): it is being moved.
     pub fn moving(self) -> bool {
-        self.translation.iter().chain(&self.rotation).any(|&v| normalized(v) != 0.0)
+        self.moving_past(DEAD_ZONE)
+    }
+
+    /// The cap is pushed or turned past `dead_zone` raw units ([`shares`]).
+    pub fn moving_past(self, dead_zone: f64) -> bool {
+        shares(self, dead_zone).iter().any(|&v| v != 0.0)
     }
 }
 
@@ -111,6 +118,8 @@ pub struct Input {
     /// The device app connected over the navigation bridge, by the name it gave (or "?" before it
     /// gave one); none while no app is connected, and in builds without a bridge.
     pub bridge: Option<String>,
+    /// Drops emulated mouse-button events that 3DxWare emits alongside mapped 3D mouse buttons.
+    button_guard: ButtonGuard,
 }
 
 /// What the Linux reader found: smed's socket, the spacenavd socket and a direct (hidraw) 3D mouse,
@@ -290,9 +299,46 @@ fn measured_ids(device: &str) -> Option<(u16, u16)> {
 /// from 0, not by 3Dconnexion's ids as the table does. Keys with no job here (Roll, the rotation
 /// lock, which a driver that keeps one handles itself) start empty, and so does an Enterprise read
 /// without smed (`measured_ids`).
+/// The SpaceMouse Enterprise read through smed also starts with SolidCraft's commands on its keys
+/// 1–12 (`ENTERPRISE_COMMANDS`).
 pub fn default_button_jobs(device: &str) -> std::collections::BTreeMap<u8, ButtonJob> {
     let table = measured_ids(device).and_then(|(vendor, product)| solidcraft_space_mouse::buttons::defaults(vendor, product));
-    table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect()
+    let mut jobs: std::collections::BTreeMap<u8, ButtonJob> =
+        table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect();
+    if device.starts_with("smed ") && device_ids(device) == Some(ENTERPRISE) {
+        jobs.extend(ENTERPRISE_COMMANDS.iter().map(|&(number, id)| (number, ButtonJob::Command(id.into()))));
+    }
+    jobs
+}
+
+/// The SpaceMouse Enterprise's vendor and product ids.
+const ENTERPRISE: (u16, u16) = (0x256f, 0xc633);
+
+/// SolidCraft's commands on the SpaceMouse Enterprise's keys 1–12 read through smed, by button
+/// number (13 to 22 are printed "1" to "10", 77 and 78 "11" and "12"). 3Dconnexion's driver gives
+/// these keys a job per application, so they are SolidCraft's choice rather than a measurement
+/// (`solidcraft_space_mouse::buttons` holds those): the display's top row sketches, its bottom row
+/// models, and 11 and 12 undo and redo. The views have keys of their own (T, R, F, ISO, Fit).
+const ENTERPRISE_COMMANDS: &[(u8, &str)] = &[
+    (13, "sketch.create"),
+    (14, "sketch.line"),
+    (15, "sketch.rectangle.two_point"),
+    (16, "sketch.circle.center"),
+    (17, "sketch.dimension"),
+    (18, "sketch.finish"),
+    (19, "solid.extrude"),
+    (20, "solid.revolve"),
+    (21, "solid.fillet"),
+    (22, "solid.hole"),
+    (77, "edit.undo"),
+    (78, "edit.redo"),
+];
+
+/// The buttons the Buttons section lists for `device` before any is pressed: every key we have
+/// measured on it, with or without a job. None for a device we haven't measured, or for an
+/// Enterprise read without smed (`measured_ids`), whose buttons show once pressed, as before.
+pub fn known_buttons(device: &str) -> Vec<u8> {
+    measured_ids(device).map(|(vendor, product)| solidcraft_space_mouse::buttons::measured(vendor, product)).unwrap_or_default()
 }
 
 /// The measured long-press jobs of `device` (the Enterprise's T, R and F give the opposite views).
@@ -303,8 +349,9 @@ pub fn default_long_button_jobs(device: &str) -> std::collections::BTreeMap<u8, 
 
 /// Whether a button may do anything now: only where navigation and the keyboard shortcuts would
 /// work (`navigate_frame`, `toolbar::shortcuts`), so a press in the background, with a picker open
-/// or while a field takes the keyboard doesn't move the view or run a command.
-fn buttons_active(app: &SolveApp, ctx: &egui::Context, focused: bool) -> bool {
+/// or while a field takes the keyboard doesn't move the view or run a command. The display says
+/// "paused" while this is false for a window with the focus.
+pub fn buttons_active(app: &SolveApp, ctx: &egui::Context, focused: bool) -> bool {
     app.preferences.space_mouse_enabled
         && focused
         && !app.prefs_window.shell.open
@@ -376,6 +423,7 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
     // Each button with a job for either kind of press: its short job, and its long job (the short
     // one when it has none of its own).
     let numbers: std::collections::BTreeSet<u8> = jobs.keys().chain(long_jobs.keys()).copied().collect();
+    let mut non_modifier_active = false;
     for number in numbers {
         let short = jobs.get(&number);
         let long = long_jobs.get(&number).or(short);
@@ -391,11 +439,19 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
                 }
                 _ => {}
             }
+            if !is_modifier_job(job) && (down.contains(number) || active.contains(number)) {
+                non_modifier_active = true;
+            }
             if active.contains(number) {
                 run_button_job(app, job, keyboard, raw);
             }
         }
     }
+    if !app.preferences.space_mouse_enabled {
+        app.space_mouse.button_guard.active_at = None;
+    }
+    let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+    app.space_mouse.button_guard.filter(non_modifier_active, now, ctx, &mut raw.events);
     app.space_mouse.held = held;
     let add = |modifiers: &mut egui::Modifiers| {
         modifiers.shift |= held.shift;
@@ -427,11 +483,11 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
 
 // `modifiers` are the keyboard's own; the Esc event pushed here still gets the modifiers other buttons hold
 // down, because `buttons_hook` adds them to every key event of the frame after all the jobs have run.
-fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egui::Modifiers, raw: &mut egui::RawInput) {
+pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egui::Modifiers, raw: &mut egui::RawInput) {
     match job {
         // Navigation, where the 3D mouse's section is.
         ButtonJob::Settings => crate::prefs::open_at(app, crate::prefs::PAGE_MOUSE3D),
-        ButtonJob::View(view) => app.animate_view(view),
+        ButtonJob::View(view) => show_view(app, view),
         ButtonJob::Key(key @ (ButtonKey::Esc | ButtonKey::Enter | ButtonKey::Delete | ButtonKey::Tab | ButtonKey::Space)) => {
             let key = match key {
                 ButtonKey::Enter => egui::Key::Enter,
@@ -446,10 +502,93 @@ fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egui::Modifier
         }
         ButtonJob::Key(_) => {}
         ButtonJob::Command(id) => {
-            if solidcraft_engine::find_command(id).is_some_and(|c| c.info(&app.session).enabled) {
+            if job_runs_now(app, job) {
                 app.start(id);
             }
         }
+    }
+}
+
+/// Whether a key with `job` would run it now: a command only when the engine lets it start in the
+/// current state (a sketch tool only in a sketch); views, keys and Settings always.
+/// The display greys what this is false for, so it shows what the keys do.
+pub fn job_runs_now(app: &SolveApp, job: &ButtonJob) -> bool {
+    match job {
+        ButtonJob::Command(id) => solidcraft_engine::find_command(id).is_some_and(|c| command_runs_now(app, c)),
+        ButtonJob::Settings | ButtonJob::View(_) | ButtonJob::Key(_) => true,
+    }
+}
+
+/// Whether `command` would start now: the engine allows it in the current state, the check that
+/// decides whether the toolbar shows it enabled ([`solidcraft_engine::CommandSpec::allowed`]).
+fn command_runs_now(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> bool {
+    command.allowed(&app.session).is_ok()
+}
+
+/// The commands of `watched` that would not start now, in the order given: one SolidCraft does not
+/// know, a planned one (it never runs), or one the engine does not let start in the current state
+/// ([`command_runs_now`], the toolbar's check). A device app on the navigation bridge names the
+/// commands on its keys and greys these.
+pub fn commands_not_running_now<'a>(app: &SolveApp, watched: &'a [String]) -> Vec<&'a str> {
+    watched
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !solidcraft_engine::find_command(id).is_some_and(|command| command.planned.is_none() && command_runs_now(app, command)))
+        .collect()
+}
+
+/// Whether `job` acts as a held keyboard modifier rather than a standalone action.
+fn is_modifier_job(job: &ButtonJob) -> bool {
+    matches!(job, ButtonJob::Key(ButtonKey::Shift | ButtonKey::Ctrl | ButtonKey::Alt))
+}
+
+/// 3DxWare turns a 3D mouse's side buttons into mouse-button clicks or menus for programs it has
+/// no profile for (its keyboard and mouse emulation, as it does for the wheel; #1380, #25764).
+/// While a SpaceMouse button with a non-modifier SolidCraft job is active and for [`WHEEL_QUIET_S`]
+/// after, drop emulated secondary, middle, and extra pointer-button events so the button runs its
+/// mapped job only without also opening a context or radial menu. Held modifier buttons
+/// (`Shift`, `Ctrl`, `Alt`) and real mouse buttons already held down keep their pointer events.
+#[derive(Debug, Default)]
+struct ButtonGuard {
+    active_at: Option<f64>,
+    suppressed: [bool; 4],
+}
+
+impl ButtonGuard {
+    fn slot(button: egui::PointerButton) -> Option<usize> {
+        match button {
+            egui::PointerButton::Secondary => Some(0),
+            egui::PointerButton::Middle => Some(1),
+            egui::PointerButton::Extra1 => Some(2),
+            egui::PointerButton::Extra2 => Some(3),
+            _ => None,
+        }
+    }
+
+    fn filter(&mut self, active: bool, now: f64, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+        if active {
+            self.active_at = Some(now);
+        }
+        let recent = self.active_at.is_some_and(|at| (0.0..=WHEEL_QUIET_S).contains(&(now - at)));
+        events.retain(|event| {
+            let egui::Event::PointerButton { button, pressed, .. } = event else { return true };
+            let Some(slot) = Self::slot(*button) else { return true };
+            if *pressed {
+                if recent {
+                    self.suppressed[slot] = true;
+                    return false;
+                }
+                return true;
+            }
+            if self.suppressed[slot] {
+                self.suppressed[slot] = false;
+                return false;
+            }
+            if recent && !ctx.input(|i| i.pointer.button_down(*button)) {
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -524,15 +663,16 @@ impl DriverMapping {
         self
     }
 
+    /// The logical axes of a reading read as it reports, with [`DEAD_ZONE`] around rest.
     pub fn apply(self, axes: Axes) -> Motion {
-        let raw = [
-            normalized(axes.translation[0]),
-            normalized(axes.translation[1]),
-            normalized(axes.translation[2]),
-            normalized(axes.rotation[0]),
-            normalized(axes.rotation[1]),
-            normalized(axes.rotation[2]),
-        ];
+        self.apply_past(axes, DEAD_ZONE)
+    }
+
+    /// The logical axes of a reading with `dead_zone` raw units around rest ([`shares`]): 0 for a
+    /// calibrated reading, whose calibration has taken the device's own dead zone off already
+    /// ([`reading_dead_zone`]).
+    pub fn apply_past(self, axes: Axes, dead_zone: f64) -> Motion {
+        let raw = shares(axes, dead_zone);
         let mut logical = [0.0; 6];
         for (input, rule) in self.axes.iter().enumerate() {
             if rule.enabled {
@@ -571,6 +711,24 @@ pub fn calibration(app: &SolveApp) -> Option<Calibration> {
 /// and a short-range one moves as soon as it does.
 pub fn calibrated(axes: Axes, calibration: Option<Calibration>) -> Axes {
     calibration.map_or(axes, |calibration| calibration.apply(axes.into()).into())
+}
+
+/// A calibrated reading of a return-to-centre cap through `settle`, `seconds` after the last
+/// frame's: a lean held still near rest drops to 0 ([`Settle`]). Any other reading as it is.
+fn settled(axes: Axes, calibration: Option<Calibration>, settle: &mut Settle, seconds: f64) -> Axes {
+    match calibration {
+        Some(calibration) if calibration.kind == solidcraft_space_mouse::Kind::ReturnToCenter => settle.filter(axes.into(), seconds).into(),
+        _ => axes,
+    }
+}
+
+/// Whether navigation reads `axes` from `device` as moving: through its `calibration`, through
+/// `settle` as the last frame left it (a copy: the frame's own is not advanced) and past
+/// [`reading_dead_zone`]. A lean that navigation has settled is not moving, so it doesn't keep the
+/// wheel filter dropping the user's wheel or wake an idle page; a new push, however gentle, changes
+/// the reading, so it is (#32226).
+pub fn moving_as_navigated(axes: Axes, calibration: Option<Calibration>, mut settle: Settle, device: Option<&str>) -> bool {
+    settled(calibrated(axes, calibration), calibration, &mut settle, 0.0).moving_past(reading_dead_zone(calibration, device))
 }
 
 /// The device's six calibrated motions, in the order of a reading: what each axis can be driven
@@ -704,21 +862,20 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
     let axes = calibrated(axes, calibration);
     // A hand leaning on a cap, holding it just past the dead zone, doesn't creep the view. A
     // trackball's slow roll is steady and meant, and a device without a calibration is read as it reports.
-    let axes: Axes = match calibration {
-        Some(calibration) if calibration.kind == solidcraft_space_mouse::Kind::ReturnToCenter => {
-            app.space_mouse.settle.filter(axes.into(), seconds).into()
-        }
-        _ => axes,
-    };
+    let axes = settled(axes, calibration, &mut app.space_mouse.settle, seconds);
     // Then the user's choice of which motion drives which axis (invert and speed then go with the
     // axis, not the motion). After the settle: that works on the device's own calibrated axes.
     let axes = reassigned(axes, app.preferences.space_mouse_axis_source);
+    // A calibrated reading has had the device's own dead zone taken off; one read as it reports
+    // gets the usual one. Never both: a second dead zone would swallow the start of every push.
+    let dead_zone = reading_dead_zone(calibration, app.space_mouse.device.as_deref());
     // Back at rest: the next push picks what the view turns around afresh.
-    if !axes.moving() {
-        app.viewport.device_pivot = None;
+    let moving = axes.moving_past(dead_zone);
+    if !moving {
+        crate::navigation::device_at_rest(app);
     }
     // Only the window with focus: with two windows open, the cap moves the one being used, not both.
-    if !app.preferences.space_mouse_enabled || app.home.open || app.file_picker_busy() || !axes.moving() || !ctx.input(|i| i.focused) {
+    if !app.preferences.space_mouse_enabled || app.home.open || app.file_picker_busy() || !moving || !ctx.input(|i| i.focused) {
         return false;
     }
     let speed = f64::from(app.preferences.space_mouse_speed);
@@ -726,89 +883,220 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
         return false;
     }
     app.begin_external_navigation();
-    // A long gap (the first frame after a pause) moves as far as a 50 ms one.
-    let step = if seconds.is_finite() { seconds.min(0.05) } else { 0.0 };
+    let step = frame_step(seconds);
     let handed = DeviceMotion {
         motion: moved_as(
-            mapping.with_user_axes(app.preferences.space_mouse_reverse, app.preferences.space_mouse_axis_speed).apply(axes),
+            mapping.with_user_axes(app.preferences.space_mouse_reverse, app.preferences.space_mouse_axis_speed).apply_past(axes, dead_zone),
             app.preferences.space_mouse_motion,
         ),
         seconds: step * speed.clamp(0.1, 5.0),
     };
     app.space_mouse.motion = Some(handed);
     app.viewport.device_motion = Some(handed);
-    ctx.request_repaint_after(Duration::from_millis(16));
+    // The next frame as soon as the display takes one, as a drag gets: a fixed 16 ms timer drew the
+    // cap's motion at about 60 frames a second whatever the display, unevenly on a faster one (#32226).
+    ctx.request_repaint();
     true
 }
 
-/// How far one message of a device app may move the view along one of its motions (points, or
-/// zoom steps), and how far a frame may sum to: a flood of large values can't throw the camera out.
+/// The largest value a device app's message may carry (points, or zoom steps): a huge or
+/// hostile number is cut to this before it becomes cap travel.
 pub const BRIDGE_MAX_STEP: f64 = 10_000.0;
 
 /// The standard views a device app may ask for over the navigation bridge, by the names
 /// `SolveApp::animate_view` takes ("fit" frames everything, as Fit does).
 pub const BRIDGE_VIEWS: [&str; 8] = ["front", "back", "left", "right", "top", "bottom", "iso", "fit"];
 
-/// What a device app (a homemade 3D input device's own program, read by the desktop app through
-/// its navigation bridge) moved the view by since the last frame. Unlike a 3D mouse's deflection,
-/// these are distances: orbit and pan as a pointer drag of that many points would move the view
-/// (the model follows), and zoom in steps (positive zooms in, as a wheel turned forward).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct BridgeMotion {
-    pub orbit: [f64; 2],
-    pub pan: [f64; 2],
-    pub zoom: f64,
-}
-
-impl BridgeMotion {
-    /// Nothing to move.
-    pub fn is_still(self) -> bool {
-        self == Self::default()
-    }
-
-    /// Both motions summed, each within [`BRIDGE_MAX_STEP`]; a value that isn't a finite number
-    /// counts as none.
-    pub fn plus(self, other: Self) -> Self {
-        let sum = |a: f64, b: f64| (bridge_step(a) + bridge_step(b)).clamp(-BRIDGE_MAX_STEP, BRIDGE_MAX_STEP);
-        Self {
-            orbit: [sum(self.orbit[0], other.orbit[0]), sum(self.orbit[1], other.orbit[1])],
-            pan: [sum(self.pan[0], other.pan[0]), sum(self.pan[1], other.pan[1])],
-            zoom: sum(self.zoom, other.zoom),
-        }
-    }
-}
-
 /// One value of a device app's message: finite and within [`BRIDGE_MAX_STEP`], else none.
 pub fn bridge_step(value: f64) -> f64 {
     if value.is_finite() { value.clamp(-BRIDGE_MAX_STEP, BRIDGE_MAX_STEP) } else { 0.0 }
 }
 
-/// Hands one frame of a device app's navigation to the page showing the camera, and shows the
-/// standard `views` it asked for (names outside [`BRIDGE_VIEWS`] are ignored). As with a 3D mouse,
-/// nothing happens with the bridge switched off, on the start page or while a file picker is open,
-/// or in a window without focus. Returns whether there was anything to hand over.
-pub fn bridge_frame(app: &mut SolveApp, ctx: &egui::Context, motion: BridgeMotion, views: &[String]) -> bool {
-    if !app.preferences.nav_bridge_enabled || app.home.open || app.file_picker_busy() || !ctx.input(|i| i.focused) {
+/// How far one zoom step of a device app (the bridge's `zoom`, a click of its ring or wheel) moves
+/// the camera: this share of its distance, compounded, as a wheel click does.
+pub const DEVICE_APP_ZOOM_STEP: f64 = 0.08;
+
+/// How far one point of a device app's roll turns the view about the line of sight, in radians:
+/// as far as one point of an orbit drag turns a free view.
+pub const DEVICE_APP_ROLL_PER_POINT: f64 = 0.008;
+
+/// The most cap travel a device app's drag-like messages may queue on one axis, in seconds of
+/// full deflection: a flood moves the view at the cap's top speed for at most this long.
+pub const MAX_CAP_TRAVEL: f64 = 1.0;
+
+/// A device app's drag-like navigation (the navigation bridge's `axis`, `roll` and `zoom`) as the
+/// travel of a 3D mouse's cap, so it reaches the view as a cap's reading through
+/// [`cap_shares_frame`] and every 3D mouse setting applies to it. For each axis of a `motion`
+/// (tx, ty, tz, rx, ry, rz), the seconds a full deflection takes to move the view as far as the
+/// message says at speed 1, read without a driver profile in the Object motion model:
+///
+/// - `pan` (x, y) as a pan drag of as many points in a view `height` points tall: tx, tz;
+/// - `zoom` in steps of [`DEVICE_APP_ZOOM_STEP`], positive zooming in: ty;
+/// - `orbit` (x, y) as an orbit drag of as many points: x on rz reversed, y on rx;
+/// - `roll` in points of [`DEVICE_APP_ROLL_PER_POINT`], positive turning the model clockwise on
+///   the screen: ry reversed.
+///
+/// The reversed ones are the cap's Ry and Rz, which the object mode swaps and reverses
+/// ([`DriverMapping::object_mode`]). Values that aren't finite numbers count as none.
+pub fn drag_travel(orbit: [f64; 2], pan: [f64; 2], zoom: f64, roll: f64, height: f64) -> [f64; 6] {
+    use crate::navigation::{CAP_ORBIT_POINTS_PER_SECOND, CAP_PAN_PER_SECOND, CAP_RADIANS_PER_SECOND, CAP_ZOOM_PER_SECOND};
+    let [ox, oy] = orbit.map(bridge_step);
+    let [px, py] = pan.map(bridge_step);
+    let pan_per_second = CAP_PAN_PER_SECOND * if height.is_finite() { height.max(1.0) } else { 1.0 };
+    [
+        px / pan_per_second,
+        bridge_step(zoom) * DEVICE_APP_ZOOM_STEP / CAP_ZOOM_PER_SECOND,
+        py / pan_per_second,
+        oy / CAP_ORBIT_POINTS_PER_SECOND,
+        -bridge_step(roll) * DEVICE_APP_ROLL_PER_POINT / CAP_RADIANS_PER_SECOND,
+        -ox / CAP_ORBIT_POINTS_PER_SECOND,
+    ]
+    .map(|travel| travel.clamp(-MAX_CAP_TRAVEL, MAX_CAP_TRAVEL))
+}
+
+/// Cap travel a device app queued ([`drag_travel`]) that the view hasn't been handed yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CapTravel([f64; 6]);
+
+impl CapTravel {
+    /// Queues more travel, each axis within [`MAX_CAP_TRAVEL`]; a value that isn't a finite
+    /// number counts as none.
+    pub fn add(&mut self, travel: [f64; 6]) {
+        for (left, more) in self.0.iter_mut().zip(travel) {
+            *left = (*left + bridge_step(more)).clamp(-MAX_CAP_TRAVEL, MAX_CAP_TRAVEL);
+        }
+    }
+
+    /// Nothing queued.
+    pub fn is_still(&self) -> bool {
+        self.0 == [0.0; 6]
+    }
+
+    /// The travel still queued, by axis.
+    pub fn left(&self) -> [f64; 6] {
+        self.0
+    }
+
+    /// This frame's part of the travel as the cap's deflection (shares for [`cap_shares_frame`]):
+    /// as much as a full deflection covers in the frame's step, which [`navigate_frame`] takes from
+    /// `seconds` the same way, and the rest left for the next frames. A quick flick moves the view
+    /// as far as it said, but no faster than the cap can. No time (the first frame) takes none.
+    pub fn take_shares(&mut self, seconds: f64) -> [f64; 6] {
+        let step = frame_step(seconds);
+        if step <= 0.0 {
+            return [0.0; 6];
+        }
+        let shares = self.0.map(|left| (left / step).clamp(-1.0, 1.0));
+        for (left, share) in self.0.iter_mut().zip(shares) {
+            *left -= share * step;
+            if left.abs() < 1e-9 {
+                *left = 0.0;
+            }
+        }
+        shares
+    }
+}
+
+/// The time one frame of 3D mouse motion stands for: a long gap (the first frame after a pause)
+/// moves as far as a 50 ms one.
+fn frame_step(seconds: f64) -> f64 {
+    if seconds.is_finite() { seconds.clamp(0.0, 0.05) } else { 0.0 }
+}
+
+/// Shows the standard views a device app asked for (the bridge's `view`; names outside
+/// [`BRIDGE_VIEWS`] are ignored), as a 3D mouse key set to that view does ([`ButtonJob::View`]).
+/// As with the cap, nothing happens on the start page, while a file picker is open or in a window
+/// without focus. Returns whether a view was shown.
+pub fn device_app_views(app: &mut SolveApp, ctx: &egui::Context, views: &[String]) -> bool {
+    if app.home.open || app.file_picker_busy() || !ctx.input(|i| i.focused) {
         return false;
     }
-    let motion = BridgeMotion::default().plus(motion);
-    let moved = !motion.is_still();
-    if moved {
-        app.begin_external_navigation();
-        app.viewport.bridge_motion = Some(app.viewport.bridge_motion.unwrap_or_default().plus(motion));
-        ctx.request_repaint();
+    let mut shown = false;
+    for view in views.iter().filter(|name| BRIDGE_VIEWS.contains(&name.as_str())) {
+        show_view(app, view);
+        shown = true;
     }
-    // After the motion, which would stop the view's animation.
-    let mut viewed = false;
-    for view in views.iter().filter_map(|name| BRIDGE_VIEWS.iter().find(|v| **v == name.as_str())) {
-        if *view == "fit" {
-            app.animate_fit_all();
-        } else {
-            app.animate_view(view);
-        }
-        viewed = true;
+    shown
+}
+
+/// A standard view, as a 3D mouse key or a device app asks for it by name.
+fn show_view(app: &mut SolveApp, view: &str) {
+    app.animate_view(view);
+}
+
+/// The 3D mouse key a device app's `motion` and `button` are read and saved under (calibration,
+/// button jobs): `bridge ` and the name it gave for its device, else for itself.
+pub fn bridge_device(name: &str) -> String {
+    format!("{BRIDGE_DEVICE_PREFIX}{name}")
+}
+
+/// What every [`bridge_device`] key starts with.
+pub const BRIDGE_DEVICE_PREFIX: &str = "bridge ";
+
+/// The 3D mouse key a device read over OpenAxis (Rotatrix's ball, through its desktop app) is read
+/// and saved under: `openaxis ` and the name its server gave.
+pub fn openaxis_device(name: &str) -> String {
+    format!("{OPENAXIS_DEVICE_PREFIX}{name}")
+}
+
+/// What every [`openaxis_device`] key starts with.
+pub const OPENAXIS_DEVICE_PREFIX: &str = "openaxis ";
+
+/// Whether `device` is a 3D mouse that another program reads and hands on already calibrated (the
+/// navigation bridge's, or one read over OpenAxis): there is nothing to calibrate here.
+pub fn read_by_device_app(device: &str) -> bool {
+    device.starts_with(BRIDGE_DEVICE_PREFIX) || device.starts_with(OPENAXIS_DEVICE_PREFIX)
+}
+
+/// One axis of a cap read by another program (a device app's `motion`), a share of the cap's full deflection (-1 to 1; a value
+/// past that is the cap at the end of its travel, and one that isn't a finite number is none), in
+/// the raw units a cap reports: 0 stays 0, and any other value lands past the dead zone by its share
+/// of the travel there is beyond it, so [`DriverMapping::apply`] reads back the share sent. Shares
+/// under about 0.0015 round to rest.
+pub fn cap_units(share: f64) -> i16 {
+    let share = bridge_step(share).clamp(-1.0, 1.0);
+    if share == 0.0 {
+        return 0;
     }
-    moved || viewed
+    // Within ±FULL_TRAVEL, so the cast is exact.
+    (share.signum() * (DEAD_ZONE + share.abs() * (FULL_TRAVEL - DEAD_ZONE))).round() as i16
+}
+
+/// A device app's six `motion` shares (tx, ty, tz, rx, ry, rz) as a cap's reading, which
+/// [`DriverMapping::apply`] reads back as those shares: each group's push (translation, rotation)
+/// is placed past the round dead zone along its own direction ([`shares`]). A push along one axis
+/// lands where [`cap_units`] puts it. A group whose push is under half a raw unit past the dead
+/// zone (a length of about 0.0015) is rest.
+pub fn share_axes(shares: [f64; 6]) -> Axes {
+    let [x, y, z, rx, ry, rz] = shares.map(|share| bridge_step(share).clamp(-1.0, 1.0));
+    Axes { translation: group_units([x, y, z]), rotation: group_units([rx, ry, rz]) }
+}
+
+/// One group of [`share_axes`]: the push `shares` (each within -1..1) in raw units.
+fn group_units(shares: [f64; 3]) -> [i16; 3] {
+    let length = shares.iter().map(|s| s * s).sum::<f64>().sqrt();
+    let past = FULL_TRAVEL - DEAD_ZONE;
+    if !(length * past >= 0.5) {
+        return [0; 3];
+    }
+    // Within ±(FULL_TRAVEL + DEAD_ZONE) on each axis, so the cast is exact.
+    shares.map(|share| (share * past + share / length * DEAD_ZONE).round() as i16)
+}
+
+/// One frame of a 3D mouse that another program reads and hands on as shares of full deflection
+/// (the navigation bridge's `motion`, or any other client of a device's own program): the device,
+/// keyed `device` (for the bridge, [`bridge_device`]), is the 3D mouse read this frame, and
+/// `shares` (tx, ty, tz, rx, ry, rz, see [`cap_units`]) its reading, zeros at rest. Call it every
+/// frame while that device is the one read, as the HID reader calls [`navigate_frame`]. It goes
+/// through [`navigate_frame`] as a cap read without a driver profile does (3DxWare's object mode),
+/// so calibration, axis assignment, invert, speed, the motion model, the Traced pivot and its rest,
+/// horizon lock and the sketch rules all apply. `arrived` says whether a reading came since the
+/// last frame (the calibration window needs it). Its keys go to [`buttons_hook`] with the same
+/// `device`. Returns whether the view got motion.
+pub fn cap_shares_frame(app: &mut SolveApp, ctx: &egui::Context, device: String, shares: [f64; 6], arrived: bool, seconds: f64) -> bool {
+    app.space_mouse.device = Some(device);
+    app.space_mouse.retained = !arrived;
+    navigate_frame(app, ctx, DriverMapping::object_mode(), share_axes(shares), seconds)
 }
 
 /// The cap's `motion` as the chosen motion model moves the view. Object moves the model the way
@@ -822,17 +1110,50 @@ pub fn moved_as(motion: Motion, model: crate::prefs::SpaceMouseMotion) -> Motion
     }
 }
 
-/// A small dead zone avoids drift at rest. A full cap deflection takes roughly one viewport
-/// per second to pan and about two radians per second to turn, independent of frame rate.
-fn normalized(value: i16) -> f64 {
-    let v = f64::from(value);
-    if v.abs() <= 20.0 { 0.0 } else { v.signum() * ((v.abs() - 20.0) / 330.0).min(1.0) }
+/// A reading as shares of full deflection (-1 to 1 on each axis), with `dead_zone` raw units
+/// around rest taken off. The dead zone is round, not square: it is taken off the length of the
+/// push (translation) and of the turn (rotation), each as a whole, and what is past it keeps the
+/// push's direction. Taken axis by axis, a push a little off one axis read as along that axis
+/// until its smaller part alone passed the dead zone, then turned with a jolt: slow, curved and
+/// combined motions came out as steps (#32226). A push along one axis reads as it always has,
+/// `(value - dead_zone) / (FULL_TRAVEL - dead_zone)`. A full cap deflection takes roughly one
+/// viewport per second to pan and about two radians per second to turn, independent of frame rate.
+pub fn shares(axes: Axes, dead_zone: f64) -> [f64; 6] {
+    let dead = if dead_zone.is_finite() { dead_zone.clamp(0.0, FULL_TRAVEL / 2.0) } else { DEAD_ZONE };
+    let group = |values: [i16; 3]| -> [f64; 3] {
+        let values = values.map(f64::from);
+        let length = values.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !(length > dead) {
+            return [0.0; 3];
+        }
+        // The part of the push past the dead zone, along its own direction. One division, so a push
+        // along one axis (whose length is its value) reads exactly as `(|v| - dead) / (full - dead)`.
+        let span = length * (FULL_TRAVEL - dead);
+        values.map(|v| (v * (length - dead) / span).clamp(-1.0, 1.0))
+    };
+    let ([x, y, z], [rx, ry, rz]) = (group(axes.translation), group(axes.rotation));
+    [x, y, z, rx, ry, rz]
 }
+
+/// The dead zone, in raw units, of a reading of `device` that `calibration` has been through (none:
+/// read as the device reports). A calibration measured the device's own dead zone and takes it off,
+/// together with the user's, so nothing more is taken here: a second dead zone would swallow the
+/// calibration's eased start and the first part of every push (#32226). A device app's motion is
+/// placed past [`DEAD_ZONE`] ([`share_axes`]), so it keeps that one, calibrated or not.
+pub fn reading_dead_zone(calibration: Option<Calibration>, device: Option<&str>) -> f64 {
+    if calibration.is_some() && !device.is_some_and(read_by_device_app) { 0.0 } else { DEAD_ZONE }
+}
+
+/// The raw reading, either way of 0, that counts as rest for a device read as it reports.
+pub const DEAD_ZONE: f64 = 20.0;
+/// The raw reading of a full deflection ([`FULL_SCALE`]).
+const FULL_TRAVEL: f64 = 350.0;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Services;
+    use cad_geom::det::DetMath;
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::prelude::*;
     use solidcraft_viewport::Camera;
@@ -1120,6 +1441,82 @@ mod tests {
         raw.events.iter().filter(|e| matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key)).count()
     }
 
+    /// The Enterprise read through smed starts with SolidCraft's commands on its keys 1–12, each a
+    /// command the app has, by the key printed on it; no other device or reader gets them.
+    #[test]
+    fn an_enterprise_through_smed_starts_with_commands_on_keys_1_to_12() {
+        let jobs = default_button_jobs("smed 256f:c633");
+        let printed = |key: &str| jobs.get(&smed_key(key)).cloned();
+        let command = |id: &str| Some(ButtonJob::Command(id.into()));
+        assert_eq!(printed("1"), command("sketch.create"));
+        assert_eq!(printed("2"), command("sketch.line"));
+        assert_eq!(printed("6"), command("sketch.finish"));
+        assert_eq!(printed("7"), command("solid.extrude"));
+        assert_eq!(printed("10"), command("solid.hole"));
+        assert_eq!(printed("11"), command("edit.undo"));
+        assert_eq!(printed("12"), command("edit.redo"));
+        for &(number, id) in ENTERPRISE_COMMANDS {
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
+            assert!(button_name("smed 256f:c633", number, false).parse::<u8>().is_ok_and(|key| (1..=12).contains(&key)), "{number}");
+        }
+        for device in ["hid 256f:c633", "web 256f:c633", "hid 046d:c62b", "smed 046d:c62b", "spacenavd"] {
+            assert!(!default_button_jobs(device).values().any(|job| matches!(job, ButtonJob::Command(_))), "{device} starts with no commands");
+        }
+    }
+
+    /// A measured device lists all its keys before any is pressed; an unknown one and an
+    /// Enterprise read without smed list none.
+    #[test]
+    fn known_buttons_are_the_measured_keys_of_a_measured_device() {
+        let enterprise = known_buttons("smed 256f:c633");
+        for number in [9, 27, 103, 104, 105] {
+            assert!(enterprise.contains(&number), "{number}: no job, still listed");
+        }
+        assert!(known_buttons("hid 046d:c62b").contains(&13), "the Pro's key 1");
+        for device in ["hid 256f:c633", "hid 1234:5678", "spacenavd"] {
+            assert!(known_buttons(device).is_empty(), "{device}");
+        }
+    }
+
+    /// The button number of the Enterprise key printed `key`.
+    fn smed_key(key: &str) -> u8 {
+        (1..=u8::MAX).find(|&number| button_name("smed 256f:c633", number, false) == key).unwrap_or_else(|| panic!("no key {key}"))
+    }
+
+    /// A command job runs only when the engine lets its command start now; the other jobs always do.
+    #[test]
+    fn a_job_runs_now_unless_its_command_cannot_start() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        assert!(!job_runs_now(&app, &ButtonJob::Command("sketch.line".into())), "no sketch is open");
+        assert!(job_runs_now(&app, &ButtonJob::Command("edit.undo".into())), "the engine lets Undo start");
+        assert!(!job_runs_now(&app, &ButtonJob::Command("no.such.command".into())));
+        for job in [ButtonJob::Settings, ButtonJob::View("top".into()), ButtonJob::Key(ButtonKey::Esc)] {
+            assert!(job_runs_now(&app, &job), "{job:?}");
+        }
+    }
+
+    /// Of the commands a device app names, the ones that would not start now: the sketch tools
+    /// without a sketch, an id SolidCraft does not know and a planned command; not one that can
+    /// start, also when no ribbon shows it.
+    #[test]
+    fn the_commands_not_running_now_are_the_named_ones_a_key_would_not_run() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let specs = solidcraft_engine::command_specs();
+        let off_ribbon = |command: &&solidcraft_engine::CommandSpec| command.tab.is_empty() && crate::workspace::destination(command).is_none();
+        let hidden_runs = specs.iter().find(|c| off_ribbon(c) && c.planned.is_none() && command_runs_now(&app, c)).map(|c| c.id);
+        let planned = specs.iter().find(|c| c.planned.is_some()).map(|c| c.id);
+        let mut watched: Vec<String> = ["sketch.line", "edit.undo", "no.such.command", "sketch.line"].map(String::from).to_vec();
+        watched.extend(hidden_runs.into_iter().chain(planned).map(String::from));
+        let off = commands_not_running_now(&app, &watched);
+        let mut want = vec!["sketch.line", "no.such.command", "sketch.line"];
+        want.extend(planned);
+        assert_eq!(off, want, "in the order named, each as often as named");
+        for id in off.iter().filter(|id| solidcraft_engine::find_command(id).is_some_and(|c| c.planned.is_none())) {
+            assert!(!job_runs_now(&app, &ButtonJob::Command((*id).into())), "{id}: a key would not run it either");
+        }
+        assert!(commands_not_running_now(&app, &[]).is_empty());
+    }
+
     /// An Enterprise through smed: T, R and F held give the opposite views, its keys past 32 and the
     /// four keyboard keys do their jobs, and a long press does the button's long job instead of its
     /// short one; a button without a long job does its short job when held.
@@ -1146,6 +1543,8 @@ mod tests {
             (176, key(ButtonKey::Space)),
         ]
         .into();
+        let mut short = short;
+        short.extend(ENTERPRISE_COMMANDS.iter().map(|&(number, id)| (number, ButtonJob::Command(id.into()))));
         assert_eq!(default_button_jobs(device), short);
         // Read without smed, the Enterprise keeps its old default: no jobs, short or long.
         for direct in ["hid 256f:c633", "web 256f:c633"] {
@@ -1476,8 +1875,10 @@ mod tests {
         assert_eq!(app.viewport.device_pivot, None, "a pan alone turns around nothing");
         frame(&mut app, &ctx, DriverMapping::default(), Axes { translation: [300, 0, 0], rotation: [300, 0, 0] }, 0.016);
         assert!(app.viewport.device_pivot.is_some(), "a turn holds a point");
+        assert!(app.viewport.device_turning, "the cap is turning");
         frame(&mut app, &ctx, DriverMapping::default(), Axes::default(), 0.016);
         assert_eq!(app.viewport.device_pivot, None, "at rest it is let go");
+        assert!(!app.viewport.device_turning, "at rest the turn is over");
     }
 
     /// Target camera moves the camera the way the cap goes, so every axis moves the view the other
@@ -1552,10 +1953,10 @@ mod tests {
                     for i in 0..128 {
                         let before = app.cam;
                         assert!(frame(&mut app, &ctx, mapping, axes, step / (2.0 * f64::from(speed))));
-                        assert!((before.back().dot(app.cam.back()) - step.cos()).abs() < 1e-10);
+                        assert!((before.back().dot(app.cam.back()) - step.det_cos()).abs() < 1e-10);
                         if i == 0 {
                             let direction = if reversed { -1.0 } else { 1.0 };
-                            assert!((app.cam.back().dot(initial.basis().1) - direction * step.sin()).abs() < 1e-10);
+                            assert!((app.cam.back().dot(initial.basis().1) - direction * step.det_sin()).abs() < 1e-10);
                         }
                     }
                     assert!(app.cam.back().dist(initial.back()) < 1e-9 && app.cam.basis().0.dist(initial.basis().0) < 1e-9);
@@ -1731,6 +2132,39 @@ mod tests {
         assert!(frame(&mut app, &ctx, DriverMapping::default(), lean, 0.02), "a changed calibration is a fresh start");
     }
 
+    /// The wheel filter and the browser's idle wake judge motion with navigation's own settle: a
+    /// lean navigation has settled is not motion, so it doesn't keep dropping the user's wheel,
+    /// while a gentle new push is (#32226).
+    #[test]
+    fn a_settled_lean_is_not_moving_for_the_wheel_but_a_new_push_is() {
+        let mut app = app();
+        app.space_mouse.device = Some("hid 046d:c62b".into());
+        let ctx = window(true);
+        let axes = std::array::from_fn(|source| AxisCalibration { source, reversed: false, rest: 0, dead_zone: 0, full: [350; 2] });
+        let calibration = Calibration { dead_zone_share: 0.0, kind: solidcraft_space_mouse::Kind::ReturnToCenter, axes };
+        app.preferences.space_mouse_calibrations.insert("hid 046d:c62b".into(), calibration);
+        let device = app.space_mouse.device.clone();
+        let lean = Axes { translation: [14, 0, 0], rotation: [0; 3] };
+        let judge = |app: &SolveApp, axes| moving_as_navigated(axes, Some(calibration), app.space_mouse.settle, device.as_deref());
+        assert!(judge(&app, lean), "a fresh lean is a push until it has held still");
+        for _ in 0..30 {
+            frame(&mut app, &ctx, DriverMapping::default(), lean, 0.02);
+        }
+        assert!(!frame(&mut app, &ctx, DriverMapping::default(), lean, 0.02), "navigation settled it");
+        // Judged again and again, as each frame's wheel is: still settled, and the frame's own
+        // settle isn't advanced by the judging.
+        let settle = app.space_mouse.settle;
+        for _ in 0..3 {
+            assert!(!judge(&app, lean), "the settled lean doesn't hold the wheel");
+        }
+        assert_eq!(format!("{settle:?}"), format!("{:?}", app.space_mouse.settle));
+        assert!(judge(&app, Axes { translation: [30, 0, 0], rotation: [0; 3] }), "a gentle new push");
+        assert!(judge(&app, Axes { translation: [14, 0, 0], rotation: [0, 0, 20] }), "a turn begun while leaning");
+        // Without a calibration nothing settles: the usual dead zone decides.
+        assert!(!moving_as_navigated(lean, None, Settle::default(), None));
+        assert!(moving_as_navigated(Axes { translation: [30, 0, 0], rotation: [0; 3] }, None, Settle::default(), None));
+    }
+
     #[test]
     fn the_driver_choice_is_saved_and_an_older_file_reads_automatic() {
         use crate::prefs::SpaceMouseDriver;
@@ -1751,10 +2185,89 @@ mod tests {
         assert_eq!(SpaceMouseDriver::from_u8(200), SpaceMouseDriver::Automatic);
     }
 
+    /// A push a little off one axis keeps its direction from the moment it moves: with the dead zone
+    /// taken axis by axis, 200 on X and 25 on Z read as X alone until Z passed 20 on its own, then
+    /// turned with a jolt (#32226). Along one axis nothing changes.
+    #[test]
+    fn a_push_a_little_off_one_axis_keeps_its_direction() {
+        let read = |translation: [i16; 3]| shares(Axes { translation, rotation: [0; 3] }, DEAD_ZONE);
+        let [x, _, z, ..] = read([200, 0, 25]);
+        assert!(z > 0.0, "the small part moves too");
+        assert!((z / x - 25.0 / 200.0).abs() < 1e-12, "in the push's own direction: {x} {z}");
+        // A slow sweep from X towards Z turns smoothly: the direction read follows the push's.
+        for step in 0..=90 {
+            let angle = f64::from(step).to_radians();
+            let (sin, cos) = angle.det_sin_cos();
+            let push = [(200.0 * cos).round() as i16, 0, (200.0 * sin).round() as i16];
+            let [x, _, z, ..] = read(push);
+            let want = f64::from(push[2]).det_atan2(f64::from(push[0]));
+            assert!((z.det_atan2(x) - want).abs() < 1e-12, "{step} degrees");
+        }
+        // Along one axis, as it always read: (value - 20) / 330, exactly, and full at 350.
+        for value in [21_i16, 100, 349, 350, -350, -21] {
+            let [x, ..] = read([value, 0, 0]);
+            assert_eq!(x, f64::from(value.signum()) * (f64::from(value.abs()) - DEAD_ZONE) / (FULL_TRAVEL - DEAD_ZONE));
+        }
+        // Turning works the same way, apart from pushing.
+        let turn = shares(Axes { translation: [0; 3], rotation: [10, 200, 0] }, DEAD_ZONE);
+        assert!(turn[3] > 0.0 && (turn[3] / turn[4] - 0.05).abs() < 1e-12, "{turn:?}");
+        assert_eq!(&turn[0..3], &[0.0; 3]);
+    }
+
+    /// A calibrated reading has had the device's dead zone taken off by its calibration, which
+    /// eases the motion in from there; a second dead zone on top swallowed that start and the first
+    /// part of every push (#32226). Read as it reports, a device keeps the one dead zone.
+    #[test]
+    fn a_calibrated_reading_has_only_its_calibrations_dead_zone() {
+        let axes = std::array::from_fn(|source| AxisCalibration { source, reversed: false, rest: 0, dead_zone: 12, full: [350; 2] });
+        let calibration = Calibration { dead_zone_share: 0.0, kind: solidcraft_space_mouse::Kind::ReturnToCenter, axes };
+        assert_eq!(reading_dead_zone(Some(calibration), Some("hid 046d:c62b")), 0.0);
+        assert_eq!(reading_dead_zone(None, Some("hid 046d:c62b")), DEAD_ZONE);
+        // A device app's motion is placed past the dead zone, so its calibration keeps it.
+        assert_eq!(reading_dead_zone(Some(calibration), Some(&bridge_device("SpacePilot"))), DEAD_ZONE);
+        // Just past the measured dead zone: the calibration eases in from 1, and the view moves.
+        let eased = calibrated(Axes { translation: [14, 0, 0], rotation: [0; 3] }, Some(calibration));
+        assert!(eased.translation[0] > 0 && eased.translation[0] < 20, "{eased:?}");
+        assert!(eased.moving_past(reading_dead_zone(Some(calibration), Some("hid 046d:c62b"))));
+        assert!(!eased.moving(), "a second dead zone would have swallowed it");
+        // Through a frame: a calibrated cap pushed just past its dead zone moves the view.
+        let mut app = app();
+        app.space_mouse.device = Some("hid 046d:c62b".into());
+        app.preferences.space_mouse_calibrations.insert("hid 046d:c62b".into(), calibration);
+        let ctx = window(true);
+        assert!(frame(&mut app, &ctx, DriverMapping::default(), Axes { translation: [14, 0, 0], rotation: [0; 3] }, 0.02));
+        let handed = app.space_mouse.motion.expect("motion handed to the view");
+        assert!(handed.motion.translation[0] > 0.0 && handed.motion.translation[0] < 0.06, "{handed:?}");
+        // And without a calibration the same reading is still rest.
+        let mut app = self::app();
+        app.space_mouse.device = Some("hid 046d:c62b".into());
+        assert!(!frame(&mut app, &ctx, DriverMapping::default(), Axes { translation: [14, 0, 0], rotation: [0; 3] }, 0.02));
+    }
+
+    /// While the cap moves, the next frame is asked for at once, so the view moves at the display's
+    /// rate rather than on a 16 ms timer (#32226).
+    #[test]
+    fn a_moving_cap_asks_for_the_next_frame_at_once() {
+        let mut app = app();
+        app.space_mouse.device = Some("hid 046d:c62b".into());
+        let ctx = window(true);
+        let (send, asked) = std::sync::mpsc::channel();
+        ctx.set_repaint_observer(move |info| {
+            let _ = send.send(info.delay);
+        });
+        assert!(navigate_frame(&mut app, &ctx, DriverMapping::default(), Axes { translation: [200, 0, 0], rotation: [0; 3] }, 0.02));
+        let delays: Vec<std::time::Duration> = asked.try_iter().collect();
+        assert!(delays.contains(&std::time::Duration::ZERO), "the next frame is asked for now: {delays:?}");
+    }
+
     #[test]
     fn the_dead_zone_is_rest() {
         assert!(!Axes::default().moving());
-        assert!(!Axes { translation: [20, -20, 0], rotation: [0, 20, -20] }.moving());
+        // The dead zone is round: 14 on two axes is a push of 19.8, inside it; 15 on two is 21.2,
+        // past it, though neither axis alone is (#32226).
+        assert!(!Axes { translation: [14, -14, 0], rotation: [0, 14, -14] }.moving());
+        assert!(Axes { translation: [15, -15, 0], rotation: [0; 3] }.moving());
+        assert!(Axes { translation: [0; 3], rotation: [0, 15, -15] }.moving());
         for i in 0..6 {
             let mut values = [0_i16; 6];
             values[i] = 21;
@@ -1896,6 +2409,61 @@ mod tests {
         let mut events = vec![wheel(100.0)];
         guard.filter(false, f64::NAN, &mut events);
         assert_eq!(events.len(), 1);
+    }
+
+    /// #25764: pressing a mapped SpaceMouse side button (e.g. Button 1 = Fit, Button 2 = Home)
+    /// drops emulated secondary/middle/extra pointer-button events while keeping modifier-button
+    /// mouse chords and real mouse buttons that were already held down.
+    #[test]
+    fn mapped_non_modifier_buttons_drop_emulated_pointer_buttons_only() {
+        let device = "hid 256f:c635";
+        let pos = egui::pos2(400.0, 300.0);
+        let ptr = |button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        let run_at = |app: &mut SolveApp, ctx: &egui::Context, time: f64, down: u32, taps: u32, events: Vec<egui::Event>| -> egui::RawInput {
+            let mut raw = egui::RawInput { focused: true, time: Some(time), events, ..Default::default() };
+            let seen =
+                Buttons { device: Some(device.into()), down: ButtonSet::from_mask(down), taps: ButtonSet::from_mask(taps), ..Default::default() };
+            buttons_hook(app, ctx, seen, &mut raw);
+            ctx.run_ui(raw.clone(), |_| {}).textures_delta.clear();
+            raw
+        };
+
+        let mut app = app();
+        app.space_mouse.device = Some(device.into());
+        app.preferences.radial_context_menu = false;
+        app.preferences.space_mouse_buttons.insert(
+            device.into(),
+            [(1, ButtonJob::View("fit".into())), (2, ButtonJob::View("home".into())), (3, ButtonJob::Key(ButtonKey::Shift))].into(),
+        );
+        let ctx = window(true);
+
+        // Button 1 (Fit) pressed alongside emulated Secondary press + release: Fit runs, Secondary is dropped.
+        let raw =
+            run_at(&mut app, &ctx, 1.0, 0b001, 0b001, vec![ptr(egui::PointerButton::Secondary, true), ptr(egui::PointerButton::Secondary, false)]);
+        assert!(!raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. })), "{:?}", raw.events);
+        assert!(app.cam_anim.is_some(), "Fit animation started");
+
+        // Button 2 (Home) tap with delayed Secondary release inside quiet window: dropped; Primary click kept.
+        let raw = run_at(&mut app, &ctx, 1.5, 0, 0b010, vec![ptr(egui::PointerButton::Primary, true), ptr(egui::PointerButton::Primary, false)]);
+        assert_eq!(raw.events.len(), 2, "Primary clicks are never dropped");
+        let raw = run_at(&mut app, &ctx, 1.55, 0, 0, vec![ptr(egui::PointerButton::Secondary, false)]);
+        assert!(raw.events.is_empty(), "trailing emulated release within quiet window is dropped");
+
+        // Once the quiet window passes, a normal Secondary click works again.
+        let raw = run_at(&mut app, &ctx, 2.0, 0, 0, vec![ptr(egui::PointerButton::Secondary, true), ptr(egui::PointerButton::Secondary, false)]);
+        assert_eq!(raw.events.len(), 2, "real Secondary click after quiet window is kept");
+
+        // Held modifier button (Shift) does not drop Secondary mouse clicks.
+        let raw =
+            run_at(&mut app, &ctx, 3.0, 0b100, 0b100, vec![ptr(egui::PointerButton::Secondary, true), ptr(egui::PointerButton::Secondary, false)]);
+        assert_eq!(raw.events.iter().filter(|e| matches!(e, egui::Event::PointerButton { .. })).count(), 2);
+
+        // A real Secondary button already held down keeps its release even if a mapped button is tapped.
+        run_at(&mut app, &ctx, 4.0, 0, 0, vec![ptr(egui::PointerButton::Secondary, true)]);
+        assert!(ctx.input(|i| i.pointer.secondary_down()));
+        let raw = run_at(&mut app, &ctx, 4.05, 0b001, 0b001, vec![ptr(egui::PointerButton::Secondary, false)]);
+        assert_eq!(raw.events.len(), 1, "release of already-held real mouse button is kept");
+        assert!(!ctx.input(|i| i.pointer.secondary_down()));
     }
 
     /// A homemade device that sends push forward/back as its fifth axis, the other way round, at
@@ -2185,97 +2753,265 @@ mod tests {
         assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed), "{calibration:?}");
     }
 
-    /// One frame of a device app's navigation, taken by the modelling viewport.
-    fn bridge(app: &mut SolveApp, ctx: &egui::Context, motion: BridgeMotion, views: &[&str]) -> bool {
-        let views: Vec<String> = views.iter().map(|v| v.to_string()).collect();
-        let handed = bridge_frame(app, ctx, motion, &views);
+    /// A device app's drag-like messages (`axis`, `roll`, `zoom`) as the navigation bridge hands them
+    /// on: queued as cap travel and handed to the modelling viewport as a 3D mouse's reading, 16 ms a
+    /// frame, until the queue is empty and the cap is back at rest. Returns whether any frame moved
+    /// the view.
+    fn drag(app: &mut SolveApp, ctx: &egui::Context, orbit: [f64; 2], pan: [f64; 2], zoom: f64, roll: f64) -> bool {
         let page = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        crate::navigation::device(app, page, crate::navigation::NavCaps::MODEL);
-        handed
+        let mut queued = CapTravel::default();
+        queued.add(drag_travel(orbit, pan, zoom, roll, 600.0));
+        let mut moved = false;
+        for _ in 0..1000 {
+            if queued.is_still() {
+                break;
+            }
+            let shares = queued.take_shares(0.016);
+            moved |= cap_shares_frame(app, ctx, bridge_device("MAKMOUSE"), shares, true, 0.016);
+            crate::navigation::device(app, page, crate::navigation::NavCaps::MODEL);
+        }
+        assert!(queued.is_still(), "the queue empties");
+        cap_shares_frame(app, ctx, bridge_device("MAKMOUSE"), [0.0; 6], true, 0.016);
+        moved
     }
 
-    const ORBIT: BridgeMotion = BridgeMotion { orbit: [40.0, 10.0], pan: [0.0; 2], zoom: 0.0 };
+    /// Whether two cameras show the same view, within `tolerance` of a radian or a share of the
+    /// distance: the cap's reading is in whole raw units, so a drag through it lands within a hair.
+    fn same_view(a: Camera, b: Camera, tolerance: f64) -> bool {
+        let scale = a.distance.max(1.0);
+        (a.yaw - b.yaw).abs() < tolerance
+            && (a.pitch - b.pitch).abs() < tolerance
+            && (a.roll - b.roll).abs() < tolerance
+            && (a.distance - b.distance).abs() < tolerance * scale
+            && (a.target - b.target).length() < tolerance * scale
+    }
 
+    /// Each old drag-like message moves the view as far as the same drag, wheel click or roll did
+    /// before it went through the 3D mouse path: pan and orbit as a drag of as many points, zoom 8 %
+    /// a step, roll 0.008 radians a point, clockwise. A move bigger than the cap covers in a frame
+    /// carries over to the next frames instead of being cut.
     #[test]
-    fn a_device_app_moves_the_view_only_with_the_bridge_on_and_the_window_focused() {
+    fn a_device_apps_drag_like_messages_move_the_view_as_far_as_before() {
         let ctx = window(true);
-        let mut off = app();
-        let before = off.cam;
-        assert!(!bridge(&mut off, &ctx, ORBIT, &[]), "the bridge is off by default");
-        assert_eq!(off.cam, before);
-        let on = || {
-            let mut app = app();
-            app.preferences.nav_bridge_enabled = true;
-            app
+        let before = app().cam;
+        let mut panned = before;
+        panned.pan(30.0, -20.0, 600.0);
+        let mut orbited = before;
+        orbited.orbit(40.0, 10.0);
+        let mut zoomed = before;
+        zoomed.zoom_at((-2.0 * DEVICE_APP_ZOOM_STEP).det_exp(), None);
+        let mut rolled = before;
+        rolled.roll_by(100.0 * DEVICE_APP_ROLL_PER_POINT);
+        let cases = [
+            ("pan", [0.0; 2], [30.0, -20.0], 0.0, 0.0, panned),
+            ("orbit", [40.0, 10.0], [0.0; 2], 0.0, 0.0, orbited),
+            ("zoom", [0.0; 2], [0.0; 2], 2.0, 0.0, zoomed),
+            ("roll", [0.0; 2], [0.0; 2], 0.0, 100.0, rolled),
+        ];
+        for (what, orbit, pan, zoom, roll, expected) in cases {
+            let mut app = self::app();
+            assert!(drag(&mut app, &ctx, orbit, pan, zoom, roll), "{what} moved the view");
+            assert!(same_view(app.cam, expected, 0.01), "{what}: {:?}, wanted {expected:?}", app.cam);
+            assert_eq!(app.space_mouse.device.as_deref(), Some("bridge MAKMOUSE"), "{what}: read as the app's 3D mouse");
+        }
+        // Positive roll turns the model clockwise: a point on the right moves down.
+        let mut app = self::app();
+        drag(&mut app, &ctx, [0.0; 2], [0.0; 2], 0.0, 100.0);
+        let (right, _, back) = before.basis();
+        let (_, up, new_back) = app.cam.basis();
+        assert!(new_back.dot(back) > 0.999_999, "the line of sight stays");
+        assert!((right * 10.0).dot(up) < -1.0, "clockwise");
+        // Zooming in and back out returns where it was.
+        let mut app = self::app();
+        drag(&mut app, &ctx, [0.0; 2], [0.0; 2], 3.0, 0.0);
+        assert!(app.cam.distance < before.distance, "positive steps zoom in");
+        drag(&mut app, &ctx, [0.0; 2], [0.0; 2], -3.0, 0.0);
+        assert!((app.cam.distance / before.distance - 1.0).abs() < 0.01);
+    }
+
+    /// The 3D mouse settings apply to the old messages as to a cap: each one's axis inverted moves the
+    /// view the other way, its axis speed and the overall speed scale it, Target camera turns every
+    /// motion around, and with the horizon kept level a roll never tilts the horizon.
+    #[test]
+    fn a_device_apps_drag_like_messages_follow_the_3d_mouse_settings() {
+        use crate::prefs::SpaceMouseMotion;
+        let ctx = window(true);
+        // Each message, and the cap axis it rides on (tx, ty, tz, rx, ry, rz).
+        let cases: [(&str, [f64; 2], [f64; 2], f64, f64, usize); 6] = [
+            ("pan x", [0.0; 2], [24.0, 0.0], 0.0, 0.0, 0),
+            ("zoom", [0.0; 2], [0.0; 2], 1.5, 0.0, 1),
+            ("pan y", [0.0; 2], [0.0, 24.0], 0.0, 0.0, 2),
+            ("orbit y", [0.0, 12.0], [0.0; 2], 0.0, 0.0, 3),
+            ("roll", [0.0; 2], [0.0; 2], 0.0, 40.0, 4),
+            ("orbit x", [12.0, 0.0], [0.0; 2], 0.0, 0.0, 5),
+        ];
+        let moved = |setup: &dyn Fn(&mut SolveApp), orbit: [f64; 2], pan: [f64; 2], zoom: f64, roll: f64| {
+            let mut app = self::app();
+            setup(&mut app);
+            drag(&mut app, &ctx, orbit, pan, zoom, roll);
+            app.cam
         };
-        let mut home = on();
+        let neg = |v: [f64; 2]| v.map(|x| -x);
+        let dbl = |v: [f64; 2]| v.map(|x| 2.0 * x);
+        for (what, orbit, pan, zoom, roll, axis) in cases {
+            let plain = moved(&|_| {}, orbit, pan, zoom, roll);
+            assert!(!same_view(plain, app().cam, 1e-3), "{what} moves the view");
+            let back = moved(&|_| {}, neg(orbit), neg(pan), -zoom, -roll);
+            let inverted = moved(&|app| app.preferences.space_mouse_reverse[axis] = true, orbit, pan, zoom, roll);
+            assert!(same_view(inverted, back, 0.01), "{what}: its axis inverted moves it the other way");
+            let other_axis = moved(&|app| app.preferences.space_mouse_reverse[(axis + 1) % 6] = true, orbit, pan, zoom, roll);
+            assert!(same_view(other_axis, plain, 1e-9), "{what}: another axis inverted leaves it");
+            let twice = moved(&|_| {}, dbl(orbit), dbl(pan), 2.0 * zoom, 2.0 * roll);
+            let fast_axis = moved(&|app| app.preferences.space_mouse_axis_speed[axis] = 2.0, orbit, pan, zoom, roll);
+            assert!(same_view(fast_axis, twice, 0.01), "{what}: its axis speed scales it");
+            let fast = moved(&|app| app.preferences.space_mouse_speed = 2.0, orbit, pan, zoom, roll);
+            assert!(same_view(fast, twice, 0.01), "{what}: the overall speed scales it");
+            let target_camera = moved(&|app| app.preferences.space_mouse_motion = SpaceMouseMotion::TargetCamera, orbit, pan, zoom, roll);
+            assert!(same_view(target_camera, back, 0.01), "{what}: Target camera moves the camera that way instead");
+        }
+        let level = moved(&|app| app.preferences.space_mouse_horizon_lock = true, [0.0; 2], [0.0; 2], 0.0, 40.0);
+        assert_eq!(level.roll, 0.0, "the horizon lock keeps the view level");
+        let off = moved(&|app| app.preferences.space_mouse_enabled = false, [40.0, 10.0], [30.0, 0.0], 2.0, 40.0);
+        assert_eq!(off, app().cam, "Navigate with the 3D mouse off: a device app doesn't move it either");
+    }
+
+    #[test]
+    fn a_device_app_moves_the_view_only_with_a_document_open_and_the_window_focused() {
+        let ctx = window(true);
+        let before = app().cam;
+        let mut home = app();
         home.home.open = true;
-        assert!(!bridge(&mut home, &ctx, ORBIT, &[]));
-        let mut unfocused = on();
-        assert!(!bridge(&mut unfocused, &window(false), ORBIT, &[]));
+        assert!(!drag(&mut home, &ctx, [40.0, 10.0], [0.0; 2], 0.0, 0.0));
+        let mut unfocused = app();
+        assert!(!drag(&mut unfocused, &window(false), [40.0, 10.0], [0.0; 2], 0.0, 0.0));
         assert_eq!((home.cam, unfocused.cam), (before, before));
-        let mut app = on();
-        assert!(bridge(&mut app, &ctx, ORBIT, &[]));
-        assert_ne!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "orbit turns the view");
-        assert!(app.viewport.bridge_motion.is_none(), "the page took the motion");
-        // At rest, nothing to hand over.
-        assert!(!bridge(&mut app, &ctx, BridgeMotion::default(), &[]));
     }
 
     #[test]
-    fn a_device_apps_motion_pans_and_zooms_as_a_drag_and_the_wheel_would() {
+    fn a_device_app_asks_for_standard_views_as_a_3d_mouse_key_does() {
         let ctx = window(true);
-        let mut app = app();
-        app.preferences.nav_bridge_enabled = true;
-        let before = app.cam;
-        bridge(&mut app, &ctx, BridgeMotion { pan: [30.0, -20.0], ..Default::default() }, &[]);
-        let mut dragged = before;
-        dragged.pan(30.0, -20.0, 600.0);
-        assert_eq!(app.cam, dragged, "a pan of so many points is a pan drag of as many");
-        let panned = app.cam;
-        bridge(&mut app, &ctx, BridgeMotion { zoom: 2.0, ..Default::default() }, &[]);
-        assert!(app.cam.distance < panned.distance, "positive steps zoom in");
-        bridge(&mut app, &ctx, BridgeMotion { zoom: -2.0, ..Default::default() }, &[]);
-        assert!((app.cam.distance - panned.distance).abs() < 1e-9, "and back out to where it was");
-        // Reverse zoom direction reverses it, as it does the wheel's.
-        app.preferences.zoom_reverse = true;
-        bridge(&mut app, &ctx, BridgeMotion { zoom: 2.0, ..Default::default() }, &[]);
-        assert!(app.cam.distance > panned.distance);
-    }
-
-    #[test]
-    fn a_device_app_asks_for_standard_views_by_name() {
-        let ctx = window(true);
-        let mut app = app();
-        app.preferences.nav_bridge_enabled = true;
+        let mut app = self::app();
         app.preferences.look_at_anim = false;
-        assert!(bridge(&mut app, &ctx, BridgeMotion::default(), &["top"]));
+        assert!(device_app_views(&mut app, &ctx, &["top".to_string()]));
+        let mut key = self::app();
+        key.preferences.look_at_anim = false;
+        run_button_job(&mut key, &ButtonJob::View("top".into()), egui::Modifiers::NONE, &mut egui::RawInput::default());
+        let target = |app: &SolveApp| app.cam_anim.map_or(app.cam, |a| a.to);
+        assert_eq!(target(&app), target(&key), "the same view as the key's");
         let mut top = Camera::default();
         top.set_view(solidcraft_viewport::StandardView::Top);
-        let target = app.cam_anim.map_or(app.cam, |a| a.to);
-        assert_eq!((target.yaw, target.pitch), (top.yaw, top.pitch));
-        // Names it doesn't know are no view.
+        assert_eq!((target(&app).yaw, target(&app).pitch), (top.yaw, top.pitch));
+        // Names it doesn't know are no view, nor is a window without focus.
         let still = app.cam;
-        assert!(!bridge(&mut app, &ctx, BridgeMotion::default(), &["TOP", "named view", ""]));
+        let unknown: Vec<String> = ["TOP", "named view", ""].map(String::from).into();
+        assert!(!device_app_views(&mut app, &ctx, &unknown));
+        assert!(!device_app_views(&mut app, &window(false), &["front".to_string()]));
         assert_eq!(app.cam, still);
     }
 
     #[test]
     fn a_flood_of_device_app_motion_stays_within_range() {
         let ctx = window(true);
-        let mut app = app();
-        app.preferences.nav_bridge_enabled = true;
+        let mut app = self::app();
         let hostile = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX, 1e12];
         for value in hostile {
-            let motion = BridgeMotion { orbit: [value, -value], pan: [value, value], zoom: value };
-            for _ in 0..3 {
-                bridge(&mut app, &ctx, motion, &[]);
-                assert!(app.cam.is_valid(), "{value}");
+            let travel = drag_travel([value, -value], [value, value], value, value, value);
+            assert!(travel.iter().all(|t| t.is_finite() && t.abs() <= MAX_CAP_TRAVEL), "{value}: {travel:?}");
+            drag(&mut app, &ctx, [value, -value], [value, value], value, value);
+            assert!(app.cam.is_valid(), "{value}");
+        }
+        // However much is queued, it is at most a second of full deflection, handed on no faster
+        // than the cap moves.
+        let mut queued = CapTravel::default();
+        for _ in 0..100 {
+            queued.add(drag_travel([1e4, 0.0], [0.0; 2], 0.0, 0.0, 600.0));
+        }
+        assert_eq!(queued.left()[5], -MAX_CAP_TRAVEL);
+        assert_eq!(queued.take_shares(0.016)[5], -1.0);
+        assert_eq!(queued.take_shares(0.0), [0.0; 6], "no time takes none");
+        assert!((queued.left()[5] + MAX_CAP_TRAVEL - 0.016).abs() < 1e-12);
+    }
+
+    /// A device app's `motion` shares read back as the cap's: 1 is full deflection, a share is that
+    /// share of the travel past the dead zone, and values past the travel or not numbers are clamped.
+    /// A group's push is placed along its own direction, past the round dead zone.
+    #[test]
+    fn a_device_apps_motion_shares_are_the_caps_deflection() {
+        for share in [0.0, 0.25, -0.5, 1.0, -1.0, 0.003] {
+            let read = DriverMapping::default().apply(share_axes([share; 6]));
+            for value in read.translation.into_iter().chain(read.rotation) {
+                // Rounded to a whole raw unit: within half of one of the 330 past the dead zone.
+                assert!((value - share).abs() <= 0.5 / 330.0 + 1e-12, "{share} read as {value}");
             }
         }
-        let summed = (0..10).fold(BridgeMotion::default(), |sum, _| sum.plus(BridgeMotion { pan: [f64::MAX, 1.0], ..Default::default() }));
-        assert_eq!(summed.pan, [BRIDGE_MAX_STEP, 10.0]);
-        assert_eq!(BridgeMotion { zoom: f64::NAN, ..Default::default() }.plus(BridgeMotion::default()), BridgeMotion::default());
+        assert_eq!(cap_units(1.0), FULL_SCALE);
+        assert_eq!(cap_units(5.0), FULL_SCALE, "past full deflection is full deflection");
+        assert_eq!(cap_units(f64::NAN), 0);
+        assert_eq!(cap_units(-f64::INFINITY), 0);
+        // A push under half a raw unit past the dead zone is rest: 0.0008 on three axes is a push
+        // of 0.0014, under 0.5 / 330.
+        assert!(!share_axes([0.0008; 6]).moving(), "a share too small to see is rest");
+        assert!(share_axes([0.001; 6]).moving(), "a push of 0.0017 is seen");
+    }
+
+    /// A device app's `motion` moves the view exactly as the same values from a 3D mouse on HID,
+    /// read without a driver profile: in both motion models, with an axis inverted and with the horizon
+    /// kept level.
+    #[test]
+    fn a_device_apps_motion_moves_the_view_as_the_same_cap_does() {
+        use crate::prefs::SpaceMouseMotion;
+        // The raw units `share_axes` gives these shares (each group's push placed along its own
+        // direction past the round dead zone), so both paths read the same numbers.
+        let shares = [0.5, -0.25, 0.1, 0.4, -0.3, 0.2];
+        let cap = Axes { translation: [183, -91, 37], rotation: [147, -110, 73] };
+        assert_eq!(share_axes(shares), cap);
+        for model in [SpaceMouseMotion::Object, SpaceMouseMotion::TargetCamera] {
+            for reverse in [[false; 6], [true, false, false, false, true, false]] {
+                for lock in [false, true] {
+                    let ctx = window(true);
+                    let setup = || {
+                        let mut app = app();
+                        app.preferences.space_mouse_motion = model;
+                        app.preferences.space_mouse_reverse = reverse;
+                        app.preferences.space_mouse_horizon_lock = lock;
+                        app.preferences.space_mouse_model_pivot = true;
+                        app.preferences.nav_bridge_enabled = true;
+                        app
+                    };
+                    let page = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+                    let mut hid = setup();
+                    hid.space_mouse.device = Some("hid 046d:c62b".into());
+                    let mut from_app = setup();
+                    for _ in 0..5 {
+                        assert!(frame(&mut hid, &ctx, DriverMapping::object_mode(), cap, 0.016));
+                        assert!(cap_shares_frame(&mut from_app, &ctx, bridge_device("Rotatrix"), shares, true, 0.016));
+                        crate::navigation::device(&mut from_app, page, crate::navigation::NavCaps::MODEL);
+                    }
+                    let what = format!("{model:?} reverse {reverse:?} lock {lock}");
+                    assert_ne!(hid.cam, app().cam, "{what}: the cap moved the view");
+                    assert_eq!(from_app.cam, hid.cam, "{what}");
+                    assert_eq!(from_app.viewport.device_pivot, hid.viewport.device_pivot, "{what}: the same Traced point");
+                    assert_eq!(from_app.space_mouse.device.as_deref(), Some("bridge Rotatrix"));
+                    // Rest from the app lets go of the turning point, as the cap's does.
+                    cap_shares_frame(&mut from_app, &ctx, bridge_device("Rotatrix"), [0.0; 6], true, 0.016);
+                    assert_eq!(from_app.viewport.device_pivot, None, "{what}");
+                }
+            }
+        }
+    }
+
+    /// A device app's keys run the jobs set for them in the Buttons section, as a 3D mouse's do.
+    #[test]
+    fn a_device_apps_keys_run_their_button_jobs() {
+        let mut app = app();
+        let ctx = window(true);
+        let device = bridge_device("Rotatrix");
+        app.preferences.space_mouse_buttons.insert(device.clone(), [(2, ButtonJob::Key(ButtonKey::Esc))].into_iter().collect());
+        let seen = |down: ButtonSet, taps: ButtonSet| Buttons { device: Some(device.clone()), down, taps, ..Default::default() };
+        press_seen(&mut app, &ctx, seen(ButtonSet::EMPTY, ButtonSet::EMPTY));
+        assert_eq!(escapes(&press_seen(&mut app, &ctx, seen(ButtonSet::of(2), ButtonSet::of(2)))), 1, "pressed once");
+        assert!(app.space_mouse.seen.contains(2), "the Buttons section lists it");
+        assert_eq!(escapes(&press_seen(&mut app, &ctx, seen(ButtonSet::of(2), ButtonSet::EMPTY))), 0, "held, not pressed again");
     }
 
     #[test]
