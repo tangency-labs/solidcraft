@@ -27,6 +27,7 @@
 
 use super::super::consumed;
 use super::super::covered_recess::{edges_across, outward_normal};
+use super::{Changed, Clearance};
 use crate::curve::curve::Curve;
 use crate::error::EntityRef;
 use crate::geom::axis2_placement::Axis2Placement;
@@ -128,7 +129,14 @@ fn column(c: Point3, a: Vec3, r: f64, h0: f64, h1: f64) -> Extent3d {
 /// The corner whose wall is the face `w`, where the outset by `d` pinches its rims; `None`
 /// otherwise (see the module notes).
 #[allow(clippy::too_many_lines)] // one decision, read in order
-fn pinched_corner(k: &Kernel, b: &Brep, w: FaceId, d: f64, tol: f64) -> Result<Option<Corner>> {
+fn pinched_corner(
+    k: &Kernel,
+    b: &Brep,
+    w: FaceId,
+    d: f64,
+    tol: f64,
+    clearance: &mut Clearance,
+) -> Result<Option<Corner>> {
     let Some(surface) = face2::surface(b, w)? else {
         return Ok(None);
     };
@@ -271,15 +279,23 @@ fn pinched_corner(k: &Kernel, b: &Brep, w: FaceId, d: f64, tol: f64) -> Result<O
     };
     let mut corner = corner;
     if !corner.blocked {
-        corner.blocked = !clear(k, b, &corner, d, tol)?;
+        corner.blocked = !clear(k, b, &corner, d, tol, clearance)?;
     }
     Ok(Some(corner))
 }
 
 /// Whether nothing of `b` but the corner's own faces comes within `d` of its region `R`: each
 /// other face apart from the box of the points within `d` of the corner's column over each rim,
-/// or behind the rim's plane and apart from the corner's column.
-fn clear(k: &Kernel, b: &Brep, corner: &Corner, d: f64, tol: f64) -> Result<bool> {
+/// or behind the rim's plane and apart from the corner's column; and a face the boxes, which lie
+/// along the coordinates, do not settle by its distance from the axis ([`Clearance`]).
+fn clear(
+    k: &Kernel,
+    b: &Brep,
+    corner: &Corner,
+    d: f64,
+    tol: f64,
+    clearance: &mut Clearance,
+) -> Result<bool> {
     let rho = corner.rho;
     let h_star = apex_height(rho, d);
     let own = |f: FaceId| f == corner.wall || corner.sides.contains(&f) || corner.ends.contains(&f);
@@ -312,7 +328,16 @@ fn clear(k: &Kernel, b: &Brep, corner: &Corner, d: f64, tol: f64) -> Result<bool
             if behind && apart(&bx, &col) {
                 continue;
             }
-            return Ok(false);
+            let changed = Changed {
+                centre: c,
+                out: a,
+                rho,
+                reach,
+                d,
+            };
+            if !clearance.keeps_off(k, b, f, &changed, tol)? {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -322,8 +347,9 @@ fn clear(k: &Kernel, b: &Brep, corner: &Corner, d: f64, tol: f64) -> Result<bool
 pub(super) fn pinched_corners(k: &Kernel, b: &Brep, d: f64) -> Result<Vec<Corner>> {
     let tol = b.tolerance();
     let mut out = Vec::new();
+    let mut clearance = Clearance::default();
     for f in bp1::faces(b, None)? {
-        if let Some(c) = pinched_corner(k, b, f, d, tol)? {
+        if let Some(c) = pinched_corner(k, b, f, d, tol, &mut clearance)? {
             out.push(c);
         }
     }
