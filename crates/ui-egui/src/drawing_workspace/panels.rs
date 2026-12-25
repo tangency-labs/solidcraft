@@ -356,23 +356,13 @@ fn read_bodies(app: &mut SolveApp, view: u64, from: &ReadFrom) -> Option<Bodies>
     Some(view_bodies::bodies(app, &listed, from.hide.as_deref().unwrap_or_default(), from.hide_bodies.as_deref().unwrap_or_default()))
 }
 
-/// The information sign the kit draws in its own notes, before a text on the same line. It is an
-/// icon, not a character: no font that is always loaded has a circled i.
-fn info_sign(ui: &mut egui::Ui, ink: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(Tokens::get().space_14), egui::Sense::hover());
-    crate::icons::paint_ink(ui.painter(), rect, "help", ink);
-}
-
 /// Edit View's "Bodies in this view": a tick for each component and body of the view's source,
 /// indented under its component. A long list scrolls in about eight rows, so Apply and OK stay in
 /// a small window; only the rows in sight are laid out.
 fn bodies_list(ui: &mut egui::Ui, view: u64, list: &mut Bodies, inherited: bool, design: bool) {
     let t = Tokens::get();
     if inherited {
-        ui.horizontal(|ui| {
-            info_sign(ui, t.form_dim);
-            caption(ui, "ui.drawing_panel.from_parent");
-        });
+        caption(ui, "ui.drawing_panel.from_parent");
     }
     let hint = if design { "ui.drawing_panel.bodies_in_view_hint_design" } else { "ui.drawing_panel.bodies_in_view_hint" };
     ui_kit::text(ui, tr(hint), ui_kit::Text::Hint(hint));
@@ -1043,11 +1033,7 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.dimensions"));
         for item in drawing.dimensions.iter().filter(|item| drawing.view(item.view).is_some_and(|view| Some(view.sheet) == sheet)) {
             if let Some(value) = item.override_text.as_deref() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{value} ·"));
-                    info_sign(ui, ui.visuals().text_color());
-                    ui.label(tr!("ui.drawing_panel.overridden"));
-                });
+                ui.label(format!("{value} · {}", tr!("ui.drawing_panel.overridden")));
             } else if let Some(value) = item.last_good {
                 ui.label(format!("{value:.precision$}", precision = usize::from(item.decimals)));
             }

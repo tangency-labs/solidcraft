@@ -4161,8 +4161,8 @@ mod tests {
         assert_eq!(edges(&h), Some(TangentEdges::Hide));
     }
 
-    /// The notes "From the parent view" and "Overridden" follow an information sign that is an icon:
-    /// their panels write no character that only a face loaded on demand has (#40335).
+    /// The notes "From the parent view" and "Overridden" are plain text: their panels write no
+    /// character that only a face loaded on demand has (#40335).
     #[test]
     fn the_panels_notes_need_no_face_that_is_loaded_on_demand() {
         use serde_json::json;
@@ -4191,8 +4191,8 @@ mod tests {
             h.app.ui(ui);
         }));
         let dimensions = written(h.ctx.run_ui(screen, |ui| panels::tool_body(&h.app, ui, Tool::Dimension(Some(dimension)))));
-        for (panel, note) in [(edit_view, "From the parent view"), (dimensions, "Overridden")] {
-            assert!(panel.iter().any(|text| text == note), "{note} is a text of its own: {panel:?}");
+        for (panel, note) in [(edit_view, "From the parent view"), (dimensions, "SEE NOTE · Overridden")] {
+            assert!(panel.iter().any(|text| text == note), "the panel says {note}: {panel:?}");
             let missing = crate::fonts::missing_from_bundled_faces(&panel.concat());
             assert!(missing.is_empty(), "beside {note}: {missing:?} in {panel:?}");
         }
