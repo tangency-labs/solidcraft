@@ -799,6 +799,49 @@ fn hostile_revolve_stops_are_refused() {
     }
 }
 
+/// A surface revolve's angle that is no number or expression is refused naming it, as Revolve's is,
+/// not read as left out, which built a full turn. A curved face picked for a revolve (or a sweep)
+/// says it cannot be revolved (or swept), not that it cannot be extruded.
+#[test]
+fn a_surface_revolve_refuses_an_angle_it_cannot_read_and_a_curved_face_names_the_command() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 10]], "ids": ["c1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let features = s.doc.features.len();
+    for (key, value, want) in [
+        ("angle", json!(true), "`angle` must be a number or an expression"),
+        ("angle", json!([1]), "`angle` must be a number or an expression"),
+        ("angle", json!(1e12), "`angle` must be a number between -1e9 and 1e9"),
+        ("angle2", json!(true), "`angle2` must be a number or an expression"),
+    ] {
+        let mut p = json!({"sketch": "P", "curves": ["c1"], "axis": "y"});
+        p[key] = value.clone();
+        let e = s.execute("surface.revolve", &p).unwrap_err().to_string();
+        assert!(e.contains(want), "{key} {value}: {e}");
+    }
+    assert_eq!(s.doc.features.len(), features, "a refused surface revolve left a feature");
+    // An angle left out or null is a full turn, as before: 2 pi 30 10 of wall.
+    run(&mut s, "surface.revolve", json!({"sketch": "P", "curves": ["c1"], "axis": "y", "angle": null, "angle2": null}));
+    let area = run(&mut s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap_or(0.0);
+    assert!((area - 2.0 * PI * 30.0 * 10.0).abs() < 1e-6, "{area}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 20, "body_name": "Cyl"}));
+    for (command, extra, want) in [
+        ("solid.revolve", json!({"axis": {"origin": [30, 0, 0], "dir": [0, 1, 0]}}), "only planar faces can be revolved"),
+        ("solid.sweep", json!({"path": ["p"]}), "only planar faces can be swept"),
+        ("solid.extrude", json!({"distance": 5}), "only planar faces can be extruded"),
+    ] {
+        let mut p = json!({"face": [10, 0, 10]});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains(want), "{command}: {e}");
+    }
+}
+
 /// To Object picks the face that is at the picked point, not the first body with any face
 /// near it. Here the pick is on a post (r 2.75) only 2 mm above a plate: the ridge must end
 /// on the post. Before, the plate (within 5 % of its size of the pick) was taken as the
