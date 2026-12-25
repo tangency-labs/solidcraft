@@ -434,7 +434,8 @@ pub(super) fn carries_round(k: &Kernel, b: &mut Brep, moved: &[FaceId]) -> Resul
 ///   over the plane, which then meets it twice, once on each side of the lip. A net that is a torus
 ///   is carried on round its tube ([`carried_on_by_margin`]) and not straight, so its edge is always
 ///   one of these;
-/// - beside a flat face, moved or not, where the wall that moves leans over it ([`stands_past`]).
+/// - where a wall held as a net moves beside a flat face, moved or not, that may meet it twice
+///   ([`may_meet_twice`]).
 ///
 /// There only a meeting proved about a still root counts, as before #36371 ([`plane_net_piece`]),
 /// and a wall that is a torus is read as one where that proves nothing
@@ -450,36 +451,30 @@ pub(super) fn walls_not_followed(
     surfaces: &[(FaceId, &Surface)],
 ) -> Result<BTreeSet<crate::topology::EdgeId>> {
     let surface_of = |face: FaceId| surfaces.iter().find(|(f, _)| *f == face).map(|(_, s)| *s);
+    let analytic_at = |face: FaceId| surface_of(face).and_then(AnalyticSupport::of);
+    let plane_of = |face: FaceId| match analytic_at(face).map(|s| s.implicit()) {
+        Some(Implicit::Plane { origin, normal }) => Some((origin, normal)),
+        _ => None,
+    };
     let mut found = BTreeSet::new();
     for &face in moved {
-        let Some(new) = surface_of(face) else {
+        let own = plane_of(face);
+        if own.is_none() && analytic_at(face).is_some() {
             continue;
-        };
-        let plane = match AnalyticSupport::of(new).map(|s| s.implicit()) {
-            Some(Implicit::Plane { origin, normal }) => Some((origin, normal)),
-            Some(_) => continue,
-            None => None,
-        };
+        }
         for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
             for beside in edge::faces(b, e, None)? {
-                if moved.contains(&beside) {
-                    // (each of the two comes round as `face`: once the flat one is first)
-                    match stands_past(k, b, e, [face, beside]) {
-                        Ok(false) => {}
-                        Err(e) if e.is_cancelled() => return Err(e),
-                        Ok(true) | Err(_) => {
-                            found.insert(e);
-                        }
-                    }
-                    continue;
-                }
-                let followed = match (plane, surface_of(beside)) {
-                    (Some(plane), Some(wall)) => cut_back(k, b, e, (beside, wall), plane),
-                    (Some(_), None) => Ok(false),
-                    (None, _) => match stands_past(k, b, e, [beside, face]) {
-                        Err(e) if !e.is_cancelled() => Ok(true),
-                        leans => leans.map(|leans| !leans),
+                let followed = match (own, plane_of(beside)) {
+                    // (two that move are taken where the wall is `face`)
+                    (Some(_), _) if moved.contains(&beside) => Ok(true),
+                    (Some(plane), _) => match surface_of(beside) {
+                        Some(wall) => cut_back(k, b, e, [face, beside], wall, plane),
+                        None => Ok(false),
                     },
+                    (None, Some(plane)) => {
+                        may_meet_twice(k, b, e, [beside, face], plane).map(|twice| !twice)
+                    }
+                    (None, None) => Ok(true),
                 };
                 match followed {
                     Ok(true) => {}
@@ -494,12 +489,106 @@ pub(super) fn walls_not_followed(
     Ok(found)
 }
 
+/// Whether the wall, the second of `faces`, leaves its edge `e` with the flat first one behind that
+/// face, into the part, at each of [`SMOOTH_AT`]. One that does not is tangent to it or leans over
+/// it, and may come back through its plane past a lip.
+///
+/// # Errors
+///
+/// Those of the topology's queries and of the binormals.
+fn leaves_behind(
+    k: &Kernel,
+    b: &mut Brep,
+    e: crate::topology::EdgeId,
+    [flat, wall]: [FaceId; 2],
+) -> Result<bool> {
+    let outside = crate::topology::face::p2::outer_faceuse(b, flat)?;
+    let (mut on_flat, mut on_wall) = (None, None);
+    for edgeuse in edge::edgeuses(b, e, None, None)? {
+        if outside.is_some() && eu::faceuse(b, edgeuse)? == outside {
+            on_flat = Some(edgeuse);
+        } else if eu::face(b, edgeuse)? == Some(wall) {
+            on_wall = Some(edgeuse);
+        }
+    }
+    let (Some(on_flat), Some(on_wall)) = (on_flat, on_wall) else {
+        return Ok(false);
+    };
+    let interval = edge::interval(b, e)?;
+    let options = eu3::BinormalOptions::default();
+    for t in SMOOTH_AT {
+        let t = interval.evaluate(t);
+        // (on the curves and the surfaces alone: no trim is made for it)
+        let out = eu3::evaluate_binormal(k, b, on_flat, t, true, &options)?.face_normal;
+        let into = eu3::evaluate_binormal(k, b, on_wall, t, true, &options)?.binormal;
+        let rise = into.dot(out);
+        if rise.is_nan() || rise >= 0.0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the wall that moves, the second of `faces`, may meet the plane `(origin, normal)` of the
+/// flat first one twice near their edge `e`, so that a meeting on its net need not be the one on
+/// the edge's side of a lip: a torus, which carries on round its tube, or a wall that does not leave
+/// the edge behind the flat face ([`leaves_behind`]). Not where the wall is turned about a line in
+/// that plane (the end of a part turn): there the plane holds its profile, and meets it again only
+/// across the axis.
+///
+/// # Errors
+///
+/// Those of the topology's queries, of the binormals and of the net and its axis.
+fn may_meet_twice(
+    k: &Kernel,
+    b: &mut Brep,
+    e: crate::topology::EdgeId,
+    [flat, wall]: [FaceId; 2],
+    (origin, normal): (Vec3, Vec3),
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let Some(surface) = crate::topology::face::p2::surface(b, wall)? else {
+        return Ok(true);
+    };
+    let ring = match analytic_of(k, surface, 0.0) {
+        Ok(Some(found)) if found.exact => match found.implicit {
+            Implicit::Torus { centre, axis, .. } => Some((centre, axis)),
+            _ => None,
+        },
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(_) | Err(_) => None,
+    };
+    if ring.is_none() && leaves_behind(k, b, e, [flat, wall])? {
+        return Ok(false);
+    }
+    let turned = match ring {
+        Some(ring) => Some(ring),
+        None => match crate::topology::face::p2::surface(b, wall)? {
+            Some(surface) => match net::Net::of(k, surface, tolerance)? {
+                Some(net) => net.turned_about(k)?,
+                None => None,
+            },
+            None => None,
+        },
+    };
+    let (Some((centre, axis)), Some(curve)) = (turned, edge::curve(b, e)?) else {
+        return Ok(true);
+    };
+    let at = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+    // the axis within the tolerance of the plane as far either way as the edge is from its centre
+    let along = axis * (at - centre).length();
+    let off = |p: Vec3| (p - origin).dot(normal).abs();
+    let holds = off(centre + along) <= tolerance && off(centre - along) <= tolerance;
+    Ok(!holds)
+}
+
 /// Whether the plane `(origin, normal)` cuts the face `wall`, held as a net that is no torus,
 /// back along itself from its edge `e`: `wall` leaves the edge towards one side of the plane at
 /// each of [`SMOOTH_AT`], the same one, and the whole edge lies on the other, to the body's
-/// tolerance. `false` for a wall held as anything else, and for one that would carry on, even
-/// from the end of its net (a sweep's flat end moved out): a wall that leans over the plane can end
-/// there too, and an earlier operation can have trimmed the net to that edge.
+/// tolerance. `false` for a wall held as anything else; for one that does not leave the edge behind
+/// the flat face `flat` ([`leaves_behind`]), whose lip the plane crosses on both sides wherever it
+/// moves; and for one that would carry on, even from the end of its net (a sweep's flat end moved
+/// out), as an earlier operation can have trimmed the net to that edge.
 ///
 /// # Errors
 ///
@@ -509,10 +598,11 @@ fn cut_back(
     k: &Kernel,
     b: &mut Brep,
     e: crate::topology::EdgeId,
-    (wall, net): (FaceId, &Surface),
+    [flat, wall]: [FaceId; 2],
+    net: &Surface,
     (origin, normal): (Vec3, Vec3),
 ) -> Result<bool> {
-    if AnalyticSupport::of(net).is_some() {
+    if AnalyticSupport::of(net).is_some() || !leaves_behind(k, b, e, [flat, wall])? {
         return Ok(false);
     }
     let normal = normal.unitize()?;

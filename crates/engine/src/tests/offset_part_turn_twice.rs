@@ -181,3 +181,45 @@ fn a_leaning_wall_moved_with_its_ends_keeps_its_lips() {
         Err(e) => assert!(e.to_string().contains("one move in place of several"), "{e}"),
     }
 }
+
+/// A spline wall, no torus, that rises 0.22 mm past the end it leans over: the wall moved, or the end
+/// moved under it. The end's plane meets it on both sides of the lip. The lip stays, or the move is
+/// refused. The volumes are half the turn times the integral of the radius squared along the spline's
+/// normal offset, run on straight at its ends, from the inside of the lip; from the far side they
+/// would be 2838.217, 2716.724, 2667.784, 2733.597, 2540.313 and 2374.977.
+#[test]
+fn a_leaning_spline_wall_keeps_its_lip() {
+    let turn = 219.17_f64;
+    let half = turn * std::f64::consts::PI / 360.0;
+    let at = |r: f64, z: f64| json!([r * cad_geom::det::cos(half), r * cad_geom::det::sin(half), z]);
+    let moves = [
+        ("wall", 0.3, 2890.807),
+        ("wall", 0.05, 2735.620),
+        ("wall", -0.05, 2677.128),
+        ("end", -0.15, 2736.145),
+        ("end", 0.5, 2622.668),
+        ("end", 1.0, 2561.322),
+    ];
+    for (moved, d, want) in moves {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[10, 0], [14, 1.5], [16, -5], [11, -8]], "connect": false}));
+        for line in [[[11, -8], [0, -8]], [[0, -8], [0, 0]], [[0, 0], [10, 0]]] {
+            run(&mut s, "sketch.line", json!({"points": line}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": format!("{turn} deg")}));
+        let done = if moved == "wall" {
+            s.execute("solid.offset_face", &json!({"faces": [at(13.875, 2.3125)], "distance": d}))
+        } else {
+            s.execute("solid.transform_face", &json!({"face": at(3.0, 0.0), "translate": [0, 0, d]}))
+        };
+        match done {
+            Ok(_) => {
+                let volume = volume(&mut s);
+                assert!((volume - want).abs() < 1e-2, "{moved} {d}: {volume} against {want}");
+            }
+            Err(e) => assert!(e.to_string().contains("one move in place of several"), "{moved} {d}: {e}"),
+        }
+    }
+}

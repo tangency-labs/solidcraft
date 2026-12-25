@@ -1157,7 +1157,7 @@ impl Net {
     /// # Errors
     ///
     /// A cancel, or those of the derivation that stop the operation.
-    fn turned_about(&self, k: &Kernel) -> Result<Option<(Vec3, Vec3)>> {
+    pub(super) fn turned_about(&self, k: &Kernel) -> Result<Option<(Vec3, Vec3)>> {
         if self.axis.is_some() {
             return Ok(self.axis);
         }
