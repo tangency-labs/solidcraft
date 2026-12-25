@@ -484,6 +484,22 @@ pub(crate) fn with_fold_note(detail: &str, checks: &[solidcraft_smlib::Result<so
     format!("{}\n{FOLD_NOTE}", detail.trim_end())
 }
 
+/// SMLib's test that a body's faces agree on which side is outside.
+const SIDES_TEST: &str = "SmBrep::Test #8 Bad Infinite Region";
+
+/// `detail`, the check of a body made from no other, with what it means where the body's faces do not
+/// agree on which side is outside ([`SIDES_TEST`]): walls read where the outline they were swept from
+/// crosses itself beside a corner face the wrong way there (#39380).
+fn with_crossing_note(detail: &str) -> String {
+    if !detail.contains(SIDES_TEST) {
+        return detail.to_string();
+    }
+    format!("{}\n{CROSSING_NOTE}", detail.trim_end())
+}
+
+/// What a refusal says of a body whose faces do not agree on its outside, and what to change.
+const CROSSING_NOTE: &str = "The body's walls don't agree on which side is inside. That happens where the profile crosses itself beside a corner: move that corner a little, or make the short handle beside it longer.";
+
 /// Whether `check`, a body's, says that the body folds through itself ([`FOLD_TEST`]).
 pub(crate) fn folds(check: &solidcraft_smlib::Result<solidcraft_smlib::CheckReport>) -> bool {
     check.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST))
@@ -1007,7 +1023,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
                 let body = body?;
                 grazing_cut_face(body, &detail, &checks, target.record().faces.len(), tool.record().faces.len()).map(|face| (id, face))
             });
-            let detail = with_fold_note(&detail, &checks);
+            let detail = if checks.is_empty() { with_crossing_note(&detail) } else { with_fold_note(&detail, &checks) };
             let detail = format!("{what}: {}: {detail}", refuses(checks.into_iter()));
             if let Some(fold) = body.and_then(|b| b.unchecked.as_deref()).and_then(|u| u.fold.as_deref()) {
                 return Err(folded(fold, &detail));

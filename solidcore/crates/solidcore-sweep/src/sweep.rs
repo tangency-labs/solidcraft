@@ -19,6 +19,7 @@ pub mod loft_rails;
 pub mod loft_sections;
 pub mod past_face;
 pub mod point_dome;
+pub mod profile_crossing;
 pub use solidcore_kernel::sweep::rotational_sweep_geometry;
 pub mod screw;
 pub mod section_blend;

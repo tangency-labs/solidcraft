@@ -247,13 +247,17 @@ fn ends_clear(
     Ok(Ok(b))
 }
 
-/// `finish`: the result must have faces, and be a closed manifold solid when `solid`.
-fn finish(b: Brep, solid: bool) -> solidcore::Result<Out<Brep>> {
+/// `finish`: the result, swept from `profile`, must have faces, and be a closed manifold solid when
+/// `solid`. One proved to face in is turned to face out ([`solidcore_ops::sweep::face_outward`]).
+fn finish(k: &mut Kernel, mut b: Brep, solid: bool, profile: &[Curve]) -> solidcore::Result<Out<Brep>> {
     if b.face_list().is_empty() {
         return Ok(Err(Error::Empty));
     }
     if solid && !is_manifold_solid(&b)? {
         return Ok(Err(Error::NotSolid));
+    }
+    if solid && !solidcore_ops::sweep::face_outward(k, &mut b, profile)? {
+        return Ok(Err(Error::Refused(solidcore_ops::Error::Refused { operation: "sweep", reason: solidcore_ops::sweep::CROSSES_ITSELF })));
     }
     Ok(Ok(b))
 }
@@ -337,7 +341,7 @@ fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, 
             DraftCorner::Round => OffsetCornerType::FilletCorner,
         };
         match create_taper_extrude_along(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule) {
-            Ok(TaperExtrude::Solid(r)) => finish(r, cap),
+            Ok(TaperExtrude::Solid(r)) => finish(k, r, cap, &curves),
             Ok(TaperExtrude::Refused(r)) => {
                 let build = |height: f64, angle: f64| create_taper_extrude_along(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule).ok();
                 let (r, closing) = first_closing(r, height, angle, build);
@@ -746,7 +750,7 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
                 let t = dir * (distance * 0.5 * j as f64);
                 m.t = [t.x, t.y, t.z];
             }
-            return Ok(match finish(r, cap)? {
+            return Ok(match finish(k, r, cap, &curves)? {
                 Ok(b) => ends_clear(k, b, &curves, &along, &placed, cap)?.map(Some),
                 Err(e) => Err(e),
             });
@@ -771,7 +775,7 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
                 let [x, y, z] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)].map(|e| turned(e, kv, a));
                 *m = motion(x, y, z, t);
             }
-            return Ok(match finish(r, cap)? {
+            return Ok(match finish(k, r, cap, &curves)? {
                 Ok(b) => ends_clear(k, b, &curves, &along, &placed, cap)?.map(Some),
                 Err(e) => Err(e),
             });
@@ -783,7 +787,7 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
             return Ok(match piecewise(k, &curves, &segs, cap)? {
                 Ok((b, motions)) => {
                     placed = motions;
-                    match finish(b, cap)? {
+                    match finish(k, b, cap, &curves)? {
                         Ok(b) => ends_clear(k, b, &curves, &along, &placed, cap)?.map(Some),
                         Err(e) => Err(e),
                     }
@@ -1002,7 +1006,7 @@ pub(crate) fn sweep_stations(profile: &[Profile], stations: &[Affine], end: Ends
                 Err(e) => return Ok(Err(status(e))),
             }
         }
-        finish(r, end != Ends::Open)
+        finish(k, r, end != Ends::Open, &curves)
     })
 }
 

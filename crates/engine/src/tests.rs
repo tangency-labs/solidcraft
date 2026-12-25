@@ -2595,6 +2595,7 @@ mod offset_part_turn_twice;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
+mod outline_crossing_itself;
 mod patch_crown_saved;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;

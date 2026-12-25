@@ -91,6 +91,8 @@ pub use solidcore::sweep::api_brep::ClosingPart;
 /// Why [`DraftCorner::Curvature`] could not close a corner ([`Error::DraftCornerRefused`]): the
 /// kernel's own reasons.
 pub use solidcore::sweep::api_brep::TaperCornerRefusal as CornerRefusal;
+/// Turns a body swept from an outline that came out facing in, and why it is refused where that fails.
+pub use solidcore::sweep::profile_crossing::{face_outward, CROSSES_ITSELF};
 /// A station map of [`skin_with_round_walls`]: a point `p` goes to `columns[0] p.x +
 /// columns[1] p.y + columns[2] p.z + translation`.
 pub use solidcore::sweep::skin_round_walls::StationMap;
@@ -98,7 +100,9 @@ pub use solidcore::sweep::skin_round_walls::StationMap;
 /// A profile arc of [`skin_with_round_walls`]: its centre, its axis and its radius.
 pub type ProfileArc = ([f64; 3], [f64; 3], f64);
 
-use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Outward};
+use crate::body::{
+    finish_closed, finish_proved, finish_swept, finish_swept_under, Body, Contract, Expect, Outward,
+};
 use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{read_body, run, with_body};
@@ -585,7 +589,7 @@ fn making(
 }
 
 /// [`making`], the new body keeping the proof its result test made ([`finish_proved`],
-/// [`finish_under`]), so the next proved operation that takes it does not prove it again.
+/// [`finish_swept_under`]), so the next proved operation that takes it does not prove it again.
 fn making_held(
     call: &'static str,
     f: impl FnOnce(&mut Kernel) -> solidcore::Result<Out<(Brep, Option<Outward>)>>,
@@ -1012,7 +1016,7 @@ pub fn extrude(
             cap,
             &DRAFT,
         ) {
-            Ok(TaperExtrude::Solid(r)) => finish_closed(k, r, expect),
+            Ok(TaperExtrude::Solid(r)) => finish_swept(k, r, expect, &made.curves),
             Ok(TaperExtrude::Refused(r)) => Ok(Err(refused(r))),
             Err(SolidError::InvalidInput { operation, .. }) if operation == kextrude::OP => {
                 Ok(Err(Error::Argument))
@@ -1053,7 +1057,10 @@ pub fn revolve(
         // a whole turn at most
         let degrees = degrees(angle).min(360.0);
         match directed::revolve(k, &made.refs(), v3(origin), v3(axis), degrees, cap) {
-            Ok(r) => finish_closed(k, r, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(r) => {
+                let expect = if cap { Expect::SOLID } else { Expect::FACES };
+                finish_swept(k, r, expect, &made.curves)
+            }
             Err(e) => Ok(Err(directed_or_status(e))),
         }
     })
@@ -1740,7 +1747,7 @@ pub fn curve_sweep(
             match curve_sweep_in(k, &made.curves, &along.curves, frame, cap) {
                 Ok(Ok((b, motions))) => {
                     placed = motions;
-                    finish_under(k, b, expect, contract)?
+                    finish_swept_under(k, b, expect, contract, &made.curves)?
                 }
                 Ok(Err(e)) => Err(e),
                 Err(e) => Err(status(e)),
@@ -2671,7 +2678,10 @@ fn skinned_loft(
         let curves = made.refs();
         let skin = create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts);
         match skin {
-            Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(r) => {
+                let expect = if cap { Expect::SOLID } else { Expect::FACES };
+                finish_swept(k, r.brep, expect, &made.curves)
+            }
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
@@ -2818,7 +2828,8 @@ fn planar_sides(
         return Ok(None);
     }
     b.refresh_cached_topology();
-    finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }).map(Some)
+    let expect = if cap { Expect::SOLID } else { Expect::FACES };
+    finish_swept(k, b, expect, curves).map(Some)
 }
 
 /// Whether a loft section (its plane's normal and its middle) faces back from the section
@@ -3380,7 +3391,10 @@ pub fn loft_with_ends(
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
         match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
-            Ok(Ok(b)) => finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(Ok(b)) => {
+                let expect = if cap { Expect::SOLID } else { Expect::FACES };
+                finish_swept(k, b, expect, &made.curves)
+            }
             Ok(Err(e)) => Ok(Err(e)),
             Err(e) => Ok(Err(status(e))),
         }
@@ -3541,7 +3555,7 @@ pub fn loft_to_point(section: &[Curve], apex: [f64; 3]) -> Result<Body> {
             return Ok(Err(status(e)));
         }
         b.refresh_cached_topology();
-        finish_closed(k, b, Expect::SOLID)
+        finish_swept(k, b, Expect::SOLID, &made.curves)
     })
 }
 
@@ -3628,7 +3642,7 @@ pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Body> 
             return Ok(Err(status(e)));
         }
         b.refresh_cached_topology();
-        finish_closed(k, b, Expect::SOLID)
+        finish_swept(k, b, Expect::SOLID, &made.curves)
     })
 }
 
@@ -3785,7 +3799,8 @@ pub fn loft_to_point_through(
             return Ok(Err(status(e)));
         }
         b.refresh_cached_topology();
-        finish_closed(k, b, Expect::SOLID)
+        let outlines: Vec<KCurve> = rows.iter().flat_map(|(c, _)| c.iter().cloned()).collect();
+        finish_swept(k, b, Expect::SOLID, &outlines)
     })
 }
 
@@ -3845,7 +3860,7 @@ pub fn sweep_stations(profile: &[Curve], stations: &[Affine], end: Ends) -> Resu
                 Err(e) => return Ok(Err(status(e))),
             }
         }
-        finish_closed(
+        finish_swept(
             k,
             r,
             if end == Ends::Open {
@@ -3853,6 +3868,7 @@ pub fn sweep_stations(profile: &[Curve], stations: &[Affine], end: Ends) -> Resu
             } else {
                 Expect::SOLID
             },
+            &made.curves,
         )
     })
 }
@@ -4091,24 +4107,26 @@ fn screw_swept(
         ScrewWalls::Pieces => screw::Walls::Pieces,
         ScrewWalls::Joined => screw::Walls::Joined,
     };
-    let built = run(call, |k| {
-        let made = parsed!(parse(k, profile));
-        let built = screw::screw_sweep_with_walls(
-            k,
-            &made.curves,
-            v3(origin),
-            v3(axis),
-            pitch,
-            turns,
-            law,
-            tolerance,
-            walls,
-        );
-        match built {
-            Ok(swept) => Ok(finish_closed(k, swept.brep, Expect::SOLID)?.map(|b| (b, swept.walls))),
-            Err(e) => Ok(Err(status(e))),
-        }
-    })?;
+    let built =
+        run(call, |k| {
+            let made = parsed!(parse(k, profile));
+            let built = screw::screw_sweep_with_walls(
+                k,
+                &made.curves,
+                v3(origin),
+                v3(axis),
+                pitch,
+                turns,
+                law,
+                tolerance,
+                walls,
+            );
+            match built {
+                Ok(swept) => Ok(finish_swept(k, swept.brep, Expect::SOLID, &made.curves)?
+                    .map(|b| (b, swept.walls))),
+                Err(e) => Ok(Err(status(e))),
+            }
+        })?;
     let (brep, walls) = built?;
     Ok((Body::new(brep), walls))
 }
@@ -5788,5 +5806,79 @@ mod tests {
                 natural.v_max()
             ]
         );
+    }
+
+    /// An outline whose first curve crosses its last line 7e-4 from their corner (tangency-labs/
+    /// solidcraft#39380) makes a body that faces out, as with that curve's short handle moved clear
+    /// of the line: nearly the same outline, and nearly the same volume.
+    #[test]
+    fn an_outline_crossing_itself_beside_a_corner_makes_a_body_facing_out() {
+        let outline = |clear: bool, z: f64| -> Vec<Curve> {
+            let [a, b] = if clear {
+                [[6.6, 17.0], [8.5, 1.2]]
+            } else {
+                [[6.9924, 17.5739], [9.9967, 1.023]]
+            };
+            let cubic = |points: [[f64; 2]; 4]| Curve::Nurbs {
+                degree: 3,
+                points: points.iter().map(|p| [p[0], p[1], z, 1.0]).collect(),
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            };
+            vec![
+                cubic([[6.977, 17.617], a, [5.559, 16.596], [5.687, 14.603]]),
+                cubic([
+                    [5.687, 14.603],
+                    [5.664, 10.592],
+                    [4.789, 8.287],
+                    [3.731, 3.593],
+                ]),
+                cubic([[3.731, 3.593], [6.75, 1.984], b, [10.053, 0.914]]),
+                Curve::Line {
+                    start: [10.053, 0.914, z],
+                    end: [6.977, 17.617, z],
+                },
+            ]
+        };
+        let turned = |clear, angle| {
+            revolve(
+                &outline(clear, 0.0),
+                [-30.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                angle,
+                true,
+            )
+        };
+        let up = [0.0, 0.0, 1.0];
+        let made = |clear| {
+            [
+                (
+                    "extrude",
+                    extrude(
+                        &outline(clear, 0.0),
+                        up,
+                        2.0,
+                        0.0,
+                        DraftCorner::default(),
+                        true,
+                    ),
+                ),
+                ("quarter turn", turned(clear, PI / 2.0)),
+                ("whole turn", turned(clear, 2.0 * PI)),
+                (
+                    "loft",
+                    loft(&[outline(clear, 0.0), outline(clear, 10.0)], 1, true),
+                ),
+            ]
+        };
+        for ((what, crossing), (_, clear)) in made(false).into_iter().zip(made(true)) {
+            let [got, near] = [crossing, clear].map(|body| {
+                let body = body.unwrap_or_else(|e| panic!("{what}: {e}"));
+                body.volume(1e-3).unwrap_or_else(|e| panic!("{what}: {e}"))
+            });
+            assert!(
+                got > 0.9 * near && got < 1.1 * near,
+                "{what}: {got}, {near}"
+            );
+        }
     }
 }
