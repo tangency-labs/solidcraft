@@ -1,9 +1,11 @@
 //! `surface.rebuild`: B-spline faces refitted to a degree and a number of spans within a
-//! tolerance. Every expected value is worked out from the shapes built here, not read off a run.
+//! tolerance; `surface.convert_to_nurbs`: faces put on their exact NURBS forms. Every expected
+//! value is worked out from the shapes built here, not read off a run.
 
 use super::*;
 use crate::Session;
 use serde_json::json;
+use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, c: &str, p: Value) -> Value {
     s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"))
@@ -596,6 +598,735 @@ fn a_hidden_body_in_another_frame_does_not_move_a_pick() {
     }
 }
 
+/// A knot edit `c` that is refused: its message.
+fn knots_refused(s: &mut Session, c: &str, p: Value) -> String {
+    match s.execute(c, &p) {
+        Ok(r) => panic!("{c} {p} was not refused: {r}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// #26034 step 4: knots inserted into the lens's wall (`lens`: u along the spline, degree 3 on
+/// the domain [0, 4]) are Boehm's insertion, so the surface does not move: two more points along
+/// u, a bound at roundoff, every edge held where it was or the seam, the volume 4880 mm³. Removing
+/// every removable knot then leaves the 7 × 2 net that holds the lens exactly (four even C2
+/// spans clamped: 4 + 3), whatever knots the extrusion wrote the wall on, with the volume and the
+/// face names as they were. A clamped net of degree p on n points has n − p spans where no inner
+/// knot repeats, so 7 × 2 at degree 3 × 1 is 4 spans by 1. Each edit is one undo step, and
+/// a cold reopen of the saved design evaluates both again to the same 7 × 2 wall.
+#[test]
+fn the_lens_wall_s_knots_inserted_then_removed_come_back_to_seven_by_two() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let before = names(&mut s, "Lens");
+    let (u, v) = count(&mut s, "Lens", LENS_WALL);
+    let r = run(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.5, "times": 2}));
+    let face = &r["faces"][0];
+    assert_eq!(face["after"]["count"], json!({"u": u + 2, "v": v}), "{r}");
+    assert!(face["bound_mm"].as_f64().unwrap() <= 1e-9, "{r}");
+    assert!(r["edges"].as_array().unwrap().iter().all(|e| e["kind"] == "held" || e["kind"] == "seam"), "{r}");
+    assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&s, "Lens"));
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 7, "v": 2}), "{r}");
+    assert!(r["faces"][0]["bound_mm"].as_f64().unwrap() <= 1e-6, "{r}");
+    assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&s, "Lens"));
+    assert_eq!(names(&mut s, "Lens"), before);
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+    assert_eq!(r["faces"][0]["after"]["spans"], json!({"u": 4, "v": 1}), "{r}");
+    assert!(r["warning"].is_null(), "{r}");
+    // each edit one undo step; both saved and evaluated again from the file alone
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (u + 2, v));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (u, v));
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(count(&mut cold, "Lens", LENS_WALL), (7, 2));
+    assert!((volume(&cold, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&cold, "Lens"));
+    assert_eq!(names(&mut cold, "Lens"), before);
+}
+
+/// #26034 step 4: a named knot comes out as it went in (0.5 inserted once along u and removed
+/// once: the count back, the bound at roundoff), and the refusals say what would work: a knot that
+/// is not one of the face's names the nearest, one at an end of its vector the ends, and a face on
+/// a rational surface (a revolve) Rebuild Surface.
+#[test]
+fn a_named_knot_is_removed_and_the_refusals_name_their_cause() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let (u, _) = count(&mut s, "Lens", LENS_WALL);
+    run(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.5}));
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": 0.5}], "tolerance": 1e-6}));
+    assert_eq!(r["faces"][0]["after"]["count"]["u"], json!(u), "{r}");
+    assert!(r["faces"][0]["bound_mm"].as_f64().unwrap() <= 1e-9, "{r}");
+    // the wall's u knots run from 0 to 4; the refusal names the one inside nearest 0.25, of those
+    // model.control_net lists
+    let net = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}));
+    let inside: Vec<f64> =
+        net["distinct_knots"]["u"].as_array().unwrap().iter().map(|k| k["value"].as_f64().unwrap()).filter(|&k| k > 0.0 && k < 4.0).collect();
+    let nearest = inside.iter().copied().min_by(|a, b| (a - 0.25).abs().total_cmp(&(b - 0.25).abs())).unwrap();
+    let named = |value: f64| json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": value}], "tolerance": 1e-6});
+    let why = knots_refused(&mut s, "surface.remove_knots", named(0.25));
+    assert!(why.contains("(not_a_knot)") && why.contains(&format!("the nearest is {nearest} ")), "{why}");
+    for value in [0.0, 4.0] {
+        let why = knots_refused(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": value}));
+        assert!(why.contains("(knot_outside)") && why.contains("from 0 to 4"), "{why}");
+    }
+    let curve = spline(&mut s, json!("XY"), "Profile", json!([[10, 0], [14, 5], [12, 10]]), false);
+    run(&mut s, "surface.revolve", json!({"sketch": "Profile", "curves": [curve], "axis": "y", "angle": "90 deg", "body_name": "Turned"}));
+    let why = knots_refused(&mut s, "surface.insert_knot", json!({"body": "Turned", "face": [14, 5, 0], "direction": "u", "value": 0.5}));
+    assert!(why.contains("(rational)") && why.contains("Rebuild Surface"), "{why}");
+}
+
+/// A Remove Knots with no knots named asks for no removable knot to be left, so with none to take
+/// it leaves the body as it is, with a warning, and a saved one stays good when an edit upstream
+/// takes away the knots it took. The lens's wall rebuilt to four even spans is 7 × 2 and needs
+/// every knot; 0.5 inserted makes 8 × 2 and the removal gives 7 × 2 back. With the insertion
+/// suppressed there is nothing to remove: the removal warns, the wall stays 7 × 2 and the solid
+/// 4880 mm³, also after a cold reopen; unsuppressed, it removes again with no warning. A knot
+/// named is still refused when it is not there.
+#[test]
+fn a_removal_with_nothing_to_remove_warns_and_changes_nothing() {
+    let mut s = Session::default();
+    lens(&mut s);
+    run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
+    let r = run(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.5}));
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 8, "v": 2}), "{r}");
+    assert_eq!(r["faces"][0]["after"]["spans"], json!({"u": 5, "v": 1}), "{r}");
+    let inserted = r["feature"].clone();
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 7, "v": 2}), "{r}");
+    let removal = r["feature"].as_u64().unwrap();
+    let warned = |s: &Session| {
+        let res = s.model.result(removal).unwrap();
+        assert!(res.error.is_none(), "{:?}", res.error);
+        res.warning.clone().is_some_and(|w| w.contains("no knot of the face can be removed"))
+    };
+    assert!(!warned(&s));
+    run(&mut s, "timeline.suppress", json!({"feature": inserted, "suppressed": true}));
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut cold] {
+        assert!(warned(s));
+        assert_eq!(count(s, "Lens", LENS_WALL), (7, 2));
+        assert!((volume(s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(s, "Lens"));
+    }
+    // asked for with nothing to remove: the same warning, the net the same before and after
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("no knot of the face can be removed")), "{r}");
+    let face = &r["faces"][0];
+    assert_eq!((&face["before"], &face["bound_mm"]), (&face["after"], &json!(0.0)), "{r}");
+    assert_eq!(face["after"], json!({"degree": {"u": 3, "v": 1}, "count": {"u": 7, "v": 2}, "spans": {"u": 4, "v": 1}}), "{r}");
+    let named = json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": 0.5}], "tolerance": 1e-6});
+    let why = knots_refused(&mut s, "surface.remove_knots", named);
+    assert!(why.contains("(not_a_knot)"), "{why}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": inserted, "suppressed": false}));
+    assert!(!warned(&s));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+}
+
+/// Knots go into converted flat faces one after another, as often as asked: each edit leaves the
+/// face, and the converted wall beside it, its surface's whole box (`trimmed: false`), so the next
+/// takes it. An 8 mm tall prism on the quadrilateral (3.1, 2.7) (23.3, 4.9) (17.7, 15.1) (5.3, 11.9),
+/// 162.7 mm² by the shoelace sum, and one on the triangle with two sides of 20 at 60°, 100√3 mm²: a
+/// knot along u and along v of the top and one along u of the wall, then every knot of the top
+/// removed (its net 2 × 2 again) and one more. The solid keeps its volume, also after a cold reopen, and
+/// a hole of radius 1 drilled through takes 8π mm³ out.
+#[test]
+fn converted_faces_take_one_knot_edit_after_another() {
+    let quadrilateral = json!([[3.1, 2.7], [23.3, 4.9], [17.7, 15.1], [5.3, 11.9]]);
+    let triangle = json!([[0, 0], [20, 0], ["20*cos(60)", "20*sin(60)"]]);
+    for (what, points, area, wall) in
+        [("quadrilateral", quadrilateral, 162.7, [13.2, 3.8, 4.0]), ("triangle", triangle, 100.0 * 3.0_f64.sqrt(), [10.0, 0.0, 4.0])]
+    {
+        let top = [10.0, 6.0, 8.0];
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 8, "body_name": "P"}));
+        convert(&mut s, json!({"faces": [top, wall], "body": "P"}));
+        let whole = |s: &mut Session, step: &str| {
+            for at in [top, wall] {
+                let net = run(s, "model.control_net", json!({"body": "P", "face": at}));
+                assert_eq!(net["trimmed"], json!(false), "{what}, {step}: {net}");
+            }
+            assert!(near(volume(s, "P"), 8.0 * area), "{what}, {step}: {}", volume(s, "P"));
+        };
+        let insert = |s: &mut Session, at: [f64; 3], direction: &str, part: f64| {
+            let net = run(s, "model.control_net", json!({"body": "P", "face": at}));
+            let knots: Vec<f64> = serde_json::from_value(net["knots"][direction].clone()).unwrap();
+            let value = knots[0] + part * (knots[knots.len() - 1] - knots[0]);
+            run(s, "surface.insert_knot", json!({"body": "P", "face": at, "direction": direction, "value": value}));
+            whole(s, &format!("{direction} at {part} in {at:?}"));
+        };
+        insert(&mut s, top, "u", 0.3);
+        insert(&mut s, top, "v", 0.3);
+        insert(&mut s, wall, "u", 0.6);
+        let r = run(&mut s, "surface.remove_knots", json!({"body": "P", "face": top, "tolerance": 1e-6}));
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 2, "v": 2}), "{what}: {r}");
+        whole(&mut s, "all removed");
+        insert(&mut s, top, "u", 0.7);
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        whole(&mut cold, "reopened");
+        let hole = json!({"base": [10, 6, -1], "radius": 1, "height": 20, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.cylinder", hole);
+        let want = 8.0 * (area - std::f64::consts::PI);
+        assert!(near(volume(&s, "P"), want), "{what}: {}, not {want}", volume(&s, "P"));
+    }
+}
+
+/// The lens in a component moved 10 mm along X and turned 30 degrees about Z, a knot inserted
+/// and then every removable one removed, with the component or the root active: picked where it
+/// is shown, the wall is edited in the component's frame. The insertion adds one point along u;
+/// the removal leaves the 7 × 2 net that holds the lens exactly, the solid keeping its 4880 mm³
+/// where it is shown; undo, redo and a cold reopen agree.
+///
+/// Where it is shown, by hand: between two of its points the lens's spline is (70, 0) plus
+/// (10 c, 8 s) with c = 1 - 3t²/2 + t³/2 and s = 3t/2 - t³/2, t from 0 to 1, and the other three
+/// quarters are its mirror images (the periodic cubic through 1, 0, -1, 0 at whole parameters). The
+/// centre is shown at (10 + 70 cos 30°, 70 sin 30°), and along a direction in which the turned axes
+/// have the parts a and b the lens reaches the greatest a c + b s from it, where the derivative
+/// 3 (a - b) t²/2 - 3 a t + 3 b/2 is zero: a = 10 cos 30°, b = 8 sin 30° along X, a = 10 sin 30°,
+/// b = 8 cos 30° along Y. The exact box is compared, not `outline_bounds`: that one is a hull of
+/// control points, which a knot edit changes with the face where it was.
+#[test]
+fn a_face_of_a_moved_component_has_its_knots_edited_where_it_is_shown() {
+    let (sin, cos) = (0.5, 0.75_f64.sqrt());
+    let reach = |a: f64, b: f64| {
+        let t = (a - (a * a - b * (a - b)).sqrt()) / (a - b);
+        a * (1.0 - 1.5 * t * t + 0.5 * t * t * t) + b * (1.5 * t - 0.5 * t * t * t)
+    };
+    let (x, y) = (reach(10.0 * cos, 8.0 * sin), reach(10.0 * sin, 8.0 * cos));
+    let (cx, cy) = (10.0 + 70.0 * cos, 70.0 * sin);
+    let expected = [cx - x, cy - y, 0.0, cx + x, cy + y, 20.0];
+    for root in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "LensPart", "grounded": false}));
+        lens(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let turn = json!({"occurrence": "LensPart:1", "space": "world", "translate": [10, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "component.activate", json!({"component": "LensPart"}));
+        let frame = s.active_component_frame();
+        if root {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let at = solidcraft_doc::apply_point(&frame, Vec3::new(LENS_WALL[0], LENS_WALL[1], LENS_WALL[2]));
+        let shown = [at.x, at.y, at.z];
+        let stands = |s: &Session| {
+            let b = s.world_state().unwrap().body("Lens").unwrap().body.exact_bounds().unwrap();
+            let b = [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z];
+            assert!(b.iter().zip(&expected).all(|(a, e)| (a - e).abs() <= 1e-6), "root active {root}: {b:?} {expected:?}");
+        };
+        stands(&s);
+        let (u, v) = count(&mut s, "Lens", shown);
+        let r = run(&mut s, "surface.insert_knot", json!({"face": shown, "direction": "u", "value": 0.5}));
+        assert_eq!(r["body"], json!("Lens"), "root active {root}: {r}");
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": u + 1, "v": v}), "root active {root}: {r}");
+        let r = run(&mut s, "surface.remove_knots", json!({"face": shown, "tolerance": 1e-6}));
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 7, "v": 2}), "root active {root}: {r}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(count(&mut s, "Lens", shown), (u + 1, v), "root active {root}");
+        run(&mut s, "edit.redo", json!({}));
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut cold] {
+            assert_eq!(count(s, "Lens", shown), (7, 2), "root active {root}");
+            assert!((volume(s, "Lens") - 4880.0).abs() <= 1e-6, "root active {root}: {}", volume(s, "Lens"));
+            stands(s);
+        }
+    }
+}
+
+/// #36719's sheet: the control-point cubics (0, 0) (10, 10) (20, -10) (30, 0) at z = 0 and (0, 5)
+/// (10, -3) (20, 7) (30, 0) at z = 30 lofted into `Skin`, one face on a net of 4 points along the
+/// cubics (degree 3, one span) by 2 across.
+fn skin(s: &mut Session) {
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+    let mut sections = Vec::new();
+    for (plane, name, points) in
+        [("XY", "S1", json!([[0, 0], [10, 10], [20, -10], [30, 0]])), ("Up", "S2", json!([[0, 5], [10, -3], [20, 7], [30, 0]]))]
+    {
+        run(s, "sketch.create", json!({"plane": plane, "name": name}));
+        let curve = run(s, "sketch.spline.control_point", json!({"points": points}))["curves"][0].clone();
+        run(s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": name, "curves": [curve]}));
+    }
+    run(s, "surface.loft", json!({"sections": sections, "body_name": "Skin"}));
+}
+
+/// `Skin`'s net as `model.control_net` reads it.
+fn skin_net(s: &mut Session) -> Value {
+    run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}))
+}
+
+/// Which of u and v runs along the cubics of `Skin`'s net (the one of degree 3), and the middle
+/// of its knots.
+fn along_the_cubics(net: &Value) -> (&'static str, f64) {
+    let along = if net["degree"]["u"] == 3 { "u" } else { "v" };
+    assert_eq!(net["degree"][along], json!(3), "{net}");
+    let k: Vec<f64> = serde_json::from_value(net["knots"][along].clone()).unwrap();
+    (along, 0.5 * (k[0] + k[k.len() - 1]))
+}
+
+/// The points of `Skin`'s net on its section at z = 0, by x, and how many it has across.
+fn lower_section(net: &Value) -> (Vec<[f64; 3]>, usize) {
+    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(net["control_points"].clone()).unwrap();
+    let all: Vec<[f64; 3]> = rows.into_iter().flatten().collect();
+    let mut low: Vec<[f64; 3]> = all.iter().copied().filter(|p| near(p[2], 0.0)).collect();
+    low.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let across = all.len() / low.len();
+    (low, across)
+}
+
+/// The lower cubic with a knot inserted once at its middle, by Boehm: its ends, and the midpoints
+/// of its three legs.
+const HALVED: [[f64; 3]; 5] = [[0.0, 0.0, 0.0], [5.0, 5.0, 0.0], [15.0, 0.0, 0.0], [25.0, -5.0, 0.0], [30.0, 0.0, 0.0]];
+
+fn is_lower_section(net: &Value, want: &[[f64; 3]]) {
+    let (low, across) = lower_section(net);
+    assert!(low.len() == want.len() && across == 2, "{} by {across}, not {} by 2: {net}", low.len(), want.len());
+    assert!(low.iter().zip(want).all(|(a, b)| a.iter().zip(b).all(|(x, y)| near(*x, *y))), "{low:?}");
+}
+
+/// A knot edit of a lofted sheet leaves the face's u and v and its sense as they were (a loft's
+/// record uses its face backward, so read back through SMLib they would come out swapped, #36719):
+/// a knot inserted along the cubics gives the lower one its halved points, on the same direction,
+/// and taking every removable knot out gives the loft's own net back. Undo and a cold reopen agree.
+#[test]
+fn a_knot_edit_of_a_loft_keeps_its_u_and_v() {
+    let mut s = Session::default();
+    skin(&mut s);
+    let before = skin_net(&mut s);
+    let (along, middle) = along_the_cubics(&before);
+    let loft = lower_section(&before).0;
+    run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": along, "value": middle}));
+    let halved = skin_net(&mut s);
+    assert_eq!((&halved["degree"], &halved["same_sense"]), (&before["degree"], &before["same_sense"]), "{halved}");
+    is_lower_section(&halved, &HALVED);
+    run(&mut s, "surface.remove_knots", json!({"face": [0, 0, 0], "tolerance": 1e-6}));
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut cold] {
+        let back = skin_net(s);
+        for key in ["degree", "count", "same_sense"] {
+            assert_eq!(back[key], before[key], "{key}: {back}");
+        }
+        is_lower_section(&back, &loft);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    is_lower_section(&skin_net(&mut s), &HALVED);
+}
+
+/// A saved knot stays along the cubics whatever an edit before it does to the face's u and v: a
+/// Rebuild to the same net, which gives a loft's face back swapped (#36719), suppressed after the
+/// knot was named on it, or put before a knot named on the loft; and a Reverse Normal, which turns
+/// the sense and keeps u and v, suppressed. Each time the lower cubic has its halved points and
+/// two sections across, not five points across and four along; and a named removal after it
+/// takes the same knot out again.
+#[test]
+fn a_saved_knot_stays_along_its_direction_when_an_edit_before_it_changes() {
+    let same_net = |s: &mut Session| {
+        let net = skin_net(s);
+        let spans = json!({"u": 1, "v": 1});
+        run(
+            s,
+            "surface.rebuild",
+            json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": net["degree"], "spans": spans, "tolerance": 0.001, "name": "First"}),
+        );
+    };
+    let reverse = |s: &mut Session| {
+        run(s, "surface.reverse_normal", json!({"body": "Skin", "name": "First"}));
+    };
+    let insert = |s: &mut Session| {
+        let net = skin_net(s);
+        let (along, middle) = along_the_cubics(&net);
+        run(s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": along, "value": middle}));
+        (along, middle)
+    };
+    let clean = |s: &Session, what: &str| {
+        for r in &s.model.results {
+            assert!(r.error.is_none(), "{what}: {:?}", r.error);
+        }
+    };
+    for (what, first) in [("rebuild", &same_net as &dyn Fn(&mut Session)), ("reverse", &reverse)] {
+        // the edit before, suppressed and back
+        let mut s = Session::default();
+        skin(&mut s);
+        let loft = lower_section(&skin_net(&mut s)).0;
+        first(&mut s);
+        insert(&mut s);
+        is_lower_section(&skin_net(&mut s), &HALVED);
+        for suppressed in [true, false] {
+            run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": suppressed}));
+            clean(&s, what);
+            is_lower_section(&skin_net(&mut s), &HALVED);
+        }
+        // a named removal of the same knot, the edit before suppressed again
+        let net = skin_net(&mut s);
+        let (along, middle) = along_the_cubics(&net);
+        run(&mut s, "surface.remove_knots", json!({"face": [0, 0, 0], "knots": [{"direction": along, "value": middle}], "tolerance": 1e-6}));
+        run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        clean(&s, what);
+        is_lower_section(&skin_net(&mut s), &loft);
+        // the edit put before a knot named on the loft itself
+        let mut s = Session::default();
+        skin(&mut s);
+        insert(&mut s);
+        let at = s.doc.features.len() - 1;
+        run(&mut s, "timeline.rollback", json!({"position": at}));
+        first(&mut s);
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        clean(&s, what);
+        is_lower_section(&skin_net(&mut s), &HALVED);
+    }
+}
+
+/// A bicubic patch of one span each way reads the same with u and v swapped, so once its sense
+/// is turned nothing tells whether they are: a knot named on it before is refused by name, never
+/// put along the other direction. With the turn suppressed it is the net it was made on again.
+#[test]
+fn a_saved_knot_on_a_square_net_turned_over_is_refused_by_name() {
+    let mut s = Session::default();
+    let points: Vec<Vec<[f64; 3]>> =
+        (0..4).map(|i| (0..4).map(|j| [10.0 * f64::from(i), 10.0 * f64::from(j), if (i, j) == (1, 2) { 5.0 } else { 0.0 }]).collect()).collect();
+    let made = run(&mut s, "surface.from_net", json!({"net": {"control_points": points, "degree": {"u": 3, "v": 3}}, "body_name": "Skin"}));
+    assert_eq!(made["body"], json!("Skin"), "{made}");
+    run(&mut s, "surface.reverse_normal", json!({"body": "Skin", "name": "Turn"}));
+    let net = skin_net(&mut s);
+    let k: Vec<f64> = serde_json::from_value(net["knots"]["u"].clone()).unwrap();
+    let middle = 0.5 * (k[0] + k[k.len() - 1]);
+    let id = run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": "u", "value": middle}))["feature"].as_u64().unwrap();
+    assert_eq!(skin_net(&mut s)["count"], json!({"u": 5, "v": 4}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Turn", "suppressed": true}));
+    let why = s.model.result(id).unwrap().error.clone().expect("refused");
+    assert!(why.contains("Insert Knot") && why.contains("(net_turned)"), "{why}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Turn", "suppressed": false}));
+    assert!(s.model.result(id).unwrap().error.is_none());
+    assert_eq!(skin_net(&mut s)["count"], json!({"u": 5, "v": 4}));
+}
+
+fn convert(s: &mut Session, p: Value) -> Value {
+    run(s, "surface.convert_to_nurbs", p)
+}
+
+fn convert_refused(s: &mut Session, p: Value) -> String {
+    match s.execute("surface.convert_to_nurbs", &p) {
+        Ok(r) => panic!("surface.convert_to_nurbs {p} was not refused: {r}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Whether `a` is `b` to a relative 1e-6 (the kernel's areas are integrals at its accuracy).
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-6 * b.abs().max(1.0)
+}
+
+/// The issue's cylinder: an R 10 circle surface-extruded 20 mm.
+fn issue_cylinder(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "C"}));
+}
+
+/// `round` along the cylinder's round direction and `along` along its axis, as `{u, v}`: the net's
+/// degree 2 is the round one.
+fn round_and_along(net: &Value, round: u32, along: u32) -> Value {
+    if net["degree"] == json!({"u": 2, "v": 1}) { json!({"u": round, "v": along}) } else { json!({"u": along, "v": round}) }
+}
+
+/// #34062's repro: the cylinder face of an R 10 circle extruded 20 mm converts to a rational
+/// spline whose net reads (`surface: rational_spline`): four quarter arcs of degree 2 round the
+/// axis (4 spans, 4·2 + 1 = 9 points) and one straight span of degree 1 along it, which the reply
+/// gives with `exact`. Its area is 2π·10·20 = 1256.637 mm² before and after and its face name is
+/// kept. Undo gives the cylinder back (no net), redo and a cold reopen the spline.
+#[test]
+fn the_issue_s_cylinder_converts_to_a_rational_spline_whose_net_reads() {
+    let mut s = Session::default();
+    issue_cylinder(&mut s);
+    let at = json!({"face": [10, 0, 10], "body": "C"});
+    let named = names(&mut s, "C");
+    let why = s.execute("model.control_net", &at).unwrap_err().to_string();
+    assert!(why.contains("cylinder"), "{why}");
+    let r = convert(&mut s, json!({"faces": [[10, 0, 10]], "body": "C"}));
+    let want = 2.0 * std::f64::consts::PI * 10.0 * 20.0;
+    let f = &r["faces"][0];
+    assert_eq!((f["was"].as_str(), f["now"].as_str(), f["already"].as_bool()), (Some("cylinder"), Some("rational_spline"), Some(false)), "{r}");
+    assert!(near(f["area_mm2_before"].as_f64().unwrap(), want) && near(f["area_mm2_after"].as_f64().unwrap(), want), "{r}");
+    assert!(r["warning"].is_null(), "{r}");
+    let net = run(&mut s, "model.control_net", at.clone());
+    assert_eq!(net["surface"], json!("rational_spline"), "{net}");
+    assert_eq!(net["degree"], round_and_along(&net, 2, 1), "{net}");
+    assert_eq!(net["count"], round_and_along(&net, 9, 2), "{net}");
+    assert_eq!((&f["degree"], &f["spans"], &f["exact"]), (&net["degree"], &round_and_along(&net, 4, 1), &json!(true)), "{r}");
+    // the face is all of its net
+    assert_eq!((&f["trimmed"], &net["trimmed"]), (&json!(false), &json!(false)), "{r}");
+    assert!(near(area(&s, "C"), want));
+    assert_eq!(names(&mut s, "C"), named);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.execute("model.control_net", &at).is_err());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(run(&mut s, "model.control_net", at.clone())["surface"], json!("rational_spline"));
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(run(&mut cold, "model.control_net", at)["surface"], json!("rational_spline"));
+    assert_eq!(names(&mut cold, "C"), named);
+}
+
+/// Rebuild Surface takes the converted cylinder (#34756; before it a rational face was refused by
+/// its code) and refits it to a non-rational net within its certified bound. Along the axis the
+/// face is straight, so one span of degree 1 is exact; round it is the circle of radius 10 as four
+/// rational quarter arcs, whose cubic fit at the same parameters misses it by 0.11599 mm at 8
+/// uniform spans and 0.00520 mm at 32 (as at `the_issue_s_whole_turn_is_rebuilt_or_refused_with_its_bound`,
+/// whose boundary is this circle). So 8 spans at 0.01 mm are refused past the tolerance with a
+/// bound of at least 0.1159 mm, and the face stays the rational one; 32 spans at 0.05 mm give a
+/// net of 32 + 3 = 35 by 2 points without weights, its bound from 0.0051 mm to the tolerance.
+#[test]
+fn rebuild_takes_the_converted_cylinder_within_its_bound() {
+    let mut s = Session::default();
+    issue_cylinder(&mut s);
+    let at = json!({"face": [10, 0, 10], "body": "C"});
+    convert(&mut s, json!({"faces": [[10, 0, 10]], "body": "C"}));
+    let net = run(&mut s, "model.control_net", at.clone());
+    let ask = |spans: u32, tolerance: f64| json!({"faces": [[10, 0, 10]], "degree": round_and_along(&net, 3, 1), "spans": round_and_along(&net, spans, 1), "tolerance": tolerance});
+    let why = refused(&mut s, ask(8, 0.01));
+    assert!(why.contains("past_tolerance"), "{why}");
+    assert!(refused_bound(&why) >= 0.1159, "{why}");
+    assert_eq!(run(&mut s, "model.control_net", at.clone())["surface"], json!("rational_spline"));
+    let r = run(&mut s, "surface.rebuild", ask(32, 0.05));
+    let face = &r["faces"][0];
+    assert_eq!(face["after"]["count"], round_and_along(&net, 35, 2), "{r}");
+    let bound = face["bound_mm"].as_f64().unwrap();
+    assert!((0.0051..=0.05).contains(&bound), "{r}");
+    let rebuilt = run(&mut s, "model.control_net", at);
+    assert_eq!(rebuilt["surface"], json!("spline"), "{rebuilt}");
+    assert!(rebuilt["weights"].is_null(), "{rebuilt}");
+}
+
+/// The issue's cylinder in a component moved 10 mm along X and turned 30 degrees about Z, converted
+/// with the component or the root active: picked where it is shown, the face converts in the
+/// component's frame and stays where it is shown. Its area is 2π·10·20 mm², and the net read in the
+/// world has its points of weight 1 (the quarter arcs' ends, on the circle; the arcs' corners have
+/// weight √½) 10 mm from the moved axis: 5 round (the seam's twice) by 2 along, 10 in all. Undo
+/// takes the net away, redo and a cold reopen give it back.
+#[test]
+fn a_face_of_a_moved_component_converts_where_it_is_shown() {
+    for root in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        issue_cylinder(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let turn = json!({"occurrence": "Part:1", "space": "world", "translate": [10, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let frame = s.active_component_frame();
+        if root {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let p = solidcraft_doc::apply_point(&frame, Vec3::new(10.0, 0.0, 10.0));
+        let axis = solidcraft_doc::apply_point(&frame, Vec3::ZERO);
+        // the pick is not where the cylinder was made, so a pick read in the wrong frame misses it
+        assert!(p.dist(Vec3::new(10.0, 0.0, 10.0)) > 1.0, "{p:?}");
+        let at = json!({"face": [p.x, p.y, p.z], "body": "C"});
+        let r = convert(&mut s, json!({"faces": [[p.x, p.y, p.z]]}));
+        assert_eq!(r["body"], json!("C"), "root active {root}: {r}");
+        let f = &r["faces"][0];
+        assert_eq!((f["was"].as_str(), f["now"].as_str()), (Some("cylinder"), Some("rational_spline")), "root active {root}: {r}");
+        assert!(near(f["area_mm2_after"].as_f64().unwrap(), 400.0 * std::f64::consts::PI), "root active {root}: {r}");
+        let on_the_circle = |net: &Value| {
+            let rows = net["control_points"].as_array().unwrap().iter().zip(net["weights"].as_array().unwrap());
+            let mut seen = 0;
+            for (points, weights) in rows {
+                for (q, w) in points.as_array().unwrap().iter().zip(weights.as_array().unwrap()) {
+                    if (w.as_f64().unwrap() - 1.0).abs() < 1e-12 {
+                        let (x, y) = (q[0].as_f64().unwrap() - axis.x, q[1].as_f64().unwrap() - axis.y);
+                        assert!((x * x + y * y - 100.0).abs() < 1e-9, "root active {root}: {q}");
+                        seen += 1;
+                    }
+                }
+            }
+            seen
+        };
+        assert_eq!(on_the_circle(&run(&mut s, "model.control_net", at.clone())), 10, "root active {root}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.execute("model.control_net", &at).is_err(), "root active {root}");
+        run(&mut s, "edit.redo", json!({}));
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut cold] {
+            assert_eq!(on_the_circle(&run(s, "model.control_net", at.clone())), 10, "root active {root}");
+        }
+    }
+}
+
+/// A 10 mm cube (centred on the Z axis, 0 to 10 up) with an R 2 hole through it: its top is a
+/// plane with a hole, of area 10² − π·2² = 87.434 mm², and the hole's wall a cylinder of
+/// 2π·2·10 = 125.664 mm². Both convert (the top a polynomial spline on its own box, its hole
+/// kept; the wall a rational one) and the solid keeps its volume 1000 − π·2²·10 = 874.336 mm³ and
+/// its area 600 − 2·4π + 40π = 700.531 mm². Converted again, nothing changes and the warning says
+/// both were splines already.
+#[test]
+fn a_plane_with_a_hole_and_the_hole_s_wall_convert_and_the_solid_keeps_its_volume() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    let picks = json!({"faces": [[4, 4, 10], [2, 0, 5]], "body": "Block"});
+    let r = convert(&mut s, picks.clone());
+    let kinds: Vec<(Option<&str>, Option<&str>)> = r["faces"].as_array().unwrap().iter().map(|f| (f["was"].as_str(), f["now"].as_str())).collect();
+    assert_eq!(kinds, [(Some("plane"), Some("spline")), (Some("cylinder"), Some("rational_spline"))], "{r}");
+    for (f, want) in r["faces"].as_array().unwrap().iter().zip([100.0 - 4.0 * PI, 40.0 * PI]) {
+        assert!(near(f["area_mm2_after"].as_f64().unwrap(), want), "{r}");
+        assert_eq!(f["exact"], json!(true), "{r}");
+    }
+    // the plane with its hole is trimmed on its box, and the wall is a part of the cutting tool's
+    // cylinder, which ran past the cube both ways
+    assert_eq!((&r["faces"][0]["trimmed"], &r["faces"][1]["trimmed"]), (&json!(true), &json!(true)), "{r}");
+    // the plane is bilinear: one span each way
+    let one = json!({"u": 1, "v": 1});
+    assert_eq!((&r["faces"][0]["degree"], &r["faces"][0]["spans"]), (&one, &one), "{r}");
+    assert!(near(volume(&s, "Block"), 1000.0 - 40.0 * PI));
+    assert!(near(area(&s, "Block"), 600.0 - 8.0 * PI + 40.0 * PI));
+    let top = run(&mut s, "model.control_net", json!({"face": [4, 4, 10], "body": "Block"}));
+    assert_eq!((top["surface"].as_str(), top["degree"]["u"].as_u64(), top["degree"]["v"].as_u64()), (Some("spline"), Some(1), Some(1)), "{top}");
+    let again = convert(&mut s, picks);
+    assert!(again["faces"].as_array().unwrap().iter().all(|f| f["already"] == json!(true)), "{again}");
+    assert!(again["warning"].as_str().is_some_and(|w| w.contains("2 of 2")), "{again}");
+    assert!(near(volume(&s, "Block"), 1000.0 - 40.0 * PI));
+}
+
+/// A half cylinder (R 10, 20 tall, cut along its axis plane x = 0): its round side is half a
+/// turn, π·10·20 = 628.319 mm²; a hemisphere (R 5): 2π·5² = 157.080 mm²; a torus (R 10, r 2):
+/// 4π²·10·2 = 789.568 mm²; a cone (R 10, 10 tall, to its apex): π·10·√200 = 444.288 mm². Each
+/// converts to rational splines of the same area, the solid's volume kept.
+///
+/// The cut leaves the cylinder's seam inside the half, so the kernel splits the round side there
+/// into two faces (436.779 + 191.539 mm² on 0.66.0, the seam about 35° round from +x). The seam's
+/// place is the kernel's, so the side is picked at 0° and ±80°: with the seam anywhere between
+/// −80° and 80°, the picks hit every piece (picks on one face count once), the distinct faces
+/// converted make up the whole side, and their areas sum to π·10·20.
+#[test]
+fn a_half_cylinder_a_hemisphere_a_torus_and_a_cone_convert_with_their_areas() {
+    use cad_geom::det::DetMath;
+    use std::f64::consts::PI;
+    let (c80, s80) = (10.0 * 80.0_f64.to_radians().det_cos(), 10.0 * 80.0_f64.to_radians().det_sin());
+    let cases: [(&str, Value, Option<Value>, Value, f64); 4] = [
+        (
+            "solid.cylinder",
+            json!({"radius": 10, "height": 20, "body_name": "Half"}),
+            Some(json!({"length": 30, "width": 30, "height": 40, "center": [-15, 0, 10], "operation": "cut"})),
+            json!([[10, 0, 10], [c80, s80, 10], [c80, -s80, 10]]),
+            PI * 10.0 * 20.0,
+        ),
+        (
+            "solid.sphere",
+            json!({"radius": 5, "body_name": "Half"}),
+            Some(json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, -5], "operation": "cut"})),
+            json!([[3, 0, 4]]),
+            2.0 * PI * 25.0,
+        ),
+        ("solid.torus", json!({"major": 10, "minor": 2, "body_name": "Half"}), None, json!([[12, 0, 0]]), 4.0 * PI * PI * 20.0),
+        // √200 = 10√2, the cone's slant height.
+        ("solid.cone", json!({"radius": 10, "height": 10, "body_name": "Half"}), None, json!([[5, 0, 5]]), PI * 100.0 * std::f64::consts::SQRT_2),
+    ];
+    for (make, p, cut, at, want) in cases {
+        let mut s = Session::default();
+        run(&mut s, make, p);
+        if let Some(c) = cut {
+            run(&mut s, "solid.box", c);
+        }
+        let v = volume(&s, "Half");
+        let r = convert(&mut s, json!({"faces": at, "body": "Half"}));
+        let faces = r["faces"].as_array().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(faces.iter().all(|f| seen.insert(f["face"].as_u64().unwrap())), "{make}: a face twice: {r}");
+        assert!(faces.iter().all(|f| f["now"].as_str() == Some("rational_spline")), "{make}: {r}");
+        let sum = |key: &str| faces.iter().map(|f| f[key].as_f64().unwrap()).sum::<f64>();
+        assert!(near(sum("area_mm2_before"), want) && near(sum("area_mm2_after"), want), "{make}: {r}");
+        assert!(near(volume(&s, "Half"), v), "{make}");
+    }
+}
+
+/// Two planar sheets in the XY plane, `Low` 20 × 10 at the origin and `Next` 20 × 10 from x = 30,
+/// with `Next`'s face converted: a polynomial spline over its own box.
+fn converted_sheets(s: &mut Session) {
+    let sheet = |s: &mut Session, name: &str, p0: [f64; 2], p1: [f64; 2]| {
+        let sk = format!("{name} sketch");
+        run(s, "sketch.create", json!({"plane": "XY", "name": sk}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": sk, "body_name": name}));
+    };
+    sheet(s, "Low", [0.0, 0.0], [20.0, 10.0]);
+    sheet(s, "Next", [30.0, 0.0], [50.0, 10.0]);
+    let r = convert(s, json!({"faces": [[40, 5, 0]], "body": "Next"}));
+    assert_eq!(r["faces"][0]["now"].as_str(), Some("spline"), "{r}");
+}
+
+/// A converted planar sheet is a polynomial spline over its own box: Rebuild Surface takes it,
+/// to its own degree 1 and one span, so it stays the 20 × 10 sheet of 200 mm².
+#[test]
+fn rebuild_takes_a_converted_sheet() {
+    let mut s = Session::default();
+    converted_sheets(&mut s);
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [[40, 5, 0]], "degree": {"u": 1, "v": 1}, "spans": {"u": 1, "v": 1}, "tolerance": 0.001}));
+    assert!(near(r["faces"][0]["area_mm2_after"].as_f64().unwrap(), 200.0), "{r}");
+}
+
+/// Match Surface takes a converted sheet straight from the conversion (no Rebuild between): its
+/// boundary at x = 30 is moved onto `Low`'s edge at x = 20, its far edge kept at x = 50, so its
+/// outline runs 20 to 50 in x.
+#[test]
+fn match_takes_a_converted_sheet_without_a_rebuild() {
+    let mut s = Session::default();
+    converted_sheets(&mut s);
+    run(&mut s, "surface.match", json!({"body": "Next", "faces": [[40, 5, 0]], "target": "Low", "edges": [[20, 5, 0]], "order": "g1"}));
+    let b = s.world_state().unwrap().body("Next").unwrap().body.outline_bounds();
+    assert!((b.min.x - 20.0).abs() < 1e-3 && (b.max.x - 50.0).abs() < 1e-3, "{b:?}");
+}
+
+/// Hostile and impossible conversions are refused with their own message and leave the design
+/// as it was: no faces, a face that is not a list, a point on no face, faces on two bodies; and,
+/// with the contract check strict, an unknown key (with the check off, the session's default, a
+/// command ignores keys it does not take, as every command does).
+#[test]
+fn hostile_conversions_are_refused_and_change_nothing() {
+    let mut s = Session::default();
+    issue_cylinder(&mut s);
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "center": [50, 0, 2], "body_name": "Block"}));
+    let features = s.doc.features.len();
+    for (p, says) in [
+        (json!({"faces": []}), "faces"),
+        (json!({"faces": "C"}), "faces"),
+        (json!({"faces": [[500, 500, 500]]}), "no face"),
+        (json!({"faces": [[10, 0, 10], [50, 0, 4]]}), "one body"),
+    ] {
+        let why = convert_refused(&mut s, p.clone());
+        assert!(why.contains(says), "{p}: {why}");
+        assert_eq!(s.doc.features.len(), features, "{p}");
+    }
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let why = convert_refused(&mut s, json!({"faces": [[10, 0, 10]], "tolerance": 1}));
+    assert!(why.contains("unknown key `tolerance`"), "{why}");
+    assert_eq!(s.doc.features.len(), features);
+}
+
+/// CodeRabbit on #34892: a B-spline face whose net is too large to show (a rebuild to 256 × 256
+/// spans of degree 1 has 257² = 66 049 points, past the 65 536 shown) is still on a B-spline
+/// surface, so the conversion's reply says `already`; a plane (no net) and a face that does not
+/// read are not.
+#[test]
+fn a_spline_too_large_to_show_is_already_a_spline() {
+    use crate::kernel::nets::NetRefused;
+    assert!(on_spline::<()>(&Ok(())));
+    assert!(on_spline::<()>(&Err(NetRefused::TooLarge { count: 66_049, max: 65_536 })));
+    assert!(!on_spline::<()>(&Err(NetRefused::NotSpline { kind: "plane" })));
+    assert!(!on_spline::<()>(&Err(NetRefused::NoRecord)));
+}
+
 // ---- surface.from_net ------------------------------------------------------------------------
 
 fn from_net_refused(s: &mut Session, p: Value) -> String {
@@ -777,4 +1508,62 @@ fn a_sheet_from_a_net_is_redefined_in_place_where_it_is_shown() {
     run(&mut s, "edit.undo", json!({}));
     let back = shown(&s);
     assert!(near(back.min, moved.min) && near(back.max, moved.max), "{back:?} vs {moved:?}");
+}
+
+/// A converted flat face leaves a body the next features take (each volume by hand). 8 mm tall
+/// prisms, their top converted, then drilled through (radius 1), joined to a 2 mm square post 2 mm
+/// out of the top, and cut 3 mm deep by that square:
+/// - a 15 by 10 plate with a round end of radius 5, 150 + 25π/2 mm²: 1514.159 - 8π = 1489.0265 mm³
+///   after the hole. Its arc runs on smoothly from its sides, where the net of its edges fails the
+///   body check, so the reply says `trimmed: true`;
+/// - the slot with a round end on both sides, 150 + 25π mm², the same;
+/// - the triangle with two sides of 20 at 60°, 100√3 mm²: on the whole net of its edges
+///   (`trimmed: false`).
+///
+/// The hole goes in with every other face converted as well.
+#[test]
+fn a_body_with_a_converted_flat_face_takes_the_next_features() {
+    use std::f64::consts::PI;
+    let line = |points: Value| ("sketch.line", json!({"points": points}));
+    let arc = |start: Value, through: Value, end: Value| ("sketch.arc.three_point", json!({"start": start, "end": end, "through": through}));
+    let end = arc(json!([15, 0]), json!([20, 5]), json!([15, 10]));
+    let round = vec![line(json!([[0, 10], [0, 0], [15, 0]])), end.clone(), line(json!([[15, 10], [0, 10]]))];
+    let slot = vec![line(json!([[0, 0], [15, 0]])), end, line(json!([[15, 10], [0, 10]])), arc(json!([0, 10]), json!([-5, 5]), json!([0, 0]))];
+    let triangle = vec![("sketch.line", json!({"points": [[0, 0], [20, 0], ["20*cos(60)", "20*sin(60)"]], "closed": true}))];
+    let wall = |at: [f64; 3]| json!(at);
+    let (half, root) = (25.0 * PI / 2.0, 100.0 * 3.0_f64.sqrt());
+    let cases = [
+        ("round end", round, 150.0 + half, true, vec![wall([0.0, 5.0, 4.0]), wall([7.0, 0.0, 4.0]), wall([20.0, 5.0, 4.0])]),
+        ("slot", slot, 150.0 + 2.0 * half, true, vec![wall([-5.0, 5.0, 4.0]), wall([7.0, 0.0, 4.0]), wall([20.0, 5.0, 4.0])]),
+        ("triangle", triangle, root, false, vec![wall([10.0, 0.0, 4.0])]),
+    ];
+    let hole =
+        || ("solid.cylinder", json!({"base": [10, 5, -1], "radius": 1, "height": 20, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}));
+    let square =
+        |z: f64, op: &str| ("solid.box", json!({"corner": [9, 4, z], "length": 2, "width": 2, "height": 3, "operation": op, "targets": ["P"]}));
+    for (what, sides, area, trimmed, walls) in cases {
+        let top = json!([10, 5, 8]);
+        let mut all = vec![top.clone(), json!([10, 5, 0])];
+        all.extend(walls);
+        for (faces, (command, tool), more) in [
+            (vec![top.clone()], hole(), -8.0 * PI),
+            (all, hole(), -8.0 * PI),
+            (vec![top.clone()], square(7.0, "join"), 8.0),
+            (vec![top], square(5.0, "cut"), -12.0),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            for (draw, params) in &sides {
+                run(&mut s, draw, params.clone());
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 8, "body_name": "P"}));
+            let r = convert(&mut s, json!({"faces": faces, "body": "P"}));
+            assert_eq!(r["faces"][0]["trimmed"], json!(trimmed), "{what}: {r}");
+            assert!(near(volume(&s, "P"), 8.0 * area), "{what}: {}", volume(&s, "P"));
+            run(&mut s, command, tool);
+            let want = 8.0 * area + more;
+            assert!(near(volume(&s, "P"), want), "{what}, {command}: {}, not {want}", volume(&s, "P"));
+        }
+    }
 }

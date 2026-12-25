@@ -2787,6 +2787,9 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceInsertKnot { .. }
+        | FeatureKind::SurfaceRemoveKnots { .. }
+        | FeatureKind::SurfaceConvertToNurbs { .. }
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),

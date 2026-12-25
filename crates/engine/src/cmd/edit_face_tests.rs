@@ -651,6 +651,263 @@ fn form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo() {
     assert!((v - cylinder).abs() <= 1e-6 * cylinder, "{v} {cylinder}");
 }
 
+/// A prism 10 mm tall on the closed outline `corners` in the XY plane.
+fn prism(s: &mut Session, name: &str, corners: Value) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": format!("{name} outline")}));
+    run(s, "sketch.line", json!({"points": corners, "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": format!("{name} outline"), "distance": 10, "body_name": name}));
+}
+
+/// Every number of a `model.control_net` reply that says what the net is and which way it runs:
+/// the degrees and counts, then the knots, points and weights.
+fn net_numbers(net: &Value) -> Vec<f64> {
+    fn gather(v: &Value, out: &mut Vec<f64>) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| gather(x, out)),
+            v => out.push(v.as_f64().unwrap_or_else(|| panic!("{v} in a net"))),
+        }
+    }
+    let mut out = Vec::new();
+    for key in ["degree", "count", "knots"] {
+        gather(&net[key]["u"], &mut out);
+        gather(&net[key]["v"], &mut out);
+    }
+    gather(&net["control_points"], &mut out);
+    if !net["weights"].is_null() {
+        gather(&net["weights"], &mut out);
+    }
+    out
+}
+
+/// Whether two nets are one, point for point in the same places, within 1e-9 mm.
+fn same_net(a: &Value, b: &Value) -> bool {
+    let (x, y) = (net_numbers(a), net_numbers(b));
+    a["surface"] == b["surface"] && x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| (p - q).abs() <= 1e-9)
+}
+
+/// Convert to NURBS puts a face on the net Edit Face moves on it (`model.control_net` with `edit`):
+/// the same points at the same indices, weights, knots and direction, untrimmed. A box's six
+/// faces, a trapezoid's and a triangle's ends, and the round face of a cylinder, a cone, a sphere
+/// and a torus. So an edit saved on the net before the conversion lands on the same points after.
+#[test]
+fn a_converted_face_has_the_net_edit_face_moved() {
+    let boxed = json!({"length": 10, "width": 20, "height": 30, "corner": [1, -2, 3], "body_name": "B"});
+    let round = |more: Value| {
+        let mut p = json!({"radius": 10, "height": 20, "base": [0, 0, 0], "body_name": "B"});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    let cases: [(&str, Value, Value); 7] = [
+        ("solid.box", boxed, json!([[6, 8, 33], [6, 8, 3], [11, 8, 18], [1, 8, 18], [6, 18, 18], [6, -2, 18]])),
+        ("trapezoid", json!([[0, 0], [20, 0], [15, 10], [5, 10]]), json!([[10, 5, 10], [10, 5, 0]])),
+        ("triangle", json!([[0, 0], [20, 0], [0, 10]]), json!([[3, 3, 10], [3, 3, 0]])),
+        ("solid.cylinder", round(json!({"axis": "Z"})), json!([[10, 0, 10]])),
+        ("solid.cone", round(json!({"height": 10})), json!([[5, 0, 5]])),
+        ("solid.sphere", json!({"radius": 5, "center": [1, 2, 3], "body_name": "B"}), json!([[6, 2, 3]])),
+        ("solid.torus", json!({"major": 10, "minor": 2, "body_name": "B"}), json!([[12, 0, 0]])),
+    ];
+    for (what, made, picks) in cases {
+        let mut s = Session::default();
+        if what.starts_with("solid.") {
+            run(&mut s, what, made);
+        } else {
+            prism(&mut s, "B", made);
+        }
+        let read = |s: &mut Session, at: &Value, edit: bool| run(s, "model.control_net", json!({"body": "B", "face": at, "edit": edit}));
+        let faces = picks.as_array().unwrap().clone();
+        let before: Vec<Value> = faces.iter().map(|at| read(&mut s, at, true)).collect();
+        let v = volume(&s, "B");
+        run(&mut s, "surface.convert_to_nurbs", json!({"body": "B", "faces": picks}));
+        for (at, was) in faces.iter().zip(&before) {
+            // the plain read, which takes spline faces only, and the edit's own
+            for edit in [false, true] {
+                let now = read(&mut s, at, edit);
+                assert!(same_net(was, &now), "{what} at {at}, edit {edit}: {was} became {now}");
+                assert_eq!((&now["trimmed"], &now["editable"]["ok"]), (&json!(false), &json!(true)), "{what} at {at}: {now}");
+            }
+        }
+        assert!((volume(&s, "B") - v).abs() <= 1e-6 * v, "{what}");
+    }
+}
+
+/// A saved freeform Edit Face with a Convert to NURBS of the same face put before it keeps its
+/// shape: the same net, each point at its place, and the same volume, with no warning. On a flat
+/// 2 by 2 net nothing else would tell the wrong corner. One corner of a 10 mm cube's top raised by 2
+/// adds the bilinear hat's 2·100/4 = 50 mm³; then a corner of a trapezoid's and of a triangle's top,
+/// and a cylinder's side widened at its top.
+#[test]
+fn a_convert_put_before_a_saved_freeform_edit_keeps_its_shape() {
+    let lifted = |at: [usize; 2]| json!([{"at": at, "by": [0, 0, 2]}]);
+    for what in ["box", "trapezoid", "triangle", "cylinder"] {
+        let mut s = Session::default();
+        let (face, moves) = match what {
+            "box" => {
+                run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "B"}));
+                (json!([5, 5, 10]), lifted([0, 0]))
+            }
+            "trapezoid" => {
+                prism(&mut s, "B", json!([[0, 0], [20, 0], [15, 10], [5, 10]]));
+                (json!([10, 5, 10]), lifted([0, 0]))
+            }
+            // the u = 0 side is the corner the triangle's collapsed side lies on
+            "triangle" => {
+                prism(&mut s, "B", json!([[0, 0], [20, 0], [0, 10]]));
+                (json!([3, 3, 10]), lifted([1, 0]))
+            }
+            _ => {
+                run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "B"}));
+                let top = edit_points(&mut s, "B", [10.0, 0.0, 10.0]).into_iter().filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9);
+                let moves: Vec<Value> = top.map(|(at, p)| json!({"at": at, "by": [0.5 * p[0], 0.5 * p[1], 0.0]})).collect();
+                (json!([10, 0, 10]), json!(moves))
+            }
+        };
+        run(&mut s, "surface.edit_face", json!({"face": face, "body": "B", "moves": moves, "freeform": true}));
+        // the edited face is the body's one spline: its net
+        let edited = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let b = &world.body("B").unwrap().body;
+            let nets: Vec<_> = (0..b.face_count()).filter_map(|f| crate::kernel::nets::face_net(b, f, usize::MAX).ok()).collect();
+            assert_eq!(nets.len(), 1, "one spline face");
+            nets.into_iter().next().unwrap()
+        };
+        let (before, v) = (edited(&s), volume(&s, "B"));
+        if what == "box" {
+            assert!((v - 1050.0).abs() <= 1e-6 * 1050.0, "{v}");
+        }
+        let edit_at = s.doc.features.len() - 1;
+        run(&mut s, "timeline.rollback", json!({"position": edit_at}));
+        run(&mut s, "surface.convert_to_nurbs", json!({"body": "B", "faces": [face]}));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert_eq!(s.doc.features.len(), edit_at + 2, "{what}: the conversion stands before the edit");
+        for r in &s.model.results {
+            assert!(r.error.is_none(), "{what}: {:?}", r.error);
+        }
+        let last = s.model.results.last().unwrap();
+        assert!(last.warning.is_none(), "{what}: {:?}", last.warning);
+        let after = edited(&s);
+        assert_eq!((after.degree, after.count), (before.degree, before.count), "{what}");
+        for (k, (a, b)) in after.points.iter().zip(&before.points).enumerate() {
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9), "{what}: net point {k} at {a:?}, was {b:?}");
+        }
+        assert!((volume(&s, "B") - v).abs() <= 1e-6 * v, "{what}: {} was {v}", volume(&s, "B"));
+    }
+}
+
+/// A plane whose net can't be all of it after a conversion says so, twice. A 60° sector (radius 10,
+/// from 30° to 90°) cut from a quarter disc has an arc cut from a longer one: a rational arc of 90°
+/// with weights 1, 1/√2, 1 has a smaller weight inside it than at its end, so the cut arc's end
+/// weights differ, and the net, which has even ones, runs along the arc at another pace. Edit Face
+/// takes the sector's net before (2 by 3 points: the centre's row, then the arc's). Convert to NURBS
+/// put before that edit replies `trimmed: true` and keeps the area (π·10²/6 = 52.360 mm²), and the
+/// edit then fails, naming the trim and the conversion. (Edit Face refuses the other 60° sector, from
+/// 0° to 60°, before any conversion: #36725.)
+#[test]
+fn a_saved_edit_after_a_conversion_that_trims_its_face_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0], [10, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "sweep": 90}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    let cut = run(&mut s, "sketch.line", json!({"points": [[0, 0], ["20*cos(30)", "20*sin(30)"]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "T", "curves": [cut], "distance": 5, "direction": "symmetric", "body_name": "W"}));
+    let face = json!([3, 6, 0]);
+    run(&mut s, "surface.trim", json!({"body": "P", "tool": {"body": "W"}, "keep": face}));
+    let net = run(&mut s, "model.control_net", json!({"body": "P", "face": face, "edit": true}));
+    assert_eq!((&net["count"], &net["trimmed"]), (&json!({"u": 2, "v": 3}), &json!(false)), "{net}");
+    run(&mut s, "surface.edit_face", json!({"face": face, "body": "P", "moves": [{"at": [1, 1], "by": [0, 0, 2]}], "freeform": true}));
+    let edit_at = s.doc.features.len() - 1;
+    run(&mut s, "timeline.rollback", json!({"position": edit_at}));
+    let r = run(&mut s, "surface.convert_to_nurbs", json!({"body": "P", "faces": [face]}));
+    let f = &r["faces"][0];
+    assert_eq!((&f["now"], &f["trimmed"], &f["exact"]), (&json!("spline"), &json!(true), &json!(true)), "{r}");
+    let area = std::f64::consts::PI * 100.0 / 6.0;
+    assert!((f["area_mm2_after"].as_f64().unwrap() - area).abs() <= 1e-6 * area, "{r}");
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let error = format!("{:?}", s.model.results.last().unwrap().error);
+    assert!(error.contains("now trimmed") && error.contains("Convert to NURBS"), "{error}");
+}
+
+/// `edit-face-loft-0.70.0.sc`, saved by the 0.70.0 release CLI: a loft 12 mm up from the corners
+/// (-10, -6) (10, -7) (9, 8) (-8, 7) to (-9, -3) (2, -12.5) (14.5, 4) (3, 11.5), the second of the upper ones
+/// moved by (1, 0.5) with an Edit Face of the wall over the first side. That edit gives the walls beside it
+/// their edges again, and 0.70.0 left one edge of the wall over the last side 4e-17 off the side of its box, so
+/// the wall read as trimmed and the next edit of it was refused. The design is evaluated again on open and gives
+/// the same solid, that wall whole: it takes an edit.
+///
+/// Its walls are ruled, so its section's corners run straight from one outline to the other and its volume is
+/// h/6 (A₀ + 4 A + A₁) exactly, of the lower, middle and upper outlines' areas: 3042 mm³.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_edit_face_beside_a_wall_saved_by_0_70_0_leaves_the_wall_whole() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-loft-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+    assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+    // where the rebuild came out differently the saved body is shown again: Undo gives the rebuilt one
+    if said.contains("came out differently") {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
+    assert!((volume(&s, "P") - 3042.0).abs() <= 1e-6 * 3042.0, "{}", volume(&s, "P"));
+    // the middles of the four walls, over the first side to the last
+    let walls = [[-1.5, -7.0, 6.0], [9.125, -1.75, 6.0], [4.625, 7.625, 6.0], [-6.0, 2.375, 6.0]];
+    for at in walls {
+        let net = run(&mut s, "model.control_net", json!({"body": "P", "face": at}));
+        assert_eq!(net["trimmed"], json!(false), "{net}");
+    }
+    let edit = json!({"moves": [{"at": [1, 1], "by": [0.5, 0, 0]}], "freeform": true, "face": walls[3], "body": "P"});
+    run(&mut s, "surface.edit_face", edit);
+}
+
+/// `edit-face-triangle-0.70.0.sc`, saved by the 0.70.0 release CLI: a prism 8 mm tall on the
+/// triangle with two sides of 20 at 60° (100√3 mm²), one corner of its top raised by 2 by a freeform
+/// Edit Face (its area by 2/3 on average: 200/√3 mm³ more), then a hole of radius 1 and
+/// 3 mm deep in its bottom (3π mm³). The top's net has a side in the triangle's first corner, whose
+/// two points 0.70.0 left 8e-10 mm apart and the edit put on the second; they are one point now, the
+/// first. The design is evaluated again on open and gives the same body, its points moved by no more
+/// than that gap.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_edit_face_of_a_triangle_saved_by_0_70_0_opens_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-triangle-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let net = |s: &Session| {
+        let world = s.world_state().unwrap();
+        let b = &world.body("P").unwrap().body;
+        let nets: Vec<_> = (0..b.face_count()).filter_map(|f| crate::kernel::nets::face_net(b, f, usize::MAX).ok()).collect();
+        assert_eq!(nets.len(), 1, "one spline face");
+        nets.into_iter().next().unwrap()
+    };
+    let saved = net(&s);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+    assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+    // where the rebuild came out differently the saved body is shown again: Undo gives the rebuilt
+    // one, so what is checked below is always the rebuild
+    if said.contains("came out differently") {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
+    let now = net(&s);
+    assert_eq!((now.degree, now.count, &now.ties), (saved.degree, saved.count, &saved.ties));
+    assert_eq!(now.point(0, 0), now.point(0, 1), "the side in the corner is one point");
+    for (a, b) in now.points.iter().zip(&saved.points) {
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9), "{a:?} was {b:?}");
+    }
+    let area = 100.0 * 3.0_f64.sqrt();
+    let want = 8.0 * area + 2.0 * area / 3.0 - 3.0 * std::f64::consts::PI;
+    assert!((volume(&s, "P") - want).abs() <= 1e-6 * want, "{} not {want}", volume(&s, "P"));
+}
+
 /// The net points of `body`'s face at `at`, sorted, to compare nets as sets of points.
 fn sorted_points(s: &mut Session, body: &str, at: [f64; 3]) -> Vec<[f64; 3]> {
     let mut points: Vec<[f64; 3]> = edit_points(s, body, at).into_iter().map(|(_, p)| p).collect();
@@ -1147,6 +1404,106 @@ fn a_move_by_an_expression_is_limited_only_where_it_goes() {
         let x = s.forms_prototype.as_ref().unwrap().control_positions()[0].x;
         assert!(x < 99_999.5, "{points}: {x}");
         assert!(s.execute("form.edit_face.move", &json!({"vertices": [0], "by": ["9 mm", 0, 0], "points": points})).is_err());
+    }
+}
+
+/// A move given as an expression names a point of the net the edit was made on, and Convert to
+/// NURBS puts a face on that net: with the conversion before the edit, there from the start or put
+/// there later, the same corner of a 10 mm cube's top follows the parameter. A corner raised by h
+/// raises the top by a quarter of it on average: 100·h/4 mm³ more.
+#[test]
+fn a_move_given_as_an_expression_keeps_its_point_over_a_conversion() {
+    for later in [false, true] {
+        let mut s = Session::default();
+        let top = box_and_lift(&mut s);
+        let at = top[1];
+        let (_, corner) = edit_points(&mut s, "Box", TOP)[1];
+        let convert = |s: &mut Session| run(s, "surface.convert_to_nurbs", json!({"body": "Box", "faces": [TOP]}));
+        if !later {
+            convert(&mut s);
+        }
+        // a converted face is a spline, so its edit needs no `freeform`
+        let moves = json!([{"at": at, "by": [0, 0, "2 * lift"]}]);
+        run(&mut s, "surface.edit_face", json!({"face": TOP, "body": "Box", "moves": moves, "freeform": later}));
+        if later {
+            let edit_at = s.doc.features.len() - 1;
+            run(&mut s, "timeline.rollback", json!({"position": edit_at}));
+            convert(&mut s);
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        }
+        for (lift, rise) in [("2 mm", 4.0), ("3 mm", 6.0), ("-1 mm", -2.0)] {
+            set_lift(&mut s, lift);
+            let when = format!("later {later}, lift {lift}");
+            box_is(&s, &when, 1000.0 + 25.0 * rise);
+            let world = s.world_state().unwrap();
+            let b = &world.body("Box").unwrap().body;
+            let nets: Vec<_> = (0..b.face_count()).filter_map(|f| crate::kernel::nets::face_net(b, f, usize::MAX).ok()).collect();
+            let [net] = nets.as_slice() else { panic!("{when}: {} spline faces", nets.len()) };
+            let off: Vec<_> = net.points.iter().filter(|p| (p[2] - 10.0).abs() > 1e-9).collect();
+            assert!(matches!(off.as_slice(), [p] if near(**p, moved([0.0, 0.0, rise], corner))), "{when}: {off:?}, from {corner:?}");
+        }
+    }
+}
+
+/// A move given as an expression names a point of the net the edit was made on, so a knot put into
+/// the face's net or taken out of it, before or after the edit, leaves it that point's move at every
+/// value of the parameter. On a flat bicubic sheet of 4 by 4 points 10 mm apart, the point at
+/// (10, 20) goes up by h = 8·lift. A knot at the middle of the knots along x puts the rows at x = 0,
+/// 5, 15, 25 and 30 and halves the heights (0, h, 0, 0) of the moved column into (0, h/2, h/2, 0, 0),
+/// whether the knot stands after the edit or is put before it. An edit made on the five rows raises
+/// the one at x = 15 by h; without the knot its net is still those five rows, that one raised.
+#[test]
+fn a_move_given_as_an_expression_keeps_its_point_when_knots_change() {
+    const CORNER: [f64; 3] = [0.0; 3];
+    let halve = |s: &mut Session| {
+        let net = run(s, "model.control_net", json!({"body": "Sheet", "face": CORNER}));
+        let along = if net["control_points"][1][0][0].as_f64().unwrap() > 1.0 { "u" } else { "v" };
+        let k: Vec<f64> = serde_json::from_value(net["knots"][along].clone()).unwrap();
+        let middle = 0.5 * (k[0] + k[k.len() - 1]);
+        run(s, "surface.insert_knot", json!({"body": "Sheet", "face": CORNER, "direction": along, "value": middle, "name": "Knot"}));
+    };
+    let raise = |s: &mut Session, x: f64| {
+        let points = edit_points(s, "Sheet", CORNER);
+        let (at, _) = points.iter().find(|(_, p)| near(*p, [x, 20.0, 0.0])).unwrap_or_else(|| panic!("no point at x = {x}: {points:?}"));
+        run(s, "surface.edit_face", json!({"body": "Sheet", "face": CORNER, "moves": [{"at": at, "by": [0, 0, "8 * lift"]}]}));
+    };
+    for what in ["knot after the edit", "knot put before the edit", "knot taken out before the edit"] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "lift", "expression": "1 mm"}));
+        let points: Vec<Vec<[f64; 3]>> = (0..4).map(|i| (0..4).map(|j| [10.0 * f64::from(i), 10.0 * f64::from(j), 0.0]).collect()).collect();
+        run(&mut s, "surface.from_net", json!({"net": {"control_points": points, "degree": {"u": 3, "v": 3}}, "body_name": "Sheet"}));
+        // where the net is off the plane, with the part of h there
+        let want: &[(f64, f64)] = match what {
+            "knot after the edit" => {
+                raise(&mut s, 10.0);
+                halve(&mut s);
+                &[(5.0, 0.5), (15.0, 0.5)]
+            }
+            "knot put before the edit" => {
+                raise(&mut s, 10.0);
+                let edit_at = s.doc.features.len() - 1;
+                run(&mut s, "timeline.rollback", json!({"position": edit_at}));
+                halve(&mut s);
+                run(&mut s, "timeline.rollback", json!({"position": "end"}));
+                &[(5.0, 0.5), (15.0, 0.5)]
+            }
+            _ => {
+                halve(&mut s);
+                raise(&mut s, 15.0);
+                run(&mut s, "timeline.suppress", json!({"feature": "Knot", "suppressed": true}));
+                &[(15.0, 1.0)]
+            }
+        };
+        for (lift, h) in [("1 mm", 8.0), ("3 mm", 24.0), ("-2 mm", -16.0)] {
+            set_lift(&mut s, lift);
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}, lift {lift}: {:?}", s.model.results);
+            let net: Vec<[f64; 3]> = edit_points(&mut s, "Sheet", CORNER).into_iter().map(|(_, p)| p).collect();
+            assert_eq!(net.len(), 20, "{what}, lift {lift}: 5 by 4 points");
+            let mut off: Vec<[f64; 3]> = net.into_iter().filter(|p| p[2].abs() > 1e-9).collect();
+            off.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let same = off.len() == want.len() && off.iter().zip(want).all(|(p, (x, part))| near(*p, [*x, 20.0, part * h]));
+            assert!(same, "{what}, lift {lift}: {off:?}, not {want:?} of {h}");
+        }
     }
 }
 

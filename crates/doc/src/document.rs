@@ -4686,6 +4686,53 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
         continuity: NetContinuity,
     },
+    /// A knot inserted into the net of the B-spline face at `face` of `body` (`surface.insert_knot`):
+    /// `value` (on the face's own parameters, as `model.control_net` reads its knots) added
+    /// `times` times to the knot vector along `direction`. The surface is the same, written on
+    /// more control points (Boehm's insertion), so the face moves only by rounding, within the
+    /// body's tolerance by the kernel's certified bound; every edge is held where it is. Refused
+    /// for a value not strictly inside its knot vector, past the degree's multiplicity, a trimmed,
+    /// rational or non-spline face. `made_on` is the net `direction` and `value` were read on
+    /// ([`NetMadeOn`]): a face an edit upstream hands on with u and v swapped takes the knot along
+    /// the same direction of the face, and one whose u and v can't be told is refused.
+    SurfaceInsertKnot {
+        body: BodyName,
+        face: FacePick,
+        direction: KnotDirection,
+        value: f64,
+        #[serde(default = "one_time", skip_serializing_if = "is_one_time")]
+        times: u32,
+        made_on: NetMadeOn,
+    },
+    /// Knots removed from the net of the B-spline face at `face` of `body`
+    /// (`surface.remove_knots`): with no `knots`, every knot the kernel removes within
+    /// `tolerance` (what `inspect.control_net_check` reports as removable knots), the body left as
+    /// it is with a warning when there is none; else those knots, each `times` times, refused
+    /// unless the kernel certifies the face within `tolerance` of where it was. The body's topology
+    /// is kept, and the edges are held or followed as Rebuild Surface's are; `continuity` as there.
+    /// `made_on` is the net the `knots` were read on, as an inserted knot's; none without `knots`.
+    SurfaceRemoveKnots {
+        body: BodyName,
+        face: FacePick,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        knots: Vec<NetKnot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        made_on: Option<NetMadeOn>,
+        #[walk(length = "Tolerance")]
+        tolerance: Expr,
+        #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
+        continuity: NetContinuity,
+    },
+    /// The faces at `faces` of `body` put on their exact NURBS forms (`surface.convert_to_nurbs`):
+    /// a plane, cylinder, cone, sphere or torus face becomes a face on the B-spline surface it is
+    /// (rational for the round ones), so its edges and names stay and every point is where it was.
+    /// Its net is the one a freeform `EditFace` moves, so such an edit after it holds. A face
+    /// already on a B-spline surface is left as it is, with a warning; a blend or sweep face is
+    /// refused.
+    SurfaceConvertToNurbs {
+        body: BodyName,
+        faces: Vec<FacePick>,
+    },
     /// A sheet body of one face on the B-spline surface `net` gives, over the surface's whole
     /// natural box (`surface.from_net`): the net as it was given, in the feature's component's
     /// frame. A polynomial net's knots and points are the face's exactly; a rational one's are
@@ -5262,7 +5309,7 @@ pub struct NetData {
 }
 
 /// A net's full knot vectors along u and v.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NetKnots {
     pub u: Vec<f64>,
     pub v: Vec<f64>,
@@ -5329,6 +5376,20 @@ pub struct EditFaceBase {
     pub same_sense: Option<bool>,
 }
 
+/// The net of the face an edit that names u and v was made on: what an [`EditFaceBase`] says of
+/// it, under the same names, and its knots. A later evaluation tells from it whether the face it
+/// finds has the same u and v, them swapped, or a net on which that can't be told
+/// (`eval_net_edit::net_runs`): the sense alone does not say, since Reverse Normal turns it and
+/// keeps u and v.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetMadeOn {
+    pub degree: NetCounts,
+    pub count: NetCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_sense: Option<bool>,
+    pub knots: NetKnots,
+}
+
 /// What a face next to a rebuilt one keeps with it across their shared edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -5344,6 +5405,36 @@ impl NetContinuity {
     pub fn is_keep(&self) -> bool {
         *self == NetContinuity::Keep
     }
+}
+
+/// Which knot vector of a face's net a knot is in: the u knots or the v knots (as
+/// `model.control_net` reads them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnotDirection {
+    U,
+    V,
+}
+
+/// A knot of a face's net to remove (`FeatureKind::SurfaceRemoveKnots`): its knot vector, its
+/// value on the face's own parameters, and how many times.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetKnot {
+    pub direction: KnotDirection,
+    pub value: f64,
+    #[serde(default = "one_time", skip_serializing_if = "is_one_time")]
+    pub times: u32,
+}
+
+/// A knot inserted or removed once unless said otherwise.
+fn one_time() -> u32 {
+    1
+}
+
+/// Whether `times` is the default, once.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+fn is_one_time(times: &u32) -> bool {
+    *times == 1
 }
 
 /// How Extend continues a surface past its edges.
@@ -6767,6 +6858,9 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
+            FeatureKind::SurfaceInsertKnot { .. } => "InsertKnotFeature",
+            FeatureKind::SurfaceRemoveKnots { .. } => "RemoveKnotsFeature",
+            FeatureKind::SurfaceConvertToNurbs { .. } => "ConvertToNurbsFeature",
             FeatureKind::SurfaceFromNet { .. } => "NetSurfaceFeature",
             FeatureKind::EditFace { .. } => "EditFaceFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
@@ -6894,6 +6988,9 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
+            FeatureKind::SurfaceInsertKnot { .. } => "surface_insert_knot",
+            FeatureKind::SurfaceRemoveKnots { .. } => "surface_remove_knots",
+            FeatureKind::SurfaceConvertToNurbs { .. } => "surface_convert_to_nurbs",
             FeatureKind::SurfaceFromNet { .. } => "surface_from_net",
             FeatureKind::EditFace { .. } => "edit_face",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
@@ -7008,6 +7105,9 @@ impl FeatureKind {
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
             "RebuildFeature" => "surface_rebuild",
+            "InsertKnotFeature" => "surface_insert_knot",
+            "RemoveKnotsFeature" => "surface_remove_knots",
+            "ConvertToNurbsFeature" => "surface_convert_to_nurbs",
             "NetSurfaceFeature" => "surface_from_net",
             "EditFaceFeature" => "edit_face",
             "MorphFeature" => "surface_morph",
@@ -7142,6 +7242,9 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
+            FeatureKind::SurfaceInsertKnot { .. } => DefaultFeatureKind::InsertKnot,
+            FeatureKind::SurfaceRemoveKnots { .. } => DefaultFeatureKind::RemoveKnots,
+            FeatureKind::SurfaceConvertToNurbs { .. } => DefaultFeatureKind::ConvertToNurbs,
             FeatureKind::SurfaceFromNet { .. } => DefaultFeatureKind::NetSurface,
             FeatureKind::EditFace { .. } => DefaultFeatureKind::EditFace,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
@@ -7403,6 +7506,9 @@ define_default_feature_kinds!(
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
+    InsertKnot => ("InsertKnot", "feature_name.InsertKnot", Some("cmd.surface_insert_knot")),
+    RemoveKnots => ("RemoveKnots", "feature_name.RemoveKnots", Some("cmd.surface_remove_knots")),
+    ConvertToNurbs => ("ConvertToNurbs", "feature_name.ConvertToNurbs", Some("cmd.surface_convert_to_nurbs")),
     NetSurface => ("NetSurface", "feature_name.NetSurface", Some("cmd.surface_from_net")),
     EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),

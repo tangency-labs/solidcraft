@@ -189,6 +189,204 @@ fn grid(dom: [[f64; 2]; 2], n: usize) -> Vec<[f64; 2]> {
     out
 }
 
+/// A net put on a plane ([`form::on_plane`]) has each control point dropped square onto it, by hand
+/// on the plane through (0, 0, 1) along x and (0, 4, 3), whose unit normal is n = (0, -3, 4)/5:
+/// (2, 5, 0) is (5·(-3) + (0 - 1)·4)/5 = -3.8 from it and lands on (2, 5 - 0.6·3.8, 0.8·3.8) =
+/// (2, 2.72, 3.04); (1, 0, 1) and (3, 4, 4) are on it and stay; (0, 0, 6) is 4 above it and lands on
+/// (0, 2.4, 2.8). With weights w the homogeneous points are w times these. Knots, weights and places
+/// stay, whichever way the plane is given. A net on z = 7 put on that plane is itself, bit for bit;
+/// a surface that is no spline, a plane that is none and axes with no normal have no answer.
+#[test]
+fn a_net_put_on_a_plane_has_each_point_dropped_square_onto_it() {
+    let planes = [
+        Surface::Plane {
+            origin: [0.0, 0.0, 1.0],
+            u_axis: [2.0, 0.0, 0.0],
+            v_axis: [0.0, 4.0, 3.0],
+        },
+        Surface::PlaneThrough {
+            origin: [0.0, 0.0, 1.0],
+            u_point: [1.0, 0.0, 1.0],
+            v_point: [0.0, 4.0, 4.0],
+        },
+    ];
+    let knots = || vec![0.0, 0.0, 1.0, 1.0];
+    let off = [
+        [[2.0, 5.0, 0.0], [1.0, 0.0, 1.0]],
+        [[3.0, 4.0, 4.0], [0.0, 0.0, 6.0]],
+    ];
+    let on = [
+        [[2.0, 2.72, 3.04], [1.0, 0.0, 1.0]],
+        [[3.0, 4.0, 4.0], [0.0, 2.4, 2.8]],
+    ];
+    let weights = [[1.0, 0.5], [2.0, 0.25]];
+    let spline = |points: [[[f64; 3]; 2]; 2]| Surface::Spline {
+        u_knots: knots(),
+        v_knots: knots(),
+        points: points.iter().map(|row| row.to_vec()).collect(),
+    };
+    let rational = Surface::RationalSpline {
+        u_knots: knots(),
+        v_knots: knots(),
+        homogeneous: (0..2)
+            .map(|i| {
+                (0..2)
+                    .map(|j| {
+                        let ([x, y, z], w) = (off[i][j], weights[i][j]);
+                        [x * w, y * w, z * w, w]
+                    })
+                    .collect()
+            })
+            .collect(),
+    };
+    for plane in &planes {
+        let Some(Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        }) = form::on_plane(&spline(off), plane)
+        else {
+            panic!("a polynomial net stays one");
+        };
+        assert_eq!((u_knots, v_knots), (knots(), knots()));
+        let Some(Surface::RationalSpline { homogeneous, .. }) = form::on_plane(&rational, plane)
+        else {
+            panic!("a rational net stays one");
+        };
+        for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let (want, w) = (on[i][j], weights[i][j]);
+            let (p, h) = (points[i][j], homogeneous[i][j]);
+            assert_eq!(h[3], w, "the weight of {i}, {j}");
+            for c in 0..3 {
+                assert!((p[c] - want[c]).abs() <= 1e-14, "{i}, {j}: {p:?}");
+                assert!((h[c] - want[c] * w).abs() <= 1e-14, "{i}, {j}: {h:?}");
+            }
+        }
+    }
+    let level = Surface::Plane {
+        origin: [0.3, -0.7, 7.0],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let flat = spline([
+        [[0.1, 0.2, 7.0], [0.1, 9.7, 7.0]],
+        [[5.3, 0.2, 7.0], [4.9, 9.7, 7.0]],
+    ]);
+    assert_eq!(form::on_plane(&flat, &level), Some(flat.clone()));
+    let folded = Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [2.0, 0.0, 0.0],
+    };
+    let cylinder = Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    };
+    assert_eq!(form::on_plane(&flat, &folded), None);
+    assert_eq!(form::on_plane(&flat, &cylinder), None);
+    assert_eq!(form::on_plane(&level, &level), None);
+}
+
+/// A plane's NURBS form ([`form::plane`]) is the plane on the plane's own parameters: the
+/// bilinear interpolation of an affine map is that map, so at every (u, v) of the box the form's
+/// point is the plane's and its partials are the plane's axes, to the rounding of the four corner
+/// evaluations and the blend (coordinates of size 100 here: a few units in the last place,
+/// < 1e-12). Its knots are the box it is asked over ([`form::bilinear`]), its corners included.
+/// A plane through three points the same; another kind, an empty or reversed box, and a box that
+/// is not finite have none.
+#[test]
+fn a_plane_s_form_is_the_plane_on_its_own_parameters() {
+    let planes = [
+        Surface::Plane {
+            origin: [100.0, -20.0, 3.0],
+            u_axis: [0.6, 0.8, 0.0],
+            v_axis: [0.0, 0.0, 2.0],
+        },
+        Surface::PlaneThrough {
+            origin: [1.0, 2.0, 3.0],
+            u_point: [4.0, 2.0, 3.0],
+            v_point: [1.0, 2.0, -7.0],
+        },
+    ];
+    let dom = [[-12.5, 40.0], [3.0, 17.25]];
+    for s in &planes {
+        let form = form::plane(s, dom).unwrap();
+        let Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } = &form
+        else {
+            panic!("a plane's form is a polynomial spline: {form:?}");
+        };
+        assert_eq!(u_knots, &vec![-12.5, -12.5, 40.0, 40.0]);
+        assert_eq!(v_knots, &vec![3.0, 3.0, 17.25, 17.25]);
+        assert_eq!((points.len(), points[0].len()), (2, 2));
+        let (a, b) = (
+            SurfaceEval::new(s).unwrap(),
+            SurfaceEval::new(&form).unwrap(),
+        );
+        let corners = [
+            [dom[0][0], dom[1][0]],
+            [dom[0][0], dom[1][1]],
+            [dom[0][1], dom[1][0]],
+            [dom[0][1], dom[1][1]],
+        ];
+        for uv in grid(dom, 12).into_iter().chain(corners) {
+            let (p, pu, pv) = a.derivs(uv[0], uv[1]).unwrap();
+            let (q, qu, qv) = b.derivs(uv[0], uv[1]).unwrap();
+            assert!(close(p, q, 1e-12), "{s:?} at {uv:?}: {p:?} vs {q:?}");
+            assert!(
+                close(pu, qu, 1e-12) && close(pv, qv, 1e-12),
+                "{s:?} at {uv:?}: partials"
+            );
+        }
+    }
+    let cylinder = Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    };
+    assert!(form::plane(&cylinder, dom).is_none());
+    for bad in [
+        [[1.0, 1.0], [0.0, 1.0]],
+        [[2.0, 1.0], [0.0, 1.0]],
+        [[0.0, 1.0], [0.0, f64::INFINITY]],
+        [[f64::NAN, 1.0], [0.0, 1.0]],
+    ] {
+        assert!(form::plane(&planes[0], bad).is_none(), "{bad:?}");
+    }
+}
+
+/// The box a face's trims reach ([`form::reach`]) is its own box grown to the dehomogenised
+/// control points: over the box [0, 1] × [0, 2], a polynomial point (1.5, 0.5) takes u to 1.5,
+/// the rational [−1, 3, 2] is (−0.5, 1.5) and takes u down to −0.5, and [1, 5, 2] is (0.5, 2.5)
+/// and takes v up to 2.5 (all exact in binary), so the box is [−0.5, 1.5] × [0, 2.5]. Points
+/// inside leave the box as it is. A weight of zero, a negative or non-finite one, a coordinate
+/// that is not finite and a point whose division overflows give none.
+#[test]
+fn a_face_s_reach_is_its_box_grown_to_its_pcurves_control_points() {
+    let dom = [[0.0, 1.0], [0.0, 2.0]];
+    assert_eq!(
+        form::reach(dom, [[1.5, 0.5, 1.0], [-1.0, 3.0, 2.0], [1.0, 5.0, 2.0]]),
+        Some([[-0.5, 1.5], [0.0, 2.5]])
+    );
+    assert_eq!(
+        form::reach(dom, [[0.5, 1.0, 1.0], [1.0, 2.0, 2.0]]),
+        Some(dom)
+    );
+    assert_eq!(form::reach(dom, []), Some(dom));
+    for bad in [
+        [0.5, 0.5, 0.0],
+        [0.5, 0.5, -1.0],
+        [0.5, 0.5, f64::NAN],
+        [f64::INFINITY, 0.5, 1.0],
+        [0.5, f64::NAN, 1.0],
+        [1e300, 0.0, 1e-10],
+    ] {
+        assert_eq!(form::reach(dom, [bad]), None, "{bad:?}");
+    }
+}
+
 /// Each analytic kind, in closed form and as its exact NURBS form on NLib, lies on its exact
 /// surface with its exact normal and principal curvatures, to rounding. (Bench, 160 × 160
 /// samples: point ≤ 1.1e-15, normal ≤ 2.7e-15 rad, curvature ≤ 1.9e-14 per size for every

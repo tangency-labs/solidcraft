@@ -137,7 +137,10 @@ fn changed_face(why: &NetRefused) -> String {
         NetRefused::NotSpline { kind } => {
             format!("it is now a {kind} surface, which has no control net to edit")
         }
-        NetRefused::Trimmed => "it is now trimmed: an upstream change cut or split it inside its surface".to_owned(),
+        NetRefused::Trimmed => {
+            "it is now trimmed: an upstream change cut or split it inside its surface, or Convert to NURBS put it on a surface larger than the face"
+                .to_owned()
+        }
         why => why.to_string(),
     }
 }
@@ -291,7 +294,7 @@ mod tests {
         let plane = refused(NetEditRefused::Net { face: 0, why: NetRefused::NotSpline { kind: "plane" } }, &base, &field, &now);
         assert!(matches!(&plane, DocError::Invalid(w) if w.contains("now a plane surface") && w.contains("no control net to edit")), "{plane:?}");
         let trimmed = refused(NetEditRefused::Net { face: 0, why: NetRefused::Trimmed }, &base, &field, &now);
-        assert!(matches!(&trimmed, DocError::Invalid(w) if w.contains("now trimmed")), "{trimmed:?}");
+        assert!(matches!(&trimmed, DocError::Invalid(w) if w.contains("now trimmed") && w.contains("Convert to NURBS")), "{trimmed:?}");
         assert_eq!(
             refused(NetEditRefused::Stopped("cancelled".into()), &base, &field, &now),
             DocError::Kernel(kernel::KernelError::Stopped("Edit Face: cancelled".into()))

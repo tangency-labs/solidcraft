@@ -1668,6 +1668,7 @@ surface.chamfer .a<FilletFace>.point Point3
 surface.chamfer .b<FilletFace>.point Point3
 surface.chamfer .distance LengthExpr
 surface.chamfer .distance2 LengthExpr
+surface.convert_to_nurbs .faces<RebuildFaces>[] Point3
 surface.edit_face .face<EditFacePick> Point3
 surface.edit_face .moves<EditMoves>[].by PointExpr3
 surface.edit_face .moves<EditMoves>[].by<PointExpr3>.x LengthExpr
@@ -1725,6 +1726,9 @@ surface.patch .points[] Point3
 surface.patch .profiles<Profiles>[].point Point2
 surface.rebuild .faces<RebuildFaces>[] Point3
 surface.rebuild .tolerance LengthExpr
+surface.insert_knot .face<KnotFace> Point3
+surface.remove_knots .face<KnotFace> Point3
+surface.remove_knots .tolerance LengthExpr
 surface.reverse_normal .faces[] Point3
 surface.revolve .axis<RevolveAxis>.edge Point3
 surface.revolve .axis<RevolveAxis>.face Point3

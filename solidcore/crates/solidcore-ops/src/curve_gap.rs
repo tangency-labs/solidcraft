@@ -3,12 +3,14 @@
 //! ([`Body::curve_face_gap_bound`]) so applications name no kernel type for it, and the gap of a
 //! record pcurve from its edge's curve at equal parameters on a record face's surface
 //! ([`GapFace::same_parameter_gap`]), for an importer that sets an edge's tolerance before the
-//! body exists. Only the conversion and the call: the bound is the kernel's (for a line, the
-//! kernel's bound on its end segment plus the kernel's bound on the segment's distance from it).
+//! body exists, and for the straight pcurve of an edge along a side of its face
+//! ([`GapFace::corner_line`]). Only the conversion and the call: the bound is the kernel's (for a
+//! line, the kernel's bound on its end segment plus the kernel's bound on the segment's distance
+//! from it).
 
 use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::curve::curve::CurveKind;
-use solidcore::curve::from_parameters::{from_parameters, uv_trim_on_edge};
+use solidcore::curve::from_parameters::{from_parameters, uv_trim_on_edge, zone_tolerance};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW};
@@ -25,6 +27,10 @@ use crate::body::Body;
 use crate::order::{self, Order};
 use crate::session::{read_body, run};
 use crate::{Error, Result};
+
+/// The gap (mm) below which [`GapFace::holds`] asks for no tighter bound: a hundredth of the
+/// zone of the finest tolerance a file states (1e-7 mm is held within 5e-8).
+const LINE_GAP_FLOOR: f64 = 5e-10;
 
 /// A record spline or rational spline read as the kernel's curve.
 pub struct GapCurve(BSplineCurve);
@@ -258,6 +264,56 @@ impl GapFace {
                 }
             }))
         })
+    }
+
+    /// The pcurve of an edge `curve` over `interval` that runs along a side of the face's B-spline
+    /// from corner to corner: the straight line from `from` to `to`, the side's ends in (u, v) in
+    /// the edge's own direction, at the edge's own pace. `None` where that line is not proved within
+    /// the zone of `tolerance` of the edge at every parameter ([`Self::same_parameter_gap`],
+    /// [`zone_tolerance`]: what the kernel holds a trim to): an edge that is not that side, runs on
+    /// it at another pace, or leaves it anywhere between its ends.
+    ///
+    /// For a face put on a patch made of its own edges (`surface_cvs::convert_faces`), whose sides
+    /// are known: the line's points are the corners given, bit for bit, so the face is the patch's
+    /// whole box, where a projected end lies off it by the projection's rounding.
+    ///
+    /// # Errors
+    /// Those of [`Self::same_parameter_gap`]; [`Error::Argument`] for a corner not finite or a
+    /// `tolerance` that is not positive.
+    pub fn corner_line(
+        &self,
+        curve: &Record,
+        interval: [f64; 2],
+        [from, to]: [[f64; 2]; 2],
+        tolerance: f64,
+    ) -> Result<Option<Curve2>> {
+        if tolerance.is_nan() || tolerance <= 0.0 {
+            return Err(Error::Argument);
+        }
+        let [t0, t1] = interval;
+        let line = Curve2::Spline {
+            knots: vec![t0, t0, t1, t1],
+            points: vec![from, to],
+        };
+        let zone = zone_tolerance(tolerance);
+        Ok(self.holds(curve, interval, &line, zone)?.then_some(line))
+    }
+
+    /// Whether the image of `pcurve` on the face's surface is proved within `within` (mm) of
+    /// `curve` at every parameter of `interval` ([`Self::same_parameter_gap`]).
+    ///
+    /// # Errors
+    /// Those of [`Self::same_parameter_gap`].
+    pub fn holds(
+        &self,
+        curve: &Record,
+        interval: [f64; 2],
+        pcurve: &Curve2,
+        within: f64,
+    ) -> Result<bool> {
+        let gap =
+            self.same_parameter_gap(curve, interval, pcurve, LINE_GAP_FLOOR, [within, within])?;
+        Ok(gap.is_some_and(|g| g <= within))
     }
 }
 

@@ -19,9 +19,10 @@ use solidcore::nurbs::srf_rebuild::{knots_onto, uniform_on};
 use solidcore_ops::continuity::ContinuityTolerances;
 use solidcore_ops::stitch::{open_edges, sew};
 use solidcore_ops::surface_cvs::{
-    edit_faces, face_net, falloff_weight, move_face_cvs, move_face_net, tied_points, EdgeKind,
-    EditLimits, EditRefusal, EditReport, FacePoint, FaceRebuild, Falloff, Net, NetRefusal, Picks,
-    SeamMismatch, Shape, EDIT_MAX_SAMPLES, REBUILD_MAX_SAMPLES,
+    edit_faces, edit_faces_with, face_net, falloff_weight, move_face_cvs, move_face_net,
+    tied_points, Direction, EdgeKind, EditLimits, EditRefusal, EditReport, FaceMake, FacePoint,
+    FaceRebuild, Falloff, KnotTimes, Make, Net, NetRefusal, Picks, SeamMismatch, Shape,
+    EDIT_MAX_SAMPLES, REBUILD_MAX_SAMPLES,
 };
 use solidcore_ops::sweep::{extrude, loft, Curve as Curve3, DraftCorner};
 use solidcore_ops::{
@@ -2292,6 +2293,82 @@ fn an_offset_field_that_moves_a_side_takes_the_face_across_it_along() {
     let (body, _) = Body::from_record(&out, true).unwrap();
     let report = body.check(CheckLevel::Geometry).unwrap();
     assert!(report.is_valid(), "{}", report.text);
+}
+
+/// solidcraft#35419's review: knot edits of two faces that share an edge keep each face's own
+/// knots, whose control points are already on them. The two waves' walls meet at two vertical
+/// edges, along v (degree 1, the extrusion). The same knot inserted in both, at the middle of v
+/// (the middle either way the walls run), gives both walls that knot along their inner edges: the
+/// edit is made, each wall one column more, the inserted value in each wall's v knots exactly,
+/// the vertical edges inner and the four cap edges held. A quarter in one wall and two fifths in
+/// the other (never one knot whichever way they run: 1 - 1/4 is not 2/5) is refused naming the
+/// walls, never made by putting one wall's points on the other's knots.
+#[test]
+fn knot_edits_of_two_walls_agree_along_their_inner_edges_or_are_refused() {
+    let r = two_waves();
+    let walls: Vec<usize> = (0..r.faces.len())
+        .filter(|&f| matches!(r.faces[f].surface, Surface::Spline { .. }))
+        .collect();
+    assert_eq!(walls.len(), 2);
+    let limits = EditLimits {
+        tolerance: 1e-9,
+        keep: None,
+    };
+    // each wall's v (the extrusion: degree 1) and the value at `at` of its domain that way
+    let along = |f: usize| {
+        let net = face_net(&r, f).unwrap();
+        let d = net
+            .degree
+            .iter()
+            .position(|&g| g == 1)
+            .expect("an extruded wall");
+        let (lo, hi) = (net.knots[d][0], *net.knots[d].last().unwrap());
+        (net, d, lo, hi)
+    };
+    let insert = |f: usize, at: f64| {
+        let (_, d, lo, hi) = along(f);
+        FaceMake {
+            face: f,
+            make: Make::InsertKnots(vec![KnotTimes {
+                direction: if d == 0 { Direction::U } else { Direction::V },
+                value: lo + (hi - lo) * at,
+                times: 1,
+            }]),
+        }
+    };
+    let both = [insert(walls[0], 0.5), insert(walls[1], 0.5)];
+    let (after, report) = edit_faces_with(&r, &both, &limits).unwrap();
+    for &f in &walls {
+        let (net, d, lo, hi) = along(f);
+        let now = face_net(&after, f).unwrap();
+        let mut count = [net.rows, net.cols];
+        count[d] += 1;
+        assert_eq!([now.rows, now.cols], count, "wall {f}");
+        assert!(
+            now.knots[d].contains(&(lo + (hi - lo) * 0.5)),
+            "{:?}",
+            now.knots[d]
+        );
+    }
+    let k = kinds(&report);
+    assert_eq!(
+        k.iter()
+            .filter(|(_, kind)| *kind == EdgeKind::Inner)
+            .count(),
+        2,
+        "{report:?}"
+    );
+    assert_eq!(
+        k.iter().filter(|(_, kind)| *kind == EdgeKind::Held).count(),
+        4,
+        "{report:?}"
+    );
+    Body::from_record(&after, false).unwrap();
+    let apart = [insert(walls[0], 0.25), insert(walls[1], 0.4)];
+    match edit_faces_with(&r, &apart, &limits) {
+        Err(EditRefusal::SpansDiffer { faces, .. }) => assert_eq!(faces, [walls[0], walls[1]]),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
 }
 
 /// Edit Face on an analytic face, asked for: a cylinder's side (radius 2, height 5) on its exact

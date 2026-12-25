@@ -717,6 +717,12 @@ surface_rebuild
   inputs:
     Tolerance = srebuild.tolerance (Length)
   expressions: srebuild.tolerance
+surface_insert_knot
+surface_remove_knots
+  inputs:
+    Tolerance = sremk.tolerance (Length)
+  expressions: sremk.tolerance
+surface_convert_to_nurbs
 surface_from_net
 edit_face
   inputs:

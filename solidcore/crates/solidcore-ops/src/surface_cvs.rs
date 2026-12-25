@@ -33,7 +33,7 @@ use solidcore::nurbs::srf_tool::p3::remove_all_knots;
 use solidcore::SolidError;
 use solidcore::Vec3;
 use solidcore_record::brep::{
-    knot_domain, Brep, Curve, Curve2, Face, Loop, Natural, OrientedEdge, Shell, Surface,
+    knot_domain, Brep, Curve, Curve2, Edge, Face, Loop, Natural, OrientedEdge, Shell, Surface,
     MAX_SPLINE_DEGREE,
 };
 
@@ -45,6 +45,7 @@ use solidcore::topology::brep::sheet::editable_sheet;
 use solidcore::topology::face::p1::calculate_uv_domain_from_uv_trim_curves;
 
 use crate::body::Body;
+use crate::curve_gap::GapFace;
 use crate::error::status;
 use crate::session::with_body;
 use crate::session::{read_body, run};
@@ -53,12 +54,15 @@ use crate::sweep::coord_ok;
 use crate::{Error, Result};
 use solidcore::surface::side::BoxSide;
 
+mod convert;
 mod edit;
 mod field;
 pub mod relief;
+pub use convert::{convert_faces, convert_faces_unchecked, ConvertRefusal, FaceConverted};
 pub use edit::{
-    edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
-    NetShape, EDIT_MAX_SAMPLES,
+    edit_faces, edit_faces_with, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport,
+    FaceEdited, FaceMake, FaceRebuild, KnotTimes, Make, NetShape, EDIT_MAX_SAMPLES,
+    KNOT_MAX_POINTS,
 };
 pub use field::{field_face, field_of_moves, field_plus, offset_field, soft_points};
 pub use solidcore::nurbs::offset_field::{Lock as FieldLock, Locks as FieldLocks, OffsetField};
@@ -592,12 +596,23 @@ pub fn move_cvs(sheet: &Brep, moves: &[((usize, usize), [f64; 3])]) -> Result<Br
 /// kernel refuses; [`Error::Unsupported`] for a face that is not its surface's whole box or has
 /// no exact NURBS form; the kernel's status.
 fn face_sheet(body: &Brep, face: usize) -> Result<Brep> {
-    let Some(rf) = body.faces.get(face) else {
+    if body.faces.get(face).is_none() {
         return Err(Error::Argument);
-    };
+    }
     let (kb, order) = Body::from_record(body, true)?;
-    let f = crate::order::face(&order, face)?;
-    let sheet = read_body("surface_cvs::face_sheet", &kb, |k, b| {
+    face_sheet_of(body, &kb, &order, face)
+}
+
+/// [`face_sheet`] of the record `body` that the kernel holds already as `kb` (its faces by
+/// `order`): the one place a face's editable net is made, for the net edits and for
+/// [`convert_faces`], which puts a planar face on it.
+///
+/// # Errors
+/// As [`face_sheet`].
+fn face_sheet_of(body: &Brep, kb: &Body, order: &crate::Order, face: usize) -> Result<Brep> {
+    let rf = body.faces.get(face).ok_or(Error::Argument)?;
+    let f = crate::order::face(order, face)?;
+    let sheet = read_body("surface_cvs::face_sheet", kb, |k, b| {
         Ok(editable_sheet(k, b, f).map_err(status))
     })??;
     if let Some(s) = sheet {
@@ -1326,11 +1341,11 @@ fn splice_judged(
             }
         }
     }
-    // each edited face on its moved surface: the use of each edge its own sheet gave the sheet's
-    // pcurve on its side (exact: the edge is the sheet's, and runs the same way now), every other
-    // made again on the surface (a kept edge, or one another face's sheet gave, has its own
-    // parameter, not this sheet's)
-    let mut exact: Vec<Vec<usize>> = Vec::new();
+    // each edited face on its moved surface, its edges along the sides of its box they were on, bit
+    // for bit where that is known ([`OnSide`]; an edge that did not move stays as far off its side as
+    // it was), so a face that is its surface's whole box still reads as it; any other use is made
+    // again on the surface
+    let mut exact: Vec<Vec<(usize, usize)>> = Vec::new();
     for (x, edit) in edits.iter().enumerate() {
         let [new_face] = edit.moved.faces.as_slice() else {
             return Err(Error::Argument);
@@ -1343,29 +1358,27 @@ fn splice_judged(
         f.surface = new_face.surface.clone();
         f.nurbs.clone_from(&new_face.nurbs);
         f.domain = new_face.domain;
+        // whether the sheet is on the face's own parameters ([`sheet_sided_loop`])
+        let own_box = !edit.in_order && !planar(old_face) && old_face.domain == new_face.domain;
+        let on = GapFace::new(&new_face.surface, new_face.domain)?;
         if let Some(Loop::Edges { edges }) = f.loops.first_mut() {
             for (p, (u, (_, side))) in edges.iter_mut().zip(&old_loop).enumerate() {
-                let given_here = moved_edges
-                    .iter()
-                    .any(|&(e, _, by)| by == x && usize::try_from(u.edge).is_ok_and(|i| i == e));
-                let same = new_loop
-                    .iter()
-                    .find(|(n, s)| given_here && s == side && n.forward == u.forward);
-                if let Some((n, _)) = same {
-                    u.pcurve = n.pcurve.clone();
-                    kept.push(p);
-                } else if !edit.in_order
-                    && !edit.changed.contains(side)
-                    && new_face.domain == old_face.domain
-                    && side_in(old_face.domain, &u.pcurve).is_none()
-                    && matches!(old_face.surface, Surface::Spline { .. })
-                    && !moved_edges
-                        .iter()
-                        .any(|&(e, _, _)| usize::try_from(u.edge).is_ok_and(|i| i == e))
-                {
-                    // a fitted edge on a side that stayed: its pcurve still runs along it, and
-                    // one made again need not, the edge running at its own pace
-                    kept.push(p);
+                let e = usize::try_from(u.edge).map_err(|_| Error::Argument)?;
+                let given = moved_edges.iter().find(|m| m.0 == e).map(|m| m.2);
+                let sheet_use = new_loop.iter().find(|(_, s)| s == side).map(|(n, _)| *n);
+                let edge = out.edges.get(e).ok_or(Error::Argument)?;
+                let made = OnSide {
+                    on: on.as_ref(),
+                    sheet_use,
+                    row: match given {
+                        Some(by) if by == x => Row::Given,
+                        None if own_box => Row::Unmoved,
+                        _ => Row::Other,
+                    },
+                };
+                if let Some(pcurve) = made.pcurve(u, edge, tol.max(edge.tolerance))? {
+                    u.pcurve = pcurve;
+                    kept.push((0, p));
                 }
             }
         }
@@ -1450,8 +1463,12 @@ fn splice_judged(
     }
     for &n in &refit {
         let at = edited.iter().position(|&f| f == n);
-        let kept = at.and_then(|x| exact.get(x)).map_or(&[][..], Vec::as_slice);
-        let pcurves = face_pcurves(&out, n, &moved_set, tol, at.is_some(), kept, proved)?;
+        let kept = match at {
+            Some(x) => exact.get(x).cloned().unwrap_or_default(),
+            None if proved => along_neighbour(&mut out, n, &moved_edges, tol)?,
+            None => Vec::new(),
+        };
+        let pcurves = face_pcurves(&out, n, &moved_set, tol, at.is_some(), &kept, proved)?;
         let f = out.faces.get_mut(n).ok_or(Error::Argument)?;
         for (l, ps) in f.loops.iter_mut().zip(pcurves) {
             if let Loop::Edges { edges } = l {
@@ -1573,10 +1590,104 @@ fn use_mut(b: &mut Brep, face: u32, l: u32, position: u32) -> Option<&mut Orient
     edges.get_mut(usize::try_from(position).ok()?)
 }
 
-/// The pcurves of face `n`'s loops on its surface, the kernel's ([`crate::pcurve`]): a use of
-/// an edge not in `moved` keeps its given pcurve; on the edited face (`edited`), whose surface
-/// changed, only the uses of its first loop at the positions `kept` (the moved sheet's own) do,
-/// the rest made again. A moved edge that is not on the surface within `tol` is refused as
+/// What an edit did to the edge along a side of an edited face's box ([`OnSide`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// The face's own sheet gave the edge: it is that sheet's boundary.
+    Given,
+    /// Neither the edge nor the boundary under it moved, and the face is on the parameters it had: a
+    /// row held exactly, or one no moved point is on. The use's pcurve runs along the side still,
+    /// exactly or, an edge fitted on its own, to a fit's accuracy ([`face_side`]).
+    Unmoved,
+    /// Another face's sheet gave the edge, or the face is on new parameters.
+    Other,
+}
+
+/// A side of an edited face's box, for the pcurve of an edge that runs along it.
+struct OnSide<'a> {
+    /// The face's new surface; `None` where the kernel bounds no pcurve on it.
+    on: Option<&'a GapFace>,
+    /// The use of the face's own sheet along the side.
+    sheet_use: Option<&'a OrientedEdge>,
+    row: Row,
+}
+
+impl OnSide<'_> {
+    /// The pcurve of `used`, a use of `edge` along this side: the one the use has where nothing under
+    /// it moved, also a fitted edge's a hair off the side (one made again need not run along it, the
+    /// edge running at its own pace); and on the side bit for bit, the sheet's for the edge it gave,
+    /// else the straight line from corner to corner where that is proved to be the edge within the
+    /// zone of `tolerance` ([`GapFace::corner_line`]). `None` for a moved edge with a pace of its own
+    /// along the side: the kernel finds its pcurve, by projection, which can come out a rounding off
+    /// the side.
+    fn pcurve(&self, used: &OrientedEdge, edge: &Edge, tolerance: f64) -> Result<Option<Curve2>> {
+        if self.row == Row::Unmoved {
+            return Ok(Some(used.pcurve.clone()));
+        }
+        let Some(sheet_use) = self.sheet_use else {
+            return Ok(None);
+        };
+        if self.row == Row::Given && sheet_use.forward == used.forward {
+            return Ok(Some(sheet_use.pcurve.clone()));
+        }
+        let (Some(on), Some(ends)) = (self.on, convert::side_ends(sheet_use, used.forward)) else {
+            return Ok(None);
+        };
+        on.corner_line(edge.parameters(), edge.interval, ends, tolerance)
+    }
+}
+
+/// The uses (loop, position) of the edges `moved` (each with whether it turned over) on face `n` of
+/// `b`, one no edit gave, that ran straight along a side of its box and still do: each pcurve set to the
+/// line between the ends it had, where that is proved to be the moved edge within the zone of `tol`
+/// ([`GapFace::corner_line`]), so a neighbour that is its surface's whole box still reads as it. Only on
+/// a B-spline surface: any other face has no net to read.
+fn along_neighbour(
+    b: &mut Brep,
+    n: usize,
+    moved: &[(usize, bool, usize)],
+    tol: f64,
+) -> Result<Vec<(usize, usize)>> {
+    let f = b.faces.get_mut(n).ok_or(Error::Argument)?;
+    let spline = matches!(
+        f.surface,
+        Surface::Spline { .. } | Surface::RationalSpline { .. }
+    ) && f.nurbs.is_none();
+    let mut kept = Vec::new();
+    if !spline {
+        return Ok(kept);
+    }
+    let Some(on) = GapFace::new(&f.surface, f.domain)? else {
+        return Ok(kept);
+    };
+    for (l, edges) in f.loops.iter_mut().enumerate() {
+        let Loop::Edges { edges } = edges else {
+            continue;
+        };
+        for (p, u) in edges.iter_mut().enumerate() {
+            let e = usize::try_from(u.edge).map_err(|_| Error::Argument)?;
+            let Some(&(_, turned, _)) = moved.iter().find(|m| m.0 == e) else {
+                continue;
+            };
+            let ends = side_in(f.domain, &u.pcurve).and_then(|_| convert::pcurve_ends(&u.pcurve));
+            let Some([from, to]) = ends else {
+                continue;
+            };
+            let ends = if turned { [to, from] } else { [from, to] };
+            let edge = b.edges.get(e).ok_or(Error::Argument)?;
+            if let Some(line) = on.corner_line(edge.parameters(), edge.interval, ends, tol)? {
+                u.pcurve = line;
+                kept.push((l, p));
+            }
+        }
+    }
+    Ok(kept)
+}
+
+/// The pcurves of face `n`'s loops on its surface, the kernel's ([`crate::pcurve`]): a use at one of the
+/// places `kept` (loop, position) keeps the pcurve it has, already the new one; so does a use of an
+/// edge not in `moved`, but not on the edited face (`edited`), whose surface changed; the rest are
+/// made again. A moved edge that is not on the surface within `tol` is refused as
 /// leaving the face's plane. With `proved`, a moved edge's use on a face no edit gave is made
 /// within `tol` alone, not its edge's own tolerance, as its proof is held to it.
 fn face_pcurves(
@@ -1585,7 +1696,7 @@ fn face_pcurves(
     moved: &[usize],
     tol: f64,
     edited: bool,
-    kept: &[usize],
+    kept: &[(usize, usize)],
     proved: bool,
 ) -> Result<Vec<Vec<Curve2>>> {
     let f = b.faces.get(n).ok_or(Error::Argument)?;
@@ -1609,11 +1720,8 @@ fn face_pcurves(
                 } else {
                     e.tolerance
                 },
-                given: if edited {
-                    (li == 0 && kept.contains(&p)).then_some(&u.pcurve)
-                } else {
-                    (!moved.contains(&i)).then_some(&u.pcurve)
-                },
+                given: (kept.contains(&(li, p)) || (!edited && !moved.contains(&i)))
+                    .then_some(&u.pcurve),
             });
         }
         loops.push(uses);
@@ -2216,6 +2324,54 @@ mod tests {
             ],
         };
         ruled(&a, &b, false).unwrap()
+    }
+
+    /// A record whose edge an edit turned over (its two vertices swapped, each use the other way
+    /// along it) lists its vertices out of the canonical order, which the record's check refuses:
+    /// a box's first edge meets vertices 0 and 1, so turned it meets 1 first. Put in order, the
+    /// record passes, every edge still ends at the points it did, and a record in order already
+    /// comes back as it was. A vertex nothing uses is an error.
+    #[test]
+    fn a_turned_edge_s_vertices_go_back_in_order() {
+        let (record, _) = crate::make_box([0.0; 3], [1.0, 2.0, 3.0])
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let in_order = |b: &Brep| {
+            let mut b = b.clone();
+            number_vertices(&mut b).map(|()| b)
+        };
+        assert_eq!(in_order(&record).unwrap(), record);
+        let mut turned = record.clone();
+        assert_eq!(turned.edges[0].vertices, [0, 1]);
+        turned.edges[0].vertices.swap(0, 1);
+        for r in turned.edges[0].uses.clone() {
+            let u = use_mut(&mut turned, r.face, r.r#loop, r.position).unwrap();
+            u.forward = !u.forward;
+        }
+        for r in &mut turned.edges[0].uses {
+            r.upper = !r.upper;
+        }
+        let out_of_order = crate::record_check::validate_built(&turned).unwrap_err();
+        assert!(
+            out_of_order.0.contains("vertices out of canonical order"),
+            "{out_of_order:?}"
+        );
+        let ends = |b: &Brep| -> Vec<[[f64; 3]; 2]> {
+            let at = |v: u32| b.vertices[v as usize].point;
+            b.edges.iter().map(|e| e.vertices.map(at)).collect()
+        };
+        let fixed = in_order(&turned).unwrap();
+        assert_eq!(fixed.edges[0].vertices, [0, 1]);
+        assert_eq!(ends(&fixed), ends(&turned));
+        crate::record_check::validate_built(&fixed).unwrap();
+        let loose = solidcore_record::brep::Vertex {
+            point: [0.0; 3],
+            tolerance: 1e-6,
+        };
+        let mut extra = record.clone();
+        extra.vertices.push(loose);
+        assert!(matches!(in_order(&extra), Err(Error::Argument)));
     }
 
     /// A spline sheet is not rebuilt: `editable` hands the record back borrowed (not converted),
@@ -2821,5 +2977,186 @@ mod tests {
         points[2][1][2] += 1.0;
         let check = face_net_check(&s, 0, 1000, 0.05).unwrap();
         assert_eq!(check.knots, KnotCheck::NoneRemovable, "{check:?}");
+    }
+
+    /// A knot edit of face 0 of a sheet, its edges free, no continuity kept.
+    fn knot_edit(
+        s: &Brep,
+        make: Make,
+        tolerance: f64,
+    ) -> std::result::Result<(Brep, EditReport), EditRefusal> {
+        let limits = EditLimits {
+            tolerance,
+            keep: None,
+        };
+        edit_faces_with(s, &[FaceMake { face: 0, make }], &limits)
+    }
+
+    /// `value` in u, `times` times.
+    fn in_u(value: f64, times: usize) -> KnotTimes {
+        KnotTimes {
+            direction: Direction::U,
+            value,
+            times,
+        }
+    }
+
+    /// #26034 step 4: inserting the knot 0.5 into the bicubic's u knots is Boehm's insertion into
+    /// a cubic Bézier (*The NURBS Book* §5.2, every alpha 1/2): the net `bicubic_refined` writes
+    /// down by hand, five rows on 0, 0, 0, 0, 0.5, 1, 1, 1, 1. The surface is the same, so its
+    /// certified bound is rounding, and the sheet's four edges stay free.
+    #[test]
+    fn an_inserted_knot_is_boehm_s_net_and_moves_nothing() {
+        let (after, report) =
+            knot_edit(&bicubic(), Make::InsertKnots(vec![in_u(0.5, 1)]), 1e-9).unwrap();
+        let f = report.faces[0];
+        assert_eq!(
+            (f.before.count, f.after.count),
+            ([4, 4], [5, 4]),
+            "{report:?}"
+        );
+        assert_eq!(f.after.degree, [3, 3]);
+        assert!(f.bound < 1e-12, "{f:?}");
+        assert!(
+            report.edges.iter().all(|e| e.kind == EdgeKind::Free),
+            "{report:?}"
+        );
+        let (made, hand) = (
+            face_net(&after, 0).unwrap(),
+            face_net(&bicubic_refined(), 0).unwrap(),
+        );
+        assert_eq!(made.knots, hand.knots);
+        for (a, b) in made.points.iter().zip(&hand.points) {
+            assert!((0..3).all(|k| (a[k] - b[k]).abs() <= 1e-12), "{a:?} {b:?}");
+        }
+    }
+
+    /// #26034 step 4: a removal of every removable knot takes out what `face_net_check` reports,
+    /// the same call: the refined bicubic back to 4 by 4 within rounding, after which the check
+    /// finds nothing to remove and a second removal is refused as having none.
+    #[test]
+    fn a_removal_takes_out_what_the_check_reports() {
+        let s = bicubic_refined();
+        let KnotCheck::Removable { count, .. } = face_net_check(&s, 0, 1000, 0.05).unwrap().knots
+        else {
+            panic!("the inserted knot is removable")
+        };
+        // the plain bicubic is 4 by 4 (one span each way); its refinement adds 0.5 once along u
+        assert_eq!(count, [4, 4]);
+        let (after, report) = knot_edit(&s, Make::RemoveKnots(None), 0.05).unwrap();
+        let f = report.faces[0];
+        assert_eq!(
+            (f.before.count, f.after.count),
+            ([5, 4], count),
+            "{report:?}"
+        );
+        assert!(f.bound < 1e-9, "{f:?}");
+        assert_eq!(
+            face_net_check(&after, 0, 1000, 0.05).unwrap().knots,
+            KnotCheck::NoneRemovable
+        );
+        assert_eq!(
+            knot_edit(&after, Make::RemoveKnots(None), 0.05).err(),
+            Some(EditRefusal::NoneRemovable {
+                face: 0,
+                net: f.after
+            })
+        );
+    }
+
+    /// #26034 step 4: a named knot is removed whatever it moves, and the certified bound then
+    /// keeps or refuses it. The refined bicubic with its inner point (2, 1) raised by d = 1:
+    /// removing 0.5 (single, cubic) solves for points 1 and 3 from their outer neighbours and
+    /// only checks point 2 (*The NURBS Book* A5.8), so the result is the unraised bicubic
+    /// exactly. The difference is d N2(u) B1(v) along z; refined to Bézier pieces, N2's
+    /// coefficients on 0, 0, 0, 0, 0.5, 0.5, 0.5, 1, 1, 1, 1 are (0, 0, 1/2, 1/2, 1/2, 0, 0)
+    /// (0.5 inserted twice, every alpha 1/2) and B1's are (0, 1, 0, 0), so the largest Bézier
+    /// control distance, the certified bound, is d / 2 = 0.5. Past a 0.05 tolerance it is
+    /// refused with that bound; within 1 it is made, 4 by 4.
+    #[test]
+    fn a_named_knot_past_the_tolerance_is_refused_with_its_bound() {
+        let mut s = bicubic_refined();
+        let Surface::Spline { points, .. } = &mut s.faces[0].surface else {
+            panic!("a spline sheet")
+        };
+        points[2][1][2] += 1.0;
+        let refused = knot_edit(&s, Make::RemoveKnots(Some(vec![in_u(0.5, 1)])), 0.05);
+        let Err(EditRefusal::PastTolerance { face: 0, bound }) = refused else {
+            panic!("refused past the tolerance: {refused:?}")
+        };
+        assert!((bound - 0.5).abs() <= 1e-9, "{bound}");
+        let (_, report) = knot_edit(&s, Make::RemoveKnots(Some(vec![in_u(0.5, 1)])), 1.0).unwrap();
+        let f = report.faces[0];
+        assert_eq!(f.after.count, [4, 4]);
+        assert!((f.bound - 0.5).abs() <= 1e-9, "{f:?}");
+    }
+
+    /// #26034 step 4: a knot edit's arguments are refused by name before anything is made.
+    #[test]
+    fn a_knot_edit_s_arguments_are_refused() {
+        let s = bicubic_refined();
+        let argument = |make: Make| {
+            let got = knot_edit(&s, make, 0.05);
+            assert!(matches!(got, Err(EditRefusal::Argument(_))), "{got:?}");
+        };
+        // past the degree (0.5 is there once: 1 + 3 > 3)
+        argument(Make::InsertKnots(vec![in_u(0.5, 3)]));
+        // none, none at all, not finite, both ways at once
+        argument(Make::InsertKnots(Vec::new()));
+        argument(Make::InsertKnots(vec![in_u(0.5, 0)]));
+        argument(Make::InsertKnots(vec![in_u(f64::NAN, 1)]));
+        argument(Make::RemoveKnots(Some(vec![KnotTimes {
+            direction: Direction::UV,
+            value: 0.5,
+            times: 1,
+        }])));
+        // more often than it is there
+        argument(Make::RemoveKnots(Some(vec![in_u(0.5, 2)])));
+        // 0.5 twice more makes it three times, the degree: a knot line of position only
+        let (_, report) = knot_edit(&s, Make::InsertKnots(vec![in_u(0.5, 2)]), 1e-9).unwrap();
+        assert_eq!(report.faces[0].after.count, [7, 4]);
+    }
+
+    /// A knot value the face cannot take is refused with one it can. The refined bicubic's u knots
+    /// run from 0 to 1 with 0.5 inside, its v knots 0 to 1 with none inside: an end or a value past
+    /// them is refused with the ends 0 and 1, to insert or to remove; a value inside that is no
+    /// knot is refused with the nearest one, 0.5 along u and none along v. With 0.25 inserted too,
+    /// 0.3 is 0.05 from 0.25 and 0.2 from 0.5, and 0.375 as near to both takes the smaller.
+    #[test]
+    fn a_knot_the_face_cannot_take_is_refused_with_one_it_can() {
+        let s = bicubic_refined();
+        for value in [0.0, 1.0, 1.5, -2.0] {
+            let knot = in_u(value, 1);
+            let refused = Some(EditRefusal::KnotOutside {
+                face: 0,
+                knot,
+                ends: [0.0, 1.0],
+            });
+            for make in [
+                Make::InsertKnots(vec![knot]),
+                Make::RemoveKnots(Some(vec![knot])),
+            ] {
+                assert_eq!(knot_edit(&s, make, 0.05).err(), refused, "{value}");
+            }
+        }
+        let not_a_knot = |s: &Brep, knot: KnotTimes, nearest: Option<f64>| {
+            assert_eq!(
+                knot_edit(s, Make::RemoveKnots(Some(vec![knot])), 0.05).err(),
+                Some(EditRefusal::NotAKnot {
+                    face: 0,
+                    knot,
+                    nearest
+                })
+            );
+        };
+        not_a_knot(&s, in_u(0.25, 1), Some(0.5));
+        let along_v = KnotTimes {
+            direction: Direction::V,
+            ..in_u(0.25, 1)
+        };
+        not_a_knot(&s, along_v, None);
+        let (two, _) = knot_edit(&s, Make::InsertKnots(vec![in_u(0.25, 1)]), 1e-9).unwrap();
+        not_a_knot(&two, in_u(0.3, 1), Some(0.25));
+        not_a_knot(&two, in_u(0.375, 1), Some(0.25));
     }
 }

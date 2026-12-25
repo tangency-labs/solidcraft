@@ -1,0 +1,38 @@
+{
+  "en": {
+    "cmd.surface_insert_knot": "Insert Knot",
+    "cmd.surface_remove_knots": "Remove Knots"
+  },
+  "ar": {
+    "cmd.surface_insert_knot": "إدراج عقدة",
+    "cmd.surface_remove_knots": "إزالة العقد"
+  },
+  "de": {
+    "cmd.surface_insert_knot": "Knoten einfügen",
+    "cmd.surface_remove_knots": "Knoten entfernen"
+  },
+  "fr": {
+    "cmd.surface_insert_knot": "Insérer un nœud",
+    "cmd.surface_remove_knots": "Supprimer des nœuds"
+  },
+  "he": {
+    "cmd.surface_insert_knot": "הוספת קשר",
+    "cmd.surface_remove_knots": "הסרת קשרים"
+  },
+  "ja": {
+    "cmd.surface_insert_knot": "ノット挿入",
+    "cmd.surface_remove_knots": "ノット削除"
+  },
+  "ko": {
+    "cmd.surface_insert_knot": "노트 삽입",
+    "cmd.surface_remove_knots": "노트 제거"
+  },
+  "vi": {
+    "cmd.surface_insert_knot": "Chèn nút",
+    "cmd.surface_remove_knots": "Xóa nút"
+  },
+  "zh": {
+    "cmd.surface_insert_knot": "插入节点",
+    "cmd.surface_remove_knots": "删除节点"
+  }
+}
