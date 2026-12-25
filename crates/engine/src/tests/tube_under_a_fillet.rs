@@ -429,6 +429,93 @@ fn a_foot_s_round_a_hole_in_the_floor_s_front_stops_is_refused() {
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
 }
 
+/// A 30 x 26 x 10 plate below z = 0 with an 8 high step on it from y = 14 to its back and from x =
+/// `from` to `to`, the step's top edge rounded by 3: its wall is flat up to z = 5.
+fn step_with_a_round_top([from, to]: [f64; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -10], "length": 30, "width": 26, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [from, 14, 0], "length": to - from, "width": 12, "height": 8, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 14, 8]], "radius": 3}));
+    let expected = 30.0 * 26.0 * 10.0 + (to - from) * (12.0 * 8.0 - 9.0 * (1.0 - PI / 4.0));
+    assert!((volume(&mut s) - expected).abs() < 1e-5, "{} against {expected}", volume(&mut s));
+    s
+}
+
+/// The ball of radius `r` at the foot of [`step_with_a_round_top`], past the flat wall: how far its
+/// centre stands from the wall, c, and the angle u its contact on the top round lies above that
+/// round's axis. It touches the floor and the top round, whose axis is 3 behind the wall and 5 up: the
+/// centres are r + 3 apart, r - 5 of it in height.
+fn rolled_ball(r: f64) -> (f64, f64) {
+    let u = ((r - 5.0) / (r + 3.0)).det_asin();
+    (((r + 3.0) * (r + 3.0) - (r - 5.0) * (r - 5.0)).sqrt() - 3.0, u)
+}
+
+/// The section a round of radius `r` adds there: the trapezium between the floor and the line of the
+/// two centres, c + 3 wide, r and 5 high, less the ball's sector of angle pi / 2 - u, the top round's
+/// of angle u, and the 3 x 5 of the step under its axis.
+fn rolled_round_section(r: f64) -> f64 {
+    let (c, u) = rolled_ball(r);
+    (c + 3.0) * (r + 5.0) / 2.0 - r * r * (PI / 2.0 - u) / 2.0 - 9.0 * u / 2.0 - 15.0
+}
+
+/// The section a chamfer of distance `d` adds there: it runs between the feet of the same ball, (-c, 0)
+/// and (3 - 3 cos u, 5 + 3 sin u) from the wall's foot. The polygon from the first over (3, 0) and the
+/// axis (3, 5) to the second, less the top round's sector and the 3 x 5 under its axis.
+fn rolled_chamfer_section(d: f64) -> f64 {
+    let (c, u) = rolled_ball(d);
+    let (x, z) = (3.0 - 3.0 * u.det_cos(), 5.0 + 3.0 * u.det_sin());
+    let polygon = (15.0 + 3.0 * z - 5.0 * x + z * c) / 2.0;
+    polygon - 9.0 * u / 2.0 - 15.0
+}
+
+/// The section a chord round `chord` wide adds there: the round of the ball whose feet lie that far
+/// apart, found by halving.
+fn rolled_chord_section(chord: f64) -> f64 {
+    let (mut low, mut high) = (5.0, 20.0);
+    for _ in 0..100 {
+        let r = 0.5 * (low + high);
+        let (c, u) = rolled_ball(r);
+        let (x, z) = (3.0 - 3.0 * u.det_cos() + c, 5.0 + 3.0 * u.det_sin());
+        if x * x + z * z < chord * chord {
+            low = r;
+        } else {
+            high = r;
+        }
+    }
+    rolled_round_section(low)
+}
+
+/// #38792: a curvature round and a chord round at the foot of a low step, past the flat part of its
+/// wall, roll on over the top round as the constant round does, and so do they, that round and a chamfer
+/// on a step that is longer than the plate at both ends, where nothing goes on past the plate's ends.
+/// They were built only as high as the flat wall, with a ledge there, 0.1 to 94 mm³ away from the shape
+/// asked for. The curvature round's sections are its curve summed up: 8.972401 mm² at 5.75 and 11.340823 at
+/// 6.75 (`curvature_added_area` in solidcore-ops' `tests/tangent_rollover.rs` has the formula).
+#[test]
+fn blends_at_the_foot_of_a_low_step_roll_on_over_its_top_round() {
+    for ends in [[0.0, 30.0], [-3.0, 33.0]] {
+        for (command, params, section) in [
+            ("solid.fillet", json!({"radius": 5.1}), rolled_round_section(5.1)),
+            ("solid.fillet", json!({"radius": 6.75}), rolled_round_section(6.75)),
+            ("solid.chamfer", json!({"distance": 5.1}), rolled_chamfer_section(5.1)),
+            ("solid.chamfer", json!({"distance": 6.75}), rolled_chamfer_section(6.75)),
+            ("solid.fillet", json!({"radius": 5.75, "type": "curvature"}), 8.972401),
+            ("solid.fillet", json!({"radius": 6.75, "type": "curvature"}), 11.340823),
+            ("solid.fillet", json!({"radius": 8.1317, "type": "chord"}), rolled_chord_section(8.1317)),
+            ("solid.fillet", json!({"radius": 9.5459, "type": "chord"}), rolled_chord_section(9.5459)),
+        ] {
+            let mut s = step_with_a_round_top(ends);
+            let before = volume(&mut s);
+            let what = format!("{command} {params}, the step from {ends:?}");
+            let mut params = params;
+            params["edges"] = json!([[15, 14, 0]]);
+            run(&mut s, command, params);
+            let (added, expected) = (volume(&mut s) - before, 30.0 * section);
+            assert!((added - expected).abs() < 1e-3, "{what}: adds {added} against {expected}");
+        }
+    }
+}
+
 /// `fillet-low-step-bore-filled-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --save`): the part of the test above, whose fillet filled the hole from the floor's height up,
 /// so that only its 10 below the floor are open. Opened, it is shown as saved. The rebuild says it

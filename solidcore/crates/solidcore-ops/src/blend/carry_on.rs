@@ -288,6 +288,69 @@ fn runs_past_turn<O: CarryOnOps>(ops: &O, c: &CarriedFace, fill: &O::Body, room:
         .any(|s| !matches!(ops.boolean(fill, s, CarryOnBool::Intersect), Ok(None)))
 }
 
+/// The blend of `body` built between the edge's two ends and joined to it: `blend` of what lies of
+/// `body` between the planes that end `c`'s slab, and the material that adds. Where a wall runs on
+/// past its floor's end, the blend rolls on over a smooth edge of the wall as on any other, but at
+/// the end the kernel finds no corner for it on the round beyond that edge, and without the part
+/// past the end there is no corner to find. `fill`: the material the blend adds with `c` carried on.
+/// It is the floor's own blend, so where it reaches past the planes too, the blend doesn't end there.
+/// Where the blend takes material away too (a curvature round just past the turn dips into the wall by
+/// microns), or that material can't be joined to `body`, the whole blended part is joined to the parts
+/// past the ends, with no composed history. `None` where the blend doesn't end at the planes, where
+/// `body` does, and where a step fails or the result is not closed or has no more material than `body`.
+fn between_ends<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    c: &CarriedFace,
+    fill: &O::Body,
+    blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
+) -> Option<Carried<O::Body>> {
+    let plane = Plane {
+        origin: v(c.origin),
+        x: v(c.along),
+        y: v(c.across),
+    };
+    let region = Region2 {
+        outer: polygon(&c.outline),
+        holes: vec![],
+    };
+    let space = ops
+        .extrude(&plane, &[region], -c.reach, c.reach)
+        .ok()?
+        .into_iter()
+        .next()?;
+    let beyond = ops.boolean(body, &space, CarryOnBool::Cut).ok()??;
+    if ops.boolean(fill, &space, CarryOnBool::Cut).ok()?.is_some() {
+        return None;
+    }
+    let within = ops.boolean(body, &space, CarryOnBool::Intersect).ok()??;
+    let rounded = blend(&within).ok()?;
+    let before = ops.volume(body).ok()?;
+    let checked = |joined: Option<O::Body>| {
+        let joined = ops.closed(joined?).ok()?;
+        (ops.volume(&joined).ok()? > before).then_some(joined)
+    };
+    let join = |a: &O::Body, b: &O::Body| ops.boolean(a, b, CarryOnBool::Union).ok()?;
+    let onto_body = || {
+        let added = ops.boolean(&rounded, &within, CarryOnBool::Cut).ok()??;
+        checked(join(body, &added)).map(|body| Carried {
+            body,
+            history: true,
+        })
+    };
+    let in_parts = || {
+        checked(join(&beyond, &rounded)).map(|body| Carried {
+            body,
+            history: false,
+        })
+    };
+    if matches!(ops.boolean(&within, &rounded, CarryOnBool::Cut), Ok(None)) {
+        onto_body().or_else(in_parts)
+    } else {
+        in_parts().or_else(onto_body)
+    }
+}
+
 /// The solids of `space`, which lies beside `c`'s other face, or past `c`'s own end.
 fn beside_other<O: CarryOnOps>(
     ops: &O,
@@ -373,12 +436,13 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// loses the carried face, or whose blend adds material behind the other face
 /// ([`fills_behind_other`]), gives way to the next. After that last kind, the next face's blend is
 /// taken only where it has all of the blend that the one before it has in front of its other face,
-/// but for what stands over the open bores of that face ([`lacks_blend_of`]). And after any face
-/// that did not build, a face that ends in a smooth turn back is taken only where its blend stays
-/// on the face ([`runs_past_turn`]): the body's own blend rolls on over what the face turns into,
-/// and the one kept stops short (solidcraft#38792). The first face tried is not asked: some bodies
-/// without any hole build only that way. `Ok(None)` where no face builds and none failed at a
-/// later step.
+/// but for what stands over the open bores of that face ([`lacks_blend_of`]). Where a face ends in a
+/// smooth turn back and its blend runs past that ([`runs_past_turn`]), the body's own blend rolls on
+/// over what the face turns into, and the one kept over the face stops short (solidcraft#38792). So
+/// where the body runs on past the edge's ends, the blend is built between them ([`between_ends`]).
+/// Where that doesn't build, something else stops the blend, a hole for one, and the face gives way.
+/// Only the first face tried is still carried on then. `Ok(None)` where no face builds and none
+/// failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -437,8 +501,13 @@ pub fn carry_on<O: CarryOnOps>(
             [bounds.max.x, bounds.max.y, bounds.max.z],
             size,
         );
-        if !first && runs_past_turn(ops, c, &fill, room.room) {
-            return Err(None);
+        if runs_past_turn(ops, c, &fill, room.room) {
+            if let Some(made) = between_ends(ops, body, c, &fill, &blend) {
+                return Ok(made);
+            }
+            if !first {
+                return Err(None);
+            }
         }
         let prism = ops
             .thicken_both_sides(&sheet, room.thickness)
