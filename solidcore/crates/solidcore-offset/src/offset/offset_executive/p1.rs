@@ -6248,10 +6248,14 @@ fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
 ///
 /// The offset of a blend with no offset definition of its own (a support that is no plane,
 /// cylinder or the like, a radius law, a smooth section) is an offset surface over the blend. It
-/// is carried on by the blend's definition as far as that holds, and past it as the offset of the
-/// net, which is what the face ends as in any case
+/// is carried on by the blend's definition where that reaches the whole margin, else all of it is
+/// the offset of the net carried on straight from its sides, never the net's own polynomials past
+/// them. A net is what the face ends as in any case
 /// ([`OffsetExecutive::replace_implicit_offsets`]): a margin the definition does not reach was
-/// refused, though the net goes any distance (#37088).
+/// refused, though the net goes any distance (#37088). How far the definition reaches is known
+/// only by solving and certifying its stations there, which is the extension itself: its refusal
+/// is the answer. The net is not taken always: some shells the definition carries fail the body
+/// check on it.
 ///
 /// # Errors
 ///
