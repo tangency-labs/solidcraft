@@ -94,6 +94,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::face::p1 as qf1;
+use crate::query::face::p2 as qf2;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -237,7 +238,9 @@ pub fn create_face_in_region_from_surface(
     uv_domain: &Extent2d,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<FaceInRegion> {
-    create_face_in_region_from_surface_impl(k, b, region, surface, uv_domain, fenv, false, None)
+    create_face_in_region_from_surface_impl(
+        k, b, region, surface, uv_domain, fenv, false, None, None,
+    )
 }
 
 /// [`create_face_in_region_from_surface`] with strict vertex matching (comparing against
@@ -251,9 +254,12 @@ pub(crate) fn create_face_in_region_from_surface_strict(
     uv_domain: &Extent2d,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<FaceInRegion> {
-    create_face_in_region_from_surface_impl(k, b, region, surface, uv_domain, fenv, true, None)
+    create_face_in_region_from_surface_impl(
+        k, b, region, surface, uv_domain, fenv, true, None, None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_face_in_region_from_surface_impl(
     k: &mut Kernel,
     b: &mut Brep,
@@ -263,6 +269,7 @@ fn create_face_in_region_from_surface_impl(
     fenv: &mut FaceBuildEnv<'_, '_>,
     strict_vertex_tol: bool,
     side: Option<(usize, Curve)>,
+    outside: Option<OrientType>,
 ) -> Result<FaceInRegion> {
     // check inputs
     let surface = surface.ok_or_else(|| failure(TopologyFailure::NoSurfaceGiven))?;
@@ -319,7 +326,7 @@ fn create_face_in_region_from_surface_impl(
                 fenv.env,
             )
         } else {
-            p7::make_face_with_curves(
+            p7::make_face_with_curves_outside(
                 k,
                 b,
                 region,
@@ -328,6 +335,7 @@ fn create_face_in_region_from_surface_impl(
                 uv_domain,
                 OrientType::Same,
                 keep,
+                outside,
                 fenv.this_face,
                 fenv.env,
             )
@@ -364,6 +372,38 @@ pub fn create_face_from_surface(
     Ok(create_face_in_region_from_surface(k, b, region, surface, uv_domain, fenv)?.face)
 }
 
+/// [`create_face_from_surface`] of a closed surface whose face closes a solid by itself
+/// (a whole sphere or torus in an empty B-rep), the face use of orientation `outside`
+/// (relative to the surface) lying outside that solid as its maker knows: the region the
+/// face splits off is told apart from the infinite one without a ray
+/// ([`crate::topology::brep::p6::FaceSurfaceTransfer::with_outside`]). Not upstream.
+///
+/// # Errors
+///
+/// Those of [`create_face_in_region_from_surface`].
+pub(crate) fn create_face_from_surface_outside(
+    k: &mut Kernel,
+    b: &mut Brep,
+    surface: Surface,
+    uv_domain: &Extent2d,
+    outside: Option<OrientType>,
+    fenv: &mut FaceBuildEnv<'_, '_>,
+) -> Result<FaceId> {
+    let region = b.infinite_region();
+    let made = create_face_in_region_from_surface_impl(
+        k,
+        b,
+        region,
+        Some(surface),
+        uv_domain,
+        fenv,
+        false,
+        None,
+        outside,
+    )?;
+    Ok(made.face)
+}
+
 /// [`create_face_from_surface`] with the edge of natural side `side` (counted as
 /// [`Surface::create_natural_uv_trim_curves`] gives them, from the `U` minimum side) on
 /// `curve` instead of the side's iso curve; its pcurve is parameterized as `curve`. The caller
@@ -394,6 +434,7 @@ pub(crate) fn create_face_from_surface_with_side(
         fenv,
         false,
         Some((side, curve)),
+        None,
     )?;
     Ok(made.face)
 }
@@ -794,6 +835,8 @@ pub fn create_faces_with_curves(
         // The loop we will have to delete
         let big_loop = *at(&face_loops, 0)?;
 
+        let mut face_caches: std::collections::BTreeMap<FaceId, qf2::FacePointCache> =
+            std::collections::BTreeMap::new();
         let mut curve_total = 0usize;
         for &n_edges in loops {
             let mut v: Option<VertexId> = None; // the last vertex of the current loop
@@ -837,7 +880,20 @@ pub fn create_faces_with_curves(
                             let mut found = None;
                             for &f1 in faces.iter().flatten() {
                                 let mut pc = PointClassification::<EntityRef>::new(tol);
-                                qf1::point_3d_classify(
+                                if face_caches.get(&f1).is_none_or(|c| !c.is_fresh(b)) {
+                                    face_caches.remove(&f1);
+                                    if let Some(built) = qf2::FacePointCache::new(
+                                        k,
+                                        b,
+                                        f1,
+                                        true,
+                                        "query::face::p1::point_3d_classify",
+                                    )? {
+                                        face_caches.insert(f1, built);
+                                    }
+                                }
+                                let cache_ref = face_caches.get(&f1);
+                                qf1::point_3d_classify_cached(
                                     k,
                                     b,
                                     f1,
@@ -846,12 +902,16 @@ pub fn create_faces_with_curves(
                                     false,
                                     &mut pc,
                                     qf1::Point3dClassifyOptions::default(),
+                                    cache_ref,
                                 )?;
                                 if pc.point_class() == PointClassType::Face {
                                     found = Some(f1);
                                     break;
                                 }
                             }
+                            // Drop any cached face invalidated by lazy mutations (e.g. trim
+                            // creation or shared tolerance growth) during classification above.
+                            face_caches.retain(|_, c| c.is_fresh(b));
                             // if face not found then use first "big" face
                             match found {
                                 Some(face) => face,
@@ -927,6 +987,30 @@ pub fn create_faces_with_curves(
 
                 // Update the current vertex:
                 v = next_v;
+            }
+            if let Some(target_face) = f {
+                let target_synced = face_caches.get_mut(&target_face).is_some_and(|cache| {
+                    cache.sync_after_disjoint_loop_append(
+                        k,
+                        b,
+                        "query::face::p1::point_3d_classify",
+                    )
+                });
+                if target_synced {
+                    let mut stale = Vec::new();
+                    for (&cached_f, cache) in &mut face_caches {
+                        if cached_f != target_face && !cache.advance_stamps_for_untouched_face(b) {
+                            stale.push(cached_f);
+                        }
+                    }
+                    for stale_f in stale {
+                        face_caches.remove(&stale_f);
+                    }
+                } else {
+                    face_caches.clear();
+                }
+            } else {
+                face_caches.clear();
             }
             curve_total += n_edges;
         }

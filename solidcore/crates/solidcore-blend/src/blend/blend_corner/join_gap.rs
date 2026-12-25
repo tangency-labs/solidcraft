@@ -13,6 +13,7 @@
 //! | [`overlap_gap`]          | none     |
 //! | [`rail_curvature`]       | none     |
 //! | [`sagitta`]              | none     |
+//! | [`chords_as_balls`]      | none     |
 //!
 //! A Join ends both blends on one section, the first blend's, in the plane `S` through the
 //! corner's vertex `v` square to its edge (`FilletBrep::calc_join_section`). On the face the
@@ -130,6 +131,9 @@
 //!
 //! Deviations: none (no upstream counterpart).
 
+use crate::blend::blend_refusal::chain_continuation;
+use crate::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
+use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result};
 use crate::geom::certified::{
@@ -137,15 +141,18 @@ use crate::geom::certified::{
 };
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
-use crate::math::{Vec3, EFF_ZERO};
+use crate::math::{det, Vec3, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
+use crate::offset::construction::sheets::{certify_regular, Regularity};
+use crate::query::face_normal_angle::{normal_angle_past, NormalPast};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::p2 as face2;
-use crate::topology::{edge, Brep, EdgeuseId, FaceId, VertexId};
+use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 /// One blend of a corner as [`join_tolerance_deg`] reads it: its edge use and, for each of
 /// its two faces, the face and the blend's offset off it (the solver's offset surfaces).
@@ -189,6 +196,13 @@ struct AtVertex {
 /// `x` rounded up past `n` roundings, for a non-negative `x`.
 fn up(x: f64, n: usize) -> f64 {
     x * (1.0 + gamma(n))
+}
+
+/// At least `num / (den den)`, for a non-negative `num` and a positive `den`: the square, the
+/// quotient and the multiplication in [`up`] are three roundings. The denominator is never
+/// rounded up on its own, as that would shrink the quotient below the exact one (#35678).
+fn over_square(num: f64, den: f64) -> f64 {
+    up(num / (den * den), 3)
 }
 
 /// At least the curvature of a rail offset `reach` in the plane from an edge whose
@@ -408,7 +422,7 @@ fn spline_curvature(
         most = most.max(up(r.length(), 5) + e);
     }
     let far = if at_start { hi } else { lo };
-    Ok(Some((up(most / up(lead * lead, 1), 1), far)))
+    Ok(Some((over_square(most, lead), far)))
 }
 
 /// The edge `curve`'s [`EdgeBend`] next to its end at `param` (`at_start`: its interval's
@@ -430,7 +444,7 @@ fn edge_bend(
             if !above(small, EFF_ZERO) {
                 return Ok(None);
             }
-            (up(big / up(small * small, 1), 1), other)
+            (over_square(big, small), other)
         }
         CurveKind::BSpline(c) => {
             let Some((curvature, end)) = spline_curvature(c, param, at_start, tangent)? else {
@@ -788,6 +802,156 @@ pub fn join_tolerance_deg(
     }
 }
 
+/// The radii of the rolling balls whose rounds along `edges` are the rounds of chord lengths
+/// `chords` (one, or one an edge), each `chord / sqrt 2` (tangency-labs/solidcraft#38459);
+/// `None` where they are not proved to be a ball's. Wherever two of the edges meet they have to
+/// run on into each other smoothly, within the angle the kernel takes faces as smooth at
+/// ([`edge::CREASE_ANGLE`], half a degree), no other edge may run on from them, and each has to
+/// lie between a plane and a wall square to it ([`square_to`]) beside which the ball fits
+/// ([`ball_fits_beside`]).
+///
+/// The feet of a ball of radius `r` on faces square to each other stand `r sqrt 2` apart, at
+/// every section, so where the ball touches both faces all along, the two rounds have the same
+/// centres and the same sections.
+///
+/// # Errors
+///
+/// Those of the topology queries, the evaluations and the proofs.
+pub fn chords_as_balls(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    chords: &[f64],
+) -> Result<Option<Vec<f64>>> {
+    // the ends first, which cost next to nothing
+    if !run_on_smoothly(k, b, edges)?
+        || chain_continuation(k, b, edges, BAND_CHAIN_TANGENCY)?.is_some()
+    {
+        return Ok(None);
+    }
+    let longest = chords.iter().copied().fold(0.0, f64::max);
+    for &e in edges {
+        let faces = edge::faces(b, e, None)?;
+        let [one, two] = faces.as_slice() else {
+            return Ok(None);
+        };
+        let mut takes = false;
+        for (flat, wall) in [(*one, *two), (*two, *one)] {
+            let normal = match face2::surface(b, flat)?.map(Surface::kind) {
+                Some(SurfaceKind::Plane(plane)) => unit(plane.is_planar().1),
+                _ => None,
+            };
+            if let Some(normal) = normal.filter(|_| !takes) {
+                takes = square_to(k, b, wall, normal, longest)?
+                    && ball_fits_beside(k, b, e, flat, wall, longest / 2.0_f64.sqrt())?;
+            }
+        }
+        if !takes {
+            return Ok(None);
+        }
+    }
+    Ok(Some(chords.iter().map(|c| c / 2.0_f64.sqrt()).collect()))
+}
+
+/// Whether every two of `edges` that meet at a vertex run on into each other there within half a
+/// degree ([`edge::CREASE_ANGLE`]).
+fn run_on_smoothly(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<bool> {
+    let smooth = -det::cos((90.0 - edge::CREASE_ANGLE) * (PI / 180.0));
+    let mut ends: Vec<(VertexId, Vec3)> = Vec::new();
+    for &e in edges {
+        let Some(curve) = edge::curve(b, e)? else {
+            return Ok(false);
+        };
+        let ivl = edge::interval(b, e)?;
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        for (v, param, at_start) in [(start, ivl.min(), true), (end, ivl.max(), false)] {
+            let Some(v) = v else {
+                continue;
+            };
+            let derivs = curve.evaluate(k, param, 1, !at_start, true)?;
+            let Some(along) = derivs.get(1).copied().and_then(unit) else {
+                return Ok(false);
+            };
+            let leaving = if at_start { along } else { -along };
+            if ends
+                .iter()
+                .any(|&(w, other)| w == v && above(other.dot(leaving), smooth))
+            {
+                return Ok(false);
+            }
+            ends.push((v, leaving));
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a ball of `radius` rolls beside `wall` along `edge`, on the side the plane `flat`
+/// lies, touching the wall all the way: its centre runs on the wall's offset by `radius`, which
+/// is proved nowhere to fold ([`certify_regular`]), so the wall bends towards the ball
+/// everywhere more gently than the ball does.
+fn ball_fits_beside(
+    k: &Kernel,
+    b: &mut Brep,
+    edge: EdgeId,
+    flat: FaceId,
+    wall: FaceId,
+    radius: f64,
+) -> Result<bool> {
+    let Some(surface) = face2::surface(b, wall)?.cloned() else {
+        return Ok(false);
+    };
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(true);
+    }
+    let middle = edge::interval(b, edge)?.evaluate(0.5);
+    let (mut inward, mut normal) = (None, None);
+    for eu in b.edge(edge)?.edgeuses.clone() {
+        let face = eu1::face(b, eu)?;
+        let Some(side) = eu1::faceuse(b, eu)? else {
+            continue;
+        };
+        if face == Some(flat) && inward.is_none() {
+            let at = evaluate_binormal(k, b, eu, middle, false, &BinormalOptions::default())?;
+            inward = Some(at.binormal);
+        } else if face == Some(wall) && normal.is_none() {
+            let at = evaluate_binormal(k, b, eu, middle, false, &BinormalOptions::default())?;
+            // the surface's own normal, along which its offset is measured
+            normal = match b.faceuse(side)?.orientation {
+                OrientType::Same => Some(at.face_normal),
+                OrientType::Opposite => Some(-at.face_normal),
+                OrientType::Unknown => None,
+            };
+        }
+    }
+    let (Some(inward), Some(normal)) = (inward, normal) else {
+        return Ok(false);
+    };
+    let Some(net) = as_b_spline(k, &surface)? else {
+        return Ok(false);
+    };
+    let Some(net) = net.gw_nurb() else {
+        return Ok(false);
+    };
+    let by = radius.copysign(inward.dot(normal));
+    Ok(certify_regular(k, net, by, None)? == Regularity::Regular)
+}
+
+/// Whether `wall` stands square to the plane of unit normal `normal`: its normals are proved
+/// ([`normal_angle_past`]) to stay everywhere within an angle of a right one to `normal` that,
+/// over `reach`, comes to the face's own tolerance.
+fn square_to(k: &Kernel, b: &mut Brep, wall: FaceId, normal: Vec3, reach: f64) -> Result<bool> {
+    let Some(side) = face2::faceuses(b, wall)?.0 else {
+        return Ok(false);
+    };
+    let past = 0.5 * PI + face2::tolerance(b, wall)? / reach;
+    for way in [normal, -normal] {
+        if normal_angle_past(k, b, wall, side, way, past)? != Some(NormalPast::Nowhere) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,6 +1014,27 @@ mod tests {
         };
         let gap = overlap_gap([wide, exact(1.0)], c, s, [straight(1.0); 2]).unwrap();
         assert!(gap.bound >= 1e-12, "{gap:?}");
+    }
+
+    #[test]
+    fn a_curvature_over_a_square_is_bounded_from_above() {
+        // `fma` rounds once, so its sign is the sign of the exact `r den^2 - num`: with `den^2`
+        // exact (an integer below 2^26), it proves `r >= num / den^2` exactly.
+        for den in 1..=200_u32 {
+            let den = f64::from(den);
+            for num in [1.0, 2.0, 3.0, 7.0, 10.0, 0.1, 1e-3, 123.456, 1e9] {
+                let r = over_square(num, den);
+                assert!(r.mul_add(den * den, -num) >= 0.0, "{num} / {den}^2 <= {r}");
+                assert!(
+                    r <= num / (den * den) * (1.0 + 1e-14),
+                    "{num} / {den}^2: {r}"
+                );
+            }
+        }
+        // the old form rounded the square up, which made the quotient smaller than the exact
+        // one: 1 / 5^2 came out below 1 / 25
+        let old = up(1.0 / up(25.0, 1), 1);
+        assert!(old.mul_add(25.0, -1.0) < 0.0, "{old}");
     }
 
     #[test]

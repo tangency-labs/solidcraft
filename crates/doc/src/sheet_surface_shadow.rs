@@ -686,10 +686,18 @@ impl Reader<'_> {
         while path.len() < MAX_FOLD_POINTS {
             // A corner it was looking for, close ahead (not the one it started at, at the start).
             let away = path.len() > 3;
-            let close = |e: &Vec3| e.dist(p) <= step * 1.5 && (*e - p).dot(dir) > 0.0 && (away || e.dist(from) > self.tol);
-            if let Some((i, e)) = ends.iter().enumerate().filter(|(_, e)| close(e)).min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p))) {
+            let on = |e: &Vec3| (*e - p).dot(dir);
+            let close = |e: &Vec3| e.dist(p) <= step * 1.5 && on(e) > 0.0 && (away || e.dist(from) > self.tol);
+            // Across a small hole the wall's other fold starts as near, square to the side, and
+            // rounding would tell whether it lies ahead: a shorter step passes it by.
+            let ahead = |e: &Vec3| on(e) > 0.5 * e.dist(p) || step <= self.tol * 10.0;
+            if let Some((i, e)) = ends.iter().enumerate().filter(|(_, e)| close(e) && ahead(e)).min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p))) {
                 path.push(*e);
                 return Ok((path, End::Known(i)));
+            }
+            if ends.iter().any(close) {
+                step *= 0.5;
+                continue;
             }
             let next = self.onto(f, p + dir * step, step * 4.0).and_then(|(g, _)| self.settle(f, g));
             let turned = next.and_then(|x| way(x, Some(dir)).map(|w| (x, w)));

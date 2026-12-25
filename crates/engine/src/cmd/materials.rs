@@ -65,12 +65,22 @@ fn has_user_materials(s: &Session) -> std::result::Result<(), String> {
     if s.doc.user_materials.is_empty() { Err("the design defines no physical materials (material.create)".into()) } else { Ok(()) }
 }
 
-/// A new material name: 1–128 characters, not a built-in material's or another design
+/// The most bytes a material name has: what a material library carries (`library.export`,
+/// `library.apply`).
+pub(super) const NAME_BYTES: usize = 128;
+
+/// `name` cut at a character to at most `max` bytes, without the space the cut may leave at its end.
+pub(super) fn cut_name(name: &str, max: usize) -> &str {
+    name.get(..name.floor_char_boundary(max)).unwrap_or(name).trim_end()
+}
+
+/// A new material name: 1–128 bytes, no control characters, not a built-in material's or another design
 /// material's (`except`: the one being renamed).
-fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<String> {
+pub(super) fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<String> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > 128 {
-        return Err(bad(cmd, "`name` must have 1–128 characters"));
+    // What `library.export` and `library.apply` carry: no control characters, `NAME_BYTES` bytes.
+    if name.is_empty() || name.len() > NAME_BYTES || name.chars().any(char::is_control) {
+        return Err(bad(cmd, "`name` must have 1–128 bytes and no control characters"));
     }
     if MATERIALS.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name)) {
         return Err(bad(cmd, format!("`{name}` is a built-in material (material.list)")));
@@ -80,6 +90,14 @@ fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<
         return Err(bad(cmd, format!("the design already has a material `{name}`")));
     }
     Ok(name.to_string())
+}
+
+/// Room for one more design material: a design defines at most [`MAX_USER_MATERIALS`].
+pub(super) fn room(s: &Session, cmd: &str) -> Result<()> {
+    if s.doc.user_materials.len() >= MAX_USER_MATERIALS {
+        return Err(bad(cmd, format!("a design defines at most {MAX_USER_MATERIALS} materials")));
+    }
+    Ok(())
 }
 
 fn density(cmd: &str, p: &Value) -> Result<f64> {
@@ -236,11 +254,10 @@ fn existing(s: &Session, cmd: &str, p: &Value) -> Result<usize> {
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.create";
     let name = new_name(s, cmd, str_(p, "name").ok_or_else(|| bad(cmd, "`name` is required"))?, None)?;
-    if s.doc.user_materials.len() >= MAX_USER_MATERIALS {
-        return Err(bad(cmd, format!("a design defines at most {MAX_USER_MATERIALS} materials")));
-    }
+    room(s, cmd)?;
     let material = UserMaterial {
         density: density(cmd, p)?,
+        origin: None,
         appearance: look(cmd, p, &name, None)?.flatten(),
         name,
         physical_card: physical_card(cmd, p)?.flatten(),
@@ -318,7 +335,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => current,
     };
     let physical_card = physical_card(cmd, p)?.unwrap_or(old.physical_card);
-    let material = UserMaterial { name: name.clone(), density, appearance, physical_card };
+    // An edited copy keeps its library receipt: `library.entry.status` then says it changed here.
+    let material = UserMaterial { name: name.clone(), density, appearance, physical_card, origin: old.origin };
     let mut out = material_reply(cmd, &material)?;
     if let Some(m) = s.doc_mut().user_materials.get_mut(i) {
         *m = material;

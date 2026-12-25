@@ -209,3 +209,46 @@ fn margin_why(k: &Kernel, u: &Use, s0: f64, s1: f64) -> String {
         Err(e) => format!("{at}: n_w {e:?}"),
     }
 }
+
+/// The crease pre-scan reads a blend's net in f64 (`net_normal_at`), the surface the interval
+/// sampler reads, so a round's edges are settled without the sampler where they keep their
+/// side: on the pipe root's round and on a box with an edge rounded, every edge's turns are the
+/// ones the interval sampler alone gives (none along a round's sides, which keep their side).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn the_crease_pre_scan_on_a_round_s_net_agrees_with_the_sampler() {
+    use crate::blend::fillet_executive::api::fillet_edges;
+    use crate::math::Point3;
+    use crate::primitive::api_primitives::create_box;
+    use crate::query::api_queries::{edge_closest_point, get_edges};
+    let mut k = Kernel::default();
+    let (root, _) = circle_root_round(&mut k);
+    let mut block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+    let corner = Point3::new(15.0, 0.0, 10.0);
+    let e = get_edges(&block)
+        .unwrap()
+        .into_iter()
+        .find(|&e| {
+            edge_closest_point(&k, &block, e, corner)
+                .unwrap()
+                .closest
+                .distance
+                < 1e-9
+        })
+        .unwrap();
+    fillet_edges(&mut k, &mut block, &[e], 3.0, 1, 1, 1.0).unwrap();
+    let mut compared = 0;
+    for mut b in [root, block] {
+        for e in get_edges(&b).unwrap() {
+            let (Ok(fast), Ok(sampled)) = (
+                crease_turns(&k, &mut b, e, 0.01),
+                crease_turns_sampled(&k, &mut b, e, 0.01),
+            ) else {
+                continue;
+            };
+            assert_eq!(fast, sampled, "{e:?}");
+            compared += 1;
+        }
+    }
+    assert!(compared >= 10, "{compared} edges compared");
+}
