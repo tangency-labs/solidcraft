@@ -234,7 +234,8 @@ pub struct PasteResult {
     pub pasted: Vec<Pasted>,
     /// The pasted features that did not rebuild.
     pub errors: Vec<PasteError>,
-    /// What the paste left out or kept (body transfers, external face attachments).
+    /// What the paste left out or kept (body transfers, external face attachments, the bodies a
+    /// moved copy is held to).
     pub notices: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

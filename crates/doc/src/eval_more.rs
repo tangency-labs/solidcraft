@@ -121,7 +121,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
-            let tools = rib_tools(vals, &shown, f, None)?;
+            let tools = rib_tools(vals, &shown, f)?;
             apply_traced(doc, st, f, tools, feature_op(f).0, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
@@ -377,14 +377,12 @@ pub(super) fn rib_source_tools(vals: &BTreeMap<String, Value>, st: &ModelState, 
     if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
         shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }
-    rib_tools(vals, &shown, src, None)
+    rib_tools(vals, &shown, src)
 }
 
-/// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
-/// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
-/// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
-pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    Ok(rib_walls(vals, st, f, at, &[])?.into_iter().map(|(wall, _)| wall).collect())
+/// The walls of rib `f` where it is drawn ([`rib_walls`]).
+pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
+    rib_walls(vals, st, f, None, &[])?
 }
 
 /// What a copy keeps of one wall of a rib, whichever way the bodies lie at the copy.
@@ -416,23 +414,49 @@ pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
     )
 }
 
-/// [`rib_tools`], each wall with what a copy of it keeps. `own` is that of the rib's own walls,
-/// for a copy. A separate rib or web is one fitted tool, with no side of its own
-/// ([`rib_sides`] reads its walls').
+/// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
+/// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
+/// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
+/// `own` is what a copy keeps of the rib's own walls ([`rib_sides`]). A separate rib or web is one
+/// fitted tool, with no side of its own.
+///
+/// A separate rib or web whose every wall lies entirely inside the part has nothing to make:
+/// `Ok(Err(why))`, so that a copy of it can be left out. A web with only some of its walls
+/// buried is an error, wherever it is.
 pub(super) fn rib_walls(
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
-) -> Result<Vec<(Traced, Option<WallSide>)>> {
+) -> Result<std::result::Result<Vec<Traced>, DocError>> {
     let walls = walls_before_fitting(vals, st, f, at, own)?;
-    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(walls) };
+    let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
-    let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
+    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(Ok(walls)) };
     check_tool_budget(&walls)?;
-    Ok(vec![(fitted_rib_tool(st, walls, curves)?, None)])
+    match fitted_rib_tool(st, walls.clone(), curves) {
+        Ok(tool) => Ok(Ok(vec![tool])),
+        Err(why) => {
+            for wall in &walls {
+                if !wall_consumed(st, wall)? {
+                    return Err(why);
+                }
+            }
+            Ok(Err(why))
+        }
+    }
+}
+
+/// Whether the solids `wall` ends on cut all of it away, as [`fitted_rib_tool`] cuts it.
+fn wall_consumed(st: &ModelState, wall: &Traced) -> Result<bool> {
+    let mut rest = wall.body.clone();
+    for mb in st.bodies.iter().filter(|b| !b.body.is_mesh() && !b.body.is_surface()) {
+        let Some(next) = kernel::boolean(&rest, &mb.body, BoolOp::Cut)? else { return Ok(true) };
+        rest = next;
+    }
+    Ok(false)
 }
 
 /// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
@@ -1569,7 +1593,16 @@ fn convert_to_sheet(
     let to_world = doc.model_body_offset(&mb).map(|offset| crate::mat_mul(&placement, offset)).unwrap_or(placement);
     let plain = crate::sheet_plain_threads::plain_threads(&mb);
     let source = plain.as_ref().map_or(&mb, |(p, _)| p);
-    let conversion = crate::convert_surfaces(source, &values, &picks, faces, engrave, direction == "outside", &to_world)?;
+    let conversion = crate::sheet_surface_convert::convert_surfaces_checked(
+        source,
+        &values,
+        &picks,
+        faces,
+        engrave,
+        direction == "outside",
+        &to_world,
+        f.require_sheet_faces,
+    )?;
     for note in &conversion.notes {
         append_warning(warning, note.clone());
     }
