@@ -1284,8 +1284,6 @@ fn captured_hdr_input_lights_geometry_after_source_removal_and_preserves_history
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// Spatial-AA transport regressions: WRITTEN NOT RUN in this source epoch.
-#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 /// The end of a bar with a waved section, drawn from above at 62.5 px/mm (#39249). Its length does
 /// not change the section, so a 60 mm and a 600 mm bar have one outline there, each drawn within
 /// half a pixel. Meshed to a thousandth of its length, the long bar's wave was a V up to 13 px off.
@@ -1323,6 +1321,8 @@ fn a_long_bars_small_waved_section_renders_as_smooth_as_a_short_ones() {
     assert!(off <= 3, "the long bar's outline is {off} px off");
 }
 
+// Spatial-AA transport regressions: WRITTEN NOT RUN in this source epoch.
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
 fn native_spatial_aa_preflight_and_host_forwarding_change_actual_edge_png() {
     let mut s = Session::default();
