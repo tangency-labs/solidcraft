@@ -715,6 +715,46 @@ fn nearest_start_feet(
     Ok(feet)
 }
 
+/// The points of the surface at `point`, a point of a curve that lies on the surface to `tol`,
+/// given the `feet` of the surface's normals through it. A normal through a ring's tube meets
+/// the tube twice, and the solve for normals ([`SolverOperation::Normalize`]) can give the far
+/// side alone, which is no point of the curve: read as one, it took the curve's start across a
+/// seam the curve doesn't cross, and the curve was traced a second time. So where every foot is
+/// farther from `point` than `tol`, these are the surface's points at it instead, or `feet`
+/// where there are none. No feet stay none: the curve runs out of the domain there.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the point solve.
+fn feet_on_surface(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    point: Point3,
+    tol: f64,
+    feet: Vec<Point2>,
+) -> Result<Vec<Point2>> {
+    if feet.is_empty() {
+        return Ok(feet);
+    }
+    for &foot in &feet {
+        if surface.evaluate_point(k, foot)?.distance(point) <= tol {
+            return Ok(feet);
+        }
+    }
+    let at = surface_global_point_solve(
+        k,
+        surface,
+        uv_domain,
+        SolverOperation::Intersect,
+        point,
+        tol,
+        Some(tol),
+        SolutionRequested::All,
+    )?;
+    Ok(if at.is_empty() { feet } else { at })
+}
+
 // ---- the drop curve -----------------------------------------------------------------------
 
 /// The surface drop-curve tracer (`SmSurfaceDropCurve`).
@@ -1767,7 +1807,7 @@ impl<'s> SurfaceDropCurve<'s> {
 
                 // drop point nearby interval startPoint to Surface
                 let mut near_start = curve.evaluate_point(k, ivl.evaluate(0.001))?;
-                let near_start_solutions = surface_global_point_solve(
+                let mut near_start_solutions = surface_global_point_solve(
                     k,
                     surface,
                     &uv_domain,
@@ -1777,6 +1817,17 @@ impl<'s> SurfaceDropCurve<'s> {
                     max_drop_dist,
                     SolutionRequested::All,
                 )?;
+                // (not upstream: the feet say which side of the seam the curve runs into)
+                if at_seam && self.curve_is_on_surface {
+                    near_start_solutions = feet_on_surface(
+                        k,
+                        surface,
+                        &uv_domain,
+                        near_start,
+                        approx_tol,
+                        near_start_solutions,
+                    )?;
+                }
 
                 // when NearStartPoint dropped to surface
                 // build domain surfaceDomain containing StartPoint and NearStartPoint drop points
@@ -2663,6 +2714,81 @@ mod tests {
         let id = t.base.new_point(TracePoint::zeroed());
         let mut out = TraceOutput::default();
         assert!(t.trace_curve_2(&k, id, &mut out).is_err());
+    }
+
+    /// The ring about the z axis whose tube, of radius `minor`, has its middle at height `up`.
+    fn tube_at(k: &Kernel, up: f64, major: f64, minor: f64) -> Surface {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::torus::{Torus, TorusOptions};
+        let at = Axis2Placement::new(Point3::new(0.0, 0.0, up), Vec3::X, Vec3::Y);
+        let options = TorusOptions::default();
+        Surface::from(Torus::create_canonical(k, &at, major, minor, options, None).unwrap())
+    }
+
+    /// The circles where two rings about one axis cross start on both rings' seams, and each
+    /// drops onto each ring as one curve. In both pairs one came back twice, the whole of it
+    /// each time (#29892).
+    #[test]
+    fn a_circle_starting_on_a_rings_seam_drops_onto_it_once() {
+        let k = &Kernel::default();
+        let pairs = [
+            [
+                tube_at(k, 3.8222124001257, 12.925275635104203, 1.995125063129894),
+                tube_at(k, 0.0, 9.483048363214102, 3.6819495864366463),
+            ],
+            [
+                tube_at(k, 7.23176787323647, 14.262890007683964, 2.889236390318566),
+                tube_at(k, 5.0, 14.603931141397418, 2.837692772493311),
+            ],
+        ];
+        for (row, [a, b]) in pairs.iter().enumerate() {
+            let da = a.natural_uv_domain_with_nurb(k).unwrap();
+            let db = b.natural_uv_domain_with_nurb(k).unwrap();
+            let met = a
+                .global_surface_intersect(k, &da, b, &db, [true; 2], Some(1e-6), None)
+                .unwrap();
+            assert_eq!(met.curves_3d.len(), 2, "pair {row}");
+            for circle in &met.curves_3d {
+                let whole = circle.natural_interval();
+                for (ring, domain) in [(a, &da), (b, &db)] {
+                    let dropped = ring
+                        .drop_and_trim_curve::<NoObject>(
+                            k, domain, circle, &whole, 1e-6, true, true, None,
+                        )
+                        .unwrap();
+                    let spans: Vec<_> = dropped
+                        .uv_curves
+                        .iter()
+                        .map(Curve::natural_interval)
+                        .collect();
+                    assert_eq!(spans, vec![whole], "pair {row}");
+                }
+            }
+        }
+    }
+
+    /// The far side of a ring's tube is no point of a curve on the ring: for a point of the ring
+    /// it gives way to the point itself. A foot at the point stays, and so does the far side
+    /// where the ring isn't at the point.
+    #[test]
+    fn the_far_side_of_a_tube_is_no_foot_of_a_point_on_it() {
+        let k = &Kernel::default();
+        let ring = tube_at(k, 0.0, 10.0, 3.0);
+        let domain = ring.natural_uv_domain_with_nurb(k).unwrap();
+        let (near, far) = (Point2::new(0.3, 0.2), Point2::new(0.3, 0.7));
+        let point = ring.evaluate_point(k, near).unwrap();
+        let across = ring.evaluate_point(k, far).unwrap();
+        assert!((point.distance(across) - 6.0).abs() < 1e-9);
+        let feet = |at: Point3, feet: Vec<Point2>| {
+            feet_on_surface(k, &ring, &domain, at, 1e-6, feet).unwrap()
+        };
+        let found = feet(point, vec![far]);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].distance(near) < 1e-9, "{found:?}");
+        assert_eq!(feet(point, vec![near, far]), vec![near, far]);
+        let middle = (point + across) * 0.5;
+        assert_eq!(feet(middle, vec![far]), vec![far]);
+        assert_eq!(feet(point, Vec::new()), Vec::new());
     }
 
     /// A line along a cone's seam drops to both of the seam's UV lines, `u` min and `u`
