@@ -108,6 +108,11 @@
 //!   for a touch), `trim_extended_edge` ends the curve where its two surfaces and that
 //!   neighbour's offset meet, solved on the three surfaces (`grazing_end`), not at the old
 //!   vertex's drop onto the curve. Solidcore-native, no fork commit.
+//! - **A neighbour the curve runs along at its vertex (#40370).** Where an offset edge's curve
+//!   lies on a neighbour's offset, within the tolerance, over a stretch that holds the drop of
+//!   its vertex, `trim_extended_edge` takes no end from that neighbour: the ends of the stretch
+//!   are where the curve leaves the tolerance or the neighbour's extension stops, not a
+//!   corner. Solidcore-native, no fork commit.
 //! - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the
 //!   wall collapses and the face beyond a collapsed round is tangent to one of the curve's
 //!   faces along an original edge T, `trim_extended_edge` ends the curve where T's offset
@@ -284,7 +289,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::point_project_to_plane;
 use crate::geom::geom_utility::p2::{circle_plane_intersect, ContinuityType, CurveIntersection};
 use crate::geom::global_solver::{ObjectZoneTol, SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType};
+use crate::geom::solution_array::{Solution, SolutionArray, SolutionObject, SolutionType};
 use crate::geom::tol::{
     approx_tol3d, are_same, scaled_zero2, within_contact_tol, zone_tol_3d_of_curve,
 };
@@ -3829,6 +3834,20 @@ fn covers_curve(a: f64, b: f64, ivl: &Extent1d) -> bool {
     (lo < ivl.min() || near(lo, ivl.min())) && (hi > ivl.max() || near(hi, ivl.max()))
 }
 
+/// Not upstream (#40370): whether `solution` is a stretch of the curve that holds the parameter
+/// `t` between its ends; `false` for a point solution.
+///
+/// # Errors
+///
+/// Those of the solution's parameters.
+fn range_holds<O: SolutionObject>(solution: &Solution<O>, t: f64) -> Result<bool> {
+    if solution.solution_type != SolutionType::RangeOfValues {
+        return Ok(false);
+    }
+    let (a, b) = (solution.start.param(0)?, solution.end.param(0)?);
+    Ok(a.min(b) < t && t < a.max(b))
+}
+
 /// Whether a move of `distance` stays within `allowed`: written so that a NaN on either
 /// side refuses.
 fn move_within(distance: f64, allowed: f64) -> bool {
@@ -7290,6 +7309,9 @@ impl OffsetGeometryCreation {
             // The adjacent faces' extended surfaces that cut the curve nowhere,
             // together with any span across a collapsed face to that neighbour.
             let mut uncut: Vec<(O, Extent2d, f64)> = Vec::new();
+            // (not upstream, #40370) the parameter of the base vertex's drop onto the curve,
+            // once a neighbour asks for it
+            let mut vertex_drop: Option<Option<f64>> = None;
             for &off_adj_eu in &off_adj_eus {
                 let f = brep
                     .edgeuse_face(off_adj_eu)?
@@ -7331,10 +7353,44 @@ impl OffsetGeometryCreation {
                     continue;
                 };
 
+                // Not upstream (#40370): a neighbour whose offset the curve lies on, within the
+                // tolerance, where the base vertex drops onto it. The ends of that stretch are
+                // where the curve leaves the tolerance, or where the neighbour's extension
+                // stops, on either side of the corner: neither is a cut, nor is the meeting of
+                // the three surfaces at one of them the corner (`grazing_end`).
+                let mut along_at_vertex = false;
+                if sols2
+                    .as_slice()
+                    .iter()
+                    .any(|sol| sol.solution_type == SolutionType::RangeOfValues)
+                {
+                    let drop = if let Some(drop) = vertex_drop {
+                        drop
+                    } else {
+                        let drop = Self::nearest_drop(
+                            k,
+                            brep,
+                            curve_3d,
+                            brep.vertex_point(base_vertex)?,
+                            tol_3d,
+                        )?;
+                        vertex_drop = Some(drop);
+                        drop
+                    };
+                    if let Some(drop) = drop {
+                        for sol in sols2.as_slice() {
+                            along_at_vertex |= range_holds(sol, drop)?;
+                        }
+                    }
+                }
+
                 // Note that the adjacent surface intersection overrides tangent intersections
                 // Test the solutions to see if they are not nearly tangent.
                 face_solutions.push((solutions.len(), solutions.len()));
                 for sol in sols2.as_slice() {
+                    if along_at_vertex && sol.solution_type == SolutionType::RangeOfValues {
+                        continue;
+                    }
                     // Not upstream (WR-495): a curve that lies on the surface all the way
                     // (the exact circle on a neighbour's offset plane, its one coincident
                     // range the whole curve) is not cut by it anywhere: the range's ends are
@@ -7410,7 +7466,9 @@ impl OffsetGeometryCreation {
                 }
                 if let Some(&(lo, hi)) = face_solutions.last() {
                     if lo == hi {
-                        uncut.push((ext_surface, ext_domain, collapsed_span));
+                        if !along_at_vertex {
+                            uncut.push((ext_surface, ext_domain, collapsed_span));
+                        }
                     } else {
                         crossing_surfaces.push((lo..hi, (ext_surface, ext_domain)));
                     }
@@ -8388,6 +8446,37 @@ impl OffsetGeometryCreation {
             }
         }
         Ok(true)
+    }
+
+    /// Not upstream (#40370): the parameter of `curve_3d`'s point nearest `point`, if the solve
+    /// finds one.
+    ///
+    /// # Errors
+    ///
+    /// Those of the point solve.
+    fn nearest_drop<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        curve_3d: O,
+        point: Point3,
+        tol: f64,
+    ) -> Result<Option<f64>> {
+        let drops = Self::point_solve(
+            k,
+            brep,
+            curve_3d,
+            SolverOperation::Minimize,
+            point,
+            tol,
+            None,
+            SolutionRequested::All,
+        )?;
+        drops
+            .as_slice()
+            .iter()
+            .min_by(|a, b| a.start.solution_value.total_cmp(&b.start.solution_value))
+            .map(|drop| drop.start.param(0))
+            .transpose()
     }
 
     /// Not upstream (#3495): the end of an offset edge's curve `curve_3d` at a vertex where
