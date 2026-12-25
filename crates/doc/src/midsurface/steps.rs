@@ -67,6 +67,17 @@ impl Stepped {
         let hole = [Region2 { outer: h.ccw(), holes: Vec::new() }];
         Ok(!boolean(&hole, &self.cut, BoolOp::Intersect, faces)?.is_empty())
     }
+
+    /// The sides of a sheet's outline `corners` that solid edge `edge`, seen on its plane, lies
+    /// along a part of. Only a sheet that runs on through other thicknesses has them: one side of
+    /// it goes on past the end of an edge, where the wall steps and the next edge begins.
+    pub(super) fn sides_over(&self, corners: &[[f64; 3]], edge: [[f64; 3]; 2], matching: f64) -> Vec<usize> {
+        if self.through.is_empty() {
+            return Vec::new();
+        }
+        let next = corners.iter().cycle().skip(1);
+        corners.iter().zip(next).enumerate().filter(|(_, (a, b))| spanned_by(edge, &[[**a, **b]], matching)).map(|(k, _)| k).collect()
+    }
 }
 
 /// How the notes of a sheet on one level start: [`report_chosen`] tells the user.

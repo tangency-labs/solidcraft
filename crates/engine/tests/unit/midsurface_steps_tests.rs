@@ -284,7 +284,9 @@ fn a_rib_against_a_pad_keeps_the_plate_under_its_foot() {
     ]);
     let made = midsurface(&mut s, &json!({"steps": "connected", "max_thickness": 6})).unwrap();
     assert!((made.area - 6562.5).abs() < 1e-5, "{made:?}");
-    assert!(!made.warning.contains("was not made"), "{made:?}");
+    // The step goes all the way round. The plate's sheet has no edge under the rib, which ends
+    // inside it, so their joint is said, as it is without the pad.
+    assert!(!made.warning.contains("along the step"), "{made:?}");
 }
 
 /// A bore of radius 4 through a pad 40 x 20 x 3 and the plate 3 thick under it. In the middle of

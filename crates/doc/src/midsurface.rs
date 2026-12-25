@@ -4770,7 +4770,9 @@ fn join_flat(
             for n in sheets_of.get(i).map_or(none, Vec::as_slice).iter().copied() {
                 let Some(before) = original.get(n) else { continue };
                 let mut sides = Vec::new();
-                for k in sides_on(before, [s0, s1], matching)? {
+                let mut on = sides_on(before, [s0, s1], matching)?;
+                on.extend(p.stepped.sides_over(before, [s0, s1], matching).into_iter().filter(|k| !on.contains(k)).collect::<Vec<_>>());
+                for k in on {
                     let (Some(a), Some(b)) = (before.get(k), before.get(k + 1).or_else(|| before.first())) else { continue };
                     let whole = (near(*a, s0, matching) && near(*b, s1, matching)) || (near(*a, s1, matching) && near(*b, s0, matching));
                     if whole {
