@@ -403,22 +403,22 @@ fn a_body_made_again_is_told_by_what_it_is_made_of() {
 /// The bar, turned level (y -√2 to √2), slides along beside `BA` (from y = 5): 5 - √2 mm apart all the
 /// way. The box its part's turns into holds more, and meets `BA`'s; the exact one, taken for the pairs
 /// that are left, does not. When the pair cannot be measured, neither box leaves it out, nor is it one
-/// too many for the limit.
+/// too many for the limit. That comes first: once it is measured, the exact box is the one known.
 #[test]
 fn a_nearest_pair_that_cannot_be_measured_is_not_left_out() {
     let mut s = tilted_bar_session(true);
     let b = occurrence(&s, "B");
     let p = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5, "against": ["BA"], "gap_tolerance": 0.1});
+    let guards = (pose_counts::SizeLimitGuard::set(None, Some(0)), pose_counts::NoReplyGuard::after(0));
     let r = run(&mut s, SWEEP, p.clone());
-    assert!((r["pairs"][0]["min_clearance"].as_f64().unwrap() - (5.0 - 2f64.sqrt())).abs() < 1e-6, "{r}");
-    assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"]), (&json!(true), &json!(1), &json!(0)), "{r}");
-    let _limit = pose_counts::SizeLimitGuard::set(None, Some(0));
-    let _silent = pose_counts::NoReplyGuard::after(0);
-    let r = run(&mut s, SWEEP, p);
+    drop(guards);
     assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"]), (&json!(false), &json!(1), &json!(0)), "{r}");
     let (pair, of) = (&r["pairs"][0], &r["unchecked"][0]);
     assert_eq!((&pair["min_clearance"], &pair["certain"], &pair["unchecked_steps"]), (&Value::Null, &json!(false), &json!(3)), "{r}");
     assert_eq!((&of["a"], &of["b"]), (&json!("Bar"), &json!("BA")), "{r}");
+    let r = run(&mut s, SWEEP, p);
+    assert!((r["pairs"][0]["min_clearance"].as_f64().unwrap() - (5.0 - 2f64.sqrt())).abs() < 1e-6, "{r}");
+    assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"]), (&json!(true), &json!(1), &json!(0)), "{r}");
 }
 
 /// Seventeen posts of 1 mm stand in a row, each 1 mm farther from the block than the one before. When
