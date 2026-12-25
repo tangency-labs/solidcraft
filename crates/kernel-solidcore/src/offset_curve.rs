@@ -347,8 +347,6 @@ fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: 
     let [a, b] = range;
     let at = foot.parameter.clamp(a.min(b), a.max(b));
     let local = [a.midpoint(at), b.midpoint(at)];
-    let foot_pt = Vec3::from(foot.point);
-    let to_pick = toward - foot_pt;
     for (idx, span) in [range, local].into_iter().enumerate() {
         let mut both_leave = true;
         for (probe, [nearer, farther]) in
@@ -379,12 +377,10 @@ fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: 
             let Some(o_foot) = solidcore_ops::curve::closest_point_over(&o.curve, r, foot.point, size * 1e-9).ok().flatten() else {
                 continue;
             };
-            let disp = Vec3::from(o_foot.point) - foot_pt;
-            let disp_len = (disp.x * disp.x + disp.y * disp.y + disp.z * disp.z).sqrt();
-            if disp_len <= size * 1e-12 {
+            let Some(dir) = cad_geom::vector::direction_between(foot.point, o_foot.point) else {
                 continue;
-            }
-            let signed = (disp.x * to_pick.x + disp.y * to_pick.y + disp.z * to_pick.z) / disp_len;
+            };
+            let signed = cad_geom::vector::distance_along(toward.into(), foot.point, dir);
             if signed.abs() <= on.max(step * 1e-3) {
                 return Err(on_curve());
             }
