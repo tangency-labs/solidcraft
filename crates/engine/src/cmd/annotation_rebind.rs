@@ -426,6 +426,8 @@ struct End<'a> {
     saved: &'a Sketch,
     c: &'a Constraint,
     was: &'a ReferenceResult,
+    /// The faces the name of what the end is on holds, as they were called before later steps cut them.
+    faces: Vec<FaceName>,
     /// The model still has what the end is on.
     found: bool,
     parts: Vec<Part>,
@@ -484,6 +486,7 @@ impl<'a> End<'a> {
             saved,
             c,
             was,
+            faces: EdgeName::parse(&was.name).map(|name| name.faces.into_iter().map(whole).collect()).unwrap_or_default(),
             found,
             round: parts.iter().any(|part| matches!(part, Part::Round(_) | Part::Centre(_))),
             parts,
@@ -563,7 +566,8 @@ impl<'a> End<'a> {
 
     /// The dimension with this end on an edge of `face`, face `index` of its body: on a rim of a
     /// cylinder's, which has its diameter at each, or on an edge of a flat one the dimension runs square to,
-    /// which is as far along it at every edge.
+    /// which is as far along it at every edge. An edge beside a face the end was beside before comes first,
+    /// so a size stays on the side of the part it was on.
     fn on_face(&self, face: &ModelFace, index: usize) -> std::result::Result<Trial, String> {
         let nowhere =
             || if self.round { "it has no round edge that shows as a circle on the plane" } else { "it isn't square to the way the dimension runs" };
@@ -580,6 +584,9 @@ impl<'a> End<'a> {
             EdgeCurveKind::Line => !self.round,
             _ => false,
         });
+        let names = solidcraft_doc::naming::face_names(b);
+        let beside = |f: &usize| *f != index && names.get(*f).is_some_and(|name| self.is_old(name));
+        edges.sort_by_cached_key(|e| !b.body.topology().edge_faces(*e).iter().any(beside));
         let mut why = None;
         for index in edges.into_iter().take(MAX_EDGES_TRIED) {
             let pick = EdgePick::Index { body: face.body.clone(), index };
@@ -698,6 +705,11 @@ impl<'a> End<'a> {
         Ok((points, curves))
     }
 
+    /// Whether face `name` is one the end was on or beside, or a piece of one.
+    fn is_old(&self, name: &str) -> bool {
+        FaceName::parse(name).is_ok_and(|name| self.faces.contains(&whole(name)))
+    }
+
     /// Whether the end is where it was: about the same centre, or as far along the dimension. The sketch
     /// keeps where that was after the model lost it.
     fn is_where_it_was(&self, sketch: &Sketch, points: &[(usize, usize)], curves: &[(usize, usize)], reach: f64) -> bool {
@@ -722,7 +734,6 @@ impl<'a> End<'a> {
     fn candidates(&self) -> (Vec<CandidateFace>, bool) {
         let s = self.s;
         let state = s.model.state();
-        let old = EdgeName::parse(&self.was.name).map(|name| name.faces.into_iter().map(whole).collect::<Vec<_>>()).unwrap_or_default();
         let step = made_by(s, &self.was.name);
         let owner = self.owner.unwrap_or(self.plane.component);
         let mut faces: Vec<(CandidateReason, String, usize)> = Vec::new();
@@ -741,7 +752,7 @@ impl<'a> End<'a> {
                 if !fits || name.is_empty() {
                     continue;
                 }
-                let reason = if b.name == self.was.body && FaceName::parse(name).is_ok_and(|name| old.contains(&whole(name))) {
+                let reason = if b.name == self.was.body && self.is_old(name) {
                     CandidateReason::SameFace
                 } else if step.is_some() && made_by(s, name) == step {
                     CandidateReason::SameStep

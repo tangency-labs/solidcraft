@@ -1381,6 +1381,8 @@ fn a_rebind_shows_a_bores_new_size_and_fit_and_what_uses_it_and_changes_nothing(
     assert_eq!(json!([candidates[0]["kind"], candidates[0]["reason"], candidates[0]["nominal"]]), json!(["face", "same_place", 35.0]), "{asked}");
 
     let wall = json!({"name": candidates[0]["name"], "body": "Box"});
+    let rim = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "to": wall, "dry_run": true}))["to"]["edge"]["name"].clone();
+    assert!(rim.as_str().unwrap().contains("F1:-y"), "of the wall's two rims, the one on the side the old one was on: {rim}");
     for to in [wall, json!({"face": [57.5, 20, 30]}), json!({"edge": [57.5, 0, 30]}), json!({"edge": [57.5, 40, 30]})] {
         let shown = run(&mut s, "annotation.rebind", json!({"id": size, "was": was, "to": to, "dry_run": true}));
         let numbers = |side: &str| {
