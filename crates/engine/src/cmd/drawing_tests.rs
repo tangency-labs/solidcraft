@@ -2495,7 +2495,7 @@ fn a_closed_shape_of_any_curves_takes_a_hatch() {
         ("a disk with a hole off its centre", vec![circle(43.0, 31.0, 12.0), circle(47.0, 33.0, 4.0)], 1),
         ("a disk with two holes", vec![circle(43.0, 31.0, 12.0), circle(37.0, 31.0, 3.0), circle(49.0, 31.0, 3.0)], 2),
         ("an ellipse", vec![("sketch.ellipse", json!({"center":[43, 31],"major":[63, 31],"minor_radius":9}))], 0),
-        ("a closed spline", vec![("sketch.spline.fit_point", json!({"points":[[20, 31],[40, 47],[63, 35],[45, 13]],"closed":true}))], 0),
+        ("a closed spline", vec![("sketch.spline.fit_point", json!({"points":[[20, 31],[40, 47],[63, 35],[45, 13]],"periodic":true}))], 0),
         ("a lens", vec![arc([40.0, 57.0]), arc([40.0, 37.0])], 0),
         ("a crescent", vec![arc([40.0, 67.0]), arc([40.0, 57.0])], 0),
     ];
