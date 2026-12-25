@@ -1323,6 +1323,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         self.merge.intersector.edges.other(edge)
     }
 
+    fn other_edge_mate(&self, edge: EdgeId) -> Option<EdgeId> {
+        self.merge.intersector.edges.primary(edge)
+    }
+
     fn face_mate(&self, face: FaceId) -> Option<FaceId> {
         self.merge.intersector.faces.other(face)
     }

@@ -77,7 +77,7 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
-use crate::boolean::wall_strips::strip_witness;
+use crate::boolean::wall_strips::{strip_witness, touching_strip};
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
@@ -334,6 +334,10 @@ pub trait ManifoldIntersector {
     fn edge_mate(&self, edge: EdgeId) -> Option<EdgeId>;
     /// `GetOtherMate` for a primary face.
     fn face_mate(&self, face: FaceId) -> Option<FaceId>;
+    /// Primary-operand mate of an other-operand edge, if related.
+    fn other_edge_mate(&self, _edge: EdgeId) -> Option<EdgeId> {
+        None
+    }
     /// Primary-operand mate of an other-operand face, if related.
     fn other_face_mate(&self, _face: FaceId) -> Option<FaceId> {
         None
@@ -1841,6 +1845,61 @@ fn classify_edge_faces(
             && (operation != BooleanOperation::Difference || state.intersection_loop_closed)
         {
             continue;
+        }
+        // Not upstream (#40612): two faces that touch along a strip thinner than the
+        // intersection tolerance are coincident (`touching_strip`), decided here for both: the
+        // sector at one edge that stands off the other face's plane can put each of the two on
+        // the wrong side of the other.
+        if !source_marked
+            && matches!(
+                operation,
+                BooleanOperation::Union
+                    | BooleanOperation::Difference
+                    | BooleanOperation::Intersection
+            )
+        {
+            let pair = if reverse {
+                let mated = |e| intersector.other_edge_mate(e);
+                touching_strip(kernels.other(), other, source_face, primary, edge_id, mated)?
+                    .map(|pf| (pf, source_face))
+            } else {
+                let mated = |e| intersector.edge_mate(e);
+                touching_strip(
+                    kernels.primary,
+                    primary,
+                    source_face,
+                    other,
+                    other_edge,
+                    mated,
+                )?
+                .map(|of| (source_face, of))
+            };
+            let undecided = |&(pf, of): &(FaceId, FaceId)| {
+                let (pf, of) = (Entity::Face(pf), Entity::Face(of));
+                !state.primary_marks.is_marked(kernels.primary, pf, marks.0)
+                    && !state.other_marks.is_marked(kernels.other(), of, marks.1)
+            };
+            if let Some((pf, of)) = pair.filter(undecided) {
+                intersector.relate_faces(primary, pf, other, of)?;
+                state
+                    .primary_marks
+                    .mark(kernels.primary, Entity::Face(pf), marks.0);
+                state
+                    .other_marks
+                    .mark(kernels.other(), Entity::Face(of), marks.1);
+                match coincident_keep(operation, false, false, None) {
+                    Some(true) => {
+                        faces.keep.push(pf);
+                        faces.other_keep.push(of);
+                    }
+                    Some(false) => {
+                        faces.delete.push(pf);
+                        faces.other_delete.push(of);
+                    }
+                    None => {}
+                }
+                continue;
+            }
         }
         // Not upstream (#18235): a strip of a wall crossing a parallel wall of the other
         // operand by a hair past the contact tolerance meets it at this edge at an angle

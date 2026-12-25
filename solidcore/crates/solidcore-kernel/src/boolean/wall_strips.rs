@@ -124,8 +124,23 @@
 //! whose faces stay within the tolerance across a strip), which stays a contact: their overlap
 //! is under the tolerance everywhere.
 //!
+//! **Two plane faces touching along a strip** ([`touching_strip`], #40612). Where two bodies
+//! stand against each other, one a hair turned or a corner of it a hair inside the other's wall,
+//! the imprint can leave a face of each with the same edges, no point of either farther than the
+//! intersection tolerance from the other's plane. The radial sector reads such a pair as
+//! coincident only up to the coincidence tolerance, half of that. Past it, the sector takes each
+//! face's side from the angle the faces leave the edge at, as if both planes went through the
+//! edge. They do not: an edge 1.5e-5 inside the wall is related to the line on the wall beside
+//! it, and the face rises from there to the wall, so by its angle it lies outside a body that it
+//! lies inside. The union kept both faces, four met at that edge, and it was refused. The pair
+//! is one patch within the tolerance, so it is taken as coincident, and both faces are decided
+//! together: a union and an intersection drop both, a difference keeps the first body's. The
+//! proof is that of a strip: every edge of either face is a line, so each face lies within the
+//! hull of its corners, all of which lie within the tolerance of the other plane.
+//!
 //! | Rust | What |
 //! |------|------|
+//! | [`touching_strip`] | the face of the other operand that a face touches along such a strip |
 //! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
 //!
 //! Deviations: not upstream. Two parallel or skew cylinders only from outside each other (two
@@ -155,7 +170,7 @@ use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
-use crate::query::edge::PLANES_TOGETHER_ANGLE;
+use crate::query::edge::{PLANES_TOGETHER_ANGLE, SECTOR_CLEAR_ANGLE};
 use crate::query::face::p1::faces_on_other_surfaces;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
@@ -527,6 +542,92 @@ fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
         b.faceuse(fu)?.orientation == crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Same;
     let sense = if same { 1.0 } else { -1.0 };
     Ok(Some((plane.position().origin(), normal * (sense / length))))
+}
+
+/// Whether face `f` has material on one side and none on the other.
+///
+/// # Errors
+///
+/// Those of the face's and the regions' queries.
+fn bounds_material(b: &Brep, f: FaceId) -> Result<bool> {
+    let [Some(up), Some(down)] = face::p2::face_side_regions(b, f)? else {
+        return Ok(false);
+    };
+    Ok((b.region(up)?.is_void() == 0) != (b.region(down)?.is_void() == 0))
+}
+
+/// Whether every edge of `edges` is a line whose ends lie within `reach` of the plane through
+/// `at` with the unit normal `normal`.
+///
+/// # Errors
+///
+/// Those of the queries of the edges and vertices.
+fn lines_along(b: &Brep, edges: &[EdgeId], at: Point3, normal: Vec3, reach: f64) -> Result<bool> {
+    for &e in edges {
+        let line = matches!(
+            b.edge(e)?.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::Line(_))
+        );
+        let (true, (Some(s), Some(z))) = (line, edge::start_end_vertices(b, e)?) else {
+            return Ok(false);
+        };
+        for v in [s, z] {
+            let p = b.vertex(v)?.point;
+            let size = p.max_dimension().max(at.max_dimension());
+            if !within_contact_tol((p - at).dot(normal).abs(), reach, size) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The face of `opposite`, one at its edge `mate`, that the plane face `f` of `source` touches
+/// along a strip (the module's "Two plane faces touching along a strip"): the two bodies lie on
+/// opposite sides, every edge of either face is related to an edge of the other, both lie within
+/// the intersection tolerance of each other's plane, and the coincidence rule reads them as two
+/// surfaces. `None` where there is none. `mated` gives the edge of `opposite` that an edge of
+/// `source` is related to.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges and vertices.
+pub(crate) fn touching_strip(
+    k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    opposite: &Brep,
+    mate: EdgeId,
+    mated: impl Fn(EdgeId) -> Option<EdgeId>,
+) -> Result<Option<FaceId>> {
+    let Some((origin, own)) = outward_plane(source, f)? else {
+        return Ok(None);
+    };
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let edges = face4::edges(source, f, None, false, None)?;
+    for g in edge::faces(opposite, mate, None)? {
+        let Some((at, normal)) = outward_plane(opposite, g)? else {
+            continue;
+        };
+        // facing each other, at an angle the sector does not decide at the edge
+        if own.dot(normal) >= 0.0 || own.cross(normal).length() > SECTOR_CLEAR_ANGLE.sin() {
+            continue;
+        }
+        let theirs = face4::edges(opposite, g, None, false, None)?;
+        if theirs.len() == edges.len()
+            && edges
+                .iter()
+                .all(|&e| mated(e).is_some_and(|m| theirs.contains(&m)))
+            && lines_along(source, &edges, at, normal, reach)?
+            && lines_along(opposite, &theirs, origin, own, reach)?
+            && bounds_material(source, f)?
+            && bounds_material(opposite, g)?
+            && faces_on_other_surfaces(k, source, f, opposite, g)?
+        {
+            return Ok(Some(g));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the line `crossing`, an edge of the plane face `f` of `a`, is an edge of the plane
