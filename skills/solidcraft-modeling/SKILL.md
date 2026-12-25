@@ -96,7 +96,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 **3D printing.** A body is exported as it lies in the model, so a part modelled standing up reaches the slicer standing up. For each body to print:
 1. Mark the flat face it prints on: `body.print_face {"body":"Body1","point":[x,y,z]}`, a point on that face.
 2. Check the marks: `body.print_faces` returns `all_set: true` when every body has one, and `lost` for a mark whose face a change removed.
-3. Export with `call_command {"id":"file.export","params":{"path":"part.3mf","lay_on_print_faces":true}}` (STL and 3MF only); the `export` tool (listed only with `--all-tools`) takes `lay_on_print_faces` too. `file.send_to_slicer` lays the bodies on their print faces without it.
+3. Export with `call_command {"id":"file.export","params":{"path":"part.3mf","lay_on_print_faces":true}}` (STL and 3MF only); the `export` tool (listed only with `--all-tools`) takes `lay_on_print_faces` too. `file.send_to_slicer` lays the bodies on their print faces without it. For several bodies in one file add `"side_by_side":true`: each is laid on its print face and they stand in rows, 5 mm apart; without it every laid body lies over the origin, one on another.
 
 Each body is then written lying on its print face at Z = 0, also after later design changes. The export's `print_faces` lists the bodies it laid, and its `warnings` name each body that was written as it lies.
 
