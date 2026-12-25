@@ -1,0 +1,1 @@
+sketch: an offset of two or more projected lines turns with a line matched by its place and read the other way (#36301)
