@@ -983,8 +983,8 @@ pub fn recognise_ball_patch(
     Ok(proved.then_some(Record::BallPatch { center, radius }))
 }
 
-/// The pole, the way from it to the centre, and the radius of the one sphere a net (`rows`, homogeneous, `[i along u][j along v]`)
-/// whose side `pole` is a point can lie on: tangent at the pole to the net's first legs from it,
+/// The pole, the way from it to the centre, and the radius of the one sphere a net (`rows`,
+/// homogeneous, `[i along u][j along v]`) whose side `pole` is a point can lie on: tangent at the pole to the net's first legs from it,
 /// and through the ends of the side across. `None` where they fix none, or the net's points are
 /// not all within half a turn about the pole. Whether the net is on it is the caller's to prove.
 fn ball_at_pole(rows: &[Vec<[f64; 4]>], pole: BoxSide) -> Option<(Point3, Vec3, f64)> {
