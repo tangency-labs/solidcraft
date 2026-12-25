@@ -37,7 +37,7 @@ use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::sweep::api_brep::{
-    CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_along,
+    CheckedLinearSweepProfile, CornerRefusal, OffsetCornerType, TaperExtrude, create_rotational_sweep, create_taper_extrude_along,
 };
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
@@ -344,23 +344,19 @@ fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, 
     })
 }
 
-/// The capi's statuses for a draft corner whose continued curves do not meet, and for a wall that
-/// closes before the far end.
-const ERR_CORNER_APART: i32 = -1108;
-const ERR_WALL_CLOSES: i32 = -1109;
-
 /// A refused draft corner of the kernel's drafted extrusion, as [`corner_refused`] words it.
 fn refused(r: CornerRefusal) -> Error {
     corner_refused(r.reason, Some([r.corner.x, r.corner.y, r.corner.z]))
 }
 
 /// A refused draft corner, `why` at `at`, as the capi reports it: [`Error::Corner`] where the
-/// point is finite, else the reason's own error.
+/// point is finite, else the reason without the place.
 fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>) -> Error {
     use solidcore_ops::sweep::CornerRefusal as TaperCornerRefusal;
+    let rejected = |reason| Error::Rejected { operation: "smlib_extrude", reason };
     let (why, otherwise) = match why {
-        TaperCornerRefusal::Apart => (crate::sweeps::CornerRefusal::Apart, Error::Status(ERR_CORNER_APART)),
-        TaperCornerRefusal::WallCloses => (crate::sweeps::CornerRefusal::WallCloses, Error::Status(ERR_WALL_CLOSES)),
+        TaperCornerRefusal::Apart => (crate::sweeps::CornerRefusal::Apart, rejected("the draft's continued curves do not meet at a corner")),
+        TaperCornerRefusal::WallCloses => (crate::sweeps::CornerRefusal::WallCloses, rejected("the draft closes a wall before the far end")),
         TaperCornerRefusal::NotExact => (crate::sweeps::CornerRefusal::NotExact, Error::NotExact),
     };
     match at {
@@ -607,6 +603,13 @@ fn carried(k: &Kernel, profile: &[Curve], m: &Rigid) -> solidcore::Result<Vec<Cu
 /// profile carried from each to the next, and the walls sewn along the sections they share; with
 /// the motions to the first section, the one half-way along and the last.
 fn piecewise(k: &mut Kernel, profile: &[Curve], segs: &[Segment], cap: bool) -> solidcore::Result<Out<(Brep, [Affine; 3])>> {
+    // Every section is a rigid copy of this profile; crossing is invariant under
+    // those motions. Check once, before any segment construction.
+    let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+    let checked = match CheckedLinearSweepProfile::check(k, &refs) {
+        Ok(checked) => checked,
+        Err(e) => return Ok(Err(status(e))),
+    };
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     let mut m = Rigid::IDENTITY;
     let mut starts = Vec::with_capacity(segs.len());
@@ -619,7 +622,7 @@ fn piecewise(k: &mut Kernel, profile: &[Curve], segs: &[Segment], cap: bool) -> 
         let piece = if g.arc {
             create_rotational_sweep(k, &refs, g.c, g.k, g.angle * 180.0 / PI, false)
         } else {
-            create_linear_sweep(k, &refs, g.dir, g.length, false)
+            checked.sweep(k, &refs, g.dir, g.length, false)
         };
         let mut piece = match piece {
             Ok(p) => p,
@@ -684,7 +687,7 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
         };
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         if let Some((dir, distance)) = straight(k, &along)? {
-            let r = match create_linear_sweep(k, &refs, dir, distance, cap) {
+            let r = match CheckedLinearSweepProfile::check(k, &refs).and_then(|checked| checked.sweep(k, &refs, dir, distance, cap)) {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(status(e))),
             };
@@ -863,7 +866,7 @@ fn maps_ok(stations: &[Affine]) -> bool {
 fn placed(c: &BSplineCurve, s: &Affine) -> Out<Curve> {
     let can = called(c.canonical())?;
     if can.dim != 3 {
-        return Err(Error::Status(1001));
+        return Err(Error::Rejected { operation: "smlib_sweep_stations", reason: "the profile's curve is not three-dimensional" });
     }
     let m = &s.m;
     let points: Vec<Point3> = can
@@ -1091,6 +1094,39 @@ pub(crate) fn project_curves(
         solidcore_ops::sweep::project_curves(body, &order, face, &given, direction, tolerance)
     })?;
     Ok(from_ops(made))
+}
+
+/// `smlib_project_curves_past_face`: [`project_curves`] with each piece on the face continued
+/// past the face's edges on its surface extended ([`solidcore_ops::sweep::project_curves_past_face`]):
+/// per piece, the face's curves, the continuation (`None` where there is none) and whether it was
+/// cut short of the source's end. None on the face is [`Error::Empty`].
+pub(crate) fn project_curves_past_face(
+    body: &Body,
+    face_point: [f64; 3],
+    pick_tolerance: f64,
+    curves: &[Profile],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(Vec<(Profile, [f64; 2])>, Option<(Profile, [f64; 2])>, bool)>> {
+    if !face_point.iter().chain(&direction).all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
+        return Err(Error::Argument);
+    }
+    if !longer_than_1e_12(direction) || curves.is_empty() || curves.len() > MAX_CURVES {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_project_curves_past_face";
+    let given = ops_curves(curves);
+    let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
+    let made = super::call::ops_as(CALL, &[("brep", body)], sweep_error, || {
+        solidcore_ops::sweep::project_curves_past_face(body, &order, face, &given, direction, tolerance)
+    })?;
+    Ok(made
+        .into_iter()
+        .map(|p| {
+            let whole = p.whole.map(|w| from_ops(vec![w])).and_then(|mut w| w.pop());
+            (from_ops(p.on_face), whole, p.cut)
+        })
+        .collect())
 }
 
 /// `smlib_face_section`: the section of the face nearest `face_point` by the plane through
