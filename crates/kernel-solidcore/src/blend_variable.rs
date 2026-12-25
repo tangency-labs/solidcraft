@@ -356,12 +356,22 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
 /// angle along the edge. The chord round of a single concave edge whose contact line runs off
 /// the flat face it rolls on is built by carrying that face on ([`crate::blend::or_carried_on`]).
 pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
+    fillet_chord_removing(body, edges, chord).map(|(b, _)| b)
+}
+
+/// [`fillet_chord`], with the picks whose edges a larger, overflowing round removed whole.
+pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_chord");
     let checked = || crate::checks::fillet_chord(edges, chord);
     body.require_brep("fillet")?;
     checked()?;
-    let plain = crate::blend_smlib::fillet_chord(body, edges, chord);
-    crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))
+    let mut gone = Vec::new();
+    let plain = crate::blend_smlib::fillet_chord_removing(body, edges, chord).map(|(b, dropped)| {
+        gone = dropped;
+        b
+    });
+    let b = crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))?;
+    Ok((b, gone))
 }
 
 #[cfg(test)]
