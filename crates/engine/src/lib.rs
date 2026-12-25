@@ -648,7 +648,7 @@ pub struct CopiedFeatureResult {
     pub created_bodies: Vec<String>,
     /// The material this cut kept of what it removed (`Feature::keep_removed`), by name.
     pub kept_bodies: Vec<String>,
-    /// The pieces this join split off its targets (`cmd::clipboard::split_off`). Each counts as made
+    /// The pieces this join split off its targets (`cmd::component_clone::split_off`). Each counts as made
     /// by the feature that made its target, so it is not in `created_bodies`.
     pub split_bodies: Vec<(String, String)>,
     /// The single body changed by this feature on the full source model, if uniquely identified.
@@ -841,7 +841,7 @@ impl CopiedModel {
                             has_error: r.error.is_some(),
                             created_bodies,
                             kept_bodies,
-                            split_bodies: cmd::clipboard::split_off(&r.state, f.id),
+                            split_bodies: cmd::component_clone::split_off(&r.state, f.id),
                             edited_body,
                             external_after,
                             external_before,
@@ -2136,7 +2136,7 @@ pub struct Session {
     /// its `up` is in, and the way from that frame to the one the surface was made in (#38421).
     pub(crate) clipboard_ups: std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
     /// For each join in [`Self::clipboard`], the pieces it had split off its targets as it was
-    /// copied (`cmd::clipboard::split_off`).
+    /// copied (`cmd::component_clone::split_off`).
     pub(crate) clipboard_splits: std::collections::BTreeMap<u64, Vec<(String, String)>>,
     /// The design [`Self::clipboard`] was copied from, as it was then: what its bodies have been
     /// renamed to since is read from the two designs (#39383).

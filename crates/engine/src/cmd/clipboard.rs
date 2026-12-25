@@ -10,6 +10,7 @@ use solidcraft_doc::construct::GeoRef;
 use solidcraft_doc::{AxisRef, Feature, FeatureKind, PART_SCOPE, PlaneRef};
 
 use super::CommandSpec;
+use super::component_clone::split_off;
 use crate::params::{bad, move3, name_or_id_values};
 use crate::schema::timeline_clipboard::{CopyParams, CopyResult, PasteError, PasteParams, PasteResult, Pasted};
 use crate::schema::{TypedContract, output_schema_for};
@@ -97,13 +98,6 @@ fn up_frame(s: &Session, f: &solidcraft_doc::Feature) -> Option<(u64, solidcraft
     let body = before.seam_frame_body(a, b)?;
     let (carried, _) = solidcraft_doc::carried_between(&s.doc, body.feature, f.id, std::slice::from_ref(&body.name));
     Some((body.feature, solidcraft_doc::mat_inverse(&carried)?))
-}
-
-/// The pieces join `id` split off its targets in `state`, in the order its `split_names` name them,
-/// each with the target it was split off (empty: not known).
-pub(crate) fn split_off(state: &solidcraft_doc::ModelState, id: u64) -> Vec<(String, String)> {
-    let target = |piece: &str| state.body(piece).and_then(|b| b.split_from.clone()).unwrap_or_default();
-    state.split_off(id).iter().map(|piece| (piece.clone(), target(piece))).collect()
 }
 
 /// Name the pieces that copied joins split off after those of the same targets. A join reads its

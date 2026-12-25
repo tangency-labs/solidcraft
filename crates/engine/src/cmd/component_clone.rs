@@ -234,6 +234,13 @@ pub(crate) fn graph(doc: &Document, root: u64) -> Result<Vec<u64>> {
     Ok(sorted)
 }
 
+/// The pieces join `id` split off its targets in `state`, in the order its `split_names` name them,
+/// each with the target it was split off (empty: not known).
+pub(crate) fn split_off(state: &solidcraft_doc::ModelState, id: u64) -> Vec<(String, String)> {
+    let target = |piece: &str| state.body(piece).and_then(|b| b.split_from.clone()).unwrap_or_default();
+    state.split_off(id).iter().map(|piece| (piece.clone(), target(piece))).collect()
+}
+
 /// Evaluated model view used by [`Source`]: either a live session's [`solidcraft_doc::Model`]
 /// or the slim [`crate::CopiedModel`] stored inside a [`crate::ForeignCopy`].
 pub(super) enum SourceModel<'a> {
@@ -288,10 +295,10 @@ impl SourceModel<'_> {
         Some(names)
     }
 
-    /// The pieces join `id` split off its targets ([`super::clipboard::split_off`]).
+    /// The pieces join `id` split off its targets ([`split_off`]).
     fn split_off(&self, id: u64) -> Vec<(String, String)> {
         match self {
-            SourceModel::Live(model) => model.result(id).map(|r| super::clipboard::split_off(&r.state, id)),
+            SourceModel::Live(model) => model.result(id).map(|r| split_off(&r.state, id)),
             SourceModel::Copied(copied) => copied.results.get(&id).map(|r| r.split_bodies.clone()),
         }
         .unwrap_or_default()
