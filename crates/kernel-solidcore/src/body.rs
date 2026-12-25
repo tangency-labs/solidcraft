@@ -2640,13 +2640,13 @@ impl Body {
         let mut out = vec![None; points.len()];
         let mut open: Vec<(usize, Vec3)> = points.iter().copied().enumerate().filter(|(_, p)| p.is_finite()).collect();
         // A body another kernel than solidcore holds: its kernel's distances, a point at a time, so
-        // no record of it is made; its error is no face. A point it gives no answer for, or none
-        // near enough to be sure of, the record answers.
+        // no record of it is made. A point it refuses or gives no answer for, or none near enough
+        // to be sure of, the record answers.
         if self.own().is_none() && matches!(self.record, RecordCell::Held(_)) {
             let reach = farthest.unwrap_or_else(|| self.full_reach());
             open.retain(|&(i, p)| {
-                let Some(given) = self.held_face_distances(p, reach) else { return true };
-                let nearest = given.ok().and_then(|all| all.into_iter().map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0)));
+                let Some(Ok(given)) = self.held_face_distances(p, reach) else { return true };
+                let nearest = given.into_iter().map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0));
                 let sure = farthest.is_some() || nearest.is_some_and(|(d, _)| d <= reach);
                 if sure && let Some(slot) = out.get_mut(i) {
                     *slot = nearest;

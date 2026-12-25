@@ -1919,6 +1919,9 @@ pub fn nearest_faces(
     points: &[Point3],
     farthest: Option<f64>,
 ) -> Result<Vec<Option<(f64, usize)>>> {
+    if farthest.is_some_and(|f| !f.is_finite() || f < 0.0) {
+        return Err(SolidError::query(OP, QueryFailure::InvalidReach));
+    }
     let mut out = vec![None; points.len()];
     if points.is_empty() {
         return Ok(out);
@@ -1930,14 +1933,12 @@ pub fn nearest_faces(
     for (_, e) in brep.edges().iter() {
         margin = margin.max(e.tolerance);
     }
-    let (limit, whole) = match farthest {
-        Some(f) if f.is_finite() && f >= 0.0 => (f, None),
-        Some(_) => return Err(SolidError::query(OP, QueryFailure::InvalidReach)),
-        None => {
-            let x = brep_bounding_box(k, brep, false)?;
-            let (lo, hi) = (x.min(), x.max());
-            (box_max_distance_to_point(lo, hi, lo)?, Some((lo, hi)))
-        }
+    let (limit, whole) = if let Some(f) = farthest {
+        (f, None)
+    } else {
+        let x = brep_bounding_box(k, brep, false)?;
+        let (lo, hi) = (x.min(), x.max());
+        (box_max_distance_to_point(lo, hi, lo)?, Some((lo, hi)))
     };
     let batch = (NEAREST_TABLE / faces.len().max(1)).max(1);
     for (points, out) in points.chunks(batch).zip(out.chunks_mut(batch)) {
@@ -3933,8 +3934,19 @@ mod tests {
         );
         let near = nearest_faces(&mut k, &mut b, id, &faces, &far, Some(50.0)).unwrap();
         assert_eq!(near, [None]);
-        let e = nearest_faces(&mut k, &mut b, id, &faces, &far, Some(-1.0)).unwrap_err();
-        assert_eq!(e.query_failure(), Some(&QueryFailure::InvalidReach));
+        // a wrong limit is refused whether or not there are points to ask for
+        for points in [&far[..], &[]] {
+            for limit in [-1.0, f64::NAN, f64::INFINITY] {
+                let e = nearest_faces(&mut k, &mut b, id, &faces, points, Some(limit)).unwrap_err();
+                assert_eq!(e.query_failure(), Some(&QueryFailure::InvalidReach));
+            }
+        }
+        for limit in [None, Some(50.0)] {
+            assert_eq!(
+                nearest_faces(&mut k, &mut b, id, &faces, &[], limit).unwrap(),
+                []
+            );
+        }
     }
 
     /// Both call sites of [`faces_closest_distances_within`] read a kernel status as no answer
