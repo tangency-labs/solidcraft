@@ -4220,6 +4220,27 @@ fn the_view_reaches_a_moved_cloud_and_draws_it_moved_once() {
     assert_eq!(moved[0].style.motion.unwrap()[3][0], 5000.0);
 }
 
+/// Rotate's typed Pivot X, Y and Z are kept as numbers too, so one that names a parameter is
+/// refused; a picked Pivot stands in for them.
+#[test]
+fn a_point_cloud_turns_about_a_typed_pivot_of_numbers_only() {
+    let (mut h, cloud) = box_and_cloud("pivot");
+    h.app.run("parameters.add", json!({"name": "travel", "expression": "40 mm"})).unwrap();
+    let on = |index: usize, x: f64| Sel::PointCloudPoint { cloud, index, point: Vec3::new(x, 0.0, 0.0) };
+    let z = Sel::Axis { name: "Z".into(), feature: None };
+    for typed in [["travel", "", ""], ["", "travel", ""], ["1 mm", "2 mm", "travel / 2"], ["", "far = 3 mm", ""]] {
+        let d = rotate_dialog(&mut h, vec![on(0, 0.0)], z.clone(), None, Some(typed), "90 deg");
+        let refused = commands(&h.app, &d);
+        assert!(refused.is_err(), "{typed:?}: {refused:?}");
+    }
+    let d = rotate_dialog(&mut h, vec![on(0, 0.0)], z.clone(), Some(on(1, 10.0)), Some(["travel", "", ""]), "90 deg");
+    assert_eq!(commands(&h.app, &d).unwrap().len(), 1, "the picked Pivot is used, not the typed one");
+    let d = rotate_dialog(&mut h, vec![on(0, 0.0)], z, None, Some(["40 mm", "", ""]), "90 deg");
+    apply_rotate(&mut h, &d);
+    let c = h.app.session.doc.point_clouds.iter().find(|c| c.id == cloud).unwrap();
+    near(c.world_point(0).unwrap(), Vec3::new(40.0, -40.0, 0.0));
+}
+
 /// #24384: three clicks on one face are three To points, and the list shows each as its own row,
 /// told apart by where it is; taking one row out leaves the other two.
 #[test]

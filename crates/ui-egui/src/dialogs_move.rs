@@ -627,6 +627,15 @@ fn typed_fields(d: &Dialog) -> Vec<(&'static str, &str)> {
     .collect()
 }
 
+/// Rotate's typed Pivot X, Y and Z, by label, as typed; none while a picked Pivot stands in for
+/// them (`rotate_pivot`).
+fn typed_pivot_fields(app: &SolveApp, d: &Dialog) -> Vec<(&'static str, String)> {
+    if !matches!(d.kind, Kind::Move { mode: ROTATE, .. }) || sel_point(app, d, items(d, 2).first()).is_some() {
+        return Vec::new();
+    }
+    ["Pivot X", "Pivot Y", "Pivot Z"].into_iter().zip(typed_pivot(&d.extra)).collect()
+}
+
 fn check_no_inline_defs(d: &Dialog) -> Result<(), String> {
     for (label, text) in typed_fields(d) {
         crate::length_input::no_definition(text, label)?;
@@ -1052,8 +1061,13 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
 /// a parameter is refused rather than kept as its value now. Nothing when the move moves nothing.
 fn cloud_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
     check_no_inline_defs(d)?;
+    let pivot = typed_pivot_fields(app, d);
+    for (label, text) in &pivot {
+        crate::length_input::no_definition(text, label)?;
+    }
     // Read as typed: Point to Position and a turn about two axes are worked out into numbers.
-    if typed_fields(d).into_iter().any(|(_, text)| !solidcraft_engine::doc::expr::references(text).is_empty()) {
+    let mut typed = typed_fields(d).into_iter().chain(pivot.iter().map(|(label, text)| (*label, text.as_str())));
+    if typed.any(|(_, text)| !solidcraft_engine::doc::expr::references(text).is_empty()) {
         return Err(solidcraft_ui_text::tr_by_id("move.cloud_no_parameters").to_string());
     }
     let p = params(app, d)?;
