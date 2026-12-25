@@ -715,3 +715,53 @@ fn check_arguments_gives_strict_suggestions_for_common_mismatches() {
     let e = check_arguments(&defs, "inspect_design", &json!({"include": ["bodies"]})).unwrap_err();
     assert!(e.contains("unknown argument `include`") && e.contains("booleans"), "{e}");
 }
+
+/// A server whose tools hold work (a design not saved) is counted from its message on, until a
+/// message leaves nothing held or the server goes; while one is counted the process doesn't
+/// agree to stop. (Other tests' servers hold nothing, so the count moves only with this one.)
+#[test]
+fn a_server_holding_work_keeps_the_process_from_stopping() {
+    struct Holding(Arc<Mutex<bool>>);
+    impl Tools for Holding {
+        fn instructions(&self) -> String {
+            "holding".into()
+        }
+        fn list(&mut self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn call(&mut self, name: &str, _: &Value) -> Value {
+            text_result(format!("no tool `{name}`"), true)
+        }
+        fn holds_work(&mut self) -> bool {
+            *self.0.lock().unwrap()
+        }
+    }
+    let holds = Arc::new(Mutex::new(true));
+    let before = crate::servers_holding_work();
+    let mut server = Server::new(info(), Holding(Arc::clone(&holds)));
+    assert_eq!(crate::servers_holding_work(), before, "counted from its first message");
+    server.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}));
+    assert_eq!(crate::servers_holding_work(), before + 1);
+    assert!(!crate::stop_when_idle(), "work held: the process goes on");
+    *holds.lock().unwrap() = false;
+    server.handle(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}));
+    assert_eq!(crate::servers_holding_work(), before);
+    *holds.lock().unwrap() = true;
+    server.handle(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}));
+    assert_eq!(crate::servers_holding_work(), before + 1);
+    drop(server);
+    assert_eq!(crate::servers_holding_work(), before, "a server that goes holds nothing");
+}
+
+/// Once the process has agreed to stop, no message starts, so none is cut off halfway: a busy or
+/// holding process doesn't agree, and an idle one that has agreed refuses what comes after.
+#[test]
+fn after_agreeing_to_stop_no_message_starts() {
+    let mut gate = crate::server::Gate::new();
+    assert!(gate.begin(), "a message starts");
+    assert!(!gate.stop_when_idle(), "not while one is answered");
+    gate.end();
+    assert!(gate.stop_when_idle(), "idle: it agrees");
+    assert!(!gate.begin(), "a message arriving after the agreement does not start");
+    assert!(gate.stop_when_idle(), "the agreement stands");
+}
