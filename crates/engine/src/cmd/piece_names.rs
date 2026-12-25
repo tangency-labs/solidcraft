@@ -10,6 +10,11 @@
 //! edit moves them, and the later steps to check are named. A join that made nothing as the design
 //! opened (suppressed, or after the history marker) does the same once it is brought back
 //! ([`brought_back`]).
+//!
+//! 0.71.0 stores the names, but opened some of those designs without looking and saved them with the
+//! names it gave the pieces itself (#38829). A step with no record there was never looked at, and its
+//! saved bodies can't tell: the later steps to check are named for it too. Not where 0.71.0 made the
+//! step itself, which it leaves without a record where it splits several bodies at once ([`never_asked`]).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -29,6 +34,7 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
     }
     let clean = !s.document_differs();
     let ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let never_asked = never_asked(&s.doc);
     let splits = |s: &Session| ids.iter().any(|id| s.model.result(*id).is_some_and(|r| !r.state.split_off(*id).is_empty()));
     let (mut unsure, mut sure): (Vec<(u64, SplitBody)>, Vec<(u64, SplitBody)>) = Default::default();
     // The bodies that joins keep as one, as they were saved.
@@ -56,11 +62,12 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
             }
             for split in bodies {
                 let body = whole(&split).to_string();
-                if !stored && !name_as_saved(s, *id, &split, states.get(at).and_then(Option::as_deref)) {
+                if !stored && (never_asked.contains(id) || !name_as_saved(s, *id, &split, states.get(at).and_then(Option::as_deref))) {
                     unsure.push((*id, split));
                 } else {
-                    // Its pieces are as they were saved here, so what was done to it before is too.
-                    let (told, rest) = unsure.into_iter().partition(|(_, earlier)| whole(earlier) == body);
+                    // Its pieces are as they were saved here, so what was done to it before is too. Not
+                    // by a step nobody looked at: this one may have been made after it.
+                    let (told, rest) = unsure.into_iter().partition(|(id, earlier)| whole(earlier) == body && !never_asked.contains(id));
                     unsure = rest;
                     sure.extend(told);
                 }
@@ -82,7 +89,8 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
     for (id, split) in unsure.iter().chain(&sure) {
         keep_as_named(s, *id, split);
     }
-    s.doc_mut().pieces_named_before = false;
+    let doc = s.doc_mut();
+    (doc.pieces_named_before, doc.pieces_never_asked) = (false, false);
     if clean {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();
@@ -94,11 +102,12 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
             .is_ok_and(|was| was.bodies.len() == shown.bodies.len() && was.bodies.iter().all(|b| difference(b, shown.body(&b.name)).is_none()))
     };
     let kept_one = said_one(s, &one);
-    if unsure.is_empty() {
-        return kept_one;
+    if !unsure.is_empty() && saved.is_some_and(same) {
+        // So the pieces have the names they were saved with too, which says nothing of the steps
+        // nobody looked at.
+        unsure.retain(|(id, _)| never_asked.contains(id));
     }
-    if saved.is_some_and(same) {
-        // So the pieces have the names they were saved with too.
+    if unsure.is_empty() {
         return kept_one;
     }
     // One line for each body, however many steps split it.
@@ -107,6 +116,19 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
         to_check(s, &unsure.iter().filter(|(_, split)| whole(split) == *body).collect::<Vec<_>>(), "The version of SolidCraft that saved this design")
     });
     kept_one.into_iter().chain(checks).collect()
+}
+
+/// The steps of `doc`, saved by 0.71.0 or a build beside it, that have no record of their pieces' names
+/// because nobody looked at them. Every join, pattern and mirror those builds made has a record, an
+/// empty one where it split nothing, but for one that split several bodies at once. Ids only go up, so
+/// a step made after one with a record is theirs.
+fn never_asked(doc: &Document) -> BTreeSet<u64> {
+    if !doc.pieces_never_asked {
+        return BTreeSet::new();
+    }
+    let joins = || doc.features.iter().filter(|f| solidcraft_doc::records_kept_piece(f) && !solidcraft_doc::names_pieces_by_size(f));
+    let first = joins().filter(|f| f.name_kept_by.is_some()).map(|f| f.id).min().unwrap_or(u64::MAX);
+    joins().filter(|f| f.name_kept_by.is_none() && f.id < first).map(|f| f.id).collect()
 }
 
 /// Whether an older build saved `doc` with a join that may split a body into pieces
