@@ -4198,6 +4198,30 @@ fn a_linked_assemblys_parts_keep_their_origins() {
     });
 }
 
+/// A file is a library's by where it really lies: a link or a linked folder in the library's folder
+/// that leads outside gives no origin, and a link from elsewhere to the library's file gives it.
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_a_library_gives_no_origin() {
+    use std::os::unix::fs::symlink;
+    with_library("origin-link", library_record().to_string().as_bytes(), |dir, bolt| {
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        save_part(&outside.join("own.sc"), [5.0, 5.0, 5.0], "Own", "O-1");
+        let parts = bolt.parent().unwrap();
+        symlink(outside.join("own.sc"), parts.join("linked.sc")).unwrap();
+        symlink(&outside, parts.join("more")).unwrap();
+        symlink(bolt, outside.join("bolt.sc")).unwrap();
+        let mut s = Session::default();
+        for (path, library) in
+            [(parts.join("linked.sc"), None), (parts.join("more").join("own.sc"), None), (outside.join("bolt.sc"), Some("maker.parts"))]
+        {
+            let c = run(&mut s, "component.insert_design", json!({"path": path}))["component"].as_u64().unwrap();
+            assert_eq!(metadata(&mut s, c)["origin"]["library"].as_str(), library, "{}", path.display());
+        }
+    });
+}
+
 /// A library's record is untrusted: one that isn't sound gives no origin, and the part comes in.
 #[test]
 fn a_hostile_library_record_gives_no_origin() {

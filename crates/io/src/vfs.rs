@@ -286,6 +286,10 @@ mod imp {
     pub fn exists(path: &str) -> bool {
         FILES.with(|f| f.borrow().contains_key(path))
     }
+    /// The path of a file as it is: browser storage has no links.
+    pub fn canonicalize(path: &str) -> Result<std::path::PathBuf> {
+        exists(path).then(|| path.into()).ok_or_else(|| missing(path))
+    }
     /// Every entry in browser storage is a regular file.
     pub fn is_file(path: &str) -> bool {
         exists(path)

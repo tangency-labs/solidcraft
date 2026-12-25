@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use solidcraft_doc::part_origin::{self, PartOrigin};
+use solidcraft_io::vfs;
 
 /// The record's name, beside the unpacked files in `<libraries>/<id>/<version>`. The leading dot
 /// keeps it out of the Parts Library panel.
@@ -74,35 +75,31 @@ pub fn origin_of(file: &Path, bytes: &[u8]) -> Option<PartOrigin> {
 }
 
 /// [`origin_of`] with the libraries installed under `root`.
+///
+/// The file is judged by where it really lies, links resolved: one reached by a link from elsewhere
+/// is still the library's, and a link in the library's folder to a file outside it is not.
 pub fn origin_in(root: &Path, file: &Path, bytes: &[u8]) -> Option<PartOrigin> {
-    let as_given = file.strip_prefix(root).ok().map(Path::to_path_buf);
-    // The same place written another way: through a link, or in other letter case.
-    let resolved = || {
-        let real = |p: &Path| std::fs::canonicalize(p).ok();
-        real(file)?.strip_prefix(real(root)?).ok().map(Path::to_path_buf)
-    };
-    let place = |relative: &Path| {
-        let names = relative.components().map(|c| match c {
-            Component::Normal(name) => name.to_str(),
-            _ => None,
-        });
-        let names = names.collect::<Option<Vec<&str>>>()?;
-        let [id, version, inside @ ..] = names.as_slice() else { return None };
-        let record = read(root, id, version)?;
-        PartOrigin {
-            library: record.id,
-            name: record.name,
-            version: record.version,
-            author: record.author,
-            license: record.license,
-            repository: record.repository,
-            tag: record.tag,
-            file: inside.join("/"),
-            sha256: solidcraft_doc::DesignLink::file_digest(bytes),
-        }
-        .checked()
-    };
-    as_given.and_then(|p| place(&p)).or_else(|| place(&resolved()?))
+    let real = |p: &Path| vfs::canonicalize(p.to_str()?).ok();
+    let (folder, file) = (real(root)?, real(file)?);
+    let names = file.strip_prefix(folder).ok()?.components().map(|c| match c {
+        Component::Normal(name) => name.to_str(),
+        _ => None,
+    });
+    let names = names.collect::<Option<Vec<&str>>>()?;
+    let [id, version, inside @ ..] = names.as_slice() else { return None };
+    let record = read(root, id, version)?;
+    PartOrigin {
+        library: record.id,
+        name: record.name,
+        version: record.version,
+        author: record.author,
+        license: record.license,
+        repository: record.repository,
+        tag: record.tag,
+        file: inside.join("/"),
+        sha256: solidcraft_doc::DesignLink::file_digest(bytes),
+    }
+    .checked()
 }
 
 /// The record of library `id` at `version`, when it has one that names that library and version.
@@ -110,7 +107,7 @@ fn read(root: &Path, id: &str, version: &str) -> Option<LibraryRecord> {
     let path = root.join(id).join(version).join(FILE_NAME);
     // Read as a library's file: whoever may insert the part may know where it came from, although
     // the record's own name is a hidden one.
-    let bytes = solidcraft_io::vfs::read_in_library(path.to_str()?, &[root.to_path_buf()], &["json"], MAX_BYTES)?.ok()?;
+    let bytes = vfs::read_in_library(path.to_str()?, &[root.to_path_buf()], &["json"], MAX_BYTES)?.ok()?;
     let record: LibraryRecord = serde_json::from_slice(&bytes).ok()?;
     (record.id == id && record.version == version).then_some(record)
 }

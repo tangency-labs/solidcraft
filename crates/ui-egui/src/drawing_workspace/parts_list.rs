@@ -78,7 +78,13 @@ impl Draft {
         }
         if self.sources != has_sources(&self.saved) {
             let sources = source_columns();
-            table.columns.retain(|column| !sources.iter().any(|source| source.name == column.name));
+            let is_source = |name: &str| sources.iter().any(|source| source.name == name);
+            table.columns.retain(|column| !is_source(&column.name));
+            if !self.sources {
+                // What named the columns goes with them: the table's rules want its column there.
+                table.filter.text.retain(|filter| !is_source(&filter.column));
+                table.overrides.retain(|cell| !is_source(&cell.column));
+            }
             if self.sources {
                 // Before the column only the editor reads, which stays the last.
                 let at = table.columns.iter().position(|column| column.name == BALLOONED).unwrap_or(table.columns.len());
@@ -105,6 +111,12 @@ impl Draft {
         }
         if table.columns != self.saved.columns {
             set.insert("columns".into(), json!(table.columns));
+        }
+        if table.filter != self.saved.filter {
+            set.insert("filter".into(), json!(table.filter));
+        }
+        if table.overrides != self.saved.overrides {
+            set.insert("overrides".into(), json!(table.overrides));
         }
         set
     }

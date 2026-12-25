@@ -7974,6 +7974,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let (path, geometry_changed, mut warnings, _) = take_design(s, comp, &link, &file, configuration, keep, sync, cmd)?;
     // The component shows this file now: where it came from is this file's origin, or none.
     let origin = crate::library_record::origin_of(&file, &bytes);
+    // The bodies come from a read of their own: an origin holds the digest of that same file.
+    let taken = s.doc.links.get(&comp).and_then(|link| link.file_sha256.as_deref());
+    if origin.is_some() && taken.is_some_and(|kept| !FileDigests::of(&bytes, false).matches_with_bytes(kept, &bytes)) {
+        return Err(bad(cmd, "the file was saved again while it was being read; relink it again"));
+    }
     if s.doc.part_origin(comp) != origin.as_ref() {
         s.doc_mut().set_part_origin(comp, origin)?;
     }
@@ -9214,10 +9219,11 @@ enum ListEntry {
 }
 
 /// Whether the file component `component` is linked to is no longer the one its origin records:
-/// `None` when it has no origin or no link, or the file isn't found or may not be read.
+/// `None` when it has no origin or no link, the file isn't found or may not be read, or the link is
+/// one whose file is not read to list it ([`left_out`]).
 fn origin_changed(s: &Session, component: u64) -> Option<bool> {
     let origin = s.doc.part_origin(component)?;
-    let link = s.doc.links.get(&component).filter(|link| !link.path.is_empty())?;
+    let link = s.doc.links.get(&component).filter(|link| !link.path.is_empty() && !left_out(&s.doc, component, link))?;
     let own = s.path.as_deref();
     if link_refusal(own, &link.path).is_some() {
         return None;
@@ -14634,6 +14640,20 @@ mod tests {
         let mut opened = Session::default();
         run(&mut opened, "doc.open", json!({"path": &assembly, "linked_bodies": "folder"}));
         assert!(opened.doc.links.iter().all(|(&c, l)| left_out(&opened.doc, c, l)), "both links must be left out");
+        // One came from an installed library: its file is not read to say whether it changed.
+        let from_library = *opened.doc.links.iter().find(|(_, link)| link.path.ends_with("part_a.sc")).unwrap().0;
+        let origin = solidcraft_doc::part_origin::PartOrigin {
+            library: "maker.parts".into(),
+            name: "Maker parts".into(),
+            version: "1.2.0".into(),
+            author: "A Maker".into(),
+            license: "MIT".into(),
+            repository: "https://github.com/maker/parts".into(),
+            tag: "v1.2.0".into(),
+            file: "part_a.sc".into(),
+            sha256: "a".repeat(64),
+        };
+        opened.doc_mut().set_part_origin(from_library, Some(origin)).unwrap();
         let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_file_digests();
         let calls_before = solidcraft_io::vfs::file_calls();
@@ -14643,6 +14663,7 @@ mod tests {
         assert_eq!(solidcraft_io::vfs::file_calls() - calls_before, 2, "one stat per unique left-out link");
         let rows = listed["links"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "{listed}");
+        assert_eq!((&rows[0]["origin"]["library"], &rows[0]["origin_changed"]), (&json!("maker.parts"), &Value::Null), "{listed}");
         assert_eq!(
             (rows[0]["name"].as_str(), &rows[0]["found"], &rows[0]["changed"], &rows[0]["state"]),
             (Some("LeftA"), &json!(true), &json!(true), &Value::Null)
