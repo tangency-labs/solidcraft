@@ -3167,8 +3167,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 let asked = at_saved_faces(&before, &nf.kind, &kept);
                 nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &asked, nf.component)?;
-                // Names saved in an older form are not mixed with ones made now.
-                if !f.plain_face_names && !f.piece_face_names {
+                // Names saved in an older form are not mixed with ones made now. Offset Faces keeps
+                // the names just worked out: every piece of a split face picked names the face
+                // itself (#29170), and each kept point was read on its saved face above.
+                if !f.plain_face_names && !f.piece_face_names && !matches!(nf.kind, FeatureKind::OffsetFace { .. }) {
                     for (name, saved) in nf.face_names.iter_mut().zip(kept) {
                         if let Some(saved) = saved {
                             *name = saved;
