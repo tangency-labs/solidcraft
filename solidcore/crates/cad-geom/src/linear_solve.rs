@@ -1,8 +1,8 @@
-//! Solves a sum `rest + c x` for `x`: which `x` keep it inside a window, how far `x` has to travel
-//! when it is set anew for each value of the rest, and how much `x` itself may deviate.
+//! Solves a sum `rest + c x` for `x`: which `x` keep it inside a window, whether one of them serves
+//! the whole range of the rest, and what `x` has to reach when it is set anew for each value of it.
 //!
-//! The rest is known by the two ends of its range ([`crate::linear_range`]). Every answer carries
-//! the rounding bound with it: a window that is reached exactly on paper counts as reached.
+//! The rest is known by the two ends of its range ([`crate::linear_range`]). Every answer allows
+//! for rounding: a window that is reached exactly on paper counts as reached.
 
 /// The values a sum may take. A side that is `None` is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -24,63 +24,21 @@ pub struct Rest {
     pub rounding: f64,
 }
 
-/// The one `x` that has to serve the whole range of the rest.
+/// What the window asks of `x` over the whole range of the rest: at least `min` and at most `max`.
+///
+/// When `min <= max`, each `x` between them serves every value of the rest. When `min > max`, no
+/// single `x` does, and an `x` set anew for each value has to reach from `max` up to `min`: either
+/// way it must be able to come down to `max` and to go up to `min`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Fixed {
-    /// Every `x` between these serves. A side that is `None` is open.
-    Between {
-        /// The lowest `x`.
-        min: Option<f64>,
-        /// The highest `x`.
-        max: Option<f64>,
-    },
-    /// The rest is wider than the window.
-    TooWide {
-        /// The `x` that passes both ends of the window equally far, which is the least possible.
-        closest: f64,
-        /// How far it passes each of them.
-        by: f64,
-    },
-}
-
-/// The way an `x` that is set anew for each value of the rest has to cover.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Travel {
-    /// One fixed `x` serves the whole range.
-    NotNeeded,
-    /// From one of these to the other, `from < to`. No shorter way serves.
-    Between {
-        /// The lowest `x` needed.
-        from: f64,
-        /// The highest `x` needed.
-        to: f64,
-    },
-    /// What `x` itself adds is wider than the window, so no setting serves.
-    TooWide {
-        /// How far the best setting still passes each end of the window.
-        by: f64,
-    },
-}
-
-/// How far `x` may deviate from where it is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Allowance {
-    /// The deviations the window leaves, each with its sign. A side that is `None` is open.
-    Between {
-        /// The lowest deviation, at most 0.
-        lower: Option<f64>,
-        /// The highest deviation, at least 0.
-        upper: Option<f64>,
-    },
-    /// The rest alone passes the window.
-    Outside {
-        /// How far it passes the window's lower end, 0 when it does not.
-        below: f64,
-        /// How far it passes the window's upper end, 0 when it does not.
-        above: f64,
-        /// The rest would fit if it were moved, so it is not too wide.
-        fits_when_moved: bool,
-    },
+pub struct Bounds {
+    /// The lowest `x` that serves the most demanding value of the rest. `None` when any low one does.
+    pub min: Option<f64>,
+    /// The highest `x` that does. `None` when any high one does.
+    pub max: Option<f64>,
+    /// How far `min` and `max` move over the range of the rest: its width over `|c|`.
+    pub slide: f64,
+    /// Differences of `x` up to this are rounding.
+    pub rounding: f64,
 }
 
 /// Whether coefficients that were added up cancel but for rounding: 0.1 + 0.2 - 0.3 is 5.6e-17 in
@@ -92,129 +50,127 @@ pub fn cancels(coefficients: &[f64]) -> bool {
     sum.abs() <= (coefficients.len() as f64 + 1.0) * f64::EPSILON * weight
 }
 
-/// The `x` for which `rest + c x` stays inside `window` over the whole range of the rest. `None`
-/// when `c` is 0, both sides of the window are open or a number is not finite.
+/// What `window` asks of `x`. `None` when `c` is 0, both sides of the window are open, a number is
+/// not finite or the answer grows past a double.
+///
+/// The rounding: each end of the window and of the rest is off by at most `rest.rounding` or half
+/// an epsilon of itself, and their difference and the division round once more each. Twice the sum
+/// of these covers both ends together.
 #[must_use]
-pub fn fixed(rest: Rest, c: f64, window: Window) -> Option<Fixed> {
-    let rounding = check(rest, c, window)?;
-    // c x lies between these.
-    let low = window.min.map(|min| min - rest.min);
-    let high = window.max.map(|max| max - rest.max);
-    let found = match (low, high) {
-        (Some(low), Some(high)) if low > high => {
-            let (middle, by) = (low / 2.0 + high / 2.0, low / 2.0 - high / 2.0);
-            let x = middle / c + 0.0;
-            if by > rounding {
-                Fixed::TooWide { closest: x, by }
-            } else {
-                Fixed::Between {
-                    min: Some(x),
-                    max: Some(x),
-                }
-            }
-        }
-        _ => {
-            let (min, max) = divided(low, high, c);
-            Fixed::Between { min, max }
-        }
-    };
-    let finite = match found {
-        Fixed::Between { min, max } => ends_finite(min, max),
-        Fixed::TooWide { closest, by } => closest.is_finite() && by.is_finite(),
-    };
-    finite.then_some(found)
-}
-
-/// The shortest way of `x` that brings `rest + own + c x` inside `window` for every value of the
-/// rest, where `own` is the range `x`'s own deviation adds to the sum whatever it is set to.
-/// `None` as for [`fixed`].
-#[must_use]
-pub fn travel(rest: Rest, own: Rest, c: f64, window: Window) -> Option<Travel> {
-    let whole = Rest {
-        min: rest.min + own.min,
-        max: rest.max + own.max,
-        rounding: rest.rounding + own.rounding,
-    };
-    let Fixed::TooWide { .. } = fixed(whole, c, window)? else {
-        return Some(Travel::NotNeeded);
-    };
-    // Only two closed sides can be too narrow.
-    let (min, max) = window.min.zip(window.max)?;
-    if let Fixed::TooWide { by, .. } = fixed(own, c, window)? {
-        return Some(Travel::TooWide { by });
-    }
-    // At its highest rest the sum has to come down below `max`, at its lowest up above `min`.
-    let (a, b) = ((max - whole.max) / c + 0.0, (min - whole.min) / c + 0.0);
-    let (from, to) = (a.min(b), a.max(b));
-    (from.is_finite() && to.is_finite()).then_some(Travel::Between { from, to })
-}
-
-/// How far `x` may deviate while `rest + c x` stays inside `window`, where the rest includes `x`
-/// without deviation. `None` as for [`fixed`].
-#[must_use]
-pub fn allowance(rest: Rest, c: f64, window: Window) -> Option<Allowance> {
-    let rounding = check(rest, c, window)?;
-    let low = window.min.map(|min| min - rest.min);
-    let high = window.max.map(|max| max - rest.max);
-    let below = low.filter(|&by| by > rounding).unwrap_or(0.0);
-    let above = high.map(|h| -h).filter(|&by| by > rounding).unwrap_or(0.0);
-    if below > 0.0 || above > 0.0 {
-        let fits_when_moved = !matches!(fixed(rest, c, window)?, Fixed::TooWide { .. });
-        return (below.is_finite() && above.is_finite()).then_some(Allowance::Outside {
-            below,
-            above,
-            fits_when_moved,
-        });
-    }
-    let (lower, upper) = divided(low.map(|v| v.min(0.0)), high.map(|v| v.max(0.0)), c);
-    ends_finite(lower, upper).then_some(Allowance::Between { lower, upper })
-}
-
-/// Both ends over `c`, the lower one first. `+ 0.0` turns a negative zero into a plain one.
-fn divided(low: Option<f64>, high: Option<f64>, c: f64) -> (Option<f64>, Option<f64>) {
-    let (low, high) = (low.map(|v| v / c + 0.0), high.map(|v| v / c + 0.0));
-    if c < 0.0 { (high, low) } else { (low, high) }
-}
-
-fn ends_finite(min: Option<f64>, max: Option<f64>) -> bool {
-    [min, max].into_iter().flatten().all(f64::is_finite)
-}
-
-/// The rounding of a difference between the window and the rest, or `None` for numbers nothing can
-/// be solved with. The window's ends are each stored within half an epsilon of their decimal, and
-/// the difference rounds once more.
-fn check(rest: Rest, c: f64, window: Window) -> Option<f64> {
-    let numbers = [rest.min, rest.max, rest.rounding, c];
-    if c == 0.0 || !numbers.iter().all(|v| v.is_finite()) || !ends_finite(window.min, window.max) {
+pub fn bounds(rest: Rest, c: f64, window: Window) -> Option<Bounds> {
+    if c == 0.0 || !c.is_finite() || (window.min.is_none() && window.max.is_none()) {
         return None;
     }
-    let widest = window
-        .min
-        .or(window.max)?
-        .abs()
-        .max(window.max.map_or(0.0, f64::abs));
-    let rounding =
-        2.0 * rest.rounding + 2.0 * f64::EPSILON * (widest + rest.min.abs().max(rest.max.abs()));
-    rounding.is_finite().then_some(rounding)
+    let low = window.min.map(|min| (min - rest.min) / c + 0.0);
+    let high = window.max.map(|max| (max - rest.max) / c + 0.0);
+    let (min, max) = if c < 0.0 { (high, low) } else { (low, high) };
+    let ends = [window.min, window.max].into_iter().flatten().map(f64::abs);
+    let largest = ends.fold(rest.min.abs().max(rest.max.abs()), f64::max);
+    let found = Bounds {
+        min,
+        max,
+        slide: (rest.max - rest.min) / c.abs(),
+        rounding: (4.0 * rest.rounding + 8.0 * f64::EPSILON * largest) / c.abs(),
+    };
+    let numbers = [min, max, Some(found.slide), Some(found.rounding)];
+    numbers
+        .into_iter()
+        .flatten()
+        .all(f64::is_finite)
+        .then_some(found)
+}
+
+impl Bounds {
+    /// How much further apart the two demands are than one `x` can serve. 0 when one can.
+    #[must_use]
+    pub fn short_by(&self) -> f64 {
+        self.min
+            .zip(self.max)
+            .map_or(0.0, |(min, max)| past(min - max, self.rounding))
+    }
+
+    /// The middle of `min` and `max`, or the one there is when the other side is open.
+    #[must_use]
+    pub fn middle(&self) -> f64 {
+        match (self.min, self.max) {
+            (Some(min), Some(max)) => f64::midpoint(min, max),
+            (min, max) => min.or(max).unwrap_or(0.0),
+        }
+    }
+
+    /// The `x` that serve the whole range of the rest, `min <= max`, or `None` when none does.
+    #[must_use]
+    pub fn one_for_all(&self) -> Option<(Option<f64>, Option<f64>)> {
+        if self.short_by() > 0.0 {
+            return None;
+        }
+        // A single value, a hair turned round by rounding.
+        let turned = self.min.zip(self.max).is_some_and(|(min, max)| min > max);
+        Some(if turned {
+            (Some(self.middle()), Some(self.middle()))
+        } else {
+            (self.min, self.max)
+        })
+    }
+
+    /// What an `x` between `from` and `to` lacks at its low and at its high end, 0 for nothing.
+    #[must_use]
+    pub fn missing(&self, from: f64, to: f64) -> (f64, f64) {
+        let low = self
+            .max
+            .map_or(0.0, |max| past(from - max, self.rounding_at(from)));
+        let high = self
+            .min
+            .map_or(0.0, |min| past(min - to, self.rounding_at(to)));
+        (low, high)
+    }
+
+    /// Whether `x` serves at least one value of the rest.
+    #[must_use]
+    pub fn serves_some(&self, x: f64) -> bool {
+        let rounding = self.rounding_at(x);
+        self.min.is_none_or(|min| min - self.slide - x <= rounding)
+            && self.max.is_none_or(|max| x - max - self.slide <= rounding)
+    }
+
+    /// How far the value of the rest that is served worst by the `values` between two of them
+    /// misses the nearer one, 0 for not at all. `values` are in ascending order, and `room` is the
+    /// width of the `x` that serve one value of the rest.
+    #[must_use]
+    pub fn missing_between(&self, values: &[f64], room: f64) -> f64 {
+        let Some(highest) = self.min else { return 0.0 };
+        // One value of the rest is served from `start` to `start + room`.
+        let lowest = highest - self.slide;
+        let mut worst: f64 = 0.0;
+        for pair in values.windows(2) {
+            let &[a, b] = pair else { continue };
+            let start = f64::midpoint(a, b - room).max(lowest).min(highest);
+            let by = (start - a).min(b - room - start);
+            worst = worst.max(past(by, self.rounding_at(a.abs().max(b.abs()))));
+        }
+        worst
+    }
+
+    fn rounding_at(&self, x: f64) -> f64 {
+        self.rounding + 2.0 * f64::EPSILON * x.abs()
+    }
+}
+
+fn past(by: f64, rounding: f64) -> f64 {
+    if by > rounding { by } else { 0.0 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rest(min: f64, max: f64) -> Rest {
-        Rest {
-            min,
-            max,
+    fn at(rest: (f64, f64), c: f64, min: Option<f64>, max: Option<f64>) -> Bounds {
+        let rest = Rest {
+            min: rest.0,
+            max: rest.1,
             rounding: 1e-15,
-        }
-    }
-
-    fn window(min: f64, max: f64) -> Window {
-        Window {
-            min: Some(min),
-            max: Some(max),
-        }
+        };
+        bounds(rest, c, Window { min, max }).unwrap()
     }
 
     fn near(a: f64, b: f64) -> bool {
@@ -222,99 +178,58 @@ mod tests {
     }
 
     /// 0.40 to 0.60 less x in 0.15 to 0.35: x <= 0.40 - 0.15 and x >= 0.60 - 0.35, so x = 0.25.
+    /// With 0.01 more at either end the rest is 0.02 wider than the window.
     #[test]
     fn a_window_as_wide_as_the_rest_leaves_one_value() {
-        let Some(Fixed::Between {
-            min: Some(min),
-            max: Some(max),
-        }) = fixed(rest(0.4, 0.6), -1.0, window(0.15, 0.35))
-        else {
+        let one = at((0.4, 0.6), -1.0, Some(0.15), Some(0.35));
+        let Some((Some(min), Some(max))) = one.one_for_all() else {
             panic!()
         };
         assert!(near(min, 0.25) && near(max, 0.25) && min <= max);
-        // With 0.01 more at either end: 0.22 wide against 0.20.
-        let Some(Fixed::TooWide { closest, by }) =
-            fixed(rest(0.39, 0.61), -1.0, window(0.15, 0.35))
-        else {
-            panic!()
-        };
-        assert!(near(closest, 0.25) && near(by, 0.01));
+        let none = at((0.39, 0.61), -1.0, Some(0.15), Some(0.35));
+        assert_eq!(none.one_for_all(), None);
+        assert!(near(none.short_by(), 0.02) && near(none.middle(), 0.25));
+    }
+
+    /// 9 to 11 less x must be 1: x from 8 to 10. Turned round and halved: 9 to 11 plus 2 x.
+    #[test]
+    fn a_travel_lacks_what_its_ends_do_not_reach() {
+        let b = at((9.0, 11.0), -1.0, Some(1.0), Some(1.0));
+        assert_eq!((b.max, b.min), (Some(8.0), Some(10.0)));
+        assert_eq!(b.missing(8.5, 10.0), (0.5, 0.0));
+        assert_eq!(b.missing(8.0, 9.75), (0.0, 0.25));
+        assert_eq!(b.missing(0.0, 20.0), (0.0, 0.0));
+        let b = at((9.0, 11.0), 2.0, Some(1.0), Some(1.0));
+        assert_eq!((b.max, b.min), (Some(-5.0), Some(-4.0)));
     }
 
     #[test]
     fn an_open_side_stays_open_and_changes_ends_with_the_sign() {
-        let only_min = Window {
-            min: Some(1.0),
-            max: None,
-        };
-        assert_eq!(
-            fixed(rest(3.0, 4.0), 2.0, only_min),
-            Some(Fixed::Between {
-                min: Some(-1.0),
-                max: None
-            })
-        );
-        assert_eq!(
-            fixed(rest(3.0, 4.0), -2.0, only_min),
-            Some(Fixed::Between {
-                min: None,
-                max: Some(1.0)
-            })
-        );
-        assert_eq!(
-            travel(rest(3.0, 9.0), rest(0.0, 0.0), 1.0, only_min),
-            Some(Travel::NotNeeded)
-        );
+        let b = at((3.0, 4.0), 2.0, Some(1.0), None);
+        assert_eq!(b.one_for_all(), Some((Some(-1.0), None)));
+        assert_eq!(b.missing(-3.0, -2.0), (0.0, 1.0));
+        let b = at((3.0, 4.0), -2.0, Some(1.0), None);
+        assert_eq!(b.one_for_all(), Some((None, Some(1.0))));
+        assert_eq!(b.missing_between(&[0.0, 9.0], 0.0), 0.0);
+        // The rest at 4 allows up to 1.5.
+        assert!(b.serves_some(1.5) && !b.serves_some(1.51));
     }
 
-    /// Rest 0 to 1, window 0.4 to 0.6: x from 0.6 - 1 to 0.4 - 0. With ±0.05 of its own the window
-    /// is 0.45 to 0.55 and the way 0.1 longer; ±0.15 passes the window by 0.05 at any setting.
+    /// 9 to 11 less x in 0.8 to 1.2: each value takes x in a room of 0.4, the first from 7.8 to 8.2
+    /// and the last from 9.8 to 10.2.
     #[test]
-    fn travel_covers_both_ends_of_the_rest() {
-        let way = |own: f64, c: f64| {
-            travel(rest(0.0, 1.0), rest(-own, own), c, window(0.4, 0.6)).unwrap()
-        };
-        let Travel::Between { from, to } = way(0.0, 1.0) else {
-            panic!()
-        };
-        assert!(near(from, -0.4) && near(to, 0.4));
-        let Travel::Between { from, to } = way(0.05, -2.0) else {
-            panic!()
-        };
-        assert!(near(from, -0.225) && near(to, 0.225));
-        let Travel::TooWide { by } = way(0.15, 1.0) else {
-            panic!()
-        };
-        assert!(near(by, 0.05));
-    }
-
-    #[test]
-    fn an_allowance_is_what_the_window_leaves() {
-        let Some(Allowance::Between {
-            lower: Some(lower),
-            upper: Some(upper),
-        }) = allowance(rest(0.5, 0.6), -2.0, window(0.2, 0.8))
-        else {
-            panic!()
-        };
-        // 0.2 up and 0.3 down in the sum, halved and turned round.
-        assert!(near(lower, -0.1) && near(upper, 0.15));
-        for (r, below, above, moved) in [
-            (rest(0.1, 0.4), 0.1, 0.0, true),
-            (rest(0.1, 0.9), 0.1, 0.1, false),
-            (rest(0.7, 1.5), 0.0, 0.7, false),
-        ] {
-            let Some(Allowance::Outside {
-                below: b,
-                above: a,
-                fits_when_moved,
-            }) = allowance(r, 1.0, window(0.2, 0.8))
-            else {
-                panic!()
-            };
-            assert!(near(b, below) && near(a, above), "{b} {a}");
-            assert_eq!(fits_when_moved, moved);
-        }
+    fn steps_wider_than_the_room_leave_values_out() {
+        let b = at((9.0, 11.0), -1.0, Some(0.8), Some(1.2));
+        assert!(near(
+            b.missing_between(&[8.0, 8.4, 8.8, 9.2, 9.6, 10.0], 0.4),
+            0.0
+        ));
+        // Between 8 and 9 the worst value needs 8.3 to 8.7: 0.3 from either.
+        assert!(near(b.missing_between(&[8.0, 9.0, 10.0], 0.4), 0.3));
+        // From 5 to 8 only the first value is asked for, which 8 serves.
+        assert!(near(b.missing_between(&[5.0, 8.0], 0.4), 0.0));
+        assert!(b.serves_some(7.8) && b.serves_some(10.2));
+        assert!(!b.serves_some(7.79) && !b.serves_some(10.21));
     }
 
     #[test]
@@ -326,17 +241,22 @@ mod tests {
 
     #[test]
     fn what_cannot_be_solved_is_none() {
-        let (r, w) = (rest(0.0, 1.0), window(0.0, 1.0));
-        assert_eq!(fixed(r, 0.0, w), None);
-        assert_eq!(fixed(r, f64::NAN, w), None);
-        assert_eq!(fixed(rest(f64::NEG_INFINITY, 1.0), 1.0, w), None);
-        assert_eq!(fixed(r, 1.0, Window::default()), None);
-        assert_eq!(fixed(r, 1e-320, window(0.0, 2.0)), None);
-        assert_eq!(fixed(r, 1.0, window(0.0, f64::INFINITY)), None);
-        assert_eq!(allowance(r, 1e-320, window(-1.0, 2.0)), None);
-        assert_eq!(
-            travel(rest(-1e308, 1e308), r, 1.0, window(-1e308, 0.0)),
-            None
-        );
+        let rest = |min: f64, max: f64| Rest {
+            min,
+            max,
+            rounding: 0.0,
+        };
+        let window = |min: f64, max: f64| Window {
+            min: Some(min),
+            max: Some(max),
+        };
+        let (r, w) = (rest(0.0, 1.0), window(0.0, 2.0));
+        assert_eq!(bounds(r, 0.0, w), None);
+        assert_eq!(bounds(r, f64::NAN, w), None);
+        assert_eq!(bounds(r, 1e-320, w), None);
+        assert_eq!(bounds(r, 1.0, Window::default()), None);
+        assert_eq!(bounds(r, 1.0, window(0.0, f64::INFINITY)), None);
+        assert_eq!(bounds(rest(f64::NEG_INFINITY, 1.0), 1.0, w), None);
+        assert_eq!(bounds(rest(-1e308, 1e308), 1.0, w), None);
     }
 }

@@ -48,23 +48,23 @@ links to design parameters or drawing dimensions.
 
 ## Solving for one variable
 
-`tolerance.study.solve` takes the same study and finds one variable from a closing dimension's
-requirement, in the worst case. It changes nothing: the answer is a reply, never a study's new value.
-Add `solve` to the request:
+`tolerance.study.solve` works the same study backwards: which spring length, shim or tolerance makes
+it fit in the worst case? It only answers. Nothing in a study or a design changes. Add `solve` to the
+request:
 
-| `find` | Answers | What counts of the variable itself |
+| `find` | Question | What counts of the variable itself |
 |---|---|---|
-| `setting` | the one nominal value that serves every assembly | its tolerance |
-| `travel` | the shortest way it must adjust when it is set anew in each assembly | its tolerance, as the setting error |
-| `tolerance` | how far it may deviate | its nominal value |
+| `setting` | Which one size fits every assembly? | its tolerance |
+| `travel` | How far must it adjust, if each assembly is set by itself? | its tolerance, as the setting error |
+| `tolerance` | How much tolerance can it have if all others stay? | nothing |
 
-A shim closes a gap of 0.40 to 0.60 mm, 0.15 to 0.35 mm must stay, and three shims are in stock:
+A shim closes a gap of 0.40 to 0.60 mm, 0.15 to 0.35 mm must remain, and three shims are in stock:
 
 ```json
 {
   "variables": [
     {"name": "Gap", "nominal": 0.5, "tolerance": 0.1},
-    {"name": "Shim", "nominal": 0, "tolerance": 0}
+    {"name": "Shim", "nominal": 0.25, "adjust": {"choices": [0.2, 0.25, 0.3]}}
   ],
   "closing_dimensions": [
     {
@@ -76,22 +76,28 @@ A shim closes a gap of 0.40 to 0.60 mm, 0.15 to 0.35 mm must stay, and three shi
       "requirement": {"min": 0.15, "max": 0.35}
     }
   ],
-  "solve": {
-    "find": "setting",
-    "variable": "Shim",
-    "available": {"kind": "list", "values": [0.2, 0.25, 0.3]}
-  }
+  "solve": {"find": "setting", "variable": "Shim"}
 }
 ```
 
-Only 0.25 mm works, and only when it is exact: with ±0.01 mm on the shim `possible` is false and
-`misses_by` is 0.01. `{"kind": "steps", "from": 0.2, "to": 0.3, "step": 0.05}` tries the same three.
+Only exactly 0.25 mm works. Shims that vary by ±0.01 mm are `short_by` 0.02 mm. Picked after
+measuring each gap (`"find": "travel"`), they have to go from 0.24 to 0.26 mm.
 
-- **`misses_by`** is how far the best answer still passes the requirement on its worse side. A gap of
-  0.50 ±0.40 mm that must stay in 0.20 to 0.80 mm misses it by 0.10 mm, whatever its nominal value.
-- **`travel`** ends where the requirement is just met in the two extreme assemblies. A real adjuster
-  needs some reserve on top.
-- **`tolerance`** gives `plus` and `minus` with their signs and the smaller of them as `symmetric`.
-  When none is possible, `fits_when_moved` says whether another nominal value would leave some.
+- **`adjust`** says which sizes the variable can be given: `choices`, or a travel such as
+  `{"from": 8.5, "to": 10, "step": 0.5}`, with or without `step`. An evaluation takes no notice of it.
+- **`short_by`** is how much wider the worst case is than the requirement allows. A gap of
+  0.50 ±0.40 mm that must stay in 0.20 to 0.80 mm is short by 0.20 mm: at the best nominal size,
+  `closest`, it still passes each limit by 0.10 mm.
+- **`missing_low`** and **`missing_high`** are what the available sizes lack at either end. A spring
+  that has to go from 8 to 10 mm and has 8.5 to 10 mm lacks 0.5 mm at its low end. `missing_between`
+  says that two sizes next to each other are too far apart for an assembly between them.
+- **`travel`** ends where the requirement is just met in the two extreme assemblies, and assumes a
+  perfect measurement. Add the uncertainty as a variable of its own.
+- **`tolerance`** gives the remaining width and the nominal size that uses it best. In the example at
+  the top 0 to 1 mm is allowed and the insert uses 0.8 mm, so 0.2 mm is left: a housing of
+  30.1 ±0.1 mm.
+- **`decided_by`** lists the variables behind the answer, the widest first. **`kept_at_nominal`**
+  names the other variables of the equation with an `adjust`: only one is solved at a time.
+- With only one limit in the requirement the answer is open on the other side.
 - **`closing_dimension`** names the one to solve when the study has several. The others are not
-  checked with the answer; put it into the study and evaluate that.
+  checked.

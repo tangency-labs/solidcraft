@@ -3,6 +3,26 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// The sizes a variable can be given: `choices`, or a travel `from` / `to` with or without `step`.
+/// `tolerance.study.solve` reads them; `tolerance.study.evaluate` takes no notice.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyAdjust {
+    /// 1 to 1000 single sizes in mm, such as the shims in stock. Not together with a travel.
+    #[serde(default)]
+    pub choices: Option<Vec<f64>>,
+    /// Smallest size of the travel in mm. Needs `to`.
+    #[serde(default)]
+    pub from: Option<f64>,
+    /// Largest size of the travel in mm. Needs `from`.
+    #[serde(default)]
+    pub to: Option<f64>,
+    /// Distance between two sizes of the travel in mm, above 0: up to 1000 sizes. Default: any size
+    /// of the travel can be set. `to` counts only when a whole number of steps reaches it.
+    #[serde(default)]
+    pub step: Option<f64>,
+}
+
 /// One dimension of a part, with its limits.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +41,9 @@ pub struct StudyVariableInput {
     /// Lower deviation in mm, with its sign (`-0.05`). Default: 0.
     #[serde(default)]
     pub minus: Option<f64>,
+    /// The sizes it can be given, for `tolerance.study.solve`. An evaluation uses `nominal`.
+    #[serde(default)]
+    pub adjust: Option<StudyAdjust>,
 }
 
 /// One term of a linear equation.
