@@ -390,6 +390,58 @@ fn left_to_the_kernel(facts: &[FaceFacts], i: usize, angle: f64, kept: &BTreeSet
     !rounds.meeting.contains(&i) && (rounds.corners.contains(&i) || follows_drafted_wall(facts, i, angle, kept))
 }
 
+/// The rounds of one side `body` (`facts`, its faces' facts against `pull`) whose proved range of
+/// normals reaches past the undercut threshold (a quarter turn and [`UNDERCUT_SLACK`]), asked
+/// exactly whether a point of them leans back past it (`kernel::normals_past`): the range is a
+/// bound, which can reach past the threshold where a round meets an upright wall (a boss's top
+/// round, from up to square to the pull: 90.37° on the kernel since d063c1be74). One with no such
+/// point has that threshold as the top of its range, still a proved bound. A cylinder or a torus
+/// the kernel can't settle either way has no proved range, so it's judged by the faces it rounds
+/// into ([`leans_back`]), as before its range was bounded. One with such a point, or a ball not
+/// settled, keeps its range, an undercut as before. Rounds are a Fillet's cylinders, tori and
+/// balls across the pull, not kept.
+///
+/// # Errors
+/// The kernel's that are passed on ([`passed_on`]: a stop among them); any other leaves the
+/// ranges as they were.
+fn rounds_proved_upright(body: &kernel::Body, facts: &mut [FaceFacts], pull: &Pull, kept: &BTreeSet<usize>) -> Result<()> {
+    use std::f64::consts::FRAC_PI_2;
+    let threshold = FRAC_PI_2 + UNDERCUT_SLACK;
+    let asked: Vec<usize> = facts
+        .iter()
+        .enumerate()
+        .filter(|&(i, f)| {
+            !kept.contains(&i)
+                && matches!(f.lie, Lie::RoundAcross | Lie::Other)
+                && matches!(f.shape, Shape::Cylinder | Shape::Torus | Shape::Sphere)
+                && f.catch == Catch::Free
+                && f.normals.is_some_and(|[_, hi]| hi > threshold)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if asked.is_empty() {
+        return Ok(());
+    }
+    let found = match kernel::normals_past(body, &asked, pull, threshold) {
+        Ok(found) => found,
+        Err(e) if passed_on(&e) => return Err(e.into()),
+        Err(_) => return Ok(()),
+    };
+    for (&i, past) in asked.iter().zip(&found) {
+        let Some(f) = facts.get_mut(i) else { continue };
+        match past {
+            NormalsPast::Nowhere => {
+                if let Some([lo, _]) = f.normals {
+                    f.normals = Some([lo.min(threshold), threshold]);
+                }
+            }
+            NormalsPast::Unknown if matches!(f.shape, Shape::Cylinder | Shape::Torus) => f.normals = None,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// What the kernel proves (`kernel::normals_past`) about the freeform faces of one side `body`
 /// (`facts`, its faces' facts against `pull`) whose proved range of normals can't settle their
 /// draft at `angle`: not kept (`kept`), a spline caught by nothing, with a range that doesn't
@@ -1535,7 +1587,8 @@ pub(crate) fn evaluate(
     // How solidcore's sorting treats each face of one side `body` (pulled along `side` × `n`),
     // `kept` its faces kept as drawn, `cut_here` its pieces of faces the parting plane cuts.
     let side_of = |body: &kernel::Body, side: f64, kept: &BTreeSet<usize>, cut_here: &BTreeSet<usize>| -> Result<Sorted> {
-        let facts = kernel::pull_side_facts(body, &pull(side))?;
+        let mut facts = kernel::pull_side_facts(body, &pull(side))?;
+        rounds_proved_upright(body, &mut facts, &pull(side), kept)?;
         let proved = freeform_proofs(body, &facts, &pull(side), a, kept)?;
         // What the kernel's draft of the walls this side drafts does with its full rounds. A
         // round the parting plane cuts doesn't follow: the kernel keeps its top, which is on the
