@@ -426,25 +426,28 @@ fn an_edit_of_one_face_leaves_anothers_fitted_mark() {
     assert!(face_debug(&itself, domed).unwrap().offset.is_some());
 }
 
-/// Fair of one face leaves a kept offset beside it as built (#32919): with "Certify geometry" off
-/// two domes moved 0.05 are two unchecked offsets; the first faired is a plain spline, and the
-/// second keeps its definition and is still unchecked, taken with its bound as stated and never
-/// proved on the way. Built certified, neither is unchecked.
+/// Fair of one face leaves a kept offset beside it as built (#32919): two domes moved 0.05 with
+/// "Certify geometry" off are two unchecked offsets; the first faired is a plain spline, and the
+/// second keeps its definition and is still unchecked, taken with its bound as stated and not
+/// proved on the way, whichever way Fair itself runs. Built certified, neither is unchecked.
 #[test]
 fn fair_leaves_an_untouched_offset_unchecked() {
     let base = dome();
     let far = crate::transform_matrix(&base, [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [100., 0., 0., 1.]]).unwrap();
     let domes = crate::surfaces::stitch(&[&base, &far], 0.01).unwrap();
-    for (rigor, marks) in [(Rigor::Fast, &[0, 1][..]), (Rigor::Certified, &[][..])] {
-        with_rigor(rigor, || {
-            let two = offset_surface(&domes, &[0, 1], 0.05, 0.01).unwrap();
-            assert_eq!(two.unchecked_faces(), marks, "{rigor:?}");
-            let faired = crate::fair_faces(&two, &[0], &crate::FairOptions::new(1.0, 1, true, 1.0).unwrap()).unwrap().0;
-            assert_ne!(net(&faired), net(&two), "{rigor:?}: the first is faired");
-            assert!(face_debug(&faired, 1).unwrap().offset.is_some(), "{rigor:?}: the second is still the offset");
-            let still: Vec<usize> = marks.iter().copied().filter(|&f| f == 1).collect();
-            assert_eq!(faired.unchecked_faces(), still, "{rigor:?}");
-        });
+    let two = |rigor| with_rigor(rigor, || offset_surface(&domes, &[0, 1], 0.05, 0.01).unwrap());
+    for (built, faired_under, marks) in
+        [(Rigor::Fast, Rigor::Fast, &[0, 1][..]), (Rigor::Fast, Rigor::Certified, &[0, 1][..]), (Rigor::Certified, Rigor::Certified, &[][..])]
+    {
+        let what = format!("built {built:?}, faired {faired_under:?}");
+        let two = two(built);
+        assert_eq!(two.unchecked_faces(), marks, "{what}");
+        let opts = crate::FairOptions::new(1.0, 1, true, 1.0).unwrap();
+        let faired = with_rigor(faired_under, || crate::fair_faces(&two, &[0], &opts).unwrap().0);
+        assert_ne!(net(&faired), net(&two), "{what}: the first is faired");
+        assert!(face_debug(&faired, 1).unwrap().offset.is_some(), "{what}: the second is still the offset");
+        let still: Vec<usize> = marks.iter().copied().filter(|&f| f == 1).collect();
+        assert_eq!(faired.unchecked_faces(), still, "{what}, the second as built");
     }
 }
 
