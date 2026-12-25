@@ -20,6 +20,9 @@
 //! - The key and the ids are their 26 characters ([`ObjectId::encode`]). A numbered id is first
 //!   replaced by the one [`ObjectId::converted`] gives it, in a name too (`F2:top`), so an id stays
 //!   the same when the design's ids are converted (#1017).
+//! - A bore's wall is `bore:side:0` in the text with a drill point too, where its name is
+//!   `bore:side:1`: a hole as deep as the plate is cut without the point, so a thicker plate would
+//!   otherwise change the id.
 //! - Labels, part numbers, file names, places and entity numbers are in none of the texts.
 //!
 //! Where it is not certain that a name stays with its face, there is no id but a reason
@@ -33,8 +36,8 @@ use std::fmt::{self, Write as _};
 use sha1::{Digest, Sha1};
 
 use super::ObjectId;
-use crate::persistent_name::{Converted, Doubt, EdgeName, FaceName, NameError};
-use crate::{Document, FeatureKind, PatternKind};
+use crate::persistent_name::{Converted, Doubt, EdgeName, FaceName, NameError, PointedBores};
+use crate::{Document, FeatureKind, PatternDistance, PatternKind};
 
 /// The namespace of all lasting ids: the version 5 UUID of
 /// `https://github.com/tangency-labs/solidcraft/lasting-ids` in RFC 9562's namespace for URLs. It
@@ -97,13 +100,13 @@ pub enum NoLastingId {
     NoFeature,
     /// A face of a linked design, whose id is the one it has there.
     Linked,
-    /// Only a number tells it from its like (`~2`, `#2`, `face:12`, `split:in:2`), and that number
-    /// can move on.
+    /// Only a number tells it from its like (`~2`, `#2`, `face:12`, `split:in:2`, `rib2`), and that
+    /// number can move on.
     Counted,
     /// The name was worked out from geometry (`exact: false`), which an edit can fool.
     FromGeometry,
-    /// A copy in a pattern that numbers its copies one after the other, row by row: another count
-    /// gives its name, or a placement's number, to another copy.
+    /// A copy in a pattern that numbers its copies one after the other, row by row, or spreads them
+    /// evenly: another count gives its name, or a placement's number, to another copy.
     PatternCopy,
     /// Another face or edge of the component has the same name.
     SameName,
@@ -253,18 +256,20 @@ impl DesignKey {
     /// every body, because a name that occurs twice gives no id. `renumbering` are the design's
     /// [`renumbering_patterns`].
     pub fn faces(&self, component: ObjectId, names: &[ModelName<'_>], renumbering: &BTreeSet<u64>) -> Vec<NameIds> {
-        self.names("face", component, names, renumbering, |name| {
+        self.names("face", component, names, renumbering, |name, pointed| {
             let face = FaceName::parse(name)?;
             let whole = face.stem();
-            Ok((self.written(|id| face.converted(id)), (whole != face).then(|| self.written(|id| whole.converted(id)))))
+            let written = |face: &FaceName| self.written(|id| face.converted(id, pointed));
+            Ok((written(&face), (whole != face).then(|| written(&whole))))
         })
     }
 
     /// The ids of the edges of `component`, as [`Self::faces`] gives its faces'.
     pub fn edges(&self, component: ObjectId, names: &[ModelName<'_>], renumbering: &BTreeSet<u64>) -> Vec<NameIds> {
-        self.names("edge", component, names, renumbering, |name| {
+        self.names("edge", component, names, renumbering, |name, pointed| {
             let edge = EdgeName::parse(name)?;
-            Ok((self.written(|id| edge.converted(id)), edge.stem().map(|whole| self.written(|id| whole.converted(id)))))
+            let written = |edge: &EdgeName| self.written(|id| edge.converted(id, pointed));
+            Ok((written(&edge), edge.stem().as_ref().map(written)))
         })
     }
 
@@ -280,9 +285,15 @@ impl DesignKey {
         component: ObjectId,
         names: &[ModelName<'_>],
         renumbering: &BTreeSet<u64>,
-        read: impl Fn(&str) -> Result<(Converted, Option<Converted>), NameError>,
+        read: impl Fn(&str, &PointedBores) -> Result<(Converted, Option<Converted>), NameError>,
     ) -> Vec<NameIds> {
-        let read: Vec<Result<(Converted, Option<Converted>), NameError>> = names.iter().map(|n| read(n.name)).collect();
+        let read_with = |pointed: &PointedBores| -> Vec<_> { names.iter().map(|n| read(n.name, pointed)).collect() };
+        let mut read = read_with(&PointedBores::new());
+        // Which bores have a drill point is known once all names are read.
+        let pointed: PointedBores = read.iter().flatten().flat_map(|(name, _)| &name.pointed).cloned().collect();
+        if !pointed.is_empty() {
+            read = read_with(&pointed);
+        }
         // One text is one id, so it may stand for one face, or for all the pieces of one.
         let (mut own, mut whole) = (BTreeMap::<&str, usize>::new(), BTreeSet::<&str>::new());
         for (name, parent) in read.iter().flatten() {
@@ -308,23 +319,47 @@ impl DesignKey {
                 let alone = own.get(name.text.as_str()) == Some(&1) && !whole.contains(name.text.as_str());
                 NameIds {
                     own: certain(name, *exact).and_then(|()| if alone { Ok(id(name)) } else { Err(NoLastingId::SameName) }),
-                    whole: parent.as_ref().filter(|parent| certain(parent, *exact).is_ok() && !own.contains_key(parent.text.as_str())).map(id),
+                    // Two that share a name may be of two faces or edges that shared one before too.
+                    whole: parent
+                        .as_ref()
+                        .filter(|parent| own.get(name.text.as_str()) == Some(&1) && certain(parent, *exact).is_ok())
+                        .filter(|parent| !own.contains_key(parent.text.as_str()))
+                        .map(id),
                 }
             })
             .collect()
     }
 }
 
+/// Whether each copy of `pattern` stays where it is when the count changes, as the copies of a row
+/// do whose step is given. Copies are numbered one after the other through all rows, so in a pattern
+/// in two directions one more in the second direction shifts every later row. Where the step follows
+/// from the count, every copy moves: round an axis, over a given extent or length, up to a reference,
+/// and spread evenly along a path. A row that fills an extent gets its further copies at the end,
+/// unless one always sits at the extent's end.
+fn copies_stay(pattern: &PatternKind) -> bool {
+    match pattern {
+        PatternKind::Rectangular { dir2: Some(_), .. } | PatternKind::Rectangular { reference1: Some(_), .. } => false,
+        PatternKind::Rectangular { distance1, copy_at_end1, .. } => match distance1 {
+            PatternDistance::CountSpacing | PatternDistance::CountList => true,
+            PatternDistance::SpacingExtent => !copy_at_end1,
+            PatternDistance::CountExtent | PatternDistance::CountTotal => false,
+        },
+        PatternKind::Circular { .. } => false,
+        PatternKind::Path { extent, even_spacing, .. } => !extent && !even_spacing,
+    }
+}
+
 /// The patterns and mirrors of `doc` whose copies' numbers (`@F7.2`) can move to other copies when
-/// a count changes, because copies are numbered one after the other through all rows:
+/// a count changes:
 ///
-/// - a pattern in two directions: one more in the second direction shifts every later row;
+/// - a pattern whose copies move with the count ([`copies_stay`]);
 /// - a pattern of a pattern or mirror: the copies it copies are its rows;
 /// - a mirror of a pattern whose copies do that, or of several patterns and mirrors, which are
 ///   numbered one after the other too.
 ///
-/// A copy of another kind (a pattern in one direction, a mirror of one such pattern) keeps its
-/// number, and a pattern of bodies names each copy after the body it is of.
+/// A copy of another kind (a row with a given step, a mirror of one such row) keeps its number, and a
+/// pattern of bodies names each copy after the body it is of.
 pub fn renumbering_patterns(doc: &Document) -> BTreeSet<u64> {
     /// The features `kind` copies, if it is a pattern or mirror of features.
     fn sources(kind: &FeatureKind) -> Option<&[crate::FeatureId]> {
@@ -341,8 +376,7 @@ pub fn renumbering_patterns(doc: &Document) -> BTreeSet<u64> {
     for feature in &doc.features {
         let nested: BTreeSet<u64> = sources(&feature.kind).unwrap_or_default().iter().map(|id| id.0).filter(|id| copiers.contains_key(id)).collect();
         let renumbers = match &feature.kind {
-            FeatureKind::Pattern { pattern: PatternKind::Rectangular { dir2: Some(_), .. }, .. } => true,
-            FeatureKind::Pattern { .. } => !nested.is_empty(),
+            FeatureKind::Pattern { pattern, .. } => !copies_stay(pattern) || !nested.is_empty(),
             FeatureKind::Mirror { .. } => nested.len() > 1 || !nested.is_disjoint(&found) || !nested.is_subset(&earlier),
             _ => false,
         };
@@ -356,15 +390,14 @@ pub fn renumbering_patterns(doc: &Document) -> BTreeSet<u64> {
 
 /// The placements of `doc` that can move to another copy's place when a count changes. A pattern of
 /// components keeps the placements it made and hands them out again in their order, so they move
-/// where the names of [`renumbering_patterns`] do: in a pattern in two directions and in a pattern
+/// where the names of [`renumbering_patterns`] do: with the count ([`copies_stay`]) and in a pattern
 /// of a pattern. A component listed twice is not certain either, because its two rows of copies are
 /// told apart only by their place in the list.
 pub fn renumbering_placements(doc: &Document) -> BTreeSet<u64> {
     let made = doc.features.iter().filter_map(|feature| match &feature.kind {
         FeatureKind::Pattern { pattern, components, occurrences, .. } => {
-            let rows = matches!(pattern, PatternKind::Rectangular { dir2: Some(_), .. });
             let twice = components.iter().collect::<BTreeSet<_>>().len() < components.len();
-            (rows || twice || components.is_empty()).then_some(occurrences)
+            (!copies_stay(pattern) || twice || components.is_empty()).then_some(occurrences)
         }
         _ => None,
     });
@@ -374,6 +407,7 @@ pub fn renumbering_placements(doc: &Document) -> BTreeSet<u64> {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use solidcraft_geom::Vec3Geom as _;
 
     use super::*;
     use crate::{Document, Model};
@@ -487,14 +521,15 @@ mod tests {
             faces.sort();
             faces.join(by)
         };
-        let written = |name: &str| key.written(|id| FaceName::parse(name).unwrap().converted(id)).text;
+        let plain = PointedBores::new();
+        let written = |name: &str| key.written(|id| FaceName::parse(name).unwrap().converted(id, &plain)).text;
         assert_eq!(written("F2:side:s1.l4@F7.2"), format!("{}:side:s1.l4@{}.2", f(2), f(7)));
         assert_eq!(written("F3:inner(F2:top)"), format!("{}:inner({}:top)", f(3), f(2)));
         for (a, b) in [(1, 2), (2, 10), (9, 10), (3, 4)] {
             let (x, y) = (format!("{}:+x", f(a)), format!("{}:+y", f(b)));
             let (edge, around) = (sorted(vec![x.clone(), y.clone()], "|"), sorted(vec![x, y], ","));
             for name in [format!("F{a}:+x|F{b}:+y"), format!("F{b}:+y|F{a}:+x")] {
-                assert_eq!(key.written(|id| EdgeName::parse(&name).unwrap().converted(id)).text, edge);
+                assert_eq!(key.written(|id| EdgeName::parse(&name).unwrap().converted(id, &plain)).text, edge);
                 assert_eq!(written(&format!("F20:blend({name})")), format!("{}:blend({edge})", f(20)));
                 assert_eq!(written(&format!("F20:relief({name})")), format!("{}:relief({edge})", f(20)));
                 assert_eq!(written(&format!("F1:top#[{}]", name.replace('|', ","))), format!("{}:top#[{around}]", f(1)));
@@ -533,6 +568,17 @@ mod tests {
             ("F2:overlap:l1:face:3", Counted),
             ("F2:groove:side:3", Counted),
             ("F2:space3:flank:0", Counted),
+            ("F2:space3:root", Counted),
+            ("F2:tooth0:root", Counted),
+            ("F2:tip3", Counted),
+            ("F2:tip3.1", Counted),
+            ("F2:root12", Counted),
+            ("F2:rib1:side:0", Counted),
+            ("F4:bottom:F2:side:s1.l4", Counted),
+            ("F4:bottom:F2:rib1:side:0", Counted),
+            ("F4:bottom:F2:cap:F1:face:3", Counted),
+            ("F4:bottom:F2:cap:F1:side:s1.l4", Counted),
+            ("F9:x:F2:bottom:F1:side:s1.l4", Counted),
             ("F2:FormPatch12", Counted),
             ("F1:+z#[F2:split:in:2]", Counted),
             ("F1:+z#[F2:split:left:1.out:2]", Counted),
@@ -553,6 +599,8 @@ mod tests {
             ("F2:link:0123456789abcdef", Linked),
             ("F2:split:link:0123456789abcdef", Linked),
             ("F1:+z#[F2:link:0123456789abcdef]", Linked),
+            ("F4:bottom:F2:link:0123456789abcdef", Linked),
+            ("F4:bottom:F0:top", NoFeature),
             ("F4:side:F2:top", Unreadable),
             ("F4:bottom:F3:side(F2)", Unreadable),
             ("F4:cap:F2", Unreadable),
@@ -574,7 +622,7 @@ mod tests {
             "F2:side:4",
             "F2:point:p3:bore:side:0",
             "F2:point:3:csink:side:1",
-            "F2:rib1:side:0",
+            "F2:rib0:side:0",
             "F2:bend.end0",
             "F1:+z#[F2:split:in]",
             "F1:+z#[F2:split:-]",
@@ -615,6 +663,47 @@ mod tests {
         assert_eq!(edge("F1:+x|F1:+z#[F1:+x,F4:+x]").whole, rim.own.ok());
         assert_eq!(rim.whole, None);
         assert_eq!(edge("F1:+z#[F1:+x]|F1:+z#[F1:-x]").whole, None);
+        // One of several edges between two faces: which edge of the whole faces it was is not certain.
+        assert_eq!(edge("F1:+x|F1:+z#[F4:+x]~2"), NameIds { own: Err(NoLastingId::Counted), whole: None });
+        // The same in two bodies, where no number tells the two edges apart.
+        let same = ["F1:+x|F1:+z#[F4:+x]", "F1:+x|F1:+z#[F4:+x]", "F1:+y|F1:+z#[F4:+x]"];
+        let ids = key().edges(PART, &exact(&same), &BTreeSet::new());
+        assert_eq!(ids[..2], [NameIds { own: Err(NoLastingId::SameName), whole: None }; 2]);
+        assert_eq!(ids[2].whole, edge("F1:+y|F1:+z").own.ok());
+    }
+
+    /// The wall of a bore has one id with a drill point and without, though the two tools' names
+    /// differ: `bore:side:1` and `bore:side:0`. The face a bore that starts inside the part begins
+    /// at is never taken for the wall. Pinned as [`every_kind_of_item_has_its_pinned_id`] is.
+    #[test]
+    fn a_bores_wall_has_one_id_with_a_drill_point_and_without() {
+        let wall = face("F2:bore:side:0").own;
+        assert_eq!(face("F2:bore:side:1").own, wall);
+        assert_eq!(wall.unwrap().to_string(), "a75ca08d-a456-515b-a39e-bc4184fe5e28");
+        assert_eq!(edge("F1:+z|F2:bore:side:1").own, edge("F1:+z|F2:bore:side:0").own);
+        for (pointed, plain) in [
+            ("F2:bore:side:1@F7.2", "F2:bore:side:0@F7.2"),
+            ("F2:point:p3:bore:side:1", "F2:point:p3:bore:side:0"),
+            ("F5:blend(F1:+z|F2:bore:side:1)", "F5:blend(F1:+z|F2:bore:side:0)"),
+            ("F1:+z#[F2:bore:side:1]", "F1:+z#[F2:bore:side:0]"),
+        ] {
+            assert_eq!(face(pointed).own.unwrap(), face(plain).own.unwrap(), "{pointed}");
+        }
+        // Other tools have one profile, so their segments are as they are.
+        for name in ["F2:cbore:side:1", "F2:csink:side:1", "F2:point:p3:csink:side:1", "F2:post:side:1"] {
+            assert_ne!(face(name).own.unwrap(), face(&name.replace("side:1", "side:0")).own.unwrap(), "{name}");
+        }
+
+        let ids =
+            |names: &[&str]| -> Vec<LastingId> { key().faces(PART, &exact(names), &BTreeSet::new()).iter().map(|id| id.own.unwrap()).collect() };
+        let plain = ids(&["F2:bore:top", "F2:bore:side:0", "F2:bore:side:0@F7.1", "F8:point:p1:bore:side:0"]);
+        let pointed = ids(&["F2:bore:side:0", "F2:bore:side:1", "F2:bore:side:2", "F2:bore:side:0@F7.1", "F8:point:p1:bore:side:0"]);
+        assert_eq!(pointed.iter().collect::<BTreeSet<_>>().len(), 5);
+        assert_eq!([pointed[0], pointed[1], pointed[3], pointed[4]], plain[..], "only the bore with the point has another start");
+        // The edges tell by all of theirs.
+        let edges =
+            |names: &[&str]| -> Vec<LastingId> { key().edges(PART, &exact(names), &BTreeSet::new()).iter().map(|id| id.own.unwrap()).collect() };
+        assert_eq!(edges(&["F2:bore:side:0|F2:bore:side:1", "F1:+z|F2:bore:side:1"]), edges(&["F2:bore:side:0|F2:bore:top", "F1:+z|F2:bore:side:0"]));
     }
 
     /// One id stands for one face: a name two faces share gives none, however it is spelled, and a
@@ -892,6 +981,187 @@ mod tests {
         assert!(sides(&doc, &model).iter().all(|(_, id)| id.own.is_ok()));
     }
 
+    /// A bore keeps the id of its wall through a plate that gets thicker, which leaves it blind, and
+    /// through a drill point that is added or taken away. The face a bore that starts inside the
+    /// plate begins at has an id of its own, the same with a point and without.
+    #[test]
+    fn a_bore_keeps_its_id_through_and_blind_with_a_drill_point_and_without() {
+        let drilled = |height: u32, depth: Option<&str>, tip: Option<&str>, at: Option<f64>| {
+            let (mut plate, mut hole) = (plate(), bore(2, 20.0, 30.0));
+            plate["height"] = json!(height.to_string());
+            hole["position"] = json!([20, 30, at.unwrap_or(height.into())]);
+            if at.is_some() {
+                hole["from_position"] = json!(true);
+            }
+            if let Some(depth) = depth {
+                hole["depth"] = json!(depth);
+            }
+            if let Some(tip) = tip {
+                hole["hole"] = json!({"type": "drilled", "tip_angle": tip});
+            }
+            built(&[plate, hole])
+        };
+        let wall = face("F2:bore:side:0").own.unwrap();
+        let mut names = BTreeSet::new();
+        for (height, depth, tip) in [
+            (12, None, None),
+            (12, None, Some("118 deg")),
+            (12, Some("8"), None),
+            (12, Some("8"), Some("118 deg")),
+            (8, Some("8"), Some("118 deg")),
+            (7, Some("8"), Some("118 deg")),
+            (30, Some("8"), Some("118 deg")),
+        ] {
+            let (doc, model) = drilled(height, depth, tip, None);
+            let walls = walls(&doc, &model);
+            let (name, id) = &walls[&(20, 30)];
+            assert_eq!((walls.len(), id.own), (1, Ok(wall)), "{name} in a plate of {height} with {depth:?} and {tip:?}");
+            names.insert(name.clone());
+            let ids = face_ids(&doc, &model, false);
+            assert!(ids.values().all(|id| id.own.is_ok()), "{ids:?}");
+        }
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["F2:bore:side:0", "F2:bore:side:1"], "both tools are used");
+
+        let inside = |tip| {
+            let (doc, model) = drilled(12, Some("5"), tip, Some(9.0));
+            assert_eq!(walls(&doc, &model)[&(20, 30)].1.own, Ok(wall));
+            face_ids(&doc, &model, false)
+        };
+        let (plain, pointed) = (inside(None), inside(Some("118 deg")));
+        assert_eq!((plain.len(), pointed.len()), (9, 9), "six sides, the wall, its start and its end: {plain:?} {pointed:?}");
+        assert_eq!(pointed["F2:bore:side:0"], plain["F2:bore:top"]);
+        assert!(plain["F2:bore:top"].own.is_ok_and(|start| start != wall));
+    }
+
+    fn pattern(id: u64, copies: &[u64], pattern: Value) -> Value {
+        json!({"id": id, "name": format!("Pattern{id}"), "type": "pattern", "features": copies, "pattern": pattern})
+    }
+
+    fn ring(id: u64, copies: &[u64], centre: [f64; 3], count: u32) -> Value {
+        pattern(
+            id,
+            copies,
+            json!({"type": "circular", "origin": centre.map(|c| c.to_string()), "axis": [0, 0, 1], "count": count.to_string(), "angle": "360 deg"}),
+        )
+    }
+
+    /// Copies spread evenly all move when there are more of them: of three bores round an axis,
+    /// `@F3.1` is the one at 120°, of six `@F3.2` is. The same in a row over a given extent. So the
+    /// copies have a reason, those of a mirror of them too, and the bore they are copies of has its id.
+    #[test]
+    fn copies_spread_evenly_give_a_reason_because_their_names_move() {
+        let over = |count: u32| {
+            pattern(
+                3,
+                &[2],
+                json!({"type": "rectangular", "dir1": [1, 0, 0], "count1": count.to_string(), "spacing1": "1", "distance1": "count_extent", "extent1": "48"}),
+            )
+        };
+        let centre = [40.0, 30.0, 0.0];
+        // The seed, how it is patterned before and after, and a bore that is there both times with
+        // its name of either.
+        let cases = [((60, 30), ring(3, &[2], centre, 3), ring(3, &[2], centre, 6), (30, 47)), ((8, 8), over(3), over(5), (32, 8))];
+        for (seed, before, after, bore_at) in cases {
+            let ids = |pattern: &Value| {
+                let (doc, model) = built(&[plate(), bore(2, seed.0 as f64, seed.1 as f64), pattern.clone()]);
+                assert_eq!(renumbering_patterns(&doc), BTreeSet::from([3]));
+                walls(&doc, &model)
+            };
+            let (few, more) = (ids(&before), ids(&after));
+            assert_eq!((few[&bore_at].0.as_str(), more[&bore_at].0.as_str()), ("F2:bore:side:0@F3.1", "F2:bore:side:0@F3.2"));
+            for walls in [&few, &more] {
+                for (at, (name, id)) in walls {
+                    let expected = if *at == seed { face("F2:bore:side:0").own } else { Err(NoLastingId::PatternCopy) };
+                    assert_eq!((id.own, id.whole), (expected, None), "{name} at {at:?}");
+                }
+            }
+        }
+    }
+
+    /// Which patterns leave every copy where it is when there are more of them, for the names of
+    /// features' copies and for placements: a row whose step is given does.
+    #[test]
+    fn only_a_row_with_a_given_step_keeps_its_copies_numbers() {
+        let along = |fields: Value| {
+            let mut row = json!({"type": "rectangular", "dir1": [1, 0, 0], "count1": "3", "spacing1": "10"});
+            row.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            row
+        };
+        let path = |fields: Value| {
+            let mut path = json!({"type": "path", "path_sketch": 1, "path": ["l1"], "count": "3", "spacing": "10"});
+            path.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            path
+        };
+        let kept = [
+            along(json!({})),
+            along(json!({"alignment": "center"})),
+            along(json!({"distance1": "count_list", "spacing_list1": ["10", "14"]})),
+            along(json!({"distance1": "spacing_extent", "extent1": "48"})),
+            path(json!({})),
+            path(json!({"straight_spacing": true})),
+        ];
+        let moved = [
+            along(json!({"dir2": [0, 1, 0], "count2": "2", "spacing2": "9"})),
+            along(json!({"distance1": "count_extent", "extent1": "48"})),
+            along(json!({"distance1": "count_total", "extent1": "48"})),
+            along(json!({"distance1": "spacing_extent", "extent1": "48", "copy_at_end1": true})),
+            along(json!({"reference1": {"target": {"type": "plane", "plane": {"type": "origin", "name": "YZ"}}, "offset": "0"}})),
+            ring(3, &[], [0.0; 3], 3)["pattern"].clone(),
+            path(json!({"extent": true})),
+            path(json!({"even_spacing": true})),
+        ];
+        for (found, patterns) in [(false, &kept[..]), (true, &moved[..])] {
+            for kind in patterns {
+                let mut doc = Document::new("Patterns");
+                let mut parts = pattern(4, &[], kind.clone());
+                parts["components"] = json!([5]);
+                parts["occurrences"] = json!([8]);
+                let mirror = json!({"id": 5, "name": "M5", "type": "mirror", "features": [3], "plane": {"type": "origin", "name": "YZ"}});
+                doc.features = serde_json::from_value(json!([bore(2, 8.0, 8.0), pattern(3, &[2], kind.clone()), parts, mirror])).unwrap();
+                let (features, placements) = if found { (BTreeSet::from([3, 4, 5]), BTreeSet::from([8])) } else { Default::default() };
+                assert_eq!((renumbering_patterns(&doc), renumbering_placements(&doc)), (features, placements), "{kind}");
+            }
+        }
+    }
+
+    /// The ribs of a boss are spread evenly from the first one: with four of them, the second is no
+    /// longer opposite the first but beside it.
+    #[test]
+    fn a_boss_with_more_ribs_moves_all_but_the_first() {
+        let outer_ends = |ribs: u32| {
+            let boss = json!({"id": 2, "name": "Boss", "type": "boss", "position": [40, 30, 12], "diameter": "10", "height": "12",
+                "ribs": ribs.to_string(), "rib_thickness": "2", "rib_length": "6", "rib_offset": "2"});
+            let (doc, model) = built(&[plate(), boss]);
+            let ids = face_ids(&doc, &model, false);
+            let mut ends = BTreeMap::new();
+            for body in &model.state().bodies {
+                for (i, name) in crate::naming::face_names(body).iter().enumerate() {
+                    // The end of a rib, 11 mm from the boss's axis.
+                    if let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = solidcraft_kernel::face_surface(&body.body, i) {
+                        let normal = normal.vec();
+                        let out = (point - cad_values::Vec3::new(40.0, 30.0, 12.0)).dot(normal);
+                        if name.starts_with("F2:rib") && (out - 11.0).abs() < 1e-6 {
+                            ends.insert(name.clone(), (normal, ids[name].own));
+                        }
+                    }
+                }
+            }
+            ends
+        };
+        let (two, four) = (outer_ends(2), outer_ends(4));
+        assert_eq!((two.len(), four.len()), (2, 4), "{two:?} {four:?}");
+        let (first, second) = (two.keys().next().unwrap(), two.keys().nth(1).unwrap());
+        assert!(first.starts_with("F2:rib0:") && second.starts_with("F2:rib1:"), "{two:?}");
+        // How the rib called `name` lies to the first one: 1 along it, 0 square to it, -1 opposite.
+        let to_first = |ends: &BTreeMap<String, (cad_values::Vec3, Result<LastingId, NoLastingId>)>, name| ends[name].0.dot(two[first].0).round();
+        assert_eq!([to_first(&two, first), to_first(&four, first)], [1.0, 1.0]);
+        assert_eq!([to_first(&two, second), to_first(&four, second)], [-1.0, 0.0], "the name moves from 180° to 90°");
+        assert!(two[first].1.is_ok() && two[first].1 == four[first].1, "{two:?} {four:?}");
+        for (name, (_, id)) in two.iter().chain(&four).filter(|(name, _)| *name != first) {
+            assert_eq!(*id, Err(NoLastingId::Counted), "{name}");
+        }
+    }
+
     /// The placements' ids by where they are, to a whole millimetre.
     fn placements(doc: &Document) -> BTreeMap<(i64, i64), Result<LastingId, NoLastingId>> {
         let renumbering = renumbering_placements(doc);
@@ -953,6 +1223,18 @@ mod tests {
         let ids = placements(&again);
         assert_eq!(ids.iter().filter(|(_, id)| id.is_ok()).map(|(at, _)| *at).collect::<Vec<_>>(), [(0, 0), (24, 0)], "{ids:?}");
         assert_eq!(ids.len(), 4);
+
+        // Round an axis, the copy at 120° is the first of three and the second of six.
+        let round = |count| of_part(ring(3, &[], [0.0, 0.0, 0.0], count));
+        let three = placed(vec![round(3)]);
+        let six = recounted(&three, round(6));
+        let turn = |doc: &Document, id: u64| doc.occurrences.iter().find(|o| o.id == id).map(|o| (o.transform[0][0] * 1e6).round() / 1e6);
+        let first = three.occurrences[1].id;
+        assert_eq!((turn(&three, first), turn(&six, first)), (Some(-0.5), Some(0.5)));
+        for (doc, copies) in [(&three, 2), (&six, 5)] {
+            assert_eq!(renumbering_placements(doc).len(), copies);
+            assert!(!renumbering_placements(doc).contains(&8));
+        }
 
         let mut twice = along(2);
         twice["components"] = json!([5, 5]);
