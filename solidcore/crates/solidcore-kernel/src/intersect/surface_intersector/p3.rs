@@ -3429,8 +3429,7 @@ impl SurfaceIntersector<'_> {
                     };
                     let gap = on_pos.distance(prev_tsp.crv_pos());
                     let near = gap <= self.this_approx_tol_3d;
-                    let mut passed_over =
-                        near && (from_touch || (same_corner && gap > joined_gap));
+                    let mut passed_over = near && (from_touch || (same_corner && gap > joined_gap));
                     if passed_over && !from_touch {
                         for &(other_frac, other_srf, other) in &candidates {
                             if other_srf != srf || other == line {

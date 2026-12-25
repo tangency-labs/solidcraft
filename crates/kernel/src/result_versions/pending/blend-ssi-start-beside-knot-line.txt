@@ -1,0 +1,1 @@
+blend: a trace that leaves across a surface's side stops on a C0 knot line right after its start; only one that touches the side there passes over it (#40680)
