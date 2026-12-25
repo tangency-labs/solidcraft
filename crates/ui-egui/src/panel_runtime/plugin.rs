@@ -20,6 +20,9 @@ pub(super) const MAX_DEFAULT_HEIGHT: f32 = 1200.0;
 #[derive(Default)]
 struct Snapshot {
     panels: BTreeMap<String, PanelSnapshot>,
+    images: BTreeMap<String, BTreeMap<String, String>>,
+    /// Each plugin's package folder, for the pictures its kit controls show.
+    folders: BTreeMap<String, String>,
     actions: VecDeque<QueuedAction>,
     visibility: BTreeMap<(u64, String, String), u64>,
     document: String,
@@ -196,6 +199,13 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
         }
         snapshot.run_failures.clone_from(&app.session.plugin_state.run_failures);
         snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
+        snapshot.images.clear();
+        snapshot.folders.clone_from(&app.session.plugin_state.packages);
+        for plugin in app.plugin_menu.listed.iter().chain(crate::plugin_slots::discovered_plugins(app)) {
+            if !plugin.images.is_empty() && snapshot.panels.values().any(|panel| panel.plugin == plugin.id) {
+                snapshot.images.insert(plugin.id.clone(), plugin.images.clone());
+            }
+        }
         std::mem::take(&mut snapshot.actions)
     };
     for QueuedAction { document, approval, plugin, entry, event } in actions {
@@ -436,9 +446,12 @@ impl PanelController for PluginController {
             snapshot.dismissed.insert((panel.plugin.clone(), failure.seq));
         }
         let units = panel.units.as_str();
+        let images = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.images.get(&panel.plugin).cloned());
+        let folder = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.folders.get(&panel.plugin).cloned());
+        ui.ctx().data_mut(|data| data.insert_temp(folder_id(&panel.plugin), folder));
         let mut events = Vec::new();
         ui.push_id((&context.workspace.0, &self.id), |ui| {
-            draw(ui, &panel, panel.panel.layout.root, &mut events, units, 0);
+            draw_with_images(ui, &panel, images.as_ref(), panel.panel.layout.root, &mut events, units, 0);
         });
         if !context.preview_geometry {
             let mut snapshot = self.state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel actions borrowed"))?;
@@ -467,21 +480,73 @@ fn event(panel: &PanelSnapshot, kind: model::EventKind, path: &str, row: Option<
 }
 pub(super) type Actions = Vec<(String, model::UiEvent)>;
 
+/// The edits of a field a [`Draft`] waits for.
+const MAX_PENDING_EDITS: usize = 64;
+
+/// What a form field shows while the plugin has yet to answer its newest edit. The next edit goes on
+/// from this, not from the older value still in the panel's data.
 #[derive(Clone)]
-struct TextDraft {
-    observed_source: String,
-    value: String,
-    submitted: Option<String>,
+struct Draft<T> {
+    observed_source: T,
+    value: T,
+    /// The source values that will acknowledge the edits not answered yet, oldest first.
+    submitted: Vec<T>,
+}
+
+impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
+    /// The field's draft, brought up to date with the panel's `source` value.
+    fn load(ui: &egui::Ui, id: egui::Id, source: T) -> Self {
+        let Some(mut draft) = ui.ctx().data_mut(|data| data.get_temp::<Self>(id)) else {
+            return Self { observed_source: source.clone(), value: source, submitted: Vec::new() };
+        };
+        if draft.observed_source != source {
+            // Only an observed acknowledgement of the latest edit ends its pending state: one of an
+            // older edit, also an equal one (up, up, down), leaves the newer ones pending. It keeps
+            // the value as it was typed: one converted between units may differ in its last bit.
+            if let Some(at) = draft.submitted.iter().position(|submitted| *submitted == source) {
+                draft.submitted.drain(..=at);
+            } else if draft.submitted.is_empty() {
+                draft.value.clone_from(&source);
+            }
+            draft.observed_source = source;
+        }
+        draft
+    }
+
+    /// Keep the draft after its control drew. `submitted` is the source value that will
+    /// acknowledge an edit made in this frame; a `finished` edit goes back to following the panel.
+    fn store(mut self, ui: &egui::Ui, id: egui::Id, submitted: Option<T>, finished: bool) {
+        self.submitted.extend(submitted);
+        // The plugin may answer only some of the edits: the oldest are forgotten.
+        let forgotten = self.submitted.len().saturating_sub(MAX_PENDING_EDITS);
+        self.submitted.drain(..forgotten);
+        if finished {
+            self.submitted.clear();
+            self.value.clone_from(&self.observed_source);
+        }
+        ui.ctx().data_mut(|data| data.insert_temp(id, self));
+    }
 }
 
 fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
     egui::Id::unique((&panel.plugin, &panel.panel.id, "active-selection"))
 }
 
-fn button(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::ButtonSpec, actions: &mut Actions) {
-    let response = crate::ui_kit::icon_label_action(ui, &spec.label, spec.icon.as_deref(), true, false);
+/// Resolve a panel button's icon: a value ending in `.svg` looks up the plugin's checked package
+/// image (omitted if missing or refused so the button shows its label alone); anything else names
+/// the host's icon registry.
+pub(crate) fn resolve_icon<'a>(icon: Option<&'a str>, images: Option<&'a BTreeMap<String, String>>) -> Option<&'a str> {
+    let icon = icon?;
+    if icon.ends_with(".svg") { images.and_then(|images| images.get(icon)).map(String::as_str) } else { Some(icon) }
+}
+
+fn button(ui: &mut egui::Ui, panel: &PanelSnapshot, images: Option<&BTreeMap<String, String>>, spec: &model::ButtonSpec, actions: &mut Actions) {
+    let icon = resolve_icon(spec.icon.as_deref(), images);
+    let value = spec.enabled.as_ref().and_then(|value| serde_json::to_value(value).ok());
+    let enabled = crate::ui_kit::plugin_ui::resolve_flag(value.as_ref(), &|path| panel.data.get(path).map(ui_value_json), true, false);
+    let response = crate::ui_kit::icon_label_action(ui, &spec.label, icon, enabled, false);
     crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:button:{}", panel.plugin, panel.panel.id, spec.entry), response.rect);
-    if response.clicked() {
+    if enabled && response.clicked() {
         let row = ui.ctx().data_mut(|data| data.get_temp::<Option<String>>(panel_selection_id(panel))).flatten();
         actions.push((spec.entry.clone(), event(panel, model::EventKind::Press, &spec.entry, row, None)));
     }
@@ -505,13 +570,35 @@ fn value_text(value: Option<&model::UiValue>, unit: Option<&str>, units: &str) -
     }
 }
 
+#[cfg(test)]
 pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mut Actions, units: &str, depth: usize) {
-    draw_above(ui, panel, index, actions, units, depth, 0.0);
+    draw_with_images(ui, panel, None, index, actions, units, depth);
+}
+
+pub(crate) fn draw_with_images(
+    ui: &mut egui::Ui,
+    panel: &PanelSnapshot,
+    images: Option<&BTreeMap<String, String>>,
+    index: u32,
+    actions: &mut Actions,
+    units: &str,
+    depth: usize,
+) {
+    draw_above(ui, panel, images, index, actions, units, depth, 0.0);
 }
 
 /// Draws a node with `below` points kept free under it for the controls laid out after it, so a
 /// long table or list scrolls inside what is left and the buttons after it stay in the panel (#26057).
-fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mut Actions, units: &str, depth: usize, below: f32) {
+fn draw_above(
+    ui: &mut egui::Ui,
+    panel: &PanelSnapshot,
+    images: Option<&BTreeMap<String, String>>,
+    index: u32,
+    actions: &mut Actions,
+    units: &str,
+    depth: usize,
+    below: f32,
+) {
     if depth == 0 && !(1..=model::UI_VERSION).contains(&panel.ui_version) {
         ui.label(tr!("ui.plugin_panel_newer"));
         return;
@@ -526,48 +613,48 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
             let heights: Vec<f32> = children.iter().map(|child| last_height(ui, *child)).collect();
             for (at, child) in children.iter().enumerate() {
                 let after: f32 = heights.iter().skip(at + 1).map(|height| height + spacing).sum();
-                measured(ui, *child, |ui| draw_above(ui, panel, *child, actions, units, depth + 1, below + after));
+                measured(ui, *child, |ui| draw_above(ui, panel, images, *child, actions, units, depth + 1, below + after));
             }
         }
         model::Widget::Tabs(tabs) => {
             let id = ui.scope_id().with("plugin-tabs");
             let mut active = ui.ctx().data_mut(|data| data.get_temp::<usize>(id).filter(|index| *index < tabs.len()).unwrap_or_default());
             let labels: Vec<&str> = tabs.iter().map(|tab| tab.label.as_str()).collect();
-            crate::ui_kit::segmented(ui, &mut active, &labels, crate::ui_kit::Segments { compact: true, ..Default::default() });
+            inset(ui, |ui| crate::ui_kit::segmented(ui, &mut active, &labels, crate::ui_kit::Segments { compact: true, ..Default::default() }));
             ui.ctx().data_mut(|data| data.insert_temp(id, active));
             if let Some(tab) = tabs.get(active) {
-                draw_above(ui, panel, tab.child, actions, units, depth + 1, below);
+                draw_above(ui, panel, images, tab.child, actions, units, depth + 1, below);
             }
         }
         model::Widget::Split(split) => {
             if split.vertical {
                 let after = last_height(ui, split.second) + ui.spacing().item_spacing.y;
-                draw_above(ui, panel, split.first, actions, units, depth + 1, below + after);
+                draw_above(ui, panel, images, split.first, actions, units, depth + 1, below + after);
                 measured(ui, split.second, |ui| {
                     ui.separator();
-                    draw_above(ui, panel, split.second, actions, units, depth + 1, below);
+                    draw_above(ui, panel, images, split.second, actions, units, depth + 1, below);
                 });
             } else {
                 ui.columns(2, |columns| {
                     if let Some(first) = columns.first_mut() {
-                        draw_above(first, panel, split.first, actions, units, depth + 1, below);
+                        draw_above(first, panel, images, split.first, actions, units, depth + 1, below);
                     }
                     if let Some(second) = columns.get_mut(1) {
-                        draw_above(second, panel, split.second, actions, units, depth + 1, below);
+                        draw_above(second, panel, images, split.second, actions, units, depth + 1, below);
                     }
                 });
             }
         }
-        model::Widget::Toolbar(buttons) => {
+        model::Widget::Toolbar(buttons) => inset(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for spec in buttons {
-                    button(ui, panel, spec, actions);
+                    button(ui, panel, images, spec, actions);
                 }
             });
-        }
-        model::Widget::Button(spec) => button(ui, panel, spec, actions),
+        }),
+        model::Widget::Button(spec) => inset(ui, |ui| button(ui, panel, images, spec, actions)),
         model::Widget::Table(spec) => above(ui, below, |ui| table(ui, panel, spec, actions, units)),
-        model::Widget::ItemList(spec) => {
+        model::Widget::ItemList(spec) => inset(ui, |ui| {
             let rows = panel.data.rows(&spec.bind);
             if rows.is_empty() {
                 ui.label(tr!("ui.plugin_panel_empty"));
@@ -602,12 +689,13 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
                     data.insert_temp(selected_id, selected);
                 }
             });
-        }
-        model::Widget::Form(spec) => form(ui, panel, spec, actions, units),
-        model::Widget::Text(text) | model::Widget::EmptyState(text) => {
-            ui.label(text);
-        }
-        model::Widget::Progress(path) => {
+        }),
+        model::Widget::Form(spec) => inset(ui, |ui| form(ui, panel, spec, actions, units)),
+        model::Widget::Text(text) | model::Widget::EmptyState(text) => inset(ui, |ui| {
+            let response = ui.label(text);
+            crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:text:{index}", panel.plugin, panel.panel.id), response.rect);
+        }),
+        model::Widget::Progress(path) => inset(ui, |ui| {
             let amount = match panel.data.get(path) {
                 Some(model::UiValue::Number(value)) => *value,
                 Some(model::UiValue::Integer(value)) => *value as f64,
@@ -616,12 +704,20 @@ fn draw_above(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mu
             let fraction = amount.clamp(0.0, 1.0) as f32;
             crate::ui_kit::progress(ui, &format!("plugin_panel:{}:{}", panel.plugin, panel.panel.id), fraction);
             ui.label(format!("{:.0} %", fraction * 100.0));
-        }
-        model::Widget::Controls(controls) => kit_controls(ui, panel, controls, actions),
-        model::Widget::ItemTree(_) | model::Widget::Chart(_) | model::Widget::Unknown => {
+        }),
+        model::Widget::Controls(controls) => inset(ui, |ui| kit_controls(ui, panel, controls, actions)),
+        model::Widget::ItemTree(_) | model::Widget::Chart(_) | model::Widget::Unknown => inset(ui, |ui| {
             ui.label(tr!("ui.plugin_panel_newer"));
-        }
+        }),
     });
+}
+
+/// Draws a widget that is not a table as far from the panel's sides as a table's card is
+/// (`ui_kit::table_custom`'s outer margin), so text, buttons and tables share one left and right
+/// edge instead of only the tables being set in (#29501).
+fn inset<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let side = solidcraft_theme::Tokens::get().space_12 as i8;
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(side, 0)).show(ui, add).inner
 }
 
 fn height_id(ui: &egui::Ui, child: u32) -> egui::Id {
@@ -667,9 +763,15 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
     use crate::ui_kit::plugin_ui;
     let prefix = format!("plugin-panel:{}:{}", panel.plugin, panel.panel.id);
     let data = |path: &str| panel.data.get(path).map(ui_value_json);
-    let host = plugin_ui::Host { prefix: &prefix, data: &data };
+    let pictures = ui.ctx().data(|data| data.get_temp::<Option<String>>(folder_id(&panel.plugin))).flatten().map(|folder| {
+        let folder = std::path::PathBuf::from(folder);
+        let approval = panel.approval.clone();
+        let read = move |ctx: &egui::Context, path: &str| crate::plugin_images::panel_picture(ctx, &folder, &approval, path);
+        std::sync::Arc::new(read) as plugin_ui::Pictures
+    });
+    let host = plugin_ui::Host { prefix: &prefix, data: &data, pictures };
     // Every `on_*` prop was checked against the manifest's command entries at install.
-    match plugin_ui::draw(ui, &controls.root, &host, &|_| true) {
+    match plugin_ui::draw(ui, &controls.root, panel.ui_version, &host, &|_| true) {
         Ok(fired) => {
             for fired in fired {
                 let (kind, row) = match fired.kind {
@@ -692,6 +794,10 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
             ui.label(tr!("ui.plugin_panel_newer"));
         }
     }
+}
+
+fn folder_id(plugin: &str) -> egui::Id {
+    egui::Id::unique(("plugin-folder", plugin))
 }
 
 fn ui_value_json(value: &model::UiValue) -> serde_json::Value {
@@ -815,26 +921,33 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
                 }
             }
             model::FieldKind::Number | model::FieldKind::Length | model::FieldKind::Angle => {
-                let mut value = match current {
+                let source = match current {
                     Some(model::UiValue::Number(value)) => *value,
                     Some(model::UiValue::Integer(value)) => *value as f64,
                     _ => 0.0,
                 };
                 let (scale, unit) = crate::prefs::unit_scale(units);
                 let scale = if field.kind == model::FieldKind::Length { scale } else { 1.0 };
-                value *= scale;
                 let suffix = match field.kind {
                     model::FieldKind::Length => format!(" {unit}"),
                     model::FieldKind::Angle => "°".into(),
                     _ => String::new(),
                 };
-                if crate::ui_kit::row(ui, &field.label, |ui| {
-                    crate::ui_kit::number_field(ui, &mut value, f64::NEG_INFINITY..=f64::INFINITY, 0.1, &suffix)
-                })
-                .changed()
-                {
-                    changed = Some(model::UiValue::Number(value / scale));
+                // A draft is in the unit it was typed in: any change of units, a switch back too,
+                // starts again from the panel's value.
+                let id = ui.scope_id().with(&path);
+                let unit = id.with("unit");
+                if ui.ctx().data_mut(|data| data.get_temp::<String>(unit)).is_some_and(|was| was != suffix) {
+                    ui.ctx().data_mut(|data| data.remove::<Draft<f64>>(id));
                 }
+                ui.ctx().data_mut(|data| data.insert_temp(unit, suffix.clone()));
+                let mut draft = Draft::load(ui, id, source * scale);
+                let response = crate::ui_kit::row(ui, &field.label, |ui| {
+                    crate::ui_kit::number_field(ui, &mut draft.value, f64::NEG_INFINITY..=f64::INFINITY, 0.1, &suffix)
+                });
+                let sent = response.changed().then(|| draft.value / scale);
+                changed = sent.map(model::UiValue::Number);
+                draft.store(ui, id, sent.map(|sent| sent * scale), !response.has_focus() && !response.dragged());
             }
             model::FieldKind::Selection => {
                 let text = value_text(current, None, units);
@@ -850,30 +963,11 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
             model::FieldKind::Text => {
                 let id = ui.scope_id().with(&path);
                 let source = value_text(current, None, units);
-                let mut draft = ui.ctx().data_mut(|data| data.get_temp::<TextDraft>(id)).unwrap_or_else(|| TextDraft {
-                    observed_source: source.clone(),
-                    value: source.clone(),
-                    submitted: None,
-                });
-                if draft.observed_source != source {
-                    // Only an observed acknowledgement of the latest edit ends its pending state.
-                    if draft.submitted.as_ref() == Some(&source) {
-                        draft.submitted = None;
-                    }
-                    draft.observed_source.clone_from(&source);
-                }
-                if draft.submitted.is_none() {
-                    draft.value.clone_from(&source);
-                }
+                let mut draft = Draft::load(ui, id, source);
                 let (_, response) = crate::ui_kit::row(ui, &field.label, |ui| crate::ui_kit::text_field_reserving(ui, &mut draft.value, "", 0.0));
-                if response.changed() {
-                    draft.submitted = Some(draft.value.clone());
-                    changed = Some(model::UiValue::Text(draft.value.clone()));
-                }
-                if response.lost_focus() {
-                    draft.submitted = None;
-                }
-                ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                let sent = response.changed().then(|| draft.value.clone());
+                changed = sent.clone().map(model::UiValue::Text);
+                draft.store(ui, id, sent, response.lost_focus());
             }
         });
         if let (Some(value), Some(entry)) = (changed, &field.on_change) {

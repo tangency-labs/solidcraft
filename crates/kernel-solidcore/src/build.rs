@@ -3,10 +3,11 @@
 //! ([`planar_face_record`]).
 
 use cad_geom::det::DetMath;
+use cad_geom::loop_corner::{arc_between, circles_cross, moved_corner, opening_corner};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
-pub use solidcore_ops::prism::{symmetric_offset_intervals, symmetric_offset_probe_points};
+pub use solidcore_ops::prism::symmetric_offset_probe_points;
 
 use crate::body::Body;
 use crate::draft_corners::DraftCorner;
@@ -16,9 +17,14 @@ use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
 pub(crate) const MAX_SEGS: usize = 20_000;
+pub use solidcraft_kernel_api::op_values::{BUILD_PARAMETER_LIMIT, SEAM_ANGLE};
+
+pub(crate) fn build_parameter_in_range(x: f64) -> bool {
+    x.is_finite() && x.abs() < BUILD_PARAMETER_LIMIT
+}
 
 fn finite(x: f64, what: &str) -> Result<f64> {
-    if x.is_finite() && x.abs() < 1e7 { Ok(x) } else { Err(KernelError::Invalid(format!("{what} = {x}"))) }
+    if build_parameter_in_range(x) { Ok(x) } else { Err(KernelError::Invalid(format!("{what} = {x}"))) }
 }
 
 /// A region numbered on its own, as given.
@@ -113,17 +119,10 @@ pub(crate) struct ExtrusionPlan<'a> {
     pub distance: f64,
 }
 
-/// The extrusion of `regions` from `start` to `end`, checked and planned region by region as
-/// [`extrude`] and [`extrude_whole_sides`] build it, each plan handed to `each` as soon as it is
-/// made: what another kernel builds the same solids from, and what names them after.
-pub(crate) fn extrusion_plans<'a, T>(
-    plane: &Plane,
-    regions: &'a [Region2],
-    start: f64,
-    end: f64,
-    one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
-    mut each: impl FnMut(ExtrusionPlan<'a>) -> Result<T>,
-) -> Result<Vec<T>> {
+/// What an extrusion refuses before it looks at its regions: the plane's frame, its offsets and
+/// their distance. Gives the offsets in order. `ops::half_space_part` asks the same before it
+/// leaves out a box it has no use for.
+pub(crate) fn check_extrude_inputs(plane: &Plane, regions: &[Region2], start: f64, end: f64) -> Result<(f64, f64)> {
     if !frame_ok(plane) {
         return Err(KernelError::Invalid("extrude frame is not finite and orthonormal".into()));
     }
@@ -135,6 +134,21 @@ pub(crate) fn extrusion_plans<'a, T>(
     if regions.is_empty() {
         return Err(KernelError::Invalid("no profile selected".into()));
     }
+    Ok((lo, hi))
+}
+
+/// The extrusion of `regions` from `start` to `end`, checked and planned region by region as
+/// [`extrude`] and [`extrude_whole_sides`] build it, each plan handed to `each` as soon as it is
+/// made: what another kernel builds the same solids from, and what names them after.
+pub(crate) fn extrusion_plans<'a, T>(
+    plane: &Plane,
+    regions: &'a [Region2],
+    start: f64,
+    end: f64,
+    one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+    mut each: impl FnMut(ExtrusionPlan<'a>) -> Result<T>,
+) -> Result<Vec<T>> {
+    let (lo, hi) = check_extrude_inputs(plane, regions, start, end)?;
     regions
         .iter()
         .map(|r| {
@@ -385,16 +399,39 @@ fn revolved<T>(
         // The profile must lie on one side of the axis, once its corners are on it.
         let (mut neg, mut pos) = (false, false);
         let mut far = (0.0, r.centroid());
+        // The farthest of these points on either side, to name one in the refusal.
+        let (mut low, mut high) = ((0.0, axis_origin), (0.0, axis_origin));
+        let across = |p: Vec2| d.cross(p - axis_origin);
         for p in given.outer.lp.polyline(1e-3) {
-            let s = d.cross(p - axis_origin);
+            let s = across(p);
             neg |= s < -1e-7;
             pos |= s > 1e-7;
             if s.abs() > far.0 {
                 far = (s.abs(), p);
             }
+            if s < low.0 {
+                low = (s, p);
+            }
+            if s > high.0 {
+                high = (s, p);
+            }
         }
         if neg && pos {
-            return Err(KernelError::Invalid("the profile crosses the revolve axis".into()));
+            // How far the outline itself reaches on either side: the points above fall short of a
+            // curve's farthest. The kernel measures from the plane's origin, `across` from the axis.
+            let outline = Region2 { outer: given.outer.lp.clone(), holes: vec![] };
+            let reach = solidcore_ops::prism::region_extent_along(&outline, Vec2::new(-d.y, d.x), 1e-9)
+                .map(|(lo, hi)| (lo + across(Vec2::ZERO), hi + across(Vec2::ZERO)))
+                .filter(|(lo, hi)| lo.is_finite() && hi.is_finite() && *lo < 0.0 && *hi > 0.0);
+            return Err(match reach {
+                // The side it reaches less far on is the part past the axis: moving the profile
+                // that far is the least that clears the axis.
+                Some((lo, hi)) => {
+                    let (past, near) = if -lo <= hi { (-lo, low.1) } else { (hi, high.1) };
+                    KernelError::ProfileCrossesAxis { past, near: [near.x, near.y] }
+                }
+                None => KernelError::Invalid("the profile crosses the revolve axis".into()),
+            });
         }
         // The side of the axis the profile is on: its point farthest from the axis, once its
         // corners are on it (the centroid of a sliver can lie on the other side).
@@ -523,9 +560,6 @@ pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Resu
     })
 }
 
-/// Where primitives start their circles (radians from the frame's x axis).
-pub(crate) const SEAM_ANGLE: f64 = 0.6131;
-
 /// Cylinder with base centre `base`, axis direction `axis`, radius and height.
 pub fn cylinder(base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "cylinder");
@@ -618,7 +652,37 @@ pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
             .collect::<Result<Vec<_>>>()?;
         return arc_corners(lp, moved).map(|arcs| arcs.into_iter().map(Some).collect());
     }
-    offset_segments(lp, d)
+    offset_segments(lp, d, None, &mut Vec::new())
+}
+
+/// A loop's section where its walls have moved `d` (to the right), for checks of where the walls
+/// are, not for building them: as [`offset_loop`], and where an arc meets a neighbour at a corner,
+/// the corner goes to where the moved circle crosses the neighbour's moved line or circle, nearest
+/// the old corner, and the arc is cut there. At one height a cone's wall is that circle and a
+/// plane's that line, so the section is exact there; the wall between them is a conic, which is
+/// why [`offset_loop`] refuses such corners for the walls themselves (#32786).
+///
+/// A corner the walls open out at (not one they run into) is built as the draft's `corner` mode
+/// says, so the section follows it there: [`DraftCorner::Round`] puts an arc of radius `|d|` about
+/// the old corner between the two pieces' moved ends, as the wall's cone about the corner does,
+/// and [`DraftCorner::Tangent`] runs each moved piece on along its end tangent until the two
+/// meet, as the flat faces do. [`DraftCorner::PreserveCurvature`] continues each wall as itself,
+/// as above. Each piece is followed by the corner pieces after it, in the loop's order. A loop of
+/// one arc (a circle) has no corner, so every mode moves it as [`offset_loop`] does.
+#[cfg(test)]
+pub(crate) fn section_loop(lp: &Loop2, d: f64, corner: DraftCorner) -> Result<Vec<Seg2>> {
+    let all_arcs = lp.segs.iter().all(|s| matches!(s, Seg2::Arc { .. }));
+    if d == 0.0 || lp.segs.len() == 1 || (all_arcs && corner == DraftCorner::PreserveCurvature) {
+        return Ok(offset_loop(lp, d)?.into_iter().flatten().collect());
+    }
+    let mut extra = Vec::new();
+    let pieces = offset_segments(lp, d, Some(corner), &mut extra)?;
+    let mut out = Vec::with_capacity(pieces.len() + extra.len());
+    for (i, piece) in pieces.into_iter().enumerate() {
+        out.extend(piece);
+        out.extend(extra.iter().filter(|(after, _)| *after == i).map(|&(_, s)| s));
+    }
+    Ok(out)
 }
 
 /// The moved arcs of an all-arc loop made to meet again: where two arcs of different circles meet
@@ -649,7 +713,7 @@ fn arc_corners(lp: &Loop2, moved: Vec<Seg2>) -> Result<Vec<Seg2>> {
         if tin.cross(tout).abs() < 1e-6 && tin.dot(tout) > 0.0 {
             continue;
         }
-        let x = circles_cross(c1, r1, c2, r2, this.start()).ok_or_else(|| {
+        let x = circles_cross(c1, r1, c2, r2, 1e-9, this.start()).ok_or_else(|| {
             KernelError::Failed("not supported yet: a taper this steep for arcs meeting at a corner (their moved circles part)".into())
         })?;
         if let Some(a) = ang.get_mut(k) {
@@ -676,22 +740,6 @@ fn arc_corners(lp: &Loop2, moved: Vec<Seg2>) -> Result<Vec<Seg2>> {
             _ => Err(bad()),
         })
         .collect()
-}
-
-/// Where the circles (`c1`, `r1`) and (`c2`, `r2`) cross, the crossing nearest `near`; `None`
-/// when they don't (apart, one inside the other, or concentric).
-fn circles_cross(c1: Vec2, r1: f64, c2: Vec2, r2: f64, near: Vec2) -> Option<Vec2> {
-    let d = c1.dist(c2);
-    if d < 1e-12 || d > r1 + r2 + 1e-9 || d < (r1 - r2).abs() - 1e-9 {
-        return None;
-    }
-    let u = (c2 - c1) * (1.0 / d);
-    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
-    let h = (r1 * r1 - a * a).max(0.0).sqrt();
-    let base = c1 + u * a;
-    let (p, q) = (base + u.perp() * h, base - u.perp() * h);
-    let x = if p.dist(near) <= q.dist(near) { p } else { q };
-    x.is_finite().then_some(x)
 }
 
 /// Where the line through `p` along `tin` and the one through `q` along `tout` meet once each
@@ -857,7 +905,12 @@ fn offset_curve(s: &Seg2, a: Vec2, b: Vec2, d: f64) -> Option<Seg2> {
 /// moved neighbours (the flat tip of a letter's stroke): it goes, and its neighbours meet. An arc
 /// has to meet its neighbours tangentially: at a corner its side would meet the next one along a
 /// conic, not a straight ruling.
-fn offset_segments(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
+///
+/// `section` is `None` for the walls ([`offset_loop`]); for a section ([`section_loop`]) it is the
+/// draft's corner mode, and a corner the walls open out at gets that mode's corner pieces, pushed
+/// to `extra` with the index of the piece they follow.
+fn offset_segments(lp: &Loop2, d: f64, section: Option<DraftCorner>, extra: &mut Vec<(usize, Seg2)>) -> Result<Vec<Option<Seg2>>> {
+    let arc_corners = section.is_some();
     let closes = || KernelError::Invalid("the taper closes the profile".into());
     let at_corner = || KernelError::Failed("not supported yet: tapered profiles where an arc meets another edge at a corner".into());
     let bad = || KernelError::Failed("taper: profile loop".into());
@@ -881,6 +934,9 @@ fn offset_segments(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
         if kept.len() < 2 {
             return Err(closes());
         }
+        // Corner pieces are worked out again for this round's kept segments: a round that takes
+        // a line away leaves the earlier round's pieces describing corners that changed.
+        extra.clear();
         // Where each kept segment starts and ends once moved, and the corners where two moved
         // segments run into each other (the one before, the one after).
         let (mut starts, mut ends) = (vec![Vec2::ZERO; n], vec![Vec2::ZERO; n]);
@@ -910,8 +966,19 @@ fn offset_segments(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
                     into.push((k, i));
                     (prev.end() + right(tin) * d, s.start() + right(tout) * d)
                 }
+                // A corner the walls open out at, built round or with flat faces: each piece
+                // keeps its own moved end, and the corner pieces join them.
+                _ if adjacent && turn * d > 0.0 && matches!(section, Some(DraftCorner::Round | DraftCorner::Tangent)) => {
+                    let c = opening_corner(prev.end(), tin, s.start(), tout, d, section == Some(DraftCorner::Round));
+                    extra.extend(c.pieces.into_iter().flatten().map(|p| (k, p)));
+                    (c.end, c.start)
+                }
                 (None, None) => {
                     let m = mitre(prev.end(), tin, s.start(), tout, d);
+                    (m, m)
+                }
+                _ if arc_corners => {
+                    let m = moved_corner(prev, prev_moved.as_ref(), s, this_moved.as_ref(), s.start(), d).ok_or_else(at_corner)?;
                     (m, m)
                 }
                 _ => return Err(at_corner()),
@@ -925,10 +992,13 @@ fn offset_segments(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
             let (Some(s), Some(m), Some(&a), Some(&b)) = (lp.segs.get(i), moved.get(i), starts.get(i), ends.get(i)) else { return Err(bad()) };
             let piece = match (m, *s) {
                 (Some(arc), _) => {
-                    if arc.start().dist(a) > 1e-6 || arc.end().dist(b) > 1e-6 {
+                    if arc.start().dist(a) <= 1e-6 && arc.end().dist(b) <= 1e-6 {
+                        *arc
+                    } else if arc_corners {
+                        arc_between(arc, a, b).ok_or_else(at_corner)?
+                    } else {
                         return Err(at_corner());
                     }
-                    *arc
                 }
                 (None, Seg2::Line { .. }) => Seg2::Line { a, b },
                 (None, Seg2::Arc { .. }) => return Err(bad()),
@@ -1105,8 +1175,10 @@ pub fn extrude_tapered_between(
 /// [`extrude_tapered_between`] through SMLib's draft extrusion, its section at `from` the
 /// profile offset by the taper, after any straight foot. SMLib's draft extrusion takes one loop:
 /// a region with holes is its outer loop drafted, less each hole drafted the other way (every
-/// wall leaning by the taper on the material's side), refused only where the taper would make a
-/// hole meet the outer wall or another hole within the extrusion.
+/// wall leaning by the taper on the material's side). A hole that meets the outer wall, meets
+/// another hole, or pinches shut partway up is still cut away: the solid is whatever remains
+/// (#33460). A loop the offset closes at the start is refused, and so is a cut that leaves
+/// nothing.
 #[allow(clippy::too_many_arguments)]
 fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64, sign: f64, taper: f64, corner: DraftCorner) -> Result<Body> {
     let joined = oriented(region)?.map_loops(|l| l.merged_lines(continues_straight));
@@ -1130,33 +1202,6 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         return Err(KernelError::Invalid("a tapered extrusion needs a taper".into()));
     };
     let holes: Vec<NumberedLoop> = joined.holes.iter().map(|h| section(h, from, -taper)).collect::<Result<_>>()?;
-    // A loop's section `at` as it is there: a line the offset swallows is gone, its neighbours
-    // meeting where it was (its wall closes on the way; whether that wall is built is the
-    // draft's to say).
-    let shape = |l: &NumberedLoop, at: f64, taper: f64| -> Result<NumberedLoop> {
-        let ccw = l.oriented(false);
-        if at == 0.0 || taper == 0.0 {
-            return Ok(ccw);
-        }
-        let segs: Vec<Seg2> = offset_loop(&ccw.lp, at * taper.det_tan())?.into_iter().flatten().collect();
-        Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
-    };
-    // The sections where the walls are farthest moved, the two ends: each hole stays inside the
-    // outer loop and clear of the other holes there (the walls are planes, cones and their like,
-    // which move monotonically in between).
-    for at in [from, to] {
-        let o = shape(&joined.outer, at, taper)?;
-        let hs: Vec<NumberedLoop> = joined.holes.iter().map(|h| shape(h, at, -taper)).collect::<Result<_>>()?;
-        let pts = |l: &NumberedLoop| l.lp.segs.iter().flat_map(|s| s.polyline(1e-3)).collect::<Vec<Vec2>>();
-        // Apart: no point of either inside the other.
-        let apart = |a: &NumberedLoop, b: &NumberedLoop| !pts(a).iter().any(|p| b.lp.contains(*p)) && !pts(b).iter().any(|p| a.lp.contains(*p));
-        for (i, h) in hs.iter().enumerate() {
-            let inside = pts(h).iter().all(|p| o.lp.contains(*p)) && !pts(&o).iter().any(|p| h.lp.contains(*p));
-            if !inside || hs.iter().skip(i + 1).any(|k| !apart(h, k)) {
-                return Err(KernelError::Invalid("the draft makes a hole meet the outer wall or another hole".into()));
-            }
-        }
-    }
     let all: Vec<NumberedLoop> = std::iter::once(outer.clone()).chain(holes.iter().map(|h| h.oriented(true))).collect();
     crate::smlib_sweeps::extrude_drafted_with_holes(
         plane,
@@ -1323,6 +1368,11 @@ pub(crate) fn loft_plan(sections: &[(Plane, Loop2)]) -> Result<(LoftPieces, usiz
     loft_plan_by(sections, None, Pins::default())
 }
 
+/// [`loft_plan`] with the sections' `joins`: the pieces of one drawn curve flagged as such.
+pub(crate) fn loft_plan_joined(sections: &[(Plane, Loop2)], joins: LoftJoins) -> Result<(LoftPieces, usize)> {
+    loft_plan_by(sections, joins, Pins::default())
+}
+
 /// [`loft_plan`] with the sections' `joins`, matched with `pins`.
 fn loft_plan_by(sections: &[(Plane, Loop2)], joins: LoftJoins, pins: Pins) -> Result<(LoftPieces, usize)> {
     let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
@@ -1352,9 +1402,10 @@ pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails
 }
 
 /// [`loft_with_rails_joined`] with its shape control (#16528): `shape`'s connectors pair across
-/// the sections, and its ends leave as it says (refused with rails). With one or two rails, each
-/// rail's point on a section pairs with its point on the next: the rails turn the pairing of
-/// smooth sections without cutting any.
+/// the sections, and its ends leave as it says (an end angle or strength refused with rails;
+/// ends above g0 taken along one or two rails, #7830). With one or two rails, each rail's point
+/// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
+/// without cutting any.
 pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
     loft_with_rails_by(sections, Some(joins), rails, fit, shape)
 }
@@ -1377,12 +1428,20 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         // The loft is built from the section given last when its first section is not the first
         // given ([`loft_reversed`]): its ends turn round with it.
         return if joins.is_some() {
-            crate::smlib_sweeps::loft_joined(&pieces, first, shape.leaves(first != 0)?, shape.ends(first != 0)?, !shape.connectors.is_empty())
+            crate::smlib_sweeps::loft_joined(
+                &pieces,
+                first,
+                loft_shape::leaves(shape, first != 0)?,
+                loft_shape::ends(shape, first != 0)?,
+                !shape.connectors.is_empty(),
+                shape.homogeneous_spacing,
+            )
         } else {
             crate::smlib_sweeps::loft(&pieces, first)
         };
     }
-    shape.refuse_leave_with_rails(rails.len())?;
+    loft_shape::refuse_angle_with_rails(shape, rails.len())?;
+    loft_shape::refuse_ends_with_many_rails(shape, rails.len())?;
     if rails.len() > 2 {
         if !shape.connectors.is_empty() {
             return Err(loft_shape::refuse_many_rails());
@@ -1390,7 +1449,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         // Along three or more rails too, each run of one curve goes to solidcore's railed skin as
         // one curve (#25084).
         let (_, _, loops, first) = loft_start(sections, joins, Pins::default())?;
-        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some());
+        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some(), shape.homogeneous_spacing);
     }
     // Where each rail meets each section as given, for the matching: the rails turn the pairing of
     // smooth sections (#16528). A rail that misses a section is refused where the stations are
@@ -1405,7 +1464,11 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
         all = crate::smlib_sweeps::rail_curves(&pieces, rails, fit, runs)?;
     }
-    crate::smlib_sweeps::loft_curves(&pieces, first, &all, !shape.connectors.is_empty())
+    // Ends above g0 leave their sections square (or along the walls' draft), as without rails:
+    // solidcore conditions them on the skin through the sections and the rails' stations, so
+    // the loft follows the rails from the first station in (#7830).
+    let ends = loft_shape::ends(shape, first != 0)?;
+    crate::smlib_sweeps::loft_curves(&pieces, first, &all, !shape.connectors.is_empty(), ends, shape.homogeneous_spacing)
 }
 
 /// The end frames of the loft [`loft_with_rails_shaped`] builds through `sections` without rails
@@ -1415,7 +1478,7 @@ pub fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &Loft
     let pins = Pins { connectors: &shape.connectors, guides: &[] };
     let (pieces, first) = loft_plan_by(sections, Some(joins), pins)?;
     // The loft is built from the section given last when its first section is not the first given.
-    Ok(crate::LoftEndFrame::given(crate::smlib_sweeps::loft_joined_end_frames(&pieces)?, first != 0))
+    Ok(loft_shape::frames_given(crate::smlib_sweeps::loft_joined_end_frames(&pieces, shape.homogeneous_spacing)?, first != 0))
 }
 
 /// Where each of one or two `rails` meets each closed section as given
@@ -1537,8 +1600,17 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
     if counts.iter().sum::<usize>() > MAX_SEGS {
         return Err(KernelError::Invalid("matching loft sections would create too many segments".into()));
     }
-    let ends = shape.ends(reversed)?;
-    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, (shape.leaves(reversed)?, ends))
+    let ends = loft_shape::ends(shape, reversed)?;
+    smlib_loft_regions_by(
+        &outlines,
+        &planes,
+        &numbered,
+        reversed,
+        false,
+        joins,
+        (loft_shape::leaves(shape, reversed)?, ends),
+        shape.homogeneous_spacing,
+    )
 }
 
 /// [`loft_regions`] through SMLib's skin, which lofts a section's loops (its outline, then its
@@ -1548,7 +1620,8 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
 /// Every loop is re-split ([`resplit_numbered_loops`]) when `resplit`; `joins` as [`LoftJoins`]
 /// says. The matched loops can have more segments than [`MAX_SEGS`] a section, or than the smlib wrapper's
 /// `MAX_CURVES` in all, where the re-split ones (the largest section's count of each loop) do not: those are
-/// re-split. `leaves` are the ends as the loft is built ([`LoftShape`]).
+/// re-split. `leaves` are the ends as the loft is built, `homogeneous_spacing` how its sections
+/// are spaced ([`LoftShape`]).
 #[allow(clippy::too_many_arguments)]
 fn smlib_loft_regions_by(
     outlines: &[(Plane, NumberedLoop)],
@@ -1558,6 +1631,7 @@ fn smlib_loft_regions_by(
     resplit: bool,
     joins: LoftJoins,
     (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
+    homogeneous_spacing: bool,
 ) -> Result<Body> {
     let mut sections: Vec<(Plane, Vec<crate::smlib_sweeps::Piece>)> =
         loft_pieces_of(&loft_numbered_runs(outlines, reversed, resplit, joins, Pins::default())?);
@@ -1587,11 +1661,11 @@ fn smlib_loft_regions_by(
         && (sections.iter().any(|(_, pieces)| pieces.len() > MAX_SEGS)
             || sections.iter().map(|(_, pieces)| pieces.len()).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES)
     {
-        return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins, (leaves, ends));
+        return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins, (leaves, ends), homogeneous_spacing);
     }
     let first = if reversed { sections.len().saturating_sub(1) } else { 0 };
     if joins.is_some() {
-        crate::smlib_sweeps::loft_joined(&sections, first, leaves, ends, false)
+        crate::smlib_sweeps::loft_joined(&sections, first, leaves, ends, false, homogeneous_spacing)
     } else {
         crate::smlib_sweeps::loft(&sections, first)
     }
@@ -1895,7 +1969,7 @@ fn smlib_sweep(
     plane: &Plane,
     region: &Region2,
     path: &[PathSeg],
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
 ) -> Result<Body> {
     ctl.check()?;
@@ -1934,13 +2008,13 @@ pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path; at sharp corners the walls meet in mitres. [`sweep_with`] with the default options.
 pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> {
-    sweep_with(plane, region, path, &crate::SweepControl::default())
+    sweep_with(plane, region, path, &crate::SweepOptions::default())
 }
 
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path (at sharp corners the walls meet in mitres), with sweep options: a twist, an end
 /// scale, guide rails or an orientation direction place the profile at stations along the path.
-pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &crate::SweepOptions) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_with");
     smlib_sweep(plane, region, path, ctl, None)
 }
@@ -1954,7 +2028,7 @@ pub fn sweep_whole_sides(
     plane: &Plane,
     region: &Region2,
     path: &[PathSeg],
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_whole_sides");

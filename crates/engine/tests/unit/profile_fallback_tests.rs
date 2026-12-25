@@ -665,6 +665,16 @@ fn an_extrude_keeps_a_sliver_on_a_spline_whose_pieces_change_with_a_parameter() 
             .map(|p| p["area_mm2"].as_f64().unwrap())
             .collect();
         assert_eq!(sliver.len(), 1, "cal {cal}: {inspected}");
+        if cal == "6.83 mm" {
+            // A command's pick stays exact: the saved list names no profile exactly now.
+            let saved = match &s.doc.features.last().unwrap().kind {
+                solidcraft_doc::FeatureKind::Extrude { profiles, .. } => profiles.clone(),
+                k => panic!("{k:?}"),
+            };
+            let sketch = &s.model.state().sketches[0];
+            assert!(solidcraft_doc::profile_selection_indices(sketch, &saved).is_err(), "{saved:?}");
+            assert!(solidcraft_doc::profile_selection_indices_lenient(sketch, &saved).is_ok());
+        }
         let changed = volume(&s);
         // The measure is of the mesh: a thousandth of the volume covers its chords.
         assert!((changed - 2.0 * sliver[0]).abs() < 2e-3 * changed, "cal {cal}: {changed}, the sliver is {} mm²", sliver[0]);
@@ -719,4 +729,45 @@ fn a_cut_leaves_out_a_circle_deleted_from_its_sketch() {
     let (error, _) = result(&s, "Holes");
     let error = error.unwrap_or_default();
     assert!(error.contains("no profile of S2 is bounded by exactly the curves [\"c1\"]"), "{error}");
+}
+
+/// #35262: an extrude stored with `whole_boundaries` keeps its body and emits a profile fallback
+/// warning when a sketch edit adds a corner line and trims two sides of the loop, matching
+/// `ProfileSel::Curves` instead of failing with "unknown complete source profile".
+#[test]
+fn whole_boundaries_extrude_follows_sketch_trim_with_warning() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sketch1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 10, "name": "E1", "body_name": "A"}));
+    run(
+        &mut s,
+        "timeline.edit",
+        json!({
+            "feature": "E1",
+            "set": {
+                "profiles": {
+                    "type": "whole_boundaries",
+                    "profiles": [{"outer": ["l1", "l2", "l3", "l4"], "holes": []}]
+                }
+            }
+        }),
+    );
+    assert_eq!(result(&s, "E1"), (None, None));
+    assert!((volume(&s) - 60_000.0).abs() < 1.0, "initial volume: {}", volume(&s));
+
+    // Add diagonal corner line and trim the two corner stubs.
+    run(&mut s, "sketch.edit", json!({"sketch": "Sketch1"}));
+    run(&mut s, "sketch.line", json!({"points": [[70, 0], [100, 30]]}));
+    run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [90, 0]}));
+    run(&mut s, "sketch.trim", json!({"curve": "l2", "at": [100, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let (error, warning) = result(&s, "E1");
+    assert_eq!(error, None, "E1 must keep body A after sketch trim");
+    let warning = warning.unwrap_or_default();
+    assert!(warning.contains("shares 4 of its 4 curves"), "expected fallback warning: {warning}");
+    // (100*60 - 0.5*30*30) * 10 = 55_500 mm^3
+    assert!((volume(&s) - 55_500.0).abs() < 1.0, "trimmed volume: {}", volume(&s));
 }

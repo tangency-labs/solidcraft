@@ -4,7 +4,7 @@ use crate::{
     dialogs_frame::{PathRow, path_entries},
     selection,
 };
-use solidcraft_engine::{doc::ModelState, pick_pieces::grouped_selection_in};
+use solidcraft_engine::{doc::ModelState, pick_pieces::Grouping};
 use std::sync::{Arc, Weak};
 
 #[derive(Debug)]
@@ -41,7 +41,17 @@ impl Listing {
         {
             return list.clone();
         }
-        let rows = if frame { Rows::Path(path_entries(&input.items)) } else { Rows::Ordinary(indices(input, world.as_deref())) };
+        let rows = if frame {
+            Rows::Path(path_entries(&input.items))
+        } else {
+            let mut rows = indices(input, world.as_deref());
+            // The bodies a pattern leaves out for now come first, where they are seen (#37850).
+            if slot == 0 && !d.left_out_bodies.is_empty() {
+                let there = |index: &usize| !matches!(input.items.get(*index), Some(Sel::Body { name }) if d.left_out_bodies.contains_key(name));
+                rows.sort_by_key(there);
+            }
+            Rows::Ordinary(rows)
+        };
         let list = Arc::new(Self { slot, ordered: input.ordered_points, places: input.places, inputs: input.items.clone(), world: world_id, rows });
         if let Ok(mut cache) = d.pick_listing.try_borrow_mut() {
             *cache = Some(list.clone());
@@ -73,6 +83,8 @@ fn indices(input: &SelInput, world: Option<&ModelState>) -> Vec<usize> {
     let mut rows = Vec::new();
     let mut shown = selection::ItemSet::default();
     let mut places = std::collections::HashMap::<(&str, usize), Vec<&Sel>>::new();
+    // each body's whole-edge table read once for the list, not once per edge (#30729 review)
+    let mut grouping = Grouping::default();
     for (index, item) in input.items.iter().enumerate() {
         if input.places
             && let Sel::Face { body, index: face, .. } = item
@@ -87,7 +99,7 @@ fn indices(input: &SelInput, world: Option<&ModelState>) -> Vec<usize> {
                 if let Some(world) = world
                     && matches!(item, Sel::Face { .. } | Sel::Edge { .. })
                 {
-                    for piece in grouped_selection_in(world, item) {
+                    for piece in grouping.group(world, item) {
                         shown.insert(&piece);
                     }
                 } else {

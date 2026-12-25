@@ -81,13 +81,43 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                 expressions.remove(spacing_key);
             }
         }
+        // A value the edit gives is checked as one typed (#37974). One the pattern was saved with
+        // stays as it is, given again or not, so its other values can still be edited (#38118).
+        let saved = |key: &str| {
+            let old = old.as_ref()?;
+            old.expressions.get(key).or(old.count_expression.as_ref().filter(|_| key == "count")).map(String::as_str)
+        };
+        for (key, expression) in &expressions {
+            if p.get(key).is_some() && saved(key) != Some(expression.as_str()) {
+                crate::cmd::features::typed(expression).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+            }
+        }
+        let rows = old.as_ref().and_then(|old| match &old.kind {
+            SketchPatternKind::Rectangular { row, row2, .. } => Some([row, row2]),
+            SketchPatternKind::Circular { .. } => None,
+        });
+        for (i, k) in ["1", "2"].into_iter().enumerate().filter(|_| !circular) {
+            let row = rows.and_then(|rows| rows.get(i).copied());
+            let (extent, list) = (format!("extent{k}"), format!("spacing_list{k}"));
+            if let Some(given) = pattern_length_param(p, &extent, cmd)?
+                && row.and_then(|row| row.extent.as_ref()) != Some(&given)
+            {
+                crate::cmd::features::typed(&given).map_err(|e| bad(cmd, format!("`{extent}`: {e}")))?;
+            }
+            for (j, given) in pattern_spacing_list_param(p, &list, cmd)?.iter().enumerate() {
+                if row.and_then(|row| row.spacing_list.get(j)) != Some(given) {
+                    crate::cmd::features::typed(given).map_err(|e| bad(cmd, format!("`{list}`: {e}")))?;
+                }
+            }
+        }
+        let _saved = crate::cmd::features::SavedValues::keep(doc, ["count", "count2", "spacing", "spacing2", "angle"].into_iter().filter_map(saved));
         for (key, expression) in &expressions {
             let kind = match key.as_str() {
                 "count" | "count2" => solidcraft_doc::expr::Kind::Unitless,
                 "angle" => solidcraft_doc::expr::Kind::Angle,
                 _ => solidcraft_doc::expr::Kind::Length,
             };
-            let value = doc.eval(expression, kind).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+            let value = crate::cmd::features::typed_value(doc, expression, kind).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
             params[key] = json!(if key == "angle" { value.to_degrees() } else { value });
         }
         if !circular
@@ -147,7 +177,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             let expression =
                 expressions.remove("count").or_else(|| old.as_ref().and_then(|p| p.count_expression.clone()).filter(|_| p.get("count").is_none()));
             if let Some(expression) = &expression {
-                let value = doc.eval(expression, solidcraft_doc::expr::Kind::Unitless)?;
+                let value = crate::cmd::features::typed_value(doc, expression, solidcraft_doc::expr::Kind::Unitless)?;
                 params["count"] = json!(SketchPattern::circular_quantity(value).map_err(|e| bad(cmd, format!("`count`: {e}")))?);
             }
             expression
@@ -263,35 +293,19 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             expressions,
             count_expression,
         };
-        // Only a sketch a thin extrude follows has curves to take out of it, so only then are the
-        // copies' ids collected.
+        // Only a sketch a thin extrude follows has copies for it to follow, so only then are the
+        // patterns as they were kept.
         let followed = sketch_id.filter(|id| {
             doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == *id))
         });
-        let copies_before: Vec<String> = if followed.is_some() {
-            sk.patterns.iter().chain(std::iter::once(&pattern)).flat_map(|x| x.instances.iter().flat_map(|i| i.curves.iter().cloned())).collect()
-        } else {
-            Vec::new()
-        };
+        let before: Vec<SketchPattern> =
+            if followed.is_some() { sk.patterns.iter().chain(std::iter::once(&pattern)).cloned().collect() } else { Vec::new() };
         sk.patterns.insert(index, pattern);
         sk.update_pattern(index, kind)?;
-        // A pattern that now makes fewer copies deletes their curves: a thin extrude that followed
-        // them stops following them instead of failing on an unknown curve (#30887).
+        // A pattern that now makes more or fewer copies: a thin extrude that followed its copies
+        // follows the ones it makes now, instead of failing on an unknown curve (#30887).
         if let Some(sketch_id) = followed {
-            let now: std::collections::HashSet<&str> = sk.curves.iter().map(|c| c.id.as_str()).collect();
-            let gone: std::collections::HashSet<&str> = copies_before.iter().map(String::as_str).filter(|id| !now.contains(id)).collect();
-            if !gone.is_empty() {
-                for f in &mut doc.features {
-                    if let solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(thin), .. } = &mut f.kind
-                        && sketch.0 == sketch_id
-                    {
-                        let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c.as_str())).cloned().collect();
-                        if !kept.is_empty() {
-                            thin.curves = kept;
-                        }
-                    }
-                }
-            }
+            crate::follow_thin_copies(&mut doc.features, sketch_id, &before, sk);
         }
         let dimensions = spacing_dimensions(sk, doc, index, p, cmd)?;
         let pattern = sk.patterns.get(index).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;

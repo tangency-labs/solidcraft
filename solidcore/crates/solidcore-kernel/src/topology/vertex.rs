@@ -14,6 +14,7 @@
 //! | [`tolerance`], [`set_tolerance`], [`refresh_tolerance`] | `SmVertex::GetTolerance`, `SetTolerance`, `RefreshTolerance` (`SM_USE_OLDTOL`) |
 //! | `edge_end_reach` (crate)                    | none (not upstream: a bound on the vertex's distance to its edge ends) |
 //! | `cover_merged_ends` (crate)                 | none (not upstream: a point merge's vertex covers its edge ends, #21340) |
+//! | [`cover_ends_and_faces`]                    | none (not upstream: a fillet's vertex covers its edge ends and faces, #33644) |
 //! | [`is_exact`], [`set_exact`]                 | `SmVertex::IsExact`, `SetExact` (without `SM_TOLERANT_WATCH`) |
 //! | [`poly_vertex`], [`set_poly_vertex`]        | `SmVertex::GetPolyVertex`, `SetPolyVertex`       |
 //! | [`primary_vertexuse`], [`vertexuses`], [`vertexuses_with_attribute`] | `SmVertex::GetPrimaryVertexuse`, `GetVertexuses` |
@@ -143,7 +144,7 @@ pub const CLASS_STRING: &str = "SmVertex";
 const CONTINUITY_ANGLE: f64 = tol::ANG_TOL_DEG;
 
 /// The number of samples `IsTopologicalVertex` asks `SmCurve::IsLine` for.
-const IS_LINE_SAMPLES: u64 = 5;
+pub(crate) const IS_LINE_SAMPLES: u64 = 5;
 
 /// `SmVertex::IsKindOf`: [`TYPE`], then the `SmOwningTopology` chain.
 #[must_use]
@@ -1070,6 +1071,27 @@ pub(crate) fn poles_at(
 /// neither `IsLine` nor `GetEndTangent` wrote is the `SmVector3d` default
 /// ([`Vec3::UNDEF`]), as upstream.
 pub fn is_topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
+    topological_vertex(k, b, v, true)
+}
+
+/// Not upstream (#30988): [`is_topological_vertex`] without its test that two edges other
+/// than lines meet at the same parameter of their curves. Two curve records that each hold
+/// the curve their own way (two pieces of one circle sewn from two sheets, one held by angle,
+/// the other as a rational spline) meet at different parameters though the curve runs on
+/// through the vertex; the tangents must still agree there. For a caller that names the
+/// vertices to join and joins the two curves' copies where their parameters differ (see
+/// `remove_topological_joins_between_curves`).
+///
+/// # Errors
+///
+/// As [`is_topological_vertex`].
+pub fn is_topological_vertex_between_curves(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
+    topological_vertex(k, b, v, false)
+}
+
+/// [`is_topological_vertex`], asking that two edges other than lines meet at the same
+/// parameter only where `same_parameter` is set.
+fn topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId, same_parameter: bool) -> Result<bool> {
     let sedges = edges(b, v, None)?;
 
     // only edges connected to exactly 2 edges are Topological
@@ -1148,7 +1170,7 @@ pub fn is_topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bo
         let param2 = if at_start2 { ivl2.min() } else { ivl2.max() };
 
         // Only vertices connected to the same params are Topological
-        if !tol::are_same(param1, param2) {
+        if same_parameter && !tol::are_same(param1, param2) {
             return Ok(false);
         }
 
@@ -1500,6 +1522,51 @@ pub(crate) fn cover_merged_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result
     let reach = edge_end_reach(k, b, v)?;
     let cover = 2.0 * reach;
     if reach <= tol && cover.is_finite() {
+        set_tolerance(b, v, cover, true, true)?;
+    }
+    Ok(())
+}
+
+/// Not upstream (#33644): grows `v` to twice its largest distance from the ends of its edges
+/// and from its faces' surfaces, where that distance is within the tolerance it has. `v` then
+/// covers them as `AssertValid` asks (each within half the tolerance).
+///
+/// An edge joined at `v` is given twice its own distance from a face, measured where its curve
+/// ends, and `v` takes that tolerance from it. The curve can end a hair short of `v`, where the
+/// face is a hair nearer: the end of a fillet's rail 4.473234e-5 from the round beside it had an
+/// edge ending 1.2e-7 short of it, and so a tolerance made for 4.473203e-5. The vertex's own
+/// distance is measured here instead, once its point, its edges, and its faces are final, and
+/// rounded up: by 4 ulps for each step, and by the rounding of the point's coordinates.
+///
+/// Grow-only, and at most doubles the tolerance. A distance past the tolerance is no rounding,
+/// and is left for the check to report; so is a tolerance the check would refuse as too wide.
+/// (Measuring a face's gap can itself grow the vertex, to cover a face it does not reach; that
+/// is undone, or such a distance would go unreported.)
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the face gaps that are not swallowed
+/// (unported, cancelled).
+pub fn cover_ends_and_faces(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<()> {
+    let up = |x: f64| x * (1.0 + 4.0 * f64::EPSILON);
+    let own = tolerance(b, v)?;
+    let at = b.vertex(v)?.point;
+    let size = at.x.abs().max(at.y.abs()).max(at.z.abs());
+    let rounding = crate::nurbs::math::gamma(64) * size;
+    let mut reach = edge_end_reach(k, b, v)?;
+    for vu in vertexuses(b, v)? {
+        let gap = crate::error::ignored(vertexuse::vertex_face_gap(k, b, vu, true))?.flatten();
+        if let Some(gap) = gap {
+            let far = up(gap.gap_3d + rounding);
+            if far.is_finite() {
+                reach = reach.max(far);
+            }
+        }
+    }
+    set_tolerance(b, v, own, false, true)?;
+    let cover = up(2.0 * reach);
+    let limit = tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    if reach <= own && cover > own && cover < limit {
         set_tolerance(b, v, cover, true, true)?;
     }
     Ok(())
@@ -2851,6 +2918,119 @@ mod tests {
         }
     }
 
+    /// #30988: two curved edges meeting at different parameters of their curves (the second
+    /// curve held on [5, 6], not [1, 2]): not topological upstream; between curves, the smooth
+    /// continuation is and the cusp and the corner still are not. A line and a curve likewise,
+    /// either first.
+    #[test]
+    fn between_curves_the_parameters_may_differ_but_not_the_tangents() {
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+
+        let k = Kernel::default();
+        let quad = |pts: [Point3; 3], u0: f64, u1: f64| -> Curve {
+            Curve::from(
+                BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 3,
+                    degree: 2,
+                    control_points: &pts,
+                    form: BSplineCurveForm::Unspecified,
+                    knot_multiplicities: &[3, 3],
+                    knots: &[u0, u1],
+                    knot_type: KnotType::Unspecified,
+                    weights: None,
+                    trim: None,
+                })
+                .unwrap(),
+            )
+        };
+        let c0 = quad(
+            [
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.5, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            ],
+            0.0,
+            1.0,
+        );
+        for (pts1, want) in [
+            (
+                [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(1.5, 0.0, 0.0),
+                    Vec3::new(2.0, 1.0, 0.0),
+                ],
+                true,
+            ),
+            (
+                [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.5, 0.0, 0.0),
+                    Vec3::new(0.0, -1.0, 0.0),
+                ],
+                false,
+            ),
+            (
+                [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(1.0, 0.5, 0.0),
+                    Vec3::new(2.0, 1.0, 0.0),
+                ],
+                false,
+            ),
+        ] {
+            let (mut b, v, e) = chain(false, Vec3::X, pts1[2] - Vec3::X);
+            let e0 = b.edge_mut(e[0]).unwrap();
+            e0.curve = Some(c0.clone());
+            e0.interval = Extent1d::from_min_max(0.0, 1.0);
+            let e1 = b.edge_mut(e[1]).unwrap();
+            e1.curve = Some(quad(pts1, 5.0, 6.0));
+            e1.interval = Extent1d::from_min_max(5.0, 6.0);
+            assert!(!is_topological_vertex(&k, &mut b, v[1]).unwrap());
+            assert_eq!(
+                is_topological_vertex_between_curves(&k, &mut b, v[1]).unwrap(),
+                want
+            );
+        }
+
+        // a line and a curve held apart, both ways round: turning within the vertex test's
+        // angle (0.3 of 0.5 degrees) they pass, past it (0.6) not
+        let dir_deg = |deg: f64| {
+            let rad = deg * (PI / 180.0);
+            Vec3::new(det::cos(rad), det::sin(rad), 0.0)
+        };
+        for (deg, want) in [(0.3, true), (0.6, false), (-0.3, true), (-0.6, false)] {
+            let t = dir_deg(deg);
+            let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
+            let e1 = b.edge_mut(e[1]).unwrap();
+            e1.curve = Some(quad(
+                [Vec3::X, Vec3::X + t * 0.5, Vec3::new(2.0, 1.0, 0.0)],
+                5.0,
+                6.0,
+            ));
+            e1.interval = Extent1d::from_min_max(5.0, 6.0);
+            assert_eq!(
+                is_topological_vertex_between_curves(&k, &mut b, v[1]).unwrap(),
+                want,
+                "a line into a curve at {deg} degrees"
+            );
+            let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
+            let e0 = b.edge_mut(e[0]).unwrap();
+            e0.curve = Some(quad(
+                [Vec3::new(0.0, 1.0, 0.0), Vec3::X - t * 0.5, Vec3::X],
+                5.0,
+                6.0,
+            ));
+            e0.interval = Extent1d::from_min_max(5.0, 6.0);
+            assert_eq!(
+                is_topological_vertex_between_curves(&k, &mut b, v[1]).unwrap(),
+                want,
+                "a curve into a line at {deg} degrees"
+            );
+        }
+    }
+
     #[test]
     fn wr92_reversed_and_inside_out_edges_distinguish_g1_from_cusp() {
         use crate::curve::line::BoundedLineOptions;
@@ -3201,6 +3381,31 @@ mod tests {
         assert!(tol > 0.6 && tol < 0.62, "{tol}");
     }
 
+    /// #33644: a box's corner vertex 3e-4 off along z, so 3e-4 from its three edges' ends and
+    /// from the face square to z: with a tolerance of 5e-4 it grows to twice that distance,
+    /// 6e-4, rounded up; at 2e-4 the distance is no rounding, and at 7e-4 it is covered
+    /// already, so both stay.
+    #[test]
+    fn issue_33644_a_vertex_covers_its_own_distance_from_ends_and_faces() {
+        for (tol, grows) in [(5e-4, true), (2e-4, false), (7e-4, false)] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            let v = b.vertex_list()[0];
+            let r = b.vertex_mut(v).unwrap();
+            r.point += Vec3::new(0.0, 0.0, 3e-4);
+            r.tolerance = tol;
+            cover_ends_and_faces(&k, &mut b, v).unwrap();
+            let now = b.vertex(v).unwrap().tolerance;
+            if grows {
+                assert!((6e-4..6.000_001e-4).contains(&now), "{tol}: {now}");
+            } else {
+                assert_eq!(now, tol);
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Ent(EntityRef);
 
@@ -3346,6 +3551,115 @@ mod tests {
         )
         .unwrap();
         (k, b, v, e, before)
+    }
+
+    /// A source point on a seam of the other object does not move a vertex the object
+    /// already had (`PointClassification::set_src_on_seam`): only a vertex the merge makes by
+    /// splitting an edge is kept at the source point. The chain's middle vertex v1 at
+    /// (1, 0, 0), tolerance `ZONE_TOL_3D`, is merged with a source point half that tolerance
+    /// beside it whose own zone is a quarter of it. The vertex's ball holds the source's
+    /// (1 >= 1/4 + 1/2), so the merge's rule keeps the vertex at its point with its
+    /// tolerance: it still ends both edges where they end.
+    #[test]
+    fn a_source_point_on_a_seam_leaves_an_existing_vertex_whose_zone_holds_it() {
+        use crate::intersect::point_class::{BrepMerge, PointClassType, PointClassification};
+        let mut k = Kernel::default();
+        let (mut b, v, _) = chain(true, Vec3::X, Vec3::Y);
+        let at = b.vertex(v[1]).unwrap().point;
+        let src = at + Vec3::new(0.0, 0.0, ZONE_TOL_3D / 2.0);
+        let mut pc = PointClassification::new(ZONE_TOL_3D / 4.0);
+        pc.set_class_object(PointClassType::Vertex, Some(Ent(EntityRef::Vertex(v[1]))));
+        pc.set_src_on_seam(true);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = crate::topology::edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        pc.merge_into_brep(
+            &mut k,
+            src,
+            BrepMerge {
+                brep: &mut b,
+                target: EntityRef::Vertex(v[1]),
+                handle: &Ent,
+                notifications: &mut env,
+                curve_ref: &|x, kind| ObjectRef {
+                    key: ObjectKey(((kind as u64) << 32) | u64::from(x.index())),
+                    type_code: kind,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(b.vertex(v[1]).unwrap().point, at);
+        assert_eq!(tolerance(&b, v[1]).unwrap(), ZONE_TOL_3D);
+    }
+
+    /// The chain's first edge, the line from the origin to `(2 x, 0, 0)`, split at its middle
+    /// by a merge of the source point `gap` beside the middle, across the edge, with
+    /// `on_seam` as `PointClassification::set_src_on_seam`: the new vertex's point and
+    /// tolerance.
+    fn split_beside(x: f64, gap: f64, on_seam: bool) -> (Point3, f64) {
+        use crate::intersect::point_class::{BrepMerge, PointClassType, PointClassification};
+        let mut k = Kernel::default();
+        let (mut b, _, e) = chain(true, Vec3::new(2.0 * x, 0.0, 0.0), Vec3::Y);
+        b.set_editing_enabled(true); // a closed body's edge is not split
+        let mut pc = PointClassification::new(ZONE_TOL_3D);
+        pc.set_class_object(PointClassType::Edge, Some(Ent(EntityRef::Edge(e[0]))));
+        pc.set_t_param(0.5, false);
+        pc.set_src_on_seam(on_seam);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = crate::topology::edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        pc.merge_into_brep(
+            &mut k,
+            Vec3::new(x, 0.0, gap),
+            BrepMerge {
+                brep: &mut b,
+                target: EntityRef::Edge(e[0]),
+                handle: &Ent,
+                notifications: &mut env,
+                curve_ref: &|x, kind| ObjectRef {
+                    key: ObjectKey(((kind as u64) << 32) | u64::from(x.index())),
+                    type_code: kind,
+                },
+            },
+        )
+        .unwrap();
+        let Some(Ent(EntityRef::Vertex(v))) = pc.object() else {
+            panic!("the split made no vertex: {:?}", pc.object());
+        };
+        (b.vertex(v).unwrap().point, tolerance(&b, v).unwrap())
+    }
+
+    /// solidcraft#38173: a source point on a seam of the other object holds the vertex an edge
+    /// split makes only where the two are two points. The scaled zero at `(x, 0, 0)` is
+    /// `1e-12 (1 + x)`, and the seam test takes a vertex to be on the seam under 1e-9:
+    /// - `x = 46`, gap 1.6e-14, two roundings of a coordinate there (one is 7.1e-15), under
+    ///   4.7e-11: one point, so the vertex stays on the edge, as it does without the seam;
+    /// - `x = 46`, gap 1e-8, a spline edge beside its sphere (#36678): on the seam point;
+    /// - `x = 2000`, gap 1.5e-9, under the scaled zero there, 2.001e-9, but past 1e-9: on the
+    ///   seam point, since the seam test would refuse the vertex beside it.
+    #[test]
+    fn a_split_vertex_moves_onto_a_seam_only_from_another_point() {
+        let (at, tol) = split_beside(46.0, 1.6e-14, true);
+        let (plain, plain_tol) = split_beside(46.0, 1.6e-14, false);
+        assert_eq!(at, plain);
+        assert_eq!(at.z.to_bits(), 0.0_f64.to_bits(), "on the edge: {at:?}");
+        assert_eq!(tol.to_bits(), plain_tol.to_bits());
+        for (x, gap) in [(46.0, 1e-8), (2000.0, 1.5e-9)] {
+            let (at, _) = split_beside(x, gap, true);
+            assert_eq!(at, Vec3::new(x, 0.0, gap));
+        }
+        let (beside, _) = split_beside(2000.0, 1.5e-9, false);
+        assert_eq!(beside.z.to_bits(), 0.0_f64.to_bits(), "{beside:?}");
     }
 
     #[test]

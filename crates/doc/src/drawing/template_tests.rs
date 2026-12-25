@@ -157,6 +157,40 @@ fn a_template_applied_replaces_only_its_sheets_format() {
     assert_eq!(Drawing::from_json(&json).unwrap().sketches, applied.sketches, "the marker is saved");
 }
 
+/// A property a template's format notes read comes back when the drawing has lost it, though the
+/// format is the same and no sheet changes; a value of the drawing's own is kept.
+#[test]
+fn a_lost_property_a_formats_note_reads_comes_back() {
+    let mut chosen = made("iso-a3-part");
+    let on = chosen.sheets[0].id;
+    let field = Part::Field { source: Source::Drawing, key: "properties.project".into(), format: Default::default() };
+    let note = Note {
+        id: 9001,
+        anchor: Anchor::Sheet(on),
+        at: [20.0, 20.0],
+        content: Content(vec![field]),
+        cap_mm: Some(5.0),
+        wrap_mm: None,
+        align: None,
+        branches: Vec::new(),
+        hardware: None,
+        format: true,
+    };
+    chosen.notes.add([Arc::new(note)]);
+    Arc::make_mut(&mut chosen.properties).set(crate::metadata::Owner::Design, "project", serde_json::json!("J-17")).unwrap();
+    check(&chosen).unwrap();
+    let d = instantiate(&made("iso-a3-part"), "Bracket drawing", &BTreeSet::new(), &mut IdSource::seeded(1)).unwrap();
+    let (mut applied, changed) = apply(&d, &chosen, &mut IdSource::seeded(2)).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    assert_eq!(applied.properties.text("project"), Some("J-17"));
+    Arc::make_mut(&mut applied.properties).set(crate::metadata::Owner::Design, "project", serde_json::json!("J-18")).unwrap();
+    let (own, changed) = apply(&applied, &chosen, &mut IdSource::seeded(3)).unwrap();
+    assert_eq!((changed.len(), own.properties.text("project")), (0, Some("J-18")));
+    Arc::make_mut(&mut applied.properties).remove("project");
+    let (back, changed) = apply(&applied, &chosen, &mut IdSource::seeded(3)).unwrap();
+    assert_eq!((changed.len(), back.properties.text("project")), (0, Some("J-17")));
+}
+
 /// A drawing saved before the ISO 7200 cells (#20121) keeps the title block it was saved with, cell for
 /// cell, and its border keeps printing no labels: reading and saving it again changes neither.
 #[test]
@@ -256,6 +290,35 @@ fn a_drawing_from_a_template_has_ids_of_its_own() {
     assert!(refusal.starts_with("a template draws no design"), "{refusal}");
 }
 
+#[test]
+fn a_drawing_from_a_template_with_an_unread_profile_saves_and_reopens() {
+    let mut profile = serde_json::to_value(crate::drafting_profile::DraftingProfile::default()).unwrap();
+    profile["future_count_position"] = serde_json::json!("after");
+    let mut more_pending = DRAWING.pending_names();
+    more_pending.push("future-profile-position".into());
+
+    for (version, pending) in [(DRAWING.current() + 1, DRAWING.pending_names()), (DRAWING.current(), more_pending)] {
+        let mut record: serde_json::Value = serde_json::from_str(&made("iso-a1-part").to_json().unwrap()).unwrap();
+        record["format"] = serde_json::json!(DRAWING.format_string(version));
+        record["format_pending"] = serde_json::json!(pending);
+        record["drafting_profile"] = profile.clone();
+        let template = read(&record.to_string()).unwrap();
+        assert!(template.readable_drafting_profile().is_err());
+
+        let drawing = instantiate(&template, "Bracket drawing", &BTreeSet::new(), &mut IdSource::seeded(9)).unwrap();
+        let saved = drawing.to_json().unwrap();
+        let reopened = Drawing::from_json(&saved).unwrap();
+        assert!(reopened.readable_drafting_profile().is_err());
+        assert_eq!(reopened.format, template.format);
+        assert_eq!(reopened.format_pending, template.format_pending);
+        assert_eq!(reopened.name, "Bracket drawing");
+        assert_ne!(reopened.id, template.id);
+        assert_ne!(reopened.sheets[0].id, template.sheets[0].id);
+        let saved_record: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved_record["drafting_profile"], profile);
+    }
+}
+
 /// Saving a reusable sheet format must not leave annotations referring to the views it removes.
 #[test]
 fn a_template_drops_centre_annotations_with_their_views() {
@@ -268,7 +331,7 @@ fn a_template_drops_centre_annotations_with_their_views() {
     let mut ids = IdSource::seeded(9419);
     let edge = ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: Vec::new() };
     let mark = d.allocate_id(&mut ids).unwrap();
-    d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0 })]);
+    d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0, end_overshoot_mm: None })]);
     let point = |name: &str| {
         ModelPoint::Body(BodyPoint {
             body: "Part".into(),
@@ -276,11 +339,13 @@ fn a_template_drops_centre_annotations_with_their_views() {
             edges: vec![name.into()],
             centre: true,
             end_of_first: None,
+            extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         })
     };
     let line = d.allocate_id(&mut ids).unwrap();
-    d.add_centre_lines([Arc::new(CentreLine { id: line, view, a: point("a"), b: point("b"), overshoot_mm: 2.0 })]);
+    d.add_centre_lines([Arc::new(CentreLine { id: line, view, a: point("a"), b: point("b"), overshoot_mm: 2.0, end_overshoot_mm: None })]);
     d.validate().unwrap();
     let refusal = check(&d).unwrap_err().to_string();
     assert!(refusal.contains("centre marks") && refusal.contains("centre lines"), "{refusal}");

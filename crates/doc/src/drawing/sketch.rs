@@ -261,7 +261,9 @@ fn check_payload(record: &SheetSketch) -> Result<()> {
     }
     for curve in &sk.curves {
         identity(&mut seen, &curve.id)?;
-        require(!curve.centerline, || "not supported yet: paper centerline styling".into())?;
+        require(!curve.centerline || (!curve.construction && !curve.infinite && matches!(curve.kind, CurveKind::Line { .. })), || {
+            "a sheet sketch centerline must be a finite, non-construction line".into()
+        })?;
         require(curve.link.is_none(), || "not supported yet: linked sheet sketch curve".into())?;
         if let CurveKind::Spline { pts, degree, control, .. } = &curve.kind {
             require(

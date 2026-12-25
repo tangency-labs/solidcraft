@@ -1517,8 +1517,8 @@ fn end_plate_face_plate_and_mating_surface_untick_each_other() {
 fn end_plate_mating_segment_shows_mating_fields() {
     let mut h = editor();
     let plate = ["Thickness", "Corner Chamfer", "Top Chamfer", "Bottom Chamfer", "Bolts", "Hole Edge Limit"];
-    let holes = ["Hole Ø", "Slot c-c", "Slot Direction", "Hole Top Chamfer", "Hole Bottom Chamfer"];
-    assert!(h.widget("Hole Ø").is_none() && h.widget("Bolts").is_some());
+    let holes = ["Hole ⌀", "Slot c-c", "Slot Direction", "Hole Top Chamfer", "Hole Bottom Chamfer"];
+    assert!(h.widget("Hole ⌀").is_none() && h.widget("Bolts").is_some());
     tick(&mut h, "Mating Surface");
     for label in holes {
         assert!(h.widget(label).is_some(), "{label} is shown");
@@ -1526,7 +1526,7 @@ fn end_plate_mating_segment_shows_mating_fields() {
     for label in plate {
         assert!(h.widget(label).is_none(), "{label} is the plate's");
     }
-    h.step(&json!({"widget": "18 mm", "near": "Hole Ø"})).unwrap();
+    h.step(&json!({"widget": "18 mm", "near": "Hole ⌀"})).unwrap();
     h.step(&json!({"key": "A", "ctrl": true})).unwrap();
     h.step(&json!({"text": "22 mm"})).unwrap();
     h.step(&json!({"key": "Tab"})).unwrap();
@@ -1538,7 +1538,7 @@ fn end_plate_mating_segment_shows_mating_fields() {
     click(&mut h, egui::accesskit::Role::Button, "End Plate");
     let k = editing(&h);
     assert!(!k.mating && crate::dialogs_end_plate::mating_on(&k.params));
-    assert!(h.widget("Bolts").is_some() && h.widget("Hole Ø").is_none());
+    assert!(h.widget("Bolts").is_some() && h.widget("Hole ⌀").is_none());
 }
 
 /// The Mating Faces line counts the inspect reply's kinds, their ends and the kinds in conflict;
@@ -1691,10 +1691,11 @@ fn end_plate_mating_holes_in_conflict_paint_red() {
         let kind = json!({"label": "Column flange", "ends": [1], "thickness": 11.0, "outline": [], "lines": [],
                           "holes": [{"state": state, "clearance": null}], "plate": ["flat"], "conflicts": 0});
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: true, mating: Some(&kind), member: [None, None] };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
+        out.textures_delta.clear();
         // The hole's outline at the Mating Surface's Ø22, in the error red.
         let h = Hole { x: 0.0, y: 72.0, vertical: false };
         let centre = view.screen([h.x, h.y]);
@@ -1914,10 +1915,11 @@ fn end_plate_mating_side_draws_the_end_plate_dashed() {
     let p = params();
     let solid = |mating: Option<&Value>| {
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: false, mating, member: [None, None] };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
+        out.textures_delta.clear();
         out.shapes
             .iter()
             .any(|c| matches!(&c.shape, Shape::Path(q) if q.stroke.color == egui::epaint::ColorMode::Solid(t.accent) && q.stroke.width == 1.5))

@@ -229,6 +229,9 @@ pub struct SkinnedSurfaceOptions<'a> {
     /// used where there are no rails (with rails, `intersections_with_rails` governs);
     /// `None` takes the chord-length parameters, as upstream.
     pub section_params: Option<&'a [f64]>,
+    /// Not upstream: chord-length parameters as before #33625
+    /// ([`SkinBoundaryOptions::homogeneous_spacing`]).
+    pub homogeneous_spacing: bool,
 }
 
 impl Default for SkinnedSurfaceOptions<'_> {
@@ -244,6 +247,7 @@ impl Default for SkinnedSurfaceOptions<'_> {
             deriv_surfs: None,
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         }
     }
 }
@@ -686,6 +690,10 @@ fn evaluate_1st_derivatives(
     Ok((du, dv))
 }
 
+fn surface_derivative_limit(point: Vec3) -> f64 {
+    crate::surface::surface::p2::derivative_limit(point)
+}
+
 /// `SmCurve::LocalCurveIntersect(domain, other, other_domain, tol, guess, other_guess,
 /// ..)`: whether an intersection was found and its parameter on `rail` (the status is
 /// ignored upstream: a failure is no intersection; `Unported` is propagated).
@@ -1061,6 +1069,7 @@ impl BSplineSurface {
             deriv_surfs,
             degree,
             section_params,
+            homogeneous_spacing,
         } = opts;
         let num_sections = cross_sections.len();
 
@@ -1360,6 +1369,7 @@ impl BSplineSurface {
                     int_params.or_else(|| section_params.map(<[f64]>::to_vec))
                 },
                 kns: nl_knots,
+                homogeneous_spacing,
             };
             match create_skin_srf_boundary_continuity_mapped(
                 &mut curves,
@@ -1534,8 +1544,13 @@ impl BSplineSurface {
                 SurfParamType::U,
             )?;
 
-            // no work - snapped trim boundaries are within tolerance of one another
-            if (ur - ul).abs() < tol_min + tol_max {
+            // Reject degenerate U trim intervals using at least the knot-vector
+            // minimum spacing (`EFF_ZERO_PARAM`, enforced by `from_gw_nurb`) and the
+            // parameter-equality floor, rather than the wider knot-snapping tolerance,
+            // so valid narrow spans at large parameter values are not refused while
+            // spans narrower than `EFF_ZERO_PARAM` are not silently widened.
+            let min_span = max2(EFF_ZERO_PARAM, EFF_ZERO * (2.0 + ul.abs() + ur.abs()));
+            if !(ur - ul).is_finite() || ur - ul < min_span {
                 // Error here because trim points are too close together
                 return Err(SolidError::invalid_input(
                     OP,
@@ -1664,6 +1679,58 @@ impl BSplineSurface {
         self.evaluate_impl(uv, highest_u_deriv, highest_v_deriv, flags, true, None)
     }
 
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), bit-for-bit identical to
+    /// [`BSplineSurface::evaluate`]. Falls back to [`BSplineSurface::evaluate_impl`] only
+    /// for power-basis (`Polynomial`) form or rare zero-tangent pole repairs.
+    pub(crate) fn evaluate_upper_into(
+        &self,
+        cr_uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<()> {
+        const OP: &str = OP_EVAL;
+        if !flags.only_upper_half || order > 3 || self.form == BSplineSurfaceForm::Polynomial {
+            let rows = self.evaluate_impl(cr_uv, order, order, flags, true, None)?;
+            *out = [[Vec3::ZERO; 4]; 4];
+            for (dst_row, src_row) in out.iter_mut().zip(&rows) {
+                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                    *dst = src;
+                }
+            }
+            return Ok(());
+        }
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(cr_uv, |domain| domain.clamp_point(cr_uv));
+        let sur = self
+            .nurb
+            .as_ref()
+            .ok_or_else(|| SolidError::b_spline(OP, BSplineFailure::NoNurbsForm))?;
+        sur.derivs_upper_into(s_uv.x, s_uv.y, flags.u_side, flags.v_side, order, out)
+            .map_err(SolidError::nurbs_routine(OP))?;
+        if !flags.non_zero_tangents || order == 0 {
+            return Ok(());
+        }
+        let orig_pnt = out[0][0];
+        let orig_du = out[1][0];
+        let orig_dv = out[0][1];
+        let deriv_lim = surface_derivative_limit(orig_pnt);
+        if orig_du.length() >= deriv_lim && orig_dv.length() >= deriv_lim {
+            return Ok(());
+        }
+        // Rare zero-tangent repair (pole / degenerate boundary): delegate to `evaluate_impl`.
+        let rows = self.evaluate_impl(cr_uv, order, order, flags, true, None)?;
+        *out = [[Vec3::ZERO; 4]; 4];
+        for (dst_row, src_row) in out.iter_mut().zip(&rows) {
+            for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                *dst = src;
+            }
+        }
+        Ok(())
+    }
+
     /// Preserve the output written before zero-tangent correction reports failure.
     /// `SmSurfaceEval` accessors deliberately read that output after a failed eval.
     pub(crate) fn evaluate_with_partial_output(
@@ -1676,6 +1743,133 @@ impl BSplineSurface {
             Ok(values) => (Ok(()), values),
             Err(error) => (Err(error), partial),
         }
+    }
+
+    /// Stack-allocated fast path for [`BSplineSurface::evaluate`] at order `(1, 1)`
+    /// (`only_upper_half = true`): returns `[P, Su, Sv]` without heap allocation on the
+    /// common non-polynomial, non-degenerate-tangent path.
+    pub(crate) fn evaluate_1st_into(
+        &self,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [Vec3; 3],
+    ) -> Result<()> {
+        const OP: &str = OP_EVAL;
+        let flags = EvaluateFlags {
+            u_side,
+            v_side,
+            only_upper_half: true,
+            non_zero_tangents,
+        };
+        if self.form == BSplineSurfaceForm::Polynomial {
+            let m = self.evaluate(uv, 1, 1, flags)?;
+            let at = |i: usize, j: usize| {
+                m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
+                    SolidError::b_spline(
+                        OP,
+                        BSplineFailure::Defect {
+                            why: SHORT_SURFACE_EVALUATION,
+                        },
+                    )
+                })
+            };
+            *out = [at(0, 0)?, at(1, 0)?, at(0, 1)?];
+            return Ok(());
+        }
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(uv, |domain| domain.clamp_point(uv));
+        let sur = self
+            .nurb
+            .as_ref()
+            .ok_or_else(|| SolidError::b_spline(OP, BSplineFailure::NoNurbsForm))?;
+        let mut sd = [[Vec3::ZERO; 2]; 2];
+        sur.first_derivs_into(s_uv.x, s_uv.y, u_side, v_side, true, &mut sd)
+            .map_err(SolidError::nurbs_routine(OP))?;
+        let [[p, sv], [su, _]] = sd;
+        if non_zero_tangents {
+            let deriv_lim = surface_derivative_limit(p);
+            if su.length() < deriv_lim || sv.length() < deriv_lim {
+                let m = self.evaluate(uv, 1, 1, flags)?;
+                let at = |i: usize, j: usize| {
+                    m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
+                        SolidError::b_spline(
+                            OP,
+                            BSplineFailure::Defect {
+                                why: SHORT_SURFACE_EVALUATION,
+                            },
+                        )
+                    })
+                };
+                *out = [at(0, 0)?, at(1, 0)?, at(0, 1)?];
+                return Ok(());
+            }
+        }
+        *out = [p, su, sv];
+        Ok(())
+    }
+
+    /// Stack-allocated fast path for [`BSplineSurface::evaluate`] at order `(2, 2)`
+    /// (`only_upper_half = true`): writes the upper half into `out` without heap
+    /// allocation on the common non-polynomial, non-degenerate-tangent path.
+    pub(crate) fn evaluate_2nd_into(
+        &self,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<()> {
+        const OP: &str = OP_EVAL;
+        let flags = EvaluateFlags {
+            u_side,
+            v_side,
+            only_upper_half: true,
+            non_zero_tangents,
+        };
+        let copy_from = |m: &[Vec<Vec3>], out: &mut [[Vec3; 3]; 3]| -> Result<()> {
+            for (i, row) in out.iter_mut().enumerate() {
+                for (j, slot) in row.iter_mut().enumerate() {
+                    if i + j <= 2 {
+                        *slot = m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
+                            SolidError::b_spline(
+                                OP,
+                                BSplineFailure::Defect {
+                                    why: SHORT_SURFACE_EVALUATION,
+                                },
+                            )
+                        })?;
+                    } else {
+                        *slot = Vec3::ZERO;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if self.form == BSplineSurfaceForm::Polynomial {
+            let m = self.evaluate(uv, 2, 2, flags)?;
+            return copy_from(&m, out);
+        }
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(uv, |domain| domain.clamp_point(uv));
+        let sur = self
+            .nurb
+            .as_ref()
+            .ok_or_else(|| SolidError::b_spline(OP, BSplineFailure::NoNurbsForm))?;
+        sur.second_derivs_into(s_uv.x, s_uv.y, u_side, v_side, true, out)
+            .map_err(SolidError::nurbs_routine(OP))?;
+        if non_zero_tangents {
+            let [[p, sv, _], [su, _, _], [_, _, _]] = *out;
+            let deriv_lim = surface_derivative_limit(p);
+            if su.length() < deriv_lim || sv.length() < deriv_lim {
+                let m = self.evaluate(uv, 2, 2, flags)?;
+                return copy_from(&m, out);
+            }
+        }
+        Ok(())
     }
 
     /// `Evaluate` for a caller that ignores its status (as `SmSurface::IsPeriodic`
@@ -1848,7 +2042,7 @@ impl BSplineSurface {
             let orig_du_len = orig_du.length();
             let orig_dv_len = orig_dv.length();
 
-            let deriv_lim = crate::surface::surface::p2::derivative_limit(orig_pnt);
+            let deriv_lim = surface_derivative_limit(orig_pnt);
 
             // test
             let zero_du = orig_du_len < deriv_lim;
@@ -4248,6 +4442,84 @@ mod tests {
             b.trim_with_domain_with(&mut db, snap).unwrap();
             assert_eq!(da, db, "ul = {ul}");
             assert_eq!(u_knots(&a), u_knots(&b), "ul = {ul}");
+        }
+    }
+
+    #[test]
+    fn issue_32126_trim_with_domain_allows_narrow_span_at_large_parameter() {
+        // Large knot domain matching an extended offset face of a 40000-wide block.
+        let u = [
+            -48_284.247_105_33,
+            -48_284.247_105_33,
+            -48_284.247_105_33,
+            -48_284.247_105_33,
+            88_284.247_105_284_3,
+            88_284.247_105_284_3,
+            88_284.247_105_284_3,
+            88_284.247_105_284_3,
+        ];
+        let v = [0.0, 0.0, 25_000.0, 25_000.0];
+
+        // Valid narrow spans (0.02 cavity and 2e-5 cavity) near u = 20000 must succeed
+        // and evaluate identically to the original surface.
+        for width in [0.02, 2.0e-5] {
+            let ul = 20_000.0 - 0.5 * width;
+            let ur = 20_000.0 + 0.5 * width;
+            let orig = net_with_knots(&u, &v);
+            let mut trimmed = orig.clone();
+            let mut dom = Extent2d::from_bounds(ul, 0.0, ur, 5_000.0);
+            trimmed.trim_with_domain(&mut dom).unwrap();
+            let nd = trimmed.natural_uv_domain();
+            assert!((nd.min().x - ul).abs() < 1e-12);
+            assert!((nd.max().x - ur).abs() < 1e-12);
+            let mid = Point2::new(20_000.0, 2_500.0);
+            let p_orig = orig.evaluate_point(mid).unwrap();
+            let p_trim = trimmed.evaluate_point(mid).unwrap();
+            assert!(
+                (p_orig - p_trim).length() < 1e-9,
+                "{p_orig:?} vs {p_trim:?}"
+            );
+        }
+
+        // Degenerate zero-width and sub-roundoff intervals must still be refused.
+        for (ul, ur) in [(20_000.0, 20_000.0), (20_000.0, 20_000.0 + 1.0e-11)] {
+            let mut s = net_with_knots(&u, &v);
+            let mut dom = Extent2d::from_bounds(ul, 0.0, ur, 5_000.0);
+            let err = s.trim_with_domain(&mut dom).unwrap_err();
+            assert!(
+                matches!(err, SolidError::InvalidInput { .. }),
+                "expected InvalidInput for [{ul}, {ur}], got {err:?}"
+            );
+        }
+
+        // Near zero, spans narrower than `EFF_ZERO_PARAM` must be refused instead of
+        // being silently widened by `from_gw_nurb`, while spans above that floor succeed.
+        let u_unit = [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0];
+        let v_unit = [0.0, 0.0, 1.0, 1.0];
+        {
+            let mut s = net_with_knots(&u_unit, &v_unit);
+            let mut dom = Extent2d::from_bounds(0.0, 0.0, 1.0e-9, 1.0);
+            let err = s.trim_with_domain(&mut dom).unwrap_err();
+            assert!(
+                matches!(err, SolidError::InvalidInput { .. }),
+                "expected InvalidInput for [0, 1e-9], got {err:?}"
+            );
+        }
+        {
+            let orig = net_with_knots(&u_unit, &v_unit);
+            let mut trimmed = orig.clone();
+            let mut dom = Extent2d::from_bounds(0.0, 0.0, 2.0e-5, 1.0);
+            trimmed.trim_with_domain(&mut dom).unwrap();
+            let nd = trimmed.natural_uv_domain();
+            assert!((nd.min().x - 0.0).abs() < 1e-12);
+            assert!((nd.max().x - 2.0e-5).abs() < 1e-12);
+            let mid = Point2::new(1.0e-5, 0.5);
+            let p_orig = orig.evaluate_point(mid).unwrap();
+            let p_trim = trimmed.evaluate_point(mid).unwrap();
+            assert!(
+                (p_orig - p_trim).length() < 1e-12,
+                "{p_orig:?} vs {p_trim:?}"
+            );
         }
     }
 

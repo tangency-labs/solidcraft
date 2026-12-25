@@ -88,6 +88,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             plugin::PluginFailure {
                 requested_limits: package.requested_limits.clone(),
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: package.manifest.name.clone(),
                 file: None,
                 exporting: false,
@@ -285,12 +286,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if let Some(guard) = &p.form_guard {
-        let entry = package
-            .manifest
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.entries.iter().find(|e| e.name == p.entry))
-            .ok_or_else(|| bad("plugin.run", "unknown entry"))?;
+        let entry = match package.manifest.runtime.as_ref() {
+            // A bad entry name is a bad parameter here, as it was before the entry's name was told.
+            Some(rt) => plugin::declared_entry(rt, &p.entry).map_err(|e| bad("plugin.run", e.to_string()))?,
+            None => return Err(bad("plugin.run", "the plugin has no runtime, so no entries to run")),
+        };
         let revision = s.design_revision();
         let errors = plugin::form_errors(s, &entry.input_schema, &p.params);
         let changed = guard.document_id != s.document_id || guard.revision != revision;
@@ -457,7 +457,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    let p: ImportParams = serde_json::from_value(p.clone()).map_err(|e| bad("file.import", e.to_string()))?;
+    let p: ImportParams = crate::schema::read("file.import", p)?;
     let path = p.path.0;
     let importer = plugin::importer_for(s, &path, p.format.as_deref())?
         .ok_or_else(|| bad("file.import", "no installed, enabled importer plugin reads this file"))?;
@@ -478,11 +478,14 @@ fn grants(s: &mut Session, _p: &Value) -> Result<Value> {
         .map(|(id, grants)| {
             let folder = installed.as_ref().map(|dir| dir.join(id));
             let status = match folder {
-                Some(folder) if folder.exists() => match plugin::read_package(&folder.to_string_lossy()) {
-                    Ok(package) if grants.package_hash.as_deref() == Some(package.approval.as_str()) => GrantStatus::Current,
-                    Ok(_) => GrantStatus::Changed,
-                    Err(_) => GrantStatus::Unreadable,
-                },
+                Some(folder) if folder.exists() => {
+                    let folder = folder.to_string_lossy();
+                    match plugin::with_installed(s, &folder, || plugin::read_package(&folder)) {
+                        Ok(package) if grants.package_hash.as_deref() == Some(package.approval.as_str()) => GrantStatus::Current,
+                        Ok(_) => GrantStatus::Changed,
+                        Err(_) => GrantStatus::Unreadable,
+                    }
+                }
                 _ => GrantStatus::NotInstalled,
             };
             StoredGrant {

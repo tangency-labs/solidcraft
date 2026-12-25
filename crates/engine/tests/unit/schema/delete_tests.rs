@@ -112,6 +112,7 @@ fn the_schema_takes_every_selection_item() {
     let point = cad_values::Vec3::new(1.0, 2.0, 3.0);
     let all = [
         Sel::Occurrence { path: vec![1, 2] },
+        Sel::JointOrigin { name: "Seat".into() },
         Sel::Body { name: "B".into() },
         Sel::Edge { body: "B".into(), index: 0, point },
         Sel::Face { body: "B".into(), index: 1, point },
@@ -135,7 +136,13 @@ fn the_schema_takes_every_selection_item() {
         assert!(conforms(schema, schema, &json!({"items": [item]})), "{item}");
         assert!(serde_json::from_value::<SelectionItems>(json!([item])).is_ok(), "{item}");
     }
+    for raw in [json!({"type": "sketch_point", "id": "p1", "sketch": 2}), json!({"type": "sketch_point", "id": "p1", "sketch": null})] {
+        assert!(conforms(schema, schema, &json!({"items": [raw]})), "{raw}");
+        assert!(serde_json::from_value::<SelectionItems>(json!([raw])).is_ok(), "{raw}");
+    }
     let takes = |p: Value, takes: bool| assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    takes(json!({"items": [{"type": "sketch_point", "id": "p1", "sketch": -1}]}), false);
+    takes(json!({"items": [{"type": "sketch_point", "id": "p1", "sketch": "a"}]}), false);
     takes(json!({}), true);
     takes(
         json!({"items": [], "components": ["A", 2], "occurrences": [1], "canvases": ["C"], "point_clouds": [3], "joints": ["J", 4], "dry_run": true}),
@@ -143,6 +150,7 @@ fn the_schema_takes_every_selection_item() {
     );
     takes(json!({"items": [{"type": "nothing"}]}), false);
     takes(json!({"items": [{"type": "body"}]}), false);
+    takes(json!({"items": [{"type": "joint_origin"}]}), false);
     takes(json!({"items": "all"}), false);
     takes(json!({"joints": [true]}), false);
     takes(json!({"dry_run": "yes"}), false);
@@ -206,7 +214,8 @@ fn png() -> String {
 }
 
 /// Every form of the command, in warn without warnings: the reply matches the output schema and
-/// has the keys it had before (and no `param_warnings`).
+/// has the keys it had before (and no `param_warnings`), plus `deleted_occurrences` when
+/// occurrences go.
 #[test]
 fn replies_match_the_output_schema() {
     let keys = |r: &Value| r.as_object().map(|o| o.keys().cloned().collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
@@ -215,6 +224,15 @@ fn replies_match_the_output_schema() {
     let check = |r: &Value| {
         matches(output_schema_for::<SelectionDeleteResult>(), r);
         assert_eq!(keys(r), expected, "{r}");
+    };
+    // A delete that takes occurrences names them, by name here.
+    let check_gone = |r: &Value, names: &[&str]| {
+        matches(output_schema_for::<SelectionDeleteResult>(), r);
+        let mut with = expected.clone();
+        with.insert("deleted_occurrences".into());
+        assert_eq!(keys(r), with, "{r}");
+        let gone: Vec<&str> = r["deleted_occurrences"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str()).collect();
+        assert_eq!(gone, names, "{r}");
     };
     let mut s = part();
     let sketch = s.doc.features.first().map(|f| f.id).unwrap();
@@ -262,15 +280,51 @@ fn replies_match_the_output_schema() {
     assert!(s.doc.assembly.joints.is_empty());
     let b2 = run(&mut s, "occurrence.copy", json!({"occurrence": "B:1", "translate": [0, 40, 0]}))["occurrence"].as_u64().unwrap();
     let r = run(&mut s, "selection.delete", json!({"occurrences": ["B:1"]}));
-    check(&r);
+    check_gone(&r, &["B:1"]);
     assert!(s.doc.occurrences.iter().any(|o| o.id == b2));
     let r = run(&mut s, "selection.delete", json!({"components": ["C"], "items": []}));
-    check(&r);
+    check_gone(&r, &["C:1"]);
     assert!(s.doc.components.iter().all(|c| c.name != "C"));
     // A selected occurrence, by its exact path.
     let o = s.doc.occurrences.iter().find(|o| o.name == "A:1").unwrap().id;
     let r = run(&mut s, "selection.delete", json!({"items": [{"type": "occurrence", "path": [o]}], "dry_run": true}));
-    check(&r);
+    check_gone(&r, &["A:1"]);
+}
+
+/// The reply names the occurrences that go, as it names the features and joints: an instance
+/// deleted alone, in a dry run as in the delete, whichever way it is asked for (an id, an id
+/// as text, a name, a selected item), and the last instance that takes its component. A
+/// delete that takes no occurrence leaves the key out.
+#[test]
+fn the_reply_names_the_occurrences_that_go() {
+    let mut s = joint_assembly();
+    let b1 = s.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap().id;
+    let b2 = run(&mut s, "occurrence.copy", json!({"occurrence": "B:1", "translate": [0, 40, 0]}))["occurrence"].as_u64().unwrap();
+    let b2_name = s.doc.occurrences.iter().find(|o| o.id == b2).unwrap().name.clone();
+    let named = json!([{"occurrence": b1, "name": "B:1"}]);
+    let forms = [
+        json!({"occurrences": [b1]}),
+        json!({"occurrences": [b1.to_string()]}),
+        json!({"occurrences": ["B:1"]}),
+        json!({"items": [{"type": "occurrence", "path": [b1]}]}),
+    ];
+    for asked in forms {
+        let mut dry = asked.clone();
+        dry["dry_run"] = json!(true);
+        let r = run(&mut s, "selection.delete", dry);
+        assert_eq!(r["deleted_occurrences"], named, "{asked}: {r}");
+    }
+    assert!(s.doc.occurrences.iter().any(|o| o.id == b1), "a dry run changes nothing");
+    let gone = run(&mut s, "selection.delete", json!({"occurrences": [b1]}));
+    assert_eq!(gone["deleted_occurrences"], named, "{gone}");
+    assert!(!s.doc.occurrences.iter().any(|o| o.id == b1));
+    // The last instance takes its component, and is named too.
+    let gone = run(&mut s, "selection.delete", json!({"occurrences": [b2]}));
+    assert_eq!(gone["deleted_occurrences"], json!([{"occurrence": b2, "name": b2_name}]), "{gone}");
+    assert!(s.doc.components.iter().all(|c| c.name != "B"));
+    // A joint alone takes no occurrence.
+    let gone = run(&mut s, "selection.delete", json!({"joints": ["Glue"]}));
+    assert!(gone.get("deleted_occurrences").is_none(), "{gone}");
 }
 
 /// A misspelt key runs in warn and says so, the reply still matches the schema; strict refuses it.

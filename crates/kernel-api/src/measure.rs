@@ -76,4 +76,36 @@ pub trait Measures: Backend {
     fn reaches_past_plane(&self, body: &Self::Form, plane: &Plane, tol: f64) -> Result<bool, Self::Error>;
     /// How far `body` runs past `end` along `toward` (mm); 0 when none of it lies past.
     fn reach_past(&self, body: &Self::Form, end: Vec3, toward: Vec3) -> Result<f64, Self::Error>;
+    /// The facts about each face of `body` against `pull`, in the body's face order: how it
+    /// lies against the pull, its normals' proved angles to it, what keeps it from pulling free
+    /// and the faces it is tangent to ([`crate::pull_side::FaceFacts`]). Exact, from the faces'
+    /// surfaces; never a mesh.
+    fn pull_side_facts(&self, body: &Self::Form, pull: &crate::pull_side::Pull) -> Result<Vec<crate::pull_side::FaceFacts>, Self::Error>;
+    /// The faces of `body` in the plane `pull` starts from, by the way each faces; refused for a
+    /// pull with no direction, as [`Measures::pull_side_facts`] refuses it.
+    fn faces_on_pull_plane(&self, body: &Self::Form, pull: &crate::pull_side::Pull) -> Result<crate::pull_side::PlaneFaces, Self::Error>;
+    /// Whether each face of `body` in `faces` (its face order) has an outward normal that turns
+    /// more than `angle` (radians) from `pull`'s direction anywhere on it, in order
+    /// ([`crate::pull_side::NormalsPast`]). Exact, from the faces' surfaces; never a mesh.
+    /// Refused for a pull with no direction, an angle outside a half turn and a face the body
+    /// doesn't have.
+    fn normals_past(
+        &self,
+        body: &Self::Form,
+        faces: &[usize],
+        pull: &crate::pull_side::Pull,
+        angle: f64,
+    ) -> Result<Vec<crate::pull_side::NormalsPast>, Self::Error>;
+}
+
+/// Why a turn about an axis cannot make a side parallel to a line (`turn_to_parallel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParallelTurnError {
+    /// The given normal is not square to the axis.
+    NotASide,
+    /// The axis, normal or line is a zero or non-finite vector.
+    NotALine,
+    /// The line runs along the axis: turning about the axis never makes a perpendicular direction
+    /// parallel to it.
+    AlongAxis,
 }

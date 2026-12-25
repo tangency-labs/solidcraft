@@ -679,12 +679,13 @@ mod tests {
             import_report: None,
             repair: None,
             lost_projections: None,
+            refused_faces: None,
             ms: 0.0,
             state: Arc::new(ModelState::default()),
             unchecked: None,
             results: None,
         };
-        CacheEntry { key, feature: 0, whole, bytes: 1, change: None }
+        CacheEntry { key, feature: 0, whole, bytes: 1, cache_whole: true, change: None }
     }
 
     fn checks() -> Checks {
@@ -861,7 +862,7 @@ mod tests {
     /// edge off its face (the block already fails the check).
     fn refused_join() -> crate::Document {
         let mut doc = crate::Document::new("refused join");
-        let step: Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+        let step: Arc<str> = std::fs::read_to_string(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
         let kind =
             crate::FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
         doc.add_feature(kind, Some("Block")).unwrap();
@@ -1071,7 +1072,7 @@ mod tests {
 
         /// A block SMLib's check refuses.
         fn bad() -> Body {
-            kernel::step_import(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap().bodies.remove(0).body
+            kernel::step_import(&std::fs::read_to_string(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap()).unwrap().bodies.remove(0).body
         }
 
         fn named(bodies: &[(&str, &Body)]) -> Vec<(String, Body)> {

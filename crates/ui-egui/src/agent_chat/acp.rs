@@ -385,7 +385,7 @@ change and compare with what it did; after each step judge it (a refusal, a fail
 name the cause in one line and fix that. Report the results, say plainly what still fails, and never say done without a \
 passing check. Prefer one `batch` over many small calls. Saving, opening or exporting files waits for the user's approval in \
 the chat, and each message allows a limited number of changes. Don't use shell tools and don't write files: work through the SolidCraft \
-tools. Read a file or folder with your own read tools only when the user attached it by path; to read another, ask the user to attach it. \
+tools. Read a file or folder with your own read tools only when the user attached it by path or allowed its folder in Preferences; to read another, ask the user to attach it. \
 For a simple Hole whose placement is uncertain, or if the user asks to review it before applying, use call_command with id `assistant.review_hole` \
 and params {target: exact body name, position: [x,y,z] on its face, diameter, depth?}. All numbers are in millimetres; omit depth for through all. \
 Call it on its own. It waits for the person to review the cut in the model or cancel. The result of an applied review is the actual Hole result; \
@@ -1018,8 +1018,132 @@ fn usage_update(u: &Value) -> Option<super::backend::Usage> {
     let input_tokens = pick(&["inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "used"]);
     let output_tokens = pick(&["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]);
     let context_window = pick(&["contextWindow", "context_window", "size", "maxTokens", "max_tokens"]);
-    let usage = super::backend::Usage { input_tokens, output_tokens, context_window };
+    let compact_window = pick(&["compactWindow", "compact_window", "autoCompactWindow", "auto_compact_window"]).filter(|&w| w > 0);
+    let usage = super::backend::Usage { input_tokens, output_tokens, context_window, compact_window };
     (!usage.is_empty()).then_some(usage)
+}
+
+/// Auto-compaction overrides configured by the user for Claude Code (`~/.claude/settings.json`,
+/// `~/.claude/settings.local.json`, or `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClaudeCompactSettings {
+    pub auto_compact_window: Option<u64>,
+    pub autocompact_pct: Option<u64>,
+}
+
+fn parse_pct_value(v: &Value) -> Option<u64> {
+    let n = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    (1..=100).contains(&n).then_some(n)
+}
+
+/// Parse `autoCompactWindow` and `env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` from one Claude settings
+/// JSON document; invalid JSON or out-of-range values are ignored.
+pub fn parse_claude_compact_settings(text: &str) -> ClaudeCompactSettings {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return ClaudeCompactSettings::default() };
+    let auto_compact_window = v.get("autoCompactWindow").and_then(Value::as_u64).filter(|&w| w > 0);
+    let autocompact_pct = v.pointer("/env/CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").and_then(parse_pct_value);
+    ClaudeCompactSettings { auto_compact_window, autocompact_pct }
+}
+
+/// Read Claude Code's compaction settings from `dir/settings.json`, overlaid by
+/// `dir/settings.local.json` and an optional process `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` value.
+pub fn read_claude_compact_settings_from(dir: &std::path::Path, env_pct_override: Option<&str>) -> ClaudeCompactSettings {
+    let mut cfg = ClaudeCompactSettings::default();
+    for file in ["settings.json", "settings.local.json"] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+            let next = parse_claude_compact_settings(&text);
+            if next.auto_compact_window.is_some() {
+                cfg.auto_compact_window = next.auto_compact_window;
+            }
+            if next.autocompact_pct.is_some() {
+                cfg.autocompact_pct = next.autocompact_pct;
+            }
+        }
+    }
+    if let Some(raw) = env_pct_override
+        && let Ok(pct) = raw.trim().parse::<u64>()
+        && (1..=100).contains(&pct)
+    {
+        cfg.autocompact_pct = Some(pct);
+    }
+    cfg
+}
+
+/// Claude Code's own folder on this computer: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+pub fn claude_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| {
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|home| home.join(".claude"))
+    })
+}
+
+/// The folder Claude Code keeps a session's tool results in when they are too long to return
+/// whole: the result names the file it was saved to, and the agent reads it back with its own
+/// `Read` and `grep`.
+pub const TOOL_RESULTS_FOLDER: &str = "tool-results";
+
+/// Where Claude Code keeps the sessions it runs in `cwd`: `<claude>/projects/<cwd>`, the working
+/// folder named with every UTF-16 unit other than an ASCII letter or digit made `-`. A name longer
+/// than Claude Code keeps whole (200) is shortened by it with a hash this doesn't repeat: `None`.
+pub fn claude_project_dir(claude: &std::path::Path, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name: String = cwd
+        .to_string_lossy()
+        .encode_utf16()
+        .map(|u| match char::from_u32(u32::from(u)) {
+            Some(c) if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        })
+        .collect();
+    (name.len() <= 200).then(|| claude.join("projects").join(name))
+}
+
+/// `path`, resolved through links, is a session's [`TOOL_RESULTS_FOLDER`] in `project` (see
+/// [`claude_project_dir`]) or a file right in it.
+pub fn is_tool_result(project: &std::path::Path, path: &std::path::Path) -> bool {
+    let (Ok(project), Ok(real)) = (std::fs::canonicalize(project), std::fs::canonicalize(path)) else { return false };
+    let Some(folder) = (if real.is_dir() { Some(real.as_path()) } else { real.parent() }) else { return false };
+    folder.file_name().is_some_and(|n| n == TOOL_RESULTS_FOLDER) && folder.parent().and_then(std::path::Path::parent) == Some(project.as_path())
+}
+
+/// Claude Code's effective compaction settings on this computer (`CLAUDE_CONFIG_DIR` or
+/// `~/.claude`, plus `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
+pub fn claude_compact_settings() -> ClaudeCompactSettings {
+    let dir = claude_dir();
+    let env_pct = std::env::var("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").ok();
+    match dir {
+        Some(dir) => read_claude_compact_settings_from(&dir, env_pct.as_deref()),
+        None => {
+            let mut cfg = ClaudeCompactSettings::default();
+            if let Some(raw) = env_pct.as_deref()
+                && let Ok(pct) = raw.trim().parse::<u64>()
+                && (1..=100).contains(&pct)
+            {
+                cfg.autocompact_pct = Some(pct);
+            }
+            cfg
+        }
+    }
+}
+
+/// Effective auto-compaction window for a model whose raw context window is `model_window`.
+/// Returns `Some(cap)` only when the configured limit is strictly smaller than `model_window`.
+pub fn effective_compact_window(model_window: u64, cfg: &ClaudeCompactSettings) -> Option<u64> {
+    if model_window == 0 {
+        return None;
+    }
+    let mut cap = model_window;
+    if let Some(w) = cfg.auto_compact_window.filter(|&w| w > 0) {
+        cap = cap.min(w);
+    }
+    if let Some(pct) = cfg.autocompact_pct.filter(|&p| (1..100).contains(&p)) {
+        let pct_cap = cap.saturating_mul(pct) / 100;
+        if pct_cap > 0 {
+            cap = cap.min(pct_cap);
+        }
+    }
+    (cap < model_window).then_some(cap)
 }
 
 /// The answer to a permission request: the option picked, or `None` for "cancelled".
@@ -1507,7 +1631,12 @@ mod tests {
             parse(std_acp),
             Some(Incoming::Usage {
                 session: "s1".into(),
-                usage: super::super::backend::Usage { input_tokens: Some(12_400), output_tokens: None, context_window: Some(200_000) },
+                usage: super::super::backend::Usage {
+                    input_tokens: Some(12_400),
+                    output_tokens: None,
+                    context_window: Some(200_000),
+                    compact_window: None,
+                },
             })
         );
         let detailed = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s2","update":{"sessionUpdate":"usage_update","inputTokens":3500,"outputTokens":420,"contextWindow":128000}}}"#;
@@ -1515,19 +1644,58 @@ mod tests {
             parse(detailed),
             Some(Incoming::Usage {
                 session: "s2".into(),
-                usage: super::super::backend::Usage { input_tokens: Some(3_500), output_tokens: Some(420), context_window: Some(128_000) },
+                usage: super::super::backend::Usage {
+                    input_tokens: Some(3_500),
+                    output_tokens: Some(420),
+                    context_window: Some(128_000),
+                    compact_window: None,
+                },
             })
         );
-        let nested = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s3","update":{"sessionUpdate":"usage_update","usage":{"prompt_tokens":900,"completion_tokens":150},"max_tokens":64000}}}"#;
+        let nested = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s3","update":{"sessionUpdate":"usage_update","usage":{"prompt_tokens":900,"completion_tokens":150},"max_tokens":64000,"autoCompactWindow":48000}}}"#;
         assert_eq!(
             parse(nested),
             Some(Incoming::Usage {
                 session: "s3".into(),
-                usage: super::super::backend::Usage { input_tokens: Some(900), output_tokens: Some(150), context_window: Some(64_000) },
+                usage: super::super::backend::Usage {
+                    input_tokens: Some(900),
+                    output_tokens: Some(150),
+                    context_window: Some(64_000),
+                    compact_window: Some(48_000),
+                },
             })
         );
         let empty = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update"}}}"#;
         assert_eq!(parse(empty), Some(Incoming::Ignored));
+    }
+
+    #[test]
+    fn claude_compact_settings_apply_window_and_pct_overrides() {
+        let dir = std::env::temp_dir().join(format!("sc-claude-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"autoCompactWindow": 600000}"#).unwrap();
+
+        let cfg = read_claude_compact_settings_from(&dir, None);
+        assert_eq!(cfg, ClaudeCompactSettings { auto_compact_window: Some(600_000), autocompact_pct: None });
+        assert_eq!(effective_compact_window(1_000_000, &cfg), Some(600_000));
+        assert_eq!(effective_compact_window(200_000, &cfg), None, "never exceeds smaller model window");
+
+        // settings.local.json overrides settings.json, and env overrides both.
+        std::fs::write(dir.join("settings.local.json"), r#"{"env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80"}}"#).unwrap();
+        let local = read_claude_compact_settings_from(&dir, None);
+        assert_eq!(effective_compact_window(1_000_000, &local), Some(480_000));
+        let with_env = read_claude_compact_settings_from(&dir, Some("50"));
+        assert_eq!(effective_compact_window(1_000_000, &with_env), Some(300_000));
+
+        // Corrupt JSON or out-of-range values are ignored cleanly.
+        assert_eq!(parse_claude_compact_settings("not json"), ClaudeCompactSettings::default());
+        assert_eq!(
+            parse_claude_compact_settings(r#"{"autoCompactWindow": 0, "env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "150"}}"#),
+            ClaudeCompactSettings::default()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// In a session for the adapter the chat recognises, Claude Code's read tools are on and ask

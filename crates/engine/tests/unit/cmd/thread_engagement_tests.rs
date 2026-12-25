@@ -244,3 +244,152 @@ fn linked_tapped_body_and_its_mirror_report_threads_in_inspect_holes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A 10 mm plate with an M6 tapped hole at x = 50, mirrored across x = 25 so that the copy's hole
+/// lies on the z axis, and a right-hand M6 cap screw inserted at the origin, its axis along z, in
+/// the copy's hole; with `retap`, the copy's hole is tapped M6 right-hand (`solid.thread`) before
+/// the screw goes in. Returns the session, the screw's world name and the copy's.
+fn screw_in_a_mirrored_plate(retap: bool) -> (Session, String, String) {
+    use solidcraft_doc::thread_forms::ThreadHand;
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [30, -15, -10], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [50, 0, 0], "direction": [0, 0, -1], "thread": "M6"}));
+    let mirrored = run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+    let copy = mirrored["created_bodies"][0].as_str().unwrap_or_else(|| panic!("{mirrored}")).to_string();
+    let world = s.world_state().unwrap();
+    let tapped = world.threads.iter().find(|t| t.internal && t.body == copy).unwrap();
+    // The body mirror's image of a right-hand thread is left-hand (kept so by #30981's review).
+    assert_eq!(tapped.hand, ThreadHand::Left, "{tapped:?}");
+    let radius = tapped.radius;
+    drop(world);
+    if retap {
+        run(&mut s, "solid.thread", json!({"face": [radius, 0, -5], "designation": "M6", "hand": "right"}));
+    }
+    run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20}));
+    let world = s.world_state().unwrap();
+    let screw = world.threads.iter().find(|t| !t.internal).unwrap();
+    assert_eq!(screw.hand, ThreadHand::Right, "{screw:?}");
+    let screw = screw.body.clone();
+    drop(world);
+    (s, screw, copy)
+}
+
+#[test]
+fn a_screw_in_a_mirrored_tapped_hole_says_the_hand_is_why() {
+    let (mut s, screw, copy) = screw_in_a_mirrored_plate(false);
+    // Still a collision, with or without `ignore_thread_engagement`: the hand is the reason.
+    for p in [json!({}), json!({"ignore_thread_engagement": true})] {
+        let i = run(&mut s, "inspect.interference", p.clone());
+        assert_eq!((i["count"].as_u64(), len(&i, "interferences")), (Some(1), 1), "{i}");
+        assert_eq!(i["interferences"][0]["intent"], "unintended", "{i}");
+        assert!(i.get("thread_engagements").is_none(), "{i}");
+        let mismatches = i["thread_hand_mismatches"].as_array().unwrap_or_else(|| panic!("{p}: {i}"));
+        assert_eq!(mismatches.len(), 1, "{i}");
+        let m = &mismatches[0];
+        assert_eq!((m["a"].as_str(), m["b"].as_str()), (Some(screw.as_str()), Some(copy.as_str())), "{i}");
+        assert!(m["designation"].as_str().unwrap().starts_with("M6"), "{i}");
+        assert_eq!((m["screw_hand"].as_str(), m["hole_hand"].as_str()), (Some("right"), Some("left")), "{i}");
+        let length = m["overlap_length_mm"].as_f64().unwrap();
+        assert!(length > 0.5 && length <= 10.0 + 1e-6, "the threads overlap within the plate's 10 mm: {i}");
+
+        let c = run(&mut s, "inspect.clearance", p);
+        assert_eq!(len(&c, "overlaps"), 1, "{c}");
+        assert!(c.get("thread_engagements").is_none(), "{c}");
+        assert_eq!(c["thread_hand_mismatches"], i["thread_hand_mismatches"], "both commands say it alike");
+    }
+}
+
+#[test]
+fn a_mirrored_hole_tapped_right_hand_again_engages_the_screw() {
+    let (mut s, screw, copy) = screw_in_a_mirrored_plate(true);
+    let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+    assert_eq!((i["count"].as_u64(), len(&i, "thread_engagements")), (Some(0), 1), "{i}");
+    let e = &i["thread_engagements"][0];
+    assert_eq!((e["a"].as_str(), e["b"].as_str()), (Some(screw.as_str()), Some(copy.as_str())), "{i}");
+    assert!(i.get("thread_hand_mismatches").is_none(), "an engagement is no mismatch: {i}");
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    assert_eq!((len(&c, "overlaps"), len(&c, "thread_engagements")), (1, 1), "{c}");
+    assert!(c.get("thread_hand_mismatches").is_none(), "{c}");
+}
+
+/// A plate from z = -10 up to `top`, with a plain `diameter` hole from `base` up `height` at the
+/// origin, and an M6 library screw inserted there (its head under side at z = 0, its shank going
+/// down): a tapped hole drawn as a drilled one, with no thread declared.
+fn plate_with_plain_hole(diameter: f64, top: f64, base: f64, height: f64) -> Session {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 40, "width": 30, "height": top + 10.0, "corner": [-20, -15, -10], "operation": "new", "body_name": "Plate"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"diameter": diameter, "height": height, "base": [0, 0, base], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20}));
+    s
+}
+
+/// `thread_from_drill` reads a screw in a plain hole at its thread's tap drill as an assumed thread
+/// engagement, naming the hole, the thread it guessed, and the volume and length it rests on;
+/// without it the reply is unchanged, and a hole under the thread's minor diameter, or well over
+/// its drill, is still an interference.
+#[test]
+fn thread_from_drill_lists_a_screw_in_a_drill_sized_hole_as_an_assumption() {
+    let mut s = plate_with_plain_hole(5.0, 0.0, -10.0, 10.0);
+    let plain = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+    assert_eq!(plain["count"], 1, "a plain hole has no declared thread: {plain}");
+    assert!(plain.get("assumed_thread_engagements").is_none(), "{plain}");
+    let off = run(&mut s, "inspect.interference", json!({"thread_from_drill": false}));
+    assert_eq!(off["count"], 1, "{off}");
+
+    let i = run(&mut s, "inspect.interference", json!({"thread_from_drill": true}));
+    assert_eq!((i["count"].as_u64(), len(&i, "interferences")), (Some(0), 0), "{i}");
+    let assumed = i["assumed_thread_engagements"].as_array().unwrap();
+    assert_eq!(assumed.len(), 1, "{i}");
+    let a = &assumed[0];
+    assert!(a["assumed_thread"].as_str().unwrap().starts_with("M6"), "{i}");
+    assert!((a["hole_diameter_mm"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{i}");
+    assert!((a["engagement_length_mm"].as_f64().unwrap() - 10.0).abs() < 1e-3, "{i}");
+    let ring = std::f64::consts::FRAC_PI_4 * (36.0 - 25.0) * 10.0;
+    assert!((a["volume_mm3"].as_f64().unwrap() - ring).abs() < 0.02 * ring, "{i}");
+    let said = a["assumption"].as_str().unwrap();
+    assert!(said.contains("assumed, not declared") && said.contains("5.000 mm") && said.contains("drill range"), "{i}");
+    assert!(i.get("thread_engagements").is_none(), "an assumption is not a declared engagement: {i}");
+
+    for (diameter, why) in [(4.5, "under the minor diameter: the tap cannot cut it"), (5.5, "well over the drill")] {
+        let mut s = plate_with_plain_hole(diameter, 0.0, -10.0, 10.0);
+        let i = run(&mut s, "inspect.interference", json!({"thread_from_drill": true}));
+        assert_eq!(i["count"], 1, "{why}: {i}");
+        assert!(i.get("assumed_thread_engagements").is_none(), "{why}: {i}");
+    }
+    assert!(s.execute("inspect.interference", &json!({"thread_from_drill": "yes"})).is_err());
+}
+
+/// What the plain hole does not explain stays a collision, even with a bore of the drill's size on
+/// the axis: a head sunk into the plate, a blind hole too short for the screw, a screw planted in
+/// solid with a hole elsewhere on its axis.
+#[test]
+fn thread_from_drill_keeps_the_collisions_the_hole_does_not_explain() {
+    let cases = [
+        // The plate rises 1.6 mm above the head's under side: the head is sunk into it.
+        ("a sunk head", plate_with_plain_hole(5.0, 1.6, -10.0, 11.6)),
+        // The hole ends 3 mm above the shank's end.
+        ("a hole too short", plate_with_plain_hole(5.0, 0.0, -7.0, 7.0)),
+        // A hole in the plate's lower 2 mm only; the screw runs through solid above it.
+        ("a hole elsewhere on the axis", plate_with_plain_hole(5.0, 0.0, -10.0, 2.0)),
+    ];
+    for (why, mut s) in cases {
+        let i = run(&mut s, "inspect.interference", json!({"thread_from_drill": true}));
+        assert_eq!(i["count"], 1, "{why}: {i}");
+        assert!(i.get("assumed_thread_engagements").is_none(), "{why}: {i}");
+    }
+}
+
+/// A thread declared in the plate on the screw's axis is no guess; one declared elsewhere on the
+/// plate does not turn the option off.
+#[test]
+fn thread_from_drill_ignores_a_thread_declared_elsewhere_on_the_plate() {
+    let mut s = plate_with_plain_hole(5.0, 0.0, -10.0, 10.0);
+    run(&mut s, "solid.hole", json!({"position": [15, 0, 0], "direction": [0, 0, -1], "thread": "M6"}));
+    let i = run(&mut s, "inspect.interference", json!({"thread_from_drill": true}));
+    assert_eq!(len(&i, "assumed_thread_engagements"), 1, "{i}");
+    assert_eq!(i["count"], 0, "{i}");
+}
