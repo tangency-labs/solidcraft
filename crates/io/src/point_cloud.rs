@@ -292,6 +292,11 @@ mod tests {
         assert_eq!(c.points, [0.0, 0.0, 0.0, 3.0, 3.0, 3.0, 6.0, 6.0, 6.0]);
         assert_eq!(c.colors, [255, 0, 0, 0, 255, 0, 0, 0, 255]);
         assert_eq!(c.warnings.len(), 1, "the line that isn't a point");
+        // Coordinates with real minus signs are points, not lines to leave out (#40331).
+        let typed = read_point_cloud(b"0 0 0\n-1.5 2 -4e-1\n", "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+        let pasted = read_point_cloud("0 0 0\n−1.5 2 −4e−1\n".as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+        assert_eq!((&pasted.points, pasted.warnings.len()), (&typed.points, 0));
+        assert_eq!(&pasted.points[3..], [-1.5, 2.0, -0.4]);
         let pts = "2\n0 0 0 -500 10 20 30\n1 1 1 -400 40 50 60\n";
         let c = read_point_cloud(pts.as_bytes(), "a.pts", 25.4, DEFAULT_MAX_POINTS).unwrap();
         assert_eq!((c.source_points, c.warnings.len()), (2, 0));

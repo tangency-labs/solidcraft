@@ -138,6 +138,8 @@ impl Table {
             }
             let cells: Vec<Json> = rec.iter().map(|c| typed(c)).collect();
             let Some(key) = rec.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else { return Err(format!("row {line}: the key cell is empty")) };
+            // A number is found by its plain text (`key_text`), whichever minus the file writes it with.
+            let key = if cells.first().is_some_and(Json::is_number) { solidcraft_display_units::typed(key) } else { key.into() };
             if index.insert(key.to_lowercase(), rows.len()).is_some() {
                 return Err(format!("row {line}: the key `{key}` is repeated"));
             }

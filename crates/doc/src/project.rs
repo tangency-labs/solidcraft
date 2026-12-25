@@ -8348,6 +8348,20 @@ mod projection_cache_tests {
             for (end, z) in ends.iter().zip([0.0, 20.0]) {
                 assert!((*end - Vec3::new(10., 0., z)).len() < 1e-12, "{ends:?}");
             }
+            // A direction written with a real minus is the same direction (#40331).
+            let along = |dir: &str| {
+                let src = LinkSource::Iso { body: "B".into(), at: Vec3::new(10., 0., 10.), dir: dir.into() };
+                resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true, false)
+                    .unwrap()
+                    .wires
+            };
+            assert!(!along("0,0,-1").is_empty());
+            assert_eq!(along("0,0,−1"), along("0,0,-1"));
+            let mesh = state.bodies[0].mesh();
+            let (f, q, _) = nearest_face(&mesh, Vec3::new(10., 0., 10.)).unwrap();
+            let typed = crate::project3d::iso_curve(&mesh, f, q, "0,0,-1");
+            assert!(!typed.is_empty());
+            assert_eq!(crate::project3d::iso_curve(&mesh, f, q, "0,0,−1"), typed);
             if let Some(old) = previous {
                 assert_resolved_bit_identical(&old, &iso);
             }

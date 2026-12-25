@@ -575,7 +575,9 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
                     }
                 }
             }
-            let t: String = cs.get(st..i).map(|ds| ds.iter().map(|(_, c)| *c).collect()).unwrap_or_default();
+            // The only dash in it is the sign of the exponent.
+            let ascii = |c: char| if is_dash(c) { '-' } else { c };
+            let t: String = cs.get(st..i).map(|ds| ds.iter().map(|(_, c)| ascii(*c)).collect()).unwrap_or_default();
             let v: f64 = t.replace(',', ".").parse().map_err(|_| DocError::Expr(format!("bad number `{t}`")))?;
             // A mixed number, as imperial sizes are written (`2 1/8"` is 2.125 in, #1802): a whole
             // number, then a proper fraction of whole numbers, is one value, not `2 × 1/8`.
@@ -2427,6 +2429,74 @@ mod tests {
         assert_eq!(ev("width^2 / width", Kind::Length).unwrap(), 40.0);
     }
 
+    /// #40331: a pasted minus reads like a typed one wherever it stands, in an exponent and a mixed
+    /// fraction too.
+    #[test]
+    fn every_minus_character_reads_like_a_typed_one() {
+        for (text, mm) in [
+            ("-5 mm", -5.0),
+            ("20 mm - 5 mm", 15.0),
+            ("20 mm-5 mm", 15.0),
+            ("10-20", -10.0),
+            ("2 * -(3 mm - 1 mm)", -4.0),
+            ("max(-5 mm; -3 mm)", -3.0),
+            ("1e-3 m", 1.0),
+            ("2,5E-1 mm", 0.25),
+            ("10^-1 mm", 0.1),
+            ("width-1 1/2 mm", 38.5),
+        ] {
+            assert!((ev(text, Kind::Length).unwrap() - mm).abs() < 1e-12, "{text}");
+            for minus in ["−", "﹣", "－"] {
+                let pasted = text.replace('-', minus);
+                assert_eq!(ev(&pasted, Kind::Length).unwrap(), ev(text, Kind::Length).unwrap(), "{pasted}");
+                assert_eq!(is_literal(&pasted), is_literal(text), "{pasted}");
+                assert_eq!(is_bare_number(&pasted), is_bare_number(text), "{pasted}");
+            }
+        }
+    }
+
+    /// `2e−3` was read as 2 times `e` less 3 when the design had a parameter `e` (#40331).
+    #[test]
+    fn a_pasted_exponent_stays_an_exponent_beside_a_parameter_e() {
+        let p = vec![
+            def("e", "7", ""),
+            def("typed", "1e-3 mm", "mm"),
+            def("pasted", "1e−3 mm", "mm"),
+            def("dash", "1e–3 mm", "mm"),
+            def("apart", "2 * e − 3", ""),
+        ];
+        let (v, e) = eval_params(&p, 1.0);
+        assert!(e.is_empty(), "{e:?}");
+        assert_eq!(v["typed"], Value::length(0.001));
+        assert_eq!((v["pasted"], v["dash"]), (v["typed"], v["typed"]));
+        assert_eq!(v["apart"], Value::num(11.0));
+        assert_eq!(references("1e−3 mm"), references("1e-3 mm"));
+    }
+
+    /// A dash is a minus where only a sign can stand. After a value it may mean a range, and is
+    /// refused by name instead of read as a wrong size (#40331).
+    #[test]
+    fn a_dash_is_a_sign_and_never_a_subtraction() {
+        for dash in ['–', '‐', '‑'] {
+            for (text, mm) in
+                [("~5 mm", -5.0), (" ~ 5 mm", -5.0), ("2 * ~5 mm", -10.0), ("10 mm - ~5 mm", 15.0), ("max(~5 mm; ~3 mm)", -3.0), ("(~5 mm)", -5.0)]
+            {
+                let text = text.replace('~', &dash.to_string());
+                assert_eq!(ev(&text, Kind::Length).unwrap(), mm, "{text}");
+            }
+            for text in ["10~20 mm", "10 mm ~ 20 mm", "width~5 mm", "(10 mm)~5 mm", "50%~5"] {
+                let text = text.replace('~', &dash.to_string());
+                let err = ev(&text, Kind::Length).unwrap_err().to_string();
+                assert!(err.contains(&format!("unexpected `{dash}`")), "{text}: {err}");
+                assert!(err.contains("type `-`"), "{text}: {err}");
+            }
+        }
+        for text in ["—5 mm", "10—20 mm"] {
+            let err = ev(text, Kind::Length).unwrap_err().to_string();
+            assert!(err.contains('—'), "{text}: {err}");
+        }
+    }
+
     /// The hyperbolic functions (#9332) take a unit-less number, and the inverses refuse what lies
     /// outside their domain, as `asin` and `ln` do.
     #[test]
@@ -2812,7 +2882,7 @@ mod tests {
     /// Hostile input never panics: random strings over the expression alphabet.
     #[test]
     fn fuzz_never_panics() {
-        let alphabet: Vec<char> = "0123456789.eE+-*/^(),;% abcdmnpitrsgxwkl_°×÷−µ²³\u{0}\u{7f}é\"'".chars().collect();
+        let alphabet: Vec<char> = "0123456789.eE+-*/^(),;% abcdmnpitrsgxwkl_°×÷−﹣－–‐‑—µ²³\u{0}\u{7f}é\"'".chars().collect();
         let words = [
             "width", "sin(", "atan2(", "mm", "deg", "pi", "1e308", "1e-400", "(", ")", "^", "max(", "in", "count", ",", "g", "kg", "lb", "ml", "cm³",
             "m²", "mm³",

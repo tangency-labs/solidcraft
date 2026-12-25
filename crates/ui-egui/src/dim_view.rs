@@ -4595,10 +4595,10 @@ mod tests {
 
     #[test]
     fn plain_values_are_numbers_with_an_optional_unit() {
-        for t in ["10", " 10 mm ", "12.5", "2,5", "-3", "+4", "45 deg", "45°", "1in"] {
+        for t in ["10", " 10 mm ", "12.5", "2,5", "-3", "−3 mm", "–3", "+4", "45 deg", "45°", "1in"] {
             assert!(is_plain_value(t), "{t:?}");
         }
-        for t in ["", "10 + ", "2 * (", "Width - ", "width", "d1", "10 mm + d2", "(10)", "mm", "-"] {
+        for t in ["", "10 + ", "2 * (", "Width - ", "width", "d1", "10 mm + d2", "10–20 mm", "(10)", "mm", "-"] {
             assert!(!is_plain_value(t), "{t:?}");
         }
     }
