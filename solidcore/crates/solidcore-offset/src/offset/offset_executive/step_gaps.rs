@@ -81,13 +81,18 @@ pub(super) enum LoopGaps {
     /// has the short edge between them. A corner grown over both of them on the round's inset
     /// reaches that edge's other end, and the two faces do not merge.
     PastTolerance,
+    /// (not upstream, #34749) The same as [`Self::PastTenTolerances`], each with a bridge however
+    /// short, none by its vertex's grown tolerance: for a shell whose faces did not merge with a
+    /// corner grown so. That is the closing of every gap without #34749, so a shell that builds
+    /// with it is not lost to the growing.
+    BridgedPastTenTolerances,
 }
 
 impl LoopGaps {
     /// The widest gap left open beside edges of tolerance `edge_tolerance`.
     fn left_open(self, edge_tolerance: f64) -> f64 {
         match self {
-            Self::PastTenTolerances => 10.0 * edge_tolerance,
+            Self::PastTenTolerances | Self::BridgedPastTenTolerances => 10.0 * edge_tolerance,
             Self::PastTolerance => edge_tolerance,
         }
     }
@@ -1469,10 +1474,16 @@ impl OffsetExecutive {
                         // both ends within the vertex's tolerance: the joint is covered, as a gap
                         // of a few tolerances is closed in `close_loop_gap` (#34749). In the run
                         // that closes the narrow gaps too (#37182), one with an end at the vertex
-                        // is bridged instead, as there
+                        // is bridged instead, as there, and in the run that grows no corner
+                        // every one is
                         let vt = b.vertex(v)?.tolerance.min(tolerance_gap(b));
-                        let bridged = self.loop_gaps == LoopGaps::PastTolerance
-                            && (end.distance(sv) <= tol) != (start.distance(sv) <= tol);
+                        let bridged = match self.loop_gaps {
+                            LoopGaps::PastTenTolerances => false,
+                            LoopGaps::PastTolerance => {
+                                (end.distance(sv) <= tol) != (start.distance(sv) <= tol)
+                            }
+                            LoopGaps::BridgedPastTenTolerances => true,
+                        };
                         if !bridged && end.distance(sv) <= vt && start.distance(sv) <= vt {
                             continue;
                         }
@@ -2173,6 +2184,8 @@ impl OffsetExecutive {
         // body's vertex/edge gaps must (docs/validity-and-tolerances.md, #34749 review).
         // Not in the run that closes the narrow gaps too (#37182): it is made because a corner
         // grown over both ends did not merge, so there every gap past the tolerance is bridged.
+        // Where a corner grown here did not merge, the shell is made again with the bridge
+        // ([`LoopGaps::BridgedPastTenTolerances`]).
         let gap_length = vertex_point.distance(gap_end);
         let grown = max2(2.0 * gap_length, b.tolerance());
         if self.loop_gaps == LoopGaps::PastTenTolerances
@@ -2180,6 +2193,7 @@ impl OffsetExecutive {
             && ball_is_clear(kernel, b, v, grown, |w| self.are_copies(original, b, v, w))?
         {
             crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
+            self.corner_grown_over_gap = true;
             return Ok(None);
         }
 
