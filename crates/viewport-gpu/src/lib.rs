@@ -148,11 +148,16 @@ pub fn describe_error(error: &wgpu::Error) -> String {
     }
 }
 
-/// The error the scopes caught ([`preferred_error`]), described.
-fn caught(mut scopes: ErrorScopes) -> Option<String> {
+/// The error the scopes caught ([`preferred_error`]).
+fn caught_error(mut scopes: ErrorScopes) -> Option<wgpu::Error> {
     // All popped before choosing, so none is left to drop out of order.
     let errors: Vec<_> = scopes.take().filter_map(|scope| popped(scope.pop())).collect();
-    preferred_error(errors).as_ref().map(describe_error)
+    preferred_error(errors)
+}
+
+/// The error the scopes caught ([`caught_error`]), described.
+fn caught(scopes: ErrorScopes) -> Option<String> {
+    caught_error(scopes).as_ref().map(describe_error)
 }
 
 /// As `create_buffer_init`, without its panic when the device refuses the buffer (out of memory,
@@ -164,8 +169,8 @@ pub fn buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: w
     let size = (len.div_ceil(wgpu::COPY_BUFFER_ALIGNMENT) * wgpu::COPY_BUFFER_ALIGNMENT).max(wgpu::COPY_BUFFER_ALIGNMENT);
     let scopes = error_scopes(device);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: true });
-    if let Some(error) = caught(scopes) {
-        return Err(GpuError::Render(error));
+    if let Some(error) = caught_error(scopes) {
+        return Err(GpuError::refused(&error));
     }
     // The whole padded size: a mapped range must be a multiple of the alignment too.
     // The mapped range starts zeroed, so only the contents are copied and the padding stays zero.
@@ -288,7 +293,9 @@ fn open_own_headless(policy: select::Policy) -> Result<(wgpu::Adapter, wgpu::Dev
 fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("headless device"),
-        required_features: depth_features(adapter),
+        // As the window's device: the adapter's own sample counts (8x where it has them, not only
+        // WebGPU's guaranteed 1x and 4x), so headless pictures get the best anti-aliasing too.
+        required_features: depth_features(adapter) | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
         // Never more than the adapter offers: older drivers report fewer colour attachments
         // (2 on Debian 11's Mesa 20.3) than the downlevel defaults' 8; the viewport uses 2.
         required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()).or_worse_values_from(&adapter.limits()),
@@ -313,6 +320,9 @@ pub enum GpuError {
     Failed(String),
     #[error("the GPU render failed: {0}")]
     Render(String),
+    /// The device had no memory for a buffer ([`buffer_init`]).
+    #[error("the GPU render failed: GPU out of memory")]
+    OutOfMemory,
     #[error("the GPU tessellation pipeline could not be created: {0}")]
     Pipeline(String),
     #[error("not supported yet: {0}")]
@@ -323,6 +333,17 @@ pub enum GpuError {
     PoleNodes { face: u32 },
     #[error("the GPU device was lost (the graphics driver was reset); it can't draw again")]
     DeviceLost,
+}
+
+impl GpuError {
+    /// What a refused buffer is: running out of memory keeps its own kind, so a caller can tell it
+    /// from a device that is gone.
+    fn refused(error: &wgpu::Error) -> Self {
+        match error {
+            wgpu::Error::OutOfMemory { .. } => Self::OutOfMemory,
+            other => Self::Render(describe_error(other)),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, GpuError>;

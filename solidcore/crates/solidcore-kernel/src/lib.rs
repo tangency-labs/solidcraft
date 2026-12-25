@@ -45,6 +45,7 @@ pub mod limits;
 pub mod math;
 pub mod topology;
 
+pub mod attempts;
 mod beside;
 pub mod blend;
 pub mod boolean;
@@ -56,7 +57,6 @@ pub mod intersect;
 pub mod mass;
 pub mod nurbs;
 pub mod offset;
-pub mod open_direction;
 pub mod primitive;
 pub mod prism;
 pub mod profile;

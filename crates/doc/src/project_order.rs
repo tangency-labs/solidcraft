@@ -248,7 +248,7 @@ mod tests {
         chain.extend([180., 169.5, 135., 100.5, 90.].map(on));
         chain.push(Vec2::new(45., 10.));
         let mut out = Vec::new();
-        super::super::fit_chain_with_arcs(&chain, Some(0.05), &mut out, true);
+        super::super::fit_chain_with_arcs(&chain, Some(0.05), &mut out, super::super::ChainFit::Close);
         assert!(out.iter().any(|g| matches!(g, LinkGeom::Arc { .. })), "{out:?}");
     }
 
@@ -350,7 +350,7 @@ mod tests {
                 chain.push(first);
             }
             let mut fitted = Vec::new();
-            super::super::fit_chain_with_arcs(&chain, Some(212. * 1e-5), &mut fitted, true);
+            super::super::fit_chain_with_arcs(&chain, Some(212. * 1e-5), &mut fitted, super::super::ChainFit::Close);
             assert!(fitted.iter().any(|g| matches!(g, LinkGeom::Arc { .. })), "{fitted:?}");
             let ends = |g: &LinkGeom| match *g {
                 LinkGeom::Line(s, t) | LinkGeom::Arc { a: s, b: t, .. } => vec![s, t],

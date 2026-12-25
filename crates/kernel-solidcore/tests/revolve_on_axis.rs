@@ -159,6 +159,45 @@ fn a_curved_end_a_hair_past_the_axis_revolves_as_on_it() {
     }
 }
 
+/// A profile on both sides of the axis is refused with how far it reaches past it and where
+/// (#36199): the side it reaches less far on is the part past the axis, as moving the profile that
+/// far clears the axis. A curve's reach is its own, not that of points along it; the point named is
+/// one near its farthest.
+#[test]
+fn a_profile_past_the_axis_is_refused_with_how_far_and_where() {
+    // A rectangle 20 high from x = `left` to `right`, about the y axis.
+    let rect = |left: f64, right: f64| {
+        region(vec![
+            line((left, 0.0), (right, 0.0)),
+            line((right, 0.0), (right, 20.0)),
+            line((right, 20.0), (left, 20.0)),
+            line((left, 20.0), (left, 0.0)),
+        ])
+    };
+    // A circle of radius 5 about (`x`, 5), drawn from the angle `start`.
+    let circle = |x: f64, start: f64| region(vec![Seg2::Arc { center: Vec2::new(x, 5.0), radius: 5.0, start, sweep: TAU }]);
+    for (name, r, says) in [
+        ("3 mm past", rect(-3.0, 10.0), "it reaches 3 mm past it, near (-3, 0)"),
+        ("a hair past", rect(-0.0002, 10.0), "it reaches 0.0002 mm past it, near (-0.0002, 0)"),
+        ("mostly on the other side", rect(-10.0, 3.0), "it reaches 3 mm past it, near (3, 0)"),
+        // The leftmost point is at x = 2 - 5; the point named is within 0.001 mm of that.
+        ("circle", circle(2.0, 0.3), "it reaches 3 mm past it, near (-2.999"),
+        // Too little to show in six decimals is not said to be 0.
+        ("circle 3e-7 past", circle(5.0 - 3e-7, PI), "it reaches under 0.000001 mm past it, near (0, 5)"),
+    ] {
+        // Whichever way the axis runs.
+        for axis in [Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)] {
+            let refused = revolve(&Plane::XZ, std::slice::from_ref(&r), Vec2::ZERO, axis, TAU).map(|v| v.len()).map_err(|e| e.to_string());
+            let wanted = format!("invalid input: the profile crosses the revolve axis: {says}");
+            assert!(refused.as_ref().is_err_and(|e| e.starts_with(&wanted)), "{name}, {axis:?}: {refused:?}");
+        }
+    }
+    // Within the snap reach the edge goes onto the axis, and the rectangle turns into a cylinder.
+    let body = revolve(&Plane::XZ, &[rect(-0.00005, 10.0)], Vec2::ZERO, Vec2::new(0.0, 1.0), TAU).unwrap().pop().unwrap();
+    let (got, want) = (measure(&body).unwrap().volume, PI * 100.0 * 20.0);
+    assert!((got - want).abs() < 1e-6 * want, "{got} instead of {want}");
+}
+
 /// A profile that stops short of the axis on purpose keeps its gap (#3598 moves only ends past
 /// the axis): a flat strip `gap` above the x axis between two quarter-circle conics, with square
 /// shoulders above, revolves into a ring whose bore has that radius, one face per segment.

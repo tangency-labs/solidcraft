@@ -8,6 +8,8 @@
 
 pub mod a_object;
 pub mod affine_fit;
+pub mod analytic_contact;
+pub mod analytic_sign;
 pub mod assert_array;
 pub mod attribute;
 pub mod axial_section;
@@ -15,12 +17,12 @@ pub mod axis2_placement;
 pub mod certificates;
 pub mod certified;
 pub mod check_memo;
-pub mod closest_pair;
 pub mod content;
 pub mod context;
 pub mod curve_sweep;
 pub mod datum;
-pub mod endpoint_incidence;
+/// Planar endpoint incidence through a tolerance grid: cad-geom's, on its plain points.
+pub use cad_geom::endpoint_incidence;
 pub mod expansion;
 pub mod extended_levels;
 pub mod extent1d;

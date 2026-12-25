@@ -219,13 +219,14 @@ fn push_base(o: &mut Vec<f64>, b: &solidcore::surface::surface_point_solve::Surf
     push3(o, b.dir_vec());
 }
 
-/// The control net of the solver's B-spline: `(nu, nv, points, rational)`.
-type Net = (usize, usize, Vec<solidcore::nurbs::math::CPoint>, bool);
+/// The control net of the solver's B-spline: `(nu, nv, rows, rational)`.
+type Net = (usize, usize, Vec<Vec<solidcore::nurbs::math::CPoint>>, bool);
 
 fn net_of(g: &SurfPtGlobalSolver<'_>) -> Option<Net> {
     let b = g.base.b_spline()?;
     let (nu, nv, pts) = b.control_points().ok()?;
-    Some((nu, nv, pts, b.is_rational()))
+    let rows = pts.chunks(nv).map(<[_]>::to_vec).collect();
+    Some((nu, nv, rows, b.is_rational()))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -337,10 +338,10 @@ fn rust_op(i: &Inputs) -> Result<solidcore::Result<Vec<f64>>, HarnessError> {
             }
             OpIn::TriDist { i: a, j } => {
                 let g = global()?;
-                let Some((nu, nv, pts, rational)) = net_of(&g) else {
+                let Some((_, _, pts, rational)) = net_of(&g) else {
                     return Err(SolidError::sm_err("difftest: no control net"));
                 };
-                let (d, u, v) = triangles_dist(g.base.test_point(), &pts, rational, *a, *j, nu, nv)?;
+                let (d, u, v) = triangles_dist(g.base.test_point(), &pts, rational, *a, *j)?;
                 o.extend([0.0, d, u, v]);
             }
             OpIn::Well { i: a, j } => {

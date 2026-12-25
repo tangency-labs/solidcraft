@@ -190,7 +190,9 @@ pub(crate) fn describe(v: &Value) -> Lines {
     let mut rows = Vec::new();
     let n = |key: &str| v[key].as_u64().unwrap_or(0).to_string();
     let body = v["body"].as_str().unwrap_or_default();
-    rows.push(tr!("ui.surface_types_face", index = &n("face"), body = body).to_string());
+    // Counted from 1, as Select Other lists it; the command's `face` is the 0-based index (#34670).
+    let face = v["face"].as_u64().and_then(|i| usize::try_from(i).ok()).map(solidcraft_engine::doc::face_numbers::number).unwrap_or(0);
+    rows.push(tr!("ui.surface_types_face", index = &face.to_string(), body = body).to_string());
     if let Some(name) = v["name"].as_str() {
         rows.push(if v["exact"].as_bool() == Some(false) { tr!("ui.surface_types_name_guessed", name = name).to_string() } else { name.to_owned() });
     }
