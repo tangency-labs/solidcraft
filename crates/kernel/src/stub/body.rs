@@ -2190,6 +2190,14 @@ pub fn boolean(_a: &Body, _b: &Body, _op: BoolOp) -> Result<Option<Body>> {
     refused("boolean")
 }
 
+/// `body` cut by `tools` one after the other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn cut_in_turn(_body: &Body, _tools: &[&Body]) -> Result<Vec<Option<Body>>> {
+    refused("cuts")
+}
+
 /// The union of `bodies`.
 ///
 /// # Errors
@@ -2382,6 +2390,14 @@ pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_
 /// Always, in the stub build.
 pub fn plane_section_regions(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<Region2>> {
     refused("plane section")
+}
+
+/// The regions where `plane` cuts `body`, measured.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn section_measure(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<solidcraft_kernel_api::SectionRegion>> {
+    refused("section measure")
 }
 
 /// Planar regions `a` combined with `b` by `op`.
