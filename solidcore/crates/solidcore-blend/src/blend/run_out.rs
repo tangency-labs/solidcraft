@@ -895,6 +895,25 @@ fn plan_swallowed(
     if !swallows(&wedges, &plans, tolerance) && strips.is_empty() {
         return Ok(None);
     }
+    // Two rounds on parallel edges of one flat face whose bands overlap across it never meet in a
+    // sharp crease along that face: they roll off it as one round (where the faces beyond have
+    // room) or are refused as overlapping (#40074).
+    if !on_strips && kind == RunOutKind::Round {
+        for (i, (a, pa)) in wedges.iter().zip(&plans).enumerate() {
+            for (c, pc) in wedges.iter().zip(&plans).skip(i + 1) {
+                if a.along.cross(c.along).length() > ONE_PRISM_ANGLE {
+                    continue;
+                }
+                if !a.faces.iter().any(|f| c.faces.contains(f)) {
+                    continue;
+                }
+                let apart = line_distance(a.start, a.along, c.start, c.along);
+                if apart > tolerance && pa.reach + pc.reach > apart + tolerance {
+                    return Ok(None);
+                }
+            }
+        }
+    }
     for (i, (w, p)) in wedges.iter().zip(&plans).enumerate() {
         // a strip the band shares with a parallel neighbour's is the neighbour's too: the band
         // need not end on it

@@ -1,0 +1,1 @@
+blend: rounds on the two parallel long edges of a narrow flat strip with an end edge picked no longer build two crossing rounds in a crease along the flat (#40074)

@@ -3240,29 +3240,20 @@ fn a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge() {
     assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-12);
 }
 
-/// A strip's top edge picked with its two long ones, a small boss in the band's way (#36478): the
-/// chain's own construction builds it, as in 0.69.0, whose volumes these are.
+/// A strip's top edge picked with its two long ones, a small boss in the band's way (#36478,
+/// #40074): for chamfers the chain's own construction builds it, as in 0.69.0 (`7967.913992`).
+/// For rounds (`c = 3, r = 8.087`), the two long edges' bands overlap across the `3 sqrt(2)`
+/// strip (`2 * 8.087 * tan(22.5 deg) = 6.699 > 4.243`), and a single `r = 8.087` ball tangent
+/// to `x = 0` and `y = 20` swallows the strip whole and leaves at most
+/// `8000 - 20 * 8.087^2 * (1 - pi/4) + pi * 0.33^2 * 3 = 7720.329 mm^3`. 0.69.0's `7761.014`
+/// was `40.685 mm^3` above that bound because the chain construction built two separate crossing
+/// rounds meeting in a sharp crease along the strip (#40074). Because the top end edge's own
+/// round reaches past the single round, it is now refused with `BandsOverlap` leaving the part
+/// untouched.
 #[test]
 fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
     all_fixes();
-    for (c, size, kind, [x, y], r, named) in [
-        (
-            1.0,
-            1.309,
-            Blend::Chamfer,
-            [2.12, 19.89],
-            0.11,
-            7967.913992065221,
-        ),
-        (
-            3.0,
-            8.087,
-            Blend::Round,
-            [9.06, 19.67],
-            0.33,
-            7761.013820990624,
-        ),
-    ] {
+    let make = |c: f64, [x, y]: [f64; 2], r: f64| {
         let cut = [
             (0.0, 0.0),
             (20.0, 0.0),
@@ -3281,11 +3272,35 @@ fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
             edge_at(&b, [0.0, 20.0 - c, 5.0]),
             edge_at(&b, [c / 2.0, 20.0 - c / 2.0, 20.0]),
         ];
-        blend(&b, kind, &edges, &[size; 3], &[], Corners::Filled).unwrap();
-        assert!(b.check(CheckLevel::All).unwrap().is_valid());
-        let got = b.volume(1e-12).unwrap();
-        assert!((got - named).abs() < 1e-6, "{kind:?}: {got} vs {named}");
+        (b, edges)
+    };
+
+    // Chamfer: the three prisms legitimately meet in a crease, matching 0.69.0.
+    let (b, edges) = make(1.0, [2.12, 19.89], 0.11);
+    blend(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[1.309; 3],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let got = b.volume(1e-12).unwrap();
+    assert!((got - 7_967.913_992_065_221).abs() < 1e-6, "Chamfer: {got}");
+
+    // Round: refused instead of building two crossing rounds in a sharp crease (#40074).
+    let (b, edges) = make(3.0, [9.06, 19.67], 0.33);
+    let before = b.volume(1e-12).unwrap();
+    match blend(&b, Blend::Round, &edges, &[8.087; 3], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::BandsOverlap),
+            ..
+        }) => {}
+        other => panic!("Round: expected TooLarge(BandsOverlap), got {other:?}"),
     }
+    assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-12);
 }
 
 /// The strip's end edges chamfered with its two long edges, the chamfers wider than the strip
@@ -5686,4 +5701,126 @@ fn a_notched_strip_s_edges_are_rounded_with_one_piece_left_out() {
     let below = half(rounded(&[whole]), 12.875 - 30.0);
     let want = above + below;
     assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+/// #40074: a narrow flat's two long edges with one of its end edges picked too must never build
+/// two separate crossing rounds meeting in a crease along the flat.
+///
+/// Closed forms for a symmetric prism of half-angle `theta`, flat width 1 at `x0 = 0.5 / tan(theta)`,
+/// back wall at `x1`, height `H`, and one round of radius `r` touching both converging sides:
+/// - unblended volume: `H * (x1^2 * tan(theta) - 0.25 / tan(theta))`
+/// - one-round volume: `H * (x1^2 * tan(theta) - r^2 * (1 / tan(theta) - (pi / 2 - theta)))`
+///
+/// On a 60° wedge with `r = 1.732`, the one-round ball reaches `x = 1.732` while the end edge's
+/// own round reaches `x = 0.866 + 1.732 = 2.598`, so the 3-edge (and 4-edge with a far edge)
+/// ask is refused with `BandsOverlap` leaving the body untouched (while the two long edges alone
+/// build the exact one-round volume `5197.974933 mm³`). On a sharper 30° wedge with `r = 2.0`,
+/// the one-round ball reaches `x = 5.727 > 3.866`, swallowing the end edge's round whole, so the
+/// 3-edge ask builds the exact one-round wedge (`1011.927056 mm³`). On a 1 mm thick plate with
+/// `r = 0.8 > 0.5`, the 3-edge ask is refused with `BandsOverlap` instead of cutting a Gothic-arch
+/// crease.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form test expectations, not ops geometry
+fn narrow_flat_two_long_edges_with_an_end_edge_never_build_crossing_rounds() {
+    all_fixes();
+    let wedge_volumes = |half_deg: f64, x1: f64, h: f64, r: f64| -> (f64, f64) {
+        let th = half_deg.to_radians();
+        let t = th.tan();
+        let full_tri = x1 * x1 * t;
+        let v0 = h * (full_tri - 0.25 / t);
+        let v_round = h * (full_tri - r * r * (1.0 / t - (std::f64::consts::FRAC_PI_2 - th)));
+        (v0, v_round)
+    };
+
+    // 1) #40074 exact 60° wedge (half-angle 30°), 1 mm flat, H = 24.9, r = 1.732.
+    let (x0, x1, h, r) = (
+        0.5 / 30.0_f64.to_radians().tan(),
+        19.1084_f64,
+        24.9_f64,
+        1.732_f64,
+    );
+    let y1 = x1 * 30.0_f64.to_radians().tan();
+    let ring60 = [(x0, -0.5), (x1, -y1), (x1, y1), (x0, 0.5)];
+    let (v0_60, v_round_60) = wedge_volumes(30.0, x1, h, r);
+    let p_a = [x0, 0.5, h * 0.5];
+    let p_end = [x0, 0.0, 0.0];
+    let p_b = [x0, -0.5, h * 0.5];
+    let p_far = [x1, 0.0, h];
+
+    // Two long edges alone build the exact one-round volume.
+    let b2 = prism(&ring60, h);
+    let e2 = [edge_at(&b2, p_a), edge_at(&b2, p_b)];
+    blend(&b2, Blend::Round, &e2, &[r, r], &[], Corners::Filled).unwrap();
+    assert!(b2.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        (b2.volume(1e-10).unwrap() - v_round_60).abs() < 1e-4,
+        "{} vs {v_round_60}",
+        b2.volume(1e-10).unwrap()
+    );
+
+    // Two long edges + one end edge (alone or with a far edge): refused with BandsOverlap.
+    for picks in [vec![p_a, p_end, p_b], vec![p_a, p_end, p_b, p_far]] {
+        let b = prism(&ring60, h);
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+        let sizes = vec![r; edges.len()];
+        match blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled) {
+            Err(Error::TooLarge {
+                why: Some(RoomReason::BandsOverlap),
+                ..
+            }) => {}
+            other => panic!("expected TooLarge(BandsOverlap), got {other:?}"),
+        }
+        assert!(
+            (b.volume(1e-10).unwrap() - v0_60).abs() < 1e-6,
+            "body must stay untouched"
+        );
+    }
+
+    // 2) Sharper 30° wedge (half-angle 15°), 1 mm flat, H = 20, r = 2.0: one round swallows the
+    //    end edge's round completely, so 3 edges build the exact one-round wedge.
+    let (x0_30, x1_30, h_30, r_30) = (
+        0.5 / 15.0_f64.to_radians().tan(),
+        15.0_f64,
+        20.0_f64,
+        2.0_f64,
+    );
+    let y1_30 = x1_30 * 15.0_f64.to_radians().tan();
+    let ring30 = [(x0_30, -0.5), (x1_30, -y1_30), (x1_30, y1_30), (x0_30, 0.5)];
+    let (_, v_round_30) = wedge_volumes(15.0, x1_30, h_30, r_30);
+    let b30 = prism(&ring30, h_30);
+    let e30 = [
+        edge_at(&b30, [x0_30, 0.5, 10.0]),
+        edge_at(&b30, [x0_30, 0.0, 0.0]),
+        edge_at(&b30, [x0_30, -0.5, 10.0]),
+    ];
+    blend(&b30, Blend::Round, &e30, &[r_30; 3], &[], Corners::Filled).unwrap();
+    assert!(b30.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        (b30.volume(1e-10).unwrap() - v_round_30).abs() < 1e-4,
+        "{} vs {v_round_30}",
+        b30.volume(1e-10).unwrap()
+    );
+
+    // 3) 1 mm thick plate (parallel sides) with r = 0.8 > 0.5: refused with BandsOverlap.
+    let plate = make_box([0.0, 0.0, 0.0], [1.0, 20.0, 20.0]).unwrap();
+    let e_plate = [
+        edge_at(&plate, [0.0, 0.0, 10.0]),
+        edge_at(&plate, [0.5, 0.0, 0.0]),
+        edge_at(&plate, [1.0, 0.0, 10.0]),
+    ];
+    match blend(
+        &plate,
+        Blend::Round,
+        &e_plate,
+        &[0.8; 3],
+        &[],
+        Corners::Filled,
+    ) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::BandsOverlap),
+            ..
+        }) => {}
+        other => panic!("expected TooLarge(BandsOverlap) on 1 mm plate, got {other:?}"),
+    }
+    assert!((plate.volume(1e-10).unwrap() - 400.0).abs() < 1e-9);
 }
