@@ -4145,6 +4145,41 @@ fn make_other_faces(
         } else {
             MadeFaceuse::default()
         };
+        {
+            let mut edges = Vec::new();
+            for e in traverser::face_edges(other, f)? {
+                let ends: Vec<_> = [edge::start_vertex(other, e)?, edge::end_vertex(other, e)?]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| {
+                        other
+                            .vertex(v)
+                            .ok()
+                            .map(|v| (v.point.x, v.point.y, v.point.z))
+                    })
+                    .collect();
+                let mate = intersector.edge_mate(e);
+                let faces = match mate {
+                    Some(m) => edge::faces(primary, m, None)?,
+                    None => Vec::new(),
+                };
+                edges.push((e, mate, faces, ends));
+            }
+            eprintln!("NEG add {f:?} into {original:?} void {original_void} made {made:?}");
+            for e in edges {
+                eprintln!("NEG     edge {e:.6?}");
+            }
+            for id in bp::regions(primary, None)? {
+                eprintln!(
+                    "NEG     region {id:?} void {} data {:?}",
+                    void(primary, id)?,
+                    merge_data(
+                        attributes,
+                        intersector.object_key(false, MergeEntity::Region(id))
+                    )
+                );
+            }
+        }
         if !preclassified.is_empty() && !all_opaque {
             copied_faces.extend(made.faces.iter().copied());
             let regions_after = bp::regions(primary, None)?.len();
@@ -4732,6 +4767,7 @@ fn editing_stages(
             intersector.object_key(false, MergeEntity::Region(r)),
         ) {
             let solid = result_solid(operation, data, void(primary, r)? == 0);
+            eprintln!("NEG end {r:?} solid {solid} {data:?}");
             primary.region_mut(r)?.set_is_void(i32::from(!solid));
         } else if let (true, Some(solid)) = (joined.contains(&r), deleted_face_sides(operation)) {
             primary.region_mut(r)?.set_is_void(i32::from(!solid));
