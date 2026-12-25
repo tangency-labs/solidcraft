@@ -100,6 +100,9 @@ or a law r(t).
   one narrowest wedge, whose widest wedge the angle closes no triangle at is not held in the first
   place: it takes the offsets of its sharpest wedge with no note. So does an open edge, wherever it
   can't be held.
+  The proof of a held band can take a minute, and a later step may still refuse the chamfer. So a
+  chamfer by an angle is tried with its held bands sampled first (`Kernel::trying_size`), and
+  built with them proved only where that builds (`tried_first`).
   Beside a curved face the held chamfer is stored as its certified net: the record has no form for a
   held angle (`blend_definition_ledger/chamfer.md`).
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size

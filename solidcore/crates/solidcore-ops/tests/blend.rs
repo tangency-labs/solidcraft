@@ -7381,6 +7381,52 @@ fn a_slanted_rim_s_angle_chamfer_that_does_not_fit_is_noted_as_narrow() {
     assert!(0.0 <= width && width < asked, "{width} of {asked}");
 }
 
+/// #20162: a chamfer by an angle that a later step refuses once it is held all round is found so
+/// without the proof of its band, which passes and took a minute: the band is sampled first. A
+/// cone of half-angle 6.439 degrees and radius 4.172 at the middle of its height 8.344, cut by a
+/// flat 2.634 from its axis, chamfered 0.108 at 45 degrees along the flat's edge. It ends with
+/// the chamfer of one offset, as on `main`, for less than five times that one's work: 2.8 times,
+/// and 12.4 times where the band was proved first.
+#[test]
+fn a_held_chamfer_that_is_refused_is_sampled_first() {
+    use solidcore::blend::fillet_executive::session::with_open_chains_one_offset;
+    use solidcore_ops::{fuel, BooleanOp};
+
+    all_fixes();
+    let (d, half_height) = (0.108, 4.172);
+    let t = det::sin(6.439_f64.to_radians()) / det::cos(6.439_f64.to_radians());
+    let radius = |z: f64| 4.172 + z * t;
+    let line = |start, end| Curve::Line { start, end };
+    let at = |z: f64, out: f64| [0.0, out, z];
+    let h = half_height;
+    let meridian = [
+        line(at(-h, 0.0), at(-h, radius(-h))),
+        line(at(-h, radius(-h)), at(h, radius(h))),
+        line(at(h, radius(h)), at(h, 0.0)),
+        line(at(h, 0.0), at(-h, 0.0)),
+    ];
+    let cone = solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true)
+        .unwrap();
+    let flat = 2.6335273486143334;
+    let aside = make_box([flat, -40.0, -40.0], [80.0; 3]).unwrap();
+    let cut = solidcore_ops::boolean::boolean(cone, aside, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let edge = nearest_edge(&cut, [flat, det::sqrt(h * h - flat * flat), 0.0]);
+    let angle = ChamferSecond::Angle(45.0_f64.to_radians());
+    let made = || {
+        let b = cut.copy().unwrap();
+        // the distance along the cone: the flat's face looks towards x
+        chamfer_sides_facing(&b, &[edge], d, angle, [-1.0, 0.0, 0.0]).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        b.volume(1e-9).unwrap()
+    };
+    let (held, spent) = fuel::counting(made);
+    let (one_offset, once) = fuel::counting(|| with_open_chains_one_offset(made));
+    assert!(rel(held, one_offset) < 1e-12, "{held}, {one_offset}");
+    assert!(spent < 5 * once, "{spent} against {once}");
+}
+
 /// #20162: a slanted rim in two edges whose sharpest wedges differ, the wall of the cylinder of
 /// radius 5 in two faces, over 120 and 240 degrees of it. The wedge runs from 65 to 115 degrees
 /// round the rim, so an angle of 45 fits all round and one of 66 only as far as 114 degrees: past
