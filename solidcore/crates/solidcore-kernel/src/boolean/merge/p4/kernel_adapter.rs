@@ -1023,6 +1023,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         })?
     }
 
+    fn take_dropped_definition(&mut self) -> Option<SolidError> {
+        self.intersector.take_dropped_definition()
+    }
+
     fn remove_relationship(&mut self, face: FaceId, other_face: FaceId) -> Result<()> {
         self.merge.intersector.with_intersector(
             &mut self.intersector,
@@ -1075,6 +1079,38 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                     ti.relate(k, &mut pair, Some(to.0), Some(to.1))
                 },
             )
+        })?
+    }
+
+    fn close_sliver_tips_at(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        in_other: bool,
+        vertex: VertexId,
+        common: &BTreeSet<EdgeId>,
+    ) -> Result<bool> {
+        use crate::boolean::merge::sliver_tips;
+        Context::with_notification_context(kernels.primary, |k, context| {
+            let mut pair = ArenaPair::new(
+                primary,
+                Some(other),
+                &mut self.curves,
+                &mut self.extra_curves,
+                &mut self.records,
+                attributes,
+                cache_kernels(k, kernels.other.as_deref(), context),
+                context,
+                kernels.other.as_deref_mut().map(|k| &mut k.context),
+                self.keys,
+            );
+            pair.with_edit_env(arena_pair::brep_h(i8::from(in_other)), |b, env| {
+                let closed = sliver_tips::close_sliver_tips_at(k, b, env, vertex, common)?;
+                let split = sliver_tips::split_pinched_faces_at(k, b, env, vertex, common)?;
+                Ok(closed || split)
+            })
         })?
     }
 
@@ -1187,33 +1223,6 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                             .collect::<Result<_>>()?,
                     })
                 })
-        })?
-    }
-
-    fn split_pinched_faces(
-        &mut self,
-        kernels: &mut BooleanKernels<'_>,
-        primary: &mut Brep,
-        other: &mut Brep,
-        attributes: &mut AttributeStore,
-        in_other: bool,
-        vertices: &BTreeSet<VertexId>,
-        fence: &BTreeSet<EdgeId>,
-    ) -> Result<Vec<FaceId>> {
-        Context::with_notification_context(kernels.primary, |k, context| {
-            ArenaPair::new(
-                primary,
-                Some(other),
-                &mut self.curves,
-                &mut self.extra_curves,
-                &mut self.records,
-                attributes,
-                cache_kernels(k, kernels.other.as_deref(), context),
-                context,
-                kernels.other.as_deref_mut().map(|k| &mut k.context),
-                self.keys,
-            )
-            .split_pinched_faces(k, in_other, vertices, fence)
         })?
     }
 

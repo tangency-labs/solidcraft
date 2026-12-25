@@ -1454,6 +1454,25 @@ pub fn uv_loop_orientation(
     uv_loop_orientation_refs(k, &refs, senses)
 }
 
+/// Whether the UV trim curve of `prev` on the face `f` ends where that of `next` starts, as
+/// [`compute_loop_orientation`] asks at each corner of a loop: not across a seam.
+///
+/// # Errors
+///
+/// Those of the reads of the vertex, the surface and the trims.
+pub(crate) fn uv_corner_connected(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    prev: EdgeuseId,
+    next: EdgeuseId,
+) -> Result<bool> {
+    match planar_corner_connected(k, b, f, prev, next)? {
+        Some(connected) => Ok(connected),
+        None => Ok(face2::are_connected(k, b, prev, next, true, false)?.connected),
+    }
+}
+
 /// `ComputeLoopOrientation`: the orientation of loop `l` on the face: `Same` (counter-
 /// clockwise in UV), `Opposite` (clockwise) or `Unknown`. A vertex loop is `Opposite`
 /// without measuring an area. Without `do_3d_loop_computation`, the edge uses' existing
@@ -1534,11 +1553,7 @@ pub fn compute_loop_orientation(
                 .get(ii - 1)
                 .copied()
                 .ok_or_else(|| null("ComputeLoopOrientation: no previous edge use"))?;
-            let connected = match planar_corner_connected(k, b, f, prev, eu)? {
-                Some(c) => c,
-                None => face2::are_connected(k, b, prev, eu, true, false)?.connected,
-            };
-            if !connected {
+            if !uv_corner_connected(k, b, f, prev, eu)? {
                 uv_curves_ok = false;
                 break;
             }
@@ -1550,11 +1565,7 @@ pub fn compute_loop_orientation(
         let (Some(&last), Some(&first)) = (edgeuses.last(), edgeuses.first()) else {
             return Err(null("ComputeLoopOrientation: loop use without edge uses"));
         };
-        let connected = match planar_corner_connected(k, b, f, last, first)? {
-            Some(c) => c,
-            None => face2::are_connected(k, b, last, first, true, false)?.connected,
-        };
-        if !connected {
+        if !uv_corner_connected(k, b, f, last, first)? {
             uv_curves_ok = false;
         }
     }
