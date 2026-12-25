@@ -1481,10 +1481,12 @@ fn reads_ahead(method: &str, p: &Value) -> Vec<(String, Value)> {
 }
 
 /// Whether a batch step leaves the session as the steps after it find it: a reading (one that
-/// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken.
+/// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken. Not one that writes a file
+/// ([`writes_on_a_copy`]): computed ahead, it could write its file twice.
 fn steady(command: &str, params: &Value) -> bool {
     spec_id(command).is_some_and(|id| {
         !colours_faces(id, params)
+            && !writes_on_a_copy(id, params)
             && (id == "edit.checkpoint"
                 || READ_ON_A_COPY.contains(&id)
                 || solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::ReadsOnly)
@@ -5171,6 +5173,9 @@ mod tests {
         let coloured = json!({"command": "inspect.compare", "params": {"a": "Before", "b": "After", "color": true}});
         let coloured_batch = json!({"commands": [classify.clone(), coloured.clone()]});
         assert!(!steady("inspect.compare", &json!({"a": "Before", "b": "After", "color": true})));
+        // Parameter variants are read ahead too, but not when one is exported: that writes files.
+        assert!(steady("inspect.parameter_variants", &json!({"variants": []})));
+        assert!(!steady("inspect.parameter_variants", &json!({"variants": [], "export": {"variant": "Wide", "paths": ["wide.stl"]}})));
         assert_eq!(reads_ahead("engine.batch", &coloured_batch).len(), 1);
         assert_eq!(
             solidcraft_engine::control_pending::command_effect("inspect.compare", &json!({"a": "Before", "b": "After", "color": true})),
