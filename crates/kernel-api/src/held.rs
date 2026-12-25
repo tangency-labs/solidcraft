@@ -298,6 +298,11 @@ pub trait HeldQueries {
     /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
     fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>);
 
+    /// Whether manifold edge `edge` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    fn sharp_edge_side(&self, edge: u64, min_angle_rad: f64, accept: f64) -> Option<bool>;
+
     /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
     /// more than `min_angle_rad` radians.
     fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])>;
@@ -449,6 +454,9 @@ pub enum HeldSplitTool<'a> {
         curves: &'a [Vec<crate::Seg2>],
         /// The direction they are swept along.
         along: Option<crate::Vec3>,
+        /// Which segments carry on the one before as one curve, as
+        /// [`crate::SplitTool::Curves`] says.
+        one_curve: &'a [Vec<bool>],
     },
     /// Curves in space, each swept along its own direction, as [`crate::SplitTool::Curves3d`]
     /// says.
@@ -1315,7 +1323,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edges: &[crate::Vec3],
         _d1: f64,
         _side: crate::ChamferSide,
-        _flip: bool,
+        _first: crate::FirstFace,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

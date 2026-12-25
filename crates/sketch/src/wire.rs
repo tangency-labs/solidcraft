@@ -9,6 +9,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::link::{Link, LinkGeom, LinkKind, LinkSource};
 use crate::model::{Result, Sketch, SketchError, in_range3, radius_in_range};
+use crate::wire_blend::WireBlend;
 use crate::wire_solve::{WireConstraintKind, WirePoint};
 
 /// Most points one wire may have.
@@ -100,6 +101,11 @@ pub struct Wire {
     /// curves). Set when the link is resolved, with `pts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exact: Vec<WireCurve>,
+    /// A 3D blend curve's two curve ends and continuity (#34066): the blend is made again from
+    /// them as they move ([`Sketch::follow_blends`]). Absent on every other curve, and on blends
+    /// saved before it, which keep the shape they were made with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<WireBlend>,
 }
 
 /// One exact piece of a 3D sketch curve ([`Wire::exact`]): a record curve on its interval.
@@ -524,6 +530,7 @@ impl Sketch {
                 arc: None,
                 control: None,
                 exact: Vec::new(),
+                blend: None,
             });
         }
         Ok(())
@@ -565,6 +572,7 @@ impl Sketch {
             arc: None,
             control: None,
             exact: Vec::new(),
+            blend: None,
         });
         Ok(id)
     }
@@ -596,6 +604,7 @@ impl Sketch {
             arc: Some(arc),
             control: None,
             exact: Vec::new(),
+            blend: None,
         });
         Ok(id)
     }
@@ -617,6 +626,7 @@ impl Sketch {
             arc: None,
             control: Some(WireControl { degree }),
             exact: Vec::new(),
+            blend: None,
         });
         Ok(id)
     }
@@ -650,6 +660,9 @@ impl Sketch {
         }
         let mut n = 0;
         let mut changes = Vec::new();
+        // Blends that follow their curves whose points as moved make no curve on their own:
+        // they are made again from their curves below, and judged then.
+        let mut deferred: Vec<(usize, SketchError)> = Vec::new();
         for (index, w) in self.wires.iter().enumerate().filter(|(_, w)| !w.fit.is_empty() && w.link.is_none()) {
             let mut fit = w.fit.clone();
             let mut changed = false;
@@ -673,11 +686,19 @@ impl Sketch {
                             .ok_or_else(|| SketchError::Invalid("a 3D arc's points must differ and not be collinear".into()))?;
                         (Some(arc), arc_polyline(&arc, ARC_TOL))
                     }
-                    None => (None, w.samples_of(&fit)?),
+                    None => match w.samples_of(&fit) {
+                        Ok(pts) => (None, pts),
+                        Err(e) if self.is_following_blend(&w.id) => {
+                            deferred.push((index, e));
+                            (None, w.pts.clone())
+                        }
+                        Err(e) => return Err(e),
+                    },
                 };
                 changes.push((index, fit, arc, pts));
             }
         }
+        let saved = self.wires_before(changes.iter().map(|c| c.0), !deferred.is_empty());
         for (index, fit, arc, pts) in changes {
             if let Some(w) = self.wires.get_mut(index) {
                 w.fit = fit;
@@ -685,12 +706,49 @@ impl Sketch {
                 w.pts = pts;
             }
         }
+        // A blend on a curve that moved follows it, solved or not.
+        self.follow_blends();
+        if let Some(e) = self.first_unmade(deferred) {
+            self.restore_wires(saved);
+            return Err(e);
+        }
         Ok(n)
+    }
+
+    /// The wires at `indices` as they are, to put back with [`Sketch::restore_wires`]; none
+    /// unless `keep`.
+    pub(crate) fn wires_before(&self, indices: impl Iterator<Item = usize>, keep: bool) -> Vec<(usize, Wire)> {
+        if !keep {
+            return Vec::new();
+        }
+        indices.filter_map(|i| self.wires.get(i).cloned().map(|w| (i, w))).collect()
+    }
+
+    /// Put back the wires [`Sketch::wires_before`] kept, and the blends that follow them.
+    pub(crate) fn restore_wires(&mut self, saved: Vec<(usize, Wire)>) {
+        for (i, w) in saved {
+            if let Some(slot) = self.wires.get_mut(i) {
+                *slot = w;
+            }
+        }
+        self.follow_blends();
+    }
+
+    /// Of the `deferred` blends (a wire's index, with why its points did not make a curve), the
+    /// first whose points still make none now that the blends have followed their curves.
+    pub(crate) fn first_unmade<E>(&self, deferred: Vec<(usize, E)>) -> Option<E> {
+        deferred.into_iter().find(|(i, _)| self.wires.get(*i).is_none_or(|w| w.samples_of(&w.fit).is_err())).map(|(_, e)| e)
     }
 
     /// Remove wires by id.
     pub fn remove_wires(&mut self, ids: &[String]) {
         self.wires.retain(|w| !ids.contains(&w.id));
+        // A blend whose curve is gone stays where it is.
+        for w in &mut self.wires {
+            if w.blend.as_ref().is_some_and(|b| ids.contains(&b.a) || ids.contains(&b.b)) {
+                w.blend = None;
+            }
+        }
         self.prune_wire_constraints();
         self.prune_equations(&ids.iter().cloned().collect());
         self.prune_links();
@@ -852,6 +910,9 @@ impl Sketch {
                     c.id
                 )));
             }
+            if !c.driven && matches!(&c.kind, WireConstraintKind::ArcLength { arc, .. } if arc == id) {
+                return Err(SketchError::Invalid(format!("3D dimension {} sets the length of `{id}`: delete it to break the arc", c.id)));
+            }
             let remap = |p: &mut WirePoint| -> Result<()> {
                 if p.wire != id {
                     return Ok(());
@@ -900,6 +961,8 @@ impl Sketch {
             piece.fit = fit;
             piece.arc = arc;
             piece.pts = pts;
+            // A piece is not the blend it was cut from.
+            piece.blend = None;
             new_wires.push(piece);
         }
         // The budget of the result: the old curve gone, every piece (the first too) in.
@@ -912,6 +975,8 @@ impl Sketch {
         }
         self.wires.splice(wi..=wi, new_wires);
         self.wire_constraints = constraints;
+        // A blend on the curve's end follows the last piece, which has that end now.
+        self.move_blend_ends(id, crate::wire_blend::WireEnd::End, &last);
         self.validate_wire_constraints()?;
         Ok(ids)
     }
