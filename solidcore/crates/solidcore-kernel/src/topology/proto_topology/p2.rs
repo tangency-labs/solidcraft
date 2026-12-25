@@ -3731,9 +3731,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     // other B-rep gets an edge between two vertices. Treat the proto
                     // edge as degenerate instead, as the short-curve branch above does,
                     // when the whole curve stays within its ends' reach of vd0 (its
-                    // ends are already one place there); a curve that leaves that
-                    // reach is a real intersection that neither the split nor the drop
-                    // keeps, so the Boolean is refused.
+                    // ends are already one place there). A curve that leaves that reach
+                    // is a real intersection. Where both its ends lie on vd0, within its
+                    // tolerance and the proto edge's, it is a closed edge on that one
+                    // vertex and stays as it is; the definitions beside it that stay in
+                    // reach are scraps of it at the vertex and are dropped alone (#39719).
+                    // Otherwise neither the split nor the drop keeps it, so the Boolean is
+                    // refused.
                     let on_vertex = match vd0 {
                         Some(vd0) => {
                             let v0 = self.vd_ref(vd0)?;
@@ -3750,6 +3754,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         // Every definition's curve, over its own interval, from its own
                         // ends: the proto edge may hold different curves.
                         let mut left = None;
+                        let mut rings = Vec::new();
                         for &ed in &eds {
                             let d = self.ed_ref(ed)?;
                             let ivl = d.xsect_interval();
@@ -3758,12 +3763,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                 curve.evaluate_point(k, ivl.min())?,
                                 curve.evaluate_point(k, ivl.max())?,
                             ];
-                            let reach = max2(centre.distance(ends[0]), centre.distance(ends[1]))
-                                + vd_tol
-                                + pe_tol;
+                            let far_end = max2(centre.distance(ends[0]), centre.distance(ends[1]));
+                            let reach = far_end + vd_tol + pe_tol;
                             if !curve_piece_within(curve, &ivl, centre, reach) {
-                                left = Some(reach);
-                                break;
+                                if far_end <= vd_tol + pe_tol {
+                                    rings.push(ed);
+                                } else {
+                                    left = Some(reach);
+                                    break;
+                                }
                             }
                         }
                         if let Some(reach) = left {
@@ -3776,8 +3784,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             self.note_self_loop_refusal(refusal.clone());
                             return Err(refusal);
                         }
-                        self.pe_clear_edge_defs(pe)?;
-                        for &ed in &eds {
+                        if rings.is_empty() {
+                            self.pe_clear_edge_defs(pe)?;
+                        }
+                        for &ed in eds.iter().filter(|ed| !rings.contains(ed)) {
+                            if !rings.is_empty() {
+                                self.pe_remove_edge_def(pe, ed)?;
+                            }
                             deleted.extend(self.destruct_and_delete(ed));
                         }
                     } else if add_vtx_def {
@@ -7197,6 +7210,40 @@ mod tests {
                 "the definition's curve copy is deleted"
             );
             assert_eq!(m.proto_edge(pe).unwrap().num_edge_definitions(), 0);
+            assert_eq!(m.proto_vertex(pv).unwrap().vertex_definitions().len(), 1);
+        }
+    }
+
+    /// A ring that runs 1e-3 out from a vertex and back to it, its ends 1.5e-5 to either side of
+    /// it: 3e-5 apart, past upstream's test (twice the proto edge's tolerance), but each within the
+    /// vertex's tolerance and the proto edge's together. It is a closed edge on that vertex, so it
+    /// is kept, neither dropped nor refused (#39719).
+    #[test]
+    fn resolve_self_loop_ring_with_both_ends_on_its_vertex_is_kept() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        for (pc1, pc2) in [
+            (vertex_pc(), region_pc(R1)),
+            (region_pc(R0), vertex_pc()),
+            (vertex_pc(), vertex_pc()),
+        ] {
+            let ring = NlCurve::new(
+                vec![
+                    CPoint::new(-1.5e-5, 0.0, 0.0, NOW),
+                    CPoint::new(-1e-3, 1e-3, 0.0, NOW),
+                    CPoint::new(1e-3, 1e-3, 0.0, NOW),
+                    CPoint::new(1.5e-5, 0.0, 0.0, NOW),
+                ],
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let ring = Curve::from(BSplineCurve::from_nurb(ring, 3, false));
+            let (mut m, pv, pe, result) = resolve_self_loop_along(ring, &pc1, &pc2);
+            assert!(result.unwrap().is_empty(), "no curve is deleted");
+            assert!(m.take_self_loop_refusal().is_none());
+            assert_eq!(m.proto_edge(pe).unwrap().num_edge_definitions(), 1);
             assert_eq!(m.proto_vertex(pv).unwrap().vertex_definitions().len(), 1);
         }
     }

@@ -1,0 +1,1 @@
+boolean: a ring that meets a vertex of the other body stays a closed edge there, also with a scrap of the intersection beside it, where the Boolean or Shell was refused (#39719)
