@@ -131,6 +131,19 @@ fn a_piece_is_not_given_the_name_of_another_body() {
 /// move of the block, and leaves them apart again.
 #[test]
 fn the_pieces_of_two_joins_are_renamed_one_at_a_time() {
+    // The first rename frees a number: the pieces of the other joins keep theirs.
+    for old in ["Body1", "Body1 (1)", "Body1 (2)", "Body1 (3)"] {
+        for new in ["Stopper", "Body1 (7)"] {
+            let mut s = Session::default();
+            bar_and_block(&mut s);
+            block(&mut s, "Body1", "Block2", [-8, -10, 0]);
+            block(&mut s, "Body1", "Block3", [20, -10, 0]);
+            run(&mut s, "solid.move", json!({"bodies": ["Body1 (2)", "Body1 (3)"], "translate": [0, 0, 50], "name": "Lift"}));
+            rename(&mut s, old, new, "three joins");
+            rename(&mut s, new, old, "three joins, back");
+        }
+    }
+
     let mut s = Session::default();
     bar_and_block(&mut s);
     block(&mut s, "Body1", "Block2", [-8, -10, 0]);

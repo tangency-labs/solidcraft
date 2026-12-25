@@ -3865,9 +3865,9 @@ fn split_pieces(s: &Session, fid: u64) -> Vec<String> {
 }
 
 /// The names now of the pieces that the joins at `from` and after it split off, by join, for each
-/// with a piece named after a body to rename (`derived`: `A (` for body `A`). A join that is
-/// suppressed or past the history marker has no pieces now. Where something in the design already
-/// has such a name, its pieces are read from the design built with every feature.
+/// with a piece whose name starts as one of `derived` does (`A (` for the pieces of body `A`). A join
+/// that is suppressed or past the history marker has no pieces now. Where something in the design
+/// already names such a body, its pieces are read from the design built with every feature.
 fn derived_piece_names(s: &Session, from: usize, derived: &[String]) -> Vec<(u64, Vec<String>)> {
     let after_one = |names: &[String]| names.iter().any(|n| derived.iter().any(|d| n.starts_with(d.as_str())));
     let mut found: Vec<(u64, Vec<String>)> = Vec::new();
@@ -3998,8 +3998,15 @@ fn apply_feature_body_renames(
         None => Vec::new(),
     };
     // So do the pieces joins split off. Otherwise a later feature on one would fail, and
-    // what is set for one, its material for example, would be lost (#40814).
-    let split_pins = at.map(|at| derived_piece_names(s, at, &derived_prefixes)).unwrap_or_default();
+    // what is set for one, its material for example, would be lost (#40814). The number of a piece
+    // depends on the other names too: with `A (1)` renamed, `A (2)` of a later join would become
+    // `A (1)`, and it would move up for a body given such a name.
+    let mut split_prefixes = derived_prefixes.clone();
+    for name in pairs.iter().flat_map(|(old, target)| [old, target]) {
+        let numbered = name.strip_suffix(')').and_then(|n| n.rsplit_once(" (")).filter(|(_, n)| n.parse::<usize>().is_ok());
+        split_prefixes.extend(numbered.map(|(base, _)| format!("{base} (")));
+    }
+    let split_pins = at.map(|at| derived_piece_names(s, at, &split_prefixes)).unwrap_or_default();
     // Frame members are named by their lines (#4003): each keeps the name it has now on its
     // line, whichever lines come and go later, and each renamed one takes its new name.
     let later_pins: Vec<Option<BTreeMap<String, String>>> = later.iter().map(|(id, ..)| member_pins(s, *id)).collect();
@@ -4096,7 +4103,7 @@ fn apply_feature_body_renames(
     }
     for (id, pieces) in &split_pins {
         let Some(f) = d.feature_mut(*id) else { continue };
-        for (k, name) in pieces.iter().enumerate().filter(|(_, name)| derived_prefixes.iter().any(|d| name.starts_with(d.as_str()))) {
+        for (k, name) in pieces.iter().enumerate().filter(|(_, name)| split_prefixes.iter().any(|d| name.starts_with(d.as_str()))) {
             store_split_name(f, k, name, false);
         }
     }
