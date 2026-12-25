@@ -111,8 +111,9 @@ pub struct Part {
     pub version: Option<String>,
     /// The files, by index, its own shape is in. More than one when the model is split.
     pub geometry: Vec<usize>,
-    /// Files that hold the same shape another way (a simplified form, another format).
-    pub alternatives: Vec<usize>,
+    /// The same shape another way (a simplified form, another format), each with all the files it is
+    /// in. One of them can be a file of `geometry` too.
+    pub alternatives: Vec<Vec<usize>>,
     /// The parts placed in it.
     pub children: Vec<Usage>,
 }
@@ -761,24 +762,38 @@ impl<'a> Reading<'a> {
         let tree = self.tree;
         let mut out = Vec::with_capacity(views.len());
         let mut named = 0usize;
+        let mut count = |files: &[usize]| {
+            named += files.len();
+            if named > MAX_FILES_NAMED { Err(Error::TooManyElements) } else { Ok(()) }
+        };
         for view in views {
             let defining: Vec<usize> = tree.each(view.node, "DefiningGeometry").collect();
-            let auxiliary: Vec<usize> = tree.each(view.node, "AuxiliaryGeometry").flat_map(|a| tree.each(a, "GeometricModel")).collect();
-            let defining = self.files_of(&defining, placing);
-            let auxiliary = self.files_of(&auxiliary, placing);
-            let documents = self.documents(view);
-            // Without a geometric model, the documents a part must conform to hold its shape (11.1).
-            let shape = if defining.is_empty() {
-                Shape { geometry: distinct(documents, &auxiliary), alternatives: distinct(auxiliary, &[]) }
-            } else {
-                let others = auxiliary.into_iter().chain(documents).collect();
-                Shape { alternatives: distinct(others, &defining), geometry: distinct(defining, &[]) }
-            };
-            named += shape.geometry.len() + shape.alternatives.len();
-            if named > MAX_FILES_NAMED {
-                return Err(Error::TooManyElements);
+            let mut geometry = distinct(self.files_of(&defining, placing));
+            // Each other model is a whole shape, with all the files it is split into.
+            let mut alternatives = Vec::new();
+            for model in tree.each(view.node, "AuxiliaryGeometry").flat_map(|a| tree.each(a, "GeometricModel")) {
+                let files = distinct(self.files_of(&[model], placing));
+                count(&files)?;
+                alternatives.push(files);
             }
-            out.push(shape);
+            let of_models: HashSet<usize> = geometry.iter().chain(alternatives.iter().flatten()).copied().collect();
+            let documents = self.documents(view);
+            if geometry.is_empty() {
+                // Without a geometric model, the documents a part must conform to hold its shape (11.1).
+                geometry = distinct(documents.into_iter().flatten().filter(|f| !of_models.contains(f)).collect());
+            } else {
+                // A document with nothing but files of the models is no other shape: it can be the
+                // document of one half of a split model (11.2).
+                for files in documents.into_iter().filter(|files| files.iter().any(|f| !of_models.contains(f))) {
+                    let files = distinct(files);
+                    count(&files)?;
+                    alternatives.push(files);
+                }
+            }
+            count(&geometry)?;
+            let own: HashSet<usize> = geometry.iter().copied().collect();
+            alternatives.retain(|files| files.iter().any(|f| !own.contains(f)));
+            out.push(Shape { geometry, alternatives });
         }
         Ok(out)
     }
@@ -806,12 +821,13 @@ impl<'a> Reading<'a> {
     }
 
     /// The files of the documents a view must conform to (11.1, 11.2), without those that are no
-    /// model of it (a drawing, a manual).
-    fn documents(&mut self, view: &View) -> Vec<usize> {
+    /// model of it (a drawing, a manual). Together those of one `DocumentDefinition`: a model split
+    /// into files has them in one, and alternatives in one document have one each.
+    fn documents(&mut self, view: &View) -> Vec<Vec<usize>> {
         const NO_MODEL: &[&str] =
             &["catalogue", "manual", "specification", "NC data", "FE data", "sample data", "process plan", "check plan", "drawing"];
         let tree = self.tree;
-        let mut files = Vec::new();
+        let mut out: Vec<Vec<usize>> = Vec::new();
         for assignment in tree.each(view.node, "DocumentAssignment") {
             let mandatory = tree.child(assignment, "Role").and_then(|r| self.class(r)).is_none_or(|r| r.eq_ignore_ascii_case("mandatory"));
             let document = tree.child(assignment, "AssignedDocument").and_then(|d| self.referred(d));
@@ -823,7 +839,7 @@ impl<'a> Reading<'a> {
             let definitions = |v: usize| tree.each(v, "Views").flat_map(|w| tree.each(w, "DocumentDefinition")).collect::<Vec<_>>();
             let definitions = match tree.name(document) {
                 "File" => {
-                    files.push(document);
+                    out.push(vec![document]);
                     Vec::new()
                 }
                 "Document" => versions(document).into_iter().flat_map(definitions).collect(),
@@ -831,18 +847,22 @@ impl<'a> Reading<'a> {
                 "DocumentDefinition" => vec![document],
                 _ => Vec::new(),
             };
-            let listed = definitions.into_iter().flat_map(|d| tree.each(d, "Files")).flat_map(|f| tree.each(f, "DigitalFile"));
-            files.extend(listed.filter_map(|f| self.object(f)).filter(|f| tree.name(*f) == "File"));
+            out.extend(definitions.into_iter().map(|d| {
+                let listed = tree.each(d, "Files").flat_map(|f| tree.each(f, "DigitalFile"));
+                listed.filter_map(|f| self.object(f)).filter(|f| tree.name(*f) == "File").collect::<Vec<_>>()
+            }));
         }
-        files.retain(|file| {
-            let kind = tree.child(*file, "FileType").and_then(|t| self.class(t)).unwrap_or_default();
-            let model = !NO_MODEL.iter().any(|n| n.eq_ignore_ascii_case(&kind));
-            if !model {
-                tree::count(&mut self.skipped, &format!("DigitalFile of type {kind}"));
-            }
-            model
-        });
-        files
+        for files in &mut out {
+            files.retain(|file| {
+                let kind = tree.child(*file, "FileType").and_then(|t| self.class(t)).unwrap_or_default();
+                let model = !NO_MODEL.iter().any(|n| n.eq_ignore_ascii_case(&kind));
+                if !model {
+                    tree::count(&mut self.skipped, &format!("DigitalFile of type {kind}"));
+                }
+                model
+            });
+        }
+        out
     }
 
     /// The views that stand at the top, by index: one for each part used nowhere, the newest version
@@ -932,7 +952,7 @@ impl<'a> Reading<'a> {
             }
             if let Some(shape) = shapes.get(at) {
                 part.geometry = shape.geometry.iter().map(|file| listed(*file, &mut out.files)).collect();
-                part.alternatives = shape.alternatives.iter().map(|file| listed(*file, &mut out.files)).collect();
+                part.alternatives = shape.alternatives.iter().map(|files| files.iter().map(|file| listed(*file, &mut out.files)).collect()).collect();
             }
             out.parts.push(part);
         }
@@ -983,7 +1003,7 @@ fn is_geometric_model(kind: &str) -> bool {
 #[derive(Default)]
 struct Shape {
     geometry: Vec<usize>,
-    alternatives: Vec<usize>,
+    alternatives: Vec<Vec<usize>>,
 }
 
 impl Shape {
@@ -992,9 +1012,9 @@ impl Shape {
     }
 }
 
-/// `nodes` without those in `but`, each once, in order.
-fn distinct(nodes: Vec<usize>, but: &[usize]) -> Vec<usize> {
-    let mut seen: HashSet<usize> = but.iter().copied().collect();
+/// `nodes`, each once, in order.
+fn distinct(nodes: Vec<usize>) -> Vec<usize> {
+    let mut seen = HashSet::new();
     nodes.into_iter().filter(|n| seen.insert(*n)).collect()
 }
 

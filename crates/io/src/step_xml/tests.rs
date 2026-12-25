@@ -289,6 +289,55 @@ fn files_named_as_documents() {
     assert_eq!(skipped, [("DigitalFile of type drawing", 1), ("DocumentAssignment", 1)]);
 }
 
+/// Another shape of a part keeps its files together: those of a model split into two, those of one
+/// definition of a document. A file of the part's own stays in it, a shape of nothing else is none, and
+/// neither is the document of one half of a split model (11.2).
+#[test]
+fn another_shape_keeps_its_files_together() {
+    let model = |uid: &str, files: &[&str]| {
+        let related: String = files
+            .iter()
+            .map(|f| format!(r#"<RepresentationRelationship uid="r-{uid}-{f}" xsi:type="n0:GeneralGeometricRepresentationRelationship"><Related uidRef="m-{f}"/></RepresentationRelationship>"#))
+            .collect();
+        format!(
+            r#"<RepresentationContext uid="c-{uid}"><Representations><Representation uid="{uid}" xsi:type="n0:ComposedGeometricModel">{related}</Representation></Representations></RepresentationContext>"#
+        )
+    };
+    let document = |uid: &str, definitions: &[&[&str]]| {
+        let definitions: String = definitions
+            .iter()
+            .enumerate()
+            .map(|(i, files)| {
+                let files: String = files.iter().map(|f| format!(r#"<DigitalFile uidRef="f-{f}"/>"#)).collect();
+                format!(r#"<DocumentDefinition uid="{uid}-{i}" xsi:type="n0:DigitalDocumentDefinition"><Files>{files}</Files></DocumentDefinition>"#)
+            })
+            .collect();
+        format!(
+            r#"<Document uid="{uid}"><Versions><DocumentVersion uid="{uid}-v"><Views>{definitions}</Views></DocumentVersion></Versions></Document>"#
+        )
+    };
+    let view = [
+        shape("own.jt"),
+        r#"<AuxiliaryGeometry><GeometricModel uidRef="halves"/><GeometricModel uidRef="m-own.jt"/><GeometricModel uidRef="with-own"/></AuxiliaryGeometry>"#.into(),
+        ["d1", "d2"].map(|d| format!(r#"<DocumentAssignment uid="da-{d}"><AssignedDocument uidRef="{d}"/></DocumentAssignment>"#)).concat(),
+    ]
+    .concat();
+    let files = ["own.jt", "a.stp", "b.stp", "c.stp", "d.stp", "e.stp", "f.stp"];
+    let objects = [
+        part("a", &view),
+        model("halves", &["a.stp", "b.stp"]),
+        model("with-own", &["own.jt", "c.stp"]),
+        document("d1", &[&["b.stp"]]),
+        document("d2", &[&["d.stp", "e.stp"], &["f.stp"]]),
+        files.map(stored).concat(),
+    ];
+    let s = read_ok(&file(&objects.concat())).structure;
+    let names = |shape: &[usize]| shape.iter().map(|i| s.files[*i].path.as_str()).collect::<Vec<_>>();
+    assert_eq!(names(&s.parts[0].geometry), ["own.jt"]);
+    let others: Vec<_> = s.parts[0].alternatives.iter().map(|files| names(files)).collect();
+    assert_eq!(others, [vec!["a.stp", "b.stp"], vec!["own.jt", "c.stp"], vec!["d.stp", "e.stp"], vec!["f.stp"]]);
+}
+
 /// Geometry at assembly level and a split model: a composed model names others in the same place.
 #[test]
 fn a_composed_model_brings_the_files_it_is_made_of() {

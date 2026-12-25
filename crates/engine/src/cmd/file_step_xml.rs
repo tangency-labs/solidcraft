@@ -6,7 +6,7 @@
 //! The file is untrusted, and so are the names in it: only files in its own folder or below it are
 //! opened, and every file is read before the design is changed.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use cad_geom::affine::from_axes;
@@ -141,42 +141,60 @@ impl PartFiles<'_> {
             .map_err(|e| (Why::Broken, Some(e.to_string())))
     }
 
-    /// The files that hold the shape of the part `index`, read. Where none of its own can be, one
-    /// that holds the same shape another way, in the same place.
-    fn of_part(&mut self, structure: &Structure, index: usize) -> Vec<String> {
-        let Some(part) = structure.parts.get(index) else { return Vec::new() };
+    /// Read `files`, those one shape of the part `index` is in: the keys of the ones that could be
+    /// read, each once, and the others. A shape is whole when there are no others.
+    fn shape(&mut self, structure: &Structure, index: usize, files: &[usize]) -> (Vec<String>, BTreeSet<Unread>) {
         let apart = self.apart;
-        let file = |i: &usize| structure.files.get(*i).map(|file| (file, apart.contains(&(index, *i))));
-        let (mut keys, mut unread) = (Vec::new(), Vec::new());
-        for (file, apart) in part.geometry.iter().filter_map(file) {
-            match self.open(file, apart) {
-                Ok(key) => keys.push(key),
-                Err(why) => unread.push(why),
+        let (mut keys, mut seen, mut unread) = (Vec::new(), HashSet::new(), BTreeSet::new());
+        for (i, file) in files.iter().filter_map(|i| Some((*i, structure.files.get(*i)?))) {
+            match self.open(file, apart.contains(&(index, i))) {
+                // One part can name a file twice.
+                Ok(key) if seen.insert(key.clone()) => keys.push(key),
+                Ok(_) => {}
+                Err(why) => {
+                    unread.insert(why);
+                }
             }
         }
-        if keys.is_empty() {
-            for (file, apart) in part.alternatives.iter().filter_map(file) {
-                match self.open(file, apart) {
-                    Ok(key) => {
-                        if let Some((_, named, _)) = unread.first() {
-                            self.replaced.add(|| format!("`{}` in place of `{named}` (part `{}`)", file.path, part.label()));
-                        }
-                        unread.clear();
-                        keys.push(key);
-                        break;
-                    }
-                    // What the part's own file is has been said.
-                    Err(why) if unread.is_empty() || why.0 == Why::Elsewhere => unread.push(why),
-                    Err(_) => {}
+        (keys, unread)
+    }
+
+    /// The files that hold the shape of the part `index`, read. Where none of its own can be, those
+    /// of one that is the same shape another way, in the same place: the first that can be read
+    /// whole, else the first of which anything can.
+    fn of_part(&mut self, structure: &Structure, index: usize) -> Vec<String> {
+        let Some(part) = structure.parts.get(index) else { return Vec::new() };
+        let has_own = !part.geometry.is_empty();
+        let shapes: Vec<&[usize]> = has_own.then_some(&part.geometry).into_iter().chain(&part.alternatives).map(Vec::as_slice).collect();
+        let (mut chosen, mut unread) = (None, BTreeSet::new());
+        for (at, files) in shapes.iter().enumerate() {
+            let (keys, missing) = self.shape(structure, index, files);
+            if missing.is_empty() && !keys.is_empty() {
+                // Nothing is missing from the part, whatever was tried before.
+                unread.clear();
+                chosen = Some((at, keys));
+                break;
+            }
+            unread.extend(missing);
+            if chosen.is_none() && !keys.is_empty() {
+                chosen = Some((at, keys));
+                if at == 0 && has_own {
+                    break;
                 }
             }
         }
         for why in unread {
             self.unread.entry(why).or_default().add(|| format!("`{}`", part.label()));
         }
-        // One part can name a file twice.
-        let mut seen = HashSet::new();
-        keys.retain(|key| seen.insert(key.clone()));
+        let Some((at, keys)) = chosen else { return Vec::new() };
+        if let Some(first) = shapes.first().filter(|_| at > 0) {
+            self.replaced.add(|| {
+                let (mut read, mut named) = (Named::default(), Named::default());
+                keys.iter().for_each(|key| read.add(|| format!("`{key}`")));
+                first.iter().filter_map(|i| structure.files.get(*i)).for_each(|file| named.add(|| format!("`{}`", file.path)));
+                format!("{read} in place of {named} (part `{}`)", part.label())
+            });
+        }
         keys
     }
 
@@ -323,6 +341,9 @@ pub(super) fn add(
     if contents.iter().all(|(_, keys)| keys.is_empty()) {
         return Err(failed(nothing_read(&unread)));
     }
+    // A file read to see whether a shape is whole there is in no part when another shape was taken.
+    let used: HashSet<&String> = contents.iter().flat_map(|(_, keys)| keys).collect();
+    files.read.retain(|key, _| used.contains(key));
     let mut said = warnings;
     if layout.refused.count > 0 {
         let parts = counted(layout.refused.count, "part was", "parts were");
@@ -577,7 +598,7 @@ mod tests {
             .map(|text| solidcraft_io::step_import_feature(text.as_bytes(), "b.stp").unwrap())
             .unwrap();
         files.read.insert("b.stp".into(), Ok(sf));
-        let part = step_xml::Part { name: Some("B".into()), geometry: vec![0], alternatives: vec![1], ..Default::default() };
+        let part = step_xml::Part { name: Some("B".into()), geometry: vec![0], alternatives: vec![vec![1]], ..Default::default() };
         let alone = step_xml::Part { alternatives: Vec::new(), ..part.clone() };
         let structure = Structure {
             files: ["b.jt", "b.stp"].map(|p| File { path: p.into(), format: Some("some format".into()) }).to_vec(),
@@ -587,6 +608,17 @@ mod tests {
         assert_eq!(files.of_part(&structure, 0), ["b.stp"]);
         assert_eq!((files.unread(), files.replaced.to_string()), (vec![], "`b.stp` in place of `b.jt` (part `B`)".to_string()));
         assert!(files.of_part(&structure, 1).is_empty());
-        assert_eq!(files.unread(), ["1 part file is in a format that is not read from a STEP XML file yet: `b.jt` (part `B`): some format"]);
+        let jt = "1 part file is in a format that is not read from a STEP XML file yet: `b.jt` (part `B`): some format";
+        assert_eq!(files.unread(), [jt]);
+
+        // A shape with a file of the part's own is not whole without that one: another goes before it,
+        // and without another its missing file is told.
+        for (alternatives, unread) in [(vec![vec![1, 0], vec![1]], vec![]), (vec![vec![1, 0]], vec![jt])] {
+            (files.unread, files.replaced) = Default::default();
+            let part = step_xml::Part { name: Some("B".into()), geometry: vec![0], alternatives, ..Default::default() };
+            assert_eq!(files.of_part(&Structure { parts: vec![part], ..structure.clone() }, 0), ["b.stp"]);
+            assert_eq!(files.unread(), unread);
+            assert_eq!(files.replaced.to_string(), "`b.stp` in place of `b.jt` (part `B`)");
+        }
     }
 }

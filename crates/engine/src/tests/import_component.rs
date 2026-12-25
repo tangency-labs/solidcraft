@@ -782,6 +782,69 @@ fn a_step_xml_part_file_in_another_place_does_not_stand_in_for_a_missing_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a STEP XML file says of a part `Part` whose own shape is in the first of `shapes`, with the
+/// other shapes after it: each is split into the files it lists. To be put in place of the
+/// `DefiningGeometry` of [`step_xml`], and the models and files they refer to.
+fn split_shapes(shapes: &[&[&str]]) -> (String, String) {
+    let (mut others, mut objects) = (String::new(), String::new());
+    for (i, files) in shapes.iter().enumerate() {
+        if i > 0 {
+            others += &format!("<GeometricModel uidRef=\"shape{i}\"/>");
+        }
+        let related: String = files
+            .iter()
+            .map(|f| {
+                format!(
+                    "<RepresentationRelationship uid=\"r{i}-{f}\" xsi:type=\"n0:GeneralGeometricRepresentationRelationship\"><Related uidRef=\"m-{f}\"/></RepresentationRelationship>"
+                )
+            })
+            .collect();
+        objects += &format!(
+            "<RepresentationContext uid=\"cs{i}\"><Representations><Representation uid=\"shape{i}\" xsi:type=\"n0:ComposedGeometricModel\">{related}</Representation></Representations></RepresentationContext>"
+        );
+        for f in *files {
+            objects += &format!(
+                "<RepresentationContext uid=\"c-{f}\"><Representations><Representation uid=\"m-{f}\" xsi:type=\"n0:ExternalGeometricModel\"><ExternalFile uidRef=\"f-{f}\"/></Representation></Representations></RepresentationContext>\
+                 <File uid=\"f-{f}\" xsi:type=\"n0:DigitalFile\"><Locations><ExternalItem uid=\"e-{f}\"><Id id=\"{f}\"/></ExternalItem></Locations></File>"
+            );
+        }
+    }
+    let others = if others.is_empty() { others } else { format!("<AuxiliaryGeometry>{others}</AuxiliaryGeometry>") };
+    (format!("<DefiningGeometry uidRef=\"shape0\"/>{others}"), objects)
+}
+
+/// Another shape of a part can be split into files too. It stands in with all of them, and one that
+/// is there as a whole goes before one with a file missing. By hand: the halves are boxes of
+/// 1 × 2 × 3 and 4 × 5 × 6 and the simple shape one of 7 × 8 × 9, all moved by 100 with the part.
+#[test]
+fn a_step_xml_shape_split_into_files_stands_in_whole_or_what_is_missing_is_told() {
+    let dir = temp_dir("stpx-split");
+    let (defining, objects) = split_shapes(&[&["own.stp"], &["half-1.stp", "half-2.stp"], &["simple.stp"]]);
+    let placed = [("Part", "part.1", cartesian(NO_TURN, "100 0 0"))];
+    let xml = step_xml("milli metre", &[("Top", "", &placed), ("Part", "unused.stp", &[])], &objects);
+    let path = written(&dir, "top.stpx", &xml.replace("<DefiningGeometry uidRef=\"m1\"/>", &defining));
+    let import = || {
+        let mut s = Session::default();
+        let r = run(&mut s, "file.insert_step", json!({"path": path}));
+        (shown_boxes(&s), warnings(&r))
+    };
+    let read = |files: &str| format!("1 part was read from another file: {files} in place of `own.stp` (part `Part`)");
+    let half_1 = [100.0, 0.0, 0.0, 101.0, 2.0, 3.0];
+
+    box_file(&dir, "half-1.stp", [1.0, 2.0, 3.0]);
+    box_file(&dir, "half-2.stp", [4.0, 5.0, 6.0]);
+    box_file(&dir, "simple.stp", [7.0, 8.0, 9.0]);
+    assert_eq!(import(), (boxes(&[half_1, [100.0, 0.0, 0.0, 104.0, 5.0, 6.0]]), vec![read("`half-1.stp`, `half-2.stp`")]));
+
+    std::fs::remove_file(dir.join("half-2.stp")).unwrap();
+    assert_eq!(import(), (boxes(&[[100.0, 0.0, 0.0, 107.0, 8.0, 9.0]]), vec![read("`simple.stp`")]));
+
+    std::fs::remove_file(dir.join("simple.stp")).unwrap();
+    let missing = "3 part files were not found: `half-2.stp` (part `Part`), `own.stp` (part `Part`), `simple.stp` (part `Part`)".to_string();
+    assert_eq!(import(), (boxes(&[half_1]), vec![missing, read("`half-1.stp`")]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A link in the folder that leads out of it is as good as `..`.
 #[cfg(unix)]
 #[test]
