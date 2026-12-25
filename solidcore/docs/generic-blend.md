@@ -1248,6 +1248,25 @@ floor, turned a whole turn about the axis and cut from the part (`blend::rim_run
 face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
 `blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
 
+A convex round wider than a face beside its edge can also run into the wall or floor past that face's
+concave far edge. Rolled past, it is the round on the faces carried on, trimmed at its crease with the
+wall's plane, so it takes the whole narrow face and ends on the wall (solidcraft#22150):
+
+- **A boss's top.** A round boss sticks out of a flat wall by less than the radius, and the arc round
+  its flat top is rounded. The ball's contact circle on the top's plane, `rho - r` about the axis, lies
+  wholly behind the wall. The round's section is turned about the axis, as a whole rim's is, and cut
+  off by the wall's plane (`blend::run_out::plan_past_narrow_side`, `RunOut::wall`). The boss's side must hold the ball's other contact, and
+  `r < rho`. Kept edges are not built here. Test: `blend_room.rs`
+  `an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_wall`.
+- **A bore's wall above its floor.** The rim of a slot or groove in a bore is rounded wider than the
+  strip of the bore down to its flat floor. The bore is carried on below the floor, the round built
+  there, and the body's material below the floor given back (`blend::round_into_wall::plan_bores`,
+  `WallColumn::bore`), tried after the walls on flat faces, whether or not one was planned. Every
+  other picked edge is rounded after that (`blend::round_into_wall::turns`): the material given back
+  reaches past the round and would undo a round on the part's outside. Tests: `blend_room.rs`
+  `a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor`,
+  `a_bore_round_past_its_floor_keeps_the_round_of_the_cup_s_outer_edge`.
+
 A convex round along a straight edge between planes can end on a plane that no single face covers:
 under a slab that stands on part of a block's top, the slab's underside covers one part of the end
 and the block's top the other, in the same plane and facing the other way. Where the executives,

@@ -5972,7 +5972,8 @@ fn blend_routes(
             // trimmed at its crease with the floor's plane, as a round wider than its wall is
             // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past);
             // a whole circular rim's round or chamfer likewise, its section turned about the
-            // rim's axis ([`solidcore::blend::rim_run_out`])
+            // rim's axis ([`solidcore::blend::rim_run_out`]); and, rolled past, the round of the
+            // arc round a boss's top that sticks out of a wall by less than the radius (#22150)
             if matches!(kind, Blend::Round | Blend::Chamfer)
                 && in_turn == InTurn::No
                 && !any_swept(turn, edge_turns)
@@ -11078,18 +11079,22 @@ enum RunOutPlan {
     },
 }
 
-/// A run-out's section carried along its edge's line, as the record's planar region.
+/// A run-out's section carried along its edge's line, as the record's planar region, or turned
+/// about its edge's axis and cut off by a wall's plane.
 struct Prism {
     plane: solidcore_record::Plane,
     section: solidcore_record::Loop2,
     from: f64,
     to: f64,
-    /// A whole circular rim's run-out: its section's pieces in space and the axis they are
-    /// turned a whole turn about, instead of the prism ([`solidcore::blend::run_out::RunOut::about`]).
+    /// A whole circular rim's run-out, or a boss's arc's: its section's pieces in space and the
+    /// axis they are turned a whole turn about, instead of the prism
+    /// ([`solidcore::blend::run_out::RunOut::about`]).
     turned: Option<(
         Vec<solidcore::blend::run_out::SectionPiece>,
         solidcore::blend::run_out::RevolveAxis,
     )>,
+    /// The wall the turned section is cut off by ([`solidcore::blend::run_out::RunOut::wall`]).
+    wall: Option<solidcore::blend::run_out::WallCut>,
 }
 
 impl Prism {
@@ -11172,7 +11177,32 @@ impl Prism {
             from: p.from,
             to: p.to,
             turned: p.about.map(|axis| (p.section_pieces(), axis)),
+            wall: p.wall,
         }
+    }
+
+    /// The part of `ring` on the outward side of the plane of `wall`.
+    ///
+    /// # Errors
+    /// The kernel's errors from the extrusion and the boolean; [`Error::Empty`] where nothing of
+    /// it lies there.
+    fn in_front_of(ring: Body, wall: &solidcore::blend::run_out::WallCut) -> Result<Body> {
+        let a3 = |v: Vec3| [v.x, v.y, v.z];
+        let [c0, c1, c2, c3] = wall.corners;
+        let outline =
+            [(c0, c1), (c1, c2), (c2, c3), (c3, c0)].map(|(a, b)| crate::sweep::Curve::Line {
+                start: a3(a),
+                end: a3(b),
+            });
+        let ahead = crate::sweep::extrude(
+            &outline,
+            a3(wall.out),
+            wall.depth,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )?;
+        crate::boolean::boolean(ring, ahead, crate::BooleanOp::Intersect)?.ok_or(Error::Empty)
     }
 
     /// The prism as a body, the faces of it that run-out `p`'s blend makes marked
@@ -11210,13 +11240,17 @@ impl Prism {
                     },
                 })
                 .collect();
-            crate::sweep::revolve(
+            let ring = crate::sweep::revolve(
                 &profile,
                 a3(axis.origin),
                 a3(axis.direction),
                 std::f64::consts::TAU,
                 true,
-            )?
+            )?;
+            match &self.wall {
+                Some(wall) => Self::in_front_of(ring, wall)?,
+                None => ring,
+            }
         } else {
             crate::prism::extrude_planar_regions(
                 &self.plane,

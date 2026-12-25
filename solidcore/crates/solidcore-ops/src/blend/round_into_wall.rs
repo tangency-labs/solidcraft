@@ -58,18 +58,26 @@
 //! gives nothing, the blend is built again with the columns of the faces whose every foot
 //! closes into a loop, alone: the plan as it was before feet that close no loop were planned,
 //! so a blend that built then is not refused because of them.
-
 //!
 //! A wall standing on a sphere is planned apart ([`plan_on_spheres`]) and has no column: its
 //! solid (the part within a box round its foot, less the ball) is cut from the part, and carried
 //! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]).
+//!
+//! A round on a bore's wall that runs into the bore's flat floor is one more plan
+//! (solidcraft#22150, [`WallColumn::bore`]): the bore is cut on below its floor, the round made
+//! there, and the part's material below the floor given back; the picked edges off the bore's
+//! wall are blended after that, as that material would give their blends back too. It is tried
+//! after the plans above ([`past_bores`]): a wall on a flat face can be planned that the round
+//! stays clear of, a groove's side.
 
 use solidcore::blend::round_into_wall::{
     any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
-    plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall, WallColumn, WallPiece,
+    plan_bores, plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall, WallColumn,
+    WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
-use solidcore::topology::{edge, EdgeId};
+use solidcore::kernel::Kernel;
+use solidcore::topology::{edge, Brep, EdgeId};
 use solidcore::{EntityRef, Vec3};
 
 use super::{
@@ -492,23 +500,191 @@ pub(super) fn blend_into_walls(
         let (copy, seen) = body.copy_counted()?;
         (copy, None, seen)
     };
-    let planned = with_body("blend_into_walls", &snapshot, |k, b| {
-        let edge_order = copied_order
-            .as_ref()
-            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let mut picked = Vec::with_capacity(edges.len());
-        for &i in edges {
-            match edge_order.get(i) {
-                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
-                _ => return Ok(Ok(None)),
+    let part = Part {
+        body,
+        snapshot: &snapshot,
+        order: copied_order.as_ref(),
+        seen,
+    };
+    let answer = into_planned_walls(
+        part,
+        kind,
+        edges,
+        size,
+        options,
+        no_room,
+        split,
+        square_runs,
+        pieces,
+    )?;
+    // (solidcraft#22150) no wall on a flat face is in the way, or carrying those on does not
+    // build it: a groove's side is planned from its distance to the edge, and the round can stay
+    // clear of it and run into the bore's floor. A round's only: a chamfer past the face it runs
+    // along keeps its refusal. A lone round that keeps the far edge of the face it is wider than
+    // ([`EdgeOverflow`]) does not run past it: the run-outs tried next keep that edge
+    let keep_edges = edges.len() == 1 && options.edge_overflow.keeps_edges();
+    if answer.is_some() || kind != Blend::Round || no_room || square_runs || keep_edges {
+        return Ok(answer);
+    }
+    past_bores(part, edges, size, options, split, pieces)
+}
+
+/// The part a blend into walls is made on.
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    /// The caller's body, which takes the result.
+    body: &'a Body,
+    /// A copy of it, which the plan and the build read.
+    snapshot: &'a Body,
+    /// The caller's order, on the copy.
+    order: Option<&'a crate::Order>,
+    /// How often the body had been opened to change when it was copied.
+    seen: u64,
+}
+
+/// The edges at `edges` of `b` (through `order`), where all of them are convex; `None` where one
+/// is concave (a blend that adds material is the overflow's, not this) or not found.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+fn convex_edges(
+    k: &Kernel,
+    b: &mut Brep,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> solidcore::Result<Option<Vec<EdgeId>>> {
+    let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+    let mut picked = Vec::new();
+    for &i in edges {
+        match edge_order.get(i) {
+            Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+            _ => return Ok(None),
+        }
+    }
+    for &e in &picked {
+        if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(picked))
+}
+
+/// The middle of each of `picked`, by which it is found again. `None` where one has none.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+fn middles(k: &Kernel, b: &Brep, picked: &[EdgeId]) -> solidcore::Result<Option<Vec<[f64; 3]>>> {
+    let mut mids = Vec::new();
+    for &e in picked {
+        match edge_point(k, b, e)? {
+            Some(p) => mids.push(p),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(mids))
+}
+
+/// The round of `size` on the edges at `edges` of a bore's wall, refused as running into the bore's
+/// flat floor (solidcraft#22150): built on the bore carried on below the floor, the material there
+/// given back, and then every other picked edge blended on that ([`turns`]). `None`, the body
+/// untouched, where no such floor is planned or a step gives nothing or fails.
+///
+/// # Errors
+/// As [`blend_into_walls`].
+fn past_bores(
+    part: Part<'_>,
+    edges: &[usize],
+    size: f64,
+    options: BlendOptions,
+    split: SplitEnds,
+    pieces: Pieces<'_>,
+) -> Result<Option<IntoWalls>> {
+    let planned = with_body("blend_into_walls", part.snapshot, |k, b| {
+        let Some(picked) = convex_edges(k, b, part.order, edges)? else {
+            return Ok(Ok(None));
+        };
+        let columns = plan_bores(k, b, &picked, size)?;
+        if columns.is_empty() {
+            return Ok(Ok(None));
+        }
+        let Some(order) = turns(k, b, &picked, &columns, size)? else {
+            return Ok(Ok(None));
+        };
+        let Some(mids) = middles(k, b, &picked)? else {
+            return Ok(Ok(None));
+        };
+        let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+        Ok(Ok::<_, Error>(Some((columns, order, picked, mids, expect))))
+    })??;
+    let Some((columns, order, picked, mids, expect)) = planned else {
+        return Ok(None);
+    };
+    let through = |places: &[usize]| Set {
+        mids: places
+            .iter()
+            .filter_map(|&i| mids.get(i).copied())
+            .collect(),
+        picked: places
+            .iter()
+            .filter_map(|&i| picked.get(i).copied())
+            .collect(),
+    };
+    let first: Vec<Set> = order.first.iter().map(|set| through(set)).collect();
+    let steps = Steps {
+        ends: None,
+        expect,
+        kind: Blend::Round,
+        size,
+        options,
+        split,
+        pieces,
+    };
+    match build(
+        part.snapshot,
+        &columns,
+        &[],
+        &first,
+        &through(&order.second),
+        steps,
+    ) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Ok(Some(Built::Made(out, made))) => {
+            if part.body.take_from_unchanged(&out, part.seen) {
+                Ok(Some(IntoWalls::Made(made)))
+            } else {
+                Err(Error::ChangedMeanwhile)
             }
         }
-        // convex edges only: a blend that adds material is the overflow's, not this
-        for &e in &picked {
-            if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
-                return Ok(Ok(None));
-            }
-        }
+        // the kernel's refusal stands
+        Ok(Some(Built::TooLarge { .. }) | None) | Err(_) => Ok(None),
+    }
+}
+
+/// [`blend_into_walls`] on the walls that [`plan`] and [`plan_on_spheres`] find.
+///
+/// # Errors
+/// As [`blend_into_walls`].
+fn into_planned_walls(
+    part: Part<'_>,
+    kind: Blend,
+    edges: &[usize],
+    size: f64,
+    options: BlendOptions,
+    no_room: bool,
+    split: SplitEnds,
+    square_runs: bool,
+    pieces: Pieces<'_>,
+) -> Result<Option<IntoWalls>> {
+    let Part {
+        body,
+        snapshot,
+        order: copied_order,
+        seen,
+    } = part;
+    let planned = with_body("blend_into_walls", snapshot, |k, b| {
+        let Some(picked) = convex_edges(k, b, copied_order, edges)? else {
+            return Ok(Ok(None));
+        };
         let columns = plan(k, b, &picked, size, square_runs)?;
         // walls on a sphere: a round's only, and not where there was no room on a flat face. Not
         // in the last answer either: the call before it tried them
@@ -548,14 +724,10 @@ pub(super) fn blend_into_walls(
         // the part without the walls (each set that meets in corners a blend of its own),
         // and, where a wall's foot is left open, every other picked edge next, on what
         // those left. `None` where no order builds them all
-        let order = turns(b, &picked, &columns)?;
-        let mut mids = Vec::with_capacity(picked.len());
-        for &e in &picked {
-            match edge_point(k, b, e)? {
-                Some(p) => mids.push(p),
-                None => return Ok(Ok(None)),
-            }
-        }
+        let order = turns(k, b, &picked, &columns, size)?;
+        let Some(mids) = middles(k, b, &picked)? else {
+            return Ok(Ok(None));
+        };
         let ends = if square_runs {
             Some(end_points(b, &picked)?)
         } else {
@@ -614,7 +786,7 @@ pub(super) fn blend_into_walls(
         let first: Vec<Set> = order.first.iter().map(|set| through(set)).collect();
         let second = through(&order.second);
         if let Some(&at) = first.iter().flat_map(|set| &set.mids).next() {
-            let built = build(&snapshot, &columns, &[], &first, &second, steps);
+            let built = build(snapshot, &columns, &[], &first, &second, steps);
             // another opening within the columns' outlines (the next window, a thin wall
             // away): once more with the outlines close beside the walls, where the first gave
             // nothing
@@ -627,7 +799,7 @@ pub(super) fn blend_into_walls(
                     .iter()
                     .map(|c| c.drawn_in().unwrap_or_else(|| c.clone()))
                     .collect();
-                match build(&snapshot, &near, &[], &first, &second, steps) {
+                match build(snapshot, &near, &[], &first, &second, steps) {
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                     Ok(Some(Built::Made(out, made))) => return take(&out, made),
                     Ok(Some(Built::TooLarge { .. }) | None) | Err(_) => {}
@@ -674,7 +846,7 @@ pub(super) fn blend_into_walls(
             .collect();
         if !closed.is_empty() {
             match build(
-                &snapshot,
+                snapshot,
                 &closed,
                 &[],
                 &[every_edge()],
@@ -712,7 +884,7 @@ pub(super) fn blend_into_walls(
                 through(&[]),
             ),
         };
-        match build(&snapshot, &flat, &spheres, &first, &second, steps) {
+        match build(snapshot, &flat, &spheres, &first, &second, steps) {
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Ok(Some(Built::Made(out, made))) => return take(&out, made),
             // as on `main`: the error stands where the kernel's refusal would
@@ -928,6 +1100,45 @@ fn build(
     // in place of one per piece
     let mut leaning: Option<Body> = None;
     for column in columns {
+        if let Some(wide) = column.bore {
+            // the round reaches out past the bore below its floor too, so what is given back
+            // reaches further than what is cut
+            let circle: Vec<Curve> = column
+                .pieces
+                .iter()
+                .map(|piece| match piece {
+                    WallPiece::Arc {
+                        center,
+                        axis,
+                        reference,
+                        sweep,
+                        ..
+                    } => curve(&WallPiece::Arc {
+                        center: *center,
+                        axis: *axis,
+                        reference: *reference,
+                        radius: wide,
+                        sweep: *sweep,
+                    }),
+                    other => curve(other),
+                })
+                .collect();
+            let slab = swept(&circle, column.up, column.above)?;
+            let Some(given) =
+                crate::boolean::boolean(snapshot.copy()?, slab, BooleanOp::Intersect)?
+            else {
+                return Ok(None);
+            };
+            back.push(given);
+            let profile: Vec<Curve> = column.pieces.iter().map(curve).collect();
+            let carried_on = swept(&profile, column.up, column.above)?;
+            let Some(cut) = crate::boolean::boolean(without, carried_on, BooleanOp::Subtract)?
+            else {
+                return Ok(None);
+            };
+            without = cut;
+            continue;
+        }
         let [c0, c1, c2, c3] = column.box_corners;
         let rect: Vec<Curve> = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
             .into_iter()
