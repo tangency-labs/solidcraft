@@ -3171,3 +3171,41 @@ fn side_distances_round_a_cylinder_cross_its_seam() {
         }
     }
 }
+
+/// Two chains of record curves (#40207): a line of 40 in two pieces against a line 0.3 off that
+/// stops at 30, measured to 0.01 past its end; the mean and the largest are of what is compared.
+/// The pieces go in as they are, whatever their order, and a bad one is an argument error.
+#[test]
+fn curves_apart_measure_one_chain_against_another() {
+    use solidcore_ops::curves_apart::{curves_apart, ApartAsked};
+    let line = |start, end| (Curve::Line { start, end }, [0.0, 1.0]);
+    let a = [
+        line([20.0, 0.0, 0.0], [40.0, 0.0, 0.0]),
+        line([0.0, 0.0, 0.0], [20.0, 0.0, 0.0]),
+    ];
+    let b = [line([0.0, 0.0, 0.3], [30.0, 0.0, 0.3])];
+    let asked = ApartAsked {
+        spacing: 0.5,
+        past: 0.01,
+        within: None,
+    };
+    let g = curves_apart(&a, &b, asked).unwrap();
+    let largest = g.stations[g.largest.unwrap()];
+    assert!(near(largest.distance, 0.3, 1e-12) && near(largest.foot.z, 0.3, 1e-12));
+    assert!(near(g.mean.unwrap(), 0.3, 1e-12));
+    assert!(near(g.length, 40.0, 1e-9) && near(g.compared, 30.01, 1e-6));
+    let refused = |a: &[(Curve, [f64; 2])], b: &[(Curve, [f64; 2])], asked| {
+        assert!(matches!(curves_apart(a, b, asked), Err(Error::Argument)));
+    };
+    refused(&[line([f64::NAN; 3], [0.0; 3])], &b, asked);
+    refused(&a, &[], asked);
+    refused(&a, &[(b[0].0.clone(), [1.0, 0.0])], asked);
+    refused(
+        &a,
+        &b,
+        ApartAsked {
+            spacing: 0.0,
+            ..asked
+        },
+    );
+}

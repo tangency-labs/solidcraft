@@ -9,7 +9,7 @@
 //!
 //! | Rust | Upstream |
 //! |------|----------|
-//! | [`curve_gaps`] | (none) |
+//! | [`curves_apart`] | (none) |
 //!
 //! Deviations: no upstream counterpart. [`crate::query::deviation::curve_deviation`] measures one
 //! whole curve against another whole one at even steps of its parameter, and knows no ends.
@@ -29,7 +29,7 @@ use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::query::api_queries::curve_arc_length;
 
-const OP: &str = "query::curve_gap";
+const OP: &str = "query::curves_apart";
 
 /// The fewest and the most steps the first curve is measured in, whatever the spacing asked.
 pub const MIN_STEPS: f64 = 64.0;
@@ -51,9 +51,9 @@ const GOLDEN: f64 = 0.618_033_988_749_894_9;
 /// A curve as the pieces it is made of, in any order: each a curve and its interval on it.
 pub type Pieces<'a> = &'a [(Record, [f64; 2])];
 
-/// What [`curve_gaps`] is asked, in mm.
+/// What [`curves_apart`] is asked, in mm.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GapsAsked {
+pub struct ApartAsked {
     /// The most length of the first curve between two stations ([`MIN_STEPS`], [`MAX_STEPS`]).
     pub spacing: f64,
     /// How far past an end of the second curve a point still counts as opposite it.
@@ -64,7 +64,7 @@ pub struct GapsAsked {
 
 /// A station of the first curve and the nearest point of the second.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CurveGap {
+pub struct ApartStation {
     /// The piece of the first curve the station is on.
     pub piece: usize,
     /// The length of that piece from the station before it; 0 at the piece's first.
@@ -81,18 +81,18 @@ pub struct CurveGap {
     pub compared: bool,
 }
 
-/// How far a curve lies from another ([`curve_gaps`]).
+/// How far a curve lies from another ([`curves_apart`]).
 #[derive(Clone, Debug, PartialEq)]
-pub struct CurveGaps {
+pub struct CurvesApart {
     /// The stations, piece by piece and in order along each.
-    pub gaps: Vec<CurveGap>,
+    pub stations: Vec<ApartStation>,
     /// Which of them has the largest distance compared; `None` where nothing is.
     pub largest: Option<usize>,
     /// The mean distance over the length compared; `None` where nothing is.
     pub mean: Option<f64>,
     /// The first curve's length, and how much of it is compared.
     pub length: f64,
-    /// See [`CurveGaps::length`].
+    /// See [`CurvesApart::length`].
     pub compared: f64,
     /// The spacing measured at: the one asked, unless that made too few steps or too many.
     pub spacing: f64,
@@ -252,7 +252,7 @@ impl Other {
     }
 
     /// `p` against the curve: the nearest point, the distance and whether they are compared.
-    fn against(&self, k: &Kernel, p: Point3, asked: &GapsAsked) -> Result<(Point3, f64, bool)> {
+    fn against(&self, k: &Kernel, p: Point3, asked: &ApartAsked) -> Result<(Point3, f64, bool)> {
         let foot = self.nearest(k, p)?;
         let off = p - foot;
         let mut distance = off.length();
@@ -276,9 +276,9 @@ impl Other {
 
 /// A station with its parameter on its piece.
 #[derive(Clone, Copy)]
-struct Station {
+struct Walked {
     t: f64,
-    gap: CurveGap,
+    at: ApartStation,
 }
 
 /// The first curve's piece being measured.
@@ -289,14 +289,14 @@ struct Walk<'a> {
     end: f64,
     piece: usize,
     other: &'a Other,
-    asked: &'a GapsAsked,
+    asked: &'a ApartAsked,
 }
 
 impl Walk<'_> {
-    fn at(&self, t: f64, step: f64) -> Result<Station> {
+    fn at(&self, t: f64, step: f64) -> Result<Walked> {
         let point = self.curve.evaluate_point(self.k, t)?;
         let (foot, distance, compared) = self.other.against(self.k, point, self.asked)?;
-        let gap = CurveGap {
+        let at = ApartStation {
             piece: self.piece,
             step,
             point,
@@ -304,11 +304,11 @@ impl Walk<'_> {
             distance,
             compared,
         };
-        Ok(Station { t, gap })
+        Ok(Walked { t, at })
     }
 
     /// The station `step` of the length on from `from`.
-    fn on(&self, from: &Station, step: f64) -> Result<Station> {
+    fn on(&self, from: &Walked, step: f64) -> Result<Walked> {
         self.k.check_cancelled(OP)?;
         let ahead = self
             .curve
@@ -318,11 +318,11 @@ impl Walk<'_> {
 
     /// The last station from `from` that is compared as it is, and the first that is not, where
     /// the station `length` on from it is not.
-    fn change(&self, from: &Station, length: f64) -> Result<[Station; 2]> {
+    fn change(&self, from: &Walked, length: f64) -> Result<[Walked; 2]> {
         let (mut same, mut other) = (0.0, length);
         for _ in 0..HALVINGS {
             let middle = 0.5 * (same + other);
-            if self.on(from, middle)?.gap.compared == from.gap.compared {
+            if self.on(from, middle)?.at.compared == from.at.compared {
                 same = middle;
             } else {
                 other = middle;
@@ -330,16 +330,16 @@ impl Walk<'_> {
         }
         let last = self.on(from, same)?;
         let mut first = self.on(from, other)?;
-        first.gap.step = other - same;
+        first.at.step = other - same;
         Ok([last, first])
     }
 
     /// The largest distance compared within `length` on from `from`, and how far on it is.
-    fn peak(&self, from: &Station, length: f64) -> Result<(f64, Station)> {
-        let read = |s: f64| -> Result<(f64, Station)> {
+    fn peak(&self, from: &Walked, length: f64) -> Result<(f64, Walked)> {
+        let read = |s: f64| -> Result<(f64, Walked)> {
             let station = self.on(from, s)?;
-            let value = if station.gap.compared {
-                station.gap.distance
+            let value = if station.at.compared {
+                station.at.distance
             } else {
                 f64::NEG_INFINITY
             };
@@ -380,12 +380,12 @@ impl Walk<'_> {
 /// `InvalidInput` for a spacing that is no length, a `past` or a `within` not finite or below
 /// zero, a curve without a piece or a first one without a length; those of [`from_parameters`]
 /// (`Unsupported` for a traced intersection curve), the lengths and the evaluations; `Cancelled`.
-pub fn curve_gaps(
+pub fn curves_apart(
     k: &Kernel,
     a: Pieces<'_>,
     b: Pieces<'_>,
-    asked: &GapsAsked,
-) -> Result<CurveGaps> {
+    asked: &ApartAsked,
+) -> Result<CurvesApart> {
     let length_or_none = |v: f64| v.is_finite() && v >= 0.0;
     if !(asked.spacing.is_finite() && asked.spacing > 0.0) {
         return Err(invalid("a spacing finite and positive"));
@@ -409,7 +409,7 @@ pub fn curve_gaps(
         .spacing
         .min(length / MIN_STEPS)
         .max(length / MAX_STEPS);
-    let mut stations: Vec<Station> = Vec::new();
+    let mut stations: Vec<Walked> = Vec::new();
     for (piece, (made, own)) in runs.iter().enumerate() {
         let walk = walk(k, made, piece, &other, asked);
         let steps = (own / spacing).ceil().max(1.0);
@@ -424,10 +424,10 @@ pub fn curve_gaps(
                 walk.at(walk.end, step)?
             };
             let here = next;
-            if next.gap.compared != last.gap.compared {
+            if next.at.compared != last.at.compared {
                 let change = walk.change(&last, step)?;
-                next.gap.step -= change.iter().map(|s| s.gap.step).sum::<f64>();
-                next.gap.step = next.gap.step.max(0.0);
+                next.at.step -= change.iter().map(|s| s.at.step).sum::<f64>();
+                next.at.step = next.at.step.max(0.0);
                 stations.extend(change);
             }
             stations.push(next);
@@ -439,18 +439,18 @@ pub fn curve_gaps(
         runs.get(piece)
             .map(|(made, _)| walk(k, made, piece, &other, asked))
     })?;
-    let gaps: Vec<CurveGap> = stations.into_iter().map(|s| s.gap).collect();
+    let stations: Vec<ApartStation> = stations.into_iter().map(|s| s.at).collect();
     let (mut compared, mut sum) = (0.0, 0.0);
-    for (from, to) in gaps.iter().zip(gaps.iter().skip(1)) {
+    for (from, to) in stations.iter().zip(stations.iter().skip(1)) {
         if from.piece == to.piece && from.compared && to.compared {
             compared += to.step;
             sum += to.step * 0.5 * (from.distance + to.distance);
         }
     }
-    Ok(CurveGaps {
-        largest: largest(gaps.iter()),
+    Ok(CurvesApart {
+        largest: largest(stations.iter()),
         mean: (compared > 0.0).then(|| sum / compared),
-        gaps,
+        stations,
         length,
         compared,
         spacing,
@@ -462,7 +462,7 @@ fn walk<'a>(
     made: &'a EdgeCurve,
     piece: usize,
     other: &'a Other,
-    asked: &'a GapsAsked,
+    asked: &'a ApartAsked,
 ) -> Walk<'a> {
     Walk {
         k,
@@ -474,12 +474,12 @@ fn walk<'a>(
     }
 }
 
-/// Which of `gaps` has the largest distance compared, the first of equal ones.
-fn largest<'a>(gaps: impl Iterator<Item = &'a CurveGap>) -> Option<usize> {
+/// Which of `stations` has the largest distance compared, the first of equal ones.
+fn largest<'a>(stations: impl Iterator<Item = &'a ApartStation>) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
-    for (i, gap) in gaps.enumerate().filter(|(_, gap)| gap.compared) {
-        if best.is_none_or(|(_, d)| gap.distance > d) {
-            best = Some((i, gap.distance));
+    for (i, s) in stations.enumerate().filter(|(_, s)| s.compared) {
+        if best.is_none_or(|(_, d)| s.distance > d) {
+            best = Some((i, s.distance));
         }
     }
     best.map(|(i, _)| i)
@@ -487,31 +487,31 @@ fn largest<'a>(gaps: impl Iterator<Item = &'a CurveGap>) -> Option<usize> {
 
 /// Puts a station at the peak of the largest distance, where that lies between two stations.
 fn follow_the_largest<'a>(
-    stations: &mut Vec<Station>,
+    stations: &mut Vec<Walked>,
     walk: impl Fn(usize) -> Option<Walk<'a>>,
 ) -> Result<()> {
-    let Some(top) = largest(stations.iter().map(|s| &s.gap)) else {
+    let Some(top) = largest(stations.iter().map(|s| &s.at)) else {
         return Ok(());
     };
     let Some(&highest) = stations.get(top) else {
         return Ok(());
     };
-    let Some(walk) = walk(highest.gap.piece) else {
+    let Some(walk) = walk(highest.at.piece) else {
         return Ok(());
     };
     let beside = |i: Option<usize>| {
         i.and_then(|i| stations.get(i))
-            .filter(|s| s.gap.piece == highest.gap.piece && s.gap.compared)
+            .filter(|s| s.at.piece == highest.at.piece && s.at.compared)
     };
     let before = beside(top.checked_sub(1)).copied();
-    let after = beside(top.checked_add(1)).map(|s| s.gap.step);
-    let to_top = before.map_or(0.0, |_| highest.gap.step);
+    let after = beside(top.checked_add(1)).map(|s| s.at.step);
+    let to_top = before.map_or(0.0, |_| highest.at.step);
     let reach = to_top + after.unwrap_or(0.0);
     if reach <= 0.0 {
         return Ok(());
     }
     let (along, mut peak) = walk.peak(&before.unwrap_or(highest), reach)?;
-    if !peak.gap.compared || peak.gap.distance <= highest.gap.distance {
+    if !peak.at.compared || peak.at.distance <= highest.at.distance {
         return Ok(());
     }
     // The peak splits the step it lies in.
@@ -520,9 +520,9 @@ fn follow_the_largest<'a>(
     } else {
         (top + 1, along - to_top)
     };
-    peak.gap.step = step;
+    peak.at.step = step;
     if let Some(next) = stations.get_mut(at) {
-        next.gap.step = (next.gap.step - step).max(0.0);
+        next.at.step = (next.at.step - step).max(0.0);
     }
     stations.insert(at, peak);
     Ok(())
@@ -557,17 +557,17 @@ mod tests {
         }
     }
 
-    fn gaps(a: Pieces<'_>, b: Pieces<'_>, within: Option<f64>) -> CurveGaps {
-        let asked = GapsAsked {
+    fn apart(a: Pieces<'_>, b: Pieces<'_>, within: Option<f64>) -> CurvesApart {
+        let asked = ApartAsked {
             spacing: 0.5,
             past: 0.01,
             within,
         };
-        curve_gaps(&Kernel::default(), a, b, &asked).unwrap()
+        curves_apart(&Kernel::default(), a, b, &asked).unwrap()
     }
 
-    fn top(g: &CurveGaps) -> CurveGap {
-        g.gaps[g.largest.unwrap()]
+    fn top(g: &CurvesApart) -> ApartStation {
+        g.stations[g.largest.unwrap()]
     }
 
     #[track_caller]
@@ -583,13 +583,13 @@ mod tests {
             line([0.0, 0.3, 0.0], [40.0, 0.3, 0.0]),
             line([40.0, 0.0, -0.3], [0.0, 0.0, -0.3]),
         ] {
-            let g = gaps(&a, &[b], None);
-            assert!(g.gaps.iter().all(|s| s.compared));
+            let g = apart(&a, &[b], None);
+            assert!(g.stations.iter().all(|s| s.compared));
             near(top(&g).distance, 0.3, 1e-12);
             near(g.mean.unwrap(), 0.3, 1e-12);
             near(g.length, 40.0, 1e-9);
             near(g.compared, 40.0, 1e-9);
-            assert_eq!((g.gaps.len(), g.spacing), (81, 0.5));
+            assert_eq!((g.stations.len(), g.spacing), (81, 0.5));
         }
     }
 
@@ -599,12 +599,12 @@ mod tests {
     fn a_tilted_line_is_farthest_at_its_end() {
         let flat = [line([-1.0, 0.0, 0.0], [41.0, 0.0, 0.0])];
         let tilted = [line([0.0, 0.0, 0.0], [40.0, 0.0, 0.4])];
-        let g = gaps(&tilted, &flat, None);
+        let g = apart(&tilted, &flat, None);
         near(top(&g).distance, 0.4, 1e-12);
         near(g.mean.unwrap(), 0.2, 1e-9);
         assert_eq!((top(&g).point.x, top(&g).foot.x), (40.0, 40.0));
         let level = [line([0.0, 0.0, 0.0], [40.0, 0.0, 0.0])];
-        let g = gaps(&level, &tilted, None);
+        let g = apart(&level, &tilted, None);
         near(top(&g).distance, 0.4 / 1.0001_f64.sqrt(), 1e-9);
     }
 
@@ -614,13 +614,13 @@ mod tests {
     #[test]
     fn arcs_of_different_radius() {
         let a = [arc(0.0, 20.0, [0.0, PI])];
-        let g = gaps(&a, &[arc(0.0, 20.5, [-0.1, 3.3])], None);
+        let g = apart(&a, &[arc(0.0, 20.5, [-0.1, 3.3])], None);
         near(top(&g).distance, 0.5, 1e-9);
         near(g.mean.unwrap(), 0.5, 1e-9);
         near(g.length, 20.0 * PI, 1e-9);
-        let g = gaps(&a, &[arc(0.5, 20.5, [-0.1, 3.3])], None);
+        let g = apart(&a, &[arc(0.5, 20.5, [-0.1, 3.3])], None);
         near(top(&g).distance, 1.0, 1e-9);
-        for s in &g.gaps {
+        for s in &g.stations {
             let t = s.point.y.atan2(s.point.x);
             near(s.distance, 20.5 - (400.25 - 20.0 * t.cos()).sqrt(), 1e-9);
         }
@@ -633,22 +633,22 @@ mod tests {
     fn a_curve_ends_beside_a_longer_one() {
         let long = [line([0.0, 0.0, 0.0], [50.0, 0.0, 0.0])];
         for off in [0.0, 0.3, 7.0] {
-            let g = gaps(&long, &[line([30.0, off, 0.0], [0.0, off, 0.0])], None);
+            let g = apart(&long, &[line([30.0, off, 0.0], [0.0, off, 0.0])], None);
             near(g.compared, 30.01, 1e-6);
             near(top(&g).distance, off, 1e-12);
             near(g.mean.unwrap(), off, 1e-12);
-            let rest = g.gaps.iter().find(|s| !s.compared).unwrap();
+            let rest = g.stations.iter().find(|s| !s.compared).unwrap();
             near(rest.point.x, 30.01, 1e-6);
-            assert!(g.gaps.iter().all(|s| s.compared == (s.point.x < 30.01)));
-            near(g.gaps.iter().map(|s| s.step).sum(), 50.0, 1e-9);
+            assert!(g.stations.iter().all(|s| s.compared == (s.point.x < 30.01)));
+            near(g.stations.iter().map(|s| s.step).sum(), 50.0, 1e-9);
         }
         let tilted = [line([0.0, 0.0, 0.0], [40.0, 0.0, 0.4])];
-        let g = gaps(&tilted, &long, Some(0.2));
+        let g = apart(&tilted, &long, Some(0.2));
         near(g.compared, 0.5 * g.length, 1e-6);
         near(top(&g).distance, 0.2, 1e-7);
         near(g.mean.unwrap(), 0.1, 1e-7);
         // nothing at all within the limit
-        let g = gaps(&long, &[line([0.0, 3.0, 0.0], [50.0, 3.0, 0.0])], Some(1.0));
+        let g = apart(&long, &[line([0.0, 3.0, 0.0], [50.0, 3.0, 0.0])], Some(1.0));
         assert_eq!((g.largest, g.mean, g.compared), (None, None, 0.0));
     }
 
@@ -664,11 +664,11 @@ mod tests {
         };
         let square = [side(2), side(0), side(3), side(1)];
         let circle = [arc(0.0, 5.0, [0.0, 2.0 * PI])];
-        let g = gaps(&square, &circle, None);
+        let g = apart(&square, &circle, None);
         near(g.compared, 40.0, 1e-9);
         near(top(&g).distance, 5.0 * (2.0_f64.sqrt() - 1.0), 1e-9);
-        assert_eq!(g.gaps.iter().filter(|s| s.step == 0.0).count(), 4);
-        let g = gaps(&circle, &square, None);
+        assert_eq!(g.stations.iter().filter(|s| s.step == 0.0).count(), 4);
+        let g = apart(&circle, &square, None);
         near(g.compared, 10.0 * PI, 1e-9);
         // the point at 45° is 5 - 5/√2 inside both sides: between two stations of the circle
         near(top(&g).distance, 5.0 - 5.0 * 0.5_f64.sqrt(), 1e-9);
@@ -694,7 +694,7 @@ mod tests {
         let spline = [(spline, [0.0, 1.0])];
         let k = Kernel::default();
         for (a, b) in [(&spline, &ellipse), (&ellipse, &spline)] {
-            let g = gaps(a, b, None);
+            let g = apart(a, b, None);
             let made = from_parameters(&k, &b[0].0, b[0].1).unwrap();
             let (lo, hi) = (made.interval.min(), made.interval.max());
             let many: Vec<Point3> = (0..=20_000)
@@ -703,7 +703,7 @@ mod tests {
                     made.curve.evaluate_point(&k, t).unwrap()
                 })
                 .collect();
-            for s in g.gaps.iter().step_by(7).filter(|s| s.compared) {
+            for s in g.stations.iter().step_by(7).filter(|s| s.compared) {
                 let least = many
                     .iter()
                     .map(|q| q.distance(s.point))
@@ -718,29 +718,29 @@ mod tests {
     fn what_is_no_length_is_refused() {
         let k = Kernel::default();
         let a = [line([0.0; 3], [1.0, 0.0, 0.0])];
-        let good = GapsAsked {
+        let good = ApartAsked {
             spacing: 0.5,
             past: 0.01,
             within: None,
         };
-        assert!(curve_gaps(&k, &a, &a, &good).is_ok());
-        assert!(curve_gaps(&k, &[], &a, &good).is_err());
-        assert!(curve_gaps(&k, &a, &[], &good).is_err());
+        assert!(curves_apart(&k, &a, &a, &good).is_ok());
+        assert!(curves_apart(&k, &[], &a, &good).is_err());
+        assert!(curves_apart(&k, &a, &[], &good).is_err());
         for bad in [
-            GapsAsked {
+            ApartAsked {
                 spacing: 0.0,
                 ..good
             },
-            GapsAsked {
+            ApartAsked {
                 past: f64::NAN,
                 ..good
             },
-            GapsAsked {
+            ApartAsked {
                 within: Some(-1.0),
                 ..good
             },
         ] {
-            assert!(curve_gaps(&k, &a, &a, &bad).is_err(), "{bad:?}");
+            assert!(curves_apart(&k, &a, &a, &bad).is_err(), "{bad:?}");
         }
     }
 }
