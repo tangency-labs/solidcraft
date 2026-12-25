@@ -888,6 +888,28 @@ fn a_theme_name_cut_on_its_card_shows_whole_on_hover() {
     assert!(on_hover, "the whole name shows on hover");
 }
 
+/// The angle box stands against the turn button, and the name has all the room up to the box (a name
+/// of one word, as a longer one is cut between words).
+#[test]
+fn a_turned_rows_box_stands_against_its_button_and_leaves_the_rest_to_the_name() {
+    let ctx = crate::test_support::context();
+    let t = Tokens::get();
+    for turn in [0.0, 180.0] {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), ..Default::default() };
+        let out = crate::test_support::raw_frame(&ctx, input, |ui| {
+            ui.set_max_width(250.0);
+            let _ = list_row_turned(ui, "Ends:0", "RectTube38x38x3squarecutRectTube38x38x3", t.form_ink, turn, true);
+        });
+        let row = registry::rect_of("dialog:list:Ends:0").expect("the row");
+        let field = registry::rect_of("dialog:angle:Turn").expect("the angle box");
+        let button = row.right() - 2.0 * row_height();
+        assert!((button - t.space_4 - field.right()).abs() < 1.0, "{turn}: box {field:?}, button from {button}");
+        let name = crate::test_support::text_shapes(&out).find(|s| s.galley.text().starts_with("RectTube")).expect("the name");
+        let end = name.pos.x + name.galley.rect.right();
+        assert!(end <= field.left() && field.left() - end < t.space_8 + 16.0, "{turn}: name ends at {end}, box {field:?}");
+    }
+}
+
 #[test]
 fn list_row_with_detail_wraps_narrow_and_stays_single_line_when_wide() {
     let ctx = crate::test_support::context();
