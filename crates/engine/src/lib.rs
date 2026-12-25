@@ -6865,9 +6865,13 @@ impl Session {
                         if !display_only
                             && self.replacements == replacements
                             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
-                            && before_state.is_some_and(|prev| !Arc::ptr_eq(&prev, &self.model.state()))
+                            && let Some(prev) = before_state.filter(|prev| !Arc::ptr_eq(prev, &self.model.state()))
                         {
                             self.inherit_new_copy_appearances(&previous_copies);
+                            let unmarked = self.doc.clone();
+                            if cmd::carry_looks_to_late_pieces(self, &prev, &previous_doc) {
+                                self.refresh_render(&unmarked);
+                            }
                         }
                         if !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
                             cmd::piece_names::warn(&mut v, cmd::piece_names::brought_back(self, &previous_doc));

@@ -203,6 +203,7 @@ pub(crate) use features::axis_dir_form;
 pub(crate) use features::axis_expr_form;
 pub(crate) use features::axis_line_object;
 pub(crate) use features::axis_param;
+pub(crate) use features::carry_looks_to_late_pieces;
 pub use features::clearance_diameter;
 pub use features::clearance_sizes;
 pub(crate) use features::copy_pairs_for;
