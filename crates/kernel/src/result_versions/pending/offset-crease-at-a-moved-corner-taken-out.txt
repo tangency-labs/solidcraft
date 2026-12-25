@@ -1,0 +1,1 @@
+offset: a wall moved or drafted beside a corner where an end face changes slope ends its edges at the nearest cut again, as in 0.72.0 (takes out #39690)

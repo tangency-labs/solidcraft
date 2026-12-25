@@ -7509,6 +7509,11 @@ pub struct Feature {
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<String>,
+    /// Upstream features whose live created or modified bodies participate in this feature's
+    /// boolean or hole cut (`Hole`, `Box`, `Cylinder`, `Sphere`, `Torus`, `Cone`, `Wedge`),
+    /// resolved dynamically on every rebuild alongside `participants`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participant_features: Vec<FeatureId>,
     /// The pieces this feature splits a body into take its body names in the kernel's shell order,
     /// as builds before format 14 named them, instead of after their faces (`lineage::order_lumps`).
     /// Set on the features of designs saved before then, whose stored body names mean that order.
@@ -7657,6 +7662,36 @@ fn set_request(requests: &mut Vec<String>, slot: usize, name: &str) {
 }
 
 impl Feature {
+    /// Whether this feature dynamically resolves any body, tool, or target inputs from upstream
+    /// features (via `FeatureKind` feature-body lists or `Feature::participant_features`).
+    pub fn has_feature_body_inputs(&self) -> bool {
+        !self.participant_features.is_empty() || self.kind.has_feature_body_inputs()
+    }
+
+    /// Upstream features whose live bodies are dynamically targeted by this feature's boolean or
+    /// hole operation (`FeatureKind::target_features` plus `Feature::participant_features`).
+    pub fn all_target_features(&self) -> Vec<FeatureId> {
+        let mut ids = self.kind.target_features().to_vec();
+        for &id in &self.participant_features {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Every upstream feature id referenced dynamically as a body, tool, or target input
+    /// (`FeatureKind::feature_body_ids` plus `Feature::participant_features`).
+    pub fn feature_body_ids(&self) -> Vec<FeatureId> {
+        let mut ids = self.kind.feature_body_ids();
+        for &id in &self.participant_features {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     /// The component whose bodies the feature takes part in when its `participants` are a part
     /// scope ([`PART_SCOPE`]); `None` otherwise.
     pub fn part_scope(&self) -> Option<u64> {
@@ -10826,6 +10861,7 @@ impl Document {
             old_cap_names: Vec::new(),
             require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
             participants: Vec::new(),
+            participant_features: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
