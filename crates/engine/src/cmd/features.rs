@@ -600,6 +600,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "about?: {edge|face: [x,y,z], body?} (the edge or round face the turn is about, kept as a reference so the turn follows it when an earlier step moves the body; axis gives the turn's sense, and with origin the line used when the edge is not found); ",
             "angle?: angle expr; ",
             "origin?: [x,y,z] (length exprs or numbers in world coordinates; default: the body's component's origin, the world origin at the root); ",
+            "follow_bodies?: bool (with origin and angle: origin belongs to the bodies, so the turn keeps its place relative to the centre of their bounding box when an earlier step moves them; not used with about, with an origin written with parameters, or when components, placements or bodies of several frames move); ",
             "matrix?: rigid row-major 3x4 or 4x4, flat or rows (instead of translate/axis/angle/origin); ",
             "tolerance?: matrix rotation tolerance (default 1e-9, at most 1e-3); ",
             "copy?: bool (default false; true keeps originals and transforms copies); ",
@@ -1867,6 +1868,16 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         // `timeline.redefine` builds the edited feature itself (`Session::construct_only`).
         return Ok(json!({ "feature": id }));
     }
+    // An edit that leaves a saved recognition as it was is judged as that one is: it keeps its
+    // compatibility behaviour, a warning instead of a refusal, until its definition changes.
+    if let Some(saved) = s.redefining.and_then(|old| s.doc.feature(old))
+        && matches!(saved.kind, FeatureKind::SheetRecognize { .. })
+        && !saved.require_sheet_faces
+        && s.doc.feature(id).is_some_and(|made| made.kind == saved.kind)
+        && let Some(made) = s.doc_mut().feature_mut(id)
+    {
+        made.require_sheet_faces = false;
+    }
     s.refresh();
     // A feature that makes more bodies than it was given names (a multi-profile extrude with one
     // `body_name`) has the rest numbered after the first by the evaluator: `Ribs`, `Ribs (2)`,
@@ -2020,10 +2031,15 @@ fn show_joined(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, sh
 /// feature's bodies count as made only when they are new, and as changed when their geometry is.
 pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, existing: bool) -> Result<Value> {
     let r = s.model.result(id).cloned();
+    // A session that keeps failed features (#34504) keeps a new one that fails, and says why.
+    let mut failure = None;
     if let Some(r) = &r
         && let Some(e) = r.error.clone()
     {
-        return Err(EngineError::of_feature(r, e));
+        if existing || !s.keep_failed_features {
+            return Err(EngineError::of_feature(r, e));
+        }
+        failure = Some(e);
     }
     // A sheet metal body is rebuilt from its sheet features, so a change another feature made to
     // it (a pad, a fillet) is lost when a later sheet feature runs (not supported yet). A new
@@ -2109,6 +2125,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         ms: r.as_ref().and_then(solidcraft_doc::FeatureResult::time_ms),
         param_warnings: Vec::new(),
         picks,
+        error: failure,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -5309,15 +5326,24 @@ fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "cannot combine `body_features` with component `occurrences` in one move"));
     }
     if body_features.is_empty() {
+        // Components and placements, and bodies in several frames, share one point, which stays
+        // where it is given.
+        let pinned = || {
+            let mut q = p.clone();
+            if let Some(o) = q.as_object_mut() {
+                o.remove("follow_bodies");
+            }
+            q
+        };
         if let Some(paths) = copied_components(p)? {
-            return copy_components(s, p, paths);
+            return copy_components(s, &pinned(), paths);
         }
         if let Some(plan) = crate::frames::placements_moved(s, p) {
-            return move_placements(s, p, plan);
+            return move_placements(s, &pinned(), plan);
         }
         // Bodies in differently placed frames: one Move feature per frame, each moving its bodies
         // by the world vector and turn mapped into that frame (#9660).
-        if let Some(moves) = crate::frames::split_move(s, p)? {
+        if let Some(moves) = crate::frames::split_move(s, &pinned())? {
             return move_split(s, &moves);
         }
     }
@@ -5542,6 +5568,39 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
     Ok(Some(geo))
 }
 
+/// What a turn about the bodies' own centre saves (`follow_bodies`): `origin` less the centre of
+/// the exact bounding box of the bodies as they stand. None without a turn, for a turn about an
+/// edge, which follows that edge, for an `origin` written with parameters, which goes where they
+/// say, and for bodies with no exact box, whose turn stays about `origin`.
+fn move_follows(
+    s: &mut Session,
+    p: &Value,
+    bodies: &[String],
+    body_features: &[solidcraft_doc::FeatureId],
+    origin: Option<&solidcraft_doc::PointExpr>,
+) -> Result<Option<[f64; 3]>> {
+    let cmd = "solid.move";
+    match p.get("follow_bodies") {
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+        Some(Value::Bool(true)) => {}
+        Some(_) => return Err(bad(cmd, "follow_bodies must be a boolean")),
+    }
+    let Some(origin) = origin else { return Err(bad(cmd, "`follow_bodies` needs `origin`")) };
+    if expr(p, "angle").is_none() || p.get("about").is_some_and(|v| !v.is_null()) {
+        return Ok(None);
+    }
+    if origin.iter().any(|e| !solidcraft_doc::expr::references(e).is_empty()) {
+        return Ok(None);
+    }
+    let [x, y, z] = origin;
+    let at = |e: &str| built_length(s, e).map_err(|err| bad(cmd, format!("origin: {err}")));
+    let at = Vec3::new(at(x)?, at(y)?, at(z)?);
+    // The bodies as every earlier step leaves them.
+    s.flush_deferred_edits();
+    let names: Vec<BodyName> = resolved_body_names(s, bodies, body_features).into_iter().map(BodyName).collect();
+    Ok(solidcraft_doc::bodies_centre(&s.model.state(), &names, None).ok().map(|centre| (at - centre).into()))
+}
+
 fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.move";
     let bodies = string_list(cmd, p, "bodies")?;
@@ -5555,6 +5614,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     let origin = point_param(s, p, "origin", cmd)?;
     let rotate_about = move_turn_about(s, p, cmd)?;
+    let follows_bodies = move_follows(s, p, &bodies, &body_features, origin.as_ref())?;
     let copy = bool_(p, "copy").unwrap_or(false);
     // The command boundary captures these before instance names become definition names.
     let copy_frames: Vec<solidcraft_doc::Mat> = if copy && !bodies.is_empty() {
@@ -5594,6 +5654,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             copy_frames,
             carry: construction_ids(s, cmd, p, "carry")?,
             leave: construction_ids(s, cmd, p, "leave")?,
+            follows_bodies,
         },
     );
     // A Move that was refused leaves no hold for a later refresh.
@@ -7871,6 +7932,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     if through_axis && direction_only {
         return Err(bad(cmd, "`through_axis` and `direction_only` exclude each other: pick one"));
     }
+    let along_line = line.as_deref().map_or(Ok(None), |line| runs_along_line(s, line, cmd))?;
     let at_angle = |base: solidcraft_doc::PlaneRef, line| solidcraft_doc::PlaneRef::AtAngle {
         base: Box::new(base),
         axis_origin,
@@ -7881,6 +7943,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         pivot,
         through_axis,
         auto_base: axis_only,
+        along_line,
     };
     if axis_only {
         // A new plane uses world XY, carried into the component with the axis. Editing
@@ -7936,6 +7999,22 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base, line) })
 }
 
+/// Which way round a Plane at Angle turns about the sketch line `line` (`along_line` of the plane,
+/// #38476): the way the plane being edited has while it keeps its line, else the way the component
+/// it is made in gives the line now. `None` for another axis.
+fn runs_along_line(s: &Session, line: &GeoRef, cmd: &str) -> Result<Option<bool>> {
+    let kept = s.redefining.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
+        FeatureKind::ConstructionPlane { plane } => plane.along_line(line),
+        _ => None,
+    });
+    if kept.is_some() {
+        return Ok(kept);
+    }
+    // The plane is evaluated in its component's frame, whichever frame this command's picks are in.
+    let into = if s.active_component == 0 { None } else { solidcraft_doc::mat_inverse(&s.active_component_frame()) };
+    solidcraft_doc::construct::runs_along_line(&*s.world_state()?, line, into.as_ref()).map_err(|e| bad(cmd, format!("`axis`: {e}")))
+}
+
 /// Plane at Angle from one sketch line, with no `base` (#17274): through the line, square at 0
 /// degrees to the line's sketch (`sketch_line_plane`), turned about the line by `angle`. Saved as
 /// a perpendicular plane through the line, turned about the line, so both follow it.
@@ -7953,7 +8032,8 @@ fn plane_angle_from_line(s: &mut Session, p: &Value, cmd: &str) -> Result<Value>
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let reference = solidcraft_doc::construct::sketch_line_plane(&*s.world_state()?, &line).map_err(found)?;
     let axis_origin = solidcraft_doc::point_expr(axis_origin);
-    let plane = solidcraft_doc::PlaneRef::from_one_line(reference, line, axis_origin, axis_dir, angle);
+    let along_line = runs_along_line(s, &line, cmd)?;
+    let plane = solidcraft_doc::PlaneRef::from_one_line(reference, line, axis_origin, axis_dir, angle).turning_along(along_line);
     add_feature(s, p, FeatureKind::ConstructionPlane { plane })
 }
 
@@ -8007,6 +8087,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires: Vec::new(),
             direction: None,
             drawn_polylines: false,
+            whole_curves: false,
             swept_through: false,
         }
     } else if p.get("sketch").is_some_and(|v| !v.is_null()) {
@@ -8046,6 +8127,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires,
             direction,
             drawn_polylines: false,
+            whole_curves: true,
             swept_through: false,
         }
     } else {
@@ -8061,6 +8143,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires: Vec::new(),
             direction: None,
             drawn_polylines: false,
+            whole_curves: false,
             swept_through: false,
         }
     };
@@ -10350,6 +10433,7 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         continuity,
         rails_leaning: false,
         measured_spacing: true,
+        measured_ends: true,
     })
 }
 

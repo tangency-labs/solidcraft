@@ -737,6 +737,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             continuity: _,
             rails_leaning: _,
             measured_spacing: _,
+            measured_ends: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -927,6 +928,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             copy_frames: _,
             carry,
             leave,
+            // A turn about the bodies' centre is found from their own geometry.
+            follows_bodies: _,
         } => {
             no_attachments(f)
                 && body_features.is_empty()
@@ -1358,6 +1361,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: which file colour shows over a material's look.
         file_materials: _,
         print_faces,
+        // Read only by Use Rebuilt Body: no feature's geometry depends on it.
+        kept_faces: _,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
@@ -1508,6 +1513,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         made_component,
         link_faces,
         link_threads,
+        require_sheet_faces,
         profile_frame,
         kind,
     } = a;
@@ -1543,6 +1549,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
+        && *require_sheet_faces == b.require_sheet_faces
         && match (kind, &b.kind) {
             (FeatureKind::MeshImport { file: a, meshes }, FeatureKind::MeshImport { file: b, meshes: other }) => {
                 a == b

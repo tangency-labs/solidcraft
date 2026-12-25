@@ -86,7 +86,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<PatchParams>(),
         &["body", "body_name", "body_names", "continuity", "crown", "edges", "name", "participants", "points", "profiles", "profiles_3d", "sketch"],
     );
-    assert_keys(input_schema_for::<UnstitchParams>(), &with(&["body", "faces", "transfer_appearance"]));
+    assert_keys(input_schema_for::<UnstitchParams>(), &with(&["body", "edges", "faces", "transfer_appearance"]));
     assert_keys(input_schema_for::<ReverseNormalParams>(), &with(&["body", "faces"]));
     assert_keys(
         input_schema_for::<ThickenParams>(),
