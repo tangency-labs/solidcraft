@@ -31,8 +31,6 @@ value a mesh gave.
 | `cmd::shaft_spline::tests::what_opens_in_a_shaft_stays_open_when_the_spline_resizes_it` | a picked side is lost and has to be picked again |
 | `cmd::sketch_project::tests::intersect_keeps_its_exact_cuts` | projected sketch geometry moves |
 | `cmd::sketch_project::tests::isoparametric_curves_of_a_cylinder` | as above |
-| `g2_fillet_meets_sloped_planar_ends` | volume 12636.80 instead of 13788.36 mm³ |
-| `redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen` | as above |
 | `a_filleted_corner_virtual_sharp_recovers_original_size_updates_and_repairs` | the dimension repair finds "no edge at [20, 40, 30]" |
 | `emboss_on_a_cylinder_wall_keeps_the_cap_attachable` | the cylinder emboss result changes |
 | `cylinder_emboss_edit_retains_second_source_and_author_paths_and_all_profiles` | as above |
