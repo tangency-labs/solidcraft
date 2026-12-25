@@ -842,13 +842,12 @@ fn a_side_too_far_from_the_surface_is_refused_past_a_crossing_too() {
 /// 6 mm past the crossings and the height z = x·y/100 · `rise`, `rise` = 10 mm. 0.72.0 could not
 /// make the surface, so it kept the saved one, which followed no edit. It opens as that design
 /// again: the same features, none failed, Net there once with the paraboloid's area, and Net
-/// follows `rise`.
+/// follows `rise`. So does `boundary-curves-run-past-saved-by-0.72.0.sc`, the same design opened
+/// and saved in 0.72.0, which holds that kept copy: it is left out as part of the open, so Undo
+/// takes the change of `rise` back and then has nothing left to take back (#40040).
 #[test]
 fn a_network_of_curves_that_run_past_saved_by_0_71_0_opens_live() {
     let area = |rise: f64| simpson2(|x, y| (1.0 + (rise / 100.0).det_powi(2) * (x * x + y * y)).sqrt(), 10.0, 200);
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-curves-run-past-0.71.0.sc");
-    let mut s = Session::default();
-    run(&mut s, "doc.open", json!({"path": path}));
     let holds = |s: &mut Session, rise: f64| {
         let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["U1", "U2", "V1", "V2", "Boundary1"], "no saved model is kept beside the features");
@@ -858,9 +857,17 @@ fn a_network_of_curves_that_run_past_saved_by_0_71_0_opens_live() {
         let (got, want) = (m["total"]["area_mm2"].as_f64().unwrap_or(f64::NAN), area(rise));
         assert!((got - want).abs() < 1e-3 * want, "rise {rise}: {got} vs {want}");
     };
-    holds(&mut s, 10.0);
-    run(&mut s, "parameters.change", json!({"name": "rise", "expression": "20 mm"}));
-    holds(&mut s, 20.0);
+    for file in ["boundary-curves-run-past-0.71.0.sc", "boundary-curves-run-past-saved-by-0.72.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        holds(&mut s, 10.0);
+        run(&mut s, "parameters.change", json!({"name": "rise", "expression": "20 mm"}));
+        holds(&mut s, 20.0);
+        run(&mut s, "edit.undo", json!({}));
+        holds(&mut s, 10.0);
+        assert!(s.undo.is_empty(), "{file}: opening it leaves nothing to undo");
+    }
 }
 
 #[cfg(feature = "solidcore")]
