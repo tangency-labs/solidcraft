@@ -3813,14 +3813,39 @@ impl Assembly<'_> {
         Ok(farthest)
     }
 
-    /// Vertex `v` moved to `on`. The edges already ending at it keep their ends where they were: its tolerance covers
-    /// each end's distance from where the vertex now is, as [`Self::new_edge`] covers a new one's.
+    /// Vertex `v` moved to `on`. A whole circle that starts there starts at `on` instead ([`Self::start_circle_at`]). The
+    /// other edges ending at it keep their ends where they were: its tolerance covers each end's distance from where the
+    /// vertex now is, as [`Self::new_edge`] covers a new one's.
     fn move_vertex(&mut self, v: u32, on: Vec3) -> R<()> {
+        for e in 0..index(self.edges.len())? {
+            if self.edges.get(e as usize).is_some_and(|x| x.vertices == [v, v]) {
+                self.start_circle_at(e, on);
+            }
+        }
         let farthest = self.farthest_end(v, on)?;
         let x = self.vertices.get_mut(v as usize).ok_or("vertex reference")?;
         x.point = arr(on);
         x.tolerance = x.tolerance.max(super::vertex_cover(farthest, 0.0));
         Ok(())
+    }
+
+    /// Edge `e`, a whole circle, starts at its point beside `p` instead, a hair from where it did: left where it was, its
+    /// start would lie that hair beside a seam that ends at `p`, which is no better to SMLib's check than a vertex there.
+    /// A circle that a face's own pcurve follows keeps its start.
+    fn start_circle_at(&mut self, e: u32, p: Vec3) {
+        if self.faces.iter().filter_map(|f| f.given.as_ref()).any(|g| g.loops.iter().flatten().any(|u| u.0 == e)) {
+            return;
+        }
+        let Some(edge) = self.edges.get_mut(e as usize) else { return };
+        let (BCurve::Circle { frame, .. }, [lo, hi]) = (&edge.curve, edge.interval) else { return };
+        if (hi - lo - TAU).abs() > 1e-9 || edge.form.is_some() {
+            return;
+        }
+        let out = p - Vec3::from(frame.origin);
+        let by = wrap(det::atan2(out.dot(Vec3::from(frame.y_axis)), out.dot(Vec3::from(frame.x_axis))) - lo);
+        // a turn that starts at its end starts at its start
+        let start = if lo + by >= TAU { lo + by - TAU } else { lo + by };
+        edge.interval = [start, start + (hi - lo)];
     }
 
     /// The start vertices of the closed edges at the two ends of face `fi`, a whole wall round a cylinder, cone, sphere
