@@ -14726,9 +14726,7 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         }
         "construct.point.along_path" => ("construct.point.along_path", "POINT ALONG PATH", &[("Path", CURVE, "path", false)]),
         "construct.point.average" => ("construct.point.average", "POINT AT AVERAGE OF POINTS", &[("Points", POINT, "points", true)]),
-        "construct.point.mass_center" => {
-            ("construct.point.mass_center", "cmd.construct.point.mass_center", &[("Bodies", BODIES, "bodies", true)])
-        }
+        "construct.point.mass_center" => ("construct.point.mass_center", "cmd.construct.point.mass_center", &[("Bodies", BODIES, "bodies", true)]),
         "construct.plane.axis_point" => (
             "construct.plane.axis_point",
             "cmd.construct.plane.axis_point",

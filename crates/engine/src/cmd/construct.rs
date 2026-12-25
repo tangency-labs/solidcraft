@@ -652,7 +652,9 @@ fn weighed_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<BodyName>> {
                 Some((_, own, ..)) => {
                     return Err(bad(
                         cmd,
-                        format!("`{name}` is a further placement of `{own}`, which a step inside a component does not see: activate the root to weigh it"),
+                        format!(
+                            "`{name}` is a further placement of `{own}`, which a step inside a component does not see: activate the root to weigh it"
+                        ),
                     ));
                 }
                 // The step an edit changes may weigh a body that a later one used up: its own

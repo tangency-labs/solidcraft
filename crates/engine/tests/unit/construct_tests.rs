@@ -1018,7 +1018,9 @@ fn a_point_at_the_center_of_mass_follows_renamed_and_joined_bodies() {
     let mut s = balanced_cubes();
     run(&mut s, "body.rename", json!({"body": "B", "name": "Weight"}));
     let saved = |s: &Session| match &s.doc.find_feature("Balance").unwrap().kind {
-        solidcraft_doc::FeatureKind::ConstructionPoint { def: PointDef::MassCenter { bodies } } => bodies.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        solidcraft_doc::FeatureKind::ConstructionPoint { def: PointDef::MassCenter { bodies } } => {
+            bodies.iter().map(ToString::to_string).collect::<Vec<_>>()
+        }
         other => panic!("{other:?}"),
     };
     assert_eq!(saved(&s), ["A", "Weight"]);
@@ -1067,7 +1069,14 @@ fn a_point_at_the_center_of_mass_works_in_a_moved_component_and_over_placements(
 fn a_point_at_the_center_of_mass_needs_bodies() {
     let mut s = balanced_cubes();
     let before = (*s.doc).clone();
-    for params in [json!({}), json!({"bodies": []}), json!({"bodies": null}), json!({"bodies": [5]}), json!({"bodies": ["A", "Nope"]}), json!({"bodies": {"a": 1}})] {
+    for params in [
+        json!({}),
+        json!({"bodies": []}),
+        json!({"bodies": null}),
+        json!({"bodies": [5]}),
+        json!({"bodies": ["A", "Nope"]}),
+        json!({"bodies": {"a": 1}}),
+    ] {
         let error = s.execute("construct.point.mass_center", &params).expect_err(&params.to_string()).to_string();
         assert!(error.contains("bodies") || error.contains("no body `Nope`"), "{params}: {error}");
         assert_eq!(*s.doc, before, "{params}");

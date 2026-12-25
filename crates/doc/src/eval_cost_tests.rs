@@ -144,6 +144,7 @@ thread_local! {
             smooth_edges: 0,
             edge_lookups: 0,
             measures: 0,
+            weighed: 0,
             body_searches: 0,
             placement_body_walks: 0,
             feature_searches: 0,
