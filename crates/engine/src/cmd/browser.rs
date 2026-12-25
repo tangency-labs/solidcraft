@@ -4556,6 +4556,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     }
     if let Some(FeatureKind::Sketch { plane: slot, sketch }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
         *slot = plane;
+        sketch.plane_translation = None;
         // Somebody has picked this plane: a sketch started by 3D Sketch now draws on it.
         sketch.view.no_plane_chosen = false;
     }
