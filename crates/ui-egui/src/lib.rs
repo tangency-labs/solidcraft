@@ -2575,6 +2575,7 @@ impl SolveApp {
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
         dialogs_library::sync(&mut self.session, &self.preferences);
+        library_picks::sync(&mut self.session, &self.preferences);
         if id == "timeline.play" {
             let reply = self.session.execute(id, &params).map_err(|e| e.to_string())?;
             let action = serde_json::from_value(reply["action"].clone()).map_err(|e| e.to_string())?;
@@ -3026,9 +3027,6 @@ impl SolveApp {
             if id == "view.render_browser" {
                 render_workspace::apply_browser_controls(self, v);
             }
-            if id == "appearance.favorite" {
-                render_workspace::assign::favorite_applied(self, v);
-            }
             if id == "view.render_frame" {
                 render_workspace::shot::apply_frame(self, v);
             }
@@ -3192,10 +3190,12 @@ impl SolveApp {
                 Ok(v)
             }
             // And the user's library picks: a star, and a copy of a library entry.
-            Ok(v) if library_picks::takes(id) => {
-                library_picks::command(self, id, &v);
-                Ok(v)
-            }
+            Ok(v) if library_picks::takes(id) => library_picks::keep(&mut self.preferences, id, &v).map(|starred_look| {
+                if starred_look {
+                    render_workspace::assign::favorites_changed(self);
+                }
+                v
+            }),
             // The view navigator is the app's too.
             Ok(v) if id == "view.navigator" => view_gizmo::command(self, &v),
             // The History timeline bar is a panel of the layout: closing it from its host menu
@@ -6522,7 +6522,6 @@ impl SolveApp {
         }
         prefs::apply(self, ctx);
         library_places::sync(self, ctx);
-        library_picks::sync(self);
         control_switch::tick(self, ctx.input(|i| i.time), Some(ctx));
         self.apply_look(ctx);
         self.publish_tab_accent(ctx);

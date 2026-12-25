@@ -2708,10 +2708,11 @@ pub(crate) struct BackgroundSavedEvent {
     pub(crate) disk: Option<Value>,
 }
 
-/// Window-wide read-only configuration and shared collectors passed to background-tab tool
-/// execution without borrowing the foreground tab's session, camera, or UI state.
+/// Window-wide configuration and shared collectors passed to background-tab tool execution
+/// without borrowing the foreground tab's session, camera, or UI state. All of the configuration
+/// is only read, except the user's library picks ([`crate::library_picks::keep`]).
 pub(crate) struct BackgroundContext<'a> {
-    pub(crate) preferences: &'a crate::prefs::Prefs,
+    pub(crate) preferences: &'a mut crate::prefs::Prefs,
     pub(crate) policy: &'a crate::policy::Policy,
     pub(crate) keymap: &'a crate::keymap::Keymap,
     pub(crate) viewport_dark: bool,
@@ -2731,6 +2732,9 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
     pub(crate) revoked_plugins: Vec<String>,
+    /// A look was starred, or its star taken away: the Render library lists its favourites again
+    /// once the pass ends.
+    pub(crate) starred_look: bool,
     /// While an agent's batch runs on this tab: the answers of the readings it starts with,
     /// computed ahead on a copy ([`crate::control_job::ReadAnswers`]), which those steps take
     /// rather than computing them on the window thread.
@@ -3055,6 +3059,7 @@ fn execute_background(
     session.view_up_axis = cam.up;
     crate::print_face_ui::sync(session, bg.preferences);
     crate::dialogs_library::sync(session, bg.preferences);
+    crate::library_picks::sync(session, bg.preferences);
 
     let fit_command = !matches!(id, "view.fit" | "view.home" | "view.navigate" | "select.mode");
     let history_may_fit = session.undo.len() <= 2 || matches!(id, "edit.undo" | "edit.restore_checkpoint" | "sketch.finish");
@@ -3066,6 +3071,14 @@ fn execute_background(
     let result = match bg.read_answers.as_ref().and_then(|answers| answers.take(session, id, &params)) {
         Some(reply) => Ok(reply),
         None => session.execute(id, &params).map_err(|e| e.to_string()),
+    };
+    // The user's library picks, as the window's own commands keep them.
+    let result = match result {
+        Ok(v) if crate::library_picks::takes(id) => crate::library_picks::keep(bg.preferences, id, &v).map(|starred_look| {
+            bg.starred_look |= starred_look;
+            v
+        }),
+        result => result,
     };
     *big_operation |= crate::now_ms() - t0 >= crate::recovery_ui::BIG_OPERATION_MS;
     // A line of the log, as the shown design's commands have.

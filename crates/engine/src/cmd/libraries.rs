@@ -106,7 +106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("library.entry.favorite", "Star Library Entry", crate::checked!("library.entry.favorite", entry_favorite)).icon("star").noundo().doc_only()
         .contract(&ENTRY_FAVORITE_CONTRACT)
         .output(output_schema_for::<LibraryEntryFavorited>)
-        .params("entry: id, favorite: bool → entry, kind, favorite, look? (an appearance's, as appearance.favorite gives it); only a usable entry is starred, any star can go; at most 256 material stars; the app keeps them (a material's in library_favorites, an appearance's in render_library_favorites); no document change"),
+        .params("entry: id, favorite: bool → entry, kind, favorite, look? (an appearance's, as appearance.favorite gives it); only a usable entry is starred; any material's star can go, an appearance's while its entry can be read; at most 256 material stars and 256 Render library favorites; the app keeps them (a material's in library_favorites, an appearance's in render_library_favorites); no document change"),
     CommandSpec::new("library.entry.picks", "List Starred and Recent Library Entries", crate::checked!("library.entry.picks", entry_picks)).icon("list").noundo().doc_only()
         .contract(&ENTRY_PICKS_CONTRACT)
         .output(output_schema_for::<LibraryPicksListed>)
