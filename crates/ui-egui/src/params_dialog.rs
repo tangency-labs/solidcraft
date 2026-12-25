@@ -5113,6 +5113,18 @@ mod tests {
         assert!(h.app.session.doc.param("depth").is_none(), "neither failed batch entered history");
     }
 
+    /// A name typed in the window may be the `z` of a construction point nothing reads (#34665).
+    #[test]
+    fn a_parameter_is_renamed_to_an_unread_construction_points_coordinate() {
+        let mut h = redesign_model();
+        h.app.run("construct.point.vertex", json!({"point": {"point": [1, 5, 5]}, "name": "hole"})).unwrap();
+        h.app.run("parameters.group.create", json!({"name": "hole", "namespace": true})).unwrap();
+        h.app.run("parameters.add", json!({"name": "hole.x1", "expression": "8 mm"})).unwrap();
+        assert_eq!(redesign::validate_name(&h.app, "hole.x1", "hole.z", false), Ok(()));
+        h.app.run("parameters.add", json!({"name": "deep", "expression": "hole.x * 2"})).unwrap();
+        assert!(redesign::validate_name(&h.app, "hole.x1", "hole.z", false).is_err(), "an expression reads the point");
+    }
+
     #[test]
     fn namespace_actions_wait_for_changes_and_protect_unfinished_add_rows() {
         let mut h = redesign_model();

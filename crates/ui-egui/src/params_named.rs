@@ -460,7 +460,7 @@ pub(super) fn validate_name(app: &SolveApp, old: &str, new: &str, promoting: boo
     }
     let taken = app.session.doc.param(new).is_some()
         || app.session.doc.text_param(new).is_some()
-        || app.session.doc.is_driven_param(new)
+        || (app.session.doc.is_driven_param(new) && !app.session.doc.coordinate_gives_way(new))
         || app.session.doc.features.iter().any(|f| f.param_names.iter().any(|n| n == new));
     if new != old && taken {
         return Err(tr!("parameters.redesign.taken_name", name = new));

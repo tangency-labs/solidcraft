@@ -167,13 +167,45 @@ impl Document {
     /// Why the named point `old` can't lose its name: expressions read its coordinates, and
     /// would be left reading nothing. A name stays until they read another.
     fn point_read_problem(&self, old: &str) -> Option<String> {
-        let used = self.referenced_names();
-        let read: Vec<String> = expr::coordinate_names(old).into_iter().filter(|n| used.contains(n)).collect();
-        if read.is_empty() {
-            return None;
-        }
-        let list = read.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        let list = self.coordinates_read(old)?;
         Some(format!("point `{old}` is read as {list}: change the expressions that read it before renaming it or taking its name away"))
+    }
+
+    /// The coordinates of the point `name` that anything in the design reads, listed for a message
+    /// (`` `hole.x`, `hole.z` ``). `None` when nothing reads the point.
+    fn coordinates_read(&self, name: &str) -> Option<String> {
+        let used = self.referenced_names();
+        let read: Vec<String> = expr::coordinate_names(name)
+            .into_iter()
+            // `referenced_names` leaves out what no parameter is pruned for: a sketch pattern, a
+            // component's move, a sheet metal rule.
+            .filter(|n| used.contains(n) || !self.param_users(n).is_empty())
+            .map(|n| format!("`{n}`"))
+            .collect();
+        (!read.is_empty()).then(|| read.join(", "))
+    }
+
+    /// The construction point that publishes `name` as its `z` (`hole` for `hole.z`), the one
+    /// coordinate that can be a parameter's name too (`z` in a group `hole`).
+    fn construction_point_of_z<'a>(&self, name: &'a str) -> Option<&'a str> {
+        let (point, member) = expr::split_coordinate(name)?;
+        (member == "z" && self.construction_name_publishes(point)).then_some(point)
+    }
+
+    /// Whether `name` is only the `z` of a construction point that nothing reads: a new parameter
+    /// may take it, and the point then publishes nothing, as when the parameter came first (#34665).
+    pub fn coordinate_gives_way(&self, name: &str) -> bool {
+        self.construction_point_of_z(name).is_some_and(|point| self.coordinates_read(point).is_none())
+    }
+
+    /// Why no parameter can be called `name`: it is the `z` of a construction point whose
+    /// coordinates expressions read. `None` when it is no such coordinate.
+    pub fn coordinate_name_problem(&self, name: &str) -> Option<String> {
+        let point = self.construction_point_of_z(name)?;
+        let list = self.coordinates_read(point)?;
+        Some(format!(
+            "`{name}` is a coordinate of the construction point `{point}`, which is read as {list}: change the expressions that read the point, or choose another name"
+        ))
     }
 
     /// Why the construction point `feature` can't be renamed to `new` (#34665): its present name

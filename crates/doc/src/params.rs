@@ -573,7 +573,13 @@ impl Document {
     }
 
     pub(crate) fn name_taken(&self, n: &str) -> bool {
-        self.user_parameter_groups.roots().any(|name| name == n) || self.has_parameter(n)
+        self.user_parameter_groups.roots().any(|name| name == n) || (self.has_parameter(n) && !self.coordinate_gives_way(n))
+    }
+
+    /// Why the taken name `n` is refused: a parameter has it, or a construction point that
+    /// expressions read (#34665).
+    pub(crate) fn taken_problem(&self, n: &str) -> DocError {
+        DocError::Invalid(self.coordinate_name_problem(n).unwrap_or_else(|| format!("there is already a parameter `{n}`")))
     }
 
     /// Every name a parameter, a text parameter or a feature input has (the names `name_taken` refuses), to gather once:
@@ -1346,7 +1352,10 @@ impl Document {
         if expr_s.len() > 4096 {
             return Err(DocError::Expr("expression too long".into()));
         }
-        if self.is_driven_param(name) {
+        if self.is_driven_param(name) && !self.coordinate_gives_way(name) {
+            if let Some(why) = self.coordinate_name_problem(name) {
+                return Err(DocError::Invalid(why));
+            }
             return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
         }
         let hit = self.features.iter().enumerate().find_map(|(i, f)| f.param_names.iter().position(|n| n == name).map(|k| (i, k)));
@@ -1766,8 +1775,8 @@ impl Document {
             for (from, to) in &edits {
                 qualified_group(to, &paths)?;
                 // A named point's coordinate (`mount.z`, #34665) has its name too.
-                if !taken.insert(to.as_str()) || self.is_driven_param(to) {
-                    return Err(DocError::Invalid(format!("there is already a parameter `{to}`")));
+                if !taken.insert(to.as_str()) || (self.is_driven_param(to) && !self.coordinate_gives_way(to)) {
+                    return Err(self.taken_problem(to));
                 }
                 names.insert(from.as_str(), to.as_str());
                 if let Some(id) = next.user_parameter_groups.members.remove(from) {
@@ -2560,12 +2569,12 @@ impl Document {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: format!("{} Quantity", pattern.id) });
                     }
                 }
-                for (what, e) in sketch
-                    .text_exprs()
-                    .into_iter()
-                    .chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs())))
-                {
-                    if expr::references(e).iter().any(|r| r == name) {
+                // A text or a point that reads the sketch's own point by its id (`p1.x`) reads no
+                // name of the design's.
+                let own = sketch.text_exprs().into_iter().map(|(what, e)| (what, crate::point_expr::expression_design_references(sketch, e)));
+                let patterns = sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs()));
+                for (what, names) in own.chain(patterns.map(|(what, e)| (what, expr::references(e)))) {
+                    if names.iter().any(|r| r == name) {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: what.to_string() });
                     }
                 }
@@ -2771,7 +2780,7 @@ impl Document {
             return Err(DocError::Invalid("only a user parameter can enter a namespace".into()));
         }
         if self.name_taken(new) {
-            return Err(DocError::Invalid(format!("there is already a parameter `{new}`")));
+            return Err(self.taken_problem(new));
         }
         // Outside a rule's own thickness, `Thickness` is the rule's thickness (#9623): renaming to
         // it would turn those references into the rule's thickness and change their values.
@@ -3224,7 +3233,7 @@ impl Document {
     /// Add a user parameter (refused when the name exists).
     pub fn add_user_param(&mut self, name: &str, expr_s: &str, unit: Option<&str>, comment: Option<&str>) -> Result<()> {
         if self.name_taken(name.trim()) {
-            return Err(DocError::Invalid(format!("there is already a parameter `{}`", name.trim())));
+            return Err(self.taken_problem(name.trim()));
         }
         if self.params.len() >= MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));

@@ -11005,7 +11005,7 @@ impl Document {
         if comment.is_some_and(|c| c.len() > 4096) {
             return Err(DocError::Invalid("comment too long".into()));
         }
-        if self.is_driven_param(name) {
+        if self.is_driven_param(name) && !self.coordinate_gives_way(name) {
             return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
         }
         if self.features.iter().any(|f| f.param_names.iter().any(|n| n == name)) {

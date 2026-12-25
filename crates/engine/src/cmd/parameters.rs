@@ -395,7 +395,10 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
             name = new.clone();
         }
         if new != name {
-            if known(s, &new) {
+            if let Some(why) = s.doc.coordinate_name_problem(&new) {
+                return Err(bad(cmd, why));
+            }
+            if known(s, &new) && !s.doc.coordinate_gives_way(&new) {
                 return Err(bad(cmd, format!("there is already a parameter `{new}`: type `{new}` to use it, or change it in Parameters")));
             }
             let mut n = s.doc_mut().rename_param(&name, &new)?;

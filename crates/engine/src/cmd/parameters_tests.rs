@@ -3024,6 +3024,109 @@ fn a_saved_parameter_ending_in_z_is_changed_and_renamed_as_any_other() {
     assert!(e.contains("already a parameter `mount.z`"), "{e}");
 }
 
+/// #34665: a parameter takes the name of a construction point's `z` (`hole.z`) however it gets its
+/// name, while nothing reads the point. The point then publishes nothing, as when the parameter
+/// was there first.
+#[test]
+fn a_parameter_takes_the_name_of_an_unread_construction_points_coordinate() {
+    // A point `hole` at z = 5, a namespace `hole` and one `bore` holding `bore.z`.
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 5, 5]}, "name": "hole"}));
+        let list = run(&mut s, "parameters.list", json!({}));
+        assert_eq!(row(&list, "hole.z")["value"].as_f64(), Some(5.0), "the point publishes: {list}");
+        s
+    };
+    let namespace = |s: &mut Session, name: &str| {
+        run(s, "parameters.group.create", json!({"name": name, "namespace": true}));
+        s.doc.user_parameter_groups.groups().iter().find(|g| g.name == name).unwrap().id
+    };
+    // `hole.z` is the parameter, a box as long as it follows it, and the point has no rows.
+    let check = |s: &mut Session, how: &str| {
+        let list = run(s, "parameters.list", json!({}));
+        assert_eq!(row(&list, "hole.z")["value"].as_f64(), Some(8.0), "{how}: {list}");
+        assert!(s.doc.param("hole.z").is_some_and(|p| !p.model), "{how}");
+        assert!(!s.doc.has_published_points(), "{how}: the point publishes nothing");
+        run(s, "solid.box", json!({"length": "hole.z", "width": 10, "height": 10}));
+        assert!(rel(volume(s), 800.0) < 1e-9, "{how}: {}", volume(s));
+        run(s, "parameters.change", json!({"name": "hole.z", "expression": "9 mm"}));
+        assert!(rel(volume(s), 900.0) < 1e-9, "{how}: {}", volume(s));
+        let back = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        assert_eq!(back.param("hole.z").unwrap().expr, "9 mm", "{how}");
+    };
+
+    let mut s = start();
+    namespace(&mut s, "hole");
+    run(&mut s, "parameters.add", json!({"name": "hole.z", "expression": "8 mm"}));
+    check(&mut s, "added");
+
+    let mut s = start();
+    namespace(&mut s, "hole");
+    run(&mut s, "parameters.add", json!({"name": "hole.x1", "expression": "8 mm"}));
+    run(&mut s, "parameters.rename", json!({"name": "hole.x1", "new_name": "hole.z"}));
+    check(&mut s, "renamed");
+
+    let mut s = start();
+    namespace(&mut s, "hole");
+    run(&mut s, "parameters.add", json!({"name": "hole.x1", "expression": "1 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "hole.x1", "expression": "hole.z = 8 mm"}));
+    check(&mut s, "renamed by a typed definition");
+
+    let mut s = start();
+    let bore = namespace(&mut s, "bore");
+    run(&mut s, "parameters.add", json!({"name": "bore.z", "expression": "8 mm"}));
+    run(&mut s, "parameters.group.rename", json!({"group": bore, "name": "hole"}));
+    check(&mut s, "its group renamed");
+
+    let mut s = start();
+    namespace(&mut s, "hole");
+    s.doc_mut().import_params("name,expression,unit\nhole.z,8 mm,mm\n").unwrap();
+    s.refresh();
+    check(&mut s, "imported");
+}
+
+/// #34665: while anything reads a construction point's coordinates, no parameter takes the name of
+/// its `z`: the refusal names the point, and the design stays as it was.
+#[test]
+fn a_parameter_is_refused_the_name_of_a_read_construction_points_coordinate() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 5, 5]}, "name": "hole"}));
+        for name in ["hole", "bore"] {
+            run(&mut s, "parameters.group.create", json!({"name": name, "namespace": true}));
+        }
+        run(&mut s, "parameters.add", json!({"name": "hole.x1", "expression": "8 mm"}));
+        s
+    };
+    let refused = |s: &mut Session, read: &str| {
+        let before = s.doc.to_json();
+        for (command, params) in [
+            ("parameters.add", json!({"name": "hole.z", "expression": "8 mm"})),
+            ("parameters.rename", json!({"name": "hole.x1", "new_name": "hole.z"})),
+            ("parameters.change", json!({"name": "hole.x1", "expression": "hole.z = 8 mm"})),
+        ] {
+            let e = err(s, command, params);
+            assert!(e.contains("construction point `hole`") && e.contains(read), "{command}: {e}");
+            assert_eq!(s.doc.to_json(), before, "{command}");
+        }
+    };
+    // Reading another coordinate counts: the point would publish none of them.
+    let mut s = start();
+    run(&mut s, "parameters.add", json!({"name": "deep", "expression": "hole.x * 2"}));
+    refused(&mut s, "`hole.x`");
+    // Once nothing reads it, the name is free.
+    run(&mut s, "parameters.change", json!({"name": "deep", "expression": "3 mm"}));
+    run(&mut s, "parameters.rename", json!({"name": "hole.x1", "new_name": "hole.z"}));
+
+    // A sketch pattern's spacing reads it too.
+    let mut s = start();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 3, "spacing": "hole.y"}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, "`hole.y`");
+}
+
 /// #34665: a named point keeps its name where Fillet or Extend gives it another id.
 #[test]
 fn a_named_point_keeps_its_name_when_a_sketch_command_gives_it_another_id() {

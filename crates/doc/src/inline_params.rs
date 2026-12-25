@@ -199,6 +199,9 @@ impl Document {
         for d in &found.defs {
             self.user_parameter_namespace(&d.name)?;
             if self.name_taken(&d.name) && !self.defines_again(d) {
+                if let Some(why) = self.coordinate_name_problem(&d.name) {
+                    return Err(DocError::Invalid(why));
+                }
                 return Err(DocError::Invalid(format!(
                     "there is already a parameter `{}`: type `{}` to use it, or change it in Parameters",
                     d.name, d.name

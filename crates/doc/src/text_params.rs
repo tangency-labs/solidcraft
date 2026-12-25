@@ -536,7 +536,7 @@ impl Document {
             return Ok(());
         }
         if self.name_taken(name) {
-            return Err(DocError::Invalid(format!("`{name}` is a number parameter")));
+            return Err(DocError::Invalid(self.coordinate_name_problem(name).unwrap_or_else(|| format!("`{name}` is a number parameter"))));
         }
         if self.params.len() + self.text_params.len() >= MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
