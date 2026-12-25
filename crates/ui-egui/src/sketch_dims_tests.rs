@@ -1627,6 +1627,90 @@ fn a_three_point_rectangle_shows_its_edge_length_angle_and_width_boxes() {
     assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { .. })), "a typed width fixes the shape on its own");
 }
 
+#[test]
+fn center_three_point_rectangle_centres_in_both_directions_at_every_stage() {
+    // (centre, point along the first side's direction, point off it, expected corners)
+    let cases: [([i32; 2], [i32; 2], [i32; 2], [(i64, i64); 4]); 3] = [
+        ([0, 0], [10, 0], [10, 5], [(-10, -5), (10, -5), (10, 5), (-10, 5)]),
+        ([5, 2], [8, 2], [5, -3], [(2, -3), (2, 7), (8, -3), (8, 7)]),
+        ([0, 0], [0, -4], [6, 1], [(-6, -4), (-6, 4), (6, -4), (6, 4)]),
+    ];
+    for (center, side, across, expected) in cases {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.cam.distance = 50.0;
+        h.step(&json!({"start": "sketch.rectangle.center_three_point"})).unwrap();
+        h.step(&json!({"click": {"world": [center[0], center[1], 0]}})).unwrap();
+        h.step(&json!({"move": {"world": [side[0], side[1], 0]}})).unwrap();
+        assert_eq!(
+            h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(),
+            ["Length", "Angle"],
+            "the first step shows the first side's length and angle"
+        );
+        h.step(&json!({"click": {"world": [side[0], side[1], 0]}})).unwrap();
+        h.step(&json!({"move": {"world": [across[0], across[1], 0]}})).unwrap();
+        assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 2);
+        assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), ["Width"]);
+        h.step(&json!({"click": {"world": [across[0], across[1], 0]}})).unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(drawn_corners(&h, (i64::from(center[0]), i64::from(center[1]))), expected);
+    }
+}
+
+#[test]
+fn center_three_point_rectangle_untyped_click_keeps_the_axis_snapped_preview() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.cam.distance = 50.0;
+    h.step(&json!({"start": "sketch.rectangle.center_three_point"})).unwrap();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [24, 1]}})).unwrap();
+    let tool = h.app.tool.as_ref().unwrap();
+    let preview = super::shown(&h.app, tool, tool.hover.as_ref().unwrap());
+    assert!(preview.y.abs() < 1e-9, "near-axis preview snaps horizontal: {preview:?}");
+    h.step(&json!({"click": {"sketch": [24, 1]}})).unwrap();
+    let placed = h.app.tool.as_ref().unwrap().pts[1].0;
+    assert!((placed - preview).len() < 1e-9, "click placed {placed:?}, preview showed {preview:?}");
+}
+
+#[test]
+fn center_three_point_rectangle_typed_length_angle_and_width_become_dimensions() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.step(&json!({"start": "sketch.rectangle.center_three_point"})).unwrap();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [10, 5]}})).unwrap();
+    type_value(&mut h, "30");
+    tab(&mut h, false);
+    type_value(&mut h, "0 deg");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let t = h.app.tool.as_ref().unwrap();
+    assert_eq!(t.pts.len(), 2);
+    // The typed Length is the whole first side, so the point is half of it from the centre.
+    let b = t.pts[1].0;
+    assert!((b.x - 15.0).abs() < 1e-6 && b.y.abs() < 1e-6, "{b:?}");
+    h.step(&json!({"move": {"sketch": [20, 4]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), ["Width"]);
+    type_value(&mut h, "12");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    let state = h.app.session.world_state().unwrap();
+    let solved = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let sk = &solved.sketch;
+    let mut corners: Vec<_> = sk.points.iter().map(|p| (p.pos.x.round() as i64, p.pos.y.round() as i64)).collect();
+    corners.sort_unstable();
+    corners.dedup();
+    corners.retain(|c| *c != (0, 0));
+    assert_eq!(corners, [(-15, -6), (-15, 6), (15, -6), (15, 6)], "{corners:?}");
+    assert_eq!(sk.constraints.iter().filter(|c| c.kind.is_dimension()).count(), 3, "length, angle and width drive it: {:?}", sk.constraints);
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { .. })), "a typed width fixes the shape on its own");
+    let area: f64 = state.sketch(h.app.session.active_sketch.unwrap()).unwrap().profiles.iter().map(|p| p.area).sum();
+    assert!((area - 360.0).abs() < 1e-6, "{area}");
+}
+
 /// #20719: the third point of a typed sweep keeps its height off the chord for a tiny sweep, where
 /// `1 - cos` would round to zero and leave the three points on one line.
 #[test]

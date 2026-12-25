@@ -128,7 +128,7 @@ does the same for that gesture.
 click in the sketch to place a point. Existing toolbar customizations are kept; use
 **Reset Toolbar** from the toolbar's context menu to restore the default buttons.
 
-Lines and polylines (L), rectangles (two-point R, three-point, centre), circles (centre C,
+Lines and polylines (L), rectangles (two-point R, three-point, centre, centred three-point), circles (centre C,
 two-point, three-point, tangent), arcs (three-point, centre, tangent), polygons, slots, ellipses,
 fit-point and control-point splines, conics, points and text. **Construction** (X) turns curves
 into reference geometry that doesn't form profiles. It switches selected points too: a
@@ -169,8 +169,9 @@ pointer says Tangent Arc, and the next click ends an arc tangent to the last seg
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
 
-Tools with several variants (line and midpoint line; two-point, three-point, centre and rounded
-rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar button with a
+Tools with several variants (line and midpoint line; two-point, three-point, centre, centred
+three-point, edge-centre and rounded rectangle; the circle, arc, slot, polygon and spline
+variants) share one toolbar button with a
 drop-down. The button and the family's shortcut start the variant you picked last, so a
 shortcut such as L can start a Midpoint Line; pick the variant you want from the drop-down to
 change it ([Keyboard shortcuts](shortcuts.md)).

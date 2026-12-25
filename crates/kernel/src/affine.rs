@@ -331,6 +331,14 @@ pub fn rectangle_three_point(a: [f64; 2], b: [f64; 2], h: [f64; 2], square: bool
     cad_geom::planar::rectangle_three_point(a, b, h, square)
 }
 
+/// The corners `[bottom_left, bottom_right, top_right, top_left]` of a rectangle centred on
+/// `center`, with `side` setting the direction and half-length of one pair of sides and `across`
+/// setting the half-width symmetrically on both sides of that line. `None` for collapsed or bad
+/// geometry.
+pub fn rectangle_center_three_point(center: [f64; 2], side: [f64; 2], across: [f64; 2]) -> Option<[[f64; 2]; 4]> {
+    cad_geom::planar::rectangle_center_three_point(center, side, across)
+}
+
 /// How a rectangle `aspect` times as high as wide fits a frame pinned at `bl`, `br` and `tl`:
 /// its width, and whether the frame stretches it. `None` for no area.
 pub fn fit_aspect(bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Option<(f64, bool)> {

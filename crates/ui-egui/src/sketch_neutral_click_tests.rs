@@ -116,6 +116,7 @@ fn repeated_first_point_is_neutral_and_drawing_can_continue() {
         ("sketch.rectangle.two_point", vec![[10, 5, 0]]),
         ("sketch.rectangle.center", vec![[10, 5, 0]]),
         ("sketch.rectangle.three_point", vec![[10, 0, 0], [10, 5, 0]]),
+        ("sketch.rectangle.center_three_point", vec![[10, 0, 0], [10, 5, 0]]),
         ("sketch.circle.center", vec![[5, 0, 0]]),
         ("sketch.circle.three_point", vec![[10, 0, 0], [5, 5, 0]]),
         ("sketch.line", vec![[10, 5, 0]]),

@@ -860,6 +860,8 @@ mod tests {
         }
         let edge_center = resolve(&scopes, descriptor("sketch.rectangle.edge_center"), held, Trigger::Live);
         assert!(!edge_center.contains(ModAction::SquareRectangle));
+        let center_three_point = resolve(&scopes, descriptor("sketch.rectangle.center_three_point"), held, Trigger::Live);
+        assert!(!center_three_point.contains(ModAction::SquareRectangle));
     }
 
     #[test]

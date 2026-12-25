@@ -3,8 +3,8 @@ use solidcraft_derive::json;
 
 use super::{
     ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, DrawResult, LineParams, PointParams,
-    PointResult, PolygonCircumscribedParams, PolygonEdgeParams, PolygonInscribedParams, PolygonResult, RectCenterParams, RectResult,
-    RectRoundedParams, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
+    PointResult, PolygonCircumscribedParams, PolygonEdgeParams, PolygonInscribedParams, PolygonResult, RectCenterParams, RectCenterThreePointParams,
+    RectResult, RectRoundedParams, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
@@ -39,6 +39,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<RectTwoPointParams>(), &["connect", "construction", "equal", "p0", "p1", "rotatable", "sketch"]);
     assert_keys(input_schema_for::<RectThreePointParams>(), &["connect", "construction", "equal", "p0", "p1", "p2", "sketch"]);
     assert_keys(input_schema_for::<RectCenterParams>(), &["center", "connect", "construction", "corner", "equal", "rotatable", "sketch"]);
+    assert_keys(input_schema_for::<RectCenterThreePointParams>(), &["center", "connect", "construction", "p1", "p2", "sketch"]);
     assert_keys(input_schema_for::<RectRoundedParams>(), &["connect", "construction", "equal", "p0", "p1", "radius", "sketch"]);
     // The polygons draw no construction geometry: their handlers never read `construction`.
     assert_keys(input_schema_for::<PolygonInscribedParams>(), &["angle", "center", "connect", "diameter", "radius", "sides", "sketch"]);
@@ -157,6 +158,9 @@ fn strict_keeps_todays_errors() {
         ("sketch.rectangle.three_point", json!({"p0": [0, 0], "p1": [0, 0], "p2": [1, 1]})),
         ("sketch.rectangle.three_point", json!({"p0": [0, 0], "p1": [5, 0], "p2": [9, 0]})),
         ("sketch.rectangle.three_point", json!({"p0": "l1.end", "p1": [5, 0], "p2": [5, 5]})),
+        ("sketch.rectangle.center_three_point", json!({"center": [0, 0], "p1": [0, 0], "p2": [1, 1]})),
+        ("sketch.rectangle.center_three_point", json!({"center": [0, 0], "p1": [5, 0], "p2": [9, 0]})),
+        ("sketch.rectangle.center_three_point", json!({"center": "l1.end", "p1": [5, 0], "p2": [5, 5]})),
         ("sketch.polygon.inscribed", json!({"center": [0, 0]})),
         ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 0})),
         ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": "5"})),
@@ -344,6 +348,8 @@ fn rectangles_and_polygons_reply_with_their_types() {
         ("draw", "sketch.rectangle.three_point", json!({"p0": {"x": 120, "y": 20}, "p1": [130, 25], "p2": [120, 30], "construction": true})),
         ("rect", "sketch.rectangle.center", json!({"center": [150, 5], "corner": [155, 10]})),
         ("rect", "sketch.rectangle.center", json!({"center": ["150 mm", 25], "corner": [145, 20], "connect": false})),
+        ("rect", "sketch.rectangle.center_three_point", json!({"center": [210, 5], "p1": [220, 5], "p2": [210, 11]})),
+        ("rect", "sketch.rectangle.center_three_point", json!({"center": ["210 mm", 25], "p1": [220, 30], "p2": [205, 35], "construction": true})),
         ("rounded", "sketch.rectangle.rounded", json!({"p0": [170, 0], "p1": [190, 10], "radius": 2})),
         ("rounded", "sketch.rectangle.rounded", json!({"p0": [170, 20], "p1": [190, 30], "radius": "1 mm", "construction": true})),
         ("polygon", "sketch.polygon.inscribed", json!({"center": [210, 5], "radius": 4})),
