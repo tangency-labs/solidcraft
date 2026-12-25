@@ -244,7 +244,7 @@ pub(crate) fn sketch_curves(value: Option<&Value>, format: Format, writer: Optio
         Some(_) => return Err("`sketch_curves` must be true, false or a list of sketches".into()),
     };
     if !format.takes("sketch_curves") {
-        return Err("`sketch_curves` is for STEP: the other formats written here hold no curves".into());
+        return Err("`sketch_curves` is for STEP and IGES: the other formats written here hold no curves".into());
     }
     if writer == Some(ExportWriter::Cadmpeg) {
         return Err("`sketch_curves` is for SolidCraft's own writer, not cadmpeg's".into());
@@ -866,9 +866,10 @@ pub struct ExportParams {
     /// for the other formats.
     #[serde(default)]
     pub stamp: Option<bool>,
-    /// STEP (SolidCraft's own writer) only: the curves of sketches to write beside the bodies, as
-    /// `file.export_step` has it: true for every sketch the view shows, or the sketches by name or
-    /// id. Default: false, no curves; refused for the other formats.
+    /// STEP and IGES (SolidCraft's own writers) only: the curves of sketches to write beside the
+    /// bodies, as `file.export_step` has it: true for every sketch the view shows, or the sketches
+    /// by name or id. In IGES each sketch is one named group, where the design shows it. Default:
+    /// false, no curves; refused for the other formats.
     #[serde(default)]
     pub sketch_curves: Option<SketchCurvesParam>,
     /// The cosmetic threads to write as modelled threads in the file only (#24613): `none`, `all`,

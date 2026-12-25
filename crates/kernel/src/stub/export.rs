@@ -77,6 +77,14 @@ pub fn iges_export_bodies(bodies: &[ExportBody], header: &StepHeader) -> Result<
     refused("IGES export")
 }
 
+/// Bodies and the curves of sketches as IGES text.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn iges_export_bodies_with_curves(bodies: &[ExportBody], curves: &[CurveSet], header: &StepHeader) -> Result<String> {
+    refused("IGES export")
+}
+
 /// IGES cards restated as STEP.
 ///
 /// # Errors

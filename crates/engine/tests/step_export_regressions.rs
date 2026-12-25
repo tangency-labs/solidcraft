@@ -1,6 +1,6 @@
 //! STEP export regressions found by round-tripping the robustness designs: a body the app built
 //! must export, and read back as the same solid.
-//! Also what a STEP file holds beside the bodies: the curves of sketches.
+//! Also what a STEP or an IGES file holds beside the bodies: the curves of sketches.
 #![cfg(feature = "solidcore")]
 
 use serde_json::{Value, json};
@@ -428,5 +428,132 @@ fn planar_sketch_curves_export_as_what_they_are() {
     assert!(curves.iter().flat_map(|c| &c.points).all(|p| p[1].abs() < 1e-9), "{curves:?}");
     let ends = [spline.points.first().unwrap(), spline.points.last().unwrap()];
     assert!(ends[0][0].abs() < 1e-9 && (ends[1][0] - 60.0).abs() < 1e-9, "{ends:?}");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// An IGES file's entities by directory entry, read far enough to find the curves of sketches.
+struct IgesFile(std::collections::BTreeMap<i64, IgesEntity>);
+
+struct IgesEntity {
+    kind: i64,
+    form: i64,
+    status: String,
+    transform: i64,
+    params: Vec<String>,
+}
+
+impl IgesFile {
+    fn read(path: &str) -> Self {
+        let text = std::fs::read_to_string(path).unwrap();
+        let section = |c: u8| text.lines().filter(|l| l.as_bytes().get(72) == Some(&c)).collect::<Vec<_>>();
+        let mut data: std::collections::BTreeMap<i64, String> = Default::default();
+        for l in section(b'P') {
+            data.entry(l[64..72].trim().parse().unwrap()).or_default().push_str(l[..64].trim_end());
+        }
+        let field = |l: &str, i: usize| l[8 * i..8 * (i + 1)].trim().parse::<i64>().unwrap();
+        let entity = |pair: &[&str]| {
+            let entry = pair[0][73..].trim().parse::<i64>().unwrap();
+            let params = data[&entry].trim_end_matches(';').split(',').skip(1).map(str::to_string).collect();
+            let entity =
+                IgesEntity { kind: field(pair[0], 0), form: field(pair[1], 4), status: pair[0][64..72].into(), transform: field(pair[0], 6), params };
+            (entry, entity)
+        };
+        IgesFile(section(b'D').chunks(2).map(entity).collect())
+    }
+
+    fn numbers(&self, entry: i64) -> Vec<f64> {
+        self.0[&entry].params.iter().map_while(|x| x.replace('D', "E").parse().ok()).collect()
+    }
+
+    fn count(&self, kind: i64) -> usize {
+        self.0.values().filter(|e| e.kind == kind).count()
+    }
+
+    /// The name an entity has by its name property (406 form 15), the last of its parameters.
+    fn name(&self, entity: &IgesEntity) -> String {
+        let property = &self.0[&entity.params.last().unwrap().parse().unwrap()];
+        assert_eq!((property.kind, property.form), (406, 15));
+        property.params[1].split_once('H').unwrap().1.to_string()
+    }
+
+    fn curve(&self, entry: i64) -> FileCurve {
+        let entity = &self.0[&entry];
+        assert_eq!(entity.status, "00020000", "a member of the group that stands on its own as well");
+        let n = self.numbers(entry);
+        let points = |v: &[f64]| v.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>();
+        let (kind, length, points) = match entity.kind {
+            110 => ("LINE", (0..3).map(|i| (n[i + 3] - n[i]).powi(2)).sum::<f64>().sqrt(), points(&n[..6])),
+            // An arc in its own plane, counter-clockwise from its start to its end.
+            100 => {
+                let (x, y) = (|i: usize| n[i] - n[1], |i: usize| n[i] - n[2]);
+                let sweep = (y(6).atan2(x(5)) - y(4).atan2(x(3))).rem_euclid(std::f64::consts::TAU);
+                let m = self.numbers(entity.transform);
+                let place = |u: f64, v: f64| [0, 1, 2].map(|i| m[4 * i] * u + m[4 * i + 1] * v + m[4 * i + 2] * n[0] + m[4 * i + 3]);
+                ("CIRCLE", sweep * x(3).hypot(y(4)), vec![place(n[3], n[4]), place(n[5], n[6])])
+            }
+            126 => {
+                let (last, degree) = (n[0] as usize, n[1] as usize);
+                let first = 6 + (last + degree + 2) + (last + 1);
+                ("B_SPLINE_CURVE_WITH_KNOTS", f64::NAN, points(&n[first..first + 3 * (last + 1)]))
+            }
+            other => panic!("{other}"),
+        };
+        FileCurve { name: self.name(entity), kind: kind.into(), length, points }
+    }
+
+    /// The groups (402 form 7) by name, with their curves.
+    fn sets(&self) -> Vec<(String, Vec<FileCurve>)> {
+        let group = |e: &IgesEntity| {
+            let members = e.params[0].parse::<usize>().unwrap();
+            (self.name(e), e.params[1..=members].iter().map(|m| self.curve(m.parse().unwrap())).collect())
+        };
+        self.0.values().filter(|e| (e.kind, e.form) == (402, 7)).map(group).collect()
+    }
+}
+
+/// #40200: an IGES file has the sketch's line, arc and spline as one entity each of 110, 100 and
+/// 126, in one group with the sketch's name, 100 mm along X for a component moved there. Beside a
+/// solid it keeps the solid, and without the parameter the file is as before.
+#[test]
+fn an_iges_file_has_the_curves_of_a_3d_sketch_as_one_named_group() {
+    let mut s = crate::session();
+    run(&mut s, json!([{"command":"component.create","params":{"name":"Rim"}}]));
+    rim_line(&mut s, "Rim line");
+    let path = export_path("rim.igs");
+    let _ = std::fs::remove_file(&path);
+    let refused = s.execute("file.export", &json!({"path": path})).unwrap_err().to_string();
+    assert!(refused.contains("no bodies") && !std::path::Path::new(&path).exists(), "{refused}");
+    let mut check = |s: &mut Session, asked: Value, by: f64| {
+        let reply = s.execute("file.export", &json!({"path": path, "sketch_curves": asked})).unwrap();
+        assert_eq!(reply["warnings"], json!([]));
+        let file = IgesFile::read(&path);
+        assert_eq!([110, 100, 126, 402].map(|kind| file.count(kind)), [1; 4]);
+        let sets = file.sets();
+        let [(name, curves)] = &sets[..] else { panic!("{sets:?}") };
+        assert_eq!(name, "Rim line");
+        assert_rim_line(curves, by);
+        std::fs::read_to_string(&path).unwrap()
+    };
+    check(&mut s, json!(["Rim line"]), 0.0);
+    run(
+        &mut s,
+        json!([
+            {"command":"component.activate","params":{"component":"root"}},
+            {"command":"occurrence.move","params":{"occurrence":"Rim:1","translate":[100,0,0],"capture":true}}
+        ]),
+    );
+    check(&mut s, json!(true), 100.0);
+
+    run(&mut s, json!([{"command":"solid.box","params":{"length":40,"width":30,"height":5,"body_name":"Plate"}}]));
+    for asked in [json!(true), Value::Null, json!(false)] {
+        s.execute("file.export", &json!({"path": path, "sketch_curves": asked})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let decode = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let imported = step_import(&solidcraft_kernel::iges_to_step_bytes(text.as_bytes(), &decode).unwrap().0).unwrap();
+        assert_eq!(imported.bodies.len(), 1);
+        let volume = measure(&imported.bodies[0].body).unwrap().volume;
+        assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
+        assert_eq!(IgesFile::read(&path).sets().len(), usize::from(asked == json!(true)));
+    }
     let _ = std::fs::remove_file(&path);
 }

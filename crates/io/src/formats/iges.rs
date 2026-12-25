@@ -28,7 +28,7 @@ pub(super) static KIND: WriteKind = WriteKind {
     reply: "Iges",
     label: "IGES",
     extension: "igs",
-    takes: &["visible_only", "writer"],
+    takes: &["sketch_curves", "visible_only", "writer"],
     thumbnail: false,
     writer: &Writer,
     cadmpeg: Some(Cadmpeg::As(solidcraft_cadmpeg::Format::Iges)),
@@ -55,7 +55,7 @@ struct Writer;
 impl FormatWriter for Writer {
     fn write(&self, what: &WriteRequest<'_>) -> Result<(Vec<u8>, Vec<String>)> {
         what.exact_only()?;
-        let (exact, notes) = crate::exact_bodies(&what.selected()?, "IGES")?;
+        let (exact, notes) = crate::exact_beside(&what.selected()?, "IGES", !what.curves.is_empty())?;
         let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
             exact.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
         let bodies: Vec<solidcraft_kernel::ExportBody> = exact
@@ -64,6 +64,6 @@ impl FormatWriter for Writer {
             .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
             .collect();
         let header = crate::step_header(format!("{}.igs", what.name), what.meta);
-        Ok((solidcraft_kernel::iges_export_bodies(&bodies, &header)?.into_bytes(), notes))
+        Ok((solidcraft_kernel::iges_export_bodies_with_curves(&bodies, what.curves, &header)?.into_bytes(), notes))
     }
 }
