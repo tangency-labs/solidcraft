@@ -1464,13 +1464,19 @@ fn an_offset_on_a_pockets_walls_goes_to_the_side_picked() {
     assert!(o.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 3.0).abs() < 1e-3)), "{o:?}");
 }
 
-/// The floor of a pocket, z = 5, the trapezoid (0, 0), (4, 0), (3, 2), (0, 2) cut 5 deep into a block, is
-/// used against its surface's own normal. Its slanted side, on the line 2 x + y = 8, offset 0.5 into
-/// it is the side moved by 0.5 (-2, -1) / √5, from (4 - 1/√5, -0.5/√5) to (3 - 1/√5, 2 - 0.5/√5), cut
-/// where it leaves the floor over the side y = 0, at x = 4 - √5/4: the geodesics from the end at (4, 0)
-/// leave the floor's box, and what is left is √5 - 1/4 long. So on the bottom of the block that
-/// has that trapezoid on its outside, and the same with a line on the face there as the source, to the
-/// side of a point on the floor. By either measure, on a plane.
+/// The trapezoid (0, 0), (4, 0), (3, 2), (0, 2) at z = 5 as a flat face. Its slanted side, on the line 2 x +
+/// y = 8, offset 0.5 into it is the side moved by 0.5 (-2, -1) / √5, from (4 - 1/√5, -0.5/√5) to (3 -
+/// 1/√5, 2 - 0.5/√5), cut where it leaves the face over the side y = 0, at x = 4 - √5/4: what is left is
+/// √5 - 1/4 long. The same with a line on the face there as the source, to the side of a point on it. By
+/// either measure, on a plane.
+/// - A patch's surface ends with the face, 4 by 2, so the geodesics from the end at (4, 0) leave it. What
+///   is left of the offset ends a little short of the side: 2.9e-5 from where it should be, past the
+///   tolerance 1e-6, so there it is made on a wider sheet of the plane. That one must face as the patch
+///   does. Turned over, the patch is used against its surface's own normal, and on a sheet facing the
+///   other way the offset would go out of the face.
+/// - The floor of a pocket cut 5 deep into a block, used against its surface's normal too, and the bottom
+///   of the block that has the trapezoid on its outside: their surfaces run on past the face (4.9 by
+///   4.9), so no geodesic leaves them.
 #[test]
 fn an_offset_from_a_slanted_side_goes_into_a_pockets_floor() {
     let corners = [[0.0, 0.0], [4.0, 0.0], [3.0, 2.0], [0.0, 2.0]].map(|[x, y]| Vec2::new(x, y));
@@ -1478,11 +1484,15 @@ fn an_offset_from_a_slanted_side_goes_into_a_pockets_floor() {
     let tool = extrude(&Plane::XY, &[region], 5.0, 12.0).unwrap().remove(0);
     let block = box_solid(Vec3::new(-2.0, -2.0, 0.0), Vec3::new(6.0, 4.0, 10.0)).unwrap();
     let pocket = boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap();
+    let at_floor = Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY };
+    let patch = patch_region(&at_floor, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap();
+    let turned = reverse_faces(&patch, &[]).unwrap();
+    assert_eq!([&patch, &turned].map(|b| crate::surfaces::face_sides(b.record())), [[true], [false]]);
     let root = 5f64.sqrt();
     let want = [Vec3::new(4.0 - root / 4.0, 0.0, 5.0), Vec3::new(3.0 - 1.0 / root, 2.0 - 0.5 / root, 5.0)];
     let side = [(brep::Curve::Line { start: [4.0, 0.0, 5.0], end: [3.0, 2.0, 5.0] }, [0.0, 1.0])];
     let on = Vec3::new(1.0, 1.0, 5.0);
-    for body in [&pocket, &tool] {
+    for body in [&patch, &turned, &pocket, &tool] {
         let floor = face_at(body, on);
         for (tolerance, measure) in [TOL, 1e-6].into_iter().flat_map(|t| MEASURES.map(|m| (t, m))) {
             for from in [OffsetFrom::Edge(Vec3::new(3.5, 1.0, 5.0)), OffsetFrom::Curves(&side)] {
