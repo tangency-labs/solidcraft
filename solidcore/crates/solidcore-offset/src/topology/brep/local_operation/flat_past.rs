@@ -767,7 +767,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     }
     // A cell that does not reach the old plane lies past where two of the surfaces cross (a
     // shaft's sides past their corner, inside a wider head). The cells that reach the plane
-    // tell how such a cell stands, by three rules and no guess:
+    // tell how such a cell stands, by three rules:
     //
     // A surface that runs along the way of the move (a step between a shaft and its head)
     // parts the layer into sections for the surfaces whose line in the old plane it cuts (not
@@ -776,9 +776,10 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     // across it alone and stand differently: an edge of the moved faces lies on it there.
     // Where it is no wall in the section, the body knows nothing of it there (a head's
     // cylinder beside the shaft), and the cells across it stand alike. Where its line passes the
-    // section by, no two cells lie across it at the plane, and that a cell stands on one side is
-    // no sign that one stands on the other (a corner's other wall, past the place where two
-    // creases beside it cross); it only speaks against another rule. Where it is a wall and
+    // section by, no two cells lie across it at the plane: past it, a cell beside an empty one is
+    // taken as empty (a hole's room past a leaning side), but that a cell stands on one side is no
+    // sign that one stands on the other (a corner's other wall, past the place where two creases
+    // beside it cross); it only speaks against another rule. Where it is a wall and
     // nothing stands on one side of it at the plane, nothing stands on that side past the
     // plane either: the wall goes on. A surface with no straight line in the old plane (a
     // ball, a cylinder askew) tells nothing. And two surfaces that cross never leave two
