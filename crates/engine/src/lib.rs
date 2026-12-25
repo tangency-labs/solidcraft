@@ -5008,6 +5008,12 @@ impl Session {
         self.joints_settled = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
+    /// The document at which the joints were last settled for the current model state, if any.
+    pub(crate) fn settled_joints_doc(&self) -> Option<Arc<Document>> {
+        let state = self.model.state();
+        self.joints_settled.as_ref().filter(|(_, model)| std::sync::Weak::as_ptr(model) == Arc::as_ptr(&state)).map(|(doc, _)| doc.clone())
+    }
+
     /// Like [`Session::joints_placed`], and also records the solve's errors and conflicts so
     /// [`Session::joint_issues`] stays in step when [`Session::solve_joints`] skips re-solving.
     pub(crate) fn record_joints_placed(&mut self, solved: &solidcraft_doc::joints::Solution) {
