@@ -682,6 +682,45 @@ fn offset_curve_link_edit_drops_the_constraints_of_a_piece_it_no_longer_makes() 
     run(&mut s, "sketch.finish", json!({}));
 }
 
+/// The link of [`offset_curve_link_edit_drops_the_constraints_of_a_piece_it_no_longer_makes`] repaired
+/// onto the plate's bottom edge itself, which is one curve. The first piece's id goes on to it with its
+/// constraint. The second is gone, and with it the constraint that held a 3D point to its start and the
+/// one that holds a 3D blend to its end, which the reply names; the blend stays and follows no more.
+#[test]
+fn a_repaired_link_drops_what_named_a_piece_it_no_longer_makes() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Notched"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [25, 30], [25, 15], [15, 15], [15, 30], [0, 30]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Notched", "body_name": "Plate"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Offsets"}));
+    let made = run(&mut s, "surface.offset_curve", json!({"face": [5, 5, 0], "body": "Plate", "from": {"edge": [5, 0, 0]}, "distance": 20}));
+    let pieces: Vec<String> = made["wires"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
+    assert_eq!(pieces.len(), 2, "{made}");
+    for (k, piece) in pieces.iter().enumerate() {
+        let q = run(&mut s, "sketch.point3d", json!({"point": [5 + 30 * k, 25, 3]}))["point"].as_str().unwrap().to_string();
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{piece}.start"), "b": q}));
+    }
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[60, 20, 40], [55, 20, 30]]}))["curves"][0].as_str().unwrap().to_string();
+    let r = run(&mut s, "sketch.blend_curve3d", json!({"a": format!("{line}.end"), "b": format!("{}.end", pieces[1]), "continuity": "g1"}));
+    let blend = r["curves"][0].as_str().unwrap().to_string();
+    let on = |s: &Session, w: &str| -> Vec<String> {
+        let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+        sk.wire_constraints.iter().filter(|c| c.kind.wires().contains(&w)).map(|c| c.id.clone()).collect()
+    };
+    let held = [on(&s, &pieces[0]), on(&s, &pieces[1])];
+    assert_eq!(held.each_ref().map(Vec::len), [1, 2]);
+    let r = run(&mut s, "sketch.repair_link", json!({"link": made["link"], "ref": {"edge": [5, 0, 0], "body": "Plate"}}));
+    assert_eq!(r["dropped_constraints"], json!(held[1]), "{r}");
+    assert_eq!([on(&s, &pieces[0]), on(&s, &pieces[1])], [held[0].clone(), Vec::new()]);
+    let mut sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap().clone();
+    assert_eq!(sk.link_wires(made["link"].as_str().unwrap()).len(), 1);
+    assert_eq!(sk.wires[sk.wire_index(&blend).unwrap()].blend, None);
+    assert_eq!(sk.prune_wire_constraints(), 0, "every 3D constraint left names a curve the sketch has");
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(s.model.result(s.doc.find_feature("Offsets").unwrap().id).unwrap().error.is_none());
+}
+
 /// The same with a 3D control point spline as the source: a 3D sketch `Spline` in Skeleton with
 /// the controls (20, 0, 0), (20, 15, 0), (20, 30, 0) (the line x = 20 across the plate), read by
 /// its controls, not its samples. Skeleton lifted 5 off the plate, the distance changed from 5 to
@@ -1745,6 +1784,65 @@ fn a_frozen_offset_curve_picked_anew_after_a_change_gives_no_id_to_another_curve
         }
         run(s, "sketch.finish", json!({}));
         areas(s, [("One", 0.0), ("Two", 36.0), ("Three", 2.0 * (32.0 + round))]);
+    }
+}
+
+/// An offset curve that a change of the model has cut away keeps its id when an edit of the distance
+/// has it there again. The solid of [`notched_front`] with its notch from x = 8 to 12 down to z = 1, and
+/// a second cut down to z = 5 from x = `a0` to 9. Offset by 8 and by 10 the front's edge gives x from 0 to
+/// 7 (w1, w3) and from 12 on (w2, w4), so `One` is 2 · 7 and `Two` 2 (28 + 5 π).
+/// - With the second cut from x = -1 on, nothing is left of the first curves there: `One` has lost them,
+///   or, with the links frozen, stays as it was.
+/// - By 4 and by 3 the offsets pass below that cut and the first curves are there again, from 0 to 8.
+///   They are w1 and w3, nothing is said to be gone, and the lofts, 1 high, are 8 and 28 + 5 π.
+#[test]
+fn an_offset_curve_that_is_there_again_at_another_distance_keeps_its_id() {
+    let on = 28.0 + 5.0 * std::f64::consts::PI;
+    for frozen in [false, true] {
+        let mut s = crate::session();
+        let s = &mut s;
+        run(s, "parameters.add", json!({"name": "a0", "expression": 7}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let a = arc();
+        run(s, a["command"].as_str().unwrap(), a["params"].clone());
+        run(s, "sketch.line", json!({"points": [[30, 10], [30, 30], [0, 30], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "P", "distance": 20, "body_name": "B"}));
+        for (x, length, z) in [(json!(8), json!(4), 1), (json!("a0"), json!("9 - a0"), 5)] {
+            run(s, "solid.box", json!({"corner": [x, -5, z], "length": length, "width": 10, "height": 20, "operation": "cut", "body": "B"}));
+        }
+        run(s, "sketch.create3d", json!({"name": "C"}));
+        let at = |distance: i32| json!({"face": [2, 0, 2], "body": "B", "from": {"edge": [2, 0, 0]}, "distance": distance, "tolerance": 1e-4});
+        for (distance, wires) in [(8, ["w1", "w2"]), (10, ["w3", "w4"])] {
+            let r = run(s, "surface.offset_curve", at(distance));
+            assert_eq!(r["wires"], json!(wires), "{r}");
+        }
+        run(s, "sketch.finish", json!({}));
+        for (name, wires) in [("One", ["w1", "w3"]), ("Two", ["w2", "w4"])] {
+            let sections: Vec<Value> = wires.iter().map(|w| json!({"sketch": "C", "curves": [w]})).collect();
+            run(s, "surface.loft", json!({"sections": sections, "body_name": name}));
+        }
+        let is = |s: &mut Session, name: &str, expected: f64| assert!((area(s, name) - expected).abs() < 1e-2, "{frozen} {name}: {}", area(s, name));
+        is(s, "One", 14.0);
+        is(s, "Two", 2.0 * on);
+        if frozen {
+            run(s, "sketch.freeze_link", json!({"sketch": "C", "links": ["j1", "j2"]}));
+        }
+        change(s, "a0", -1);
+        assert_eq!(has_body(s, "One"), frozen);
+        is(s, "Two", 2.0 * on);
+        run(s, "sketch.edit", json!({"sketch": "C"}));
+        for (link, distance, wires) in [("j1", 4, ["w1", "w2"]), ("j2", 3, ["w3", "w4"])] {
+            let mut edit = at(distance);
+            edit["link"] = json!(link);
+            let r = run(s, "surface.offset_curve", edit);
+            assert_eq!(r["wires"], json!(wires), "{frozen} {r}");
+            assert!(r.get("warnings").is_none(), "{frozen} {r}");
+        }
+        run(s, "sketch.finish", json!({}));
+        is(s, "One", 8.0);
+        is(s, "Two", on);
     }
 }
 

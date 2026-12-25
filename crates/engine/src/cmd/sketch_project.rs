@@ -1812,7 +1812,8 @@ pub(super) fn relink<T>(
         // As stored: a curve the model has lost since goes with the refresh, and is said and lets its
         // constraints go as one that goes with the change.
         let wire_ids = |sk: &Sketch| sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect::<Vec<_>>();
-        let before = wire_ids(sk);
+        let stored: Vec<solidcraft_sketch::Wire> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).cloned()).collect();
+        let before: Vec<String> = stored.iter().map(|w| w.id.clone()).collect();
         refresh(s, doc, id, sk);
         let old = match sk.link(link) {
             Some(l) if is_kind(&l.source) => l.clone(),
@@ -1861,6 +1862,7 @@ pub(super) fn relink<T>(
             _ => Reread::Nowhere,
         };
         let known = how != Reread::Nowhere;
+        let read = wire_ids(sk);
         // A place along one drawn curve says nothing of one along another.
         let mut now = r.wire_pieces.clone();
         if solidcraft_doc::project::offset_drawn_curve(&old.source) != solidcraft_doc::project::offset_drawn_curve(&r.source) {
@@ -1873,6 +1875,18 @@ pub(super) fn relink<T>(
             }
             Some(_) if known => sk.set_link_wires_from(link, &r.wires, &r.wire_sources, &r.wire_pieces)?,
             _ => sk.set_link_wires_unread(link, &r.wires, &r.wire_sources, &now, old.lost || was.is_none())?,
+        }
+        // What the link gave just before this change can lack a curve that is there again now.
+        if offset && solidcraft_doc::project::offset_drawn_curve(&old.source) == solidcraft_doc::project::offset_drawn_curve(&r.source) {
+            // the stored curves of the pick name no piece: it is this pick's, or the one the old pick
+            // was found to be
+            let pick = if picks { was.as_ref().filter(|_| how == Reread::There).map(|was| &was.picked_piece) } else { Some(&r.picked_piece) };
+            let piece = |w: &solidcraft_sketch::Wire| {
+                let name = if w.source.piece.is_empty() { pick } else { Some(&w.source.piece) };
+                name.map(|name| (name.clone(), w.source.spans.clone())).into_iter().collect()
+            };
+            let of: Vec<solidcraft_sketch::WirePieces> = stored.iter().map(piece).collect();
+            sk.regain_link_wires(link, &stored, &of, &r.wire_pieces, &read);
         }
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
