@@ -3900,7 +3900,8 @@ impl Assembly<'_> {
 
     /// [`Self::wall_starts`] of `face` with the closed edges `a` and `b` at its ends.
     fn starts_of_wall(&self, face: &FaceB, [a, b]: [(u32, bool); 2]) -> R<Option<[u32; 2]>> {
-        let Some(ax) = axis(&face.surface).filter(|ax| matches!(ax.kind, Kind::Ruled | Kind::Sphere(_) | Kind::Torus { .. } | Kind::Revolved(_))) else {
+        let Some(ax) = axis(&face.surface).filter(|ax| matches!(ax.kind, Kind::Ruled | Kind::Sphere(_) | Kind::Torus { .. } | Kind::Revolved(_)))
+        else {
             return Ok(None);
         };
         let ends = [self.start(a)?, self.start(b)?];
