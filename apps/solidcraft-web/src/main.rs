@@ -1011,7 +1011,7 @@ mod web {
                                     name: s.doc.name.clone(),
                                     path: s.path.clone(),
                                     changed_at: t.last_change,
-                                    preserve_from_save: solidcraft_ui_egui::save_job::protects_host_recovery(app, s),
+                                    preserve_from_save: keep::outlives_save(preferred, solidcraft_ui_egui::save_job::protects_host_recovery(app, s)),
                                 };
                                 files::write_kept(files, &entry, bytes, revision);
                                 t.first_unwritten = None;

@@ -193,14 +193,23 @@ pub fn others_open(own: &str, live: &[String]) -> bool {
 /// Reloading a page looks like leaving it until it has started again, so they don't go at once.
 pub const LEFT_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 
-/// What becomes of a copy whose fate is `fate` when the user `left` its page with "Offer recovery
-/// after leaving this browser tab" off: it isn't offered, and goes once it is old.
-pub fn fate_if_left(fate: Fate, left: bool, changed_at: f64, now: f64) -> Fate {
-    match fate {
-        Fate::Offer if left && now - changed_at >= LEFT_MS => Fate::Drop,
-        Fate::Offer if left => Fate::Leave,
-        fate => fate,
+/// What becomes of a copy whose fate is `fate` when the user left its page at `left_at` (ms;
+/// `None`: not left) with "Offer recovery after leaving this browser tab" off: it isn't offered,
+/// and goes a day after that. Not a day after its last change: a design unsaved for longer would
+/// lose its copy to another tab starting while its own reloads.
+pub fn fate_if_left(fate: Fate, left_at: Option<f64>, now: f64) -> Fate {
+    match (fate, left_at) {
+        (Fate::Offer, Some(at)) if now - at >= LEFT_MS => Fate::Drop,
+        (Fate::Offer, Some(_)) => Fate::Leave,
+        (fate, _) => fate,
     }
+}
+
+/// Whether a copy is offered even when its design's file was written after its last change. With
+/// the preference off it is, as the autosave is: that save may be another tab's, without this
+/// work. With it on, only when a save of an earlier revision is under way (`saving`).
+pub fn outlives_save(preferred: bool, saving: bool) -> bool {
+    !preferred || saving
 }
 
 /// How long after a failed write of a design's copy it isn't tried again (ms).
@@ -363,11 +372,24 @@ mod tests {
     #[test]
     fn copies_of_a_page_left_with_recovery_off_are_not_offered_and_go_after_a_day() {
         let day = 86_400_000.0;
-        assert_eq!(fate_if_left(Fate::Offer, false, 1000.0, 1000.0 + 2.0 * day), Fate::Offer, "a crash is not leaving");
-        assert_eq!(fate_if_left(Fate::Offer, true, 1000.0, 2000.0), Fate::Leave, "it may be reloading");
-        assert_eq!(fate_if_left(Fate::Offer, true, 1000.0, 1000.0 + day), Fate::Drop);
-        assert_eq!(fate_if_left(Fate::Leave, true, 1000.0, 1000.0 + day), Fate::Leave, "its page is open");
-        assert_eq!(fate_if_left(Fate::Drop, true, 1000.0, 2000.0), Fate::Drop);
+        assert_eq!(fate_if_left(Fate::Offer, None, 2.0 * day), Fate::Offer, "a crash is not leaving");
+        assert_eq!(fate_if_left(Fate::Offer, Some(1000.0), 2000.0), Fate::Leave, "it may be reloading");
+        assert_eq!(fate_if_left(Fate::Offer, Some(1000.0), 1000.0 + day), Fate::Drop);
+        assert_eq!(fate_if_left(Fate::Offer, Some(f64::INFINITY), day), Fate::Leave, "left at an unknown time");
+        assert_eq!(fate_if_left(Fate::Leave, Some(1000.0), 1000.0 + day), Fate::Leave, "its page is open");
+        assert_eq!(fate_if_left(Fate::Drop, Some(1000.0), 2000.0), Fate::Drop);
+    }
+
+    /// #39401: another tab saved the same file later; the crashed tab's work is not in it.
+    #[test]
+    fn with_the_preference_off_a_later_save_of_the_file_does_not_drop_the_copy() {
+        let mut copy = entry("a1-1", 2000.0, Some("/opfs/Bracket.sc"));
+        copy.preserve_from_save = outlives_save(false, false);
+        assert_eq!(fate(&copy, &[], Some(3000.0)), Fate::Offer);
+        // With the preference on, as before.
+        copy.preserve_from_save = outlives_save(true, false);
+        assert_eq!(fate(&copy, &[], Some(3000.0)), Fate::Drop);
+        assert!(outlives_save(true, true));
     }
 
     #[test]

@@ -453,7 +453,10 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
                 if given_up || in_use {
                     *files.recovery.borrow_mut() = None;
                 }
-                let left = |page: &str| files.suppress_recovery_after_leave.get() && reload_owner.as_deref() != Some(page) && was_left(page);
+                let left = |page: &str| {
+                    let applies = files.suppress_recovery_after_leave.get() && reload_owner.as_deref() != Some(page);
+                    if applies { left_at(page) } else { None }
+                };
                 sort_kept(&files, kept, &live, left);
             }
             Err(e) => files.say(format!("browser storage: {e}"), true),
@@ -782,7 +785,10 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
         None => {
             spawn_local(async move {
                 let mut deleted = true;
-                for name in [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY) {
+                // Offered in two tabs and answered in the other first, it is that tab's backup now.
+                let names =
+                    if autosave_in_use(&files).await { Vec::new() } else { [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).collect() };
+                for name in names {
                     if let Err(error) = remove_file(name).await {
                         deleted = false;
                         files.say(format!("autosave: {error}"), true);
@@ -797,6 +803,24 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
             });
         }
     }
+}
+
+/// Whether the stored autosave is the backup of another page that is still open (#39401).
+async fn autosave_in_use(files: &Files) -> bool {
+    let read = async {
+        if local_only() {
+            let key = crate::channel::key(&format!("{LOCAL_PREFIX}{RECOVERY_META}"));
+            return Ok(local()?.get_item(&key).map_err(err)?.map(|v| decode(&v)).unwrap_or_default());
+        }
+        let dir = root().await?;
+        read_handle(&file_handle(&dir, RECOVERY_META, false).await?).await
+    };
+    // No metadata, or none that can be read: nobody's.
+    let Ok(bytes) = read.await else { return false };
+    let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    let Some(owner) = crate::recovery_owner(&meta) else { return false };
+    let own = files.keep_page.borrow().as_str() == owner;
+    !own && live_pages().await.iter().any(|page| page == owner)
 }
 
 /// Fixed journal slots keep Leave intents bounded and separate between release channels.
@@ -822,7 +846,7 @@ pub fn leaving(files: &Files) {
         .collect::<Vec<_>>();
     let owner = files.keep_page.borrow();
     let Some((slot, marker)) = crate::next_leave_marker(&markers, &owner) else { return };
-    let text = serde_json::json!({"owner": marker.owner, "order": marker.order}).to_string();
+    let text = serde_json::json!({"owner": marker.owner, "order": marker.order, "at": js_sys::Date::now()}).to_string();
     let key = left_key(slot);
     if storage.set_item(&key, &text).is_ok() && storage.get_item(&key).ok().flatten().as_deref() != Some(text.as_str()) {
         log::info!("recovery Leave intent changed concurrently");
@@ -830,9 +854,18 @@ pub fn leaving(files: &Files) {
 }
 
 fn was_left(owner: &str) -> bool {
-    let Ok(storage) = local() else { return false };
-    (0..crate::RECOVERY_LEAVE_SLOTS).any(|slot| {
-        storage.get_item(&left_key(slot)).ok().flatten().and_then(|text| crate::LeaveMarker::parse(&text)).is_some_and(|m| m.owner == owner)
+    left_at(owner).is_some()
+}
+
+/// When (ms since 1970) the page `owner` was left with recovery turned off; `None`: it was not.
+/// A marker without a time (an earlier version's) counts as just left.
+fn left_at(owner: &str) -> Option<f64> {
+    let storage = local().ok()?;
+    (0..crate::RECOVERY_LEAVE_SLOTS).find_map(|slot| {
+        let text = storage.get_item(&left_key(slot)).ok().flatten()?;
+        crate::LeaveMarker::parse(&text).filter(|m| m.owner == owner)?;
+        let marker: serde_json::Value = serde_json::from_str(&text).ok()?;
+        Some(marker["at"].as_f64().unwrap_or(f64::INFINITY))
     })
 }
 
@@ -1259,14 +1292,14 @@ fn kept_copies(all: &[(String, Vec<u8>, f64)]) -> Found {
 
 /// Offer the copies earlier pages left that hold unsaved work, and remove those their design's
 /// later save made stale (and parts without the rest), leaving open pages' copies alone. `left`:
-/// whether the user left a page with recovery turned off.
-fn sort_kept(files: &Rc<Files>, found: Found, live: &[String], left: impl Fn(&str) -> bool) {
+/// when (ms) the user left a page with recovery turned off (`None`: not left so).
+fn sort_kept(files: &Rc<Files>, found: Found, live: &[String], left: impl Fn(&str) -> Option<f64>) {
     let now = js_sys::Date::now();
     let mut offered = Vec::new();
     let mut gone = Vec::new();
     for (e, saved) in found.copies {
-        let left = keep::page_of(&e.id).is_some_and(&left);
-        match keep::fate_if_left(keep::fate(&e, live, saved), left, e.changed_at, now) {
+        let left_at = keep::page_of(&e.id).and_then(&left);
+        match keep::fate_if_left(keep::fate(&e, live, saved), left_at, now) {
             keep::Fate::Offer => offered.push(e),
             keep::Fate::Drop => gone.push(e.id),
             keep::Fate::Leave => {}
