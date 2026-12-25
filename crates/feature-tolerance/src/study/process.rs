@@ -136,7 +136,7 @@ impl Variable {
             Process::LimitsOnly if self.drift == Drift::None => return Ok(None),
             Process::LimitsOnly => return Err(ProcessRefusal::DriftWithoutNormal),
             Process::FromLimits { shape, sigma_level } => {
-                if !(sigma_level > 0.0 && sigma_level <= MAX_LEVEL) {
+                if shape == Shape::Normal && !(sigma_level > 0.0 && sigma_level <= MAX_LEVEL) {
                     return Err(ProcessRefusal::Level);
                 }
                 let (kind, ends) = match shape {

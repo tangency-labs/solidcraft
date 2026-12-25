@@ -313,6 +313,26 @@ fn factors_that_cancel_on_paper_change_no_prediction() {
     near(spread.mean.max - spread.mean.min, 6e-7);
 }
 
+/// Parts of exactly 1.75e308 for a nominal size of -1e307 are further from it than a double holds. In
+/// `x - x + y` that changes nothing but the row of `x`; where `x` counts, there is no number to give.
+#[test]
+fn a_variable_that_cancels_may_be_made_anywhere() {
+    let with = |terms: &[(usize, f64)]| {
+        let mut variables = housing_and_insert(0.3, 0.4);
+        variables[0].nominal = -1e307;
+        variables[0].process = Process::Bounded { shape: BoundedShape::Uniform, lower: 1.75e308, upper: 1.75e308 };
+        let mut study = study(variables, &[1.0], None);
+        let terms = terms.iter().map(|&(variable, coefficient)| Term { variable, coefficient }).collect();
+        study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+        evaluate(&study).map(|mut results| results.remove(0).spread.unwrap())
+    };
+    let (cancelling, alone) = (with(&[(0, 1.0), (0, -1.0), (1, 1.0)]).unwrap(), with(&[(1, 1.0)]).unwrap());
+    assert_eq!(cancelling.shares.iter().map(|s| (s.variable, s.share)).collect::<Vec<_>>(), [(0, 0.0), (1, 1.0)]);
+    assert_eq!(ClosingSpread { shares: alone.shares.clone(), ..cancelling }, alone);
+    let why = ClosingRefusal::Overflow;
+    assert_eq!(with(&[(0, 1.0), (1, 1.0)]), Err(StudyRefusal::Closing { index: 0, name: "Gap".into(), why }));
+}
+
 /// What never varies takes no ends away: with a normal `x`, `x - x + y` reaches no further than the
 /// bounded `y`, and a part of exactly 30.1 less `y` is 0.1 to 0.9.
 #[test]
@@ -356,6 +376,21 @@ fn a_bounded_process_never_leaves_its_ends() {
     near(spread.range.max, 0.6);
     assert!(!spread.all_normal);
     assert_eq!(spread.failures.unwrap().outside, 0.0);
+}
+
+/// The limits of these shapes are their ends, so there is no level to choose or to refuse.
+#[test]
+fn only_a_normal_shape_reads_the_sigma_level() {
+    for shape in [Shape::Uniform, Shape::Triangular] {
+        let made = |sigma_level| {
+            let mut variables = housing_and_insert(0.3, 0.4);
+            variables[1].process = Process::FromLimits { shape, sigma_level };
+            only(&study(variables, &[1.0, -1.0], None))
+        };
+        for sigma_level in [0.0, -1.0, 12.1, f64::NAN] {
+            assert_eq!(made(sigma_level), made(3.0), "{shape:?} {sigma_level}");
+        }
+    }
 }
 
 #[test]

@@ -99,7 +99,8 @@ impl ClosingSpread {
                 }
                 continue;
             };
-            let moved = |size: f64| influence.sensitivity * (size - variable.nominal);
+            // One that cancels moves nothing, also where its distance from nominal is past a double.
+            let moved = |size: f64| if cancels { 0.0 } else { influence.sensitivity * (size - variable.nominal) };
             drift += (influence.sensitivity * spread.drift).abs();
             all_normal &= cancels || spread.kind == ProcessKind::Normal;
             varying.push((parts.len(), influence.variable));
