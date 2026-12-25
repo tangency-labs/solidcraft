@@ -265,7 +265,7 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
 /// SMLib's check of `body`, the result of `name` on `b` with `history`: an error with its
 /// reason unless it passes, or fails only as `sb`, the input, already does.
 fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>) -> Result<()> {
-    let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())? else {
+    let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded_carrying(&format!("SMLib {name}"), body)? else {
         return Ok(());
     };
     // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share

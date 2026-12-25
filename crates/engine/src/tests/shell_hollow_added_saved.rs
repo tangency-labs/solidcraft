@@ -19,8 +19,8 @@ fn hollow(q: f64, t: f64) -> f64 {
 /// took the hollow for material and the wall for empty, so the part weighed the block and the hollow
 /// together. The block weighs what it does before the shell. The design opens as saved and the note
 /// says the part came out differently. The first design keeps the saved part, and Undo shows it right.
-/// The second one's saved part cannot be stored again (a face of its hollow states a bound a rounding
-/// too small), so it is shown right at once.
+/// The second one's saved part cannot be kept, so it is shown right at once. Its fillet is the saved
+/// one, whose bound nobody proved: the shell's check takes it as it is.
 #[test]
 fn a_hollow_added_by_0_71_0_is_taken_off_when_its_design_is_opened() {
     for (file, block, hollow, kept) in [

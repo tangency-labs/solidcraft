@@ -4986,17 +4986,15 @@ fn offset_sheet_surface(
         )?;
         return Ok((sheet, made.bound, made.circle_joints));
     }
-    // The bound the sheet's record states and its reader proves again from the stored numbers
-    // (`sheet_bound`), which the construction's last round already took on every patch
-    // (`CertifiedOffset::record_bound`, the same value bit for bit). Where that round could not
-    // give it, it is proved here, but with "Certify geometry" off (`Kernel::uncertified`) the
-    // bound the construction proved itself is taken. That one can lie a rounding below the
-    // reader's: a shell made with the setting off stated it and was refused when its record was
-    // read by a kernel with the setting on (SolidCraft#39525).
-    let bound = if let Some(bound) = made.record_bound {
-        bound
-    } else if kernel.uncertified() {
+    // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
+    // not proved again on the sheet. On: the bound the sheet's record states and its reader
+    // proves again from the stored numbers (`sheet_bound`), which the construction's last round
+    // already took on every patch (`CertifiedOffset::record_bound`, the same value bit for bit),
+    // proved here only where that round could not give it.
+    let bound = if kernel.uncertified() {
         made.bound
+    } else if let Some(bound) = made.record_bound {
+        bound
     } else {
         crate::surface::offset_definition::sheet_bound(kernel, &base_surface, &net, distance)?
     };
