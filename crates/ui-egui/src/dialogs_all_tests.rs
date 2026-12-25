@@ -1140,7 +1140,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
             opts.orientation = crate::dialogs_sweep::SQUARE_TO_FACES;
         }
     };
-    let cases: [(&str, &str, &str, Set); 19] = [
+    let cases: [(&str, &str, &str, Set); 21] = [
         ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
         ("solid.extrude", "dialog:row:ui.extrude_extent_type_2", TO_OBJECT2, |d| {
             if let Kind::Extrude { direction, .. } = &mut d.kind {
@@ -1161,6 +1161,16 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
         ("surface.extend", "dialog:row:Extent Type", TO_OBJECT, |d| {
             if let Kind::Surface(Surf::Extend { to_object, .. }) = &mut d.kind {
                 *to_object = true;
+            }
+        }),
+        ("surface.extend", "dialog:row:ui.extend_set_by", crate::dialogs_surface::EXTEND_DIRECTION, |d| {
+            if let Kind::Surface(Surf::Extend { mode, by_direction, .. }) = &mut d.kind {
+                (*mode, *by_direction) = (crate::dialogs_surface::EXTEND_LAW, true);
+            }
+        }),
+        ("surface.extend", "dialog:row:Angle", crate::dialogs_surface::EXTEND_FROM, |d| {
+            if let Kind::Surface(Surf::Extend { mode, .. }) = &mut d.kind {
+                *mode = crate::dialogs_surface::EXTEND_LAW;
             }
         }),
         ("surface.extrude", "dialog:row:Extent Type", TO_OBJECT, |d| {
@@ -1367,7 +1377,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Operation" | "Type" | "Orientation" | "Move Type" | "Object Type" | "Rule" | "Rim Edge" | "Catch Direction" | "Shape" | "Holes" | "Size"
         | "Bend Line Position" | "From Snap" | "To Snap" | "Joint" | "Joint 1" | "Joint 2" | "Gear 1" | "Gear 2" | "Pinion" | "Rack" | "Screw"
         | "Nut" | "Cam" | "Follower" | "Anchor" | "Bolt Pattern" => Role::ComboBox,
-        "Inset By" | "Extent Type" => Role::ComboBox,
+        "Inset By" | "Extent Type" | "ui.extend_set_by" => Role::ComboBox,
         "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
         "Edges" | "Reach By" | "Sides" | "Hole Lines" | "Fixing" if command == "frame.joint_plate" => Role::ComboBox,
@@ -3149,7 +3159,7 @@ form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Contin
 #[test]
 fn surface_extend_rows_follow_the_extent_type() {
     use crate::dialogs_surface::Surf;
-    let own = ["Angle", "Flip", "ui.extend_target_too"];
+    let own = ["Angle", "Flip", "ui.extend_set_by", "Direction", "ui.extend_measure_from", "Corners", "ui.extend_target_too"];
     let extent = |back: bool, mutual: bool| {
         move |d: &mut Dialog| {
             if let Kind::Surface(Surf::Extend { bounds, each_other, .. }) = &mut d.kind {
@@ -3160,6 +3170,18 @@ fn surface_extend_rows_follow_the_extent_type() {
     check_form_with("surface.extend", &["Extent Type", "Distance", "Type", "Continuity"], &own, extent(false, false));
     check_form_with("surface.extend", &["Extent Type"], &[&["Distance", "Type", "Continuity"][..], &own].concat(), extent(true, false));
     check_form_with("surface.extend", &["Extent Type", "Continuity"], &[&["Distance", "Type"][..], &own].concat(), extent(false, true));
+}
+
+/// Type Angle's own rows in a new Extend on one edge of a solid: Set by and Angle, with Measure from
+/// (checked with the window's picks), and no corner to choose.
+#[test]
+fn surface_extend_rows_of_an_angle_strip() {
+    use crate::dialogs_surface::Surf;
+    check_form_with("surface.extend", &["Extent Type", "Distance", "Type", "ui.extend_set_by", "Angle"], &["Continuity", "Flip", "Corners"], |d| {
+        if let Kind::Surface(Surf::Extend { mode, .. }) = &mut d.kind {
+            *mode = crate::dialogs_surface::EXTEND_LAW;
+        }
+    });
 }
 form_case!(surface_trim, "surface.trim", []);
 form_case!(surface_untrim, "surface.untrim", ["Holes"]);

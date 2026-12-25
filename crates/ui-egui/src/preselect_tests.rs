@@ -5222,9 +5222,9 @@ fn extend_dialog_builds_a_law_extension_at_an_angle_and_reopens_it() {
     assert_eq!(crate::timeline::icon_of(&h.app.session.doc.features.last().unwrap().kind), "surface_extend");
 }
 
-/// Round corners and a fixed direction (#34043) have no row in the Extend window: OK on the
-/// unchanged window rebuilds the same feature with either. The Angle row is empty while a
-/// direction stands; an angle put in, 30° or 0°, takes its place. Continue drops the corners.
+/// Round corners and a fixed direction (#34043) that a script saved: OK on the unchanged window
+/// rebuilds the same feature with either. A direction opens with Set by on Direction and no Angle
+/// row; Set by Angle, 30° or 0°, takes its place. Continue drops the corners.
 #[test]
 fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
     let mut h = law_sheet();
@@ -5253,7 +5253,10 @@ fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
     assert_eq!(last_extend(&h), made);
     for angle in ["30 deg", "0 deg"] {
         edit(&mut h);
-        assert_eq!(extend_values(&h).3, "", "a direction stands instead");
+        assert!(!row_shown("Angle"), "a direction stands instead");
+        choose_in(&mut h, "ui.extend_set_by", "ui.angle");
+        assert!(row_shown("Angle"));
+        assert_eq!(extend_values(&h).3, "0 deg", "the angle a new strip starts with");
         type_extend(&mut h, "5 mm", angle);
         ok(&mut h);
         let saved = last_extend(&h);
@@ -6015,6 +6018,265 @@ fn extend_dialog_keeps_neighbours_turned_off_by_a_script() {
     edit_last(&mut h);
     choose_in(&mut h, "Extent Type", "ui.distance");
     assert_eq!(extend_sent(&h)["neighbours"], false);
+}
+
+/// Makes the open window's `label` box the active one and picks `pick` into it, as a click on the
+/// box and one in the view do.
+fn pick_into(h: &mut crate::scenario::Harness, label: &str, pick: Sel) {
+    let app = &mut *h.app;
+    let d = app.dialog.as_mut().unwrap();
+    d.active = d.inputs.iter().position(|i| i.label == label).unwrap_or_else(|| panic!("the {label} box"));
+    d.pick(&app.session, pick);
+    h.frames(2);
+}
+
+/// Clears the open window's `label` box, as its × does.
+fn clear_box(h: &mut crate::scenario::Harness, label: &str) {
+    let d = h.app.dialog.as_mut().unwrap();
+    let at = d.inputs.iter().position(|i| i.label == label).unwrap_or_else(|| panic!("the {label} box"));
+    crate::dialogs::clear_input(d, at);
+    h.frames(2);
+}
+
+fn origin_axis(name: &str) -> Sel {
+    Sel::Axis { name: name.into(), feature: None }
+}
+
+const SET_BY: &str = "ui.extend_set_by";
+const MEASURE_FROM: &str = "ui.extend_measure_from";
+
+/// Type Angle set by a direction (#34043). Set by shows with Type Angle only; Direction swaps the
+/// Angle row for a pick and Flip, needs a pick, and sends `direction` and no `angle`. 5 mm straight
+/// down off the 10 mm square's edge: 100 + 50 = 150 mm², z = -5 at the lowest. Edited, it opens on
+/// Direction with the saved one in its box and OK changes nothing; another pick replaces the saved
+/// direction, and clearing the box leaves none. Set by Angle drops it for good.
+#[test]
+fn extend_dialog_sets_an_angle_strip_by_a_direction() {
+    let mut h = law_sheet();
+    open_extend_on(&mut h, Vec3::new(10.0, 5.0, 0.0));
+    for kind in ["ui.extend_continue", "ui.extend_perpendicular"] {
+        choose_in(&mut h, "Type", kind);
+        assert!(!row_shown(SET_BY) && !row_shown("Direction"), "{kind}");
+    }
+    choose_in(&mut h, "Type", "ui.angle");
+    assert!(row_shown(SET_BY) && row_shown("Angle"));
+    for row in ["Direction", "Flip", MEASURE_FROM, "Corners"] {
+        assert!(!row_shown(row), "one boundary edge at an angle has no {row}");
+    }
+    choose_in(&mut h, SET_BY, "ui.direction");
+    assert!(row_shown("Direction") && row_shown("Flip") && !row_shown("Angle"));
+    assert_picks_placed();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[d.active].label, "Direction", "the next click picks the direction");
+    assert!(apply_commands(&h.app, d).is_err(), "a direction is needed");
+    pick_into(&mut h, "Direction", origin_axis("Z"));
+    let sent = extend_sent(&h);
+    assert_eq!((&sent["mode"], &sent["direction"]), (&json!("law"), &json!([0.0, 0.0, 1.0])), "{sent}");
+    assert!(sent.get("angle").is_none(), "{sent}");
+    h.step(&json!({"click": {"handle": "dialog:Flip"}})).unwrap();
+    h.frames(2);
+    assert_eq!(extend_sent(&h)["direction"], json!([0.0, 0.0, -1.0]));
+    // Another Type leaves the direction out, and it is there again with Angle.
+    choose_in(&mut h, "Type", "ui.extend_perpendicular");
+    let sent = extend_sent(&h);
+    assert!(sent.get("direction").is_none() && sent["angle"] == "90 deg", "{sent}");
+    choose_in(&mut h, "Type", "ui.angle");
+    assert_eq!(extend_sent(&h)["direction"], json!([0.0, 0.0, -1.0]));
+    type_extend(&mut h, "5 mm", "30 deg");
+    press_ok(&mut h);
+    let m = sheet_measure(&h);
+    assert!((m.area - 150.0).abs() < 1e-6 && (m.bbox.min.z + 5.0).abs() < 1e-9 && m.bbox.max.z.abs() < 1e-9, "{} {:?}", m.area, m.bbox);
+    let saved = last_extend(&h);
+    assert_eq!(saved["direction"], json!([0.0, 0.0, -1.0]), "{saved}");
+    assert!(saved.get("angle").is_none(), "{saved}");
+
+    edit_last(&mut h);
+    assert!(row_shown("Direction") && !row_shown("Angle"));
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "the edges take the next pick");
+    assert_picks_placed();
+    assert_eq!(extend_sent(&h)["direction"], json!([0.0, 0.0, -1.0]), "it opens as saved");
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved, "OK without a change keeps the feature");
+
+    edit_last(&mut h);
+    pick_into(&mut h, "Direction", origin_axis("X"));
+    assert_eq!(extend_sent(&h)["direction"], json!([1.0, 0.0, 0.0]), "a pick replaces the saved direction");
+    clear_box(&mut h, "Direction");
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "and clearing it does not bring the saved one back");
+    choose_in(&mut h, SET_BY, "ui.angle");
+    type_extend(&mut h, "5 mm", "30 deg");
+    press_ok(&mut h);
+    let changed = last_extend(&h);
+    assert!(changed.get("direction").is_none() && changed["angle"] == "30 deg", "{changed}");
+    edit_last(&mut h);
+    assert!(row_shown("Angle") && !row_shown("Direction"), "and it stays an angle");
+}
+
+/// The 20 mm box with the Extend window open on its top back edge (y = z = 20).
+fn extend_on_a_box_edge() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.frames(4);
+    open_extend_on(&mut h, Vec3::new(10.0, 20.0, 20.0));
+    h
+}
+
+/// Measure from (#35407) shows for a strip off an edge between two faces and nowhere else, reads
+/// Automatic while empty, and never takes the next click by itself. 10 mm at 30° off the box's top
+/// back edge: from the top, the strip reaches y = 20 + 10 cos 30°, z = 25; from the back, the two
+/// swapped. Edited, the box holds the saved face and OK changes nothing; cleared, no face is saved.
+#[test]
+fn extend_dialog_measures_a_strips_angle_from_the_picked_face() {
+    let mut h = extend_on_a_box_edge();
+    assert!(!row_shown(MEASURE_FROM), "not with Continue");
+    for kind in ["ui.extend_perpendicular", "ui.angle"] {
+        choose_in(&mut h, "Type", kind);
+        assert!(row_shown(MEASURE_FROM), "{kind}");
+        assert_picks_placed();
+        assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "{kind}: the edges keep the next pick");
+        assert!(extend_sent(&h).get("face").is_none(), "{kind}: nothing sent while it is empty");
+    }
+    type_extend(&mut h, "10 mm", "30 deg");
+    let face = |h: &crate::scenario::Harness, at: Vec3| crate::dialogs::face_sel_on(&h.app.session, Some("Box"), at).expect("a face of the box");
+    let (top, back) = (Vec3::new(10.0, 10.0, 20.0), Vec3::new(10.0, 20.0, 10.0));
+    let pick = face(&h, top);
+    pick_into(&mut h, MEASURE_FROM, pick);
+    assert_eq!(extend_sent(&h)["face"], json!([10.0, 10.0, 20.0]));
+    // A direction takes nothing from the face; the pick is there again with Angle.
+    choose_in(&mut h, SET_BY, "ui.direction");
+    assert!(!row_shown(MEASURE_FROM));
+    pick_into(&mut h, "Direction", origin_axis("Z"));
+    assert!(extend_sent(&h).get("face").is_none());
+    choose_in(&mut h, SET_BY, "ui.angle");
+    assert_eq!(extend_sent(&h)["face"], json!([10.0, 10.0, 20.0]));
+    press_ok(&mut h);
+    let reach = |h: &crate::scenario::Harness| {
+        let world = h.app.session.world_state().unwrap();
+        let strip = world.bodies.iter().find(|b| b.name != "Box").expect("the strip, a body of its own");
+        let m = solidcraft_engine::kernel::measure(&strip.body).unwrap();
+        assert!((m.area - 200.0).abs() < 1e-6, "{}", m.area);
+        (m.bbox.max.y, m.bbox.max.z)
+    };
+    let far = 20.0 + 10.0 * 30f64.to_radians().det_cos();
+    let (y, z) = reach(&h);
+    assert!((y - far).abs() < 1e-6 && (z - 25.0).abs() < 1e-6, "from the top: {y} {z}");
+    let saved = last_extend(&h);
+
+    edit_last(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(
+        d.inputs.iter().any(|i| i.label == MEASURE_FROM && matches!(i.items.as_slice(), [Sel::Face { point, .. }] if point.dist(top) < 1e-9)),
+        "the saved face is in its box: {:?}",
+        d.inputs
+    );
+    assert_eq!(d.active, 0);
+    assert_picks_placed();
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved, "OK without a change keeps the feature");
+
+    edit_last(&mut h);
+    let pick = face(&h, back);
+    pick_into(&mut h, MEASURE_FROM, pick);
+    press_ok(&mut h);
+    let (y, z) = reach(&h);
+    assert!((y - 25.0).abs() < 1e-6 && (z - far).abs() < 1e-6, "from the back: {y} {z}");
+
+    edit_last(&mut h);
+    clear_box(&mut h, MEASURE_FROM);
+    assert!(row_shown(MEASURE_FROM), "the edge can still take either face");
+    press_ok(&mut h);
+    assert!(last_extend(&h).get("face").is_none(), "cleared, it stays cleared");
+}
+
+/// Two strips off neighbouring edges can have a round corner (#34043). Corners shows with two edges
+/// or more at an angle, not along a direction, and Round waits there unsent. 5 mm at 30° off two
+/// edges of the 10 mm square: 100 + 2 · 50, and a quarter of a cone between them, slant 5 and
+/// radius 5 cos 30°: π · 25 cos 30° / 4. OK on the unchanged window keeps it; Mitre stays Mitre.
+#[test]
+fn extend_dialog_rounds_a_strips_corner() {
+    let mut h = law_sheet();
+    open_extend_on(&mut h, Vec3::new(10.0, 5.0, 0.0));
+    choose_in(&mut h, "Type", "ui.angle");
+    assert!(!row_shown("Corners"), "one edge has no corner");
+    let next = crate::dialogs::edge_sel(&h.app.session, Vec3::new(5.0, 10.0, 0.0)).expect("the sheet's next edge");
+    pick_into(&mut h, "Edges", next);
+    assert!(row_shown("Corners"));
+    assert!(extend_sent(&h).get("corners").is_none(), "mitred, as the command does by itself");
+    h.step(&json!({"click": {"handle": "dialog:Corners:Round"}})).unwrap();
+    h.frames(2);
+    assert_eq!(extend_sent(&h)["corners"], "round");
+    choose_in(&mut h, "Type", "ui.extend_perpendicular");
+    assert!(row_shown("Corners"));
+    assert_eq!(extend_sent(&h)["corners"], "round");
+    choose_in(&mut h, "Type", "ui.extend_continue");
+    assert!(!row_shown("Corners"));
+    assert!(extend_sent(&h).get("corners").is_none());
+    choose_in(&mut h, "Type", "ui.angle");
+    choose_in(&mut h, SET_BY, "ui.direction");
+    pick_into(&mut h, "Direction", origin_axis("Z"));
+    assert!(!row_shown("Corners"), "strips along one direction meet at every corner");
+    assert!(extend_sent(&h).get("corners").is_none());
+    choose_in(&mut h, SET_BY, "ui.angle");
+    type_extend(&mut h, "5 mm", "30 deg");
+    press_ok(&mut h);
+    let want = 200.0 + std::f64::consts::PI * 25.0 * 30f64.to_radians().det_cos() / 4.0;
+    let area = sheet_measure(&h).area;
+    assert!((area - want).abs() < 1e-3, "{area} vs {want}");
+    let saved = last_extend(&h);
+    assert_eq!(saved["corners"], "round", "{saved}");
+
+    edit_last(&mut h);
+    assert!(row_shown("Corners"));
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved, "OK without a change keeps the feature");
+    edit_last(&mut h);
+    h.step(&json!({"click": {"handle": "dialog:Corners:Mitre"}})).unwrap();
+    h.frames(2);
+    press_ok(&mut h);
+    assert!(last_extend(&h).get("corners").is_none());
+    edit_last(&mut h);
+    assert!(row_shown("Corners"));
+    assert!(extend_sent(&h).get("corners").is_none(), "and it stays mitred");
+}
+
+/// A script can save a face to measure from beside a direction, which has no use for it: Edit
+/// Feature shows it as saved, and OK keeps both. Cleared, it goes.
+#[test]
+fn extend_dialog_keeps_a_face_saved_with_a_direction() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.app
+        .run(
+            "surface.extend",
+            json!({"body": "Box", "edges": [[10, 20, 20]], "distance": 10, "mode": "law", "direction": [0, 1, 1], "face": [10, 10, 20]}),
+        )
+        .unwrap();
+    h.frames(4);
+    let saved = last_extend(&h);
+    edit_last(&mut h);
+    assert!(row_shown("Direction") && row_shown(MEASURE_FROM));
+    assert_picks_placed();
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved);
+    edit_last(&mut h);
+    clear_box(&mut h, MEASURE_FROM);
+    let sent = extend_sent(&h);
+    assert!(sent.get("face").is_none() && sent.get("direction").is_some(), "{sent}");
+    assert!(!row_shown(MEASURE_FROM));
+}
+
+/// The face to measure from goes with the edges' body: one on another body is refused in the window,
+/// with the reason.
+#[test]
+fn extend_dialog_refuses_a_face_to_measure_from_on_another_body() {
+    let mut h = extend_on_a_box_edge();
+    choose_in(&mut h, "Type", "ui.angle");
+    h.app.dialog.as_mut().unwrap().inputs.iter_mut().find(|i| i.label == MEASURE_FROM).expect("the Measure from box").items =
+        vec![Sel::Face { body: "Other".into(), index: 0, point: Vec3::new(0.0, 0.0, 0.0) }];
+    let refused = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert_eq!(refused, crate::tr!("ui.extend_measure_from_body"));
 }
 
 /// A trim whose curves are projected along the surface's normal, made by a script. Edit
