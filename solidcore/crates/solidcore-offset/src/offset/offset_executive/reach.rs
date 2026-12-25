@@ -920,9 +920,10 @@ const WALK_TURN: f64 = 0.998_75;
 /// where its point stood `s` from it along the wall's normal. Where the wall is level with the
 /// plane, at the bottom of a groove beside a flat end, that is as far as it goes: the edge meets
 /// the one on the groove's far side and both are gone, at a distance of the groove's depth. Moved
-/// farther, the wall stands over the plane beyond the old edge, and the plane meets it again only
-/// past the crest, which would be cut away. No body has the wall's crest and the flat face without
-/// a face between them.
+/// farther, the wall stands over the plane from the old edge on, and the plane meets it again only
+/// past the crest. Where the crest stood past the plane before the move, it would be cut away, and
+/// no body has it and the flat face without a new face between them. Where the wall stays on its
+/// side of the plane, the part lay under the plane as a whole and still does: that is no refusal.
 ///
 /// Read off sections across the edge at [`SMOOTH_AT`] ([`runs_out_at`]), the least of them: a wall
 /// that does more between two of its steps, or only elsewhere along the edge, is not seen.
@@ -968,7 +969,7 @@ fn edge_runs_out(
 /// across the edge's direction `along`, on the wall `surface` over its parameters `used`, moved by
 /// `step` there beside the plane of normal `up`. The wall is walked away from the edge while it
 /// falls from the plane (or rises from it) and the edge has not yet stopped on it; where it turns
-/// back by more than `tolerance` first, the farthest it was from the plane.
+/// back first and comes out through the plane by more than `tolerance`, the farthest it was from it.
 ///
 /// # Errors
 ///
@@ -1006,7 +1007,6 @@ fn runs_out_at(
     };
     let on =
         |uv: Point2, rate: Point2, by: f64| Point2::new(uv.x + rate.x * by, uv.y + rate.y * by);
-    let height = |point: Vec3| (point - start).dot(up).abs();
     let distance = step.length();
     if distance.is_nan() || distance <= tolerance {
         return Ok(None);
@@ -1040,6 +1040,8 @@ fn runs_out_at(
     {
         return Ok(None);
     }
+    // how far a point of the wall is from the plane, on the side the wall leaves it to
+    let below = |point: Vec3| (point - start).dot(up) * falls.signum();
     // how far it can go at this rate before it is off the wall
     let room = |x: f64, rate: f64, lo: f64, hi: f64| match rate.partial_cmp(&0.0) {
         Some(std::cmp::Ordering::Greater) => (hi - x) / rate,
@@ -1066,8 +1068,8 @@ fn runs_out_at(
             by *= 0.5;
             continue;
         }
-        let far = height(point);
-        if far >= distance * normal.dot(up).abs() {
+        let far = below(point);
+        if after.is_none() && far >= distance * normal.dot(up).abs() {
             // the edge stops here
             return Ok(None);
         }
@@ -1075,7 +1077,7 @@ fn runs_out_at(
             (deepest, before, after) = (far, uv, None);
         } else {
             let last = *after.get_or_insert(next);
-            if far < deepest - tolerance {
+            if far < -tolerance {
                 let between = |s: f64| {
                     Point2::new(
                         before.x + (last.x - before.x) * s,
@@ -1083,7 +1085,7 @@ fn runs_out_at(
                     )
                 };
                 let far_at =
-                    |s: f64| -> Result<f64> { Ok(height(surface.evaluate_point(k, between(s))?)) };
+                    |s: f64| -> Result<f64> { Ok(below(surface.evaluate_point(k, between(s))?)) };
                 let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
                 for _ in 0..BOTTOM_STEPS {
                     let third = (hi - lo) / 3.0;

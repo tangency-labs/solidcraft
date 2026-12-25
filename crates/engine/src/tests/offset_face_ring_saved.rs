@@ -389,3 +389,65 @@ fn a_part_0_72_0_filled_the_groove_of_has_it_when_opened() {
     assert!((v - 8511.726).abs() < 5e-3, "the rebuild: {v}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// A turned part whose wall falls 0.187897 beside its flat end and rises to a crest past it.
+const CRESTED: [[f64; 2]; 4] = [[8.0, 0.0], [10.0, -1.5], [15.0, 7.0], [18.0, -10.0]];
+
+/// A wall moved out past the groove beside a flat end, which has a crest past that end: the end's
+/// plane then meets it only beyond the crest, and the crest was cut away with no message (7984.481
+/// for the second part by 0.3). No body has the crest and the flat end without a new face between
+/// them, so the move is refused, naming the groove's depth; so is a wall that leans over the end by
+/// 0.221525 and is moved in by more. The depths are the least heights of the splines, by hand.
+#[test]
+fn a_wall_moved_past_the_groove_beside_a_crest_is_refused_with_the_room() {
+    let slight = [[9.81, 0.0], [11.91, -0.27], [13.35, 6.42], [16.9, -10.0]];
+    let leaning = [[10.0, 0.0], [14.0, 1.5], [16.0, -5.0], [11.0, -8.0]];
+    for (wall, at, distances, room) in [
+        (CRESTED, [-16.268, 0.0, 3.228], [0.19, 0.3], "0.187897"),
+        (slight, [-15.215, 0.0, 3.342], [0.01, 0.3], "0.00809"),
+        (leaning, [-13.875, 0.0, 2.3125], [-0.23, -0.3], "0.221525"),
+    ] {
+        for d in distances {
+            let mut s = turned(wall, 0.0);
+            let before = volume(&mut s);
+            let e = s.execute("solid.offset_face", &json!({"faces": [at], "distance": d})).unwrap_err().to_string();
+            assert!(e.contains(&format!("keep the distance below {room} mm")), "{wall:?} by {d}: {e}");
+            assert!(rel(volume(&mut s), before) < 1e-12, "{wall:?} by {d}: the part stays as it was");
+        }
+    }
+}
+
+/// Moves beside such a groove that build: just short of its depth, the crest kept, and past it where
+/// the crest stays under the end's plane before the move, so the part still ends in that plane.
+/// 0.72.0 gives the same volumes.
+#[test]
+fn a_wall_moved_out_beside_a_groove_builds_short_of_its_depth_or_under_the_end() {
+    let under = [[8.0, 0.0], [10.0, -3.0], [14.0, 6.0], [17.0, -10.0]];
+    for (wall, at, d, want) in [(CRESTED, [-16.268, 0.0, 3.228], 0.18, 9234.267), (under, [-15.349, 0.0, 3.699], 1.0, 8736.512)] {
+        let mut s = turned(wall, 0.0);
+        run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": d}));
+        let v = volume(&mut s);
+        assert!((v - want).abs() < 5e-3, "{wall:?} by {d}: {v} against {want}");
+    }
+}
+
+/// `offset-face-crest-0.72.0.sc`, saved by SolidCraft 0.72.0 (`solidcraft-cli run --save`): a turned
+/// part of 7863.144 with its wall moved out by 0.3, past the 0.00809 deep groove beside its flat end.
+/// 0.72.0 cut the crest away and saved 7984.481, with no error. Opened, that is shown at once; the
+/// rebuild refuses the move, says the part came out differently and keeps the saved one, and Undo
+/// shows the part before the move with the refusal.
+#[test]
+fn a_part_0_72_0_cut_the_crest_off_is_kept_and_the_refusal_said_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-crest-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 7984.481).abs() < 5e-3, "shown as 0.72.0 saved it: {}", volume(&mut s));
+    let refused = |s: &Session| s.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.contains("keep the distance below 0.00809 mm")));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!(refused(&s), "{:?}", s.model.results);
+    assert!((volume(&mut s) - 7984.481).abs() < 5e-3, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(refused(&s), "{:?}", s.model.results);
+    assert!((volume(&mut s) - 7863.144).abs() < 5e-3, "the part before the move: {}", volume(&mut s));
+}

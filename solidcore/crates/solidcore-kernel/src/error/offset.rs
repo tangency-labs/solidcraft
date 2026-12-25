@@ -550,7 +550,8 @@ pub enum OffsetFailure {
     /// rim): `side` is the one of the smaller section, and `largest` how far the plane could move
     /// before their circles there part (solidcraft#29693). Also the wall `face` moved past where
     /// its edge on the kept plane of `side` runs out: at the bottom of a groove beside that plane
-    /// the edge meets the one on the groove's far side, and `largest` is the groove's depth.
+    /// the edge meets the one on the groove's far side, and the crest past it would be cut away;
+    /// `largest` is the groove's depth.
     /// Refused before anything changes.
     PastSide {
         /// The moved face, of the operation's input.
