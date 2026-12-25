@@ -502,12 +502,12 @@ fn side(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Side> {
     let mut surface = surface;
     for _ in 0..=crate::surface::offset_surface::MAX_SURFACE_NESTING {
         match surface.kind() {
-            crate::surface::surface::SurfaceKind::OffsetSurface(o) => surface = o.base_surface(),
+            SurfaceKind::OffsetSurface(o) => surface = o.base_surface(),
             _ => break,
         }
     }
     let centre = match surface.kind() {
-        crate::surface::surface::SurfaceKind::Sphere(s) => Some(s.base().position().origin()),
+        SurfaceKind::Sphere(s) => Some(s.base().position().origin()),
         _ => None,
     };
     let net = as_b_spline(k, surface)?.ok_or_else(|| invalid("a face of the edge has no net"))?;
