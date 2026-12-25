@@ -1188,6 +1188,8 @@ fn a_point_at_the_center_of_mass_of_a_joined_body_fails_while_its_feature_is_sup
                 }
                 if !suppressed {
                     assert!(exactly(point(s, "Balance"), at), "{what}: {:?}", point(s, "Balance"));
+                    let (o, d) = axis(s, "Balance axis");
+                    assert!(on_line(o, d, at) && d.x.abs() > 1.0 - 1e-9, "{what}: {o:?} {d:?}");
                 }
             }
         }

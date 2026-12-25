@@ -431,6 +431,31 @@ fn edit_feature_keeps_the_bodies_of_a_center_of_mass_through_another_method() {
     assert_eq!(d.items(), [body("B")], "A was taken out");
 }
 
+/// #36623: so do the bodies of a principal axis, which stays the axis it was.
+#[test]
+fn edit_feature_keeps_the_bodies_and_the_number_of_a_principal_axis_through_another_method() {
+    let (mut h, _) = balance_in_edit_feature();
+    let made = h.app.run("construct.axis.principal", json!({"bodies":["A","B"],"which":2,"name":"Spin"})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap_or_else(|| panic!("{made}")));
+    h.settle();
+    h.frames(30);
+    let mut d = h.app.dialog.take().expect("the axis's editor opens");
+    set_method(&h.app, &mut d, "construct.axis.two_planes");
+    let planes = ["XY", "XZ"].map(|name| Sel::Plane { name: name.into(), feature: None });
+    for plane in &planes {
+        d.pick(&h.app.session, plane.clone());
+    }
+    assert_eq!(d.items(), planes);
+    set_method(&h.app, &mut d, "construct.axis.principal");
+    assert_eq!(d.items(), [body("A"), body("B")], "the bodies are back");
+    assert!(matches!(&d.kind, Kind::Construct { which: Some(2), .. }), "{:?}", d.kind);
+    d.inputs[0].items.remove(0);
+    set_method(&h.app, &mut d, "construct.axis.two_planes");
+    assert_eq!(d.items(), planes, "and so are the planes");
+    set_method(&h.app, &mut d, "construct.axis.principal");
+    assert_eq!(d.items(), [body("B")], "A was taken out");
+}
+
 /// #36623: a method takes three references at most, however many bodies wait for Center of Mass: a
 /// fourth takes the place of the oldest, and no body goes for a reference, picked or taken out.
 #[test]
@@ -464,6 +489,29 @@ fn references_picked_beside_waiting_bodies_leave_them() {
     assert_eq!(d.items(), corners[2..]);
     set_method(&h.app, &mut d, "construct.point.mass_center");
     assert_eq!(d.items(), bodies, "taken out of a row that holds no body");
+}
+
+/// #36623: the same in the Axis window, whose bodies wait for Principal Axis.
+#[test]
+fn references_picked_beside_the_bodies_of_a_principal_axis_leave_them() {
+    let (mut h, _) = balance_in_edit_feature();
+    for (name, x) in [("C", 160), ("D", 240)] {
+        h.app.run("solid.box", json!({"corner":[x,0,0],"length":20,"width":20,"height":20,"body_name":name})).unwrap();
+    }
+    h.app.session.selection.clear();
+    h.app.start("construct.axis");
+    h.frames(2);
+    let mut d = h.app.dialog.take().expect("the Axis window");
+    let bodies = ["A", "B", "C", "D"].map(body);
+    set_method(&h.app, &mut d, "construct.axis.principal");
+    d.inputs[0].items = bodies.to_vec();
+    set_method(&h.app, &mut d, "construct.axis.two_points");
+    let corner = Sel::Vertex { body: "A".into(), point: Vec3::new(20.0, 20.0, 20.0) };
+    d.pick(&h.app.session, corner.clone());
+    sync(&h.app, &mut d);
+    assert_eq!(d.items(), [corner]);
+    set_method(&h.app, &mut d, "construct.axis.principal");
+    assert_eq!(d.items(), bodies);
 }
 
 /// #36623: in a component its body is there once, so the body and its further placement can't be

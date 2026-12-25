@@ -96,7 +96,7 @@ pub fn shifted_inertia(inertia: &[[f64; 3]; 3], mass: f64, d: Vec3) -> [[f64; 3]
 /// The inertia tensor about their common centre of mass of bodies weighed together as
 /// [`weighted_center`] weighs them, each given as its volume, its density, its own centre of mass
 /// and its inertia about that centre at unit density: that centre and the tensor, which is for
-/// densities over the largest one. `None` where they weigh nothing or a result is not finite.
+/// densities over the largest one. `None` where they have no such centre or a result is not finite.
 pub fn weighted_inertia(
     bodies: &[(f64, f64, Vec3, [[f64; 3]; 3])],
 ) -> Option<(Vec3, [[f64; 3]; 3])> {
@@ -332,6 +332,13 @@ mod tests {
             2000.0 * crate::det::powi(40.0 / 3.0, 2) + 4000.0 * crate::det::powi(20.0 / 3.0, 2);
         assert!((sum[1][1] - 1.5 * half[1][1] - far).abs() < 1e-6, "{sum:?}");
         assert_eq!(weighted_inertia(&[]), None);
+        // Nor is there one with a density that is none, beside a good one either.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let (wrong, good) = ((4000.0, bad, at(10.0), half), (4000.0, 2.0, at(30.0), half));
+            for bodies in [&[wrong][..], &[wrong, good], &[good, wrong]] {
+                assert_eq!(weighted_inertia(bodies), None, "{bad}");
+            }
+        }
         assert_eq!(
             weighted_inertia(&[(1.0, 1.0, Vec3::ZERO, [[f64::NAN; 3]; 3])]),
             None
