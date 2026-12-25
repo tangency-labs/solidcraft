@@ -1,7 +1,7 @@
 //! The holes an imported STEP file describes (`ImportHoles` of kernel-api, kept in the import's
-//! report), found again on the bodies the design has now: the `file_holes`
-//! of an import's reply and of `inspect.holes`. The sizes are the file's own words; what the
-//! design did to the body since is only said, never worked into them.
+//! report), found again on the bodies the design has now: the `file_holes` of an import's reply and
+//! of `inspect.holes`. The sizes are the file's own words; what the design did to the body since
+//! is only said, never worked into them.
 
 use std::collections::HashMap;
 
@@ -29,8 +29,8 @@ struct Import<'a> {
 }
 
 /// The holes imported files describe on `bodies`, each body called what `name` calls it; `None`
-/// when there is nothing to say of any. `feature`: one import only, else all of the design's. `whole`:
-/// `bodies` are all there are, so what the files say beyond them is said too.
+/// when there is nothing to say of any. `feature`: one import only, else all of the design's.
+/// `whole`: `bodies` are all there are, so what the files say beyond them is said too.
 pub(super) fn file_holes<'a>(
     s: &Session,
     bodies: impl Iterator<Item = &'a ModelBody>,
@@ -41,12 +41,15 @@ pub(super) fn file_holes<'a>(
     let mut imports: HashMap<u64, Import> = HashMap::new();
     let mut out = FileHoles::default();
     for f in s.doc.features.iter().filter(|f| feature.is_none_or(|id| f.id == id)) {
-        let Some(report) = s.model.result(f.id).and_then(|r| r.import_report.as_ref()).filter(|r| !r.holes.is_empty()) else { continue };
-        let holes = &report.holes;
+        let Some(result) = s.model.result(f.id) else { continue };
+        let Some(holes) = result.import_report.as_ref().map(|r| &r.holes).filter(|h| !h.is_empty()) else { continue };
+        // The names its bodies have, by their index in the file.
+        let made: Vec<&str> = result.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.as_str()).collect();
+        let names: HashMap<usize, &str> = f.body_name_slots(made.len()).into_iter().zip(made).collect();
         let mut import = Import { by_name: HashMap::new(), by_item: HashMap::new() };
         for entry in &holes.bodies {
             import.by_item.entry(entry.item).or_default().push(entry);
-            if let Some(name) = f.body_names.get(entry.index).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            if let Some(name) = names.get(&entry.index) {
                 import.by_name.insert(name, entry);
             }
         }
@@ -131,7 +134,7 @@ fn on_body(body: &ModelBody, hole: &StatedHole, found: Option<&HashMap<u64, Vec<
     if !said(HoleFindingKind::DiameterDiffers) && !said(HoleFindingKind::ScaledPart) && hole.diameters().next().is_some() {
         let changed = walls.iter().find(|(_, _, d)| !hole.diameters().any(|s| s.allows(*d)));
         if let Some((_, _, d)) = changed {
-            let detail = format!("the design has changed it since: its cylinder is {} mm wide on the body", round(*d));
+            let detail = format!("its cylinder on the body is {} mm wide, which the file states nowhere", round(*d));
             findings.push(finding(HoleFindingKind::DiameterDiffers, detail));
         }
     }

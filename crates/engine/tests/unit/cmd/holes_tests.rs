@@ -1150,12 +1150,11 @@ fn bores_that_differ_only_in_a_middle_step_are_grouped_apart() {
 /// z axis (the file's face #97, of the solid #99 of the part #12 with the shape #13).
 const WASHER: &str = include_str!("../../../../../tests/step-conformance/washer.step");
 
-/// The washer's hole as AP242 describes it: B1, 10 mm (-0.02, +0.05) wide, 3 mm deep, through,
-/// from the top face down.
+/// The washer's hole as AP242 describes it: B1, 10 mm (-0.02, +0.05) wide and through, from the
+/// top face down.
 const WASHER_HOLE: &str = "\
-#200=BASIC_ROUND_HOLE('bore','',#210,$,#211,#212,#220,.T.);
+#200=BASIC_ROUND_HOLE('bore','',$,$,#211,#212,#220,.T.);
 #201=BASIC_ROUND_HOLE_OCCURRENCE('B1','',#13,.T.,#200);
-#210=LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(3.),#1);
 #211=LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(10.),#1);
 #212=TOLERANCE_VALUE(#213,#214);
 #213=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(-0.02),#1);
@@ -1244,7 +1243,7 @@ fn a_files_holes_are_reported_as_the_file_states_them() {
         "id": 201, "name": "B1", "kind": "simple", "record": "BASIC_ROUND_HOLE",
         "center": [0.0, 0.0, 3.0], "axis": [0.0, 0.0, -1.0],
         "diameter": 10.0, "diameter_tolerance": {"lower": -0.02, "upper": 0.05},
-        "depth": 3.0, "through": true, "faces": bore,
+        "through": true, "faces": bore,
     }]}]});
     assert_eq!(inserted["file_holes"], want);
     let features = s.doc.features.len();
@@ -1307,9 +1306,9 @@ fn a_files_holes_follow_the_body_and_say_what_the_design_changed() {
     run(&mut again, "solid.scale", json!({"bodies": ["Ring"], "factor": 2, "origin": [0, 10, 0]}));
     let scaled = one(&mut again);
     assert_eq!(finding_kinds(&scaled), vec!["diameter_differs"], "{scaled}");
-    assert!(scaled["findings"][0]["detail"].as_str().is_some_and(|d| d.contains("20 mm wide")), "{scaled}");
+    assert!(scaled["findings"][0]["detail"].as_str().is_some_and(|d| d.contains("is 20 mm wide")), "{scaled}");
     // Bored out: none of its faces is left.
-    run(&mut s, "solid.cylinder", json!({"center": [0, 10, -1], "diameter": 16, "height": 6, "operation": "cut", "targets": ["Ring"]}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 10, -1], "diameter": 16, "height": 6, "operation": "cut", "targets": ["Ring"]}));
     let gone = one(&mut s);
     assert_eq!((finding_kinds(&gone), &gone["faces"]), (vec!["face_gone".to_string()], &json!([])), "{gone}");
     let _ = std::fs::remove_dir_all(dir);
@@ -1358,6 +1357,13 @@ fn a_repeated_parts_file_holes_are_at_each_of_its_places() {
         assert_eq!((names.len(), &names), (2, &exact), "{r}");
         assert!(file_holes(&r).iter().all(|(_, h)| finding_kinds(h).is_empty() && h["faces"] != json!([])), "{r}");
     }
+    // The same file again: its bodies take other names, and each still has its own place's hole.
+    let mut s = crate::session();
+    for _ in 0..2 {
+        let inserted = run(&mut s, "file.insert_step", json!({"path": path, "flatten": true}));
+        assert_eq!(places(&inserted), vec![first.clone(), second.clone()], "{inserted}");
+    }
+    assert_eq!(file_holes(&run(&mut s, "inspect.holes", json!({}))).len(), 4);
     // The second place alone.
     let mut s = crate::session();
     let alone = run(&mut s, "file.insert_step", json!({"path": path, "body_index": 1}));

@@ -115,9 +115,38 @@ fn definition(e: &Entity) -> Option<Definition> {
     (*definition != Definition::Compound || !e.has(BARE_COMPOSITE)).then_some(*definition)
 }
 
+/// What a record that refers to others says about them.
+#[derive(Clone, Copy)]
+enum Link {
+    /// The geometry an aspect is made of.
+    Usage,
+    /// A property of something, its shape among them.
+    Property,
+    /// The representation given for a property.
+    Representation,
+    /// An aspect of a shape.
+    Aspect,
+    /// Two aspects that belong together.
+    Relation,
+    /// How a hole ends.
+    Bottom,
+}
+
+fn link(name: &str) -> Option<Link> {
+    Some(match name {
+        "GEOMETRIC_ITEM_SPECIFIC_USAGE" | "ITEM_IDENTIFIED_REPRESENTATION_USAGE" => Link::Usage,
+        "PROPERTY_DEFINITION" | "PRODUCT_DEFINITION_SHAPE" => Link::Property,
+        "PROPERTY_DEFINITION_REPRESENTATION" | "SHAPE_DEFINITION_REPRESENTATION" => Link::Representation,
+        "SHAPE_ASPECT" | "COMPOSITE_SHAPE_ASPECT" | "COMPOSITE_GROUP_SHAPE_ASPECT" | "CONTINUOUS_SHAPE_ASPECT" => Link::Aspect,
+        "SHAPE_ASPECT_RELATIONSHIP" | "SHAPE_DEFINING_RELATIONSHIP" | "FEATURE_COMPONENT_RELATIONSHIP" => Link::Relation,
+        "ROUND_HOLE_BOTTOM_CONDITION" => Link::Bottom,
+        _ => return None,
+    })
+}
+
 /// The hole records of a file, by what they are.
 #[derive(Default)]
-struct Found {
+struct Found<'a> {
     definitions: BTreeMap<u64, Definition>,
     /// Occurrences of hole definitions.
     occurrences: Vec<u64>,
@@ -127,14 +156,20 @@ struct Found {
     unknown: BTreeMap<String, usize>,
     /// Threads, by record name.
     threads: BTreeMap<&'static str, usize>,
+    /// The records that say what belongs to what: the record's entity and its parameters.
+    links: Vec<(Link, u64, &'a [Param])>,
 }
 
-impl Found {
-    fn scan(ex: &Exchange) -> Found {
+impl<'a> Found<'a> {
+    /// The one pass over all entities of the file; the rest goes by id.
+    fn scan(ex: &'a Exchange) -> Found<'a> {
         let mut out = Found::default();
         for (id, e) in &ex.entities {
             for r in &e.records {
                 let name = r.name.as_str();
+                if let Some(link) = link(name) {
+                    out.links.push((link, *id, &r.params));
+                }
                 // Nearly every entity of a file is geometry or topology and is done with here.
                 if !(name.contains("HOLE") || name.starts_with("SPOTFACE_")) {
                     match name {
@@ -192,46 +227,42 @@ impl Index {
     fn new(ex: &Exchange, found: &Found) -> Index {
         let mut out = Index::default();
         let id_at = |p: &[Param], i: usize| p.get(i).and_then(Param::as_ref_id);
-        for (id, e) in &ex.entities {
-            for r in &e.records {
-                let p = r.params.as_slice();
-                match r.name.as_str() {
-                    "GEOMETRIC_ITEM_SPECIFIC_USAGE" | "ITEM_IDENTIFIED_REPRESENTATION_USAGE" => {
-                        if let (Some(of), Some(item)) = (id_at(p, 2), p.get(4)) {
-                            out.usages.entry(of).or_default().push(item.clone());
-                        }
+        for &(link, id, p) in &found.links {
+            match link {
+                Link::Usage => {
+                    if let (Some(of), Some(item)) = (id_at(p, 2), p.get(4)) {
+                        out.usages.entry(of).or_default().push(item.clone());
                     }
-                    "PROPERTY_DEFINITION" | "PRODUCT_DEFINITION_SHAPE" => {
-                        if let Some(of) = id_at(p, 2) {
-                            out.properties.entry(of).or_default().push(*id);
-                        }
+                }
+                Link::Property => {
+                    if let Some(of) = id_at(p, 2) {
+                        out.properties.entry(of).or_default().push(id);
                     }
-                    "PROPERTY_DEFINITION_REPRESENTATION" | "SHAPE_DEFINITION_REPRESENTATION" => {
-                        if let (Some(property), Some(representation)) = (id_at(p, 0), id_at(p, 1)) {
-                            out.representations.entry(property).or_default().push(representation);
-                        }
+                }
+                Link::Representation => {
+                    if let (Some(property), Some(representation)) = (id_at(p, 0), id_at(p, 1)) {
+                        out.representations.entry(property).or_default().push(representation);
                     }
-                    "SHAPE_ASPECT" | "COMPOSITE_SHAPE_ASPECT" | "COMPOSITE_GROUP_SHAPE_ASPECT" | "CONTINUOUS_SHAPE_ASPECT" => {
-                        // Only the aspects of a hole's own shape are asked for.
-                        if let Some(shape) = id_at(p, 2)
-                            && let Some(of) = ex.get(shape).and_then(|s| id_at(s.record("PRODUCT_DEFINITION_SHAPE")?, 2))
-                            && found.definitions.contains_key(&of)
-                        {
-                            out.aspects.entry(shape).or_default().push(*id);
-                        }
+                }
+                Link::Aspect => {
+                    // Only the aspects of a hole's own shape are asked for.
+                    if let Some(shape) = id_at(p, 2)
+                        && let Some(of) = ex.get(shape).and_then(|s| id_at(s.record("PRODUCT_DEFINITION_SHAPE")?, 2))
+                        && found.definitions.contains_key(&of)
+                    {
+                        out.aspects.entry(shape).or_default().push(id);
                     }
-                    "SHAPE_ASPECT_RELATIONSHIP" | "SHAPE_DEFINING_RELATIONSHIP" | "FEATURE_COMPONENT_RELATIONSHIP" => {
-                        if let (Some(relating), Some(related)) = (id_at(p, 2), id_at(p, 3)) {
-                            out.relates.entry(relating).or_default().push(related);
-                            out.related_by.entry(related).or_default().push(relating);
-                        }
+                }
+                Link::Relation => {
+                    if let (Some(relating), Some(related)) = (id_at(p, 2), id_at(p, 3)) {
+                        out.relates.entry(relating).or_default().push(related);
+                        out.related_by.entry(related).or_default().push(relating);
                     }
-                    "ROUND_HOLE_BOTTOM_CONDITION" => {
-                        if let Some(target) = id_at(p, 0) {
-                            out.bottoms.entry(target).or_default().push(*id);
-                        }
+                }
+                Link::Bottom => {
+                    if let Some(target) = id_at(p, 0) {
+                        out.bottoms.entry(target).or_default().push(id);
                     }
-                    _ => {}
                 }
             }
         }
@@ -345,7 +376,7 @@ struct OnPart {
 /// What reading the holes of one file needs.
 struct Book<'a> {
     ex: &'a Exchange,
-    found: &'a Found,
+    found: &'a Found<'a>,
     index: &'a Index,
     contexts: &'a mut dyn FnMut(u64) -> Vec<u64>,
     /// Hole definition → how many holes on parts are of it.
