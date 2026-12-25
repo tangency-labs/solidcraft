@@ -1076,14 +1076,11 @@ fn commands_of_a_ribbon_group_have_their_own_icons() {
     // Those that still wait for a drawing of their own. Give a new command its own icon instead of
     // adding it here; a set that got one leaves the list.
     let known = [
-        "annotation.datum.add drawing.datum",
-        "annotation.frame.add drawing.gdt",
         "canvas.edit canvas.insert",
         "component.create component.from_bodies component.insert_design",
         "component.properties inspect.measure",
         "config.configure parameters.change",
         "contact.check inspect.interference inspect.socket_reach",
-        "drawing.note note.add",
         "file.insert_gerber file.insert_mesh file.insert_step pointcloud.insert",
         "file.insert_mesh mesh.convert",
         "file.save_mesh file.send_to_app file.send_to_slicer",
