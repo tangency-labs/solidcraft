@@ -2072,9 +2072,10 @@ struct Meeting {
     others: Vec<usize>,
 }
 
-/// Where more than two sheets of `body` meet: an edge three or more faces share, or a free edge
-/// lying along an edge two other faces share or across the inside of another face. Stitch leaves
-/// the third sheet of such a meeting unsewn, and the web of a T unsewn to the face under it
+/// Where more than two sheets of `body` meet: an edge three or more faces share, distinct sewn
+/// edges on the same straight stretch, or a free edge lying along an edge two other faces share
+/// or across the inside of another face. Stitch leaves the third sheet of such a meeting unsewn,
+/// and the web of a T unsewn to the face under it
 /// (#37023). Two free edges lying along each other are two sheets, and are not listed.
 fn meetings(body: &Body) -> Result<Vec<Meeting>> {
     let r = body.record();
@@ -2099,6 +2100,7 @@ fn meetings(body: &Body) -> Result<Vec<Meeting>> {
         })
     };
     let mut found = Vec::new();
+    let mut seams = std::collections::BTreeMap::new();
     // Three points inside each free edge, each paired with every other face near it.
     let mut pairs: Vec<(usize, [f64; 3])> = Vec::new();
     let mut asked: Vec<(usize, usize, usize)> = Vec::new();
@@ -2109,6 +2111,19 @@ fn meetings(body: &Body) -> Result<Vec<Meeting>> {
         let face = u.face as usize;
         if more.len() > 1 {
             found.push(Meeting { at, face, others: more.iter().map(|m| m.face as usize).collect() });
+        }
+        // Stitch pairs the rims of a fan. With an even number of sheets there is no
+        // free rim to probe, just separate two-use seams between the same vertices.
+        // For lines the endpoints determine the whole stretch. Keep each pair together
+        // for its mitre and report only the other sheet as meeting it.
+        let [a, z] = edge.vertices;
+        if let [mate] = more
+            && mate.face != u.face
+            && a != z
+            && matches!(edge.curve, b::Curve::Line { .. })
+            && let Some(other) = seams.insert((a.min(z), a.max(z)), face)
+        {
+            found.push(Meeting { at, face, others: vec![other] });
         }
         // (an edge shrunk to a point, as at a cone's apex, lies along nothing)
         if !more.is_empty() || points.iter().all(|p| p.dist(start) <= tol) {

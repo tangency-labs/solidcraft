@@ -1,0 +1,1 @@
+offset: Thicken mitres each stitched sheet separately where several seams share one line and unites the walls.

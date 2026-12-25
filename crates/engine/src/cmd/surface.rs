@@ -6328,6 +6328,50 @@ mod tests {
         assert_eq!(kind(&s, "T"), (false, true), "a redefine keeps what the design built");
     }
 
+    /// In section A0/A3 and A1/A2 make two corners. Each inward mitre removes
+    /// two triangles of combined area t² cot(half-angle) from the four strips.
+    /// At +0.5 mm this gives 10.929 (0.5 × 82.369 − 0.25 (1 + cot(15.688…°))) = 437.65 mm³.
+    /// Outward the triangles add. Subtract the overlap with the A0/A3 wall, in units
+    /// of t², using unit rays (xi, yi). Above y = 0 it is 1 + 1/y2 − x1/(2 y1),
+    /// below it is a trapezoid of area (2 − y1)/(2 x1).
+    #[test]
+    fn thicken_four_stitched_sheets_on_one_line() {
+        for order in [["A0", "A3", "A2", "A1"], ["A1", "A2", "A3", "A0"], ["A0", "A1", "A2", "A3"], ["A3", "A1", "A0", "A2"]] {
+            let mut s = Session::default();
+            let sheets = [(-0.0, -1.0, 13.557), (0.358521479, 0.933521478, 20.212), (-0.179951113, 0.983675555, 19.976), (-1.0, 0.0, 28.624)];
+            for (i, (x, y, length)) in sheets.into_iter().enumerate() {
+                let plane = json!({"origin":[0,0,0], "x_dir":[x,y,0.0], "y_dir":[-y,x,0.0]});
+                let sketch = format!("SA{i}");
+                run(&mut s, "sketch.create", json!({"plane":plane, "name":sketch}));
+                run(&mut s, "sketch.line", json!({"points":[[0,0],[length,0]]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(
+                    &mut s,
+                    "surface.extrude",
+                    json!({"sketch":sketch, "curves":["l1"], "distance":10.929, "body_name":format!("A{i}"), "name":format!("EA{i}")}),
+                );
+            }
+            run(&mut s, "surface.stitch", json!({"bodies":order, "allow_open":true, "body_name":"Z"}));
+            let params = |t| json!({"bodies":["Z"], "thickness":t, "body_name":"T"});
+            let check = |s: &Session, expected: f64| {
+                let st = s.world_state().unwrap();
+                let solid = st.body("T").unwrap();
+                assert!(solid.is_closed() && !solid.is_surface());
+                assert!(solid.body.validity().is_empty());
+                let volume = solidcraft_kernel::measure(&solid.body).unwrap().volume;
+                assert!((volume - expected).abs() < 1e-6, "{order:?}: {volume} vs {expected}");
+                solid.feature
+            };
+            run(&mut s, "surface.thicken", params("0.5 mm"));
+            let feature = check(&s, 437.645150);
+
+            // Editing the saved thicken must replace the old wall.
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            run(&mut reopened, "timeline.redefine", json!({"feature":feature, "command":"surface.thicken", "params":params("-0.5 mm")}));
+            check(&reopened, 453.516719);
+        }
+    }
+
     /// #2693: thickening a closed hexagonal torus sheet (`surface.sweep` of a closed hexagon round
     /// a circle) produces a hollow two-shell solid with exact Pappus volume, both one-sided and
     /// symmetric; an inward thickness past the hexagon's inradius is refused clearly.

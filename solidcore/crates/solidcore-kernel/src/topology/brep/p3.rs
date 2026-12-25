@@ -6775,9 +6775,9 @@ fn orient_trimmed_surfaces_in(
     res
 }
 
-/// Do separate face pairs share the ends of a seam in this component?
-fn has_parallel_seams(b: &Brep, faces: &[FaceId]) -> Result<bool> {
-    for &face in faces {
+/// A seam whose endpoints are also joined by a separate pair of faces.
+fn parallel_seam(b: &Brep, faces: impl Iterator<Item = FaceId>) -> Result<Option<EdgeId>> {
+    for face in faces {
         for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
             if !edge::is_manifold(b, e)? {
                 continue;
@@ -6792,25 +6792,48 @@ fn has_parallel_seams(b: &Brep, faces: &[FaceId]) -> Result<bool> {
                         .iter()
                         .all(|f| !pair.contains(f))
                     {
-                        return Ok(true);
+                        return Ok(Some(e));
                     }
                 }
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// A manifold stitch of several sheets on one stretch leaves distinct pairs
-/// of faces on edges with the same ends. In a tied vote the first face would
-/// decide the sense of the entire sheet. Keep the input sense at the first
-/// vertex (in XYZ order) belonging to only one of the two sets of faces.
-/// Ordinary open sheets keep their first face as before.
-fn keep_reverse_side(b: &Brep, same: &[FaceId], reverse: &[FaceId]) -> Result<bool> {
+/// of faces on edges with the same ends. For a tied pair of planes, face
+/// into the smaller sector so both offsets trim to the inside mitre. A
+/// choice by vertex order alone can face one pair into its corner and
+/// the other out of it. For flat pairs and larger sheets keep the input
+/// sense at the first vertex unique to one side of the vote.
+fn keep_reverse_side(
+    k: &Kernel,
+    b: &mut Brep,
+    same: &[FaceId],
+    reverse: &[FaceId],
+) -> Result<bool> {
     use std::collections::BTreeSet;
 
-    if !has_parallel_seams(b, same)? && !has_parallel_seams(b, reverse)? {
+    let Some(seam) = parallel_seam(b, same.iter().chain(reverse).copied())? else {
         return Ok(false);
+    };
+    if let ([a], [z]) = (same, reverse) {
+        let plane = |f| -> Result<bool> {
+            Ok(matches!(
+                face2::surface(b, f)?.map(Surface::kind),
+                Some(SurfaceKind::Plane(_))
+            ))
+        };
+        if plane(*a)? && plane(*z)? {
+            let eu = edge::upward_edgeuse_of_face(b, seam, Some(*a))?
+                .ok_or(null_deref("seam without upward edge use"))?;
+            let t = edge::interval(b, seam)?.mid();
+            let angle = eu3::calc_sector_angle(k, b, eu, t)?;
+            if (angle - crate::math::PI).abs() > crate::math::EFF_ZERO_RAD {
+                return Ok(angle > crate::math::PI);
+            }
+        }
     }
     let vertices = |faces: &[FaceId]| -> Result<BTreeSet<VertexId>> {
         let mut set = BTreeSet::new();
@@ -6983,7 +7006,7 @@ fn orient_body(
             || (just_unify_normals
                 && n_reverse == n_same
                 && faces_to_swap_uv.is_none()
-                && keep_reverse_side(b, &same_faces, &reverse_faces)?)
+                && keep_reverse_side(k, b, &same_faces, &reverse_faces)?)
         {
             swap_faces.extend(same_faces);
         } else {
