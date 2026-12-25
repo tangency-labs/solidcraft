@@ -270,9 +270,10 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
     ticket.cancel();
     assert!(!answer(&mut h, &reply) && h.app.session.analysis == zebra, "stopped");
     let (_, reply) = ask(&mut h, "A (2)");
-    h.app.run("inspect.zebra", json!({"stripes": 12})).unwrap();
+    h.app.run("inspect.zebra", json!({"stripes": 30})).unwrap();
     let chosen = h.app.session.analysis;
-    assert!(answer(&mut h, &reply) && h.app.session.analysis == chosen && chosen != zebra, "chosen in the window since");
+    assert_ne!(chosen, zebra);
+    assert!(answer(&mut h, &reply) && h.app.session.analysis == chosen, "chosen in the window since");
     let (_, reply) = ask(&mut h, "A (2)");
     let asked_in = h.app.docs.views.active().id;
     crate::documents::view_open(&mut h.app, solidcraft_views::ViewKind::Model, None, false);
