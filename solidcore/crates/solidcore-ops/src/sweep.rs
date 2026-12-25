@@ -3031,10 +3031,11 @@ fn skinned_sheet(
                 }
             }
             let counts = vec![n; sections.len()];
+            let refs = made.refs();
             let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
                 k,
                 &counts,
-                &made.refs(),
+                &refs,
                 degree as usize,
                 false,
                 ends,
@@ -3043,7 +3044,7 @@ fn skinned_sheet(
                 Ok(r) => r,
                 Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
             };
-            if let Err(e) = refuse_folded_wall(k, &skin) {
+            if let Err(e) = refuse_folded_wall(k, &skin, &refs) {
                 return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e))));
             }
             let traced = match sources {

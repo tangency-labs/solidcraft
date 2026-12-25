@@ -276,21 +276,35 @@ pub fn create_loft_primitive(
     for net in &nets {
         refuse_crossing_walls(k, net, &nets, near)?;
     }
-    refuse_folded_wall(k, &skin)?;
+    refuse_folded_wall(k, &skin, curves_3d)?;
     Ok(skin)
 }
 
 /// Refuse a Loft's skin whose only side wall is proved to fold or cross itself (#33629). A wall
 /// with others beside it is left to [`refuse_crossing_walls`]: a step whose corner moves past the
 /// wall below it turns its edge round, so that wall folds, though the outline never crosses
-/// itself. As with the crossing walls, this is the Loft's to ask: the general skin constructors
-/// keep what they accept.
+/// itself. A loft whose own section curve was drawn crossing itself (e.g. a looped spline) is
+/// also left alone so released behaviour on self-crossing curves stays intact. As with the
+/// crossing walls, this is the Loft's to ask: the general skin constructors keep what they accept.
 ///
 /// # Errors
 /// [`SweepFailure::LoftWallsFold`] for such a wall; a cancellation.
-pub fn refuse_folded_wall(k: &Kernel, skin: &SkinPrimitive) -> Result<()> {
+pub fn refuse_folded_wall(
+    k: &Kernel,
+    skin: &SkinPrimitive,
+    curves_3d: &[Option<&Curve>],
+) -> Result<()> {
     match skin.side_faces.as_slice() {
-        &[face] => crate::sweep::skin_flat_walls::check_skin_face_unfolded(k, &skin.brep, face),
+        &[face] => {
+            if crate::sweep::skin_flat_walls::any_section_crosses_itself(
+                k,
+                curves_3d,
+                skin.brep.tolerance(),
+            )? {
+                return Ok(());
+            }
+            crate::sweep::skin_flat_walls::check_skin_face_unfolded(k, &skin.brep, face)
+        }
         _ => Ok(()),
     }
 }

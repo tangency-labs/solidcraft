@@ -333,6 +333,91 @@ fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether any section curve in `curves_3d` crosses itself away from a simple closed curve's
+/// start/end seam. Used by [`crate::sweep::api_surfaces::refuse_folded_wall`] so a loft from a
+/// curve intentionally drawn with a self-crossing loop still builds while section-pairing folds
+/// (such as a bowtie between two lines) remain refused (#33629 review).
+///
+/// # Errors
+///
+/// A cancellation ([`crate::SolidError::is_cancelled`]).
+pub fn any_section_crosses_itself(
+    k: &Kernel,
+    curves_3d: &[Option<&solidcore_kernel::curve::curve::Curve>],
+    tol: f64,
+) -> Result<bool> {
+    use solidcore_kernel::curve::curve::CurveKind;
+    use solidcore_kernel::geom::solution_array::SolutionType;
+    use solidcore_kernel::math::EFF_ZERO_SQRT;
+    use solidcore_kernel::topology::ObjectHandle;
+
+    for curve in curves_3d.iter().flatten() {
+        k.check_cancelled(OP_UNFOLDED)?;
+        if matches!(
+            curve.kind(),
+            CurveKind::Line(_) | CurveKind::Conic(_) | CurveKind::Hyperbola(_)
+        ) {
+            continue;
+        }
+        let ivl = curve.natural_interval();
+        let span = ivl.max() - ivl.min();
+        if !(span.is_finite() && span > 0.0) {
+            continue;
+        }
+        let Some(sols) = solidcore_kernel::error::ignored(
+            curve.global_curve_self_intersect::<ObjectHandle>(k, &ivl, tol, None, None),
+        )?
+        else {
+            continue;
+        };
+        let eps_t = EFF_ZERO_SQRT * span.max(1.0);
+        for sol in sols.as_slice() {
+            if sol.solution_type == SolutionType::RangeOfValues {
+                let Ok(s1) = sol.start.param(0) else {
+                    continue;
+                };
+                let Ok(e1) = sol.end.param(0) else {
+                    continue;
+                };
+                let Some(p_start) = solidcore_kernel::error::ignored(curve.evaluate_point(k, s1))?
+                else {
+                    continue;
+                };
+                let Some(p_end) = solidcore_kernel::error::ignored(curve.evaluate_point(k, e1))?
+                else {
+                    continue;
+                };
+                if p_start.distance(p_end) > 2.0 * tol {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let (Ok(t1), Ok(t2)) = (sol.start.param(0), sol.start.param(1)) else {
+                continue;
+            };
+            let lo = t1.min(t2);
+            let hi = t1.max(t2);
+            if hi - lo <= eps_t {
+                continue;
+            }
+            // A simple closed curve meets itself only at its endpoints (`min` and `max`).
+            if lo <= ivl.min() + eps_t && hi >= ivl.max() - eps_t {
+                continue;
+            }
+            let Some(p1) = solidcore_kernel::error::ignored(curve.evaluate_point(k, t1))? else {
+                continue;
+            };
+            let Some(p2) = solidcore_kernel::error::ignored(curve.evaluate_point(k, t2))? else {
+                continue;
+            };
+            if p1.distance(p2) <= 2.0 * tol {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Refuses a skinned side face that is proved to fold or cross itself (a self-crossing
 /// planar boundary loop after flattening, or a B-spline face whose normal reverses over its
 /// parameter box) with [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`].
