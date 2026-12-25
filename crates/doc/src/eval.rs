@@ -18661,7 +18661,7 @@ fn faces_near(st: &ModelState, p: Vec3, reach: f64, scope: &[String]) -> Vec<Nea
 /// finds them; measuring each face of a detailed body on its own takes far longer. It is asked a
 /// hair further than `reach`, so rounding never drops a face that is just within it. Every face
 /// when the reach has no limit or the kernel can't tell.
-pub(crate) fn faces_to_measure(b: &ModelBody, p: Vec3, reach: f64) -> Vec<usize> {
+fn faces_to_measure(b: &ModelBody, p: Vec3, reach: f64) -> Vec<usize> {
     let all = || (0..b.body.face_count()).collect();
     if !reach.is_finite() || !p.is_finite() {
         return all();

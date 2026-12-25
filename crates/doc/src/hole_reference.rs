@@ -414,18 +414,23 @@ fn face_side(b: &ModelBody, face: usize, mid: Vec3, across: Vec3, normal: Vec3, 
 }
 
 /// The nearest face within `reach` of `p` by exact trimmed-surface distance, independent of the
-/// display plan. One question to the kernel finds the faces that may be within a finite reach;
-/// only those are measured, as each measurement reads the whole body again.
+/// display plan. Only the faces whose box is within a finite reach are measured, as each
+/// measurement reads the whole body again: a face is never nearer than its box by this same
+/// measurement ([`solidcraft_kernel::Body::face_boxes`]). Every face when the reach has no limit
+/// or the kernel can't box them.
 fn nearest_exact_face(b: &ModelBody, p: Vec3, reach: f64) -> Result<Option<(f64, usize)>> {
     // A face solved in closed form has no check of its own.
     let go_on = || match solidcraft_kernel::stop_token() {
         Some(token) if token.is_cancelled() => Err(KernelError::Stopped("the nearest face to a hole: cancelled".into())),
         _ => Ok(()),
     };
-    let faces = crate::eval::faces_to_measure(b, p, reach);
+    let boxes = if reach.is_finite() { b.body.face_boxes() } else { None };
     go_on()?;
     let mut near: Option<(f64, usize)> = None;
-    for f in faces {
+    for f in 0..b.body.face_count() {
+        if boxes.as_ref().and_then(|boxes| boxes.get(f)).is_some_and(|x| x.distance_to(p) > reach) {
+            continue;
+        }
         go_on()?;
         #[cfg(test)]
         crate::eval::cost_tests::count(|c| c.faces_measured += 1);
@@ -444,3 +449,7 @@ fn nearest_exact_face(b: &ModelBody, p: Vec3, reach: f64) -> Result<Option<(f64,
     }
     Ok(near)
 }
+
+#[cfg(test)]
+#[path = "hole_reference_tests.rs"]
+mod tests;
