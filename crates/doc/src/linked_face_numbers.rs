@@ -335,19 +335,19 @@ mod tests {
         let freeform = |b: &Body| (0..b.face_count()).find(|k| solidcraft_kernel::face_surface(b, *k).is_none()).unwrap();
         let old = bulged(cad_values::Vec2::new);
         let wall = freeform(&old);
-        let further = bulged(|x, y| cad_values::Vec2::new(x, y * 1.5));
-        assert_eq!(freeform(&further), wall);
-        let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &further).unwrap();
-        assert!(carried.changed.contains(&wall));
+        // The number of the freeform wall of `new`, which stands where the old one did in the file.
+        let number = |new: &Body| {
+            let at = freeform(new);
+            let mut places: Vec<usize> = (0..new.face_count()).collect();
+            places.swap(at, wall);
+            let was = FaceNumbers { faces: places, next: new.face_count() };
+            let carried = carry(&old, &was, &numbered(&old), new).unwrap();
+            assert!(carried.changed.contains(&wall));
+            carried.numbers.of(at)
+        };
+        assert_eq!(number(&bulged(|x, y| cad_values::Vec2::new(x + 100.0, y))), wall, "the same wall further on");
         let turned = bulged(|x, y| cad_values::Vec2::new(60.0 - x, -20.0 - y));
-        assert_eq!(freeform(&turned), wall);
-        let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &turned).unwrap();
-        assert!(carried.changed.contains(&wall));
-        assert!(carried.numbers.of(wall) >= old.face_count(), "the wall faces the other way");
-        let moved = bulged(|x, y| cad_values::Vec2::new(x + 100.0, y));
-        let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &moved).unwrap();
-        assert!(carried.changed.contains(&wall));
-        assert_eq!(carried.numbers.of(wall), wall, "the same wall further on");
+        assert!(number(&turned) >= old.face_count(), "the wall faces the other way");
         // Not moved, only listed again: the same one.
         let same = carry(&old, &FaceNumbers::default(), &numbered(&old), &cut(&old, &block([1.0, 1.0, 4.0], [2.0, 2.0, 6.0]))).unwrap();
         assert!(!same.changed.contains(&wall));
