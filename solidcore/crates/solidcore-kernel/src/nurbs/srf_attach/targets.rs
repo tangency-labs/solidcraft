@@ -274,8 +274,8 @@
 //! at the first cut, `β` and `γ`, and at a corner of two attached sides all six functions and the
 //! corner's fades, changed over the curve's first piece, a thirtieth of a side or less: a window's fill
 //! folded at some spans and sizes and not at others, as the pieces fell. So a corner's values run out
-//! over the whole corner face ([`Reach`]), and the lean at a kink, or at a free end not turned square
-//! (next), at the last cut within its fade length (the first cut, where none is).
+//! over the whole corner face ([`Reach`]), and the lean at a kink at the last cut within its fade
+//! length (the first cut, where none is).
 //! What keeps the targets smooth at a cut on the way is not that the lean is 0. The curve and its
 //! direction are continuous there and only `E''` jumps, and with it `N_us` where the neighbour's field
 //! is made from `E'`. The curve lies in the neighbour, so `E'' · n = II(E', E')` does not jump, nor
@@ -301,9 +301,15 @@
 //! reach that passes a cut that lean must run out within a fade length, and it bent the strip: of 392
 //! sheets on traced edges, 92 bent tighter than 0.05 with it and 64 without, and six of the 196
 //! pairs of a part and its copy eight times as large differed by over a quarter with it, none without.
-//! So there the free end is worked as a joint is: the row turned about the edge, `β = γ = 0`
-//! ([`SidePlan::square_end`]). On a reach with no cut the lean runs out over the whole edge and
-//! stays: a flat sheet that continues a plate past a straight edge at a slant is that sheet.
+//! On a reach with no cut it ran out over the whole edge, while the row is square at every line on the
+//! way: beside an edge that turns near its end the second row ran back along the first, and the sheet
+//! folded. So a free end is worked as a joint is: the row turned about the edge, `β = γ = 0`
+//! ([`SidePlan::square_end`]). It is so on every reach, cut or not: whether there is a cut is a matter of
+//! one handle's last digit, and with the rule asked of cut reaches alone a sheet jumped by a
+//! twentieth of the edge as two handles were dragged through the same length. What it costs: the
+//! sheet's own side leaves the corner square and swings into its slant over the first cells, so a flat
+//! sheet that continues a plate at a slant is no longer a parallelogram, and where the edge turns
+//! towards the sheet at its end, a row that leaned outwards no longer spreads the rows there.
 //!
 //! **A row's knot on a line.** A smooth knot of a piece's curve or field reaches the side by the
 //! piece's affine map, so where it is a line of the grid in exact arithmetic it comes out a rounding
@@ -2326,7 +2332,7 @@ impl SidePlan {
     /// The plan with its pull following the free row all along the side (module notes, The pull
     /// between vertices): `row` gives the free row's vector at a place of the side, asked at
     /// `lines`, the lines of the sheet's grid (increasing), and at the cuts. The vertices keep their
-    /// values, but a free end of a reach that passes a cut, which leaves square. Called before the
+    /// values, but the side's free ends, which leave square. Called before the
     /// corners are solved: a corner's stretch keeps its own `α`, which meets the rest at its far end.
     ///
     /// A row along the curve at one of those places is not read there. Refused: `row`'s errors.
@@ -2352,10 +2358,9 @@ impl SidePlan {
                 first = k;
             }
         }
-        // a free end of a reach that passes a cut leaves square to the edge
+        // the side's free ends leave square to the edge
         for &(first, end) in &reaches {
-            let cut = ((first + 1)..end).any(|k| self.cuts.get(k).copied().unwrap_or(false));
-            if !cut || self.wrap.is_some() {
+            if self.wrap.is_some() {
                 continue;
             }
             let [corner_start, corner_end] = self.corners;

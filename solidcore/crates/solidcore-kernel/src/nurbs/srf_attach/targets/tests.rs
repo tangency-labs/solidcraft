@@ -693,6 +693,72 @@ fn a_followed_pull_does_not_see_the_curves_speed_at_a_joint() {
     }
 }
 
+/// A side's free ends leave square to the edge, whether or not the edge has a joint a run is cut at
+/// (module notes, A free end leaves square): two cubics that meet tangent, the second leaving the
+/// joint as fast as the first reaches it, or a millionth part faster, which cuts the side there. Though the
+/// free row leans, `T_1` at both ends has no component along the edge, and is the row turned about it,
+/// `|t × D|` long. Between them each row is that long to [`OFF`] of it (a tenth more between the places
+/// read), so the two sides' rows differ by twice that at most. Where there was no joint the lean was kept.
+#[test]
+fn a_free_end_leaves_square_with_a_joint_or_without() {
+    let row = Vec3::new(0.5, 1.0, 1.0);
+    let lines = [0.25, 0.5, 0.75];
+    let rows = |fast: f64, order: usize| {
+        let pts = [
+            [0.0, 1.0],
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [3.0, 0.0],
+            [3.0 + fast, 0.0],
+            [5.0, 0.0],
+            [6.0, 1.0],
+        ]
+        .map(|[x, y]| CPoint::from_point(Vec3::new(x, y, 0.0)))
+        .to_vec();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let e = Curve::new(pts, 3, knots).unwrap();
+        let f = plane(&e, Vec3::Z, Sense::Natural, 2).unwrap();
+        let side = SideInput {
+            pieces: &[Piece {
+                range: [0.0, 2.0],
+                ..piece(&f, [0.0, 1.0])
+            }],
+            order,
+            vertices: &[vertex(row), vertex(row)],
+            corners: [false, false],
+            lines: &lines,
+        };
+        let mut plan = side_plan(&side, None).unwrap();
+        plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+        side_rows(&plan, [None, None], None).unwrap().pieces[0].clone()
+    };
+    for order in [1, 2] {
+        let [even, fast] = [1.0, 1.0 + 1e-6].map(|x| rows(x, order));
+        for made in [&even, &fast] {
+            for (u, along) in [
+                (0.0, Vec3::new(1.0, -1.0, 0.0)),
+                (1.0, Vec3::new(1.0, 1.0, 0.0)),
+            ] {
+                let t = along / along.length();
+                let (pull, want) = (cross(made, u), t.cross(row).length());
+                assert!(pull.dot(t).abs() < 1e-12, "G{order} at {u}: {pull:?} leans");
+                assert!(
+                    (pull.length() - want).abs() < 1e-12,
+                    "G{order} at {u}: {pull:?}, not {want}"
+                );
+            }
+        }
+        for i in 0..=100 {
+            let u = f64::from(i) / 100.0;
+            let apart = (cross(&even, u) - cross(&fast, u)).length();
+            assert!(
+                apart < 2.2 * OFF * row.length(),
+                "G{order} at {u}: {apart} apart"
+            );
+        }
+    }
+}
+
 /// What a vertex brings does not see the joints of the curve beside it (module notes, Cuts): two
 /// lines along x meeting at the origin, their neighbours' planes a tenth of a radian apart, so the
 /// vertex has a residual in `T_1`, and at G2 a `δ` and a residual in `T_2`, all to be brought to 0.
