@@ -1278,12 +1278,18 @@ fn value_at(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{}` is a mesh body: it has no exact faces to read a value from", b.name)));
     }
     let unread = || bad(cmd, format!("could not find the exact face of `{}` nearest the point", b.name));
-    let (_, face) = body.nearest_face(args.at.0).ok_or_else(unread)?;
-    let hit = point_closest(args.at.0, body, Members::Faces(&[face]))?.filter(|hit| hit.to.is_finite()).ok_or_else(unread)?;
     // A point of the display mesh lies within the mesh's chord of its face, at any display quality.
     let reach = DisplayQuality::Coarse.chord(body.size()).max(VALUE_REACH);
-    if !(hit.distance <= reach) {
-        return Err(bad(cmd, format!("the point is {:.3} mm from `{}`; give a point on it, at most {reach:.3} mm off", hit.distance, b.name)));
+    let far = |distance: String| bad(cmd, format!("the point is {distance} mm from `{}`; give a point on it, at most {reach:.3} mm off", b.name));
+    let Some((_, face)) = body.nearest_face(args.at.0) else {
+        // The nearest face is looked for within 100 times the body's size: past it, its box tells.
+        let gap = body.exact_bounds()?.distance_to(args.at.0);
+        return Err(if gap > reach { far(format!("at least {gap:.0}")) } else { unread() });
+    };
+    let hit = point_closest(args.at.0, body, Members::Faces(&[face]))?;
+    let hit = hit.filter(|hit| hit.to.is_finite() && hit.distance.is_finite()).ok_or_else(unread)?;
+    if hit.distance > reach {
+        return Err(far(format!("{:.3}", hit.distance)));
     }
     // Where the face has no direction (the tip of a cone) the kernel says so, and no value is made up.
     let (normal, mut note) = match body.face_normal_at(face, hit.to) {

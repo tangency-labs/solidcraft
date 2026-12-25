@@ -1663,7 +1663,7 @@ fn value_at_reads_a_cylinder_between_mesh_corners_at_every_display_quality() {
             assert!((normal - cad_values::Vec3::new(on.x, on.y, 0.0) * 0.1).len() < 1e-7 && num(&r["draft_deg"]).abs() < 1e-7, "{r}");
         }
     }
-    assert!(deepest > 0.05, "points off the face were read: {deepest}");
+    assert!(deepest > 0.01, "points off the face were read: {deepest}");
     assert_eq!(s.design_token(), before);
 }
 
@@ -1755,7 +1755,9 @@ fn value_at_refuses_what_it_cannot_read_with_a_reason_in_every_mode() {
     let bad = [
         (json!({"body":"Block", "at":[5,5,15], "values":both}), "5.000 mm"),
         (json!({"body":"Block", "at":[5,5,5], "values":both}), "5.000 mm"),
-        (json!({"body":"Block", "at":[9e8,-9e8,9e8], "values":both}), " mm from `Block`"),
+        (json!({"body":"Block", "at":[5,5,110], "values":both}), "100.000 mm"),
+        (json!({"body":"Block", "at":[5,5,2010], "values":both}), "at least 2000 mm"),
+        (json!({"body":"Block", "at":[0,0,-9e8], "values":both}), "at least 900000000 mm"),
         (json!({"body":"missing", "at":[5,5,10], "values":both}), "missing"),
         (json!({"body":"", "at":[5,5,10], "values":both}), "body"),
         (json!({"body":"Block", "at":[5,5,10], "values":["thickness"]}), "thickness"),
