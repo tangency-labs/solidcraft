@@ -144,7 +144,7 @@ fn a_second_move_never_cuts_a_small_lip_off() {
 
 /// Whether a move under a lip is refused or keeps the part's right volume `want`: what is wrong, if
 /// not. Says which of the two it was (`--nocapture`), as a refusal passes too.
-fn built_or_refused(s: &mut Session, case: &str, done: Result<Value, impl std::fmt::Display>, want: f64) -> Option<String> {
+fn built_or_refused(s: &mut Session, case: &str, done: std::result::Result<Value, impl std::fmt::Display>, want: f64) -> Option<String> {
     match done {
         Ok(_) => {
             let volume = volume(s);
