@@ -24,7 +24,9 @@
 //! A failed tessellation or closed-curve continuity evaluation is passed on as the
 //! fork does (WR-663, tangency-labs/smlib 21dcf69), and a leaf outside the domain or
 //! interval of interest has no answers; unported errors are propagated even where
-//! upstream ignores a status.
+//! upstream ignores a status. A leaf whose solve ends at a point the filter refuses still
+//! looks for its crossings beside that point where it is a closed curve's own seam (#37600,
+//! `keep_crossings_beside`).
 
 use std::borrow::Cow;
 
@@ -792,6 +794,89 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
         Ok(())
     }
 
+    /// Not upstream (#37600): keeps the leaf's crossings beside `refused`, a point the
+    /// filter did not keep, where that point is the seam of a closed curve.
+    ///
+    /// Where a smooth curve dips past the surface by less than the tolerance, it crosses
+    /// the surface once on each side of the deepest point. With that point at a leaf's end
+    /// (a closed curve's seam), a Newton solve that starts on the far side of it is held at
+    /// the end, and the closest-point solve then answers with the deepest point itself,
+    /// whose gap is within the tolerance. The filter refuses it, as it is no contact, and
+    /// the leaf's own crossing was then never looked for: a torus's outer equator, 1e-7
+    /// inside a cylinder at its seam, gave one of its two crossings. A crossing is solved
+    /// for from each second-order seed inside the leaf
+    /// ([`Surface::saddle_crossing_seeds`], none where the curve bends away from the
+    /// surface), and is kept only where the gap closes to rounding, as [`filter_solution`]
+    /// measures it: the refused point again, or another near miss, is not one.
+    ///
+    /// Only the curve's own seam is asked about: it is an end of the curve, which no solve
+    /// passes. At any other leaf end the curve goes on, the crossings there are found as they
+    /// always were, and asking again gave a torus and a cylinder that touch a quarter or a half
+    /// turn from the torus's seam a wrong intersection. A boolean refused with a crossing kept
+    /// here is done again without ([`crate::kernel::AddedCrossings`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations, the solves and of [`Self::keep`].
+    #[allow(clippy::too_many_arguments)] // the leaf's operands
+    fn keep_crossings_beside(
+        &mut self,
+        k: &Kernel,
+        branch: &Branch,
+        surface: &Surface,
+        domain: &Extent2d,
+        interval: &Extent1d,
+        conts: [[ContinuityType; 2]; 3],
+        refused: &CsiIntersection,
+    ) -> Result<()> {
+        let Some(curve) = self.curve else {
+            return Ok(());
+        };
+        if !k.contact_readings().adds_crossings() {
+            return Ok(());
+        }
+        let tol = self.base.tolerance_3d;
+        let whole = curve.natural_interval();
+        if !curve.is_closed(k, &whole, tol)? {
+            return Ok(());
+        }
+        let seam = curve.evaluate_point(k, whole.min())?;
+        if curve.evaluate_point(k, refused.parameter)?.distance(seam) > tol {
+            return Ok(());
+        }
+        let seeds = surface.saddle_crossing_seeds(
+            k,
+            domain,
+            curve,
+            interval,
+            refused.uv,
+            refused.parameter,
+            tol,
+        )?;
+        for [t, u, v] in seeds {
+            let Some(hit) = intersect_surface_curve(
+                k,
+                surface,
+                domain,
+                curve,
+                interval,
+                tol,
+                Point2::new(u, v),
+                t,
+            )?
+            else {
+                continue;
+            };
+            let at = curve.evaluate_point(k, hit.parameter)?;
+            if hit.deviation < 10.0 * EFF_ZERO * (1.0 + at.max_dimension()) {
+                let solution = self.solution(branch, hit.parameter, hit.uv, hit.deviation)?;
+                self.keep(k, branch, surface, domain, interval, conts, &solution)?;
+                k.contact_readings().crossings().note();
+            }
+        }
+        Ok(())
+    }
+
     /// `SmCSIGlobalSolver::LocalSolve`. Returns the request for more subdivision
     /// (always false in the upstream implementation), appending kept solutions to
     /// `base.solutions` in upstream order.
@@ -1054,6 +1139,15 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
                 deviation = hit.deviation;
                 let solution = self.solution(branch, hit.parameter, hit.uv, hit.deviation)?;
                 if !filter_solution(k, eval_surface, &domain, curve, &interval, conts, &solution)? {
+                    self.keep_crossings_beside(
+                        k,
+                        branch,
+                        eval_surface,
+                        &domain,
+                        &interval,
+                        conts,
+                        &hit,
+                    )?;
                     index += 1;
                     continue;
                 }

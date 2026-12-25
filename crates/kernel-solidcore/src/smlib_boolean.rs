@@ -9,7 +9,7 @@
 
 #[cfg(test)]
 pub(crate) use smlib::tries;
-pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
+pub(crate) use smlib::{boolean as smlib_boolean, stands, stopped, union_all as smlib_union_all};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -190,7 +190,7 @@ mod smlib {
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
     /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
     /// the end of the feature is checked here, while the operation can still be done another way.
-    fn stands(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
+    pub(crate) fn stands(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
         match r {
             // (at [`Step::Check`] the operation has checked its result already)
             Ok(Some(body)) if crate::validation::step() == Step::Defer => match crate::validation::check_decoded("SMLib boolean", body.record()) {

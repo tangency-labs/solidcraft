@@ -1592,6 +1592,20 @@ impl SurfaceIntersector<'_> {
             return Ok(class(true));
         }
 
+        // Not upstream (#37600): a singular point the surfaces do not meet at, on a seam
+        // that passes the other surface there, has no branches to start. A boolean refused
+        // with this is done again without (`crate::kernel::AddedCrossings`)
+        if point.point_type == IntersectionPointType::Singularity
+            && k.contact_readings().adds_crossings()
+            && self.apart_beside_seam(k, point)?
+        {
+            k.contact_readings().crossings().note();
+            return Ok(BoundaryPointClass {
+                degenerate: false,
+                beside_seam: true,
+            });
+        }
+
         // Classify small Pos and Neg steps from the point in the curve direction
         let [dom0, dom1] = &self.uv_domains;
         let p_delta = [
@@ -1725,6 +1739,92 @@ impl SurfaceIntersector<'_> {
             degenerate: false,
             beside_seam,
         })
+    }
+
+    /// Not upstream (#37600): whether `point`'s two surface points are apart and a seam
+    /// through it passes the other surface there without meeting it: a short step along the
+    /// seam to either side widens the gap in the direction it already has.
+    ///
+    /// Two surfaces that cross in a saddle have two branches through one point. Moved past
+    /// each other by less than the tolerance, the branches part and pass the point by about
+    /// the square root of that move, far more than the tolerance (a cylinder 1e-6 past a
+    /// torus's outer equator: 3.4e-3). The singularity solve still answers with the point
+    /// between them. Where the torus's meridian seam ran through it, it started four traces
+    /// from a point on neither branch, the curves did not close, and a join kept the
+    /// cylinder alone. A gap below a hundredth of the tolerance is taken for rounding.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] and a cancellation from the evaluations and the solves.
+    fn apart_beside_seam(&self, k: &Kernel, point: &TsectPnt) -> Result<bool> {
+        let tol = self.this_approx_tol_3d;
+        let gap = point.srf_pos(SrfIndex::Second) - point.srf_pos(SrfIndex::First);
+        if gap.length() <= tol / 100.0 {
+            return Ok(false);
+        }
+        for (s, own_gap) in [(SrfIndex::First, gap), (SrfIndex::Second, -gap)] {
+            let o = other(s);
+            let uv = point.uv_pos(s);
+            let (min, max) = (self.domain(s).min(), self.domain(s).max());
+            let (closed_u, closed_v) = match s {
+                SrfIndex::First => (self.closed_u[0], self.closed_v[0]),
+                SrfIndex::Second => (self.closed_u[1], self.closed_v[1]),
+            };
+            let on_u_seam = closed_u && (are_same(min.x, uv.x) || are_same(max.x, uv.x));
+            let on_v_seam = closed_v && (are_same(min.y, uv.y) || are_same(max.y, uv.y));
+            // the seam of one direction runs along the other
+            let seams = [
+                (on_u_seam, Vec2::new(0.0, 1.0), point.srf_dv(s)),
+                (on_v_seam, Vec2::new(1.0, 0.0), point.srf_du(s)),
+            ];
+            for (on_seam, along, tangent) in seams {
+                let speed = tangent.length();
+                if !on_seam || speed <= EFF_ZERO_SQRT {
+                    continue;
+                }
+                let step = along * (100.0 * tol / speed);
+                let mut passes = true;
+                for delta in [step, -step] {
+                    // a step off the end of a closed direction comes in at the other end
+                    let mut at = uv + delta;
+                    if closed_u && at.x < min.x {
+                        at.x += max.x - min.x;
+                    } else if closed_u && at.x > max.x {
+                        at.x -= max.x - min.x;
+                    }
+                    if closed_v && at.y < min.y {
+                        at.y += max.y - min.y;
+                    } else if closed_v && at.y > max.y {
+                        at.y -= max.y - min.y;
+                    }
+                    if !self.domain(s).contains_point(at, 10.0 * EFF_ZERO) {
+                        passes = false;
+                        break;
+                    }
+                    let near = self.surface(s).evaluate_point(k, at)?;
+                    let Some([u, v]) = surface_local_point_solve_normalize(
+                        k,
+                        self.surface(o),
+                        self.domain(o),
+                        near,
+                        point.uv_pos(o),
+                    )?
+                    else {
+                        passes = false;
+                        break;
+                    };
+                    let foot = self.surface(o).evaluate_point(k, Point2::new(u, v))?;
+                    if (foot - near).dot(own_gap) <= own_gap.length_squared() {
+                        passes = false;
+                        break;
+                    }
+                }
+                if passes {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The natural boundaries of surface `s` the point is on and whether they are

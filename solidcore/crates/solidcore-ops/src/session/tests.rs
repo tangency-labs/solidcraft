@@ -1253,6 +1253,37 @@ fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
     ));
 }
 
+/// `a_body_split_by_a_cylinder_a_hair_off_a_torus_at_its_seam_still_splits`: an answer made with
+/// an added crossing that does not stand is made once more without, also where the crossing was
+/// added in a call that settles its own. One that stands, or had none added, is final.
+#[test]
+fn an_answer_that_does_not_stand_with_an_added_crossing_is_made_again_without() {
+    let runs = |crossing: bool, stands: bool| {
+        let mut left_out = Vec::new();
+        let answer = settling_crossings_where(
+            || {
+                let inner = settling_crossings(|| {
+                    CONTACTS.with(|c| {
+                        let c = c.borrow();
+                        let adds = c.crossings().watched();
+                        left_out.push(format!("{adds:?}").contains("left_out: true"));
+                        if crossing && left_out.last() == Some(&false) {
+                            c.crossings().note();
+                        }
+                    });
+                    Ok(left_out.len())
+                });
+                inner.unwrap()
+            },
+            |_| stands,
+        );
+        (answer, left_out)
+    };
+    assert_eq!(runs(true, false), (2, vec![false, true]));
+    assert_eq!(runs(true, true), (1, vec![false]));
+    assert_eq!(runs(false, false), (1, vec![false]));
+}
+
 /// #36862: an answer that stands but is wrong at a dip beside an added crossing is made again
 /// without, and refused where that one is wrong at a dip far from thin. A dip within 100 tolerances
 /// is held against neither.

@@ -187,6 +187,12 @@ pub struct ContactReadings {
 /// tangency-labs/solidcraft#36862): whether an operation's intersections add them, and whether
 /// they added any. An operation whose result is refused with them is done again without. A clone
 /// notes into the same record.
+///
+/// Two more readings go by the same record (tangency-labs/solidcraft#37600), both where a closed
+/// curve or a surface has its seam on a near contact: the crossings beside the seam
+/// (`surface::surface::p9`, `keep_crossings_beside`), and that no branch starts at a point the
+/// surfaces are apart at (`intersect::surface_intersector::p2`, `apart_beside_seam`). Some of the
+/// bodies they lose are built right without them.
 #[derive(Clone, Debug, Default)]
 pub struct AddedCrossings {
     left_out: bool,
@@ -284,7 +290,7 @@ impl ContactReadings {
         &self.crossings
     }
 
-    /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
+    /// Whether the crossings a curve's solve left out are added ([`AddedCrossings`]).
     pub(crate) const fn adds_crossings(&self) -> bool {
         !self.crossings.left_out
     }

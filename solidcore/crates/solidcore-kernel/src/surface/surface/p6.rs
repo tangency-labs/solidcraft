@@ -1141,7 +1141,7 @@ impl Surface {
     /// (`h · h'' >= 0`, returning empty), while a penetration extremum straddled by two
     /// crossings has `h · h'' < 0` and real roots `Δt = (-h' ± √(h'² - 2 h h'')) / h''`.
     #[allow(clippy::too_many_arguments)]
-    fn saddle_crossing_seeds(
+    pub(super) fn saddle_crossing_seeds(
         &self,
         k: &Kernel,
         uv_domain: &Extent2d,
