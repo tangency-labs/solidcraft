@@ -36,7 +36,7 @@
 //! chosen for each point), so a result never depends on the calls before it.
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SolidError;
@@ -193,14 +193,14 @@ pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
     hook_turns: HookTurns,
-    given: Arc<AtomicU16>,
+    given: Arc<AtomicU32>,
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
     doubtful_curves: DoubtfulCurves,
     /// Which curves were in doubt: a record apart from `given`, kept over every reading of the
     /// contacts one way to choose is tried with ([`Self::choosing_as`]).
-    doubts: Arc<AtomicU16>,
+    doubts: Arc<AtomicU32>,
     crossings: AddedCrossings,
     lenses: CylinderLenses,
 }
@@ -416,11 +416,11 @@ impl AddedCrossings {
 }
 
 impl ContactReadings {
-    const COINCIDENT: u16 = 1;
-    const TOUCHING: u16 = 2;
-    const EXACT: u16 = 4;
-    const PAIR_TURNED: u16 = 8;
-    const HOOK_IN_DOUBT: u16 = 1 << 8;
+    const COINCIDENT: u32 = 1;
+    const TOUCHING: u32 = 2;
+    const EXACT: u32 = 4;
+    const PAIR_TURNED: u32 = 8;
+    const HOOK_IN_DOUBT: u32 = 1 << 8;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -569,7 +569,7 @@ impl ContactReadings {
 /// edge (not upstream, tangency-labs/solidcraft#27209), and whether one did.
 impl ContactReadings {
     /// (a bit of the record, clear of the contacts' and nodes' above)
-    const SPLIT_AT_TOLERANCE: u16 = 1 << 7;
+    const SPLIT_AT_TOLERANCE: u32 = 1 << 7;
 
     /// These readings with an edge split only at a vertex of the other body strictly within
     /// the tolerance of it, never at one exactly the tolerance off. They note into the same
@@ -623,9 +623,9 @@ pub enum DoubtfulCurves {
 
 /// How curves in doubt are read ([`DoubtfulCurves`]), and which there were.
 impl ContactReadings {
-    const SHARED_RUN_KEPT: u16 = 1 << 4;
-    const LOOSE_END_DROPPED: u16 = 1 << 5;
-    const LOOSE_END_KEPT: u16 = 1 << 6;
+    const SHARED_RUN_KEPT: u32 = 1 << 4;
+    const LOOSE_END_DROPPED: u32 = 1 << 5;
+    const LOOSE_END_KEPT: u32 = 1 << 6;
 
     /// These readings with the curves in doubt dropped by `curves`. They note into the same
     /// record.
@@ -664,7 +664,7 @@ impl ContactReadings {
     /// an operation that failed may succeed by one: none where no curve was in doubt.
     pub fn other_curves(&self) -> impl Iterator<Item = DoubtfulCurves> {
         let doubts = self.doubts.load(Ordering::Relaxed);
-        let has = |bit: u16| doubts & bit != 0;
+        let has = |bit: u32| doubts & bit != 0;
         let (kept, dropped) = (has(Self::SHARED_RUN_KEPT), has(Self::LOOSE_END_DROPPED));
         [
             (kept || dropped, DoubtfulCurves::SharedRuns),
@@ -4014,7 +4014,7 @@ mod tests {
             R::SPLIT_AT_TOLERANCE,
             R::HOOK_IN_DOUBT,
         ];
-        assert!(bits.iter().all(|b: &u16| b.is_power_of_two()));
+        assert!(bits.iter().all(|b: &u32| b.is_power_of_two()));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones(), 9);
     }
 
