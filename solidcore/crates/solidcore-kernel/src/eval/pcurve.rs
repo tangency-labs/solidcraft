@@ -37,6 +37,7 @@ use super::uv::{self, Domain};
 use super::vec::{v3, VecExt};
 use super::{Axes, Curve, Curve2, CurveEval, EvalError, Surface, SurfaceEval};
 use crate::geom::certified::{next_down, next_up};
+use crate::kernel::CancelToken;
 use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve as NlCurve;
@@ -107,8 +108,8 @@ pub fn loop_is_clockwise(
 }
 
 /// Why no pcurves: the records are malformed or out of bounds (`Invalid`), no pcurve within
-/// the tolerance was found or the geometry is not supported (`Failed`), or the fit would exceed
-/// its caps (`TooLarge`).
+/// the tolerance was found or the geometry is not supported (`Failed`), the fit would exceed
+/// its caps (`TooLarge`), or the caller's cancel token stopped a proof (`Cancelled`).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum Error {
     /// The records are malformed or out of bounds.
@@ -120,6 +121,9 @@ pub enum Error {
     /// The fit would exceed its caps.
     #[error("{0}")]
     TooLarge(String),
+    /// The caller's cancel token stopped a proof part way (cancelled, or out of fuel).
+    #[error("cancelled")]
+    Cancelled,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -350,28 +354,31 @@ pub const SURFACE_GAP_MARGIN: f64 = 3.0;
 /// For each loop of a face on `surface`, the pcurve of each of its edge uses, in order, within
 /// `tolerance` mm (or the use's own edge tolerance where larger) of the edge when lifted onto
 /// the surface. Loops are as the record keeps them (relative to the surface's natural normal: outer counter-clockwise, inner clockwise); each
-/// pcurve runs on its use's interval in its curve's direction, whatever `forward` says.
+/// pcurve runs on its use's interval in its curve's direction, whatever `forward` says. No
+/// cancel token: [`pcurves_within`] takes one.
 pub fn pcurves(
     surface_record: &Surface,
     loops: &[Vec<EdgeUse<'_>>],
     tolerance: f64,
 ) -> Result<Vec<Vec<Curve2>>> {
-    pcurves_within(surface_record, loops, tolerance, None)
+    pcurves_within(surface_record, loops, tolerance, None, None)
 }
 
 /// [`pcurves`] for a face whose parameter box is known (`domain`, u then v, as its kernel
 /// gives it): where two uses meet at a pole, the periodic parameter's jump there is free, and
 /// the loop takes the jumps whose extent in that parameter is nearest the box's. Two meridians
 /// a three-quarter turn apart bound a quarter of a sphere or three quarters of it; the loop alone
-/// can't tell which, the box can.
+/// can't tell which, the box can. `cancel` is polled by the proof of a pcurve along a boundary at
+/// a pace of its own ([`boundary_iso`]): stopped, [`Error::Cancelled`].
 pub fn pcurves_within(
     surface_record: &Surface,
     loops: &[Vec<EdgeUse<'_>>],
     tolerance: f64,
     domain: Option<[[f64; 2]; 2]>,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<Vec<Curve2>>> {
     check_size(loops, tolerance)?;
-    let on = On::new(surface_record)?.within(domain);
+    let on = On::new(surface_record)?.within(domain).polling(cancel);
     let each = each_pcurve(surface_record, &on, loops, tolerance)?;
     let mut out = Vec::new();
     for (l, pcs) in loops.iter().zip(each) {
@@ -387,15 +394,16 @@ pub fn pcurves_within(
 
 /// For each loop of a face on `surface`, each use's pcurve where it has a closed form (or is
 /// given), else `None`: the uses whose pcurves the face's kernel makes ([`Trims`]). Not closed
-/// into loops; [`pcurves_within`] does that once every use has its pcurve.
+/// into loops; [`pcurves_within`] does that once every use has its pcurve. `cancel` as there.
 pub fn exact_pcurves(
     surface_record: &Surface,
     loops: &[Vec<EdgeUse<'_>>],
     tolerance: f64,
     domain: Option<[[f64; 2]; 2]>,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<Vec<Option<Curve2>>>> {
     check_size(loops, tolerance)?;
-    let on = On::new(surface_record)?.within(domain);
+    let on = On::new(surface_record)?.within(domain).polling(cancel);
     Ok(each_pcurve(surface_record, &on, loops, tolerance)?
         .into_iter()
         .map(|l| l.into_iter().map(Result::ok).collect())
@@ -436,15 +444,20 @@ pub struct BoundaryIso {
 /// included). The pcurve is then the straight (u, v) line between the boundary's ends on the
 /// edge's own parameter, the lift of which is that curve. A bound past `cap` is not a proof.
 ///
+/// `cancel` is polled by the proof of an edge at a pace of its own on a rational boundary or of a
+/// rational edge on another boundary (`boundary_reparam`).
+///
 /// # Errors
 /// [`Error::Invalid`] for a malformed surface or curve, an interval that is not finite and
-/// increasing, or a `cap` that is not positive and finite. Nothing else is an error: a proof that
-/// fails is `Ok(None)`, and the caller carries on as it would without one.
+/// increasing, or a `cap` that is not positive and finite; [`Error::Cancelled`] where `cancel`
+/// stopped the proof. Nothing else is an error: a proof that fails is `Ok(None)`, and the caller
+/// carries on as it would without one.
 pub fn boundary_iso(
     surface: &Surface,
     curve: &Curve,
     interval: [f64; 2],
     cap: f64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Option<BoundaryIso>> {
     let [t0, t1] = interval;
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
@@ -459,7 +472,7 @@ pub fn boundary_iso(
         SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => {
             check_boundary_net(&n)?;
             // No face box here: any side of the patch is a candidate.
-            boundary_of(&n, curve, interval, cap, None)
+            boundary_of(&n, curve, interval, cap, None, cancel)?
         }
         _ => None,
     })
@@ -598,11 +611,12 @@ fn check_boundary_net(n: &Nurbs) -> Result<()> {
 /// proof again within half of it, then the lift checked against the edge), is accepted: a
 /// tolerance raised for a line that is then not taken would hold the edge and its vertices wider
 /// than the kernel's pcurves ask. This is the per-edge primitive; [`boundary_covers`] asks it of
-/// a whole face.
+/// a whole face. `cancel` as [`boundary_iso`] polls it.
 ///
 /// # Errors
 /// [`Error::Invalid`] for a malformed surface or curve, an interval that is not finite and
-/// increasing, or a `tolerance`, `margin` or `max_tolerance` that is not positive and finite.
+/// increasing, or a `tolerance`, `margin` or `max_tolerance` that is not positive and finite;
+/// [`Error::Cancelled`] where `cancel` stopped the proof.
 pub fn boundary_covered(
     surface: &Surface,
     curve: &Curve,
@@ -610,10 +624,11 @@ pub fn boundary_covered(
     tolerance: f64,
     margin: f64,
     max_tolerance: f64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Option<f64>> {
     check_cover_numbers(tolerance, margin, max_tolerance)?;
     super::check::surface(surface).map_err(|e| Error::Invalid(e.to_string()))?;
-    let on = On::new(surface)?;
+    let on = On::new(surface)?.polling(cancel);
     if let SurfaceEval::Eval(EvalSurface::Nurbs(n), _) = &on.surface {
         check_boundary_net(n)?;
     }
@@ -665,7 +680,7 @@ fn covered_on(
     let SurfaceEval::Eval(EvalSurface::Nurbs(n), _) = &on.surface else {
         return Ok(None);
     };
-    let Some(found) = boundary_of(n, curve, interval, cap, on.face) else {
+    let Some(found) = boundary_of(n, curve, interval, cap, on.face, on.cancel.as_ref())? else {
         return Ok(None);
     };
     let covered = tolerance.max(margin * found.gap);
@@ -674,7 +689,7 @@ fn covered_on(
     }
     let eval = CurveEval::new(curve)?;
     Ok(on
-        .boundary_line(curve, &eval, interval, covered)
+        .boundary_line(curve, &eval, interval, covered)?
         .map(|b| (found.gap, b.side)))
 }
 
@@ -687,6 +702,7 @@ fn covered_on(
 /// face's parameter box, is given) a box that is not the patch's whole natural box within
 /// 10⁻⁹ (1 + its range): a trimmed face, whose edges may run along the boundary where the trim
 /// does not. A given `domain` also drops, before the sides are ranked, the sides it excludes.
+/// `cancel` as [`boundary_iso`] polls it.
 ///
 /// The surface is checked and prepared once for the face's uses. The honest limit: with no
 /// `domain` a face of four uses on the four natural sides is read as the whole patch, and a
@@ -695,20 +711,22 @@ fn covered_on(
 ///
 /// # Errors
 /// [`Error::Invalid`] for a malformed surface or curve, an interval that is not finite and
-/// increasing, or a tolerance, `margin` or `max_tolerance` that is not positive and finite.
+/// increasing, or a tolerance, `margin` or `max_tolerance` that is not positive and finite;
+/// [`Error::Cancelled`] where `cancel` stopped the proof.
 pub fn boundary_covers(
     surface: &Surface,
     uses: &[EdgeUse<'_>],
     domain: Option<[[f64; 2]; 2]>,
     margin: f64,
     max_tolerance: f64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Option<Vec<f64>>> {
     for u in uses {
         check_cover_numbers(u.tolerance, margin, max_tolerance)?;
     }
     check_cover_numbers(1.0, margin, max_tolerance)?;
     super::check::surface(surface).map_err(|e| Error::Invalid(e.to_string()))?;
-    let on = On::new(surface)?.within(domain);
+    let on = On::new(surface)?.within(domain).polling(cancel);
     let SurfaceEval::Eval(EvalSurface::Nurbs(n), _) = &on.surface else {
         return Ok(None);
     };
@@ -810,25 +828,35 @@ fn patch_box(nl: &NlSurface) -> Option<[[f64; 2]; 2]> {
 
 /// [`boundary_iso`] on a patch already evaluated, the numbers checked, with the sides outside
 /// the face's parameter box `face` (where it has one) dropped before they are ranked.
+///
+/// # Errors
+/// [`Error::Cancelled`] where `cancel` stopped the proof of a map at the edge's pace.
 fn boundary_of(
     n: &Nurbs,
     curve: &Curve,
     [t0, t1]: [f64; 2],
     cap: f64,
     face: Option<[[f64; 2]; 2]>,
-) -> Option<BoundaryIso> {
+    cancel: Option<&CancelToken>,
+) -> Result<Option<BoundaryIso>> {
     // A periodic direction has no boundary to be the edge of (its two ends are one curve, and
     // the loop's pcurves run round it).
     if n.closed().iter().any(|c| *c) {
-        return None;
+        return Ok(None);
     }
     if n.count().iter().any(|c| *c > MAX_BOUNDARY_POINTS) {
-        return None;
+        return Ok(None);
     }
-    let nl = n.nl_surface()?;
-    let (edge, moved) = edge_form(curve, [t0, t1])?;
+    let Some(nl) = n.nl_surface() else {
+        return Ok(None);
+    };
+    let Some((edge, moved)) = edge_form(curve, [t0, t1]) else {
+        return Ok(None);
+    };
     // Clamped, so the boundary is the knots' ends and its extraction a copy.
-    let [[u0, u1], [v0, v1]] = patch_box(nl)?;
+    let Some([[u0, u1], [v0, v1]]) = patch_box(nl) else {
+        return Ok(None);
+    };
     let inside = |q: [f64; 2]| {
         face.is_none_or(|b| {
             q.iter()
@@ -850,10 +878,12 @@ fn boundary_of(
             edge.derivs(t, Side::Left, 0).ok()?.first().copied()
         }
     };
-    let (e0, e1) = (
-        end(t0, edge.knots().first(), edge.cpts().first())?,
-        end(t1, edge.knots().last(), edge.cpts().last())?,
-    );
+    let (Some(e0), Some(e1)) = (
+        end(t0, edge.knots().first(), edge.cpts().first()),
+        end(t1, edge.knots().last(), edge.cpts().last()),
+    ) else {
+        return Ok(None);
+    };
     let mut best: Option<BoundaryIso> = None;
     for (side, (dir, at, a, b)) in sides.into_iter().enumerate() {
         // A side the face's box does not hold is no boundary of the face.
@@ -864,10 +894,12 @@ fn boundary_of(
             continue;
         };
         let iso = unit_weighted(iso);
-        let (i0, i1) = (
-            point_of(iso.cpts().first()?)?,
-            point_of(iso.cpts().last()?)?,
-        );
+        let (Some(i0), Some(i1)) = (
+            iso.cpts().first().and_then(point_of),
+            iso.cpts().last().and_then(point_of),
+        ) else {
+            return Ok(None);
+        };
         for reversed in [false, true] {
             // Ends first: a boundary whose ends are not the edge's is not proved.
             let (s, e) = if reversed { (i1, i0) } else { (i0, i1) };
@@ -893,35 +925,41 @@ fn boundary_of(
                     },
                 )
             });
-            let found = line.or_else(|| {
+            let found = if line.is_some() {
+                line
+            } else if edge.is_rational() && iso.is_rational() && edge.degree() == iso.degree() {
                 // Two rational forms of one degree: the exact Möbius map, alone (where it has
                 // none, nothing). Every other pair, polynomial or rational (a circle's quadratic
                 // on a loft's quartic row), takes the proved piecewise-linear map below.
-                if edge.is_rational() && iso.is_rational() && edge.degree() == iso.degree() {
-                    let natural = [[u0, u1], [v0, v1]];
-                    let held = (dir, at, pace_across(nl, dir, at)?);
-                    return rational_along(&edge, &iso, reversed, [t0, t1], held, natural);
-                }
+                let natural = [[u0, u1], [v0, v1]];
+                pace_across(nl, dir, at).and_then(|across| {
+                    rational_along(&edge, &iso, reversed, [t0, t1], (dir, at, across), natural)
+                })
+            } else {
                 // Asked at the policy's own cap whatever the caller's, so one answer serves every
-                // ask of the edge; the caller's cap is applied to it below.
-                let r = reparametrised(&edge, &iso, reversed, [t0, t1], BOUNDARY_GAP_CAP)?;
-                let gap = (r.gap + moved) * (1.0 + gamma(2));
-                let points: Vec<[f64; 2]> = r
-                    .iso
-                    .iter()
-                    .map(|g| {
-                        if dir == Direction::U {
-                            [*g, at]
-                        } else {
-                            [at, *g]
-                        }
+                // ask of the edge; the caller's cap is applied to it below. Its only error is the
+                // caller's token stopping the proof.
+                reparametrised(&edge, &iso, reversed, [t0, t1], BOUNDARY_GAP_CAP, cancel)
+                    .map_err(|_| Error::Cancelled)?
+                    .map(|r| {
+                        let gap = (r.gap + moved) * (1.0 + gamma(2));
+                        let points: Vec<[f64; 2]> = r
+                            .iso
+                            .iter()
+                            .map(|g| {
+                                if dir == Direction::U {
+                                    [*g, at]
+                                } else {
+                                    [at, *g]
+                                }
+                            })
+                            .collect();
+                        let mut knots = vec![t0];
+                        knots.extend(&r.params);
+                        knots.push(t1);
+                        (gap, Curve2::Spline { knots, points })
                     })
-                    .collect();
-                let mut knots = vec![t0];
-                knots.extend(&r.params);
-                knots.push(t1);
-                Some((gap, Curve2::Spline { knots, points }))
-            });
+            };
             let Some((gap, pcurve)) = found else {
                 continue;
             };
@@ -930,7 +968,7 @@ fn boundary_of(
             }
         }
     }
-    best
+    Ok(best)
 }
 
 /// The pcurve of a rational edge along the boundary curve `iso` (the parameter of the other
@@ -1483,9 +1521,10 @@ fn each_pcurve(
                     Error::Invalid(_) => Error::Invalid(message),
                     Error::Failed(_) => Error::Failed(message),
                     Error::TooLarge(_) => Error::TooLarge(message),
+                    Error::Cancelled => Error::Cancelled,
                 }
             });
-            if let Err(e @ (Error::Invalid(_) | Error::TooLarge(_))) = pc {
+            if let Err(e @ (Error::Invalid(_) | Error::TooLarge(_) | Error::Cancelled)) = pc {
                 return Err(e);
             }
             done.insert(u.edge, pc.clone());
@@ -1646,6 +1685,8 @@ struct On {
     dom: Domain,
     /// The face's own parameter box, where its kernel gives one.
     face: Option<[[f64; 2]; 2]>,
+    /// The caller's cancel token, polled by the proofs of [`boundary_of`].
+    cancel: Option<CancelToken>,
 }
 
 impl On {
@@ -1658,6 +1699,7 @@ impl On {
             starts: uv::Starts::default(),
             dom,
             face: None,
+            cancel: None,
         })
     }
 
@@ -1676,6 +1718,14 @@ impl On {
     fn within(self, face: Option<[[f64; 2]; 2]>) -> Self {
         let face = face.filter(|f| f.iter().flatten().all(|x| x.is_finite()));
         On { face, ..self }
+    }
+
+    /// The surface with the caller's cancel token for its proofs.
+    fn polling(self, cancel: Option<&CancelToken>) -> Self {
+        On {
+            cancel: cancel.cloned(),
+            ..self
+        }
     }
 
     fn pcurve(
@@ -1701,18 +1751,23 @@ impl On {
     /// ([`boundary_of`]) puts within half of `tol` of the edge, and that lifts onto the edge
     /// within it ([`Self::lifts`]): the pcurve [`Self::exact`] takes first on a spline face, and
     /// what [`boundary_covered`] asks of the importer's edge before it raises its tolerance.
+    ///
+    /// # Errors
+    /// [`Error::Cancelled`] where the caller's token stopped the proof.
     fn boundary_line(
         &self,
         record: &Curve,
         curve: &CurveEval,
         range: [f64; 2],
         tol: f64,
-    ) -> Option<BoundaryIso> {
+    ) -> Result<Option<BoundaryIso>> {
         let SurfaceEval::Eval(EvalSurface::Nurbs(n), _) = &self.surface else {
-            return None;
+            return Ok(None);
         };
-        boundary_of(n, record, range, 0.5 * tol, self.face)
-            .filter(|b| self.lifts(&b.pcurve, curve, range, 0.5 * tol))
+        Ok(
+            boundary_of(n, record, range, 0.5 * tol, self.face, self.cancel.as_ref())?
+                .filter(|b| self.lifts(&b.pcurve, curve, range, 0.5 * tol)),
+        )
     }
 
     /// The closed-form pcurve where there is one (unchecked).
@@ -1846,7 +1901,7 @@ impl On {
                 match self.along(curve, [t0, t1], tol) {
                     Some(pc) => Some(pc),
                     None => self
-                        .boundary_line(record, curve, [t0, t1], tol)
+                        .boundary_line(record, curve, [t0, t1], tol)?
                         .map(|b| b.pcurve),
                 }
             }

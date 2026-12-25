@@ -1255,6 +1255,7 @@ fn follows(
     match crate::pcurve::pcurves_within(surface, &loops, body.tolerance, None) {
         Ok(_) => Ok(true),
         Err(crate::pcurve::Error::Failed(_)) => Ok(false),
+        Err(crate::pcurve::Error::Cancelled) => Err(Error::Cancelled.into()),
         Err(_) => Err(Error::Unsupported("a neighbour's edges have no pcurves on it").into()),
     }
 }

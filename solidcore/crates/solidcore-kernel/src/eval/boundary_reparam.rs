@@ -38,16 +38,18 @@
 //! combination of its control points). The bound is `(certified + 2 e + δ p D) (1 + γ₈)`.
 //!
 //! A rational edge or boundary (a circle's quarter along a loft's rational end row) is mapped
-//! the same way, and its bound is the kernel's proved same-parameter bound of the edge against
-//! the pcurve on the boundary held as a patch of two equal rows, `S(u, v) = B(v)`
-//! ([`trim_same_parameter_gap_bound_near`], every rounding included there): `S(0, g(t))` is
-//! `B(g(t))`, the lift on the face, whose boundary row the pcurve runs on is that same copy of a
-//! row of its net. The restriction of a rational `B` at an affine pace is a rational Bézier of
-//! the same degree, so the bound encloses it as it encloses any trim of a rational net; the
-//! certificate of the steps above, which compares two polynomial curves at equal parameter,
-//! does not apply to two rational curves of other weights.
-//!
-//! [`trim_same_parameter_gap_bound_near`]: crate::query::curve_surface_gap::trim_same_parameter_gap_bound_near
+//! the same way, and its bound is the composed bound of the edge against the pcurve on the
+//! boundary held as a patch of two equal rows, `S(u, v) = B(v)` ([`composed_gap_bound`], every
+//! rounding included there, the proof the B-rep query's same-parameter bound takes first):
+//! `S(0, g(t))` is `B(g(t))`, the lift on the face, whose boundary row the pcurve runs on is
+//! that same copy of a row of its net. On each piece the edge's Bézier segment `X / X_w` and the
+//! row's `H / H_w` at the pcurve are multiplied out, and the gap there is at most the largest
+//! coefficient of `X H_w - H X_w` over the least of `X_w H_w` (both in Bernstein form, the
+//! weights positive). The composition reads the net as Bézier patches: where the boundary is no
+//! chain of Bézier segments (a loft's row of two C¹ spans), the edge is held as the patch instead
+//! (a circle's arc is a chain), and the boundary is compared with it at the inverse map, which
+//! pairs the same points. The certificate of the steps above, which compares two polynomial
+//! curves at equal parameter, does not apply to two rational curves of other weights.
 //!
 //! Two rational curves of one degree get the exact Möbius map instead
 //! ([`super::boundary_mobius`]), and never this one: this module maps every other pair.
@@ -56,12 +58,18 @@
 //! boundary clamped, only.
 
 use super::vec::VecExt;
+use crate::blend::fillet_section::certificate::NurbsCurve;
+use crate::blend::fillet_section::interval::Ivl;
+use crate::blend::fillet_section::station::Nurbs;
 use crate::geom::tol::scaled_zero2;
+use crate::kernel::CancelToken;
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::crv_deviation::{certified_distance, norm_up};
 use crate::nurbs::knots::{Side, MAX_DEGREE};
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
+use crate::surface::surface::composed_trim_gap::{composed_gap_bound, Refine, NEAR_RATIO_PIECES};
+use crate::surface::surface::trim_row_gap::bezier_chain;
 
 /// The most points of the pcurve: a spline of the portable B-rep record has at most 4096
 /// (`solidcore_record::brep`), the breakpoints at the boundary's knots included.
@@ -107,14 +115,19 @@ const KEPT: usize = 16;
 
 /// [`compute`], remembering the answer to this question: exactly the same numbers give exactly
 /// the same answer, so a hit is no weaker than a new run (the key is every bit of the question,
-/// not a hash of it).
+/// not a hash of it). A run `cancel` stopped leaves no answer.
+///
+/// # Errors
+///
+/// The stop of `cancel` (cancelled, or out of fuel), polled as the proof of a rational pair runs.
 pub(super) fn reparametrised(
     edge: &NlCurve,
     iso: &NlCurve,
     reversed: bool,
     interval: [f64; 2],
     cap: f64,
-) -> Option<Reparam> {
+    cancel: Option<&CancelToken>,
+) -> crate::Result<Option<Reparam>> {
     let mut key: Vec<u64> = vec![
         u64::from(reversed),
         cap.to_bits(),
@@ -140,9 +153,9 @@ pub(super) fn reparametrised(
             .map(|(_, v)| v.clone())
     });
     if let Some(answer) = hit {
-        return answer;
+        return Ok(answer);
     }
-    let answer = compute(edge, iso, reversed, interval, cap, &mut 0);
+    let answer = compute(edge, iso, reversed, interval, cap, cancel, &mut 0)?;
     ANSWERS.with(|a| {
         let mut a = a.borrow_mut();
         if a.len() >= KEPT {
@@ -150,28 +163,33 @@ pub(super) fn reparametrised(
         }
         a.push((key, answer.clone()));
     });
-    answer
+    Ok(answer)
 }
 
 /// The proved map and gap for `edge` against the boundary curve `iso` over `[t0, t1]`, the
 /// bound within `cap`, or `None`. `reversed` means the edge runs from the boundary's end to its
-/// start. Both curves polynomial, the edge's knots exactly on `[t0, t1]`.
+/// start. The edge's knots exactly on `[t0, t1]`.
 ///
 /// The map is refined where the straight piece between two of its points misses the projection of
 /// the edge's midpoint by more than a target, which is made a tenth of the cap, then smaller,
 /// while the bound keeps falling: it is the edge's own distance from the boundary, plus what the
 /// straight pieces leave, which falls with the square of their length. A bound well past the cap
 /// after the first try is the edge's own distance, and no refinement lowers it.
+///
+/// # Errors
+///
+/// The stop of `cancel`, polled by the proof of a rational pair ([`certify_rational`]).
 fn compute(
     edge: &NlCurve,
     iso: &NlCurve,
     reversed: bool,
     [t0, t1]: [f64; 2],
     cap: f64,
+    cancel: Option<&CancelToken>,
     tested: &mut usize,
-) -> Option<Reparam> {
+) -> crate::Result<Option<Reparam>> {
     if !(cap.is_finite() && cap > 0.0 && t0.is_finite() && t1.is_finite() && t0 < t1) {
-        return None;
+        return Ok(None);
     }
     // A rational curve's weights are positive and finite (a polynomial one has none).
     let rational = edge.is_rational() || iso.is_rational();
@@ -182,20 +200,28 @@ fn compute(
         .chain(iso.cpts())
         .any(|p| p.w != NOW && !(p.w.is_finite() && p.w > 0.0))
     {
-        return None;
+        return Ok(None);
     }
     let p = iso.degree();
     if p == 0 || p > MAX_DEGREE || edge.degree() == 0 || edge.degree() > MAX_DEGREE {
-        return None;
+        return Ok(None);
     }
-    let spans = Spans::of(iso)?;
-    let samples = spans.samples(iso, reversed)?;
+    let Some(spans) = Spans::of(iso) else {
+        return Ok(None);
+    };
     let k = iso.knots();
-    let (first, last) = (*k.first()?, *k.last()?);
-    let (mut params, mut values) = first_map(edge, iso, reversed, [t0, t1], cap, &samples)?;
+    let (Some(samples), Some(&first), Some(&last)) =
+        (spans.samples(iso, reversed), k.first(), k.last())
+    else {
+        return Ok(None);
+    };
+    let Some((mut params, mut values)) = first_map(edge, iso, reversed, [t0, t1], cap, &samples)
+    else {
+        return Ok(None);
+    };
     let mut best: Option<Reparam> = None;
     for target in [cap / 10.0, cap / 100.0, cap / 1000.0, cap / 10_000.0] {
-        refine(
+        let refined = refine(
             edge,
             iso,
             &samples,
@@ -205,24 +231,27 @@ fn compute(
             &mut params,
             &mut values,
             tested,
-        )?;
+        );
+        if refined.is_none() {
+            return Ok(None);
+        }
         let (mut ps, mut vs) = (params.clone(), values.clone());
-        let found = cross_knots(iso, reversed, &mut ps, &mut vs)
-            .filter(|()| ps.len() <= MOST_POINTS)
-            .and_then(|()| {
-                if rational {
-                    // Within a tenth of the bound at which the map is settled: what is finer
-                    // changes none of the choices below.
-                    certify_rational(edge, iso, &ps, &vs, [t0, t1], cap / SETTLED / 10.0)
-                } else {
-                    certify(edge, iso, &spans, &ps, &vs, [t0, t1])
-                }
-            });
+        let crossed =
+            cross_knots(iso, reversed, &mut ps, &mut vs).filter(|()| ps.len() <= MOST_POINTS);
+        let found = match crossed {
+            None => None,
+            // Within a tenth of the bound at which the map is settled: what is finer changes
+            // none of the choices below.
+            Some(()) if rational => {
+                certify_rational(edge, iso, &ps, &vs, [t0, t1], cap / SETTLED / 10.0, cancel)?
+            }
+            Some(()) => certify(edge, iso, &spans, &ps, &vs, [t0, t1]),
+        };
         let Some(gap) = found else {
-            return best.filter(|b| b.gap <= cap);
+            return Ok(best.filter(|b| b.gap <= cap));
         };
         if best.is_none() && gap > 2.0 * cap {
-            return None;
+            return Ok(None);
         }
         let improved = best.as_ref().is_none_or(|b| gap < 0.9 * b.gap);
         if improved {
@@ -243,7 +272,7 @@ fn compute(
             break;
         }
     }
-    best.filter(|b| b.gap <= cap)
+    Ok(best.filter(|b| b.gap <= cap))
 }
 
 /// The first, even, map of `compute`: [`FIRST_PIECES`] pieces of the edge's interval, each end
@@ -670,11 +699,21 @@ fn certify(
 }
 
 /// The bound of the pcurve `(0, g(t))` (`g` the map through `params`, `values`) for a rational
-/// edge or boundary (module docs): the kernel's proved same-parameter bound of `edge` against the
-/// pcurve on the patch of two equal rows `iso`, within `floor` of the gap
-/// (`trim_same_parameter_gap_bound_near`: its pieces are rational Bézier segments on a net of
-/// rational Bézier patches, which it bounds by their products before it bisects). `None` where
-/// the kernel does not make the curves or does not enclose the gap.
+/// edge or boundary (module docs): the composed bound ([`composed_gap_bound`]) of the edge against
+/// the boundary at the map, each piece's ratio refined until its bound is within `floor`, or
+/// within `floor` of the largest gap its parts' ends show, or cut into [`NEAR_RATIO_PIECES`]
+/// parts (whichever stops it, the bound holds). The composition reads its net as rational Bézier
+/// patches, so the net is the boundary, held as a patch of two equal rows, where it is a chain of
+/// Bézier segments (the pcurve its trim); else the edge, held so, where it is one (a circle's arc
+/// is, a loft's row of two C¹ spans is not), and the boundary its curve, at the inverse map
+/// `g⁻¹`, which pairs the same points (`g` is strictly monotone from one end of the boundary to
+/// the other, or it has no inverse and no bound). `Ok(None)` where it does not enclose the gap:
+/// neither curve a chain, a degree past the composition's most, or a curve the composition does
+/// not take.
+///
+/// # Errors
+///
+/// The stop of `cancel`, polled on each piece.
 fn certify_rational(
     edge: &NlCurve,
     iso: &NlCurve,
@@ -682,48 +721,102 @@ fn certify_rational(
     values: &[f64],
     [t0, t1]: [f64; 2],
     floor: f64,
-) -> Option<f64> {
-    use crate::curve::curve::Curve;
-    use crate::nurbs::b_spline_curve::BSplineCurve;
-    use crate::nurbs::b_spline_surface::BSplineSurface;
-    use crate::nurbs::srf_basic::Surface as NlSurface;
-    use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_near;
-    use crate::surface::surface::Surface;
-
-    let row = iso.cpts().to_vec();
-    let net = NlSurface::new(
-        vec![row.clone(), row],
-        1,
-        iso.degree(),
-        vec![0.0, 0.0, 1.0, 1.0],
-        iso.knots().to_vec(),
-    )
-    .ok()?;
-    // The pcurve as the record keeps it: degree 1, a knot at each of the map's inner points.
-    let mut knots = vec![t0];
-    knots.extend(params.iter().copied());
-    knots.push(t1);
-    let points = values
-        .iter()
-        .map(|g| CPoint::new(0.0, *g, NOZ, NOW))
-        .collect();
-    let line = NlCurve::new(points, 1, knots).ok()?;
-    // Borrowed: the numbers as they are, without the knots' fix-up.
-    let surface = Surface::from(BSplineSurface::from_nurb(net, true));
-    let curve = Curve::from(BSplineCurve::from_nurb(edge.clone(), 3, true));
-    let uv = Curve::from(BSplineCurve::from_nurb(line, 2, true));
-    let k = crate::Kernel::default();
-    let bound = trim_same_parameter_gap_bound_near(
-        &k,
-        &surface,
-        &curve,
-        &uv,
-        [t0, t1],
+    cancel: Option<&CancelToken>,
+) -> crate::Result<Option<f64>> {
+    // The homogeneous points as the curves hold them, a polynomial one's weights 1.
+    let homogeneous = |c: &NlCurve| -> Option<Vec<f64>> {
+        let rational = c.is_rational();
+        let mut pw = Vec::new();
+        for q in c.cpts() {
+            if q.z == NOZ {
+                return None;
+            }
+            pw.extend([q.x, q.y, q.z, if rational { q.w } else { 1.0 }]);
+        }
+        Some(pw)
+    };
+    let curve = |c: &NlCurve| -> Option<NurbsCurve> {
+        Some(NurbsCurve {
+            p: c.degree(),
+            n: c.cpts().len(),
+            u: c.knots().to_vec(),
+            pw: homogeneous(c)?,
+        })
+    };
+    // A curve as a patch of two equal rows, u-major.
+    let rows = |c: &NlCurve| -> Option<Nurbs> {
+        let row = homogeneous(c)?;
+        Some(Nurbs {
+            p: 1,
+            q: c.degree(),
+            nu: 2,
+            nv: c.cpts().len(),
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            v: c.knots().to_vec(),
+            pw: [row.as_slice(), row.as_slice()].concat(),
+        })
+    };
+    // The map as a pcurve on that patch, as the record keeps it: degree 1 from `(0, to[0])` at
+    // `at[0]`, a knot at each inner point.
+    let line = |at: &[f64], to: &[f64]| -> Option<NurbsCurve> {
+        let mut knots = vec![*at.first()?];
+        knots.extend(at.iter().copied());
+        knots.push(*at.last()?);
+        Some(NurbsCurve {
+            p: 1,
+            n: to.len(),
+            u: knots,
+            pw: to.iter().flat_map(|x| [0.0, *x, 0.0, 1.0]).collect(),
+        })
+    };
+    let chain = |c: &NlCurve| bezier_chain(c.knots(), c.degree(), c.cpts().len());
+    let found = if chain(iso) {
+        curve(edge)
+            .zip(line(params, values))
+            .zip(rows(iso))
+            .map(|((cn, wn), net)| (cn, wn, net, [t0, t1]))
+    } else if chain(edge) {
+        // The inverse map runs over the boundary's parameter, rising.
+        let mut nodes: Vec<(f64, f64)> =
+            values.iter().copied().zip(params.iter().copied()).collect();
+        if values.first() > values.last() {
+            nodes.reverse();
+        }
+        if !nodes.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0)) {
+            return Ok(None);
+        }
+        let (at, to): (Vec<f64>, Vec<f64>) = nodes.into_iter().unzip();
+        let range = at
+            .first()
+            .copied()
+            .zip(at.last().copied())
+            .map(|(a, b)| [a, b]);
+        curve(iso)
+            .zip(line(&at, &to))
+            .zip(rows(edge))
+            .zip(range)
+            .map(|(((cn, wn), net), range)| (cn, wn, net, range))
+    } else {
+        None
+    };
+    let Some((cn, wn, net, range)) = found else {
+        return Ok(None);
+    };
+    let refine = Refine {
+        target: floor,
         floor,
-        [0.0, f64::INFINITY],
-    )
-    .ok()??;
-    bound.is_finite().then_some(bound)
+        pieces: NEAR_RATIO_PIECES,
+    };
+    let bound = composed_gap_bound(cancel, &cn, &wn, &net, range, Some(refine), past_the_net)?;
+    Ok(bound.filter(|b| b.is_finite()))
+}
+
+/// The curve held as a net, past its ends, for [`composed_gap_bound`]: not read here, so a pcurve
+/// whose hull passes them has no bound. None does: the map's values lie in the net's parameter
+/// range (the boundary's, or the edge's interval, on which its knots are), and a cut keeps each
+/// part's points in the hull of the points it cuts.
+fn past_the_net(_: &Nurbs, _: Ivl, _: Ivl) -> Option<f64> {
+    None
 }
 
 /// The Bézier points of a Bézier curve's restriction to `[la, lb]` (local parameters, either

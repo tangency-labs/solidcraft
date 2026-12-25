@@ -1627,6 +1627,7 @@ fn face_pcurves(
         crate::pcurve::Error::Failed(_) if !edited => {
             Error::Unsupported("a moved edge leaves the surface of a face it bounds")
         }
+        crate::pcurve::Error::Cancelled => Error::Cancelled,
         _ => Error::Unsupported("the moved face's edges have no pcurves on it"),
     })
 }

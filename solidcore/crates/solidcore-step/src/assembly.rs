@@ -1095,6 +1095,10 @@ impl<'t> Assembly<'t> {
         if matches!(&already, Ok(l) if l.iter().flatten().all(Option::is_some)) {
             return Ok(());
         }
+        // A cancelled read stops, as at every proof the reader asks for.
+        if matches!(already, Err(pcurve::Error::Cancelled)) {
+            return Err(solidcore_ops::Error::Cancelled.to_string());
+        }
         // As `exact_pcurves` takes it: within the larger of the face's and the edge's.
         let mut uses = uses_of(&self.edges, edge_loops, None)?;
         for u in uses.iter_mut().flatten() {
@@ -1103,6 +1107,7 @@ impl<'t> Assembly<'t> {
         let Some(uses) = uses.first() else { return Ok(()) };
         let gaps = match pcurve::boundary_covers(surface, uses, domain, pcurve::SURFACE_GAP_MARGIN, MAX_TOLERANCE) {
             Ok(Some(gaps)) => gaps,
+            Err(pcurve::Error::Cancelled) => return Err(solidcore_ops::Error::Cancelled.to_string()),
             _ => return Ok(()),
         };
         let edges: Vec<u32> = uses.iter().map(|u| u.edge).collect();

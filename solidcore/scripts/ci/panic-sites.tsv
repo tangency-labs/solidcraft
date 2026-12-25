@@ -977,7 +977,6 @@ crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	with_
 crates/solidcore-kernel/src/prism/profile.rs	distance_to_segment	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/primitive/primitive_creation/p3/sweeps.rs	split_curves_on_axis	with_capacity	1	proven	Vec::with_capacity(middle.len() + 1)	middle.len() + 1 <= at.len() + 1, an in-memory Vec length
 crates/solidcore-kernel/src/query/api_queries.rs	edge_piece_points	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/query/curve_surface_gap.rs	-	int-div	1	proven	c * (n - k + i) as u64 / i as u64	i runs over 1..=k, so the divisor is at least 1
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	composed_segment_bound	with_capacity	1	proven	Vec::with_capacity(r + 1)	r + 1 is at most the weight curve's control points, already in memory
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	composed_segment_bound	with_capacity	2	proven	Vec::with_capacity(d + 1)	d + 1 is at most the trim curve's control points, already in memory
 crates/solidcore-kernel/src/query/face/p3.rs	find_and_classify_loop_bisector_cached	int-div	1	proven	sample_cnt / 2	constant non-zero divisor
@@ -1079,6 +1078,7 @@ crates/solidcore-kernel/src/surface/surface/approximate.rs	Surface::approximate_
 crates/solidcore-kernel/src/surface/surface/approximate.rs	Surface::approximate_surface_impl	windows	3	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/surface/surface/approximate.rs	Surface::approximate_surface_impl	windows	4	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/surface/surface/assert_valid.rs	grid_non_monotonic	int-div	1	proven	size / row_size	row_size > 0: zero returns an error above
+crates/solidcore-kernel/src/surface/surface/composed_trim_gap.rs	-	int-div	1	proven	c * (n - k + i) as u64 / i as u64	i runs over 1..=k, so the divisor is at least 1
 crates/solidcore-kernel/src/surface/surface/p1.rs	StepSurface::knots_of	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/surface/surface/p1.rs	Surface::evaluate_step	chunks	1	open	chunks(highest_v_deriv + 1)	
 crates/solidcore-kernel/src/surface/surface/p1.rs	Surface::evaluate_step	chunks	2	open	chunks(highest_v_deriv + 1)	

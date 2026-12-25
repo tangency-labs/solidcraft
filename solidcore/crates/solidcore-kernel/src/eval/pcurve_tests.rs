@@ -304,7 +304,7 @@ fn a_spline_on_a_plane_over_an_interval_whose_even_steps_round_past_its_end_is_m
         knots: vec![t0, t0, t0, t1, t1, t1],
         points: vec![[0., 0., 0.], [1., 2., 0.], [3., 1., 0.]],
     };
-    let pc = &pcurves_within(&plane, &one(&curve, [t0, t1]), 1e-9, None).unwrap()[0][0];
+    let pc = &pcurves_within(&plane, &one(&curve, [t0, t1]), 1e-9, None, None).unwrap()[0][0];
     assert!(lift_error(&plane, &curve, [t0, t1], pc) < 1e-12);
 }
 
@@ -444,7 +444,7 @@ fn a_g4_blend_of_degree_9_and_the_face_extruded_from_it_get_exact_pcurves() {
             given: Some(g),
         })
         .collect();
-    let pcs = pcurves_within(&wall, &[l], 1e-7, Some([[0., 1.], [0., 1.]])).unwrap();
+    let pcs = pcurves_within(&wall, &[l], 1e-7, Some([[0., 1.], [0., 1.]]), None).unwrap();
     for ((curve, _), pc) in edges.iter().zip(&pcs[0]) {
         assert!(lift_error(&wall, curve, [0., 1.], pc) <= 1e-12, "{curve:?}");
     }
@@ -833,6 +833,7 @@ fn meridians_at_a_pole_span_the_face_box() {
                 std::slice::from_ref(&l),
                 1e-7,
                 Some([box_u, [-FRAC_PI_2, FRAC_PI_2]]),
+                None,
             )
             .unwrap()[0];
             let (a, b) = (eval(&pcs[0], 0.).unwrap()[0], eval(&pcs[1], 0.).unwrap()[0]);
@@ -2087,7 +2088,7 @@ fn hostile_records_give_errors() {
         }]];
         assert!(
             matches!(
-                exact_pcurves(&plane, &uses, 1e-6, None),
+                exact_pcurves(&plane, &uses, 1e-6, None, None),
                 Err(Error::Invalid(_))
             ),
             "given, {interval:?}"
@@ -2624,7 +2625,7 @@ fn an_edge_along_a_patch_boundary_gets_its_straight_line_with_the_proved_gap() {
             for reversed in [false, true] {
                 let (a, b) = if reversed { (to, from) } else { (from, to) };
                 let edge = boundary_edge(2., a, b, off);
-                let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3)
+                let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3, None)
                     .unwrap()
                     .unwrap_or_else(|| panic!("{off} {from:?} {to:?} {reversed}"));
                 assert!(
@@ -2650,14 +2651,14 @@ fn a_line_edge_along_a_patch_boundary_is_proved_too() {
         start: [0., 10., 1e-5],
         end: [10., 10., 2. + 1e-5],
     };
-    let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3)
+    let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3, None)
         .unwrap()
         .unwrap();
     assert_eq!(segment_points(&found.pcurve), [[0., 1.], [1., 1.]]);
     assert!((found.gap - 1e-5).abs() < 1e-9, "{}", found.gap);
     // Not the line's whole extent: not the whole boundary.
     assert_eq!(
-        boundary_iso(&surface, &edge, [0., 0.5], 1e-3).unwrap(),
+        boundary_iso(&surface, &edge, [0., 0.5], 1e-3, None).unwrap(),
         None
     );
 }
@@ -2670,12 +2671,12 @@ fn a_patch_boundary_pcurve_is_exact_where_the_tolerance_covers_its_proved_gap() 
     let surface = twisted(2.);
     for off in [0.0, 2e-5, 7.5e-5] {
         let edge = boundary_edge(2., [0., 1.], [1., 1.], off);
-        let gap = boundary_iso(&surface, &edge, [0., 1.], 1e-3)
+        let gap = boundary_iso(&surface, &edge, [0., 1.], 1e-3, None)
             .unwrap()
             .unwrap()
             .gap;
         let raised = SURFACE_GAP_MARGIN * gap.max(1e-6);
-        let made = exact_pcurves(&surface, &one(&edge, [0., 1.]), raised, None).unwrap();
+        let made = exact_pcurves(&surface, &one(&edge, [0., 1.]), raised, None, None).unwrap();
         let pc = made[0][0].as_ref().expect("a closed form");
         // The line along the boundary: its ends where the tolerance's closed form puts them (the
         // edge's own ends projected, up to a few parts in 10⁶ off the corners) or on the corners.
@@ -2694,7 +2695,7 @@ fn a_patch_boundary_pcurve_is_exact_where_the_tolerance_covers_its_proved_gap() 
     }
     // At a tolerance the gap is past, the line is not taken (nothing is fitted).
     let edge = boundary_edge(2., [0., 1.], [1., 1.], 7.5e-5);
-    let made = exact_pcurves(&surface, &one(&edge, [0., 1.]), 1e-6, None).unwrap();
+    let made = exact_pcurves(&surface, &one(&edge, [0., 1.]), 1e-6, None, None).unwrap();
     assert_eq!(made[0][0], None);
 }
 
@@ -2733,7 +2734,7 @@ fn an_edge_whose_pace_repeats_on_a_dyadic_grid_gets_a_reparametrised_line() {
             .collect();
         let (knots, points) = interpolate(&params, &points, 3);
         let edge = Curve::Spline { knots, points };
-        let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3)
+        let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3, None)
             .unwrap()
             .unwrap_or_else(|| panic!("reversed {reversed}: no proof"));
         assert!(found.gap < 1e-3, "reversed {reversed}: gap {}", found.gap);
@@ -2756,7 +2757,7 @@ fn a_boundary_edge_the_tolerance_already_takes_keeps_the_line_it_always_got() {
         for (from, to) in SIDES {
             let edge = boundary_edge(2., from, to, off);
             let tol = 1e-3;
-            let made = exact_pcurves(&surface, &one(&edge, [0., 1.]), tol, None).unwrap();
+            let made = exact_pcurves(&surface, &one(&edge, [0., 1.]), tol, None, None).unwrap();
             let on = On::new(&surface).unwrap();
             let eval = CurveEval::new(&edge).unwrap();
             let old = on
@@ -2773,7 +2774,7 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
     let surface = twisted(2.);
     let (cap, whole) = (1e-3, [0., 1.]);
     let none = |s: &Surface, c: &Curve, why: &str| {
-        assert_eq!(boundary_iso(s, c, whole, cap).unwrap(), None, "{why}");
+        assert_eq!(boundary_iso(s, c, whole, cap, None).unwrap(), None, "{why}");
     };
     // On the interior: the iso-curve at u = 0.5 is not a boundary.
     let middle = Curve::Spline {
@@ -2791,7 +2792,8 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
         &surface,
         &boundary_edge(2., [0., 0.], [1., 0.], 0.5),
         whole,
-        1.
+        1.,
+        None
     )
     .unwrap()
     .is_some());
@@ -2803,7 +2805,7 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
     };
     // The line itself, at a pace the boundary's straight line does not have: its own
     // reparametrised line, not the straight one (the pcurve bends where the pace does).
-    let paced = boundary_iso(&surface, &slow, whole, cap)
+    let paced = boundary_iso(&surface, &slow, whole, cap, None)
         .unwrap()
         .expect("the boundary at another pace");
     assert!(paced.gap < 1e-4, "{}", paced.gap);
@@ -2817,7 +2819,7 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
         knots: vec![0., 0., 0., 1., 1., 1.],
         points: vec![[0., 0., 0.], [5., 0., 0.], [10., 0., 0.]],
     };
-    assert!(boundary_iso(&surface, &elevated, whole, cap)
+    assert!(boundary_iso(&surface, &elevated, whole, cap, None)
         .unwrap()
         .is_some());
     // A rational patch, with its weights not all one.
@@ -2839,6 +2841,7 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
         &boundary_edge(2., [1., 0.], [1., 1.], 0.),
         whole,
         cap,
+        None,
     )
     .unwrap()
     .expect("the rational side at another pace");
@@ -2854,7 +2857,8 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
         &rational,
         &boundary_edge(2., [0., 0.], [1., 0.], 0.),
         whole,
-        cap
+        cap,
+        None
     )
     .unwrap()
     .is_some());
@@ -2864,7 +2868,7 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
         knots: vec![0., 0., 1., 1.],
         homogeneous: vec![[0., 0., 0., 1.], [10., 0., 0., 1.]],
     };
-    let side = boundary_iso(&surface, &rational_edge, whole, cap)
+    let side = boundary_iso(&surface, &rational_edge, whole, cap, None)
         .unwrap()
         .expect("the side v = 0");
     assert!(side.side == 0 && side.gap < 1e-9, "{side:?}");
@@ -2899,7 +2903,7 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
         points: square.iter().map(|[x, y]| [*x, *y, 0.]).collect(),
     };
     assert_eq!(
-        boundary_iso(&closed, &rim, [0., 4.], cap).unwrap(),
+        boundary_iso(&closed, &rim, [0., 4.], cap, None).unwrap(),
         None,
         "closed in u"
     );
@@ -2916,7 +2920,9 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
         knots: vec![0., 0., 1., 2., 3., 3.],
         points: square[..4].iter().map(|[x, y]| [*x, *y, 0.]).collect(),
     };
-    let found = boundary_iso(&open, &rim, [0., 3.], cap).unwrap().unwrap();
+    let found = boundary_iso(&open, &rim, [0., 3.], cap, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(found.pcurve.interval(), Some([0., 3.]));
 }
 
@@ -2934,7 +2940,7 @@ fn boundary_proofs_of_hostile_records_give_errors_or_none() {
     ] {
         assert!(
             matches!(
-                boundary_iso(&surface, &edge, bad, 1e-3),
+                boundary_iso(&surface, &edge, bad, 1e-3, None),
                 Err(Error::Invalid(_))
             ),
             "{bad:?}"
@@ -2943,7 +2949,7 @@ fn boundary_proofs_of_hostile_records_give_errors_or_none() {
     for cap in [f64::NAN, f64::INFINITY, 0., -1.] {
         assert!(
             matches!(
-                boundary_iso(&surface, &edge, [0., 1.], cap),
+                boundary_iso(&surface, &edge, [0., 1.], cap, None),
                 Err(Error::Invalid(_))
             ),
             "{cap}"
@@ -2954,7 +2960,7 @@ fn boundary_proofs_of_hostile_records_give_errors_or_none() {
         knots: vec![0., 0., 1., 1.],
         points: vec![[0., 0., 0.], [f64::NAN, 0., 0.]],
     };
-    assert!(boundary_iso(&surface, &nan_edge, [0., 1.], 1e-3).is_err());
+    assert!(boundary_iso(&surface, &nan_edge, [0., 1.], 1e-3, None).is_err());
     let nan_patch = Surface::Spline {
         u_knots: vec![0., 0., 1., 1.],
         v_knots: vec![0., 0., 1., 1.],
@@ -2963,7 +2969,7 @@ fn boundary_proofs_of_hostile_records_give_errors_or_none() {
             vec![[10., 0., 0.], [10., 10., 0.]],
         ],
     };
-    assert!(boundary_iso(&nan_patch, &edge, [0., 1.], 1e-3).is_err());
+    assert!(boundary_iso(&nan_patch, &edge, [0., 1.], 1e-3, None).is_err());
     // Nets of nothing, of one point, of knots that do not fit, and of every size of number.
     for points in [vec![], vec![vec![]], vec![vec![[0.; 3]]]] {
         let patch = Surface::Spline {
@@ -2971,7 +2977,7 @@ fn boundary_proofs_of_hostile_records_give_errors_or_none() {
             v_knots: vec![0., 0., 1., 1.],
             points,
         };
-        let r = boundary_iso(&patch, &edge, [0., 1.], 1e-3);
+        let r = boundary_iso(&patch, &edge, [0., 1.], 1e-3, None);
         assert!(matches!(r, Err(_) | Ok(None)), "{r:?}");
     }
     for scale in [1e-300, 1e-150, 1e150, 1e300] {
@@ -2988,7 +2994,7 @@ fn boundary_proofs_of_hostile_records_give_errors_or_none() {
             knots: vec![0., 0., 1., 1.],
             points: vec![big([0., 0., 0.]), big([10., 0., 0.])],
         };
-        let r = boundary_iso(&patch, &curve, [0., 1.], 1e-3);
+        let r = boundary_iso(&patch, &curve, [0., 1.], 1e-3, None);
         assert!(matches!(r, Err(_) | Ok(None | Some(_))), "{scale}: {r:?}");
         // Where a proof is returned, its bound is a number and positive, at every scale: a leg of
         // coordinates whose squares underflow is not read as no length at all.
@@ -3011,7 +3017,10 @@ fn boundary_proofs_of_hostile_records_give_errors_or_none() {
             .map(|k| [10. * k as f64 / n as f64, 0., 0.])
             .collect(),
     };
-    assert_eq!(boundary_iso(&surface, &long, [0., 1.], 1e-3).unwrap(), None);
+    assert_eq!(
+        boundary_iso(&surface, &long, [0., 1.], 1e-3, None).unwrap(),
+        None
+    );
 }
 
 /// A tiny deterministic generator (xorshift) for the tests' perturbations, in [0, 1).
@@ -3395,7 +3404,7 @@ fn a_long_cubic_patch_boundary_is_proved_on_an_interval_of_its_own() {
                 }
             }
             let edge = Curve::Spline { knots, points: pts };
-            let found = boundary_iso(&surface, &edge, [t0, t1], 1e-3)
+            let found = boundary_iso(&surface, &edge, [t0, t1], 1e-3, None)
                 .unwrap()
                 .unwrap_or_else(|| panic!("[{t0}, {t1}] {reversed}"));
             assert!(
@@ -3431,26 +3440,27 @@ fn a_boundary_gap_is_covered_only_where_the_closed_form_takes_the_line() {
             for reversed in [false, true] {
                 let (a, b) = if reversed { (to, from) } else { (from, to) };
                 let edge = boundary_edge(2., a, b, off);
-                let proved = boundary_iso(&surface, &edge, [0., 1.], BOUNDARY_GAP_CAP).unwrap();
+                let proved =
+                    boundary_iso(&surface, &edge, [0., 1.], BOUNDARY_GAP_CAP, None).unwrap();
                 let covered =
-                    boundary_covered(&surface, &edge, [0., 1.], face, margin, most).unwrap();
+                    boundary_covered(&surface, &edge, [0., 1.], face, margin, most, None).unwrap();
                 assert_eq!(covered, proved.as_ref().map(|p| p.gap), "{off} {a:?} {b:?}");
                 if let Some(gap) = covered {
                     let raised = face.max(margin * gap);
                     let made =
-                        exact_pcurves(&surface, &one(&edge, [0., 1.]), raised, None).unwrap();
+                        exact_pcurves(&surface, &one(&edge, [0., 1.]), raised, None, None).unwrap();
                     assert!(made[0][0].is_some(), "{off}: covered but not taken");
                     // The edge's own tolerance, where it is the larger, is the one asked at.
-                    let wide =
-                        boundary_covered(&surface, &edge, [0., 1.], 0.5, margin, most).unwrap();
+                    let wide = boundary_covered(&surface, &edge, [0., 1.], 0.5, margin, most, None)
+                        .unwrap();
                     assert_eq!(wide, Some(gap));
                 }
             }
         }
         let edge = boundary_edge(2., [0., 0.], [1., 0.], off);
-        let proved = boundary_iso(&surface, &edge, [0., 1.], most).unwrap();
+        let proved = boundary_iso(&surface, &edge, [0., 1.], most, None).unwrap();
         // A margin of 1.5 asks the closed form within 0.75 of the gap, which the proof is not.
-        let low = boundary_covered(&surface, &edge, [0., 1.], face, 1.5, most).unwrap();
+        let low = boundary_covered(&surface, &edge, [0., 1.], face, 1.5, most, None).unwrap();
         if let Some(p) = proved {
             if p.gap > 0.5 * face / 0.75 {
                 assert_eq!(
@@ -3464,7 +3474,7 @@ fn a_boundary_gap_is_covered_only_where_the_closed_form_takes_the_line() {
     // Past what a tolerance holds, nothing; and nothing for a tolerance or margin that is not a number.
     let far = boundary_edge(2., [0., 0.], [1., 0.], 0.5);
     assert_eq!(
-        boundary_covered(&surface, &far, [0., 1.], face, margin, most).unwrap(),
+        boundary_covered(&surface, &far, [0., 1.], face, margin, most, None).unwrap(),
         None
     );
     for (tolerance, margin) in [
@@ -3474,7 +3484,7 @@ fn a_boundary_gap_is_covered_only_where_the_closed_form_takes_the_line() {
         (1e-6, f64::INFINITY),
         (1e-6, -3.0),
     ] {
-        assert!(boundary_covered(&surface, &far, [0., 1.], tolerance, margin, 1.0).is_err());
+        assert!(boundary_covered(&surface, &far, [0., 1.], tolerance, margin, 1.0, None).is_err());
     }
 }
 
@@ -3514,9 +3524,21 @@ fn a_patch_closed_in_one_direction_has_no_boundary_proof_on_its_seam() {
     edges.push((rim(0.), [0., 4.]));
     edges.push((rim(5.), [0., 4.]));
     for (edge, interval) in &edges {
-        assert_eq!(boundary_iso(&closed, edge, *interval, 1e-3).unwrap(), None);
         assert_eq!(
-            boundary_covered(&closed, edge, *interval, 1e-6, SURFACE_GAP_MARGIN, 1.0).unwrap(),
+            boundary_iso(&closed, edge, *interval, 1e-3, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            boundary_covered(
+                &closed,
+                edge,
+                *interval,
+                1e-6,
+                SURFACE_GAP_MARGIN,
+                1.0,
+                None
+            )
+            .unwrap(),
             None
         );
         // What `exact_pcurves` makes is what the straight-line candidate makes, and nothing else.
@@ -3524,7 +3546,7 @@ fn a_patch_closed_in_one_direction_has_no_boundary_proof_on_its_seam() {
         let eval = CurveEval::new(edge).unwrap();
         let tol = 1e-3;
         let direct = on.pcurve(edge, &eval, *interval, tol).ok();
-        let made = exact_pcurves(&closed, &one(edge, *interval), tol, None)
+        let made = exact_pcurves(&closed, &one(edge, *interval), tol, None, None)
             .unwrap()
             .remove(0)
             .remove(0);
@@ -3587,7 +3609,7 @@ fn a_boundary_is_not_covered_at_a_tolerance_past_what_an_edge_is_honoured_at() {
     // An edge 1200 mm off, covered at 3000 mm: the proof holds and 3000 is within `max_tolerance`,
     // but is past the ceiling, so no cover.
     let (surface, far) = metres_edge(1200.0);
-    assert!(boundary_iso(&surface, &far, [0., 1.], most)
+    assert!(boundary_iso(&surface, &far, [0., 1.], most, None)
         .unwrap()
         .is_some());
     assert_eq!(wide(&surface, &far, 3000.0, margin, 4e3), None);
@@ -3630,7 +3652,7 @@ fn a_reparametrised_line_across_a_knot_of_the_boundary_lifts_within_its_gap() {
     let surface = knotted_patch();
     for (a, b) in [([0., 0., 0.], [10., 0., 0.]), ([10., 0., 0.], [0., 0., 0.])] {
         let edge = line(a, b);
-        let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3)
+        let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3, None)
             .unwrap()
             .unwrap_or_else(|| panic!("{a:?}: no proof"));
         let Curve2::Spline { points, .. } = &found.pcurve else {
@@ -3662,11 +3684,11 @@ fn reparametrised_proofs_of_hostile_records_give_errors_or_none() {
         [5., 1e300, 0.],
         [5., 3., 0.],
     ] {
-        let found = boundary_iso(&surface, &ends(mid), [0., 1.], 1e-3);
+        let found = boundary_iso(&surface, &ends(mid), [0., 1.], 1e-3, None);
         assert!(!matches!(found, Ok(Some(_))), "{mid:?}: {found:?}");
     }
     // The same line at a pace that is all but a jump is the boundary, proved or not: no panic.
-    let _ = boundary_iso(&surface, &ends([1e-300, 0., 0.]), [0., 1.], 1e-3);
+    let _ = boundary_iso(&surface, &ends([1e-300, 0., 0.]), [0., 1.], 1e-3, None);
     for scale in [1e-300, 1e-150, 1e150, 1e300] {
         let big = Surface::Spline {
             u_knots: vec![0., 0., 0., 0., 1., 1., 1., 1.],
@@ -3676,7 +3698,7 @@ fn reparametrised_proofs_of_hostile_records_give_errors_or_none() {
                 .to_vec(),
         };
         let edge = line([0., 0., 0.], [10. * scale, 0., 0.]);
-        let _ = boundary_iso(&big, &edge, [0., 1.], 1e-3);
+        let _ = boundary_iso(&big, &edge, [0., 1.], 1e-3, None);
     }
 }
 
@@ -3697,7 +3719,7 @@ fn a_long_boundary_at_an_uneven_pace_gets_a_map_of_thousands_of_pieces() {
         points: (0..4).map(|i| vec![row(0.)[i], row(10.)[i]]).collect(),
     };
     let edge = line([0., 0., 0.], [10. * scale, 0., 0.]);
-    let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3)
+    let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3, None)
         .unwrap()
         .expect("a map within the cap");
     let Curve2::Spline { points, .. } = &found.pcurve else {
@@ -3723,7 +3745,7 @@ fn an_edge_at_its_own_pace_along_a_boundary_gets_a_reparametrised_line() {
     for (a, b) in [([0., 0., 0.], [10., 0., 0.]), ([10., 0., 0.], [0., 0., 0.])] {
         let edge = line(a, b);
         // At equal parameter the boundary is far from it: the straight line is not the proof.
-        let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3)
+        let found = boundary_iso(&surface, &edge, [0., 1.], 1e-3, None)
             .unwrap()
             .unwrap_or_else(|| panic!("{a:?} to {b:?}: no proof"));
         assert!(found.gap < 1e-4, "{a:?}: gap {}", found.gap);
@@ -3757,7 +3779,10 @@ fn an_edge_at_its_own_pace_along_a_boundary_gets_a_reparametrised_line() {
         ],
     };
     let flat = line([0., 0., 0.], [10., 0., 0.]);
-    assert_eq!(boundary_iso(&bump, &flat, [0., 1.], 1e-3).unwrap(), None);
+    assert_eq!(
+        boundary_iso(&bump, &flat, [0., 1.], 1e-3, None).unwrap(),
+        None
+    );
 }
 
 /// A loft's face between two quarter circles about the axis x = y = 10, as SolidCraft writes it to
@@ -3770,7 +3795,8 @@ fn an_edge_at_its_own_pace_along_a_boundary_gets_a_reparametrised_line() {
 /// straight line along it is no proof. The proof maps the circle's parameter onto the row's: the
 /// pcurve `(0, g(t))`, `g` rising from 4 to 5, lifts onto the circle's closed form (the quarter
 /// is at the angle `φ` from the bisector with `tan(φ / 2) = tan(π / 8) (2 s − 1)`, `s = t − 3`)
-/// within what it certifies, at every parameter looked at.
+/// within what it certifies, at every parameter looked at. The proof polls the caller's cancel
+/// token: a cancelled one stops it, asked before any answer is remembered for the question.
 #[test]
 fn a_circle_at_its_own_pace_along_a_rational_boundary_gets_a_reparametrised_line() {
     let rows: [([[f64; 3]; 8], [f64; 8]); 2] = [
@@ -3841,7 +3867,19 @@ fn a_circle_at_its_own_pace_along_a_rational_boundary_gets_a_reparametrised_line
             homogeneous([5., 10., 57.], 1.),
         ],
     };
-    let found = boundary_iso(&surface, &circle, [3., 4.], BOUNDARY_GAP_CAP)
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        boundary_iso(
+            &surface,
+            &circle,
+            [3., 4.],
+            BOUNDARY_GAP_CAP,
+            Some(&cancelled)
+        ),
+        Err(Error::Cancelled)
+    );
+    let found = boundary_iso(&surface, &circle, [3., 4.], BOUNDARY_GAP_CAP, None)
         .unwrap()
         .expect("the circle's map onto the row");
     assert_eq!(found.side, 2, "the row u = 0");
@@ -3884,11 +3922,20 @@ fn an_edge_far_off_the_boundary_for_rounding_is_no_boundary() {
     let surface = twisted(2.);
     let edge = boundary_edge(2., [0., 0.], [1., 0.], 0.016);
     assert_eq!(
-        boundary_iso(&surface, &edge, [0., 1.], BOUNDARY_GAP_CAP).unwrap(),
+        boundary_iso(&surface, &edge, [0., 1.], BOUNDARY_GAP_CAP, None).unwrap(),
         None
     );
     assert_eq!(
-        boundary_covered(&surface, &edge, [0., 1.], 0.01, SURFACE_GAP_MARGIN, 1.0).unwrap(),
+        boundary_covered(
+            &surface,
+            &edge,
+            [0., 1.],
+            0.01,
+            SURFACE_GAP_MARGIN,
+            1.0,
+            None
+        )
+        .unwrap(),
         None
     );
 }
@@ -3980,9 +4027,16 @@ fn a_rational_patchs_boundary_is_proved_where_the_edge_has_its_knots_and_weights
         (line([3., 0., 3.], [3., 0., 17.]), [0., 1.]),
         (line([0., 3., 3.], [0., 3., 17.]), [0., 1.]),
     ];
-    let gaps = boundary_covers(&strip, &uses_with(&edges), None, SURFACE_GAP_MARGIN, 1.0)
-        .unwrap()
-        .expect("the strip's four sides");
+    let gaps = boundary_covers(
+        &strip,
+        &uses_with(&edges),
+        None,
+        SURFACE_GAP_MARGIN,
+        1.0,
+        None,
+    )
+    .unwrap()
+    .expect("the strip's four sides");
     assert_eq!(gaps.len(), 4);
     assert!((off..off + 1e-9).contains(&gaps[0]), "{gaps:?}");
     assert!(gaps[2] < 1e-9, "{gaps:?}");
@@ -3997,7 +4051,15 @@ fn a_rational_patchs_boundary_is_proved_where_the_edge_has_its_knots_and_weights
         ],
     };
     assert_eq!(
-        boundary_covers(&strip, &uses_with(&other), None, SURFACE_GAP_MARGIN, 1.0).unwrap(),
+        boundary_covers(
+            &strip,
+            &uses_with(&other),
+            None,
+            SURFACE_GAP_MARGIN,
+            1.0,
+            None
+        )
+        .unwrap(),
         None
     );
     // The corner patch: three edges and a collapsed side.
@@ -4007,9 +4069,16 @@ fn a_rational_patchs_boundary_is_proved_where_the_edge_has_its_knots_and_weights
         (conic([0., 3., 3.], [0., 3., 0.], [3., 3., 0.]), [0., 1.]),
         (conic([3., 3., 0.], [3., 0., 0.], [3., 0., 3.]), [0., 1.]),
     ];
-    let gaps = boundary_covers(&corner, &uses_with(&edges), None, SURFACE_GAP_MARGIN, 1.0)
-        .unwrap()
-        .expect("the corner's three sides");
+    let gaps = boundary_covers(
+        &corner,
+        &uses_with(&edges),
+        None,
+        SURFACE_GAP_MARGIN,
+        1.0,
+        None,
+    )
+    .unwrap()
+    .expect("the corner's three sides");
     assert_eq!(gaps.len(), 3);
     assert!(gaps.iter().all(|g| *g < 1e-4), "{gaps:?}");
     // Four uses of a patch with a collapsed side, or two, are not the whole patch.
@@ -4019,7 +4088,8 @@ fn a_rational_patchs_boundary_is_proved_where_the_edge_has_its_knots_and_weights
             &uses_with(&edges[..2]),
             None,
             SURFACE_GAP_MARGIN,
-            1.0
+            1.0,
+            None
         )
         .unwrap(),
         None
@@ -4097,7 +4167,7 @@ fn a_circle_on_a_patch_that_writes_it_as_uneven_arcs_has_its_exact_pcurve() {
                 knots: vec![0., 0., 0., 1., 1., 1.],
                 homogeneous: arcs(r, height * side as f64, &ends),
             };
-            let found = boundary_iso(&patch, &rim(r), [0., 1.], 1e-9)
+            let found = boundary_iso(&patch, &rim(r), [0., 1.], 1e-9, None)
                 .unwrap()
                 .expect("the rim is the patch's side");
             assert_eq!(found.side, side);
@@ -4147,7 +4217,7 @@ fn a_circle_on_a_patch_that_writes_it_as_uneven_arcs_has_its_exact_pcurve() {
                     lo = mid;
                 }
             }
-            let part = boundary_iso(&patch, &past, [0., lo], 1e-9)
+            let part = boundary_iso(&patch, &past, [0., lo], 1e-9, None)
                 .unwrap()
                 .expect("a part of an arc is the patch's side");
             for i in 0..=5000 {
@@ -4157,7 +4227,7 @@ fn a_circle_on_a_patch_that_writes_it_as_uneven_arcs_has_its_exact_pcurve() {
                 assert!(off <= part.gap, "{off} mm off at {t}, proved {}", part.gap);
             }
             // An arc 0.01 mm off the side is not it within 0.001 mm.
-            assert!(boundary_iso(&patch, &rim(r + 0.01), [0., 1.], 1e-3)
+            assert!(boundary_iso(&patch, &rim(r + 0.01), [0., 1.], 1e-3, None)
                 .unwrap()
                 .is_none());
         }
@@ -4220,7 +4290,7 @@ fn the_gap_covers_the_rounding_of_the_stored_pcurve() {
     let nets = [arcs(r, 0.0, &at), arcs(r, 50.0, &at)];
     for turned in [false, true] {
         let patch = ruled(&nets, along.clone(), [0.0, 1.0], turned);
-        let found = boundary_iso(&patch, &rim(0.0), [0., 1.], 1e-3)
+        let found = boundary_iso(&patch, &rim(0.0), [0., 1.], 1e-3, None)
             .unwrap()
             .expect("the rim is the patch's side");
         let Curve2::RationalSpline { homogeneous, .. } = &found.pcurve else {
@@ -4248,7 +4318,7 @@ fn the_gap_covers_the_rounding_of_the_stored_pcurve() {
                 knots: vec![0., 0., 0., 1., 1., 1.],
                 homogeneous: arcs(40.0, height * side as f64, &[0.0, 0.8]),
             };
-            let found = boundary_iso(&patch, &rim, [0., 1.], 1e-3)
+            let found = boundary_iso(&patch, &rim, [0., 1.], 1e-3, None)
                 .unwrap()
                 .expect("the rim is the patch's side");
             let Curve2::RationalSpline { homogeneous, .. } = &found.pcurve else {
@@ -4289,7 +4359,7 @@ fn the_gap_covers_a_difference_of_weights_alone() {
     };
     // |2 P1 - P0 - P2| = |(1, 1)|; the two weights' factors bracket the exact difference.
     let apart = 2.0_f64.sqrt() * dw / (2.0 * (1.0 + w) * (1.0 + w));
-    let found = boundary_iso(&patch, &edge, [0., 1.], 1e-3)
+    let found = boundary_iso(&patch, &edge, [0., 1.], 1e-3, None)
         .unwrap()
         .expect("within a micrometre");
     assert!(found.gap >= apart, "{apart} mm apart, gap {}", found.gap);
@@ -4302,7 +4372,7 @@ fn the_gap_covers_a_difference_of_weights_alone() {
         assert!(off <= found.gap, "{off} mm off at {t}, gap {}", found.gap);
     }
     assert_eq!(
-        boundary_iso(&patch, &edge, [0., 1.], 0.9 * apart).unwrap(),
+        boundary_iso(&patch, &edge, [0., 1.], 0.9 * apart, None).unwrap(),
         None
     );
 }
@@ -4332,7 +4402,7 @@ fn a_pcurve_the_record_would_refuse_for_its_weights_is_none() {
                 knots: ends.clone(),
                 homogeneous: side(0.0, own),
             };
-            let found = boundary_iso(&patch, &edge, [0., 1.], 1e-3).unwrap();
+            let found = boundary_iso(&patch, &edge, [0., 1.], 1e-3, None).unwrap();
             if k > 1e6 {
                 assert_eq!(found, None, "{k}: {own:?}");
                 continue;
@@ -4372,7 +4442,7 @@ fn a_rim_with_knots_of_its_own_has_a_break_at_every_knot_of_either_curve() {
                 knots: arc_knots(4),
                 homogeneous: arcs(r, height, &edge_at),
             };
-            let found = boundary_iso(&patch, &edge, [0., 4.], 1e-9)
+            let found = boundary_iso(&patch, &edge, [0., 4.], 1e-9, None)
                 .unwrap()
                 .expect("the rim is the patch's side");
             assert_eq!(found.side, if turned { 3 } else { 1 });
@@ -4406,6 +4476,7 @@ fn a_side_outside_the_faces_box_is_no_boundary_of_it() {
                 .unwrap()
                 .within(face)
                 .boundary_line(&edge, &eval, [0., 1.], tol)
+                .unwrap()
         };
         // The whole box, a padded one, and none: the side is found, and said to be the one it is.
         for face in [
@@ -4438,7 +4509,7 @@ fn a_side_outside_the_faces_box_is_no_boundary_of_it() {
         On::new(&surface).unwrap().within(top),
         CurveEval::new(&low).unwrap(),
     );
-    assert_eq!(on.boundary_line(&low, &eval, [0., 1.], tol), None);
+    assert_eq!(on.boundary_line(&low, &eval, [0., 1.], tol).unwrap(), None);
     let found = |face| {
         covered_on(
             &On::new(&surface).unwrap().within(face),
@@ -4494,7 +4565,7 @@ fn a_face_is_the_whole_patch_only_as_its_four_natural_sides() {
     let surface = twisted(2.);
     let margin = SURFACE_GAP_MARGIN;
     let covers = |s: &Surface, uses: &[EdgeUse<'_>], domain| {
-        boundary_covers(s, uses, domain, margin, 1.0).unwrap()
+        boundary_covers(s, uses, domain, margin, 1.0, None).unwrap()
     };
     let ids = [10, 11, 12, 13];
     for (order, reversed) in [
@@ -4508,7 +4579,7 @@ fn a_face_is_the_whole_patch_only_as_its_four_natural_sides() {
             covers(&surface, &uses, None).unwrap_or_else(|| panic!("{order:?} {reversed:?}"));
         assert_eq!(gaps.len(), 4);
         for (g, (edge, interval)) in gaps.iter().zip(&edges) {
-            let one = boundary_covered(&surface, edge, *interval, 1e-6, margin, 1.0).unwrap();
+            let one = boundary_covered(&surface, edge, *interval, 1e-6, margin, 1.0, None).unwrap();
             assert_eq!(Some(*g), one, "{order:?}");
             assert!(*g >= 2e-5 && *g <= 2e-5 + 1e-9, "{g}");
         }
@@ -4582,11 +4653,11 @@ fn a_face_is_the_whole_patch_only_as_its_four_natural_sides() {
     assert!(gaps.iter().all(|g| *g <= BOUNDARY_GAP_CAP), "{gaps:?}");
     // Numbers that are not numbers are errors, never a panic.
     for (margin, most) in [(f64::NAN, 1.0), (3.0, 0.0), (-3.0, 1.0)] {
-        assert!(boundary_covers(&surface, &uses, None, margin, most).is_err());
+        assert!(boundary_covers(&surface, &uses, None, margin, most, None).is_err());
     }
     let mut bad = uses.clone();
     bad[0].tolerance = f64::NAN;
-    assert!(boundary_covers(&surface, &bad, None, margin, 1.0).is_err());
+    assert!(boundary_covers(&surface, &bad, None, margin, 1.0, None).is_err());
 }
 
 /// Snapping a start that is a rounding before the interval's, where an interior knot already sits
@@ -4667,7 +4738,8 @@ fn collapsed_side_check_keeps_micro_edge_and_far_rational_corner() {
             &uses_with(&three_edges),
             None,
             SURFACE_GAP_MARGIN,
-            1.0
+            1.0,
+            None
         )
         .unwrap(),
         None
@@ -4707,6 +4779,7 @@ fn collapsed_side_check_keeps_micro_edge_and_far_rational_corner() {
         None,
         SURFACE_GAP_MARGIN,
         1.0,
+        None,
     )
     .unwrap()
     .expect("far rational corner patch's three non-collapsed edges");
@@ -4739,6 +4812,7 @@ fn collapsed_side_check_keeps_micro_edge_and_far_rational_corner() {
         None,
         SURFACE_GAP_MARGIN,
         1.0,
+        None,
     )
     .unwrap()
     .expect("one-ulp collapsed side at x = 1e7 mm still covers its three edges");
