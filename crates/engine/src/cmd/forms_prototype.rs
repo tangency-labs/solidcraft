@@ -9231,7 +9231,7 @@ mod tests {
                 for (primitive, segments, smooth) in [("box", [1, 1, 1], true), ("box", [2, 1, 1], true), ("sphere", [4, 4, 2], false)] {
                     let mut s = Session::default();
                     s.doc_mut().certify_geometry = certify;
-                    let form = json!({"primitive":primitive,"dimensions":[41,42,43],"segments":segments});
+                    let form = json!({"primitive":primitive,"dimensions":[41,42,43],"segments":segments,"levels":1});
                     s.execute("form.prototype.create", &form).unwrap();
                     let before = crate::doc::forms::fits_on_this_thread();
                     s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
