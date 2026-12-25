@@ -1275,6 +1275,121 @@ fn an_oblique_circular_rim_keeps_its_spherical_pcurve() {
     }
 }
 
+/// Of the circular edges on a ball, the ones that carry a sphere pcurve.
+fn trimmed_rim_edges(b: &Brep) -> Vec<usize> {
+    use crate::geom::{Associated, Surface};
+    use crate::read::Units;
+    let written = written_keeping(b, |_| false);
+    let ex = p21::parse(&written.text).unwrap();
+    let mut reader = Reader::new(&ex, Units { len: 1.0, ang: 1.0 });
+    let mut trimmed = Vec::new();
+    for (i, &id) in written.edge_ids[0][0].iter().enumerate() {
+        if id == 0 {
+            continue;
+        }
+        let geometry = ex.get(id).unwrap().params()[3].as_ref_id().unwrap();
+        let curve = reader.curve(geometry).unwrap();
+        if let Curve::SurfaceCurve { associated, .. } = &*curve
+            && associated.iter().any(|a| matches!(a, Associated::Pcurve(pc) if matches!(*pc.surface, Surface::Sphere { .. })))
+        {
+            trimmed.push(i);
+        }
+    }
+    trimmed
+}
+
+/// The near rim of the bore has one arc from longitude zero back to zero.
+/// Giving the reader angular curves there can turn the hole inside out.
+/// The far rim and the boss are separate loops and must keep their curves.
+#[test]
+fn a_bore_crossing_zero_longitude_leaves_only_that_rim_untrimmed() {
+    use solidcore_ops::affine::{directed_unit, rotation};
+    use solidcore_ops::body::make_sphere;
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::sweep::{Curve as Profile, DraftCorner, extrude};
+    use solidcore_record::brep::Surface as Carrier;
+
+    let cylinder = |center, direction, radius, height| {
+        let axis = directed_unit(direction).unwrap();
+        let reference = directed_unit([-axis[1], axis[0], 0.0]).unwrap();
+        let start = 0.6131; // the cylinder sketch's seam
+        let circle = Profile::Arc { center, axis, reference, radius, start, end: start + 2.0 * PI };
+        extrude(&[circle], axis, height, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let ball = make_sphere([0.0; 3], 17.923).unwrap();
+    let boss = cylinder([0.0; 3], [-0.0913, 0.7329, -0.6742], 6.6194, 53.769);
+    let drill = cylinder([-24.657778, -2.656115, 47.707907], [0.4586, 0.0494, -0.8873], 3.70715, 107.538);
+    let joined = boolean(ball, boss, BooleanOp::Union).unwrap().unwrap();
+    let part = boolean(joined, drill, BooleanOp::Subtract).unwrap().unwrap();
+    part.transform(&rotation([0.0; 3], [1.0, 0.3, 0.2], 137.502_f64.to_radians()).unwrap()).unwrap();
+    let (b, _) = part.to_record().unwrap();
+    let sphere = b.faces.iter().find(|f| matches!(f.surface, Carrier::Sphere { .. })).unwrap();
+    let mut other = Vec::new();
+    let mut crossing = 0;
+    for l in &sphere.loops {
+        let Loop::Edges { edges } = l else { panic!() };
+        if let [u] = edges.as_slice() {
+            other.push(u.edge as usize);
+        } else {
+            for u in edges {
+                if matches!(b.edges[u.edge as usize].uses.as_slice(), [a, b] if a.face != b.face) {
+                    crossing += 1;
+                }
+            }
+        }
+    }
+    assert_eq!((crossing, other.len()), (3, 2));
+    other.sort_unstable();
+    assert_eq!(trimmed_rim_edges(&b), other);
+}
+
+/// A horizontal cut stays at one latitude when the entire part turns.
+/// The displaced centre makes the recovered axes differ by a few ulps.
+#[test]
+fn a_turned_dome_keeps_both_arcs_of_its_parallel_untrimmed() {
+    use solidcore_ops::body::{make_box, make_sphere};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    let ball = make_sphere([-67.433, 28.105, -25.751], 5.0).unwrap();
+    let block = make_box([-77.433, 18.105, -35.751], [20.0, 20.0, 12.430051869780808]).unwrap();
+    let part = boolean(ball, block, BooleanOp::Union).unwrap().unwrap();
+    // The command exporter has a vertex a quarter of the way around the rim.
+    use solidcore_ops::trim::{CutAt, EdgeCut, split_edges};
+    let (record, order) = part.to_record().unwrap();
+    let (edge, rim) = record
+        .edges
+        .iter()
+        .enumerate()
+        .find(|(_, e)| matches!(e.curve, solidcore_record::brep::Curve::Circle { .. }) && matches!(e.uses.as_slice(), [a,b] if a.face != b.face))
+        .unwrap();
+    let at = CutAt::Parameter(rim.interval[0] + (rim.interval[1] - rim.interval[0]) / 4.0);
+    let (part, _) = split_edges(&part, &order, &[EdgeCut { edge, at }]).unwrap().split.unwrap();
+    part.transform(&solidcore_ops::affine::rotation([0.0; 3], [1.0, 0.3, 0.2], 59.344_f64.to_radians()).unwrap()).unwrap();
+    let (b, _) = part.to_record().unwrap();
+    assert_eq!(
+        b.edges
+            .iter()
+            .filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Circle { .. }) && matches!(e.uses.as_slice(), [a,b] if a.face != b.face))
+            .count(),
+        2
+    );
+    // When the two frames are recovered independently the reported tilt
+    // is about 5e-15 radians. Also exercise a resolvable small slope.
+    let tilted = |slope| {
+        use crate::geom::{add, cross, scale};
+        let mut record = b.clone();
+        for face in &mut record.faces {
+            if let solidcore_record::brep::Surface::Sphere { frame, .. } = &mut face.surface {
+                let pole = cross(frame.x_axis, frame.y_axis);
+                frame.y_axis = add(frame.y_axis, scale(pole, slope));
+            }
+        }
+        trimmed_rim_edges(&record)
+    };
+    assert!(tilted(0.0).is_empty());
+    assert!(tilted(5e-15).is_empty());
+    assert_eq!(tilted(1e-9).len(), 2);
+}
+
 /// Longitude is singular where a rim runs through a pole. A skew
 /// frame also invalidates the projection by dot products.
 #[test]

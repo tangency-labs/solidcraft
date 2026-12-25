@@ -2560,3 +2560,59 @@ fn an_oblique_circular_rim_has_both_trims() {
         assert!((total - std::f64::consts::TAU).abs() < 1e-10);
     }
 }
+
+/// At the +X end of this through hole the rim crosses longitude zero,
+/// at the -X end it crosses the opposite meridian. Only the first loop
+/// must be left to the reader.
+#[test]
+fn only_the_bore_rim_at_zero_longitude_is_untrimmed() {
+    use solidcore_ops::body::{make_cylinder, make_sphere};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_record::brep::Surface as Carrier;
+    let ball = make_sphere([0.0; 3], 10.0).unwrap();
+    let drill = make_cylinder([0.0, 0.0, -20.0], 2.0, 40.0).unwrap();
+    drill
+        .transform(
+            &solidcore_ops::affine::rotation(
+                [0.0; 3],
+                [0.0, 1.0, 0.0],
+                std::f64::consts::FRAC_PI_2,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let part = boolean(ball, drill, BooleanOp::Subtract).unwrap().unwrap();
+    let (b, _) = part.to_record().unwrap();
+    let (ir, written) = document(&b);
+    assert_eq!(errors(&ir), Vec::<String>::new());
+    let mut seen = [false; 2];
+    for (i, edge) in b.edges.iter().enumerate() {
+        let [a, z] = &edge.uses[..] else { panic!() };
+        if a.face == z.face {
+            continue;
+        }
+        let sphere = [a, z]
+            .into_iter()
+            .find(|u| matches!(b.faces[u.face as usize].surface, Carrier::Sphere { .. }))
+            .unwrap();
+        let face = written.faces[sphere.face as usize].as_ref().unwrap();
+        let id = written.edges[i].as_ref().unwrap();
+        let c = ir
+            .geometry
+            .coedges
+            .iter()
+            .find(|c| {
+                c.edge == *id
+                    && ir
+                        .geometry
+                        .loops
+                        .iter()
+                        .any(|l| l.id == c.owner_loop && l.face == *face)
+            })
+            .unwrap();
+        let near = b.vertices[edge.vertices[0] as usize].point[0] > 0.0;
+        assert_eq!(c.pcurves.is_empty(), near);
+        seen[usize::from(near)] = true;
+    }
+    assert_eq!(seen, [true, true]);
+}

@@ -32,6 +32,7 @@ use crate::vec::Vec3Geom as _;
 use solidcore::math::det;
 use solidcore::nurbs::math::gamma;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -538,6 +539,34 @@ impl SphericalArc {
     }
 }
 
+/// A circular arc of a hole can leave longitude zero and return to it.
+/// A reader that supplies a new seam can then follow the other side of
+/// the hole. Leave the entire loop to the reader, never just that arc.
+/// Test the positive half-plane in millimetres, in the sphere's frame.
+/// Ignore the seam itself and plane sections: the latter have the
+/// plane's own trim to go with the sphere's, including an off-centre cap.
+pub fn ambiguous_spherical_loop(b: &Brep, face: &Face, boundary: &Loop) -> bool {
+    let (BSurface::Sphere { frame, .. }, Loop::Edges { edges }) = (&face.surface, boundary) else { return false };
+    edges.iter().any(|u| {
+        let Some(edge) = b.edges.get(u.edge as usize) else { return false };
+        let [first, second] = edge.uses.as_slice() else { return false };
+        if first.face == second.face || !matches!(edge.curve, BCurve::Circle { .. }) {
+            return false;
+        }
+        let on_zero = |v: u32| {
+            b.vertices.get(v as usize).is_some_and(|v| {
+                let d = sub(v.point, frame.origin);
+                dot(d, frame.x_axis) > 0.0 && dot(d, frame.y_axis).abs() <= edge.tolerance
+            })
+        };
+        edge.vertices.into_iter().all(on_zero)
+            && !edge
+                .uses
+                .iter()
+                .any(|a| matches!(b.faces.get(a.face as usize).map(|f| &f.surface), Some(BSurface::Plane { .. } | BSurface::PlaneThrough { .. })))
+    })
+}
+
 fn spherical_trim(b: &Brep, edge: &Edge, face: &Face, uncertainty: Option<f64>) -> R<Option<Curve>> {
     let (BSurface::Sphere { .. }, BCurve::Circle { frame: circle, .. }) = (&face.surface, &edge.curve) else {
         return Ok(None);
@@ -602,7 +631,7 @@ fn fit_spherical_pcurve(edge: &Edge, face: &Face, [start, stop]: [f64; 2], toler
     // recovered as straight lines in angle space, without fitting.
     let normal = cross(circle.x_axis, circle.y_axis);
     let pole = cross(frame.x_axis, frame.y_axis);
-    if matches!(edge.uses.as_slice(), [a,b] if a.face == b.face) || norm(cross(normal, pole)) <= gamma(16) {
+    if matches!(edge.uses.as_slice(), [a,b] if a.face == b.face) {
         return None;
     }
     let offset = sub(circle.origin, frame.origin);
@@ -613,6 +642,12 @@ fn fit_spherical_pcurve(edge: &Edge, face: &Face, [start, stop]: [f64; 2], toler
     // transforms, angle evaluation and conversion to Bezier controls.
     let gap = norm(sub(offset, scale(normal, axial))) + (radius - r).abs();
     let rounding = gamma(128) * (norm(frame.origin) + norm(circle.origin) + r + cr);
+    // The greatest change in height from the circle centre is cr sin(tilt).
+    // After a rigid motion, recovering the two frames from distant points
+    // can tilt a parallel by more than unit-vector arithmetic alone predicts.
+    if cr * norm(cross(normal, pole)) <= rounding {
+        return None;
+    }
     let budget = tolerance - gap;
     if !(cr > rounding && r > rounding && budget > rounding) {
         return None;
@@ -808,7 +843,17 @@ fn named_brep(
     }
     let b = record.as_ref();
     let layout = layout(b)?;
+    // Edges can be written from either face first. Classify each loop once.
+    let mut untrimmed = BTreeSet::new();
+    for (f, face) in b.faces.iter().enumerate() {
+        for (l, boundary) in face.loops.iter().enumerate() {
+            if ambiguous_spherical_loop(b, face, boundary) {
+                untrimmed.insert((f, l));
+            }
+        }
+    }
     let mut w = BrepWriter {
+        untrimmed,
         uncertainty,
         face_name,
         keep_edge,
@@ -895,6 +940,8 @@ fn met_vertices(b: &Brep) -> Vec<u32> {
 }
 
 struct BrepWriter<'g, 'w, 'b> {
+    /// Sphere loops that must keep only their original 3D edges.
+    untrimmed: BTreeSet<(usize, usize)>,
     /// This body's representation context, which can be finer than the assembly's.
     uncertainty: Option<f64>,
     face_name: &'b dyn Fn(usize) -> String,
@@ -1006,7 +1053,9 @@ impl BrepWriter<'_, '_, '_> {
         for u in &edge.uses {
             let face = face_of(b, u.face)?;
             if face.nurbs.is_some() && !as_form(face, b.tolerance) {
-                if let Some(trim) = spherical_trim(b, edge, face, self.uncertainty)? {
+                if !self.untrimmed.contains(&(u.face as usize, u.r#loop as usize))
+                    && let Some(trim) = spherical_trim(b, edge, face, self.uncertainty)?
+                {
                     pcurves.push((u.face, trim));
                 }
                 continue;

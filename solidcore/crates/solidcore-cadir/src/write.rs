@@ -83,7 +83,7 @@ use cadmpeg_ir::topology::{
 };
 use solidcore_record::brep::{Brep, Curve as BCurve, Loop as BLoop, Shell as BShell};
 use solidcore_step::write::topology::{
-    Map, as_form, form_map, layout, outer_loop, spherical_pcurve,
+    Map, ambiguous_spherical_loop, as_form, form_map, layout, outer_loop, spherical_pcurve,
 };
 
 use geometry::{Chart, Param};
@@ -663,6 +663,7 @@ impl Writer<'_> {
                     if !side {
                         order.reverse();
                     }
+                    let fit_angles = chart.is_none() && !ambiguous_spherical_loop(b, face, l);
                     let mut ring = Vec::new();
                     for k in order {
                         let u = edges.get(k).ok_or_else(|| {
@@ -672,7 +673,7 @@ impl Writer<'_> {
                         let along = u.forward == side;
                         let coedge: CoedgeId = self.id("coedge", format_args!("{f}.{li}.{k}"))?;
                         let mut pcurves = Vec::new();
-                        let angular = if chart.is_none() {
+                        let angular = if fit_angles {
                             edge.circle_angles.and_then(|angles| {
                                 spherical_pcurve(
                                     b.edges.get(u.edge as usize)?,
