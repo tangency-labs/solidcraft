@@ -9091,10 +9091,10 @@ fn a_tool_that_meets_only_a_faces_bulge_is_not_passed_over() {
 
     // By a plane at half its height: two pieces. Over each y the top is above the plane between
     // u = 1/2 ± √(1 - 1/h) / 2, so the upper piece's section is known there; integrated over y in
-    // fine steps it holds 9.49390 mm³.
+    // fine steps it holds 9.4939 mm³.
     let mut s = creased_lens();
     s.execute("solid.split_body", &json!({"body": "Lens", "plane": {"origin": [0, 0, 0.5], "normal": [0, 0, 1]}})).unwrap();
     let pieces = volumes(&s);
     assert_eq!(pieces.len(), 2, "{pieces:?}");
-    assert!((pieces[0] - 9.49390).abs() < 1e-3 && (pieces[0] + pieces[1] - whole).abs() < 1e-6 * whole, "{pieces:?} for {whole}");
+    assert!((pieces[0] - 9.4939).abs() < 1e-3 && (pieces[0] + pieces[1] - whole).abs() < 1e-6 * whole, "{pieces:?} for {whole}");
 }
