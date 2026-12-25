@@ -363,8 +363,8 @@ pub enum OverHoles<B> {
 /// square there (solidcraft#39498). So the holes are closed with thin lids under their faces,
 /// `blend` made on that body, and what it adds, less the holes' own columns straight out of their
 /// faces, joined to `body`: the blend as it is without the holes, less the holes. A hole at an
-/// angle to its face, or no deeper than the kernel reads it, has no such column, and is refused
-/// where the blend builds. Where a face ends so near the contact line that the blend is as good as
+/// angle to its face, one no deeper than the kernel reads it, or one wider at a mouth that is not
+/// made of lines and arcs, has no such column, and is refused where the blend builds. Where a face ends so near the contact line that the blend is as good as
 /// level with it there ([`Raised::ledge`]), what can't be built this way is left to [`carry_on`],
 /// whose blend then has no ledge. Else only the faces that hold the whole contact line are carried
 /// on for it: the blend then still rolls on over the end of the other. `found`: the edge's faces, as [`super::carried_faces`] gives them;

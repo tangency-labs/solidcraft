@@ -413,17 +413,18 @@ fn a_leaning_wall_s_round_over_a_bore_saved_by_0_71_0_is_rebuilt_the_same() {
 /// A wall lower than the round at its foot, with holes square to it: the wall leans over the floor
 /// by `turn` degrees and is `high` long up from the foot, and each hole is a radius, how far up the
 /// wall its axis is and how far along it.
-struct LowWall {
+struct LowWall<'a> {
     turn: f64,
     high: f64,
     round: f64,
-    holes: &'static [[f64; 3]],
+    holes: &'a [[f64; 3]],
 }
 
 /// The part of #39498, saved by SolidCraft 0.71.0 as `fillet-low-wall-hole-ledge-0.71.0.sc`.
-const LOW_WALL: LowWall = LowWall { turn: 120.0, high: 2.886_751_345_948_129, round: 10.0, holes: &[[0.306_385_493_277_781_75, 2.286_653_4, 19.0]] };
+const LOW_WALL: LowWall<'static> =
+    LowWall { turn: 120.0, high: 2.886_751_345_948_129, round: 10.0, holes: &[[0.306_385_493_277_781_75, 2.286_653_4, 19.0]] };
 
-impl LowWall {
+impl LowWall<'_> {
     /// The wall's top edge, across and up.
     fn top(&self) -> [f64; 2] {
         let turn = self.turn.to_radians();
@@ -505,6 +506,72 @@ fn a_hole_in_a_low_wall_does_not_change_its_foot_s_round() {
         run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 0]], "radius": part.round}));
         let added = volume(&mut s) - before;
         assert!((added - part.added()).abs() < 1e-4, "{} degrees: {added} against {}", part.turn, part.added());
+    }
+}
+
+/// #39498 with a hole wider at its mouth: a countersink, a chamfered rim, and counterbores shallow
+/// and deep. What the round adds is open straight out of the mouth, so it is what it adds over a
+/// plain hole as wide as the mouth.
+#[test]
+fn a_hole_wider_at_its_mouth_in_a_low_wall_is_open_to_that_width() {
+    for (turn, wide, deep, cone) in
+        [(90.0, 1.7, 0.7, true), (110.0, 1.15, 0.15, true), (90.0, 1.6, 0.1, false), (110.0, 1.6, 0.2, false), (90.0, 1.6, 1.5, false)]
+    {
+        let part = LowWall { turn, high: 6.0, round: 10.0, holes: &[[1.0, 3.0, 12.0]] };
+        let (sin, cos) = (turn.to_radians().det_sin(), turn.to_radians().det_cos());
+        let base = [12.0, -3.0 * cos + deep * sin, 3.0 * sin + deep * cos];
+        let mut s = part.drilled();
+        widen_mouth(&mut s, base, [0.0, -sin, -cos], [1.0, wide, deep], cone);
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 0]], "radius": 10}));
+        let added = volume(&mut s) - before;
+        let mouth = [[wide, 3.0, 12.0]];
+        let plain = LowWall { holes: &mouth, ..part }.added();
+        assert!((added - plain).abs() < 1e-4, "{turn} degrees, {wide} wide, {deep} deep: {added} against {plain}");
+    }
+}
+
+/// Widens a hole of radius `r` to `wide` over the last `deep` of its way out along `axis`, from
+/// `base` on its axis: a cone, or a counterbore.
+fn widen_mouth(s: &mut Session, base: [f64; 3], axis: [f64; 3], [r, wide, deep]: [f64; 3], cone: bool) {
+    if cone {
+        let cone = json!({"base": base, "axis": axis, "radius": r, "top_radius": wide, "height": deep, "operation": "cut", "targets": ["B"]});
+        run(s, "solid.cone", cone);
+    } else {
+        let bore = json!({"base": base, "axis": axis, "radius": wide, "height": deep + 40.0, "operation": "cut", "targets": ["B"]});
+        run(s, "solid.cylinder", bore);
+    }
+}
+
+/// #39498 with the hole in the floor under the round: plain, countersunk (the part of the review:
+/// 0.71.0 and 0.72.0 build it right) and counterbored. The round stands `r - sqrt(r^2 - y^2)` over
+/// the floor `y` from where it touches it, and each hole takes that over its mouth, summed in strips.
+#[test]
+fn a_hole_in_the_floor_under_a_low_wall_s_round_is_open_to_its_mouth() {
+    let r: f64 = 11.477;
+    let part = LowWall { turn: 90.0, high: 6.097, round: r, holes: &[] };
+    let contact = (r * r - (r - part.high) * (r - part.high)).sqrt();
+    let at = 0.5 * contact;
+    for (wide, deep, cone) in [(1.198, 0.0, false), (2.3, 1.102, true), (2.0, 0.1, false), (2.0, 2.0, false)] {
+        let mut s = part.drilled();
+        let bore = json!({"radius": 1.198, "height": 48, "base": [12, -at, -13], "axis": [0, 0, 1], "operation": "cut", "targets": ["B"]});
+        run(&mut s, "solid.cylinder", bore);
+        if deep > 0.0 {
+            widen_mouth(&mut s, [12.0, -at, -deep], [0.0, 0.0, 1.0], [1.198, wide, deep], cone);
+        }
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 0]], "radius": r}));
+        let added = volume(&mut s) - before;
+        let strips = 20_000_u32;
+        let column: f64 = (0..strips)
+            .map(|i| {
+                let a = PI * (f64::from(i) + 0.5) / f64::from(strips);
+                let y = contact - at - wide * a.det_cos();
+                (r - (r * r - y * y).sqrt()) * 2.0 * (wide * a.det_sin()).det_powi(2) * PI / f64::from(strips)
+            })
+            .sum();
+        let expected = part.added() - column;
+        assert!((added - expected).abs() < 1e-4, "{wide} wide, {deep} deep: {added} against {expected}");
     }
 }
 
