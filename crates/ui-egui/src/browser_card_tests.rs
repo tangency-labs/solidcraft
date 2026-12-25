@@ -3886,4 +3886,16 @@ fn f2_renames_a_clicked_named_selection_or_saved_section() {
         h.step(&json!({"key":"Escape"})).unwrap();
         h.frames(2);
     }
+    // A saved section that is not on show is still the row picked.
+    crate::browser::set_saved_section_shown(&mut h.app, "Cut", false);
+    assert!(crate::dialogs::saved_section_planes(&h.app, "Cut").is_empty());
+    h.settle();
+    // Another row first: a second click on the same one would be a double click.
+    h.step(&json!({"click":{"handle":"row:Picked"}})).unwrap();
+    h.frames(30);
+    h.step(&json!({"click":{"handle":"row:Cut"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(RenameWhat::SavedSection("Cut".into())), "hidden");
 }

@@ -1286,7 +1286,7 @@ pub(crate) fn picked_named(app: &SolveApp) -> Option<crate::context_menu::Rename
     let exists = match what {
         RenameWhat::View(name) => doc.named_views.iter().any(|v| v.name == *name),
         RenameWhat::Selection(name) => doc.named_selections.iter().any(|s| s.name == *name),
-        RenameWhat::SavedSection(name) => !crate::dialogs::saved_section_planes(app, name).is_empty(),
+        RenameWhat::SavedSection(name) => doc.saved_sections.iter().any(|s| s.name == *name),
         _ => false,
     };
     exists.then(|| what.clone())
