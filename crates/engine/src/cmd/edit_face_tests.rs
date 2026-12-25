@@ -129,25 +129,33 @@ fn a_ruled_strip_with_moved_handles_on_an_offset_saved_by_0_70_0_rebuilds() {
 /// 71.502 mm² there, `Six` and `Eight`, with 6 and 8 handles (`far`) on the line from (0, 1, 24) to
 /// (47.2, 1, 24), the two numbers 0.72.0 takes for that edge.
 ///
-/// Rebuilt, `Plain` is the strip asked for: 0.5 times the edge's 48.627, more or less
-/// 0.5² / 2 · cos 70° times the edge's turn from end to end, less than a right angle: within
-/// 0.07 of 24.314 mm². `Six` and `Eight` still find their handles and keep their area.
+/// Opened, `Plain` is kept as saved and said to have come out differently, and Undo shows it
+/// rebuilt: the strip asked for, 0.5 times the edge's 48.627, more or less 0.5² / 2 · cos 70° times
+/// the edge's turn from end to end, less than a right angle: within 0.07 of 24.314 mm². `Six` and
+/// `Eight` find their handles and keep their area all along.
 #[test]
 fn ruled_strips_saved_by_0_72_0_are_as_wide_as_asked_and_keep_their_handles() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-strips-on-a-wave-0.72.0.sc");
-    let mut s = Session::default();
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plain came out differently"), "{said}");
+    assert!(!said.contains("Six") && !said.contains("Eight"), "{said}");
+    let areas = |s: &mut Session| {
+        let r = run(s, "inspect.measure", json!({}));
+        ["Plain", "Six", "Eight"].map(|name| {
+            let strip = r["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == name));
+            strip.and_then(|b| b["area_mm2"].as_f64()).unwrap_or_else(|| panic!("no {name}: {r}"))
+        })
+    };
+    let shaped = |areas: [f64; 3]| areas[1..].iter().all(|a| (a - 160.962_689).abs() < 1e-4);
+    let kept = areas(&mut s);
+    assert!((kept[0] - 71.502_126).abs() < 1e-4 && shaped(kept), "kept as saved: {kept:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = areas(&mut s);
+    assert!((rebuilt[0] - 0.5 * 48.627).abs() < 0.07 && shaped(rebuilt), "rebuilt: {rebuilt:?}");
     let r = run(&mut s, "timeline.compute_all", json!({}));
     assert_eq!(r["errors"], json!(0), "{r}");
-    let r = run(&mut s, "inspect.measure", json!({}));
-    let area = |name: &str| {
-        let strip = r["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == name));
-        strip.and_then(|b| b["area_mm2"].as_f64()).unwrap_or_else(|| panic!("no {name}: {r}"))
-    };
-    assert!((area("Plain") - 0.5 * 48.627).abs() < 0.07, "{} mm²", area("Plain"));
-    for name in ["Six", "Eight"] {
-        assert!((area(name) - 160.962_689).abs() < 1e-4, "{name}: {} mm²", area(name));
-    }
 }
 
 /// #40675: a flat strip 7 wide inside a spline bent like a U with a narrow neck. Its rulings don't
