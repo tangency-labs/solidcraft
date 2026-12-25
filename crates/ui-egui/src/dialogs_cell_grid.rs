@@ -628,6 +628,8 @@ pub(crate) fn anchor_point(app: &SolveApp, pick: &Sel) -> Option<Vec3> {
     let world = crate::open_meshing::session_world(&app.session);
     match pick {
         Sel::Vertex { point, .. } => Some(*point),
+        // A round edge stands for its centre (Offset Plane's Through point).
+        Sel::Edge { body, index, .. } => crate::dialogs::edge_circle_in(&world, body, *index).map(|(centre, ..)| centre),
         Sel::SketchPoint { id } => crate::canvas::sketch_point_at(app, &world, id),
         Sel::ConstructionPoint { name, feature } => {
             // The session's world already has a component's construction where it is placed. The

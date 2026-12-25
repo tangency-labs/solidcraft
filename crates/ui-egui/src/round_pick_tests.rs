@@ -327,6 +327,9 @@ fn offset_plane_through_a_round_edge_goes_through_its_centre() {
     d.active = 1;
     d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
     let picked = d.candidate(&h.app.session, &hit(&rim)).unwrap();
+    // The preview is drawn there too.
+    let shown = crate::dialogs_cell_grid::anchor_point(&h.app, &picked).unwrap();
+    assert!((shown.z - 20.0).abs() < 1e-6, "{shown:?}");
     d.inputs[1].items = vec![picked];
     let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
     h.app.dialog = None;
