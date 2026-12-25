@@ -4191,7 +4191,9 @@ fn quadric_pair_short_piece(
     }
     // the section at an end, `d` from the middle: through a point of the end point's
     // enclosure across a vector of its tangent's, as numbers, and how far the end point may
-    // be from that point
+    // be from that point. `d` is an end of `dt`, which is rounded outward: a rounding past
+    // the span `over` was enclosed for. `length` is made from the same `dt`, so it covers
+    // that much more of the edge; a `length` made from the span itself would not.
     let end = |d: f64| -> (quadric::Section, f64) {
         let d = Ivl::from(d);
         let enclosed = |piece: Dv, middle: Dv| {
@@ -7116,17 +7118,19 @@ fn ruling_meets(
     let (r, t) = (Ivl::from(radius), Ivl::from(tan_angle));
     let delta = quadric::norm_defect(axis)?;
     let aa = one - delta;
-    // |μ| at most (a divisor holding zero gives the whole line, refused below)
+    // |μ| at most, for |δ| below 1 (a divisor holding zero gives the whole line, and one
+    // below zero a bound of the wrong sign: an axis that far from unit is refused below)
     let defect = Ivl::from(delta.mag());
+    let room = one - defect;
     let mu = if delta.mag() == 0.0 {
         0.0
     } else {
-        (defect / (one - defect)).hi
+        (defect / room).hi
     };
     let m = dot(nu, ax);
     let across = sub(nu, scale(ax, m / aa));
     let s2 = norm2(across);
-    if !(aa.is_positive() && s2.is_positive() && mu.is_finite()) {
+    if !(aa.is_positive() && room.is_positive() && s2.is_positive() && mu.is_finite()) {
         return None;
     }
     let s = s2.sqrt();
@@ -12033,6 +12037,38 @@ mod tests {
         assert_eq!(reach(beside, &steep, &ball(5.0)), None);
     }
 
+    /// A cone's stored axis far from unit length is no cone: about the axis (0, 0, 1.5) the round
+    /// of the tests above is x² + y² − 1.25 z² = 25 (about its own origin), which the wall x = 20
+    /// cuts in the two lines y − 15 = ±√1.25 z through the vertex, not along a ruling; they cross
+    /// the ball where 2.25 z² + 6 z − 7 = 0, at 1.5 z = 1.3166 from the vertex, and the straight
+    /// ruling's 1 would be short of it. The bound on the section's bend holds only for |1 − a·a|
+    /// below 1 (past it its divisor is negative), so an axis with a·a at 2 or more is not taken.
+    #[test]
+    fn a_ruling_is_not_taken_on_a_cone_whose_axis_is_far_from_unit_length() {
+        let tolerance = 1e-5;
+        let p = Vec3::new(20.0, 15.0, 0.0);
+        let wall = flat(Vec3::new(20.0, 0.0, 0.0), Vec3::X);
+        let ball = Implicit::Sphere {
+            centre: Vec3::new(17.0, 15.0, -3.0),
+            radius: 5.0,
+        };
+        for long in [1.5, 2.0, -1.5] {
+            let round = cone_of(
+                Vec3::new(15.0, 15.0, 0.0),
+                Vec3::new(0.0, 0.0, long),
+                5.0,
+                0.0,
+            );
+            for (a, c) in [(&round, &ball), (&ball, &round)] {
+                assert_eq!(
+                    tangent_ruling_meet(wall, a, c, p, tolerance),
+                    None,
+                    "axis length {long}"
+                );
+            }
+        }
+    }
+
     /// The pedestal corners of a pillow block drafted 1° about z = 62 (its housing's top), with the
     /// surfaces as the drafted body holds them (to the last digit: the round's two readings differ
     /// by how it was built). `t = tan 1°`.
@@ -12272,7 +12308,8 @@ mod tests {
     /// meeting's distance there and its own length:
     ///
     /// - 0.9 of the tolerance long about that section: both its ends are proved;
-    /// - one that ends on that section, or a tenth of the tolerance from it: by its other end;
+    /// - one that ends on that section, or a tenth of the tolerance from it: bounded too (the
+    ///   value is checked, not which end was proved);
     /// - 1.1 of the tolerance long: not bounded, and nor is one a thousandth of the
     ///   tolerance long about that section, in which no section is proved.
     #[test]
