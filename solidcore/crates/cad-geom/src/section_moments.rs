@@ -2,9 +2,10 @@
 //! second moments of area, integrated along the region's own curves (Green's theorem) and never
 //! along a polyline or a mesh of them.
 //!
-//! Everything is summed about a point of the outline, not about the origin of the plane: about the
-//! origin the second moments of a small section far away are the distance squared times its area,
-//! and taking that away again leaves only rounding.
+//! Everything is summed about the middle of the region's bounding box, not about the origin of the
+//! plane: about the origin the second moments of a small section far away are the distance squared
+//! times its area, and taking that away again leaves only rounding. About its own middle a section
+//! that is its own mirror image also has terms that cancel, so its product of inertia is 0.
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
@@ -80,7 +81,7 @@ fn loop_integrals(l: &Loop2, o: Vec2) -> [f64; 6] {
 /// for a region with no area, or one whose figures are not finite numbers.
 #[must_use]
 pub fn section_moments(region: &Region2) -> Option<SectionMoments> {
-    let o = region.outer.segs.first()?.start();
+    let o = region.bounds().center();
     let mut sums = loop_integrals(&region.outer, o);
     for hole in &region.holes {
         for (sum, v) in sums.iter_mut().zip(loop_integrals(hole, o)) {
@@ -171,6 +172,27 @@ mod tests {
                 1e-13,
             );
         }
+    }
+
+    /// A channel, 50 wide and 100 high with a web of 6 and flanges of 8, open to the right: its own
+    /// mirror image in the x axis, so its Ixy is 0, not the rounding of terms a million times 1 mm⁴.
+    /// Its area is 2 · 50 · 8 + 84 · 6 = 1304.
+    #[test]
+    fn a_symmetric_section_has_no_product_of_inertia() {
+        let corners = [
+            (-25.0, -50.0),
+            (25.0, -50.0),
+            (25.0, -42.0),
+            (-19.0, -42.0),
+            (-19.0, 42.0),
+            (25.0, 42.0),
+            (25.0, 50.0),
+            (-25.0, 50.0),
+        ];
+        let outline = Loop2::polygon(&corners.map(|(x, y)| Vec2::new(x, y)));
+        let m = section_moments(&solid(outline)).expect("a channel");
+        assert!(m.ixy.abs() < 1e-9 && m.centroid.y.abs() < 1e-13, "{m:?}");
+        assert!((m.area - 1304.0).abs() < 1e-9, "{m:?}");
     }
 
     /// An L, 30 x 10 with 10 x 20 standing on its left end. Its parts have areas 300 and 200 and

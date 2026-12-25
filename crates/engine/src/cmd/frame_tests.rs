@@ -293,11 +293,14 @@ fn a_sketch_with_no_section_says_why() {
     assert!(open.contains("Stock has no closed profiles") && open.contains("(0, 0) and (0, 10)"), "{open}");
     let empty = refused(&[], json!({}));
     assert!(empty.contains("Stock has no closed profiles"), "{empty}");
-    // A bow tie: two triangles that meet where its slanted sides cross.
-    let tie = [line(json!([[0, 0], [20, 10], [20, 0], [0, 10], [0, 0]]))];
-    let crossed = refused(&tie, json!({}));
-    assert!(crossed.contains("the outline of `Stock` crosses itself") && crossed.contains("2 separate pieces"), "{crossed}");
-    assert!(crossed.matches("50 mm² around").count() == 2, "{crossed}");
+    // A bow tie: two triangles that meet where its slanted sides cross. At the origin its ends are
+    // held together, elsewhere they only lie at one place.
+    for at in [0, 300] {
+        let tie = [line(json!([[at, 0], [at + 20, 10], [at + 20, 0], [at, 10], [at, 0]]))];
+        let crossed = refused(&tie, json!({}));
+        assert!(crossed.contains("the outline of `Stock` crosses itself (`l1` and `l3` cross)"), "{crossed}");
+        assert!(crossed.contains("2 separate pieces") && crossed.matches("50 mm² around").count() == 2, "{crossed}");
+    }
     let square = ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
     for (extra, why) in [
         (json!({"profiles": [7]}), "profile 7"),
