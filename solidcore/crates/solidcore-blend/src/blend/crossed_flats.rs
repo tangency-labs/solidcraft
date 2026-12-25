@@ -11,7 +11,10 @@
 //!
 //! [`crosses_itself`] finds it on the result: two flat faces with straight edges cross where a
 //! piece of the line their planes meet in lies inside both, clear of their boundaries. The faces
-//! of a solid's boundary meet along edges only, so no sound result has such a piece. The blend is
+//! of a solid's boundary meet along edges only, so no sound result has such a piece. A face read
+//! from a file of few decimals misses its own corners a little ([`Flat::off`]), and the line of two
+//! neighbours' planes then lies beside their common edge, by that over the sine of the angle between
+//! them: only what is farther than that from the edges counts. The blend is
 //! then made as the part cut by each chamfer's plane, where it is that, else refused (the
 //! operations layer's part).
 
@@ -33,6 +36,8 @@ struct Flat {
     normal: Vec3,
     /// Its edges, in no order: a point's side is read by parity.
     sides: Vec<[Vec3; 2]>,
+    /// How far its corners and its edges may lie from its plane.
+    off: f64,
     lo: Vec3,
     hi: Vec3,
 }
@@ -48,7 +53,11 @@ impl Flat {
         if !plane.is_planar {
             return Ok(None);
         }
+        let Some((_, normal)) = plane.normal.length_and_unit() else {
+            return Ok(None);
+        };
         let mut sides = Vec::new();
+        let mut off = plane.deviation.abs();
         for e in face4::edges(b, f, None, false, None)? {
             let straight = edge::evaluation_curve(b, e)?
                 .is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)));
@@ -58,7 +67,13 @@ impl Flat {
             let (Some(start), Some(end)) = edge::start_end_vertices(b, e)? else {
                 return Ok(None);
             };
-            sides.push([b.vertex(start)?.point, b.vertex(end)?.point]);
+            let (start, end) = (b.vertex(start)?, b.vertex(end)?);
+            for v in [start, end] {
+                let from = (v.point - plane.point).dot(normal).abs();
+                off = off.max(from).max(v.tolerance);
+            }
+            off = off.max(edge::tolerance(b, e)?);
+            sides.push([start.point, end.point]);
         }
         let Some(&[first, _]) = sides.first() else {
             return Ok(None);
@@ -69,9 +84,10 @@ impl Flat {
             hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
         }
         Ok(Some(Flat {
-            point: first,
-            normal: plane.normal,
+            point: plane.point,
+            normal,
             sides,
+            off,
             lo,
             hi,
         }))
@@ -118,8 +134,9 @@ impl Flat {
             || apart(self.lo.z, self.hi.z, other.lo.z, other.hi.z))
     }
 
-    /// Whether a piece of the line the two planes meet in lies inside both, longer than twice
-    /// `clear` and that far from their edges.
+    /// Whether a piece of the line the two planes meet in lies inside both, farther from their
+    /// edges than `clear` and than that line may lie from a common edge of theirs, and longer than
+    /// twice that.
     fn crosses(&self, other: &Flat, clear: f64) -> bool {
         let line = self.normal.cross(other.normal);
         let sine = line.length();
@@ -127,6 +144,7 @@ impl Flat {
             return false;
         }
         let line = line * (1.0 / sine);
+        let clear = clear + 2.0 * (self.off + other.off) / sine;
         // where either's boundary meets the line, by the distance along it
         let mut stops: Vec<(f64, Vec3)> = Vec::new();
         for (one, plane) in [(self, other), (other, self)] {
@@ -182,4 +200,68 @@ pub fn crosses_itself(k: &Kernel, b: &Brep, made: &[usize]) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The flat quadrilateral with these corners, on the plane through `point` square to `normal`.
+    fn quad(corners: [[f64; 3]; 4], point: [f64; 3], normal: [f64; 3], off: f64) -> Flat {
+        let c = corners.map(Vec3::from_array);
+        let least = |f: fn(f64, f64) -> f64| {
+            let pick = |g: fn(&Vec3) -> f64| c.iter().map(g).reduce(f).unwrap();
+            Vec3::new(pick(|p| p.x), pick(|p| p.y), pick(|p| p.z))
+        };
+        let n = Vec3::from_array(normal);
+        Flat {
+            point: Vec3::from_array(point),
+            normal: n * (1.0 / n.length()),
+            sides: vec![[c[0], c[1]], [c[1], c[2]], [c[2], c[3]], [c[3], c[0]]],
+            off,
+            lo: least(f64::min),
+            hi: least(f64::max),
+        }
+    }
+
+    /// Two faces 10 x 20 that share the edge on the x axis, as a file of three decimals gives them:
+    /// the floor's plane lies 0.0004 over the edge, the other rises 1 in 20 from it. Their planes
+    /// meet 20 * 0.0004 = 0.008 in from the edge, inside the floor's outline and the other's, which
+    /// is no crossing. Lowered by 0.5 the leaning face meets the floor 10 in, which is one.
+    #[test]
+    fn neighbours_that_miss_their_edge_by_rounding_do_not_cross() {
+        let floor = |off| {
+            quad(
+                [
+                    [0.0; 3],
+                    [10.0, 0.0, 0.0],
+                    [10.0, 20.0, 0.0],
+                    [0.0, 20.0, 0.0],
+                ],
+                [0.0, 0.0, 0.0004],
+                [0.0, 0.0, 1.0],
+                off,
+            )
+        };
+        let leaning = |z: f64| {
+            quad(
+                [
+                    [0.0, 0.0, z],
+                    [10.0, 0.0, z],
+                    [10.0, 20.0, z + 1.0],
+                    [0.0, 20.0, z + 1.0],
+                ],
+                [0.0, 0.0, z],
+                [0.0, -1.0, 20.0],
+                0.0,
+            )
+        };
+        let clear = 2e-6;
+        assert!(!floor(0.0004).crosses(&leaning(0.0), clear));
+        assert!(!leaning(0.0).crosses(&floor(0.0004), clear));
+        assert!(floor(0.0004).crosses(&leaning(-0.5), clear));
+        assert!(leaning(-0.5).crosses(&floor(0.0004), clear));
+        // read as if it missed nothing, the pair would count as crossing
+        assert!(floor(0.0).crosses(&leaning(0.0), clear));
+    }
 }
