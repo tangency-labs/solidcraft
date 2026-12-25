@@ -42484,6 +42484,8 @@ fn tip_chamfer_volume(round: f64, length: f64, d: f64) -> f64 {
 /// that upper edge, `2 sqrt(d (R + d))` from the tip, so the size that fits is
 /// `d (R + d) < L^2 / 4`: 0.5 here. Past it the second turn is refused for want of room, and
 /// that refusal was dropped: the chamfers were then built together, which fails where they meet.
+/// The same chamfer asked by its two distances ([`chamfer_sides_facing`]) is built in the same
+/// turns and lost the refusal the same way.
 ///
 /// Under that size the part's 14 faces get three more: the plane, the cone and the plane's
 /// square end, where the straight edge runs on into the post's back round. The part has 36
@@ -42495,9 +42497,21 @@ fn tip_chamfer_volume(round: f64, length: f64, d: f64) -> f64 {
 #[test]
 fn a_chamfer_of_a_straight_edge_and_an_arc_that_meet_at_a_tip_says_why_it_is_too_large() {
     all_fixes();
+    let chamfer = |body: &Body, edges: &[usize; 2], d: f64, by_sides: bool| {
+        if by_sides {
+            chamfer_sides_facing(body, edges, d, ChamferSecond::Distance(d), [0.0, 0.0, 1.0])
+        } else {
+            blend(body, Blend::Chamfer, edges, &[d], &[], Corners::Filled).map(|_| ())
+        }
+    };
     // a size that built, one near the limit, and one on a longer straight edge
-    for (round, length, d) in [(4.0, 3.0, 0.45), (4.0, 3.0, 0.49), (4.0, 3.8, 0.7)] {
-        let case = format!("round {round}, length {length}, chamfer {d}");
+    for (round, length, d, by_sides) in [
+        (4.0, 3.0, 0.45, false),
+        (4.0, 3.0, 0.49, false),
+        (4.0, 3.8, 0.7, false),
+        (4.0, 3.0, 0.45, true),
+    ] {
+        let case = format!("round {round}, length {length}, chamfer {d}, by sides {by_sides}");
         let (body, edges) = tip_part(round, length);
         let part = volume(&body);
         // the rail, the post less what of it is in the rail, and a square less its quarter
@@ -42507,8 +42521,7 @@ fn a_chamfer_of_a_straight_edge_and_an_arc_that_meet_at_a_tip_says_why_it_is_too
         let rounds = 20.0 * (1.0 - PI / 4.0) * (round * round - 16.0);
         assert!(rel(part, boxes + rounds) < 1e-12, "{case}: {part}");
         assert_eq!(body.counts().unwrap(), [14, 36, 24], "{case}");
-        blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        chamfer(&body, &edges, d, by_sides).unwrap_or_else(|e| panic!("{case}: {e:?}"));
         let report = body.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{case}: {report:?}");
         let (_, made) = kernel_copy(&body);
@@ -42519,16 +42532,17 @@ fn a_chamfer_of_a_straight_edge_and_an_arc_that_meet_at_a_tip_says_why_it_is_too
             body.to_record().unwrap().0.shells.len(),
         );
         assert_eq!(counts, (17, 44, 29, 1), "{case}");
-        // the part's twelve planes, the plane and its square end
-        let planes = made
-            .face_list()
-            .iter()
-            .filter(|&&f| {
-                let surface = made.face(f).unwrap().surface.as_ref().unwrap();
-                matches!(surface.kind(), SurfaceKind::Plane(_))
-            })
-            .count();
-        assert_eq!(planes, 14, "{case}");
+        // the part's twelve planes, the plane and its square end; the two rounds. The one face
+        // more is the cone: the volume and its vertices below place it
+        let (mut planes, mut cylinders) = (0, 0);
+        for &f in made.face_list() {
+            match made.face(f).unwrap().surface.as_ref().unwrap().kind() {
+                SurfaceKind::Plane(_) => planes += 1,
+                SurfaceKind::Cone(c) if c.is_cylinder() => cylinders += 1,
+                _ => {}
+            }
+        }
+        assert_eq!((planes, cylinders), (14, 2), "{case}");
         // The new vertices. Where the two chamfers' edges on the top cross; the cone's ends
         // on the round, on the seam with the post's side and on the one with the rail's front;
         // where its edge on the top reaches the rail's front; where the crossing reaches the
@@ -42562,31 +42576,47 @@ fn a_chamfer_of_a_straight_edge_and_an_arc_that_meet_at_a_tip_says_why_it_is_too
     }
     // From `d (R + d) = L^2 / 4` on (0.5 for length 3, where the plane's upper edge has no
     // length left, and 0.7586 for 3.8): refused for want of room, as the second turn is. A
-    // refusal that says more names no size: the turn's fit is of the straight edge beside the
-    // arc's chamfer as asked, not of the two at one size.
-    for (round, length, d) in [
-        (4.0, 3.0, 0.5),
-        (4.0, 3.0, 0.51),
-        (4.0, 3.0, 0.55),
-        (4.0, 3.0, 0.6),
-        (4.0, 3.8, 0.85),
+    // refusal that says more is of the straight edge, between where the cone leaves the top
+    // at the post's side and the edge's far end. It names no size and no limiting face: the
+    // turn's fit is of the straight edge beside the arc's chamfer as asked, not of the two at
+    // one size, and the face that limits it is the arc's chamfer.
+    for (round, length, d, by_sides) in [
+        (4.0, 3.0, 0.5, false),
+        (4.0, 3.0, 0.51, false),
+        (4.0, 3.0, 0.55, false),
+        (4.0, 3.0, 0.6, false),
+        (4.0, 3.8, 0.85, false),
+        (4.0, 3.0, 0.5, true),
+        (4.0, 3.0, 0.55, true),
     ] {
-        let case = format!("round {round}, length {length}, chamfer {d}");
+        let case = format!("round {round}, length {length}, chamfer {d}, by sides {by_sides}");
         let (body, edges) = tip_part(round, length);
         let part = volume(&body);
-        let refused = blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled);
+        let before = body.counts().unwrap();
+        let refused = chamfer(&body, &edges, d, by_sides);
+        let cone_leaves_top = (2.0 * round * d + d * d).sqrt() - round;
         let for_want_of_room = match &refused {
             Err(Error::NoRoom) => true,
             Err(Error::TooLarge {
                 size,
-                builds,
-                below,
-                ..
-            }) => *size == 0.0 && !builds && below.is_none(),
+                kind: FitKind::Distance,
+                at: Some([x, y, z]),
+                face: None,
+                why: Some(_),
+                builds: false,
+                below: None,
+            }) => {
+                *size == 0.0
+                    && (x - 6.0).abs() < 1e-9
+                    && (z - 20.0).abs() < 1e-9
+                    && cone_leaves_top < *y
+                    && *y < length - round
+            }
             _ => false,
         };
         assert!(for_want_of_room, "{case}: {refused:?}");
         assert_eq!(volume(&body).to_bits(), part.to_bits(), "{case}");
+        assert_eq!(body.counts().unwrap(), before, "{case}");
     }
 }
 
