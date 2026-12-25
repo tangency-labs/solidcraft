@@ -3035,9 +3035,8 @@ impl Dialog {
     }
 
     /// Does the active input take sketch points, but not the origin of a finished sketch, which
-    /// isn't drawn? The view then doesn't offer that origin either, so a point drawn on it can be
-    /// picked (#40483).
-    pub(crate) fn leaves_out_sketch_origins(&self) -> bool {
+    /// isn't drawn? The view then offers a point drawn on that origin first (#40483).
+    pub(crate) fn refuses_sketch_origins(&self) -> bool {
         self.active == 0 && matches!(self.kind, Kind::Loft { .. })
     }
 
@@ -3275,7 +3274,7 @@ impl Dialog {
         // Finished sketches do not draw their origin. Do not let that invisible
         // hit steal a loft section pick from the face or profile behind it.
         // Explicit sketch points (including circle centres) remain apex picks.
-        if self.leaves_out_sketch_origins()
+        if self.refuses_sketch_origins()
             && let Hit::SketchPoint { sketch, id, .. } = h
             && id == "origin"
             && s.active_sketch != Some(*sketch)
