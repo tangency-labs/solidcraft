@@ -52,7 +52,7 @@ mod rails_fit;
 pub(crate) use rails_fit::PassedCrossing;
 pub use rails_fit::{
     edge_bounds_material, edge_bounds_material_linked, inside_material, is_concave_edge,
-    is_knife_edge, RailsFit,
+    is_convex_edge, is_knife_edge, RailsFit,
 };
 
 const OP: &str = "blend::fillet_solver::p5";
