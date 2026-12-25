@@ -2667,7 +2667,7 @@ mod tests {
     #[test]
     fn a_hollow_under_an_open_floor_may_reach_the_foot_of_the_wall_beside_it() {
         use crate::boolean::api_brep::{boolean_difference, boolean_union};
-        let mut k = Kernel::new();
+        let mut k = Kernel::default();
         let at = Point3::new;
         let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 10.0).unwrap();
         let step = create_box(&mut k, at(10.0, -1.0, 5.0), 11.0, 22.0, 6.0).unwrap();
