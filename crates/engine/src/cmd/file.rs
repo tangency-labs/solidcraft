@@ -3363,7 +3363,7 @@ struct ImportedFile {
 }
 
 /// The name a design never given one by its user is shown under.
-const DEFAULT_NAME: &str = "Untitled";
+pub(super) const DEFAULT_NAME: &str = "Untitled";
 
 /// A design still under the default name takes its file's name (`bracket.sc` →
 /// "bracket"); a name the user chose is kept. `None` when nothing changes.
@@ -3409,7 +3409,7 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
     // (Finish folds the edit, Cancel checks the history): it follows the renamed copies.
     let mut renamed: Vec<(*const solidcraft_doc::Document, std::sync::Arc<solidcraft_doc::Document>)> = Vec::new();
     for snap in s.undo.iter_mut().chain(s.redo.iter_mut()) {
-        if snap.doc.name == from {
+        if !snap.user_named && snap.doc.name == from {
             let old = std::sync::Arc::as_ptr(&snap.doc);
             if let Some((_, new)) = renamed.iter().find(|(known, _)| *known == old) {
                 snap.doc = new.clone();
@@ -3419,22 +3419,26 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
             }
         }
     }
-    let follow = |doc: &mut std::sync::Arc<solidcraft_doc::Document>| match renamed.iter().find(|(old, _)| *old == std::sync::Arc::as_ptr(doc)) {
-        Some((_, new)) => *doc = new.clone(),
-        None if doc.name == from => std::sync::Arc::make_mut(doc).name = to.to_string(),
-        None => {}
+    // An undo anchor must still point to its exact step, even when a chosen name
+    // happens to match the file's. Only the entry's own design can need a new copy.
+    let follow = |doc: &mut std::sync::Arc<solidcraft_doc::Document>, borrowed: bool| {
+        if let Some((_, new)) = renamed.iter().find(|(old, _)| *old == std::sync::Arc::as_ptr(doc)) {
+            *doc = new.clone();
+        } else if borrowed && doc.name == from {
+            std::sync::Arc::make_mut(doc).name = to.to_string();
+        }
     };
     for entry in s.undo.iter_mut().chain(s.redo.iter_mut()).filter_map(|snap| snap.sketch_entry.as_mut()).chain(s.sketch_entry.as_mut()) {
-        follow(&mut entry.doc);
+        follow(&mut entry.doc, !entry.user_named);
         if let Some(top) = entry.undo_top.as_mut() {
-            follow(top);
+            follow(top, false);
         }
     }
     // Annotate mode's entry finds its place the same way.
     if let Some(entry) = s.mode.as_mut() {
-        follow(&mut entry.doc);
+        follow(&mut entry.doc, !entry.user_named);
         if let Some(top) = entry.undo_top.as_mut() {
-            follow(top);
+            follow(top, false);
         }
     }
     if keep_world
@@ -4539,7 +4543,7 @@ impl Session {
     /// one's: a change made here while the save was written is not in the file, so it stays
     /// unsaved (#6003).
     pub fn adopt_save(&mut self, done: &Session) {
-        self.adopt_save_state(done, true);
+        self.adopt_save_state(done, done.scratch_doc.as_ref().is_none_or(|base| self.doc.name == base.name));
     }
 
     /// Apply a host save while allowing edits made after it began to stay unsaved.
@@ -4548,6 +4552,9 @@ impl Session {
     }
 
     fn adopt_save_state(&mut self, done: &Session, adopt_name: bool) {
+        // Rename can return to the same text while the copy is being written.
+        // The copy still uses the file's name, but the live design now owns it.
+        let adopt_name = adopt_name && self.user_named == done.user_named;
         let base_unmodified = done.scratch_doc.as_ref().is_some_and(|base| std::sync::Arc::ptr_eq(base, &self.doc));
         if adopt_name && done.doc.name != self.doc.name {
             let (from, to) = (self.doc.name.clone(), done.doc.name.clone());
@@ -13334,6 +13341,129 @@ Shape { geometry Box { size 2 2 2 } }",
         let mut reopened = Session::default();
         reopened.execute("doc.open", &json!({"path":dir.join("lid-v2.solidcraft")})).unwrap();
         assert_eq!(reopened.doc.name, "Gearbox lid");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #40351: a name typed with Rename is as deliberate as one given to New Design.
+    #[test]
+    fn save_as_keeps_a_design_rename_in_the_file_and_after_redo() {
+        let dir = name_dir("root-rename");
+        let first = dir.join("First.sc");
+        let mut s = Session::default();
+        s.execute("file.save_as", &json!({"path": first})).unwrap();
+        s.execute("component.rename", &json!({"component": 0, "name": "Socket cap"})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("file.save_as", &json!({"path": dir.join("Second.sc")})).unwrap();
+        assert_eq!(s.doc.name, "Second", "undo restores the rule for a name taken from the file");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc.name, "Socket cap");
+        let third = dir.join("Third.sc");
+        s.execute("file.save_as", &json!({"path": third})).unwrap();
+        assert_eq!(s.doc.name, "Socket cap");
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path": third})).unwrap();
+        assert_eq!(reopened.doc.name, "Socket cap");
+        assert_eq!(solidcraft_io::read_design(&std::fs::read(first).unwrap()).unwrap().name, "First");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_follows_the_design_name_through_a_worker_and_checkpoint() {
+        let dir = name_dir("rename-worker");
+        let mut s = Session::default();
+        s.execute("file.save_as", &json!({"path": dir.join("Base.sc")})).unwrap();
+        let before = s.checkpoint();
+        let mut worker = s.scratch();
+        worker.execute("component.rename", &json!({"component": "root", "name": "Lid"})).unwrap();
+        s.accept_computed(worker).unwrap();
+        s.execute("file.save_as", &json!({"path": dir.join("Copy.sc")})).unwrap();
+        assert_eq!(s.doc.name, "Lid");
+        s.restore_checkpoint(before).unwrap();
+        assert_eq!(s.doc.name, "Base");
+        let child = s.execute("component.create", &json!({"name": "Screw"})).unwrap()["component"].as_u64().unwrap();
+        s.execute("component.rename", &json!({"component": child, "name": "Bolt"})).unwrap();
+        s.execute("component.rename", &json!({"component": 0, "name": " Base "})).unwrap();
+        s.execute("file.save_as", &json!({"path": dir.join("Revision.sc")})).unwrap();
+        assert_eq!(s.doc.name, "Revision", "a child rename or unchanged design name is not a design rename");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_keeps_an_explicit_redo_name_that_matches_an_intermediate_file() {
+        let dir = name_dir("rename-collision");
+        let mut s = Session::default();
+        s.execute("file.save_as", &json!({"path": dir.join("Base.sc")})).unwrap();
+        s.execute("component.rename", &json!({"component": 0, "name": "Lid"})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        for file in ["Lid.sc", "Other.sc"] {
+            s.execute("file.save_as", &json!({"path": dir.join(file)})).unwrap();
+        }
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc.name, "Lid", "only names taken from a file should follow Save As through history");
+        s.execute("file.save_as", &json!({"path": dir.join("Another.sc")})).unwrap();
+        assert_eq!(s.doc.name, "Lid");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_keeps_a_name_reentered_while_the_copy_is_being_written() {
+        for host in [true, false] {
+            let dir = name_dir(if host { "host-rename" } else { "worker-rename" });
+            let mut s = Session::default();
+            s.execute("file.save_as", &json!({"path": dir.join("Base.sc")})).unwrap();
+            let mut pending = s.scratch();
+            pending.path.clone_from(&s.path);
+            let copy = dir.join("Copy.sc");
+            let params = json!({"path": copy});
+            let bytes = if host {
+                pending.prepare_host_save("file.save_as", &params).unwrap().1
+            } else {
+                pending.execute("file.save_as", &params).unwrap();
+                std::fs::read(&copy).unwrap()
+            };
+            assert_eq!(solidcraft_io::read_design(&bytes).unwrap().name, "Copy");
+            for name in ["Lid", "Base"] {
+                s.execute("component.rename", &json!({"component": 0, "name": name})).unwrap();
+            }
+            if host {
+                s.adopt_host_save(&pending, "Base");
+            } else {
+                s.adopt_save(&pending);
+            }
+            assert_eq!(s.path.as_deref(), copy.to_str());
+            assert_eq!(s.doc.name, "Base", "the name now belongs to the design");
+            assert!(s.is_dirty(), "the newer name was not in the copy");
+            s.execute("file.save_as", &json!({"path": dir.join("Next.sc")})).unwrap();
+            assert_eq!(s.doc.name, "Base");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn moving_an_open_file_keeps_a_name_entered_with_rename() {
+        let mut s = Session::default();
+        s.doc_mut().name = "Base".into();
+        s.path = Some("opfs://Base.sc".into());
+        s.execute("component.rename", &json!({"component": 0, "name": "Lid"})).unwrap();
+        s.follow_file_rename("opfs://Base.sc", "opfs://Copy.sc");
+        assert_eq!(s.path.as_deref(), Some("opfs://Copy.sc"));
+        assert_eq!(s.doc.name, "Lid");
+    }
+
+    #[test]
+    fn save_as_does_not_keep_a_cancelled_design_rename() {
+        let dir = name_dir("rename-cancel");
+        let mut s = Session::default();
+        s.execute("file.save_as", &json!({"path": dir.join("Base.sc")})).unwrap();
+        for (begin, params, cancel, next) in
+            [("assemble.begin", json!({}), "assemble.cancel", "Assembly"), ("sketch.create", json!({"plane": "XY"}), "sketch.cancel", "Part")]
+        {
+            s.execute(begin, &params).unwrap();
+            s.execute("component.rename", &json!({"component": 0, "name": "Lid"})).unwrap();
+            s.execute(cancel, &json!({})).unwrap();
+            s.execute("file.save_as", &json!({"path": dir.join(format!("{next}.sc"))})).unwrap();
+            assert_eq!(s.doc.name, next);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

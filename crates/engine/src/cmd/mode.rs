@@ -138,6 +138,7 @@ pub(crate) struct Entry {
     pub(crate) document_id: String,
     /// The design as it was then, for Cancel.
     pub(crate) doc: Arc<Document>,
+    pub(crate) user_named: bool,
     /// The newest undo step then: the mode's steps are the ones after it.
     pub(crate) undo_top: Option<Arc<Document>>,
     /// How many undo steps there were then. Two steps can hold the same design (a visibility
@@ -187,6 +188,7 @@ impl Session {
             mode,
             document_id: self.document_id.clone(),
             doc: self.doc.clone(),
+            user_named: self.user_named,
             undo_top: self.undo.last().map(|step| step.doc.clone()),
             undo_len: self.undo.len(),
             plane,
@@ -283,6 +285,7 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         // A drawing's undone steps stay; the model's are replaced, as by any model change.
         s.redo.retain(|step| step.part.is_some());
         s.doc = entry.doc;
+        s.user_named = entry.user_named;
         s.pending_moves = entry.pending.moves;
         s.exploded = entry.pending.exploded;
         s.pending_move_records = entry.pending.records;

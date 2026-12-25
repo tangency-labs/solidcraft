@@ -924,7 +924,10 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let placed = s.doc.body_frames_with_source(&st);
     let d = s.doc_mut();
     if id == 0 {
-        d.name = name.to_string();
+        if d.name != name {
+            d.name = name.to_string();
+            s.user_named = name != super::file::DEFAULT_NAME;
+        }
     } else if let Some(c) = d.components.iter_mut().find(|c| c.id == id) {
         let old = std::mem::replace(&mut c.name, name.to_string());
         rename_placements(d, id, &old, name);

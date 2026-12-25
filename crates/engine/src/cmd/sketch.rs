@@ -2066,6 +2066,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
     SketchEntry {
         sketch: 0,
         doc: s.doc.clone(),
+        user_named: s.user_named,
         working_features: std::sync::Arc::new(working_features),
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
@@ -2156,6 +2157,7 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     // Undo of Cancel reopens this edit, so retain its return position for a later Finish.
     s.sketch_entry = entry.restore_marker.map(|_| entry.clone());
     s.doc = entry.doc;
+    s.user_named = entry.user_named;
     let marker = marker.filter(|m| *m < s.doc.features.len());
     if s.doc.marker != marker {
         s.doc_mut().marker = marker;
@@ -2312,6 +2314,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             label: "Edit Sketch".into(),
             steps: folded_steps,
             doc: Arc::new(before),
+            user_named: entry.user_named,
             active_sketch: None,
             sketching_view: None,
             sketch_restore_marker: None,

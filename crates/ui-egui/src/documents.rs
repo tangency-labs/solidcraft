@@ -5981,6 +5981,7 @@ mod tests {
         let path = path.to_string_lossy().into_owned();
         a.session.execute("file.save", &json!({"path": path})).unwrap();
         let saved = a.session.doc.name.clone();
+        assert_eq!(saved, "Bracket");
         assert_eq!(title_commands(&mut a), [format!("{saved} — SolidCraft")]);
         a.session.execute("component.rename", &json!({"component": 0, "name": "Housing"})).unwrap();
         assert_eq!(title_commands(&mut a), ["Housing * — SolidCraft"]);
@@ -6000,7 +6001,11 @@ mod tests {
         let copy = format!("{path}.copy.solidcraft");
         a.session.execute("file.save_as", &json!({"path": copy})).unwrap();
         let copy_name = std::path::Path::new(&copy).file_stem().unwrap().to_str().unwrap();
-        assert_eq!(title_commands(&mut a), [format!("{copy_name} — SolidCraft")]);
+        assert_eq!(title_commands(&mut a), ["Saved copy — SolidCraft"]);
+        a.preferences.names_from_file = true;
+        assert_eq!(tab_name(&a, &a.session), copy_name);
+        a.preferences.names_from_file = false;
+        assert_eq!(tab_name(&a, &a.session), "Saved copy");
         a.open_path(&path);
         assert_eq!(title_commands(&mut a), [format!("{saved} — SolidCraft")]);
         std::fs::remove_file(copy).unwrap();

@@ -1109,6 +1109,7 @@ pub struct Snapshot {
     /// agent chat message's changes, Move/Copy).
     pub steps: usize,
     pub doc: Arc<Document>,
+    pub(crate) user_named: bool,
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
     /// Temporary editor position to finalize if its former view has since closed.
@@ -1157,6 +1158,7 @@ impl Snapshot {
             label: label.to_string(),
             steps: 1,
             doc: s.doc.clone(),
+            user_named: s.user_named,
             active_sketch: s.active_sketch,
             sketching_view: s.sketching_view,
             sketch_restore_marker: s.sketch_restore_marker(),
@@ -1184,6 +1186,7 @@ impl Snapshot {
             label: String::new(),
             steps: 1,
             doc,
+            user_named: false,
             active_sketch: None,
             sketching_view: None,
             sketch_restore_marker: None,
@@ -1212,6 +1215,7 @@ impl Snapshot {
             label: self.label.clone(),
             steps: self.steps,
             doc: self.doc.clone(),
+            user_named: self.user_named,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             sketch_restore_marker: self.sketch_restore_marker,
@@ -1284,6 +1288,7 @@ pub struct PlayPreview {
 pub(crate) struct SketchEntry {
     pub(crate) sketch: u64,
     pub(crate) doc: Arc<Document>,
+    pub(crate) user_named: bool,
     /// Features that worked at entry. Each new edit owns one set, shared with its snapshots and workers.
     pub(crate) working_features: Arc<std::collections::BTreeSet<u64>>,
     pub(crate) undo_len: usize,
@@ -1862,10 +1867,9 @@ pub struct Session {
     /// The pictures the app's live plugin screens show now, for ray-traced renders
     /// ([`render_screens`]). Set by the app as it draws them; never saved. A scratch copy keeps them.
     pub screen_pictures: Arc<Vec<render_screens::ScreenPicture>>,
-    /// Whether the design's name is one its user chose for it (`file.new {name}`) rather than
-    /// one it borrowed — from a file's name, a sample's name, or a file that stored another
-    /// design's name. A borrowed name follows Save As to the new file's name (#4907); a name
-    /// the user chose is kept.
+    /// New Design and Rename can give the design a name of its own in this session.
+    /// Save As keeps that name. A name taken from a file or sample follows the new
+    /// file's name (#4907). Undo and Redo restore the choice with the name.
     pub user_named: bool,
     /// One-shot display-only notification during doc.open, before authoritative evaluation.
     /// Interactive loaders may show it provisionally; it never becomes model state.
@@ -2280,6 +2284,7 @@ pub(crate) struct Checkpoint {
     pub id: u64,
     pub document_id: String,
     pub doc: Arc<Document>,
+    user_named: bool,
     // Absent until a Form command needs to preserve this checkpoint's editor.
     form: Option<Arc<Option<Box<forms_prototype::Form>>>>,
     pub active_sketch: Option<u64>,
@@ -6952,6 +6957,7 @@ impl Session {
                 self.plugin_state.linked_files = linked_files_before;
                 self.design_revision = design_before;
                 self.document_id = identity_before;
+                self.user_named = before.user_named;
                 self.redo_watch = redo_watch_before;
                 self.open_drawing = open_drawing;
                 self.active_sheet_sketch = before.active_sheet_sketch.clone();
@@ -7156,6 +7162,7 @@ impl Session {
             id,
             document_id: self.document_id.clone(),
             doc: self.doc.clone(),
+            user_named: self.user_named,
             form: None,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
@@ -7220,6 +7227,7 @@ impl Session {
         });
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.doc = c.doc;
+        self.user_named = c.user_named;
         self.document_id = c.document_id;
         self.design_revision = solidcraft_doc::ids::new_design_revision();
         // A row put on the design after the checkpoint is gone with it.
@@ -7924,6 +7932,7 @@ impl Session {
                 // while the editor was open (#9223, #38464).
                 let base = base.unwrap_or(original);
                 computed.doc = base.doc;
+                computed.user_named = base.user_named;
                 // What this session was offered (a preview's build, the window's Join) is
                 // offered to the editor's model too.
                 let offered = std::mem::replace(&mut computed.model, base.model);
@@ -8574,6 +8583,7 @@ impl Session {
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.history_traversals = computed.history_traversals;
         self.doc = computed.doc;
+        self.user_named = computed.user_named;
         for change in link_reads {
             Arc::make_mut(&mut self.plugin_state.link_reads).insert(change.component);
             plugin::record_link_change(self, change.component, change.path, change.digest, true);
