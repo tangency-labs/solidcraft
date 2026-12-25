@@ -392,11 +392,7 @@ pub(super) fn paint_snap_marker(painter: &egui::Painter, at: OnScreen, snap: Sna
         }
         SnapKind::Midpoint(p) => {
             let s = at.screen(p);
-            let pts = vec![
-                egui::pos2(s.x, s.y - r - 1.0),
-                egui::pos2(s.x + r + 1.0, s.y + r),
-                egui::pos2(s.x - r - 1.0, s.y + r),
-            ];
+            let pts = vec![egui::pos2(s.x, s.y - r - 1.0), egui::pos2(s.x + r + 1.0, s.y + r), egui::pos2(s.x - r - 1.0, s.y + r)];
             painter.add(egui::Shape::convex_polygon(pts, bg, border));
             (s, "Midpoint")
         }

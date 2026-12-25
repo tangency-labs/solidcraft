@@ -464,7 +464,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat_body, has_parent, exploded, base_direction, (name, given_name), auto_marks)) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat_body, has_parent, exploded, base_direction, (name, given_name), auto_marks)) =
+        resolved
+    else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     let flat = flat_body.is_some();
@@ -548,11 +550,8 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             }
         } else if let Some(body) = &flat_body {
             let count = app.session.doc.bend_notes.iter().filter(|n| !n.hidden && n.face.path.is_empty() && n.face.body == *body).count();
-            let label = if count > 0 {
-                format!("Bend notes: {count} active (add missing)")
-            } else {
-                "Add bend notes (UP/DOWN, angle, R)".to_string()
-            };
+            let label =
+                if count > 0 { format!("Bend notes: {count} active (add missing)") } else { "Add bend notes (UP/DOWN, angle, R)".to_string() };
             if ui_kit::button(ui, label.as_str(), Button::Normal).clicked() {
                 add_bend_notes = true;
             }
@@ -648,9 +647,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             edit.read.4 = Some(next);
         }
     }
-    if add_bend_notes
-        && let Some(body) = flat_body
-    {
+    if add_bend_notes && let Some(body) = flat_body {
         if let Err(error) = app.run("sheet.bend_notes.add", json!({"body": body})) {
             app.set_status(error, true);
         }
@@ -1013,15 +1010,10 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
                             let lo = f64::from(lower_um) * 1e-3;
                             let max_mm = nom + up;
                             let min_mm = nom + lo;
-                            ui.label(format!(
-                                "ISO 286: {up:+.3} / {lo:+.3} mm  →  ({max_mm:.3} / {min_mm:.3})"
-                            ));
+                            ui.label(format!("ISO 286: {up:+.3} / {lo:+.3} mm  →  ({max_mm:.3} / {min_mm:.3})"));
                             if ui.small_button("Insert limits into text (Inventor style)").clicked() {
                                 let value_token = solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN;
-                                edit.text = format!(
-                                    "{value_token} ({max_mm:.prec$} / {min_mm:.prec$})",
-                                    prec = edit.decimals.max(2)
-                                );
+                                edit.text = format!("{value_token} ({max_mm:.prec$} / {min_mm:.prec$})", prec = edit.decimals.max(2));
                             }
                         }
                     }

@@ -192,20 +192,11 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     ui_kit::section_heading(ui, "Dimension Style");
 
     let preset_label = "Standard";
-    let presets = [
-        ("iso_decimal_point", "ISO (.)"),
-        ("iso_129_1", "ISO (,)"),
-        ("asme_y14_5", "ASME Y14.5"),
-    ];
+    let presets = [("iso_decimal_point", "ISO (.)"), ("iso_129_1", "ISO (,)"), ("asme_y14_5", "ASME Y14.5")];
     let mut preset_idx = presets.iter().position(|(id, _)| *id == current_profile.id).unwrap_or(0);
     let preset_names: Vec<&str> = presets.iter().map(|(_, name)| *name).collect();
     let preset_clicked = ui_kit::row(ui, preset_label, |ui| {
-        ui_kit::segmented(
-            ui,
-            &mut preset_idx,
-            &preset_names,
-            ui_kit::Segments { workspace_accent: true, ..Default::default() },
-        )
+        ui_kit::segmented(ui, &mut preset_idx, &preset_names, ui_kit::Segments { workspace_accent: true, ..Default::default() })
     });
     if preset_clicked
         && let Some((id, _)) = presets.get(preset_idx)
@@ -218,12 +209,7 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     let marker_label = "Decimal marker";
     let mut marker_idx = usize::from(current_profile.number.marker == DecimalMarker::Comma);
     let marker_clicked = ui_kit::row(ui, marker_label, |ui| {
-        ui_kit::segmented(
-            ui,
-            &mut marker_idx,
-            &[". Point", ", Comma"],
-            ui_kit::Segments { workspace_accent: true, ..Default::default() },
-        )
+        ui_kit::segmented(ui, &mut marker_idx, &[". Point", ", Comma"], ui_kit::Segments { workspace_accent: true, ..Default::default() })
     });
     if marker_clicked {
         let next_marker = if marker_idx == 0 { DecimalMarker::Point } else { DecimalMarker::Comma };
@@ -239,12 +225,7 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     let lz_label = "Leading zeros";
     let mut lz_selected = usize::from(!current_profile.number.leading_zero);
     let lz_clicked = ui_kit::row(ui, lz_label, |ui| {
-        ui_kit::segmented(
-            ui,
-            &mut lz_selected,
-            &["Show", "Hide"],
-            ui_kit::Segments { workspace_accent: true, ..Default::default() },
-        )
+        ui_kit::segmented(ui, &mut lz_selected, &["Show", "Hide"], ui_kit::Segments { workspace_accent: true, ..Default::default() })
     });
     if lz_clicked {
         let want_leading = lz_selected == 0;

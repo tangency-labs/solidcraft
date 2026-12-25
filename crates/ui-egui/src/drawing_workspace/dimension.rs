@@ -34,7 +34,9 @@ use solidcraft_engine::{
 use solidcraft_theme::Tokens;
 
 use super::close_panel;
-use super::edge_pick::{Of, Picked, Shape, at_scale, hovered_with_flat, paint_hover, paint_picked, paint_snap_marker, pick_with_flat, snap_on_shape, with_outline};
+use super::edge_pick::{
+    Of, Picked, Shape, at_scale, hovered_with_flat, paint_hover, paint_picked, paint_snap_marker, pick_with_flat, snap_on_shape, with_outline,
+};
 use crate::{
     SolveApp,
     drawing_sheet_page::{OnScreen, text_snap::TextSnap},
@@ -803,12 +805,7 @@ fn preview(app: &mut SolveApp, draft: &Draft, at: Vec2) -> Option<Preview> {
 /// `band * 2.0` paper mm of `point`, returning `(view_id, centre_paper, radius_paper, diameter_mm)`.
 fn centre_circle_hit(app: &SolveApp, sheet: u64, point: Vec2, band: f64) -> Option<(u64, Vec2, f64, f64)> {
     let drawing = app.session.drawing("drawing.inspect").ok()?;
-    let ids: Vec<u64> = drawing
-        .centre_circles
-        .iter()
-        .filter(|c| drawing.view(c.view).is_some_and(|v| v.sheet == sheet))
-        .map(|c| c.id)
-        .collect();
+    let ids: Vec<u64> = drawing.centre_circles.iter().filter(|c| drawing.view(c.view).is_some_and(|v| v.sheet == sheet)).map(|c| c.id).collect();
     if ids.is_empty() {
         return None;
     }
@@ -834,12 +831,7 @@ fn centre_circle_hit(app: &SolveApp, sheet: u64, point: Vec2, band: f64) -> Opti
 /// `point`, returning `(view_id, [a_paper, b_paper], a_json, b_json)`.
 fn centre_line_hit(app: &SolveApp, sheet: u64, point: Vec2, band: f64) -> Option<(u64, [Vec2; 2], Value, Value)> {
     let drawing = app.session.drawing("drawing.inspect").ok()?;
-    let ids: Vec<u64> = drawing
-        .centre_lines
-        .iter()
-        .filter(|l| drawing.view(l.view).is_some_and(|v| v.sheet == sheet))
-        .map(|l| l.id)
-        .collect();
+    let ids: Vec<u64> = drawing.centre_lines.iter().filter(|l| drawing.view(l.view).is_some_and(|v| v.sheet == sheet)).map(|l| l.id).collect();
     if ids.is_empty() {
         return None;
     }
@@ -957,11 +949,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             && let Ok(view_centre) = drawing.view_centre(view_id)
         {
             let radial = app.drawing_workspace.dimension_mode == Mode::Radial;
-            let text = if radial {
-                format!("R{}", format_style_mm(app, diam_mm * 0.5))
-            } else {
-                format!("Ø{}", format_style_mm(app, diam_mm))
-            };
+            let text = if radial { format!("R{}", format_style_mm(app, diam_mm * 0.5)) } else { format!("Ø{}", format_style_mm(app, diam_mm)) };
             // Place text offset slightly outward from the clicked rim point with a leader pointing
             // directly to the bolt circle rim when possible.
             let dir = (point - centre_paper).normalized().unwrap_or(Vec2::new(1.0, 1.0));
@@ -1036,9 +1024,9 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                     && let Some(value) = picked.snap_point(app, snap)
                 {
                     let paper = match snap {
-                        super::edge_pick::SnapKind::Endpoint(p)
-                        | super::edge_pick::SnapKind::Midpoint(p)
-                        | super::edge_pick::SnapKind::Center(p) => p,
+                        super::edge_pick::SnapKind::Endpoint(p) | super::edge_pick::SnapKind::Midpoint(p) | super::edge_pick::SnapKind::Center(p) => {
+                            p
+                        }
                     };
                     let pt = PointPick { paper, snap, value };
                     match &mut draft {
@@ -1148,9 +1136,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     }
     // The edge a click would take is shaded before the click, as the sketch's Dimension tool shades
     // the curve under the pointer: an edge of the picked view that is not picked yet.
-    let more = draft.as_ref().is_none_or(|d| {
-        if app.drawing_workspace.dimension_mode == Mode::Point { d.points.len() < 2 } else { d.picks.len() < 2 }
-    });
+    let more =
+        draft.as_ref().is_none_or(|d| if app.drawing_workspace.dimension_mode == Mode::Point { d.points.len() < 2 } else { d.picks.len() < 2 });
     if draft.is_none()
         && matches!(app.drawing_workspace.dimension_mode, Mode::Rapid | Mode::Diameter | Mode::Radial)
         && let Some((_view_id, centre_paper, radius_paper, diam_mm)) = centre_circle_hit(app, sheet, point, band)
@@ -1161,11 +1148,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         let r_screen = (radius_paper * at_scale(at)) as f32;
         painter.circle_stroke(c_screen, r_screen, stroke);
         let radial = app.drawing_workspace.dimension_mode == Mode::Radial;
-        let label = if radial {
-            format!("PCD R{}", format_style_mm(app, diam_mm * 0.5))
-        } else {
-            format!("PCD Ø{}", format_style_mm(app, diam_mm))
-        };
+        let label = if radial { format!("PCD R{}", format_style_mm(app, diam_mm * 0.5)) } else { format!("PCD Ø{}", format_style_mm(app, diam_mm)) };
         let pos = at.screen(point) + egui::vec2(10.0, -14.0);
         let font = egui::FontId::proportional(t.font_body);
         let galley = painter.layout_no_wrap(label, font, t.accent);
@@ -1175,9 +1158,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         app.drawing_workspace.dimension = draft;
         return;
     }
-    if more
-        && let Some((_view_id, [a_paper, b_paper], _, _)) = centre_line_hit(app, sheet, point, band)
-    {
+    if more && let Some((_view_id, [a_paper, b_paper], _, _)) = centre_line_hit(app, sheet, point, band) {
         let t = Tokens::get();
         let stroke = egui::Stroke::new(1.5, t.accent);
         painter.line_segment([at.screen(a_paper), at.screen(b_paper)], stroke);
@@ -1610,9 +1591,12 @@ mod tests {
                     revision: app.session.revision,
                     view: id,
                     picks,
+                    points: Vec::new(),
                     overall: false,
                     round_end: RoundEnd::Centre,
                     preview: None,
+                    last_error: None,
+                    last_preview_s: -1.0,
                     snap: None,
                 };
                 draft.set_overall(overall);
@@ -1656,8 +1640,19 @@ mod tests {
             assert_eq!(kind_for(&app, 0, std::slice::from_ref(corner), Vec2::new(200.0, 120.0)), None, "one corner alone measures nothing");
         }
         assert!(!boss.is_part_of_cylinder(), "the boss is a whole cylinder: {boss:?}");
-        let draft =
-            Draft { sheet, revision: 0, view: 0, picks: vec![left.clone()], overall: false, round_end: RoundEnd::Centre, preview: None, snap: None };
+        let draft = Draft {
+            sheet,
+            revision: 0,
+            view: 0,
+            picks: vec![left.clone()],
+            points: Vec::new(),
+            overall: false,
+            round_end: RoundEnd::Centre,
+            preview: None,
+            last_error: None,
+            last_preview_s: -1.0,
+            snap: None,
+        };
         assert!(draft.waits_for_second());
         assert!(!Draft { overall: true, ..draft }.waits_for_second(), "the overall size measures one corner's line");
 
@@ -1703,8 +1698,19 @@ mod tests {
         let past = kind_for(&app, 0, std::slice::from_ref(&boss), Vec2::new(178.0, 175.0)).unwrap_or_else(|| panic!("no kind past the boss's end"));
         assert!(past.get("cylinder").is_some(), "past its end, the boss's Ø: {past}");
         // A lone corner's line waits for a second line only where it shows no length.
-        let draft =
-            Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, round_end: RoundEnd::Centre, preview: None, snap: None };
+        let draft = Draft {
+            sheet,
+            revision: 0,
+            view: 0,
+            picks: vec![corner],
+            points: Vec::new(),
+            overall: false,
+            round_end: RoundEnd::Centre,
+            preview: None,
+            last_error: None,
+            last_preview_s: -1.0,
+            snap: None,
+        };
         assert!(draft.waits_for_second());
         let beside = Preview { at: Vec2::new(150.0, 143.0), marks: None, refused: None };
         assert!(!Draft { preview: Some(beside), ..draft }.waits_for_second(), "beside it, its length shows");
