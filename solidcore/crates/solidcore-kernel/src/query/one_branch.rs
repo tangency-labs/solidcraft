@@ -23,7 +23,9 @@
 //! holds across it with `J` the hull of what each piece has for a derivative in its own part of the
 //! box. An offset whose base has a crease jumps there: both sides of the equation part by the jump
 //! `e` then, so `|Y e|` is added beside `|Y G(p)|`, as for a gap between the surfaces, and all common
-//! points of the box in one plane are within the margin of `p`.
+//! points of the box in one plane are within the margin of `p`. They can be two then, one on either
+//! side of the jump and up to the order of `|Y e|` apart. So a jump proves nothing unless it is next to
+//! nothing beside the gap that the margin is for.
 //!
 //! `J` holds no `c`, so one box speaks for all the planes that cut the traces: in each plane that a
 //! point of a trace lies in, the one common point of the box is within the margin of that point, on
@@ -45,6 +47,14 @@ use crate::surface::surface::Surface;
 /// The least margin of a parameter against its size: the box must have an inside where the traces
 /// are exact.
 const LEAST_MARGIN: f64 = 1e-12;
+
+/// The most a surface may jump in the box, as a share of the gap at the traces: two common points on
+/// the two sides of such a jump lie within some thousandths of the margin of each other, which is one
+/// point to every tolerance the traces are held to. The rounding of a line that is no crease is far
+/// less.
+///
+/// Pinned by `two_curves_on_the_two_sides_of_a_jump_are_not_one`.
+const JUMP_SHARE: f64 = 1e-3;
 
 /// Two surfaces made ready for [`OneBranch::over`].
 pub struct OneBranch<'d> {
@@ -137,6 +147,9 @@ impl OneBranch<'_> {
         let Some((tangents, jump)) = self.tangents(boxes)? else {
             return Ok(false);
         };
+        if jump > JUMP_SHARE * apart {
+            return Ok(false);
+        }
         let strays = inverse.strays(tangents, along, margins);
         // (a jump leaves of the margin what the gap itself does not take)
         let miss = inverse.miss(round_up(apart + jump));
@@ -487,6 +500,35 @@ mod tests {
         ));
         let jumps = creased(&k, [0.0, 0.5, 1.0], 0.25);
         assert!(!one(&k, &raised, &jumps, across, 1e-9));
+    }
+
+    /// #34749 review: an offset jumps at a crease of its base, and may meet the other surface once on
+    /// either side of the jump. The one here, by 1/64 of slopes of 0.8 and 1, meets the plane at
+    /// `y = -0.010481` and at `y = -0.010472`. With a gap of 0.02 at the traces, twice what bounds the
+    /// jump, the two were taken for one.
+    #[test]
+    fn two_curves_on_the_two_sides_of_a_jump_are_not_one() {
+        let k = Kernel::default();
+        let (a, d) = (0.004, 1.0 / 64.0);
+        let raised = creased(&k, [0.0; 3], d);
+        let jumps = creased(&k, [a, 0.8, 1.0], d);
+        // at the base's `y` the offset lies `d (1 - cos)` lower than over a flat one, and `d sin` back
+        let traces = [0.8_f64, 1.0].map(|slope| {
+            let long = (1.0 + slope * slope).sqrt();
+            let y = (d * (1.0 - 1.0 / long) - a) / slope;
+            (y, y - d * slope / long)
+        });
+        for (y, back) in traces {
+            let p = jumps.evaluate_point(&k, Point2::new(0.5, y)).unwrap();
+            let q = raised.evaluate_point(&k, Point2::new(0.5, back)).unwrap();
+            assert!(p.distance(q) < 1e-15, "{y}");
+        }
+        let [(below, p), (above, q)] = traces;
+        assert!(below < -5e-4 && above > 5e-4 && q - p > 8e-6, "{traces:?}");
+        for apart in [1e-9, 0.01, 0.02] {
+            assert!(!one(&k, &raised, &jumps, [p, above], apart), "{apart}");
+            assert!(!one(&k, &jumps, &raised, [p, above], apart), "{apart}");
+        }
     }
 
     /// #34749 review: at the ends of two stretches. In each plane the box holds one common point at

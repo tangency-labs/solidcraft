@@ -1356,6 +1356,13 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     {
         return Some(Match::Piece);
     }
+    // A shell's inner wall over a piece of a face an earlier feature split (`F4:inner(X#[…])`), or a
+    // piece of that wall: the older form wrote the piece's qualifier at the end of the name
+    // (`F4:inner:X#[…]`), where it made the wall a piece of the wall over the whole face, so a name
+    // saved as that wall, before the face was split, still finds it (#38864).
+    if crate::naming::inner_stem(crate::naming::strip_piece(current)).as_deref() == Some(name) {
+        return Some(Match::Piece);
+    }
     // The named piece, told apart by the faces around it: they still bound this piece, directly or
     // through a blend that replaced the edge it shared with them (`F4:blend:A|B` rounds the edge
     // between A and B, and is named after it, so it still tells them apart). Or the face it was a
@@ -1372,6 +1379,21 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     if let Some((stem, around)) = crate::piece_names::piece_parts(name)
         && (crate::naming::parent_piece(current).is_some_and(|parent| stands_for(parent, stem))
             || (stands_for(current, stem) && !around.is_empty() && name.ends_with(']')))
+        && info.is_some_and(|i| {
+            around.iter().all(|f| i.bounds.contains(*f) || own.contains(f) || i.bounds.iter().any(|bound| rounds_the_edge(bound, current, f)))
+        })
+    {
+        return Some(Match::Piece);
+    }
+    // A name saved as a shell's inner wall over a piece (`F4:inner(X#[…])`) finds the wall over the
+    // face whole again since, or a piece of it, when the faces that told the piece apart still bound
+    // it: the older form wrote the qualifier at the end of the name (`F4:inner:X#[…]`), where the
+    // check above read it as a piece's (#38864). Only a piece told apart by faces: a numbered one
+    // (`F4:inner(X#1)`) says nothing about which part of the face it was, whatever its number.
+    if let Some(stem) = crate::naming::inner_stem(name)
+        && let Some((_, around)) = crate::naming::inner_offset(name).and_then(|(_, x)| crate::piece_names::piece_parts(x))
+        && !around.is_empty()
+        && (crate::naming::parent_piece(current) == Some(stem.as_str()) || (current == stem && name.ends_with("])")))
         && info.is_some_and(|i| {
             around.iter().all(|f| i.bounds.contains(*f) || own.contains(f) || i.bounds.iter().any(|bound| rounds_the_edge(bound, current, f)))
         })

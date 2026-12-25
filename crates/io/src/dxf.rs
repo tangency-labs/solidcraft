@@ -2002,6 +2002,20 @@ mod tests {
         assert!(read_dxf("AutoCAD Binary DXF\r\n").is_err());
     }
 
+    /// The attributes of an inserted block (a title block's values) are named as left out. The
+    /// SEQEND record that closes them is not an entity, and is not.
+    #[test]
+    fn a_blocks_attributes_are_left_out_without_the_mark_that_ends_them() {
+        let read = |entities: &str| {
+            let blocks = "0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~0~LINE~10~0~20~0~11~1~21~0~0~ENDBLK~0~ENDSEC~";
+            read_dxf_counting(&format!("{blocks}0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap()
+        };
+        let attribute = "0~ATTRIB~10~0~20~0~40~1~1~X~2~TAG~";
+        let (geometry, left_out) = read(&format!("0~INSERT~2~B~66~1~10~0~20~0~{attribute}{attribute}0~SEQEND~8~0~0~POINT~10~5~20~5~"));
+        assert_eq!(geometry, [Geom2::Line(Vec2::ZERO, Vec2::new(1.0, 0.0)), Geom2::Point(Vec2::new(5.0, 5.0))]);
+        assert_eq!(left_out, [("ATTRIB".to_string(), 2)]);
+    }
+
     /// A DWG handed to Insert DXF says it is a DWG, not that it lacks an ENTITIES section (#19131).
     #[test]
     fn dwg_says_it_is_a_dwg() {

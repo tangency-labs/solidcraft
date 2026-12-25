@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
 use solidcraft_smlib::history::Order;
-use solidcraft_smlib::{Brep, CheckLevel, Error as SmError};
+use solidcraft_smlib::{Brep, CheckLevel, Error as SmError, ShellRules};
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
@@ -146,6 +146,21 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             why: why @ (solidcore_ops::OffsetRefusal::DraftConeCloses | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex),
             ..
         }) => KernelError::Invalid(format!("{op}: {why}")),
+        // A drafted plane whose angle its hinge, or a right angle to the pull, cannot take (#29743):
+        // a geometric refusal naming the largest draft angle the face can turn by (an upper limit:
+        // the body may still be refused below it), in degrees as angles are entered.
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::DraftBeyondHinge { largest }, .. }) => {
+            KernelError::Invalid(format!(
+                "{op}: a drafted plane's line on the neutral plane is too near the pull for the draft angle; the face can turn by at most {}°",
+                fitting_degrees(largest)
+            ))
+        }
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::DraftLeansPastSquare { largest }, .. }) => {
+            KernelError::Invalid(format!(
+                "{op}: the drafted plane's own lean plus the draft angle reaches a right angle to the pull; a draft angle of at most {}° keeps it below",
+                fitting_degrees(largest)
+            ))
+        }
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: why @ solidcore_ops::OffsetRefusal::SectionOrderLost { .. }, .. }) => {
             KernelError::Invalid(format!("{op}: {why}"))
         }
@@ -157,6 +172,13 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         SmError::NoEffect => KernelError::Failed(format!("SMLib made no change: the {op} reported success but moved no face onto its new surface")),
         e => failed(op, "operation", e),
     })
+}
+
+/// A largest draft angle in radians, in degrees to four places rounded toward zero, so that the
+/// angle shown is within the limit too (rounding 84.99999° up to 85° could name one past it).
+fn fitting_degrees(radians: f64) -> String {
+    let degrees = radians * (180.0 / std::f64::consts::PI);
+    format!("{:.4}", (degrees * 1e4).trunc() / 1e4)
 }
 
 /// The refusal of `op`'s wall of `wall` mm that leaves no cavity: how far in from the faces it
@@ -458,21 +480,21 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
     // A refusal comes with the kernel's own, where the shell itself was refused.
-    let once = |t: f64| {
+    let once = |t: f64, rules: ShellRules| {
         crate::validation::validating(crate::Validation::EachStep, || {
             let (result, walls) =
-                tagged.shell_faces_with_walls(&opened, -t).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
+                tagged.shell_faces_with_walls(&opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
             finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
         })
         .0
     };
     // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
     // with that drawing (#36869); the refusal shown is the first ([`answers`]).
-    let settled = |t: f64| {
+    let settled = |t: f64, rules: ShellRules| {
         let drawings = std::cell::Cell::new(0_u32);
         let draw = || {
             drawings.set(drawings.get() + 1);
-            once(t)
+            once(t, rules)
         };
         let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
             answers(done.as_ref().err().map(|refusal| &refusal.0), drawings.get() > 1)
@@ -485,23 +507,49 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // part ([`solidcore_ops::session::mating_parted_tangent_edges`]); a wall that builds or is
     // refused for anything else stands as upstream's construction makes it. A body with no
     // such edge offsets the same way twice, only where the first wall was refused.
-    let attempt = |t: f64| {
-        let first = match settled(t) {
-            Err(first) if edges_too_wide(&first.0) || first.1.as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => first,
-            stands => return stands,
-        };
+    //
+    // A shell the kernel still refuses is tried last by the rules for a curved wall that touches
+    // its neighbours at a corner (solidcore#3776): after every way that builds it without them, so
+    // that what builds without them keeps its body. A fast run leaves them to the certified run,
+    // which may build the shell without them; it says so, or the evaluation could keep its refusal
+    // as final. That holds with no certified run behind it too: a preview would show, and offer to
+    // later picks, a body OK does not make.
+    //
+    // What a try after the first refusal leaves: a wall that builds; a stop or an internal failure
+    // of its own, which is the answer (#34749 review); else the first refusal, with its words, its
+    // SMLib error and its failure code as they were.
+    let retried = |first: Box<(KernelError, Option<SmError>)>, again: &dyn Fn() -> std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
         let code = crate::failure::code_for(&first.0);
-        match solidcore_ops::session::mating_parted_tangent_edges(true, || settled(t)) {
-            // a stop or an internal failure of the second try is the answer (#34749 review)
-            Err(end) if ends_the_search(&end.0) => Err(end),
-            // a second refusal leaves the first one's words, its SMLib error and its failure code
-            // as they were
-            Err(_) => {
+        match again() {
+            Err(refusal) if !ends_the_search(&refusal.0) => {
                 let (error, failure) = *first;
                 Err(Box::new((crate::failure::remember(error, code), failure)))
             }
-            made => made,
+            answer => answer,
         }
+    };
+    let without_touching_rules = |t: f64| match settled(t, ShellRules::Usual) {
+        Err(first) if edges_too_wide(&first.0) || first.1.as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => {
+            retried(first, &|| solidcore_ops::session::mating_parted_tangent_edges(true, || settled(t, ShellRules::Usual)))
+        }
+        stands => stands,
+    };
+    let attempt = |t: f64| {
+        let first = match without_touching_rules(t) {
+            Err(first)
+                if !crate::smlib_boolean::stopped(&first.0)
+                    && first.1.as_ref().is_some_and(rules_may_cure)
+                    && tagged.curved_wall_at_four_face_corner().unwrap_or(false) =>
+            {
+                first
+            }
+            stands => return stands,
+        };
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return Err(first);
+        }
+        retried(first, &|| settled(t, ShellRules::TouchingWalls))
     };
     // The first of `walls` that builds. A stop or an internal failure of a thinner wall's try ends
     // the search as a wall that builds does, and is the answer (#34749 review).
@@ -579,6 +627,13 @@ pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
         SmError::WallFolds { largest: Some(l), .. } if l.is_finite() && *l >= 0.0 && *l < thickness => Some(*l),
         _ => None,
     }
+}
+
+/// A refusal of the shell's offset, which other rules for it can cure: not of its arguments or for
+/// want of room inside, found before any offset is made, and not for two faces measured apart at a
+/// corner ([`gap_left_open`]), which a fast run refuses at once and finally (#37063).
+fn rules_may_cure(e: &SmError) -> bool {
+    !matches!(e, SmError::Argument | SmError::NoRoom | SmError::WallLeavesNoRoom { .. }) && gap_left_open(e).is_none()
 }
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
