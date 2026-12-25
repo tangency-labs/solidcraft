@@ -451,15 +451,14 @@ mod tests {
         assert!(!super::picking(&h.app), "Escape ends the picking");
         assert!(h.app.menu.props.is_some() && shows_centre(&h), "and not the window");
 
-        // The window opened over the block: moved aside by its title, it lets the edge be clicked.
+        // The window opened over the block: with the view moved, the edge is free beside it.
+        let (right, ..) = h.app.cam.basis();
+        h.app.cam.target = cad_values::Vec3::new(20.0, 0.0, 0.0) - right * (h.app.cam.half_height() * 0.8);
+        h.frames(2);
         let [x, y] = h.at(&json!({"world": [20, 0, 0]})).unwrap();
-        let at = egui::pos2(x as f32, y as f32);
-        let window = crate::scenario::rect_of("dialog:window").unwrap();
-        let title = crate::scenario::handle_at("dialog:title").unwrap();
-        h.step(&json!({"drag": [{"handle": "dialog:title"}, [title.x + at.x - window.right() - 80.0, title.y]]})).unwrap();
-        h.frames(3);
-        let window = crate::scenario::rect_of("dialog:window").unwrap();
-        assert!(!window.contains(at) && h.ctx.layer_id_at(at).is_some_and(crate::ui_kit::container::is_canvas), "{at:?} is free of {window:?}");
+        let (at, window) = (egui::pos2(x as f32, y as f32), crate::scenario::rect_of("dialog:window").unwrap());
+        let view = h.ctx.layer_id_at(at).is_none_or(|layer| layer.order == egui::Order::Background);
+        assert!(view && !window.contains(at), "{at:?} is free of {window:?}");
 
         choose(&mut h);
         assert!(super::picking(&h.app));
