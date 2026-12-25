@@ -169,7 +169,7 @@ fn cylinder(k: &Kernel, z0: f64, spline: bool) -> On {
 
 /// The torus of radii 20 and 10 about z, the outside of it over y > 0, or its B-spline form. The
 /// picked edge runs along its outer equator, of radius 30, `h` up its meridians, so a strip has
-/// the area int_0^d (20 + 10 cos(t / 10)) / 30 dt = (20 d + 100 sin(d / 10)) / 30 a length.
+/// the area `int_0^d` (20 + 10 cos(t / 10)) / 30 dt = (20 d + 100 sin(d / 10)) / 30 a length.
 pub(super) fn torus(k: &Kernel, spline: bool) -> On {
     let part = Extent2d::from_bounds(0.0, -90.0, 180.0, 90.0);
     let options = TorusOptions::default();
@@ -425,7 +425,7 @@ fn a_side_at_an_inside_corner_ends_on_its_neighbour() {
 /// The same step, 3 deep, on the other surfaces, its wall a ruling or a meridian: moved 2 the strip
 /// is 10 long. On the cone, whose strip widens downwards, from a corner at `s` = 1 with the wall
 /// leaning away 0.1 a length: 9 long and, with R = 18 sqrt 5 the circle's distance from the apex,
-/// int_0^2 0.1 t (R + t) / R dt = 0.2 + 0.8 / (3 R) more beside it (the moved edge runs on 0.2
+/// `int_0^2` 0.1 t (R + t) / R dt = 0.2 + 0.8 / (3 R) more beside it (the moved edge runs on 0.2
 /// straight on the unrolled cone, 0.2^3 / (6 R) from that).
 #[test]
 fn a_side_at_an_inside_corner_ends_on_its_neighbour_on_every_surface() {
@@ -451,7 +451,7 @@ fn a_side_at_an_inside_corner_ends_on_its_neighbour_on_every_surface() {
 /// The step's inside corner filled at radius 4 about (4, -4): the edge from (4, 0) runs into the
 /// fill, which curves down and out. Moved down 1 it runs on to the fill at s = 4 - sqrt(4^2 - 3^2),
 /// gaining 6 beside the fill and, over it,
-/// int_3^4 sqrt(16 - y^2) dy = 4 pi - 1.5 sqrt 7 - 8 asin(3/4).
+/// `int_3^4` sqrt(16 - y^2) dy = 4 pi - 1.5 sqrt 7 - 8 asin(3/4).
 #[test]
 fn a_side_ends_on_a_neighbour_that_curves_outward() {
     let mut k = Kernel::default();
