@@ -1604,7 +1604,7 @@ pub fn law_fits_band(
 /// over the least weight, the radius itself being at most `max |x_h / w|`; one more rounding
 /// for the division. A bound that overflows (control radii near the largest float over a
 /// small weight) is refused rather than let every radius through.
-fn rational_radius_error(points: &[crate::nurbs::math::CPoint], rounds: usize) -> Result<f64> {
+fn rational_radius_error(points: &[CPoint], rounds: usize) -> Result<f64> {
     let (mut most_h, mut most_r, mut most_w, mut least_w) =
         (0.0_f64, 0.0_f64, 0.0_f64, f64::INFINITY);
     for c in points {
