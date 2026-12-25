@@ -18,7 +18,8 @@ use crate::ids::ObjectId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Doubt {
     /// Something in it is told from its like by a number alone: an edge (`~k`), a piece (`#k`), the
-    /// edge a blend rounds (`blend(3)`), a face by its place in a body or file (`face:12`).
+    /// edge a blend rounds (`blend(3)`), or a place in a list, such as a face's in a body or file
+    /// (`face:12`) and a curve's among those that split a face (`split:in:2`).
     Counted,
     /// It names a face of a linked design by a digest of its name there, feature numbers included.
     Linked,
@@ -139,7 +140,11 @@ impl Writer<'_> {
         match role {
             Role::Index(_) => self.doubt(Doubt::Counted),
             // A curve may be called `F10`, but a feature before a colon is a name inside the text.
-            Role::Side { curve, .. } => {
+            Role::Side { curve, profile } => {
+                // The profile by its place among those of a loft.
+                if profile.is_some() {
+                    self.doubt(Doubt::Counted);
+                }
                 let inside = curve.rsplit_once(':').is_some_and(|(before, _)| before.split(':').any(|part| feature_number(part).is_some()));
                 if inside || holds_an_id(curve) {
                     self.doubt(Doubt::Unreadable);
@@ -166,8 +171,7 @@ impl Writer<'_> {
         if parts.contains(&"link") {
             self.doubt(Doubt::Linked);
         }
-        // `mesh:<digest>:face:<k>`: a face by its place, as `face:<k>` is.
-        if matches!(parts.as_slice(), [.., "face", k] if number::<u32>(k).is_some()) {
+        if counts(&parts) {
             self.doubt(Doubt::Counted);
         }
         let last = parts.len().saturating_sub(1);
@@ -191,6 +195,27 @@ impl Writer<'_> {
             .collect();
         written.join(":")
     }
+}
+
+/// Whether the parts of a role hold a bare number for a place in a list, where an edit can put
+/// something else: `mesh:<digest>:face:4`, `fit_zone:3`, `split:in:2.out:3`, `fold:1`, or a form's
+/// patch (`FormPatch12`). Two numbers are no such place: the id of a sketch point (`point:3:bore`),
+/// and the segment of a tool's own profile (`bore:side:0`), which is the same in every design. The
+/// profile of a lip's groove is the rim it is cut in, so its segments are places again.
+fn counts(parts: &[&str]) -> bool {
+    let bare = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    parts.iter().enumerate().any(|(k, part)| {
+        let before = |back: usize| k.checked_sub(back).and_then(|at| parts.get(at)).copied();
+        if part.starts_with("Form") && part.ends_with(|c: char| c.is_ascii_digit()) {
+            return true;
+        }
+        match before(1) {
+            _ if !bare(part.split('.').next().unwrap_or(part)) => false,
+            Some("point") => false,
+            Some("side") => matches!(before(2), None | Some("groove")),
+            _ => true,
+        }
+    })
 }
 
 /// The feature `part` names, if it is `F<n>`.

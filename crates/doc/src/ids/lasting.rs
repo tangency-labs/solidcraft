@@ -97,7 +97,8 @@ pub enum NoLastingId {
     NoFeature,
     /// A face of a linked design, whose id is the one it has there.
     Linked,
-    /// Only a number tells it from its like (`~2`, `#2`, `face:12`), and that number can move on.
+    /// Only a number tells it from its like (`~2`, `#2`, `face:12`, `split:in:2`), and that number
+    /// can move on.
     Counted,
     /// The name was worked out from geometry (`exact: false`), which an edit can fool.
     FromGeometry,
@@ -506,6 +507,15 @@ mod tests {
             ("F2:face:7", Counted),
             ("F2:face:7#[F4:-x]", Counted),
             ("F2:mesh:0a1b:face:7", Counted),
+            ("F2:side:s1.l4", Counted),
+            ("F2:fit_zone:3", Counted),
+            ("F2:overlap:l1:face:3", Counted),
+            ("F2:groove:side:3", Counted),
+            ("F2:space3:flank:0", Counted),
+            ("F2:FormPatch12", Counted),
+            ("F1:+z#[F2:split:in:2]", Counted),
+            ("F1:+z#[F2:split:left:1.out:2]", Counted),
+            ("F1:+z#[F2:fold:1]", Counted),
             ("F5:blend(3)", Counted),
             ("F5:blend(F1:+x|F1:+z~2)", Counted),
             ("F5:inner(F2:top#2)", Counted),
@@ -535,8 +545,20 @@ mod tests {
         assert_eq!(edge("F1:+z|F2:bore:side:0~2").own, Err(Counted));
         assert_eq!(edge("F1:+z#2|F2:bore:side:0").own, Err(Counted));
         assert_eq!(edge("F1:+z|F2:bore:side:0@F3.1").own, Err(PatternCopy));
-        // A copy of a pattern whose numbers stay, and a curve that happens to be called F2.
-        for name in ["F2:bore:side:0@F7.2", "F2:side:F2", "F4:bend.inner:F2:side:l1"] {
+        // A copy of a pattern whose numbers stay, a curve that happens to be called F2, points and
+        // curves with a number for their id, and the sides a single curve or plane splits off.
+        for name in [
+            "F2:bore:side:0@F7.2",
+            "F2:side:F2",
+            "F2:side:4",
+            "F2:point:p3:bore:side:0",
+            "F2:point:3:csink:side:1",
+            "F2:rib1:side:0",
+            "F2:bend.end0",
+            "F1:+z#[F2:split:in]",
+            "F1:+z#[F2:split:-]",
+            "F4:bend.inner:F2:side:l1",
+        ] {
             assert!(face(name).own.is_ok(), "{name}");
         }
         // Not exact: no id, and none for the face it may be a piece of.
@@ -745,6 +767,29 @@ mod tests {
         assert_eq!(ids["F3:bore:side:0"].own.unwrap().to_string(), "64c04f91-9077-5c6c-a0c9-537aa5cc45d9");
         let placed: BTreeSet<LastingId> = doc.occurrences.iter().map(|o| key().placement(ObjectId::numbered(o.id)).unwrap()).collect();
         assert_eq!(placed.len(), 2);
+    }
+
+    /// Two bores of one hole feature at two points of a sketch are named after their points. When one
+    /// point goes, the other bore keeps its id.
+    #[test]
+    fn a_bore_at_a_sketch_point_keeps_its_id_when_another_point_goes() {
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let mut point = |x, y| {
+            let i = sketch.add_point(cad_values::Vec2::new(x, y), None).unwrap();
+            sketch.points[i].id.clone()
+        };
+        let (first, second) = (point(20.0, 30.0), point(60.0, 30.0));
+        let points = json!({"id": 2, "name": "Points", "type": "sketch", "plane": {"type": "origin", "name": "XY"}, "sketch": sketch});
+        let drilled = |ids: &[&str]| {
+            let mut hole = bore(3, 0.0, 0.0);
+            hole["points"] = json!({"sketch": 2, "ids": ids});
+            let (doc, model) = built(&[plate(), points.clone(), hole]);
+            walls(&doc, &model)
+        };
+        let (both, one) = (drilled(&[&first, &second]), drilled(&[&second]));
+        assert_eq!((both.len(), one.len()), (2, 1));
+        assert_ne!(both[&(20, 30)].1.own.unwrap(), both[&(60, 30)].1.own.unwrap());
+        assert_eq!(one[&(60, 30)], both[&(60, 30)]);
     }
 
     /// Renaming the design, the part, the placements, the features and the body, giving the part a
