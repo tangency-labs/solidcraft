@@ -470,6 +470,7 @@ pub struct Smooth {
     pub strength: f64,
     /// 1 to 100.
     #[serde(default = "one")]
+    #[schemars(range(min = 1, max = 100))]
     pub iterations: usize,
     /// Control points unless `surface` is given.
     #[serde(default = "control_points")]
@@ -543,6 +544,7 @@ pub struct MakeCircular {
     /// on a body.
     pub line: Option<super::types::AxisLine>,
     /// Number of equal sectors around the axis, 2..64.
+    #[schemars(range(min = 2, max = 64))]
     pub sectors: usize,
     #[serde(default)]
     pub keep: CircularKeep,
