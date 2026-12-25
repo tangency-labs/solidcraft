@@ -7326,16 +7326,59 @@ fn a_cut_tapped_hole_draws_its_thread_over_the_hatching() {
     assert!(ends.iter().any(|(p, q)| p.x.min(q.x) < 2.0 && p.x.max(q.x) > 2.0), "the root line lies on the hatching: {ends:?}");
 }
 
-/// A plate 0.5 mm thick, cut across: its cut face is 0.25 mm wide on paper at 1:2, too thin for a
-/// hatch line, so it is painted solid.
+/// The 0.5 mm plate is 0.25 mm wide at 1:2. It takes solid paint by default and
+/// clipped strokes when thin-face hatching is explicitly selected.
 #[test]
 fn a_thin_cut_face_is_filled() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 0.5, "body_name": "Plate"}));
-    let (s, cut) = front_section(s, &[[20.0, -10.0], [20.0, 10.0]]);
+    let (mut s, cut) = front_section(s, &[[20.0, -10.0], [20.0, 10.0]]);
     let (set, hatches) = drawn_hatches(&s, cut);
     let plate = hatch_of(&set, &hatches, "Plate");
-    assert!(plate.filled && plate.strokes.is_empty() && plate.regions.len() == 1, "{plate:?}");
+    assert_eq!(plate.regions.len(), 1);
+    assert!(plate.filled && plate.strokes.is_empty(), "{plate:?}");
+
+    let steps = s.undo.len();
+    let edited = edit_view(&mut s, cut, json!({"hatch_thin_faces": true}));
+    assert!(edited["changed"].as_array().unwrap().contains(&json!("hatch_thin_faces")));
+    assert_eq!(s.undo.len(), steps + 1);
+    let (set, hatches) = drawn_hatches(&s, cut);
+    let plate = hatch_of(&set, &hatches, "Plate");
+    assert!(!plate.filled && !plate.strokes.is_empty(), "{plate:?}");
+    assert_hatching_inside(plate);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect_view(&mut s, cut)["hatch_thin_faces"], false);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(inspect_view(&mut s, cut)["hatch_thin_faces"], true);
+}
+
+#[test]
+fn thin_section_hatches_are_local_to_each_copy_and_unavailable_on_offset_views() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 0.5, "height": 20, "body_name": "Plate"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    let cut = with_section(&mut s, front);
+    let half = section_of(&mut s, front, SectionKind::Half, &[[-5.0, 2.0], [40.0, 2.0], [40.0, 22.0]], ArrowSide::Right);
+    let offset = section_of(&mut s, front, SectionKind::Offset, &[[-5.0, 2.0], [40.0, 2.0], [40.0, 8.0], [110.0, 8.0]], ArrowSide::Right);
+    for other in [front, offset] {
+        assert!(inspect_view(&mut s, other).get("hatch_thin_faces").is_none());
+        assert!(edit_refused(&mut s, other, json!({"hatch_thin_faces": true})).contains("non-offset section"));
+    }
+    edit_view(&mut s, half, json!({"hatch_thin_faces": true}));
+    let (set, hatches) = drawn_hatches(&s, half);
+    assert!(!hatch_of(&set, &hatches, "Plate").strokes.is_empty());
+    for other in [cut, offset] {
+        let (set, hatches) = drawn_hatches(&s, other);
+        assert!(hatch_of(&set, &hatches, "Plate").filled);
+    }
+    edit_view(&mut s, cut, json!({"hatch_thin_faces": true}));
+    let copy = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(cut), "sheet": "Sheet 1"})))[0];
+    assert_eq!(inspect_view(&mut s, copy)["hatch_thin_faces"], true);
+    edit_view(&mut s, copy, json!({"hatch_thin_faces": false}));
+    assert_eq!(inspect_view(&mut s, copy)["hatch_thin_faces"], false);
+    assert_eq!(inspect_view(&mut s, cut)["hatch_thin_faces"], true);
 }
 
 /// Only the bodies the section cuts are hatched: not a mesh body, which is drawn whole, nor a
