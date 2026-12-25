@@ -707,6 +707,13 @@ mod web {
             storage.get_item(&crate::prefs_key()).map_err(|_| "browser settings could not be read".to_owned())
         }
 
+        /// Load `prefs` into `self.app`, keeping this tab's live session-only language.
+        fn reload_merged_prefs(&mut self, prefs: &str) {
+            let live = self.app.preferences.language.clone();
+            self.app.load_prefs(prefs);
+            self.app.preferences.language = live;
+        }
+
         /// A settings change goes to the browser's storage in the frame it is made, and from
         /// there to the other open tabs (#8644). Input is what changes settings, so a frame with
         /// none, or with only pointer motion, is skipped unless it follows one with input or a
@@ -718,11 +725,21 @@ mod web {
                 return;
             }
             let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
-            let Some(prefs) = self.prefs_writer.take(prefs) else { return };
-            let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &prefs));
-            if !matches!(stored, Some(Ok(()))) {
-                log::warn!("settings: the browser's storage did not take them; they are saved again later");
-                self.prefs_writer.refused();
+            let stored_now = Self::stored_prefs().ok().flatten();
+            let merged = solidcraft_ui_egui::prefs::merge_concurrent_prefs(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
+            let changed_by_other = merged != prefs;
+            let Some(to_write) = self.prefs_writer.take(merged) else { return };
+            let need_write = stored_now.as_deref() != Some(to_write.as_str());
+            if need_write {
+                let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &to_write));
+                if !matches!(stored, Some(Ok(()))) {
+                    log::warn!("settings: the browser's storage did not take them; they are saved again later");
+                    self.prefs_writer.refused();
+                    return;
+                }
+            }
+            if changed_by_other {
+                self.reload_merged_prefs(&to_write);
             }
         }
 
@@ -1753,8 +1770,14 @@ mod web {
             if !self.launch.persists() {
                 return;
             }
-            let Some(prefs) = self.persisted_prefs(|| Ok(storage.get_string(&crate::prefs_key()))) else { return };
-            storage.set_string(&crate::prefs_key(), prefs);
+            let stored_now = storage.get_string(&crate::prefs_key());
+            let Some(prefs) = self.persisted_prefs(|| Ok(stored_now.clone())) else { return };
+            let merged = solidcraft_ui_egui::prefs::merge_concurrent_prefs(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
+            storage.set_string(&crate::prefs_key(), merged.clone());
+            self.prefs_writer.loaded(merged.clone());
+            if merged != prefs {
+                self.reload_merged_prefs(&merged);
+            }
             #[cfg(feature = "usage-stats")]
             storage.set_string(&crate::channel::key(solidcraft_ui_egui::usage_stats::STORAGE_KEY), self.app.usage_stats_for_storage());
         }
