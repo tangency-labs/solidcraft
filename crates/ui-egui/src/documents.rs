@@ -3427,11 +3427,14 @@ pub(crate) fn close_clean_tab(
         let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
+    // An Assistant that does not show the tabs it opens does not change the tab shown either: it
+    // goes on in that design behind, as after its `document.activate`.
+    let shows = turn.is_none_or(|_| app.preferences.agent_follow_opened_tabs);
     close_with_next(app, at, false, discard, None);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
-    if let Some(target_tab) = activate_after
+    if let Some(target_tab) = activate_after.filter(|_| shows)
         && let Some(new_idx) = app.docs.tab_index(target_tab)
         && new_idx != app.docs.active
     {
@@ -10197,6 +10200,46 @@ mod tests {
         assert_eq!(a.docs.closing_busy, None, "no confirmation is asked");
         assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "the turn goes on");
         assert_eq!(a.agent_chat.target_tab(), Some(main_tab), "in the tab shown");
+    }
+
+    /// `then_activate` names where the Assistant goes on. It changes the tab shown only when the
+    /// Assistant shows the tabs it opens; a client that is no Assistant turn still shows the one it names.
+    #[test]
+    fn an_assistant_working_behind_does_not_change_the_tab_shown_as_it_closes_one() {
+        for follows in [false, true] {
+            let mut a = app();
+            a.preferences.agent_shared_session = true;
+            a.preferences.agent_follow_opened_tabs = follows;
+            let mut first_bg = Session::default();
+            first_bg.mark_saved();
+            let id_first = first_bg.document_id.clone();
+            open_tab_behind(&mut a, first_bg).unwrap();
+            let tab_first = a.docs.slot(1).expect("first background slot").tab;
+
+            let mut working_bg = Session::default();
+            working_bg.mark_saved();
+            open_tab_behind(&mut a, working_bg).unwrap();
+            let tab_working = a.docs.slot(1).expect("a tab opened behind goes next to the one shown").tab;
+            let shown_tab = a.docs.active_tab();
+
+            a.agent_chat.start_test_turn(&a.session, Some(tab_working));
+            let turn = a.agent_chat.active_turn().unwrap();
+            close_clean_tab(&mut a, tab_working, &json!({"then_activate": id_first}), Some(&turn)).unwrap();
+            assert_eq!(a.docs.current_tab(), if follows { tab_first } else { shown_tab }, "follows {follows}");
+            assert!(turn.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(a.agent_chat.target_tab(), Some(tab_first), "follows {follows}: turn goes on there");
+        }
+        let mut a = app();
+        let mut first_bg = Session::default();
+        first_bg.mark_saved();
+        let id_first = first_bg.document_id.clone();
+        open_tab_behind(&mut a, first_bg).unwrap();
+        let mut extra_bg = Session::default();
+        extra_bg.mark_saved();
+        open_tab_behind(&mut a, extra_bg).unwrap();
+        let extra_tab = a.docs.slot(1).expect("extra background slot").tab;
+        close_clean_tab(&mut a, extra_tab, &json!({"then_activate": id_first}), None).unwrap();
+        assert_eq!(a.session.document_id, id_first, "asked for by a client of its own");
     }
 
     /// `document.close` with `discard: true` closes a design with unsaved changes, behind the shown
