@@ -862,10 +862,10 @@ fn a_script_that_shows_another_tab_cannot_go_back_there() {
 fn a_stopped_script_cannot_forget_another_tabs_checkpoint() {
     let (mut app, tx, ctx, _, second) = app_with_two_tabs_in_a_call(false);
     let taken = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "edit.checkpoint", "params": {}}))["result"]["checkpoint"].clone();
-    let other = |app: &SolveApp| held(&app.docs.slots[1].as_ref().unwrap().session);
-    let slot = app.docs.slots[1].as_mut().unwrap();
+    let other = |app: &mut SolveApp| held(&app.docs.slot_mut(1).unwrap().session);
+    let slot = app.docs.slot_mut(1).unwrap();
     while slot.session.checkpoint() < taken.as_u64().unwrap() {}
-    let checkpoints = other(&app);
+    let checkpoints = other(&mut app);
     cancel(&mut app);
     for forget in [true, false] {
         let mut back = restore(&taken);
@@ -873,7 +873,7 @@ fn a_stopped_script_cannot_forget_another_tabs_checkpoint() {
         back["document"] = json!(second);
         let refused = chat_tool(&mut app, &tx, &ctx, "engine.execute", back);
         assert_eq!(refused["ok"], false, "{forget}: {refused}");
-        assert_eq!(other(&app), checkpoints, "{forget}");
+        assert_eq!(other(&mut app), checkpoints, "{forget}");
     }
 }
 
