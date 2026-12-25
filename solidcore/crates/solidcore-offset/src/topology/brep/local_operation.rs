@@ -4947,7 +4947,8 @@ pub struct MovedSupport {
 /// motion does, a cylinder's and a torus's axis either way round, and a plane slides along itself
 /// and a cylinder along its axis no further than the tilt takes them.
 ///
-/// `None`: `motion` itself, where it has no such part, or the support has none that is known.
+/// `None`: `motion` itself, where it has no such part, the support has none that is known, or what
+/// is left turns it by a right angle or more.
 ///
 /// # Errors
 ///
@@ -5001,15 +5002,14 @@ fn motion_of_support(
         onto = -onto;
     }
     let (across, along) = (axis.cross(onto), axis.dot(onto));
-    let turned_over = along <= 0.0;
+    // (tilted by a right angle or more nothing is told by comparing, and near half a turn `across`
+    // is all rounding and names no line to turn about: the motion as it is)
+    if along <= 0.0 {
+        return Ok((None, true));
+    }
     let mut moved = Axis2Placement::IDENTITY;
-    match across.length_and_unit() {
-        Some((sine, about)) => {
-            moved.rotate_about_axis_at_point(det::atan2(sine, along), at, about);
-        }
-        // (over by half a turn: about which line is the motion's to say)
-        None if turned_over => return Ok((None, true)),
-        None => {}
+    if let Some((sine, about)) = across.length_and_unit() {
+        moved.rotate_about_axis_at_point(det::atan2(sine, along), at, about);
     }
     let mut by = given.transform_point(at) - at;
     if slides_across {
@@ -5019,7 +5019,7 @@ fn motion_of_support(
         by = by - onto * by.dot(onto);
     }
     moved.translate(by);
-    Ok((Some(moved), turned_over))
+    Ok((Some(moved), false))
 }
 
 /// The selected face's support under `motion`, without the part of it that takes the support
@@ -6161,6 +6161,61 @@ mod tests {
                     if degrees > 90.0 && square.length() > 1e-9 && !moved.turned_over {
                         assert!(turned(square) < 1e-12, "{degrees} about {axis:?}");
                     }
+                }
+            }
+        }
+    }
+
+    /// solidcraft#39008: a leaning plane turned over by half a turn about a line in it lies where the
+    /// motion takes it. Its normal and the turned one are then opposite but for rounding, and what
+    /// that rounding leaves of their cross product is no axis.
+    #[test]
+    fn a_leaning_plane_turned_over_goes_where_the_motion_takes_it() {
+        use crate::primitive::api_primitives::create_cylinder;
+        let mut k = Kernel::default();
+        let pin = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+        let cap = bp1::faces(&pin, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let s = face_ops::surface(&pin, f).unwrap().unwrap();
+                matches!(s.kind(), SurfaceKind::Plane(_))
+            })
+            .unwrap();
+        let uv = pin.face(cap).unwrap().uv_domain.evaluate(0.5, 0.5);
+        for lean in [0.1, 0.35, 0.6, 1.0, 1.25] {
+            let mut own = face_ops::surface(&pin, cap)
+                .unwrap()
+                .unwrap()
+                .copy(&k)
+                .unwrap();
+            let mut leaning = Axis2Placement::IDENTITY;
+            leaning.rotate_about_axis(lean, Vec3::new(1.0, 2.0, 0.5));
+            own.transform(&k, &leaning, None).unwrap();
+            let Some(AnalyticSupport::Plane { placement: was, .. }) = AnalyticSupport::of(&own)
+            else {
+                panic!("a plane");
+            };
+            for within in [
+                was.x_axis(),
+                was.y_axis(),
+                was.x_axis() - was.y_axis() * 0.3,
+            ] {
+                for degrees in [100.0_f64, 179.0, 180.0] {
+                    let motion = FaceMotion::new(
+                        Vec3::new(0.5, 0.0, 7.0),
+                        Vec3::new(3.0, 0.0, 1.0),
+                        within,
+                        degrees.to_radians(),
+                    )
+                    .unwrap();
+                    let (left, turned_over) = motion_of_support(&k, &own, uv, &motion).unwrap();
+                    let onto = motion.placement.transform_vector(was.z_axis());
+                    let now = left
+                        .unwrap_or(motion.placement)
+                        .transform_vector(was.z_axis());
+                    assert!(turned_over, "{lean} {degrees}");
+                    assert!((now - onto).length() < 1e-12, "{lean} {degrees}: {now:?}");
                 }
             }
         }
