@@ -626,10 +626,11 @@ fn a_bound_negative_number_shows_a_minus_sign() {
     let data = |path: &str| match path {
         "/level" => Some(json!(-3)),
         "/offset" => Some(json!(-0.5)),
+        "/zero" => Some(json!(-0.0)),
         "/word" => Some(json!("-3 dB")),
         _ => None,
     };
-    for (path, shown) in [("/level", "−3"), ("/offset", "−0.5"), ("/word", "-3 dB")] {
+    for (path, shown) in [("/level", "−3"), ("/offset", "−0.5"), ("/zero", "0.0"), ("/word", "-3 dB")] {
         let ctx = context();
         let tree = json!({"control": "button", "id": "a", "label": {"bind": path}, "options": "normal"});
         let host = host("plugin-panel:x:y", &data);

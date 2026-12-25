@@ -392,7 +392,7 @@ impl Call<'_, '_> {
         };
         Ok(match (self.out.host.data)(path) {
             Some(Value::String(text)) if printable(&text) => text,
-            Some(Value::Number(number)) => solidcraft_display_units::shown(&number.to_string()).into_owned(),
+            Some(Value::Number(number)) => solidcraft_display_units::shown(&crate::number_text(&number.to_string())).into_owned(),
             _ => String::new(),
         })
     }

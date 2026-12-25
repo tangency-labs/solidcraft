@@ -120,7 +120,7 @@ fn picked_gear_faces_choose_their_joints_and_radii() {
     frame(&mut app);
     let out = frame(&mut app);
     let shown: Vec<_> = crate::test_support::text_shapes(&out).map(|t| t.galley.text().to_string()).collect();
-    assert!(shown.iter().any(|t| t == "-2 deg / deg"), "{shown:?}");
+    assert!(shown.iter().any(|t| t == "−2 deg / deg"), "{shown:?}");
     assert!(shown.iter().any(|t| t.starts_with("20 mm")), "{shown:?}");
     let d = app.dialog.as_ref().expect("the dialog stays open");
     let c = apply_commands(&app, d).unwrap();
