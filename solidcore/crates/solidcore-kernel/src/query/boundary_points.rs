@@ -17,6 +17,7 @@ use crate::geom::vector3d::Point3;
 use crate::intersect::api_intersectors::{curve_contacts, curve_face_contacts};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
+use crate::nurbs::knots::Side;
 use crate::query::face::calculate_bounding_box;
 use crate::query::face::p1::point_inside_face;
 use crate::topology::{Brep, EdgeId, FaceId};
@@ -133,13 +134,39 @@ fn edge_box(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Extent3d> {
     Ok(boxes.normal.unwrap_or_default())
 }
 
+/// A point of a face's surface ([`face_grid_points`]).
+#[derive(Clone, Copy, Debug)]
+pub struct FaceGridPoint {
+    /// Where it lies.
+    pub at: Point3,
+    face: FaceId,
+    uv: Point2,
+}
+
+impl FaceGridPoint {
+    /// The two points `by` off the surface here, along its normal and against it. `b` is the body
+    /// the point was made for.
+    ///
+    /// # Errors
+    ///
+    /// Those of the reads and of the normal, which a pole has none of.
+    pub fn beside(&self, k: &Kernel, b: &Brep, by: f64) -> Result<Option<[Point3; 2]>> {
+        let Some(surface) = b.face(self.face)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let surface = surface.clone_for_evaluation()?;
+        let normal = surface.evaluate_normal(k, self.uv, Side::Left, Side::Left)?;
+        Ok(Some([self.at + normal * by, self.at - normal * by]))
+    }
+}
+
 /// The points of a [`GRID_POINTS`] square grid over the domain of each face of `b` that lie in the
 /// box `within`. They are points of the face's surface, which may lie past the face's edges.
 ///
 /// # Errors
 ///
 /// Those of the reads and the evaluations, and a cancelled call.
-pub fn face_grid_points(k: &Kernel, b: &Brep, within: &Extent3d) -> Result<Vec<[f64; 3]>> {
+pub fn face_grid_points(k: &Kernel, b: &Brep, within: &Extent3d) -> Result<Vec<FaceGridPoint>> {
     let mut points = Vec::new();
     for &f in b.face_list() {
         k.check_cancelled("query::face_grid_points")?;
@@ -149,16 +176,16 @@ pub fn face_grid_points(k: &Kernel, b: &Brep, within: &Extent3d) -> Result<Vec<[
         };
         let surface = surface.clone_for_evaluation()?;
         let (min, max) = (face.uv_domain.min, face.uv_domain.max);
-        let at = |n: u32| (f64::from(n) + 0.5) / f64::from(GRID_POINTS);
+        let step = |n: u32| (f64::from(n) + 0.5) / f64::from(GRID_POINTS);
         for i in 0..GRID_POINTS {
             for j in 0..GRID_POINTS {
                 let uv = Point2::new(
-                    min.x + (max.x - min.x) * at(i),
-                    min.y + (max.y - min.y) * at(j),
+                    min.x + (max.x - min.x) * step(i),
+                    min.y + (max.y - min.y) * step(j),
                 );
-                let p = surface.evaluate_point(k, uv)?;
-                if within.contains_point(p, 0.0) {
-                    points.push([p.x, p.y, p.z]);
+                let at = surface.evaluate_point(k, uv)?;
+                if within.contains_point(at, 0.0) {
+                    points.push(FaceGridPoint { at, face: f, uv });
                 }
             }
         }

@@ -181,6 +181,26 @@ fn a_disc_that_passes_a_sector_twice_never_leaves_one_pass_uncut() {
     }
 }
 
+/// One such disc whose cut comes out right, though a point of its long, slightly sloping wall is
+/// placed inside the result it bounds: that alone is no reason to refuse it.
+#[test]
+fn a_disc_that_goes_round_more_than_once_and_is_cut_right_is_not_refused() {
+    let g = Groove {
+        angle: 90.0,
+        ring: [4.75, 9.67, 2.4420195],
+        groove: [7.21, 1.46, 0.38],
+        pitch: 0.681,
+        turns: 1.119,
+        start: -0.3810195,
+        dir: [-0.9309283931169359, 0.36520176189158754],
+        wall: Wall::Roof,
+        over: 0.0,
+    };
+    let made = solidcraft_kernel::rigor::following_designs(|| volumes(&g, -g.angle / 2.0, |_| {}));
+    let [before, after] = made.unwrap();
+    assert!(rel(before - after, 0.57005) < 1e-3, "{} taken off", before - after);
+}
+
 /// Through a quarter turn or less.
 #[test]
 fn a_disc_along_a_groove_s_roof_or_floor_cuts_it_deeper() {

@@ -31,7 +31,7 @@ use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::api_queries::brep_bounding_box;
-use solidcore::query::boundary_points::{boundary_points, face_grid_points};
+use solidcore::query::boundary_points::{boundary_points, face_grid_points, FaceGridPoint};
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
@@ -49,7 +49,7 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points, locate_points_with_tolerances, Located};
+use crate::measure::{locate_points, locate_points_with_tolerances, LocateFailure, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, Order, PointLocation, Result};
 
@@ -265,11 +265,17 @@ pub fn refuting_point(
 /// than the skins a boolean may drop or keep within its tolerances.
 const UNCUT_DEPTH: f64 = 5e-4;
 
+/// How far into the tool from such a point [`uncut_at`] looks again.
+const UNCUT_INWARD: f64 = 1e-3;
+
 /// A point of the boundary of `tool` that lies inside the material of `body` and of `result`, the
 /// difference of `body` and `tool`, clear of the boundary of either by [`UNCUT_DEPTH`]: no
 /// difference holds such a point, so `tool` was not taken out there and an intersection of the two
-/// was missed (tangency-labs/solidcraft#39614). Looked for on a grid over each face of `tool`;
-/// `None` where none is found, which proves nothing.
+/// was missed (tangency-labs/solidcraft#39614). The material beside it, [`UNCUT_INWARD`] into `tool`,
+/// has to be left in both as well: where the cut was done that lies in the open, while the point
+/// itself lies on a face of `result`, and a point on a long, slightly sloping face is at times
+/// placed beside it. Looked for on a grid over each face of `tool`; `None` where none is found,
+/// which proves nothing.
 ///
 /// # Errors
 /// The kernel's error; those of the session's call.
@@ -278,34 +284,54 @@ pub fn uncut_at(body: &Body, tool: &Body, result: &Body) -> Result<Option<[f64; 
     run_on("uncut_at", &inputs, |k| {
         let within = read_locked(result, |r| brep_bounding_box(k, r, false))?;
         let points = read_locked(tool, |t| face_grid_points(k, t, &within))?;
-        let deep = |k: &Kernel, b: &Brep, points: Vec<[f64; 3]>| -> Vec<[f64; 3]> {
-            let at: Vec<([f64; 3], f64)> = points.into_iter().map(|p| (p, UNCUT_DEPTH)).collect();
+        let deep = |b: &Brep, points: Vec<FaceGridPoint>| -> Vec<FaceGridPoint> {
+            let at: Vec<([f64; 3], f64)> = (points.iter())
+                .map(|p| ([p.at.x, p.at.y, p.at.z], UNCUT_DEPTH))
+                .collect();
             let located = locate_points_with_tolerances(k, b, &at);
-            let inside = |l: &std::result::Result<Located, _>| {
-                matches!(
-                    l,
-                    Ok(Located::InRegion {
-                        material: Some(true),
-                        ..
-                    })
-                )
-            };
-            at.iter()
-                .zip(located)
-                .filter(|(_, l)| inside(l))
-                .map(|(&(p, _), _)| p)
+            let kept = points.into_iter().zip(located);
+            kept.filter(|(_, l)| in_material(l))
+                .map(|(p, _)| p)
                 .collect()
         };
-        let points = read_locked(result, |r| deep(k, r, points));
-        let points = read_locked(body, |b| deep(k, b, points));
-        // (a point of a face's surface need not be one of the face)
-        let on_tool = read_locked(tool, |t| locate_points(k, t, &points));
-        Ok(points
-            .into_iter()
-            .zip(on_tool)
-            .find(|(_, l)| matches!(l, Ok(Located::OnBoundary)))
-            .map(|(p, _)| p))
+        let points = read_locked(result, |r| deep(r, points));
+        let points = read_locked(body, |b| deep(b, points));
+        for p in points {
+            k.check_cancelled("boolean::uncut_at")?;
+            let at = [p.at.x, p.at.y, p.at.z];
+            // (a point of a face's surface need not be one of the face)
+            let on_tool = read_locked(tool, |t| locate_points(k, t, &[at]));
+            if !matches!(on_tool.as_slice(), [Ok(Located::OnBoundary)]) {
+                continue;
+            }
+            // (none where the surface has no normal)
+            let beside = read_locked(tool, |t| p.beside(k, t, UNCUT_INWARD));
+            for q in beside.ok().flatten().into_iter().flatten() {
+                let holds = |b: &Brep| {
+                    let l = locate_points(k, b, &[[q.x, q.y, q.z]]);
+                    l.first().is_some_and(in_material)
+                };
+                if [tool, result, body]
+                    .iter()
+                    .all(|b| read_locked(b, |b| holds(b)))
+                {
+                    return Ok(Some(at));
+                }
+            }
+        }
+        Ok(None)
     })
+}
+
+/// Whether a point was placed in a body's material.
+fn in_material(l: &std::result::Result<Located, LocateFailure>) -> bool {
+    matches!(
+        l,
+        Ok(Located::InRegion {
+            material: Some(true),
+            ..
+        })
+    )
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
