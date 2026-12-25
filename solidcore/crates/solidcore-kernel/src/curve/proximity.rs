@@ -1104,6 +1104,7 @@ impl Curve {
         other: &Self,
         ([c, d], others_starts): ([f64; 2], bool),
     ) -> Result<Option<f64>> {
+        k.check_cancelled(OP_LEAVING)?;
         if !(connected_over(self, a, b)? && connected_over(other, c, d)?) {
             return Ok(None);
         }
@@ -2526,6 +2527,10 @@ mod tests {
 
         k.set_cancel_token(CancelToken::after_polls(100));
         let stopped = line.leaving_sine(&k, along, &long, half);
+        assert!(stopped.is_err_and(|e| e.is_cancelled()));
+        // (and before a knot is read, where the curve has more spans than are read)
+        k.set_cancel_token(CancelToken::after_polls(0));
+        let stopped = long.leaving_sine(&k, ([0.0, 5000.0], true), &line, along);
         assert!(stopped.is_err_and(|e| e.is_cancelled()));
     }
 
