@@ -2428,7 +2428,9 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: "solidcore -> bin"
-          key: >-
+          # `shared-key`, not `key`: that one adds the job's id, and a pull request's lint is a job of its own
+          # (`solidcore-lint`), so it would never find what main saved from `solidcore`.
+          shared-key: >-
             solidcore-${{ fromJSON('{"fmt and clippy": "lint", "kernel rig": "rig", "wasm": "wasm", "deny": "deny", "publish dry run": "publish"}')[matrix.check] }}
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
       # .github/actions/upstream, run from solidcore/ (a composite action's steps would run from the
