@@ -10,14 +10,15 @@ use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing_view::{Pose, ViewConfiguration};
 use solidcraft_doc::tolerance_study::{CaseChange, MAX_CASES, NominalSource, StudyCase, ToleranceStudy, case_place};
 
-use super::tolerance_source::{SourceError, Sources};
+use super::tolerance_source::Sources;
+use super::tolerance_study_check::Before;
 use super::tolerance_study_saved::{at_place, find, insert, limits_of, nominal_of};
 use crate::drawing_view::{ViewSessions, gone_joints};
 use crate::params::bad;
 use crate::schema::drawing_view::{ConfigurationParam, PoseParam};
 use crate::schema::tolerance_study::StudyCaseUsed;
 use crate::schema::tolerance_study_saved::{StudyCaseChangeInput, StudyCaseInput, StudyCaseSet, StudyCaseShown, StudyLinkState};
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 /// The place of the case with id `id`.
 pub(super) fn case_at(t: &ToleranceStudy, id: &str, cmd: &str) -> Result<usize> {
@@ -83,28 +84,61 @@ pub(super) fn edit(s: &Session, t: &mut ToleranceStudy, id: &str, set: &StudyCas
     Ok(())
 }
 
-/// The first of a case's own values that gives no length in the design as it is and that `wanted` picks.
-fn failing(case: &StudyCase, sources: &mut Sources<'_>, wanted: impl Fn(&NominalSource, &SourceError) -> bool) -> Option<String> {
-    case.changes.iter().find_map(|change| {
-        let texts = change.limits.iter().flat_map(|l| l.texts()).map(|text| NominalSource::Expression(text.to_owned()));
-        change.nominal.iter().cloned().chain(texts).find_map(|source| {
-            let e = sources.nominal(&source).err().filter(|e| wanted(&source, e))?;
-            Some(format!("variable `{}`: {e}", change.variable))
-        })
-    })
-}
-
-/// Refuses a case's own value that the design cannot give, except one of `kept`. A drawing dimension may
-/// need the case's state of the design, so there only a lost one is refused.
-pub(super) fn check(s: &Session, t: &ToleranceStudy, kept: &[NominalSource], cmd: &str) -> Result<()> {
-    let mut sources = Sources::of_study(s, Pose::Designed);
-    for (i, case) in t.cases.iter().enumerate() {
-        let wrong = |source: &NominalSource, e: &SourceError| (source.text().is_some() || e.state == StudyLinkState::Lost) && !kept.contains(source);
-        if let Some(why) = failing(case, &mut sources, wrong) {
-            return Err(bad(cmd, format!("{}, {why}", case_place(i, case.shown_name()))));
+/// Refuses a study, or one of its cases, that cannot be evaluated for a reason it did not have `before`
+/// ([`super::tolerance_study_check`]). A case is checked in its own state of the design; one that the
+/// edit does not reach is left alone, as each state is a copy of the design to be built.
+pub(super) fn check(s: &Session, after: &ToleranceStudy, before: Option<&ToleranceStudy>) -> Result<()> {
+    let designed = Pose::Designed;
+    let study = before.map(|study| Before { study, on: s, pose: &designed });
+    super::tolerance_study_check::check(s, after, study.as_ref(), &designed)?;
+    for (i, case) in after.cases.iter().enumerate() {
+        let was = before.and_then(|b| b.cases.iter().find(|c| c.id == case.id).map(|c| (c, b.in_case(c))));
+        let now = after.in_case(case);
+        let same_state = was.as_ref().filter(|(c, _)| c.configuration == case.configuration && c.pose == case.pose);
+        if same_state.is_some_and(|(_, was)| same_values(&now, was)) {
+            continue;
+        }
+        let place = |e| at_place(e, &case_place(i, case.shown_name()), CMD);
+        let on = |from: &Session| {
+            // In a state the case was in already its rows are compared as they were there, else with the
+            // study's in the design as it is.
+            let before = match same_state {
+                Some((_, was)) => Some(Before { study: was, on: from, pose: &case.pose }),
+                None => before.map(|study| Before { study, on: s, pose: &designed }),
+            };
+            Ok(super::tolerance_study_check::check(from, &now, before.as_ref(), &case.pose))
+        };
+        match on_copy(s, case, CMD, on) {
+            Ok((_, checked)) => checked.map_err(place)?,
+            // The design could not be put in this case before the edit either: what can be told without
+            // it is checked.
+            Err(_) if let Some((_, was)) = same_state => {
+                let before = Before { study: &unmeasured(was), on: s, pose: &designed };
+                super::tolerance_study_check::check(s, &unmeasured(&now), Some(&before), &designed).map_err(place)?;
+            }
+            Err(e) => return Err(place(e)),
         }
     }
     Ok(())
+}
+
+/// The command a refusal is worded for until its caller names its own.
+const CMD: &str = "tolerance.study.edit";
+
+/// Whether two studies have the same rows with the same values, whatever their names.
+fn same_values(a: &ToleranceStudy, b: &ToleranceStudy) -> bool {
+    let variables = |t: &ToleranceStudy| t.variables.iter().map(|v| (v.id.clone(), v.nominal.clone(), v.limits.clone())).collect::<Vec<_>>();
+    let measures = |t: &ToleranceStudy| t.measures.iter().map(|m| (m.id.clone(), m.equation.clone(), m.requirement.clone())).collect::<Vec<_>>();
+    variables(a) == variables(b) && measures(a) == measures(b)
+}
+
+/// The study with a value in place of each drawing dimension.
+fn unmeasured(t: &ToleranceStudy) -> ToleranceStudy {
+    let mut t = t.clone();
+    for v in t.variables.iter_mut().filter(|v| v.nominal.text().is_none()) {
+        v.nominal = NominalSource::Expression("0 mm".into());
+    }
+    t
 }
 
 /// What of the design `case` names that is gone: its row, its joints or its motion study.
@@ -123,17 +157,62 @@ fn lost_state(s: &Session, case: &StudyCase) -> Option<String> {
     (!gone.is_empty()).then(|| format!("the design no longer has joint {}; set another pose with `tolerance.study.edit`", gone.join(", ")))
 }
 
-/// What `case` names that the design no longer has, the sources of its own values included.
-pub(super) fn lost(s: &Session, case: &StudyCase, sources: &mut Sources<'_>) -> Option<String> {
-    lost_state(s, case).or_else(|| failing(case, sources, |_, e| e.state == StudyLinkState::Lost))
+/// How what a case names stands.
+pub(super) enum Standing {
+    Linked,
+    Lost(String),
+    /// It reads drawing dimensions of its own in a state of the design that has not been built.
+    Unchecked,
 }
 
-pub(super) fn shown_case(s: &Session, case: &StudyCase, sources: &mut Sources<'_>) -> StudyCaseShown {
-    let reason = lost(s, case, sources);
+/// The first of a case's own values of which `sources` says that its source is gone. `drawings`: its
+/// drawing dimensions, else its expressions.
+fn lost_value(case: &StudyCase, sources: &mut Sources<'_>, drawings: bool) -> Option<String> {
+    case.changes.iter().find_map(|change| {
+        let texts = change.limits.iter().flat_map(|l| l.texts()).map(|text| NominalSource::Expression(text.to_owned()));
+        change.nominal.iter().cloned().chain(texts).filter(|source| source.text().is_none() == drawings).find_map(|source| {
+            let e = sources.nominal(&source).err().filter(|e| e.state == StudyLinkState::Lost)?;
+            Some(format!("variable `{}`: {e}", change.variable))
+        })
+    })
+}
+
+/// How `case` stands, without building its state of the design. `sources` are the design's as it is:
+/// geometry that only the case's configuration has is not in it, so there it cannot tell.
+pub(super) fn standing(s: &Session, case: &StudyCase, sources: &mut Sources<'_>) -> Standing {
+    if let Some(why) = lost_state(s, case).or_else(|| lost_value(case, sources, false)) {
+        return Standing::Lost(why);
+    }
+    let measures = case.changes.iter().any(|change| change.nominal.as_ref().is_some_and(|n| n.text().is_none()));
+    if !measures {
+        Standing::Linked
+    } else if case.configuration.is_some() || case.pose != Pose::Designed {
+        Standing::Unchecked
+    } else {
+        lost_value(case, sources, true).map_or(Standing::Linked, Standing::Lost)
+    }
+}
+
+/// `case` as `tolerance.study.inspect` shows it: what [`standing`] cannot tell is looked up in the
+/// case's own state of the design.
+pub(super) fn shown_case(s: &Session, case: &StudyCase, sources: &mut Sources<'_>, cmd: &str) -> StudyCaseShown {
+    let (state, reason) = match standing(s, case, sources) {
+        Standing::Linked => (StudyLinkState::Linked, None),
+        Standing::Lost(why) => (StudyLinkState::Lost, Some(why)),
+        Standing::Unchecked => {
+            let read = |from: &Session| Ok(lost_value(case, &mut Sources::of_study(from, case.pose.clone()), true));
+            match on_copy(s, case, cmd, read) {
+                Ok((_, None)) => (StudyLinkState::Linked, None),
+                Ok((_, Some(why))) => (StudyLinkState::Lost, Some(why)),
+                Err(EngineError::BadParams { msg, .. }) => (StudyLinkState::Unreadable, Some(msg)),
+                Err(e) => (StudyLinkState::Unreadable, Some(e.to_string())),
+            }
+        }
+    };
     StudyCaseShown {
         id: case.id.clone(),
         name: case.shown_name().to_string(),
-        state: if reason.is_some() { StudyLinkState::Lost } else { StudyLinkState::Linked },
+        state,
         configuration: case.configuration,
         pose: (case.pose != Pose::Designed).then(|| super::drawing_view::pose_value(case.pose.clone())),
         changes: json!(case.changes),

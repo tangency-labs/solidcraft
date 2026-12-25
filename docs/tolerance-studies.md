@@ -59,8 +59,8 @@ A requirement has a `lower` limit, an `upper` limit or both. The `status` is the
 computer's numbers could tell on which side of the limit the value is. A `target` is reported as a
 distance from the nominal value and decides nothing.
 
-`nominal_outside` in a violation says that the nominal value is past the limit too, so tighter tolerances
-alone cannot meet the requirement.
+`nominal_outside` in a violation says that the nominal value is past the limit too. If the limits of every
+variable enclose its nominal size, tighter tolerances alone cannot meet the requirement then.
 
 ## Repeating a result
 
@@ -112,15 +112,16 @@ value. `inspect` gives each row a state:
 | `unreadable` | the source gives no length, such as a parameter with an error |
 
 Only `fixed` and `linked` rows can be evaluated. Otherwise the refusal names the study, the row and what
-to do. The study can still be edited, and choosing another source repairs the row.
+to do. The study can still be edited, and choosing another source repairs the row. An edit is refused only
+for what it makes wrong itself.
 
 All rows are read in one state of the design. A view fixed to another state would mix two assemblies in
 one sum, so its dimensions are refused.
 
 Renaming a parameter renames it in the studies that read it. A parameter a study reads is not deleted:
 the refusal names the study and the row. When a feature is deleted, its own parameters (`d5`) go with it
-and the row is lost. The name stays reserved while a study reads it, so the row never follows another
-dimension by accident.
+and the row is lost. SolidCraft gives the name to no other dimension while a study reads it. A parameter
+you name so yourself is read by the row again.
 
 A design holds at most 200 studies.
 
@@ -149,6 +150,10 @@ values used, and `errors` for features that fail in the configuration and not in
 
 `inspect` with a `case` shows how the rows stand in it. A case whose configuration, joint, motion study or
 source is gone is `lost` and cannot be evaluated; the study and its other cases still can.
+
+A drawing dimension that a case names is judged in the case's own configuration and pose, so it may
+measure geometry that only they have. `create`, `edit` and `inspect` look there. `list` builds no copies:
+it counts such cases in `unchecked_cases`, beside the `lost_cases`.
 
 ## Refusals
 

@@ -154,7 +154,7 @@ pub struct ToleranceStudyParams {
     pub definition: Option<StudyDefinition>,
     /// A saved study instead of a definition, by id (a number) or name.
     #[serde(default)]
-    #[schemars(schema_with = "study_schema")]
+    #[schemars(schema_with = "optional_study_schema")]
     pub study: Option<Value>,
     /// The id of a case of the saved `study`. Default: the study itself, with the design as it is.
     #[serde(default)]
@@ -164,6 +164,11 @@ pub struct ToleranceStudyParams {
 /// A saved study as parameters name it.
 pub(super) fn study_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"description": "A saved study, by id (a number) or name.", "type": ["number", "string"]})
+}
+
+/// The same where it may be left out or null.
+pub(super) fn optional_study_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"type": ["number", "string", "null"]})
 }
 
 /// A lower or an upper limit.
@@ -266,8 +271,8 @@ pub struct StudyViolation {
     pub actual: f64,
     /// How far `actual` is past `required`, in mm, above 0.
     pub by: f64,
-    /// Whether the nominal value is past the limit too, so that tighter tolerances alone cannot
-    /// meet it.
+    /// Whether the nominal value is past the limit too. Where every variable's limits enclose its
+    /// nominal size, tighter tolerances alone cannot meet it then.
     pub nominal_outside: bool,
     /// The variables whose tolerance moves the measure towards this limit, the largest move first.
     /// Empty when only the nominal value is wrong.

@@ -11,7 +11,7 @@ use solidcraft_doc::ids::ObjectId;
 use super::drawing_view::{ConfigurationParam, PoseParam};
 use super::tolerance_study::{
     StudyDefinition, StudyEquationInput, StudyLimitsInput, StudyMeasureInput, StudyNominalInput, StudyReading, StudyRequirementInput,
-    StudyVariableInput, study_schema,
+    StudyVariableInput, optional_study_schema, study_schema,
 };
 use super::types::present;
 
@@ -28,7 +28,7 @@ pub struct ToleranceStudyCreateParams {
     pub cases: Option<Vec<StudyCaseInput>>,
     /// A saved study to copy. The copy has an id of its own; its rows keep theirs.
     #[serde(default)]
-    #[schemars(schema_with = "study_schema")]
+    #[schemars(schema_with = "optional_study_schema")]
     pub copy_of: Option<Value>,
     /// The copy's name. Default: the copied study's with a number.
     #[serde(default)]
@@ -244,6 +244,9 @@ pub struct ToleranceStudySummary {
     pub cases: usize,
     /// How many of its cases name a configuration, joint, motion study or source that is gone.
     pub lost_cases: usize,
+    /// How many of its cases read drawing dimensions of their own in another configuration or position.
+    /// Whether these are lost shows only there: `tolerance.study.inspect` looks.
+    pub unchecked_cases: usize,
 }
 
 /// How a row's sources stand.
@@ -290,7 +293,8 @@ pub struct StudyCaseShown {
     pub id: String,
     /// Its name.
     pub name: String,
-    /// `linked` when the design has all it names, else `lost`: `evaluate` then refuses the case.
+    /// `linked` when the design has all it names, `lost` when something is gone, `unreadable` when the
+    /// design cannot be put in this case. `evaluate` refuses the case unless it is `linked`.
     pub state: StudyLinkState,
     /// The id of its row of the configuration table.
     #[serde(skip_serializing_if = "Option::is_none")]

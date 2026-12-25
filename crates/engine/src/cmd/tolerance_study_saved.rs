@@ -14,7 +14,7 @@ use solidcraft_feature_tolerance::study::{MAX_CLOSING_DIMENSIONS, MAX_VARIABLES,
 
 use super::CommandSpec;
 use super::tolerance_source::{SourceError, Sources};
-use super::tolerance_study::evaluated;
+use super::tolerance_study_cases::Standing;
 use crate::params::{bad, unique_reference};
 use crate::schema::tolerance_study::{
     StudyDefinition, StudyEquationInput, StudyLimitPair, StudyLimitsInput, StudyMeasureInput, StudyNominalInput, StudyReading, StudyRequirementInput,
@@ -66,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&TypedContract::<ToleranceStudyListParams>::new())
         .output(output_schema_for::<ToleranceStudyListed>)
-        .params("→ studies: [{study: id, name, variables, measures, lost_rows: how many rows lost a source, cases, lost_cases}]"),
+        .params("→ studies: [{study: id, name, variables, measures, lost_rows: how many rows lost a source, cases, lost_cases, unchecked_cases: whose drawing dimensions only `inspect` measures}]"),
     CommandSpec::new(INSPECT, "Inspect Tolerance Study", crate::checked!("tolerance.study.inspect", inspect))
         .icon("measure")
         .noundo()
@@ -357,26 +357,6 @@ fn change(s: &Session, own: usize, t: &mut ToleranceStudy, change: &StudyChange,
     Ok(Some(id.clone()))
 }
 
-/// Everything of the design a study reads: its expressions and its drawing dimensions.
-fn sources(t: &ToleranceStudy) -> Vec<NominalSource> {
-    let texts = t.texts().into_iter().map(|(_, text)| NominalSource::Expression(text.to_owned()));
-    let changed = t.cases.iter().flat_map(|c| &c.changes).filter_map(|change| change.nominal.as_ref());
-    let dimensions = t.variables.iter().map(|v| &v.nominal).chain(changed).filter(|n| n.text().is_none()).cloned();
-    texts.chain(dimensions).collect()
-}
-
-/// Refuses a study that cannot be evaluated now, unless all that stops it is sources the study `before`
-/// has too: a study with a lost source can still be renamed, or repaired row by row.
-fn check_edit(s: &Session, t: &ToleranceStudy, before: &ToleranceStudy) -> Result<()> {
-    super::tolerance_study_cases::check(s, t, &sources(before), EDIT)?;
-    let t = &ToleranceStudy { cases: Vec::new(), ..t.clone() };
-    let Err(why) = evaluated(s, &definition_of(t), Pose::Designed) else { return Ok(()) };
-    let kept = sources(before);
-    let mut read = Sources::of_study(s, Pose::Designed);
-    let failing: Vec<NominalSource> = sources(t).into_iter().filter(|source| read.nominal(source).is_err()).collect();
-    if !failing.is_empty() && failing.iter().all(|source| kept.contains(source)) { Ok(()) } else { Err(at_command(why, EDIT)) }
-}
-
 /// A refusal of the evaluation as command `cmd`'s.
 fn at_command(e: EngineError, cmd: &str) -> EngineError {
     match e {
@@ -423,8 +403,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                 super::tolerance_study_cases::add(s, &mut study, case, None, CREATE)?;
             }
             study.validate().map_err(|e| invalid(CREATE, e))?;
-            evaluated(s, definition, Pose::Designed).map_err(|e| at_command(e, CREATE))?;
-            super::tolerance_study_cases::check(s, &study, &[], CREATE)?;
+            super::tolerance_study_cases::check(s, &study, None).map_err(|e| at_command(e, CREATE))?;
             study
         }
         // A copy keeps a source that is lost: it is as good as the study it is made from.
@@ -455,7 +434,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         changed.extend(id.filter(|id| !changed.contains(id)));
     }
     after.validate().map_err(|e| invalid(EDIT, e))?;
-    check_edit(s, &after, before)?;
+    super::tolerance_study_cases::check(s, &after, Some(before)).map_err(|e| at_command(e, EDIT))?;
     let edited = ToleranceStudyEdited { study: after.id, name: after.name.clone(), changed };
     // An edit that changes nothing leaves the document shared, or it adds an empty undo step.
     if after != *before
@@ -509,6 +488,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let mut studies = Vec::with_capacity(s.doc.tolerance_studies.len());
     for t in &s.doc.tolerance_studies {
         let (variables, measures) = states(t, &mut sources);
+        let standings: Vec<Standing> = t.cases.iter().map(|c| super::tolerance_study_cases::standing(s, c, &mut sources)).collect();
         studies.push(ToleranceStudySummary {
             study: t.id,
             name: t.name.clone(),
@@ -516,7 +496,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             measures: t.measures.len(),
             lost_rows: variables.iter().chain(&measures).filter(|row| row.state == StudyLinkState::Lost).count(),
             cases: t.cases.len(),
-            lost_cases: t.cases.iter().filter(|c| super::tolerance_study_cases::lost(s, c, &mut sources).is_some()).count(),
+            lost_cases: standings.iter().filter(|c| matches!(c, Standing::Lost(_))).count(),
+            unchecked_cases: standings.iter().filter(|c| matches!(c, Standing::Unchecked)).count(),
         });
     }
     reply(LIST, ToleranceStudyListed { studies })
@@ -534,7 +515,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let mut sources = Sources::of_study(s, Pose::Designed);
-    let cases = t.cases.iter().map(|c| super::tolerance_study_cases::shown_case(s, c, &mut sources)).collect();
+    let cases = t.cases.iter().map(|c| super::tolerance_study_cases::shown_case(s, c, &mut sources, INSPECT)).collect();
     // The record is saved in the form create takes.
     let definition = json!({"name": t.name, "variables": t.variables, "measures": t.measures});
     reply(INSPECT, ToleranceStudyInspected { study: t.id, definition, variables, measures, cases })
