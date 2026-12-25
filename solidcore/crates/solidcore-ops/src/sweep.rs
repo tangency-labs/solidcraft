@@ -1324,11 +1324,18 @@ fn frame_ok(frame: SweepFrame) -> Result<()> {
     }
 }
 
+/// A path's exact sweep: the swept B-rep with the proof its result test made, the motions that
+/// placed the profile at the start, half way and the end, and the route.
+struct ExactSweep {
+    swept: (Brep, Option<Outward>),
+    placed: [Affine; 3],
+    route: SweepRoute,
+}
+
 /// A path's exact sweep, when it has one ([`exact_open_sweep`]).
 enum ExactOpen {
-    /// The swept B-rep with the proof its result test made, the motions that placed the
-    /// profile at the start, half way and the end, and the route.
-    Swept((Brep, Option<Outward>), [Affine; 3], SweepRoute),
+    /// The sweep.
+    Swept(Box<ExactSweep>),
     /// None of the exact open shapes, with the first comparison left undecided, if any.
     Not(Option<PathDoubt>),
 }
@@ -1430,7 +1437,14 @@ fn exact_open_sweep(
         Ok(b) => finish_under(k, b, expect, contract)?,
         Err(e) => Err(status(e)),
     };
-    Ok(swept.map(|b| ExactOpen::Swept(b, placed.map(|t| Affine::of(&t)), route)))
+    let placed = placed.map(|t| Affine::of(&t));
+    Ok(swept.map(|swept| {
+        ExactOpen::Swept(Box::new(ExactSweep {
+            swept,
+            placed,
+            route,
+        }))
+    }))
 }
 
 /// `profile` swept along `path` when [`sweep_placed`] sweeps it exactly from the path's start to
@@ -1460,9 +1474,14 @@ pub fn sweep_along_open_path(
         let (made, along) = (parsed!(parse(k, profile)), parsed!(parse(k, path)));
         exact_open_sweep(k, &made, &along, frame, cap, contract)
     })??;
-    let ExactOpen::Swept((b, proof), placed, _) = swept else {
+    let ExactOpen::Swept(made) = swept else {
         return Ok(None);
     };
+    let ExactSweep {
+        swept: (b, proof),
+        placed,
+        ..
+    } = *made;
     let body = Body::held(b, proof);
     if cap {
         ends_clear(&body, profile, path, &placed)?;
@@ -1530,9 +1549,9 @@ pub fn sweep_placed(
             (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
         let doubt = match exact_open_sweep(k, &made, &along, frame, cap, Contract::Proved)? {
-            Ok(ExactOpen::Swept(swept, motions, taken)) => {
-                (placed, route) = (motions, taken);
-                return Ok(Ok(swept));
+            Ok(ExactOpen::Swept(made)) => {
+                (placed, route) = (made.placed, made.route);
+                return Ok(Ok(made.swept));
             }
             Ok(ExactOpen::Not(doubt)) => doubt,
             Err(e) => return Ok(Err(e)),
