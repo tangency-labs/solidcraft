@@ -206,9 +206,8 @@ fn bright(p: [u8; 4]) -> bool {
     white
 }
 
-/// A cylinder of radius 10 about Z from -15 to 15, with its two flat ends.
-fn cylinder() -> Mesh {
-    let around = 192u32;
+/// A cylinder of radius 10 about Z from -15 to 15, with its two flat ends, `around` corners each.
+fn cylinder(around: u32) -> Mesh {
     let mut mesh = Mesh::default();
     let up = Vec3::Z;
     let ring = |mesh: &mut Mesh, z: f64, r: f64, normal: Option<Vec3>| {
@@ -402,10 +401,10 @@ fn isophotes_bend_but_do_not_break_where_a_rod_meets_its_round_end() {
 fn a_light_line_along_a_cylinder_is_one_straight_line_on_the_near_side() {
     let Some(c) = capturer() else { return };
     let light = Light { direction: Vec3::Z, through: Vec3::new(0.0, 50.0, 0.0), width: 20.0 };
-    let near = pixels_of(c, solid(cylinder()), Vec::new(), light, from(StandardView::Back));
-    let far = pixels_of(c, solid(cylinder()), Vec::new(), light, from(StandardView::Front));
+    let near = pixels_of(c, solid(cylinder(192)), Vec::new(), light, from(StandardView::Back));
+    let far = pixels_of(c, solid(cylinder(192)), Vec::new(), light, from(StandardView::Front));
     let along = Light { through: Vec3::new(0.0, 50.0, -400.0), ..light };
-    let same = pixels_of(c, solid(cylinder()), Vec::new(), along, from(StandardView::Back));
+    let same = pixels_of(c, solid(cylinder(192)), Vec::new(), along, from(StandardView::Back));
     let (mut on, mut off) = (0, 0);
     for step in -30i32..=30 {
         let turn = (f64::from(step) * 2.0).to_radians();
@@ -431,7 +430,7 @@ fn a_light_line_finer_than_a_pixel_stays_unbroken() {
     let Some(c) = capturer() else { return };
     let light = Light { direction: Vec3::Z, through: Vec3::new(0.0, 50.0, 0.0), width: 0.05 };
     let cam = Camera { yaw: from(StandardView::Back).yaw + 0.2, ..from(StandardView::Back) };
-    let at = pixels_of(c, solid(cylinder()), Vec::new(), light, cam);
+    let at = pixels_of(c, solid(cylinder(192)), Vec::new(), light, cam);
     for step in -140..=140 {
         let z = f64::from(step) * 0.1;
         // Points close enough to miss no pixel, 20 degrees to either side of the line.
@@ -448,9 +447,9 @@ fn a_light_line_finer_than_a_pixel_stays_unbroken() {
 fn a_light_line_across_a_cylinder_is_an_arc_on_the_side_of_the_light() {
     let Some(c) = capturer() else { return };
     let light = Light { direction: Vec3::X, through: Vec3::new(0.0, 50.0, 7.0), width: 5.0 };
-    let near = pixels_of(c, solid(cylinder()), Vec::new(), light, from(StandardView::Back));
-    let left = pixels_of(c, solid(cylinder()), Vec::new(), light, from(StandardView::Left));
-    let top = pixels_of(c, solid(cylinder()), Vec::new(), light, from(StandardView::Top));
+    let near = pixels_of(c, solid(cylinder(192)), Vec::new(), light, from(StandardView::Back));
+    let left = pixels_of(c, solid(cylinder(192)), Vec::new(), light, from(StandardView::Left));
+    let top = pixels_of(c, solid(cylinder(192)), Vec::new(), light, from(StandardView::Top));
     for step in -14..=14 {
         let turn = (f64::from(step) * 5.0).to_radians();
         let n = Vec3::new(turn.sin(), turn.cos(), 0.0);
@@ -471,11 +470,40 @@ fn a_light_line_across_a_cylinder_is_an_arc_on_the_side_of_the_light() {
     // as only some pixels straddle the place.
     for turned in 0..8 {
         let side = from(StandardView::Left);
-        let at = pixels_of(c, solid(cylinder()), Vec::new(), light, Camera { yaw: side.yaw + 0.05 + 0.07 * f64::from(turned), ..side });
+        let at = pixels_of(c, solid(cylinder(192)), Vec::new(), light, Camera { yaw: side.yaw + 0.05 + 0.07 * f64::from(turned), ..side });
         for step in -30..=30 {
             let y = f64::from(step) * 0.05;
             for z in [-14.0, -9.0, -3.0, 2.0, 12.0, 14.0] {
                 assert!(!bright(at(Vec3::new(-(100.0 - y * y).sqrt(), y, z))), "a stray line at y {y}, z {z} in view {turned}");
+            }
+        }
+    }
+}
+
+/// Where the cylinder ends against the background the picture can take a sample from its inner
+/// side, whose far wall does face the light: that is no line on the side turned away. The arc's
+/// height looks as any other there.
+#[test]
+fn a_light_line_leaves_no_speck_on_the_outline_of_the_far_side() {
+    let Some(c) = capturer() else { return };
+    let light = Light { direction: Vec3::X, through: Vec3::new(0.0, 50.0, 7.0), width: 5.0 };
+    for (turned, pitch) in (0..40).flat_map(|turned| [(turned, 0.0), (turned, 0.35)]) {
+        let far = from(StandardView::Front);
+        let cam = Camera { yaw: far.yaw - 0.4 + 0.02 * f64::from(turned), pitch, ..far };
+        // Coarse enough for its corners to show in the outline.
+        let at = pixels_of(c, solid(cylinder(48)), Vec::new(), light, cam);
+        let right = Vec3::Z.cross(cam.back()).normalized().unwrap();
+        // The outline's side that turns away from the light: at the other the arc ends.
+        for side in [right, -right].into_iter().filter(|side| side.y < -0.02) {
+            for step in 0..60 {
+                // From outside the outline inwards.
+                let out = side * (10.2 - 0.02 * f64::from(step));
+                let (on, off) = (at(out + Vec3::Z * 7.0), at(out + Vec3::Z * 2.0));
+                assert!(
+                    on.iter().zip(off).all(|(a, b)| a.abs_diff(b) <= 8),
+                    "yaw {}, pitch {pitch}, {out:?}: {on:?}, but {off:?} below the arc",
+                    cam.yaw
+                );
             }
         }
     }

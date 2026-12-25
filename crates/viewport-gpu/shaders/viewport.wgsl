@@ -858,7 +858,15 @@ fn light_line(i: TOut, outer: bool) -> f32 {
     var shade = 0.0;
     if (u.ana.x > 8.5) {
         // The normal of the side the eye sees: both sides of an open surface can face the light.
-        let n = normalize(i.n) * select(-1.0, 1.0, outer);
+        // On the outline's last pixels a closed body's far wall can win a sample from inside, and
+        // a triangle narrower than a pixel reads its normal beyond its own corners. Both would
+        // leave specks, so a normal that turns away from the eye there counts as the outline's.
+        let ray = normalize(view_ray(i.wp));
+        let outward = normalize(i.n);
+        let away = dot(outward, ray);
+        let inner = !outer && away > 2.0 * fwidth(away);
+        let rim = outward - ray * max(away, 0.0);
+        let n = select(rim * inverseSqrt(max(dot(rim, rim), 1e-12)), -outward, inner);
         let light = u.pull.xyz;
         let reach = vec3<f32>(u.ana.z, u.ana.w, u.pull.w) - i.wp;
         // Straight to the light: the part along it says only which of its points was given.
