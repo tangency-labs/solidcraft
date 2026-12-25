@@ -425,7 +425,7 @@ fn threads_are_drawn_only_when_asked_and_only_on_the_rod() {
         let script = dir.0.join(format!("{name}.json"));
         std::fs::write(&script, json!({"commands": commands}).to_string()).unwrap();
         let out = dir.0.join(format!("{name}.png"));
-        let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        let output = crate::cli_support::command()
             .env("SOLIDCRAFT_GPU", "cpu")
             .arg("snapshot")
             .args(flags)
