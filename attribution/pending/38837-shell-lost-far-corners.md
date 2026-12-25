@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/shell-lost-far-corners-0.72.0.sc` | SolidCraft | a block with four slots, shelled, made for issue #37404 and saved with the SolidCraft 0.72.0 release CLI | MIT OR Apache-2.0 |
