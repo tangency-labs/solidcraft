@@ -162,7 +162,7 @@ impl Place<'_> {
         }
     }
 
-    /// The bodies and construction geometry where the design has them, with the moves not
+    /// The bodies, sketches and construction geometry where the design has them, with the moves not
     /// captured yet and without what only the view shows (an exploded view, a dragged joint, a
     /// previewed motion), as the bodies are measured.
     fn world(&self) -> Result<Arc<ModelState>> {
@@ -172,9 +172,8 @@ impl Place<'_> {
             return s.world_state();
         }
         let mut placed = solidcraft_doc::PlacedBodies::default();
-        solidcraft_doc::world_state_moved_reusing_keeping_forms(&s.doc, &s.model.state(), &moves, &mut placed)
-            .map(Arc::new)
-            .map_err(|e| self.refuse(e))
+        let world = solidcraft_doc::world_state_moved_reusing_keeping_forms(&s.doc, &s.model.state(), &moves, &mut placed);
+        s.authored_sketches_with(world.map_err(|e| self.refuse(e))?, &moves).map(Arc::new)
     }
 
     /// [`Place::world`] for a pick on the model; with `body` in it, that body alone. Every
