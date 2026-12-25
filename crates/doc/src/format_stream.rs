@@ -2957,7 +2957,7 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                 }
                 // What a feature left without `profiles` takes (#33362): the type alone, and never a
                 // pick of a mixed list, which names one profile.
-                Some("drawn_material") => {
+                Some("drawn_material" | "drawn_material_filled") => {
                     if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
                         return Err(fail(self.0, invalid_offset_ref()));
                     }
@@ -3923,6 +3923,10 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         piece_face_names: bool,
         #[serde(default)]
+        old_cap_names: Vec<String>,
+        #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         shell_piece_order: bool,
@@ -3963,6 +3967,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
+                old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
@@ -4014,6 +4020,10 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         piece_face_names: bool,
         #[serde(default)]
+        old_cap_names: Vec<String>,
+        #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         shell_piece_order: bool,
@@ -4064,6 +4074,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
+                old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
@@ -4122,6 +4134,10 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         piece_face_names: bool,
         #[serde(default)]
+        old_cap_names: Vec<String>,
+        #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         shell_piece_order: bool,
@@ -4162,6 +4178,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
+                old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,

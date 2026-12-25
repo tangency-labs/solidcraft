@@ -39,7 +39,11 @@ fn role_curves(lineage: &crate::lineage::Lineage, curves: &mut BTreeSet<String>)
 pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Option<PatternMemberKey>>> {
     match &src.kind {
         FeatureKind::Hole { .. } => Ok(hole_keys(st, src)),
-        FeatureKind::Fillet { .. }
+        FeatureKind::Combine { .. } => combine_keys(doc, st, src),
+        // A separate rib or web is one fitted tool, however many walls it has. It is not built here:
+        // a Combine may have joined it to the part since, and it would then lie inside the part.
+        FeatureKind::Rib { new_body: true, .. }
+        | FeatureKind::Fillet { .. }
         | FeatureKind::Chamfer { .. }
         | FeatureKind::OffsetFace { .. }
         | FeatureKind::Thread { .. }
@@ -56,7 +60,6 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
             Ok(st.bodies.iter().filter(|body| body.feature == src.id).map(|body| Some(body_key(&body.name, &[]))).collect())
         }
         FeatureKind::Rib { .. } => Ok(tool_keys(st, src, &more::rib_source_tools(vals, st, src)?)),
-        FeatureKind::Combine { .. } => combine_keys(doc, st, src),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(
@@ -86,9 +89,11 @@ pub(super) fn combine_keys(doc: &Document, st: &ModelState, src: &Feature) -> Re
     let FeatureKind::Combine { tools, tool_features, .. } = &src.kind else { return Ok(Vec::new()) };
     let named = tools.iter().filter(|t| st.body(&t.0).is_some() || !combine_copy_leaves_out(doc, src, st, &t.0));
     let mut names: BTreeSet<&str> = named.map(|t| t.0.as_str()).collect();
-    // The bodies of a feature picked as a tool, by the names it gives them.
-    let made = tool_features.iter().filter_map(|id| doc.feature(id.0)).filter(|g| !g.suppressed);
-    names.extend(made.flat_map(|g| g.body_names.iter().map(String::as_str)));
+    // The bodies of a feature picked as a tool, by the names it recorded, without repeats, as
+    // `resolve_body_inputs` takes them.
+    for id in tool_features.iter().filter(|id| doc.feature(id.0).is_some_and(|feature| !feature.suppressed)) {
+        names.extend(st.feature_bodies.get(&id.0).into_iter().flatten().map(String::as_str));
+    }
     Ok(vec![None; names.len()])
 }
 
@@ -186,7 +191,7 @@ pub fn pattern_member_catalogue_at(
     copier: Option<usize>,
 ) -> Result<crate::PatternCatalogue> {
     let vals = doc.evaluation_values();
-    let sources = super::PatternSources { features, bodies, placements, seed: None, copier };
+    let sources = super::PatternSources { features, bodies, placements, seed: None, copier, closed_path: None };
     let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, sources)?;
     let slots = pattern_slots(&vals, &transforms, Some(pattern), FeatureId::DANGLING, true)?;
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();
