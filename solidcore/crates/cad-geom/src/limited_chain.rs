@@ -6,6 +6,8 @@
 
 use std::f64::consts::PI;
 
+use cad_values::Vec3;
+
 use crate::interval::{Ivl, cmax, cmin, round_up};
 use crate::linear_range::{self, Input as Limits, linear_range};
 use crate::placement_chain::{Chain, ChainError, Extreme, Link, MAX_INPUTS, Measure, Search};
@@ -51,6 +53,17 @@ pub enum Step {
     Turn(UnitVec3, Amount),
 }
 
+/// The unit vector along `[x, y, z]`, however long it is. None for no length or no numbers.
+#[must_use]
+pub fn direction(components: [f64; 3]) -> Option<UnitVec3> {
+    let most = components.iter().fold(0.0, |most, c| cmax(most, c.abs()));
+    if !components.iter().all(|c| c.is_finite()) || most == 0.0 {
+        return None;
+    }
+    let [x, y, z] = components.map(|c| c / most);
+    UnitVec3::new(Vec3::new(x, y, z))
+}
+
 /// One input of the chain.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Input {
@@ -76,8 +89,9 @@ pub enum Place {
 pub struct End {
     /// No inputs within their limits take the result past this.
     pub proved: f64,
-    /// Some inputs within their limits take the result at least this far.
-    pub reached: f64,
+    /// The result with every input at the place in `at`, never past `proved`. It is known to within
+    /// [`Evaluation::rounding`].
+    pub found: f64,
     /// Where each input is there, to within the rounding.
     pub at: Vec<Place>,
     /// How far the result comes from nominal's side to this end by each input: this end less the
@@ -104,7 +118,8 @@ pub struct Evaluation {
     /// The result with every input at nominal.
     pub nominal: f64,
     /// How far an end may be off because decimals were stored as doubles. The search goes on
-    /// until `proved` and `reached` are this close, or its work is spent.
+    /// until what is proved and what is found are about this close, or its work is spent. No value
+    /// here is known less well.
     pub rounding: f64,
     /// The result's derivative by each input at nominal: mm per mm, or mm per radian. None for a
     /// distance that is 0 at nominal, which has no direction to change in.
@@ -131,6 +146,8 @@ fn enclosed(value: Ivl, unit: Unit) -> Ivl {
 /// An input as the chain takes it.
 struct Enclosed {
     nominal: f64,
+    /// Holds the exact nominal value, which an angle in radians is not as a double.
+    around: Ivl,
     lower: Ivl,
     upper: Ivl,
 }
@@ -152,6 +169,7 @@ impl Enclosed {
         };
         Self {
             nominal: at(0.0).mid(),
+            around: at(0.0),
             lower: at(lower),
             upper: at(upper),
         }
@@ -194,6 +212,20 @@ fn value_at(chain: &Chain, measure: Measure, values: &[f64]) -> Result<Ivl, Chai
     Ok(Ivl::new(range.highest.reached, range.lowest.reached))
 }
 
+/// The result at one choice of inputs and how wide its enclosure is. Every turn widens the box it
+/// carries, by up to sqrt 2 in a plane, so a long chain can end up knowing nothing.
+fn known_at(chain: &Chain, measure: Measure, values: &[f64]) -> Result<(f64, f64), ChainError> {
+    let value = value_at(chain, measure, values)?;
+    let width = round_up(value.hi - value.lo);
+    if !value.is_finite() || !width.is_finite() {
+        Err(ChainError::NotFinite)
+    } else if width > MAX_ROUNDING {
+        Err(ChainError::TooCoarse)
+    } else {
+        Ok((value.mid(), width))
+    }
+}
+
 /// The chain of `steps`, with `inputs` followed by 1 mm and 1° for the fixed moves and turns to take
 /// a multiple of. Those are enclosed like any input, where a stored rotation would be rounded.
 fn chain_of(steps: &[Step], inputs: &[Input]) -> Result<(Chain, Vec<f64>, Vec<Input>), ChainError> {
@@ -234,9 +266,9 @@ fn chain_of(steps: &[Step], inputs: &[Input]) -> Result<(Chain, Vec<f64>, Vec<In
 
 /// How far decimals stored as doubles may move the result: a shift by a rounding of itself, a turn
 /// by a rounding of its angle times what follows it, and an axis by a few roundings of its length.
-/// 4 units in the last place a step hold these; the chain's enclosures add up to about 20 more a
-/// step (every turn is two cross products and three sums, each rounded outward), and the search
-/// can end only once both fit.
+/// 4 units in the last place a step hold these. The rest is room for the enclosures of a chain
+/// with few turns off the axes, so that its search can end; what they really add is measured
+/// ([`known_at`]) and counted where it is more.
 fn rounding(chain: &Chain, factors: &[f64], inputs: &[Input]) -> f64 {
     let size = |input: usize| {
         inputs.get(input).map_or(0.0, |i| {
@@ -337,13 +369,22 @@ pub fn evaluate(
     let taken: Vec<Enclosed> = inputs.iter().map(Enclosed::new).collect();
     let nominal_at: Vec<f64> = taken.iter().map(|i| i.nominal).collect();
     let rounding = rounding(chain, factors, inputs);
-    let nominal = value_at(chain, measure, &nominal_at)?.mid();
-    if !rounding.is_finite() || !nominal.is_finite() {
+    if !rounding.is_finite() {
         return Err(ChainError::NotFinite);
     }
     if rounding > MAX_ROUNDING {
         return Err(ChainError::TooCoarse);
     }
+    let (nominal, _) = known_at(chain, measure, &nominal_at)?;
+    // The box an exact chain is searched over, so that its range is no wider than its rounding.
+    let around: Vec<Ivl> = taken.iter().map(|i| i.around).collect();
+    let once = Search { gap: 0.0, work: 0 };
+    let around = chain.range(measure, &around, once)?.proved();
+    let width = round_up(around.hi - around.lo);
+    if width > MAX_ROUNDING {
+        return Err(ChainError::TooCoarse);
+    }
+    let rounding = cmax(rounding, width);
     let effects = match chain.effects(measure, &nominal_at) {
         _ if measure == Measure::Distance && nominal <= rounding => None,
         Err(ChainError::NoDirection) => None,
@@ -408,13 +449,14 @@ pub fn evaluate(
     };
     range.lowest.bound = cmax(range.lowest.bound, least);
     range.highest.bound = cmin(range.highest.bound, reach);
-    if !range.proved().is_finite() {
+    let range_proved = range.proved();
+    if !range_proved.is_finite() {
         return Err(ChainError::NotFinite);
     }
 
     // The search ends anywhere on a flat top. Where the nominal value or a limit does as well, it
     // is the answer someone can use. A search that ran out of work has no such top.
-    let settle = |extreme: Extreme, lowest: bool| -> Result<End, ChainError> {
+    let settle = |extreme: Extreme, lowest: bool| -> Result<(End, f64), ChainError> {
         let Extreme {
             bound,
             reached,
@@ -444,18 +486,16 @@ pub fn evaluate(
                 }
             }
         }
-        let here = value_at(chain, measure, &at)?.mid();
+        let (here, width) = known_at(chain, measure, &at)?;
+        let rounding = cmax(rounding, width);
         let mut shares = Vec::with_capacity(given.len());
         for (i, input) in taken.iter().enumerate().take(given.len()) {
             let mut back = at.clone();
             if let Some(value) = back.get_mut(i) {
                 *value = input.nominal;
             }
-            let share = here - value_at(chain, measure, &back)?.mid();
+            let share = here - known_at(chain, measure, &back)?.0;
             shares.push(if share.abs() <= rounding { 0.0 } else { share });
-        }
-        if !reached.is_finite() || !shares.iter().all(|share| share.is_finite()) {
-            return Err(ChainError::NotFinite);
         }
         let place = |((input, given), value): ((&Enclosed, &Input), &f64)| match given.limits {
             Limits {
@@ -465,27 +505,34 @@ pub fn evaluate(
             } if lower < 0.0 && 0.0 < upper && *value == input.nominal => Place::Inside(nominal),
             _ => input.place(*value, given.unit),
         };
-        Ok(End {
+        let end = End {
             proved: bound,
-            reached,
+            found: cmin(cmax(here, range_proved.lo), range_proved.hi),
             at: taken.iter().zip(given).zip(&at).map(place).collect(),
             shares,
-        })
+        };
+        Ok((end, rounding))
     };
+    let (mut lowest, low) = settle(range.lowest, true)?;
+    let (mut highest, high) = settle(range.highest, false)?;
+    // An exact chain has one value, found twice a few roundings apart.
+    if lowest.found > highest.found {
+        let one = lowest.found * 0.5 + highest.found * 0.5;
+        (lowest.found, highest.found) = (one, one);
+    }
     Ok(Evaluation {
         nominal,
-        rounding,
+        rounding: cmax(rounding, cmax(low, high)),
         estimate: effects.as_deref().and_then(|e| estimate(nominal, e, given)),
         effects,
-        lowest: settle(range.lowest, true)?,
-        highest: settle(range.highest, false)?,
+        lowest,
+        highest,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_values::Vec3;
 
     fn mm(nominal: f64, tolerance: f64) -> Input {
         let limits = Limits {
@@ -528,7 +575,7 @@ mod tests {
 
     fn assert_closed(e: &Evaluation) {
         for end in [&e.lowest, &e.highest] {
-            assert!((end.proved - end.reached).abs() <= e.rounding, "{e:?}");
+            assert!((end.proved - end.found).abs() <= e.rounding, "{e:?}");
         }
         assert!(e.rounding < 1e-10, "{e:?}");
     }
@@ -705,7 +752,7 @@ mod tests {
         let arm = Step::Move(UnitVec3::X, Amount::Fixed(10.0));
         let steps: Vec<Step> = (0..12).flat_map(|i| [turn(UnitVec3::Z, i), arm]).collect();
         let e = run(&steps, Measure::Along(UnitVec3::X), &inputs);
-        assert_near(e.highest.reached, 120.0);
+        assert_near(e.highest.found, 120.0);
         assert_near(e.highest.proved, 120.0);
         assert_eq!(e.highest.at, vec![Place::Inside(0.0); 12]);
     }
@@ -722,7 +769,7 @@ mod tests {
             Measure::Along(UnitVec3::X),
             &[degrees(0.0, 180.0), offset],
         );
-        assert_near(e.lowest.reached, -0.1);
+        assert_near(e.lowest.found, -0.1);
         assert_near(e.lowest.shares[0], -0.2);
         assert_near(e.lowest.shares[1], -0.1);
     }
@@ -752,6 +799,76 @@ mod tests {
         );
     }
 
+    /// A chain of `n` arms of 10 mm, each turned by `angle` degrees against the one before.
+    fn curl(n: usize, angle: f64) -> Vec<Step> {
+        let turned = Step::Turn(UnitVec3::Z, Amount::Fixed(angle));
+        let arm = Step::Move(UnitVec3::X, Amount::Fixed(10.0));
+        (0..n).flat_map(|_| [turned, arm]).collect()
+    }
+
+    /// A ring of 24 arms at 15° closes, and its rounding covers what the enclosures add to 0.
+    #[test]
+    fn a_closed_ring_is_zero_to_within_its_rounding() {
+        let e = evaluate(&curl(24, 15.0), Measure::Distance, &[], 100_000).unwrap();
+        assert!(
+            e.nominal <= e.rounding && e.highest.proved <= e.rounding,
+            "{e:?}"
+        );
+        assert!(e.rounding < 1e-8 && e.effects.is_none(), "{e:?}");
+        assert!(
+            0.0 <= e.lowest.found && e.lowest.found <= e.highest.found,
+            "{e:?}"
+        );
+    }
+
+    /// Each turn of 45° widens an enclosure by sqrt 2. 40 arms go five times round and are known
+    /// well enough; 100 arms, 10 / sin 22.5° = 26.131 mm away, are not, and must not be answered.
+    #[test]
+    fn a_chain_whose_enclosure_grows_too_wide_is_refused() {
+        let ask = |n| evaluate(&curl(n, 45.0), Measure::Distance, &[], 100_000);
+        assert!(ask(40).unwrap().nominal < 1e-6);
+        assert_eq!(ask(100).map(|e| e.nominal), Err(ChainError::TooCoarse));
+        // Straight arms widen nothing.
+        let straight = evaluate(&curl(100, 0.0), Measure::Distance, &[], 100_000).unwrap();
+        assert!((straight.nominal - 1000.0).abs() < 1e-9, "{straight:?}");
+    }
+
+    /// 3 mm, 90° and 4 mm, all exact: both ends are found at the one distance there is.
+    #[test]
+    fn an_exact_chain_finds_one_value() {
+        let arms = [
+            shift(UnitVec3::X, 0),
+            turn(UnitVec3::Z, 1),
+            shift(UnitVec3::X, 2),
+        ];
+        let e = run(
+            &arms,
+            Measure::Distance,
+            &[mm(3.0, 0.0), degrees(90.0, 0.0), mm(4.0, 0.0)],
+        );
+        assert!(
+            e.lowest.proved <= e.lowest.found && e.lowest.found <= e.highest.found,
+            "{e:?}"
+        );
+        assert!(e.highest.found <= e.highest.proved, "{e:?}");
+        assert_near(e.lowest.found, 5.0);
+        assert_near(e.highest.found, 5.0);
+    }
+
+    #[test]
+    fn a_direction_may_have_any_length() {
+        for length in [1e-320, 1e-10, 1.0, 1e200, f64::MAX] {
+            let unit = direction([length, 0.0, -length]).unwrap();
+            assert!(
+                (unit.x - 0.5_f64.sqrt()).abs() < 1e-3 && unit.z == -unit.x,
+                "{length}"
+            );
+        }
+        for none in [[0.0; 3], [f64::NAN, 1.0, 0.0], [f64::INFINITY, 0.0, 0.0]] {
+            assert_eq!(direction(none), None);
+        }
+    }
+
     /// One input at two scales is one quantity: 2 a - a / 2 over 10 ± 1 is 15 ± 1.5.
     #[test]
     fn an_input_keeps_its_factors() {
@@ -779,13 +896,13 @@ mod tests {
         let e = ask(Measure::Distance, 0.3).unwrap();
         assert_eq!((&e.effects, &e.estimate), (&None, &None));
         assert!(e.nominal.abs() < 1e-12 && e.lowest.proved == 0.0, "{e:?}");
-        assert_near(e.highest.reached, 0.2);
+        assert_near(e.highest.found, 0.2);
         assert!(e.highest.proved >= 0.2 && e.highest.proved < 0.2 + 1e-9);
         assert_eq!(ask(Measure::Along(UnitVec3::X), 0.3).unwrap().nominal, 0.0);
         assert!(ask(Measure::Along(UnitVec3::X), 1.7e308).is_err());
         // A chain that goes nowhere has no size to round either.
         let still = evaluate(&[], Measure::Distance, &[], 0).unwrap();
-        assert_eq!((still.effects, still.rounding), (None, 0.0));
+        assert!(still.effects.is_none() && still.rounding < 1e-100);
         assert!(still.nominal < 1e-100 && still.highest.proved < 1e-100);
         let many = vec![mm(1.0, 0.0); MAX_LIMITED_INPUTS + 1];
         let refused = evaluate(&[], Measure::Distance, &many, 0).map(|e| e.nominal);

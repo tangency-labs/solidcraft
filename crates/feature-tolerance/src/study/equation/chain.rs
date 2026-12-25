@@ -7,7 +7,6 @@ use cad_geom::limited_chain::{self, End, Input};
 use cad_geom::linear_range;
 use cad_geom::placement_chain::{self as placed, ChainError};
 use cad_geom::values::UnitVec3;
-use cad_values::Vec3;
 
 use super::{EquationKind, Term};
 use crate::study::{Closing, ClosingRefusal, Estimate, Influence, Limit, MAX_ANGLE, Place, Range, Unit, Variable};
@@ -206,7 +205,7 @@ impl Chain {
 
     fn measure(&self) -> Result<placed::Measure, ClosingRefusal> {
         let Read::Along([x, y, z]) = self.read else { return Ok(placed::Measure::Distance) };
-        let direction = UnitVec3::new(Vec3::new(x, y, z)).ok_or(ClosingRefusal::ReadDirection)?;
+        let direction = limited_chain::direction([x, y, z]).ok_or(ClosingRefusal::ReadDirection)?;
         if let Some(plane) = self.plane {
             let across = match plane.normal() {
                 Axis::X => x,
@@ -259,7 +258,7 @@ impl EquationKind for Chain {
         Ok(Closing {
             nominal: found.nominal,
             range: Range { min: found.lowest.proved, max: found.highest.proved },
-            found: Range { min: found.lowest.reached, max: found.highest.reached },
+            found: Range { min: found.lowest.found, max: found.highest.found },
             rounding: found.rounding,
             influences: influences.collect(),
             estimate: found.estimate.map(|e| Estimate { constant: e.constant, range: Range { min: e.min, max: e.max } }),

@@ -367,6 +367,26 @@ fn a_limit_the_search_cannot_settle_is_undecided() {
     assert!(m["found"]["lower"].as_f64().unwrap() >= -220.0 - 1e-9 && m["worst_case"]["lower"].as_f64().unwrap() < -239.9, "{m:#}");
 }
 
+/// 24 fixed arms of 10 mm at 15° close to a ring, at an upper limit of 0. 100 arms at 45° add up more
+/// rounding than a millionth of a mm and are refused. A direction may have any length.
+#[test]
+fn a_ring_closes_and_a_chain_too_long_to_know_is_refused() {
+    let curl = |n: usize, angle: &str, read: Value| {
+        let steps: Vec<Value> = (0..n).flat_map(|_| [json!({"turn": {"about": "z", "by": angle}}), json!({"move": {"x": "10 mm"}})]).collect();
+        chain(json!([size("unused", "1 mm", json!("exact"))]), json!("xy"), &json!(steps), &[("end", read, json!({"upper": "0 mm"}))])
+    };
+    let r = run(&curl(24, "15 deg", json!("distance")));
+    let m = &r["measures"][0];
+    assert_eq!((&m["status"], &r["satisfied"]), (&json!("at_limit"), &json!(true)), "{m:#}");
+    assert!(m["found"]["lower"].as_f64().unwrap() >= 0.0 && m["found"]["lower"].as_f64() <= m["found"]["upper"].as_f64(), "{m:#}");
+    let said = refusal(&curl(100, "45 deg", json!("distance")));
+    assert!(said.starts_with("measure `end`: the chain is too long or its numbers are too large"), "{said}");
+    for length in [1e-10, 1e200] {
+        // One arm at 90°, read against y.
+        near(&run(&curl(1, "90 deg", json!({"along": [0, -length, 0]})))["measures"][0]["nominal"], -10.0);
+    }
+}
+
 #[test]
 fn a_refused_chain_names_the_step() {
     let variables = json!([size("arm", "3 mm", json!("exact")), size("bend", "90 deg", json!("exact"))]);

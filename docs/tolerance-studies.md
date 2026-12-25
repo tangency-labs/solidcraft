@@ -108,6 +108,8 @@ violated, with long arms at 89°.
 - **`worst_case`** is guaranteed: no sizes within the limits go past it. **`found`** holds the worst values
   that real sizes gave, at each variable's `size_at_lower` and `size_at_upper`. Such a size may lie between
   the variable's limits: a 100 mm link at 0 ±1° reaches farthest at 0°.
+- **Long chains** add up rounding with every turn that is not a right angle. A chain whose result is not
+  known to a millionth of a millimetre is refused, for example after some 45 turns of 45°.
 - **`undecided`** is the status of a limit between `found` and the guaranteed value. The search for the
   worst case may cost only so much work. Such a limit does not count as met. Smaller tolerances or fewer
   variables make the search shorter.

@@ -331,5 +331,29 @@ fn a_chain_too_large_to_compare_is_refused() {
     assert_eq!(said(vec![held], vec![arm, far, arm]), "measure `End`: step 2: a turn must stay between -720 and 720 degrees");
     let long = Variable::new("Long", 0.0, Limits { lower: 1e200, upper: 2e200 });
     let up = Step::Move([None, Some(Amount::Fixed(1.0)), None]);
-    assert_eq!(said(vec![long], vec![along_x(of(0)), up]), "measure `End`: the lengths are too large to check to a millionth of a millimetre");
+    assert_eq!(
+        said(vec![long], vec![along_x(of(0)), up]),
+        "measure `End`: the chain is too long or its numbers are too large to check to a millionth of a millimetre"
+    );
+}
+
+/// 24 arms of 10 mm at 15° close to a ring: a distance of 0 is at an upper limit of 0. 100 arms at
+/// 45° are 10 / sin 22.5° = 26.131 mm away, which the enclosures cannot tell: refused, not guessed.
+#[test]
+fn a_closed_ring_is_at_its_limit_and_a_chain_too_long_to_know_is_refused() {
+    let curl = |n: usize, by: f64| {
+        let steps = (0..n).flat_map(|_| [about_z(Amount::Fixed(by)), along_x(Amount::Fixed(10.0))]).collect();
+        evaluate(&chain(
+            vec![Variable::new("Unused", 1.0, Limits::default())],
+            steps,
+            Read::Distance,
+            Some(Requirement { min: None, max: Some(0.0) }),
+        ))
+    };
+    let ring = curl(24, 15.0).unwrap().remove(0);
+    assert!(ring.satisfied(), "{ring:?}");
+    let checks = Requirement { min: None, max: Some(0.0) }.checks(&ring.closing);
+    assert_eq!(checks[0].status, Status::AtLimit);
+    let e = curl(100, 45.0).unwrap_err().to_string();
+    assert_eq!(e, "measure `End`: the chain is too long or its numbers are too large to check to a millionth of a millimetre");
 }

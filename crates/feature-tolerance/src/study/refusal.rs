@@ -93,7 +93,7 @@ pub enum ClosingRefusal {
     MoveLeavesPlane { step: usize, axis: Axis, plane: Plane },
     #[error("step {}: a turn about {axis} leaves the plane {plane}", .step + 1)]
     TurnLeavesPlane { step: usize, axis: Axis, plane: Plane },
-    #[error("the lengths are too large to check to a millionth of a millimetre")]
+    #[error("the chain is too long or its numbers are too large to check to a millionth of a millimetre")]
     TooCoarse,
     #[error("`read`: `along` must be finite and have a length")]
     ReadDirection,
