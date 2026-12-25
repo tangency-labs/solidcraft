@@ -678,3 +678,65 @@ fn a_circle_built_off_its_sketchs_plane_and_a_centre_distance_come_in() {
     let again = brought(&mut s, &top, json!({"sketch": "Flange"}));
     assert!(added(&mut s, &again).is_empty() && skipped_for(&again, "already_shown").len() == want.len(), "{again}");
 }
+
+/// A slot's overall length and width dimensioned on sketch `name` at height `z`, `length` over all
+/// and `width` across, about the origin: the ids of the two dimensions.
+fn dimensioned_slot(s: &mut Session, name: &str, z: f64, length: f64, width: f64) -> [String; 2] {
+    run(s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+    let slot = run(s, "sketch.slot.overall", json!({"p0": [-length / 2.0, 0], "p1": [length / 2.0, 0], "width": width}))["curves"].clone();
+    let (sides, ends) = ([slot[0].clone(), slot[2].clone()], [slot[1].clone(), slot[3].clone()]);
+    run(s, "sketch.dimension", json!({"entities": ends, "far": ends}));
+    run(s, "sketch.dimension", json!({"entities": sides}));
+    run(s, "sketch.finish", json!({}));
+    dimensions_of(s, name).try_into().unwrap()
+}
+
+/// #39050: a sleeve lofted from a slot 51 by 44 to one 66 by 10 at 103, with a bore lofted from 45
+/// by 38 to 60 by 4. In the top view each of the four slots shows as it is printed: its overall
+/// length, between the outermost points of its two round ends, and its width. The front view, which
+/// sees the slots edge-on, takes none of them.
+#[test]
+fn a_lofted_slots_overall_length_and_width_come_in() {
+    let mut s = Session::default();
+    let mut want = Vec::new();
+    for (names, sizes, operation) in
+        [(["OuterBottom", "OuterTop"], [(51.0, 44.0), (66.0, 10.0)], "new"), (["InnerBottom", "InnerTop"], [(45.0, 38.0), (60.0, 4.0)], "cut")]
+    {
+        for ((name, (length, width)), z) in names.into_iter().zip(sizes).zip([0.0, 103.0]) {
+            let [overall, across] = dimensioned_slot(&mut s, name, z, length, width);
+            want.extend([(overall, length), (across, width)]);
+        }
+        run(&mut s, "solid.loft", json!({"sections": names.map(|name| json!({"sketch": name})), "operation": operation}));
+    }
+    let front = view(&mut s, json!("front"), [300.0, 180.0]);
+    let reply = brought(&mut s, &front, json!({}));
+    assert_eq!((reply["added"].clone(), skipped_for(&reply, "not_face_on").len()), (json!([]), want.len()), "{reply}");
+
+    let top = view(&mut s, json!("top"), [120.0, 180.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    // In timeline order, then each sketch's own, as the slots were made.
+    let read = added(&mut s, &reply);
+    assert_eq!(read.len(), want.len(), "{read:?} {reply}");
+    assert!(read.iter().zip(&want).all(|(got, want)| got.0 == want.0 && near(got.1, want.1)), "{read:?} {want:?}");
+}
+
+/// A slanted slot's overall length comes in along the slot, from edges a feature made off the
+/// sketch's plane: a slot from (20, 20) to (50, 60), 50 over all along (0.6, 0.8), drawn on the
+/// underside of a plate 10 thick and joined to it as a boss 20 tall, has its round ends' edges at 10
+/// and 20 only.
+#[test]
+fn a_slanted_slot_built_off_its_sketchs_plane_brings_in_its_overall_length() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slot"}));
+    let slot = run(&mut s, "sketch.slot.overall", json!({"p0": [20, 20], "p1": [50, 60], "width": 10}))["curves"].clone();
+    let ends = [slot[1].clone(), slot[3].clone()];
+    run(&mut s, "sketch.dimension", json!({"entities": ends, "far": ends}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 20, "operation": "join", "targets": ["Plate"]}));
+    let [overall]: [String; 1] = dimensions_of(&s, "Slot").try_into().unwrap();
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Slot"}));
+    let read = added(&mut s, &reply);
+    assert!(read.len() == 1 && read[0].0 == overall && near(read[0].1, 50.0), "{read:?} {reply}");
+}
