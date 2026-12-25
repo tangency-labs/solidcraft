@@ -96,7 +96,9 @@ sockets, countersinks and chamfers, tilted pins and plates. Each part is read on
 such a pair comes near, and is then compared where it stands without intersecting the solids. A pair
 found clear or overlapping is decided there; a pair whose faces come within the touch band, or that
 has a face or edge of another kind, is intersected as before. Parts measured this way come to rest
-just short of contact as flat parts do, and stay there when driven at each other again.
+just short of contact as flat parts do, and stay there when driven at each other again. Only a pair
+whose faces take too long to search, or one closed in on after the drive has used up its checks of
+such pairs, rests where it is, short of contact: the next drive may bring it nearer.
 
 When a motion or assembly exceeds the sampling, geometry or collision-work budget, the command
 returns an error and restores the document. Use smaller drive increments or a smaller contact set.
