@@ -11282,7 +11282,34 @@ fn a_perforation_of_more_holes_than_a_sheet_takes_is_refused() {
     if let Err(e) = big.execute("sheet.perforate", &json!({"diameter": "0.5", "pitch": "1", "margin": "0"})) {
         wrong.push(format!("a million holes: {e}"));
     }
+    // A frame or an L shape holds holes only on its material, however much air its bounding box has.
+    for [outer, inner] in [[[3000, 2000], [2950, 1950]], [[2100, 900], [2020, 820]]] {
+        let mut frame = frame_sheet(outer, inner);
+        let pitch = if outer[0] == 3000 { ["0.5", "0.8"] } else { ["0.35", "0.4"] };
+        if let Err(e) = frame.execute("sheet.perforate", &json!({"diameter": pitch[0], "pitch": pitch[1]})) {
+            wrong.push(format!("a frame of {outer:?}: {e}"));
+        }
+    }
+    // Few holes, but ten thousand million places to walk to find them.
+    let mut thin = frame_sheet([100_000, 100_000], [99_999, 99_999]);
+    match thin.execute("sheet.perforate", &json!({"diameter": "0.5", "pitch": "1", "margin": "0"})) {
+        Ok(_) => wrong.push("a huge thin frame: was accepted".into()),
+        Err(e) if !e.to_string().contains("too many holes for one sheet") => wrong.push(format!("a huge thin frame: {e}")),
+        Err(_) => {}
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A flat plate from (0, 0) to `outer` with the cut-out from (50, 50), or (1, 1) for a 1 mm frame, to `inner`.
+fn frame_sheet(outer: [i32; 2], inner: [i32; 2]) -> Session {
+    let mut s = Session::default();
+    let width = outer[0] - inner[0];
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "B"})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": outer})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [width, width], "p1": inner})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("sheet.flange", &json!({"sketch": "B"})).unwrap();
+    s
 }
 
 /// The hole centres `staggered_count` counts, over the box (x0, y0)..(x1, y1).

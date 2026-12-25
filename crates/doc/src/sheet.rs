@@ -1123,23 +1123,37 @@ pub fn perforation_too_many() -> String {
     )
 }
 
-/// An upper bound on how many holes the field `p` lays out on the flat `regions`: the rows and
-/// columns of its grid over the flat's bounding box, or the outline's part of it. It counts what
-/// the grid walks, so a hole kept clear of the edges or the cut-outs is counted too.
-pub fn perforation_hole_bound(regions: &[Region2], p: &SheetPerforation) -> f64 {
+/// The most grid places one perforation field walks, the empty ones included. A frame or an L shape walks the air
+/// inside its bounding box without holding a hole there, so this is far above [`MAX_PERFORATION_HOLES`].
+const MAX_PERFORATION_PLACES: f64 = 100_000_000.0;
+
+/// Whether the field `p` on the flat `regions` is too large to lay out: its holes, estimated as the material inside
+/// the field over the area one hole takes, pass [`MAX_PERFORATION_HOLES`], or its grid over the flat's bounding box
+/// (or the outline's part of it) has more places than [`MAX_PERFORATION_PLACES`]. A quick sum, made before any hole
+/// is laid out.
+pub fn perforation_over_limit(regions: &[Region2], p: &SheetPerforation) -> bool {
     let bounds = |regions: &[Region2]| regions.iter().map(|r| PolyRegion::from_region(r).outer.0).fold(Aabb2::EMPTY, |all, one| all.union(&one));
     let mut field = bounds(regions);
     if let Some(outline) = &p.outline {
         field = field.intersection(&bounds(outline));
     }
     if field.is_empty() || !(p.pitch > 0.0) {
-        return 0.0;
+        return false;
     }
-    // A staggered field's rows are 0.866 pitches apart (a hair less, so the bound errs high).
+    // A staggered field's rows are 0.866 pitches apart (a hair less, so the sums err high).
     let row = if p.square { p.pitch } else { p.pitch * 0.866 };
     let size = field.size();
     let (wide, high) = (size.x, size.y);
-    (wide / p.pitch + 1.0) * (high / row + 1.0)
+    let places = (wide / p.pitch + 1.0) * (high / row + 1.0);
+    if places <= MAX_PERFORATION_HOLES {
+        return false;
+    }
+    // The holes of a loop run clockwise, so their areas are negative.
+    let material = |regions: &[Region2]| {
+        regions.iter().map(|r| r.outer.signed_area().abs() - r.holes.iter().map(|h| h.signed_area().abs()).sum::<f64>()).sum::<f64>()
+    };
+    let area = p.outline.as_deref().map_or(f64::INFINITY, material).min(material(regions));
+    places > MAX_PERFORATION_PLACES || area / (p.pitch * row) > MAX_PERFORATION_HOLES
 }
 
 /// Hole centers of a perforation field (#732) on a flat `regions`: a staggered (60°, odd rows

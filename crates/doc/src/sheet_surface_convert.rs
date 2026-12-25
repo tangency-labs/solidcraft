@@ -5436,9 +5436,7 @@ impl SurfaceSheet {
         self.regions.extend(loose);
         // A field cut into the solid makes the sheet lay out the holes of every field below: count them on the flat first, so a field over the limit
         // is refused before one hole is laid out.
-        if self.perforations.iter().any(|p| p.model)
-            && self.perforations.iter().any(|p| crate::sheet::perforation_hole_bound(&self.regions, p) > crate::sheet::MAX_PERFORATION_HOLES)
-        {
+        if self.perforations.iter().any(|p| p.model) && self.perforations.iter().any(|p| crate::sheet::perforation_over_limit(&self.regions, p)) {
             return err(crate::sheet::perforation_too_many());
         }
         // Each panel's frame: folded, or laid flat in the sheet's flat (see `SurfaceSheet::flat`).
