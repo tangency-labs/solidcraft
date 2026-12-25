@@ -2,8 +2,8 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneTangentParams, PlaneThreePointsParams, PlaneTwoEdgesParams,
+    AxisEdgeParams, AxisNormalToFaceParams, AxisPrincipalParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams,
+    MidplaneParams, PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneTangentParams, PlaneThreePointsParams, PlaneTwoEdgesParams,
     PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointMassCenterParams, PointThreePlanesParams,
     PointTwoEdgesParams, PointVertexParams,
 };
