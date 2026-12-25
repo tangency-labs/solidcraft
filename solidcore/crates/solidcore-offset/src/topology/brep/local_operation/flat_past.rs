@@ -775,10 +775,10 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     // it is in). In a section a surface is a wall where two cells that reach the plane lie
     // across it alone and stand differently: an edge of the moved faces lies on it there.
     // Where it is no wall in the section, the body knows nothing of it there (a head's
-    // cylinder beside the shaft), and the cells across it stand alike: told only where two
-    // cells do lie across it at the plane in the section. Where its line passes the section by
-    // (a corner's other wall, past the place where two creases beside it cross), that is no
-    // sign of how they stand, and only speaks against another rule. Where it is a wall and
+    // cylinder beside the shaft), and the cells across it stand alike. Where its line passes the
+    // section by, no two cells lie across it at the plane, and that a cell stands on one side is
+    // no sign that one stands on the other (a corner's other wall, past the place where two
+    // creases beside it cross); it only speaks against another rule. Where it is a wall and
     // nothing stands on one side of it at the plane, nothing stands on that side past the
     // plane either: the wall goes on. A surface with no straight line in the old plane (a
     // ball, a cylinder askew) tells nothing. And two surfaces that cross never leave two
@@ -866,7 +866,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
             if !wall {
                 if let Some(stand) = across(sides, &[t]).and_then(known) {
                     says.push(stand);
-                    told = told || met;
+                    told = told || met || stand.is_none();
                 }
             } else if !stands_here {
                 says.push(None);
