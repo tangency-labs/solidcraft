@@ -87,9 +87,10 @@ pub(super) fn resolve(
     let Some(mut body) = result else {
         return Ok(Shells::Apart);
     };
-    // Two of the parts can meet along an edge alone, and the right union then has four faces on
-    // that edge.
-    if !native::is_valid_union(k, &mut body)? {
+    // Where two of the parts meet along an edge alone, the union has four faces on that edge and is
+    // not taken: designs saved by 0.72.0 name the faces of such a mesh by its facets, and nothing in
+    // them says so (#38968).
+    if !native::is_valid(k, &mut body)? {
         return Ok(Shells::Overlapping);
     }
     let Some(volume) = native::volume(k, &mut body)? else {
