@@ -2115,7 +2115,7 @@ fn ray_targets(b: &Brep, faceuses: &[FaceuseId]) -> Result<(Vec<FaceId>, Vec<Fac
 
 /// How close to a ray's start, in tolerances of the face hit, another face makes the start one
 /// on a sliver ([`is_inner_shell`]). Wide on purpose: such a ray is only asked last.
-const NEAR_START: f64 = 100.0;
+pub(crate) const NEAR_START: f64 = 100.0;
 
 /// Each face's tolerance and the hits on it of the line through `origin` along `direction`
 /// ([`line_parameters`]); a face whose intersection fails is skipped, as upstream. Also whether
