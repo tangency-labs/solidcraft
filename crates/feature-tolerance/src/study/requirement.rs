@@ -53,7 +53,8 @@ pub struct Violation {
     pub actual: f64,
     /// How far `actual` is past `required`, above 0.
     pub by: f64,
-    /// The nominal value is past the limit too, so tighter tolerances alone cannot meet it.
+    /// The nominal value is past the limit too. Where every variable's limits enclose its nominal
+    /// size, tighter tolerances alone cannot meet it.
     pub nominal_outside: bool,
     /// The variables whose tolerance moves the closing dimension towards this limit, the largest
     /// move first. Empty when no tolerance does and only the nominal value is wrong.
