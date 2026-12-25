@@ -294,9 +294,11 @@ fn an_mcp_tool_call_over_http_saves_into_the_data_folder() {
     assert_eq!(listed["files"][0]["path"], "served.sc", "{listed}");
 
     // Plugins are off unless the server allows them.
-    let plugin = tool(&s.addr, &session, "execute", json!({"command": "plugin.list", "params": {}}));
-    assert_eq!(plugin["isError"], true, "{plugin}");
-    assert!(tool_text(&plugin).contains("plugins are off"), "{plugin}");
+    for id in ["plugin.list", "Plugin.List"] {
+        let plugin = tool(&s.addr, &session, "execute", json!({"command": id, "params": {}}));
+        assert_eq!(plugin["isError"], true, "{plugin}");
+        assert!(tool_text(&plugin).contains("plugins are off"), "{plugin}");
+    }
 
     // A second session is a design of its own.
     let other = initialize(&s.addr);

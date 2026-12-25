@@ -143,6 +143,11 @@ struct ServeBackend {
     plugins: bool,
 }
 
+/// Whether `id` runs a plugin command, looked up as the engine does: it takes `Plugin.List` too.
+fn is_plugin_command(id: &str) -> bool {
+    solidcraft_engine::find_command(id).map_or(id, |c| c.id).starts_with("plugin.")
+}
+
 /// Whether a control call runs a plugin command anywhere in it (`execute`, a batch, a script).
 pub fn names_plugin_command(params: &Value, depth: usize) -> bool {
     if depth > 8 {
@@ -150,7 +155,7 @@ pub fn names_plugin_command(params: &Value, depth: usize) -> bool {
     }
     match params {
         Value::Object(o) => o.iter().any(|(k, v)| {
-            (matches!(k.as_str(), "command" | "id") && v.as_str().is_some_and(|c| c.starts_with("plugin."))) || names_plugin_command(v, depth + 1)
+            (matches!(k.as_str(), "command" | "id") && v.as_str().is_some_and(is_plugin_command)) || names_plugin_command(v, depth + 1)
         }),
         Value::Array(a) => a.iter().any(|v| names_plugin_command(v, depth + 1)),
         _ => false,
@@ -239,6 +244,9 @@ mod tests {
         assert!(names_plugin_command(&json!({"command": "plugin.run", "params": {}}), 0));
         assert!(names_plugin_command(&json!({"commands": [{"command": "solid.box"}, {"command": "plugin.install"}]}), 0));
         assert!(names_plugin_command(&json!([{"id": "plugin.list"}]), 0));
+        // The engine finds a command in any letter case and with spaces around it.
+        assert!(names_plugin_command(&json!({"command": "Plugin.Install"}), 0));
+        assert!(names_plugin_command(&json!({"commands": [{"command": " PLUGIN.run "}]}), 0));
         assert!(!names_plugin_command(&json!({"command": "solid.box", "params": {"body_name": "plugin.x"}}), 0));
     }
 }
