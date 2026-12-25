@@ -43081,6 +43081,10 @@ fn a_cones_top_rim_builds_with_a_small_variable_round() {
     let rounded = volume(&body);
     let lower = PI * 49.0 / 3.0 * (25.0 * 25.0 + 25.0 * 10.3 + 10.3 * 10.3);
     assert!(rounded > lower && rounded < original, "{rounded}");
+    // At the angle t the radius is 0.14 (1 + t / pi) up to t = pi, and the same back. Each
+    // meridian section loses the piece between the corner and the ball's arc, turned about
+    // the axis: summed over t, 0.29911 mm3 of the 51050.88062.
+    assert!((rounded - 51_050.581_508).abs() < 0.01, "{rounded}");
 }
 
 /// #32351: the top round leaves a 0.00002-wide annulus beside the bore.
