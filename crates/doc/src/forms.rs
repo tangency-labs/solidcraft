@@ -2039,6 +2039,7 @@ mod tests {
                 copy_frames: vec![],
                 carry: vec![],
                 leave: vec![],
+                follows_bodies: None,
             },
             None,
         )
@@ -2235,6 +2236,7 @@ mod tests {
                 copy_frames: vec![],
                 carry: vec![],
                 leave: vec![],
+                follows_bodies: None,
             },
             None,
         )
@@ -4010,6 +4012,44 @@ mod tests {
             let volume = crate::kernel::measure(&body).unwrap().volume;
             assert!((volume - sphere).abs() <= 2.0 * band, "{segments:?}: volume {volume}, {sphere} +-{band}");
         }
+    }
+
+    /// One triangle has every face of a Form fitted in quarters, so a box of 10 x 9 x 9 segments
+    /// with two neighbouring points welded passes 2,048 sheets, twice `MAX_SHELLS`, where the sew's
+    /// history was lost and the Form could not finish (#38761).
+    #[test]
+    fn large_form_with_a_triangle_finishes() {
+        use solidcraft_kernel::api::record::brep::MAX_SHELLS;
+        let parameters = Parameters { kind: "box".into(), dimensions: [40.0, 30.0, 20.0], segments: [10, 9, 9], ..Default::default() };
+        let whole = parameters.build().unwrap();
+        let cage = whole.weld(&whole.faces[0][..2]).unwrap();
+        assert_eq!(cage.faces.iter().filter(|f| f.len() == 3).count(), 2);
+        let quarters: usize = cage.faces.iter().map(Vec::len).sum();
+        assert!(quarters > 2 * MAX_SHELLS, "{quarters} sheets");
+        let faces = cage.faces.len();
+        let definition = Definition {
+            cage,
+            parameters,
+            imported: None,
+            pipe: None,
+            profile: None,
+            matching: None,
+            placement: Default::default(),
+            symmetry: None,
+            hierarchy: None,
+            frozen: Default::default(),
+            result: None,
+        };
+        let (body, report) = convert(&definition, 0.05).unwrap();
+        assert!(report.solid && !body.is_surface() && !body.is_mesh());
+        assert_eq!((body.shell_count(), body.face_count()), (1, quarters));
+        // Each cage face owns a patch for each of its corners.
+        let mut owned = vec![0; faces];
+        for &root in &report.patch_roots {
+            owned[root] += 1;
+        }
+        assert!(owned.iter().zip(&definition.cage.faces).all(|(&n, f)| n == f.len()));
+        assert!(report.sampled_deviation_mm <= 0.05);
     }
 
     #[test]
