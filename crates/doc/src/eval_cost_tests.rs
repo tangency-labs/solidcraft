@@ -4141,7 +4141,8 @@ fn only_a_step_placed_by_the_mass_weighs_bodies_and_only_when_they_change() {
     assert_eq!(evaluate(&mut model, &doc), (0, 0, 0), "C is not one of them");
     doc.materials.insert("B".into(), "Aluminum".into());
     assert_eq!(evaluate(&mut model, &doc), (2, 0, 1), "a lighter B");
-    assert!(at(&model).x < start.x, "{:?} {start:?}", at(&model));
+    let light = at(&model);
+    assert!(light.x < start.x, "{light:?} {start:?}");
     doc.massless_bodies.insert("B".into());
     assert_eq!(evaluate(&mut model, &doc).2, 1, "B left out");
     assert!(at(&model).dist(Vec3::new(10.0, 10.0, 10.0)) < 1e-9, "{:?}", at(&model));
@@ -4159,7 +4160,11 @@ fn only_a_step_placed_by_the_mass_weighs_bodies_and_only_when_they_change() {
     doc.materials.insert("D".into(), "Steel".into());
     assert_eq!(evaluate(&mut model, &doc), (0, 0, 0), "D is not one of them");
     doc.materials.insert("B".into(), "Aluminum".into());
-    assert_eq!(evaluate(&mut model, &doc), (4, 0, 2), "a lighter B, for the point and for the axis");
+    assert_eq!(evaluate(&mut model, &doc), (2, 0, 1), "a lighter B for the axis; the point was built for it above");
+    assert_eq!(at(&model), light);
+    doc.materials.insert("B".into(), "Copper".into());
+    assert_eq!(evaluate(&mut model, &doc), (4, 0, 2), "a B of a third density, for the point and for the axis");
+    assert!(at(&model).x > start.x, "{:?} {start:?}", at(&model));
 }
 
 /// A cylinder that cuts, standing on `base` along Z.
