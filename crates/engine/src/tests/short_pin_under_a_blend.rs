@@ -371,6 +371,29 @@ fn a_chamfer_over_a_tube_keeps_its_bore_open_however_little_reaches_the_floor() 
     }
 }
 
+/// A space the part has on purpose stays closed under a chamfer: a hollow boss of 0.4 with a lid of 0.1,
+/// hollow down to the floor or below it. Taken for a bore, it would be cut open up through the chamfer.
+/// Nor is the chamfer cut open over a hole drilled from below that ends just under the floor.
+#[test]
+fn a_chamfer_over_a_closed_boss_cuts_nothing_open() {
+    for (from, to, lid) in [(10.0, 10.3, true), (9.998, 10.3, true), (9.8, 10.3, true), (9.5, 10.3, true), (-1.0, 9.9, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+        let top = if lid { 10.3 } else { 10.4 };
+        run(&mut s, "solid.cylinder", json!({"base": [10, -12, 9], "axis": "Z", "radius": 0.5, "height": top - 9.0, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, -12, from], "axis": "Z", "radius": 0.25, "height": to - from, "operation": "cut"}));
+        if lid {
+            run(&mut s, "solid.cylinder", json!({"base": [10, -12, 10.3], "axis": "Z", "radius": 0.5, "height": 0.1, "operation": "join"}));
+        }
+        run(&mut s, "solid.box", json!({"corner": [24, -17, 6], "length": 3, "width": 2.5, "height": 40, "operation": "cut"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": 5}));
+        // the part starts at z = 0
+        let (made, want) = (volume(&mut s), covered_tube(40.0, false, 0.0, PI * 0.0625 * (to - f64::max(from, 0.0))));
+        assert!((made - want).abs() < 1e-5, "from {from} to {to}: {made} against {want}");
+    }
+}
+
 /// `fillet-closed-space-under-a-tube-0.72.0.sc` and `chamfer-closed-space-under-a-tube-0.72.0.sc`, saved
 /// by SolidCraft 0.72.0 (`solidcraft-cli run --save`): the part of the tests above with a bore that ends
 /// 0.2 below the floor and a round or a chamfer of 5, which left that 0.2 as a closed space and filled

@@ -580,6 +580,27 @@ pub(crate) fn in_material(k: &Kernel, b: &Brep, points: &[Point3]) -> Result<Vec
         .collect()
 }
 
+/// Whether `p` lies in a closed space inside `b`: outside its material, and not open to the outside.
+/// `false` on the boundary or where that cannot be read.
+///
+/// # Errors
+/// A cancellation of the classification.
+pub(crate) fn in_closed_space(k: &Kernel, b: &Brep, p: Point3) -> Result<bool> {
+    let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut classifier = BrepClassifier::of_brep(b);
+    match classifier.point_3d_classify(k, p, tol, true) {
+        Ok(c) => Ok(match (c.point_class(), c.object()) {
+            (PointClassType::Region, Some(EntityRef::Region(r))) => {
+                let brep = classifier.brep();
+                brep.infinite_region() != Some(r) && region_material(brep, r).is_ok_and(|m| !m)
+            }
+            _ => false,
+        }),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{band_width, probe_step, radius_of_chord};

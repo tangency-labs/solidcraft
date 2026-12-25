@@ -19,6 +19,7 @@
 //! ([`slab_outline`]). The directions are evaluated at the edge's middle ([`outward`]); the
 //! squareness is compared at [`SQUARE`].
 
+use crate::blend::band_islands::in_closed_space;
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::eval::Frame;
@@ -648,7 +649,8 @@ const FOOT_SAMPLES: usize = 32;
 /// With `down_to_the_face`, for a blend that no other step keeps a pin's bores open in (a chamfer),
 /// a bore that reaches the face is open however little of it lies below: covered, that would be a
 /// closed space in the part (solidcraft#39830). The bores are then read just above the face, each as wide
-/// as it leaves it. Without, for a round, the finished body is read for the bores it lost, and the round
+/// as it leaves it. A space closed inside the pin (a hollow boss with a lid) is no bore: it stays closed
+/// under the blend. Without, for a round, the finished body is read for the bores it lost, and the round
 /// made again with them kept (solidcraft#38840).
 ///
 /// Nothing where a hole beside the pins runs at an angle to the face ([`BORE_ASIDE`]), or one in a pin
@@ -740,13 +742,17 @@ pub fn raised(
     // bore that reaches the face is as it leaves it. Where that cannot be read, the holes below.
     let slanted_below = deep.iter().any(|(hole, square)| !square && in_a_foot(hole));
     let above = if !feet.is_empty() && (down_to_the_face || slanted_below) {
-        let read = first_end(k, b, c, &feet, [4.0 * tol, depth])
-            .and_then(|end| holes_down_to(-0.5 * end.unwrap_or(depth)));
+        let read = first_end(k, b, c, &feet, [4.0 * tol, depth]).and_then(|end| {
+            let high = 0.5 * end.unwrap_or(depth);
+            Ok((high, holes_down_to(-high)?))
+        });
         crate::error::ignored(read)?
     } else {
         None
     };
-    let above = above.as_ref().unwrap_or(&deep);
+    let (high, above) = above
+        .as_ref()
+        .map_or((-depth, &deep), |(high, holes)| (*high, holes));
     // The opening straight over a hole at an angle is not the hole's, so nothing here is taken as
     // standing on the face.
     let slanted_beside = deep
@@ -760,6 +766,11 @@ pub fn raised(
     }
     for (hole, square) in if down_to_the_face { above } else { &deep } {
         if *square && in_a_foot(hole) {
+            let at = middle(hole);
+            let at = c.origin + c.along * at.x + c.across * at.y + up * high;
+            if down_to_the_face && in_closed_space(k, b, at)? {
+                continue;
+            }
             out.bores.push(Region2 {
                 outer: hole.reversed(),
                 holes: Vec::new(),
