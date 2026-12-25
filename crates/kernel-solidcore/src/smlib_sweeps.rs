@@ -1197,7 +1197,24 @@ mod imp {
     /// jumping) the path is swept piece by piece ([`cornered`]). A profile drawn away from the
     /// path's start is first carried there ([`at_path_start`]).
     pub(crate) fn sweep(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
-        sweep_from_start(&at_path_start(plane, pieces.iter().map(|x| &x.seg), path, translate)?, pieces, path, translate)
+        let plane = at_path_start(plane, pieces.iter().map(|x| &x.seg), path, translate)?;
+        match sweep_from_start(&plane, pieces, path, translate) {
+            // A check left for the feature's end carries the reason, should it refuse.
+            Ok(body) if !translate => Ok(match folding_refusal(&plane, pieces, path) {
+                Some(fold) => body.noting_fold(fold),
+                None => body,
+            }),
+            // A fast run keeps its error: [`folded`]'s kind would leave out the certified run.
+            Err(e @ (KernelError::Wrapper { .. } | KernelError::Failed(_)))
+                if !translate && crate::rigor::rigor() == crate::rigor::Rigor::Certified =>
+            {
+                Err(match folding_refusal(&plane, pieces, path) {
+                    Some(fold) => crate::validation::folded(&fold, &e.to_string()),
+                    None => e,
+                })
+            }
+            other => other,
+        }
     }
 
     /// [`sweep`] of a profile already where the sweep starts.
@@ -1266,6 +1283,41 @@ mod imp {
         Ok(())
     }
 
+    /// Why a sweep that failed cannot be made, where the profile, turning with a free-form path,
+    /// reaches further towards the inside of a bend than the bend allows: it folds back through
+    /// itself there, which SMLib's check refuses in its own words (#30862). Names the place and
+    /// the sizes; `None` where no bend folds it. Used only for a sweep or a check that failed, so
+    /// no sweep the check passes is refused.
+    fn folding_refusal(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg]) -> Option<String> {
+        let segs: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
+        let bend = cad_geom::path::folding_bend(path, plane, &segs)?;
+        let mm = crate::blend::trimmed_mm;
+        let here = format!(
+            "the profile reaches too far into a bend in the path: at ({}, {}, {}) the path's radius is {} mm",
+            mm(bend.at.x),
+            mm(bend.at.y),
+            mm(bend.at.z),
+            mm(bend.radius)
+        );
+        // Square to the path, what may be reached is the radius; tilted, it is less.
+        Some(if (bend.allowed - bend.radius).abs() <= 1e-6 * bend.radius {
+            format!(
+                "{here} and the profile reaches {} mm towards the inside of the bend: keep it within the radius there, or widen the bend",
+                mm(bend.reach)
+            )
+        } else if bend.reach > 1e-6 {
+            format!(
+                "{here} and the profile, tilted to the path as it is, reaches {} mm towards the inside of the bend, measured square to the path, where it may reach {} mm: keep it within that, or widen the bend",
+                mm(bend.reach),
+                mm(bend.allowed)
+            )
+        } else {
+            format!(
+                "{here} and the profile, tilted to the path as it is, folds back through itself there: draw it square to the path, or widen the bend"
+            )
+        })
+    }
+
     /// Whether `start`, a point of `plane` (to the sweep's tolerance), lies inside the profile
     /// `pieces` by the even-odd rule on their outlines sampled at 64 points a piece, or within a
     /// millionth of the profile's size of one of those points.
@@ -1302,10 +1354,9 @@ mod imp {
         Brep::sweep_placed(&c, &route, frame, true).map_err(|e| sweep_failed(path, e))
     }
 
-    /// SMLib's refusal of a sweep along `path`, in words where its status says why: an arc of the
-    /// path is swept as a turn about the arc's axis, and `SM_ERR_AXIS_INSIDE_FACE` (1025) is the
-    /// profile reaching across that axis, past the centre of the bend (#12126).
-    #[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+    /// SMLib's refusal of a sweep along `path`, in words where its cause says why: an arc of the
+    /// path is swept as a turn about the arc's axis, and the profile can reach across that axis,
+    /// past the centre of the bend (#12126).
     fn sweep_failed(path: &[crate::PathSeg], e: solidcraft_smlib::Error) -> KernelError {
         let tightest = path
             .iter()
@@ -1314,13 +1365,11 @@ mod imp {
                 _ => None,
             })
             .min_by(f64::total_cmp);
-        match (&e, tightest) {
-            (solidcraft_smlib::Error::Status(1025) | solidcraft_smlib::Error::Refused(solidcore_ops::Error::Status(1025)), Some(radius)) => {
-                KernelError::Invalid(format!(
-                    "the profile reaches past the centre of a bend in the path: it must stay inside the radius of every bend it turns towards (the tightest bend here is {} mm)",
-                    crate::blend::trimmed_mm(radius)
-                ))
-            }
+        match tightest {
+            Some(radius) if e.is_axis_inside_face() => KernelError::Invalid(format!(
+                "the profile reaches past the centre of a bend in the path: it must stay inside the radius of every bend it turns towards (the tightest bend here is {} mm)",
+                crate::blend::trimmed_mm(radius)
+            )),
             _ => failed("sweep", e),
         }
     }

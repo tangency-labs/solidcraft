@@ -1920,6 +1920,33 @@ fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
     }
 }
 
+/// #39250: a plugin stopped at the most memory any plugin can have is told so. Its own request is
+/// left out, as an importer gets the most whatever it asks for, and so is the advice to raise a
+/// limit. One MiB below, the ordinary advice stands.
+#[test]
+fn a_stop_at_the_most_memory_there_is_asks_for_no_higher_limit() {
+    let most = craft_plugin::MAX_MEMORY_MIB as u64;
+    for requested in [None, Some(2048), Some(most)] {
+        let text = |allowed: u64| {
+            PluginFailure {
+                requested_limits: requested.map(|mib| json!({"memory_mib": mib})),
+                fixed_budget: false,
+                messages: Vec::new(),
+                plugin: "Sample".into(),
+                file: Some("part.f3d".into()),
+                exporting: false,
+                error: HostError::Exhausted { limit: "memory_mib".into(), allowed },
+            }
+            .text()
+        };
+        let stopped = text(most);
+        assert!(stopped.contains("4,096 MiB of memory, the most any plugin can have") && stopped.contains("smaller file"), "{stopped}");
+        assert!(["2,048", "runtime.limits", "Preferences", "approve"].iter().all(|part| !stopped.contains(part)), "{stopped}");
+        let below = text(most - 1);
+        assert!(below.contains("runtime.limits") || below.contains("Preferences"), "{below}");
+    }
+}
+
 #[test]
 fn limit_stop_advice_identifies_the_budget_that_must_change() {
     for limit in ["fuel", "memory_mib", "deadline_ms"] {

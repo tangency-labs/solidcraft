@@ -59,9 +59,10 @@ mod smlib {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
         let contacts = || {
-            solidcore_ops::session::settling_contacts_held(
+            solidcore_ops::session::settling_splits_held(
                 || boolean_as_read(a, b, op),
                 |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
+                |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
         };
@@ -174,6 +175,16 @@ mod smlib {
     /// does not settle it. `true` for stopped work, which is not to be tried again.
     fn measures(body: &Body) -> bool {
         crate::blend::clearly_encloses_volume(body) || body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
+    }
+
+    /// Whether `made` is in no more pieces than `of`, the body it was made from (or is no body).
+    /// Split at a corner exactly the tolerance off an edge, a wall that thin can come off its
+    /// block as a solid of its own, two faces that meet all round: the full check accepts the
+    /// two together, and refuses that sheet once a design keeps each piece as a body. Such a
+    /// boolean is tried again without the split
+    /// ([`solidcore_ops::session::settling_splits`], #27209).
+    fn whole(made: Option<&Body>, of: &Body) -> bool {
+        made.is_none_or(|made| made.material_region_count() <= of.material_region_count().max(1))
     }
 
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
@@ -325,7 +336,10 @@ mod smlib {
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
         let guarded = bodies.iter().any(|b| has_ball_face(b));
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
-        let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r));
+        let contacts = || {
+            let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
+            solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
+        };
         let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
