@@ -189,11 +189,11 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
 /// their union ([`DENSE_UNION`]), in one face, with the area within 1e-6 of the saved one (each
 /// section still on the face within the kernel's approximation tolerance).
 ///
-/// The saved sheet keeps its sides too, as 0.69.0 left them: that release judged the way the walls
-/// face at the lower curve's middle (x = 50) and turned the one face there, so the face from
-/// x = 24.5 to 61.3 faces the other way from its seven neighbours. That one is the right one: a
-/// sheet faces its first curve's direction crossed with its plane's normal, here +x turned by
-/// dy/dx crossed with +z, whose y is always negative. A new loft is one face, facing that way.
+/// Built here, its faces all face one way (#36364): a sheet faces its first curve's direction
+/// crossed with its plane's normal, here +x turned by dy/dx crossed with +z, whose y is always
+/// negative. 0.69.0 had turned only the face at the lower curve's middle (x = 50) that way, from
+/// x = 24.5 to 61.3, and left its seven neighbours facing the other. A new loft is one face, facing
+/// that way too.
 #[test]
 fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/dense-wave-loft-0.69.0.sc");
@@ -210,8 +210,8 @@ fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
     assert_eq!(face_count(&s, "Wave"), 8);
     assert!((area(&s, "Wave") - saved).abs() < 1e-9 * saved, "{} vs {saved}", area(&s, "Wave"));
     let saved_sides = senses(&mut s, "Wave");
-    assert_eq!(saved_sides.iter().filter(|forward| !**forward).count(), 1, "one face turned, as saved: {saved_sides:?}");
-    assert!(outward(&mut s, "Wave", on)[1] < 0.0, "the turned face is the one at x = 50");
+    assert!(saved_sides.iter().all(|forward| *forward == saved_sides[0]), "every face faces one way: {saved_sides:?}");
+    assert!(outward(&mut s, "Wave", on)[1] < 0.0, "the way 0.69.0 turned the one at x = 50");
 
     let mut fresh = Session::default();
     dense_loft(&mut fresh);
@@ -275,8 +275,9 @@ fn a_loft_of_one_face_is_not_cut_where_its_net_gets_lighter() {
 /// loft is marked `union_knots` (`format/pending/surface-loft-union-knots.rs`): it is built on
 /// the same union, so the window shows the design as saved, the rebuild beside it finds nothing
 /// different, and every feature builds. Without the mark the loft is skinned on the knots its
-/// sections need, a lighter net, and the Edit Face, which moves a side, fails on it
-/// (`net_changed`), which is why saved lofts keep the union. A new loft gets the lighter net.
+/// sections need, in one face instead of 8, and the Edit Face, made on the fourth of them
+/// (`F4:face:3`), has lost its face, which is why saved lofts keep the union. A new loft gets the
+/// lighter net.
 #[test]
 fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_is_lighter() {
     fn loft(f: &&mut Value) -> bool {
@@ -305,7 +306,8 @@ fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_
     }
     let unmarked = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     let failed: Vec<String> = unmarked.model.results.iter().filter_map(|r| r.error.clone()).collect();
-    assert!(failed.len() == 1 && failed[0].contains("net_changed"), "{failed:?}");
+    assert!(failed.len() == 1 && failed[0].contains("`F4:face:3` no longer exists"), "{failed:?}");
+    assert_eq!(face_count(&unmarked, "Wave"), 1, "without the mark: one face, not 8");
 
     let mut fresh = Session::default();
     dense_loft(&mut fresh);

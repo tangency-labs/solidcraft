@@ -12,7 +12,7 @@
 //! share one degree and one knot vector. Made compatible exactly ([`make_compatible_exact`]),
 //! every curve carries the union of all their knots: two curves of `n1` and `n2` spans on
 //! unrelated parameters come out with about `n1 + n2` spans, whatever their shapes need (a
-//! loft between a 201-point and a 151-point fit spline: 350 control points a row, where 114
+//! loft between a 201-point and a 151-point fit spline: 350 control points a row, where 120
 //! keep both within 5e-6 mm).
 //!
 //! [`common_knots_within`] first puts each curve on the smoothness it has ([`on_its_smoothness`]):
