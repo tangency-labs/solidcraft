@@ -2118,6 +2118,38 @@ fn tab_overrides_the_plane_facing_the_view_until_the_tool_starts_again() {
     assert_eq!(plane_name(&h), Some("XY"));
 }
 
+/// #37399: Line, started again from the Sketch tab or with its key in a sketch started by 3D
+/// Sketch, is the 3D Line tool the sketch opened with: it names its plane, and Tab steps it.
+#[test]
+fn line_restarted_in_a_3d_sketch_is_3d_line_with_its_plane_and_tab() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(3);
+    h.app.start("sketch.create3d");
+    h.settle();
+    let running = |h: &crate::scenario::Harness| h.app.tool.as_ref().map(|t| t.cmd);
+    let named = |h: &crate::scenario::Harness, plane: &str| Some(tr!(h.app, "sketch.hint.line3d_plane", plane = plane).to_string());
+    for restart in [json!({"click": {"handle": "button:sketch.line"}}), json!({"key": "L"})] {
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert_eq!(running(&h), None, "Escape leaves the tool");
+        h.app.ui.tab = "SKETCH".into();
+        h.frames(4);
+        let shown = crate::scenario::handle_at("button:sketch.line").is_some();
+        assert!(shown, "tab {}, context {:?}, tabs {:?}", h.app.ui.tab, h.app.ui.ribbon_context, crate::workspace::visible_tabs(&h.app));
+        h.step(&restart).unwrap();
+        h.frames(2);
+        assert_eq!(running(&h), Some("sketch.line3d"), "{restart}");
+        // Seen from the top, the plane facing the view is XY, and Tab goes on to YZ.
+        assert_eq!((plane_name(&h), status(&h)), (Some("XY"), named(&h, "XY")), "{restart}");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        assert_eq!((plane_name(&h), status(&h)), (Some("YZ"), named(&h, "YZ")), "{restart}");
+    }
+    // Line's button and key still end the tool they started.
+    assert!(crate::toolbar::end_running_command(&mut h.app, "sketch.line"));
+    assert_eq!(running(&h), None);
+}
+
 /// `sketch3d-0.69.0.sc` was saved by SolidCraft 0.69.0: `Sketch1`, started by 3D Sketch, with two 3D
 /// lines, and `Picked`, on a plane 25 mm up that faces the front, with 3D turned on and one 3D line.
 /// 0.69.0 drew in both on the sketch's plane, whichever way the view faced. The file can't say which

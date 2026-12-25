@@ -1,1 +1,0 @@
-boolean: where faces leave an edge under 10 degrees apart, the side one is on is read from their points beside the edge, not their directions, which run parallel where the faces are farthest apart: a ball reaching 0.00002 past a cone's base is cut wherever it sits, where it was refused at some positions (#29915)
