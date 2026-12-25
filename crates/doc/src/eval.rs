@@ -16042,7 +16042,7 @@ fn absorb_sheet_cuts(
     // is caught there.
     let drawn = after.cut_extents.get(&f.id).copied();
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref())? {
-        let (mut sk, built) = match absorbed {
+        let (mut sk, built, note) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
             // the sheet can read back instead.
@@ -16072,6 +16072,9 @@ fn absorb_sheet_cuts(
                 continue;
             }
         };
+        if let Some(note) = note {
+            append_warning(warning, note);
+        }
         // Read back, the sheet and its holes are the body's again.
         sk.scaled = None;
         // The sheet remembers where the cut's letters went.

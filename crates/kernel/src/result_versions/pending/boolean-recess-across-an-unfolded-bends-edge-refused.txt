@@ -1,0 +1,1 @@
+boolean: a recess cut in the flat across a sheet metal bend's edge is refused where folding the sheet again would lose more than a small share of it (#39913)

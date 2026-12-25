@@ -32,7 +32,8 @@
 //! does, or, where a shadow was cut, no more (a tab weighs flat). Refused: walls that don't run
 //! through the sheet from face to face (a rounded or chamfered face edge, a drill point, a cut
 //! that stops inside a bend, a bore lying in the sheet that reaches one face or none), a recess or
-//! countersink in a roll or bend, a bore lying in a panel that reaches its edge or ends other than
+//! countersink in a roll or bend, a recess across a bend's edge that folding would lose more than a
+//! small share of (see [`lost_in_bends`]), a bore lying in a panel that reaches its edge or ends other than
 //! square to its axis, and, folded, a cut through the sheet's outline at a slant, on a roll or
 //! across a bend (not supported yet).
 //! A piece a cut parts from a panel that holds none of its joints (a letter's counter, the end
@@ -1923,10 +1924,10 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
     ))
 }
 
-/// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
-/// can't hold the change.
+/// What [`absorb`] made of a sheet: the sheet read with its body built again and what to warn of,
+/// or why the sheet can't hold the change.
 pub(crate) enum Absorbed {
-    Read(Box<(SurfaceSheet, Body)>),
+    Read(Box<(SurfaceSheet, Body, Option<String>)>),
     Refused(String),
 }
 
@@ -1973,7 +1974,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
             continue;
         }
         match cut(sk, &was.body, &now.body, weigh, drawn) {
-            Ok((cut, built)) => {
+            Ok((cut, built, lost)) => {
                 let drilled_tip = matches!(
                     &f.kind,
                     FeatureKind::Hole { hole: crate::HoleKind::Drilled { .. } | crate::HoleKind::Counterbore { tip_angle: Some(_), .. }, .. }
@@ -1982,7 +1983,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 if drilled_tip {
                     out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
                 } else {
-                    out.push((i, Absorbed::Read(Box::new((cut, built)))));
+                    out.push((i, Absorbed::Read(Box::new((cut, built, lost_note(&f.name, &lost))))));
                 }
             }
             Err(e) => {
@@ -2041,14 +2042,15 @@ fn moved_a_bends_end(sk: &SurfaceSheet, was: &Body, now: &Body) -> bool {
 /// flat panels, and its body built again. Every face the cut made must lie in a panel or a piece
 /// of the flat it was read in. Weighed (`weigh`), the body built again must also weigh what `now`
 /// does: a check of the reading itself, which costs more than the rest of it. The extrude `drawn`
-/// that made the cut, if one did, gives its pockets their depths.
+/// that made the cut, if one did, gives its pockets their depths. Also what Refold will lose of its
+/// recesses (see [`Read::lost`]).
 pub(crate) fn cut(
     sk: &SurfaceSheet,
     was: &Body,
     now: &Body,
     weigh: bool,
     drawn: Option<&Drawn>,
-) -> std::result::Result<(SurfaceSheet, Body), String> {
+) -> std::result::Result<(SurfaceSheet, Body, Vec<(f64, f64)>), String> {
     let walls = made(was, now, tolerance(was));
     let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was))?;
     // Nothing else may have been cut: a bend's material, or anything the panels' faces don't show.
@@ -2063,7 +2065,7 @@ pub(crate) fn cut(
     } else if moved > 0.0 {
         weighed(sk, &out, &built, now, read.shadowed, moved)?;
     }
-    Ok((out, built))
+    Ok((out, built, read.lost))
 }
 
 /// How far (mm³) the sheet `out` that a cut of `sk` was read into may weigh off the cut itself for
@@ -2211,6 +2213,9 @@ struct Read {
     claimed: BTreeSet<usize>,
     /// The stretches of bends its cuts across joints reach.
     stretches: Vec<Stretch>,
+    /// Of each recess the cut made that folding the sheet will lose a little of: how much, and how
+    /// much the recess takes in the flat (mm³).
+    lost: Vec<(f64, f64)>,
     /// Whether the cut took a stretch of a bend whole, with no wall of its own there.
     bend_gone: bool,
 }
@@ -2909,6 +2914,32 @@ fn onto_panels(
             Ok(kept)
         };
         let (near_floors, far_floors) = (floors(after.near_floors)?, floors(after.far_floors)?);
+        // Unfolded, a recess this cut made across a bend's edge is cut square to the panel when the
+        // sheet is folded, where the bend turns away from it (#39913).
+        if sk.unfolded && strict {
+            for (far, list) in [(false, &near_floors), (true, &far_floors)] {
+                for (depth, r) in list {
+                    // A recess the panel had before, or what this cut left of one, is not its own.
+                    let had: Vec<Region2> = recesses
+                        .iter()
+                        .filter(|o| o.panel == p && o.far == far && (o.depth - depth).abs() <= tol)
+                        .map(|o| o.region.clone())
+                        .collect();
+                    if !had.is_empty() && apart(std::slice::from_ref(r), &had)? <= slack {
+                        continue;
+                    }
+                    let recess = Recess { panel: p, region: r.clone(), far, depth: *depth };
+                    let lost = lost_in_bends(sk, &dev, &laid, &recess, tol)?;
+                    if lost > LOST_IN_BENDS {
+                        return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
+                    }
+                    if lost > LOST_UNSAID {
+                        let whole = r.area() * depth;
+                        taken.lost.push((lost * whole, whole));
+                    }
+                }
+            }
+        }
         // Faces with the same loops see material at the same places: square walls, unless one
         // leans.
         let same_faces = !leaning && same_regions(&near, &far, if slight { tol * 10.0 } else { tol });
@@ -3273,6 +3304,101 @@ fn flat_gone(
         Some(gone) => gone,
         None => planar_regions_boolean(&footprint, &near, BoolOp::Cut, tol).map_err(|e| e.to_string())?,
     }))
+}
+
+/// The share of a recess that folding the sheet may lose before the recess is refused. A recess
+/// that just reaches past a bend's edge loses next to nothing there, the bend having hardly turned.
+const LOST_IN_BENDS: f64 = 0.05;
+
+/// How many points [`lost_in_bends`] looks at along and across what of a recess lies on a bend.
+const LOST_GRID: u32 = 32;
+
+/// The share of a recess that folding may lose without a word: what one point of the grid stands
+/// for, at most.
+const LOST_UNSAID: f64 = 1.0 / (LOST_GRID * LOST_GRID) as f64;
+
+/// What to warn of when Refold will lose a little of the recesses feature `name` made, `lost` as
+/// [`Read::lost`] has them. What is lost is given to two digits, being read on a grid.
+fn lost_note(name: &str, lost: &[(f64, f64)]) -> Option<String> {
+    let (gone, whole) = lost.iter().fold((0.0, 0.0), |(g, w), x| (g + x.0, w + x.1));
+    let mut unit = 1.0;
+    while gone * unit < 10.0 && unit < 1e6 {
+        unit *= 10.0;
+    }
+    let (gone, whole) = ((gone * unit).round() / unit, (whole * 100.0).round() / 100.0);
+    match lost.len() {
+        0 => None,
+        1 => Some(format!("the recess {name} made reaches into a bend: Refold will lose about {gone} of its {whole} mm³, where the bend turns away")),
+        n => {
+            Some(format!("{n} recesses {name} made reach into a bend: Refold will lose about {gone} of their {whole} mm³, where the bend turns away"))
+        }
+    }
+}
+
+/// The share of the unfolded sheet `sk`'s `recess`, lying across a bend's edge, that folding the
+/// sheet loses: it is cut square to its panel (see `SurfaceSheet::recessed`), and where the bend has
+/// turned away the cut runs past the metal. Read on a grid over what of the recess lies on each
+/// bend of the flat's `pieces` (as the development `dev` lays them out): at each point, by how much
+/// of the cut's straight way through its depth lies outside the folded bend's thickness. None
+/// is lost of a recess on no bend, nor said of one on bends alone, which is no panel's (#37942).
+fn lost_in_bends(sk: &SurfaceSheet, dev: &Development, pieces: &[(Piece, Region2)], recess: &Recess, tol: f64) -> std::result::Result<f64, String> {
+    // Halvings of the depth, to 1/4096 of it.
+    const HALVINGS: u32 = 12;
+    let Some(at) = dev.placements.get(recess.panel).copied().flatten() else { return Ok(0.0) };
+    let (flat, back) = (at.region(&recess.region), at.inverse());
+    let mut on_bends: Vec<(usize, Region2)> = Vec::new();
+    for (piece, region) in pieces {
+        let Piece::Zone(z) = *piece else { continue };
+        let Some(zone) = dev.zones.get(z) else { continue };
+        let shared =
+            planar_regions_boolean(std::slice::from_ref(&flat), std::slice::from_ref(region), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+        on_bends.extend(shared.into_iter().map(|g| (zone.joint, g)));
+    }
+    // A zero test on a computed area, not a geometric tolerance.
+    let slack = tol * 10.0 * perimeter(std::slice::from_ref(&flat)).max(1.0);
+    let whole = flat.area();
+    let bent: f64 = on_bends.iter().map(|(_, g)| g.area()).sum();
+    if bent <= slack || whole - bent <= slack {
+        return Ok(0.0);
+    }
+    let fold = crate::sheet_surface_convert::fold_onto(&sk.sheet, dev, &sk.places).map_err(|e| e.to_string())?;
+    let Some(frame) = fold.places.get(recess.panel).copied().flatten() else { return Ok(0.0) };
+    let t = sk.sheet.thickness;
+    let from = if recess.far { t - recess.depth } else { 0.0 };
+    let mut lost = 0.0;
+    for (joint, g) in &on_bends {
+        let Some(bend) = fold.bends.get(*joint).and_then(Option::as_ref) else { continue };
+        let b = loop_box(&g.outer);
+        let (mut looked, mut missed) = (0_u32, 0.0);
+        for q in cad_geom::sketch::points_over(b.min, b.max, (LOST_GRID, LOST_GRID)).into_iter().filter(|q| region_holds(g, *q)) {
+            let c = back.point(q);
+            // Whether the cut, `share` of the way through its depth, is in the bend's metal. The way
+            // crosses the bend's outer face once at most, and never the inner one: from the inner
+            // side it starts there and runs away from the axis, from the outer it ends short of it.
+            let metal = |share: f64| {
+                let p = frame.point(Vec3::new(c.x, c.y, from + recess.depth * share));
+                bend.unwrapped(p).is_some_and(|(_, depth, _)| (0.0..=t).contains(&depth))
+            };
+            looked += 1;
+            missed += match (metal(0.0), metal(1.0)) {
+                (true, true) => 0.0,
+                (false, false) => 1.0,
+                (starts_in, _) => {
+                    let (mut lo, mut hi) = (0.0, 1.0);
+                    for _ in 0..HALVINGS {
+                        let mid = (lo + hi) / 2.0;
+                        if metal(mid) == starts_in { lo = mid } else { hi = mid }
+                    }
+                    let crossing = (lo + hi) / 2.0;
+                    if starts_in { 1.0 - crossing } else { crossing }
+                }
+            };
+        }
+        if looked > 0 {
+            lost += g.area() * missed / f64::from(looked);
+        }
+    }
+    Ok(lost / whole)
 }
 
 /// The panel a region `r` of the flat a cut took (the development's `pieces` lying as the flat has
