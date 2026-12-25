@@ -1141,12 +1141,11 @@ impl Document {
             moved_frame: false,
         };
         let canonical = map_plane(&anchor.source_to_author(self, author, body)?, &source)?;
-        if picked.normal().dot(canonical.normal()) < 1. - 1e-7 || (picked.origin - canonical.origin).dot(canonical.normal()).abs() > 1e-7 {
+        if !canonical.matches_oriented_face(picked.origin, picked.normal(), 1. - 1e-7, 1e-7) {
             return Err(DocError::Invalid("picked plane does not match its exact source face".into()));
         }
-        let delta = picked.origin - canonical.origin;
-        anchor.coordinates = [delta.dot(canonical.x), delta.dot(canonical.y)];
-        anchor.x_axis = [picked.x.dot(canonical.x), picked.x.dot(canonical.y)];
+        let (at, along) = (canonical.to_local(picked.origin), canonical.dir_to_local(picked.x));
+        (anchor.coordinates, anchor.x_axis) = ([at.x, at.y], [along.x, along.y]);
         // A part built against another component uses that assembly context to define its
         // own shape. Moving either occurrence later must not move the sketch inside the part.
         // Root sketches, references inside the same component, and sketches in an assembly on

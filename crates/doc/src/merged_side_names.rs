@@ -163,13 +163,20 @@ fn side_now(doc: &Document, st: &ModelState, feature: u64, was: &SideLine, at: V
 /// What an attachment to flat face `index` of `b`, a body of `st`, picked at `p` (in the body's own
 /// coordinates), is held by: [`Document::flat_face_target`], or on a side made from several sketch
 /// lines the name [`named_by_line_at`] gives it, where that is another line's. A shell's certificate
-/// knows a side by one line only, so that name is held as exact history.
+/// knows a side by one line only, so that name is held as exact history. A side made from lines that
+/// meet off straight whose line under `p` can't be told (the body was moved or copied since) has
+/// nothing to be held by: a change to the sketch can part it.
 pub(crate) fn target_by_line_at(doc: &Document, st: &ModelState, b: &ModelBody, index: usize, p: Vec3) -> Result<ConfigFaceTarget> {
     let target = doc.flat_face_target(b, index)?;
-    let names = crate::naming::face_names(b);
-    let Some(name) = names.get(index).filter(|name| name.contains(":side:")) else { return Ok(target) };
+    let unknown = || DocError::Invalid("this face has no supported construction certificate; choose a fixed plane instead".into());
+    let names = crate::naming::names(b);
+    let Some(name) = names.faces.get(index).filter(|name| name.contains(":side:")) else { return Ok(target) };
     let own = crate::eval::state_in_frame(doc, st, doc.model_body_component(b))?;
-    let now = named_by_line_at(&own, b, name, p);
+    let Some(now) = line_at(&own, b, name, p) else {
+        let lines = names.info.get(index).map(|info| info.synonyms.as_slice()).unwrap_or_default();
+        let guessed = target.certificate == Some(FaceCertificate::Lineage) && meet_off_straight(doc, &own, name, lines);
+        return if guessed { Err(unknown()) } else { Ok(target) };
+    };
     if now == *name {
         return Ok(target);
     }
@@ -179,7 +186,25 @@ pub(crate) fn target_by_line_at(doc: &Document, st: &ModelState, b: &ModelBody, 
     [by(crate::naming::strip_piece(&now)), by(&now)]
         .into_iter()
         .find(|held| doc.configuration_face_indices(b, held).is_ok_and(|found| found.contains(&index)))
-        .ok_or_else(|| DocError::Invalid("the sketch line under this point does not tell its face apart from the others".into()))
+        .ok_or_else(unknown)
+}
+
+/// Whether side `name`, made from the sketch lines of `others` too, has none that lies on the whole
+/// side exactly: they meet a hair off straight.
+fn meet_off_straight(doc: &Document, st: &ModelState, name: &str, others: &[String]) -> bool {
+    let line = |name: &str| {
+        let Base::Made { feature, role: Role::Side { profile: None, curve } } = FaceName::parse(name).ok()?.base else { return None };
+        let FeatureKind::Extrude { sketch, .. } = &doc.feature(feature.0)?.kind else { return None };
+        let sketch = &st.sketch(sketch.0)?.sketch;
+        let segs = sketch.segs(sketch.curves.iter().position(|c| c.id == curve)?);
+        if let [Seg2::Line { a, b }] = segs.as_slice() { Some((*a, *b)) } else { None }
+    };
+    let Some(own) = line(name) else { return false };
+    let lines: Vec<(Vec2, Vec2)> = others.iter().filter_map(|other| line(other)).chain([own]).collect();
+    let farthest = |from: Vec2| lines.iter().flat_map(|(a, b)| [*a, *b]).max_by(|p, q| p.dist(from).total_cmp(&q.dist(from))).unwrap_or(from);
+    let end = farthest(own.0);
+    let start = farthest(end);
+    lines.len() > 1 && !lines.iter().any(|(a, b)| cad_geom::numbered::merged_into_chord(*a, *b, start, end, 0.))
 }
 
 /// `name`, a face or an edge of `b`, a body of `st`, picked at `p`, with a side made from several

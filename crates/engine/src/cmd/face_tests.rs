@@ -219,7 +219,7 @@ fn internal_capture_does_not_bypass_missing_ambiguous_or_invalid_path_picks() {
     assert!(s.execute("solid.extrude", &json!({"face":[5,5,20],"distance":10,"operation":"new"})).is_err());
     assert_eq!(s.doc.to_json(), before);
     for pick in [json!({"face":[5,5,20]}), json!({"face":[500,5,20]}), json!({"face":[5,5,20],"body":"A","index":0,"path":[999999]})] {
-        assert!(super::super::sketch::face::capture_internal(&s, &pick, "internal").is_err(), "{pick}");
+        assert!(super::super::sketch::face::capture_internal(&s, &pick, "internal", None).is_err(), "{pick}");
     }
 }
 
@@ -323,6 +323,7 @@ fn internal_capture_in_another_component_anchors_an_offset_face_by_its_history_n
         &s,
         &json!({"face":[40,15,25],"body":"Stock","index":end.index,"path":[occurrence]}),
         "internal",
+        None,
     )
     .unwrap();
     let anchor = super::super::sketch::face::anchor(&plane).expect("an exact attachment");

@@ -1880,9 +1880,10 @@ pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) ->
 }
 
 /// Used only by face Extrude/Revolve/Sweep/PressPull, preserving pre-certificate linked profiles.
-pub(super) fn create_face_profile(s: &mut Session, p: &Value, body: &str, index: usize) -> Result<Value> {
+/// `clicked` is where the user picked the face, in world coordinates.
+pub(super) fn create_face_profile(s: &mut Session, p: &Value, body: &str, index: usize, clicked: Vec3) -> Result<Value> {
     let value = p.get("plane").ok_or_else(|| bad("face profile", "missing picked face plane"))?;
-    let plane = face::capture_internal(s, value, "face profile")?;
+    let plane = face::capture_internal(s, value, "face profile", Some(clicked))?;
     create_sketch_with_plane(s, p, plane, Some((body, index)))
 }
 
