@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/midsurface-stepped-plate-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate of two thicknesses and its Midsurface, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |
