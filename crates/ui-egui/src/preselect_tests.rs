@@ -4031,7 +4031,7 @@ fn rebuild_surface_lists_a_saved_face_that_is_gone_and_asks_for_a_new_pick() {
 #[test]
 fn a_saved_point_that_picks_another_face_now_is_not_sent_for_the_named_face() {
     use solidcraft_engine::doc::{appearance::one_face_at, naming};
-    let mut app = SolveApp::default();
+    let mut app = app_with(json!([]));
     app.session.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 0.005, "body_name": "Leaf"})).unwrap();
     let st = app.session.model.state();
     let leaf = st.body("Leaf").unwrap();
