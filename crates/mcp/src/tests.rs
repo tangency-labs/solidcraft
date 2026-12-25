@@ -3336,6 +3336,27 @@ fn save_overwrite_replaces_a_design_file_changed_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #40683: on Windows no file could be saved in the scratch folder while the server held it open,
+/// so every screenshot without a `path` failed. Each picture has a folder of its own inside it,
+/// which goes with the picture.
+#[test]
+fn a_scratch_picture_can_be_saved_and_leaves_nothing_behind() {
+    use solidcraft_engine::io::vfs;
+    let picture = crate::ScratchPicture::new("test-picture").unwrap();
+    let path = std::path::PathBuf::from(picture.path());
+    let folder = path.parent().unwrap().to_path_buf();
+    assert_eq!(folder.parent(), crate::scratch_dir().as_deref());
+    // As an agent's screenshot does it: within the server's folders, a second one over the first.
+    vfs::scoped(Some(crate::agent_scope([])), || {
+        for bytes in [&b"first"[..], b"second"] {
+            vfs::write(picture.path(), bytes).unwrap();
+            assert_eq!(vfs::read(picture.path(), 100).unwrap(), bytes);
+        }
+        drop(picture);
+    });
+    assert!(!folder.exists(), "{}", folder.display());
+}
+
 /// `compare_picture` (#1486): the overlay comes back as an image block and the numbers as text.
 #[test]
 fn compare_picture_returns_the_overlay_as_an_image() {

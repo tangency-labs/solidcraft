@@ -4931,13 +4931,15 @@ pub(crate) fn capture_model_png(b: &mut dyn Backend, a: &Map<String, Value>) -> 
 /// agent sees the picture, and no command reply carries it as text.
 fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
     let n = SHOT.fetch_add(1, Ordering::Relaxed);
-    let dir = crate::scratch_dir().unwrap_or_else(vfs::temp_dir);
-    let path = dir.join(format!("compare-{n}.png")).to_string_lossy().to_string();
+    let scratch = match crate::ScratchPicture::new(&format!("compare-{n}")) {
+        Ok(p) => p,
+        Err(e) => return text_result(&Value::String(e), true, opts),
+    };
+    let path = scratch.path();
     let mut params = pick(a, &["reference", "view", "camera", "bodies", "crop_px", "crop_fraction", "part_fills_crop", "fit", "rows"]);
     params["overlay"] = json!(path);
     let ran = exec(b, "inspect.compare_picture", params);
-    let png = vfs::read(&path, MAX_IMAGE_BYTES);
-    let _ = vfs::remove(&path);
+    let png = vfs::read(path, MAX_IMAGE_BYTES);
     match ran {
         Ok(mut info) => {
             if let Some(obj) = info.as_object_mut() {
@@ -5020,11 +5022,12 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         b.call("ui.view", json!({"view": "fit"}))?;
     }
     let keep = str_arg(a, "path").filter(|p| !p.trim().is_empty()).map(str::to_string);
-    let path = keep.clone().unwrap_or_else(|| {
-        let n = SHOT.fetch_add(1, Ordering::Relaxed);
-        let dir = crate::scratch_dir().unwrap_or_else(vfs::temp_dir);
-        dir.join(format!("shot-{n}.png")).to_string_lossy().to_string()
-    });
+    // Held until the reply is made, then deleted.
+    let scratch = match &keep {
+        Some(_) => None,
+        None => Some(crate::ScratchPicture::new(&format!("shot-{}", SHOT.fetch_add(1, Ordering::Relaxed)))?),
+    };
+    let path = scratch.as_ref().map(crate::ScratchPicture::path).or(keep.as_deref()).unwrap_or_default();
     let size = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d).clamp(16, 4096);
     let render = |b: &mut dyn Backend| {
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
@@ -5061,11 +5064,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     } else {
         (render(b)?, "model")
     };
-    let read = vfs::read(&path, MAX_IMAGE_BYTES).map_err(|e| format!("{path}: {e} (is the app on another machine?)"));
-    if keep.is_none() {
-        let _ = vfs::remove(&path);
-    }
-    let png = read?;
+    let png = vfs::read(path, MAX_IMAGE_BYTES).map_err(|e| format!("{path}: {e} (is the app on another machine?)"))?;
     let (w, h) = match source {
         "model" => (json!(size("width", 960)), json!(size("height", 600))),
         _ => (info.get("width").cloned().unwrap_or(Value::Null), info.get("height").cloned().unwrap_or(Value::Null)),
