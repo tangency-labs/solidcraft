@@ -259,7 +259,7 @@ fn shown(s: &Session, id: u64) -> Result<Cow<'_, Sketch>> {
         return Ok(Cow::Borrowed(stored));
     }
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
-    let (vals, _) = s.doc.param_values_with(live_driven.as_ref());
+    let vals = s.doc.sketch_values(live_driven.as_ref(), false);
     let mut sk = stored.clone();
     let solved = s
         .doc

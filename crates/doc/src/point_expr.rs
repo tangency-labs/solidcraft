@@ -1,8 +1,6 @@
 //! The points a sketch places by expressions: the points whose expressions read another
 //! point's coordinate (`p1.x`), and the order those points can be worked out in (#19232).
 
-use std::collections::BTreeMap;
-
 use solidcraft_sketch::Sketch;
 
 use crate::expr::{self, Kind, Value};
@@ -11,15 +9,15 @@ use crate::{DocError, Result};
 impl crate::Document {
     /// The value of a point's coordinate expression: the design's parameters, and the
     /// coordinates of the sketch's points (`p1.x`). A point that is placed by an
-    /// expression is read where it is now, as the sketch is being drawn.
-    pub fn eval_point_expr(&self, sk: &Sketch, e: &str) -> Result<f64> {
+    /// expression is read where it is now, as the sketch is being drawn. A bare
+    /// number beside a parameter is in the design's length unit, as the rebuild reads it (#39384),
+    /// or in mm on a drawing sheet (`paper`).
+    pub fn eval_point_expr(&self, sk: &Sketch, e: &str, paper: bool) -> Result<f64> {
         // The parameters are evaluated only when the expression names one: most expressions an
         // agent sends are plain values.
-        let vals: std::cell::OnceCell<BTreeMap<String, Value>> = std::cell::OnceCell::new();
-        let lookup =
-            |n: &str| vals.get_or_init(|| self.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
+        let vals = if expr::references(e).is_empty() { self.bare_values(paper) } else { self.sketch_values(None, paper) };
         let members = |point: &str, member: &str| coordinate(sk, point, member);
-        expr::eval_with_members(e, &lookup, &members)?.to_kind(Kind::Length)
+        crate::eval::val_with(&vals, e, Kind::Length, Some(&members))
     }
 }
 
