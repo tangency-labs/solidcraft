@@ -13687,6 +13687,7 @@ fn a_cube_with_its_lids_edges_off_its_plane_imports_the_same_again() {
 /// join that ended past 0.5 mm from the edges but short of the lid's plane, between the two, gave a
 /// flat top there: 45 mm³ too much at 0.9 mm, 9.4 at 0.75. It is refused, and ends past the lid's plane
 /// or on a gap of 0.48 mm stay as they were. Cut at z under the lid, a cube of side s leaves s²·z.
+/// The same holds for the part scaled down to half: 5.6 mm³ too much at 0.9 mm before.
 /// Each cut is of a body as read from a file: measuring one whose gap is over 0.5 mm finds the gap,
 /// and the kernel then refuses every cut near it itself.
 #[test]
@@ -13726,6 +13727,20 @@ fn a_scaled_part_is_not_cut_between_a_lid_and_its_edges() {
                 for op in [BoolOp::Cut, BoolOp::Union] {
                     let err = boolean(&opened(), &above(z), op).unwrap_err().to_string();
                     assert!(err.contains("ends between the two"), "{gap} {which} {op:?}: {err}");
+                }
+            }
+            // Half as large, its edges' tolerance is halved with their gap: no better covered.
+            let half = |b: &Body| {
+                let m = [[0.5, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 0.0], [0.0, 0.0, 0.5, 0.0], [0.0, 0.0, 0.0, 1.0]];
+                crate::ops::transform_matrix(b, m).unwrap().without_history()
+            };
+            let cut = boolean(&half(&opened()), &half(&above(right)), BoolOp::Cut).unwrap().unwrap();
+            let volume = measure(&cut).unwrap().volume;
+            assert!((volume - side * side * right / 8.0).abs() < 1e-6 * whole, "{gap} {which}: {volume} cut at half of {right}");
+            if let Some(z) = wrong {
+                for op in [BoolOp::Cut, BoolOp::Union] {
+                    let err = boolean(&half(&opened()), &half(&above(z)), op).unwrap_err().to_string();
+                    assert!(err.contains("ends between the two"), "{gap} {which} {op:?} at half size: {err}");
                 }
             }
         }

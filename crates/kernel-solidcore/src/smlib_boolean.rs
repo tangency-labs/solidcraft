@@ -107,17 +107,24 @@ mod smlib {
     /// and a face that edge bounds, at points that should be one and lie further apart than the
     /// kernel takes for one ([`solidcore_ops::record_check::uncovered`]). The edge is then on one
     /// side of that operand and the face on the other: the answer follows the edge, and where the
-    /// loose edges are cut away with it, no check of the answer can tell. Only an edge with the most
-    /// tolerance a body may have is measured: one stated with more is read back at that
-    /// ([`crate::native::within_tolerance_limit`]), which may not cover its gap. A gap or a point
-    /// that cannot be measured says nothing here.
+    /// loose edges are cut away with it, no check of the answer can tell. Only a body's loosest edges
+    /// are measured, where they are looser than the body itself or have the most tolerance a body
+    /// may have: an edge stated with more is read back at that
+    /// ([`crate::native::within_tolerance_limit`]), which may not cover its gap, and a copy of the
+    /// part scaled down has the tolerance and the gap scaled alike, so it is covered no better. A
+    /// gap or a point that cannot be measured says nothing here.
     fn ends_in_a_gap(operands: &[&Body]) -> Result<()> {
         let most = solidcraft_smlib::flat::MAX_TOLERANCE;
         for (i, body) in operands.iter().enumerate() {
-            if body.is_mesh() || body.kernel_record().edges.iter().all(|e| e.tolerance < most) {
+            if body.is_mesh() {
                 continue;
             }
-            let Ok(gaps) = solidcore_ops::record_check::uncovered(body.kernel_record(), most) else { continue };
+            let record = body.kernel_record();
+            let loosest = record.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max).min(most);
+            if loosest < most && loosest <= record.tolerance {
+                continue;
+            }
+            let Ok(gaps) = solidcore_ops::record_check::uncovered(record, loosest) else { continue };
             if gaps.is_empty() {
                 continue;
             }
@@ -133,7 +140,7 @@ mod smlib {
                     let gap = Vec3::from(*p).dist(Vec3::from(*q));
                     let [x, y, z] = p;
                     return Err(KernelError::Failed(format!(
-                        "SMLib boolean: near ({x:.2}, {y:.2}, {z:.2}) an edge of one body lies {gap:.2} mm off its face, and the other body ends between the two, so the result would be wrong there. Make the other body end further from that edge"
+                        "SMLib boolean: near ({x:.2}, {y:.2}, {z:.2}) an edge of one body lies {gap:.3} mm off its face, and the other body ends between the two, so the result would be wrong there. Make the other body end further from that edge"
                     )));
                 }
             }

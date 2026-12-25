@@ -1,1 +1,1 @@
-boolean: a cut or join that ends between an edge and its face more than 0.5 mm apart is refused, where its result was wrong
+boolean: a cut or join that ends between a loose edge and its face, further apart than the edge's tolerance covers, is refused, where its result was wrong
