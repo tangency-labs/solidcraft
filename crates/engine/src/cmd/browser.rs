@@ -5255,6 +5255,34 @@ mod tests {
         }
     }
 
+    /// #25077: a cylinder (diameter 10, height 10) whose lid floats 0.28 mm above it, with a gap
+    /// setting that takes it in: the sewn rim needs more tolerance than the kernel takes, so the
+    /// repair is refused and the part stays as it was. It came back "closed" and could not be
+    /// measured. At 0.17 mm the lid is sewn: 25π · 10.17 mm³.
+    #[test]
+    fn repair_part_refuses_a_gap_whose_sewn_part_cannot_be_used() {
+        let loose_lid = |gap: f64| {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 10, "center": [0, 0, 0], "body_name": "Can"}));
+            let v = run(&mut s, "surface.unstitch", json!({"body": "Can", "faces": [[0, 0, 10]]}));
+            let lid = v["created_bodies"].as_array().unwrap().iter().find(|b| **b != json!("Can")).unwrap().clone();
+            run(&mut s, "solid.move", json!({"bodies": [lid], "translate": [0, 0, gap]}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["Can", lid], "tolerance": 1e-6, "allow_open": true}));
+            s
+        };
+        let mut s = loose_lid(0.28);
+        let features = s.doc.features.len();
+        let err = s.execute("body.repair", &json!({"body": "Can", "gap": 1})).unwrap_err().to_string();
+        assert!(err.contains("the widest is 0.28 mm"), "{err}");
+        assert_eq!(s.doc.features.len(), features);
+        assert!(s.model.state().body("Can").is_some_and(|b| b.body.is_surface()));
+        let mut s = loose_lid(0.17);
+        let v = run(&mut s, "body.repair", json!({"body": "Can", "gap": 1}));
+        assert_eq!(v["repair"]["closed"], json!(true), "{v}");
+        let volume = v["repair"]["volume"].as_f64().unwrap();
+        assert!((volume - 25.0 * std::f64::consts::PI * 10.17).abs() < 1e-3, "{volume}");
+    }
+
     #[test]
     fn body_rename_preserves_plastic_rules_and_current_visibility_through_history() {
         let mut s = Session::default();

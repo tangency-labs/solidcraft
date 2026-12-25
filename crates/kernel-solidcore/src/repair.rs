@@ -18,6 +18,8 @@
 //!    by SMLib's stitch, which gives each edge it glues its own tolerance from that pair's gap
 //!    (`SmBrep::GlueEdgesGeneral`: at least twice the gap); the body's tolerance, and every other
 //!    edge's, stays as it was.
+//!    Gaps so wide that SMLib refuses the sewn part (an item's tolerance over 1 mm) refuse the
+//!    repair, naming the widest: such a part is not called closed.
 //! 3. A loop of free edges no pair explains is a missing face: Patch on that loop is offered (and
 //!    made, and sewn in, when asked), planar only where the faces around it are that plane; where
 //!    they are curved the patch meets them tangent (G1). Loops in one plane, one around the others,
@@ -309,6 +311,21 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         // each of them glues and nothing farther apart does.
         let tol = (widest * 1.05).max(current.tolerance() * 2.0);
         let (stitched, post_gap) = crate::surfaces::stitch_no_worse(&[&current], tol, opts.gap, &TOLERANCE_BOUND_TESTS)?;
+        // SMLib took the part to sew it. The sewn part's own check runs on SMLib's result in place,
+        // which holds any tolerance; read back from its record, an edge or vertex over 1 mm
+        // (`solidcraft_smlib::flat::MAX_TOLERANCE`) is refused. SMLib states up to four times the
+        // gap there (#25077), and no operation, not even a measurement, takes such a part.
+        if let Some(refused) = stitched.smlib_refusal() {
+            if refused.internal {
+                return Err(KernelError::Internal(format!("SMLib: {}", refused.why)));
+            }
+            let widest = crate::blend::trimmed_mm(widest);
+            return Err(KernelError::Failed(format!(
+                "the gaps are too wide to sew: the widest is {widest} mm, and the part sewn across them cannot be used ({}). \
+                 With a gap setting below {widest} mm that gap stays open; move the faces closer to close it",
+                refused.why
+            )));
+        }
         current = stitched;
         merge_gap_report(&mut report.gap_repaired, post_gap);
     }
@@ -1002,6 +1019,28 @@ mod tests {
         // A gap wider than asked for is not sewn: the free edges then bound holes.
         let err = repair(&part, &RepairOptions { gap: 0.01, patch_holes: false, heal_first: true }).unwrap_err().to_string();
         assert!(err.contains("nothing sewn"), "{err}");
+    }
+
+    /// #25077: a gap within the setting whose sewn edges need more tolerance than SMLib takes came
+    /// back "closed", a part that no operation and no measurement took. It is refused, naming the
+    /// gap; the narrower gaps are still sewn, the lid's plane closing the box (10 × 20 × (30 + gap)).
+    #[test]
+    fn a_gap_too_wide_for_the_sewn_edges_is_refused_not_called_closed() {
+        let faces = box_faces();
+        let open = open_box(&faces);
+        let part = |gap: f64| {
+            let lid = transform(&faces[1], Vec3::new(0.0, 0.0, gap), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+            stitch(&[&open, &lid], 1e-6).unwrap()
+        };
+        let opts = RepairOptions { gap: 1.0, patch_holes: false, heal_first: true };
+        for gap in [0.17, 0.45] {
+            let (fixed, report) = repair(&part(gap), &opts).unwrap();
+            assert!(report.closed && report.modelling, "{gap}: {report:?}");
+            let volume = measure(&fixed).unwrap().volume;
+            assert!((volume - 200.0 * (30.0 + gap)).abs() < 1e-6, "{gap}: {volume}");
+        }
+        let err = repair(&part(0.55), &opts).unwrap_err().to_string();
+        assert!(err.contains("the widest is 0.55 mm") && err.contains("tolerance over 1 mm"), "{err}");
     }
 
     #[test]

@@ -1,0 +1,1 @@
+exchange: Repair Part refuses gaps so wide that the sewn part cannot be used, instead of calling it closed (#25077)
