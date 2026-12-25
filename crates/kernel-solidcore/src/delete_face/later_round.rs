@@ -10,12 +10,39 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Curve, Loop};
+use solidcore_record::brep::blend::{BlendDefinition, RadiusRecord};
+use solidcore_record::brep::{Brep, Curve, Loop, Surface};
 
 use crate::Result;
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, FaceProv, History, faces_of};
 use crate::offset::{Surf, surf_of};
+
+/// The stored round radius of face `f`, when its surface carries one directly (an exact torus
+/// or a constant-radius blend). Using this before falling back to minimum edge-arc radius ensures
+/// a later round whose radius exceeds the deleted round's radius (`r_later > r_del`) keeps its
+/// own radius rather than picking up the smaller rail arc along the deleted cylinder.
+fn round_radius_of(rec: &Brep, f: usize, tol: f64) -> Option<f64> {
+    match &rec.faces.get(f)?.surface {
+        Surface::Torus { minor_radius, .. } => Some(*minor_radius),
+        Surface::Blend { definition } => match definition.as_ref() {
+            BlendDefinition::ExactRound(d) if d.chamfer.is_none() => Some(d.radius),
+            BlendDefinition::Procedural(d) => match d.radius {
+                RadiusRecord::Constant { offsets } if (offsets[0] - offsets[1]).abs() <= tol => Some(offsets[0]),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether face `f` can be the corner patch of a later round rolling on a selected face: either a
+/// free-form face (`Blend` / `Spline`) or an exact `Torus` (as a concave floor round rolling round
+/// a convex upright cylinder produces).
+fn is_patch_candidate(rec: &Brep, f: usize) -> bool {
+    surf_of(rec, f).is_none() || matches!(surf_of(rec, f), Some(Surf::Torus { .. }))
+}
 
 /// The later round whose corner patch is face `patch`: its faces (the patch and the faces it
 /// runs on into, end to end, across its circular sections and across mitres between its own
@@ -31,18 +58,21 @@ fn later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> 
     // The radius of edge `e` where it is an arc (a section of the round where it is the round's).
     let section = |e: usize| crate::surface_kind::edge_circle(body, e).map(|c| c.radius);
     // The patch's rails may be arcs too (along a support, e.g. a concave floor round's inner rail
-    // on the floor plane of radius R - r < r): the round's sections are the smallest arcs bordering
-    // a face that carries the round on and fits that arc's radius.
+    // on the floor plane of radius R - r < r, or its rail along a smaller upright cylinder): read
+    // the patch's own stored round radius first when present, and otherwise take the smallest
+    // section arc bordering a non-plane face that fits that arc's radius.
     let fits_radius = |g: usize, r: f64| match surf_of(rec, g) {
         Some(Surf::Cylinder { r: gr, .. } | Surf::Sphere { r: gr, .. } | Surf::Torus { r: gr, .. }) => (gr - r).abs() <= tol,
         Some(Surf::Plane { .. } | Surf::Cone { .. }) => false,
         None => true,
     };
-    let radius = across(rec, patch)
-        .into_iter()
-        .filter(|&(_, g)| !matches!(surf_of(rec, g), Some(Surf::Plane { .. })))
-        .filter_map(|(e, g)| section(e).filter(|&r| fits_radius(g, r)))
-        .reduce(f64::min)?;
+    let radius = round_radius_of(rec, patch, tol).or_else(|| {
+        across(rec, patch)
+            .into_iter()
+            .filter(|&(_, g)| !matches!(surf_of(rec, g), Some(Surf::Plane { .. })))
+            .filter_map(|(e, g)| section(e).filter(|&r| fits_radius(g, r)))
+            .reduce(f64::min)
+    })?;
     let fits = |g: usize| fits_radius(g, radius);
     let analytic_round = |g: usize| matches!(surf_of(rec, g), Some(Surf::Cylinder { r, .. } | Surf::Torus { r, .. }) if (r - radius).abs() <= tol);
     let patch_at = feature_at(body, patch);
@@ -80,7 +110,7 @@ fn later_rounds(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Vec<(BTreeSet
     let tol = crate::body::round_edge_tolerance_at(body.size());
     let mut found = BTreeSet::new();
     for &by in del {
-        found.extend(across(rec, by).into_iter().filter(|&(_, f)| !del.contains(&f) && surf_of(rec, f).is_none()).map(|(_, f)| (f, by)));
+        found.extend(across(rec, by).into_iter().filter(|&(_, f)| !del.contains(&f) && is_patch_candidate(rec, f)).map(|(_, f)| (f, by)));
     }
     let mut rounds: Vec<(Option<usize>, BTreeSet<usize>, f64)> = Vec::new();
     for (f, by) in found {
@@ -109,7 +139,7 @@ pub(super) fn corner_patch(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Op
     let tol = crate::body::round_edge_tolerance_at(body.size());
     let mut found = BTreeSet::new();
     for &by in del {
-        found.extend(across(rec, by).into_iter().filter(|&(_, f)| !del.contains(&f) && surf_of(rec, f).is_none()).map(|(_, f)| (f, by)));
+        found.extend(across(rec, by).into_iter().filter(|&(_, f)| !del.contains(&f) && is_patch_candidate(rec, f)).map(|(_, f)| (f, by)));
     }
     found.into_iter().find(|&(f, by)| {
         let Some((_, radius)) = later_round(body, rec, del, f) else { return false };

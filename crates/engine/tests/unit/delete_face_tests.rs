@@ -699,4 +699,110 @@ fn corner_round_comes_off_under_two_later_rounds_or_a_later_round_and_window() {
     let got3_vol = volume(&mut s3, "P");
     assert!((got3_vol - want3_vol).abs() < 1e-6 * want3_vol, "case 3 volume {got3_vol:.6} vs {want3_vol:.6}");
     assert_eq!(faces(&s3, "P"), want3_faces, "case 3 face count");
+
+    // 4. Boss where the later foot round (5.45) is larger than the upright round (4.56) and the
+    // plate's top face is split by a plane before deleting the upright round.
+    let boss_large_foot = |upright: bool| {
+        let mut s = crate::session();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-20, -20, 0], "length": 111.43, "width": 96.8, "height": 10, "operation": "new", "body_name": "P"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 0, 10], "length": 71.43, "width": 56.8, "height": 27.5, "operation": "join", "targets": ["P"]}),
+        );
+        if upright {
+            run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[71.43, 0.0, 23.75]], "radius": 4.56}));
+        }
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"body": "P", "edges": [[35.715, 0, 10], [35.715, 56.8, 10], [0, 28.4, 10], [71.43, 28.4, 10]], "radius": 5.45}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"body": "P", "edges": [[35.715, 0, 37.5], [35.715, 56.8, 37.5], [0, 28.4, 37.5], [71.43, 28.4, 37.5]], "radius": 2.8}),
+        );
+        run(&mut s, "solid.split_face", json!({"faces": [[-15, 0, 10]], "plane": {"origin": [-10, 0, 0], "normal": [1, 0, 0]}}));
+        s
+    };
+    let mut want4 = boss_large_foot(false);
+    let want4_vol = volume(&mut want4, "P");
+    let want4_faces = faces(&want4, "P");
+    let mut s4 = boss_large_foot(true);
+    run(&mut s4, "face.delete", json!({"body": "P", "faces": [[70.09440692221067, 1.335593077789343, 23.75]]}));
+    let got4_vol = volume(&mut s4, "P");
+    assert!((got4_vol - want4_vol).abs() < 1e-6 * want4_vol, "case 4 volume {got4_vol:.6} vs {want4_vol:.6}");
+    assert_eq!(faces(&s4, "P"), want4_faces, "case 4 face count");
+    assert_eq!(want4_faces, 20);
+}
+
+/// Regression from PR #40509 review: deleting one straight stretch of a tangent round chain on a
+/// STEP-imported block (where corner blends and equal-radius ball corners read back as splines)
+/// must still cap both neighbours flat rather than refusing the spline neighbour.
+#[test]
+fn step_imported_chain_round_and_ball_corner_cap_flat_when_one_stretch_is_deleted() {
+    // 1. Block 61.4 x 60.77 x 27.56, upright rounds 7.92, top rounds 6.29, round-tripped via STEP.
+    let path1 = std::env::temp_dir().join(format!("solidcraft-delete-face-step-chain-{}.step", std::process::id()));
+    let mut s1 = crate::session();
+    run(&mut s1, "solid.box", json!({"corner": [0, 0, 0], "length": 61.4, "width": 60.77, "height": 27.56, "operation": "new", "body_name": "B"}));
+    run(
+        &mut s1,
+        "solid.fillet",
+        json!({"body": "B", "edges": [[0, 0, 13.78], [61.4, 0, 13.78], [0, 60.77, 13.78], [61.4, 60.77, 13.78]], "radius": 7.92}),
+    );
+    run(
+        &mut s1,
+        "solid.fillet",
+        json!({"body": "B", "edges": [[30.7, 0, 27.56], [30.7, 60.77, 27.56], [0, 30.385, 27.56], [61.4, 30.385, 27.56]], "radius": 6.29}),
+    );
+    run(&mut s1, "file.export_step", json!({"path": path1.to_string_lossy(), "bodies": ["B"]}));
+    let mut s1 = crate::session();
+    run(&mut s1, "file.insert_step", json!({"path": path1.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path1);
+    run(&mut s1, "face.delete", json!({"body": "B", "faces": [[30.7, 1.8422983463366158, 25.717701653663383]]}));
+    let vol1 = volume(&mut s1, "B");
+    assert!((vol1 - 99852.711333).abs() < 1e-3, "STEP chain vol={vol1:.6}");
+    assert_eq!(faces(&s1, "B"), 19, "STEP chain face count");
+
+    // 2. Block with equal rounds (5.0) and ball corners round-tripped via STEP: deleting one
+    // straight stretch caps both ball corners flat. Closed-form volume:
+    //   box 40*40*30 = 48000
+    //   - 4 upright corners (z in 0..25): 4 * (1 - pi/4) * 5^2 * 25
+    //   - 3 remaining top straight rounds (len 30): 3 * (1 - pi/4) * 5^2 * 30
+    //   - 4 ball corners (5^3 cube minus r=5 octant each): 4 * (125 - pi/6 * 125)
+    //   = 46742.440664 mm³.
+    let path2 = std::env::temp_dir().join(format!("solidcraft-delete-face-step-ball-{}.step", std::process::id()));
+    let mut s2 = crate::session();
+    run(&mut s2, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 30, "operation": "new", "body_name": "B"}));
+    run(
+        &mut s2,
+        "solid.fillet",
+        json!({
+            "body": "B",
+            "edges": [
+                [0, 0, 15], [40, 0, 15], [0, 40, 15], [40, 40, 15],
+                [20, 0, 30], [20, 40, 30], [0, 20, 30], [40, 20, 30],
+            ],
+            "radius": 5.0
+        }),
+    );
+    run(&mut s2, "file.export_step", json!({"path": path2.to_string_lossy(), "bodies": ["B"]}));
+    let mut s2 = crate::session();
+    run(&mut s2, "file.insert_step", json!({"path": path2.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path2);
+    let h = 5.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    run(&mut s2, "face.delete", json!({"body": "B", "faces": [[20.0, h, 30.0 - h]]}));
+    let r = 5.0_f64;
+    let want2 = 40.0 * 40.0 * 30.0
+        - 4.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 25.0
+        - 3.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 30.0
+        - 4.0 * (r * r * r - std::f64::consts::PI / 6.0 * r * r * r);
+    let vol2 = volume(&mut s2, "B");
+    assert!((vol2 - want2).abs() < 1e-3, "STEP ball corner vol={vol2:.6} vs {want2:.6}");
+    assert_eq!(faces(&s2, "B"), 19, "STEP ball corner face count");
 }
