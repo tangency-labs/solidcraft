@@ -115,6 +115,29 @@ fn plates_of_the_type_back_to_back_support_each_other() {
     assert!(u.supported && u.removed.is_empty() && u.partial.is_empty(), "{u:?}");
 }
 
+/// The bare end of a post drawn end to end is the other half of a splice, plated later by a
+/// connector of its own: it is no support, so it doesn't cut the plate down to its outline.
+#[test]
+fn a_bare_member_end_against_the_plate_is_no_support() {
+    let (mut doc, _) = post_on(&[]);
+    add_member(&mut doc, [[500.0, 0.0], [900.0, 0.0]], tube(), "C", json!({}));
+    let u = found(&doc, &[(500.0, 0.0)], plate());
+    assert!(!u.supported && u.removed.is_empty(), "{u:?}");
+}
+
+/// A bolt hole in the bar (another connector's, say) leaves the plate over it whole.
+#[test]
+fn a_hole_in_what_lies_underneath_is_not_cut_out_of_the_plate() {
+    let (mut doc, _) = post_on(&[[500.0, -60.0, 10.0]]);
+    let drill = json!({"type": "cylinder", "base": [490, -40, -40], "axis": [1, 0, 0], "radius": "7", "height": "40", "operation": "cut"});
+    doc.add_feature(serde_json::from_value(drill).unwrap(), None).unwrap();
+    let st = evaluated(&doc);
+    let bar = st.bodies.iter().find(|b| b.name != "B").unwrap();
+    assert!(volume_of(&st, &bar.name) < 70.0 * 20.0 * 200.0 - 3000.0, "the bar is drilled");
+    let u = found(&doc, &[(500.0, 0.0)], plate());
+    assert!(near(total(&u.removed), PAST_10), "{}", total(&u.removed));
+}
+
 #[test]
 fn only_what_no_end_supports_is_removed_and_the_rest_names_its_ends() {
     let (doc, _) = post_on(&[[-20.0, -60.0, 30.0], [500.0, -60.0, 10.0]]);
@@ -238,6 +261,30 @@ fn trimmed_plates_take_their_chamfers_and_the_face_plate_the_same_cut() {
     assert!(near(volume_of(&st, "EP-1.1 FP"), flat * 10.0), "{}", volume_of(&st, "EP-1.1 FP"));
     let end_plate = volume_of(&st, "EP-1.1");
     assert!(end_plate < flat * 10.0 - 500.0 && end_plate > flat * 10.0 - 1500.0, "{end_plate}");
+}
+
+/// The face plate's own limit and holes are asked about too.
+#[test]
+fn a_hole_the_cut_reaches_only_on_the_face_plate_is_named() {
+    let (mut doc, _) = post_on(&[[500.0, -60.0, 10.0]]);
+    let fid = add(&mut doc, &[500.0], plate(), vec![hole(-5.0, 45.0)], true);
+    let face = crate::end_plate::FacePlate { plate: Plate { edge_limit: Some(e("8")), ..plate() }, slot: e("0") };
+    let FeatureKind::FrameEndPlate { face: f, .. } = &mut doc.feature_mut(fid).unwrap().kind else { panic!() };
+    *f = Some(face);
+    let warning = crate::end_plate::tests::run(&doc, fid).0.unwrap();
+    assert!(warning.contains("EP-1: Face plate: hole 1 is nearer") && !warning.contains("EP-1: hole 1"), "{warning}");
+}
+
+/// Edge chamfers too large for the cut plate: it is built whole, and the editor's answer says so
+/// rather than naming holes as cut.
+#[test]
+fn a_cut_plate_that_cant_be_built_is_reported_as_not_cut() {
+    let (mut doc, _) = post_on(&[[500.0, -60.0, -58.0]]);
+    let mut p = plate();
+    p.chamfer.top = e("9");
+    let fid = add(&mut doc, &[500.0], p, vec![hole(45.0, 45.0)], true);
+    let (warning, _) = crate::end_plate::tests::run(&doc, fid);
+    assert!(warning.as_ref().is_some_and(|w| w.contains("were not removed") && !w.contains("hole 1")), "{warning:?}");
 }
 
 #[test]

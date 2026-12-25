@@ -855,12 +855,137 @@ pub fn fresh_marks(doc: &mut Document, ids: &[u64]) {
     }
 }
 
+/// The ends of connector `f` that take a plate on `st` (the state before it made any), each with
+/// its place in the feature's ends and its plate's name; and a line for each that doesn't. `stack`:
+/// how thick the plates are together.
+fn fitted_ends(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    stack: f64,
+) -> (Vec<(usize, String, EndFrame)>, Vec<String>) {
+    let (mut fitted, mut skipped): (Vec<(usize, String, EndFrame)>, Vec<String>) = (Vec::new(), Vec::new());
+    let FeatureKind::FrameEndPlate { mark, variant, ends, direction, .. } = &f.kind else { return (fitted, skipped) };
+    for (i, end) in ends.iter().enumerate() {
+        let name = format!("{mark}.{}", end.number);
+        let fr = match end_frame(doc, vals, f.component, st, end) {
+            Ok(fr) => fr,
+            Err(e) => {
+                skipped.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        if let Some(why) = misfit(variant, &fr.variant) {
+            skipped.push(format!("{name}: {why}"));
+            continue;
+        }
+        if *direction == crate::end_cap::Direction::Inward && stack >= fr.back(st) - 1e-3 {
+            skipped.push(format!("{name} needs a longer member for an inward plate {} mm thick", frame::short(stack)));
+            continue;
+        }
+        let out = fr.plane.normal() * f64::from(fr.hand);
+        let same = |o: &EndFrame| {
+            o.body == fr.body
+                && o.plane.origin.dist(fr.plane.origin) < 1e-6
+                && along(Vec3::ZERO, o.plane.normal() * f64::from(o.hand), out) > 1.0 - 1e-9
+        };
+        if let Some((_, other, _)) = fitted.iter().find(|(_, _, o)| same(o)) {
+            skipped.push(format!("{name}: the same end as {other}"));
+            continue;
+        }
+        fitted.push((i, name, fr));
+    }
+    (fitted, skipped)
+}
+
+/// The plate solids of each hand: the end plate's, and the face plate's.
+type Solids = ([Option<Body>; 2], Option<[Option<Body>; 2]>);
+
+/// What connector `f`'s plates have nothing under, and what its Remove unsupported areas makes of
+/// it. Evaluation builds from it and the editor shows it, so the two can't differ.
+pub struct Trimmed {
+    /// Its `why_not` also says when the plates can't be built with the parts cut off.
+    pub unsupported: crate::end_plate_support::Unsupported,
+    /// The cut plates; none when nothing is asked for or it can't be done.
+    solids: Option<Solids>,
+    /// While it is asked for: the holes the cut reaches, or why nothing was cut.
+    pub lines: Vec<String>,
+}
+
+/// [`Trimmed`] of `f` on `st`, the state before it made any plate.
+pub fn trimmed(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    ep: &PlateNums,
+    fp: Option<&PlateNums>,
+    at: &[HoleAt],
+) -> Trimmed {
+    trim(doc, f, st, &fitted_ends(doc, vals, f, st, ep.t + fp.map_or(0.0, |p| p.t)).0, ep, fp, at)
+}
+
+fn trim(
+    doc: &Document,
+    f: &Feature,
+    st: &ModelState,
+    fitted: &[(usize, String, EndFrame)],
+    ep: &PlateNums,
+    fp: Option<&PlateNums>,
+    at: &[HoleAt],
+) -> Trimmed {
+    use crate::end_plate_support::{Unsupported, holes_reached, unsupported};
+    let mut out = Trimmed { unsupported: Unsupported::default(), solids: None, lines: Vec::new() };
+    let FeatureKind::FrameEndPlate { ends, trim_unsupported, direction, .. } = &f.kind else { return out };
+    let numbered: Vec<(u32, EndFrame)> = fitted.iter().filter_map(|(i, _, fr)| Some((ends.get(*i)?.number, fr.clone()))).collect();
+    // What couldn't be read is not "nothing there": it says so instead.
+    out.unsupported = unsupported(doc, st, f, &numbered, ep, fp, at, *direction).unwrap_or_else(|e| Unsupported {
+        supported: true,
+        why_not: Some(e.to_string()),
+        ..Unsupported::default()
+    });
+    if !*trim_unsupported {
+        return out;
+    }
+    let u = &mut out.unsupported;
+    if u.why_not.is_none() {
+        match solids(ep, fp, at, fitted, &u.removed, &u.face_removed) {
+            Ok(made) => out.solids = Some(made),
+            Err(e) => u.why_not = Some(e.to_string()),
+        }
+    }
+    out.lines = match &u.why_not {
+        Some(why) => vec![format!("the unsupported areas were not removed: {why}")],
+        None => {
+            let face = fp.into_iter().flat_map(|p| holes_reached(p, at, &u.face_removed)).map(|l| format!("Face plate: {l}"));
+            holes_reached(ep, at, &u.removed).into_iter().chain(face).collect()
+        }
+    };
+    out
+}
+
+/// Every plate solid the ends `fitted` need, at most one per kind and hand, without the parts
+/// `cut` and `face_cut`; the ends only place copies.
+fn solids(
+    ep: &PlateNums,
+    fp: Option<&PlateNums>,
+    at: &[HoleAt],
+    fitted: &[(usize, String, EndFrame)],
+    cut: &[Region2],
+    face_cut: &[Region2],
+) -> Result<Solids> {
+    let hands = [1, -1].map(|h| fitted.iter().any(|(_, _, fr)| fr.hand == h));
+    let end = both_hands(ep, at, cut, hands, plate_solid)?;
+    Ok((end, fp.map(|p| both_hands(p, at, face_cut, hands, plate_solid)).transpose()?))
+}
+
 /// Builds the plates of a `FrameEndPlate` feature: each plate solid once per hand (see
 /// [`both_hands`]), then per end one placed copy (and the Inward cut). An end that is lost or no
 /// longer fits is skipped and named in `warning`; the feature fails only when every end is.
 pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     let invalid = DocError::Invalid;
-    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, trim_unsupported, direction } = &f.kind else {
+    let FeatureKind::FrameEndPlate { mark, ends, plate, holes, bolt, slot, face, mating, trim_unsupported, direction, .. } = &f.kind else {
         return Err(invalid("not an Endplate Connector".into()));
     };
     if face.is_some() && mating.is_some() {
@@ -886,62 +1011,17 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     let at = holes_at(vals, holes)?;
     let (t, ft) = (ep.t, fp.map_or(0.0, |p| p.t));
     let inward = *direction == crate::end_cap::Direction::Inward;
-    let mut skipped: Vec<String> = Vec::new();
-    let mut fitted: Vec<(usize, String, EndFrame)> = Vec::with_capacity(ends.len());
-    for (i, end) in ends.iter().enumerate() {
-        let name = format!("{mark}.{}", end.number);
-        let fr = match end_frame(doc, vals, f.component, st, end) {
-            Ok(fr) => fr,
-            Err(e) => {
-                skipped.push(format!("{name}: {e}"));
-                continue;
-            }
-        };
-        if let Some(why) = misfit(variant, &fr.variant) {
-            skipped.push(format!("{name}: {why}"));
-            continue;
-        }
-        if inward && t + ft >= fr.back(st) - 1e-3 {
-            skipped.push(format!("{name} needs a longer member for an inward plate {} mm thick", frame::short(t + ft)));
-            continue;
-        }
-        let out = fr.plane.normal() * f64::from(fr.hand);
-        let same = |o: &EndFrame| {
-            o.body == fr.body
-                && o.plane.origin.dist(fr.plane.origin) < 1e-6
-                && along(Vec3::ZERO, o.plane.normal() * f64::from(o.hand), out) > 1.0 - 1e-9
-        };
-        if let Some((_, other, _)) = fitted.iter().find(|(_, _, o)| same(o)) {
-            skipped.push(format!("{name}: the same end as {other}"));
-            continue;
-        }
-        fitted.push((i, name, fr));
-    }
-    // Every plate solid is built here, at most once per kind and hand; the ends only place copies.
-    let hands = [1, -1].map(|h| fitted.iter().any(|(_, _, fr)| fr.hand == h));
-    let build = |cut: &[Region2], face_cut: &[Region2]| -> Result<_> {
-        let end = both_hands(&ep, &at, cut, hands, plate_solid)?;
-        Ok((end, fp.map(|p| both_hands(&p, &at, face_cut, hands, plate_solid)).transpose()?))
-    };
+    let (fitted, mut skipped) = fitted_ends(doc, vals, f, st, t + ft);
     // What lies under the plates is measured before any is placed, so none supports another.
-    let mut trimmed = None;
+    let mut cut = None;
     if *trim_unsupported && !fitted.is_empty() {
-        let numbered: Vec<(u32, EndFrame)> = fitted.iter().filter_map(|(i, _, fr)| Some((ends.get(*i)?.number, fr.clone()))).collect();
-        let cut = crate::end_plate_support::unsupported(doc, st, f, &numbered, &ep, fp.as_ref(), &at, *direction).and_then(|u| match u.why_not {
-            Some(why) => Err(invalid(why)),
-            None => Ok((build(&u.removed, &u.face_removed)?, crate::end_plate_support::holes_reached(&ep, &at, &u.removed))),
-        });
-        match cut {
-            Ok((solids, lines)) => {
-                skipped.extend(lines.into_iter().map(|l| format!("{mark}: {l}")));
-                trimmed = Some(solids);
-            }
-            Err(e) => skipped.push(format!("{mark}: the unsupported areas were not removed: {e}")),
-        }
+        let trimmed = trim(doc, f, st, &fitted, &ep, fp.as_ref(), &at);
+        skipped.extend(trimmed.lines.into_iter().map(|l| format!("{mark}: {l}")));
+        cut = trimmed.solids;
     }
-    let (end_solids, face_solids) = match trimmed {
-        Some(solids) => solids,
-        None => build(&[], &[])?,
+    let (end_solids, face_solids) = match cut {
+        Some(made) => made,
+        None => solids(&ep, fp.as_ref(), &at, &fitted, &[], &[])?,
     };
     let (end_z, face_z) = if inward { (-(t + ft), -ft) } else { (0.0, t) };
     // Body-name slots are fixed by end: 2·i for end i's plate, 2·i + 1 for its face plate. A
