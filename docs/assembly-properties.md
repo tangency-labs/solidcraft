@@ -129,8 +129,10 @@ A 40 × 20 × 10 mm block of 10.32 g with a corner at the origin, about its bott
 {"component": "Block", "about": {"axis": {"edge": [20, 0, 0]}}}
 ```
 
+The reply has it in `total`, beside the other totals (left out here, and the radius is rounded):
+
 ```json
-{"inertia_about": {"axis": {"origin": [0, 0, 0], "direction": [1, 0, 0]}, "moment_g_mm2": 1720.0, "radius_of_gyration_mm": 12.91}}
+{"total": {"inertia_about": {"axis": {"origin": [0, 0, 0], "direction": [1, 0, 0]}, "moment_g_mm2": 1720.0, "radius_of_gyration_mm": 12.91}}}
 ```
 
 A picked point is in world coordinates, where the design has the part; an exploded view does not
@@ -139,8 +141,11 @@ them touch, `"body"` beside the pick, with the body's name as the view shows it 
 (Block:2)`), says which. A sketch line or construction geometry
 of the part measured is the one of the placement measured; of any other part it is where the
 view draws it. A pick that finds no edge, face or vertex, or an edge with no axis, is
-refused with the reason and gives no value. While `total.inertia_g_mm2` is null, the inertia about
-an axis or a point is null too, and `total.inertia_omitted_bodies` names the bodies it needs.
+refused with the reason and gives no value. While `total.inertia_g_mm2` is null, so are the values
+in `total.inertia_about`: `inertia_g_mm2` about a point, `moment_g_mm2` and
+`radius_of_gyration_mm` about an axis. The point or the axis is still there.
+`total.inertia_omitted_bodies` names the closed bodies whose inertia is unknown. It is left out
+when there are none, as for a part that has open bodies only.
 
 The tensor is the matrix that turns an angular velocity into angular momentum. Its diagonal holds
 the moments of inertia (Ixx = ∫ (y² + z²) dm …), and the off-diagonal terms are the negated
