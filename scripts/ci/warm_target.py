@@ -35,6 +35,9 @@ import sys
 import time
 
 TIMES = ".warm-times"
+# The main commit whose run built this disk last and passed, for a job that wants to compile only what
+# differs from it (merge-main's try-base-sha). Written by `seal`, taken away while a writer builds.
+BASE = ".warm-base"
 # What this script wrote before .warm-times: one tree for the whole disk (see above). A disk that has
 # only these still holds good dependencies, but no workspace artefact on it can be trusted.
 LEGACY = (".warm-index", ".warm-pending")
@@ -107,6 +110,8 @@ def prepare(target, writer):
     seen = read_times(target)
     # A disk with any of these files was saved by main, so its dependencies can still be used.
     saved = any(os.path.exists(os.path.join(target, name)) for name in (TIMES, *LEGACY))
+    if writer and os.path.exists(os.path.join(target, BASE)):
+        os.unlink(os.path.join(target, BASE))
     if writer and os.path.exists(os.path.join(target, TIMES)):
         # This run builds whether or not it gets to record its times. With the last record still there,
         # what it builds could later pass for the content recorded before.
@@ -188,8 +193,13 @@ def write_times(target, files, dirs):
 
 
 def seal(target):
-    """Only a line for the log: this commit's build passed and its disk is about to be saved."""
-    print(f"warm-target: {target} sealed at {git('rev-parse', 'HEAD').decode().strip()}")
+    """This commit's build passed and its disk is about to be saved: leave the commit on it."""
+    sha = git("rev-parse", "HEAD").decode().strip()
+    path = os.path.join(target, BASE)
+    with open(f"{path}.new", "w", encoding="utf-8") as f:
+        f.write(sha + "\n")
+    os.replace(f"{path}.new", path)
+    print(f"warm-target: {target} sealed at {sha}")
 
 
 def main():

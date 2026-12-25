@@ -126,6 +126,19 @@ class WarmTarget(unittest.TestCase):
         self.commit({"other/src/lib.rs": FILES["other/src/lib.rs"]})
         self.assertEqual(self.run_ci(MAIN)[0], (101, {"base", "other", "user"}))
 
+    def test_only_a_main_run_that_passed_leaves_its_commit(self):
+        base = os.path.join(self.disk, ".warm-base")
+        self.run_ci(MAIN, writer=True)
+        with open(base, encoding="utf-8") as f:
+            first = f.read()
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True, text=True).stdout
+        self.assertEqual(first, head)
+        self.run_ci(MAIN)
+        self.assertTrue(os.path.exists(base))
+        self.commit(BROKEN)
+        self.assertEqual(self.run_ci(MAIN, writer=True)[0][0], 101)
+        self.assertFalse(os.path.exists(base))
+
     def test_a_file_removed_from_a_watched_directory_runs_the_build_script(self):
         self.run_ci(MAIN, EXTRA, writer=True)
         self.commit({"base/data/b.txt": None})
@@ -142,7 +155,7 @@ class WarmTarget(unittest.TestCase):
         self.assertEqual(self.run_ci(MAIN), [(0, {"base", "other", "user"})])
         self.assertTrue(self.warm)
         self.assertEqual(self.run_ci(MAIN, writer=True), [(0, {"base", "other", "user"})])
-        self.assertEqual([n for n in os.listdir(self.disk) if n.startswith(".warm")], [".warm-times"])
+        self.assertEqual(sorted(n for n in os.listdir(self.disk) if n.startswith(".warm")), [".warm-base", ".warm-times"])
         self.assertEqual(self.run_ci(MAIN), [(0, set())])
 
     def test_a_rerun_of_main_from_before_the_times_is_not_taken_as_fresh(self):

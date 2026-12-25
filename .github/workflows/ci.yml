@@ -891,6 +891,8 @@ jobs:
         run: python3 -I scripts/ci/test_affected.py
       - name: Build disk file times self-test
         run: python3 -I scripts/ci/test_warm_target.py
+      - name: Merge onto main self-test
+        run: python3 -I scripts/ci/test_merge_main.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
       - name: SolidCore result check self-test
@@ -973,7 +975,6 @@ jobs:
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: &clippy-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/merge-main
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -986,6 +987,23 @@ jobs:
           key: ${{ github.repository }}-${{ env.WARM_TARGET }}-clippy
           path: ${{ github.workspace }}/target
           commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      # A pull request is merged onto the main commit that wrote this disk, so that only its own changes
+      # compile. What landed since is checked with it in the merge batch, and by the other jobs, which take
+      # today's main. No disk, no commit on it, too old or a conflict: today's main here too.
+      - name: The main commit of the build directory
+        id: disk
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(head -c 40 target/.warm-base 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/merge-main
+        id: merged
+        with:
+          try-base-sha: ${{ steps.disk.outputs.sha }}
+      # The merge tooling reads this: a change of the lint rules after that commit was not checked here.
+      - name: Say which main Clippy checks
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ steps.merged.outputs.base }}
+        run: echo "::notice title=Clippy base::$BASE"
       - name: Mark what changed since the build directory's tree
         id: target
         run: python3 -I scripts/ci/warm_target.py prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
