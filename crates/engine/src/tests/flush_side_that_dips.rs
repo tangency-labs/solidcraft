@@ -156,13 +156,13 @@ fn an_overlap_refused_with_the_crossings_split_is_made_without() {
 /// and in the app's own mode ("Certify geometry" off) the check refuses it, as before. The answer is
 /// that refusal, not the one with the crossings split: the app runs an operation refused in that way
 /// again, certified, and showed the body then, 0.142115 mm³. It is the integral, 0.143195 mm³, or
-/// refused.
+/// refused: since #37415 for the rise it lost, which is not run again.
 #[test]
 fn an_overlap_refused_both_ways_gives_the_refusal_there_was_before() {
     let volume = solidcraft_kernel::rigor::following_designs(|| overlap_beside_a_low_rise(-0.01, 0.02, 4));
     match volume {
         Ok(volume) => assert!((volume - 0.143195).abs() < 1e-4, "{volume}"),
-        Err(why) => assert!(why.contains("SMLib's check refuses the result"), "{why}"),
+        Err(why) => assert!(why.contains("SMLib's check refuses the result") || why.contains("an intersection was missed"), "{why}"),
     }
 }
 

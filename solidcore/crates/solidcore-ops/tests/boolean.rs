@@ -21393,8 +21393,8 @@ fn a_side_that_only_touches_the_tool_stays_whole() {
 /// 0.0016 and dips by 0.24, the third dips by 0.0019, rises to 0.16 and ends 0.0011 below.
 #[test]
 fn plates_over_splines_that_start_flush_with_a_box_are_cut_joined_and_overlapped_whole() {
-    all_fixes();
     type Case = (usize, &'static [f64], [[f64; 3]; 2], [f64; 3]);
+    all_fixes();
     let cases: [Case; 3] = [
         (
             3,
@@ -21505,7 +21505,7 @@ fn a_box_less_a_plate_that_rises_and_then_dips_is_kept_when_held_against_the_ris
                 let made = r.as_ref().ok()?.as_ref();
                 let op = BooleanOp::Subtract;
                 match solidcore_ops::boolean::refuting_point(&block, &plate, op, made, at) {
-                    Ok(Some(_)) => Some(Err(solidcore_ops::Error::NotSolid)),
+                    Ok(Some(_)) => Some(Err(Error::NotSolid)),
                     _ => None,
                 }
             },
