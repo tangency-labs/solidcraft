@@ -1896,7 +1896,7 @@ pub(crate) fn takes_snaps(d: &Dialog) -> bool {
 /// Whether an input of this dialog is a joint origin: one that takes [`SNAPS`], or a joint's own
 /// side. Align's fields for a frame are not: they take the face or edge itself, not a snap on it.
 fn input_takes_snaps(kind: &Kind, input: &SelInput) -> bool {
-    input.accept == SNAPS || input.is_frame() && matches!(kind, Kind::Assembly(_))
+    input.accept == SNAPS || (input.is_frame() && input.accept & crate::selection::SNAP_POINTS != 0 && matches!(kind, Kind::Assembly(_)))
 }
 
 /// The flat face or round edge of `body` whose centre is at `at`, if one is.
