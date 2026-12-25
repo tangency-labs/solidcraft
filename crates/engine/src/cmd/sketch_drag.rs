@@ -688,11 +688,16 @@ impl LineGrab {
 }
 
 /// The geometry a step changes (point positions; curves, for radii and the arc ends a solve
-/// may swap), kept to undo a step. Its buffers are reused from step to step.
+/// may swap) and what the driven dimensions read there, kept to undo a step. A driven angle's
+/// value and the order of its lines decide which way round the next solve reads it
+/// ([`solidcraft_sketch::keep_driven_angles_inside`]): those of an undone pose go with it. Its
+/// buffers are reused from step to step.
 #[derive(Default)]
 pub(in crate::cmd) struct Geometry {
     pub(super) pos: Vec<Vec2>,
     curves: Vec<(CurveKind, bool)>,
+    /// The driven dimensions, each by its index in the sketch's constraints.
+    driven: Vec<(usize, ConstraintKind)>,
 }
 
 impl Geometry {
@@ -701,6 +706,8 @@ impl Geometry {
         self.pos.extend(sk.points.iter().map(|p| p.pos));
         self.curves.clear();
         self.curves.extend(sk.curves.iter().map(|c| (c.kind.clone(), c.reversed)));
+        self.driven.clear();
+        self.driven.extend(sk.constraints.iter().enumerate().filter(|(_, c)| c.driven).map(|(i, c)| (i, c.kind.clone())));
     }
 
     pub(super) fn restore(&self, sk: &mut Sketch) {
@@ -710,6 +717,11 @@ impl Geometry {
         for (c, (kind, reversed)) in sk.curves.iter_mut().zip(&self.curves) {
             c.kind = kind.clone();
             c.reversed = *reversed;
+        }
+        for (i, kind) in &self.driven {
+            if let Some(c) = sk.constraints.get_mut(*i).filter(|c| c.driven) {
+                c.kind = kind.clone();
+            }
         }
     }
 
