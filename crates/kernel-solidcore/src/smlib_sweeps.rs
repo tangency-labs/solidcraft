@@ -1288,13 +1288,8 @@ mod imp {
             turning_check(plane, pieces, path)?;
             in_path_plane_check(plane, path)?;
         }
-        let runs = smooth_runs(path)?;
-        let closing_corner = !translate
-            && path.len() >= 2
-            && path.first().zip(path.last()).is_some_and(|(f, l)| {
-                l.end().dist(f.start()) <= 1e-6 && f.tangents().zip(l.tangents()).is_some_and(|((t0, _), (_, t1))| t1.dot(t0) < (1e-3f64).det_cos())
-            });
-        if runs.len() > 1 || closing_corner {
+        let (runs, closing_corner) = smooth_runs(path)?;
+        if runs.len() > 1 || (!translate && closing_corner) {
             return cornered(plane, pieces, path, &runs, translate);
         }
         let (brep, [_, middle, last]) = swept_open(plane, pieces, path, translate)?;
@@ -1448,23 +1443,28 @@ mod imp {
     }
 
     /// The path's segments in runs along which its direction carries on (within a thousandth of
-    /// a radian across each joint): a new run starts at each corner.
-    fn smooth_runs(path: &[crate::PathSeg]) -> Result<Vec<std::ops::Range<usize>>> {
+    /// a radian across each joint): a new run starts at each corner. Also reports whether a closed
+    /// path of two or more segments has a sharp corner at its closing joint.
+    fn smooth_runs(path: &[crate::PathSeg]) -> Result<(Vec<std::ops::Range<usize>>, bool)> {
         let ends: Vec<(Vec3, Vec3)> = path
             .iter()
             .map(crate::PathSeg::tangents)
             .collect::<Option<_>>()
             .ok_or_else(|| KernelError::Invalid("a path segment has no direction".into()))?;
+        let is_corner = |a: Vec3, b: Vec3| a.dot(b) < (1e-3f64).det_cos();
         let mut runs = Vec::new();
         let mut from = 0;
         for (i, w) in ends.windows(2).enumerate() {
-            if w[0].1.dot(w[1].0) < (1e-3f64).det_cos() {
+            if is_corner(w[0].1, w[1].0) {
                 runs.push(from..i + 1);
                 from = i + 1;
             }
         }
         runs.push(from..path.len());
-        Ok(runs)
+        let closing_corner = path.len() >= 2
+            && path.first().zip(path.last()).is_some_and(|(f, l)| l.end().dist(f.start()) <= 1e-6)
+            && ends.first().zip(ends.last()).is_some_and(|(&(t0, _), &(_, t1))| is_corner(t1, t0));
+        Ok((runs, closing_corner))
     }
 
     /// `pl` carried rigidly by a turn of `angle` about the unit `k` through `center`.
@@ -1539,12 +1539,12 @@ mod imp {
         depth: f64,
     }
 
-    /// The oriented box [`mitre_cutter`] extrudes for a corner section (`pieces` in
+    /// The oriented box [`mitre_cutter_solid`] extrudes for a corner section (`pieces` in
     /// `(origin, x, y)`) swept along `dir` over both the forward `lead` and the inner-side
     /// crossing back to the mitre plane. Sizing in the corner frame keeps an out-of-plane profile
     /// offset along `axis` from bloating the box across the path's plane (#13543, #23185).
     #[allow(clippy::too_many_arguments)]
-    fn mitre_cutter_box(
+    fn mitre_cutter(
         origin: Vec3,
         x: Vec3,
         y: Vec3,
@@ -1613,21 +1613,8 @@ mod imp {
         MitreBox { at, u, v, n, u0: u_min - pad_u, u1: u_max + pad_u, v0: v_min - pad_v, v1: v_max + pad_v, depth: n_max + pad_n }
     }
 
-    /// What a mitre cuts away: the solid of [`mitre_cutter_box`].
-    #[allow(clippy::too_many_arguments)]
-    fn mitre_cutter(
-        origin: Vec3,
-        x: Vec3,
-        y: Vec3,
-        pieces: &[Piece],
-        at: Vec3,
-        dir: Vec3,
-        cut_normal: Vec3,
-        axis: Vec3,
-        lead: f64,
-        adjacent_arc: Option<(Vec3, Vec3, f64)>,
-    ) -> Result<Brep> {
-        let b = mitre_cutter_box(origin, x, y, pieces, at, dir, cut_normal, axis, lead, adjacent_arc);
+    /// What a mitre cuts away: the solid of [`mitre_cutter`].
+    fn mitre_cutter_solid(b: &MitreBox) -> Result<Brep> {
         let c = [b.at + b.u * b.u0 + b.v * b.v0, b.at + b.u * b.u1 + b.v * b.v0, b.at + b.u * b.u1 + b.v * b.v1, b.at + b.u * b.u0 + b.v * b.v1];
         let rect: Vec<Curve> = (0..4).map(|i| Curve::Line { start: p(c[i]), end: p(c[(i + 1) % 4]) }).collect();
         Brep::extrude(&rect, p(b.n), b.depth, 0.0, DraftCorner::default(), true).map_err(|e| failed("mitre", e))
@@ -1867,7 +1854,7 @@ mod imp {
     }
 
     fn apply_run_mitre(piece: &Brep, corner_pose: &Plane, pieces: &[Piece], m: RunMitre) -> Result<Brep> {
-        let cut = mitre_cutter(
+        let box_ = mitre_cutter(
             corner_pose.origin,
             corner_pose.x,
             corner_pose.y,
@@ -1878,7 +1865,8 @@ mod imp {
             m.mitre.axis,
             m.lead,
             m.adjacent_arc,
-        )?;
+        );
+        let cut = mitre_cutter_solid(&box_)?;
         combined(piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")
     }
 
@@ -1890,21 +1878,11 @@ mod imp {
     /// line, so the sides join the stretch before them first (whose end is the whole profile),
     /// then the stretches join one another. The sweep along a closed path whose sides meet comes
     /// out filled. Moved only (`translate`), the profile never turns about a bend.
-    fn swept_run(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
-        swept_run_mitred(plane, pieces, route, translate, RunMitres::default())
-    }
-
-    /// [`swept_run`] with optional entry and exit mitres cut from their own corner stretches
-    /// before the run's stretches join. Cutting a mitre from the whole of a multi-segment run
-    /// that turns through round corners lets the mitre box reach across the body and remove
-    /// material from distant segments of the same run (#40044).
-    fn swept_run_mitred(
-        plane: &Plane,
-        pieces: &[Piece],
-        route: &[crate::PathSeg],
-        translate: bool,
-        mitres: RunMitres,
-    ) -> Result<(Brep, [Affine; 3])> {
+    ///
+    /// Optional entry and exit mitres (`mitres`) are cut from their own corner stretches before
+    /// the run's stretches join, splitting an unreached smooth run only when the mitre box
+    /// overlaps non-corner segments (#40044).
+    fn swept_run(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool, mitres: RunMitres) -> Result<(Brep, [Affine; 3])> {
         let reached = if translate { Vec::new() } else { bends_reached(plane, pieces, route) };
         let route_len: f64 = route.iter().map(seg_len).sum();
         let entry_split = mitres.entry.and_then(|m| {
@@ -1913,7 +1891,7 @@ mod imp {
                 return None;
             }
             let entry_pose = moved_plane(plane, m.dir * -m.lead);
-            let cutter = mitre_cutter_box(
+            let cutter = mitre_cutter(
                 entry_pose.origin,
                 entry_pose.x,
                 entry_pose.y,
@@ -1934,7 +1912,7 @@ mod imp {
             }
             let end_affine = carried_along(route, route_len)?;
             let exit_pose = moved_plane(&placed(plane, &end_affine), m.dir * -m.lead);
-            let cutter = mitre_cutter_box(
+            let cutter = mitre_cutter(
                 exit_pose.origin,
                 exit_pose.x,
                 exit_pose.y,
@@ -2109,7 +2087,7 @@ mod imp {
         };
         let (head, tail) = route.split_at_checked(route.len() / 2).unwrap_or((route, &[]));
         if translate || closed || head.is_empty() || tail.is_empty() {
-            return swept_run(plane, pieces, route, translate);
+            return swept_run(plane, pieces, route, translate, RunMitres::default());
         }
         let section: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
         let apart = |to_end: &Affine| {
@@ -2118,10 +2096,10 @@ mod imp {
                 .map_err(|e| KernelError::Failed(format!("sweep: {e}")))
         };
         match carried_along(route, route.iter().map(seg_len).sum()) {
-            Some(to_end) if apart(&to_end)? => return swept_run(plane, pieces, route, translate),
+            Some(to_end) if apart(&to_end)? => return swept_run(plane, pieces, route, translate, RunMitres::default()),
             Some(_) => {}
             None => {
-                let whole = swept_run(plane, pieces, route, translate)?;
+                let whole = swept_run(plane, pieces, route, translate, RunMitres::default())?;
                 let [_, _, to_end] = whole.1;
                 if apart(&to_end)? {
                     return Ok(whole);
@@ -2238,7 +2216,7 @@ mod imp {
                         corner_seg: lead + segs.len() - 1,
                     }),
                 };
-                let (piece, [_, middle, last_affine]) = swept_run_mitred(&from, pieces, &route, false, run_mitres)?;
+                let (piece, [_, middle, last_affine]) = swept_run(&from, pieces, &route, false, run_mitres)?;
                 let exit_pose = moved_plane(&placed(&from, &last_affine), t1 * -post);
                 // Each wall is known by its piece's middle half way along the stretch of the run
                 // that point keeps between the mitres: a point standing `s` ahead of the path
@@ -2594,7 +2572,7 @@ mod imp {
         if !parallel {
             turning_check(plane, &pieces, path)?;
         }
-        let runs = smooth_runs(path)?;
+        let (runs, _) = smooth_runs(path)?;
         if runs.len() > 1 {
             return cornered_controlled(plane, region, path, &runs, ctl);
         }
@@ -2921,7 +2899,7 @@ mod imp {
                     let pre = corner_mitre_lead(fo, fx, fy, &pieces, m, false);
                     let lead = prism(affine_moved(&first_map, t0 * -pre), t0, pre)?;
                     piece = combined(&piece, &lead, solidcraft_smlib::BooleanOp::Union, "sweep corner")?;
-                    let cut = mitre_cutter(fo, fx, fy, &pieces, m.at, -t0, -m.normal, m.axis, pre, arc_spec(first))?;
+                    let cut = mitre_cutter_solid(&mitre_cutter(fo, fx, fy, &pieces, m.at, -t0, -m.normal, m.axis, pre, arc_spec(first)))?;
                     piece = combined(&piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")?;
                 }
                 if let Some(m) = exit {
@@ -2929,7 +2907,7 @@ mod imp {
                     let post = corner_mitre_lead(eo, ex, ey, &pieces, m, true);
                     let tail = prism(end_map, t1, post)?;
                     piece = combined(&piece, &tail, solidcraft_smlib::BooleanOp::Union, "sweep corner")?;
-                    let cut = mitre_cutter(eo, ex, ey, &pieces, m.at, t1, m.normal, m.axis, post, arc_spec(last))?;
+                    let cut = mitre_cutter_solid(&mitre_cutter(eo, ex, ey, &pieces, m.at, t1, m.normal, m.axis, post, arc_spec(last)))?;
                     piece = combined(&piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")?;
                 }
             }
