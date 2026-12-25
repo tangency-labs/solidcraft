@@ -1,11 +1,11 @@
-//! Whether a body swept or lofted from an outline came out facing in, because the outline crosses
-//! itself a hair beside a corner (#39380).
+//! A body swept or lofted from an outline that came out facing in, because the outline crosses
+//! itself a hair beside a corner, turned to face out (#39380).
 //!
 //! Upstream: none (not in SMLib).
 //!
 //! | Rust | Upstream |
 //! |------|----------|
-//! | [`faces_inward`] | (none) |
+//! | [`face_outward`] | (none) |
 //!
 //! Deviations: none (new code).
 
@@ -13,15 +13,16 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::mass::enclosure::{volume_sign_within_cells, VolumeSign};
+use crate::topology::brep::p1::{faces, swap_reflection_shells};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::Brep;
 use crate::Result;
 
-/// Why a closed body swept or lofted from an outline is refused where its faces face in
-/// ([`faces_inward`]; SMLib's own sweeps refuse it with the same words).
+/// Why a closed body swept or lofted from an outline is refused where its faces face in and it
+/// can't be turned ([`face_outward`]; SMLib's own sweeps refuse it with the same words).
 pub const CROSSES_ITSELF: &str = "the profile crosses itself beside a corner";
 
-/// Most cells [`faces_inward`] reads a body's volume in.
+/// Most cells [`face_outward`] reads a body's volume in.
 const SWEPT_SIGN_CELLS: usize = 1 << 12;
 
 /// A curve turns tightly at its end where its radius of curvature there is below this much of the
@@ -31,29 +32,46 @@ const TIGHT_END: f64 = 1e-3;
 /// Two curve ends of an outline no farther apart than this are one corner of it.
 const ONE_CORNER: f64 = 1e-4;
 
-/// Whether the closed `body`, swept or lofted in `k` from the outline (or outlines) `profile`, is
-/// proved to have a negative volume. An outline that crosses itself a hair beside a corner gives
+/// Turns the closed `body`, swept or lofted in `k` from the outline (or outlines) `profile`, to
+/// face out where it is proved to have a negative volume. An outline that crosses itself a hair beside a corner gives
 /// walls that, read there, face the wrong way: the space inside is then taken for the space
 /// outside, and the body has no volume, though it is a closed manifold and passes the validity
-/// check, which reads the walls at the same place (tangency-labs/solidcraft#39380).
+/// check, which reads the walls at the same place (tangency-labs/solidcraft#39380). Its walls are
+/// the right ones: each face's two uses trade shells ([`swap_reflection_shells`], as a mirror
+/// turns a body round), and it encloses the outline's volume. It is turned only where that is then
+/// proved positive.
 ///
 /// The volume is read only where the outline may cross itself so ([`may_cross_at_a_corner`]), as
 /// it can take as long as the sweep, and on a copy, as reading it makes the trims a face lacks,
-/// which can widen the body's tolerances. `false` where its sign is not proved within
-/// [`SWEPT_SIGN_CELLS`].
+/// which can widen the body's tolerances. A body whose sign is not proved within
+/// [`SWEPT_SIGN_CELLS`] is left as it is.
+///
+/// `false` for a body that is proved to face in and can't be turned: it is no solid to go on with,
+/// and may be left half turned.
 ///
 /// # Errors
 /// The kernel's cancellation, and a curve's failure to give its control points.
-pub fn faces_inward(k: &mut Kernel, body: &Brep, profile: &[Curve]) -> Result<bool> {
-    if !may_cross_at_a_corner(profile)? {
-        return Ok(false);
+pub fn face_outward(k: &mut Kernel, body: &mut Brep, profile: &[Curve]) -> Result<bool> {
+    if !may_cross_at_a_corner(profile)?
+        || !matches!(sign_of(k, body)?, Some(VolumeSign::Negative(_)))
+    {
+        return Ok(true);
     }
+    let turned = faces(body, None)?
+        .into_iter()
+        .try_for_each(|f| swap_reflection_shells(body, f));
+    body.refresh_cached_topology();
+    Ok(turned.is_ok() && matches!(sign_of(k, body)?, Some(VolumeSign::Positive(_))))
+}
+
+/// The sign of `body`'s volume, read on a copy; `None` where it can't be read.
+fn sign_of(k: &mut Kernel, body: &Brep) -> Result<Option<VolumeSign>> {
     let sign = brep_copy(k, body)
         .and_then(|mut copy| volume_sign_within_cells(k, &mut copy, SWEPT_SIGN_CELLS));
     match sign {
-        Ok(sign) => Ok(matches!(sign, VolumeSign::Negative(_))),
+        Ok(sign) => Ok(Some(sign)),
         Err(e) if e.is_cancelled() => Err(e),
-        Err(_) => Ok(false),
+        Err(_) => Ok(None),
     }
 }
 

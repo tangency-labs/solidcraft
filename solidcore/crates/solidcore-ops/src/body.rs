@@ -45,7 +45,7 @@ use solidcore_record::brep::Brep as Record;
 use crate::error::status;
 use crate::session::{measure_body, read_body, read_held, run, with_body, with_body_proof};
 use crate::split::copies_of;
-use crate::sweep::{faces_inward, CROSSES_ITSELF};
+use crate::sweep::{face_outward, CROSSES_ITSELF};
 use crate::{Error, Result};
 
 /// A kernel body, with its own lock: the kernel's operations take `&mut Brep`, even to measure.
@@ -1501,8 +1501,9 @@ pub(crate) fn finish_closed(
     Ok(finish_under(k, b, expect, Contract::Closed)?.map(|(b, _)| b))
 }
 
-/// As [`finish_closed`], for a body swept or lofted from the outline `profile`: refused
-/// ([`CROSSES_ITSELF`]) where its faces are proved to face in ([`faces_inward`]).
+/// As [`finish_closed`], for a body swept or lofted from the outline `profile`: turned to face out
+/// where it is proved to face in ([`face_outward`]), and refused ([`CROSSES_ITSELF`]) where it
+/// can't be.
 ///
 /// # Errors
 /// As [`finish_closed`], and the kernel's cancellation.
@@ -1526,11 +1527,11 @@ pub(crate) fn finish_swept_under(
     contract: Contract,
     profile: &[KCurve],
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
-    let (b, proof) = match finish_under(k, b, expect, contract)? {
+    let (mut b, proof) = match finish_under(k, b, expect, contract)? {
         Ok(made) => made,
         Err(e) => return Ok(Err(e)),
     };
-    if expect.solid && proof.is_none() && faces_inward(k, &b, profile)? {
+    if expect.solid && proof.is_none() && !face_outward(k, &mut b, profile)? {
         return Ok(Err(Error::Refused {
             operation: "sweep",
             reason: CROSSES_ITSELF,

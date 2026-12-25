@@ -248,15 +248,15 @@ fn ends_clear(
 }
 
 /// `finish`: the result, swept from `profile`, must have faces, and be a closed manifold solid when
-/// `solid`, one whose faces are not proved to face in ([`solidcore_ops::sweep::faces_inward`]).
-fn finish(k: &mut Kernel, b: Brep, solid: bool, profile: &[Curve]) -> solidcore::Result<Out<Brep>> {
+/// `solid`. One proved to face in is turned to face out ([`solidcore_ops::sweep::face_outward`]).
+fn finish(k: &mut Kernel, mut b: Brep, solid: bool, profile: &[Curve]) -> solidcore::Result<Out<Brep>> {
     if b.face_list().is_empty() {
         return Ok(Err(Error::Empty));
     }
     if solid && !is_manifold_solid(&b)? {
         return Ok(Err(Error::NotSolid));
     }
-    if solid && solidcore_ops::sweep::faces_inward(k, &b, profile)? {
+    if solid && !solidcore_ops::sweep::face_outward(k, &mut b, profile)? {
         return Ok(Err(Error::Refused(solidcore_ops::Error::Refused { operation: "sweep", reason: solidcore_ops::sweep::CROSSES_ITSELF })));
     }
     Ok(Ok(b))

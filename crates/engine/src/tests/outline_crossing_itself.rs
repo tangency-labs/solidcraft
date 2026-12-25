@@ -196,3 +196,35 @@ fn an_outline_crossing_itself_beside_a_corner_never_lofts_to_a_body_without_volu
     };
     refused_only_where_it_crosses("a loft", loft, |area, _| area * 10.0 * (1.0 + 0.8 + 0.64) / 3.0);
 }
+
+/// A letter whose first curve crosses the last one at their corner. As a new body it has no volume, and
+/// cut into a block it came out right, in 0.71.0 too: refusing it as a body lost that cut. 2 mm of it cut
+/// into the block, joined on past its top, and kept of it.
+#[test]
+fn a_letter_crossing_itself_at_a_corner_is_cut_joined_and_intersected() {
+    let letter: Curves = vec![
+        vec![[17.9651, 10.3695], [17.9514, 10.3098], [15.3433, 12.1748], [13.7978, 13.1092]],
+        vec![[13.7978, 13.1092], [8.9034, 16.3931]],
+        vec![[8.9034, 16.3931], [7.459, 15.1309], [5.7828, 15.1062], [4.2361, 14.216]],
+        vec![[4.2361, 14.216], [3.3215, 11.9501], [1.6537, 10.4149], [0.2399, 8.5852]],
+        vec![[0.2399, 8.5852], [4.411, 2.7344]],
+        vec![[4.411, 2.7344], [5.6643, 1.9158], [7.1189, 1.0395], [8.9469, 0.8512]],
+        vec![[8.9469, 0.8512], [14.0749, 3.7063]],
+        vec![[14.0749, 3.7063], [14.8526, 6.1952], [16.3503, 8.3131], [17.9651, 10.3695]],
+    ];
+    let (area, _) = area_and_centroid(&letter);
+    let block = 160.0 * 160.0 * 6.0;
+    // the block reaches 3 mm up from the sketch's plane
+    let cases = [("cut", 2.0, block - area * 2.0), ("join", 5.0, block + area * 2.0), ("intersect", 2.0, area * 2.0)];
+    for (operation, distance, want) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 160, "width": 160, "height": 6, "operation": "new", "body_name": "P"}));
+        draw(&mut s, "T", json!("XY"), &letter);
+        run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": distance, "operation": operation}));
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(measured["body_count"], 1, "{operation}: {measured}");
+        let got = measured["total"]["volume_mm3"].as_f64().expect(operation);
+        // the 1e-6 mm modelling tolerance over the letter's faces, under 700 mm²
+        assert!((got - want).abs() < 7e-4, "{operation}: {got}, {want}");
+    }
+}

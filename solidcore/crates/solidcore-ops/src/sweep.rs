@@ -88,8 +88,8 @@ pub use solidcore::geom::certified::Verdict;
 /// Why [`DraftCorner::Curvature`] could not close a corner ([`Error::DraftCornerRefused`]): the
 /// kernel's own reasons.
 pub use solidcore::sweep::api_brep::TaperCornerRefusal as CornerRefusal;
-/// Whether a body swept from an outline came out facing in, and why it is refused then.
-pub use solidcore::sweep::profile_crossing::{faces_inward, CROSSES_ITSELF};
+/// Turns a body swept from an outline that came out facing in, and why it is refused where that fails.
+pub use solidcore::sweep::profile_crossing::{face_outward, CROSSES_ITSELF};
 /// A station map of [`skin_with_round_walls`]: a point `p` goes to `columns[0] p.x +
 /// columns[1] p.y + columns[2] p.z + translation`.
 pub use solidcore::sweep::skin_round_walls::StationMap;
@@ -5534,10 +5534,10 @@ mod tests {
     }
 
     /// An outline whose first curve crosses its last line 7e-4 from their corner (tangency-labs/
-    /// solidcraft#39380) is refused where a sweep turned it inside out; with that curve's
-    /// short handle moved clear of the line the same calls build.
+    /// solidcraft#39380) makes a body that faces out, as with that curve's short handle moved clear
+    /// of the line: nearly the same outline, and nearly the same volume.
     #[test]
-    fn an_outline_crossing_itself_beside_a_corner_is_refused_not_turned_inside_out() {
+    fn an_outline_crossing_itself_beside_a_corner_makes_a_body_facing_out() {
         let outline = |clear: bool, z: f64| -> Vec<Curve> {
             let [a, b] = if clear {
                 [[6.6, 17.0], [8.5, 1.2]]
@@ -5595,18 +5595,15 @@ mod tests {
                 ),
             ]
         };
-        // which way a body comes out hangs on where its walls are read: a right one may stay
-        let mut refused = 0;
-        for (what, crossing) in made(false) {
-            match crossing {
-                Err(Error::Refused { reason, .. }) if reason == CROSSES_ITSELF => refused += 1,
-                Ok(body) => assert!(body.volume(1e-3).is_ok_and(|v| v > 0.0), "{what}"),
-                Err(e) => panic!("{what}: {e}"),
-            }
-        }
-        assert!(refused > 0, "none came out inside out");
-        for (what, clear) in made(true) {
-            assert!(clear.is_ok(), "{what}: {clear:?}");
+        for ((what, crossing), (_, clear)) in made(false).into_iter().zip(made(true)) {
+            let [got, near] = [crossing, clear].map(|body| {
+                let body = body.unwrap_or_else(|e| panic!("{what}: {e}"));
+                body.volume(1e-3).unwrap_or_else(|e| panic!("{what}: {e}"))
+            });
+            assert!(
+                got > 0.9 * near && got < 1.1 * near,
+                "{what}: {got}, {near}"
+            );
         }
     }
 }
