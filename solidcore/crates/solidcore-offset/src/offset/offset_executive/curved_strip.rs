@@ -232,11 +232,11 @@ fn strip_from(
     let Some(at) = beside.iter().position(|&(_, e, _)| e == from) else {
         return Ok(None);
     };
-    beside.rotate_left(at);
-    let [_, one, (far, _, _), other] = beside.as_slice() else {
+    let round: Vec<_> = beside.iter().cycle().skip(at).take(beside.len()).collect();
+    let [_, one, (far, _, _), other] = round.as_slice() else {
         return Ok(None);
     };
-    Ok(Some(([*one, *other], *far)))
+    Ok(Some(([**one, **other], *far)))
 }
 
 /// [`closes`], with the errors of its searches.
