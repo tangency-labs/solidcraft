@@ -3225,9 +3225,10 @@ fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
         (60.0, 2.0, [0.4, 0.4], false),
         (45.0, 1.0, [0.3, 0.3], true),
         (-30.0, 1.0, [0.4, 0.3], true),
-        // One offset for the whole chain would be 3.5 % and 7 % off here: past the 1 % it may be.
-        (1.0, 1.0, [0.4, 0.2], false),
-        (-1.0, 1.0, [0.4, 0.2], false),
+        // One offset for the whole chain would be 3.5 % off at 1 degree, within the 5 % it may be,
+        // and 7 % at 2. Each edge can be held here, and has its own size.
+        (1.0, 1.0, [0.4, 0.2], true),
+        (-1.0, 1.0, [0.4, 0.2], true),
         (2.0, 1.0, [0.2, 0.4], false),
     ] {
         let what = format!("lean {lean}, round {round}, {d1} x {d2}");
@@ -3287,19 +3288,33 @@ fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
 /// chamfered on round the end. The arc meets the bar's side at more than a right angle, the end at
 /// a right one, so the straight edge and the upright one need offsets of their own, and 0.2 took
 /// the upright's: 53 % too little along the top at a rise of 1.5. It takes what the same chamfer takes
-/// from the bar without the round, each distance within the 1 % it may be off (so 2 % of the
-/// section), or is refused with the body as it was. The small one on the flattest top must build.
+/// from the bar without the round, or is refused with the body as it was. Each distance may be 5 %
+/// off, and here only short, as the end's wedge is the narrower: the section is then up to
+/// `1 - 0.95^2` = 9.75 % short, within 10 %. The small one on the top that rises 0.5 must build, and so
+/// must 0.4 along a top that rises 0.034 by 0.2 down the side: the arc's radius is
+/// `(64 + 0.034^2) / 0.068` = 941.19, the wedge `w` = 90 + asin(8 / 941.19) = 90.487 degrees, and the
+/// end's offsets make `(0.4 + 0.2 cos w) / sin w` by `(0.2 + 0.4 cos w) / sin w` = 0.3983 x 0.1966 of
+/// it, 0.4 and 1.7 % short.
 #[test]
 fn a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused() {
     all_fixes();
-    for (rise, d, must_build) in [
-        (0.5_f64, 0.2, false),
-        (1.5, 0.2, false),
-        (3.0, 0.2, false),
-        (0.5, 0.05, true),
-        (1.5, 0.05, false),
+    for (rise, [d1, d2], must_build) in [
+        (0.5_f64, [0.2, 0.2], false),
+        (1.5, [0.2, 0.2], false),
+        (3.0, [0.2, 0.2], false),
+        (0.5, [0.05, 0.05], true),
+        (1.5, [0.05, 0.05], false),
+        (0.034, [0.4, 0.2], true),
     ] {
-        let what = format!("rise {rise}, chamfer {d}");
+        let what = format!("rise {rise}, chamfer {d1} x {d2}");
+        let chamfer = |b: &Body, edges: &[usize]| {
+            if d1 == d2 {
+                let sizes = vec![d1; edges.len()];
+                blend(b, Blend::Chamfer, edges, &sizes, &[], Corners::Filled).map(|_| ())
+            } else {
+                chamfer_sides_facing(b, edges, d1, ChamferSecond::Distance(d2), [0.0, 0.0, 1.0])
+            }
+        };
         let radius = (64.0 + rise * rise) / (2.0 * rise);
         let half = det::asin(8.0 / radius);
         let line = |start, end| Curve::Line { start, end };
@@ -3326,9 +3341,7 @@ fn a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused() {
         let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
         assert_eq!(chain.members.len(), 3, "{what}: the chain");
         let (untouched, _) = after.to_record().unwrap();
-        let sizes = [d; 3];
-        let filled = Corners::Filled;
-        if let Err(e) = blend(&after, Blend::Chamfer, &chain.members, &sizes, &[], filled) {
+        if let Err(e) = chamfer(&after, &chain.members) {
             assert!(!must_build, "{what}: {e:?}");
             assert!(
                 after.to_record().unwrap().0 == untouched,
@@ -3345,10 +3358,10 @@ fn a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused() {
         };
         let whole = within(&plain);
         let edge = edge_at(&plain, [20.0, -8.0, 8.0]);
-        blend(&plain, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).unwrap();
+        chamfer(&plain, &[edge]).unwrap();
         let (top, want) = (whole - within(&after), whole - within(&plain));
         assert!(
-            (top - want).abs() < 0.02 * want,
+            (top - want).abs() < 0.1 * want,
             "{what}: top {top} vs {want}"
         );
     }

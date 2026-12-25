@@ -116,9 +116,10 @@ const FOLD_MARGIN: f64 = 1000.0;
 
 /// How far, as a part of the distance asked, one offset for a chain may take a straight edge beside
 /// a curved face from its size and still stand in for a chamfer that cannot be held (#37207). At an
-/// end that leans by minutes of arc the two offsets differ by about that angle: past the body's
-/// tolerance, but far less than a chamfer is made to.
-const NEAR_THE_SIZE: f64 = 0.01;
+/// end that leans a little, or beside a top that is almost flat, as imported parts have many, the
+/// two offsets differ by about that angle, and by more where the distances differ. That is past
+/// the body's tolerance, but such a chamfer looks and measures as asked: it is not refused.
+const NEAR_THE_SIZE: f64 = 0.05;
 
 fn value<T: Copy>(op: &'static str, values: &[T], index: usize) -> Result<T> {
     values
