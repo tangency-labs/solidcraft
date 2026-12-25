@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use cad_values::Vec2;
+use solidcraft_geom::prelude::*;
 
 use crate::shape::intersect_infinite_lines;
 use crate::{ConstraintKind, CurveKind, Sketch};
