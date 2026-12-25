@@ -19,8 +19,13 @@ fn profile_curve(sk: &Sketch, i: usize) -> bool {
     sketch_curve_visible(sk, i) && sk.curves.get(i).is_some_and(|c| !c.construction && !c.centerline && (c.link.is_none() || sk.is_text_curve(i)))
 }
 
+/// A drawn 3D curve, not a point and not construction.
+fn profile_wire(w: &solidcraft_sketch::Wire) -> bool {
+    w.fit.len() > 1 && !w.construction
+}
+
 fn has_profile(sk: &Sketch) -> bool {
-    (0..sk.curves.len()).any(|i| profile_curve(sk, i)) || sk.wires.iter().any(|w| w.fit.len() > 1 && w.pts.len() > 1)
+    (0..sk.curves.len()).any(|i| profile_curve(sk, i)) || sk.wires.iter().any(|w| profile_wire(w) && w.pts.len() > 1)
 }
 
 /// Does the current view have anything `file.export_view_dxf` draws: a visible body or a shown
@@ -99,7 +104,7 @@ pub(super) fn parts(s: &Session, tolerance: f64) -> Result<Vec<Part>, Refused> {
             }
         }
         // 3D-sketch curves are in world coordinates already; included references are not drawn.
-        for w in sk.wires.iter().filter(|w| w.fit.len() > 1) {
+        for w in sk.wires.iter().filter(|w| profile_wire(w)) {
             // An exact repeat of authored end points declares a closed drawn wire.
             // Placing an open wire can round distinct ends together, so use the source.
             let closed = closed_wires.contains(&(ss.feature, w.id.as_str()));
