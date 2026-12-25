@@ -1464,21 +1464,20 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
 /// A sheet loft between closed sections in one plane is the ring between them (#33031), its area
 /// the difference of what they enclose: squares 20 and 40 wide, 1600 − 400 = 1200, also from the
 /// larger to the smaller and through a third 60 wide (3600 − 400 = 3200); circles of radius 10 and
-/// 20, 300π; the square in the circle, 400π − 400. It faces the way its plane does. The solid loft
-/// stays refused, and so is a sheet that would lie over itself: equal squares side by side,
-/// squares that cross, and one 20, 40 and then 30 wide.
+/// 20, 300π, and of radius 5 and 20 with centres 10 apart, 375π; the square in the circle,
+/// 400π − 400. It faces the way its plane does. The solid loft stays refused.
 #[test]
 fn a_sheet_loft_between_sections_in_one_plane_is_the_ring_between_them() {
     let ring = |loops: &[Loop2]| {
         let sections: Vec<(Plane, Vec<Seg2>)> = loops.iter().map(|l| (at(5.0), l.segs.clone())).collect();
         loft_sheet_with_rails(&sections, &[], RailFit::Scale)
     };
-    let beside = |h: f64, x: f64| Loop2::polygon(&[Vec2::new(x - h, -h), Vec2::new(x + h, -h), Vec2::new(x + h, h), Vec2::new(x - h, h)]);
     for (what, loops, want) in [
         ("squares", vec![square(10.0), square(20.0)], 1200.0),
         ("larger first", vec![square(20.0), square(10.0)], 1200.0),
         ("three squares", vec![square(10.0), square(20.0), square(30.0)], 3200.0),
         ("circles", vec![circle(10.0), circle(20.0)], 300.0 * PI),
+        ("circles off one centre", vec![Loop2::circle(Vec2::new(10.0, 0.0), 5.0), circle(20.0)], 375.0 * PI),
         ("square in a circle", vec![square(10.0), circle(20.0)], 400.0 * PI - 400.0),
     ] {
         let b = ring(&loops).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -1488,9 +1487,6 @@ fn a_sheet_loft_between_sections_in_one_plane_is_the_ring_between_them() {
         assert!((m.bbox.min.z - 5.0).abs() < 1e-6 && (m.bbox.max.z - 5.0).abs() < 1e-6, "{what}: {:?}", m.bbox);
         let up = [15.0, -15.0].map(|x| (Vec3::new(x, 0.0, 5.0), Vec3::X));
         assert!(solidcore_ops::query::Query::new(b.record()).faces_against(Vec3::Y, &up, 1e-6).is_empty(), "{what}: it faces down");
-    }
-    for loops in [vec![square(10.0), beside(10.0, 15.0)], vec![square(10.0), beside(12.0, 15.0)], vec![square(10.0), square(20.0), square(15.0)]] {
-        assert!(ring(&loops).is_err(), "{loops:?}");
     }
     // The larger square drawn on the plane from behind, and turned in it: the same ring, facing
     // the way the first section's plane does.
@@ -1509,6 +1505,61 @@ fn a_sheet_loft_between_sections_in_one_plane_is_the_ring_between_them() {
     }
     let solid = loft(&[(at(5.0), square(10.0)), (at(5.0), square(20.0))]).unwrap_err();
     assert!(solid.to_string().contains("no volume between them"), "{solid}");
+}
+
+/// Closed sections in one plane that are not one inside the next are refused before anything is
+/// built, in words that name them (#33031): squares side by side, apart, crossing, and touching
+/// along a side; one 20, 40 and then 30 wide, and one 40, 20 and then 30 wide. The two quads whose
+/// strips turn over where they cross the first square cover 523.757 and 1280.588, yet the areas
+/// the outlines enclose differ by 491.25 and 1250, which is what flat faces with crossed outlines
+/// measure: only the outlines show that they cross.
+#[test]
+fn a_sheet_loft_between_sections_in_one_plane_that_are_not_nested_is_refused() {
+    let quad = |c: [(f64, f64); 4]| Loop2::polygon(&c.map(|(x, y)| Vec2::new(x, y)));
+    let beside = |h: f64, x: f64| quad([(x - h, -h), (x + h, -h), (x + h, h), (x - h, h)]);
+    let meet = "sections 1 and 2 cross, touch or lie beside each other";
+    for (what, loops, want) in [
+        ("over each other", vec![square(10.0), beside(10.0, 15.0)], meet),
+        ("apart", vec![square(10.0), beside(10.0, 50.0)], meet),
+        ("crossing", vec![square(10.0), beside(12.0, 15.0)], meet),
+        ("touching along a side", vec![square(10.0), beside(20.0, 10.0)], meet),
+        ("the same", vec![square(10.0), square(10.0)], meet),
+        ("turned over where they cross", vec![square(10.0), quad([(-10.5, -5.0), (10.5, -20.0), (20.0, 20.0), (-12.0, 20.0)])], meet),
+        (
+            "turned over through a third",
+            vec![
+                square(10.0),
+                quad([(-9.0, -9.0), (17.5, -17.5), (17.5, 17.5), (-17.5, 17.5)]),
+                quad([(-8.0, -8.0), (25.0, -25.0), (25.0, 25.0), (-25.0, 25.0)]),
+            ],
+            meet,
+        ),
+        ("wider, then narrower", vec![square(10.0), square(20.0), square(15.0)], "sections 1 and 3 both lie inside section 2"),
+        ("narrower, then wider", vec![square(20.0), square(10.0), square(15.0)], "section 2 lies inside both section 1 and section 3"),
+    ] {
+        let sections: Vec<(Plane, Vec<Seg2>)> = loops.iter().map(|l| (at(5.0), l.segs.clone())).collect();
+        let e = loft_sheet_with_rails(&sections, &[], RailFit::Scale).unwrap_err().to_string();
+        assert!(e.contains("lie in one plane, so each must lie inside the next") && e.contains(want), "{what}: {e}");
+    }
+}
+
+/// Nested sections whose pairing folds the sheet are refused too: circles of radius 5, 20 and 40
+/// with one connector from the first to points a third of a turn on. Joined so, the walls leave the
+/// first circle inwards: across it they go 20 cos 120° − 5 = −15. With the connector level all
+/// round, the same circles make the ring, 1575π.
+#[test]
+fn a_sheet_loft_between_nested_sections_that_its_connectors_fold_is_refused() {
+    use crate::{LoftPoint, LoftShape, loft_sheet_shaped};
+    let sections: Vec<(Plane, Vec<Seg2>)> = [5.0, 20.0, 40.0].iter().map(|r| (at(5.0), circle(*r).segs)).collect();
+    let ring = |turn: f64| {
+        let at = |fraction: f64| LoftPoint { piece: 0, fraction };
+        let shape = LoftShape { connectors: vec![vec![at(0.0), at(turn), at(turn)]], ..LoftShape::default() };
+        loft_sheet_shaped(&sections, &vec![vec![false]; 3], &[], RailFit::Scale, true, &shape)
+    };
+    let m = measure(&ring(0.0).unwrap()).unwrap();
+    assert!(close(m.area, 1575.0 * PI, 1e-6), "area {}", m.area);
+    let e = ring(1.0 / 3.0).unwrap_err().to_string();
+    assert!(e.contains("would lie over itself"), "{e}");
 }
 
 /// The issue's second case (#33031): quads 20 and 40 wide about one centre, their corners
@@ -1539,6 +1590,12 @@ fn a_sheet_loft_between_bent_loops_about_one_plane_is_the_band_between_them() {
         let m = measure(&b).unwrap();
         assert!(close(m.area, 1214.677_14, 1e-6), "area {}", m.area);
     }
+    // Not one inside the next, seen square to the plane.
+    let bent = |sections: &[SpaceLoftSection]| loft_sheet_space_with_rails(sections, &[], RailFit::Scale).unwrap_err().to_string();
+    let e = bent(&[quad(10.0), quad(20.0), quad(15.0)]);
+    assert!(e.contains("sections 1 and 3 both lie inside section 2"), "{e}");
+    let e = bent(&[quad(10.0), quad(10.0)]);
+    assert!(e.contains("sections 1 and 2 cross, touch or lie beside each other"), "{e}");
 }
 
 /// A curve known only as points (a linked curve of a mesh body) is one drawn curve of a closed

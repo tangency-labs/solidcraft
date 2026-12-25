@@ -1704,16 +1704,44 @@ pub(crate) fn sheet_loft_reversed(sections: &mut [(Plane, Loop2)]) -> Result<boo
     }
     if let Some(((first, _), rest)) = sections.split_first_mut() {
         for (plane, l) in rest {
-            let (own, to) = (*plane, Plane { origin: plane.origin, x: first.x, y: first.y });
-            let place = |p: Vec2| to.to_local(own.to_world(p));
-            let arcs = ArcMap::rigid(place);
-            for s in &mut l.segs {
-                *s = s.mapped(place, arcs);
-            }
+            let to = Plane { origin: plane.origin, x: first.x, y: first.y };
+            *l = placed_in(l, plane, &to);
             *plane = to;
         }
     }
     Ok(false)
+}
+
+/// The loop `l` drawn on `own`, in the coordinates of `to`, the same plane.
+fn placed_in(l: &Loop2, own: &Plane, to: &Plane) -> Loop2 {
+    let place = |p: Vec2| to.to_local(own.to_world(p));
+    let arcs = ArcMap::rigid(place);
+    Loop2 { segs: l.segs.iter().map(|s| s.mapped(place, arcs)).collect() }
+}
+
+/// How far apart (mm) the outlines of a sheet loft in one plane must be: what a 3D sketch's loops
+/// are flat to and its curves meet to. Nearer, they touch.
+const RING_GAP: f64 = 1e-5;
+
+/// Refuses closed sections of a sheet loft that all lie in one plane (#33031; a 3D section's its
+/// mean plane) unless each lies strictly inside the next, or each holds the next
+/// ([`solidcore_ops::prism::loop_nesting`]). The rings between nested outlines lie side by side,
+/// so a sheet can cover them once; between outlines that cross, touch, lie beside each other or
+/// grow and then shrink it lies over itself or has no width somewhere.
+pub(crate) fn refuse_unless_nested(sections: &[(Plane, Loop2)]) -> Result<()> {
+    use solidcore_ops::prism::Nesting;
+    let Some((first, _)) = sections.first().filter(|_| all_in_one_plane(sections)) else { return Ok(()) };
+    let loops: Vec<Loop2> = sections.iter().map(|(plane, l)| placed_in(l, plane, first)).collect();
+    let refused = |why: String| {
+        KernelError::Invalid(format!("the closed loft sections lie in one plane, so each must lie inside the next, or each hold the next: {why}"))
+    };
+    match solidcore_ops::prism::loop_nesting(&loops, RING_GAP) {
+        Some(Nesting::Nested) => Ok(()),
+        Some(Nesting::Meets(i)) => Err(refused(format!("sections {} and {} cross, touch or lie beside each other", i + 1, i + 2))),
+        Some(Nesting::InsideBoth(i)) => Err(refused(format!("section {} lies inside both section {i} and section {}", i + 1, i + 2))),
+        Some(Nesting::HoldsBoth(i)) => Err(refused(format!("sections {i} and {} both lie inside section {}", i + 2, i + 1))),
+        None => Err(refused("it could not be decided whether they do".into())),
+    }
 }
 
 /// Whether a loft's closed sections all lie in one plane, a 3D section's its mean plane.

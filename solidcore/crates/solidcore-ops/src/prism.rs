@@ -38,7 +38,7 @@ use solidcore_record::{
 pub use solidcore::error::fill::{FillFailure, FillSide};
 pub use solidcore::prism::fill::{Contour, FillNote, FillOptions};
 pub use solidcore::prism::measure::Interval;
-pub use solidcore::prism::placement::LoopPlacement;
+pub use solidcore::prism::placement::{LoopPlacement, Nesting};
 pub use solidcore::prism::profile::ProfileRefusal;
 
 use crate::body::Contract;
@@ -1374,6 +1374,16 @@ pub fn certified_round_wall_turn(points: &[Vec2], center: Vec2) -> Option<f64> {
 #[must_use]
 pub fn loop_placement(lp: &Loop2, other: &Loop2, tol: f64) -> Option<LoopPlacement> {
     convert::loop2(lp).placement(&convert::loop2(other), tol)
+}
+
+/// Whether each of the closed `loops` (in one plane's coordinates, of any curves) lies inside the
+/// next, or each holds the next, farther than `tol` apart
+/// ([`solidcore::prism::placement::nesting`]); else the first place where that ends. `None`
+/// where a pair is not decided.
+#[must_use]
+pub fn loop_nesting(loops: &[Loop2], tol: f64) -> Option<Nesting> {
+    let loops: Vec<_> = loops.iter().map(convert::loop2).collect();
+    solidcore::prism::placement::nesting(&loops, tol)
 }
 
 /// Whether the closed loop `lp` (in one plane's coordinates) crosses or touches itself anywhere

@@ -7456,7 +7456,7 @@ mod tests {
     /// Closed sections in one plane make the ring between them (#33031), its area the difference of
     /// what they enclose: squares 20 and 40 wide drawn in planar sketches, and in 3D sketches,
     /// 1600 − 400 = 1200; reopened, the same. A solid loft through them stays refused, and so are
-    /// squares beside each other, whose sheet would lie over itself, and an end above g0.
+    /// squares over each other in part, by name, and an end above g0.
     #[test]
     fn a_surface_loft_between_sections_in_one_plane_is_the_ring() {
         let mut s = Session::default();
@@ -7493,7 +7493,8 @@ mod tests {
         let two = json!([{"sketch": "In"}, {"sketch": "Out"}]);
         refused(&mut s, "solid.loft", json!({"sections": two}), "no volume between them");
         refused(&mut s, "surface.loft", json!({"sections": two, "continuity": ["g1", "g0"]}), "closed sections in one plane");
-        refused(&mut s, "surface.loft", json!({"sections": [{"sketch": "In"}, {"sketch": "Beside"}]}), "lie");
+        let beside = json!({"sections": [{"sketch": "In"}, {"sketch": "Beside"}]});
+        refused(&mut s, "surface.loft", beside, "sections 1 and 2 cross, touch or lie beside each other");
     }
 
     #[cfg(feature = "solidcore")]
