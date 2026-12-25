@@ -721,6 +721,7 @@ impl FileLoad {
     pub fn cancel(&mut self) {
         self.cancel_running();
         for w in std::mem::take(&mut self.waiting) {
+            self.unclosed_previews.extend(w.provisional.tab);
             w.request.answer(Err("file operation cancelled".into()));
         }
         for q in std::mem::take(&mut self.queued) {
@@ -2628,13 +2629,22 @@ fn provisional_index(app: &SolveApp, tab: u64) -> Option<usize> {
     if app.docs.current_tab() == tab { app.session.provisional.then_some(app.docs.active) } else { app.docs.provisional_behind(tab) }
 }
 
+/// Whether the tab numbered `tab` waits to be closed ([`close_provisional`]): an open of its file
+/// reads the file again instead of showing this tab, which is about to go.
+pub(crate) fn closes_soon(app: &SolveApp, tab: u64) -> bool {
+    app.file_load.unclosed_previews.contains(&tab) && provisional_index(app, tab).is_some()
+}
+
 /// Close the tab `tab` while it still shows a provisional design: its open did not finish. No tab
-/// closes while a file is picked or saved, or "save changes?" lists the designs: the tab is kept
-/// for [`tick`] to close after that, as no rebuilt design will take it any more (#25342).
+/// closes while a file is picked or saved, nor while "save changes?" is asked or tabs are being
+/// closed one after another, which name the tabs by their places: the tab is kept for [`tick`] to
+/// close after that, as no rebuilt design will take it any more (#25342).
 fn close_provisional(app: &mut SolveApp, tab: Option<u64>) {
     let Some(tab) = tab else { return };
     let Some(index) = provisional_index(app, tab) else { return };
-    crate::documents::close(app, index, true);
+    if !app.docs.save_prompt_busy() {
+        crate::documents::close(app, index, true);
+    }
     if provisional_index(app, tab).is_some() && !app.file_load.unclosed_previews.contains(&tab) {
         app.file_load.unclosed_previews.push(tab);
     }
@@ -5515,15 +5525,22 @@ M30
         }
     }
 
-    /// #25342: an open that fails or is cancelled while a file is being picked (no tab closes
-    /// then, nor while one is saved) still takes the tab with the saved model away, right after
-    /// the picker is answered: the tab does not stay view only with nothing rebuilding it.
+    /// #25342: an open that fails or is cancelled while no tab can close (a file is picked, a save
+    /// asks about its file, "save changes?" is open for one design or several) still takes the tab
+    /// with the saved model away right after that: the tab does not stay view only with nothing
+    /// rebuilding it. The question stays, and an open of the same file does not show that tab.
     #[test]
-    fn an_open_that_ends_while_a_file_is_picked_leaves_no_view_only_tab() {
+    fn an_open_that_ends_while_no_tab_can_close_leaves_no_view_only_tab() {
         crate::i18n::install();
         let ctx = crate::fonts::test_context();
-        for (cancel, behind) in [(false, false), (false, true), (true, false), (true, true)] {
-            let case = format!("cancel {cancel}, behind {behind}");
+        let ends = [("failed", false), ("failed", true), ("cancelled", false), ("cancelled", true), ("cancelled once rebuilt", false)];
+        let held_by = ["picker", "changed on disk", "save changes", "save changes to several"];
+        for (held, (end, behind)) in held_by.into_iter().flat_map(|held| ends.map(|end| (held, end))) {
+            // The rebuilt design does not wait for the question about a changed file.
+            if held == "changed on disk" && end == "cancelled once rebuilt" {
+                continue;
+            }
+            let case = format!("{held}, {end}, behind {behind}");
             let mut app = SolveApp::new(Session::default(), Default::default());
             app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
             let kept = app.session.doc.clone();
@@ -5562,18 +5579,36 @@ M30
                 crate::documents::switch(&mut app, first);
                 assert!(!app.session.provisional, "{case}");
             }
-            app.begin_file_task(std::future::pending::<()>(), |_, _| {});
-            assert!(app.file_picker_busy(), "{case}");
-            if cancel {
-                app.file_load.cancel_running();
-            } else {
-                tx.send(Err("the rebuild failed".into())).unwrap();
+            match held {
+                "picker" => app.begin_file_task(std::future::pending::<()>(), |_, _| {}),
+                "changed on disk" => app.disk_prompt = true,
+                "save changes" => crate::documents::close(&mut app, 0, false),
+                _ => crate::documents::close_many(&mut app, vec![0, 1]),
+            }
+            let asks = held.starts_with("save changes");
+            assert_eq!((app.file_picker_busy(), app.docs.save_prompt_busy()), (!asks, asks), "{case}");
+            match end {
+                "failed" => tx.send(Err("the rebuild failed".into())).unwrap(),
+                "cancelled" => app.file_load.cancel_running(),
+                _ => {
+                    let session = solidcraft_engine_app::session();
+                    tx.send(Ok(Made { session, result: Value::Null, thumbnail: false, configurations: None })).unwrap();
+                    tick(&mut app, &ctx);
+                    assert_eq!(app.file_load.waiting.len(), 1, "{case}: the rebuilt design waits to land");
+                    app.file_load.cancel();
+                }
             }
             tick(&mut app, &ctx);
             tick(&mut app, &ctx);
             assert!(app.file_load.idle(), "{case}: the open is over");
-            assert_eq!(app.docs.count(), 2, "{case}: no tab closes under the picker");
+            assert_eq!(app.docs.count(), 2, "{case}: no tab closes yet");
+            assert_eq!(app.docs.save_prompt_busy(), asks, "{case}: the question is still asked");
             app.file_picker = None;
+            app.disk_prompt = false;
+            if asks {
+                crate::documents::control(&mut app, &json!({"answer": "cancel"}));
+            }
+            assert!(!crate::documents::reuse_path(&mut app, "part.sc").unwrap(), "{case}: an open does not show the tab about to close");
             tick(&mut app, &ctx);
             assert_eq!(app.docs.count(), 1, "{case}: the saved model's tab goes with its open");
             assert!(!app.session.provisional, "{case}");
