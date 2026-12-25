@@ -41,16 +41,16 @@ fn cuts_deeper(g: &Groove) {
 
 /// [`cuts_deeper`], or the refusal of the disc's cut.
 #[track_caller]
-fn cut_deeper(g: &Groove) -> Result<(), String> {
+fn cut_deeper(g: &Groove) -> Result<()> {
     let [inner, outer, half] = g.ring;
     let [mid, width, height] = g.groove;
     let [x, y] = g.dir;
     let mut s = Session::default();
-    let coil = |s: &mut Session, sketch: &str, body: &str| -> Result<(), String> {
+    let coil = |s: &mut Session, sketch: &str, body: &str| -> Result<()> {
         run(s, "sketch.finish", json!({}));
         run(s, "solid.coil", json!({"sketch": sketch, "base": [0, 0, 0], "axis": "z", "pitch": g.pitch, "turns": g.turns, "body_name": body}));
         let cut = json!({"target": "A", "tools": [body], "operation": "cut"});
-        s.execute("solid.combine", &cut).map(drop).map_err(|e| e.to_string())
+        s.execute("solid.combine", &cut).map(drop)
     };
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [inner, -half], "p1": [outer, half]}));
@@ -122,7 +122,7 @@ fn a_disc_along_a_groove_s_roof_that_is_missed_is_refused() {
         },
     ] {
         if let Err(e) = cut_deeper(&g) {
-            assert!(e.contains("inside the tool"), "{e}");
+            assert!(e.to_string().contains("inside the tool"), "{e}");
         }
     }
 }
