@@ -678,6 +678,51 @@ fn a_face_moved_partly_over_or_along_a_separate_piece_leaves_that_piece() {
     }
 }
 
+/// #39890: a 9.356 chamfer round the top of a block opens its box-shaped cavity, at the front just
+/// above the floor, and leaves what was over the cavity as a separate piece. The floor moved up ends
+/// on the chamfer: past the front wall's end, at 0.062 up, the space over it is outside the part.
+/// The space the whole floor swept, joined to the body, filled that too: 0.338^2 / 2 for each mm.
+///
+/// By hand: at each height the block's section less what of the cavity's is in it, both rectangles
+/// with sides straight in the height, so Simpson's rule on each piece between the heights where the
+/// chamfer passes a wall is exact.
+#[test]
+fn a_cavitys_floor_moved_up_past_a_chamfers_edge_ends_on_the_chamfer() {
+    let (size, lo) = (Vec3::new(36.078, 33.949, 25.895), Vec3::new(1.693, 0.928, 17.405));
+    let hi = lo + Vec3::new(32.06, 31.719, 7.396);
+    let d = 9.356;
+    let block = boolean(&box_solid(Vec3::ZERO, size).unwrap(), &box_solid(lo, hi).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let (x, y, z) = (size.x, size.y, size.z);
+    let rim = [Vec3::new(x, y / 2.0, z), Vec3::new(x / 2.0, 0.0, z), Vec3::new(0.0, y / 2.0, z), Vec3::new(x / 2.0, y, z)];
+    let b = crate::chamfer(&block, &rim, d).unwrap();
+    assert_eq!(b.shell_count(), 2);
+    for by in [0.0, -0.4, 0.05, 0.4, 3.0] {
+        let floor = Vec3::new(17.723, 16.7875, lo.z);
+        let r = if by == 0.0 { b.clone() } else { crate::offset_faces(&b, &[floor], by).unwrap() };
+        let (from, start) = (lo.z + by, z - d);
+        let area = |h: f64| {
+            let i = f64::max(h - start, 0.0);
+            let open = |lo: f64, hi: f64, size: f64| f64::max(hi.min(size - i) - lo.max(i), 0.0);
+            let cavity = if h > from && h < hi.z { open(lo.x, hi.x, x) * open(lo.y, hi.y, y) } else { 0.0 };
+            (x - 2.0 * i) * (y - 2.0 * i) - cavity
+        };
+        let mut heights = vec![0.0, start, from, hi.z, z];
+        heights.extend([lo.x, lo.y, x - hi.x, y - hi.y].map(|wall| start + wall));
+        heights.sort_by(f64::total_cmp);
+        let mut want = 0.0;
+        for piece in heights.windows(2) {
+            // just inside the ends, where the section jumps
+            let (p, q) = (piece[0] + 1e-12, piece[1] - 1e-12);
+            want += (piece[1] - piece[0]) / 6.0 * (area(p) + 4.0 * area(p.midpoint(q)) + area(q));
+        }
+        let got = r.measured_volume().unwrap();
+        assert!((got - want).abs() < 1e-6, "{by}: {got} not {want}");
+        if by != 0.0 {
+            r.history().unwrap().check(&r, &[&b]).unwrap();
+        }
+    }
+}
+
 /// #36367: a boss's top moved down onto the block leaves the block, and one moved out through a
 /// plate over it is one body with the plate where they meet.
 #[test]
