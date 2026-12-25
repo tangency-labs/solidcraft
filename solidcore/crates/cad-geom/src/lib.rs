@@ -81,6 +81,7 @@ pub mod plane_geom;
 pub mod plate_layout;
 pub mod plate_samples;
 pub mod polyline;
+pub mod print_bed;
 pub mod profile;
 pub mod random_shapes;
 pub mod raster;

@@ -4,7 +4,7 @@
 
 use solidcraft_doc::{Metadata, ModelBody, ModelState};
 
-use crate::{IoError, MeshOptions, PartsAs, Result};
+use crate::{IoError, MeshOptions, PartsAs, Result, SlicerProject};
 
 /// Writes the files of one kind. Its row in [`super::FORMATS`] names it; nothing else has to.
 pub trait FormatWriter: Sync {
@@ -23,6 +23,8 @@ pub struct WriteRequest<'a> {
     /// Objects of several bodies: a name, and the names of its bodies.
     pub parts: &'a [(String, Vec<String>)],
     pub parts_as: PartsAs,
+    /// The slicer project whose print settings the file keeps (3MF, #34951).
+    pub project: Option<&'a SlicerProject>,
     /// The name the file gives what it holds.
     pub name: &'a str,
     pub meta: &'a Metadata,

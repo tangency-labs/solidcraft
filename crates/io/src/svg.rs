@@ -180,7 +180,7 @@ fn parse_transform(s: &str) -> Tf {
 /// The character a reference in a text stands for: a character reference (`&#65;`, `&#x41;`) or
 /// one of XML's five named ones (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`). `None` for another
 /// name: only a document type could say what it stands for, and that is not read.
-fn reference_char(r: &BytesRef) -> Option<char> {
+pub(crate) fn reference_char(r: &BytesRef) -> Option<char> {
     if let Some(ch) = r.resolve_char_ref().ok()? {
         return Some(ch);
     }

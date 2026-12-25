@@ -110,13 +110,18 @@ fn batch_of(language: Locale, names: &[String], more: bool) -> String {
 }
 
 /// A title an approval or permission card carries (`batch: solid.fillet, solid.chamfer (+2)`,
-/// `mcp__solidcraft-app__execute`) with each command by its name. Any other title stays as it is.
+/// `mcp__solidcraft-app__execute`) with each command by its name. Any other title stays as it is,
+/// a batch's question that says what its steps do among them (`batch: file.export_3mf: write …`):
+/// shortened to three names, it would leave out files the user is asked about (#36103 review).
 pub fn card_title(language: Locale, title: &str) -> String {
     if let Some(rest) = title.strip_prefix("batch: ") {
         let (list, more) = match rest.rsplit_once(" (+") {
             Some((list, extra)) if extra.ends_with(')') => (list, true),
             _ => (rest, false),
         };
+        if list.split(", ").any(|c| c.contains(char::is_whitespace)) {
+            return title.to_string();
+        }
         let names: Vec<String> = list.split(", ").map(|c| name_in(language, c)).collect();
         return batch_of(language, &names, more || names.len() > BATCH_NAMES);
     }

@@ -81,6 +81,13 @@ pub struct SaveMeshKeys {
     /// other formats. Default: body.
     #[serde(default)]
     pub objects: Option<MeshObjects>,
+    /// 3MF only: a Bambu Studio or OrcaSlicer project 3MF whose print settings the file keeps, as
+    /// `file.export_3mf`'s `preset` does: the printer, filament and process it was saved with. The
+    /// file opens in that slicer as its project, the objects on the middle of its bed. Refused with
+    /// another format, and with `slicer` (save the file with `preset`, then open it in the slicer).
+    /// Default: none.
+    #[serde(default)]
+    pub preset: Option<String>,
     /// True saves each body with a print face (`body.print_face`) laid on it, as a slicer export
     /// lays it: turned so the face points down at Z = 0, its centre of mass over the origin. Each
     /// body is laid on its own, so several land on the origin together; a part of a 3MF object
