@@ -615,6 +615,58 @@ fn a_linked_assembly_counts_only_the_parts_its_configuration_leaves_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #33720: suppressing a linked subassembly takes it and every part in it out of each list and the
+/// weight, by hand or by a configuration row; a part this design put into it still counts.
+#[test]
+fn a_suppressed_linked_subassembly_leaves_the_bill_of_materials_with_its_parts() {
+    let dir = scratch("suppressed-link");
+    let (unit, part, parent) = (dir.join("unit.sc"), dir.join("part.sc"), dir.join("parent.sc"));
+    run(&mut assembly(), "file.save", json!({"path": unit}));
+    let mut single = Session::default();
+    run(&mut single, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut single, "file.save", json!({"path": part}));
+
+    let mut host = Session::default();
+    let sub = run(&mut host, "component.insert_design", json!({"path": unit, "structure": true, "name": "SUB"}));
+    run(&mut host, "component.insert_design", json!({"path": part, "name": "PB", "translate": [300, 0, 0]}));
+    let list = |s: &mut Session, levels: &str, show: bool| summary(&run(s, "assembly.bom", json!({"levels": levels, "show_suppressed_parts": show})));
+    let every = ["top", "flat", "all"];
+    let before = every.map(|levels| list(&mut host, levels, false));
+    let pb = vec![(String::new(), "PB".to_string(), 1)];
+    assert_eq!(before[0], [pb[0].clone(), (String::new(), "SUB".into(), 1)]);
+    assert_eq!(before[1], [("PL-100".into(), "Plate".into(), 3), ("PN-040".into(), "Pin".into(), 2), pb[0].clone()]);
+
+    run(&mut host, "timeline.suppress", json!({"features": ["SUB"], "suppressed": true}));
+    assert_eq!(every.map(|levels| list(&mut host, levels, false)), [pb.clone(), pb.clone(), pb.clone()]);
+    assert_eq!(every.map(|levels| list(&mut host, levels, true)), before, "shown as placed");
+    let weighed = run(&mut host, "assembly.bom", json!({"levels": "top", "mass": true}));
+    assert_eq!(weighed["rows"][0]["mass_g"], weighed["total_mass_g"], "{weighed}");
+
+    // Saved and opened again, and switched back on.
+    run(&mut host, "file.save", json!({"path": parent}));
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": parent}));
+    assert_eq!(list(&mut back, "flat", false), pb);
+    run(&mut back, "timeline.suppress", json!({"features": ["SUB"], "suppressed": false}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), before);
+
+    // A configuration row that suppresses both inserts leaves nothing.
+    run(&mut back, "config.configure", json!({"features": ["SUB", "PB"]}));
+    run(&mut back, "config.row", json!({"name": "Bare", "values": {"suppress:SUB": true, "suppress:PB": true}}));
+    run(&mut back, "config.activate", json!({"row": "Bare"}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), [vec![], vec![], vec![]]);
+    run(&mut back, "config.activate", json!({"row": "Default"}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), before);
+
+    // A part of this design's own inside the suppressed subassembly is still there.
+    run(&mut host, "component.create", json!({"name": "Extra", "parent": sub["component"]}));
+    run(&mut host, "solid.box", json!({"length": 5, "width": 5, "height": 5, "component": "Extra"}));
+    let extra = (String::new(), "Extra".to_string(), 1);
+    assert_eq!(list(&mut host, "flat", false), [extra.clone(), pb[0].clone()]);
+    assert_eq!(list(&mut host, "top", false), [pb[0].clone(), (String::new(), "SUB".into(), 1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #32620: a parent saved before links recorded suppressions has the placements but cannot
 /// tell which parts the source switched off until Update Links reads it, even with no file change.
 #[test]
@@ -1941,7 +1993,13 @@ fn a_row_names_the_material_its_mass_is_worked_out_with() {
     assert_eq!(row(&mut s, "Spacer"), Some(weight("Spacer", "Walnut", Some(0.65))));
     s.doc_mut().materials.insert("Spacer".into(), "Unobtainium".into());
     assert_eq!(row(&mut s, "Spacer"), Some(weight("Spacer", "Default", Some(1.29))), "a material the design doesn't have");
-    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: "Broken".into(), density: -3.0, appearance: None, physical_card: None });
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+        name: "Broken".into(),
+        origin: None,
+        density: -3.0,
+        appearance: None,
+        physical_card: None,
+    });
     s.doc_mut().materials.insert("Spacer".into(), "Broken".into());
     assert_eq!(row(&mut s, "Spacer"), Some(weight("Spacer", "Default", Some(1.29))), "a design material with an unusable density");
     // The bracket's plate stored as "steel" beside its cube in "Steel": one material, and both
@@ -2691,6 +2749,48 @@ fn hostile_quantities_are_refused_without_a_change() {
     }
     assert_eq!(s.doc.to_json(), design);
     assert_eq!(s.undo.len(), undo);
+}
+
+/// Each row of a reply as `assembly.bom` gives it: item, definition, and its numbering flags.
+fn items(r: &Value) -> Vec<(String, String, String)> {
+    let named = |row: &Value| row["definition"].as_str().unwrap().to_string();
+    numbers(r).into_iter().zip(r["rows"].as_array().unwrap()).map(|((item, _, flags), row)| (item, named(row), flags)).collect()
+}
+
+fn item_row(item: &str, definition: &str) -> (String, String, String) {
+    (item.into(), definition.into(), String::new())
+}
+
+/// Parts and a virtual component added to a numbered view, with no row removed, number it 1 to n with no gap (#3874).
+#[test]
+fn rows_added_to_a_numbered_view_with_none_removed_leave_no_gap() {
+    for (levels, first) in [("top", ["Plate", "Hinge"]), ("flat", ["Plate", "Pin"])] {
+        let mut s = assembly();
+        run(&mut s, "assembly.bom.renumber", json!({"levels": levels}));
+        // Partway through, as @sshwarts did: a part, then a virtual component, then another part.
+        part(&mut s, "Bracket", "BR-001", "");
+        run(&mut s, "component.create", json!({"name": "Grease", "virtual": true}));
+        part(&mut s, "Clip", "CL-001", "");
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels}));
+        let want = [item_row("1", first[0]), item_row("2", first[1]), item_row("3", "Bracket"), item_row("4", "Grease"), item_row("5", "Clip")];
+        assert_eq!(items(&r), want, "{levels}: {r}");
+    }
+}
+
+/// A row removed from a numbered view leaves a gap a later row doesn't fill (1, 2, 4, 5), by design, until a renumber closes it.
+#[test]
+fn a_removed_row_leaves_a_gap_until_a_renumber() {
+    let mut s = assembly();
+    part(&mut s, "Bracket", "BR-001", "");
+    part(&mut s, "Clip", "CL-001", "");
+    let r = run(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("3", "Plate"), item_row("4", "Hinge")]);
+    run(&mut s, "component.delete", json!({"component": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Grease", "virtual": true}));
+    let r = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("4", "Hinge"), item_row("5", "Grease")], "{r}");
+    let r = run(&mut s, "assembly.bom.renumber", json!({"levels": "top", "order": "item"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("3", "Hinge"), item_row("4", "Grease")], "the same order");
 }
 
 /// With `mass`, the CSV ends in a `mass_g` column carrying each row's mass as JSON gives it, an

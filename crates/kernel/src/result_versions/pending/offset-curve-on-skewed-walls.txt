@@ -1,0 +1,1 @@
+offset: a weld spot row's line, offset on its face from an edge as Offset Curve's is, is made on skewed lofts and walls where rounding read as a fold and it was refused (#36052)

@@ -47,6 +47,21 @@ fn a_box_on_its_four_corners() {
 }
 
 #[test]
+fn a_payload_mass_outside_the_limits_is_named_as_out_of_range_not_as_not_positive() {
+    let mut s = Session::default();
+    chassis(&mut s);
+    for kg in [0.0, -1.0, 1e12, 1e15] {
+        let p = json!({"contacts": contacts(), "payload": {"mass_kg": kg, "point": [0, 0, 0]}});
+        let e = s.execute("assembly.stability", &p).unwrap_err().to_string();
+        if kg <= 0.0 {
+            assert!(e.contains("`payload.mass_kg` must be a positive number of kg"), "{kg}: {e}");
+        } else {
+            assert!(e.contains("`payload.mass_kg` must be a number of kg above 0 and below 1e12"), "{kg}: {e}");
+        }
+    }
+}
+
+#[test]
 fn a_payload_moves_the_centre_of_mass() {
     let mut s = crate::session();
     chassis(&mut s);

@@ -38,27 +38,31 @@ pub(crate) fn refine(s: &Face, d: usize, lines: &[f64], across: (f64, f64), rule
     split(lines, &Limits::new(s, d, across, rules, h), max_lines)
 }
 
-/// Depth-first bisection of the intervals between `starts` until `limits` hold for each; from
-/// two ends, at most one line more than `max_lines`. Each interval starts at the line the one
-/// before it ended at, whose points on the surface it takes.
+/// Breadth-first bisection of the intervals between `starts` until `limits` hold for each; from
+/// two ends, at most one line more than `max_lines`. Neighbouring intervals share the [`Line`]
+/// where they meet so every line's surface points are evaluated once, and reaching `max_lines`
+/// refines every part of the range evenly rather than starving the tail.
 fn split(starts: &[f64], limits: &Limits, max_lines: usize) -> Vec<f64> {
-    let Some((&first, ends)) = starts.split_first() else { return Vec::new() };
-    let mut out = vec![first];
-    let mut a = Line::at(first);
-    // `later`: the intervals between `starts` after this one.
-    for (later, &end) in (0..ends.len()).rev().zip(ends) {
-        let mut stack = vec![(Line::at(end), 0u32)];
-        while let Some((b, depth)) = stack.pop() {
-            if depth >= 20 || out.len() + stack.len() + later >= max_lines.max(2) || limits.hold(&a, &b) {
-                out.push(b.x);
-                a = b;
-            } else {
-                let m = 0.5 * (a.x + b.x);
-                stack.push((b, depth + 1));
-                stack.push((Line::at(m), depth + 1));
-            }
-        }
+    if starts.len() < 2 {
+        return starts.to_vec();
     }
+    let limit = max_lines.max(2).saturating_add(1);
+    let mut lines: Vec<Line> = starts.iter().map(|&x| Line::at(x)).collect();
+    let mut queue: std::collections::VecDeque<(usize, usize, u32)> =
+        (0..lines.len().saturating_sub(1)).map(|i| (i, i + 1, 0u32)).collect();
+    while let Some((ia, ib, depth)) = queue.pop_front() {
+        let Some((a, b)) = lines.get(ia).zip(lines.get(ib)) else { continue };
+        if depth >= 20 || lines.len() >= limit || limits.hold(a, b) {
+            continue;
+        }
+        let m = 0.5 * (a.x + b.x);
+        let im = lines.len();
+        lines.push(Line::at(m));
+        queue.push_back((ia, im, depth + 1));
+        queue.push_back((im, ib, depth + 1));
+    }
+    let mut out: Vec<f64> = lines.into_iter().map(|l| l.x).collect();
+    out.sort_by(f64::total_cmp);
     out
 }
 
@@ -259,5 +263,25 @@ mod tests {
         let s = cylinder();
         assert_eq!(refine(&s, 1, &lines, axis, &rules, f64::INFINITY, 10_000), lines);
         assert_eq!(s.evaluated(), kept, "{} lines", lines.len());
+    }
+
+    /// #35050: when a division reaches `max_lines`, breadth-first bisection distributes its lines
+    /// across the whole parameter range instead of spending all of them on the start.
+    #[test]
+    fn capped_division_distributes_lines_across_the_whole_range() {
+        let s = cylinder();
+        let span = 40.3 * std::f64::consts::TAU;
+        let rules = Rules { tol: 1e-4, max_len: f64::INFINITY, turn: None };
+        let lines = divide(&s, 1, (0.0, span), (0.0, 1.0), &rules, f64::INFINITY, 128);
+        assert_eq!(lines.len(), 129);
+        assert!(lines.windows(2).all(|w| w[0] < w[1]));
+        let mut quarters = [0usize; 4];
+        for &x in &lines {
+            let q = (((x / span) * 4.0) as usize).min(3);
+            quarters[q] += 1;
+        }
+        for (i, &count) in quarters.iter().enumerate() {
+            assert!(count >= 24, "quarter {i} starved: {quarters:?}");
+        }
     }
 }

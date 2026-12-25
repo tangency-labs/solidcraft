@@ -126,6 +126,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let form =
             FeatureKind::Form { definition: Box::new(definition), tolerance: "0.02 mm".into(), operation: Operation::NewBody, targets: Vec::new() };
@@ -154,6 +155,7 @@ mod tests {
             copy_frames: vec![],
             carry: vec![],
             leave: vec![],
+            follows_bodies: None,
         }
     }
 
@@ -249,6 +251,7 @@ mod tests {
             about: None,
             factor: "1.001".into(),
             factors: None,
+            turn: None,
             keeps_thread_records: false,
         }
     }

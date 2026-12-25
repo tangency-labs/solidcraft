@@ -213,6 +213,23 @@ impl Brep {
         core::sweep::project_curves(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
     }
 
+    /// [`Brep::project_curves`] with each piece on the face continued past the face's edges on
+    /// the face's surface extended, untrimmed, until the curve ends or the projection turns
+    /// round the surface's outline: per piece, the face's curves, their continuation (`None`
+    /// where it cannot be made) and whether the continuation stops short of the curve's end at
+    /// the extension's limit. None on the face is [`Error::Empty`].
+    #[allow(clippy::type_complexity)]
+    pub fn project_curves_past_face(
+        &self,
+        face_point: [f64; 3],
+        pick_tolerance: f64,
+        curves: &[Curve],
+        direction: [f64; 3],
+        tolerance: f64,
+    ) -> Result<Vec<(Vec<(Curve, [f64; 2])>, Option<(Curve, [f64; 2])>, bool)>> {
+        core::sweep::project_curves_past_face(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
+    }
+
     /// The section of the face nearest `face_point` by the plane through `plane_point` square to
     /// `plane_normal`, as the NURBS SMLib made with their intervals. None is [`Error::Empty`].
     pub fn face_section(
@@ -229,12 +246,17 @@ impl Brep {
     /// A loft (skin) through `sections` (at least two closed loops), `degree` (1 ruled, 2 or 3)
     /// across them.
     pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Brep> {
-        let r = core::sweep::loft(sections, degree, cap).map(Brep::made_core);
+        Self::loft_with(sections, degree, cap, solidcore_ops::sweep::LoftOptions::default())
+    }
+
+    /// [`Brep::loft`] with solidcore's `options`.
+    pub fn loft_with(sections: &[Vec<Curve>], degree: u32, cap: bool, options: solidcore_ops::sweep::LoftOptions) -> Result<Brep> {
+        let r = core::sweep::loft(sections, degree, cap, options).map(Brep::made_core);
         trace::made(
             "loft",
             &[],
             &r,
-            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "degree": degree, "cap": cap}),
+            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "degree": degree, "cap": cap, "homogeneous_spacing": options.homogeneous_spacing}),
         );
         r
     }

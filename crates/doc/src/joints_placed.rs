@@ -386,6 +386,27 @@ impl Document {
         JointOrigin { occurrence: top.id, inside, snap: side.snap.clone() }
     }
 
+    /// [`Self::through_subassembly`] for many joint sides at once, indexing occurrences once.
+    pub fn through_subassemblies(&self, sides: &mut [JointOrigin]) {
+        let structured =
+            |component: u64| self.links.get(&component).and_then(|link| link.tree.as_ref()).is_some_and(|tree| !tree.occurrences.is_empty());
+        if !self.links.values().any(|link| link.tree.as_ref().is_some_and(|tree| !tree.occurrences.is_empty())) {
+            return;
+        }
+        let index = Index::of(self);
+        for side in sides {
+            let chain = index.chain(side.occurrence);
+            let top = chain.iter().position(|o| structured(o.component));
+            let Some((top, below)) = top.and_then(|i| Some((chain.get(i)?, chain.get(i + 1..)?))) else { continue };
+            let inside: Vec<u64> = below.iter().map(|o| o.id).chain(side.inside.iter().copied()).collect();
+            if below.is_empty() || inside.len() > MAX_PLACEMENT_DEPTH {
+                continue;
+            }
+            side.occurrence = top.id;
+            side.inside = inside;
+        }
+    }
+
     /// The transform of `o`, the last occurrence of `path`, in its parent, as the world shows
     /// it along that path: the one an occurrence above it on the path has for its own copy of
     /// it (a pose), else its own. `path` is occurrence ids from any ancestor down to `o`. For

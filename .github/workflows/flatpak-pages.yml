@@ -1,8 +1,9 @@
 name: Publish Flatpak repository to Pages
 
 on:
+  # `released` fires for a full release and for a pre-release that becomes one, not for a pre-release.
   release:
-    types: [published]
+    types: [released]
   workflow_dispatch:
     inputs:
       release_tag:

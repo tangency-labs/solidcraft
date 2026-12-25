@@ -93,7 +93,7 @@ use crate::surface::surface::{
     Surface,
 };
 use crate::sweep::skin_ends::{
-    end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
+    end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
@@ -996,7 +996,7 @@ impl PrimitiveCreation {
     /// # Errors
     ///
     /// Those of [`PrimitiveCreation::create_skin_from_faces`]; for a square end, those of
-    /// [`crate::sweep::skin_ends::end_tangents_of`] (sections that are not planar faces, an
+    /// [`crate::sweep::skin_ends::end_tangents_of`] (sections that are not planar, an
     /// end with no side to leave to) and of
     /// [`crate::sweep::skin_ends::skin_with_end_tangents`].
     #[allow(clippy::too_many_arguments)] // upstream's arguments, the ends and the trace
@@ -1198,6 +1198,11 @@ impl PrimitiveCreation {
         // ask nothing of the sections.
         let end_tangents = if ends == [SkinEnd::Free; 2] {
             [None, None]
+        } else if faces.is_empty() {
+            // Open (or non-planar wire) profiles have no faces: certify planes and arc-length
+            // centroids directly on the profile curves (tangency-labs/solidcore#3738).
+            let tol = a.brep(brep)?.tolerance();
+            open_end_tangents(a.kernel(brep)?, profiles, ends, tol)?
         } else {
             // (not upstream) the end sections and their neighbours with their integrated
             // centroids, as upstream takes them: a square end compares a centre's height with
@@ -1248,6 +1253,7 @@ impl PrimitiveCreation {
                     degree,
                     approx_tol,
                     params,
+                    starts.homogeneous_spacing,
                     want_maps,
                 );
             }
@@ -1259,6 +1265,7 @@ impl PrimitiveCreation {
                     degree,
                     deriv_surfs: Some([None, None]),
                     section_params: params,
+                    homogeneous_spacing: starts.homogeneous_spacing,
                     ..Default::default()
                 },
                 want_maps,
@@ -1365,7 +1372,13 @@ impl PrimitiveCreation {
                 let mut chord_ends = Vec::new();
                 for curves in &layer_curves {
                     chord_ends.push(skinned_surface_with_chord_ends(
-                        curves, left, degree, approx_tol, None, want_maps,
+                        curves,
+                        left,
+                        degree,
+                        approx_tol,
+                        None,
+                        starts.homogeneous_spacing,
+                        want_maps,
                     )?);
                 }
                 surfaces = chord_ends;
@@ -1393,6 +1406,7 @@ impl PrimitiveCreation {
                     leaves,
                     approx_tol,
                     made_at.as_deref(),
+                    starts.homogeneous_spacing,
                     want_maps,
                 )?;
                 // Not upstream: a conditioned wall that folds is refused in every mode.

@@ -27,6 +27,15 @@ The family and edition travel with each record; conversion is never automatic.
 - A surface or derived feature of size is explicitly recorded. Roundness,
   cylindricity, profiles and runout control surfaces in this subset. Position,
   concentricity/coaxiality and symmetry control derived size features here.
+  On a drawing, a size dimension is a derived feature of size, and so is the axis
+  of a whole round hole or boss that a position or concentricity frame is picked
+  by (a rim or its wall: cylinder faces joined along edges, bounded only by
+  circles square to their axis at two levels, as `like_features` finds them).
+  The frame's leader then ends on that rim or outline, as a surface's would: the
+  record, not the leader, says it is the axis. This is a provisional drafting
+  convention, like the rest of this subset. A frame whose hole or boss is no
+  longer whole keeps its box without a leader and needs attention; a rim that a
+  later change splits into pieces is ambiguous until it is picked again.
 - Width is supported for surfaces; diameter for derived straightness, orientation,
   position and ISO concentricity/coaxiality; spherical diameter only for position.
   Flatness and symmetry use width. The supported ISO concentricity/coaxiality

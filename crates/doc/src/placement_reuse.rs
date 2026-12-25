@@ -563,7 +563,7 @@ fn local_replayed_features(
             if tc != f.component {
                 return false;
             }
-            let (op, targets, scope) = super::copy_targets(before, f, src);
+            let (op, targets, scope) = super::copy_targets(doc, before, f, src);
             if scope.component != f.component || !boolean_targets_local(doc, components, before, &scope, op, &targets) {
                 return false;
             }
@@ -593,7 +593,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         // It reads its anchors' placements from the root.
         FeatureKind::CableBody { .. } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
-        | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
+        | FeatureKind::MeshImport { file: _, meshes: _ }
+        // A given net is stored in its component's frame and reads nothing of the model.
+        | FeatureKind::SurfaceFromNet { net: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
             no_attachments(f)
                 && sketch.links.is_empty()
@@ -733,6 +735,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             connectors: _,
             leave: _,
             continuity: _,
+            rails_leaning: _,
+            measured_spacing: _,
+            measured_ends: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -758,8 +763,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             tangent_chain: _,
             edge_radii: _,
             overflow: _,
+            saved_radii: _,
         }
-        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _ } => {
+        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _, overflow: _ } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -783,7 +789,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
                 }
         }
-        FeatureKind::Draft { faces: _, angle: _, neutral, pull: _, body } => {
+        FeatureKind::Draft { faces: _, angle: _, neutral, pull: _, tangent: _, body } => {
             no_edge_attachments(f)
                 && local_plane(neutral, 0)
                 && face_names_owned_by(doc, components, before, f, f.component)
@@ -873,6 +879,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && modified_or_created_bodies_owned_by(doc, components, before, after, f.component, false)
         }
         FeatureKind::Pattern {
+            faces,
+            faces_body: _,
             body_name_template: _,
             body_name_start: _,
             features,
@@ -885,7 +893,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             join: _,
             blend_copies_together: _,
         } => {
-            if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
+            // A pattern of picked faces is not reused across placements.
+            if !faces.is_empty() || !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;
             }
             if !local_pattern_kind(doc, before, components, pattern, f.component) {
@@ -919,6 +928,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             copy_frames: _,
             carry,
             leave,
+            // A turn about the bodies' centre is found from their own geometry.
+            follows_bodies: _,
         } => {
             no_attachments(f)
                 && body_features.is_empty()
@@ -928,7 +939,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, components, before, &b.0, f.component))
         }
-        FeatureKind::Scale { bodies, body_features, origin: _, about, factor: _, factors: _, keeps_thread_records: _ } => {
+        FeatureKind::Scale { bodies, body_features, origin: _, about, factor: _, factors: _, turn: _, keeps_thread_records: _ } => {
             no_attachments(f)
                 && body_features.is_empty()
                 && matches!(about, None | Some(ScaleAbout::Centre))
@@ -1109,6 +1120,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             profile,
             anchor: _,
             locate: _,
+            offset: _,
             corner: _,
             flip: _,
             fit_ends,
@@ -1196,6 +1208,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             start_angle: _,
             clockwise: _,
             end_cut: _,
+            sizing: _,
             operation,
             targets,
             target_features,
@@ -1246,6 +1259,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::Align { .. }
         | FeatureKind::CellGrid { .. }
         | FeatureKind::LivingHinge { .. }
+        | FeatureKind::SolidSweep { .. }
         | FeatureKind::TabSlot { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }
@@ -1283,6 +1297,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceInset { .. }
         | FeatureKind::SurfaceFillet { .. }
         | FeatureKind::SurfaceChamfer { .. }
         | FeatureKind::MeshConvert { .. }
@@ -1296,6 +1311,12 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        faces_renumbered: _,
+        pieces_named_before: _,
+        pieces_never_asked: _,
+        joins_saved_as_one: _,
+        // Which parts the built beads touch: read from the beads, never an input.
+        weld_touches: _,
         body_name_log: _,
         newer_file: _,
         render,
@@ -1340,11 +1361,15 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: which file colour shows over a material's look.
         file_materials: _,
         print_faces,
+        // Read only by Use Rebuilt Body: no feature's geometry depends on it.
+        kept_faces: _,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
         edgeless_bodies: _,
         triangle_edge_bodies: _,
+        // Read only where mass is worked out: no feature's geometry depends on it.
+        massless_bodies: _,
         user_materials,
         appearances,
         body_components,
@@ -1358,6 +1383,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         home_view,
         saved_sections,
         visibility,
+        hidden_sketch_copies,
         point_clouds,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
@@ -1380,8 +1406,13 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Weld graphics and their sequence do not feed feature evaluation.
         weld_sequence: _,
         welds: _,
+        weld_standard: _,
+        weld_bodies: _,
+        weld_symbol_look: _,
         weld_execution_class: _,
         bend_notes: _,
+        // Design notes record changes; no feature reads them.
+        design_notes: _,
         // The names of deleted features only label error messages.
         deleted_feature_names: _,
     } = a;
@@ -1423,6 +1454,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *visibility == b.visibility
+        && *hidden_sketch_copies == b.hidden_sketch_copies
         && *point_clouds == b.point_clouds
 }
 
@@ -1460,6 +1492,8 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         edge_names,
         face_names,
         plain_face_names,
+        piece_face_names,
+        old_cap_names,
         participants,
         touching,
         keep_removed,
@@ -1472,10 +1506,13 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         name_kept_by,
         section_face_order,
         plate_face_history,
+        closed_surface_models,
         pattern_names_in_order,
+        pattern_names_by_place,
         made_component,
         link_faces,
         link_threads,
+        require_sheet_faces,
         profile_frame,
         kind,
     } = a;
@@ -1490,6 +1527,8 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *edge_names == b.edge_names
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
+        && *piece_face_names == b.piece_face_names
+        && *old_cap_names == b.old_cap_names
         && *participants == b.participants
         && *touching == b.touching
         && *keep_removed == b.keep_removed
@@ -1502,10 +1541,13 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *plate_face_history == b.plate_face_history
+        && *closed_surface_models == b.closed_surface_models
         && *pattern_names_in_order == b.pattern_names_in_order
+        && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
+        && *require_sheet_faces == b.require_sheet_faces
         && match (kind, &b.kind) {
             (FeatureKind::MeshImport { file: a, meshes }, FeatureKind::MeshImport { file: b, meshes: other }) => {
                 a == b

@@ -49,7 +49,7 @@ pub(super) fn for_entry(
     consent: Option<&DialogFolders>,
 ) -> Result<Vec<FileGrant>> {
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let declared = runtime.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(runtime, entry)?;
     let fields = craft_plugin::directory_read_fields(&declared.input_schema)?;
     if fields.is_empty() {
         return Ok(Vec::new());

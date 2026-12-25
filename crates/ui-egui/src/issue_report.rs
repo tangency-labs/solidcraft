@@ -1085,7 +1085,7 @@ pub(crate) fn receive(app: &mut SolveApp, token: u64, image: Arc<ColorImage>) {
         match fitted(image, MAX_IMAGE_PIXELS, max_side) {
             Some(image) => {
                 draft.view = in_app.then(|| {
-                    let scale = image.size[0] as f32 / ctx_width.max(1.0);
+                    let scale = image.resolution()[0] as f32 / ctx_width.max(1.0);
                     ticket::crop(&image, view_rect, scale)
                 });
                 draft.image = Some(image);
@@ -1102,9 +1102,9 @@ pub(crate) fn receive(app: &mut SolveApp, token: u64, image: Arc<ColorImage>) {
 /// factor that fits. A preview texture over the GPU's limit fails its upload, and the window's
 /// device panics on that. `None` only for a frame whose size doesn't match its pixels.
 fn fitted(image: Arc<ColorImage>, max: usize, max_side: usize) -> Option<Arc<ColorImage>> {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let n = w.checked_mul(h)?;
-    if n == 0 || n != image.pixels.len() || max == 0 || max_side == 0 {
+    if n == 0 || n != image.pixels().len() || max == 0 || max_side == 0 {
         return None;
     }
     let fits = |k: usize| w.div_ceil(k) <= max_side && h.div_ceil(k) <= max_side && w.div_ceil(k).saturating_mul(h.div_ceil(k)) <= max;
@@ -1124,7 +1124,7 @@ fn fitted(image: Arc<ColorImage>, max: usize, max_side: usize) -> Option<Arc<Col
             let cols = ox * k..((ox + 1) * k).min(w);
             let (mut sum, mut count) = ([0_u64; 4], 0_u64);
             for y in rows.clone() {
-                for p in image.pixels.get(y * w + cols.start..y * w + cols.end).unwrap_or_default() {
+                for p in image.pixels().get(y * w + cols.start..y * w + cols.end).unwrap_or_default() {
                     for (s, c) in sum.iter_mut().zip(p.to_array()) {
                         *s += u64::from(c);
                     }
@@ -2732,11 +2732,11 @@ mod tests {
         let draft = h.app.issue_report.draft.as_ref().unwrap();
         assert!(draft.body.contains("SecondBox") && draft.body.contains(&format!("Revision: {}", h.app.session.revision)), "{}", draft.body);
         assert_eq!((&*draft.title, &*draft.description, &*draft.steps, &*draft.expected), ("Title", "Happened", "Steps", "Expected"));
-        assert_eq!(draft.image.as_ref().unwrap().size, [4, 3], "the old screenshot stays until the new one is taken");
+        assert_eq!(draft.image.as_ref().unwrap().resolution(), [4, 3], "the old screenshot stays until the new one is taken");
         let token = h.app.issue_report.pending.as_ref().unwrap().token;
         receive(&mut h.app, token, green(6, 5));
         let draft = h.app.issue_report.draft.as_ref().unwrap();
-        assert_eq!(draft.image.as_ref().unwrap().size, [6, 5]);
+        assert_eq!(draft.image.as_ref().unwrap().resolution(), [6, 5]);
         assert_eq!(draft.note, NOTE_DETAILS_UPDATED);
         // And again: the rebuilt draft is the new baseline.
         h.app.run("solid.box", json!({"length":3,"width":3,"height":3,"name":"ThirdBox"})).unwrap();
@@ -2800,7 +2800,7 @@ mod tests {
         begin(&mut app, &ctx, None, None);
         let token = app.issue_report.pending.as_ref().unwrap().token;
         receive(&mut app, token, green(4, 3));
-        let kept = |app: &SolveApp| app.issue_report.draft.as_ref().unwrap().image.as_ref().map(|i| i.size);
+        let kept = |app: &SolveApp| app.issue_report.draft.as_ref().unwrap().image.as_ref().map(|i| i.resolution());
         // Waits for the preview, then is refused: the selection changed meanwhile.
         app.preview.busy = true;
         retake(&mut app, &ctx, None);
@@ -2845,7 +2845,7 @@ mod tests {
         assert!(pending(&app) && app.issue_report.draft.as_ref().unwrap().image.is_none());
         receive(&mut app, token, image.clone());
         assert!(!pending(&app));
-        assert_eq!(app.issue_report.draft.as_ref().unwrap().image.as_ref().unwrap().size, [4, 3]);
+        assert_eq!(app.issue_report.draft.as_ref().unwrap().image.as_ref().unwrap().resolution(), [4, 3]);
         assert_eq!(app.shots.pending.len(), 1, "report cannot consume the control request");
         app.issue_report = ReportState::default();
         begin(&mut app, &ctx, None, None);
@@ -2872,10 +2872,10 @@ mod tests {
         let draft = app.issue_report.draft.as_ref().unwrap();
         assert!(draft.note.contains("captured"), "{}", draft.note);
         let image = draft.image.as_ref().expect("the report keeps a screenshot");
-        assert_eq!(image.size, [3008, 1692]);
+        assert_eq!(image.resolution(), [3008, 1692]);
         // The halves still meet in the middle.
         assert_eq!(
-            [image.pixels[0], image.pixels[1503], image.pixels[1504], image.pixels[3007]],
+            [image.pixels()[0], image.pixels()[1503], image.pixels()[1504], image.pixels()[3007]],
             [egui::Color32::RED, egui::Color32::RED, egui::Color32::BLUE, egui::Color32::BLUE]
         );
     }
@@ -2894,7 +2894,7 @@ mod tests {
         h.frames(4);
         let max_side = h.ctx.input(|i| i.max_texture_side);
         let draft = h.app.issue_report.draft.as_ref().unwrap();
-        let size = draft.image.as_ref().expect("the report keeps a screenshot").size;
+        let size = draft.image.as_ref().expect("the report keeps a screenshot").resolution();
         assert!(size[0] <= max_side && size[1] <= max_side, "{size:?} over {max_side}");
         assert!(draft.texture.is_some(), "the preview is drawn");
     }
@@ -2911,16 +2911,15 @@ mod tests {
         let grey = egui::Color32::from_gray;
         let checks = frame([5, 3], &|x, y| grey(if (x + y) % 2 == 0 { 0 } else { 200 }));
         let image = fitted(checks, 6, 16).unwrap();
-        assert_eq!(image.size, [3, 2]);
-        assert_eq!(image.pixels, [grey(100), grey(100), grey(100), grey(100), grey(100), grey(0)]);
+        assert_eq!(image.resolution(), [3, 2]);
+        assert_eq!(image.pixels(), [grey(100), grey(100), grey(100), grey(100), grey(100), grey(0)]);
         // A long strip goes down by the factor its area or its length needs: 1000 × 2 into 4
         // pixels is by 250, and into a side of 300 by 4.
         let strip = frame([1000, 2], &|_, _| egui::Color32::GREEN);
-        assert_eq!(fitted(strip.clone(), 4, 16).unwrap().size, [4, 1]);
-        assert_eq!(fitted(strip, 10_000, 300).unwrap().size, [250, 1]);
-        let mut short = ColorImage::new([2, 2], vec![egui::Color32::GREEN; 4]);
-        short.pixels.pop();
-        assert!(fitted(Arc::new(short), 16, 16).is_none(), "a frame with fewer pixels than its size is refused");
+        assert_eq!(fitted(strip.clone(), 4, 16).unwrap().resolution(), [4, 1]);
+        assert_eq!(fitted(strip, 10_000, 300).unwrap().resolution(), [250, 1]);
+        // A frame with fewer pixels than its size can no longer be made: egui 0.38's `ColorImage`
+        // keeps its pixels private and `ColorImage::new` checks their count.
         assert!(fitted(Arc::new(ColorImage::new([0, 0], vec![])), 16, 16).is_none());
     }
 
@@ -3346,6 +3345,25 @@ mod tests {
         let bytes: Vec<u8> = requests.iter().filter(|r| r.method == "PUT").flat_map(|r| r.body.clone().unwrap_or_default()).collect();
         assert!(bytes.windows(19).any(|w| w == b"SECRET-DESIGN-BYTES"), "the ticked design goes with the draft");
         assert!(app.session.log.iter().any(|l| l.contains("Problem report: opened in the browser")), "each step is in the log");
+    }
+
+    /// With every box unticked, the request that opens the draft holds what the person typed, the
+    /// consent record and the app's id, and nothing about the computer: its name went along on
+    /// Windows and Linux (#39368).
+    #[test]
+    fn a_report_with_every_box_unticked_sends_nothing_about_the_computer() {
+        let (mut app, _, requests, _) = ticket_app(true, None);
+        let ctx = crate::fonts::test_context();
+        let none = payload::Ticks { system: false, repro: false, log: false, screenshot: false, design: false, crash: false, kernel_case: false };
+        tickets::send(&mut app, payload::build(&form(), none, &evidence_with_design(), "t"));
+        frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+        let requests = requests.lock().unwrap();
+        let draft = requests.iter().find(|r| r.url.ends_with("/api/drafts")).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(draft.body.as_deref().unwrap()).unwrap();
+        let mut fields: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["app", "body", "client_id", "consent", "title", "type"]);
+        assert!(!requests.iter().any(|r| r.url.contains("/api/uploads")), "no attachment");
     }
 
     /// The same report sent again within half an hour makes no second draft: the first one's page

@@ -105,6 +105,8 @@ fn cylinder_end_at_obeys_a_cancelled_watch() {
 
     let body = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 5.0).unwrap().keeping_meshes();
     assert!(crate::watch::watching(std::sync::Arc::new(Cancelled), || crate::cylinder_end_at(&body, Vec3::ZERO)).is_none());
+    let [(face, _)] = cylinder_walls(&body)[..] else { panic!("expected one cylindrical wall") };
+    assert!(crate::watch::watching(std::sync::Arc::new(Cancelled), || crate::cylinder_face(&body, face)).is_none());
     assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
 }
 
@@ -133,6 +135,95 @@ fn cylinder_end_at_distinguishes_a_bore_from_a_mesh_body() {
     let mesh = bore.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
     let triangles = crate::mesh_body(&mesh.positions, &mesh.triangles).unwrap();
     assert!(crate::cylinder_end_at(&triangles, Vec3::Z * 3.0).is_none());
+}
+
+fn cylinder_walls(body: &Body) -> Vec<(usize, f64)> {
+    (0..body.face_count())
+        .filter_map(|face| match crate::face_surface(body, face) {
+            Some(crate::FaceSurface::Cylinder { radius, .. }) => Some((face, radius)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn cylinder_face_preserves_the_frame_and_side_of_square_rims() {
+    let base = Vec3::new(1.0, 2.0, 3.0);
+    for axis in [Vec3::Z, Vec3::new(-2.0, 3.0, 6.0) / 7.0] {
+        let shaft = cylinder(base, axis, 4.0, 5.0).unwrap();
+        let drill = cylinder(base - axis, axis, 1.0, 7.0).unwrap();
+        let tube = boolean(&shaft, &drill, BoolOp::Cut).unwrap().unwrap().keeping_meshes();
+        // Two caps and two walls, each wall with two closed rims and one seam.
+        let counts = crate::topo::merged_topology(&tube).unwrap();
+        assert_eq!((counts.faces, counts.edges, counts.vertices, tube.record().shells.len()), (4, 6, 4, 1));
+        let mut walls = cylinder_walls(&tube);
+        assert_eq!(walls.len(), 2);
+        walls.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+        for ((face, _), (radius, internal)) in walls.into_iter().zip([(1.0, true), (4.0, false)]) {
+            let Some(crate::FaceSurface::Cylinder { origin, axis: native_axis, .. }) = crate::face_surface(&tube, face) else {
+                panic!("face {face} must be a cylinder");
+            };
+            let c = crate::cylinder_face(&tube, face).unwrap();
+            assert_eq!(c.axis_point, origin);
+            assert_eq!(c.axis, native_axis);
+            assert!((c.radius - radius).abs() < 1e-12, "{c:?}");
+            assert_eq!(c.internal, internal, "{c:?}");
+            let (start, end) = (c.axis_point + c.axis * c.start, c.axis_point + c.axis * c.end);
+            let (bottom, top) = if c.axis.dot(axis) > 0.0 { (start, end) } else { (end, start) };
+            // Both rims are square to the axis. Their axial coordinates are constant everywhere.
+            assert!(bottom.dist(base) < 1e-9 && top.dist(base + axis * 5.0) < 1e-9, "{c:?}");
+        }
+        assert!(tube.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cylinder_face_reaches_the_extreme_of_an_oblique_trim() {
+    let shaft = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+    let slant = solidcore_record::Plane { origin: Vec3::Z * 10.0, x: Vec3::X, y: Vec3::new(0.0, 2.0, -1.0).normalized().unwrap() };
+    let lower = crate::split_by_plane(&shaft, &slant).unwrap().into_iter().find(|body| body.exact_bounds().unwrap().min.z < 1.0).unwrap();
+    let counts = crate::topo::merged_topology(&lower).unwrap();
+    assert_eq!((counts.faces, counts.edges, counts.vertices, lower.record().shells.len()), (3, 3, 2, 1));
+    let [(face, _)] = cylinder_walls(&lower)[..] else { panic!("expected one cylindrical wall") };
+    // On x² + y² = 25, the true rim z = 10 - y/2 reaches 12.5 at y = -5.
+    let c = crate::cylinder_face(&lower, face).unwrap();
+    let a = (c.axis_point + c.axis * c.start).z;
+    let b = (c.axis_point + c.axis * c.end).z;
+    assert!(a.min(b).abs() < 1e-9, "the wall starts at z = {}, expected 0", a.min(b));
+    assert!((a.max(b) - 12.5).abs() < 1e-9, "the wall reaches z = {}, expected 12.5", a.max(b));
+}
+
+#[test]
+fn cylinder_face_reaches_the_peak_of_a_traced_rim() {
+    let shaft = cylinder(Vec3::Z * 2.0, Vec3::Z, 5.0, 28.0).unwrap();
+    let cross = cylinder(Vec3::new(-20.0, 0.0, 10.0), Vec3::X, 10.0, 40.0).unwrap();
+    let cut = boolean(&shaft, &cross, BoolOp::Intersect).unwrap().unwrap();
+    let walls = cylinder_walls(&cut);
+    // The lower plane and the two cylinder walls enclose one shell.
+    assert_eq!((crate::topo::merged_topology(&cut).unwrap().faces, walls.len(), cut.record().shells.len()), (3, 2, 1));
+    let [(face, _)] = walls.iter().copied().filter(|(_, radius)| (*radius - 5.0).abs() < 1e-9).collect::<Vec<_>>()[..] else {
+        panic!("expected one shaft wall: {walls:?}");
+    };
+    assert!(crate::face_edge_indices(&cut, face).into_iter().any(|e| {
+        use solidcore_record::brep::Curve;
+        matches!(cut.record().edges[e].parameters(), Curve::SurfaceIntersection { .. } | Curve::Spline { .. } | Curve::RationalSpline { .. })
+    }));
+    let c = crate::cylinder_face(&cut, face).unwrap();
+    // On the shaft the crossing cylinder gives z = 10 + sqrt(100 - y²), with a maximum
+    // of 20 at y = 0. Its lower half lies below the shaft's flat bottom at z = 2.
+    let a = (c.axis_point + c.axis * c.start).z;
+    let b = (c.axis_point + c.axis * c.end).z;
+    assert!((a.min(b) - 2.0).abs() < 1e-9, "the wall starts at z = {}", a.min(b));
+    let tol = (cut.size() * 1e-6).max(1e-6);
+    assert!((a.max(b) - 20.0).abs() <= tol, "the wall reaches z = {}, expected 20", a.max(b));
+
+    // A trace keeps the original circle pick as its reference. The point query used to
+    // resolve that reference must agree with the indexed query used for its current point.
+    let pick = Vec3::new(5.0, 0.0, 19.0);
+    let by_point = crate::cylinder_face_at(&cut, pick).unwrap();
+    let p = (by_point.axis_point + by_point.axis * by_point.start).z;
+    let q = (by_point.axis_point + by_point.axis * by_point.end).z;
+    assert!((a.max(b) - p.max(q)).abs() <= tol, "indexed: {}, by point: {}", a.max(b), p.max(q));
 }
 
 /// A placed copy that shows its original's display is planned as the original, moved: the same
@@ -256,13 +347,14 @@ fn a_mesh_kept_by_record_is_the_mesh_made_afresh() {
     assert!(same_mesh(&other.mesh(&ot).unwrap(), &other.mesh_of(&other.mesh_plan(&ot).unwrap()).unwrap()));
 }
 
-/// `Body::faces` reads the triangles of `Body::mesh` at its tolerance, to the bit, without the
-/// display edges' flags: its areas and centroids are those of the flagged mesh, the unflagged
-/// triangles kept by record never stand in for a mesh (the next `mesh` is the flagged one made
-/// afresh), and a flagged mesh kept first is read as it is.
+/// `Body::mesh_face_centres` reads the triangles of `Body::mesh` at its tolerance, to the bit,
+/// without the display edges' flags: its centres are the area-weighted ones saved piece numbers were
+/// given by, the unflagged triangles kept by record never stand in for a mesh (the next `mesh` is the
+/// flagged one made afresh), and a flagged mesh kept first is read as it is.
 #[test]
-fn face_centres_read_the_meshes_triangles_without_its_edge_flags() {
-    let faces_of = |m: &Mesh, n: usize| -> Vec<(u64, [u64; 3])> {
+fn mesh_face_centres_read_the_meshes_triangles_without_its_edge_flags() {
+    let bits = |centres: &[Vec3]| -> Vec<[u64; 3]> { centres.iter().map(|c| [c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]).collect() };
+    let centres_of = |m: &Mesh, n: usize| -> Vec<[u64; 3]> {
         let mut acc = vec![(0.0_f64, Vec3::ZERO); n];
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
             let [a, b, c] = m.tri(t).unwrap();
@@ -271,32 +363,172 @@ fn face_centres_read_the_meshes_triangles_without_its_edge_flags() {
             slot.0 += ar;
             slot.1 += (a + b + c) * (ar / 3.0);
         }
-        acc.into_iter()
-            .map(|(ar, c)| {
-                let c = if ar > 0.0 { c / ar } else { Vec3::ZERO };
-                (ar.to_bits(), [c.x.to_bits(), c.y.to_bits(), c.z.to_bits()])
-            })
-            .collect()
-    };
-    let bits = |fs: &[FaceInfo]| -> Vec<(u64, [u64; 3])> {
-        fs.iter().map(|f| (f.area.to_bits(), [f.centroid.x.to_bits(), f.centroid.y.to_bits(), f.centroid.z.to_bits()])).collect()
+        bits(&acc.into_iter().map(|(ar, c)| if ar > 0.0 { c / ar } else { Vec3::ZERO }).collect::<Vec<_>>())
     };
     let tol = 0.01;
     let t = crate::MeshTolerance::chord(tol);
-    // Unflagged first: the faces of the flagged mesh made afresh.
+    // Unflagged first: the centres of the flagged mesh made afresh.
     let body = plate();
     let fresh = body.mesh_of(&body.mesh_plan(&t).unwrap()).unwrap();
-    let faces = body.faces(tol).unwrap();
-    assert_eq!(bits(&faces), faces_of(&fresh, body.face_count()));
+    let centres = body.mesh_face_centres(tol).unwrap();
+    assert_eq!(bits(&centres), centres_of(&fresh, body.face_count()));
     // The triangles kept for the record are not given for a mesh: that is flagged, as made afresh.
     assert!(same_mesh(&body.mesh(&t).unwrap(), &fresh));
-    // Flagged first (now kept): the same faces again.
-    assert_eq!(bits(&body.faces(tol).unwrap()), bits(&faces));
-    // A body made anew, meshed before its faces are asked for.
+    // Flagged first (now kept): the same centres again.
+    assert_eq!(bits(&body.mesh_face_centres(tol).unwrap()), bits(&centres));
+    // A body made anew, meshed before its centres are asked for.
     let other = plate();
     let mesh = other.mesh(&t).unwrap();
-    assert_eq!(bits(&other.faces(tol).unwrap()), faces_of(&mesh, other.face_count()));
+    assert_eq!(bits(&other.mesh_face_centres(tol).unwrap()), centres_of(&mesh, other.face_count()));
     assert!(same_mesh(&other.mesh(&t).unwrap(), &mesh));
+}
+
+#[test]
+fn face_list_measures_an_eccentric_bore_without_tessellating() {
+    let stock = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 5.0).unwrap();
+    let tool = cylinder(Vec3::new(3.0, 0.0, -1.0), Vec3::Z, 2.0, 7.0).unwrap();
+    let body = boolean(&stock, &tool, BoolOp::Cut).unwrap().unwrap().keeping_meshes();
+    let topo = crate::topo::merged_topology(&body).unwrap();
+    assert_eq!((topo.faces, topo.edges, topo.vertices, body.record().shells.len()), (4, 6, 4, 1));
+
+    for tol in [0.2, 0.001] {
+        let faces = body.faces(tol).unwrap();
+        assert_eq!(faces.len(), topo.faces);
+        assert!(faces.iter().enumerate().all(|(index, f)| f.index == index));
+        for (z, normal) in [(0.0, -Vec3::Z), (5.0, Vec3::Z)] {
+            let cap = faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.dist(normal) < 1e-9)).unwrap();
+            // Subtract a disk of area 4π at x = 3 from one of area 100π at x = 0.
+            let area = 96.0 * std::f64::consts::PI;
+            let centre = Vec3::new(-0.125, 0.0, z);
+            assert!((cap.area - area).abs() < area * 1e-8, "area at chord {tol}: {} vs {area}", cap.area);
+            assert!(cap.centroid.dist(centre) < 1e-8, "centroid at chord {tol}: {:?} vs {centre:?}", cap.centroid);
+        }
+        let walls: Vec<_> = faces.iter().filter(|f| f.plane_normal.is_none()).collect();
+        assert_eq!(walls.len(), 2);
+        for (x, radius) in [(0.0, 10.0), (3.0, 2.0)] {
+            let centre = Vec3::new(x, 0.0, 2.5);
+            let area = std::f64::consts::TAU * radius * 5.0;
+            assert!(walls.iter().any(|f| f.centroid.dist(centre) < 1e-8 && (f.area - area).abs() < area * 1e-8), "{walls:?}");
+        }
+    }
+    assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
+}
+
+/// The list measures its faces side by side: every face's area and centre are, to the bit, those
+/// of the face measured alone on a body made anew, also where some faces were measured before.
+#[test]
+fn face_list_gives_each_face_as_measured_alone() {
+    let bits = |(area, c): (f64, Vec3)| [area, c.x, c.y, c.z].map(f64::to_bits);
+    let alone = plate();
+    let alone: Vec<_> = (0..alone.face_count()).map(|i| bits(alone.face_centroid(i).unwrap().unwrap())).collect();
+    assert!(alone.len() > 12, "a plate with twelve holes: {}", alone.len());
+    for known in [0, 1, 5] {
+        let body = plate();
+        for i in 0..known {
+            body.face_centroid(i * 2).unwrap().unwrap();
+        }
+        let listed: Vec<_> = body.faces(0.01).unwrap().iter().map(|f| bits((f.area, f.centroid))).collect();
+        assert_eq!(listed, alone, "{known} faces measured before");
+        let kept: Vec<_> = (0..body.face_count()).map(|i| bits(body.face_centroid(i).unwrap().unwrap())).collect();
+        assert_eq!(kept, alone);
+    }
+}
+
+#[test]
+fn face_list_keeps_the_other_faces_when_one_trim_encloses_no_area() {
+    let cube = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0)).unwrap();
+    let mut record = cube.record().clone();
+    let collapsed = 2;
+    let face = &mut record.faces[collapsed];
+    let [[u0, u1], [v0, v1]] = face.domain;
+    let v = (v0 + v1) * 0.5;
+    let solidcore_record::brep::Loop::Edges { edges } = &mut face.loops[0] else { panic!("a box face has an edge loop") };
+    // The four trims trace the same segment back and forth. Only this face loses its area.
+    assert_eq!(edges.len(), 4);
+    for (i, edge) in edges.iter_mut().enumerate() {
+        let [a, b] = record.edges[edge.edge as usize].interval;
+        let points = if (i % 2 == 0) == edge.forward { vec![[u0, v], [u1, v]] } else { vec![[u1, v], [u0, v]] };
+        edge.pcurve = solidcore_record::brep::Curve2::Spline { knots: vec![a, a, b, b], points };
+    }
+    let body = Body::from_record(record).unwrap().keeping_meshes();
+    assert!(body.face_centroid(collapsed).unwrap().is_none());
+
+    let faces = body.faces(0.01).unwrap();
+    assert_eq!((faces.len(), body.edge_count(), body.vertex_count(), body.record().shells.len()), (6, 12, 8, 1));
+    let reference = cube.faces(0.01).unwrap();
+    for (index, (face, original)) in faces.iter().zip(reference).enumerate() {
+        assert_eq!(face.index, index);
+        if index == collapsed {
+            assert_eq!(face.area, 0.0);
+            assert_eq!(face.centroid, Vec3::ZERO);
+            assert!(face.plane_normal.is_none());
+        } else {
+            assert!((face.area - 4.0).abs() < 1e-8, "{face:?}");
+            assert!(face.centroid.dist(original.centroid) < 1e-8, "{face:?}");
+            assert_eq!(face.plane_normal, original.plane_normal);
+        }
+    }
+    assert_eq!(body.cached_mesh_count(), 0);
+}
+
+#[test]
+fn face_list_keeps_the_exterior_faces_of_a_partitioned_solid() {
+    let outer = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let inner = box_solid(Vec3::new(3.0, 3.0, 3.0), Vec3::new(7.0, 7.0, 7.0)).unwrap();
+    let hollow = boolean(&outer, &inner, BoolOp::Cut).unwrap().unwrap();
+    let mut record = hollow.record().clone();
+    // Both bounded regions are material. The inner shell is now a partition.
+    let void = record.regions.iter_mut().find(|region| region.void).unwrap();
+    void.void = false;
+    let body = Body::from_record(record).unwrap();
+    let faces = body.faces(0.01).unwrap();
+    assert_eq!((faces.len(), body.edge_count(), body.vertex_count(), body.record().shells.len()), (12, 24, 16, 2));
+    for (index, face) in faces.iter().enumerate() {
+        assert_eq!(face.index, index);
+        if face.plane_normal.is_some() {
+            assert!((face.area - 100.0).abs() < 1e-8, "{face:?}");
+        } else {
+            assert!((face.area - 16.0).abs() < 1e-8, "{face:?}");
+        }
+    }
+    assert_eq!(faces.iter().filter(|face| face.plane_normal.is_some()).count(), 6);
+}
+
+#[test]
+fn face_list_keeps_the_facets_of_an_imported_mesh() {
+    let body = crate::mesh_body(&[Vec3::ZERO, Vec3::X * 3.0, Vec3::Y * 6.0], &[[0, 1, 2]]).unwrap();
+    let faces = body.faces(0.01).unwrap();
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].index, 0);
+    assert_eq!(faces[0].area, 9.0);
+    assert_eq!(faces[0].centroid, Vec3::new(1.0, 2.0, 0.0));
+    assert_eq!(faces[0].plane_normal, Some(Vec3::Z));
+
+    let folded = crate::mesh_body(&[Vec3::ZERO, Vec3::X * 3.0, Vec3::Y * 6.0, Vec3::Z * 6.0], &[[0, 1, 2], [0, 3, 1]]).unwrap();
+    let faces = folded.faces(0.01).unwrap();
+    // Two perpendicular triangles, each of area 9 and with the same x centroid.
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].area, 18.0);
+    assert_eq!(faces[0].centroid, Vec3::new(1.0, 1.0, 1.0));
+    assert_eq!(faces[0].plane_normal, None);
+}
+
+/// A mesh body is one face, as before #34710: `face_count` is 1 and its display mesh names face 0
+/// on every triangle, so a pick or highlight that reads a face index from the mesh finds the one
+/// entry of the face list, the whole surface (a 2 mm cube: area 24, centroid at its centre).
+#[test]
+fn a_mesh_bodys_picked_face_index_is_its_one_listed_face() {
+    let corners: Vec<Vec3> = (0..8).map(|i| Vec3::new((i & 1) as f64 * 2.0, (i >> 1 & 1) as f64 * 2.0, (i >> 2 & 1) as f64 * 2.0)).collect();
+    let cube = [[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4], [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]];
+    let body = crate::mesh_body(&corners, &cube).unwrap();
+    assert!(body.is_closed_mesh());
+    let mesh = body.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+    assert_eq!((body.face_count(), mesh.triangles.len()), (1, 12));
+    assert!(mesh.tri_face.iter().all(|f| *f == 0), "{:?}", mesh.tri_face);
+    let faces = body.faces(0.01).unwrap();
+    assert_eq!(faces.len(), body.face_count());
+    assert_eq!((faces[0].index, faces[0].plane_normal), (0, None));
+    assert!((faces[0].area - 24.0).abs() < 1e-12 && faces[0].centroid.dist(Vec3::new(1.0, 1.0, 1.0)) < 1e-12, "{:?}", faces[0]);
 }
 
 /// #24520: the export of the issue's 20 x 10 x 5 box with its flat faces compact is the 12
@@ -474,4 +706,75 @@ fn a_full_memo_keeps_the_finer_plan_it_just_made() {
     assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1, "the finer plan just made was pushed out at once");
     let kept = share.0.plans.lock().unwrap();
     assert!(kept.iter().any(|(k, _)| *k == t.key()), "the display plan was pushed out");
+}
+
+/// A 20 x 20 x 12 mm block (the hole's axis the z axis through its middle) with the void of
+/// revolution `section` ((radius, z) points) cut from it.
+fn block_with_void(section: &[[f64; 2]]) -> Body {
+    let block = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 12.0)).unwrap();
+    let void = crate::revolve_about_axis(Vec3::ZERO, -Vec3::Z, section).pop().unwrap();
+    boolean(&block, &void, BoolOp::Cut).unwrap().unwrap()
+}
+
+/// The cone a thread's end runs out into: found for a countersink at either end of the bore, its
+/// outer rim on the flat end; not found for a counterbore (no cone), for a cone that covers only
+/// half the rim, and the outer rim not on a flat face where the bore goes on past the cone; a
+/// flat shoulder gives how far out it stays flat; and a shaft's chamfer is found the same way.
+#[test]
+fn end_opening_finds_the_cone_a_threads_end_runs_out_into() {
+    let at = |z: f64| Vec3::new(0.0, 0.0, z);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let top = block_with_void(&[[0.0, -1.0], [2.5, -1.0], [2.5, 9.5], [5.0, 12.0], [6.0, 13.0], [0.0, 13.0]]);
+    let found = crate::topo::end_opening(&top, at(9.5), Vec3::Z, 2.5, true).unwrap();
+    assert!(near(found.rise, 2.5) && near(found.rim_radius, 5.0) && near(found.slope, 1.0), "{found:?}");
+    assert_eq!(found.flat_to, Some(f64::INFINITY));
+    // a rim of another radius, or the wrong way out, is none
+    assert!(crate::topo::end_opening(&top, at(9.5), Vec3::Z, 2.6, true).is_none());
+    assert!(crate::topo::end_opening(&top, at(9.5), -Vec3::Z, 2.5, true).is_none());
+    assert!(crate::topo::end_opening(&top, at(9.5), Vec3::Z, 2.5, false).is_none());
+    let bottom = block_with_void(&[[0.0, -1.0], [6.0, -1.0], [2.5, 2.5], [2.5, 13.0], [0.0, 13.0]]);
+    let found = crate::topo::end_opening(&bottom, at(2.5), -Vec3::Z, 2.5, true).unwrap();
+    assert!(near(found.rise, 2.5) && near(found.rim_radius, 5.0), "{found:?}");
+    assert_eq!(found.flat_to, Some(f64::INFINITY));
+    // no cone: a counterbore
+    let counterbore = block_with_void(&[[0.0, -1.0], [2.5, -1.0], [2.5, 10.0], [4.5, 10.0], [4.5, 13.0], [0.0, 13.0]]);
+    assert!(crate::topo::end_opening(&counterbore, at(10.0), Vec3::Z, 2.5, true).is_none());
+    // a cone over half the rim: the other half milled flat down to the cone's lower rim
+    let milled = box_solid(Vec3::new(0.0, -10.0, 9.5), Vec3::new(10.0, 10.0, 14.0)).unwrap();
+    let half = boolean(&top, &milled, BoolOp::Cut).unwrap().unwrap();
+    assert!(crate::topo::end_opening(&half, at(9.5), Vec3::Z, 2.5, true).is_none());
+    // the bore goes on past the cone's outer rim: a cylinder, a second cone; a shoulder's flat
+    let cylinder_on = block_with_void(&[[0.0, -1.0], [2.5, -1.0], [2.5, 9.8], [2.7, 10.0], [2.7, 13.0], [0.0, 13.0]]);
+    assert_eq!(crate::topo::end_opening(&cylinder_on, at(9.8), Vec3::Z, 2.5, true).unwrap().flat_to, None);
+    let two = block_with_void(&[[0.0, -1.0], [2.5, -1.0], [2.5, 9.5], [3.0, 10.5], [5.0, 12.0], [6.0, 13.0], [0.0, 13.0]]);
+    assert_eq!(crate::topo::end_opening(&two, at(9.5), Vec3::Z, 2.5, true).unwrap().flat_to, None);
+    let shoulder = block_with_void(&[[0.0, -1.0], [2.5, -1.0], [2.5, 8.5], [2.8, 8.8], [4.5, 8.8], [4.5, 13.0], [0.0, 13.0]]);
+    let found = crate::topo::end_opening(&shoulder, at(8.5), Vec3::Z, 2.5, true).unwrap();
+    assert!(near(found.rise, 0.3) && near(found.rim_radius, 2.8), "{found:?}");
+    assert!(near(found.flat_to.unwrap(), 4.5), "{found:?}");
+    // a shaft's chamfer
+    let shaft = crate::revolve_about_axis(Vec3::ZERO, -Vec3::Z, &[[0.0, 0.0], [5.0, 0.0], [5.0, 19.8], [4.8, 20.0], [0.0, 20.0]]).pop().unwrap();
+    let found = crate::topo::end_opening(&shaft, at(19.8), Vec3::Z, 5.0, false).unwrap();
+    assert!(near(found.rise, 0.2) && near(found.rim_radius, 4.8) && near(found.slope, 1.0), "{found:?}");
+    assert_eq!(found.flat_to, Some(f64::INFINITY));
+    assert!(crate::topo::end_opening(&shaft, at(19.8), Vec3::Z, 5.0, true).is_none());
+}
+
+/// A traced cylinder intersection has its axial maximum between display mesh samples.
+#[test]
+fn cylinder_face_reaches_the_peak_of_a_curved_rim_without_a_mesh() {
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 2.0), Vec3::Z, 5.0, 25.0).unwrap();
+    let cross = cylinder(Vec3::new(-10.0, 0.0, 10.0), Vec3::X, 10.0, 20.0).unwrap();
+    let body = boolean(&shaft, &cross, BoolOp::Intersect).unwrap().unwrap().keeping_meshes();
+    let before = body.cached_mesh_count();
+    let face = crate::cylinder_face_at(&body, Vec3::new(5.0, 0.0, 5.0)).expect("traced rim remains a usable thread face");
+    // x²+y²=25 and y²+(z-10)²=100 give z=10+sqrt(100-y²).
+    // Its maximum is 10+10=20 at y=0. The lower branch is at most
+    // 10-sqrt(75)<2 over the shaft, so the flat cap at z=2 survives.
+    let a = face.axis_point.z + face.axis.z * face.start;
+    let b = face.axis_point.z + face.axis.z * face.end;
+    let tolerance = body.tolerance();
+    assert!((a.min(b) - 2.0).abs() <= tolerance, "{face:?}");
+    assert!((a.max(b) - 20.0).abs() <= tolerance, "{face:?}");
+    assert_eq!(body.cached_mesh_count(), before, "the pick and extent query do not tessellate");
 }
