@@ -58,17 +58,24 @@ fn later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> 
 /// tangent chain, not a later one). `by` with no one radius (a free-form face itself) takes any
 /// later round.
 pub(super) fn corner_patch(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Option<(usize, usize)> {
+    corner_patches(body, rec, del).next().map(|(at, _, _)| at)
+}
+
+/// Every [`corner_patch`] of the selection, in face order, with the faces of its later round and
+/// that round's radius.
+fn corner_patches<'a>(body: &'a Body, rec: &'a Brep, del: &'a BTreeSet<usize>) -> impl Iterator<Item = ((usize, usize), BTreeSet<usize>, f64)> + 'a {
     let tol = crate::body::round_edge_tolerance_at(body.size());
     let mut found = BTreeSet::new();
     for &by in del {
         found.extend(across(rec, by).into_iter().filter(|&(_, f)| !del.contains(&f) && surf_of(rec, f).is_none()).map(|(_, f)| (f, by)));
     }
-    found.into_iter().find(|&(f, by)| {
-        let Some((_, radius)) = later_round(body, rec, del, f) else { return false };
-        match surf_of(rec, by) {
+    found.into_iter().filter_map(move |(f, by)| {
+        let (faces, radius) = later_round(body, rec, del, f)?;
+        let later = match surf_of(rec, by) {
             Some(Surf::Cylinder { r, .. } | Surf::Sphere { r, .. } | Surf::Torus { r, .. }) => (r - radius).abs() > tol,
             _ => true,
-        }
+        };
+        later.then_some(((f, by), faces, radius))
     })
 }
 
@@ -101,11 +108,32 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     // never healed this way again (two rounds each ending in the other's patch would not end).
     let Some(_inside) = Inside::enter() else { return Ok(None) };
     let Some((later, radius)) = later_round(body, rec, del, patch) else { return Ok(None) };
+    // A later round of that radius that ends in the selection elsewhere comes off with it: a round
+    // along a pocket's floor is two, end to end only at the sharp corners, where two opposite
+    // corners are rounded. Left on, its corner has no neighbour to close the gap, and the round
+    // would be cut off flat there (#40019).
+    let tol = crate::body::round_edge_tolerance_at(body.size());
+    let mut every = later.clone();
+    for (_, faces, r) in corner_patches(body, rec, del) {
+        if (r - radius).abs() <= tol {
+            every.extend(faces);
+        }
+    }
+    if every != later
+        && let Some(healed) = heal_with_round_off(body, rec, del, &every, radius)?
+    {
+        return Ok(Some(healed));
+    }
+    heal_with_round_off(body, rec, del, &later, radius)
+}
+
+/// [`heal_through_later_round`] for the later round's faces `later`, of radius `radius`.
+fn heal_with_round_off(body: &Body, rec: &Brep, del: &BTreeSet<usize>, later: &BTreeSet<usize>, radius: f64) -> Result<Option<Body>> {
     // Where the later round goes back on: where each of its faces that ran along an edge that
     // stays (none of the selected faces under it) lies.
     let borders_selection = |f: usize| across(rec, f).iter().any(|(_, g)| del.contains(g));
     let Some(marks) =
-        later.iter().filter(|&&f| !borders_selection(f)).map(|&f| mark(body, rec, &later, f).map(|p| (f, p))).collect::<Option<Vec<(usize, Vec3)>>>()
+        later.iter().filter(|&&f| !borders_selection(f)).map(|&f| mark(body, rec, later, f).map(|p| (f, p))).collect::<Option<Vec<(usize, Vec3)>>>()
     else {
         return Ok(None);
     };
@@ -123,13 +151,13 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
         // (a later round whose own corner the healer takes for another round's patch: its
         // neighbours extended; one that thins out or runs from one face onto another, which
         // no extension closes: the round undone, by the body the timeline had before it)
-        match super::heal_extending_curved(body, rec, &later) {
+        match super::heal_extending_curved(body, rec, later) {
             Ok(Some(b)) => return Ok(b.history().cloned().map(|h| (b, vec![h]))),
             Err(e) if stopped() => return Err(e),
             _ => {}
         }
-        match earlier_for(body, &later) {
-            Some(earlier) => Ok(undo_near(body, &later, 2.0 * radius, &earlier, true, &BTreeSet::new())?.map(|u| (u.body, u.steps))),
+        match earlier_for(body, later) {
+            Some(earlier) => Ok(undo_near(body, later, 2.0 * radius, &earlier, true, &BTreeSet::new())?.map(|u| (u.body, u.steps))),
             None => Ok(None),
         }
     };
