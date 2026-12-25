@@ -37,6 +37,9 @@
 //!   there and back, so the window is the arcs' own, found exactly from their extrema). A
 //!   closed edge of the chain on the face (a whole circle) is left out: any seam crosses it,
 //!   and it keeps one vertex wherever the seam is. A torus is turned only about its axis.
+//!   Arcs that go all the way round leave a cone or cylinder no gap, whatever the rounding of
+//!   their angles leaves where two of them meet ([`through_an_end`]): the seam then goes midway
+//!   between the face's vertices farthest apart ([`cone_seam_in_vertex_gap`], solidcraft#39364).
 //! - A sphere: turned about its axis too, but into the middle of the chain's longest edge, not
 //!   into the gap ([`ball_turned_mid_chain`], solidcraft#32241).
 //!
@@ -2342,7 +2345,9 @@ fn ball_turned_mid_chain(
 /// The surface of face `f`, a cone or a torus, turned about its axis so that its seam
 /// is in the middle of the widest gap the chain's arcs on `f` leave about the axis
 /// ([`analytic_seam_in_gap`], the arcs as its boundary, each there and back; closed edges left
-/// out). `None` where the chain has no arc on `f` that is not closed, or its arcs leave no gap.
+/// out). Where a cone's arcs leave no gap, the chain going all the way round, the seam goes
+/// midway between the two vertices of `f` farthest apart ([`cone_seam_in_vertex_gap`]). `None`
+/// where the chain has no arc on `f` that is not closed, or no such place is left.
 fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<Surface>> {
     let mut arcs = Vec::new();
     for &e in edges {
@@ -2353,13 +2358,55 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
     if arcs.is_empty() {
         return Ok(None);
     }
-    if let Some((turned, _)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
-        return Ok(Some(turned));
-    }
+    let gap = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())?;
     let Some(surface) = b.face(f)?.surface.clone() else {
         return Ok(None);
     };
+    if let Some((turned, middle)) = gap {
+        if !through_an_end(k, b, &surface, middle, &arcs)? {
+            return Ok(Some(turned));
+        }
+        // the arcs meet there, their angles rounded apart: no gap (solidcraft#39364)
+        let apart = cone_seam_in_vertex_gap(k, b, &[f], &surface)?;
+        return Ok(Some(apart.unwrap_or(turned)));
+    }
     cone_seam_in_vertex_gap(k, b, &[f], &surface)
+}
+
+/// Whether the ruling of the cone or cylinder `surface` at `angle` degrees about its axis from
+/// its X axis runs through an end of one of `arcs`, within that vertex's tolerance. The middle
+/// of a gap between arcs does not: where it does, the arcs either side of it meet at that vertex,
+/// and only the rounding of their angles there leaves a gap, about 1e-13 degrees wide. A seam
+/// put there stays on the chain at the vertex it was to leave, or splits it at another. `false`
+/// for any other surface.
+///
+/// # Errors
+/// Those of the topology walks.
+fn through_an_end(
+    k: &Kernel,
+    b: &Brep,
+    surface: &Surface,
+    angle: f64,
+    arcs: &[EdgeId],
+) -> Result<bool> {
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(false);
+    };
+    let position = *cone.rev().position();
+    let (sin, cos) = det::sin_cos(angle.to_radians());
+    let ruling = position.x_axis() * cos + position.y_axis() * sin;
+    let across = position.z_axis().cross(ruling);
+    for &e in arcs {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        for v in [s, z].into_iter().flatten() {
+            let d = vertex::point(b, v)? - position.origin();
+            let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
+            if d.dot(ruling) > within && d.dot(across).abs() <= within {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
