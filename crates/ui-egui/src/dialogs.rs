@@ -8143,14 +8143,14 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
         if *of != items {
             *labels = Default::default();
         }
-        *result = if items.is_empty() { None } else { Some(app.session.measure_items(&items)) };
+        *result = if items.is_empty() { None } else { Some(app.session.measure_items_and_outside(&items)) };
         *of = items;
         *at = now;
     }
 }
 
-/// Which distance of a pair, or which size of a single circle, the Measure panel shows (and the
-/// canvas draws).
+/// Which distance of a pair, which size of a single circle or which side of two lines' corner the
+/// Measure panel shows (and the canvas draws).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
     /// Centre to centre, or from a round item's axis.
@@ -8163,6 +8163,10 @@ pub enum Shown {
     Diameter,
     /// A single circle's radius, from its centre to the rim.
     Radius,
+    /// The angle between two lines that meet at a corner.
+    Angle,
+    /// The angle on the outside of that corner.
+    OutsideAngle,
 }
 
 /// A finite `[x, y, z]` of plain numbers.
@@ -8180,7 +8184,7 @@ pub(crate) fn shown_distance(r: &Value, show: Option<Shown>) -> Option<(Shown, f
             Shown::Centre => ("center_distance", "center_from", "center_to"),
             Shown::Min => ("distance_mm", "from", "to"),
             Shown::Max => ("max", "max_from", "max_to"),
-            Shown::Diameter | Shown::Radius => return None,
+            Shown::Diameter | Shown::Radius | Shown::Angle | Shown::OutsideAngle => return None,
         };
         Some((which, r.get(d)?.as_f64()?, vec3_of(r.get(from)?)?, vec3_of(r.get(to)?)?))
     };
@@ -8212,6 +8216,29 @@ pub(crate) fn shown_circle(r: &Value, show: Option<Shown>) -> Option<(Shown, f64
         Shown::Diameter => (which, 2.0 * radius, rim(-radius), rim(radius)),
         _ => (which, radius, plane.origin, rim(radius)),
     })
+}
+
+/// One side of the corner two measured lines share, to draw as an arc.
+pub(crate) struct CornerAngle {
+    pub(crate) which: Shown,
+    pub(crate) degrees: f64,
+    /// Centred on the corner, x along the first line and the second on the side of +y.
+    pub(crate) plane: cad_values::Plane,
+    /// Where the arc starts in that plane, and how far it turns from there (radians, anticlockwise).
+    pub(crate) start: f64,
+    pub(crate) sweep: f64,
+}
+
+/// The side chosen of two lines that meet at a corner (#37718): between them, or outside. None
+/// until one is chosen, and for a pair without a corner.
+pub(crate) fn shown_angle(r: &Value, show: Option<Shown>) -> Option<CornerAngle> {
+    let which = show.filter(|which| matches!(which, Shown::Angle | Shown::OutsideAngle))?;
+    let between = r.get("angle_deg")?.as_f64()?;
+    let outside = r.get("outside_angle")?;
+    let [first, second] = outside.get("legs")?.as_array()?.as_slice() else { return None };
+    let corner = cad_geom::shared_corner::SharedCorner { vertex: vec3_of(outside.get("vertex")?)?, legs: [vec3_of(first)?, vec3_of(second)?] };
+    let (degrees, start) = if which == Shown::Angle { (between, 0.0) } else { (outside.get("angle_deg")?.as_f64()?, between) };
+    Some(CornerAngle { which, degrees, plane: corner.plane()?, start: start.to_radians(), sweep: degrees.to_radians() })
 }
 
 /// A new To Object target of a new extrude sets the distance to how far it is, so the length

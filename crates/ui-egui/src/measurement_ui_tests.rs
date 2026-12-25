@@ -211,6 +211,109 @@ fn measure_dialog_shows_the_obtuse_corner_of_selected_lines() {
     }
 }
 
+/// The issue's corner (#37718): sketch lines from the origin at 0° and 120°, measured from the top.
+fn measured_corner() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[10, 0], [0, 0], [-5, 8.660_254_037_84]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.session.selection = ["l1", "l2"].into_iter().map(|id| Sel::SketchCurve { id: id.into(), sketch: None }).collect();
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    h
+}
+
+/// The arcs painted for a measured angle: thicker than the legs, with more than their two points.
+fn painted_arcs(h: &mut Harness) -> Vec<Vec<egui::Pos2>> {
+    let ink = solidcraft_theme::Tokens::get().manipulator;
+    let arc = |s: &egui::epaint::ClippedShape| match &s.shape {
+        egui::Shape::Path(p) if !p.closed && p.stroke.width == 2.0 && p.stroke.color == egui::epaint::ColorMode::Solid(ink) => {
+            (p.points.len() > 2).then(|| p.points.clone())
+        }
+        _ => None,
+    };
+    painted_shapes(h).iter().filter_map(arc).collect()
+}
+
+/// Two lines that meet at a corner have an Angle and an Outside angle row (#37718). Nothing is drawn
+/// for them at first; the chosen one is an arc round its own side of the corner, from one line to
+/// the other, with its value. The picks, the measurement and the sketch stay as they are.
+#[test]
+fn a_corners_two_angles_switch_with_an_arc_on_the_chosen_side() {
+    let mut h = measured_corner();
+    let texts = painted_text(&mut h);
+    let rows = |texts: &[String]| ["120.000°", "240.000°"].map(|angle| texts.iter().filter(|s| *s == angle).count());
+    assert_eq!(rows(&texts), [1, 1], "both in the panel, none in the view: {texts:?}");
+    assert!(painted_arcs(&mut h).is_empty(), "no arc until a side is chosen");
+    let (measured, picks) = (result(&h).clone(), h.call("ui.selection", json!({}))["result"].clone());
+    let design = serde_json::to_string(&*h.app.session.doc).unwrap();
+    // Unit directions in the sketch: along each line, and the middle of the angle between them.
+    let (first, second, middle) = ([10.0, 0.0, 0.0], [-5.0, 8.660_254, 0.0], [5.0, 8.660_254, 0.0]);
+    for (row, shown, inside) in [("outside_angle", [1, 2], false), ("angle", [2, 1], true), ("outside_angle", [1, 2], false)] {
+        choose(&mut h, row);
+        let texts = painted_text(&mut h);
+        assert_eq!(rows(&texts), shown, "{row}: {texts:?}");
+        assert!(!texts.iter().any(|s| s.starts_with("X: ")), "{row}: the angle in place of the distance: {texts:?}");
+        for view in ["top", "iso", "bottom"] {
+            h.call("ui.view", json!({"view":view}));
+            let mut at = |p: [f64; 3]| {
+                let r = h.call("ui.at", json!({ "world": p }))["result"].clone();
+                egui::pos2(r[0].as_f64().unwrap() as f32, r[1].as_f64().unwrap() as f32)
+            };
+            let corner = at([0.0; 3]);
+            let toward = [first, second, middle].map(|p| (at(p) - corner).normalized());
+            let arcs = painted_arcs(&mut h);
+            let [arc] = arcs.as_slice() else { panic!("{row}, {view}: one arc, not {arcs:?}") };
+            let ends = [arc[0], arc[arc.len() - 1]].map(|p| (p - corner).normalized());
+            for leg in &toward[..2] {
+                assert!(ends.iter().any(|end| (*end - *leg).length() < 0.02), "{row}, {view}: the arc ends on both lines: {ends:?}, {toward:?}");
+            }
+            let mid = (arc[arc.len() / 2] - corner).normalized();
+            assert!((mid - if inside { toward[2] } else { -toward[2] }).length() < 0.05, "{row}, {view}: on its own side: {mid:?}");
+        }
+        h.call("ui.view", json!({"view":"top"}));
+    }
+    // The label drags away, and a double-click puts it back.
+    let own = crate::scenario::rect_of("measure:label").unwrap();
+    let from = own.left_top() + egui::vec2(6.0, 4.0);
+    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x - 120.0, "y1": from.y + 90.0, "steps": 6}));
+    h.frames(2);
+    let moved = crate::scenario::rect_of("measure:label").unwrap();
+    assert!((moved.min - own.min - egui::vec2(-120.0, 90.0)).length() < 1.0, "the label follows the pointer: {moved:?}");
+    h.call("ui.click", json!({"x": moved.center().x, "y": moved.center().y, "double": true}));
+    h.frames(2);
+    assert_eq!(crate::scenario::rect_of("measure:label").unwrap(), own);
+
+    choose(&mut h, "outside_angle");
+    assert!(painted_arcs(&mut h).is_empty() && painted_text(&mut h) == texts, "the row again hides it, and the view is as it was");
+    assert_eq!(*result(&h), measured, "switching measures nothing new");
+    assert_eq!(h.call("ui.selection", json!({}))["result"], picks, "and picks nothing");
+    assert_eq!(serde_json::to_string(&*h.app.session.doc).unwrap(), design, "and leaves the sketch as it is");
+}
+
+/// Lines without a common end have one angle, as before: no second row, and nothing to choose. A
+/// side chosen for a corner before them does not hide their distance.
+#[test]
+fn lines_without_a_corner_keep_their_one_angle() {
+    let mut h = measured_corner();
+    choose(&mut h, "outside_angle");
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -20], [40, -20]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.model.state().sketches.last().unwrap().feature;
+    let items = vec![Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) }, h.app.dialog.as_ref().unwrap().inputs[0].items[0].clone()];
+    measure_only(&mut h, items);
+    let texts = painted_text(&mut h);
+    assert!(texts.iter().any(|s| s == "0.000°") && !texts.iter().any(|s| s == "360.000°"), "{texts:?}");
+    assert!(["angle", "outside_angle"].iter().all(|row| crate::scenario::handle_at(&format!("dialog:list:{row}")).is_none()), "nothing to choose");
+    assert!(painted_arcs(&mut h).is_empty() && painted_spans(&mut h).len() == 1, "the distance is drawn");
+}
+
 /// A datum plane and the origin's axis measure against points: the shapes run on, so the
 /// distances are exact rather than sampled.
 #[test]

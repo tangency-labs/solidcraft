@@ -95,6 +95,10 @@ holes measure together: the gap between each neighbouring pair in order along th
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
+For two lines or straight edges that meet at a corner, the Measure tool also lists the outside angle.
+Click the **Angle** or **Outside angle** row to see that side as an arc in the view, and click the row
+again to hide it.
+
 With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
 and combined length, including arc lengths. The curves need not be connected. Two edges also
 show their distance or angle when available. Selecting three or more faces or sketch regions

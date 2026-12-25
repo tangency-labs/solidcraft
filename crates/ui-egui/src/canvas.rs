@@ -4120,6 +4120,10 @@ fn measure_line(
         return;
     }
     let circle = crate::dialogs::shown_circle(r, show);
+    if let Some(angle) = crate::dialogs::shown_angle(r, show) {
+        measure_angle(ui, painter, proj, &angle, labels);
+        return;
+    }
     let Some((which, d, a, b)) = circle.or_else(|| crate::dialogs::shown_distance(r, show)) else { return };
     if !a.is_finite() || !b.is_finite() || !d.is_finite() {
         return;
@@ -4135,7 +4139,7 @@ fn measure_line(
     let sign = match which {
         Shown::Diameter => DIAMETER_SIGN,
         Shown::Radius => "R",
-        Shown::Centre | Shown::Min | Shown::Max => "",
+        Shown::Centre | Shown::Min | Shown::Max | Shown::Angle | Shown::OutsideAngle => "",
     };
     let galley = painter.layout_no_wrap(
         format!("{sign}{}", crate::prefs::show_measure(app, d, 1, dual)),
@@ -4235,6 +4239,44 @@ fn measure_spacing(
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
         drag_label(ui, labels, PAIR_LABELS + g, rect);
     }
+}
+
+/// How far from the corner the arc of a measured angle runs (screen points).
+const ANGLE_ARC: f64 = 60.0;
+
+/// The side chosen of two lines' corner (#37718), laid out as a sketch's angle dimension is: an arc
+/// round that side with an arrowhead at each line, and the angle on it, or past the arc's end where
+/// it does not fit. The label can be dragged away, as a distance's can.
+fn measure_angle(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, angle: &crate::dialogs::CornerAngle, labels: &mut MeasureLabels) {
+    use solidcraft_engine::sketch::{DimFrame, DimSizes, DimText, dim_layout_sized};
+    let t = Tokens::get();
+    let to = |p: Vec2| proj.to_screen(angle.plane.to_world(p)).filter(|p| p.is_finite());
+    let Some(px) = crate::dim_view::mm_per_pixel(to, Vec2::ZERO) else { return };
+    let galley = painter.layout_no_wrap(format!("{:.3}°", angle.degrees), egui::FontId::proportional(t.font_label), t.text);
+    let size = galley.size() + vec2(10.0, 6.0);
+    let half = Vec2::new(f64::from(size.x), f64::from(size.y)) * (0.5 * px);
+    let frame = DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::from_angle(angle.start), sweep: angle.sweep };
+    let layout = dim_layout_sized(&frame, DimText::Across(ANGLE_ARC * px), &DimSizes::screen(px), half, [None, None]);
+    for (i, line) in layout.lines.iter().enumerate() {
+        // The two legs, thinner, reach the arc where the lines themselves end short of it.
+        let width = if i < layout.extensions { 1.0 } else { 2.0 };
+        painter.add(egui::Shape::line(line.iter().filter_map(|p| to(*p)).collect(), Stroke::new(width, t.manipulator)));
+    }
+    for (tip, dir) in &layout.arrows {
+        if let (Some(tip), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
+            crate::icons::markers::dimension_arrow(painter, tip, back, t.manipulator);
+        }
+    }
+    let Some(at) = to(layout.text) else { return };
+    let own = egui::Rect::from_center_size(at, size);
+    let rect = moved_label(proj, own, labels.offset(0));
+    crate::scenario::publish_target("measure:label", rect);
+    if rect != own {
+        painter.line_segment([at, rect.clamp(at)], Stroke::new(1.0, t.manipulator));
+    }
+    painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
+    painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
+    drag_label(ui, labels, 0, rect);
 }
 
 /// "1" and "2" beside the measured line's ends (#6020), as the panel lists the picks: each just

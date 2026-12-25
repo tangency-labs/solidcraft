@@ -1,0 +1,26 @@
+{
+  "en": {
+    "measure.outside_angle": "Outside angle"
+  },
+  "ar": {
+    "measure.outside_angle": "الزاوية الخارجية"
+  },
+  "de": {
+    "measure.outside_angle": "Außenwinkel"
+  },
+  "he": {
+    "measure.outside_angle": "זווית חיצונית"
+  },
+  "ja": {
+    "measure.outside_angle": "外側の角度"
+  },
+  "ko": {
+    "measure.outside_angle": "바깥쪽 각도"
+  },
+  "vi": {
+    "measure.outside_angle": "Góc ngoài"
+  },
+  "zh": {
+    "measure.outside_angle": "外侧角度"
+  }
+}

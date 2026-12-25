@@ -3058,7 +3058,8 @@ fn measure_rows(
     }
     render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
     let distance = shown_distance(r, *show);
-    let current = distance.as_ref().map(|(now, ..)| *now);
+    let angle_shown = crate::dialogs::shown_angle(r, *show).map(|angle| angle.which);
+    let current = angle_shown.or_else(|| distance.as_ref().map(|(now, ..)| *now));
     if let Some((_, distance, a, b)) = distance {
         if r.get("center_distance").is_some() {
             for (which, label, key) in [
@@ -3095,7 +3096,15 @@ fn measure_rows(
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
         let formatted = format!("{angle:.3}°");
-        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), formatted.clone(), None, formatted, None, true));
+        // Two lines that meet at a corner have a second side: either row is drawn in the view.
+        let outside = r["outside_angle"]["angle_deg"].as_f64();
+        let side = outside.map(|_| Shown::Angle);
+        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), formatted.clone(), None, formatted, side, true));
+        if let Some(outside) = outside {
+            let formatted = format!("{outside:.3}°");
+            let name = tr!("measure.outside_angle").to_owned();
+            rows.push(("outside_angle".to_owned(), name, formatted.clone(), None, formatted, Some(Shown::OutsideAngle), true));
+        }
     }
     if rows.is_empty() {
         return;
@@ -3133,7 +3142,8 @@ fn measure_rows(
         )],
     );
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
-        *show = Some(*selection);
+        // An angle's row clicked again puts it away; a distance is always shown.
+        *show = Some(*selection).filter(|_| angle_shown != Some(*selection));
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
 }
