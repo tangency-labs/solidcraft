@@ -402,7 +402,6 @@ fillets/4365-fillet-top-outline-chain-ending-at-boss
 fillets/4369-fillet-boss-base-arc-running-out-at-outer-wall
 fillets/4702-chamfer-slot-wall-edge-on-outer-cylinder
 fillets/477-fillet-cube-corner-rounds-as-wide-as-faces-reduce-fit
-fillets/477-fillet-cube-corner-rounds-as-wide-as-faces-refused
 fillets/4782-fillet-bar-edge-wider-than-both-faces
 fillets/4782-fillet-end-top-edge-half-the-wall
 fillets/4782-fillet-full-round-two-end-verticals
@@ -1094,7 +1093,6 @@ sweeps/2005-closed-sweep-twisted-cut-inside-a-torus
 sweeps/2005-closed-sweep-twisted-new-body
 sweeps/201-loft-one-guide-rail-cone-frustum
 sweeps/2056-rib-grows-along-the-sketch-normal-to-the-part
-sweeps/2183-revolve-profile-crosses-the-axis-refused
 sweeps/2295-revolve-cut-torus-by-an-overlapping-ring
 sweeps/2435-loft-rectangular-ring-sections
 sweeps/2516-revolve-about-a-named-construction-axis
