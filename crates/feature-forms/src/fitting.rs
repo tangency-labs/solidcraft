@@ -278,7 +278,7 @@ impl super::Net<'_> {
     /// masks stay in one place: the controls are coloured so that no point has two of one colour
     /// round it, and each evaluation sets three colours at once, one in each coordinate (a limit
     /// point's x is made of the controls' x alone). Nine colours on a grid numbered row by row,
-    /// so three evaluations; up to 129 round a point of 64 edges.
+    /// so three evaluations; at least 129 round a point of 64 edges.
     pub(super) fn limit_rows(&self, topology: &super::Topology) -> Result<Vec<Vec<(usize, f64)>>> {
         let mut round = vec![BTreeSet::new(); self.points];
         for face in self.faces {

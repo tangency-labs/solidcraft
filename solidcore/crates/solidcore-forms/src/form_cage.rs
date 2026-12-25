@@ -589,6 +589,112 @@ pub fn offset_aims(
         .collect()
 }
 
+/// Least cosine between an aim and the aim taken on the cage that [`bound_aims`] keeps the aim
+/// at: past 37° the limit surface folds near the point, as beside a rim corner dragged far in,
+/// and its normal there points anywhere. In a model of 98 sheets without creases the copy then
+/// lands farther off the thickness than moving the controls along their cage normals on 3 (at
+/// 60°: on 8).
+const LEAN: f64 = 0.8;
+
+/// Most a mitre may step along an edge from its point, as a share of the edge, in
+/// [`bound_aims`]: past about 0.8 the copy folds over itself on the inside of a sharp fold.
+const REACH: f64 = 0.75;
+
+/// [`offset_aims`] of a sheet's controls `points` (its faces `faces`, its fully sharp edges
+/// `sharp`) kept within what the cage allows. An aim that leans by more than [`LEAN`] allows
+/// both off the same aim taken on the cage itself ([`offset_aims`] of `points`: the cage normal
+/// times `distance`, or on a crease the mitre of the cage's two sides) and off the cage normal
+/// is replaced by the aim on the cage, as Thicken moved every point along its cage normal
+/// before it aimed at the limit surface. Then at a point on a crease (a fully sharp edge
+/// between two faces) a mitre longer than `distance` is shortened so that it steps at most
+/// [`REACH`] of each other edge from the point along it, but never below `distance`: so on the
+/// inside of a fold whose faces are narrow, the copy is thinner instead of folding over.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`]: a distance that is not finite, an aim count other than the
+/// points', more points or faces than an editable cage has, a face of fewer than three corners
+/// or naming a point the sheet does not have, a corner that is not a finite point, and a point
+/// whose aim on the cage is the plain one but whose faces have no normal.
+pub fn bound_aims(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    sharp: &[[usize; 2]],
+    aims: &[Vec3],
+    distance: f64,
+) -> Result<Vec<Vec3>> {
+    if !distance.is_finite() || aims.len() != points.len() {
+        return Err(bad(
+            "bounded aims need a finite distance and one aim a point",
+        ));
+    }
+    let on_cage = offset_aims(points, faces, sharp, points.len(), distance)?;
+    let normals = control_normals(points, faces)?;
+    // Each edge with the number of faces on it.
+    let mut edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for face in faces {
+        for (k, &a) in face.iter().enumerate() {
+            let b = *face
+                .get((k + 1) % face.len())
+                .ok_or_else(|| bad("invalid normal control"))?;
+            *edges.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    let creases: std::collections::BTreeSet<(usize, usize)> = sharp
+        .iter()
+        .map(|&[a, b]| (a.min(b), a.max(b)))
+        .filter(|edge| edges.get(edge) == Some(&2))
+        .collect();
+    let mut around = vec![Vec::new(); points.len()];
+    for &(a, b) in edges.keys() {
+        around
+            .get_mut(a)
+            .ok_or_else(|| bad("invalid normal control"))?
+            .push(b);
+        around
+            .get_mut(b)
+            .ok_or_else(|| bad("invalid normal control"))?
+            .push(a);
+    }
+    let crease = |v: usize, w: usize| creases.contains(&(v.min(w), v.max(w)));
+    Ok(points
+        .iter()
+        .zip(aims)
+        .zip(&around)
+        .zip(normals.into_iter().zip(on_cage))
+        .enumerate()
+        .map(|(v, (((&p, &aim), near), (normal, cage)))| {
+            let along = |toward: Vec3| {
+                toward.length() > 0.0 && aim.dot(toward) >= LEAN * aim.length() * toward.length()
+            };
+            let aim = if along(cage) || along(normal * distance.signum()) {
+                aim
+            } else {
+                cage
+            };
+            let length = aim.length();
+            if near.iter().any(|&w| crease(v, w)) {
+                let shorter = near
+                    .iter()
+                    .filter(|&&w| !crease(v, w))
+                    .filter_map(|&w| points.get(w))
+                    .fold(1.0_f64, |k, &q| {
+                        let edge = q - p;
+                        let step = aim.dot(edge) / edge.length();
+                        if step > 0.0 {
+                            k.min(REACH * edge.length() / step)
+                        } else {
+                            k
+                        }
+                    });
+                if shorter < 1.0 && length > distance.abs() {
+                    return aim * (distance.abs().max(shorter * length) / length);
+                }
+            }
+            aim
+        })
+        .collect())
+}
+
 /// The faces of `round` (the faces round the point `v`) in two sides, where the fully sharp
 /// edges `sharp` part them into exactly two: faces meeting at an edge from `v` that is not
 /// sharp are on one side. `None` for one side or more than two.
@@ -631,15 +737,15 @@ fn two_sides(
 
 /// Most rounds [`offset_limit`] takes. Each round shrinks the miss of a mode by `1 - λ`, `λ` its
 /// eigenvalue of the limit-point matrix: 1/9 at the least on a regular grid, 1/12 on an open box
-/// of one face a side, down to about 0.027 seen round nested points of two and three edges, so
-/// that a miss halves in at most 26 rounds there. It is 0 on a closed box of one face a side,
-/// which a Form can hold beside its open sheet: unless that box is even, no controls give the
-/// wall there and the miss stops shrinking ([`STALLED_ROUNDS`]).
+/// of one face a side, 0.027 round nested points of two and three edges, down to about 0.018
+/// seen on an open sheet, where a miss takes about 38 rounds to halve. It is 0 on a closed box
+/// of one face a side, which a Form can hold beside its open sheet: unless that box is even, no
+/// controls give the wall there and the miss stops shrinking ([`STALLED_ROUNDS`]).
 const OFFSET_ROUNDS: usize = 2000;
 
 /// Rounds without the miss halving after which [`offset_limit`] stops and keeps the controls of
-/// the round in which it last halved: about four times the 26 rounds a halving takes at the
-/// least eigenvalue seen above 0. Running on would only add the remaining miss to a mode the
+/// the round in which it last halved: well over the 38 rounds a halving takes at the least
+/// eigenvalue seen above 0. Running on would only add the remaining miss to a mode the
 /// limit points do not see (the closed box's alternating one), and the controls would drift.
 const STALLED_ROUNDS: usize = 100;
 
@@ -650,8 +756,9 @@ const STALLED_ROUNDS: usize = 100;
 /// point misses its aim by more than a millionth of `distance` (and 1e-11 mm), the first guess
 /// untouched where it already does; so a flat sheet in a coordinate plane moves by exactly its
 /// aims. Where the miss stops halving ([`STALLED_ROUNDS`]) or [`OFFSET_ROUNDS`] run out, the
-/// moves of the round in which it last halved are returned: the best that was reached, never
-/// worse than the aims themselves. The wall is then not exact there.
+/// moves of the round in which it last halved are returned: within a factor of two of the lowest
+/// miss reached, and no worse than the aims themselves. The stop is for the whole sheet, so then
+/// no limit point is exact, also on an open sheet beside the part that stalls.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`]: a distance, control, aim or weight that is not finite, a row
@@ -1127,6 +1234,70 @@ mod tests {
         assert!(offset_aims(&points, &faces, &[], 6, f64::NAN).is_err());
         assert!(offset_aims(&points, &faces, &[], 7, 2.0).is_err());
         assert!(offset_aims(&points, &[vec![0, 1]], &[], 2, 2.0).is_err());
+    }
+
+    #[test]
+    fn bound_aims_shorten_a_mitre_on_narrow_faces_and_turn_back_a_leaning_aim() {
+        // The 90° fold of unit squares: flat (normal +Z) and standing at x = 0 (normal -X),
+        // crease 0-1. Inside, the mitre (-2, 0, 2) steps 2 along both unit edges from point 0, so
+        // it is shortened to the distance, along the bisector.
+        let fold = [
+            Vec3::ZERO,
+            Vec3::Y,
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 1.0, 0.0),
+            Vec3::Z,
+            Vec3::new(0.0, 1.0, 1.0),
+        ];
+        let faces = [vec![2, 0, 1, 3], vec![0, 4, 5, 1]];
+        let mitre = Vec3::new(-2.0, 0.0, 2.0);
+        let aims = [
+            mitre,
+            mitre,
+            Vec3::Z * 2.0,
+            Vec3::Z * 2.0,
+            Vec3::X * -2.0,
+            Vec3::X * -2.0,
+        ];
+        let bound = bound_aims(&fold, &faces, &[[0, 1]], &aims, 2.0).unwrap();
+        let half = 2.0_f64.sqrt();
+        assert!((bound[0] - Vec3::new(-half, 0.0, half)).length() < 1e-12);
+        assert_eq!(&bound[2..], &aims[2..]);
+        // On the crease, an aim 45° off both the cage's mitre and its normal (-1, 0, 1) turns
+        // back to that mitre before it is shortened.
+        let mut turned = aims;
+        turned[1] = Vec3::Z * 2.0;
+        let bound = bound_aims(&fold, &faces, &[[0, 1]], &turned, 2.0).unwrap();
+        assert!((bound[1] - Vec3::new(-half, 0.0, half)).length() < 1e-12);
+        // Faces ten times wider: the mitre steps less than 0.75 of them and stays as it is;
+        // outside the fold it steps away from them and stays too.
+        let wide: Vec<Vec3> = fold.iter().map(|&p| p * 10.0).collect();
+        assert_eq!(
+            bound_aims(&wide, &faces, &[[0, 1]], &aims, 2.0).unwrap(),
+            aims
+        );
+        let outside: Vec<Vec3> = aims.iter().map(|&a| a * -1.0).collect();
+        assert_eq!(
+            bound_aims(&fold, &faces, &[[0, 1]], &outside, -2.0).unwrap(),
+            outside
+        );
+        // A flat square, normal +Z: an aim turned over, and one 45° off, move along +Z; one
+        // 26.6° off stays.
+        let square = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
+        let leaning = [
+            Vec3::Z * -2.0,
+            Vec3::new(1.0, 0.0, 2.0),
+            Vec3::new(half, 0.0, half),
+            Vec3::Z * 2.0,
+        ];
+        let bound = bound_aims(&square, &[vec![0, 1, 2, 3]], &[], &leaning, 2.0).unwrap();
+        assert_eq!(
+            bound,
+            vec![Vec3::Z * 2.0, leaning[1], Vec3::Z * 2.0, Vec3::Z * 2.0]
+        );
+        // Refused: no finite distance, an aim count other than the points'.
+        assert!(bound_aims(&square, &[vec![0, 1, 2, 3]], &[], &leaning, f64::NAN).is_err());
+        assert!(bound_aims(&square, &[vec![0, 1, 2, 3]], &[], &leaning[..3], 2.0).is_err());
     }
 
     #[test]

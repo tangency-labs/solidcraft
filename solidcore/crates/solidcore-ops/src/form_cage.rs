@@ -168,6 +168,21 @@ pub fn offset_aims(
         .map(|result| result.into_iter().map(record_vec3).collect())
 }
 
+/// The aims of a sheet's controls kept within what its cage allows
+/// (`solidcore::form_cage::bound_aims`).
+pub fn bound_aims(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    sharp: &[[usize; 2]],
+    aims: &[Vec3],
+    distance: f64,
+) -> solidcore::Result<Vec<Vec3>> {
+    let points = checked_controls(points)?;
+    let aims = aims.iter().copied().map(vec3).collect::<Vec<_>>();
+    kernel::bound_aims(&points, faces, sharp, &aims, distance)
+        .map(|result| result.into_iter().map(record_vec3).collect())
+}
+
 /// A sheet's controls moved so that its limit points move by `aims`
 /// (`solidcore::form_cage::offset_limit`); `rows` is its limit-point map.
 pub fn offset_limit(

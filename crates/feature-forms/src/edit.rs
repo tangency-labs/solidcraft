@@ -465,7 +465,8 @@ impl Cage {
     /// themselves by `distance` left a curved wall thinner: 9.8 % on a tube of eight sides. On a
     /// sharp crease the limit point goes `distance` off both sides up to a fold of 120°, and
     /// twice `distance` along the bisector beside a sharper one (`offset_aims`). Where no
-    /// controls give every aim (a closed box of one face a side), the best reached is kept.
+    /// controls give every aim (a closed box of one face a side in the Form), the controls kept
+    /// miss by at most twice the least miss reached, everywhere in the Form: close, not exact.
     fn limit_offset(&self, distance: f64) -> Result<Vec<Vec3>> {
         use solidcraft_kernel::form_services::form_cage;
         let aims = self.limit_aims(distance)?;
@@ -484,7 +485,13 @@ impl Cage {
             fine = fine.step()?;
         }
         let sharp: Vec<[usize; 2]> = fine.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.edge).collect();
-        form_cage::offset_aims(&fine.limit_vertices()?, &fine.faces, &sharp, self.points.len(), distance).map_err(|error| bad(&error.to_string()))
+        let aims = form_cage::offset_aims(&fine.limit_vertices()?, &fine.faces, &sharp, self.points.len(), distance)
+            .map_err(|error| bad(&error.to_string()))?;
+        // Kept within what the cage allows: an aim leaning far off both the aim taken on the cage
+        // and the cage normal takes the aim on the cage, and a mitre is shortened on the inside of
+        // a fold whose faces are narrow.
+        let creased: Vec<[usize; 2]> = self.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.edge).collect();
+        form_cage::bound_aims(&self.points, &self.faces, &creased, &aims, distance).map_err(|error| bad(&error.to_string()))
     }
     pub fn thicken(&self, distance: f64, sharp: bool) -> Result<Self> {
         self.validate()?;
@@ -1665,11 +1672,13 @@ mod tests {
         // The flat side's faces run +X then +Y, its normal +Z; the standing side's +Z then +Y,
         // its normal -X. Each side's limit surface is its plane, so the copy's must be that plane
         // moved by the thickness: z = d where x <= 0 on the flat side and the crease, x = -d where
-        // z >= 0 on the standing side and the crease.
-        for (left, up) in [(10.0, 10.0), (10.0, 1.0)] {
+        // z >= 0 on the standing side and the crease. Inside the fold with 1 mm faces standing (2
+        // mm), the crease's mitre would step 2 mm up them, so it is shortened and the wall there
+        // is not exact; outside it is.
+        for (left, up, distances) in [(10.0, 10.0, &[2.0, -2.0][..]), (10.0, 1.0, &[-2.0][..])] {
             let sheet = folded(left, up);
             let n = sheet.points.len();
-            for distance in [2.0, -2.0] {
+            for &distance in distances {
                 let limit = sheet.thicken(distance, true).unwrap().limit_vertices().unwrap();
                 for i in 0..n {
                     let column = i % 7;
@@ -1682,6 +1691,133 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn inside_a_sharp_fold_the_copy_does_not_fold_over_where_its_faces_are_narrow() {
+        // 90° fold, 10 mm faces, 10 mm thick on the inside: the full mitre would step the crease
+        // 10 mm along each side and the flat side's copy would fold back over itself (from 8 mm
+        // on); shortened to step 7.5 mm, its points stay in order along the flat side.
+        let sheet = folded(10.0, 10.0);
+        let n = sheet.points.len();
+        let thick = sheet.thicken(10.0, true).unwrap();
+        let copy = Cage { points: thick.points[n..].to_vec(), ..sheet.clone() };
+        let (source, copy) = (sheet.refined(2).unwrap().limit_vertices().unwrap(), copy.refined(2).unwrap().limit_vertices().unwrap());
+        let mut row: Vec<usize> =
+            (0..source.len()).filter(|&i| source[i].z.abs() < 1e-9 && (source[i].y - 10.0).abs() < 1e-9 && source[i].x < 1e-9).collect();
+        row.sort_by(|&a, &b| source[a].x.total_cmp(&source[b].x));
+        assert!(row.len() > 8);
+        for pair in row.windows(2) {
+            assert!(copy[pair[1]].x > copy[pair[0]].x, "the copy folds over at x {}", source[pair[1]].x);
+        }
+    }
+    /// The farthest the limit surface of `copy` (a sheet of `sheet`'s faces), off its rim, is from
+    /// the thickness `distance` off `sheet`'s: each refined limit point of the copy against the
+    /// triangles of the sheet's limit surface refined three times.
+    fn worst_wall(sheet: &Cage, copy: &[Vec3], distance: f64) -> f64 {
+        let fine = sheet.refined(3).unwrap();
+        let surface = fine.limit_vertices().unwrap();
+        let triangles: Vec<[Vec3; 3]> =
+            fine.faces.iter().flat_map(|f| [[surface[f[0]], surface[f[1]], surface[f[2]]], [surface[f[0]], surface[f[2]], surface[f[3]]]]).collect();
+        let copy = Cage { points: copy.to_vec(), ..sheet.clone() }.refined(2).unwrap();
+        let rim: BTreeSet<usize> = copy.boundary_loops().unwrap().concat().into_iter().collect();
+        let limit = copy.limit_vertices().unwrap();
+        (0..limit.len())
+            .filter(|i| !rim.contains(i))
+            .map(|i| {
+                let near = |[a, b, c]: [Vec3; 3]| limit[i].dist(cad_geom::simplify::closest_on_triangle(limit[i], a, b, c));
+                (triangles.iter().fold(f64::INFINITY, |d, &t| d.min(near(t))) - distance.abs()).abs()
+            })
+            .fold(0.0, f64::max)
+    }
+    /// A sheet of 4 x 4 faces 10 mm wide, bent to z = `bend` (x - 20)², with its corner at the
+    /// origin dragged in by `drag` along x and y.
+    fn dragged(bend: f64, drag: f64) -> Cage {
+        moved(bend, 0, Vec3::new(drag, drag, 0.0))
+    }
+    /// The sheet of [`dragged`] with its column at x = 20 fully sharp and that column's rim end,
+    /// at (20, 0), moved by `by`.
+    fn creased(bend: f64, by: Vec3) -> Cage {
+        let column: Vec<[usize; 2]> = (0..4).map(|j| [j * 5 + 2, (j + 1) * 5 + 2]).collect();
+        moved(bend, 2, by).with_creases(&column, &[], 10.0).unwrap()
+    }
+    fn moved(bend: f64, point: usize, by: Vec3) -> Cage {
+        let mut points = Vec::new();
+        for j in 0..5 {
+            for i in 0..5 {
+                let x = 10.0 * i as f64;
+                points.push(Vec3::new(x, 10.0 * j as f64, bend * (x - 20.0) * (x - 20.0)));
+            }
+        }
+        points[point] += by;
+        let faces = (0..4).flat_map(|j| (0..4).map(move |i| vec![j * 5 + i, j * 5 + i + 1, (j + 1) * 5 + i + 1, (j + 1) * 5 + i])).collect();
+        Cage { points, faces, ..Default::default() }
+    }
+    #[test]
+    fn a_rim_corner_dragged_in_moves_its_copy_as_the_released_thicken_did() {
+        // Flat: from a drag of about 7 mm the limit surface folds beside the corner and its
+        // normal there points down; the corner then moves along its cage normal, so the copy is
+        // the sheet moved by the thickness, to the bit.
+        for distance in [2.0, -2.0] {
+            let flat = dragged(0.0, 7.5);
+            let thick = flat.thicken(distance, true).unwrap();
+            for (copy, source) in thick.points[flat.points.len()..].iter().zip(&flat.points) {
+                assert_eq!(*copy, *source + Vec3::Z * distance);
+            }
+        }
+        // Slightly bent: no farther off the thickness than moving every control along its cage
+        // normal (the released Thicken) leaves it.
+        let bent = dragged(0.002, 7.5);
+        let normals = crate::pull::point_normals(&bent.points, &bent.faces).unwrap();
+        let released: Vec<Vec3> = bent.points.iter().zip(&normals).map(|(p, n)| *p + n.unwrap() * 2.0).collect();
+        let n = bent.points.len();
+        let (now, before) = (worst_wall(&bent, &bent.thicken(2.0, true).unwrap().points[n..], 2.0), worst_wall(&bent, &released, 2.0));
+        assert!(now <= before + 1e-3, "{now} off the thickness, released {before}");
+    }
+    #[test]
+    fn the_rim_end_of_a_crease_dragged_moves_its_copy_as_the_released_thicken_did() {
+        // Flat, the crease's end moved 12 mm along it: the limit surface folds beside it, and its
+        // aim leans far off the cage's (here +Z on both sides of the crease), so it takes that one
+        // and the copy is the sheet moved by the thickness, to the bit.
+        for distance in [2.0, -2.0] {
+            let flat = creased(0.0, Vec3::new(0.0, 12.0, 0.0));
+            let thick = flat.thicken(distance, true).unwrap();
+            for (copy, source) in thick.points[flat.points.len()..].iter().zip(&flat.points) {
+                assert_eq!(*copy, *source + Vec3::Z * distance);
+            }
+        }
+        // Slightly bent, the end dragged in by 7 mm along x and y: no farther off the thickness
+        // than moving every control along its cage normal leaves it.
+        for distance in [2.0, -2.0] {
+            let bent = creased(0.002, Vec3::new(7.0, 7.0, 0.0));
+            let normals = crate::pull::point_normals(&bent.points, &bent.faces).unwrap();
+            let released: Vec<Vec3> = bent.points.iter().zip(&normals).map(|(p, n)| *p + n.unwrap() * distance).collect();
+            let n = bent.points.len();
+            let now = worst_wall(&bent, &bent.thicken(distance, true).unwrap().points[n..], distance);
+            let before = worst_wall(&bent, &released, distance);
+            assert!(now <= before + 1e-3, "{distance}: {now} off the thickness, released {before}");
+        }
+    }
+    #[test]
+    fn a_crease_point_dragged_off_a_wavy_sheet_keeps_the_aims_its_neighbours_had() {
+        // A wavy sheet of 4 x 4 faces with columns 10, 3, 10 and 3 mm wide and rows 10, 5, 10 and
+        // 3 mm, sharp along x = 10 from the rim to the last row, the crease's second point dragged
+        // by (4.4, -7.6, 1.1). The cage's own mitre at the crease's rim end leans far off, but its
+        // aim does not lean off its cage normal and is kept: the wall is no farther off the
+        // thickness than with every control moved along its cage normal.
+        let (xs, ys) = ([0.0, 10.0, 13.0, 23.0, 26.0], [0.0, 10.0, 15.0, 25.0, 28.0_f64]);
+        let mut points: Vec<Vec3> =
+            ys.iter().flat_map(|&y| xs.map(|x: f64| Vec3::new(x, y, 2.0 * (x / 7.0).det_sin() * (y / 9.0).det_cos()))).collect();
+        points[6] += Vec3::new(4.4, -7.6, 1.1);
+        let faces = (0..4).flat_map(|j| (0..4).map(move |i| vec![j * 5 + i, j * 5 + i + 1, (j + 1) * 5 + i + 1, (j + 1) * 5 + i])).collect();
+        let sheet = Cage { points, faces, ..Default::default() }.with_creases(&[[1, 6], [6, 11], [11, 16]], &[], 10.0).unwrap();
+        for distance in [2.0, -2.0] {
+            let normals = crate::pull::point_normals(&sheet.points, &sheet.faces).unwrap();
+            let released: Vec<Vec3> = sheet.points.iter().zip(&normals).map(|(p, n)| *p + n.unwrap() * distance).collect();
+            let n = sheet.points.len();
+            let now = worst_wall(&sheet, &sheet.thicken(distance, true).unwrap().points[n..], distance);
+            let before = worst_wall(&sheet, &released, distance);
+            assert!(now <= before + 1e-3, "{distance}: {now} off the thickness, released {before}");
         }
     }
     #[test]
