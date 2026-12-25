@@ -2000,6 +2000,105 @@ fn a_printed_length_reads_back_as_it_was_rounded() {
     assert!(decimal(f64::NAN, "mm", 1).is_nan());
 }
 
+/// The second unit's limits never allow more than the printed text does (#22084), and are the widest that
+/// do at their decimals. Read off the paper: every number is parsed from the text as it prints, and compared as
+/// whole numbers, with no floating point between them. Lengths of either sign, millimetres to inches and back,
+/// decimals and fractions, tolerances of both forms with deviations of either sign.
+#[test]
+fn a_second_units_limits_stay_inside_the_printed_ones() {
+    // A text's number in 1e-12ths, `-3 15/16` too.
+    let read = |text: &str| -> i128 {
+        let one = 1_000_000_000_000i128;
+        let text = text.trim().trim_start_matches('+').replace('\u{2212}', "-");
+        let (sign, text) = text.strip_prefix('-').map_or((1, text.as_str()), |rest| (-1, rest));
+        let decimal = |text: &str| -> i128 {
+            let (whole, places) = text.split_once('.').unwrap_or((text, ""));
+            whole.parse::<i128>().unwrap() * one + format!("{places:0<12}").parse::<i128>().unwrap()
+        };
+        let part = |text: &str| -> i128 {
+            let Some((up, down)) = text.split_once('/') else { return decimal(text) };
+            let (up, down) = (up.parse::<i128>().unwrap() * one, down.parse::<i128>().unwrap());
+            assert_eq!(up % down, 0, "{text}");
+            up / down
+        };
+        sign * text.split(' ').map(part).sum::<i128>()
+    };
+    let mut seed = 0x2208_4a11_0fe5_0001u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (drawing, added) = measured();
+    let mut d = drawing.dimension(added[0]).unwrap().clone();
+    let point = NumberFormat::default();
+    let (mut compared, mut empty) = (0, 0);
+    for case in 0..20_000 {
+        // A number up to `most`, with up to `places` decimals, so that many land on a step.
+        let mut number = |most: u64, places: u32| {
+            let scale = 10u64.pow(next() as u32 % (places + 1));
+            let sign = if next() % 2 == 0 { 1.0 } else { -1.0 };
+            sign * (next() % (most * scale + 1)) as f64 / scale as f64
+        };
+        // Typed in millimetres or in inches, whichever the drawing is in.
+        let typed_in = [1.0, 25.4][case % 2];
+        let value = number([1, 40, 3000][case % 3], 9) * typed_in;
+        let [plus, minus] = [number(1, 5), number(1, 5)].map(|by| by * typed_in);
+        let (plus, minus) = match case % 5 {
+            0 => (plus.abs(), plus.abs()),
+            1 | 2 => (plus.abs(), minus.abs()),
+            _ => (plus.max(-minus), minus.max(-plus)),
+        };
+        d.decimals = (next() % 7) as u8;
+        let limits = case % 7 == 0;
+        d.tolerance = Some(if limits {
+            DimensionTolerance::Limits { upper: value + plus, lower: value - minus }
+        } else {
+            DimensionTolerance::PlusMinus { plus, minus }
+        });
+        let units = ["mm", "in"][(case / 2) % 2];
+        let format = if units == "in" && case % 11 == 0 { LengthFormat::FractionalInch { denominator: 64 } } else { LengthFormat::Decimal };
+        let other = AlternateUnit { unit: ["in", "mm"][(case / 2) % 2].into(), decimals: (next() % 9) as u8, place: AlternatePlacement::Brackets };
+
+        let shown = profiled_label(LabelKind::Length, value, units, d.decimals, format, point);
+        let measured = Measured { value, foreshortened: false };
+        let (text, ..) = resolve_display(&d, Some(measured), Some(LabelKind::Length), Some(&shown), units, format);
+        let text = text.unwrap();
+        // What the paper allows, the lower limit first.
+        let (low, high) = if limits {
+            let (upper, lower) = text.split_once('/').unwrap();
+            (read(lower), read(upper))
+        } else {
+            let by = text.strip_prefix(shown.as_str()).unwrap();
+            let (upper, lower) = match by.split_once('\u{b1}') {
+                Some((_, both)) => (read(both), -read(both)),
+                None => by.split_once('/').map(|(upper, lower)| (read(upper), read(lower))).unwrap(),
+            };
+            (read(&shown) + lower, read(&shown) + upper)
+        };
+        // 25.4 mm is one inch exactly: both sides as whole numbers of the same thing.
+        let (first, second) = if units == "mm" { (10, 254) } else { (254, 10) };
+        let (lower, upper) = limits_shown_mm(&d, value, units, format, &point).unwrap();
+        let step = 10i128.pow(12 - u32::from(other.decimals));
+        let Some(limits) = second_limits(lower, upper, units, &other, &point) else {
+            // Nothing prints only when no step is inside.
+            let steps_up_to = |limit: i128| (limit * first).div_euclid(second * step);
+            assert!(steps_up_to(high) * second * step < low * first, "case {case}: {text} has a step at {} decimals", other.decimals);
+            empty += 1;
+            continue;
+        };
+        let (upper, lower) = limits.number.text.split_once('/').unwrap();
+        let (upper, lower) = (read(upper) * second, read(lower) * second);
+        let (low, high, step) = (low * first, high * first, step * second);
+        let said = || format!("case {case}: {text} {units} [{} {}]", limits.number.text, limits.unit);
+        assert!(low <= lower && lower <= upper && upper <= high, "{} reaches outside", said());
+        assert!(lower - step < low && upper + step > high, "{} leaves out a step", said());
+        compared += 1;
+    }
+    assert!(compared > 10_000 && empty > 500, "{compared} compared, {empty} with nothing to show");
+}
+
 /// An angle's line (#33251) is saved as an angle's edge always was, bare, or as `{"axis": face}`
 /// for a cylinder's or cone's axis, and reads back as it was saved. An axis with another field, and
 /// an edge wrapped as `{"edge": …}`, are not an angle's line; a face's name past a reference's

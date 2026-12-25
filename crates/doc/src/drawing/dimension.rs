@@ -172,6 +172,34 @@ fn length_shown_mm(mm: f64, units: &str, decimals: u8, format: LengthFormat, num
     })
 }
 
+/// The lower and the upper limit the text of `d`, measuring `value`, allows as it is printed, in model
+/// millimetres: 25.44 mm printed 25.4 ±0.1 allows 25.3 to 25.5, and each deviation or limit counts as rounded
+/// too. None without a tolerance, or with a fit code, whose limits are ISO 286's.
+fn limits_shown_mm(d: &Dimension, value: f64, units: &str, format: LengthFormat, number: &NumberFormat) -> Option<(f64, f64)> {
+    // The tolerance's own numbers are always decimals, in the default style.
+    let shown = |mm: f64, places: u8| length_shown_mm(mm, units, places, LengthFormat::Decimal, &NumberFormat::default());
+    let places = |numbers| tolerance_places(d.decimals, numbers, unit_scale(units).0);
+    match d.tolerance.as_ref()? {
+        DimensionTolerance::PlusMinus { plus, minus } => {
+            let (nominal, places) = (length_shown_mm(value, units, d.decimals, format, number), places([*plus, *minus]));
+            // One printed after a ± is the upper one.
+            let minus = if is_symmetric(*plus, *minus) { plus } else { minus };
+            Some((nominal - shown(*minus, places), nominal + shown(*plus, places)))
+        }
+        DimensionTolerance::Limits { upper, lower } => {
+            let places = places([*upper, *lower]);
+            Some((shown(*lower, places), shown(*upper, places)))
+        }
+        DimensionTolerance::Fit { .. } => None,
+    }
+}
+
+/// How many decimals a tolerance's two `numbers` print with, beside a number with `decimals`: as many as they
+/// need, `scale` turning them into the unit shown.
+fn tolerance_places(decimals: u8, numbers: [f64; 2], scale: f64) -> u8 {
+    numbers.into_iter().fold(decimals, |places, number| places.max(needed_decimals(number * scale))).min(MAX_DECIMALS)
+}
+
 /// Whether showing `shown` for `value` leaves `value` outside the shown nominal's tolerance
 /// (`lower` to `upper` from it, all in model millimetres), as [`DimensionWarning::RoundingOutsideTolerance`]
 /// says for a decimal. A nominal rounding doesn't move never warns.
@@ -2594,18 +2622,7 @@ impl<'a> Lookup<'a> {
             && !hides_number
             && let Some(nominal) = second(m.value)
         {
-            // The limits a tolerance allows. They are the printed number's, not the unrounded one's: 25.44 mm
-            // printed 25.4 ±0.1 allows 25.3 to 25.5. A fit code's come from ISO 286, so its second value
-            // is the nominal's, after the code.
-            let limits = match &d.tolerance {
-                Some(DimensionTolerance::PlusMinus { plus, minus }) => {
-                    let printed = length_shown_mm(m.value, units, d.decimals, format, &rules);
-                    Some((printed - minus, printed + plus))
-                }
-                Some(DimensionTolerance::Limits { upper, lower }) => Some((*lower, *upper)),
-                None | Some(DimensionTolerance::Fit { .. }) => None,
-            };
-            let second = match limits {
+            let second = match limits_shown_mm(d, m.value, units, format, &rules) {
                 None => Some(nominal),
                 Some((lower, upper)) => second_limits(lower, upper, units, alternate, &rules),
             };
@@ -4094,7 +4111,7 @@ fn resolve_display(
             (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(fit.clone())), warnings)
         }
         DimensionTolerance::PlusMinus { plus, minus } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*plus * display_scale)).max(needed_decimals(*minus * display_scale)).min(MAX_DECIMALS);
+            let tol_decimals = tolerance_places(d.decimals, [*plus, *minus], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
                 number: NumberFormat::default(),
@@ -4160,7 +4177,7 @@ fn resolve_display(
             }
         }
         DimensionTolerance::Limits { upper, lower } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*upper * display_scale)).max(needed_decimals(*lower * display_scale)).min(MAX_DECIMALS);
+            let tol_decimals = tolerance_places(d.decimals, [*upper, *lower], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
                 number: NumberFormat::default(),

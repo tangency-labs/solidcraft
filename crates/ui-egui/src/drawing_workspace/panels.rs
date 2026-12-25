@@ -1178,9 +1178,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                 let current = [inherited, choices[1], choices[2], choices[3], choices[4]].get(form.title_block).copied().unwrap_or(inherited);
                 ui_kit::row(fields, tr!("ui.drawing_panel.title_block"), |ui| {
                     ui_kit::dropdown_menu(ui, "drawing_add_sheet_block", current, |ui| {
-                        // The compact block is larger than the standard one: a sheet that has it keeps it
-                        // (the first choice), and a new one isn't offered it.
-                        for (index, label) in [(0, choices[0]), (1, choices[1]), (4, choices[4]), (2, choices[2])] {
+                        for (index, label) in [(0, choices[0]), (1, choices[1]), (4, choices[4]), (2, choices[2]), (3, choices[3])] {
                             if ui_kit::list_picker(ui, &format!("drawing_add_sheet_block_{index}"), label, form.title_block == index).clicked() {
                                 form.title_block = index;
                                 ui.close();
@@ -1822,10 +1820,6 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
     ui_kit::row(ui, tr!("ui.drawing_panel.title_block"), |ui| {
         ui_kit::dropdown_menu(ui, "drawing_sheet_title_block", current, |ui| {
             for (label, value) in [(built_in, json!("built-in")), (iso_7200, json!("iso-7200")), (compact, json!("compact")), (none, Value::Null)] {
-                // Larger than the standard one, so offered only to a sheet that has it.
-                if label == compact && current != compact {
-                    continue;
-                }
                 if ui_kit::list_picker(ui, label, label, current == label).clicked() {
                     if current != label {
                         replacement = Some(value);
