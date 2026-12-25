@@ -15,8 +15,10 @@ use crate::values::Aabb3;
 pub struct TrianglePart {
     /// The box of its triangles.
     pub bounds: Aabb3,
-    /// A corner of its first triangle.
-    pub corner: Vec3,
+    /// Corners of it: one of its first triangle, then the least and the greatest in x, in y and in
+    /// z, the first met of equal ones. They lie as far apart as the part reaches, so of a part that
+    /// comes near a surface with one of them another is clear of it.
+    pub corners: [Vec3; 7],
 }
 
 impl TrianglePart {
@@ -67,12 +69,25 @@ pub fn triangle_parts(triangles: impl IntoIterator<Item = [Vec3; 3]>) -> Vec<Tri
             let [corner, ..] = *corners;
             parts.push(TrianglePart {
                 bounds: Aabb3::EMPTY,
-                corner,
+                corners: [corner; 7],
             });
         }
         if let Some(part) = parts.get_mut(k) {
+            let [_, x0, x1, y0, y1, z0, z1] = &mut part.corners;
             for p in corners {
                 part.bounds.add(*p);
+                for (farther, end) in [
+                    (p.x < x0.x, &mut *x0),
+                    (p.x > x1.x, &mut *x1),
+                    (p.y < y0.y, &mut *y0),
+                    (p.y > y1.y, &mut *y1),
+                    (p.z < z0.z, &mut *z0),
+                    (p.z > z1.z, &mut *z1),
+                ] {
+                    if farther {
+                        *end = *p;
+                    }
+                }
             }
         }
     }
@@ -107,14 +122,26 @@ mod tests {
         .to_vec()
     }
 
+    /// The corners of `cube` in the order of its triangles: (0, 0, 0), (0, 1, 0), (1, 1, 0) in the
+    /// first one, (1, 0, 0) in the second and (0, 0, 1) in the third. So the first with the
+    /// greatest x is (1, 1, 0), with the greatest y (0, 1, 0) and with the greatest z (0, 0, 1).
     fn part(lo: [f64; 3], size: f64) -> TrianglePart {
         let min = Vec3::new(lo[0], lo[1], lo[2]);
+        let at = |x: f64, y: f64, z: f64| min + Vec3::new(x * size, y * size, z * size);
         TrianglePart {
             bounds: Aabb3 {
                 min,
                 max: min + Vec3::new(size, size, size),
             },
-            corner: min,
+            corners: [
+                min,
+                min,
+                at(1.0, 1.0, 0.0),
+                min,
+                at(0.0, 1.0, 0.0),
+                min,
+                at(0.0, 0.0, 1.0),
+            ],
         }
     }
 
@@ -162,7 +189,12 @@ mod tests {
         assert_eq!(triangle_parts([a, b]).len(), 2);
         let parts = triangle_parts([a, b, across]);
         assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].corner, at(0.0));
+        // Along x from 0 to 9, along y first up at 0; nothing is off z = 0.
+        let first = at(0.0);
+        assert_eq!(
+            parts[0].corners,
+            [first, first, at(9.0), first, up(0.0), first, first]
+        );
         assert_eq!(parts[0].bounds.max, Vec3::new(9.0, 1.0, 0.0));
         let minus = [Vec3::new(-0.0, -0.0, 0.0), at(-1.0), up(-1.0)];
         assert_eq!(triangle_parts([a, minus]).len(), 1);

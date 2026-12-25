@@ -1050,7 +1050,7 @@ fn answer(s: &Session, sweep: &Sweep, tried: Tried, started: web_time::Instant) 
     let Sweep { motion, positions, step, threshold, contact_tolerance: tolerance, cache, whole, moving, .. } = sweep;
     let (threshold, tolerance) = (*threshold, *tolerance);
     let cancelled = solidcraft_kernel::watch::cancelled;
-    let Tried { mut states, intended, pairs_culled, mut measurements, mut budget, gaps } = tried;
+    let Tried { mut states, intended, pairs_culled, mut measurements, mut budget, mut gaps } = tried;
 
     // First contacts: the first position in contact, or with `contact_tolerance` the middle of
     // the interval, halved until it is that small, between it and the clear position before it.
@@ -1114,6 +1114,10 @@ fn answer(s: &Session, sweep: &Sweep, tried: Tried, started: web_time::Instant) 
                                     *first = Some((lo + hi) / 2.0);
                                 }
                                 *bracket = None;
+                                if let (Some(gaps), Some(st)) = (gaps.as_mut(), states.get_mut(i)) {
+                                    gaps.missed(i, [a, b], mid);
+                                    st.unchecked += 1;
+                                }
                             }
                         }
                     }
@@ -1491,6 +1495,7 @@ mod pose_counts {
         static MEASUREMENT_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
         static DESIGN_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
         static DISPLAY_PAST: Cell<Option<f64>> = const { Cell::new(None) };
+        static REPLIES_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
     pub(super) fn record() {
@@ -1528,8 +1533,13 @@ mod pose_counts {
     }
 
     /// A reply of `inspect.clearance` with every gap past the [`DisplayGapGuard`]'s as it is where
-    /// the search on the exact faces came to nothing: taken from the display triangles.
+    /// the search on the exact faces came to nothing: taken from the display triangles. Once the
+    /// [`NoReplyGuard`]'s have run out, one that says nothing of any pair.
     pub(super) fn measured(mut reply: super::Value) -> super::Value {
+        let left = REPLIES_LEFT.with(|c| c.replace(c.get().map(|left| left.saturating_sub(1))));
+        if left == Some(0) {
+            return super::Value::Null;
+        }
         let past = DISPLAY_PAST.with(Cell::get);
         for n in reply.get_mut("near").and_then(super::Value::as_array_mut).into_iter().flatten() {
             let gap = n.get("distance_mm").and_then(super::Value::as_f64);
@@ -1553,6 +1563,22 @@ mod pose_counts {
     impl Drop for DisplayGapGuard {
         fn drop(&mut self) {
             DISPLAY_PAST.with(|c| c.set(self.0));
+        }
+    }
+
+    /// Leaves the solids unmeasured after so many replies, in a sweep followed between its
+    /// positions, until it is dropped.
+    pub(super) struct NoReplyGuard(Option<usize>);
+
+    impl NoReplyGuard {
+        pub(super) fn after(replies: usize) -> Self {
+            Self(REPLIES_LEFT.with(|c| c.replace(Some(replies))))
+        }
+    }
+
+    impl Drop for NoReplyGuard {
+        fn drop(&mut self) {
+            REPLIES_LEFT.with(|c| c.set(self.0));
         }
     }
 

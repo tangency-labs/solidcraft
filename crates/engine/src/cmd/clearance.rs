@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use cad_geom::affine::translation_between;
 use cad_geom::shared_part::{SharedPiece, make_up, narrowest, turn_onto_z};
 use serde_json::Value;
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
@@ -1480,8 +1481,8 @@ pub(super) fn shared_pieces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::
         }
         let part = run_intersect(x, y).ok()??;
         // Measured about the origin: far from it a thin piece loses its precision.
-        let centre = part.exact_bounds().ok()?.center();
-        let near = solidcraft_kernel::transform(&part, -centre, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0).ok()?;
+        let to_origin = translation_between(part.exact_bounds().ok()?.center().into(), [0.0; 3]).ok()?;
+        let near = solidcraft_kernel::transform_matrix(&part, to_origin).ok()?;
         let pieces: Option<Vec<_>> = near.lumps().ok()?.iter().map(|piece| shared_piece(piece, thin)).collect();
         pieces.filter(|pieces| make_up(pieces, volume))
     })

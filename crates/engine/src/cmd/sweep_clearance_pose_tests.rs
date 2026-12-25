@@ -100,6 +100,106 @@ fn a_gap_of_two_solids_on_their_display_triangles_is_not_measured() {
     assert_eq!((&pair["min_clearance"], &pair["too_close"]), (&all["min_clearance"], &all["too_close"]), "{r}");
 }
 
+/// A position that cannot be measured while the first contact is refined leaves the pair unsettled,
+/// like one the search between the positions meets. `BB` slides 12 mm toward `BA`, 10 mm away:
+/// they touch at 10 and overlap past it. Without `contact_tolerance` the search settles it, which
+/// takes one measurement a reply; those are all that are answered next.
+#[test]
+fn a_first_contact_that_cannot_be_refined_is_not_certain() {
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    let mut p = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 12, "step": 12, "against": ["BA"], "gap_tolerance": 0.1});
+    let settled = run(&mut s, SWEEP, p.clone());
+    let answered = settled["measurements"].as_u64().unwrap() as usize;
+    assert_eq!((&settled["certain"], &settled["unchecked"]), (&json!(true), &json!([])), "{settled}");
+    p["contact_tolerance"] = json!(0.001);
+    let limit = pose_counts::NoReplyGuard::after(answered);
+    let r = run(&mut s, SWEEP, p.clone());
+    drop(limit);
+    let (pair, of) = (&r["pairs"][0], &r["unchecked"][0]);
+    assert_eq!((&r["certain"], &pair["certain"], &pair["unchecked_steps"]), (&json!(false), &json!(false), &json!(1)), "{r}");
+    assert_eq!((r["unchecked"].as_array().unwrap().len(), &of["a"], &of["b"]), (1, &json!("BB"), &json!("BA")), "{r}");
+    assert!(pair["uncertain"].as_str().unwrap().contains("could not be measured"), "{r}");
+    assert_eq!(pair["too_close"], settled["pairs"][0]["too_close"], "{r}");
+    // The middle of the stretch of 0.1 mm that was left.
+    assert!((pair["first_contact"].as_f64().unwrap() - 10.0).abs() <= 0.1, "{r}");
+    let r = run(&mut s, SWEEP, p);
+    assert_eq!((&r["certain"], &r["unchecked"], &r["pairs"][0]["unchecked_steps"]), (&json!(true), &json!([]), &json!(0)), "{r}");
+    assert!((r["pairs"][0]["first_contact"].as_f64().unwrap() - 10.0).abs() <= 0.001, "{r}");
+}
+
+/// The cube of edge `size` with its least corner at `lo`, as a body of its triangles; the corner is
+/// the first one of the first triangle.
+fn mesh_cube(lo: [f64; 3], size: f64) -> solidcraft_kernel::Body {
+    // Corner `i` is on the far side in x, y and z where bit 0, 1 and 2 of it is set.
+    let side = |i: u32, bit: u32| if i & bit == 0 { 0.0 } else { size };
+    let corners: Vec<Vec3> = (0..8).map(|i| Vec3::new(lo[0] + side(i, 1), lo[1] + side(i, 2), lo[2] + side(i, 4))).collect();
+    #[rustfmt::skip]
+    let triangles = [
+        [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4],
+        [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5],
+    ];
+    solidcraft_kernel::mesh_body(&corners, &triangles).unwrap()
+}
+
+/// `Block`, a cube of 10 mm with a hole of 4 by 4 mm through it (x and y 3 to 7), known to 0.01 mm
+/// only, as a body read from a file may be.
+fn loose_frame() -> solidcraft_doc::ModelBody {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [3, 3, 0], "operation": "cut", "targets": ["Block"]}));
+    let mut frame = s.world_state().unwrap().body("Block").unwrap().clone();
+    let mut record = frame.body.record().clone();
+    record.tolerance = 0.01;
+    record.edges.iter_mut().for_each(|e| e.tolerance = 0.01);
+    record.vertices.iter_mut().for_each(|v| v.tolerance = 0.01);
+    frame.body = solidcraft_kernel::Body::from_record(record).unwrap();
+    frame
+}
+
+/// A corner within the tolerance of a body's faces does not tell the side a mesh is on. A mesh cube
+/// of 2 mm that starts 0.005 mm behind the wall x = 0 of a body known to 0.01 mm is inside it, as
+/// its other corners show; one that starts 0.005 mm past the wall x = 3, in the hole, is 0.005 mm
+/// away. One of 0.004 mm that starts 0.003 behind the wall has every corner within 0.01 of it: not
+/// told.
+#[test]
+fn a_mesh_that_starts_at_a_loose_face_is_told_by_its_other_corners() {
+    use solidcraft_kernel::PointClass::OnBoundary;
+    let frame = loose_frame();
+    let seen = |lo: [f64; 3], size: f64| {
+        let first = frame.body.classify_point(Vec3::new(lo[0], lo[1], lo[2])).unwrap();
+        assert_eq!(first, OnBoundary, "{lo:?}");
+        let mut mesh = frame.clone();
+        (mesh.name, mesh.body) = ("Scan".into(), mesh_cube(lo, size));
+        [between::seen_on_triangles(&frame, &mesh, 0.1), between::seen_on_triangles(&mesh, &frame, 0.1)]
+    };
+    for inside in seen([0.005, 4.0, 4.0], 2.0) {
+        assert!(matches!(inside, Seen::MeshOverlap { .. }));
+    }
+    for beside in seen([3.005, 4.0, 4.0], 2.0) {
+        assert!(matches!(beside, Seen::Gap(g) if (g.distance - 0.005).abs() < 1e-9));
+    }
+    for near in seen([0.003, 5.0, 5.0], 0.004) {
+        assert!(matches!(near, Seen::Unchecked));
+    }
+}
+
+/// A part near a body's triangles may have a corner between them and the face they stand for: here
+/// the first one, in the hole, with the rest of the part in the material. It is not outside for
+/// that corner, unless it is farther from the triangles than they stand off the faces.
+#[test]
+fn a_part_near_the_triangles_is_not_told_by_one_corner_outside() {
+    use cad_geom::triangle_parts::TrianglePart;
+    let frame = loose_frame();
+    let (void, stock) = (Vec3::new(3.1, 5.0, 5.0), Vec3::new(1.0, 5.0, 5.0));
+    let part = |corners: [Vec3; 7]| TrianglePart { bounds: Aabb3 { min: stock, max: void }, corners };
+    let through = part([void, stock, void, void, void, void, void]);
+    let beside = part([void; 7]);
+    let held = |part: TrianglePart, far: bool| between::holds_part(&frame, [part].iter(), far);
+    assert_eq!([held(through, false), held(through, true)], [Some(true), Some(false)]);
+    assert_eq!([held(beside, false), held(beside, true)], [Some(false), Some(false)]);
+}
+
 /// How far triangles asked for 0.01 mm stand off the faces is what the mesher reports: that, or
 /// the 0.04 mm it reached on a face or an edge it could not bring nearer. Where the report does
 /// not say how far, it is not known, and the body is not measured.

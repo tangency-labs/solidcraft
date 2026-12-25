@@ -102,6 +102,23 @@ pub(super) struct Gaps {
     pub uncertain: Option<&'static str>,
 }
 
+/// Why a pair with a position that could not be measured is not certain.
+const NOT_MEASURED: &str = "some positions could not be measured";
+
+impl Gaps {
+    /// Takes that pair `i`, of the bodies `a` and `b`, could not be measured at `x`, where its
+    /// first contact was looked for: like any position not measured, it leaves the pair unsettled.
+    pub(super) fn missed(&mut self, i: usize, [a, b]: [&str; 2], x: f64) {
+        if let Some(pair) = self.pairs.get_mut(i) {
+            pair.uncertain.get_or_insert(NOT_MEASURED);
+        }
+        if !self.unchecked.iter().any(|u| u.a == a && u.b == b) {
+            let reason = format!("could not be measured at {x}, where its first contact was looked for");
+            self.unchecked.push(UncheckedPair { a: a.to_string(), b: b.to_string(), reason });
+        }
+    }
+}
+
 /// Whether a body stands still or goes with the sweep.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Goes {
@@ -573,7 +590,7 @@ impl Track {
         let uncertain = if self.rate.is_none() {
             Some("how a body moves between the positions measured is not known")
         } else if self.points.iter().any(|p| matches!(p.seen, Some(Seen::Unchecked))) {
-            Some("some positions could not be measured")
+            Some(NOT_MEASURED)
         } else if open {
             Some("the measurements or the time ran out before every stretch was settled")
         } else if self.undecided(aim) && exact {
@@ -950,7 +967,7 @@ impl MeshSides {
             return Seen::MeshOverlap { off, sure };
         }
         for (outer, bounds, inner) in [(a, &of_a, &of_b), (b, &of_b, &of_a)] {
-            match holds(outer, bounds, inner) {
+            match holds(outer, bounds, inner, d.distance > off) {
                 Some(true) => return Seen::MeshOverlap { off, sure: d.distance > off },
                 Some(false) => {}
                 None => return Seen::Unchecked,
@@ -1023,27 +1040,49 @@ pub(super) fn stands_off(report: &PlanStats, chord: f64) -> Option<f64> {
     whole.then_some(off)
 }
 
-/// Whether the body `outer`, whose triangles `bounds` are clear of `inner`'s, holds any of them. A
-/// connected part of them is inside it or outside as a whole, so one corner tells it; another part
-/// may lie elsewhere. `None`: it cannot be told, since an open body has no inside, or the call was
-/// cancelled.
-fn holds(outer: &ModelBody, bounds: &Side, inner: &Side) -> Option<bool> {
+/// Whether the body `outer`, whose triangles `bounds` are clear of `inner`'s, holds any of them;
+/// `far`: by more than the two sets stand off the faces. `None`: it cannot be told.
+fn holds(outer: &ModelBody, bounds: &Side, inner: &Side, far: bool) -> Option<bool> {
     let out = bounds.set.bounds();
     if !out.meets(&inner.set.bounds()) {
         return Some(false);
     }
+    holds_part(outer, inner.parts().iter().filter(|part| part.within(&out)), far)
+}
+
+/// Whether the body `outer` holds one of `parts`, connected parts that its own triangles are clear
+/// of. Each is inside it or outside as a whole, so one corner tells it; another part may lie
+/// elsewhere. A corner within the body's tolerance of its faces is on neither side, and the next
+/// one is asked. One outside tells only a part that is `far` from the triangles: nearer to them it
+/// may lie between a face and its triangles, with the rest of the part inside, so the others are
+/// asked too. `None`: it cannot be told, since all the corners asked are that near the faces, an
+/// open body has no inside, or the call was cancelled.
+pub(super) fn holds_part<'a>(outer: &ModelBody, parts: impl Iterator<Item = &'a TrianglePart>, far: bool) -> Option<bool> {
     let mut told = true;
-    for part in inner.parts().iter().filter(|part| part.within(&out)) {
+    for part in parts {
         if !outer.is_closed() || solidcraft_kernel::watch::cancelled() {
             return None;
         }
-        match outer.body.classify_point(part.corner) {
-            Ok(PointClass::Inside) => return Some(true),
-            Ok(_) => {}
-            Err(_) => told = false,
+        let mut outside = false;
+        for corner in part.corners {
+            match outer.body.classify_point(corner) {
+                Ok(PointClass::Inside) => return Some(true),
+                Ok(PointClass::Outside) => outside = true,
+                Ok(PointClass::OnBoundary) | Err(_) => {}
+            }
+            if outside && far {
+                break;
+            }
         }
+        told &= outside;
     }
     told.then_some(false)
+}
+
+/// A pair measured on the triangles of both, as a sweep followed to `tolerance` measures it.
+#[cfg(test)]
+pub(super) fn seen_on_triangles(a: &ModelBody, b: &ModelBody, tolerance: f64) -> Seen {
+    MeshSides { aim: Aim { threshold: 0.0, tolerance }, kept: HashMap::new(), parts: HashMap::new() }.measure(a, b)
 }
 
 /// Whether two bodies whose triangles meet overlap, however far the triangles stand off the faces:
