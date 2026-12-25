@@ -42,7 +42,8 @@ pub(super) fn block_constraint(b: &Block) -> Option<usize> {
         | Block::FrameRadius { .. }
         | Block::Carried(_)
         | Block::Offset(_)
-        | Block::Pattern(_) => None,
+        | Block::Pattern(_)
+        | Block::Touching { .. } => None,
     }
 }
 
