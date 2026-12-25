@@ -8706,39 +8706,97 @@ fn a_wavy_spline_moved_along_a_shallow_line_is_valid() {
     }
 }
 
-/// An edge that is off its wall still shows it: the far edge of the wall at 5 degrees, its curve
-/// lifted 0.01 mm off the wall with its trim left on the wall. The gap measured is no more than
-/// the 0.01 the trim shows, and at the spline's end, where the wall stops, most of it.
+/// The largest gap of edge `e` of `b` to its wall, measured afresh.
+fn wall_gap(b: &mut solidcore::Brep, e: solidcore::topology::EdgeId) -> f64 {
+    let eu = b.edge(e).unwrap().edgeuses[0];
+    let k = solidcore::Kernel::default();
+    solidcore::topology::edgeuse::p1::max_edge_face_gap(&k, b, eu, true)
+        .unwrap()
+        .unwrap()
+        .gap_3d
+}
+
+/// Moves the curve of edge `e` of `b` by `by`, its trims left where they are.
+fn move_edge(b: &mut solidcore::Brep, e: solidcore::topology::EdgeId, by: [f64; 3]) {
+    let mut to = solidcore::geom::axis2_placement::Axis2Placement::default();
+    to.translate(solidcore::Vec3::new(by[0], by[1], by[2]));
+    let curve = b.edge_mut(e).unwrap().curve.as_mut().unwrap();
+    curve
+        .transform(&solidcore::Kernel::default(), &to, None)
+        .unwrap();
+}
+
+/// Whether the check refuses `body` for an edge off its face.
+fn refused_for_a_gap(body: &Body) -> bool {
+    let report = body.check(CheckLevel::All).unwrap();
+    !report.is_valid() && report.text.contains("Edge/Surface gap")
+}
+
+/// An edge that is off its wall still shows it and is refused: each edge of the wall at 5
+/// degrees, its curve lifted 0.01 mm with its trim left on the wall. The gap is no more than the
+/// 0.01 the trim shows, and at an end of the spline, where the wall stops, most of it.
 #[test]
-fn an_edge_lifted_off_a_wavy_wall_shows_its_gap() {
-    use solidcore::geom::axis2_placement::Axis2Placement;
-    use solidcore::topology::edgeuse::p1::max_edge_face_gap;
-    use solidcore::{Kernel, Vec3};
+fn an_edge_lifted_off_a_wavy_wall_is_refused() {
     rig_fixes();
-    let body = moved_wave(5.0, SweepFrame::Translate).unwrap();
-    let mut b = body.lock();
-    let k = Kernel::default();
-    let edges: Vec<_> = b.edges().ids().collect();
-    let mut long = 0;
-    for e in edges {
-        let uses = b.edge(e).unwrap().edgeuses.clone();
-        let on = max_edge_face_gap(&k, &mut b, uses[0], true)
-            .unwrap()
-            .unwrap();
-        assert!(on.gap_3d < 1e-9, "{e:?} lies on its wall: {}", on.gap_3d);
-        let mut up = Axis2Placement::default();
-        up.translate(Vec3::new(0.0, 0.0, 0.01));
-        let curve = b.edge_mut(e).unwrap().curve.as_mut().unwrap();
-        curve.transform(&k, &up, None).unwrap();
-        let off = max_edge_face_gap(&k, &mut b, uses[0], true)
-            .unwrap()
-            .unwrap();
-        assert!(
-            off.gap_3d > 5e-3 && off.gap_3d < 0.01 + 1e-9,
-            "{e:?}: gap {}",
-            off.gap_3d
-        );
-        long += 1;
+    for i in 0..4 {
+        let body = moved_wave(5.0, SweepFrame::Translate).unwrap();
+        {
+            let mut b = body.lock();
+            let e = b.edges().ids().nth(i).unwrap();
+            let on = wall_gap(&mut b, e);
+            assert!(on < 1e-9, "edge {i} lies on its wall: {on}");
+            move_edge(&mut b, e, [0.0, 0.0, 0.01]);
+            let off = wall_gap(&mut b, e);
+            assert!(off > 5e-3 && off < 0.01 + 1e-9, "edge {i}: gap {off}");
+        }
+        assert!(refused_for_a_gap(&body), "edge {i}");
     }
-    assert_eq!(long, 4);
+}
+
+/// A trim that is wrong never stands in for the drops: the wall at 90 degrees, where they are
+/// right, with one long edge lifted 0.01 mm off it and that edge's trim then moved half way to
+/// the wall's middle, millimetres from the edge. The gap stays the one the drops give.
+#[test]
+fn a_wrong_trim_does_not_hide_or_widen_an_edge_s_gap() {
+    rig_fixes();
+    let k = solidcore::Kernel::default();
+    let mut wrong = 0;
+    for i in 0..4 {
+        let body = moved_wave(90.0, SweepFrame::Translate).unwrap();
+        {
+            let mut b = body.lock();
+            let e = b.edges().ids().nth(i).unwrap();
+            move_edge(&mut b, e, [0.0, 0.0, 0.01]);
+            let before = wall_gap(&mut b, e);
+            assert!(
+                before > 5e-3 && before < 0.01 + 1e-9,
+                "edge {i}: gap {before}"
+            );
+            let f = b.faces().ids().next().unwrap();
+            let domain = {
+                let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+                surface.natural_uv_domain_with_nurb(&k).unwrap()
+            };
+            for eu in b.edge(e).unwrap().edgeuses.clone() {
+                let Some(trim) = b.edgeuse_mut(eu).unwrap().uv_trim_curve.as_mut() else {
+                    continue;
+                };
+                let at = trim
+                    .evaluate_point(&k, trim.natural_interval().mid())
+                    .unwrap();
+                let mut to = solidcore::geom::axis2_placement::Axis2Placement::default();
+                to.translate(solidcore::Vec3::new(
+                    (domain.mid().x - at.x) / 2.0,
+                    (domain.mid().y - at.y) / 2.0,
+                    0.0,
+                ));
+                trim.transform(&k, &to, None).unwrap();
+                wrong += 1;
+            }
+            let after = wall_gap(&mut b, e);
+            assert_eq!(after.to_bits(), before.to_bits(), "edge {i}");
+        }
+        assert!(refused_for_a_gap(&body), "edge {i}");
+    }
+    assert!(wrong >= 4, "every edge has a trim: {wrong}");
 }
