@@ -201,7 +201,8 @@ use crate::topology::loopuse;
 use crate::topology::loopuse::QueryTopology;
 use crate::topology::proto_topology::{ProtoTopologyManager, ProtoVertex};
 use crate::topology::{
-    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, LoopId, LoopuseId, VertexId, VertexuseId,
+    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, FaceuseId, LoopId, LoopuseId, VertexId,
+    VertexuseId,
 };
 
 const OP_CLASSIFY: &str = "query::face::p2::point_classify";
@@ -1119,6 +1120,7 @@ impl VertexBucket {
 /// `N` appends) while preserving exact [`face_vertices`] hit order.
 pub(crate) struct FaceVertexIndex {
     face: FaceId,
+    faceuse: Option<FaceuseId>,
     buckets: Vec<VertexBucket>,
     tail_vertices: Vec<VertexId>,
     tail_points: Vec<Point3>,
@@ -1153,6 +1155,7 @@ impl FaceVertexIndex {
         }
         Some(Self {
             face: f,
+            faceuse: b.face(f).ok()?.faceuse,
             buckets,
             tail_vertices: Vec::new(),
             tail_points: Vec::new(),
@@ -1162,11 +1165,11 @@ impl FaceVertexIndex {
         })
     }
 
-    /// Whether the B-rep's face/loop/edge/vertex arenas are untouched since this index
-    /// was built or last synced.
+    /// Whether the face's loops, edges and vertices are as they were when this index was built
+    /// or last synced (writes to face records alone leave it fresh, as [`FaceLoopIndex`]).
     #[must_use]
     pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
-        self.stamps.matches_all(b)
+        self.stamps.matches_boundary_of(b, self.face, self.faceuse)
     }
 
     /// Advances the cached write stamps after caller-verified edits that left this face's
@@ -1285,6 +1288,12 @@ impl FacePointCache {
         }))
     }
 
+    /// The cache of `face` without the coordinate check ([`Self::coords_verified_fresh`] stays
+    /// false); `None` where [`Self::new`] gives none.
+    pub(crate) fn of_loops_and_vertices(k: &Kernel, b: &Brep, face: FaceId) -> Option<Self> {
+        Self::new(k, b, face, false, OP_CLASSIFY).ok().flatten()
+    }
+
     #[must_use]
     pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
         self.vertex_index.is_fresh(b) && self.loop_index.is_fresh(b)
@@ -1292,7 +1301,8 @@ impl FacePointCache {
 
     #[must_use]
     pub(crate) fn coords_verified_fresh(&self, b: &Brep) -> bool {
-        self.coords_ok && self.is_fresh(b)
+        // (the check reads the face's surface and UV domain too)
+        self.coords_ok && self.is_fresh(b) && self.loop_index.whole_brep_unwritten(b)
     }
 
     /// Incrementally updates this cache after a caller (such as `create_faces_with_curves`)
@@ -1647,6 +1657,16 @@ fn point_classify_with_topology(
         surface.clone_for_evaluation()?
     };
     let surface = &surface;
+
+    // (not upstream) a caller without box searches of its own takes those the kernel keeps
+    // for a face with many loops
+    let kept_searches = if loop_index.is_none() && !tgt_loops_only {
+        super::point_memo::searches(k, b, f)
+    } else {
+        None
+    };
+    let vertex_index = vertex_index.or_else(|| kept_searches.as_deref().map(|c| &c.vertex_index));
+    let loop_index = loop_index.or_else(|| kept_searches.as_deref().map(|c| &c.loop_index));
 
     // Eval Surface at TargetPoint (status ignored)
     let surf_pt = ignored(surface.evaluate_1st_derivatives(k, uv, false, false))?

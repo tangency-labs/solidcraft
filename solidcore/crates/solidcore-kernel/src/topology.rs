@@ -1022,6 +1022,12 @@ pub(crate) struct FaceTopologyStamps {
 }
 
 impl FaceTopologyStamps {
+    /// Whether this snapshot was taken of `b`, as it is now or as it was before.
+    #[must_use]
+    pub(crate) fn is_of(&self, b: &Brep) -> bool {
+        b.faces.origin() == &self.origin
+    }
+
     /// Zero-allocation check against `b` (no `Arc` clone): `true` only when none of the
     /// face/loop/edge/vertex arenas were mutably accessed since this snapshot.
     #[must_use]
@@ -1034,6 +1040,20 @@ impl FaceTopologyStamps {
             && b.vertexuses.writes() == self.vertexuses
             && b.vertices.writes() == self.vertices
             && b.edges.writes() == self.edges
+    }
+
+    /// [`Self::matches_boundary`], and `face` still has the face use `faceuse` and a surface: all
+    /// that listing the loops, edges and vertices of `face` reads.
+    #[must_use]
+    pub(crate) fn matches_boundary_of(
+        &self,
+        b: &Brep,
+        face: FaceId,
+        faceuse: Option<FaceuseId>,
+    ) -> bool {
+        self.matches_boundary(b)
+            && b.face(face)
+                .is_ok_and(|f| f.faceuse == faceuse && f.surface.is_some())
     }
 
     /// Zero-allocation check against `b`'s boundary arenas (`faceuses`, `loopuses`,
