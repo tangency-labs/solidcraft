@@ -1954,8 +1954,11 @@ impl SurfaceIntersector<'_> {
                 }
 
                 // the point the gap's openness is read against: the boundary point beside
-                // the sample, on the boundary the point is on, or the sample
-                let foot = match foot_on {
+                // the sample, on the boundary the point is on, or the sample. A crossing found
+                // by the first alone counts as added, and an operation refused with it is done
+                // again without (`crate::kernel::AddedCrossings`)
+                let readings = k.contact_readings();
+                let foot = match foot_on.filter(|_| readings.adds_crossings()) {
                     Some(u_boundary) => {
                         let on = point.uv_pos(s);
                         let foot_uv = if u_boundary {
@@ -1971,6 +1974,11 @@ impl SurfaceIntersector<'_> {
                 // 2nd: is the gap function open: the first order intersection of the
                 // planes (C, biNorm, tangent) and (S, Su, Sv) must be off a surface
                 let open = self.is_gap_open(o, bi_norm, tangent, cp, foot, uv_drop, o_surf_pv)?;
+                if foot != cp
+                    && open != self.is_gap_open(o, bi_norm, tangent, cp, cp, uv_drop, o_surf_pv)?
+                {
+                    readings.crossings().note();
+                }
 
                 // monotonic and diverging are only tested for a nonzero gap
                 if !zero {

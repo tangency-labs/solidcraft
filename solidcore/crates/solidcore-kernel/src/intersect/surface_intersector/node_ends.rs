@@ -798,10 +798,15 @@ pub(crate) fn end_at_nodes(
             let curves = (c3, u1, u2);
             let mut made =
                 soft(new_end(k, srf1, srf2, tol_3d, curves, &ends, ii, start))?.flatten();
-            if made.is_none() {
+            let readings = k.contact_readings();
+            if made.is_none() && readings.adds_crossings() {
                 let made_end =
                     settled_end(k, srf1, srf2, tol_3d, &uv_domains, curves, &ends, ii, start);
                 made = soft(made_end)?.flatten();
+                if made.is_some() {
+                    // an operation refused with it is done again without
+                    readings.crossings().note();
+                }
             }
             let Some((c3n, u1n, u2n, worst)) = made else {
                 continue;

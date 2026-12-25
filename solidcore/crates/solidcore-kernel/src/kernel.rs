@@ -182,10 +182,14 @@ pub struct ContactReadings {
     crossings: AddedCrossings,
 }
 
-/// The crossings of a plane that a curve's solve left out and that are read from the curve's
-/// control points instead (`surface::surface::plane_crossings`, not upstream,
-/// tangency-labs/solidcraft#36862): whether an operation's intersections add them, and whether
-/// they added any. An operation whose result is refused with them is done again without. A clone
+/// What this kernel's intersections find that upstream's leave out: the crossings of a plane that a
+/// curve's solve left out, read from the curve's control points
+/// (`surface::surface::plane_crossings`, tangency-labs/solidcraft#36862); a crossing curve that
+/// starts along a boundary, which the boundary's own point shows (`SurfaceIntersector::is_gap_open`,
+/// tangency-labs/solidcraft#35332); and the end a crossing curve was heading for beside a point
+/// where the surfaces touch (`node_ends::settled_end`, tangency-labs/solidcraft#38458). It says
+/// whether an operation's intersections add them, and whether they added any. An operation whose
+/// result is refused with them is done again without (tangency-labs/solidcraft#39912). A clone
 /// notes into the same record.
 #[derive(Clone, Debug, Default)]
 pub struct AddedCrossings {
