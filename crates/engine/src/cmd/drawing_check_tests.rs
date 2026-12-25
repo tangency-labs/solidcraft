@@ -1526,10 +1526,11 @@ fn a_note_inside_a_circle_or_in_the_corner_of_its_box_is_not_listed() {
 fn a_parts_list_over_views_is_listed_and_one_touching_a_view_is_not() {
     let (mut s, front, left) = plate_views();
     let list = |s: &mut Session, y: i32| {
-        let set = json!({"place": {"at": [240, y]}});
+        let set = json!({"place": {"at": [170, y]}});
         run(s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list", "set": set}))["table"].clone()
     };
-    // Its heading and its one row are 7 mm each.
+    // Its heading and its one row are 7 mm each. It starts at x = 170, over the left view's [120, 180], and is
+    // wider than the 30 mm to the front view's [200, 300].
     list(&mut s, 199);
     let reply = checked(&mut s, json!({}));
     assert!(of_kind(&reply, "overlapping_views").is_empty(), "{reply}");
