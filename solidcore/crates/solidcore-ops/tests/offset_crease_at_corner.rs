@@ -1,4 +1,4 @@
-//! One wall of a corner moved where an end face of the part changes slope at that corner: the
+//! One wall of a corner moved or drafted where an end face of the part changes slope at that corner: the
 //! crease stays where it was at both ends (tangency-labs/solidcraft#39608). Every volume is by
 //! hand.
 #![allow(
@@ -9,7 +9,7 @@
 
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::extrude_planar_regions;
-use solidcore_ops::{offset_faces, Body, BooleanOp, CheckLevel};
+use solidcore_ops::{draft, offset_faces, Body, BooleanOp, CheckLevel};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
 /// The corner's x, and that of every crease.
@@ -155,4 +155,59 @@ fn a_crease_stays_where_a_steep_face_would_pass_the_corner_s_other_end() {
     let want = by_hand(-0.5, lower, upper, [9.0, 0.0]);
     let got = b.volume(1e-10).unwrap();
     assert!((got - want).abs() < 1e-8 * want, "{got}, not {want}");
+}
+
+/// The first wall drafted 3 degrees each way about z = 0 at an inside corner where both end faces
+/// change slope.
+///
+/// With `t` the angle's tangent the wall is y = t z, so at (x, z) the front is the lower of `t z`
+/// and the other wall's `w = -(x - 20) / 2`; they cross at `z = w / t`. Over the height at x the
+/// front adds up in closed form, a square in x between the crease and where that crossing passes
+/// an end face, so Simpson's rule on each piece is exact.
+#[test]
+fn a_crease_at_a_corner_stays_when_a_wall_beside_it_is_drafted() {
+    let (slope, lower, upper) = (-0.5, [0.4, -0.2], [-0.2, 0.7]);
+    let up = [0.0, 0.0, 1.0];
+    for angle in [3.0_f64.to_radians(), -3.0_f64.to_radians()] {
+        let b = part(slope, lower, upper);
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
+        draft(&b, &order, &[f.expect("a wall")], [0.0; 3], up, up, angle).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+
+        let t = angle.tan();
+        let section = |x: f64| {
+            let (low, high) = (height(0.0, lower, x), height(40.0, upper, x));
+            let w = slope * (x - S);
+            let c = (w / t).clamp(low, high);
+            let front = if t > 0.0 {
+                t * (c * c - low * low) / 2.0 + w * (high - c)
+            } else {
+                w * (c - low) + t * (high * high - c * c) / 2.0
+            };
+            BACK * (high - low) - front
+        };
+        let mut ends = vec![0.0, S, END];
+        for (base, slopes) in [(0.0, lower), (40.0, upper)] {
+            for (k, half) in slopes.into_iter().zip([0.0..S, S..END]) {
+                // slope (x - 20) = t (base + k (x - 20))
+                let x = S + t * base / (slope - t * k);
+                if half.contains(&x) {
+                    ends.push(x);
+                }
+            }
+        }
+        ends.sort_by(f64::total_cmp);
+        let mut want = 0.0;
+        for piece in ends.windows(2) {
+            let (p, q) = (piece[0], piece[1]);
+            want += (q - p) / 6.0 * (section(p) + 4.0 * section((p + q) / 2.0) + section(q));
+        }
+        let got = b.volume(1e-10).unwrap();
+        assert!(
+            (got - want).abs() < 1e-8 * want,
+            "{angle}: {got}, not {want}"
+        );
+    }
 }
