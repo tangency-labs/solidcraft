@@ -3971,7 +3971,7 @@ fn rebuild_surface_hides_its_distance_until_the_preview_has_the_new_values() {
     let mut h = crate::scenario::Harness::new();
     let (app, crest) = wavy_sheet();
     *h.app = app;
-    let face = crate::dialogs::face_sel(&h.app.session, crest).unwrap();
+    let face = crest_face(crest);
     start(&mut h.app, vec![face], "surface.rebuild");
     set(&mut h, 8, "0.5 mm");
     wait_feature_preview(&mut h);
