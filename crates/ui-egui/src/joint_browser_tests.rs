@@ -1765,6 +1765,45 @@ fn a_datum_stays_on_its_face_when_a_change_moves_it() {
     assert_eq!(signs(&h), [None, None], "no leader under the box");
 }
 
+/// #39544: an annotation on the outline of what is in front of it is not dimmed, whichever way its point on
+/// screen is rounded, and one that something rises past is, by however little. From the front a plate's top is a
+/// line, and signs with leaders from below it are over the plate's front: a datum's triangle and a frame's
+/// arrowhead on the top, and an arrowhead on its back edge. A dot on the wall behind, level with the top, has its
+/// upper half above the plate. A micrometre is some thousandths of a point here, the rounding a few
+/// ten-thousandths at most.
+#[test]
+fn an_annotation_on_the_outline_is_dimmed_only_behind_a_body_that_rises_past_it() {
+    let (mut h, plane) = plate_with_a_front_plane();
+    h.app.run("parameters.add", json!({"name": "cover", "expression": "5", "unit": "mm"})).unwrap();
+    for (name, depth, y, height) in [("Wall", 10, 60, json!(50)), ("Cover", 10, -20, json!("cover"))] {
+        let body = json!({"length": 80, "width": depth, "height": height, "corner": [0, y, 0], "operation": "new", "body_name": name});
+        h.app.run("solid.box", body).unwrap();
+    }
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [10, 20, 10]}, "at": [10, -20]})).unwrap();
+    for (controls, x) in [(json!({"face": [25, 20, 10]}), 20), (json!({"edge": {"edge": [40, 40, 10]}}), 38), (json!({"face": [70, 60, 30]}), 65)] {
+        let frame = json!({"plane": plane, "controls": controls, "at": [x, -20], "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap();
+    }
+    look(&mut h, "front");
+    let full = solidcraft_theme::Tokens::get().text;
+    let dimmed = |h: &mut Harness, change: &str, to: f64, top: f64| {
+        h.app.run("parameters.change", json!({"name": change, "expression": format!("{to} mm")})).unwrap();
+        h.frames(3);
+        let ends = [([10.0, 20.0, top], "triangle"), ([25.0, 20.0, top], "arrowhead"), ([40.0, 40.0, top], "arrowhead"), ([70.0, 60.0, 30.0], "dot")];
+        ends.map(|(at, sign)| {
+            let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, at.into()) == Some(sign));
+            assert!(shown != faint, "the {sign} at {at:?} with the {change} {to} mm high: full {shown}, dimmed {faint}");
+            faint
+        })
+    };
+    for height in [11.0, 12.7, 17.9, 23.1, 27.3, 30.0] {
+        assert_eq!(dimmed(&mut h, "height", height, height), [false; 4], "the plate {height} mm high");
+    }
+    for (cover, expected) in [(29.999, [false; 4]), (30.0, [false; 4]), (30.001, [true, true, true, false]), (35.0, [true; 4])] {
+        assert_eq!(dimmed(&mut h, "cover", cover, 30.0), expected, "the cover {cover} mm high, the plate 30");
+    }
+}
+
 /// #39544: a datum on a size dimension has its triangle on the dimension line, at the point of it
 /// nearest the box, as on a drawing sheet (#31806), and so has the tool's preview of it. The whole base is on
 /// the slanted line, and the leader comes to the apex, on the box's side. A frame on the dimension keeps its

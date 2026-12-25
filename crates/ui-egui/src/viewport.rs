@@ -923,6 +923,15 @@ impl Proj {
         let t = nearest - (b.diagonal() * 0.01 + 1.0);
         if t.is_finite() && t < 0.0 { (o + d * t, d) } else { (o, d) }
     }
+
+    /// How far to move the screen point `p` that [`Proj::to_screen`] gives a point of the model, each way, for
+    /// the [`Proj::ray`] through it to run past that point on that side. Four roundings to an f32 are between the
+    /// two: the offset in the view, its sum with the view's corner, the move, and the offset again. Each is off
+    /// by at most half of `f32::EPSILON` of a number no larger than `p` and the corner together, so by two of
+    /// it in all. The third is for the steps in f64, whose rounding is far smaller.
+    fn rounding(&self, p: Pos2) -> egui::Vec2 {
+        (p.to_vec2().abs() + self.rect.min.to_vec2().abs()) * (3.0 * f32::EPSILON)
+    }
 }
 
 /// A turn about a fixed center, measured by the pointer's angle in the view.
@@ -16564,9 +16573,10 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
 
 /// Whether the model hides the sign painted over the 3D scene at `at`, a point of face `on` (its
 /// body's name in the scene and its index there) or of an edge, that reaches to the points `sign` on
-/// screen. A sign is hidden when a body, or a section's cut face, is in front of all of them: one on a
-/// face or an edge at the model's outline, half over the body and half beside it, is seen. Wireframe
-/// draws no faces, so nothing is hidden. None while a large body's pick index is still being built.
+/// screen. A sign is hidden when a body, or a section's cut face, is in front of all of them and all
+/// round `at`: one on a face or an edge at the model's outline is seen, half over the body and half
+/// beside it or all of it over the body. Wireframe draws no faces, so nothing is hidden. None while a
+/// large body's pick index is still being built.
 pub(crate) fn sign_covered(
     app: &SolveApp,
     proj: &Proj,
@@ -16584,11 +16594,24 @@ pub(crate) fn sign_covered(
     // parallel to the screen. In perspective the rays to its other points do not run beside the one to
     // `at`, so the point of such a ray nearest `at` is in front of that plane or behind it.
     let Some(depth) = Plane::from_normal(at, proj.cam.back()) else { return Some(false) };
-    for point in sign {
-        let (o, d) = proj.ray(*point);
+    let covered = |point: Pos2| {
+        let (o, d) = proj.ray(point);
         let Some(there) = depth.intersect_ray(o, d) else { return Some(false) };
         let t_at = cad_geom::vector::distance_along(there.into(), o.into(), d.into());
-        if !ray_covered(app, (o, d), t_at, slack, on, feedback)? && !cut_face_covers(app, (o, d), t_at - slack) {
+        Some(ray_covered(app, (o, d), t_at, slack, on, feedback)? || cut_face_covers(app, (o, d), t_at - slack))
+    };
+    for point in sign {
+        if !covered(*point)? {
+            return Some(false);
+        }
+    }
+    // `at` is on the model. Where that is the outline of what is in front of it, the ray to it goes along
+    // the border of a face there, and rounding alone says whether it meets the face. So it is hidden only
+    // when the rays that pass it by no more than rounding, on every side, meet something too.
+    let Some(end) = proj.to_screen(at) else { return Some(true) };
+    let round = Rect::from_center_size(end, proj.rounding(end) * 2.0);
+    for beside in [round.left_top(), round.right_top(), round.left_bottom(), round.right_bottom()] {
+        if !covered(beside)? {
             return Some(false);
         }
     }
