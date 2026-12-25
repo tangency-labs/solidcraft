@@ -24,16 +24,18 @@ use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object::Shape;
+use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::offset::offset_executive::cavity::material_at;
 use crate::offset::offset_executive::reach::smooth_openings;
 use crate::offset::offset_geometry_creation::OffsetGeometryCreation;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
-use crate::query::brep::{BrepQuery, LiveBrepObjects};
+use crate::query::brep::{BrepClassifier, BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::{
     face_distance_lower_bound, measurable, plane_distance_lower_bound,
     plane_side_distance_lower_bound, sphere_distance_lower_bound, BezierPatches,
@@ -41,8 +43,6 @@ use crate::query::distance_bound::{
 use crate::query::edge::closest_point;
 use crate::query::face::p1::linear_face_surface_box;
 use crate::surface::implicit::AnalyticSupport;
-use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::is_outward_solid;
 use crate::topology::brep::p1 as brep_p1;
@@ -351,7 +351,7 @@ impl FaceSet {
 
     /// Whether faces of this set, walls of `b`, are nearer to `p` than `h`, and every one of them
     /// only at an edge past which the hollow opens square, one of `rims` ([`square_rims`]), or
-    /// across empty space ([`in_front`]): the ceiling of a slot lower than the wall is thick is
+    /// across empty space ([`across_a_gap`]): the ceiling of a slot lower than the wall is thick is
     /// that near to the hollow under the slot's open floor.
     #[allow(clippy::too_many_arguments)]
     fn thin_out(
@@ -370,7 +370,7 @@ impl FaceSet {
             for &(_, e) in rims.iter().filter(|rim| rim.0 == f) {
                 on_rim |= closest_point(k, b, e, foot)?.is_some_and(|c| c.distance <= within);
             }
-            if !on_rim && !in_front(k, b, f, foot, p)? {
+            if !on_rim && !across_a_gap(k, b, foot, p)? {
                 return Ok(false);
             }
         }
@@ -378,41 +378,28 @@ impl FaceSet {
     }
 }
 
-/// Whether `p`, a point of the solid `b` whose nearest point on face `f` is `foot`, is on the empty
-/// side of the face there. The straight way from `p` to the face then leaves the solid before it
-/// gets there, through another face that is nearer: the wall ends at that one, not at `f`. Where the
-/// way also runs into the solid at `foot`, an inside edge, the face beside `f` is as near as `f` and
-/// has `p` on its inner side. `false` where the face has no normal there.
+/// Whether the straight way from `foot`, a point of a face of the solid `b`, to the point `p` of the
+/// solid runs through empty space somewhere. It then leaves the solid through another face that is
+/// nearer to `p`: the wall ends at that one, not at `foot`. Asked at [`ON_THE_WAY`]; `false` where
+/// the classifier finds none of these outside.
 ///
 /// # Errors
-/// Those of the topology and of evaluating the face but operation failures.
-fn in_front(k: &Kernel, b: &Brep, f: FaceId, foot: Point3, p: Point3) -> Result<bool> {
-    let (Some(on), Some(surface)) = (outer_faceuse(b, f)?, b.face(f)?.surface.as_ref()) else {
-        return Ok(false);
-    };
-    let outward = match b.faceuse(on)?.orientation {
-        OrientType::Same => 1.0,
-        OrientType::Opposite => -1.0,
-        OrientType::Unknown => return Ok(false),
-    };
-    let Some(domain) = native_failure(surface.natural_uv_domain_with_nurb(k))? else {
-        return Ok(false);
-    };
-    let dropped = surface.drop_point::<NoObject>(k, foot, &domain, &DropPointOptions::default());
-    let Some(at) = native_failure(dropped)?.filter(|at| at.success) else {
-        return Ok(false);
-    };
-    let normal = surface.evaluate_normal(k, at.result_uv, Side::Left, Side::Left);
-    let Some(normal) = native_failure(normal)? else {
-        return Ok(false);
-    };
-    let way = p - foot;
-    Ok(outward * way.dot(normal) > IN_FRONT * way.length() * normal.length())
+/// Those of the classifications but operation failures.
+fn across_a_gap(k: &Kernel, b: &Brep, foot: Point3, p: Point3) -> Result<bool> {
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut in_body = BrepClassifier::of_brep(b);
+    for part in ON_THE_WAY {
+        k.check_cancelled(OP)?;
+        if material_at(k, &mut in_body, zone, foot + (p - foot) * part)? == Some(false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-/// The sine of the angle a point has to stand over a face at least to be [`in_front`] of it, about
-/// 0.6 degrees: nearer to the face's own plane it is not told from one behind it.
-const IN_FRONT: f64 = 0.01;
+/// Where [`across_a_gap`] asks, in parts of the way from the face: the empty space begins at the
+/// face, so close to it first, where it may be narrow.
+const ON_THE_WAY: [f64; 3] = [0.01, 0.1, 0.5];
 
 /// The distance from `p` to the box `(lo, hi)`: 0 inside it.
 fn box_distance((lo, hi): &(Point3, Point3), p: Point3) -> f64 {
@@ -951,7 +938,7 @@ pub(crate) fn wall_kept(
 /// open, or turns outward from it, as the side of a slot from the slot's open floor, the hollow
 /// opens square to the open face along the edge they share, and so begins right beside it. A point
 /// is not too near a kept face where its nearest point on it lies on such an edge, nor where only
-/// empty space is between them ([`in_front`]).
+/// empty space is between them ([`across_a_gap`]).
 struct Walls {
     /// The faces.
     faces: FaceSet,

@@ -1217,7 +1217,8 @@ edges' ends, middles and quarters), and kept only where the same measurements fi
 hollow may come right up to an edge a wall shares with an open face where the two run smoothly
 together, and where the wall turns outward from it, as a slot's side from the slot's open floor: it
 runs on under the side up to the floor's plane
-(`an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides`). A shell
+(`an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides`). Nor is it measured
+across empty space, as from under an open floor to the ceiling of the same slot. A shell
 measured too thin that the retry does not mend is refused (`OffsetFailure::ShellWallThinner`)
 (`a_wall_short_over_a_part_of_its_height_keeps_the_wall_beside_it`,
 `solidcore-ops/tests/shell_slots_meet.rs`).

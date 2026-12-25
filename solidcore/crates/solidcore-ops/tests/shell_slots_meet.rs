@@ -555,7 +555,9 @@ fn a_wall_cut_square_at_a_split_is_not_too_thin_there() {
 /// has three turned slots on one floor, open, and a wall of 2 mm; the second the ceiling of one of
 /// two slots, the bottom open as well, and 1.55 mm. Both came out right and were then refused, the
 /// wall too thin at such a foot. In the third the open ceiling is 1 mm over its slot's floor, less
-/// than the wall of 2 mm: only the slot is between that floor and the hollow. What is left is the 30 x 24 x 20 block less its slots and less its
+/// than the wall of 2 mm: only the slot is between that floor and the hollow. In the fourth three
+/// slots share an open floor, one of them lower than the 2.816 mm wall, and the hollow's edge at
+/// its foot is that near to the edge its ceiling shares with another slot's side. What is left is the 30 x 24 x 20 block less its slots and less its
 /// hollow: the block moved in by the wall, less each slot moved out by it but at its open face.
 #[test]
 fn an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides() {
@@ -663,8 +665,46 @@ fn an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides() 
             true,
         ),
     ];
+    let edge: &[Slot] = &[
+        (
+            [
+                [25.321_874_000, 3.557_673_000],
+                [34.619_676_000, 3.557_673_000],
+                [34.619_676_000, 22.150_357_000],
+                [25.321_874_000, 22.150_357_000],
+            ],
+            9.0,
+            3.0,
+            true,
+            false,
+        ),
+        (
+            [
+                [18.323_468_063, 11.472_866_246],
+                [36.061_989_403, 3.004_948_319],
+                [40.373_229_937, 12.036_097_754],
+                [22.634_708_597, 20.504_015_681],
+            ],
+            9.0,
+            3.0,
+            true,
+            false,
+        ),
+        (
+            [
+                [40.135_170_010, 6.331_342_663],
+                [26.883_006_078, 33.245_653_932],
+                [19.736_579_990, 29.726_871_337],
+                [32.988_743_922, 2.812_560_068],
+            ],
+            9.0,
+            2.0,
+            true,
+            false,
+        ),
+    ];
     let bottom = [2.0, 2.0, 0.0];
-    let rows: [(&[Slot], f64, Vec<[f64; 3]>, f64); 3] = [
+    let rows: [(&[Slot], f64, Vec<[f64; 3]>, f64); 4] = [
         (
             three,
             2.0,
@@ -682,6 +722,12 @@ fn an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides() 
             2.0,
             vec![[27.365_943_3, 20.856_651_9, 11.0], bottom],
             5822.353_061_5,
+        ),
+        (
+            edge,
+            2.816,
+            vec![[27.872_632_3, 16.946_291, 9.0]],
+            8442.184_664_3,
         ),
     ];
     let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
