@@ -1809,6 +1809,8 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             unblock_from_patches(&q, a, &mut pairs, (wall, &patches), &samples, tol);
         }
     }
+    let left = freeform_beside_walls(&look, &freeform, &pairs)?;
+    pairs.extend(left);
     let in_pair = |f: usize| pairs.iter().any(|p| p.faces.contains(&f));
     let mut leftovers = Vec::new();
     for face in (0..n).filter(|f| !in_pair(*f)) {
@@ -1902,6 +1904,57 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
         p.confidence = if p.notes.is_empty() { Confidence::High } else { Confidence::Review };
     }
     Ok(Analysis { pairs, leftovers, faces: n, tolerance: tol, beyond, joints })
+}
+
+/// The walls of freeform faces that run on between the faces of other walls: a bend that tapers
+/// from one thickness to another, whose outer face is the plain bend's too. Such a face's edges all
+/// lie in the walls beside it, so it would count as their rim ([`rim_of`]) and be left out unsaid,
+/// and the face across from it is in a pair already, so the freeform pass did not read the two
+/// together. Each freeform face in no pair that would count as a rim is read here against the
+/// faces of the walls beside it. It is a wall's face where all of it faces one of them within the
+/// limits: the pair is listed for review, never built unasked, as the other face's own pair is
+/// built. A face that meets both faces of one wall closes that wall: a rim, not read.
+fn freeform_beside_walls(look: &Look, freeform: &[usize], pairs: &[Pair]) -> Result<Vec<Pair>> {
+    let Look { body, q, opts, tol, .. } = *look;
+    let mut out = Vec::new();
+    for &face in freeform.iter().filter(|f| !pairs.iter().any(|p| p.faces.contains(f))) {
+        let beside: Vec<usize> = face_edges(q, face).into_iter().flat_map(|e| q.edge_faces(e)).collect();
+        if pairs.iter().any(|p| p.faces.iter().all(|f| beside.contains(f))) {
+            continue;
+        }
+        let (near, _) = rim_of(body, q, face, pairs, tol)?;
+        let mut offered = vec![face];
+        for g in near.iter().filter_map(|i| pairs.get(*i)).flat_map(|p| p.faces) {
+            if !beside.contains(&g) && !freeform.contains(&g) && !offered.contains(&g) {
+                offered.push(g);
+            }
+        }
+        if offered.len() < 2 {
+            continue;
+        }
+        let walls = match body.offset_walls(&offered, &[face], &free_limits(opts, tol)) {
+            Ok(walls) => walls,
+            // Work that was stopped stops the analysis; a refusal leaves the face the rim it was.
+            Err(e @ KernelError::Stopped(_)) => return Err(DocError::Kernel(e)),
+            Err(_) => continue,
+        };
+        for w in &walls {
+            // A round along a wall's edge faces the wall's other side only where it runs out.
+            let all_of_it = w.faces.iter().zip(&w.sides).any(|(f, s)| *f == face && s.interior > 0 && s.met == s.interior);
+            if !all_of_it {
+                continue;
+            }
+            if let FreeRead::Pair(mut p) = free_pair(look, w)? {
+                p.confidence = Confidence::Review;
+                p.notes.push(format!(
+                    "shared: all of face {face} faces across a wall {:.3} to {:.3} mm thick, but the face across from it is in another pair too; without a sheet here the surface has a gap",
+                    p.thinnest, p.thickest
+                ));
+                out.push(*p);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The most of a flat wall's sheet that patches on it (pads, shallow recesses) may cover together

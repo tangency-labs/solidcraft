@@ -376,6 +376,49 @@ fn a_bore_along_a_wall_is_seen_where_it_breaks_into_a_recess() {
     }
 }
 
+/// #38591: an L section, outer bend radius 10 about (10, 10), 5 thick for 57, tapering to 3.5 over
+/// 30, then 3.5 thick for 57. The tapered bend's inner face (radius 5 to 6.5) lies across from the
+/// outer cylinder, which the two plain bends are paired with: its pair is listed for review and
+/// the warning says so, where it was taken for a rim and the gap left unsaid. Every other face is
+/// as it was: 8 sheets, and 4 of the 16 faces rims.
+#[test]
+fn a_bend_that_tapers_in_thickness_is_listed_for_review_not_taken_for_a_rim() {
+    use std::f64::consts::FRAC_1_SQRT_2;
+    let section = |name: &str, z: f64, t: f64| {
+        let mid = |r: f64| json!([10.0 - r * FRAC_1_SQRT_2, 10.0 - r * FRAC_1_SQRT_2]);
+        vec![
+            ("sketch.create", json!({"plane": "XY", "offset": z, "name": name})),
+            ("sketch.line", json!({"points": [[50, 0], [10, 0]]})),
+            ("sketch.arc.three_point", json!({"start": [10, 0], "through": mid(10.0), "end": [0, 10]})),
+            ("sketch.line", json!({"points": [[0, 10], [0, 50], [t, 50], [t, 10]]})),
+            ("sketch.arc.three_point", json!({"start": [t, 10], "through": mid(10.0 - t), "end": [10, t]})),
+            ("sketch.line", json!({"points": [[10, t], [50, t], [50, 0]]})),
+            ("sketch.finish", json!({})),
+        ]
+    };
+    let mut commands = section("A", 0.0, 5.0);
+    commands.push(("solid.extrude", json!({"sketch": "A", "distance": 57, "body_name": "Part"})));
+    commands.extend(section("B", 57.0, 5.0));
+    commands.extend(section("C", 87.0, 3.5));
+    commands.push(("solid.loft", json!({"sections": [{"sketch": "B"}, {"sketch": "C"}], "body_name": "P2"})));
+    commands.extend(section("D", 87.0, 3.5));
+    commands.push(("solid.extrude", json!({"sketch": "D", "distance": 57, "body_name": "P3"})));
+    commands.push(("solid.combine", json!({"target": "Part", "tools": ["P2", "P3"]})));
+    let mut s = design(&commands);
+    let a = s.execute("surface.midsurface_analyze", &json!({"body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    let pairs = a.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
+    let review: Vec<&Value> = pairs.iter().filter(|p| p.get("confidence").and_then(Value::as_str) == Some("review")).collect();
+    assert_eq!((pairs.len(), review.len()), (9, 1), "{a}");
+    let taper = review[0];
+    assert_eq!(taper.get("wall").and_then(Value::as_str), Some("freeform"), "{taper}");
+    assert!(num(taper, "thinnest") > 3.4 && num(taper, "thickest") < 5.0 + 1e-6, "{taper}");
+    assert_eq!(leftovers_with(&a, "rim"), 4, "{a}");
+    let built = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+    let warning = built.get("warning").and_then(Value::as_str).unwrap_or_default();
+    assert!(warning.contains("in a pair that needs a decision and was not built"), "{warning}");
+    assert_eq!(s.model.state().body("Mid").map(|b| b.body.face_count()), Some(8), "{warning}");
+}
+
 /// A tube of radii 8 and 10 standing on a plate 60 x 60 x 4, its bore on through the plate: the
 /// tube's sheet (radius 9) runs down to the plate's halfway plane z = 2, and the plate's sheet
 /// reaches in to radius 9. 3600 - 81 pi + 2 pi 9 (40 - 2) = 3600 + 603 pi.
