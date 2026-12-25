@@ -1,6 +1,8 @@
 //! What a component saves of its mass values (#24248): older files decode as a replacement from no
 //! source, a note saves only what it says, and the values a report may use.
 
+use cad_geom::det::DetMath;
+
 use crate::{Component, OverrideMode, OverrideSource, PhysicalNote, PhysicalOverride};
 
 fn decoded(json: &str) -> Component {
@@ -78,7 +80,7 @@ fn a_thin_rods_inertia_rounded_to_three_digits_is_possible() {
         // Directions spread over the half sphere (a golden angle spiral).
         let z = (f64::from(step) + 0.5) / 2000.0;
         let (turn, r) = (f64::from(step) * 2.399963, (1.0 - z * z).sqrt());
-        let u = [r * turn.cos(), r * turn.sin(), z];
+        let u = [r * turn.det_cos(), r * turn.det_sin(), z];
         // Mass 1, length 1: 1/12 across the rod, 1/20000 for its thickness.
         let along = |i: usize, j: usize| f64::from(u8::from(i == j)) * (1.0 / 12.0 + 5e-5) - u[i] * u[j] / 12.0;
         let i = [along(0, 0), along(1, 1), along(2, 2), along(0, 1), along(0, 2), along(1, 2)].map(rounded);
