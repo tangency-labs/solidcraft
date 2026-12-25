@@ -514,7 +514,8 @@ impl Chain {
     /// Whether the result stays within `limits`, ends included, while each input takes any value
     /// in its range. An infinite end of the limits is no limit. The search stops as soon as a
     /// limit is proved kept or broken, so the range returned may be wider than
-    /// [`range`](Self::range) gives.
+    /// [`range`](Self::range) gives. An extreme that lies on a limit, but for a few roundings, is
+    /// undecided: a caller that means to accept it gives limits wider by what it accepts.
     ///
     /// # Errors
     /// [`ChainError`]: as [`range`](Self::range), or limits that are not numbers in order.
