@@ -70,8 +70,9 @@ pub enum SolveAnswer {
         /// The sizes that fit every assembly, available or not. Absent when none does.
         #[serde(skip_serializing_if = "Option::is_none")]
         sizes: Option<StudySides>,
-        /// The size to take, in mm: the available one that works and is nearest to the middle of
-        /// `sizes`, or to its only end. Absent when none works.
+        /// The size to take, in mm. Of single sizes: the one that works and is nearest to the middle
+        /// of `sizes`, or to its only end. Of a travel without steps: the middle of what it shares
+        /// with `sizes`. Absent when none works.
         #[serde(skip_serializing_if = "Option::is_none")]
         best: Option<f64>,
         /// When no size fits: the one in mm that passes both limits equally far, by half of `short_by`.

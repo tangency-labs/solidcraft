@@ -161,6 +161,33 @@ fn a_travel_ends_at_its_last_step() {
     assert_eq!((found(None).missing, found(None).best), (Some((0.0, 0.0)), Some(1.0)));
 }
 
+/// 0 to 0.9999999995 holds no whole step of 1, 0.2 to 0.3 two of 0.05.
+#[test]
+fn a_step_that_does_not_fit_is_no_size() {
+    let sizes = |from, to, step| Adjust::Travel { from, to, step: Some(step) }.sizes().unwrap();
+    assert_eq!(sizes(0.0, 0.999_999_999_5, 1.0), [0.0]);
+    assert_eq!(sizes(0.2, 0.3, 0.05).len(), 3);
+    assert_eq!(sizes(1e308, 1e308, 1.0), [1e308]);
+}
+
+/// ±1 cannot keep to exactly 0, whatever the nominal size, which plays no part.
+#[test]
+fn the_nominal_size_does_not_hide_the_setting_error() {
+    for nominal in [0.0, 1e16] {
+        let variables = vec![Variable::new("Stop", nominal, Limits::symmetric(1.0)), Variable::new("Space", 0.0, Limits::default())];
+        let t = travel(&study(variables, &[1.0, 1.0], Some(0.0), Some(0.0)), 0, None);
+        assert!(near(t.short_by, 2.0) && t.one_setting.is_none() && t.way.is_none(), "{t:?}");
+    }
+}
+
+/// Both ends are numbers and the width between them is not.
+#[test]
+fn a_width_past_the_largest_double_is_refused() {
+    let s = study(vec![Variable::new("Part", 0.0, Limits::default())], &[1.0], Some(-1e308), Some(1e308));
+    let e = solve(&s, 0, 0, Find::Tolerance, None).unwrap_err().to_string();
+    assert_eq!(e, "row 1 `Part`: the answer overflowed finite double precision");
+}
+
 #[test]
 fn a_refusal_names_the_row() {
     let said = |s: &Study, variable: usize, adjust: Option<&Adjust>| solve(s, 0, variable, Find::Travel, adjust).unwrap_err().to_string();

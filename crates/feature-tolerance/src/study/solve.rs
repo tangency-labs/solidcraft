@@ -4,6 +4,7 @@
 //! [`solve`] changes no study. The maths is [`cad_geom::linear_solve`]'s. Whether a choice works is
 //! decided by the same check as [`super::evaluate`], so the two never disagree.
 
+use cad_geom::linear_range::{self, linear_range};
 use cad_geom::linear_solve::{self, Band, Bounds, Rest, Window};
 use thiserror::Error;
 
@@ -44,6 +45,24 @@ pub enum Solution {
     Tolerance(Tolerance),
 }
 
+impl Solution {
+    /// Whether its differences are numbers: two finite ones can be further apart than a double holds.
+    fn is_finite(&self) -> bool {
+        let (numbers, choices): ([Option<f64>; 5], &[Choice]) = match self {
+            Self::Setting(s) => {
+                let (low, high) = s.missing.unzip();
+                ([Some(s.short_by), low, high, s.best, s.closest], &s.choices)
+            }
+            Self::Travel(t) => {
+                let m = t.missing;
+                ([Some(t.short_by), m.map(|m| m.low), m.map(|m| m.high), m.map(|m| m.between), None], &[])
+            }
+            Self::Tolerance(t) => ([Some(t.short_by), t.band.map(|b| b.width), None, None, None], &[]),
+        };
+        numbers.into_iter().chain(choices.iter().map(|c| c.misses_by)).flatten().all(f64::is_finite)
+    }
+}
+
 /// The sizes that serve every assembly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Setting {
@@ -57,7 +76,8 @@ pub struct Setting {
     pub missing: Option<(f64, f64)>,
     /// One entry a size that can be chosen, in the order given.
     pub choices: Vec<Choice>,
-    /// The size to take: the available one that works and is nearest to the middle of `values`.
+    /// The size to take. Of single sizes the one that works and is nearest to the middle of `values`,
+    /// of a travel the middle of what it shares with `values`.
     pub best: Option<f64>,
 }
 
@@ -164,8 +184,10 @@ impl Adjust {
                 if step <= 0.0 {
                     return Err(AdjustRefusal::Step);
                 }
-                // 0.2 to 0.3 by 0.05 is 1.9999999999999996 steps in doubles, and 2 on paper.
-                let steps = (to - from) / step + 1e-9;
+                // 0.2 to 0.3 by 0.05 is 1.9999999999999996 steps in doubles, and 2 on paper. Each end is
+                // off by half an epsilon of itself, more with a unit's factor.
+                let rounding = 16.0 * f64::EPSILON * from.abs().max(to.abs()) / step;
+                let steps = (to - from) / step + rounding.min(0.5);
                 if steps < MAX_CHOICES as f64 { Ok(steps as usize) } else { Err(AdjustRefusal::TooMany) }
             }
         }
@@ -207,8 +229,7 @@ pub fn solve(study: &Study, closing: usize, variable: usize, find: Find, adjust:
         return Err(independent());
     }
     let whole = dimension.equation.closing(&study.variables).map_err(refused)?;
-    let own = whole.influences.iter().find(|i| i.variable == variable).ok_or_else(independent)?;
-    let c = own.sensitivity;
+    let c = whole.influences.iter().find(|i| i.variable == variable).ok_or_else(independent)?.sensitivity;
 
     // What the requirement asks of the variable's size when it has these limits.
     let bounds = |limits: Limits| -> Result<Bounds, SolveRefusal> {
@@ -222,25 +243,29 @@ pub fn solve(study: &Study, closing: usize, variable: usize, find: Find, adjust:
     };
     let adjust_refused = |why| SolveRefusal::Adjust { variable: variable_row(), why };
     let sizes = adjust.map_or(Ok(Vec::new()), Adjust::sizes).map_err(adjust_refused)?;
-    match find {
+    let solution = match find {
         Find::Setting => {
             let choices = choices(&study.variables, dimension, requirement, variable, sizes).map_err(refused)?;
-            Ok(Solution::Setting(setting(bounds(solved.limits)?, c, choices, adjust)))
+            Solution::Setting(setting(bounds(solved.limits)?, c, choices, adjust))
         }
         Find::Travel => {
-            // Of one assembly nothing varies but the setting error.
-            let error = Rest { min: own.to_min, max: own.to_max, rounding: whole.rounding };
+            // Of one assembly nothing varies but the setting error, and no other number counts.
+            let Limits { lower, upper } = solved.limits;
+            let terms: Vec<_> = coefficients.iter().map(|&coefficient| linear_range::Term { input: 0, coefficient }).collect();
+            let error = linear_range(0.0, &[linear_range::Input { nominal: 0.0, lower, upper }], &terms).ok_or_else(overflow)?;
+            let error = Rest { min: error.min, max: error.max, rounding: error.rounding };
             let one = linear_solve::bounds(error, c, window).ok_or_else(overflow)?;
             // From one assembly to the next only the others vary: the setting error widens what each
             // asks for, but not how far that moves.
             let all = Bounds { slide: bounds(Limits::default())?.slide, ..bounds(solved.limits)? };
-            Ok(Solution::Travel(travel(all, one, c, &sizes, adjust)))
+            Solution::Travel(travel(all, one, c, &sizes, adjust))
         }
         Find::Tolerance => {
             let bounds = bounds(Limits::default())?;
-            Ok(Solution::Tolerance(Tolerance { sizes: bounds.one_for_all(), band: bounds.band(), short_by: bounds.short_by() * c.abs() }))
+            Solution::Tolerance(Tolerance { sizes: bounds.one_for_all(), band: bounds.band(), short_by: bounds.short_by() * c.abs() })
         }
-    }
+    };
+    if solution.is_finite() { Ok(solution) } else { Err(overflow()) }
 }
 
 /// The variables that decide the answer: how far each moves the closing dimension between its limits,
