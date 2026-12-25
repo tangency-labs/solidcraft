@@ -11894,6 +11894,20 @@ fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
         )
 }
 
+/// The error `error` of a feature whose tools a boolean failed on: where one of them is a sweep
+/// whose own check refuses it as wider than a bend of its path allows (`folds`), the reason it has
+/// as a new body, else `error`. A fast run's failure that its certified run may still build stays
+/// as it is: the reason's kind would end the feature there ([`proofs_cannot_change`]).
+fn folding_tool_refusal(kind: &FeatureKind, error: DocError, folds: &kernel::NotedFolds) -> DocError {
+    use kernel::KernelError as K;
+    if !matches!(&error, DocError::Kernel(e) if !matches!(e, K::Stopped(_) | K::Internal(_)))
+        || kernel::rigor::rigor() == kernel::rigor::Rigor::Fast && !proofs_cannot_change(kind, &error)
+    {
+        return error;
+    }
+    folds.refusal().map_or(error, DocError::Kernel)
+}
+
 /// A feature may recover from a kernel call before failing for a different reason. Only
 /// associate a code when the returned kernel error matches the recorded failure.
 fn feature_failure_code(error: &DocError) -> Option<kernel::ErrorCode> {
@@ -37419,7 +37433,8 @@ fn eval_feature_kind(
             // A Join extrude to an object joins that object too (#6424): the tool and the body
             // it runs to are one body, not only the body the profile was sketched on.
             let extra: Vec<String> = if *operation == Operation::Join { to_body } else { Vec::new() };
-            apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &[], &[], 1)?;
+            let folds = kernel::noted_folds(tools.iter().map(|t| &t.body));
+            apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &[], &[], 1).map_err(|e| folding_tool_refusal(&f.kind, e, &folds))?;
             unchanged(st, warning);
             Ok(())
         }

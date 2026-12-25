@@ -517,12 +517,104 @@ fn a_circle_wider_than_a_rims_tightest_bend_cuts_round_it() {
 }
 
 /// The same circle swept round the rim as a join keeps the fold, which lies in the hole outside
-/// the block. It is refused, saying that the swept body folds through itself and what to change.
+/// the block. It is refused, saying where the rim bends too tightly: its
+/// radius there is 5² / 12, and the circle reaches 2.5.
 #[test]
 fn a_join_that_keeps_a_swept_fold_is_refused_naming_the_fold() {
     let mut s = holed_block(2.5);
     let e = rim_sweep(&mut s, "join").unwrap_err();
-    assert!(e.contains("folds through itself"), "{e}");
+    assert!(e.contains("the path's radius is 2.083333 mm and the profile reaches 2.5 mm towards the inside of the bend"), "{e}");
+}
+
+/// A block below the plane z = 0, and the sketches of a sweep in that plane: a closed profile `P`
+/// on the plane through the origin along `x_dir` and z, drawn by `profile`, and the path `W`, a
+/// spline through the control points `path`.
+fn block_and_sketches(x_dir: [f64; 2], profile: (&str, Value), path: Value) -> Session {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-200, -200, -300], "length": 400, "width": 400, "height": 300, "operation": "new", "body_name": "Base"}),
+    );
+    let plane = json!({"origin": [0, 0, 0], "x_dir": [x_dir[0], x_dir[1], 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "P"}));
+    run(&mut s, profile.0, profile.1);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": path}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// Sweeps `P` along `W` as `operation`.
+fn sweep_as(s: &mut Session, operation: &str) -> Result<Value, String> {
+    s.execute("solid.sweep", &json!({"sketch": "P", "path_sketch": "W", "path": ["s1"], "operation": operation})).map_err(|e| e.to_string())
+}
+
+/// The reason in the refusal `e` of a sweep too wide for its path: the place, the radius there,
+/// how far the profile reaches, and what the sweep's own check says.
+fn reason(e: &str) -> &str {
+    let at = e.find("the profile reaches too far into a bend in the path").unwrap_or_else(|| panic!("no reason: {e}"));
+    &e[at..]
+}
+
+/// #38767. The quadratic with control points (0, 0), (10, -20), (20, 0) is the parabola
+/// y = (x - 10)² / 10 - 10: its tightest bend is at (10, -10), radius 1 / y'' = 5. A disc of
+/// radius 6 square to its start reaches 6 towards the inside: refused in the same words whether
+/// it makes a body of its own or works on the block.
+#[test]
+fn a_sweep_too_wide_for_its_path_says_so_whatever_its_operation() {
+    let across = [2.0 / 5f64.sqrt(), 1.0 / 5f64.sqrt()];
+    let disc = |r: f64| ("sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    let path = json!([[0, 0], [10, -20], [20, 0]]);
+    let of = |operation: &str| sweep_as(&mut block_and_sketches(across, disc(6.0), path.clone()), operation).unwrap_err();
+    let new = of("new");
+    assert!(new.contains("at (10, -10, 0) the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{new}");
+    for operation in ["join", "cut", "intersect"] {
+        let e = of(operation);
+        assert_eq!(reason(&e), reason(&new), "{operation}: {e}");
+    }
+    // A disc just inside the bend's radius is joined and cut as before. Its path lies in the
+    // block's top face, so half of the tube, pi r² L / 2 by symmetry, is outside the block and
+    // half inside; the path's length is 10 (sqrt 5 + asinh(2) / 2).
+    let half = PI * 4.99 * 4.99 * 29.578_857_151 / 2.0;
+    let block = 400.0 * 400.0 * 300.0;
+    for (operation, want) in [("join", half), ("cut", -half)] {
+        let mut s = block_and_sketches(across, disc(4.99), path.clone());
+        sweep_as(&mut s, operation).unwrap();
+        let got = measure(&s, "Base").volume - block;
+        assert!((got - want).abs() < 1e-3 * half, "{operation}: {got} for {want}");
+    }
+}
+
+/// #38767. Sweeps too wide for their path that the boolean takes, or that fail it, or whose result
+/// is refused by the check at the end of the feature: each gives the reason a new body gives. The
+/// first is the issue's disc.
+#[test]
+fn a_sweep_too_wide_gives_its_reason_wherever_the_operation_stops() {
+    let disc = |r: f64| ("sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    let strip = json!({"points": [[-4.960_221, -2], [4.305_341, -2], [4.305_341, 2], [-4.960_221, 2]], "closed": true});
+    let cases = [
+        (
+            [-0.352_769_836_667_152_5, 0.935_710_127_303_231_9],
+            disc(18.142_392_421_852_07),
+            json!([[0, 0], [23.66, 8.92], [10.02, -8.11], [34.03, -11.42]]),
+        ),
+        (
+            [0.165_074_931_220_060_12, -0.986_281_028_451_167_4],
+            disc(1.491_925_085_482_176_4),
+            json!([[0, 0], [-11.83, -1.98], [30.64, -10.68], [2.67, -27.4]]),
+        ),
+        ([0.507_197_616_901_908, 0.861_829_784_475_464_3], ("sketch.line", strip), json!([[0, 0], [33.95, -19.98], [20.65, -0.92], [28.71, 17.14]])),
+    ];
+    for (i, (x_dir, profile, path)) in cases.into_iter().enumerate() {
+        let of = |operation: &str| sweep_as(&mut block_and_sketches(x_dir, profile.clone(), path.clone()), operation).unwrap_err();
+        let new = of("new");
+        for operation in ["join", "cut"] {
+            let e = of(operation);
+            assert_eq!(reason(&e), reason(&new), "case {i}, {operation}: {e}");
+        }
+    }
 }
 
 /// #17828: a design saved by 0.43.0, a line swept along a closed 3D spline (eight fit points round
