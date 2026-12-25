@@ -9373,6 +9373,45 @@ mod tests {
             }
         });
     }
+    /// Finish settles a Form in the design's axes and saves it in its component's: also in one that
+    /// is moved, or moved and turned, each Finish fits it once and gives the body a rebuild gives.
+    #[test]
+    fn finish_fits_a_form_once_in_a_moved_component() {
+        solidcraft_kernel::rigor::following_designs(|| {
+            for (angle, axis) in [(0, [0, 0, 1]), (37, [1, 2, 3])] {
+                let mut s = Session::default();
+                let part = s.execute("component.create", &json!({"name":"Moved","grounded":false})).unwrap();
+                let place = json!({"occurrence":part["occurrence"],"translate":[80.3,20.7,5.1],"angle":angle,"axis":axis,"capture":true});
+                s.execute("occurrence.move", &place).unwrap();
+                s.execute("component.activate", &json!({"component":part["component"]})).unwrap();
+                let finish = |s: &mut Session, params: Value, case: &str| {
+                    let before = crate::doc::forms::fits_on_this_thread();
+                    let id = s.execute("form.prototype.commit", &params).unwrap()["feature"].as_u64().unwrap();
+                    assert_eq!(crate::doc::forms::fits_on_this_thread() - before, 1, "{case}, turned by {angle}");
+                    let record = |s: &Session| format!("{:?}", s.model.state().bodies.iter().find(|b| b.feature == id).unwrap().body.record());
+                    let finished = record(s);
+                    for suppressed in [true, false] {
+                        s.execute("timeline.suppress", &json!({"feature":id,"suppressed":suppressed})).unwrap();
+                    }
+                    assert_eq!(finished, record(s), "{case}, turned by {angle}: rebuilt");
+                    id
+                };
+                let form = json!({"primitive":"box","dimensions":[41,42,43],"segments":[1,1,1],"levels":1});
+                s.execute("form.prototype.create", &form).unwrap();
+                let id = finish(&mut s, json!({"tolerance":0.05}), "first");
+                for active in [part["component"].clone(), json!("root")] {
+                    s.execute("component.activate", &json!({"component":active})).unwrap();
+                    s.execute("form.edit", &json!({"feature":id})).unwrap();
+                    let p = s.forms_prototype.as_ref().unwrap().cage.points[0] * 1.02;
+                    s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x, p.y, p.z]]})).unwrap();
+                    finish(&mut s, json!({}), &format!("a point moved, active {active}"));
+                    s.execute("form.edit", &json!({"feature":id})).unwrap();
+                    let tolerance = if active == json!("root") { 0.03 } else { 0.04 };
+                    finish(&mut s, json!({"tolerance":tolerance}), &format!("another tolerance, active {active}"));
+                }
+            }
+        });
+    }
 
     /// The same in a component that was moved and turned, where a Form's placement is carried into
     /// the design's axes and back: opened with that component active and from the top of the

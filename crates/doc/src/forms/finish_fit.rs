@@ -8,6 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 /// A body [`Definition::settle_star_points`] made, for the evaluation right after it.
 struct Settled {
+    /// As [`in_its_own_axes`] gives it, and so is the body.
     definition: Definition,
     tolerance: f64,
     rigor: kernel::rigor::Rigor,
@@ -35,6 +36,12 @@ fn fitted(definition: &Definition, tolerance: f64) -> Result<(Body, ConversionRe
     super::convert(definition, tolerance)
 }
 
+/// `definition` without its placement and its pipe's path. Finish settles a Form in the design's axes
+/// and saves it in its component's, which changes both; neither changes the fit of its cage.
+fn in_its_own_axes(definition: &Definition) -> Definition {
+    Definition { placement: Default::default(), pipe: None, ..definition.clone() }
+}
+
 impl Definition {
     /// Whether this is the Form `saved` is, whichever fit that was saved with.
     pub fn is_unchanged_from(&self, saved: &Self) -> bool {
@@ -57,7 +64,8 @@ impl Definition {
             return Ok(self);
         }
         let before = result_versions::take_used();
-        let made = kernel::guard("Finish Form", || Ok(fitted(&self, tolerance)));
+        let own = in_its_own_axes(&self);
+        let made = kernel::guard("Finish Form", || Ok(super::validate_definition(&self).and_then(|()| fitted(&own, tolerance))));
         let used = result_versions::take_used();
         result_versions::mark_used(before);
         if crate::progress::cancelled() {
@@ -68,8 +76,8 @@ impl Definition {
             return Ok(self);
         };
         self.smooth_star_points = made.1.shared_star_planes;
-        let settled =
-            Settled { definition: self.clone(), tolerance, rigor: kernel::rigor::rigor(), heals: kernel::heals_tolerance_defects(), made, used };
+        let definition = Definition { smooth_star_points: self.smooth_star_points, ..own };
+        let settled = Settled { definition, tolerance, rigor: kernel::rigor::rigor(), heals: kernel::heals_tolerance_defects(), made, used };
         let mut kept = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
         let dropped = (kept.len() >= SETTLED_KEPT).then(|| kept.remove(0));
         kept.push(settled);
@@ -83,15 +91,18 @@ impl Definition {
 /// [`super::convert`], or the body Finish has just made of the same definition the same way.
 pub(crate) fn convert_settled(definition: &Definition, tolerance: f64) -> Result<(Body, ConversionReport)> {
     let (rigor, heals) = (kernel::rigor::rigor(), kernel::heals_tolerance_defects());
+    let own = in_its_own_axes(definition);
     let kept = {
         let mut kept = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = kept.iter().position(|s| s.tolerance == tolerance && s.rigor == rigor && s.heals == heals && s.definition == *definition);
+        let at = kept.iter().position(|s| s.tolerance == tolerance && s.rigor == rigor && s.heals == heals && s.definition == own);
         at.map(|at| kept.remove(at))
     };
     match kept {
         Some(settled) => {
+            super::validate_definition(definition)?;
             result_versions::mark_used(settled.used);
-            Ok(settled.made)
+            let (body, report) = settled.made;
+            Ok((super::placed(body, &definition.placement)?, report))
         }
         None => fitted(definition, tolerance),
     }
