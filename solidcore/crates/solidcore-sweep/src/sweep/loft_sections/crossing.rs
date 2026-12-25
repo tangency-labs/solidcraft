@@ -29,6 +29,11 @@
 //! judged: the answer is [`Walls::Unsure`], as where the search runs out ([`PAIR_BOXES`],
 //! [`ALL_BOXES`]) or the walls only touch.
 //!
+//! **Joined arcs.** A run of several arcs of one circle (the quarters of an ellipse, seen aslant as
+//! a circle, [`super::ellipse`]) the skin takes as one curve, the arcs joined at one speed
+//! ([`super::runs`]). Its parameter follows the angle's share within a bound of its own
+//! ([`JOINED_SHARE`]).
+//!
 //! **Tangent joints.** Where two pieces of the outline meet tangent (a rounded tooth's tip), the
 //! skin gives the pieces beside the joint a parameter of their own, lines too ([`super::runs`],
 //! "Tangent joints"), which is not taken into account: up to 0.025 of the piece has been measured.
@@ -61,6 +66,17 @@ const WIDE_ARC_SLACK: f64 = 0.12;
 /// The parameter from an end past which [`WIDE_ARC_SLACK`] grows no further: the difference is
 /// largest near an eighth of the way, 0.0122 at half a turn as measured.
 const WIDE_ARC_REACH: f64 = 0.12;
+/// As [`WIDE_ARC_SLACK`], for a run of joined arcs, as a share of how much the angle's rate varies
+/// along one arc of the run: an arc's angle goes `2 / (1 + cos h)` times as fast at its middle as at
+/// its ends, `h` half its sweep, and the arcs meet at one speed, so the variation is that factor less
+/// one, for the widest arc the run can have (its whole sweep, at most a quarter turn). Measured on
+/// 15,124 walls the skin made to ellipses, over one and two ends of a quarter and up to half a
+/// turn, the difference is at most 0.664 of it; on 916 arcs of an outline that such a wall cuts,
+/// 0.462.
+const JOINED_SHARE: f64 = 0.75;
+/// As [`WIDE_ARC_REACH`], for a run of joined arcs. The largest difference measured is 0.030, where
+/// this and [`JOINED_SHARE`] allow 0.032.
+const JOINED_REACH: f64 = 0.25;
 /// How far under a quarter turn an arc must be for its one span to be relied on (radians).
 const QUARTER_MARGIN: f64 = 1e-6;
 
@@ -77,7 +93,7 @@ enum Kind {
         start: f64,
         half: f64,
     },
-    /// Wider, its angle taken in step with the parameter.
+    /// Wider, or joined of several, its angle taken in step with the parameter.
     Wide {
         radius: f64,
         start: f64,
@@ -95,15 +111,17 @@ struct Piece {
     /// A bound on the length of the second derivative of [`Piece::at`].
     bend: f64,
     /// How far the skin's point may be from [`Piece::at`], for each unit of the parameter from the
-    /// nearer end.
+    /// nearer end, as far as `reach` from it.
     loose: f64,
+    reach: f64,
 }
 
 impl Piece {
-    /// `None` for a curve that is not judged.
-    fn new(s: &Seg2, about: Vec2, axes: [Vec2; 2]) -> Option<Piece> {
+    /// `None` for a curve that is not judged. `joined`: the piece is a run of several of one line or
+    /// circle. `axes` may shrink the plane, not stretch it: the bounds are those before.
+    fn new(s: &Seg2, about: Vec2, axes: [Vec2; 2], joined: bool) -> Option<Piece> {
         use std::f64::consts::{FRAC_PI_2, PI};
-        let (kind, centre, bend, loose) = match *s {
+        let (kind, centre, bend, loose, reach) = match *s {
             Seg2::Line { a, b } => (
                 Kind::Line {
                     a: a - about,
@@ -112,13 +130,14 @@ impl Piece {
                 Vec2::new(0.0, 0.0),
                 0.0,
                 0.0,
+                0.0,
             ),
             Seg2::Arc {
                 center,
                 radius,
                 start,
                 sweep,
-            } if sweep.abs() <= FRAC_PI_2 - QUARTER_MARGIN => {
+            } if !joined && sweep.abs() <= FRAC_PI_2 - QUARTER_MARGIN => {
                 // The angle gone at t is 2 arg q, q = (1 - t) + t e^(ih), h half the sweep. Its
                 // first derivative is 2 sin h / |q|², with |q|² = 1 - 2 t (1 - t)(1 - cos h) at
                 // least (1 + cos h) / 2, and |q|²'s derivative at most 2 (1 - cos h).
@@ -132,23 +151,29 @@ impl Piece {
                     start,
                     half,
                 };
-                (kind, center - about, bend, 0.0)
+                (kind, center - about, bend, 0.0, 0.0)
             }
             Seg2::Arc {
                 center,
                 radius,
                 start,
                 sweep,
-            } if sweep.abs() <= PI => (
-                Kind::Wide {
+            } if sweep.abs() <= PI => {
+                let (slack, reach) = if joined {
+                    let varies = 2.0 / (1.0 + det::cos(0.5 * sweep.abs().min(FRAC_PI_2))) - 1.0;
+                    (JOINED_SHARE * varies, JOINED_REACH)
+                } else {
+                    (WIDE_ARC_SLACK, WIDE_ARC_REACH)
+                };
+                let kind = Kind::Wide {
                     radius,
                     start,
                     sweep,
-                },
-                center - about,
-                radius.abs() * sweep * sweep,
-                radius.abs() * sweep.abs() * WIDE_ARC_SLACK,
-            ),
+                };
+                let length = radius.abs() * sweep.abs();
+                let bend = length * sweep.abs();
+                (kind, center - about, bend, length * slack, reach)
+            }
             _ => return None,
         };
         Some(Piece {
@@ -157,6 +182,7 @@ impl Piece {
             axes,
             bend,
             loose,
+            reach,
         })
     }
 
@@ -188,7 +214,7 @@ impl Piece {
     /// How far the skin's piece may be, over the parameters `u`, from its chord there, point for
     /// point.
     fn off(&self, (u0, u1): (f64, f64)) -> f64 {
-        let from_end = u1.min(1.0 - u0).min(WIDE_ARC_REACH);
+        let from_end = u1.min(1.0 - u0).min(self.reach);
         self.bend * (u1 - u0) * (u1 - u0) / 8.0 + self.loose * from_end
     }
 }
@@ -291,8 +317,15 @@ fn pair(a: [&Piece; 2], b: [&Piece; 2], shared: &[(f64, f64)], left: &mut usize)
 
 /// Whether two of the ruled walls from the outline `a` to the circle's arcs `b`, piece `i` of the
 /// one to piece `i` of the other, pass through each other (see the module notes). `a` is taken
-/// about `about`, its axes along `axes` in the circle's plane.
-pub(super) fn walls_cross(a: &[Seg2], about: Vec2, axes: [Vec2; 2], b: &[Seg2]) -> Walls {
+/// about `about`, its axes along `axes` in the circle's plane. `joined` says which pieces are runs of
+/// several (a missing entry is not).
+pub(super) fn walls_cross(
+    a: &[Seg2],
+    about: Vec2,
+    axes: [Vec2; 2],
+    b: &[Seg2],
+    joined: &[bool],
+) -> Walls {
     let n = a.len();
     if n != b.len() || n.saturating_mul(n) / 2 > ALL_BOXES {
         return Walls::Unsure;
@@ -301,8 +334,13 @@ pub(super) fn walls_cross(a: &[Seg2], about: Vec2, axes: [Vec2; 2], b: &[Seg2]) 
     let Some(Seg2::Arc { center, .. }) = b.first() else {
         return Walls::Unsure;
     };
-    let outline: Option<Vec<Piece>> = a.iter().map(|s| Piece::new(s, about, axes)).collect();
-    let circle: Option<Vec<Piece>> = b.iter().map(|s| Piece::new(s, *center, own)).collect();
+    let pieces = |segs: &[Seg2], about: Vec2, axes: [Vec2; 2]| -> Option<Vec<Piece>> {
+        segs.iter()
+            .enumerate()
+            .map(|(i, s)| Piece::new(s, about, axes, joined.get(i).copied().unwrap_or(false)))
+            .collect()
+    };
+    let (outline, circle) = (pieces(a, about, axes), pieces(b, *center, own));
     let (Some(outline), Some(circle)) = (outline, circle) else {
         return Walls::Unsure;
     };
@@ -351,7 +389,7 @@ mod tests {
     fn an_arc_stays_within_its_bound_of_its_chords() {
         for degrees in [1.0f64, 30.0, 89.9, 90.0, 91.0, 150.0, 180.0, -60.0, -120.0] {
             let seg = arc(0.4, degrees.to_radians());
-            let piece = Piece::new(&seg, Vec2::new(0.0, 0.0), OWN).unwrap();
+            let piece = Piece::new(&seg, Vec2::new(0.0, 0.0), OWN, false).unwrap();
             assert!(len(piece.at(0.0) - seg.start()) < 1e-12, "{degrees}");
             assert!(len(piece.at(1.0) - seg.end()) < 1e-12, "{degrees}");
             for parts in [1, 2, 5, 16] {
@@ -369,6 +407,6 @@ mod tests {
             }
         }
         // More than half a turn is not judged.
-        assert!(Piece::new(&arc(0.0, 3.2), Vec2::new(0.0, 0.0), OWN).is_none());
+        assert!(Piece::new(&arc(0.0, 3.2), Vec2::new(0.0, 0.0), OWN, false).is_none());
     }
 }

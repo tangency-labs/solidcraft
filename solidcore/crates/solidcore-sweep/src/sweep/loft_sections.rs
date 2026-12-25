@@ -53,6 +53,12 @@
 //! section's convex hull ([`hull_turn`]) if the walls are then proved apart, and otherwise the loft
 //! is refused.
 //!
+//! **Ellipses.** A full ellipse is paired as any smooth section is. In a loft of an outline of
+//! corners and an ellipse alone, in parallel planes and without rails, the walls are judged as a
+//! circle's are: where they fold or two of them are proved to cross, and no connector is given, the
+//! pairing by the outline's hull is taken if its walls are proved apart ([`ellipse`]), and
+//! otherwise the loft is refused.
+//!
 //! **Runs of one curve.** A loft's result depends on the curves as they were drawn, not on how a
 //! curve is stored: the segments of one drawn curve (a spline's spans) are one curve for the
 //! loft. [`match_loft_section_runs`] takes which segments come from one drawn curve, keeps the
@@ -92,6 +98,7 @@ use crate::math::{Point2, Vec2, Vec3, EFF_ZERO_SQRT};
 use crate::prism::profile::{casteljau, conic_segment, cross2, Seg2, H2};
 
 mod crossing;
+mod ellipse;
 mod folds;
 pub mod handles;
 pub mod open;
@@ -4473,7 +4480,7 @@ fn match_runs(
                 if folds::walls_fold(&fl, &pa, c, &pb, &[]) {
                     crossing::Walls::Cross
                 } else {
-                    crossing::walls_cross(&fl.segs, fc, axes, &c.segs)
+                    crossing::walls_cross(&fl.segs, fc, axes, &c.segs, &[])
                 }
             };
             if corners && judged(&r) == crossing::Walls::Cross {
@@ -4506,6 +4513,7 @@ fn match_runs(
         .map(|i| !joined || out.iter().any(|(_, t)| t.is_hard(i)))
         .collect();
     let start = boundary.iter().position(|b| *b).unwrap_or(0);
+    let given_joins = joins;
     let mut joins: Vec<bool> = rotated(&boundary, start).iter().map(|b| !b).collect();
     // Every section starts a run at its first segment, even with no feature anywhere.
     if let Some(j) = joins.first_mut() {
@@ -4517,15 +4525,68 @@ fn match_runs(
     // Two sections in parallel planes are skinned as matched, by ruled walls: walls that would
     // fold through themselves are refused, not built (`folds`). Rails make the walls of their
     // own.
-    if let ([(i, a), (j, b)], true) = (out.as_slice(), guides.is_empty()) {
-        if let (Some(pa), Some(pb)) = (placed(*i), placed(*j)) {
-            if pa.parallel(&pb) && folds::walls_fold(a, &pa, b, &pb, &joins) {
-                return Err(SolidError::sweep(
-                    OP,
-                    SweepFailure::LoftWallsFold {
-                        section: (*i).min(*j),
-                    },
-                ));
+    if let ([first, second], true) = (out.as_slice(), guides.is_empty()) {
+        let planes = placed(first.0)
+            .zip(placed(second.0))
+            .filter(|(pa, pb)| pa.parallel(pb));
+        if let Some((pa, pb)) = planes {
+            // An outline of corners (every vertex it came with is one) and an ellipse, whichever
+            // is first.
+            let round = [(first, second), (second, first)]
+                .into_iter()
+                .find_map(|(o, e)| {
+                    let on = ellipse::Ellipse::of(&sections.get(e.0)?.segs)?;
+                    let own = &wound.get(o.0)?.l;
+                    let corners = joined && (0..own.segs.len()).all(|c| own.is_hard(c));
+                    corners.then_some((o, e, on))
+                });
+            let crosses = || -> Option<bool> {
+                let (o, e, on) = round.as_ref()?;
+                let (ow, ew) = (wound.get(o.0)?, wound.get(e.0)?);
+                let axes = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]
+                    .map(|d| ew.frame.undir(ow.frame.dir(d)));
+                Some(on.matched(&o.1, axes, &e.1, &joins) == crossing::Walls::Cross)
+            };
+            if folds::walls_fold(&first.1, &pa, &second.1, &pb, &joins)
+                || crosses().unwrap_or(false)
+            {
+                // The pairing by the hull, made as connectors make one. (With connectors given,
+                // theirs is the pairing asked for.)
+                let by_hull = || -> Option<LoftMatch> {
+                    let (o, e, on) = round.as_ref().filter(|_| connectors.is_empty())?;
+                    let pairs = ellipse::hull_connectors(
+                        on,
+                        (
+                            sections.get(o.0)?.segs.as_slice(),
+                            sections.get(e.0)?.segs.as_slice(),
+                        ),
+                        (wound.get(o.0)?, wound.get(e.0)?),
+                    )?;
+                    let pairs: Vec<Vec<SectionPoint>> = pairs
+                        .into_iter()
+                        .map(|[here, there]| {
+                            if o.0 < e.0 {
+                                vec![here, there]
+                            } else {
+                                vec![there, here]
+                            }
+                        })
+                        .collect();
+                    let mut m =
+                        match_runs(sections, given_joins, &pairs, &[], max_segments).ok()?;
+                    for c in &mut m.shown {
+                        c.connector = None;
+                    }
+                    Some(m)
+                };
+                return by_hull().ok_or_else(|| {
+                    SolidError::sweep(
+                        OP,
+                        SweepFailure::LoftWallsFold {
+                            section: first.0.min(second.0),
+                        },
+                    )
+                });
             }
         }
     }
@@ -6017,6 +6078,140 @@ mod tests {
             let on = angle(partner(&m, q) - p(20.0, 15.0));
             assert!(apart(on, first + 2.0 * PI * round / 184.0) < 1e-9, "{q:?}");
         }
+    }
+
+    /// The full ellipse about `c` with the half axes `u` and `v`, `v` a quarter turn on from `u`, as
+    /// a sketch gives it: four quarters of one drawn curve.
+    fn ellipse_quarters(c: Vec2, u: Vec2, v: Vec2) -> Vec<Seg2> {
+        let ends = [u, v, u * -1.0, v * -1.0];
+        (0..4)
+            .map(|k| {
+                let (a, b) = (ends[k], ends[(k + 1) % 4]);
+                Seg2::Conic {
+                    a: c + a,
+                    apex: c + a + b,
+                    b: c + b,
+                    w: 0.5f64.sqrt(),
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the walls between two matched sections, joined as the skin joins their runs
+    /// ([`folds::RunParams`]), cross at a height a 64th apart: each run as 48 chords.
+    fn runs_cross(m: &[MatchedSection]) -> bool {
+        let joins = &m[0].joins;
+        let runs = joins.iter().filter(|j| !**j).count();
+        let side = |s: &MatchedSection| -> Vec<Vec2> {
+            let params = folds::RunParams::new(&s.segs, |i| !joins[i]).unwrap();
+            (0..runs)
+                .flat_map(|r| (0..48).map(move |k| (r, f64::from(k) / 48.0)))
+                .map(|(r, u)| params.at(r, u).unwrap().0)
+                .collect()
+        };
+        let (a, b) = (side(&m[0]), side(&m[1]));
+        (1..64).any(|k| {
+            let share = f64::from(k) / 64.0;
+            let up: Vec<Vec2> = a
+                .iter()
+                .zip(&b)
+                .map(|(p, q)| *p * (1.0 - share) + *q * share)
+                .collect();
+            outline_crosses(&up)
+        })
+    }
+
+    /// #39992: a comb of four teeth lofted to an ellipse. Each corner on the comb's hull is joined
+    /// to the point of the ellipse that lies from its centre as the corner lies from the comb's
+    /// centroid, and no walls cross. Before, the ellipse was cut at the shares of the comb's whole
+    /// perimeter, and they did. Also with the ellipse first, on a long ellipse turned and off to
+    /// the side, and drawn the other way round.
+    #[test]
+    fn a_comb_and_an_ellipse_pair_without_crossing_walls() {
+        let comb = [
+            (0.0, 0.0),
+            (28.0, 0.0),
+            (28.0, 16.0),
+            (24.0, 16.0),
+            (24.0, 6.0),
+            (20.0, 6.0),
+            (20.0, 16.0),
+            (16.0, 16.0),
+            (16.0, 6.0),
+            (12.0, 6.0),
+            (12.0, 16.0),
+            (8.0, 16.0),
+            (8.0, 6.0),
+            (4.0, 6.0),
+            (4.0, 16.0),
+            (0.0, 16.0),
+        ];
+        // The bar 28 x 6, its middle 3 up, and four teeth 4 x 10, theirs 11 up.
+        let centre = p(14.0, (168.0 * 3.0 + 160.0 * 11.0) / 328.0);
+        let long = (from_angle(0.5) * 20.0, from_angle(0.5 + 0.5 * PI) * 5.0);
+        let given_joins = [vec![false; 16], vec![true; 4]];
+        for (c, u, v) in [
+            (p(14.0, 8.0), p(10.0, 0.0), p(0.0, 9.0)),
+            (p(14.0, 8.0), p(0.0, 9.0), p(10.0, 0.0)),
+            (p(-30.0, 25.0), long.0, long.1),
+        ] {
+            let (outline, round) = (poly(&comb), ellipse_quarters(c, u, v));
+            let given = [at(0.0, outline.clone()), at(40.0, round.clone())];
+            let m = match_loft_section_runs(&given, &given_joins, &[], &[], 100).unwrap();
+            sound(&m.sections);
+            assert!(!runs_cross(&m.sections), "{c:?}");
+            // The pairs were found, not given.
+            assert_eq!(m.shown.len(), 16);
+            assert!(m.shown.iter().all(|s| s.connector.is_none()));
+            for q in [(0.0, 0.0), (28.0, 0.0), (28.0, 16.0), (0.0, 16.0)] {
+                let on = angle(partner(&m.sections, q) - c);
+                let want = angle(p(q.0, q.1) - centre);
+                assert!(apart(on, want) < 1e-6, "{q:?}: {on} for {want}");
+            }
+            let turned = [at(0.0, round), at(40.0, outline)];
+            let joins = [given_joins[1].clone(), given_joins[0].clone()];
+            let back = match_loft_section_runs(&turned, &joins, &[], &[], 100).unwrap();
+            assert!(!runs_cross(&back.sections), "the ellipse first, {c:?}");
+        }
+    }
+
+    /// A T-slot's walls to an ellipse cross however it is paired: refused, where it was built. A
+    /// rectangle to a long ellipse, whose walls stay apart, keeps the pairing it had: its corners
+    /// at their shares of the length round from the first, 40 : 10 : 40 : 10, so opposite corners
+    /// run to opposite points.
+    #[test]
+    fn an_ellipse_refuses_a_t_slot_and_keeps_a_rectangle() {
+        let round = ellipse_quarters(p(20.0, 9.0), p(12.0, 0.0), p(0.0, 5.0));
+        let t_slot = poly(&[
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (40.0, 20.0),
+            (24.0, 20.0),
+            (24.0, 14.0),
+            (30.0, 14.0),
+            (30.0, 6.0),
+            (10.0, 6.0),
+            (10.0, 14.0),
+            (16.0, 14.0),
+            (16.0, 20.0),
+            (0.0, 20.0),
+        ]);
+        let of_one = vec![true; 4];
+        let given = [at(0.0, t_slot), at(40.0, round.clone())];
+        let joins = [vec![false; 12], of_one.clone()];
+        let said = match_loft_section_runs(&given, &joins, &[], &[], 100)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("fold through themselves"), "{said}");
+        let rectangle = poly(&[(0.0, 4.0), (40.0, 4.0), (40.0, 14.0), (0.0, 14.0)]);
+        let given = [at(0.0, rectangle), at(40.0, round)];
+        let joins = [vec![false; 4], of_one];
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 100).unwrap();
+        let on = |q: (f64, f64)| partner(&m.sections, q) - p(20.0, 9.0);
+        for (q, other) in [((0.0, 4.0), (40.0, 14.0)), ((40.0, 4.0), (0.0, 14.0))] {
+            assert!(len(on(q) + on(other)) < 1e-6, "{q:?}");
+        }
+        assert!(!runs_cross(&m.sections));
     }
 
     /// A connector on a comb and a circle turns the breaks the comb gives the circle, and nothing
