@@ -5417,7 +5417,9 @@ impl FilletBrep {
             if let (None, None, Some(g1), Some((e, t1))) =
                 (opt_fg, placed_by, fillet_geom1, first_end)
             {
-                let farther = if from_start {
+                // (the fixed guesses run away from the corner's end of the edge both lie on)
+                let [_, by_corner, .., past_corner] = curr_guesses2;
+                let farther = if by_corner < past_corner {
                     edgeuse_parameter2 > t1
                 } else {
                     edgeuse_parameter2 < t1
