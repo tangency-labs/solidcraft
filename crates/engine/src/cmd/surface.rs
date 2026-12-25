@@ -14497,4 +14497,52 @@ mod tests {
         let made = run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 0]]}))["feature"].clone();
         run(&mut s, "timeline.redefine", json!({"feature": made, "command": "surface.unstitch", "params": {"body": "A", "faces": [[0, 5, 5]]}}));
     }
+
+    /// #40113: Fillet and Chamfer on a stitched surface body where three sheets meet at a line
+    /// must not silently delete unrelated sheets when one rail's trim leaks past the other rail's
+    /// kept face; both refuse with a reason and leave the 5-face body intact. An ordinary corner
+    /// of two walls and one floor still fillets cleanly to 4 faces (`3116 + 21 * pi mm^2`).
+    #[test]
+    fn fillet_and_chamfer_on_three_sheet_surface_refuse_instead_of_dropping_sheets() {
+        let build = |include_extra: bool| {
+            let mut s = Session::default();
+            let mut specs: Vec<(&str, &str, [f64; 3], [f64; 3], [[f64; 2]; 4])> = vec![
+                ("SA", "A", [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]]),
+                ("SB", "B", [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]]),
+                ("SD", "D", [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]),
+            ];
+            if include_extra {
+                specs.insert(2, ("SC", "C", [-0.6, -0.8, 0.0], [0.0, 0.0, 1.0], [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]]));
+                specs.push(("SE", "E", [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [[0.0, 0.0], [40.0, 0.0], [40.0, -20.0], [0.0, -20.0]]));
+            }
+            for (sk, bn, xd, yd, pts) in specs {
+                run(&mut s, "sketch.create", json!({"name": sk, "plane": {"origin": [0, 0, 0], "x_dir": xd, "y_dir": yd}}));
+                run(&mut s, "sketch.line", json!({"points": pts, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": sk, "body_name": bn}));
+            }
+            let bodies = if include_extra { json!(["A", "B", "C", "D", "E"]) } else { json!(["A", "B", "D"]) };
+            run(&mut s, "surface.stitch", json!({"bodies": bodies}));
+            s
+        };
+
+        for (cmd, params) in
+            [("solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 2})), ("solid.chamfer", json!({"edges": [[0, 0, 10]], "distance": 2}))]
+        {
+            let mut s = build(true);
+            let err = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(err.contains("trim_leaks") || err.contains("reach past its rails"), "{cmd}: expected trim-leak refusal, got {err}");
+            let st = s.world_state().unwrap();
+            assert_eq!(st.body("A").unwrap().body.face_count(), 5, "{cmd}: body must keep all 5 faces on refusal");
+            assert!((area(&s, "A") - 4800.0).abs() < 1e-4, "{cmd}: area must stay 4800 mm^2");
+        }
+
+        let mut s = build(false);
+        let reply = run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 2}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 4);
+        let want = 3116.0 + 21.0 * std::f64::consts::PI;
+        let got = area(&s, "A");
+        assert!((got - want).abs() < 1e-2, "got={got}, want={want}");
+    }
 }

@@ -141,6 +141,8 @@ struct TrimAccess<'a, 'target> {
     objects: &'a mut SessionObjects<'target>,
     locks: &'a [MarkLock],
     fillet_serial: u64,
+    matched_faces: &'a mut Vec<FaceId>,
+    kept_side: &'a mut Vec<FaceId>,
 }
 impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
     fn original_trim_geometries(&self, solver: FilletObject) -> Result<Vec<FilletObject>> {
@@ -207,7 +209,7 @@ impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
             fillet_serial: self.fillet_serial,
             target_serial: self.objects.target_serial,
         };
-        let leaked = self.objects.pseudo.trim_original_surfaces_with_solver(
+        let leaked = self.objects.pseudo.trim_original_surfaces_tracking(
             k,
             geom,
             fillet,
@@ -215,6 +217,8 @@ impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
             &mut marks,
             kept,
             deleted,
+            self.matched_faces,
+            self.kept_side,
             self.locks,
             &env,
             id,
@@ -257,16 +261,33 @@ impl FilletSession<'_> {
         let editing = self.objects.target.editing_enabled();
         self.objects.target.set_editing_enabled(true);
         let result = self.with_original_trim_marks(k, |session, k, locks, serial| {
+            let mut matched_faces = Vec::new();
+            let mut kept_side = Vec::new();
             session.executive.select_original_surfaces(
                 k,
                 &mut TrimAccess {
                     objects: &mut session.objects,
                     locks,
                     fillet_serial: serial,
+                    matched_faces: &mut matched_faces,
+                    kept_side: &mut kept_side,
                 },
                 &mut selection.kept,
                 &mut selection.deleted,
-            )
+            )?;
+            if session.leaks_past_sheet_rail(&matched_faces, &kept_side, &selection.deleted)? {
+                session.executive.error.note_error(
+                    FilletErrorType::BadMerge,
+                    Some(
+                        "Fillet Error: the faces a fillet's rails enclose on the body reach past its rails (the trim leaks)",
+                    ),
+                );
+                return Err(SolidError::blend(
+                    OP_TRIM_LEAK,
+                    BlendFailure::TrimLoopDoesNotSeparate,
+                ));
+            }
+            Ok(())
         });
         self.objects.target.set_editing_enabled(editing);
         result
@@ -304,12 +325,16 @@ impl FilletSession<'_> {
         self.mark_multi_face_trim_edges(k, locks, serial)?;
         self.mark_foot_trim_edges(k, locks, serial)?;
         let mut selection = OriginalSurfaceSelection::default();
+        let mut matched_faces = Vec::new();
+        let mut kept_side = Vec::new();
         let selected = self.executive.select_original_surfaces(
             k,
             &mut TrimAccess {
                 objects: &mut self.objects,
                 locks,
                 fillet_serial: serial,
+                matched_faces: &mut matched_faces,
+                kept_side: &mut kept_side,
             },
             &mut selection.kept,
             &mut selection.deleted,
@@ -321,10 +346,23 @@ impl FilletSession<'_> {
             .collect();
         output.deleted = selection
             .deleted
-            .into_iter()
+            .iter()
+            .copied()
             .map(|face| FilletObject::Topology(FilletBody::Target, EntityRef::Face(face)))
             .collect();
         selected?;
+        if self.leaks_past_sheet_rail(&matched_faces, &kept_side, &selection.deleted)? {
+            self.executive.error.note_error(
+                FilletErrorType::BadMerge,
+                Some(
+                    "Fillet Error: the faces a fillet's rails enclose on the body reach past its rails (the trim leaks)",
+                ),
+            );
+            return Err(SolidError::blend(
+                OP_TRIM_LEAK,
+                BlendFailure::TrimLoopDoesNotSeparate,
+            ));
+        }
         // An End whose sides do not lie on the same extended face builds a free cap
         // bounded by its end rib and side edges. Its own trimmed face is part of the
         // blend even when the strip and the cap still have separate uses of the rib.
@@ -369,6 +407,32 @@ impl FilletSession<'_> {
             &output.kept,
             &mut output.deleted,
         )
+    }
+
+    /// Whether a sheet-edge blend's flood deleted the kept side (`adj_orig_face`) of some rail
+    /// without any rail directly selecting that face as its removed side (#40113). When one rail's
+    /// flood walks around an uncut adjacent face onto the kept side of another rail, it marks the
+    /// second rail's removed face before that rail runs so the second rail's traversal returns
+    /// empty and misses the leak. Solids already verify closed manifold topology at finish and can
+    /// legitimately consume intermediate faces between touching rounds.
+    fn leaks_past_sheet_rail(
+        &self,
+        matched_faces: &[FaceId],
+        kept_side: &[FaceId],
+        deleted: &[FaceId],
+    ) -> Result<bool> {
+        if !kept_side
+            .iter()
+            .any(|adj| !matched_faces.contains(adj) && deleted.contains(adj))
+        {
+            return Ok(false);
+        }
+        for edge in p1::edges(self.objects.target, None)? {
+            if edge_bounds_material(self.objects.target, edge)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether `deleted` holds every face of a surface body, faces no rail rolls on among
@@ -430,16 +494,32 @@ impl FilletSession<'_> {
         self.with_original_trim_marks(k, |session, k, locks, serial| {
             let mut kept = Vec::new();
             let mut deleted = Vec::new();
+            let mut matched_faces = Vec::new();
+            let mut kept_side = Vec::new();
             session.executive.select_original_surfaces(
                 k,
                 &mut TrimAccess {
                     objects: &mut session.objects,
                     locks,
                     fillet_serial: serial,
+                    matched_faces: &mut matched_faces,
+                    kept_side: &mut kept_side,
                 },
                 &mut kept,
                 &mut deleted,
             )?;
+            if session.leaks_past_sheet_rail(&matched_faces, &kept_side, &deleted)? {
+                session.executive.error.note_error(
+                    FilletErrorType::BadMerge,
+                    Some(
+                        "Fillet Error: the faces a fillet's rails enclose on the body reach past its rails (the trim leaks)",
+                    ),
+                );
+                return Err(SolidError::blend(
+                    OP_TRIM_LEAK,
+                    BlendFailure::TrimLoopDoesNotSeparate,
+                ));
+            }
             let deleted: Vec<_> = deleted
                 .into_iter()
                 .map(|face| FilletObject::Topology(FilletBody::Target, EntityRef::Face(face)))
