@@ -37878,6 +37878,8 @@ fn eval_feature_kind(
             let tools = vec![tool];
             let targets = if *operation == Operation::NewBody {
                 crate::plain(targets)
+            } else if targets.iter().any(|t| t.0 == "*") {
+                vec!["*".to_string()]
             } else {
                 resolve_target_inputs(doc, st, f, targets, target_features, warning)?
             };
@@ -37885,7 +37887,9 @@ fn eval_feature_kind(
                 return apply_traced(doc, st, f, tools, *operation, &targets);
             }
             if tools.iter().any(|t| t.body.is_surface()) {
-                *warning = note;
+                if let Some(note) = note {
+                    append_warning(warning, note);
+                }
                 return apply_traced(doc, st, f, tools, Operation::NewBody, &[]);
             }
             if matches!(operation, Operation::Join | Operation::Cut)
@@ -37954,7 +37958,7 @@ fn eval_feature_kind(
                 }
                 Err(error @ DocError::Kernel(kernel::KernelError::Internal(_))) => Err(error),
                 Err(error) => {
-                    *warning = Some(format!("Form kept separately: {error}"));
+                    append_warning(warning, format!("Form kept separately: {error}"));
                     apply_traced(doc, st, f, tools, Operation::NewBody, &[])
                 }
             }
