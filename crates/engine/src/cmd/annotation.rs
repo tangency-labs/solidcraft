@@ -1030,6 +1030,31 @@ fn link_references(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch:
     if named.is_empty() { link_reference(link).into_iter().collect() } else { named }
 }
 
+/// What dimension `c` of `sketch` has on one of the faces, edges and corners it measures.
+pub(super) struct TakenFrom {
+    /// The curves of `reference`'s projection that `c` is taken from: none for a corner, and for an edge
+    /// seen end on.
+    pub curves: Vec<usize>,
+    /// The points `c` names there.
+    pub points: Vec<usize>,
+    /// It is the section of a whole body.
+    pub section: bool,
+}
+
+/// What dimension `c` of `sketch` has on `reference`, one of those [`PlaneNow::measured`] gives. `None`
+/// when it has nothing there.
+pub(super) fn taken_from(sketch: &solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint, reference: &ReferenceResult) -> Option<TakenFrom> {
+    let link = dimension_links(sketch, c).into_iter().find(|link| link_references(sketch, link, c).contains(reference))?;
+    let mut curves = measured_curves(sketch, link, c);
+    curves.retain(|curve| curve_reference(sketch, link, *curve).is_none_or(|on| on == *reference));
+    let (mut points, _) = c.kind.indices();
+    points.retain(|point| {
+        let uses = |curve: &usize| sketch.curves.get(*curve).is_some_and(|of| of.kind.uses(*point));
+        sketch.points.get(*point).is_some_and(|p| p.link.as_deref() == Some(link.id.as_str())) && (curves.is_empty() || curves.iter().any(uses))
+    });
+    Some(TakenFrom { curves, points, section: is_section(link) })
+}
+
 /// Whether `link` is the section of a whole body, whose curves are named by the faces they lie on.
 fn is_section(link: &solidcraft_sketch::Link) -> bool {
     use solidcraft_sketch::{LinkKind, LinkSource};

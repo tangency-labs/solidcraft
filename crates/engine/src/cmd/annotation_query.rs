@@ -17,6 +17,7 @@ use solidcraft_doc::annotations::{AnnotationId, AnnotationPlane, ModelControls, 
 use solidcraft_doc::drawing::dimension::{Reference, ReferencePart, Status};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::persistent_name::{EdgeName, FaceName, same_edge};
+use solidcraft_sketch::fit::fit_deviations;
 use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance};
 
 use super::CommandSpec;
@@ -47,28 +48,28 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(QUERY, "Query Annotatio
     .params("on?: {face: a face} | {edge: an edge} | {name: a persistent name, body?, path?}; feature?: id or name of the step that made it; component?: id; plane?: id; kind?: frame|datum|dimension; status?: ok|lost|ambiguous|suppressed|failed|unmeasurable; needs_attention?; members?; limit? (1 to 1000, default 200); offset? → {items: [{id, kind, component, plane, text, standard: {name, from: chosen|units}, status, findings?, …}], total, offset, truncated}: what is required of the model, each requirement once. A wall or a rim of a hole asks about the whole hole: its size, its tolerances and each datum they use, once each (through says which tolerances use it). id (frame/7, datum/5, dimension/4/k1) stays the same when steps move, names change or the design is opened again. A tolerance has characteristic, tolerance_mm, zone, modifiers and datums in order, each with its id; a dimension measures, nominal, upper, lower, unit (mm|deg), fit and role; one on a dimension has of. findings are annotation.check's. One whose face is gone or suppressed stays, and says why; name finds it by the name it was saved with. targets, the faces, edges and corners it is on, has only those not found unless members: true. Read-only.")];
 
 /// An annotation plane with its dimensions as the model has them now.
-struct Host<'a> {
-    plane: &'a AnnotationPlane,
-    now: PlaneNow,
+pub(super) struct Host<'a> {
+    pub plane: &'a AnnotationPlane,
+    pub now: PlaneNow,
 }
 
 #[derive(Clone, Copy)]
-enum Record<'a> {
+pub(super) enum Record<'a> {
     Dimension(&'a Constraint),
     Datum(&'a ModelDatum),
     Frame(&'a ModelFrame),
 }
 
-struct Row<'a> {
-    host: &'a Host<'a>,
-    record: Record<'a>,
+pub(super) struct Row<'a> {
+    pub host: &'a Host<'a>,
+    pub record: Record<'a>,
     /// The frames that brought a datum in that isn't itself on what was asked about.
-    through: Vec<u64>,
+    pub through: Vec<u64>,
 }
 
 impl Host<'_> {
     /// What is on the plane, in `annotation.list`'s order.
-    fn records(&self) -> impl Iterator<Item = Record<'_>> {
+    pub fn records(&self) -> impl Iterator<Item = Record<'_>> {
         self.dimensions().map(Record::Dimension).chain(self.controlled())
     }
 
@@ -89,7 +90,7 @@ impl Host<'_> {
 }
 
 impl Record<'_> {
-    fn kind(&self) -> KindParam {
+    pub fn kind(&self) -> KindParam {
         match self {
             Record::Dimension(_) => KindParam::Dimension,
             Record::Datum(_) => KindParam::Datum,
@@ -107,7 +108,7 @@ impl Record<'_> {
     }
 
     /// The dimension this is, or is on.
-    fn constraint(&self) -> Option<&str> {
+    pub fn constraint(&self) -> Option<&str> {
         match (self, self.controls()) {
             (Record::Dimension(c), _) => Some(&c.id),
             (_, Some(ModelControls::Dimension { constraint })) => Some(constraint),
@@ -126,7 +127,7 @@ impl Record<'_> {
 }
 
 impl Row<'_> {
-    fn id(&self) -> String {
+    pub fn id(&self) -> String {
         match self.record {
             Record::Dimension(c) => self.host.dimension_id(&c.id),
             Record::Datum(d) => AnnotationId::Datum(d.id).to_string(),
@@ -296,7 +297,7 @@ fn parts(s: &Session, reference: &ReferenceResult, maker: Option<u64>) -> Vec<Re
 
 /// The feature that made the face or edge called `name`, when the name says. An edge between two
 /// features' faces came with the later one: a hole's rim is the hole's, not the plate's.
-fn made_by(s: &Session, name: &str) -> Option<u64> {
+pub(super) fn made_by(s: &Session, name: &str) -> Option<u64> {
     let read = EdgeName::parse(name).ok()?;
     // A deleted feature is no longer in the timeline: the edge went with it.
     let at = |id: &u64| s.doc.features.iter().position(|f| f.id == *id).unwrap_or(usize::MAX);
@@ -305,7 +306,7 @@ fn made_by(s: &Session, name: &str) -> Option<u64> {
 
 /// The component that body `name` is in, or was in while the model had it. `None` when the feature that
 /// made it is gone too.
-fn body_component(s: &Session, name: &str) -> Option<u64> {
+pub(super) fn body_component(s: &Session, name: &str) -> Option<u64> {
     let now = s.model.state().body(name).map(|b| s.doc.model_body_component(b));
     now.or_else(|| body_maker(s, name).map(|feature| s.doc.body_component(name, feature)))
 }
@@ -408,7 +409,7 @@ fn with_their_datums<'a>(rows: Vec<Row<'a>>, asked: impl Fn(&Row<'a>) -> bool) -
 }
 
 /// What is wrong on each plane, as `annotation.check` finds it, worked out when first asked for.
-struct Findings<'a> {
+pub(super) struct Findings<'a> {
     s: &'a Session,
     gdt: Vec<solidcraft_doc::drawing::gdt::Attention>,
     datums: BTreeMap<u64, Vec<super::annotation_rules::Datum>>,
@@ -416,13 +417,13 @@ struct Findings<'a> {
 }
 
 impl<'a> Findings<'a> {
-    fn new(s: &'a Session) -> Self {
+    pub fn new(s: &'a Session) -> Self {
         Findings { s, gdt: s.doc.annotations.findings(&s.doc.units), datums: BTreeMap::new(), planes: BTreeMap::new() }
     }
 
     /// How `row` stands and what is wrong with it, its plane's finding first. On a plane that isn't
     /// found only how the row itself stands is told, as the plane's place now says nothing.
-    fn of(&mut self, row: &Row<'_>) -> (StatusWord, Vec<RequirementFinding>) {
+    pub fn of(&mut self, row: &Row<'_>) -> (StatusWord, Vec<RequirementFinding>) {
         let plane = row.host.plane;
         let (hosted, on) = self.planes.entry(plane.id).or_insert_with(|| {
             let hosted = plane_finding(self.s, plane);
@@ -441,7 +442,7 @@ impl<'a> Findings<'a> {
 }
 
 /// How a reference with a finding of this kind stands, when the finding is about that.
-fn standing(kind: CheckKind) -> Option<StatusWord> {
+pub(super) fn standing(kind: CheckKind) -> Option<StatusWord> {
     match kind {
         CheckKind::Lost => Some(StatusWord::Lost),
         CheckKind::Ambiguous => Some(StatusWord::Ambiguous),
@@ -472,13 +473,9 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
     let (mut tolerance, mut dimension, mut letters, mut used_by) = (None, None, None, Vec::new());
     match row.record {
         Record::Dimension(c) => {
-            let value = row.host.now.known_reading(plane, &c.id);
-            text = value.map(|v| dimension_text(c, v, solidcraft_doc::display_units::unit_scale(&s.doc.units).0));
-            let mut content = measured(c, value);
-            if value.is_none() && row.host.now.is_lost(&c.id) {
-                content.notes.push("it runs between two places and one of them isn't found, so what it measured isn't known".to_owned());
-            }
-            dimension = Some(content);
+            let read = read_now(s, row.host, c);
+            text = read.0;
+            dimension = Some(read.1);
             used_by = (row.host.controlled())
                 .filter(|other| other.constraint() == Some(&c.id))
                 .map(|record| Row { host: row.host, record, through: Vec::new() }.id())
@@ -530,8 +527,19 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
     }
 }
 
+/// Dimension `c` of `host` as it reads now, in words and in numbers.
+pub(super) fn read_now(s: &Session, host: &Host<'_>, c: &Constraint) -> (Option<String>, DimensionResult) {
+    let value = host.now.known_reading(host.plane, &c.id);
+    let text = value.map(|v| dimension_text(c, v, solidcraft_doc::display_units::unit_scale(&s.doc.units).0));
+    let mut content = measured(c, value);
+    if value.is_none() && host.now.is_lost(&c.id) {
+        content.notes.push("it runs between two places and one of them isn't found, so what it measured isn't known".to_owned());
+    }
+    (text, content)
+}
+
 /// Dimension `c`, which reads `value` (mm, or radians for an angle), with its limits.
-fn measured(c: &Constraint, value: Option<f64>) -> DimensionResult {
+pub(super) fn measured(c: &Constraint, value: Option<f64>) -> DimensionResult {
     let angle = c.kind.is_angle();
     // What the solver leaves behind the ninth place isn't the design's.
     let shown = |v: f64| (if angle { v.to_degrees() } else { v } * 1e9).round() / 1e9;
@@ -545,7 +553,13 @@ fn measured(c: &Constraint, value: Option<f64>) -> DimensionResult {
         Some(DimensionTolerance::Limits { upper: most, lower: least }) => (upper, lower) = (Some(shown(*most)), Some(shown(*least))),
         Some(DimensionTolerance::Fit { fit: code }) => {
             fit = Some(code.clone());
-            notes.push("the limits of a fit are not worked out yet: read them from the fit's table".to_owned());
+            // A fit is for a diameter or a width, not for a radius.
+            let size = value.map(shown).filter(|_| !matches!(c.kind, ConstraintKind::Radius { .. }));
+            match size.and_then(|v| Some((v, fit_deviations(code, v)?))) {
+                Some((v, [least, most])) => (upper, lower) = (Some(shown(v + most)), Some(shown(v + least))),
+                None if value.is_none() => {}
+                None => notes.push(format!("the limits of {code} here are not worked out yet: read them from the fit's table")),
+            }
         }
         None => {}
     }

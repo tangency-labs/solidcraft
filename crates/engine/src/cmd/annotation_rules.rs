@@ -265,6 +265,11 @@ impl Element {
     }
 }
 
+/// `shape`, a face's or an edge's, in a sentence.
+pub(super) fn shape_noun(shape: ReferenceShape) -> &'static str {
+    Element { shape: Shape::Model(shape), place: None }.noun()
+}
+
 fn is_form(characteristic: Characteristic) -> bool {
     use Characteristic::*;
     matches!(characteristic, Straightness | Flatness | Roundness | Cylindricity)
@@ -796,12 +801,12 @@ pub(super) fn section_ends(sketch: &Sketch, link: &Link, kind: &ConstraintKind) 
 }
 
 /// Whether curve `curve` of `sketch` is a line square to `dir`.
-fn is_square(sketch: &Sketch, curve: usize, dir: Vec2) -> bool {
+pub(super) fn is_square(sketch: &Sketch, curve: usize, dir: Vec2) -> bool {
     super::sketch::line_pts(sketch, curve).is_some_and(|(a, b)| parallel([a, b], [Vec2::default(), dir.perp()]))
 }
 
 /// The way the distance `kind` runs in `sketch`.
-fn way(sketch: &Sketch, kind: &ConstraintKind) -> Option<Vec2> {
+pub(super) fn way(sketch: &Sketch, kind: &ConstraintKind) -> Option<Vec2> {
     let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
     Some(dir)
 }

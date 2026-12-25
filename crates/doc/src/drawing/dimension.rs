@@ -2385,6 +2385,18 @@ pub struct ReferencePart {
     index: usize,
 }
 
+impl ReferencePart {
+    /// Its index among its body's edges, or faces.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// The occurrences its body is placed through: none for the placement its component has first.
+    pub fn path(&self) -> &[u64] {
+        &self.path
+    }
+}
+
 /// Points of an edge on its own curve ([`Document::exact_edge_points`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgePoints {

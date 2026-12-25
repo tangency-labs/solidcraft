@@ -200,8 +200,8 @@ pub struct DimensionResult {
     /// and nothing for one between two places.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nominal: Option<f64>,
-    /// The greatest and the least value its tolerance allows. None without one, for a fit, and for a
-    /// deviation from a number that isn't known.
+    /// The greatest and the least value its tolerance allows. None without one, for a deviation from a
+    /// number that isn't known, and for a fit other than `H` and `h` in grades 6 to 11 up to 500 mm.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upper: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

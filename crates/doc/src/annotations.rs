@@ -155,6 +155,24 @@ pub enum AnnotationId {
     Dimension { plane: u64, constraint: String },
 }
 
+impl AnnotationId {
+    /// The id that `text` writes, as [`AnnotationId`]'s `Display` does. `None` for any other text.
+    pub fn parse(text: &str) -> Option<AnnotationId> {
+        let (kind, rest) = text.split_once('/')?;
+        let id = match kind {
+            "frame" => AnnotationId::Frame(rest.parse().ok()?),
+            "datum" => AnnotationId::Datum(rest.parse().ok()?),
+            "dimension" => {
+                let (plane, constraint) = rest.split_once('/')?;
+                AnnotationId::Dimension { plane: plane.parse().ok()?, constraint: constraint.to_owned() }
+            }
+            _ => return None,
+        };
+        // Only the one way it is written: no `+7` or `007`.
+        (id.to_string() == text).then_some(id)
+    }
+}
+
 impl std::fmt::Display for AnnotationId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
