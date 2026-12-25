@@ -9,8 +9,9 @@
 //! gaps are `inspect.clearance`'s, on the exact faces; boxes only leave out what they show to be
 //! farther apart, and a pair with a mesh body is measured on the triangles and says so. Two solids
 //! that `inspect.clearance` can only measure on their display triangles count as not measured, and
-//! those that share a small volume, which it takes for a contact, as overlapping where that is
-//! more than how exactly they are known accounts for ([`cad_geom::shared_part`]).
+//! those that share a small volume, which it takes for a contact, as touching only where every
+//! piece of it is shown to be no thicker than how exactly they are known
+//! ([`cad_geom::shared_part`]).
 //!
 //! The bound holds only for a motion that is known between the positions too. The parts' places
 //! are therefore checked at every position measured against the one motion the sweep asks for
@@ -23,7 +24,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use cad_geom::shared_part::{SharedPart, shared_part};
+use cad_geom::shared_part::{SharedPart, SharedPiece, shared_part};
 use cad_geom::travel_bound::{
     box_over_slide, gap_ceiling, gap_error, gap_floor, gap_range, off_the_slide, slide_apart, slide_per_unit, travel_between,
 };
@@ -345,7 +346,7 @@ impl Point {
             Seen::Overlap => [0.0, 0.0],
             // The faces may stand as far apart as the triangles stand off them, or as their
             // tolerances come to.
-            Seen::MeshOverlap { off, .. } | Seen::ThinOverlap { off } => gap_range(0.0, gap_error(off, SLACK)),
+            Seen::MeshOverlap { off, .. } | Seen::MaybeOverlap { off } => gap_range(0.0, gap_error(off, SLACK)),
             Seen::Gap(g) => gap_range(g.distance, gap_error(g.off, SLACK)),
             Seen::Unchecked => [f64::NEG_INFINITY, f64::INFINITY],
         };
@@ -364,7 +365,7 @@ impl Point {
 
     fn distance(&self) -> Option<f64> {
         match self.seen? {
-            Seen::Overlap | Seen::MeshOverlap { .. } | Seen::ThinOverlap { .. } => Some(0.0),
+            Seen::Overlap | Seen::MeshOverlap { .. } | Seen::MaybeOverlap { .. } => Some(0.0),
             Seen::Gap(g) => Some(g.distance),
             Seen::Unchecked => None,
         }
@@ -385,13 +386,13 @@ impl Point {
     }
 
     /// Whether the pair may be too close or not: the triangles it was measured on stand off the
-    /// faces by that much, or what the two share is that thin. [`Point::close`] then says what the
-    /// triangles do, and what the shared part does.
+    /// faces by that much, or what the two share may be no more than a touch. [`Point::close`] then
+    /// says what the triangles do, and that the two overlap.
     fn undecided(&self, threshold: f64) -> bool {
         match self.seen {
             Some(Seen::Gap(g)) => g.off > 0.0 && self.lo < threshold && threshold <= self.hi,
             Some(Seen::MeshOverlap { sure, .. }) => !sure && threshold <= self.hi,
-            Some(Seen::ThinOverlap { .. }) => threshold <= self.hi,
+            Some(Seen::MaybeOverlap { .. }) => threshold <= self.hi,
             _ => false,
         }
     }
@@ -576,7 +577,9 @@ impl Track {
         } else if open {
             Some("the measurements or the time ran out before every stretch was settled")
         } else if self.undecided(aim) && exact {
-            Some("the two share so thin a part for longer than the tolerance that they may only touch")
+            Some(
+                "for longer than the tolerance the two share a part that may be no thicker than how exactly they are known: they overlap or only touch",
+            )
         } else if self.undecided(aim) {
             Some("measured on triangles, which leave open for longer than the tolerance whether the pair is too close")
         } else if long {
@@ -678,33 +681,46 @@ impl Search<'_> {
 
 /// The listed pairs of solids at `t`'s positions, as `inspect.clearance` measures them on their
 /// exact faces, told from what they share whether they overlap.
-fn measure_solids(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
-    let reply = clearances(t, pairs, None)?;
+pub(super) fn measure_solids(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
+    let reply = clearances(t, pairs)?;
     #[cfg(test)]
     let reply = super::pose_counts::measured(reply);
-    let mut shared: HashMap<(String, String), Option<Shared>> = shared_in(&reply);
-    // It takes a small volume for a contact and does not say what surface it has. Asked for these
-    // pairs again with no volume too small, it does. Not asked so from the start: a small part that
-    // the kernel's check refuses would then be measured all the same.
-    let small: Vec<(String, String)> = rows(&reply, "near")
-        .filter(|n| n.get("overlap_mm3").and_then(Value::as_f64).is_some_and(|v| v != 0.0))
-        .map(|n| key(&text(n, "a"), &text(n, "b")))
-        .collect();
-    if !small.is_empty() {
-        let mut again = shared_in(&clearances(t, &small, Some(f64::MIN_POSITIVE))?);
-        shared.extend(small.into_iter().map(|pair| {
-            let part = again.remove(&pair).flatten();
-            (pair, part)
-        }));
-    }
     let world = t.world_state()?;
     let mut seen: HashMap<(String, String), Seen> = seen_in(&reply).into_iter().map(|(pair, seen)| (pair, on_faces(seen))).collect();
-    for ((a, b), part) in shared {
-        let error = world.body(&a).zip(world.body(&b)).map(|(a, b)| gap_error(known(&a.body), known(&b.body)));
-        let at = part.zip(error).map_or(Seen::Unchecked, |(part, error)| part.seen(error));
-        seen.insert((a, b), at);
+    let number = |row: &Value, k: &str| row.get(k).and_then(Value::as_f64);
+    // It takes a volume below 0.01 mm³ for a contact: `overlap_mm3` of a row in `near`.
+    let shared = rows(&reply, "overlaps").map(|o| (o, number(o, "volume_mm3"), number(o, "area_mm2")));
+    let small = rows(&reply, "near").filter_map(|n| Some((n, Some(number(n, "overlap_mm3")?), None)));
+    for (row, volume, area) in shared.chain(small) {
+        let pair = key(&text(row, "a"), &text(row, "b"));
+        let bodies = world.body(&pair.0).zip(world.body(&pair.1));
+        let at = bodies.zip(volume).map_or(Seen::Unchecked, |((a, b), volume)| {
+            let error = gap_error(known(&a.body), known(&b.body));
+            match told_by(&a.body, &b.body, volume, area, error) {
+                SharedPart::Overlap => Seen::Overlap,
+                SharedPart::Open => Seen::MaybeOverlap { off: error },
+                SharedPart::Touch => {
+                    let near = point(row.get("center").or_else(|| row.get("from"))).map(|p| [p, p]);
+                    Seen::Gap(Gap { distance: 0.0, near, off: 0.0, exact: true })
+                }
+            }
+        });
+        seen.insert(pair, at);
     }
+    // A cancel in the middle leaves pairs open: they are not an answer.
+    stop_if_cancelled()?;
     Ok(seen)
+}
+
+/// What the part of the volume `volume` that `a` and `b` share says of them, their faces known to
+/// `error` together (mm). Its surface, `area`, may show the overlap alone; else its pieces are made
+/// and measured, and where they cannot be, it is open.
+fn told_by(a: &Body, b: &Body, volume: f64, area: Option<f64>, error: f64) -> SharedPart {
+    let whole = area.map(|area| SharedPiece { volume, area, width: f64::INFINITY });
+    if shared_part(whole.as_slice(), error) == SharedPart::Overlap {
+        return SharedPart::Overlap;
+    }
+    super::super::clearance::shared_pieces(a, b, volume, error).map_or(SharedPart::Open, |pieces| shared_part(&pieces, error))
 }
 
 /// What a pair of solids came to, where only its exact faces count: a distance that
@@ -714,33 +730,6 @@ fn on_faces(seen: Seen) -> Seen {
         Seen::Gap(Gap { exact: false, .. }) => Seen::Unchecked,
         seen => seen,
     }
-}
-
-/// The part two solids share at one position.
-struct Shared {
-    /// Its volume (mm³) and the area of its surface (mm²).
-    volume: f64,
-    area: f64,
-    center: Option<Vec3>,
-}
-
-impl Shared {
-    /// What it says of two bodies whose faces are known to `error` together (mm).
-    fn seen(&self, error: f64) -> Seen {
-        match shared_part(self.volume, self.area, error) {
-            SharedPart::Overlap => Seen::Overlap,
-            SharedPart::Open => Seen::ThinOverlap { off: error },
-            SharedPart::Touch => Seen::Gap(Gap { distance: 0.0, near: self.center.map(|c| [c, c]), off: 0.0, exact: true }),
-        }
-    }
-}
-
-/// The parts shared by the pairs that a reply of `inspect.clearance` lists as overlapping. `None`:
-/// it does not say how large the part is.
-fn shared_in(reply: &Value) -> HashMap<(String, String), Option<Shared>> {
-    let number = |o: &Value, k: &str| o.get(k).and_then(Value::as_f64);
-    let part = |o: &Value| Some(Shared { volume: number(o, "volume_mm3")?, area: number(o, "area_mm2")?, center: point(o.get("center")) });
-    rows(reply, "overlaps").map(|o| (key(&text(o, "a"), &text(o, "b")), part(o))).collect()
 }
 
 /// Every pair of `sweep`, followed to `tolerance` over the whole of it.

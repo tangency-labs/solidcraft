@@ -49,8 +49,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
          → pairs: [{a (a body of the occurrence), b, min_clearance (least distance over the positions, 0 when they overlap or touch; null when none could be measured), at (the first position where it is reached), \
          overlap_intervals: [[first, last]…] (runs of consecutive positions in contact, in sweep order), first_contact (the first position in contact, refined with contact_tolerance; null when never), unchecked_steps, \
          from, to (where the two bodies are nearest at `at`: the point on a and on b, in world coordinates; absent when they overlap there); \
-         with gap_tolerance also min_clearance_at_least (nowhere on the sweep are they closer than this), min_clearance_at_most? (only with exact false: the least gap is no more than this; it may be more than min_clearance, which was measured on the triangles), too_close: [[first, last]…] (every stretch of the sweep where they overlap, by however small a volume, or are closer than `clearance`, in sweep order; a shared part no thicker than how exactly the two bodies are known is a touch, not an overlap. Each end is at most gap_tolerance outside the true one; two with less than ten times gap_tolerance free between them may be given as one; one no longer than gap_tolerance that goes below `clearance` by less than half of it may be missing, min_clearance_at_least is then below `clearance`, or 0; with exact false an end may be off by twice gap_tolerance, and one of three times that length be missing), \
-         certain (false: the least gap lies between min_clearance_at_least and min_clearance, or min_clearance_at_most where that is given, and a stretch may be missing, too long or free somewhere within; also false where a gap measured on triangles stays so near `clearance` for longer than gap_tolerance that it may be below it or not: without `clearance`, a touch; where the two share so thin a part for longer than gap_tolerance that they may only touch; and for a pair in unchecked), uncertain? (why), exact? (false: a pair with a mesh body, measured on triangles)}] (the nearest first); \
+         with gap_tolerance also min_clearance_at_least (nowhere on the sweep are they closer than this), min_clearance_at_most? (only with exact false: the least gap is no more than this; it may be more than min_clearance, which was measured on the triangles), too_close: [[first, last]…] (every stretch of the sweep where they overlap, by however small a volume, or are closer than `clearance`, in sweep order; a shared part shown to be no thicker than how exactly the two bodies are known, in each of its pieces, is a touch, not an overlap. Each end is at most gap_tolerance outside the true one; two with less than ten times gap_tolerance free between them may be given as one; one no longer than gap_tolerance that goes below `clearance` by less than half of it may be missing, min_clearance_at_least is then below `clearance`, or 0; with exact false an end may be off by twice gap_tolerance, and one of three times that length be missing), \
+         certain (false: the least gap lies between min_clearance_at_least and min_clearance, or min_clearance_at_most where that is given, and a stretch may be missing, too long or free somewhere within; also false where a gap measured on triangles stays so near `clearance` for longer than gap_tolerance that it may be below it or not: without `clearance`, a touch; where the two share, for longer than gap_tolerance, a part that may be no thicker than that but is not shown to be, so that they overlap or only touch; and for a pair in unchecked), uncertain? (why), exact? (false: a pair with a mesh body, measured on triangles)}] (the nearest first); \
          with gap_tolerance also certain (every pair is; false as soon as one is not or is unchecked, and for a joint that turns: then the sweep is not shown to be clear) and unchecked: [{a, b, reason}] (pairs that could not be measured at some position, two solids on their exact faces: never counted as clear); \
          not_checked?: [bodies of the moving occurrence that `bodies` left out: they move with it but none of their pairs was tested; omitted when none]; intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
          Each position is tried on a copy: the design is not changed; contact sets do not stop a joint",
@@ -190,9 +190,9 @@ enum Seen {
         off: f64,
         sure: bool,
     },
-    /// A shared part so thin that how exactly the two bodies are known leaves open whether they
-    /// overlap or only touch. They may be up to `off` (mm) apart. Only with `gap_tolerance`.
-    ThinOverlap {
+    /// A shared part that may be no thicker than how exactly the two bodies are known: whether they
+    /// overlap or only touch is open. They may be up to `off` (mm) apart. Only with `gap_tolerance`.
+    MaybeOverlap {
         off: f64,
     },
     Gap(Gap),
@@ -218,7 +218,7 @@ impl Seen {
     /// Whether the pair is in contact: overlapping, or closer than `threshold`.
     fn in_contact(self, threshold: f64) -> Option<bool> {
         match self {
-            Seen::Overlap | Seen::MeshOverlap { .. } | Seen::ThinOverlap { .. } => Some(true),
+            Seen::Overlap | Seen::MeshOverlap { .. } | Seen::MaybeOverlap { .. } => Some(true),
             Seen::Gap(g) => Some(g.distance < threshold),
             Seen::Unchecked => None,
         }
@@ -247,18 +247,14 @@ fn each_meeting(swept: &HashMap<String, Aabb3>, moving: &[String], candidates: &
 /// Every listed pair of bodies at `t`'s positions, measured by `inspect.clearance` (exact
 /// distances and overlaps; every distance, however far).
 fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
-    Ok(seen_in(&clearances(t, pairs, None)?))
+    Ok(seen_in(&clearances(t, pairs)?))
 }
 
 /// What `inspect.clearance` replies for the listed pairs at `t`'s positions, every distance,
-/// however far, among it. A pair that shares less than `min_volume` (mm³) is in contact there.
-fn clearances(t: &mut Session, pairs: &[(String, String)], min_volume: Option<f64>) -> Result<Value> {
+/// however far, among it.
+fn clearances(t: &mut Session, pairs: &[(String, String)]) -> Result<Value> {
     let list: Vec<Value> = pairs.iter().map(|(a, b)| json!([a, b])).collect();
-    let mut call = json!({"pairs": list, "clearance": MAX_CLEARANCE});
-    if let (Some(least), Some(call)) = (min_volume, call.as_object_mut()) {
-        call.insert("min_volume".into(), json!(least));
-    }
-    super::clearance::clearance(t, &call)
+    super::clearance::clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))
 }
 
 /// The rows of a list in a reply of `inspect.clearance`.
@@ -336,7 +332,7 @@ impl PairState {
     /// Takes what was seen at position `x`; true when it is the first position in contact.
     fn observe(&mut self, x: f64, seen: Seen, threshold: f64) -> bool {
         let (distance, near) = match seen {
-            Seen::Overlap | Seen::MeshOverlap { .. } | Seen::ThinOverlap { .. } => (0.0, None),
+            Seen::Overlap | Seen::MeshOverlap { .. } | Seen::MaybeOverlap { .. } => (0.0, None),
             Seen::Gap(g) => (g.distance, g.near),
             Seen::Unchecked => {
                 self.unchecked += 1;
@@ -1102,7 +1098,8 @@ fn answer(s: &Session, sweep: &Sweep, tried: Tried, started: web_time::Instant) 
                 let mid = f64::from_bits(bits);
                 let listed: Vec<(String, String)> = members.iter().filter_map(|&i| states.get(i)).map(|st| (st.a.clone(), st.b.clone())).collect();
                 let mut t = pose(s, motion, mid, cache)?;
-                let seen = measure(&mut t, &listed)?;
+                // With `gap_tolerance`, told apart as the search between the positions did.
+                let seen = if gaps.is_some() { between::measure_solids(&mut t, &listed)? } else { measure(&mut t, &listed)? };
                 measurements += listed.len();
                 budget += listed.len();
                 for (&i, (a, b)) in members.iter().zip(&listed) {

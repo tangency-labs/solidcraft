@@ -274,7 +274,9 @@ pub struct SweepPair {
     /// `[first, last]` in sweep order.
     pub overlap_intervals: Vec<[f64; 2]>,
     /// Where they first touch: the first tried position in contact, refined by bisection with
-    /// `contact_tolerance` (the middle of the last interval); `null` when they never touch.
+    /// `contact_tolerance` (the middle of the last interval); `null` when they never touch. With
+    /// `gap_tolerance` told as `too_close` is: a position where they may overlap or only touch is
+    /// in contact.
     pub first_contact: Option<f64>,
     /// How many positions could not be measured for this pair.
     pub unchecked_steps: usize,
@@ -291,8 +293,8 @@ pub struct SweepPair {
     pub min_clearance_at_most: Option<f64>,
     /// With `gap_tolerance`: every stretch of the sweep where they overlap or are closer than
     /// `clearance`, `[first, last]` in sweep order. They overlap by however small a volume they
-    /// share, unless the shared part is no thicker than how exactly the two bodies are known (some
-    /// 0.00004 mm for two bodies made here): that is a touch. Each end is the clear position next to it, at
+    /// share, unless each piece of the shared part is shown to be no thicker than how exactly the
+    /// two bodies are known (some 0.00004 mm for two bodies made here): that is a touch. Each end is the clear position next to it, at
     /// most `gap_tolerance` of travel outside the true one. Two that are less than ten times
     /// `gap_tolerance` of travel apart may be given as one; where a longer free stretch between
     /// them is not ruled out, `certain` is false. One no longer than `gap_tolerance`, in which the
@@ -308,7 +310,7 @@ pub struct SweepPair {
     /// measured on triangles stays so near `clearance`, for more than `gap_tolerance` of travel,
     /// that the faces may be closer than it or not. Without a `clearance` that is a touch, which
     /// triangles do not tell from a slight overlap. The same goes for two solids that share, for as
-    /// long, so thin a part that they may only touch. A pair in `unchecked` is never certain.
+    /// long, a part that may be no thicker than how exactly they are known but is not shown to be. A pair in `unchecked` is never certain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certain: Option<bool>,
     /// Why `certain` is false.

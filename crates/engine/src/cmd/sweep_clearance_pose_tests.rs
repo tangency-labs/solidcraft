@@ -284,7 +284,7 @@ fn seen_list(m: &HashMap<(String, String), Seen>) -> Vec<String> {
         .map(|((a, b), seen)| match seen {
             Seen::Overlap => format!("{a} {b} overlap"),
             Seen::MeshOverlap { off, sure } => format!("{a} {b} mesh overlap {:x} {sure}", off.to_bits()),
-            Seen::ThinOverlap { off } => format!("{a} {b} thin overlap {:x}", off.to_bits()),
+            Seen::MaybeOverlap { off } => format!("{a} {b} maybe overlap {:x}", off.to_bits()),
             Seen::Gap(g) => format!("{a} {b} gap {:x}", g.distance.to_bits()),
             Seen::Unchecked => format!("{a} {b} unchecked"),
         })

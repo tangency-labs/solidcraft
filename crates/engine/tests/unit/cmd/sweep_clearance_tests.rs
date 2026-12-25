@@ -509,6 +509,76 @@ fn a_small_part_inside_another_is_too_close_and_one_that_slides_on_it_is_not() {
     }
 }
 
+/// A slab pressed 0.00003 mm into the top of `Block` (z = 10) and slid along it touches it, the two
+/// being known to 0.000042 mm together. With a foot of 0.09 mm square that goes 0.09 mm down into
+/// `Block` it does not: the layer of 8 by 10 mm has 0.0024 mm³ and the foot 0.0007, with a surface of
+/// 160 mm² together, which is no more than half of 160 · 0.000042 = 0.0067. Below the slab the foot
+/// hangs on the layer: one piece, not shown to be a touch. On an arm beside the slab it is a piece
+/// of its own, and an overlap.
+#[test]
+fn a_wide_thin_layer_does_not_hide_a_foot() {
+    for (foot, certain, close) in [(None, true, vec![]), (Some(4), false, vec![[0.0, 1.0]]), (Some(9), true, vec![[0.0, 1.0]])] {
+        let mut s = crate::session();
+        block(&mut s, "Blocks", "Block", 0.0);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Slabs"}));
+        let slab = json!({"length": 8, "width": 10, "height": 2, "corner": [0, 0, 10.0 - 0.00003], "body_name": "Slab"});
+        run(&mut s, "solid.box", slab);
+        let arm = json!({"length": 3, "width": 10, "height": 0.5, "corner": [7, 0, 11], "operation": "join", "targets": ["Slab"]});
+        run(&mut s, "solid.box", arm);
+        if let Some(x) = foot {
+            let foot = json!({"length": 0.09, "width": 0.09, "height": 1.3, "corner": [x, 5, 9.91], "operation": "join", "targets": ["Slab"]});
+            run(&mut s, "solid.box", foot);
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let o = occurrence(&s, "Slabs");
+        let r = run(&mut s, SWEEP, json!({"occurrence": o, "direction": [0, 1, 0], "from": 0, "to": 1, "step": 1, "gap_tolerance": 0.1}));
+        let p = pair(&r, "Slab", "Block");
+        assert_eq!((f(&p["min_clearance"]), stretches(p)), (0.0, close), "foot at {foot:?}: {r}");
+        assert_eq!((&p["certain"], &r["certain"]), (&json!(certain), &json!(certain)), "foot at {foot:?}: {r}");
+        assert_eq!(p["uncertain"].as_str().unwrap_or_default().contains("only touch"), !certain, "foot at {foot:?}: {p}");
+    }
+}
+
+/// `BB` pressed 0.00003 mm into `BA`, the two turned by 30 degrees about z and slid along the face
+/// they meet in: no box is thin that way, but the layer is as thin as before, and a touch.
+#[test]
+fn a_touch_that_leans_is_a_touch() {
+    let mut s = crate::session();
+    block(&mut s, "A", "BA", 0.0);
+    block(&mut s, "B", "BB", 10.0 - 0.00003);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let [a, b] = ["A", "B"].map(|name| occurrence(&s, name));
+    for o in [a, b] {
+        run(&mut s, "occurrence.move", json!({"occurrence": o, "axis": [0, 0, 1], "angle": "30 deg", "origin": [0, 0, 0], "move_grounded": true}));
+    }
+    let along = [-0.5, 0.75_f64.sqrt(), 0.0];
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": along, "from": 0, "to": 0.4, "step": 0.4, "gap_tolerance": 0.1}));
+    let p = pair(&r, "BB", "BA");
+    assert_eq!((f(&p["min_clearance"]), stretches(p).len(), &p["certain"]), (0.0, 0, &json!(true)), "{r}");
+}
+
+/// The cube of 0.1 mm stands 0.3 mm before `Block` (x from 0) and goes into it. What they share is
+/// never the 0.01 mm³ that `inspect.clearance` calls an overlap, but the first contact is refined
+/// by what tells the stretch too close: it is at 0.3.
+#[test]
+fn the_first_contact_of_a_small_part_is_where_it_goes_in() {
+    let mut s = crate::session();
+    block(&mut s, "Blocks", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Grains"}));
+    run(&mut s, "solid.box", json!({"length": 0.1, "width": 0.1, "height": 0.1, "corner": [-0.4, 5, 5], "body_name": "Grain"}));
+    let mut call = json!({"occurrence": occurrence(&s, "Grains"), "direction": [1, 0, 0], "from": 0, "to": 1, "step": 1, "gap_tolerance": 0.1});
+    for tolerance in [None, Some(0.01), Some(0.001)] {
+        call["contact_tolerance"] = json!(tolerance);
+        let r = run(&mut s, SWEEP, call.clone());
+        let p = pair(&r, "Grain", "Block");
+        assert!((f(&p["first_contact"]) - 0.3).abs() <= tolerance.unwrap_or(0.1), "{tolerance:?}: {r}");
+        assert!(stretches(p).len() == 1 && encloses(stretches(p)[0], [0.3, 1.0], 0.1), "{tolerance:?}: {r}");
+        assert_eq!((&p["certain"], &r["certain"]), (&json!(true), &json!(true)), "{tolerance:?}: {r}");
+    }
+}
+
 /// `BB` is pressed 0.00006 mm into `BA` and slides along it for 1 mm. The faces of each are known
 /// to 0.00002 mm and placed to 0.000001, together 0.000042: a layer as thin as that is a touch, one
 /// from about twice that on an overlap. This one, 0.006 mm³ with a surface of 200 mm², may be either.
