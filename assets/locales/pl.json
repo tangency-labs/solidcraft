@@ -1987,7 +1987,7 @@
   "cmd.timeline_rollback": "Przesuń znacznik osi czasu",
   "cmd.timeline_stop": "Zatrzymaj historię",
   "cmd.timeline_suppress": "Wygaś operację",
-  "cmd.ui.appBarCustomize": "Dostosuj pasek aplikacji...",
+  "cmd.ui.appBarCustomize": "Dostosuj pasek aplikacji…",
   "cmd.ui.appBarReset": "Resetuj pasek aplikacji",
   "cmd.ui.assistant": "Przełącz Asystenta",
   "cmd.ui.dialog_ok": "OK w oknie dialogowym",

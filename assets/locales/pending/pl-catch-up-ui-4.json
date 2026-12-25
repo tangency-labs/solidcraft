@@ -1,8 +1,8 @@
 {
   "pl": {
-    "-X": "-X",
-    "-Y": "-Y",
-    "-Z": "-Z",
+    "-X": "−X",
+    "-Y": "−Y",
+    "-Z": "−Z",
     "ASSEMBLY & JOINTS": "ZŁOŻENIE I ZŁĄCZA",
     "AXIS PERPENDICULAR TO FACE OR PLANE": "OŚ PROSTOPADŁA DO ŚCIANY LUB PŁASZCZYZNY",
     "All, with vias": "Wszystkie, z przelotkami",
@@ -591,7 +591,7 @@
     "ui.timeline_2d_unsuppress_restore": "Przywróć wygaszone: przywróć stan",
     "ui.to_next": "Do następnej",
     "ui.trace": "Odrysuj",
-    "ui.trace_region_item": "Odrysuj obszar...",
+    "ui.trace_region_item": "Odrysuj obszar…",
     "ui.transform_face.invalid_axis": "Wpisz niezerowy kierunek z trzema skończonymi liczbami.",
     "ui.transform_face.length_range": "Wpisz długość o wartości bezwzględnej poniżej 1 000 000 000 mm.",
     "ui.transform_face.pick_interior": "Wybierz punkt wewnątrz ściany, z dala od jej krawędzi.",

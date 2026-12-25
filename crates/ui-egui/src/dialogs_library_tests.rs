@@ -89,10 +89,10 @@ fn clicked_catalog(pbr: Option<solidcraft_engine::doc::pbr_appearance::PbrParame
         "library:entry:0",
         "library:apply",
         "library:export",
-        "dialog:button::Open library...",
+        "dialog:button::Open library…",
         "dialog:button::Load library",
         "dialog:button::Apply library appearance",
-        "dialog:button::Export design library...",
+        "dialog:button::Export design library…",
     ] {
         assert!(crate::scenario::handle_at(handle).is_some(), "missing {handle}");
     }
@@ -118,7 +118,7 @@ fn clicked_catalog(pbr: Option<solidcraft_engine::doc::pbr_appearance::PbrParame
 
     assert_eq!(h.app.session.undo.len(), undo + 1);
     let revision = h.app.session.revision;
-    h.step(&json!({"widget":"Export design library..."}))?;
+    h.step(&json!({"widget":"Export design library…"}))?;
     let exported = h.dir.join("my-library.solidcraft-library.json");
     let catalog = Catalog::read(&exported.to_string_lossy())?;
     assert_eq!(catalog.entries.len(), 1);

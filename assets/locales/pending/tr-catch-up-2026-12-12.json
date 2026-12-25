@@ -60,7 +60,7 @@
     "ui.end_plate.verdict_root_radius": "kök yarıçapı",
     "ui.extend_continue": "Sürdür",
     "ui.extend_perpendicular": "Dik",
-    "ui.extend_type_tip": "Sürdür: yüzey, Süreklilik satırının belirlediği gibi kenarların ötesine gider (Doğal: yüzeyin kendisi; Teğet (G1): düz, kenarlarda yüzeyin teğeti boyunca dümdüz; Eğrilik (G2): yüzey nasıl eğiliyorsa öyle eğilerek). Dik: seçili kenarlardan (budanmış kenarlardan da) oluşturulan ve yüzeye dik duran bir şerit, yüzün normalinin işaret ettiği tarafta (Ters çevir: öbür tarafta). Açı: seçili kenarlardan oluşturulan ve onları belirlediğiniz Açıyla terk eden bir şerit: 0° yüzeye teğettir, pozitif açı yüzün normalinin işaret ettiği tarafa döner ve açı -90° ile 90° arasında kalır.",
+    "ui.extend_type_tip": "Sürdür: yüzey, Süreklilik satırının belirlediği gibi kenarların ötesine gider (Doğal: yüzeyin kendisi; Teğet (G1): düz, kenarlarda yüzeyin teğeti boyunca dümdüz; Eğrilik (G2): yüzey nasıl eğiliyorsa öyle eğilerek). Dik: seçili kenarlardan (budanmış kenarlardan da) oluşturulan ve yüzeye dik duran bir şerit, yüzün normalinin işaret ettiği tarafta (Ters çevir: öbür tarafta). Açı: seçili kenarlardan oluşturulan ve onları belirlediğiniz Açıyla terk eden bir şerit: 0° yüzeye teğettir, pozitif açı yüzün normalinin işaret ettiği tarafa döner ve açı −90° ile 90° arasında kalır.",
     "ui.print_face_set_not_saved": "{body}: bu oturum için baskı yüzü kümesi. Baskı yüzlerini tut (Tercihler > Genel) kapalıyken kaydetmeler onu dışarıda bırakır.",
     "ui.print_faces_not_saved": "{bodies} gövdelerinin baskı yüzleri olmadan kaydedildi: Baskı yüzlerini tut (Tercihler > Genel) kapalı."
   }

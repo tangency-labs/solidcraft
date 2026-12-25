@@ -19,7 +19,7 @@
   {"click": {"handle": "keymap:filter"}},
   {"text": "solid.extrude"},
   {"click": {"handle": "keymap:capture:solid.extrude"}},
-  {"expect": {"shown": "Press a key..."}},
+  {"expect": {"shown": "Press a key…"}},
   {"key": "Escape"},
   {"click": {"handle": "keymap:remove:solid.extrude"}},
   {"expect": {"shown": "Add Shortcut"}},
