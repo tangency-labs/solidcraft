@@ -681,6 +681,51 @@ fn exploding_a_text_beside_a_filled_hole_changes_neither() {
     assert!((after - before).abs() < 1e-6, "{after} after the explode, {before} before");
 }
 
+/// #39807: where letters overlap, the pieces they cut each other into are not all taken from a text,
+/// and the default pick of the plain curves takes one more (478.77 mm³ here): the feature keeps the
+/// pieces it had by their curves instead.
+#[test]
+fn exploding_a_text_with_overlapping_letters_changes_nothing() {
+    for letter_spacing in [-3, -6] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let text = json!({"text": "OO", "at": [0, 0], "height": 10, "letter_spacing": letter_spacing});
+        let link = run(&mut s, "sketch.text", text)["link"].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 3, "name": "Built"}));
+        assert_eq!(saved_pick(&s, "Built")["type"], "all", "{letter_spacing}");
+        let before = volume(&mut s);
+        explode(&mut s, &link);
+        no_trouble(&s);
+        let after = volume(&mut s);
+        assert!((after - before).abs() < 1e-3, "{letter_spacing}: {after} after the explode, {before} before");
+        assert_ne!(saved_pick(&s, "Built")["type"], "drawn_material_filled", "{letter_spacing}");
+    }
+}
+
+/// #39807: an emboss of every profile can't hold the default pick. The exploded text is kept by its
+/// curves, and the text beside it still brings its new words.
+#[test]
+fn an_emboss_follows_the_text_beside_an_exploded_one() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, -3], "length": 80, "width": 60, "height": 3}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let first = run(&mut s, "sketch.text", json!({"text": "AI", "at": [0, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+    let second = run(&mut s, "sketch.text", json!({"text": "B", "at": [40, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch": "S", "depth": 1}));
+    let near = |got: f64, want: f64| assert!((got - want).abs() < 0.02, "{got} against {want}");
+    near(volume(&mut s), 14400.0 + A + I + B);
+    explode(&mut s, &first);
+    no_trouble(&s);
+    near(volume(&mut s), 14400.0 + A + I + B);
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.edit_text", json!({"link": second, "text": "I"}));
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+    near(volume(&mut s), 14400.0 + A + 2.0 * I);
+}
+
 /// #39807: a feature of picked whole texts finds them by their links, so an exploded one was lost
 /// to it. It keeps the letters, by their curves; a text that stays a text still brings its new words.
 #[test]

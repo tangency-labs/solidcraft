@@ -479,28 +479,39 @@ pub fn selection_after_text_break(ss: &SolvedSketch, selection: &ProfileSel, tex
     };
     let picks_text = |sel: &ProfileSel| matches!(sel, ProfileSel::TextRegions { links } if links.iter().any(|link| texts.contains(link)));
     match selection {
-        ProfileSel::All => {
+        ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled => {
             let plain = broken()?;
-            let taken = drawn_profile_indices(ss);
-            if taken.is_empty() || drawn_profile_indices(&plain) == taken {
+            let takes = |of: &SolvedSketch, sel: &ProfileSel| match sel {
+                ProfileSel::All => Some(drawn_profile_indices(of)),
+                rule => profile_selection_indices(of, rule).ok(),
+            };
+            let taken = takes(ss, selection).filter(|taken| !taken.is_empty())?;
+            // Asked of the plain curves themselves: where letters overlap, the pieces they cut each
+            // other into can be left out of a text and still be material once they are curves.
+            let same = |sel: &ProfileSel| takes(&plain, sel).is_some_and(|now| now == taken);
+            if same(selection) {
                 return None;
             }
-            if default_pick && matches!(drawn_pick(ss, &ProfileSel::DrawnMaterialFilled), DrawnPick::Every) {
+            if default_pick && same(&ProfileSel::DrawnMaterialFilled) {
                 return Some(ProfileSel::DrawnMaterialFilled);
             }
-            capture_profile_selection(&plain, &taken).ok()
+            profiles_after_break(ss, &plain, &taken, texts)
         }
-        ProfileSel::TextRegions { links } if picks_text(selection) => text_regions_after_break(ss, &broken()?, links, texts),
+        ProfileSel::TextRegions { links } if picks_text(selection) => {
+            profiles_after_break(ss, &broken()?, &text_region_indices(ss, links).ok()?, texts)
+        }
         ProfileSel::Mixed { picks } if picks.iter().any(picks_text) => {
             let plain = broken()?;
             let mut kept = Vec::with_capacity(picks.len());
             for pick in picks {
                 match pick {
-                    ProfileSel::TextRegions { links } if picks_text(pick) => match text_regions_after_break(ss, &plain, links, texts)? {
-                        // A mixed list holds no other one.
-                        ProfileSel::Mixed { picks } => kept.extend(picks),
-                        one => kept.push(one),
-                    },
+                    ProfileSel::TextRegions { links } if picks_text(pick) => {
+                        match profiles_after_break(ss, &plain, &text_region_indices(ss, links).ok()?, texts)? {
+                            // A mixed list holds no other one.
+                            ProfileSel::Mixed { picks } => kept.extend(picks),
+                            one => kept.push(one),
+                        }
+                    }
                     other => kept.push(other.clone()),
                 }
             }
@@ -510,29 +521,36 @@ pub fn selection_after_text_break(ss: &SolvedSketch, selection: &ProfileSel, tex
     }
 }
 
-/// The letters of the texts `links` in `ss`, picked in `plain`, the same sketch with the texts
-/// `texts` turned into plain curves: those by their curves, a text that stays one still as a text,
-/// so it follows new words. The profiles keep their order, which the bodies made from them are
-/// named by; where the two kinds of picks can't keep it, all letters are picked by their curves.
-fn text_regions_after_break(ss: &SolvedSketch, plain: &SolvedSketch, links: &[String], texts: &[String]) -> Option<ProfileSel> {
-    let letters = text_region_indices(ss, links).ok()?;
-    if !links.iter().all(|link| texts.contains(link)) {
-        let mut parts = Vec::with_capacity(links.len());
-        for link in links {
-            let own = text_region_indices(ss, std::slice::from_ref(link)).ok()?;
-            let pick = if texts.contains(link) {
-                capture_profile_selection(plain, &own).ok()?
-            } else {
-                ProfileSel::TextRegions { links: vec![link.clone()] }
-            };
-            parts.push((own, pick));
+/// The profiles `taken` of `ss`, picked in `plain`, the same sketch with the texts `texts` turned
+/// into plain curves: by the curves around them, but a text that stays one, with all its letters
+/// taken, still as a text, so it follows new words. The profiles keep their order, which the bodies
+/// made from them are named by; where the two kinds of picks can't keep it, all are picked by their
+/// curves.
+fn profiles_after_break(ss: &SolvedSketch, plain: &SolvedSketch, taken: &[usize], texts: &[String]) -> Option<ProfileSel> {
+    let all: BTreeSet<usize> = taken.iter().copied().collect();
+    let mut text_of: BTreeMap<usize, &str> = BTreeMap::new();
+    for link in &ss.sketch.links {
+        if link.kind != solidcraft_sketch::LinkKind::Text || texts.contains(&link.id) {
+            continue;
         }
-        parts.sort_by_key(|(own, _)| own.first().copied());
-        if parts.iter().flat_map(|(own, _)| own).eq(&letters) {
-            return Some(ProfileSel::Mixed { picks: parts.into_iter().map(|(_, pick)| pick).collect() });
+        let letters = text_region_indices(ss, std::slice::from_ref(&link.id)).unwrap_or_default();
+        if letters.iter().all(|index| all.contains(index)) {
+            text_of.extend(letters.into_iter().map(|index| (index, link.id.as_str())));
         }
     }
-    capture_profile_selection(plain, &letters).ok()
+    let text = |run: &[usize]| run.first().and_then(|index| text_of.get(index)).copied();
+    let runs: Vec<&[usize]> = taken.chunk_by(|a, b| text_of.get(a) == text_of.get(b)).collect();
+    let mut seen = BTreeSet::new();
+    // Each text that stays is one run of the profiles, not split by others.
+    let in_order = runs.iter().filter_map(|run| text(run)).all(|link| seen.insert(link));
+    if in_order && !seen.is_empty() && (2..=MAX_SELECTIONS).contains(&runs.len()) {
+        let picks = runs.iter().map(|run| match text(run) {
+            Some(link) => Some(ProfileSel::TextRegions { links: vec![link.to_string()] }),
+            None => capture_profile_selection(plain, run).ok(),
+        });
+        return Some(ProfileSel::Mixed { picks: picks.collect::<Option<Vec<_>>>()? });
+    }
+    capture_profile_selection(plain, taken).ok()
 }
 
 /// The profiles of `ss` whose inside lies in one of `regions`: drawn profiles are found without
