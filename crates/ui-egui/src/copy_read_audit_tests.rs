@@ -58,8 +58,6 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("inspect.control_net_check", "one face's control net"),
     ("inspect.face_kernel_info", "one face"),
     ("inspect.tolerance_stack", "arithmetic over the given contributors"),
-    ("tolerance.study.evaluate", "arithmetic over the given dimensions"),
-    ("tolerance.study.temperature", "arithmetic over the given dimensions"),
     ("model.body_features", "walks the evaluated timeline's bodies, no geometry computed"),
     ("model.control_net", "one face's control net"),
     ("model.threads", "lists the threads the evaluation holds"),

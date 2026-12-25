@@ -18,8 +18,8 @@ pub enum StudyNoExpansion {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyTypedExpansion {
-    /// Linear coefficient of expansion per kelvin: 0.000012 for 12 µm/(m·K).
-    #[schemars(range(min = -0.001, max = 0.001))]
+    /// Linear coefficient of expansion per kelvin: 0.000012 for 12 µm/(m·K). From -0.001 to 0.001.
+    /// The schema sets no bounds, because `tolerance.study.evaluate` does not read the value.
     pub per_k: f64,
     /// Where the value comes from, such as `supplier sheet` (at most 200 characters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
