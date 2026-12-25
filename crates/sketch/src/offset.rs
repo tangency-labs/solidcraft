@@ -610,6 +610,7 @@ impl Sketch {
         }
         candidate.constraints.clone_from(&self.constraints);
         candidate.refresh_offsets().ok()?;
+        let readings = crate::DrivenReadings::of(&candidate);
         // Keep the freshly rebuilt offset exact while its attached geometry catches up.
         // Refresh may retire output curves or refine a dependent spline: resolve holds again.
         let hold = crate::Hold {
@@ -644,6 +645,9 @@ impl Sketch {
                 c.kind.clone_from(&d.kind);
             }
         }
+        // The solve with the holds is not published, and may have been given up for the walk: the
+        // driven angles go on from what they read before it.
+        readings.restore_angles(&mut candidate);
         // Publish ordinary freedom/redundancy diagnostics, without the temporary holds.
         let report = crate::solve_after_edit_with_analysis(&mut candidate, old, Some(&before), analysis);
         if !report.keeps_orientation() {

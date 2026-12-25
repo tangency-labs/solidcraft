@@ -3468,11 +3468,9 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         .chain(radii.iter().map(|(_, a, b)| (b - a).abs()))
         .fold(0.0_f64, f64::max);
     let mut target = sk.clone();
-    // `sk` can come from a solve that is given up for this walk: the driven dimensions go on from
-    // what they read where the sketch was stored.
-    if target.constraints.iter().map(|c| &c.id).eq(stored.constraints.iter().map(|c| &c.id)) {
-        DrivenReadings::of(stored).restore(&mut target);
-    }
+    // `sk` can come from a solve that is given up for this walk: the driven angles go on from what
+    // they read where the sketch was stored.
+    DrivenReadings::of(stored).restore_angles(&mut target);
     // The walk's sketch at `t` of the way: the moved points and linked radii there, every other
     // point and every other circle's radius where the last solved step left them (a circle held
     // a distance from a linked circle that grows past it follows it, rather than starting each
@@ -4908,8 +4906,8 @@ fn solve_sensed(
         turns.iter().filter_map(|(arc, t)| if let Turn::Mirror { p, across } = t { Some((*arc, *p, *across)) } else { None }).collect();
     if !mirrors.is_empty() {
         let solved = sk.clone();
-        // The first solution is given up, and what the driven dimensions read there with it.
-        DrivenReadings::of(&start).restore(sk);
+        // The first solution is given up, and what the driven angles read there with it.
+        DrivenReadings::of(&start).restore_angles(sk);
         for (arc, p, across) in &mirrors {
             mirror_arc(sk, *arc, *p, *across);
         }
@@ -5932,9 +5930,9 @@ pub fn keep_driven_angles_inside(sk: &mut Sketch) {
 /// What a sketch's driven dimensions read: their values and the order of their points and lines.
 /// They decide which way round the next solve reads an angle ([`keep_driven_angles_inside`]), so
 /// they belong to the pose they were measured in: whoever gives up a pose goes on from the
-/// readings before it, not from its own. Each is kept by its index in the sketch's constraints.
+/// readings before it, not from its own. Each is kept by its constraint's index and id.
 #[derive(Clone, Debug, Default)]
-pub struct DrivenReadings(Vec<(usize, ConstraintKind)>);
+pub struct DrivenReadings(Vec<(usize, String, ConstraintKind)>);
 
 impl DrivenReadings {
     pub fn of(sk: &Sketch) -> Self {
@@ -5946,14 +5944,36 @@ impl DrivenReadings {
     /// [`DrivenReadings::of`] into the buffer this one has.
     pub fn take(&mut self, sk: &Sketch) {
         self.0.clear();
-        self.0.extend(sk.constraints.iter().enumerate().filter(|(_, c)| c.driven).map(|(i, c)| (i, c.kind.clone())));
+        self.0.extend(sk.constraints.iter().enumerate().filter(|(_, c)| c.driven).map(|(i, c)| (i, c.id.clone(), c.kind.clone())));
     }
 
-    /// Puts them back into `sk`, the same sketch in another pose.
+    /// Puts them back into `sk`, the same sketch, whose geometry is put back where they were read.
     pub fn restore(&self, sk: &mut Sketch) {
-        for (i, kind) in &self.0 {
-            if let Some(c) = sk.constraints.get_mut(*i).filter(|c| c.driven) {
-                c.kind = kind.clone();
+        self.put_back(sk, |_| true);
+    }
+
+    /// Puts the angles back into `sk`, the same sketch in another pose that is solved again. That
+    /// solve measures them anew, as it does the rest; only an angle depends on what it read before.
+    pub fn restore_angles(&self, sk: &mut Sketch) {
+        self.put_back(sk, |kind| matches!(kind, ConstraintKind::Angle { .. }));
+    }
+
+    /// A dimension that is gone, or whose points and curves have other numbers since (a solve
+    /// drops what a retired pattern held, an offset can gain and lose curves), stays as it is.
+    fn put_back(&self, sk: &mut Sketch, which: impl Fn(&ConstraintKind) -> bool) {
+        let entities = |kind: &ConstraintKind| {
+            let (mut points, mut curves) = kind.indices();
+            points.sort_unstable();
+            curves.sort_unstable();
+            (points, curves)
+        };
+        for (i, id, kind) in self.0.iter().filter(|(_, _, kind)| which(kind)) {
+            if let Some(c) = sk.constraints.get_mut(*i)
+                && c.driven
+                && c.id == *id
+                && entities(&c.kind) == entities(kind)
+            {
+                c.kind.clone_from(kind);
             }
         }
     }

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcraft_sketch::{Analysis, Hold, Sketch, SolveReport};
+use solidcraft_sketch::{Analysis, DrivenReadings, Hold, Sketch, SolveReport};
 
 use crate::expr::{self, Value};
 use crate::{DocError, Document, Result};
@@ -241,11 +241,12 @@ impl Document {
 
     /// After the first solve of `sk` (`report`, with `vals`): when its own dimensions use its own
     /// driven dimensions, refuse a loop, then solve again with what the driven dimensions measure
-    /// until it settles.
+    /// until it settles. `readings`: what its driven dimensions read before the first solve.
     pub(crate) fn settle_own_driven(
         &self,
         vals: &BTreeMap<String, Value>,
         sk: &mut Sketch,
+        readings: &DrivenReadings,
         mut report: SolveReport,
         analysis: Analysis,
     ) -> Result<SolveReport> {
@@ -279,6 +280,8 @@ impl Document {
                 break;
             }
             (vals, failed) = self.with_driven_values(&vals, &now);
+            // Solved for values that are out of date, the last pass is no pose to read an angle from.
+            readings.restore_angles(sk);
             let here = sk.driving_values();
             report = self.solve_sketch_once(&vals, sk, &here, None, analysis)?;
         }
