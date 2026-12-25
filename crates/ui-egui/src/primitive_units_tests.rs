@@ -909,8 +909,8 @@ fn inch_extrude_secondary_lengths_and_unchanged_edit_keep_their_physical_sizes()
 }
 
 /// The Cone dialog (#5641) shows its three sizes in the design's units with a full cone by
-/// default, makes what the bare numbers make, and its Edit shows the kept radii; a top radius
-/// typed there makes a frustum, and the operation is sent as chosen.
+/// default, makes what the bare numbers make, and its Edit shows the typed diameters (#37527); a top
+/// diameter typed there makes a frustum, and the operation is sent as chosen.
 #[test]
 fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     let sizes: &[(&str, &str)] = &[("diameter", "20"), ("top_diameter", "0"), ("height", "20")];
@@ -930,14 +930,14 @@ fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     // (The round base is measured on its facets: within a micrometre or so of 20 mm across.)
     let got = size(&mut h.app.session);
     assert!(got.iter().all(|g| (g - 20.0).abs() < 1e-3), "{got:?}");
-    // Edit shows the radii it keeps; a top radius makes a frustum.
+    // Edit shows the diameters that were typed; a top diameter makes a frustum.
     let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
     h.app.edit_feature(id);
     h.frames(3);
     let shown = fields(&h);
-    assert_eq!(shown, vec![("radius", "(20 mm) / 2".to_string()), ("top_radius", "(0 mm) / 2".to_string()), ("height", "20 mm".to_string())]);
+    assert_eq!(shown, want);
     assert_shown(&h, &shown);
-    type_into(&mut h, "top_radius", "4");
+    type_into(&mut h, "top_diameter", "8");
     h.frames(2);
     ok(&mut h);
     let frustum = std::f64::consts::PI * 20.0 * (100.0 + 40.0 + 16.0) / 3.0;
@@ -952,6 +952,31 @@ fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     }
     let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     assert_eq!(params["operation"], json!("cut"));
+}
+
+/// A cone's two sizes are both diameters or both radii (#37527). One made with a radius and a top
+/// diameter opens on Radius with plain numbers; the Size row switches both and the cone stays as it is.
+#[test]
+fn a_cones_size_row_switches_both_of_its_sizes() {
+    let mut h = design("mm");
+    h.app.run("solid.cone", json!({"radius": 75, "top_diameter": 50, "height": 350})).unwrap();
+    let before = volume(&mut h.app.session);
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let sizes = |h: &Harness| fields(h).into_iter().take(2).collect::<Vec<_>>();
+    assert_eq!(sizes(&h), [("radius", "75".to_string()), ("top_radius", "25 mm".to_string())]);
+    size_choice(&mut h, "Diameter");
+    assert_eq!(sizes(&h), [("diameter", "150".to_string()), ("top_diameter", "50 mm".to_string())]);
+    size_choice(&mut h, "Radius");
+    assert_eq!(sizes(&h), [("radius", "75".to_string()), ("top_radius", "25 mm".to_string())]);
+    size_choice(&mut h, "Diameter");
+    ok(&mut h);
+    let after = volume(&mut h.app.session);
+    assert!((after - before).abs() <= 1e-9 * before, "the cone is unchanged: {after} mm³, was {before} mm³");
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert_eq!(sizes(&h), [("diameter", "150 mm".to_string()), ("top_diameter", "50 mm".to_string())]);
 }
 
 /// The Wedge dialog (#28992) shows its seven sizes in the design's units with a right-triangular
