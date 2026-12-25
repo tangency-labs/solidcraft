@@ -2,7 +2,8 @@
 //! each input adds to either end and a bound on what rounding may have moved.
 //!
 //! An input named by several terms is one quantity: its coefficients are added first, so
-//! `x - x` is 0 and not twice the width of `x`.
+//! `x - x` is 0 and not twice the width of `x`. So is `0.1 x + 0.2 x - 0.3 x`, although its doubles
+//! leave 5.6e-17: a sum of coefficients that is no larger than its own rounding counts as 0.
 
 /// One input: a nominal value and its lowest and highest deviation from it (`lower <= upper`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,9 +30,12 @@ pub struct Term {
 pub struct Share {
     /// The index into the inputs.
     pub input: usize,
-    /// All of its coefficients added up. Above 0 the sum is lowest at the input's lower limit,
-    /// below 0 at its upper one.
+    /// All of its coefficients added up, 0 where they cancel but for rounding. Above 0 the sum is
+    /// lowest at the input's lower limit, below 0 at its upper one.
     pub coefficient: f64,
+    /// How far `coefficient` may be from the sum of the decimal numbers it was rounded from. 0
+    /// where they cancel.
+    pub rounding: f64,
     /// How far the input moves the sum from its nominal value to its minimum.
     pub to_min: f64,
     /// How far the input moves the sum from its nominal value to its maximum.
@@ -54,6 +58,43 @@ pub struct LinearRange {
     pub shares: Vec<Share>,
 }
 
+/// Factors added up one by one, with a bound on what rounding may have moved.
+///
+/// With `u = 2^-53`, an addition is off by at most `u` times its result, which adds to what the
+/// factors themselves are off by. Adding to 0 is exact.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FactorSum {
+    sum: f64,
+    rounding: f64,
+}
+
+impl FactorSum {
+    /// Adds a factor that is off by at most `rounding`.
+    pub(crate) fn add(&mut self, factor: f64, rounding: f64) {
+        let exact = self.sum == 0.0;
+        self.sum += factor;
+        self.rounding += rounding;
+        if !exact {
+            self.rounding += UNIT * self.sum.abs();
+        }
+    }
+
+    /// The sum and how far it may be off. A sum that is no larger than that is 0 for all that is
+    /// known, and counts as exactly 0: factors that cancel on paper are never left with more. One
+    /// that passed a double stays infinite.
+    pub(crate) fn total(self) -> (f64, f64) {
+        if self.sum.is_finite() && self.sum.abs() <= self.rounding {
+            (0.0, 0.0)
+        } else {
+            (self.sum, self.rounding)
+        }
+    }
+}
+
+/// `2^-53`: a decimal number is stored within this part of itself, and a sum or a product rounds by
+/// at most this part of its result.
+pub(crate) const UNIT: f64 = 0.5 * f64::EPSILON;
+
 /// The range of `constant` plus the sum of `terms` over `inputs`. `None` when a term names an input there is not,
 /// or a number is not finite or grows past a double.
 ///
@@ -66,33 +107,38 @@ pub struct LinearRange {
 /// `(4 m + 16) u W`: the `10 u` left over covers inputs that took a few more roundings to make (a
 /// unit's factor, a deviation taken from two sizes), the higher orders and `W`'s own rounding. A
 /// product too small for a normal double is off by up to `2^-1075` instead, whatever its size; the
-/// smallest normal double for each term covers that.
+/// smallest normal double for each term covers that. Coefficients that count as 0 are off by up to
+/// twice their own rounding, `2 m u` of their absolute values, and take no product and no sum.
 #[must_use]
 pub fn linear_range(constant: f64, inputs: &[Input], terms: &[Term]) -> Option<LinearRange> {
     let mut place: Vec<Option<usize>> = vec![None; inputs.len()];
     let mut shares: Vec<Share> = Vec::new();
+    let mut sums: Vec<FactorSum> = Vec::new();
     let mut weight = constant.abs();
     for term in terms {
         let input = inputs.get(term.input)?;
         let deviation = input.lower.abs().max(input.upper.abs());
         weight += term.coefficient.abs() * (input.nominal.abs() + deviation);
         let slot = place.get_mut(term.input)?;
-        if let Some(share) = slot.and_then(|at| shares.get_mut(at)) {
-            share.coefficient += term.coefficient;
-        } else {
-            *slot = Some(shares.len());
+        let at = *slot.get_or_insert(shares.len());
+        if at == shares.len() {
+            sums.push(FactorSum::default());
             shares.push(Share {
                 input: term.input,
-                coefficient: term.coefficient,
+                coefficient: 0.0,
+                rounding: 0.0,
                 to_min: 0.0,
                 to_max: 0.0,
             });
         }
+        sums.get_mut(at)?
+            .add(term.coefficient, UNIT * term.coefficient.abs());
     }
 
     let (mut nominal, mut to_min, mut to_max) = (constant, 0.0, 0.0);
-    for share in &mut shares {
+    for (share, sum) in shares.iter_mut().zip(sums) {
         let input = inputs.get(share.input)?;
+        (share.coefficient, share.rounding) = sum.total();
         let c = share.coefficient;
         let (low, high) = if c < 0.0 {
             (input.upper, input.lower)
@@ -169,6 +215,52 @@ mod tests {
         let r = linear_range(0.0, &inputs, &[term(0, 1.0), term(1, 1.0), term(0, -1.0)]).unwrap();
         assert_eq!((r.nominal, r.min, r.max), (2.0, 1.5, 2.5));
         assert_eq!(r.shares.len(), 2);
+    }
+
+    /// Added up in doubles, `0.1 + 0.2 - 0.3` is 5.6e-17 or 2.8e-17 by the order, and
+    /// `1 + 0.1 - 1 - 0.1` 8.3e-17 or 0. On paper all of them are 0.
+    #[test]
+    fn coefficients_that_cancel_leave_nothing() {
+        let inputs = [input(30.0, -0.3, 0.3), input(2.0, -0.5, 0.5)];
+        let of = |coefficients: &[f64]| {
+            let own = coefficients.iter().map(|&c| term(0, c));
+            let terms: Vec<Term> = own.chain([term(1, 1.0)]).collect();
+            linear_range(0.0, &inputs, &terms).unwrap()
+        };
+        for coefficients in [
+            &[0.1, 0.2, -0.3][..],
+            &[-0.3, 0.2, 0.1],
+            &[0.2, -0.3, 0.1],
+            &[1.0, 0.1, -1.0, -0.1],
+            &[0.1, 1.0, -0.1, -1.0],
+        ] {
+            let r = of(coefficients);
+            let nothing = Share {
+                input: 0,
+                coefficient: 0.0,
+                rounding: 0.0,
+                to_min: 0.0,
+                to_max: 0.0,
+            };
+            assert_eq!(r.shares[0], nothing, "{coefficients:?}");
+            assert_eq!((r.nominal, r.min, r.max), (2.0, 1.5, 2.5));
+        }
+        // Whatever is left on paper stays, down to the last digits a double tells apart.
+        for less in [0.999_999, 0.999_999_999_999_999] {
+            let share = of(&[1.0, -less]).shares[0];
+            assert_eq!(share.coefficient, 1.0 - less);
+            assert!(share.to_max == 0.3 * (1.0 - less) && share.rounding < 2.3e-16);
+        }
+        // One coefficient is itself, however small.
+        for one in [1e-300, -5e-324] {
+            assert_eq!(of(&[one]).shares[0].coefficient, one);
+        }
+        // Two that pass a double are infinite, as is their rounding, and do not cancel.
+        let small = [input(1e-9, 0.0, 0.0)];
+        assert_eq!(
+            linear_range(0.0, &small, &[term(0, 1e308), term(0, 1e308)]),
+            None
+        );
     }
 
     /// 1e-200 times 1e-124 is above 0 and no double: the bound says that the end may be off.

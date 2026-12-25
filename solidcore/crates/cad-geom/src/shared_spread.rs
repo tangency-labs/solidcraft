@@ -7,6 +7,8 @@
 //! weights: a difference cancels it and a sum adds it up. The variances of the causes and of the
 //! values' own parts are then all positive and add up, which a list of correlations cannot offer.
 
+use crate::linear_range::{FactorSum, UNIT};
+
 /// The spread a value has of its own when `shared` are the parts of its standard deviation `sigma`
 /// that come from shared causes, in any sign. `rounding` is how far `sigma` may be from the exact one:
 /// one taken from two sizes carries their rounding, which is large beside a narrow spread. 0 where
@@ -37,20 +39,52 @@ pub fn own_spread(sigma: f64, rounding: f64, shared: &[f64]) -> Option<f64> {
     }
 }
 
+/// A value that a shared cause acts on, as a weighted sum takes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Load {
+    /// The value's weight in the sum.
+    pub weight: f64,
+    /// How far `weight` may be from the exact one. One added up from several is off by more than its
+    /// own size tells.
+    pub rounding: f64,
+    /// How far the value moves for each unit of the cause.
+    pub factor: f64,
+}
+
 /// What a shared cause with the standard deviation `sigma` adds to a weighted sum's spread, with a
-/// sign that says nothing: `loads` has the weight and the factor of each value it acts on.
+/// sign that says nothing. 0 where the `loads` cancel but for rounding, as weights of 0.1, 0.2 and
+/// -0.3 do for values that all follow the cause alike.
 #[must_use]
-pub fn shared_part(sigma: f64, loads: &[(f64, f64)]) -> f64 {
-    sigma
-        * loads
-            .iter()
-            .map(|(weight, factor)| weight * factor)
-            .sum::<f64>()
+pub fn shared_part(sigma: f64, loads: &[Load]) -> f64 {
+    let mut sum = FactorSum::default();
+    for load in loads {
+        let part = load.weight * load.factor;
+        // The factor as it is stored and the product round by a `UNIT` each.
+        sum.add(
+            part,
+            load.rounding * load.factor.abs() + 2.0 * UNIT * part.abs(),
+        );
+    }
+    sigma * sum.total().0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value named with each of `weights`.
+    fn load(weights: &[f64], factor: f64) -> Load {
+        let mut sum = FactorSum::default();
+        for weight in weights {
+            sum.add(*weight, UNIT * weight.abs());
+        }
+        let (weight, rounding) = sum.total();
+        Load {
+            weight,
+            rounding,
+            factor,
+        }
+    }
 
     /// Seats of 0.02 and 0.01 that share 0.01: the first keeps `sqrt(3e-4)`, the second nothing.
     /// `A - B` is then `sqrt(3e-4)` wide, `A + B` `sqrt(3e-4 + 0.02^2)`.
@@ -60,11 +94,32 @@ mod tests {
         assert!((own[0] - 3e-4_f64.sqrt()).abs() < 1e-16);
         assert_eq!(own[1], 0.0);
         let sum = |sign: f64| {
-            let shared = shared_part(0.01, &[(1.0, 1.0), (sign, 1.0)]);
+            let shared = shared_part(0.01, &[load(&[1.0], 1.0), load(&[sign], 1.0)]);
             (own[0] * own[0] + own[1] * own[1] + shared * shared).sqrt()
         };
         assert!((sum(-1.0) - 3e-4_f64.sqrt()).abs() < 1e-16);
         assert!((sum(1.0) - 7e-4_f64.sqrt()).abs() < 1e-16);
+    }
+
+    /// 0.1, 0.2 and -0.3 cancel as weights and as factors, in any order. So does a value named with
+    /// 1.1 and -1 beside one of -0.1: that 0.1 is off by 8.9e-17, more than its own size tells.
+    #[test]
+    fn a_shared_cause_cancels_whatever_rounding_leaves() {
+        let [a, b, c] = [0.1, 0.2, -0.3];
+        for [a, b, c] in [[a, b, c], [c, b, a], [b, c, a]] {
+            let weights = [load(&[a], 1.0), load(&[b], 1.0), load(&[c], 1.0)];
+            let factors = [load(&[1.0], a), load(&[1.0], b), load(&[1.0], c)];
+            assert_eq!([weights, factors].map(|l| shared_part(0.02, &l)), [0.0; 2]);
+        }
+        let named_twice = [load(&[1.1, -1.0], 1.0), load(&[-0.1], 1.0)];
+        assert_eq!(shared_part(0.02, &named_twice), 0.0);
+        // What is left on paper stays.
+        let nearly = [load(&[1.0], 1.0), load(&[-0.999_999], 1.0)];
+        assert_eq!(shared_part(0.02, &nearly), 0.02 * (1.0 - 0.999_999));
+        assert_eq!(shared_part(0.02, &[load(&[1e-9], -0.5)]), 0.02 * -5e-10);
+        // So does what passes a double.
+        let large = [load(&[1e200], 1e200), load(&[-1.0], 1.0)];
+        assert_eq!(shared_part(0.02, &large), f64::INFINITY);
     }
 
     /// 0.012 and 0.016 make up 0.02 (3, 4, 5) and leave nothing; a millionth more is too much.

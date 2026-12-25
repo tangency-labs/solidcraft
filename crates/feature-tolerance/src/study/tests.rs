@@ -279,6 +279,40 @@ fn a_variable_that_cancels_changes_no_prediction() {
     assert_eq!(with(Process::LimitsOnly, &cancelling[..2], None).spread, None);
 }
 
+/// `0.1 x + 0.2 x - 0.3 x + y` is `y` on paper, though doubles leave 5.6e-17 of `x`. For `y` evenly spread
+/// over 29.6 ±0.4 that is 29.2 to 30 and nothing outside, whatever is known of `x`.
+#[test]
+fn factors_that_cancel_on_paper_change_no_prediction() {
+    let with = |x: Process, y: Process, factors: &[f64]| {
+        let mut variables = housing_and_insert(0.3, 0.4);
+        variables[0].process = x;
+        variables[1].process = y;
+        let mut study = study(variables, &[1.0], Some(Requirement { min: Some(29.2), max: Some(30.0) }));
+        let own = factors.iter().map(|&coefficient| Term { variable: 0, coefficient });
+        let terms = own.chain([Term { variable: 1, coefficient: 1.0 }]).collect();
+        study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+        only(&study)
+    };
+    let (normal, uniform) = (Process::default(), Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 });
+    for factors in [&[0.1, 0.2, -0.3][..], &[1.0, 0.1, -1.0, -0.1], &[0.1, 1.0, -0.1, -1.0]] {
+        for x in [normal, uniform, Process::LimitsOnly] {
+            let r = with(x, uniform, factors);
+            assert_eq!((r.closing.influences[0].sensitivity, r.closing.influences[0].to_max), (0.0, 0.0));
+            let spread = r.spread.unwrap();
+            near(spread.range.min, 29.2);
+            near(spread.range.max, 30.0);
+            assert_eq!((spread.failures.unwrap().outside, spread.limits_only), (0.0, vec![]), "{factors:?} {x:?}");
+            // Beside a normal `y`, `x` makes no rate an estimate or an upper bound.
+            assert!(with(x, normal, factors).spread.unwrap().all_normal, "{factors:?} {x:?}");
+        }
+    }
+    // A millionth of `x` is no rounding: it moves the sum by 3e-7 to each side.
+    let r = with(Process::LimitsOnly, uniform, &[1.0, -0.999_999]);
+    let spread = r.spread.unwrap();
+    assert_eq!(spread.limits_only, [0]);
+    near(spread.mean.max - spread.mean.min, 6e-7);
+}
+
 /// What never varies takes no ends away: with a normal `x`, `x - x + y` reaches no further than the
 /// bounded `y`, and a part of exactly 30.1 less `y` is 0.1 to 0.9.
 #[test]

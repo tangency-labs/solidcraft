@@ -34,6 +34,8 @@ pub struct Influence {
     pub variable: usize,
     /// How far the closing dimension moves for each mm of the variable.
     pub sensitivity: f64,
+    /// How far `sensitivity` may be from the exact one for the decimals typed in.
+    pub sensitivity_rounding: f64,
     /// The variable's limit at which the closing dimension is lowest. It is highest at the other.
     pub min_at: Limit,
     /// How far the variable moves the closing dimension from nominal to its minimum.

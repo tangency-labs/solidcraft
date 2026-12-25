@@ -102,6 +102,35 @@ fn only_an_effect_that_cancels_leaves_the_ends_of_the_others() {
     assert!(sum.failures.unwrap().outside > 0.0);
 }
 
+/// Seats that share everything, with factors of 0.1, 0.2 and -0.3 in the sum or in the effect, beside a
+/// lid evenly spread over 10 ±0.1: the effect cancels on paper, so the sum keeps the ends of the lid.
+#[test]
+fn an_effect_that_cancels_on_paper_leaves_the_ends_of_the_others() {
+    let with = |coefficients: [f64; 3], factors: [f64; 3]| {
+        let mut study = seats(0.01, 1.0, vec![]);
+        study.variables = ["A", "B", "C"].iter().zip(factors).map(|(name, factor)| seat(name, 0.02 * factor.abs())).collect();
+        study.variables.push(Variable::new("Lid", 10.0, Limits::symmetric(0.1)));
+        study.variables[3].process = Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 };
+        study.shared_effects = vec![effect("Setup", 0.02, &[(0, factors[0]), (1, factors[1]), (2, factors[2])])];
+        let terms = coefficients.iter().chain(&[1.0]).enumerate().map(|(variable, &coefficient)| Term { variable, coefficient }).collect();
+        // Less its nominal size, so that it is about 0.
+        let constant = -10.0 * (coefficients.iter().sum::<f64>() + 1.0);
+        study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant });
+        study.closing_dimensions[0].requirement = Some(Requirement { min: Some(-0.1), max: Some(0.1) });
+        result(&study).spread.unwrap()
+    };
+    let (alike, cancelling) = ([1.0; 3], [0.1, 0.2, -0.3]);
+    for spread in [with(cancelling, alike), with(alike, cancelling)] {
+        assert_eq!(spread.effect_shares, [EffectShare { effect: 0, share: 0.0 }]);
+        close(spread.range.min, -0.1);
+        close(spread.range.max, 0.1);
+        assert_eq!(spread.failures.unwrap().outside, 0.0);
+    }
+    // 0.02 of a millionth is no rounding, and has no ends.
+    let left = with([1.0, -0.999_999, 0.0001], [1.0, 1.0, 0.0001]);
+    assert!(left.effect_shares[0].share > 0.0 && left.failures.unwrap().outside > 0.0);
+}
+
 /// Whatever effects share, all shares are positive and make up the whole.
 #[test]
 fn all_shares_add_up_to_one() {

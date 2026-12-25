@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::process_spread::ProcessKind;
-use cad_geom::shared_spread::{own_spread, shared_part};
+use cad_geom::shared_spread::{Load, own_spread, shared_part};
 use thiserror::Error;
 
 use super::refusal::name_refusal;
@@ -124,9 +124,13 @@ impl<'a> Shared<'a> {
         if self.effects.is_empty() {
             return Vec::new();
         }
-        let sensitivity: BTreeMap<usize, f64> = influences.iter().map(|i| (i.variable, i.sensitivity)).collect();
+        let influences: BTreeMap<usize, &Influence> = influences.iter().map(|i| (i.variable, i)).collect();
         let parts = self.effects.iter().enumerate().map(|(index, effect)| {
-            let loads: Vec<(f64, f64)> = effect.acts_on.iter().filter_map(|a| Some((*sensitivity.get(&a.variable)?, a.factor))).collect();
+            let load = |acts: &ActsOn| {
+                let influence = influences.get(&acts.variable)?;
+                Some(Load { weight: influence.sensitivity, rounding: influence.sensitivity_rounding, factor: acts.factor })
+            };
+            let loads: Vec<Load> = effect.acts_on.iter().filter_map(load).collect();
             (!loads.is_empty()).then(|| (index, shared_part(effect.std_dev, &loads)))
         });
         parts.flatten().collect()
