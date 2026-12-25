@@ -18,5 +18,6 @@ fn a_join_on_a_bulge_saved_by_0_72_0_says_it_came_out_differently() {
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let rebuilt = volume(&mut s);
-    assert!((rebuilt - 50.556081).abs() < 1e-5, "rebuilt: {rebuilt}");
+    // (the bound is worked out at that test)
+    assert!((rebuilt - 50.556081).abs() < 2e-4, "rebuilt: {rebuilt}");
 }

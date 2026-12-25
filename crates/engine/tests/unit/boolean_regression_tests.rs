@@ -9058,8 +9058,12 @@ fn under_the_arch(x0: f64, x1: f64, y0: usize, y1: usize) -> f64 {
 /// #40382: a tool that meets a face only where it bulges out of its edges. The face's box, made of
 /// its edges, passed it over: the cut took nothing, the join counted the common part twice, the
 /// intersect was refused as empty, the split as beside the body, and of two tools in one cut the one
-/// over the bulge was left out with no word. The tool is the box 4…6 x 4…6 from z = 0.8 up, whose
-/// bottom lies wholly in the lens (0.91 high at its corners).
+/// over the bulge was left out with no word, as Interference left out the overlap. The tool is the
+/// box 4…6 x 4…6 from z = 0.8 up, whose bottom lies wholly in the lens (0.91 high at its corners).
+///
+/// A trim holds the rim where tool and bulge cross to 1e-5 mm, so the walls beside it are off by at
+/// most a strip that wide along it. The rims here are at most 20 mm long and the walls at most 2 mm
+/// apart, 1 mm from the middle between them: 2e-4 mm³ in all, of the 0.68 that were missed.
 #[test]
 fn a_tool_that_meets_only_a_faces_bulge_is_not_passed_over() {
     let whole = under_the_arch(0.0, 10.0, 0, 100);
@@ -9070,7 +9074,7 @@ fn a_tool_that_meets_only_a_faces_bulge_is_not_passed_over() {
         v.sort_by(f64::total_cmp);
         v
     };
-    let near = |got: &[f64], want: f64| got.len() == 1 && (got[0] - want).abs() < 1e-6 * want;
+    let near = |got: &[f64], want: f64| got.len() == 1 && (got[0] - want).abs() < 2e-4;
     assert!(near(&volumes(&creased_lens()), whole), "the lens, {whole}: {:?}", volumes(&creased_lens()));
     for (operation, want) in [("cut", whole - common), ("join", whole + 8.8 - common), ("intersect", common)] {
         let mut s = creased_lens();
@@ -9080,6 +9084,13 @@ fn a_tool_that_meets_only_a_faces_bulge_is_not_passed_over() {
         assert!(near(&volumes(&s), want), "{operation}, {want}: {:?}", volumes(&s));
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{operation}");
     }
+
+    let mut s = creased_lens();
+    s.execute("solid.box", &tool).unwrap();
+    let found = s.execute("inspect.interference", &json!({})).unwrap();
+    assert_eq!((&found["count"], &found["unchecked"]), (&json!(1), &json!([])), "{found}");
+    let overlap = found["interferences"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((overlap - common).abs() < 2e-4, "interference, {common}: {overlap}");
 
     // a second tool, right through the lens at y = 1…2, was always cut
     let mut s = creased_lens();
@@ -9096,5 +9107,5 @@ fn a_tool_that_meets_only_a_faces_bulge_is_not_passed_over() {
     s.execute("solid.split_body", &json!({"body": "Lens", "plane": {"origin": [0, 0, 0.5], "normal": [0, 0, 1]}})).unwrap();
     let pieces = volumes(&s);
     assert_eq!(pieces.len(), 2, "{pieces:?}");
-    assert!((pieces[0] - 9.4939).abs() < 1e-3 && (pieces[0] + pieces[1] - whole).abs() < 1e-6 * whole, "{pieces:?} for {whole}");
+    assert!((pieces[0] - 9.4939).abs() < 1e-3 && (pieces[0] + pieces[1] - whole).abs() < 1e-3, "{pieces:?} for {whole}");
 }

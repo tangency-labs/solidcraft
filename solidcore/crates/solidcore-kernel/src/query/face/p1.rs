@@ -797,8 +797,8 @@ fn loose_face_box(
         }
         // Not upstream (tangency-labs/solidcraft#40382): but where such a face has a crease
         // inside it, it can bulge out of its edges, and its surface's box is taken too. Boxed by
-        // its edges alone, a cut, a join or a clearance whose tool met only the bulge passed the
-        // face over, and nothing said so.
+        // its edges alone, a boolean whose tool met only the bulge passed the face over: a cut
+        // left that tool out and an interference check found nothing, without a word.
         if let Some(crease) = probe(crease_box(k, b, f))?.flatten() {
             face_box = face_box.union(&crease);
         }
@@ -900,7 +900,7 @@ fn creased_inside(
     let Some(net) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
         return Ok(true);
     };
-    let (u_count, v_count, points) = net.control_points()?;
+    let (u_count, v_count, rows) = net.control_rows()?;
     let (along, across) = if param == SurfParamType::U {
         (u_count, v_count)
     } else {
@@ -909,13 +909,14 @@ fn creased_inside(
     if knots.len() != along {
         return Ok(true);
     }
-    // row by row, one row per u
+    // one row per u
     let point = |i: usize, j: usize| {
-        points.get(if param == SurfParamType::U {
-            i * v_count + j
+        let (u, v) = if param == SurfParamType::U {
+            (i, j)
         } else {
-            j * v_count + i
-        })
+            (j, i)
+        };
+        rows.get(u)?.get(v)
     };
     for (i, at) in knots.windows(3).enumerate() {
         let &[before, knot, after] = at else {
