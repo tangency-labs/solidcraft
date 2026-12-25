@@ -2680,15 +2680,22 @@ pub(crate) mod lm_work {
 
     thread_local! {
         static WORK: Cell<usize> = const { Cell::new(0) };
+        static LARGEST: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn add(n: usize) {
         WORK.with(|c| c.set(c.get() + n));
+        LARGEST.with(|c| c.set(c.get().max(n)));
     }
 
     /// The work since the last call.
     pub(crate) fn take() -> usize {
         WORK.with(|c| c.replace(0))
+    }
+
+    /// The variables of the largest system since the last call: a step costs more than its share there.
+    pub(crate) fn take_largest() -> usize {
+        LARGEST.with(|c| c.replace(0))
     }
 }
 

@@ -2132,6 +2132,8 @@ struct TurnWork {
     checks: usize,
     /// The variables LM worked on, summed over its iterations.
     lm: usize,
+    /// The variables of the largest system LM solved.
+    largest: usize,
     /// Copies of the sketch's points or curves.
     copies: usize,
 }
@@ -2139,6 +2141,7 @@ struct TurnWork {
 /// `n` line symmetries in one fixed axis, each source line fixed at its start, dimensioned to
 /// 10 and turned from vertical to 60 degrees; returns the work of that solve.
 fn turn_mirrored_lines(n: usize) -> TurnWork {
+    use crate::solver::lm_work;
     use ConstraintKind::*;
     let mut sk = Sketch::new();
     let axis = sk.add_line(v(0.0, 0.0), v(0.0, 1.0), None, None, None).unwrap();
@@ -2162,9 +2165,9 @@ fn turn_mirrored_lines(n: usize) -> TurnWork {
             *value = 60f64.to_radians();
         }
     }
-    let _ = (CONSTRAINT_CHECKS.take(), ARRAY_COPIES.take(), crate::solver::lm_work::take());
+    let _ = (CONSTRAINT_CHECKS.take(), ARRAY_COPIES.take(), lm_work::take(), lm_work::take_largest());
     let rep = solve_after_value_edit(&mut sk, &old);
-    let work = TurnWork { checks: CONSTRAINT_CHECKS.take(), lm: crate::solver::lm_work::take(), copies: ARRAY_COPIES.take() };
+    let work = TurnWork { checks: CONSTRAINT_CHECKS.take(), lm: lm_work::take(), largest: lm_work::take_largest(), copies: ARRAY_COPIES.take() };
     assert!(rep.ok(), "{rep:?}");
     for c in &sk.constraints {
         if let SymmetricLines { b, .. } = c.kind {
@@ -2178,14 +2181,16 @@ fn turn_mirrored_lines(n: usize) -> TurnWork {
 
 /// Turning many mirrored sources at once costs the same per symmetry at any count: with eight times
 /// the symmetries the solver checks constraints and iterates eight times as often (twice that is
-/// allowed for; work that grows with the square is 64 times), and copies the sketch no more often.
+/// allowed for; work that grows with the square is 64 times), in systems no larger, and copies the
+/// sketch no more often.
 #[test]
 fn many_line_symmetries_solve_in_linear_time() {
     let (small, large) = (turn_mirrored_lines(40), turn_mirrored_lines(320));
     eprintln!("line symmetries: 40 take {small:?}, 320 take {large:?}");
-    assert!(small.checks >= 40 && small.lm >= 40 && small.copies > 0, "counted: {small:?}");
+    assert!(small.checks >= 40 && small.lm >= 40 && small.largest > 0 && small.copies > 0, "counted: {small:?}");
     assert!(large.checks <= 16 * small.checks, "40 symmetries: {small:?}, 320: {large:?}");
     assert!(large.lm <= 16 * small.lm, "40 symmetries: {small:?}, 320: {large:?}");
+    assert_eq!(large.largest, small.largest, "each symmetry is solved on its own. 40 symmetries: {small:?}, 320: {large:?}");
     assert_eq!(large.copies, small.copies, "40 symmetries: {small:?}, 320: {large:?}");
 }
 
