@@ -5257,6 +5257,11 @@ fn do_point_intersection(
     use crate::intersect::surface_intersector::p1::SrfIndex;
     use crate::intersect::surface_intersector::p4::PointIntersectionOptions;
 
+    let trace = [
+        fi.base.base.surface(SrfIndex::First),
+        fi.base.base.surface(SrfIndex::Second),
+    ];
+    seat_points_on_extensions(&mut *ops, cx.k, trace, points, args.approx_tol_3d)?;
     let ids: Vec<_> = points
         .iter()
         .map(|p| fi.base.base.alloc_point(p.clone()))
@@ -5388,6 +5393,132 @@ fn sync_solver_extensions(ops: &dyn FilletSolverOps, trace: [&Surface; 2]) -> Re
         }
     }
     Ok(())
+}
+
+/// Not upstream: puts the feet of `points` back on their rails' surfaces where a surface
+/// was continued further since a point was solved. The continuation is made from the base
+/// each time it has to reach further, and its parameters past the base's side shift as it
+/// grows: a corner's point solved on a shorter continuation then names a place beside its
+/// foot (0.02 mm on a loft's leaning wall), and the round or chamfer traced through it
+/// bulges there. Which corner was solved first decided it, so the result depended on the
+/// order the edges were named in.
+///
+/// The solver's surfaces take the trace surfaces' continuations first and hand theirs back
+/// after. A point keeps its values where both centres agree within `tol`.
+///
+/// # Errors
+///
+/// A surface missing from the solver, and a cancellation.
+pub(crate) fn seat_points_on_extensions(
+    ops: &mut dyn FilletSolverOps,
+    k: &Kernel,
+    trace: [&Surface; 2],
+    points: &mut [TsectPnt],
+    tol: f64,
+) -> Result<()> {
+    sync_solver_extensions(&*ops, trace)?;
+    let distances = [
+        offset_surface(&*ops, 0)?.offset_distance(),
+        offset_surface(&*ops, 1)?.offset_distance(),
+    ];
+    let weights = ops.solver().station_weights;
+    let mut seated = Ok(());
+    for point in points {
+        match seated_foot(&mut *ops, k, point, tol) {
+            Ok(Some((side, uv))) => *point.uv_pos_mut(side) = uv,
+            Ok(None) => {}
+            Err(e) if e.is_unported_or_cancelled() => {
+                seated = Err(e);
+                break;
+            }
+            // (a point that can't be evaluated is left for the trace to report)
+            Err(_) => {}
+        }
+    }
+    ops.solver_mut().station_weights = weights;
+    for (rail, d) in distances.into_iter().enumerate() {
+        offset_surface_mut(&mut *ops, rail)?.set_offset_distance(d);
+    }
+    sync_trace_offsets(&*ops, trace)?;
+    seated
+}
+
+/// Where the foot of `point` past its rail's base surface belongs
+/// ([`seat_points_on_extensions`]): the place whose offset point is the other rail's, which
+/// lies on its base and gives the centre. `None` where neither or both feet are past
+/// their bases, where the two centres already agree within `tol`, and where no such place is
+/// found from the foot.
+fn seated_foot(
+    ops: &mut dyn FilletSolverOps,
+    k: &Kernel,
+    point: &TsectPnt,
+    tol: f64,
+) -> Result<Option<(crate::intersect::surface_intersector::p1::SrfIndex, Point2)>> {
+    use crate::intersect::surface_intersector::p1::SrfIndex;
+
+    let mut uvs = [
+        point.uv_pos(SrfIndex::First),
+        point.uv_pos(SrfIndex::Second),
+    ];
+    let mut past = [false; 2];
+    for (rail, (past, uv)) in past.iter_mut().zip(uvs).enumerate() {
+        let domain = offset_surface(&*ops, rail)?
+            .base_surface()
+            .natural_uv_domain_with_nurb(k)?;
+        *past = !domain.contains_point(uv, 0.0);
+        // (a point not solved yet has no foot)
+        if (uv - domain.clamp_point(uv)).length() > (domain.max - domain.min).length() {
+            return Ok(None);
+        }
+    }
+    let (side, moves_second) = match past {
+        [true, false] => (SrfIndex::First, false),
+        [false, true] => (SrfIndex::Second, true),
+        _ => return Ok(None),
+    };
+    // the centre by the foot that stays, and the offset point and its derivatives at the other
+    let at = |ops: &mut dyn FilletSolverOps, uvs: [Point2; 2]| -> Result<(Vec3, Vec3, Vec3)> {
+        let mut here = point.clone();
+        FilletSolver::compute_surface_values(k, ops, uvs, &mut here)?;
+        let [first, second] = &here.surface_pv;
+        let (moving, fixed) = if moves_second {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        Ok((fixed[0][0] - moving[0][0], moving[1][0], moving[0][1]))
+    };
+    let (mut gap, mut du, mut dv) = at(&mut *ops, uvs)?;
+    if gap.length() <= tol {
+        return Ok(None);
+    }
+    for _ in 0..12 {
+        // the step in the surface's tangent plane that closes the gap best
+        let (a, b, c) = (du.dot(du), du.dot(dv), dv.dot(dv));
+        let det = a * c - b * b;
+        if det <= crate::math::EFF_ZERO * a * c {
+            return Ok(None);
+        }
+        let (gu, gv) = (gap.dot(du), gap.dot(dv));
+        let step = Point2::new((c * gu - b * gv) / det, (a * gv - b * gu) / det);
+        let [first, second] = uvs;
+        let stepped = if moves_second {
+            [first, second + step]
+        } else {
+            [first + step, second]
+        };
+        let next = at(&mut *ops, stepped)?;
+        if next.0.length() >= gap.length() {
+            break;
+        }
+        uvs = stepped;
+        (gap, du, dv) = next;
+        if gap.length() <= 1.0e-6 * tol {
+            break;
+        }
+    }
+    let [first, second] = uvs;
+    Ok((gap.length() <= 1.0e-3 * tol).then_some((side, if moves_second { second } else { first })))
 }
 
 impl<'b> IntersectorSolver<'b> {
