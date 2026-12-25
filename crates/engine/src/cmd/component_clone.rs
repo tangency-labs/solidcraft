@@ -1405,7 +1405,9 @@ fn build_to(
         // record names its bodies' features and faces after the original.
         // The copy of a join's record (#37253) names the copies of its features, so its pieces are
         // named as the original's.
-        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match solidcraft_doc::names_pieces_by_size(old) {
+        // So does the copy of a split's (#39553), which names the body's own faces or a place.
+        let anew = solidcraft_doc::names_pieces_by_size(old) && !matches!(old.kind, FeatureKind::Split { .. });
+        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match anew {
             true => Vec::new(),
             false => {
                 let faces = |face: &str| solidcraft_doc::remap_topology(face, &features, &BTreeMap::new());
