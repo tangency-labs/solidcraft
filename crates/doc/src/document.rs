@@ -351,7 +351,7 @@ pub enum ProfileSel {
 }
 
 /// A planar 3D loop of a sketch by the curves of its outer boundary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Loop3d {
     /// The sketch and the index in `profiles_3d` these curves were saved for. A release that does
@@ -361,8 +361,9 @@ pub struct Loop3d {
     pub index: usize,
     /// The boundary's curve ids, each once, sorted.
     pub curves: Vec<String>,
-    /// Which one it is among the sketch's loops bounded by exactly these curves, in their order (a
-    /// single curve that crosses itself bounds several).
+    /// Which one it is among the sketch's loops bounded by exactly these curves, on the same
+    /// `sides` of them where those are saved, in their order (a single curve that crosses itself
+    /// bounds several).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub nth: usize,
     /// Another loop of the sketch was bounded by these curves too, by some of them alone, or by all
@@ -374,6 +375,15 @@ pub struct Loop3d {
     /// it (`w` → 4 for `w1` to `w4`): a curve numbered higher was drawn after.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub last: std::collections::BTreeMap<String, u64>,
+    /// The side of each of `curves` the loop lies on, where other loops of the sketch are bounded by
+    /// the same curves: two circles that cross make a lens and two crescents, whose order changes
+    /// with their sizes (#39730). Empty where no other is, or where the sides can't be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sides: Vec<SidedCurve>,
+    /// The normal of the loop's plane that left and right in `sides` are seen against: the plane
+    /// found later can face the other way. Absent where no side is one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing: Option<Dir>,
 }
 
 impl Loop3d {

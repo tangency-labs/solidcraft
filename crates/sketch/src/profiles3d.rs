@@ -14,9 +14,11 @@
 //! Wire points are taken in the sketch's component frame (the frame of the `plane` passed in);
 //! linked World-space wires take no part.
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use cad_geom::loop_sides::{LoopSide, RunCurve, loop_sides};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -41,6 +43,11 @@ pub struct Profile3D {
     pub outer_whole: bool,
     /// The same for each hole loop.
     pub holes_whole: Vec<bool>,
+    /// The side of each of `outer_curves` the region lies on, in their order, left and right seen
+    /// against `plane`'s normal: what tells regions of the same curves apart (#39730). Empty where
+    /// the loop runs along the whole of its curves, as no other then has the same ones, and where
+    /// the sides can't be told.
+    pub outer_sides: Vec<LoopSide>,
     pub area: f64,
     pub centroid: Vec3,
 }
@@ -73,6 +80,13 @@ const MIN_AREA: f64 = 1e-9;
 /// whole of it: the tracing joins ends up to [`ENDPOINT_JOIN_TOL`] apart, and takes a piece that
 /// short beside a tangent joint as a point, at either end of a curve.
 const WHOLE_CURVE_TOL: f64 = 2.0 * ENDPOINT_JOIN_TOL;
+
+/// How far (mm) a traced loop may lie from the curve it runs along: a drawn arc's samples keep
+/// within this of it.
+const SIDE_TOL: f64 = crate::wire::ARC_TOL;
+/// Pieces of loops times points of their curves looked at for the sides the loops lie on, for all of
+/// a sketch's loops: past it the rest have no sides.
+const MAX_SIDE_LOOKS: usize = 5_000_000;
 
 /// A lifted segment: node indices and the curve it came from.
 struct Edge3 {
@@ -210,6 +224,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
     // keeps its loops by their number, and only the first was listed before.
     let mut seen: HashMap<(i64, i64, i64, i64, String), usize> = HashMap::new();
     let mut more: Vec<Profile3D> = Vec::new();
+    let mut looks = MAX_SIDE_LOOKS;
     for (nth_plane, cand) in candidates.iter().enumerate() {
         let on = |p: Vec3| (cand.n.dot(p) - cand.off).abs() <= MERGE_TOL;
         let edges_on: Vec<&Edge3> = edges.iter().filter(|e| on(nodes.pts[e.a]) && on(nodes.pts[e.b])).collect();
@@ -364,6 +379,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
             };
             let outer_whole = whole(&p.region.outer, &outer);
             let holes_whole = holes.iter().enumerate().map(|(k, ids)| p.region.holes.get(k).is_some_and(|h| whole(h, ids))).collect();
+            let outer_sides = if outer_whole { Vec::new() } else { sides_of(sk, plane, &basis, &p.region.outer, &outer, &mut looks) };
             list.push(Profile3D {
                 plane: basis,
                 region: p.region,
@@ -371,6 +387,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
                 hole_curves: holes,
                 outer_whole,
                 holes_whole,
+                outer_sides,
                 area: p.area,
                 centroid: basis.origin + basis.x * p.centroid.x + basis.y * p.centroid.y,
             });
@@ -378,6 +395,25 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
     }
     out.append(&mut more);
     out
+}
+
+/// The side of each of the curves `ids` that the loop `outer` of the plane `basis` lies on
+/// ([`Profile3D::outer_sides`]); `looks` is what is left of [`MAX_SIDE_LOOKS`].
+fn sides_of(sk: &Sketch, plane: Plane, basis: &Plane, outer: &Loop2, ids: &[String], looks: &mut usize) -> Vec<LoopSide> {
+    // The curve's points in space and, for an exact arc, its centre and normal.
+    let run = |id: &String| -> Option<(Cow<'_, [Vec3]>, Option<(Vec3, Vec3)>)> {
+        if let Some(w) = sk.wire_index(id).and_then(|i| sk.wires.get(i)) {
+            return Some((Cow::Borrowed(w.pts.as_slice()), w.arc.map(|a| (a.center, a.normal))));
+        }
+        let CurveKind::Line { a, b } = sk.curves.get(sk.curve_index(id)?)?.kind else { return None };
+        Some((Cow::Owned(vec![plane.to_world(sk.point(a)?), plane.to_world(sk.point(b)?)]), None))
+    };
+    let Some(runs) = ids.iter().map(run).collect::<Option<Vec<_>>>() else { return Vec::new() };
+    let points: usize = runs.iter().map(|(points, _)| points.len()).sum();
+    let Some(left) = looks.checked_sub(points.saturating_mul(outer.segs.len())) else { return Vec::new() };
+    *looks = left;
+    let curves: Vec<RunCurve> = runs.iter().map(|(points, circle)| RunCurve { points, circle: *circle }).collect();
+    loop_sides(basis, outer, &curves, SIDE_TOL).unwrap_or_default()
 }
 
 /// Whether the traced loop `lp` runs along the whole of each of its curves, `lengths` theirs. The

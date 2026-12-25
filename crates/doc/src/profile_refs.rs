@@ -1,9 +1,10 @@
 //! Exact profile references through analytic offset topology transitions.
+use cad_geom::loop_sides::{LoopSide, seen_from_behind};
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::document::numbered_id;
-use crate::{CurveSide, DocError, Loop3d, ProfileSel, Result, SidedCurve, SketchId, SolvedSketch, WholeProfileBoundary};
+use crate::{CurveSide, Dir, DocError, Loop3d, ProfileSel, Result, SidedCurve, SketchId, SolvedSketch, WholeProfileBoundary};
 
 const MAX_SELECTIONS: usize = 128;
 /// Grid cells picked together can number in the hundreds (#33081). Only references
@@ -283,23 +284,71 @@ pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> 
     }
     let named = indices.iter().map(|&i| {
         let curves = now.get(i)?;
-        let nth = now.iter().take(i).filter(|other| *other == curves).count();
+        let (sides, facing) =
+            if now.iter().enumerate().any(|(k, other)| k != i && other == curves) { sides_of_3d_loop(ss, i) } else { Default::default() };
+        let nth = now.iter().enumerate().take(i).filter(|(k, other)| *other == curves && lies_on_sides(ss, *k, &sides, facing)).count();
         let exact = now.iter().enumerate().any(|(k, other)| k != i && within(other, curves));
         let curves = curves.iter().map(|id| id.to_string()).collect();
-        Some(Loop3d { sketch: SketchId(ss.feature), index: i, curves, nth, exact, last: last.clone() })
+        Some(Loop3d { sketch: SketchId(ss.feature), index: i, curves, nth, exact, last: last.clone(), sides, facing })
     });
     named.collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+/// The sides of its outer curves that the 3D loop at `index` lies on, and its plane's normal where
+/// left or right is one of them; empty where they can't be told.
+fn sides_of_3d_loop(ss: &SolvedSketch, index: usize) -> (Vec<SidedCurve>, Option<Dir>) {
+    let Some(found) = ss.profiles_3d.get(index).filter(|p| !p.outer_sides.is_empty() && p.outer_sides.len() == p.outer_curves.len()) else {
+        return Default::default();
+    };
+    let side = |side: &LoopSide| match side {
+        LoopSide::Inside => CurveSide::Inside,
+        LoopSide::Outside => CurveSide::Outside,
+        LoopSide::Left => CurveSide::Left,
+        LoopSide::Right => CurveSide::Right,
+        LoopSide::Both => CurveSide::Both,
+    };
+    let mut sides: Vec<SidedCurve> =
+        found.outer_curves.iter().zip(&found.outer_sides).map(|(curve, s)| SidedCurve { curve: curve.clone(), side: side(s) }).collect();
+    sides.sort();
+    let handed = sides.iter().any(|s| matches!(s.side, CurveSide::Left | CurveSide::Right));
+    (sides, handed.then(|| Dir(found.plane.normal())))
+}
+
+/// Whether the 3D loop at `index` lies on `sides` of its curves, left and right seen against the
+/// normal `facing`; any loop does where no sides were saved.
+fn lies_on_sides(ss: &SolvedSketch, index: usize, sides: &[SidedCurve], facing: Option<Dir>) -> bool {
+    if sides.is_empty() {
+        return true;
+    }
+    let (mut now, faces) = sides_of_3d_loop(ss, index);
+    if let (Some(was), Some(is)) = (facing, faces) {
+        match seen_from_behind(was.0, is.0) {
+            Some(true) => {
+                for s in &mut now {
+                    s.side = match s.side {
+                        CurveSide::Left => CurveSide::Right,
+                        CurveSide::Right => CurveSide::Left,
+                        same => same,
+                    };
+                }
+            }
+            Some(false) => {}
+            None => return false,
+        }
+    }
+    now == sides
 }
 
 /// Where a patch's 3D loops are in the sketch's list now: one entry per index in `indices`, `None`
 /// for a loop that is gone. `saved` names the loops by their curves; an index it has no curves for
 /// (a design saved or edited by a release before them) stands.
 ///
-/// A loop bounded by exactly the saved curves is it. Failing that, the only loop that has all of
-/// them and more (a corner was rounded), or only curves among them (the rounding was taken out),
-/// unless such a loop was there beside it from the start (`Loop3d::exact`). Failing that too, the
-/// only one [`drawn_again`] with new sides. Anything less could be a neighbour that shares a side,
-/// so it is never taken.
+/// A loop bounded by exactly the saved curves is it: of several, the one that lies on the saved
+/// sides of them (`Loop3d::sides`), and none where none does. With no such loop, the only one that
+/// has all of them and more (a corner was rounded), or only curves among them (the rounding was
+/// taken out), unless such a loop was there beside it from the start (`Loop3d::exact`). Failing that
+/// too, the only one [`drawn_again`] with new sides. Anything less could be a neighbour that shares
+/// a side, so it is never taken.
 pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Vec<Option<usize>> {
     let now = loop_boundaries(ss);
     let only = |test: &dyn Fn(&BTreeSet<&str>) -> bool| {
@@ -313,7 +362,7 @@ pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Ve
         }
         let mut same = now.iter().enumerate().filter(|(_, l)| **l == curves).map(|(i, _)| i).peekable();
         if same.peek().is_some() {
-            return same.nth(want.nth);
+            return same.filter(|&i| lies_on_sides(ss, i, &want.sides, want.facing)).nth(want.nth);
         }
         let near = if want.exact { (None, false) } else { only(&|l| within(l, &curves)) };
         let left = curves_left(ss, &curves);
@@ -1639,7 +1688,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
     use cad_geom::det::DetMath;
-    use cad_values::{Plane, Vec2};
+    use cad_values::{Plane, Vec2, Vec3};
     use serde_json::json;
     use solidcraft_sketch::{Sketch, find_profiles, solve};
 
@@ -2109,6 +2158,7 @@ mod tests {
                 hole_curves: Vec::new(),
                 outer_whole: true,
                 holes_whole: Vec::new(),
+                outer_sides: Vec::new(),
                 area: shape.area,
                 centroid: Plane::XY.origin,
             })
@@ -2155,6 +2205,104 @@ mod tests {
         other_sketch.feature += 1;
         assert_eq!(patch_loops(&other_sketch, &[1], &own), [Some(1)], "given a loop of another sketch");
         assert!(capture_patch_loops(&with_3d_loops(&["abcd"]), &[0, 1]).is_empty(), "a loop the sketch lacks has no curves to save");
+    }
+
+    /// A 3D sketch solved as it is drawn, in the plane through the origin along X and `up`: `draw`
+    /// takes a function from the plane's coordinates into space.
+    fn drawn_3d(up: Vec3, draw: impl Fn(&mut Sketch, &dyn Fn(f64, f64) -> Vec3)) -> SolvedSketch {
+        let mut ss = solved_square(&[]);
+        ss.sketch = Sketch::new();
+        ss.sketch.view.three_d = true;
+        draw(&mut ss.sketch, &|u, v| Vec3::new(u, 0., 0.) + up * v);
+        ss.profiles_3d = solidcraft_sketch::find_planar_3d_profiles(&ss.sketch, Plane::XY);
+        ss
+    }
+
+    /// Circles in one plane, each its middle on X and its radius, as two arcs.
+    fn circles_3d(up: Vec3, circles: &[[f64; 2]]) -> SolvedSketch {
+        drawn_3d(up, |sketch, at| {
+            for &[x, r] in circles {
+                for [from, over, to] in [[at(x + r, 0.), at(x, r), at(x - r, 0.)], [at(x - r, 0.), at(x, -r), at(x + r, 0.)]] {
+                    sketch.add_drawn_arc_in(&[from, over, to], solidcraft_sketch::WireSpace::Component).unwrap();
+                }
+            }
+        })
+    }
+
+    /// Two splines that share their ends and cross between them, one the other's mirror image.
+    fn eight_3d(up: Vec3, spline: [[f64; 2]; 5]) -> SolvedSketch {
+        drawn_3d(up, |sketch, at| {
+            for side in [1., -1.] {
+                let through = spline.map(|[u, v]| at(u, side * v));
+                sketch.add_drawn_wire_in(&through, solidcraft_sketch::WireSpace::Component).unwrap();
+            }
+        })
+    }
+
+    /// The loops round `curves` curves, from the one farthest left along X to the one farthest right.
+    fn left_to_right(ss: &SolvedSketch, curves: usize) -> Vec<usize> {
+        let mut loops: Vec<usize> = (0..ss.profiles_3d.len()).filter(|&i| ss.profiles_3d[i].outer_curves.len() == curves).collect();
+        loops.sort_by(|&a, &b| ss.profiles_3d[a].centroid.x.total_cmp(&ss.profiles_3d[b].centroid.x));
+        loops
+    }
+
+    /// Where each loop of `was`, saved, is found in `is`, left to right.
+    fn followed(was: &SolvedSketch, is: &SolvedSketch, curves: usize) -> Vec<Option<usize>> {
+        left_to_right(was, curves).into_iter().map(|i| patch_loops(is, &[i], &capture_patch_loops(was, &[i]))[0]).collect()
+    }
+
+    /// In the sketch's plane, and leant 16 degrees to either side of the plane through X and Z: the
+    /// normal the loops' plane is given turns over between the last two.
+    const FLAT: Vec3 = Vec3::Y;
+    const LEANT: [Vec3; 2] = [Vec3::new(0., 0.28, 0.96), Vec3::new(0., -0.28, 0.96)];
+
+    /// #39730: two circles that cross bound a crescent, a lens and a crescent by the same curves,
+    /// listed by size. Each saved one is found on its own side whatever the distance, the radii, a
+    /// hole in one of them and the way the plane faces.
+    #[test]
+    fn a_patchs_loop_keeps_its_side_of_circles_that_cross() {
+        let mut drawn = Vec::new();
+        for [distance, r] in [[8., 10.], [9., 10.], [10.3, 10.], [11.7, 10.], [8., 9.], [8., 11.]] {
+            for up in [FLAT, LEANT[0], LEANT[1]] {
+                drawn.push(circles_3d(up, &[[0., 10.], [distance, r]]));
+            }
+        }
+        for hole in [-6., 5., 14.] {
+            drawn.push(circles_3d(FLAT, &[[0., 10.], [8., 10.], [hole, 1.]]));
+        }
+        for (n, was) in drawn.iter().enumerate() {
+            assert_eq!(left_to_right(was, 4).len(), 3, "{n}");
+            for (k, is) in drawn.iter().enumerate() {
+                let own: Vec<Option<usize>> = left_to_right(is, 4).into_iter().map(Some).collect();
+                assert_eq!(followed(was, is, 4), own, "saved in {n}, found in {k}");
+            }
+        }
+        // They are saved by their sides, and the crescents read back from a design as they were.
+        let saved = capture_patch_loops(&drawn[0], &left_to_right(&drawn[0], 4));
+        let sides: Vec<Vec<CurveSide>> = saved.iter().map(|l| l.sides.iter().map(|s| s.side).collect()).collect();
+        use CurveSide::{Inside, Outside};
+        assert_eq!(sides, [[Inside, Inside, Outside, Outside], [Inside; 4], [Outside, Outside, Inside, Inside]]);
+        assert!(saved.iter().all(|l| l.nth == 0 && l.facing.is_none()));
+        assert_eq!(serde_json::from_str::<Vec<Loop3d>>(&serde_json::to_string(&saved).unwrap()).unwrap(), saved);
+    }
+
+    /// The lobes of a figure eight lie left of one spline and right of the other: each is found on
+    /// its side when the other becomes the larger, also in a plane that faces the other way. Turned
+    /// a right angle, neither side can be told, and the patch asks rather than guess.
+    #[test]
+    fn a_patchs_loop_keeps_its_side_of_splines_that_cross() {
+        let large_left = [[-20., 0.], [-8., 8.], [4., 0.], [8., -4.], [12., 0.]];
+        let large_right = [[-12., 0.], [-8., 4.], [-4., 0.], [8., -8.], [20., 0.]];
+        for up in LEANT {
+            let was = eight_3d(up, large_left);
+            for is in [eight_3d(LEANT[0], large_right), eight_3d(LEANT[1], large_right)] {
+                let own: Vec<Option<usize>> = left_to_right(&is, 2).into_iter().map(Some).collect();
+                assert_eq!(own.len(), 2);
+                assert_eq!(followed(&was, &is, 2), own, "{up:?}");
+            }
+        }
+        let (flat, upright) = (eight_3d(FLAT, large_left), eight_3d(Vec3::Z, large_left));
+        assert_eq!(followed(&flat, &upright, 2), [None, None]);
     }
 
     /// A sketch of closed loops through shared corners, solved, then `construction` construction
