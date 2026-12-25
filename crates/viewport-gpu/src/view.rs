@@ -9126,6 +9126,58 @@ mod glass_tests {
         assert!(lit(two_sided) > 40, "a two-sided back is lit as its front: {two_sided:?}");
     }
 
+    /// In the modeling viewport's look a face without a material of its own, and a plastic, are drawn
+    /// to the bit as with the studio's own light; only an assigned metal reflects the brighter room
+    /// (#21976).
+    #[test]
+    fn only_an_assigned_metal_reflects_the_brighter_room() {
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let depth = Some(crate::depth_format(&device, true));
+        let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth, samples: 1, tess: false, oit: false, edges: false };
+        // One renderer with the maps as they are, one with the studio's own light alone.
+        let mut renderers = [false, true].map(|alone| {
+            let r = Renderer::new(&device, target, None);
+            let maps = crate::environment::tables();
+            r.uniform_bgl.environment.set(if alone { maps.without_metal_room() } else { maps });
+            r
+        });
+        let mut key = 0;
+        // The middle of a face with the normal `n`, drawn by each renderer.
+        let mut drawn = |rgba: [u8; 4], metallic: Option<f32>, n: [f32; 3]| {
+            let mut b = BlockBuilder::default();
+            b.triangle([[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]], [n; 3], PaletteIndex(0), TriClass::Opaque);
+            let materials =
+                metallic.map(|metallic| Material { base: [0.55, 0.57, 0.58], metallic, roughness: 0.4, ior: 1.5, pbr: true, ..Material::default() });
+            key += 1;
+            let scene = GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![rgba]).with_materials(materials.into_iter().collect())),
+                blocks: vec![SceneBlock { key, bytes: b.freeze() }],
+                ..GpuScene::default()
+            };
+            renderers.each_mut().map(|r| {
+                let frame = Frame { key, sky: [0.0, 1.0, 0.0, 2.0], ..test_frame(scene.clone(), 1.0) };
+                let pixels = render_frame(r, &device, &queue, &frame, true);
+                let at = (32 * 64 + 32) * 4;
+                [pixels[at], pixels[at + 1], pixels[at + 2]]
+            })
+        };
+        let grey = [196, 198, 200, 255];
+        for n in [[0.0, 0.5, 0.866], [0.5, 0.0, 0.866], [0.0, -0.3, 0.954]] {
+            for rgba in [grey, [164, 173, 184, 255], [224, 128, 32, 255]] {
+                let [room, alone] = drawn(rgba, None, n);
+                assert_eq!(room, alone, "no material, {rgba:?}, normal {n:?}");
+                assert_ne!(room, [255; 3], "the face is drawn");
+            }
+            let [room, alone] = drawn(grey, Some(0.0), n);
+            assert_eq!(room, alone, "plastic, normal {n:?}");
+        }
+        let [room, alone] = drawn(grey, Some(1.0), [0.5, 0.0, 0.866]);
+        assert!(room[1] > alone[1] + 10, "a metal reflects the room: {room:?}, the studio's own {alone:?}");
+    }
+
     /// A triangle with values writes them after its palette index, and one without writes
     /// `NO_VALUE` there; the stride stays `TRI_SIZE`.
     #[test]
