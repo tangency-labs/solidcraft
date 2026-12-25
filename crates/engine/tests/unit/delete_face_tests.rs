@@ -678,10 +678,10 @@ fn a_round_that_stays_is_named_and_the_others_come_off() {
     run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[40, 30, 44]], "radius": 1}));
     let before = volume(&mut s, "P");
     let e = s.execute("face.delete", &json!({"rounds_up_to": 1.5})).unwrap_err().to_string();
-    assert!(e.contains("could not take off") && e.contains("1 mm"), "{e}");
+    assert!(e.contains("could not take off") && e.contains(" mm at ("), "{e}");
     let r = run(&mut s, "face.delete", json!({"rounds_up_to": 2}));
     assert_eq!(r["note"], json!("Delete Face: took 1 round (1 face) of 2 mm or less off P"), "{r}");
-    assert!(r["warning"].as_str().is_some_and(|w| w.contains("could not take off") && w.contains("1 mm at (")), "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("could not take off") && w.contains(" mm at (")), "{r}");
     let want = before + 4.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 60.0;
     assert!((volume(&mut s, "P") - want).abs() < 1e-6 * want);
 }

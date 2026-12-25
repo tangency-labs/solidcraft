@@ -42,8 +42,11 @@ use crate::topology::{edge, face, Brep, EdgeId, FaceId};
 const ARC_TOL: f64 = 1e-3;
 
 /// A radius read off a section within [`ARC_TOL`] of an arc is off by up to
-/// `ARC_TOL / (1 - cos(turn / 2))`: 3.5 times it over a quarter turn. Taken as 4.
-const RADIUS_TOL: f64 = 4.0 * ARC_TOL;
+/// `ARC_TOL / (1 - cos(turn / 2))`: 3.5 times it over a quarter turn. Taken as 4, and as no more
+/// than a hundredth of the radius, so that a tiny round is still told from one twice its size.
+fn radius_tol(radius: f64) -> f64 {
+    (4.0 * ARC_TOL).min(0.01 * radius)
+}
 
 /// Stations per knot span at which a radius law is read for its largest value.
 const LAW_STATIONS: u32 = 16;
@@ -223,7 +226,7 @@ fn blend_section(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Section>>
         }
     }
     Ok(best.map(|(measured, rails)| {
-        let (radius, radius_tol) = known.map_or((measured, RADIUS_TOL), |r| (r, 0.0));
+        let (radius, radius_tol) = known.map_or((measured, radius_tol(measured)), |r| (r, 0.0));
         Section::Blend {
             radius,
             radius_tol,
