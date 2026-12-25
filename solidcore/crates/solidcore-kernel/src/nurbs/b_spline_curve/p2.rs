@@ -1607,7 +1607,7 @@ impl BSplineCurve {
     /// curve lies from the segment `L`, at every parameter, within the largest distance
     /// `|P_i - L(g_i)|` of a control point `P_i`: the basis functions are not negative and sum
     /// to one. `None` for a rational curve, one with an end knot of less than full
-    /// multiplicity, and one that is no such segment.
+    /// multiplicity, one over an interval too short for a line, and one that is no such segment.
     ///
     /// # Errors
     ///
@@ -1626,9 +1626,12 @@ impl BSplineCurve {
         };
         let ivl = self.natural_interval();
         let length = ivl.length();
+        // a line reads an interval of zero length by `is_zero` as no interval
         if degree == 0
+            || degree >= points.len()
             || length.is_nan()
             || length <= 0.0
+            || is_zero(length)
             || knots.len() != points.len() + degree + 1
         {
             return Ok(None);
@@ -2862,6 +2865,25 @@ mod tests {
                 let c = spline(degree, at, knots, mults, bump);
                 assert!(c.as_line_segment().unwrap().is_none());
             }
+        }
+    }
+
+    /// A [`Line`] takes an interval shorter than `EFF_ZERO` for none and would not keep the
+    /// spline's parameters: over 1e-13 it ended 1e-13 along a segment of length 1. A degree the
+    /// control points can't have is no segment either, however large it is.
+    #[test]
+    fn a_spline_a_line_cannot_stand_for_is_no_line_segment() {
+        let at = |x: f64| CPoint::new(x, 0.0, 0.0, NOW);
+        let straight = |end: f64| {
+            let nurb = Curve::new(vec![at(0.0), at(1.0)], 1, vec![0.0, 0.0, end, end]).unwrap();
+            BSplineCurve::from_nurb(nurb, 3, true)
+        };
+        assert!(straight(1e-13).as_line_segment().unwrap().is_none());
+        assert!(straight(1.0).as_line_segment().unwrap().is_some());
+        for degree in [2, usize::MAX] {
+            let nurb = Curve::new(vec![at(0.0)], degree, vec![0.0, 1.0]).unwrap();
+            let c = BSplineCurve::from_nurb(nurb, 3, true);
+            assert!(c.as_line_segment().unwrap().is_none());
         }
     }
 
