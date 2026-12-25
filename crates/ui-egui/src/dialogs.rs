@@ -252,8 +252,8 @@ pub(crate) const SPLIT_SHEETS: [&str; 3] = ["ui.split_body.cut_with.extended", "
 const SPLIT_SHEET_PARAMS: [&str; 3] = ["extended", "faces", "body"];
 /// Split Body's input for the tool body's other faces, shown when the picked faces cut.
 pub(crate) const SPLIT_TOOL_FACES: &str = "ui.split_body.tool_faces";
-/// Split Body's input for more surface bodies that cut with the tool's, shown when the whole
-/// surface body cuts (#13303).
+/// Split Body's input for more bodies that cut with the tool's, shown when the whole body cuts
+/// (#13303).
 pub(crate) const SPLIT_TOOL_BODIES: &str = "ui.split_body.tool_bodies";
 /// What an extrude's first input picks: profiles or planar faces, or curves too when thin.
 const EXTRUDE_ACCEPT: Accept = PROFILES | PLANAR_FACES;
@@ -744,6 +744,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 named_selections: bool,
                 /// Write the GD&T and dimensions on the model (`pmi`).
                 pmi: bool,
+                /// The AP242 edition declared: an index into `toolbar::STEP_EDITIONS`.
+                edition: usize,
             },
             Package(crate::dialogs_package::Package),
             ViewDxf {
@@ -1069,6 +1071,13 @@ pub struct Dialog {
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
     pub(crate) missing_edges: Vec<Vec3>,
+    /// The bodies an edited pattern or Mirror copies that no longer exist (#37850). Held as an
+    /// edited Fillet's missing edges are: not in `inputs[0]`, never sent, first in the Objects list.
+    pub(crate) missing_bodies: Vec<String>,
+    /// The bodies of an edited pattern or Mirror that are missing for now, each with why: skipped in
+    /// an earlier pattern, or their feature is suppressed. They stay in `inputs[0]`, so the copies
+    /// come back with them; the Objects list shows them before the bodies that are there.
+    pub(crate) left_out_bodies: std::collections::BTreeMap<String, solidcraft_engine::doc::MissingBody>,
     /// Whether `inputs[0]` currently includes the tangent chains of `picked_edges`.
     pub(crate) chain_applied: bool,
     /// A pattern's (or Align's) objects of each Object Type not shown now, by its index in the
@@ -1240,6 +1249,9 @@ impl DialogComputation {
         }
         let cmds = apply_commands(app, d)?;
         let mut session = app.session.scratch();
+        // With Allow acceptance of failed features on, OK keeps a feature whose build fails, in its
+        // failed state (#34504). Only OK's copy: the preview, scripts and agents still refuse it.
+        session.set_keep_failed_features(app.preferences.accept_failed_features);
         // The window's operation check already evaluated this Join (#6901).
         if let Some(joined) = app.op_check.joined_for(&cmds, app.session.revision) {
             session.prime(&joined);
@@ -1295,13 +1307,17 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         // The turns and pitch the helix made, which its end angle can round.
         let offset = offset.or_else(|| (id == crate::dialogs_helix::COMMAND).then(|| crate::dialogs_helix::status(&reply)).flatten());
+        // A feature kept in its failed state (Allow acceptance of failed features, #34504).
+        let failed = reply.get("error").and_then(Value::as_str).map(str::to_owned);
         // What an edit has to say of its feature: an older loft that follows its rails from now on.
         // (One after the history marker is not built: the status of a finished command says that.)
         let edited = (id == "timeline.redefine" && reply["rolled_back"] != json!(true))
             .then(|| crate::tools::result_note(&reply).map(str::to_string))
             .flatten();
         app.command_completed(&id, Ok(reply))?;
-        if let Some(why) = stop.or(offset).or(edited) {
+        if let Some(error) = failed {
+            app.set_localized_status(tr!("ui.kept_failed_feature", error = &crate::i18n::tr_diagnostic(&error)), true);
+        } else if let Some(why) = stop.or(offset).or(edited) {
             app.set_status(why, false);
         }
     }
@@ -1580,6 +1596,8 @@ impl Dialog {
             picked_edges: Vec::new(),
             sheet_corners: false,
             missing_edges: Vec::new(),
+            missing_bodies: Vec::new(),
+            left_out_bodies: std::collections::BTreeMap::new(),
             chain_applied,
             other_objects: Default::default(),
             whole_components: None,
@@ -1959,12 +1977,12 @@ impl Dialog {
                     continuity: [solidcraft_engine::kernel::Continuity::G0; 2],
                 },
                 {
-                    let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
+                    let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::LOFT_RAIL_TIP);
                     vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
                 },
             ),
             "solid.sweep" => Dialog::new(Kind::Sweep { operation: usize::from(has_bodies), opts: crate::dialogs_sweep::SweepOpts::default() }, {
-                let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
+                let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SWEEP_RAIL_TIP);
                 vec![
                     SelInput::new("Profile", PROFILES | PLANAR_FACES, true),
                     SelInput::new("Path", CURVES | EDGES, true).chains(),
@@ -2214,6 +2232,10 @@ impl Dialog {
                 .then(|| sketch_curve_edge(s, sel))
                 .flatten();
             let sel = as_edge.as_ref().unwrap_or(sel);
+            // A face or edge of a body hidden since it was picked can't be seen: not taken (#38788).
+            if matches!(sel, Sel::Face { body, .. } | Sel::Edge { body, .. } if !s.body_visible(body)) {
+                continue;
+            }
             // Align takes picked geometry as From, then To: what moves follows the From pick.
             if matches!(d.kind, Kind::Align { .. }) && matches!(sel, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. }) {
                 if let Some(inp) = d.inputs.iter_mut().skip(1).find(|i| i.items.is_empty() && fits(i.accept, sel)) {
@@ -2627,7 +2649,7 @@ impl Dialog {
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
-                || (index == 0 && matches!(self.kind, Kind::Align { .. }))
+                || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
@@ -3628,6 +3650,7 @@ impl Dialog {
             }
         }
         if cleared {
+            crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
             self.list_hover = None;
             self.pick_refused = Some("dialog.places_cleared");
         }
@@ -3704,12 +3727,11 @@ impl Dialog {
             self.error = Some(why);
             return;
         }
-        // Split Body's tool takes a whole body only when it is a surface body, not the one it
-        // splits, and says why not.
+        // Split Body's tool takes any whole body but the one it splits, and says why not.
         if matches!(self.kind, Kind::Split { .. })
             && self.active == 1
             && let Sel::Body { name } = &sel
-            && let Some(why) = split_tool_body_refusal(s, &self.inputs, name)
+            && let Some(why) = split_tool_body_refusal(&self.inputs, name)
         {
             self.error = Some(why);
             return;
@@ -3854,6 +3876,7 @@ impl Dialog {
         {
             self.active = 1;
         }
+        crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
         self.error = None;
         self.sync_thread(s);
         self.sync_material(s);
@@ -3938,7 +3961,7 @@ impl Dialog {
         if self.active == 1 && matches!(self.kind, Kind::Split { trim: false, .. }) {
             sels.retain(|sel| {
                 self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
-                    && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(s, &self.inputs, name).is_some())
+                    && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(&self.inputs, name).is_some())
             });
             let Some(tool) = sels.first() else { return };
             split_trim::prepare_tool_pick(self, tool);
@@ -3981,6 +4004,9 @@ impl Dialog {
         if is_fillet && !add {
             self.picked_edges.clear();
             self.missing_edges.clear();
+        }
+        if self.active == 0 && !add {
+            self.missing_bodies.clear();
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
         targets::stop_choosing(self);
@@ -4048,6 +4074,7 @@ impl Dialog {
         if accepted || !add {
             clear_hole_saved_targets(self, self.active);
         }
+        crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
         // A marquee that took something is the pick a waiting pick field waited for (#10428).
         if accepted {
             self.awaiting_pick = false;
@@ -4202,13 +4229,27 @@ impl Dialog {
         (0..rows.len()).filter_map(|row| rows.item(row, &input.items).cloned()).collect()
     }
 
-    /// Remove the missing saved edge at row `row` of the Edges list (#26245). OK's refusal to apply
-    /// with missing edges goes when the last of them does.
-    pub(crate) fn remove_missing_edge(&mut self, row: usize) {
-        if row < self.missing_edges.len() {
-            self.missing_edges.remove(row);
+    /// How many rows of missing saved picks come first in input `i`'s list: a Fillet's or
+    /// Chamfer's edges (#26245), a pattern's or Mirror's bodies (#37850).
+    fn missing_rows(&self, i: usize) -> usize {
+        match (i, &self.kind) {
+            (0, Kind::Fillet { .. }) => self.missing_edges.len(),
+            (0, kind) if is_pattern(kind) && self.inputs.first().is_some_and(|inp| inp.accept & BODIES != 0) => self.missing_bodies.len(),
+            _ => 0,
         }
-        if self.missing_edges.is_empty() && self.error.as_deref() == Some(MISSING_EDGES) {
+    }
+
+    /// Remove the missing saved pick at row `row` of the first input's list. OK's refusal to apply
+    /// with missing picks goes when the last of them does.
+    pub(crate) fn remove_missing(&mut self, row: usize) {
+        if row < self.missing_rows(0) {
+            if matches!(self.kind, Kind::Fillet { .. }) {
+                self.missing_edges.remove(row);
+            } else {
+                self.missing_bodies.remove(row);
+            }
+        }
+        if self.missing_rows(0) == 0 && matches!(self.error.as_deref(), Some(MISSING_EDGES | MISSING_BODIES)) {
             self.error = None;
             self.refused = None;
         }
@@ -4277,6 +4318,7 @@ impl Dialog {
         {
             self.profiles_picked_in.insert(*sketch);
         }
+        crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
         self.list_hover = None;
         self.error = None;
         if matches!(self.kind, Kind::Frame(_)) {
@@ -5708,6 +5750,31 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
     if (m == 1) != opts.multiple {
         set_hole_placement(d, m == 1);
     }
+    if let Some(text) = hole_sketches_note(session, d) {
+        host.show([crate::tool_form::Field::content("hole_sketches_note", crate::tool_form::Content::Note(&text))]);
+    }
+}
+
+/// What a Multiple hole says while its points come from more than one sketch: each gets a Hole
+/// feature of its own, and one of them may be drilled from another side of the part (#36538).
+pub(crate) fn hole_sketches_note(s: &Session, d: &Dialog) -> Option<String> {
+    if !matches!(&d.kind, Kind::Hole { opts, .. } if opts.multiple) {
+        return None;
+    }
+    let mut sketches: Vec<u64> = Vec::new();
+    for item in sels(d, 0) {
+        if let Sel::SketchPoint { id } = item
+            && let Some(sketch) = id.split_once(':').and_then(|(sketch, _)| sketch.parse().ok())
+            && !sketches.contains(&sketch)
+        {
+            sketches.push(sketch);
+        }
+    }
+    if sketches.len() < 2 {
+        return None;
+    }
+    let names: Vec<&str> = sketches.iter().filter_map(|id| s.doc.feature(*id)).map(|f| f.name.as_str()).collect();
+    Some(tr!("hole.points_from_sketches", count = &sketches.len().to_string(), sketches = &names.join(", ")))
 }
 
 fn path_pattern_inputs() -> Vec<SelInput> {
@@ -5967,6 +6034,14 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         _ => None,
     };
     let mut paths = occurrence_paths(s, sels(d, 0));
+    let matching = crate::dialogs_align::frames::enabled(d);
+    if matching
+        && paths.is_empty()
+        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && !path.is_empty()
+    {
+        paths.push(path);
+    }
     if paths.is_empty() {
         let body = body_of(1).ok_or("select components first")?;
         // In Assemble mode the placement a drag on it moves, under the Drag choice: on
@@ -5977,6 +6052,12 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
             crate::occurrence_drag::placement_of(app, &body)
         };
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
+    }
+    if matching
+        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && paths.iter().any(|m| path.starts_with(m))
+    {
+        return Err(tr!("ui.align_faces_same_part").into());
     }
     if let Some(target) = body_of(2)
         && paths.iter().any(|path| crate::occurrence_drag::moving_bodies(app, path, &[]).binary_search(&target).is_ok())
@@ -6341,8 +6422,8 @@ fn pick_text(
     } else {
         input_hint()
     };
-    // An edited Fillet's or Chamfer's saved edges that no longer exist can be cleared too.
-    let missing = i == 0 && matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty();
+    // Saved picks that no longer exist can be cleared too.
+    let missing = d.missing_rows(i) > 0;
     PickText { filled, prompt: prompt.to_owned(), help, clearable: !inp.items.is_empty() || stored_reference.is_some() || missing }
 }
 
@@ -6389,7 +6470,7 @@ struct PickEvents {
     toggle_list: Option<PickAt>,
     hovered: Option<(PickAt, Sel)>,
     remove: Option<(PickAt, usize, Sel)>,
-    /// A row of an edited Fillet's saved edges that no longer exist ([`Dialog::remove_missing_edge`]).
+    /// A row of the saved picks that no longer exist ([`Dialog::remove_missing`]).
     remove_missing: Option<usize>,
     chain_set: Option<(PickAt, bool)>,
     /// A Path row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
@@ -6398,7 +6479,7 @@ struct PickEvents {
 
 impl PickEvents {
     /// Note what one row's outcome asked for; `item_at` gives a listed row's item, after the
-    /// `gone` rows of missing saved edges that come first. True when the row took the keyboard back.
+    /// `gone` rows of missing saved picks that come first. True when the row took the keyboard back.
     fn note(
         &mut self,
         at: PickAt,
@@ -6480,7 +6561,7 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
         d.remove_listed(s, input, row, &item);
     }
     if let Some(row) = events.remove_missing {
-        d.remove_missing_edge(row);
+        d.remove_missing(row);
     }
     if let Some((input, item, degrees)) = events.turn
         && let Some(input) = pick_index(d, input)
@@ -6554,24 +6635,29 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let active = i == d.active && !keyboard_focus && !d.pattern_skip_active();
         let text = pick_text(d, s, names, i, inp, shell_count, unresolved_axis);
         let enabled = crate::dialogs_assembly::alignment_input_available(d, i);
-        // An edited Fillet's or Chamfer's saved edges that no longer exist: the first rows, in red.
-        let missing: &[Vec3] = if i == 0 && matches!(d.kind, Kind::Fillet { .. }) { &d.missing_edges } else { &[] };
+        // The saved picks that no longer exist: the first rows, in red.
+        let missing = d.missing_rows(i);
         let expanded = inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i)));
         let show_list = inp.multi
             && d.listed == Some(i)
-            && (!inp.items.is_empty() || !missing.is_empty())
+            && (!inp.items.is_empty() || missing > 0)
             && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i)
             && !crate::dialogs_surface::split_tool_cards(s, &d.kind, &d.inputs, i);
         let faces = if i == 0 && show_list { shell.as_deref() } else { None };
         let listing = (show_list && faces.is_none()).then(|| pick_list::Listing::get(d, s, i, inp));
-        let gone = if show_list { missing.len() } else { 0 };
+        let gone = if show_list { missing } else { 0 };
+        let fillet = matches!(d.kind, Kind::Fillet { .. });
         let item_at = |index: usize| {
             let index = index.checked_sub(gone)?;
             faces.and_then(|rows| rows.get(index)).or_else(|| listing.as_ref()?.item(index, &inp.items))
         };
         let label_at = |index: usize| {
-            if let Some(point) = missing.get(index).filter(|_| index < gone) {
-                return missing_edge_label(s, *point);
+            if index < gone {
+                return if fillet {
+                    d.missing_edges.get(index).map(|point| missing_edge_label(s, *point)).unwrap_or_default()
+                } else {
+                    d.missing_bodies.get(index).cloned().unwrap_or_default()
+                };
             }
             let index = index.saturating_sub(gone);
             let label = |item: &Sel| selection_row_parts(s, names, d, inp, item).0;
@@ -6581,7 +6667,12 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 faces.and_then(|rows| rows.get(index)).map(label).unwrap_or_default()
             }
         };
-        let detail_at = |index: usize| item_at(index).and_then(|item| selection_row_parts(s, names, d, inp, item).1);
+        let detail_at = |index: usize| {
+            if index < gone && !fillet {
+                return Some(tr!("ui.object_gone").to_string());
+            }
+            item_at(index).and_then(|item| selection_row_parts(s, names, d, inp, item).1)
+        };
         let tone_at =
             |index: usize| item_at(index).map_or(solidcraft_ui_intent::form::PickTone::Normal, |item| selection_row_parts(s, names, d, inp, item).2);
         let count = gone + faces.map_or_else(|| listing.as_ref().map_or(0, |rows| rows.len()), <[Sel]>::len);
@@ -6612,6 +6703,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 missing: gone,
                 lit,
                 turn: Some(&turn_at),
+                rows: None,
             }),
             colour: None,
         };
@@ -6669,6 +6761,7 @@ impl PickSlot {
                 missing: 0,
                 lit: None,
                 turn: Some(&*self.list_turn),
+                rows: None,
             }),
             colour: None,
         }
@@ -6877,10 +6970,12 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     }
     let Some(inp) = d.inputs.get_mut(i) else { return };
     inp.items.clear();
+    crate::dialogs_surface::drop_changed_trim_keeps(&d.kind, &d.inputs, &mut d.extra);
     if i == 0 {
         d.profile_selection_changed = true;
         d.picked_edges.clear();
         d.missing_edges.clear();
+        d.missing_bodies.clear();
     }
     d.active = i;
     d.awaiting_pick = true;
@@ -7021,9 +7116,13 @@ fn command_disabled(app: &SolveApp, d: &Dialog, error: &str) -> bool {
 /// and applies.
 pub(crate) const MISSING_EDGES: &str = "some saved edges no longer exist";
 
-/// Whether OK has to ask first: the Fillet or Chamfer lists missing saved edges.
-fn holds_missing_edges(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty()
+/// OK's refusal while an edited pattern or Mirror still lists bodies that no longer exist
+/// (#37850), shown and answered as [`MISSING_EDGES`] is.
+pub(crate) const MISSING_BODIES: &str = "some objects no longer exist";
+
+/// Why OK has to ask first: the dialog lists saved picks that no longer exist.
+fn missing_refusal(d: &Dialog) -> Option<&'static str> {
+    (d.missing_rows(0) > 0).then_some(if matches!(d.kind, Kind::Fillet { .. }) { MISSING_EDGES } else { MISSING_BODIES })
 }
 
 /// A missing saved edge's row in the Edges list: where it was picked, in the design's length unit.
@@ -7082,6 +7181,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // to do, instead of the kernel's words and an issue report.
         if !missing_pick(&error)
             && error != MISSING_EDGES
+            && error != MISSING_BODIES
             && let Some(part) = refused_operand(app, d)
         {
             if let Some(face) = part.face {
@@ -7115,21 +7215,34 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // instead: guidance as well.
         let rect = if missing_pick(&error) {
             render_region(ui, [Field::hint("missing_pick", &shown_error(&error))])
-        } else if error == MISSING_EDGES {
-            // Saved edges an upstream edit removed: what to do, and the one click that does it
-            // (#26245). Guidance, not a failure of the design: nothing to report.
-            let count = d.missing_edges.len().to_string();
-            let message = tr!("ui.fillet_missing_edges", count = &count);
+        } else if error == MISSING_EDGES || error == MISSING_BODIES {
+            // Saved picks an upstream edit removed: what to do, and the one click that does it
+            // (#26245, #37850). Guidance, not a failure of the design: nothing to report.
             let mut drop = false;
-            let rect = render_region(
-                ui,
-                [
-                    Field::hint("missing_edges", &message).target("dialog:missing_edges"),
-                    Field::action("drop_missing_edges", tr!("ui.fillet_drop_missing_edges"), true, &mut drop).target("dialog:drop_missing_edges"),
-                ],
-            );
+            let rect = if error == MISSING_EDGES {
+                let count = d.missing_edges.len().to_string();
+                let message = tr!("ui.fillet_missing_edges", count = &count);
+                render_region(
+                    ui,
+                    [
+                        Field::hint("missing_edges", &message).target("dialog:missing_edges"),
+                        Field::action("drop_missing_edges", tr!("ui.fillet_drop_missing_edges"), true, &mut drop).target("dialog:drop_missing_edges"),
+                    ],
+                )
+            } else {
+                let count = d.missing_bodies.len().to_string();
+                let message = tr!("ui.missing_objects", count = &count);
+                render_region(
+                    ui,
+                    [
+                        Field::hint("missing_objects", &message).target("dialog:missing_objects"),
+                        Field::action("drop_missing_objects", tr!("ui.drop_missing_objects"), true, &mut drop).target("dialog:drop_missing_objects"),
+                    ],
+                )
+            };
             if drop {
                 d.missing_edges.clear();
+                d.missing_bodies.clear();
                 d.error = None;
                 d.refused = None;
                 d.confirm = true;
@@ -7689,7 +7802,8 @@ fn feature_body_row(s: &Session, d: &Dialog, id: u64) -> (String, String, solidc
 
 /// Structured `(label, detail, tone)` for a row in an expanded picked-item list.
 /// Missing static bodies and deleted features show in `PickTone::Error`, while suppressed or
-/// 0-body features show in `PickTone::Warning` so broken inputs stand out for one-click removal.
+/// 0-body features, and a pattern's bodies that are left out for now, show in `PickTone::Warning`
+/// so broken inputs stand out for one-click removal.
 fn selection_row_parts(
     s: &Session,
     names: crate::prefs::OriginPlaneNames,
@@ -7697,6 +7811,7 @@ fn selection_row_parts(
     inp: &SelInput,
     item: &Sel,
 ) -> (String, Option<String>, solidcraft_ui_intent::form::PickTone) {
+    use solidcraft_engine::doc::MissingBody;
     use solidcraft_ui_intent::form::PickTone;
     match item {
         Sel::Feature { id } if inp.accept & BODIES != 0 && inp.accept & selection::FEATURES != 0 => {
@@ -7710,7 +7825,12 @@ fn selection_row_parts(
             };
             let exists = st.body(name).is_some()
                 || (!s.doc.occurrences.is_empty() && s.placed_document().body_frames_with_source(&st).iter().any(|(w, ..)| w == name));
-            let (detail, tone) = if exists { (None, PickTone::Normal) } else { (Some("missing".into()), PickTone::Error) };
+            let (detail, tone) = match d.left_out_bodies.get(name) {
+                _ if exists => (None, PickTone::Normal),
+                Some(MissingBody::Skipped(pattern)) => (Some(tr!("ui.object_skipped", pattern = pattern)), PickTone::Warning),
+                Some(MissingBody::Suppressed) => (Some(tr!("ui.object_suppressed").to_string()), PickTone::Warning),
+                Some(MissingBody::Gone) | None => (Some("missing".into()), PickTone::Error),
+            };
             (name.clone(), detail, tone)
         }
         _ => (selection_label(s, names, d, inp, item), None, PickTone::Normal),
@@ -8214,7 +8334,7 @@ fn point_cut_into_body(app: &SolveApp, d: &mut Dialog) {
 /// What [`solidcraft_engine::auto_operation`] depends on besides its parameters: the design
 /// (its revision counts every change, shown bodies too), which design it is, and the active
 /// component the extrude goes into.
-fn auto_operation_key(app: &SolveApp, params: &Value) -> u64 {
+pub(crate) fn auto_operation_key(app: &SolveApp, params: &Value) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     params.to_string().hash(&mut h);
@@ -8513,6 +8633,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
+    crate::dialogs_cell_grid::sync_direction(app, &mut d);
     // Target Bodies as they stand for the operation before it is chosen, so the check below runs
     // the inputs OK sends: a box the window's first pass adds after it would change the check's
     // inputs on its next pass (a first frame run again, #32529), setting that check aside.
@@ -8623,6 +8744,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // (no joint that moves, or no key yet), so no refusal with Create Issue comes up (#36349).
         // Enter never runs OK here ([`enter_applies`]).
         Kind::Motion(k) => crate::dialogs_motion::ready(app, k),
+        // OK waits for the click that places the text: the hint already asks for it, and it is
+        // no failure to report (#39530).
+        Kind::ModelGdt(k) => !k.placing(&d.inputs),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
         // OK waits for values the engine takes; the drawing says why it does not.
@@ -8641,7 +8765,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // `apply_commands` go to `d.error`. OK stays enabled when the preview fails.
             !has_ok || (built.unwrap_or_else(|| apply_commands(app, &d).is_ok()))
         }
-        _ => !has_ok || !d.previews() || (built.unwrap_or_else(|| apply_commands(app, &d).is_ok()) && app.preview.error.is_none()),
+        // With Allow acceptance of failed features on, a preview that fails leaves OK enabled: OK
+        // keeps the feature in its failed state (#34504).
+        _ => {
+            !has_ok
+                || !d.previews()
+                || (built.unwrap_or_else(|| apply_commands(app, &d).is_ok())
+                    && (app.preview.error.is_none() || app.preferences.accept_failed_features))
+        }
     };
     let (ok_label, close_label) = action_labels(&d.kind);
     // A window with Apply ends its run with Done, not OK (#6940); windows without Apply keep OK.
@@ -8695,7 +8826,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Translated footer actions wider than the card widen it too, so they stay in one row (#29323).
         let actions_width = ctx.data(|data| data.get_temp::<f32>(crate::ui_kit::Panel::actions_width_key(grow_key))).unwrap_or(0.0);
         let actions_width = actions_width.min((vp.width() - t.space_24).max(0.0));
-        panel.width((card_width(&d) + label_grow).max(actions_width).min(max_width)).grow_label(grow_key)
+        let base_width = card_width(&d);
+        panel.width((base_width + label_grow).max(actions_width).min(max_width)).grow_label(grow_key, base_width)
     };
     let x = panel.bounded_anchor(ctx).x;
     let width = panel.width.min(drag_bounds.width().max(0.0));
@@ -8768,6 +8900,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 value_fields = fields;
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
+                // An Enter in this frame applies the mode just chosen with its direction.
+                crate::dialogs_cell_grid::sync_direction(app, d);
                 if cell_enter {
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 }
@@ -8950,7 +9084,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let canvas_enter = enter_free
         && ctx
             .memory(|m| m.had_focus_last_frame(egui::Id::unique("sc_canvas_value")) || m.had_focus_last_frame(egui::Id::unique("sc_canvas_value2")));
-    let enter_applies = enter_applies(&d);
+    // Enter waits with the greyed OK for the place (#39530).
+    let enter_applies = enter_applies(&d) && !matches!(&d.kind, Kind::ModelGdt(k) if k.placing(&d.inputs));
     let report_active = app.issue_report.draft.is_some();
     let confirm = std::mem::take(&mut d.confirm);
     // A bare Enter in sketch Mirror goes on to the empty line field first (#24829).
@@ -9034,11 +9169,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.repeat_after_apply = apply_again;
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.
         let nothing_to_run = crate::dialogs_move::nothing_to_run(app, &d);
-        // Saved edges that no longer exist are not dropped unasked (#26245).
-        let missing_edges = holds_missing_edges(&d);
+        // Saved picks that no longer exist are not dropped unasked (#26245, #37850).
+        let missing = missing_refusal(&d);
         // Edit Text applies its own way: its live changes and OK are one undo step.
         let run = match &mut d.kind {
-            _ if missing_edges => Some(Err(MISSING_EDGES.to_string())),
+            _ if missing.is_some() => missing.map(|why| Err(why.to_string())),
             Kind::Text(k) => Some(crate::sketch_text::apply(app, k)),
             Kind::ChatContext => Some(crate::agent_chat::pick_done(app, &d)),
             Kind::InsertDrawing(p) if p.opens_design() => Some(crate::dialogs_insert_drawing::apply_open(app, p)),
@@ -9064,6 +9199,33 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             None => {}
         }
     }
+    complete_dialog(app, ctx, d, Completion { keep, cancel, applied, adopted, apply_again, then_start });
+}
+
+struct Completion {
+    keep: bool,
+    cancel: bool,
+    applied: bool,
+    adopted: bool,
+    apply_again: bool,
+    then_start: Option<&'static str>,
+}
+
+/// Receive feature transactions while Home or a clean view hides the dialog. Only for a frame
+/// that doesn't call [`show`]: polled twice in one frame, a ready result would skip the frame it
+/// waits before it is adopted.
+pub(crate) fn poll_apply(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.applying.is_none() {
+        return;
+    }
+    let Some(d) = app.dialog.take() else { return };
+    ctx.request_repaint();
+    let apply_again = d.repeat_after_apply;
+    complete_dialog(app, ctx, d, Completion { keep: true, cancel: false, applied: false, adopted: false, apply_again, then_start: None });
+}
+
+fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, completion: Completion) {
+    let Completion { keep, mut cancel, mut applied, mut adopted, apply_again, then_start } = completion;
     // Adopt the complete transaction. Never rerun a Boolean on the window thread.
     let finished = if cancel { None } else { app.applying.as_mut().and_then(Applying::finished) };
     // Preferences received after this frame's renderer setup take effect next frame.
@@ -9136,6 +9298,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // not bring them back into the next one.
         d.picked_edges.clear();
         d.missing_edges.clear();
+        d.missing_bodies.clear();
         // The name typed went to the feature just applied (#18668).
         d.extra.remove("feature_edit_name");
         // Target Bodies follow the next feature's picks afresh: the box emptied here
@@ -10250,6 +10413,17 @@ fn round_size(s: &Session, radius: &str) -> (&'static str, String) {
     }
 }
 
+/// A Cone's two sizes as its edit fields show them, as [`round_size`] shows one (#37527). The dialog
+/// has one choice of Diameter or Radius for both, so where only one was made with a diameter, both
+/// show as radii.
+fn cone_sizes(s: &Session, radius: &str, top_radius: &str) -> [(&'static str, String); 2] {
+    let as_radius = |(key, size): (&'static str, String)| if key == "diameter" { crate::length_input::scaled(&size, false) } else { size };
+    match (round_size(s, radius), round_size(s, top_radius)) {
+        (("diameter", bottom), ("diameter", top)) => [("diameter", bottom), ("top_diameter", top)],
+        (bottom, top) => [("radius", as_radius(bottom)), ("top_radius", as_radius(top))],
+    }
+}
+
 /// A stored value as its edit field shows it (#1936): a bare number is written with the unit the
 /// engine reads it in, "2" as "2 mm" for a length and "5" as "5 deg" for an angle, so the field
 /// and the on-canvas tag name the unit as the other dialogs do. The number keeps its stored text.
@@ -10710,12 +10884,12 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::SdfExport(f) = &d.kind {
         return crate::dialogs_sdf::run(app, f);
     }
-    if let Kind::StepExport { named_selections, pmi } = d.kind {
+    if let Kind::StepExport { named_selections, pmi, edition } = d.kind {
         // A keyboard confirmation can arrive while a save is holding the picker.
         if !crate::toolbar::FileAction::Export("step").enabled(app) {
             return Err(tr!(app, "a file operation is in progress").to_string());
         }
-        crate::toolbar::export_step(app, named_selections, pmi);
+        crate::toolbar::export_step(app, named_selections, pmi, edition);
         return Ok(());
     }
     if let Kind::Package(f) = &d.kind {
@@ -11542,6 +11716,10 @@ fn exact_regions(d: &Dialog, cmds: &mut [(String, Value)]) {
 /// The commands the live preview runs: OK's, with a joint's motion while it animates, and a
 /// component Move/Copy moves by its placement drawn as its bodies moved.
 pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    if matches!(d.kind, Kind::Align { .. }) && crate::dialogs_align::frames::enabled(d) && d.awaiting_pick {
+        // Uncover the original part while its From direction (or a new target under the moved part) is being picked.
+        return Ok(Vec::new());
+    }
     if matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_some()) {
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());
@@ -11698,6 +11876,13 @@ fn path_sels(
         Some(body) => path_edges.iter().filter_map(|p| edge_sel_on(s, Some(body.0.as_str()), p.0)).collect(),
         None => path.iter().map(|id| crate::selection::curve_pick(id, path_sketch.0, s.active_sketch)).collect(),
     }
+}
+
+/// The path of `f`, a Sweep, Surface Sweep or Pipe along the edges of `body`, as the Path input's
+/// picks: each edge where its stored name finds it now, else at its saved point (#35212).
+pub(crate) fn edge_path_sels(s: &Session, f: &solidcraft_engine::doc::Feature, body: &solidcraft_engine::doc::BodyName) -> Vec<Sel> {
+    let points = solidcraft_engine::doc::edge_path_points(&s.doc, &s.model.state(), f);
+    points.into_iter().filter_map(|p| edge_sel_on(s, Some(body.0.as_str()), p)).collect()
 }
 
 /// Whether `command` makes a construction plane or axis, which Reverse normal or Reverse
@@ -12237,7 +12422,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     sels(d, 0).iter().filter_map(|x| if let Sel::Occurrence { path } = x { path.last().map(u64::to_string) } else { None }).collect();
                 p["components"] = json!(ids);
             } else {
-                pattern_objects(s, sels(d, 0), false, &mut p);
+                pattern_objects(s, sels(d, 0), None, &mut p);
             }
             ("solid.mirror", p)
         }
@@ -12256,7 +12441,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if !pattern_reference_params(app, d, &mut p, 0, count)? {
                 pattern_values(&s.doc, &mut p, "1", distance1, (count, spacing, extent, list));
             }
-            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
+            pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             let kept2 = d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let d2 = match sels(d, 2).first() {
                 Some(x) => Some(picked_axis(app, x).ok_or("the second direction must be an axis, a sketch line or a straight edge")?.1),
@@ -12283,7 +12468,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => return Err("select an axis".into()),
             };
             let mut p = json!({"axis": axis, "count": count, "angle": angle});
-            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
+            pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             ("solid.pattern.circular", p)
         }
         Kind::Loft { operation, rail_fit, rail_type, tip, continuity } => {
@@ -12713,7 +12898,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             } else {
                 put(&mut p, &[("start", start)]);
             }
-            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
+            pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             ("solid.pattern.path", p)
         }
         Kind::Pipe { wall, hollow, .. } => {
@@ -12764,10 +12949,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     }
                     p
                 }
-                // A whole surface body as the tool: what a face of it cutting with the whole
-                // surface body makes, found by a point on its first face.
+                // A whole body as the tool: what a face of it cutting with the whole body makes, found by a point on its first face.
                 Some(Sel::Body { name: b }) => {
-                    if let Some(why) = split_tool_body_refusal(s, &d.inputs, b) {
+                    if let Some(why) = split_tool_body_refusal(&d.inputs, b) {
                         return Err(why);
                     }
                     let world = crate::open_meshing::session_world(s);
@@ -12871,6 +13055,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 })
                 .collect();
             let faces = faces.ok_or("select faces first")?;
+            let mut bodies: Vec<&str> =
+                sels(d, 0).iter().filter_map(|sel| if let Sel::Face { body, .. } = sel { Some(body.as_str()) } else { None }).collect();
+            bodies.sort_unstable();
+            bodies.dedup();
+            if bodies.len() > 1 {
+                return Err(tr!("ui.offset_face_several_bodies", bodies = &bodies.join(", ")));
+            }
             ("solid.offset_face", with_single_body(json!({"faces": faces}), sels(d, 0)))
         }
         Kind::TransformFace { translate, axis, custom_axis, angle, explicit_pivot, origin } => {
@@ -13446,6 +13637,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         let fillet = matches!(d.kind, Kind::Fillet { chamfer: false, .. });
         let coil_profile = cmd == "solid.coil" && m.contains_key("sketch");
         for (k, v) in &d.extra {
+            // The ordinary Align snap choices stay in the form while both sides are frames.
+            if matches!(k.as_str(), "from_snap" | "to_snap") && crate::dialogs_align::frames::enabled(d) {
+                continue;
+            }
             if cmd == "solid.pattern.rectangular" && !pattern_extra_applies(d, k) {
                 continue;
             }
@@ -13602,7 +13797,12 @@ fn set_thin(inputs: &mut [SelInput], thin: bool) {
 /// that made them.
 /// Whether the pattern being edited is already one of components.
 fn edits_components(d: &Dialog, s: &Session) -> bool {
-    d.editing.is_some_and(|(id, _)| s.doc.is_component_pattern(id))
+    edited_components_pattern(d, s).is_some()
+}
+
+/// The pattern of components the dialog edits, if it edits one.
+fn edited_components_pattern(d: &Dialog, s: &Session) -> Option<u64> {
+    d.editing.map(|(id, _)| id).filter(|id| s.doc.is_component_pattern(*id))
 }
 
 /// What a pattern or mirror copies: picked features are replayed; picked bodies are copied as
@@ -13611,11 +13811,22 @@ fn edits_components(d: &Dialog, s: &Session) -> bool {
 /// Placements picked for a new pattern that are each the first, root-level placement of their
 /// component make a pattern of components: a timeline feature that follows its count and spacing
 /// and can be previewed and edited (#22942). Any other picked placements are sent as they are
-/// (`occurrences`): the engine makes a pattern of root-level placements of different components
-/// that copies each from the one picked, and places any others once (a pattern being redefined
-/// into them is then refused). An edited pattern of components always sends its components (#21044).
-pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
+/// (`occurrences`): the engine makes a pattern of root-level placements that copies each from the
+/// one picked, and places any others once (a pattern being redefined into them is then refused).
+/// An edited pattern of components (`edited`) sends its components (#21044), unless it copies
+/// from placements it names (its `seeds`: a later placement, or two of one part) or one picked is
+/// not its component's first at the root: then it sends the placements picked, when the engine
+/// makes a pattern of them (`placements_make_a_pattern`), so removing one of two placements of a
+/// part, or picking another of its placements, is what the edit does (#34928).
+pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], edited: Option<u64>, p: &mut Value) {
     let placements = objects.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
+    let sent_as_picked = match edited {
+        None => !placements_are_first_of_their_components(s, objects),
+        Some(id) => {
+            let seeded = matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Pattern { seeds, .. }) if !seeds.is_empty());
+            (seeded || !placements_are_first_of_their_components(s, objects)) && placements_make_a_pattern(s, objects)
+        }
+    };
     let faces: Vec<(&str, Vec3)> =
         objects.iter().filter_map(|x| if let Sel::Face { body, point, .. } = x { Some((body.as_str(), *point)) } else { None }).collect();
     if let Some((body, _)) = faces.first() {
@@ -13624,7 +13835,7 @@ pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &m
         if faces.iter().all(|(other, _)| other == body) && s.model.state().body(body).is_some() {
             p["body"] = json!(body);
         }
-    } else if placements && !editing && !placements_are_first_of_their_components(s, objects) {
+    } else if placements && sent_as_picked {
         let paths: Vec<&Vec<u64>> = objects.iter().filter_map(|x| if let Sel::Occurrence { path } = x { Some(path) } else { None }).collect();
         p["occurrences"] = json!(paths);
     } else if objects.iter().any(|x| matches!(x, Sel::Feature { .. })) {
@@ -13680,6 +13891,12 @@ fn placements_are_kept_as_a_pattern(s: &Session, objects: &[Sel]) -> bool {
     if s.active_component != 0 && !solidcraft_engine::doc::is_identity(&s.active_component_frame()) {
         return false;
     }
+    placements_make_a_pattern(s, objects)
+}
+
+/// Whether the engine's `root_placements` takes the picked objects as the placements a pattern of
+/// components copies, whatever component is active: an edited pattern copies from those too.
+fn placements_make_a_pattern(s: &Session, objects: &[Sel]) -> bool {
     let paths: Option<Vec<Vec<u64>>> = objects.iter().map(|x| if let Sel::Occurrence { path } = x { Some(path.clone()) } else { None }).collect();
     paths.is_some_and(|paths| solidcraft_engine::cmd::root_placements(&s.doc, &paths).is_some())
 }
@@ -14783,15 +15000,38 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
 }
 
+/// The direction the Plane at Angle dialog turns about for the sketch line `sel`, drawn along
+/// `drawn`: the way the edited plane keeps while it has that line (#38476), else the one the
+/// active component gives a followed axis, as the command reads it.
+pub(crate) fn turning_dir(app: &SolveApp, d: &Dialog, sel: &Sel, drawn: Vec3) -> Vec3 {
+    use solidcraft_engine::doc::construct::GeoRef;
+    let kept = || {
+        let FeatureKind::ConstructionPlane { plane } = &app.session.doc.feature(d.editing?.0)?.kind else { return None };
+        let PlaneRef::AtAngle { line: Some(line), .. } = plane.unreversed().0 else { return None };
+        let GeoRef::SketchCurve { sketch, curve } = line.as_ref() else { return None };
+        (crate::selection::curve_pick(curve, *sketch, app.session.active_sketch) == *sel).then(|| plane.along_line(line)).flatten()
+    };
+    match kept() {
+        Some(true) => drawn,
+        Some(false) => -drawn,
+        None => {
+            let frame = app.session.active_component_frame();
+            let local = solidcraft_engine::doc::mat_inverse(&frame).map_or(drawn, |into| solidcraft_engine::doc::apply_vector(&into, drawn));
+            if solidcraft_engine::doc::construct::canonical_dir(local) == local { drawn } else { -drawn }
+        }
+    }
+}
+
 /// The axis the Plane at Angle dialog turns about, as the command reads it: the picked axis, a
 /// sketch line or an edge, or the axis an edited feature stored (numbers, a name, or a saved
 /// reference).
 pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     if let Some(sel) = d.inputs.get(1).and_then(|i| i.items.first()) {
         // A sketch line goes to the command as a reference (#28545), and the command turns about
-        // it in the direction the model gives every followed axis: the handle turns the same way.
+        // it in the direction the model gives every followed axis, or the one an edited plane keeps
+        // on its line (#38476): the handle turns the same way.
         if matches!(sel, Sel::SketchCurve { .. }) && round_axis(&app.session, sel).is_none() {
-            return axis_of(app, sel).map(|(origin, dir)| (origin, solidcraft_engine::doc::construct::canonical_dir(dir)));
+            return axis_of(app, sel).map(|(origin, drawn)| (origin, turning_dir(app, d, sel, drawn)));
         }
         return picked_axis(app, sel);
     }
@@ -15206,6 +15446,32 @@ fn default_material_in(d: &Dialog, sketch: u64, ss: &solidcraft_engine::doc::Sol
     })
 }
 
+/// Tell apart the bodies edited pattern or mirror `f` lists that are not there (#37850): one that
+/// is gone is held apart, in red, for the user to drop, and one that is only left out for now
+/// stays, with why. The list opens to show either.
+fn note_missing_bodies(s: &Session, d: &mut Dialog, f: &solidcraft_engine::doc::Feature) {
+    use solidcraft_engine::doc::{MissingBody, missing_copied_bodies};
+    let missing = missing_copied_bodies(&s.doc, &s.model.state_before(f.id), f);
+    if missing.is_empty() {
+        return;
+    }
+    let Some(input) = d.inputs.first_mut() else { return };
+    // The input lists the feature's bodies one for one, in its order.
+    let mut kept = Vec::with_capacity(input.items.len());
+    for (k, item) in std::mem::take(&mut input.items).into_iter().enumerate() {
+        match (missing.get(&k), &item) {
+            (Some(MissingBody::Gone), Sel::Body { name }) => d.missing_bodies.push(name.clone()),
+            (Some(why), Sel::Body { name }) => {
+                d.left_out_bodies.insert(name.clone(), why.clone());
+                kept.push(item);
+            }
+            _ => kept.push(item),
+        }
+    }
+    input.items = kept;
+    d.listed = Some(0);
+}
+
 fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     let _refill = Refill::start();
     let s = &app.session;
@@ -15538,12 +15804,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 });
                 let shown = |p: Vec3| shown_on.as_deref().map_or(p, |b| stored_on(&frames, b, p));
                 let uniform = setbacks.iter().all(|c| c.distance == first.distance);
-                let at_corners =
-                    corners.len() == setbacks.len() && setbacks.iter().all(|c| corners.iter().any(|v| v.dist(shown(c.vertex.0)) < VERTEX_TOLERANCE));
+                // Each vertex where its corner is now, as the fillet's evaluation finds it.
+                let followed = solidcraft_engine::doc::followed_setbacks(&s.doc, &s.model.state_before(f.id), &f).unwrap_or_default();
+                let now: Vec<Vec3> =
+                    setbacks.iter().enumerate().map(|(i, c)| shown(followed.get(i).copied().flatten().unwrap_or(c.vertex.0))).collect();
+                let at_corners = corners.len() == setbacks.len() && now.iter().all(|p| corners.iter().any(|v| v.dist(*p) < VERTEX_TOLERANCE));
                 match &mut d.kind {
                     Kind::Fillet { setback, .. } if !corner.is_rolling() && uniform && at_corners => *setback = Some(first.distance.to_string()),
                     _ => {
-                        let saved = setbacks.iter().map(|c| json!({"vertex": pt3(shown(c.vertex.0)), "distance": c.distance.to_string()}));
+                        let saved = setbacks.iter().zip(&now).map(|(c, p)| json!({"vertex": pt3(*p), "distance": c.distance.to_string()}));
                         d.extra.insert("setbacks".into(), Value::Array(saved.collect()));
                     }
                 }
@@ -16183,13 +16452,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         }
         FeatureKind::Cone { base, axis, radius, top_radius, height, operation, references } => {
             let mut d = start("solid.cone")?;
+            let [bottom, top] = cone_sizes(s, radius, top_radius);
             d.kind = Kind::Primitive {
                 cmd: "solid.cone",
-                fields: vec![
-                    ("radius", stored_length(s, radius)),
-                    ("top_radius", stored_length(s, top_radius)),
-                    ("height", stored_length(s, height)),
-                ],
+                fields: vec![bottom, top, ("height", stored_length(s, height))],
                 operation: op_index(operation),
                 at: None,
                 refs: Default::default(),
@@ -16592,7 +16858,6 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             path_sketch,
             path,
             path_body,
-            path_edges,
             operation,
             targets: _,
             target_features: _,
@@ -16621,7 +16886,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 // The path is a chain of a body's edges or the curves of a sketch (#2216).
                 // A body's edge is looked for on the body the path was picked on (#2216).
                 inp.items = match path_body {
-                    Some(body) => path_edges.iter().filter_map(|p| edge_sel_on(s, Some(body.0.as_str()), p.0)).collect(),
+                    Some(body) => edge_path_sels(s, &f, body),
                     None => path
                         .iter()
                         .filter_map(|e| {
@@ -17099,7 +17364,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let mut d = start("solid.pipe")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = path_sels(s, path_sketch, path, path_body, path_edges);
+                inp.items = match path_body {
+                    Some(body) => edge_path_sels(s, &f, body),
+                    None => path_sels(s, path_sketch, path, path_body, path_edges),
+                };
             }
             d
         }
@@ -17201,7 +17469,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     })
                 })
                 .unwrap_or_else(|| feature_frame(s, f.component));
-            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame);
+            // Where a turn that follows its bodies goes now, as the step itself finds it.
+            let followed = solidcraft_engine::doc::followed_turn_point(&s.doc, &s.model.state_before(f.id), kind).ok().flatten();
+            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame, followed);
             d
         }
         FeatureKind::CapturePosition { moves, joints } => {
@@ -17227,9 +17497,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names))?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
+            // A path along a body's edges shows the edges the feature's stored names find (#35212).
+            if let FeatureKind::SurfaceSweep { path_body: Some(body), .. } = other
+                && let Some(inp) = d.inputs.get_mut(1)
+            {
+                inp.items = edge_path_sels(s, &f, body);
+            }
             d
         }
     };
+    note_missing_bodies(s, &mut d, &f);
     // Join, Cut and Intersect show their stored target bodies so the picks can be edited.
     targets::seed_edit(&mut d, &f);
     crate::dialogs_new_component::seed_edit(app, &mut d, id);
@@ -17296,6 +17573,8 @@ pub(crate) fn legacy_closed_sheet(app: &SolveApp, f: &solidcraft_engine::doc::Fe
     let extended = match &f.kind {
         FeatureKind::SurfaceRevolve { stays_surface: false, .. }
         | FeatureKind::SurfaceSweep { stays_surface: false, .. }
+        // Saved before a sweep along a body's edges followed the setting (#36288).
+        | FeatureKind::SurfaceSweep { path_body: Some(_), edge_path_stays: false, .. }
         | FeatureKind::SurfaceLoft { stays_surface: false, .. }
         | FeatureKind::SurfaceOffset { stays_surface: false, .. }
         | FeatureKind::SurfaceRuled { stays_surface: false, .. } => None,
@@ -18029,6 +18308,69 @@ mod refused_ok_tests {
         assert!(dir.x > 0.99, "{dir:?}");
     }
 
+    /// #38476: a plane made about a sketch line keeps its side as the line turns past 135 degrees,
+    /// and the handle of its editor turns the way the plane does, with a plane picked and without.
+    /// A new plane about the turned line takes the side a new one gets there.
+    #[test]
+    fn the_angle_handle_of_an_edited_plane_turns_the_way_the_plane_keeps() {
+        for base in [json!("XY"), Value::Null] {
+            let mut session = solidcraft_engine_app::session();
+            session.execute("parameters.add", &json!({"name": "A", "expression": "134 deg"})).unwrap();
+            let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+            session.execute("sketch.line", &json!({"points":[["0 mm", "0 mm"], ["20 mm*cos(A)", "20 mm*sin(A)"]],"ids":["hinge"]})).unwrap();
+            session.execute("sketch.finish", &json!({})).unwrap();
+            let axis = json!({"sketch": sketch, "curve": "hinge"});
+            let made = session.execute("construct.plane.at_angle", &json!({"base": base, "axis": axis, "angle": "30 deg"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+            session.execute("parameters.change", &json!({"name": "A", "expression": "136 deg"})).unwrap();
+            let app = SolveApp::new(session, Default::default());
+            let about = |d: &Dialog| {
+                if base.is_null() { crate::canvas::one_line_turn(&app, d).unwrap().1.1 } else { angle_axis(&app, d).unwrap().1 }
+            };
+            let edit = for_feature(&app, made, None).expect("the plane edits");
+            assert!(about(&edit).y > 0.6, "along the line as drawn, as at 134 degrees: {:?}", about(&edit));
+            let mut new = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
+            new.inputs[1].items = vec![Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) }];
+            assert!(about(&new).x > 0.6, "a new plane turns about +X there: {:?}", about(&new));
+        }
+    }
+
+    /// #38476: in a part turned half round, a line along the part's X runs against the world's. The
+    /// plane takes its side from the part, so the handle turns about the world's -X there: for a new
+    /// plane, one being edited, and one saved before planes kept their side.
+    #[test]
+    fn the_angle_handle_in_a_turned_part_turns_the_way_its_plane_does() {
+        for base in [json!("XY"), Value::Null] {
+            let mut session = solidcraft_engine_app::session();
+            session.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+            session.execute("occurrence.move", &json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "180 deg"})).unwrap();
+            let sketch = session.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+            session.execute("sketch.line", &json!({"points": [[0, 0], [20, 0]], "ids": ["hinge"], "infer": false})).unwrap();
+            session.execute("sketch.finish", &json!({})).unwrap();
+            let axis = json!({"sketch": sketch, "curve": "hinge"});
+            let made = session.execute("construct.plane.at_angle", &json!({"base": base, "axis": axis, "angle": "30 deg"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+            let mut app = SolveApp::new(session, Default::default());
+            let about = |app: &SolveApp, d: &Dialog| {
+                if base.is_null() { crate::canvas::one_line_turn(app, d).unwrap().1.1 } else { angle_axis(app, d).unwrap().1 }
+            };
+            let mut new = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
+            new.inputs[1].items = vec![Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) }];
+            assert!(about(&app, &new).x < -0.99, "new: {:?}", about(&app, &new));
+            let edit = for_feature(&app, made, None).expect("the plane edits");
+            assert!(about(&app, &edit).x < -0.99, "edited: {:?}", about(&app, &edit));
+            let doc = std::sync::Arc::make_mut(&mut app.session.doc);
+            let FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { along_line, .. } } = &mut doc.feature_mut(made).unwrap().kind else {
+                panic!("a plane at an angle")
+            };
+            assert_eq!(along_line.take(), Some(true));
+            let older = for_feature(&app, made, None).expect("the plane edits");
+            assert!(about(&app, &older).x < -0.99, "saved before: {:?}", about(&app, &older));
+        }
+    }
+
     /// A box, and a hole dialog with a position picked on its top.
     fn hole_dialog() -> Harness {
         let mut h = Harness::new();
@@ -18736,16 +19078,11 @@ fn put_split_tool_bodies(d: &Dialog, tool: &str, first_feature: Option<u64>, p: 
     Ok(())
 }
 
-/// Why Split Body's tool refuses body `name` picked whole: the body it splits, or a solid (a
-/// solid cuts only by a picked face of it). `None` for another surface body.
-fn split_tool_body_refusal(s: &Session, inputs: &[SelInput], name: &str) -> Option<String> {
+/// Why Split Body's tool refuses body `name` picked whole: it is the body it splits. `None` for
+/// any other body.
+fn split_tool_body_refusal(inputs: &[SelInput], name: &str) -> Option<String> {
     let splits = inputs.first().and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { name: b } if b == name));
-    if splits {
-        return Some(tr!("ui.split_body.tool_body_itself").to_string());
-    }
-    let world = crate::open_meshing::session_world(s);
-    let solid = world.body(name).is_some_and(|b| !b.body.is_surface());
-    solid.then(|| tr!("ui.split_body.tool_body_solid", body = name))
+    splits.then(|| tr!("ui.split_body.tool_body_itself").to_string())
 }
 
 /// A point on surface body `b`'s first face, by which `solid.split_body` finds a whole surface

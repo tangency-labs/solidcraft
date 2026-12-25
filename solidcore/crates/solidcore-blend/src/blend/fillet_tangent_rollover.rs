@@ -314,6 +314,58 @@ pub(crate) fn planar_section(
     }))
 }
 
+/// The ball's contact on the plane `own` (its face and signed offset) in the round's section
+/// `section`, where the other rail rolled over a smooth far edge of its face `from` onto the face
+/// `onto`, `rolled` being `([from, onto], offset)` with the offset signed by `onto`'s surface
+/// normal. The ball touches the plane and `onto` then, not the two planes beside the filleted
+/// edge, so its contact on the plane lies elsewhere than [`PlanarSection::contact`]'s.
+///
+/// The centre is where the offset profiles of the plane and of `onto` (a plane or a circular
+/// cylinder parallel to the edge, [`prismatic_profile`]) meet. A line and a circle meet in two
+/// points, mirror images across the line square to the plane through the circle's centre. As the
+/// radius grows the ball leaves the rolled-over edge and rolls on `onto` toward that mirror, where
+/// the two points become one and no larger ball fits. So it never passes the mirror, and its
+/// centre is the point on the rolled-over edge's side: the section's origin is put on that edge,
+/// and [`offset_meet`] takes the point nearer the origin.
+///
+/// `None` where `onto` is another surface, `from` and `onto` share no smooth edge, or the offset
+/// profiles don't meet.
+///
+/// # Errors
+///
+/// Those of [`rolled_edge_point`] and [`prismatic_profile`].
+pub(crate) fn contact_beside_rolled_rail(
+    k: &Kernel,
+    target: &mut Brep,
+    section: &PlanarSection,
+    own: (FaceId, f64),
+    rolled: ([FaceId; 2], f64),
+    tangency_tol_rad: f64,
+) -> Result<Option<Point3>> {
+    let tol = target.tolerance();
+    let (face, offset) = own;
+    let ([from, onto], rolled_offset) = rolled;
+    let PlanarSection { m, d, x, y, .. } = *section;
+    let Some(origin) = rolled_edge_point(k, target, from, onto, m, tangency_tol_rad)? else {
+        return Ok(None);
+    };
+    let frame = [d, x, y];
+    let Some(plane) = prismatic_profile(k, target, face, m, origin, frame, tol)? else {
+        return Ok(None);
+    };
+    let Some(beyond) = prismatic_profile(k, target, onto, origin, origin, frame, tol)? else {
+        return Ok(None);
+    };
+    let meet = offset_lines_meet(plane.offset(offset), beyond.offset(rolled_offset))
+        .or_else(|| offset_meet([plane, beyond], [offset, rolled_offset], tol));
+    let Some((centre, _)) = meet else {
+        return Ok(None);
+    };
+    Ok(plane
+        .contact(offset, centre)
+        .map(|c| origin + x * c.0 + y * c.1))
+}
+
 /// A face's section square to a straight edge along `d`, in the section's frame (its origin the
 /// edge's middle): the line of a plane that contains the edge's direction, or the circle of a
 /// circular cylinder whose axis is parallel to the edge ([`prismatic_profile`]). Either surface
