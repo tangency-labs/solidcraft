@@ -3871,7 +3871,9 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     let before = app.session.selection.clone();
-    app.menu.over_geometry = app.viewport.hover.is_some();
+    // A section's cut face has the section's own entries, and leaves the selection as it is.
+    let hover = app.viewport.hover.as_ref().filter(|h| !matches!(h, crate::viewport::Hit::CutFace { .. }));
+    app.menu.over_geometry = hover.is_some();
     app.menu.note_at =
         match &app.viewport.hover {
             Some(
@@ -3880,7 +3882,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             _ => None,
         };
     app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
-    let (hit, under) = app.viewport.hover.as_ref().and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
+    let (hit, under) = hover.and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
     app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();
     app.menu.profile_sketch = match &under {
         Some(Sel::Profile { sketch, .. }) => Some(*sketch),
