@@ -3616,11 +3616,12 @@ fn cylinder_section(
 /// of the piece, `√(|x0 − p|² + τ²)` from the edge point; the same at the middle is the value
 /// that steers the halving. `guess` carries Newton's last root from piece to piece.
 ///
-/// `followed`: proved by [`net::line_meets_piece`], which takes the root's
-/// motion along the edge out of the proof. A box about the still root ([`net::line_meets`]) is as
-/// wide as that motion, and on a doubly curved net certifies only pieces so short that an edge has
-/// more of them than [`MAX_INTERVALS`]. Not `followed` where the wall may not be built to the
-/// meeting found on its net ([`walls_not_followed`]).
+/// `followed`: proved by [`net::line_meets_piece`], which takes the root's motion along the edge
+/// out of the proof. A box about the still root ([`net::line_meets`]) is as wide as that motion,
+/// and on a doubly curved net certifies only pieces so short that an edge has more of them than
+/// [`MAX_INTERVALS`]. Not `followed` where the wall may not be built to the meeting found on its
+/// net ([`walls_not_followed`]). A round that stays (solidcraft#39536) is tried so either way, and
+/// about the still root where that proves nothing.
 fn plane_net_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
@@ -3652,7 +3653,7 @@ fn plane_net_piece(
     };
     let u_over = centred(line.u, mline.u);
     let x0_over = centred(line.x0, mline.x0);
-    let (tau, tau_mid) = if followed {
+    let predicted = if followed || net.is_kept_round() {
         let derivs = |a: Dv| [a.x.d, a.y.d, a.z.d];
         let deriv_numbers = |a: Dv| Vec3::new(a.x.d.mid(), a.y.d.mid(), a.z.d.mid());
         let piece = net::LinePiece {
@@ -3668,10 +3669,14 @@ fn plane_net_piece(
             mid_du: deriv_numbers(mline.u),
             dt,
         };
-        let Ok(Some(met)) = net::line_meets_piece(net, &piece, guess) else {
-            return PieceBound::Unknown;
-        };
+        net::line_meets_piece(net, &piece, guess).unwrap_or(None)
+    } else {
+        None
+    };
+    let (tau, tau_mid) = if let Some(met) = predicted {
         met
+    } else if net.is_closed() || (followed && !net.is_kept_round()) {
+        return PieceBound::Unknown;
     } else {
         let at_middle = (numbers(mline.x0), numbers(mline.u));
         let Ok(Some(tau)) = net::line_meets(net, (x0_over, u_over), at_middle, guess) else {
@@ -5380,9 +5385,15 @@ pub fn local_extension_reach_across(
         let c = match surface {
             Some(s) => match exact_class_reading(k, s, tolerance, tori)? {
                 // (solidcraft#11377) a swept wall the move keeps, a spring's flank beside
-                // a moved wall: the executive extends its net
-                None if !is_moved(Some(face)) => net::Net::of_kept_sweep(k, s, tolerance)?
-                    .map(|n| Exact::Net(std::rc::Rc::new(n))),
+                // a moved wall, and (solidcraft#39536) a round it keeps, beside a moved end:
+                // the executive extends its net
+                None if !is_moved(Some(face)) => {
+                    let net = match net::Net::of_kept_sweep(k, s, tolerance)? {
+                        None => net::Net::of_kept_round(k, s, tolerance)?,
+                        swept => swept,
+                    };
+                    net.map(|n| Exact::Net(std::rc::Rc::new(n)))
+                }
                 found => found,
             },
             None => None,

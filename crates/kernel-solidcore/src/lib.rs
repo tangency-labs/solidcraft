@@ -61,6 +61,7 @@ pub use offset_backend::transform_face;
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
+pub use ops::cut_in_turn;
 pub use point_path::sweep_point_path_with;
 pub use polyhedron::{draft, draft_faces, offset_faces, shell};
 pub use prism::extrude_planar_regions;
@@ -308,7 +309,9 @@ pub use blend::chamfer_max_why;
 pub use blend::chamfer_sides_max_why;
 pub use blend::fillet_g2;
 pub use blend::fillet_g2_corners;
+pub use blend::fillet_g2_corners_removing;
 pub use blend::fillet_g2_with_g2_corners;
+pub use blend::fillet_g2_with_g2_corners_removing;
 pub use blend::fillet_least_setback;
 pub use blend::fillet_max;
 pub use blend::fillet_max_each;
@@ -333,6 +336,7 @@ pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
 pub use blend_variable::fillet_chord;
+pub use blend_variable::fillet_chord_removing;
 pub use blend_variable::fillet_tapered;
 pub use blend_variable::fillet_variable;
 pub use blend_variable::fillet_variable_points;

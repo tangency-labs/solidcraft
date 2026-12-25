@@ -3143,6 +3143,120 @@ fn trim_editor_keeps_the_further_sheets_points_in_a_moved_part() {
     }
 }
 
+/// Edit Feature of a trim by a solid whose points to keep are not all on a face: the box can't show
+/// those, and OK without a change still keeps what the trim kept. The 40 x 40 sheet at z = 10 is
+/// cut by the cube (0..20)³: 400 inside, 1200 outside. Dropping the point 50 above the sheet would
+/// leave one point, which keeps the inside alone; the list of one point above the cube picks the
+/// square under it, and the same point by itself keeps the outside. A new pick replaces them, and
+/// taking it out again does not bring them back: OK then keeps what the box shows, the inside (400)
+/// for the point still there, and asks for a point where the box is empty.
+#[test]
+fn trim_editor_keeps_points_that_are_on_no_face() {
+    for (keep, shown, kept) in [(json!([[5, 5, 10], [-5, -5, 60]]), 1, 1600.0), (json!([[10, 10, 21]]), 0, 400.0), (json!([10, 10, 21]), 0, 1200.0)] {
+        for change in ["none", "pick", "pick and unpick", "box and remove", "box and clear", "Esc and pick"] {
+            let mut h = Harness::new();
+            h.app.run("sketch.create", json!({"plane": "XY", "offset": 10, "name": "S"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [30, 30]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": "S", "body_name": "Sheet"})).unwrap();
+            h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Cube"})).unwrap();
+            let trim = json!({"body": "Sheet", "tool": {"body": "Cube"}, "keep": keep});
+            let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+            let area = |h: &mut Harness| {
+                let measured = h.app.run("inspect.measure", json!({})).unwrap();
+                let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
+                sheet["area_mm2"].as_f64().unwrap()
+            };
+            assert!((area(&mut h) - kept).abs() < 1e-6, "{keep}: new trim");
+            h.app.edit_feature(id);
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items.len(), shown, "{keep}: the points on a face are shown");
+            let outside = crate::dialogs::face_sel_on(&h.app.session, Some("Sheet"), Vec3::new(-5.0, 15.0, 10.0)).unwrap();
+            let s = &h.app.session;
+            let d = h.app.dialog.as_mut().unwrap();
+            d.active = 2;
+            // The area after OK; none where the box is left empty, which OK refuses.
+            let want = match change {
+                "none" => Some(kept),
+                "pick" => {
+                    d.pick(s, outside);
+                    // Beside the point still shown inside the cube, it keeps both parts.
+                    Some(if shown == 1 { 1600.0 } else { 1200.0 })
+                }
+                "pick and unpick" => {
+                    d.pick(s, outside.clone());
+                    d.pick(s, outside);
+                    (shown == 1).then_some(400.0)
+                }
+                "box and remove" => {
+                    d.take_box(s, vec![outside.clone()], false);
+                    d.remove_listed(s, 2, 0, &outside);
+                    None
+                }
+                "box and clear" => {
+                    d.take_box(s, vec![outside], false);
+                    crate::dialogs::clear_input(d, 2);
+                    None
+                }
+                // Esc empties a box that shows points; the same point picked again is a new pick.
+                _ if shown == 1 => {
+                    let was = d.inputs[2].items[0].clone();
+                    assert!(d.cancel_pending_places());
+                    d.pick(s, was);
+                    Some(400.0)
+                }
+                _ => continue,
+            };
+            assert_eq!(d.extra.contains_key("saved_keep_points"), change == "none", "{keep}, {change}");
+            let made = apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+            let Some(want) = want else {
+                assert!(made.is_err(), "{keep}, {change}: an empty box must ask for a point: {made:?}");
+                continue;
+            };
+            let commands = made.unwrap_or_else(|e| panic!("{keep}, {change}: {e}"));
+            crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+            for (name, sent) in commands {
+                assert!(sent.get("saved_keep_points").is_none(), "{sent}");
+                h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+            }
+            let after = area(&mut h);
+            assert!((after - want).abs() < 1e-6, "{keep}, {change}: {after}, not {want}, after OK");
+        }
+    }
+}
+
+/// A mutual trim has two boxes to keep, and a change to one drops its saved points alone: two
+/// crossing 40 x 40 sheets, each kept by a point 3 off it.
+#[test]
+fn trim_editor_drops_the_saved_points_of_the_changed_box_alone() {
+    for (changed, body, on, saved, other) in [
+        (2, "Z0", [5.0, 5.0, 0.0], "saved_keep_points", "saved_keep_with_points"),
+        (4, "X0", [0.0, 5.0, 5.0], "saved_keep_with_points", "saved_keep_points"),
+    ] {
+        let mut h = Harness::new();
+        for (plane, name) in [("XY", "Z0"), ("YZ", "X0")] {
+            let sketch = format!("{name} sketch");
+            h.app.run("sketch.create", json!({"plane": plane, "name": sketch})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": sketch, "body_name": name})).unwrap();
+        }
+        let trim = json!({"body": "Z0", "keep": [5, 5, 3], "with": "X0", "keep_with": [3, 5, 5]});
+        let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+        h.app.edit_feature(id);
+        let pick = crate::dialogs::face_sel_on(&h.app.session, Some(body), Vec3::new(on[0], on[1], on[2])).unwrap();
+        let s = &h.app.session;
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(d.extra.contains_key(saved) && d.extra.contains_key(other), "{body}: both points are off their sheets");
+        d.active = changed;
+        d.pick(s, pick.clone());
+        d.pick(s, pick);
+        assert!(d.inputs[changed].items.is_empty(), "{body}: the pick was taken out");
+        assert!(!d.extra.contains_key(saved), "{body}: its saved points are gone");
+        assert!(d.extra.contains_key(other), "{body}: the other box is as it was");
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "{body}: an empty box must ask for a point");
+    }
+}
+
 /// Trim's kept fixed plane is dropped when another tool is picked, by a click or a box, so
 /// deselecting the replacement does not bring the old plane back.
 #[test]
@@ -3531,6 +3645,23 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
         &h.app.session.doc.features.last().unwrap().kind,
         FeatureKind::Draft { body: Some(body), .. } if *body == target
     ));
+}
+
+/// Draft's Angle says that it adds to the slope a wall already has (#29743), and the command's own
+/// help says so in the same words. With Tangent on it does not, so there is no tip.
+#[test]
+fn drafts_angle_says_it_adds_to_the_walls_own_slope() {
+    let h = Harness::new();
+    let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
+    let fields = super::tool_definitions::fields(&mut d).unwrap();
+    let tip = fields.iter().find(|field| field.id == "angle").and_then(|field| field.help).unwrap();
+    assert_eq!(tip, "Added to the wall's own slope.");
+    let schema = solidcraft_engine::find_command("solid.draft").unwrap().contract.unwrap().input_schema().to_value();
+    assert!(schema["properties"]["angle"].to_string().contains(tip), "{schema}");
+    let Kind::Draft { tangent, .. } = &mut d.kind else { panic!("expected Draft") };
+    *tangent = true;
+    let fields = super::tool_definitions::fields(&mut d).unwrap();
+    assert_eq!(fields.iter().find(|field| field.id == "angle").unwrap().help, None);
 }
 
 #[test]
