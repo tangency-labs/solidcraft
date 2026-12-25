@@ -55,7 +55,7 @@
     "ui.note_color_orange": "オレンジ",
     "ui.note_color_purple": "紫",
     "ui.note_color_red": "赤",
-    "ui.note_color_tip": "注記に色を付けます。たとえば、赤は重要、黄は未完了、緑は完了です。設計と一緒に保存されます。",
+    "ui.note_color_tip": "メモに色を付けます。たとえば、赤は重要、黄は未完了、緑は完了です。設計と一緒に保存されます。",
     "ui.note_color_yellow": "黄"
   },
   "ko": {
@@ -66,7 +66,7 @@
     "ui.note_color_orange": "주황",
     "ui.note_color_purple": "보라",
     "ui.note_color_red": "빨강",
-    "ui.note_color_tip": "노트에 색을 지정합니다. 예: 빨강은 중요, 노랑은 진행 중, 초록은 완료. 디자인과 함께 저장됩니다.",
+    "ui.note_color_tip": "메모에 색을 지정합니다. 예: 빨강은 중요, 노랑은 진행 중, 초록은 완료. 디자인과 함께 저장됩니다.",
     "ui.note_color_yellow": "노랑"
   },
   "vi": {
@@ -88,7 +88,7 @@
     "ui.note_color_orange": "橙色",
     "ui.note_color_purple": "紫色",
     "ui.note_color_red": "红色",
-    "ui.note_color_tip": "为注释着色，例如红色表示重要、黄色表示未完成、绿色表示已完成。随设计一起保存。",
+    "ui.note_color_tip": "为备注着色，例如红色表示重要、黄色表示未完成、绿色表示已完成。随设计一起保存。",
     "ui.note_color_yellow": "黄色"
   }
 }
