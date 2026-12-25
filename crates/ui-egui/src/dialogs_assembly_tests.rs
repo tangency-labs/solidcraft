@@ -5529,6 +5529,76 @@ fn a_faces_corner_picked_from_the_face_lies_on_it() {
     assert!(v3(&a["frame"]["origin"]).dist(at) < 1e-6 && v3(&a["frame"]["z"]).dist(-Vec3::Y) < 1e-9, "{j}");
 }
 
+fn joint_over_slot(z: f64) -> (SolveApp, String, Vec3) {
+    let mut app = two_boxes();
+    for (name, expression) in [("slot_start", "4 mm"), ("slot_end", "14 mm"), ("slot_y", "6 mm"), ("slot_d", "4 mm")] {
+        app.run("parameters.add", json!({"name":name,"expression":expression})).unwrap();
+    }
+    app.run("component.activate", json!({"component":"A"})).unwrap();
+    app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    app.run("sketch.slot.center_to_center", json!({"p0":["slot_start","slot_y"],"p1":["slot_end","slot_y"],"width":"slot_d"})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("solid.extrude", json!({"distance":10,"direction":"negative","operation":"cut","profiles":"all"})).unwrap();
+    app.run("component.activate", json!({"component":"root"})).unwrap();
+    app.start("joint.create");
+    let Some(Sel::Face { body, index, point }) = face_sel(&app.session, Vec3::new(3.0, 15.0, z)) else { panic!("A's rim face") };
+    let hit = crate::viewport::Hit::Face { body: body.clone(), index, point };
+    app.viewport.hover = Some(hit.clone());
+    crate::snap_wake::update(&mut app, &[hit], false, None);
+    let at = Vec3::new(9.0, 6.0, z);
+    let proj = crate::viewport::projection(&app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+    let hits = crate::snap_wake::hits(&app, &proj, proj.to_screen(at).unwrap());
+    let Some((_, crate::viewport::Hit::Vertex { point, .. }, solidcraft_engine::snap::SnapKind::Middle)) = hits.first() else {
+        panic!("the slot middle should be the nearest pick: {hits:?}");
+    };
+    assert!(point.dist(at) < 1e-9);
+    (app, body, *point)
+}
+
+#[test]
+fn joint_slot_middle_follows_the_sketch_when_the_length_changes() {
+    let (mut app, body, point) = joint_over_slot(10.0);
+    let pick = woken_pick(&app, true, Sel::Vertex { body: body.clone(), point });
+    assert!(matches!(pick, Sel::SketchPoint { .. }), "{pick:?}");
+    crate::viewport::dialog_pick(&mut app, &crate::viewport::Hit::Vertex { body, point }, pick);
+    let mut d = app.dialog.clone().unwrap();
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(40.0, 10.0, 0.0)).unwrap());
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    app.run("parameters.change", json!({"name":"slot_end","expression":"16 mm"})).unwrap();
+    let joint = app.session.execute("joint.inspect", &json!({})).unwrap();
+    let a = &joint["joints"][0]["a"];
+    assert_eq!(a["snap"]["type"], "sketch_point", "{joint}");
+    assert_eq!(a["component_name"], "A", "{joint}");
+    assert!(v3(&a["frame"]["origin"]).dist(Vec3::new(10.0, 6.0, 10.0)) < 1e-6, "{joint}");
+}
+
+/// On the far rim, the sketch point would put the joint on the wrong side of the plate.
+#[test]
+fn joint_slot_middle_picks_the_rim_normal_and_stays_on_its_component() {
+    let (mut app, body, picked) = joint_over_slot(0.0);
+    let at = Vec3::new(9.0, 6.0, 0.0);
+    let sel = Sel::Vertex { body: body.clone(), point: picked };
+    assert_eq!(woken_pick(&app, true, sel.clone()), sel);
+    assert!(face_point_source(&app, false, &sel).is_none());
+    assert!(app.viewport.woken.slot(&Sel::Vertex { body: "other".into(), point: picked }).is_none());
+    let hovered = snap_hovered(&app, &sel).unwrap();
+    assert!(hovered.z.dist(-Vec3::Z) < 1e-9 && v3(&hovered.param["point"]).dist(at) < 1e-9, "{hovered:?}");
+    crate::viewport::dialog_pick(&mut app, &crate::viewport::Hit::Vertex { body, point: picked }, sel.clone());
+    let mut d = app.dialog.clone().unwrap();
+    let snap = snap_in(&app, &d.inputs[0], &sel).unwrap();
+    assert_eq!(snap.param, hovered.param);
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(40.0, 10.0, 10.0)).unwrap());
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint = app.session.execute("joint.inspect", &json!({})).unwrap();
+    let a = &joint["joints"][0]["a"];
+    assert_eq!(a["resolves"], true, "{joint}");
+    assert!(v3(&a["frame"]["origin"]).dist(at) < 1e-6 && v3(&a["frame"]["z"]).dist(-Vec3::Z) < 1e-9, "{joint}");
+}
+
 /// A hole's centre offered by the face it opens onto is a `circle` origin with the face's
 /// normal, also for the hover glyph, which is drawn while the overlay holds the dialog apart from
 /// the app (#11476); a point the face doesn't offer, or a face not woken, stays as before.

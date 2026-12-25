@@ -13,7 +13,7 @@ use cad_values::Vec3;
 use egui::{Painter, Pos2, Stroke};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::snap::{SnapKind, SnapPoint};
+use solidcraft_engine::snap::{JointSlot, SnapKind, SnapPoint};
 
 use crate::SolveApp;
 use crate::viewport::{Hit, Proj};
@@ -38,6 +38,8 @@ pub struct Woken {
     /// a hole's circle the pointer is on its way to the centre, whatever shows through the hole
     /// (#11476).
     pub rims: Vec<(Vec3, Vec3)>,
+    /// Keep the slot's face with its middle so a hover never rereads the body's holes.
+    pub slots: Vec<JointSlot>,
     /// The design's revision the points were found in: an edit, undo or redo sleeps them.
     pub revision: u64,
 }
@@ -46,6 +48,12 @@ impl Woken {
     /// Whether `sel` is the item, or the crossed face, whose points are awake.
     pub fn has(&self, sel: &Sel) -> bool {
         [&self.item, &self.face].into_iter().flatten().any(|w| same_item(w, sel))
+    }
+
+    /// Only the body that offered a slot middle can supply the joint's normal.
+    pub(crate) fn slot(&self, sel: &Sel) -> Option<&JointSlot> {
+        let Sel::Vertex { body, point } = sel else { return None };
+        self.slots.iter().find(|slot| &slot.point.body == body && &slot.point.at == point)
     }
 
     /// Only this item's handles, without any contributed by a second face.
@@ -187,25 +195,26 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     }
     // Crossing a face of the rim's own body on the way to its centre keeps the rim's points and
     // adds the face's; a face of another body sleeps them and wakes its own.
-    let (points, rims) = offered(app, &item);
+    let offered_item = offered(app, &item);
     if let Sel::Face { body: face_body, .. } = &item
         && let Some(rim) = app.viewport.woken.item.clone().filter(|w| matches!(w, Sel::Edge { body, .. } if body == face_body))
     {
         // The rim's own points, without any an earlier crossed face added; then this face's.
-        let (rim_points, rim_rims) = offered(app, &rim);
+        let rim_points = offered(app, &rim);
         let w = &mut app.viewport.woken;
-        w.points = rim_points;
+        w.points = rim_points.points;
         // Only the face's own points are remembered as the face's: a point the rim already
         // shows there stays the rim's, as it is drawn and picked.
         let mut added = Vec::new();
-        for p in points {
+        for p in offered_item.points {
             let tol = 1e-6 * (1.0 + p.at.x.abs().max(p.at.y.abs()).max(p.at.z.abs()));
             if !w.points.iter().any(|q| (q.at.x - p.at.x).abs() <= tol && (q.at.y - p.at.y).abs() <= tol && (q.at.z - p.at.z).abs() <= tol) {
                 added.push(p);
             }
         }
         w.points.extend(added.iter().cloned());
-        w.rims = rim_rims.into_iter().chain(rims).collect();
+        w.rims = rim_points.rims.into_iter().chain(offered_item.rims).collect();
+        w.slots = offered_item.slots.into_iter().filter(|slot| added.iter().any(|p| p.at == slot.point.at)).collect();
         w.face = Some(item.clone());
         remember(app, &item, &added);
         return;
@@ -214,20 +223,28 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     // face's own edge) keeps them; it is remembered, so it is not asked again while it stays
     // under the pointer.
     let within = |a: &[SnapPoint], b: &[SnapPoint]| a.iter().all(|x| b.iter().any(|y| y.at.dist(x.at) <= 1e-6 * (1.0 + x.at.len())));
-    if !app.viewport.woken.points.is_empty() && within(&points, &app.viewport.woken.points) {
+    if !app.viewport.woken.points.is_empty() && within(&offered_item.points, &app.viewport.woken.points) {
         app.viewport.woken.kept_over = Some(item);
         return;
     }
-    remember(app, &item, &points);
-    app.viewport.woken = Woken { item: Some(item), face: None, points, kept_over: None, rims, revision: app.session.revision };
+    remember(app, &item, &offered_item.points);
+    app.viewport.woken = offered_item;
 }
 
 /// The points an item offers, found where the design keeps it ([`in_model`]), and the holes'
 /// centres among them, each with a point on its rim (#11476).
-fn offered(app: &SolveApp, item: &Sel) -> (Vec<SnapPoint>, Vec<(Vec3, Vec3)>) {
-    let from = solidcraft_engine::snap::snap_points_from(&app.session, &in_model(app, item));
-    let rims = from.iter().filter(|(p, _)| p.kind == SnapKind::Centre).filter_map(|(p, source)| source.edge.map(|e| (p.at, e))).collect();
-    (from.into_iter().map(|(p, _)| p).collect(), rims)
+fn offered(app: &SolveApp, item: &Sel) -> Woken {
+    use crate::dialogs::Kind;
+    use crate::dialogs_assembly::Asm;
+    let model = in_model(app, item);
+    let from = solidcraft_engine::snap::snap_points_from(&app.session, &model);
+    let mut w = Woken { item: Some(item.clone()), revision: app.session.revision, ..Default::default() };
+    if joint_input(app) && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_) | Asm::JointOrigin { .. }))) {
+        w.slots = solidcraft_engine::snap::joint_slot_points(&app.session, &model, &from);
+    }
+    w.rims = from.iter().filter(|(p, _)| p.kind == SnapKind::Centre).filter_map(|(p, source)| source.edge.map(|e| (p.at, e))).collect();
+    w.points = from.into_iter().map(|(p, _)| p).chain(w.slots.iter().map(|slot| slot.point.clone())).collect();
+    w
 }
 
 /// Whether the active input takes joint origins (Joint, Joint Origin, Motion Trace).

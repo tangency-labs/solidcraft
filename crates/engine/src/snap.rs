@@ -27,7 +27,7 @@ use crate::{Sel, Session};
 pub enum SnapKind {
     /// The centre of a circle, an arc, a sphere or a torus, or of one end of a cylinder or cone.
     Centre,
-    /// The middle of an edge (along its length).
+    /// The middle of an edge or, for a joint, of a straight slot.
     Middle,
     /// One end of an edge.
     End,
@@ -103,6 +103,126 @@ pub fn snap_points_from(s: &Session, sel: &Sel) -> Vec<(SnapPoint, SnapSource)> 
         _ => Vec::new(),
     };
     merged(found, &body)
+}
+
+/// The middle of a slot on one rim (#40328). The two end walls identify
+/// the sketch that made the hole when the design still has that sketch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointSlot {
+    pub point: SnapPoint,
+    pub source: SnapSource,
+    walls: [usize; 2],
+}
+
+impl JointSlot {
+    /// Keep a slot's own sketch point when it also gives this rim's position and normal.
+    /// Only a pick on the middle needs names. Hovering the plate never walks its history.
+    pub fn sketch_point(&self, s: &Session, path: &[u64]) -> Option<Sel> {
+        use solidcraft_doc::persistent_name::{Base, FaceName, Role};
+        use solidcraft_sketch::{ConstraintKind, CurveKind};
+
+        let st = s.world_state().ok()?;
+        let body = st.body(&self.point.body)?;
+        let names = solidcraft_doc::naming::face_names(body);
+        let wall = |i: usize| {
+            let name = FaceName::parse(names.get(i)?).ok()?;
+            let Base::Made { feature, role: Role::Side { curve, .. } } = name.base else { return None };
+            (name.suffixes.is_empty() && solidcraft_doc::naming::face_name_exact(body, i)).then_some((feature.0, curve))
+        };
+        let (feature, first) = wall(self.walls[0])?;
+        let (other, second) = wall(self.walls[1])?;
+        let cut = s.doc.feature(feature)?;
+        let solidcraft_doc::FeatureKind::Extrude { sketch, .. } = &cut.kind else { return None };
+        if feature != other || cut.component != s.doc.model_body_component(body) || s.doc.feature(sketch.0)?.component != cut.component {
+            return None;
+        }
+        let ss = st.sketch(sketch.0)?;
+        let sk = &ss.sketch;
+        let a = sk.resolve_point(&format!("{first}.center"))?;
+        let b = sk.resolve_point(&format!("{second}.center"))?;
+        let mut middles = sk.constraints.iter().filter_map(|constraint| {
+            let ConstraintKind::Midpoint { p, l } = constraint.kind else { return None };
+            let line = sk.curves.get(l)?;
+            let CurveKind::Line { a: x, b: y } = line.kind else { return None };
+            (line.construction && ((a, b) == (x, y) || (a, b) == (y, x))).then_some(p)
+        });
+        let middle = middles.next()?;
+        if middles.next().is_some() {
+            return None;
+        }
+        let id = &sk.points.get(middle)?.id;
+        let (pick, at, z) = if s.feature_path(cut.component) == path {
+            (Sel::SketchPoint { id: format!("{}:{id}", sketch.0) }, ss.plane.to_world(sk.point(middle)?), ss.plane.normal())
+        } else {
+            let (at, z) = st.placed_sketch_point(sketch.0, path, id)?;
+            (Sel::PlacedSketchPoint { sketch: sketch.0, id: id.clone(), path: path.to_vec() }, at, z)
+        };
+        (at.dist(self.point.at) <= SAME && z.dist(self.source.normal?) <= SAME_PLACE).then_some(pick)
+    }
+}
+
+/// A joint can start halfway along an obround hole. Keep the ordinary picks
+/// first, including both end centres. The middle has no single edge.
+pub fn joint_slot_points(s: &Session, sel: &Sel, points: &[(SnapPoint, SnapSource)]) -> Vec<JointSlot> {
+    let Sel::Face { body, index, point } = sel else { return Vec::new() };
+    let mut ends = points.iter().filter(|(p, from)| p.kind == SnapKind::Centre && from.edge.is_some() && &p.body == body);
+    let Some(normal) = ends.next().and_then(|(_, from)| from.normal) else { return Vec::new() };
+    if ends.next().is_none() || !point.is_finite() {
+        return Vec::new();
+    }
+    let Ok(st) = s.world_state() else { return Vec::new() };
+    let Some(b) = st.body(body) else { return Vec::new() };
+    let source = SnapSource { face: Some(*point), normal: Some(normal), edge: None };
+    slot_middles(&b.body, *index)
+        .into_iter()
+        .filter(|(at, _)| !points.iter().any(|(p, _)| p.at.dist(*at) <= SAME_PLACE * (1.0 + at.len())))
+        .map(|(at, walls)| JointSlot { point: SnapPoint { at, kind: SnapKind::Middle, body: body.clone() }, source: source.clone(), walls })
+        .collect()
+}
+
+/// Only two semicircles and two straight sides on a single closed rim qualify.
+/// Check the rim before asking the hole reader about the rest of the body.
+fn slot_rim(body: &Body, edges: &[(u32, bool)]) -> Option<([usize; 2], Vec3)> {
+    let [a, b, c, d] = edges else { return None };
+    let line = |e: u32| body.edge_curve(e as usize).is_some_and(|c| matches!(c.kind(), EdgeCurveKind::Line));
+    let (first, second) = if line(a.0) && line(c.0) {
+        (b.0, d.0)
+    } else if line(b.0) && line(d.0) {
+        (a.0, c.0)
+    } else {
+        return None;
+    };
+    let end = |e| solidcraft_kernel::edge_circle(body, e as usize).filter(|c| (c.angle.abs() - std::f64::consts::PI).abs() <= 1e-7);
+    let (p, q) = (end(first)?, end(second)?);
+    let at = p.center.lerp(q.center, 0.5);
+    (at.is_finite() && p.center.dist(q.center) > SAME && (p.radius - q.radius).abs() <= SAME).then_some(([first as usize, second as usize], at))
+}
+
+/// The hole reader already knows which walls form one inward-facing slot.
+/// Match both round edges by identity, never by how close two holes are.
+fn slot_middles(body: &Body, face: usize) -> Vec<(Vec3, [usize; 2])> {
+    let Some(loops) = body.topology().face_loops(face) else { return Vec::new() };
+    let mut rims = Vec::new();
+    let mut left = MAX_OUTLINE_EDGES;
+    for ring in &loops {
+        let TopoLoop::Edges(edges) = ring else { continue };
+        let Some(rest) = left.checked_sub(edges.len()) else { break };
+        left = rest;
+        if let Some(rim) = slot_rim(body, edges) {
+            rims.push(rim);
+        }
+    }
+    if rims.is_empty() {
+        return Vec::new();
+    }
+    let Ok(bores) = solidcraft_feature_holes::hole_stacks_route::hole_bores(body) else { return Vec::new() };
+    rims.into_iter()
+        .filter_map(|(ends, at)| {
+            let mut slots = bores.iter().filter(|b| b.slot.is_some() && b.rims.len() == 4 && ends.iter().all(|e| b.rims.binary_search(e).is_ok()));
+            let walls = slots.next()?.faces.as_slice().try_into().ok()?;
+            slots.next().is_none().then_some((at, walls))
+        })
+        .collect()
 }
 
 /// The points found on an item as snap points, a point found twice kept once.
