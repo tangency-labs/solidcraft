@@ -1517,6 +1517,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stitch,
             remove_original,
             tolerance,
+            steps,
+            level,
         } => {
             use crate::midsurface as mid;
             let max = val(vals, max_thickness, Kind::Length)?;
@@ -1553,17 +1555,24 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 None => 0.0,
             };
+            let level = level.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?;
+            let steps = match steps {
+                crate::MidsurfaceSteps::Apart => mid::StepMode::Apart,
+                crate::MidsurfaceSteps::OneLevel => mid::StepMode::Level(level),
+                crate::MidsurfaceSteps::Connected => mid::StepMode::Connected,
+            };
             let defaults = mid::Options::default();
             let opts = mid::Options {
                 min_thickness: min,
                 max_thickness: max,
                 min_aspect: min_aspect.unwrap_or(defaults.min_aspect),
                 mid_tolerance,
+                steps,
                 ..defaults
             };
             let analysis = mid::analyze(&mb.body, &opts)?;
             let chosen = mid::pairs_at(&mb.body, &analysis, &points)?;
-            let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
+            let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below, steps };
             let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, *stitch)?;
             let notes = mid::report_chosen(&analysis, &chosen, &sheets);
             mid::something_built(&sheets, &notes)?;

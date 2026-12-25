@@ -3,8 +3,8 @@
 
 use serde_json::Value;
 use solidcraft_doc::{
-    BlendSide, EdgeContinuity, Expr, ExtendMode, ExtendTo, FaceAt, FeatureKind, FilletTrim, PatchContinuity, PlaneRef, ProfileSel, RuledCorners,
-    RuledMode, SurfaceFilletType, TrimCurves, expr::Kind,
+    BlendSide, EdgeContinuity, Expr, ExtendMode, ExtendTo, FaceAt, FeatureKind, FilletTrim, MidsurfaceSteps, PatchContinuity, PlaneRef, ProfileSel,
+    RuledCorners, RuledMode, SurfaceFilletType, TrimCurves, expr::Kind,
 };
 use solidcraft_doc::{BodyName, SketchId};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -118,7 +118,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_midsurface")
         .contract(&MIDSURFACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); tolerance?: expr (how far a freeform wall's sheet may lie from its true mid-surface; default 1% of the wall's thickness, at most 0.05 mm). The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, round walls, and freeform walls: two faces of any kind, one the other's offset, proved within the tolerance), joined where flat and round walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered", feature_common_doc!())),
+        .params(concat!("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); tolerance?: expr (how far a freeform wall's sheet may lie from its true mid-surface; default 1% of the wall's thickness, at most 0.05 mm); steps?: apart|one_level|connected (default apart; where a wall steps in thickness, at a pad, a recess or a change of plate: apart, each thickness is a wall of its own; one_level, one sheet runs through the whole wall; connected, each thickness has its sheet halfway through it and a face joins the two at the step); level?: expr (with steps one_level: how far the sheet lies from the wall's flat side; default halfway through its main wall). The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, round walls, and freeform walls: two faces of any kind, one the other's offset, proved within the tolerance), joined where flat and round walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered", feature_common_doc!())),
     CommandSpec::new("surface.midsurface_analyze", "Midsurface Analysis", crate::checked!("surface.midsurface_analyze", midsurface_analyze))
         .noundo().read_only()
         .icon("surface_midsurface")
@@ -1031,6 +1031,30 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(e) = &suppress {
         check_expr(s, e, Kind::Length, cmd, "suppress_holes_below")?;
     }
+    let steps = match p.get("steps") {
+        None | Some(Value::Null) => MidsurfaceSteps::Apart,
+        Some(v) => match v.as_str() {
+            Some("apart") => MidsurfaceSteps::Apart,
+            Some("one_level") => MidsurfaceSteps::OneLevel,
+            Some("connected") => MidsurfaceSteps::Connected,
+            _ => return Err(bad(cmd, "`steps` must be apart, one_level or connected")),
+        },
+    };
+    // A bare level is in the design's unit, as the limits are.
+    let level = match optional_expr(p, "level", cmd)?.map(|e| Expr::from(s.doc.with_design_unit(&e, Kind::Length))) {
+        None => None,
+        Some(e) => {
+            let v = built_length(s, &e).map_err(|err| bad(cmd, format!("level: {err}")))?;
+            Some((e, v))
+        }
+    };
+    let level_at = level.as_ref().map(|(_, v)| *v);
+    if level.is_some() && steps != MidsurfaceSteps::OneLevel {
+        return Err(bad(cmd, "`level` places the sheet of a wall that steps when `steps` is one_level: leave it out, or give that"));
+    }
+    if level_at.is_some_and(|v| !(v.is_finite() && v >= 0.0)) {
+        return Err(bad(cmd, "`level` must be 0 or more: how far the sheet lies from its wall's flat side"));
+    }
     let input = midsurface_input(s, p, cmd)?;
     let opts = mid::Options {
         min_thickness: input.min,
@@ -1038,6 +1062,11 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         min_aspect: input.min_aspect,
         tolerance: 0.0,
         mid_tolerance: input.tolerance,
+        steps: match steps {
+            MidsurfaceSteps::Apart => mid::StepMode::Apart,
+            MidsurfaceSteps::OneLevel => mid::StepMode::Level(level_at),
+            MidsurfaceSteps::Connected => mid::StepMode::Connected,
+        },
     };
     let analysis = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
     // The pairs asked for, or the confident ones (and those for review, when asked).
@@ -1052,6 +1081,11 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         excluded.push(face);
     }
     chosen.retain(|x| !x.faces.iter().any(|f| excluded.contains(f)));
+    // A sheet on one level runs through every step of its wall: the feature stores them all, so
+    // that a rebuild finds the same wall.
+    if steps == MidsurfaceSteps::OneLevel {
+        chosen = mid::with_their_steps(&input.body, &analysis, chosen, &excluded);
+    }
     if chosen.is_empty() {
         let review = analysis.pairs.iter().filter(|x| x.confidence == mid::Confidence::Review).count();
         return Err(bad(
@@ -1081,6 +1115,8 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         stitch,
         remove_original: !keep_original,
         tolerance: input.tolerance_expr,
+        steps,
+        level: level.map(|(e, _)| e),
     };
     add_feature(s, p, kind)
 }
@@ -1095,6 +1131,7 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
         min_aspect: input.min_aspect,
         tolerance: 0.0,
         mid_tolerance: input.tolerance,
+        steps: mid::StepMode::Apart,
     };
     let a = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
     let c = mid::completeness(&a, &mid::confident(&a));
