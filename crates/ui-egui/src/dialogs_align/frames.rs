@@ -36,7 +36,12 @@ pub(crate) fn configure(d: &mut Dialog, on: bool) {
             let side = if on { SelInput::frame(i.label) } else { SelInput::new(i.label, plain, false) };
             *i = SelInput { items: std::mem::take(&mut i.items), from_face: std::mem::take(&mut i.from_face), ..side };
         }
-        i.accept = if on { plain | oriented } else { plain };
+        i.accept = plain;
+        if on {
+            i.accept |= oriented;
+            // The hint names components, which only the Components mode takes.
+            i.tip = SelInput::frame(i.label).tip.filter(|_| components);
+        }
     }
 }
 

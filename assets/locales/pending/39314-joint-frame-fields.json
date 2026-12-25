@@ -1,8 +1,8 @@
 {
   "en": {
-    "pick.frame_tip": "Click a component or a joint origin, in the view or in the Browser, or a plane, axis, face, edge or point."
+    "pick.frame_tip": "Click a component in the Browser, a joint origin in the view or in the Browser, or a plane, axis, face, edge or point."
   },
   "de": {
-    "pick.frame_tip": "Klicken Sie in der Ansicht oder im Browser auf eine Komponente oder einen Gelenkursprung oder auf eine Ebene, Achse, Fläche, Kante oder einen Punkt."
+    "pick.frame_tip": "Klicken Sie auf eine Komponente im Browser, auf einen Gelenkursprung in der Ansicht oder im Browser oder auf eine Ebene, eine Achse, eine Fläche, eine Kante oder einen Punkt."
   }
 }
