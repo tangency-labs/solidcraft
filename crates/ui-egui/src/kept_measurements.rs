@@ -299,7 +299,7 @@ fn readout(app: &SolveApp, kept: &KeptMeasurement, row: Option<&Value>, chosen: 
 }
 
 /// The faces, edges and bodies a measured row names, every piece of a split one.
-fn measured_items(app: &SolveApp, row: &Value) -> Vec<Sel> {
+fn measured_items(row: &Value) -> Vec<Sel> {
     let found = |item: &Value| {
         let body = item["body"].as_str()?.to_owned();
         if item["state"].as_str() != Some("ok") {
@@ -382,7 +382,7 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
     }
 
     let lit: Vec<Sel> = match &chosen_row {
-        Some((_, Some(row))) => measured_items(app, row).iter().flat_map(|sel| crate::viewport::grouped_selection(&app.session, sel)).collect(),
+        Some((_, Some(row))) => measured_items(row).iter().flat_map(|sel| crate::viewport::grouped_selection(&app.session, sel)).collect(),
         _ => Vec::new(),
     };
     if app.kept_measurements.lit != lit {
@@ -474,7 +474,7 @@ fn chosen_rows(
             chosen.picking = true;
             draft.error.clear();
             // What is still there stays picked when something else is missing.
-            let found = row.map(|row| measured_items(app, row)).unwrap_or_default();
+            let found = row.map(measured_items).unwrap_or_default();
             crate::dialogs::clear_input(d, 0);
             if found.len() < kept.items.len() {
                 for sel in found {
@@ -514,4 +514,10 @@ pub(crate) fn settle(h: &mut crate::scenario::Harness) {
 #[cfg(test)]
 pub(crate) fn hold(h: &crate::scenario::Harness) -> Arc<std::sync::Mutex<()>> {
     h.app.kept_measurements.held.clone()
+}
+
+/// Whether a measuring runs.
+#[cfg(test)]
+pub(crate) fn measuring(h: &crate::scenario::Harness) -> bool {
+    h.app.kept_measurements.job.is_some()
 }

@@ -913,6 +913,102 @@ fn each_value_of_a_kept_measurement_is_measured_and_says_whether_it_is_exact() {
     }
 }
 
+/// Each item of the list says which face or edge it is now and where, in the words
+/// `measurement.add` takes: given back, they keep the same measurement, in a moved placement too.
+#[test]
+fn the_items_of_a_kept_measurement_can_be_given_back() {
+    let mut s = plate_pin_and_stop();
+    keep_the_three(&mut s);
+    let rim = json!({"type": "edge", "body": "Plate", "at": [25.0, 20.0, 10.0]});
+    run(&mut s, "measurement.add", json!({"value": "length", "items": [rim]}));
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Pin"}]}));
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Stop"]}));
+    let stop = s.doc.occurrences[0].id;
+    run(&mut s, "occurrence.move", json!({"occurrence": stop, "translate": [5, 0, 0], "capture": true}));
+    let rows = kept(&mut s);
+    assert_eq!(rows.len(), 5);
+    assert!((rows[1]["mm"].as_f64().unwrap() - 5.3).abs() < 1e-6, "{}", rows[1]);
+    for row in &rows {
+        let items: Vec<Value> = row["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                assert_eq!(item["type"] == "body", item.get("index").is_none() && item.get("at").is_none(), "{item}");
+                let mut again = serde_json::Map::new();
+                again.extend(["type", "body", "index", "at"].iter().filter_map(|k| Some(((*k).to_string(), item.get(*k)?.clone()))));
+                Value::Object(again)
+            })
+            .collect();
+        let again = run(&mut s, "measurement.add", json!({"value": row["value"], "items": items}));
+        for key in ["mm", "mm3", "exact", "items"] {
+            assert_eq!(again.get(key), row.get(key), "{key}: {again}, not {row}");
+        }
+    }
+    // What is not in the model now has no place to name.
+    run(&mut s, "timeline.suppress", json!({"features": ["Pin"], "suppressed": true}));
+    let gone = &kept(&mut s)[0]["items"][0];
+    assert!(gone["state"] == "not_now" && gone.get("index").is_none() && gone.get("at").is_none(), "{gone}");
+}
+
+/// What a click picks, as `measurement.add` takes it, or why the design can't keep it. The command
+/// refuses the same, so a button that is on never fails for what was picked.
+#[test]
+fn a_pick_becomes_an_item_of_a_kept_measurement_or_says_why_not() {
+    use crate::{NotKept, Sel};
+    use cad_values::Vec3;
+    let (_, dir) = session("kept-mesh");
+    let mut s = plate_pin_and_stop();
+    let st = s.world_state().unwrap();
+    let wall = |x: f64| {
+        let at = Vec3::new(x, 20.0, 5.0);
+        (solidcraft_doc::appearance::face_index_at(st.body("Plate").unwrap(), at).unwrap(), at)
+    };
+    let ((side, on_side), (hole, in_hole)) = (wall(60.0), wall(25.0));
+    let pick = Sel::Face { body: "Plate".into(), index: side, point: on_side };
+    assert_eq!(s.measurement_item(&pick), Ok(json!({"type": "face", "body": "Plate", "index": side, "at": [60.0, 20.0, 5.0]})));
+    // A click on one piece of a wall can stand for another one, which the point is not on.
+    let pick = Sel::Face { body: "Plate".into(), index: hole, point: on_side };
+    assert_eq!(s.measurement_item(&pick), Ok(json!({"type": "face", "body": "Plate", "index": hole})));
+    let whole = Sel::Body { name: "Pin".into() };
+    assert_eq!(s.measurement_item(&whole), Ok(json!({"type": "body", "body": "Pin"})));
+    for (sel, value) in [(Sel::Face { body: "Plate".into(), index: hole, point: in_hole }, "diameter"), (pick, "area"), (whole, "volume")] {
+        let item = s.measurement_item(&sel).unwrap();
+        run(&mut s, "measurement.add", json!({"value": value, "items": [item]}));
+    }
+
+    let stl = dir.join("cube.stl").to_string_lossy().to_string();
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 20, "width": 20, "height": 20}));
+    run(&mut cube, "file.export", json!({"path": stl}));
+    run(&mut s, "file.insert_mesh", json!({"path": stl}));
+    let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+    let origin = Vec3::new(0.0, 0.0, 0.0);
+    for (sel, why) in [
+        (Sel::Vertex { body: "Plate".into(), point: origin }, NotKept::Point),
+        (Sel::Profile { sketch: 1, index: 0 }, NotKept::Sketch),
+        (Sel::ConstructionPoint { name: "Point1".into(), feature: None }, NotKept::Construction),
+        (Sel::Face { body: mesh.clone(), index: 0, point: origin }, NotKept::Mesh),
+        (Sel::Edge { body: mesh.clone(), index: 0, point: origin }, NotKept::Mesh),
+    ] {
+        assert_eq!((s.measurement_refusal(&sel), s.measurement_item(&sel)), (Some(why), Err(why)), "{sel:?}");
+    }
+    let e = refusal(&mut s, "measurement.add", json!({"value": "area", "items": [{"type": "face", "body": mesh, "index": 0}]}));
+    assert!(e.contains("mesh body"), "{e}");
+}
+
+/// The Measure window lists them beside its thread and stops when the design changes meanwhile.
+#[test]
+fn listing_kept_measurements_stops_when_it_is_cancelled() {
+    let mut s = plate_pin_and_stop();
+    keep_the_three(&mut s);
+    let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let stopped = solidcraft_doc::progress::watch(progress, || s.execute("measurement.list", &json!({})));
+    assert!(matches!(stopped, Err(crate::EngineError::Cancelled(_))), "{stopped:?}");
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+}
+
 /// A saved measurement this version can't read, or one edited by hand, is kept as it is, says so
 /// and never stops the list.
 #[test]
