@@ -73,7 +73,7 @@ impl Equirect {
 
     /// Make the rows beside the poles agree on the light at the pole. A pole is one direction, and
     /// what is read there is the mean of two opposite texels ([`Equirect::sample`], the shader's
-    /// `studio_tap`): each pair is shifted to the mean of its row, which keeps the slope across the
+    /// `studio_light`): each pair is shifted to the mean of its row, which keeps the slope across the
     /// pole. Without it the pairs differ by up to 5 % of the light, a faint fan of its own (#40301).
     fn level_poles(&mut self) {
         let (w, h) = (self.width, self.height());
@@ -91,7 +91,7 @@ impl Equirect {
         }
     }
 
-    /// Bilinear radiance along the unit direction `d`, across the poles as the shader's `studio_tap`.
+    /// Bilinear radiance along the unit direction `d`, across the poles as the shader's `studio_light`.
     fn sample(&self, d: [f32; 3]) -> [f32; 3] {
         let (u, v) = uv(d);
         let (fx, fy) = (u * self.width as f32 - 0.5, v * self.height() as f32 - 0.5);
