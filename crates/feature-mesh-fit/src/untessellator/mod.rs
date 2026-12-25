@@ -48,9 +48,9 @@ pub struct Reconstruction {
     pub tolerance: f64,
     /// Places read as one or two bands of cylinders or cones whose corners are on one sphere or torus too.
     pub also_round: usize,
-    /// Tori read as one round face whose two rows of facets may as well be two bands of cylinders or cones.
+    /// Spheres and tori read as one round face whose two rows of facets may as well be two bands of cylinders or cones.
     pub also_bands: usize,
-    /// How far the middles of the sides of those tori's facets are from them, at most (mm).
+    /// How far the middles of the sides of those faces' facets are from them, at most (mm).
     pub also_bands_off: f64,
     mesh: mesh::Mesh,
     /// The next painting to try ([`Reconstruction::or_else`]).

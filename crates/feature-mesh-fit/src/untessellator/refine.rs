@@ -424,9 +424,9 @@ const UNEVEN_RING: f64 = 1.05;
 /// it was.
 pub(crate) const ALSO_ROUND: &str = "uneven bands, also on one sphere or torus: two cylinders or cones";
 
-/// How part_uneven_bands types a torus it leaves whole though its two rows may as well be two bands: it stands off
+/// How part_uneven_bands types a sphere or torus it leaves whole though its two rows may as well be two bands: it stands off
 /// the middles of the facets' sides, which the conversion has to say.
-pub(crate) const ALSO_BANDS: &str = "a torus in two rows, which may be two cylinders or cones";
+pub(crate) const ALSO_BANDS: &str = "a sphere or torus in two rows, which may be two cylinders or cones";
 
 /// How part_uneven_bands and round_beside_bands type a sphere or torus they leave as facets.
 const UNDECIDED: &str = "undecided: a round goes on past a band read with it";
@@ -866,18 +866,19 @@ pub fn leave_as_facets(g: &mut Group) {
     (g.kind, g.fit, g.max_deviation, g.freeform, g.typed_by) = (None, None, f64::NAN, None, UNDECIDED);
 }
 
-/// Whether group `gi`, on the torus `round`, may as well be two bands, though nothing says that they are
+/// Whether group `gi`, on the sphere or torus `round`, may as well be two bands, though nothing says that they are
 /// (Rows::off_round): any three circles round one axis are on some torus, so two rows that turn alike may be two equally
-/// long bands. They are taken for a round without a word where they turn as far as the mesh's steps round the axis do
-/// (Rows::as_the_steps), or where a face beside them runs on smoothly from it (runs_smoothly_into), as a shaft does from
-/// the round at its end. A sphere is left out, three circles being on one only by a rare chance, and so is a torus that
-/// goes on as a round.
+/// long bands, and now and then the three are on a sphere too, within the tolerance. They are taken for a round without
+/// a word where they turn as far as the mesh's steps round the axis do (Rows::as_the_steps), or where a face beside them
+/// runs on smoothly from it (runs_smoothly_into), as a shaft does from the round at its end. A sphere with a row up to
+/// its pole is left out, bands meeting there square to the axis only by chance, and so is a round that goes on.
 fn may_be_bands(gi: usize, mesh: &Mesh, groups: &[Group], owner: &[i64], round: &Surface) -> bool {
     let tris = &groups[gi].tris;
     let Some(at) = tris.first().map(|&t| mesh.centroids[t]) else { return false };
     rows_on_round(tris, mesh, round).is_some_and(|rows| {
         let told = rows.uneven(mesh.exact()) || implausible(round, at, mesh.diagonal);
-        rows.ring && !rows.goes_on && (told || !rows.as_the_steps() && !runs_smoothly_into(gi, mesh, groups, owner, round))
+        let to_pole = !rows.ring && rows.circles.iter().flatten().any(|&(_, r)| r <= mesh.exact());
+        !to_pole && !rows.goes_on && (told || !rows.as_the_steps() && !runs_smoothly_into(gi, mesh, groups, owner, round))
     })
 }
 
@@ -3437,6 +3438,23 @@ mod tests {
         put_face(&shaft, &mut groups, &mut owner, 0, (on_ring, ring), None, "");
         put_face(&shaft, &mut groups, &mut owner, 1, (on_shaft, cylinder), None, "");
         assert_eq!(read(&shaft, &mut groups, &mut owner), Some(Kind::Torus));
+    }
+
+    /// Two rows of 25° on a ball, 24 round (15° a step), may as well be two equally long cones, so the ball is marked for
+    /// the conversion to say. One in rows of 30°, 12 round, has nothing to say, nor has one whose second row ends at its
+    /// pole.
+    #[test]
+    fn a_ball_that_may_be_two_bands_is_marked() {
+        let told = |mesh: &Mesh, ball: Surface| {
+            let mut groups = one_group(mesh, Some(ball));
+            assert_eq!(part_uneven_bands(mesh, &mut groups, &mut vec![0i64; mesh.count]), 0);
+            assert_eq!((groups.len(), groups[0].kind), (1, Some(Kind::Sphere)));
+            groups[0].typed_by == ALSO_BANDS
+        };
+        let ball = Surface::Sphere { center: [0.0; 3], radius: 14.71 };
+        assert!(told(&rows_on(0.0, 14.71, 24, [10.0, 35.0, 60.0]), ball));
+        assert!(!told(&rows_on(0.0, 14.71, 12, [0.0, 30.0, 60.0]), ball));
+        assert!(!told(&rows_on(0.0, 14.71, 24, [40.0, 65.0, 90.0]), ball));
     }
 
     /// Directions are counted round the circle: two 0.1° apart across ±180° are one, however the axis' frame
