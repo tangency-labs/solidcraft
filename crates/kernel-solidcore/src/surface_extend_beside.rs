@@ -6,7 +6,6 @@
 use std::collections::BTreeSet;
 
 use solidcore_record::Vec3;
-use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::op_values::SidePart;
 
 use crate::Result;
