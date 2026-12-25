@@ -1827,7 +1827,7 @@ pub(crate) fn paint_sketch_path(points: &[cad_values::Vec3], mode: u8, phase: f6
         }
         return;
     }
-    let unit = solidcraft_engine::view::grid_step(proj.cam.half_height()).0;
+    let unit = crate::viewport::dash_unit(proj.cam.half_height());
     for (a, b) in crate::viewport::sketch_segments(points, mode, unit, phase) {
         if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
             painter.line_segment([a, b], stroke);

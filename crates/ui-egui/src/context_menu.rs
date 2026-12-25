@@ -194,6 +194,9 @@ pub enum Target {
     LoftOutline,
     /// The cage of the T-spline Surface being edited: Split in Four, Finish, Cancel (#446).
     TsplineCage,
+    /// A rim marker of a T-spline Fill, in the Opening tool or the cage editor: Corner, Straight,
+    /// Remove.
+    TsplineRimMark,
     /// A component's Bodies, Sketches or Construction folder, under the design (`scope` `c0`)
     /// or a placement (`o:<path>`), or the design's Canvases folder (`c0`).
     Folder {
@@ -347,6 +350,8 @@ pub struct MenuState {
     pub confirm: Option<crate::delete::Pending>,
     /// A selected part has no free joint value for the explicit assembly Move command.
     pub(crate) joint_move_warning: Option<crate::joint_handles::Blocked>,
+    /// Extract to File's full check for the open component menu.
+    pub(crate) extract_trial: ExtractTrial,
     /// Identical copies Extract to File found, waiting to be linked too.
     pub link_copies: Option<crate::linked_source::Copies>,
     /// The Properties window: title and measurements.
@@ -376,6 +381,8 @@ pub struct MenuState {
     /// The model line under the cursor when the sheet's menu opened: its view and the body that
     /// drew it, which Hide in This View leaves out of that view (#22107).
     pub drawing_line: Option<(u64, solidcraft_engine::drawing_view::Shown)>,
+    /// The automatic centre mark or line a right-click on the sheet landed on (#34859).
+    pub auto_mark: Option<solidcraft_engine::drawing_scene::AutoMarkState>,
     /// The parts list under the cursor when the sheet's menu opened. A table is not one of the
     /// selection's objects, so the menu is the list's, and Renumber numbers that list (#22861).
     pub(crate) parts_list: Option<u64>,
@@ -886,6 +893,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::TsplineCage => crate::tspline_edit::menu_items(app),
+        Target::TsplineRimMark => crate::tspline_rim::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
         Target::JointOrigin { name } => joint_origin_items(app, name),
         Target::Link { index } => link_items(app, *index),
@@ -1246,7 +1254,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if let Some(f) = feature.filter(|_| !rule.many) {
         items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
-        items.extend(crate::timeline::kept_items(&app.session.doc, id));
+        items.extend(crate::timeline::kept_items(&app.session, id));
     }
     // With the history in the browser its rows put features in timeline folders, as the
     // History's feature menu does (#7221).
@@ -1282,7 +1290,20 @@ fn tool(app: &SolveApp, id: &str, label: &str, enabled: bool) -> Item {
 fn drawing_items(app: &SolveApp) -> Vec<Item> {
     use solidcraft_engine::doc::ids::encode;
     let mut v = Vec::new();
+    if app.session.sheet_sketching() {
+        v.extend(alignment_items(&app.session.selection));
+        if !v.is_empty() {
+            v.push(Item::sep());
+        }
+    }
     let drawing = app.session.drawing("drawing.inspect").ok();
+    // An automatic centre mark or line under the right-click is hidden from its view (#34859).
+    if let Some(mark) = &app.menu.auto_mark {
+        let label = if mark.line { tr!(app, "ui.drawing_auto_mark.hide_line") } else { tr!(app, "ui.drawing_auto_mark.hide_mark") };
+        let at = json!({"view": encode(mark.view), "reference": crate::drawing_sheet_page::auto_marks::reference(mark)});
+        v.push(act(HIDE_AUTO_MARK, label, "eye").with(at).key("Del"));
+        v.push(Item::sep());
+    }
     // On a parts list the menu is the list's: Renumber numbers it, and the selection's rows stay out.
     let list = app.menu.parts_list.filter(|_| drawing.is_some());
     if let Some(table) = list {
@@ -1308,6 +1329,10 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                     act("ui.drawingHideBody", "Hide in This View", "eye")
                         .with(json!({"view": encode(*view), "path": shown.path, "body": shown.body})),
                 );
+            }
+            // The automatic centre marks and lines hidden from the view come back together.
+            if drawing.view(*one).and_then(|view| view.centre_marks.as_ref()).is_some_and(|rule| !rule.exclude.is_empty()) {
+                v.push(act(SHOW_HIDDEN_AUTO_MARKS, tr!(app, "ui.drawing_auto_mark.show_hidden"), "eye").with(json!({"view": encode(*one)})));
             }
             for (copy, id, label) in [(false, MOVE_TO_SHEET, "Move View to Sheet"), (true, COPY_TO_SHEET, "Copy View to Sheet")] {
                 let mut flyout = cmd(app, id, label);
@@ -1359,6 +1384,10 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
 }
 
 pub(crate) const MOVE_TO_SHEET: &str = "drawing.view.move_to_sheet";
+/// The sheet menu's Hide Center Mark (or Line) for an automatic one (#34859).
+pub(crate) const HIDE_AUTO_MARK: &str = "ui.drawingHideAutoMark";
+/// A view's menu's Show Hidden Center Marks.
+pub(crate) const SHOW_HIDDEN_AUTO_MARKS: &str = "ui.drawingShowHiddenAutoMarks";
 pub(crate) const TITLE_LOGO: &str = "ui.drawingTitleLogo";
 pub(crate) const TITLE_LOGO_REMOVE: &str = "ui.drawingTitleLogoRemove";
 
@@ -1737,6 +1766,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // Swap Shown and Hidden can leave only Origin items or joints hidden; Show All shows them.
         let anything_hidden = can_unisolate
             || !vis.hidden_sketches.is_empty()
+            || !vis.hidden_sketch_copies.is_empty()
             || !vis.hidden_folders.is_empty()
             || !vis.hidden_origin.is_empty()
             || !vis.hidden_joints.is_empty();
@@ -2406,7 +2436,11 @@ fn sketches_hidden(app: &SolveApp) -> bool {
     let s = &app.session;
     let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == "sketches").map(|g| format!("/g{}", g.id)).collect();
     let held: std::collections::BTreeSet<u64> = s.model.state().sketches.iter().map(|x| x.feature).collect();
-    s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Sketch { .. }) && held.contains(&f.id) && !crate::browser::sketch_visible(app, f.id))
+    s.visibility.hidden_sketch_copies.iter().any(|(id, paths)| held.contains(id) && !paths.is_empty())
+        || s.doc
+            .features
+            .iter()
+            .any(|f| matches!(f.kind, FeatureKind::Sketch { .. }) && held.contains(&f.id) && !crate::browser::sketch_visible(app, f.id))
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/sketches") || groups.iter().any(|g| k.ends_with(g.as_str())))
 }
 
@@ -2514,14 +2548,10 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
         }
     } else if id != 0 {
         // Offered even when the component can't go, greyed out with the reason (#18623).
-        own.push(
-            act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(app.session.extract_refusal(id)),
-        );
+        own.push(act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
         // The part file of a Linked design (`.scprt`), offered only at the top of the design.
         if doc.components.iter().any(|c| c.id == id && c.parent == 0) {
-            own.push(
-                act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(app.session.extract_refusal(id)),
-            );
+            own.push(act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
         }
     }
     if id == 0 {
@@ -2769,12 +2799,43 @@ fn break_link(app: &SolveApp, sk: &solidcraft_engine::sketch::Sketch, ents: &[St
 }
 
 fn alignment_items(selection: &[Sel]) -> Vec<Item> {
-    let Some(points) = crate::selection::alignment_points(selection) else { return Vec::new() };
+    // A selected constraint glyph does not change which sketch points alignment takes.
+    let geometry: Vec<_> = selection.iter().filter(|s| !matches!(s, Sel::SketchConstraint { .. })).cloned().collect();
+    let Some(points) = crate::selection::alignment_points(&geometry) else { return Vec::new() };
     vec![
         act("ui.horizontalConstraint", "Horizontal Constraint", "c_hv")
             .with(json!({"points": points, "mode": "horizontal", "if_redundant": "refuse"})),
         act("ui.verticalConstraint", "Vertical Constraint", "c_hv").with(json!({"points": points, "mode": "vertical", "if_redundant": "refuse"})),
     ]
+}
+
+/// Selected letters can span several text links in one group. A crossing line
+/// splits a letter into profiles but never determines which group owns it.
+fn selected_letter_group<'a>(app: &SolveApp, ss: &'a solidcraft_engine::doc::SolvedSketch) -> Option<&'a str> {
+    let mut group = None;
+    let mut letters = std::collections::HashSet::new();
+    for selection in &app.session.selection {
+        let Sel::Profile { sketch, index } = selection else { return None };
+        if *sketch != ss.feature {
+            return None;
+        }
+        if letters.contains(index) {
+            continue;
+        }
+        let owner = ss
+            .profiles
+            .get(*index)?
+            .curve_ids()
+            .iter()
+            .filter(|id| ss.sketch.curve_index(id).is_some_and(|ci| ss.sketch.is_text_curve(ci)))
+            .find_map(|id| ss.sketch.group_of(id))?;
+        if group.is_some_and(|id| id != owner.id.as_str()) {
+            return None;
+        }
+        group = Some(owner.id.as_str());
+        letters.extend(crate::sketch_text::text_profiles(&app.session, *sketch, *index)?);
+    }
+    group
 }
 
 /// Sketch entity items: construction, fix, delete, dimension and the constraints the selection
@@ -2871,9 +2932,18 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.delete", "Delete", "delete").key("Del"));
             v.push(Item::sep());
         }
-        if crate::sketch_text::selected_entity(app).is_some() {
-            v.push(cmd(app, "sketch.edit_text", "Edit Text"));
-            v.extend(explode_text(app));
+        if let Some(group) = selected_letter_group(app, ss) {
+            v.extend(group_items(app, sid, group, true));
+        }
+        if let Some(entity) = crate::sketch_text::selected_entity(app) {
+            let in_group = ss.sketch.group_of(&entity);
+            if !in_group.is_some_and(|g| !g.is_open()) {
+                v.push(cmd(app, "sketch.edit_text", "Edit Text"));
+                v.extend(explode_text(app));
+            }
+            if in_group.is_none() {
+                v.push(cmd(app, "sketch.group.make", "Make Group"));
+            }
         }
         v.push(cmd(app, "sketch.line", "Line"));
         v.push(cmd(app, "sketch.rectangle.two_point", "Rectangle"));
@@ -2896,12 +2966,13 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", "sketch_circ_pattern").with(json!({"pattern":pattern.id})));
         }
     }
-    // The group of the first selected member or axis line.
-    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c));
+    // The group of the first selected member, axis line, or selected text entity (including text points).
+    let text_entity = crate::sketch_text::selected_entity(app);
+    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c)).or_else(|| text_entity.as_deref().and_then(|e| ss.sketch.group_of(e)));
     if let Some(group) = in_group {
         v.extend(group_items(app, sid, &group.id, true));
     }
-    if crate::sketch_text::selected_entity(app).is_some() {
+    if !in_group.is_some_and(|g| !g.is_open()) && text_entity.is_some() {
         v.push(cmd(app, "sketch.edit_text", "Edit Text"));
         v.extend(explode_text(app));
     }
@@ -2953,8 +3024,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": lines })));
         v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": lines })));
     }
-    // Curves in no group can make one: Make Group as the ribbon starts it, with the selection.
-    if in_group.is_none() && curves.len() >= 2 {
+    // Curves in no group (or any curve of a text) can make one: Make Group as the ribbon starts
+    // it, with the selection.
+    if in_group.is_none() && (curves.len() >= 2 || curves.iter().any(|c| ss.sketch.curve_index(c).is_some_and(|i| ss.sketch.is_text_curve(i)))) {
         v.push(cmd(app, "sketch.group.make", "Make Group"));
     }
     // #20317: lines joined end to end on one straight line become one. The whole selection goes,
@@ -3106,9 +3178,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     let geometry: Vec<Sel> = app.session.selection.iter().filter(|s| !matches!(s, Sel::SketchConstraint { .. })).cloned().collect();
     let n = ents.len();
     let (l, p) = (lines.len(), points.len());
-    // Two points, or a point and a line, align horizontally or vertically: one row for each.
+    // Points, or a point and a line, align horizontally or vertically: one row for each.
     let mut align = Vec::new();
-    if p == 2 && n == 2 {
+    if p >= 2 && p == n {
         align.extend(alignment_items(&geometry));
     }
     if p == 1
@@ -3128,7 +3200,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     let mut c: Vec<Item> = solidcraft_engine::command_specs()
         .into_iter()
         .filter(|spec| spec.tab == "SKETCH" && spec.panel == "CONSTRAINTS" && spec.id != "sketch.constraint.fix")
-        // Two points, or a point and a line, have their own Horizontal and Vertical rows (`align`).
+        // Points, or a point and a line, have their own Horizontal and Vertical rows (`align`).
         .filter(|spec| {
             align.is_empty()
                 || !matches!(spec.id, "sketch.constraint.horizontal_vertical" | "sketch.constraint.horizontal" | "sketch.constraint.vertical")
@@ -3734,11 +3806,19 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             Some(Sel::Drawing { object, .. }) => app.session.drawing("drawing.inspect").is_ok_and(|drawing| drawing.view(*object).is_some()),
             _ => false,
         };
-        let line = if over_view { crate::drawing_sheet_page::line_under(app, at) } else { None };
+        // A parts list lies over the marks: the menu is the list's there.
         let list = crate::drawing_sheet_page::parts_list_under(app);
+        // An automatic centre mark or line under the pointer is picked on its own: the menu is its.
+        // Its ends reach past the view, so it is looked for off the view too, as a click does.
+        let mark = if list.is_none() { crate::drawing_sheet_page::auto_mark_under(app, at) } else { None };
+        let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
-        open_on_sheet(app, at, held, under);
+        if let Some(mark) = &mark {
+            crate::drawing_sheet_page::auto_marks::pick(app, mark.clone());
+        }
+        open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
         app.menu.drawing_line = line;
+        app.menu.auto_mark = mark;
         app.menu.parts_list = list;
         app.menu.title_cell = cell;
         return;
@@ -3810,6 +3890,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             matches!(sel, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. })
                 || app.menu.ink_sketch.is_some()
                 || crate::sketch_text::entity_for_selection(app, &sel).is_some()
+                || matches!(sel, Sel::Profile { sketch, index } if Some(sketch) == app.session.active_sketch && crate::sketch_text::is_letter(&app.session, sketch, index))
         };
         if takes {
             select_under(app, at, before, sel);
@@ -3860,6 +3941,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.profile_sketch = None;
     app.menu.plane = None;
     app.menu.drawing_line = None;
+    app.menu.auto_mark = None;
     app.menu.parts_list = None;
     app.menu.title_cell = None;
     crate::select_other::close(app);
@@ -4093,6 +4175,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
         Target::TsplineCage => crate::tspline_edit::active(app),
+        Target::TsplineRimMark => crate::tspline_rim::menu_valid(app),
     };
     if found {
         return Ok(());
@@ -4154,6 +4237,79 @@ pub fn describe(app: &SolveApp) -> Value {
         // A rename begun in another design is given up at the next frame; never reported for this one.
         "rename": app.menu.rename.as_ref().filter(|r| r.session == app.session.uid).map(|r| r.text.clone()),
     })
+}
+
+/// Extract to File's full check for the component menu last opened: what was asked (the session,
+/// its revision and the component), the answer on its way, and the answer.
+#[derive(Default)]
+pub(crate) struct ExtractTrial {
+    asked: Option<(u64, u64, u64)>,
+    job: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    why: Option<String>,
+}
+
+impl ExtractTrial {
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
+/// Once a frame: while a component's menu is open, ask the full check beside the window, once for
+/// each revision of the design, and take its answer. A change to the design drops both.
+pub(crate) fn refresh_extract_trial(app: &mut SolveApp, ctx: &egui::Context) {
+    let now = (app.session.uid, app.session.revision);
+    if app.menu.extract_trial.asked.is_some_and(|(uid, revision, _)| (uid, revision) != now) {
+        app.menu.extract_trial = ExtractTrial::default();
+    }
+    if app.viewport.context_menu.is_some()
+        && let Target::Component { id } = app.menu.target
+        && id != 0
+        && app.menu.extract_trial.asked != Some((now.0, now.1, id))
+    {
+        // The cheap check's reason needs no trial.
+        let job = if app.session.extract_refusal(id).is_none() { try_extract_beside(&app.session, id) } else { None };
+        app.menu.extract_trial = ExtractTrial { asked: Some((now.0, now.1, id)), job, why: None };
+    }
+    let trial = &mut app.menu.extract_trial;
+    let Some(job) = &trial.job else { return };
+    match job.try_recv() {
+        Ok(why) => {
+            trial.why = why;
+            trial.job = None;
+            ctx.request_repaint();
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => trial.job = None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_extract_beside(session: &solidcraft_engine::Session, id: u64) -> Option<std::sync::mpsc::Receiver<Option<String>>> {
+    let mut copy = session.scratch();
+    // The trial reads the design's links from its folder.
+    copy.path = session.path.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("extract-trial".into())
+        .spawn(move || {
+            let _ = tx.send(copy.extract_trial_refusal(id));
+        })
+        .ok()?;
+    Some(rx)
+}
+
+/// No threads on the web: the trial would hold the window, so the entry keeps the cheap check.
+#[cfg(target_arch = "wasm32")]
+fn try_extract_beside(_session: &solidcraft_engine::Session, _id: u64) -> Option<std::sync::mpsc::Receiver<Option<String>>> {
+    None
+}
+
+/// Why Extract to File and Save as Part File are off for component `id`, or `None`: the cheap
+/// check, then the full one once it has answered for the design as it is.
+fn extract_refusal(app: &SolveApp, id: u64) -> Option<String> {
+    let trial = &app.menu.extract_trial;
+    app.session.extract_refusal(id).or_else(|| trial.why.clone().filter(|_| trial.asked == Some((app.session.uid, app.session.revision, id))))
 }
 
 /// Every entry of a target's menu, its rows first and then what their flyouts hold, level by

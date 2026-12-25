@@ -928,6 +928,28 @@ pub(crate) fn extrude_in_frame(
     made.0.map(Body::new)
 }
 
+/// [`extrude_in_frame`] of the record's `region` on `plane`, as it is: it is one simple region
+/// already, so it is not united or read back first.
+///
+/// # Errors
+/// As [`extrude_in_frame`].
+pub(crate) fn extrude_section(plane: &Plane, region: &Region2, levels: [f64; 2]) -> Result<Body> {
+    extrude_in_frame(&convert::plane(plane), &convert::region2(region), levels)
+}
+
+/// The region that `region`, without holes, passes through as it turns counter-clockwise by
+/// `angle` about its plane's origin ([`solidcore::sweep::swept_volume::turned::outline`]);
+/// `None` where the kernel does not show its outline.
+pub(crate) fn outline_turned(region: &Region2, angle: f64, tolerance: f64) -> Option<Region2> {
+    let mut turned = convert::region2(region);
+    turned.outer.segs = solidcore::sweep::swept_volume::turned::outline(
+        &turned.outer.segs,
+        angle,
+        tolerance.max(EXTRUDE_TOLERANCE),
+    )?;
+    Some(convert::record_region2(&turned))
+}
+
 /// A uniform prism along a plane's normal, as [`prism_section`] proves it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrismSection {
@@ -953,13 +975,30 @@ impl Answer for PrismSection {}
 pub fn prism_section(body: &Body, plane: &Plane) -> Result<Option<PrismSection>> {
     let f = convert::plane(plane);
     let s = read_body("prism_section", body, |k, b| Ok(measure::section(k, b, &f)))?;
-    Ok(s.map(|s| PrismSection {
+    Ok(s.as_ref().map(record_section))
+}
+
+/// [`prism_section`], a drawn profile's arcs extruded read as walls too
+/// ([`measure::section_extruded`]).
+///
+/// # Errors
+/// Those of the session.
+pub(crate) fn prism_section_extruded(body: &Body, plane: &Plane) -> Result<Option<PrismSection>> {
+    let f = convert::plane(plane);
+    let s = read_body("prism_section_extruded", body, |k, b| {
+        Ok(measure::section_extruded(k, b, &f))
+    })?;
+    Ok(s.as_ref().map(record_section))
+}
+
+fn record_section(s: &measure::PrismSection) -> PrismSection {
+    PrismSection {
         lo: s.lo,
         hi: s.hi,
         region: convert::record_region2(&s.region),
         tolerance: s.tolerance,
         volume: s.volume,
-    }))
+    }
 }
 
 /// Whether `a` and `b` are proved the same uniform prism ([`measure::equivalent`]): `None` when

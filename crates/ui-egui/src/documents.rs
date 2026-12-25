@@ -78,6 +78,13 @@ pub struct DocSlot {
     restore_views: bool,
 }
 
+impl DocSlot {
+    /// Drop cached Form state so the next switch reloads it from the session.
+    pub(crate) fn clear_forms(&mut self) {
+        self.forms = None;
+    }
+}
+
 /// What a design was doing when its tab was left, with the "Keep dialogs and tools open when
 /// switching designs" preference (`keep_work_on_tab_switch`, #9360): the open dialog with its
 /// picks and values, the Parameters and Design Properties windows with what was typed in them
@@ -5004,7 +5011,7 @@ pub fn duplicate(app: &mut SolveApp, i: usize) {
     let source = &app.session;
     let mut doc = (*source.doc).clone();
     let saved = source.model.saved(&source.doc);
-    doc.visibility = source.visibility.clone();
+    doc.set_visibility(source.visibility.clone());
     doc.name = tr!("document.copy_name", name = &doc.name);
     let mut copy = Session::opened_validating(doc, saved.as_ref(), source.validation());
     copy.mark_unsaved();
@@ -9889,6 +9896,49 @@ mod tests {
         assert_eq!((a.docs.closing, a.docs.count()), (Some(0), 2));
         close(&mut a, 0, true);
         assert_eq!(a.docs.count(), 1);
+    }
+
+    /// C56: with "Keep dialogs and tools open when switching designs", a Parting Draft dialog
+    /// waits in its own design as every dialog does (#9360): its plane, body and angle are there
+    /// again when the tab is shown again, and the other design gets none of it. Without the
+    /// preference the switch cancels it, as it cancels every dialog.
+    #[test]
+    fn a_parting_draft_dialog_waits_in_its_tab_with_the_preference() {
+        use solidcraft_engine::Sel;
+        use solidcraft_engine::doc::naming;
+        for keep in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.keep_work_on_tab_switch = keep;
+            h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, 0], "body_name": "Part"})).unwrap();
+            let state = h.app.session.model.state();
+            let part = state.body("Part").unwrap();
+            let point = cad_values::Vec3::new(0.0, 0.0, 0.0);
+            let name = naming::face_name_at_body(part, point).unwrap();
+            let (index, _) = naming::face_on_body(part, &name, point).unwrap();
+            h.app.session.selection = vec![Sel::Face { body: "Part".into(), index, point }];
+            h.app.start("solid.parting_draft");
+            h.frames(2);
+            if let Some(crate::dialogs::Kind::PartingDraft { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                *angle = "2 deg".into();
+            } else {
+                panic!("no Parting Draft dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.kind));
+            }
+            let picks: Vec<_> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.items.clone()).collect();
+            new_design(&mut h.app);
+            h.frames(2);
+            assert!(h.app.dialog.is_none(), "the other design gets no dialog (keep: {keep})");
+            switch(&mut h.app, 0);
+            h.frames(2);
+            match (keep, h.app.dialog.as_ref()) {
+                (true, Some(d)) => {
+                    assert!(matches!(&d.kind, crate::dialogs::Kind::PartingDraft { angle, .. } if angle == "2 deg"), "{:?}", d.kind);
+                    assert_eq!(d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>(), picks, "its picks are as they were");
+                }
+                (false, None) => {}
+                (keep, d) => panic!("keep: {keep}, dialog: {:?}", d.map(|d| &d.kind)),
+            }
+        }
     }
 
     /// #9360: a feature being edited keeps its history rolled back to it in its own design only,

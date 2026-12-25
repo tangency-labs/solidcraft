@@ -250,6 +250,7 @@ mod tests {
             about: None,
             factor: "1.001".into(),
             factors: None,
+            turn: None,
             keeps_thread_records: false,
         }
     }

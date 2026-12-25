@@ -444,28 +444,36 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     {
         return false;
     }
-    let stops: VecDeque<_> = match method {
+    let (stops, off_thread_break_link): (VecDeque<_>, bool) = match method {
         "engine.execute" | "command" => {
             let Some(cmd) = params.get("command").or(params.get("id")).and_then(Value::as_str) else { return false };
-            // External code is handed to the dedicated transaction worker, never replayed by the cursor.
+            // External code is handed to its own transaction worker, never replayed synchronously
+            // on the window thread by the cursor.
             if cmd.eq_ignore_ascii_case("plugin.run") {
                 return false;
             }
+            let spec = solidcraft_engine::find_command(cmd);
+            let off_thread_break_link = cfg!(not(target_arch = "wasm32"))
+                && app.apply_off_thread.is_some()
+                && app.preferences.agent_off_thread
+                && spec.is_some_and(|spec| spec.id == "component.break_link");
             let inner = params.get("params").cloned().unwrap_or(json!({}));
-            let label = solidcraft_engine::find_command(cmd).map_or("", |c| c.label);
-            stops(app, cmd, &inner).into_iter().map(|(at, world)| (at, label, world)).collect()
+            let label = spec.map_or("", |c| c.label);
+            let stops = stops(app, cmd, &inner).into_iter().map(|(at, world)| (at, label, world)).collect();
+            (stops, off_thread_break_link)
         }
         // A batch is acted out as one request; one the app refuses is answered at once.
         "engine.batch" => match params.get("commands").and_then(Value::as_array) {
             Some(steps) if crate::control::batch_refusal(steps).is_none() => {
-                batch_targets(steps).into_iter().map(|(at, label)| (at, label, None)).collect()
+                (batch_targets(steps).into_iter().map(|(at, label)| (at, label, None)).collect(), false)
             }
             _ => return false,
         },
         _ => return false,
     };
-    if s.speed == Speed::Instant {
-        // No animation: the command runs now; the pointer jumps to where it acted.
+    if s.speed == Speed::Instant || off_thread_break_link {
+        // No animation: the command runs now (or on the off-thread Break Link worker, which is
+        // never replayed synchronously on the window thread); the pointer jumps to where it acted.
         if let Some((last, _, world)) = stops.back() {
             app.agent.pos = Some(*last);
             app.agent.anchor = *world;
@@ -1051,5 +1059,84 @@ mod tests {
         assert_eq!((Speed::Times(1.0).label(), Speed::Times(2.5).label(), Speed::Instant.label()), ("1×".into(), "2.5×".into(), "Instant".into()));
         // Faster glides take less time.
         assert!(Speed::Times(5.0).times().0 < Speed::Times(1.0).times().0);
+    }
+
+    /// Off-thread `component.break_link` never queues a synchronous cursor `Job`, but still
+    /// preserves cursor feedback (position, anchor, and click ripple) at both Instant and timed
+    /// speeds while letting the off-thread worker take the request (#35347).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn off_thread_break_link_preserves_cursor_feedback_without_queuing_a_job() {
+        for speed in [json!("instant"), json!(1)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            let part_path = h.dir.join("part.sc");
+            let mut part = solidcraft_engine_app::session();
+            part.execute("solid.box", &json!({"body_name": "Part", "length": 10, "width": 10, "height": 10})).unwrap();
+            part.execute("file.save", &json!({"path": part_path})).unwrap();
+            let inserted = h.app.run("component.insert_design", json!({"path": part_path, "name": "LinkedPart"})).unwrap();
+            let comp = inserted["component"].as_u64().expect("inserted component id");
+            h.app.session.settle_feature_checks(true);
+            assert!(!h.app.session.provisional);
+            assert_eq!(h.app.session.doc.links.len(), 1);
+
+            h.app.ui.tab = "INSERT".into();
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = true;
+            assert_eq!(h.call("ui.agent_cursor", json!({"show": true, "speed": &speed}))["ok"], true);
+            h.frames(3);
+
+            let want = button("component.break_link").expect("Break Link target is on the INSERT tab");
+            h.app.agent.pos = None;
+            h.app.agent.anchor = Some(Vec3::new(1.0, 2.0, 3.0));
+            h.app.agent.ripples.clear();
+
+            // Direct `intercept` check: updates cursor feedback and declines to queue a cursor Job.
+            let (probe, _probe_reply) =
+                crate::control::ControlRequest::new("engine.execute", json!({"command": "component.break_link", "params": {"component": comp}}));
+            assert!(!intercept(&mut h.app, &probe), "off-thread break_link must not queue a cursor job at {speed}");
+            assert!(!h.app.agent.busy(), "cursor must stay idle at {speed}");
+            assert_eq!(h.app.agent.pos, Some(want), "cursor jumps to Break Link target at {speed}");
+            assert_eq!(h.app.agent.anchor, None, "toolbar target clears previous world anchor at {speed}");
+            assert_eq!(h.app.agent.ripples, [(want, h.app.now)], "click ripple emitted at {speed}");
+
+            // Full dispatch check: control pipeline preserves cursor feedback and offloads to worker.
+            h.app.agent.pos = None;
+            h.app.agent.anchor = Some(Vec3::new(4.0, 5.0, 6.0));
+            h.app.agent.ripples.clear();
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+            h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app.control_rx = Some(rx);
+            let (req, reply) =
+                crate::control::ControlRequest::new("engine.execute", json!({"command": "component.break_link", "params": {"component": comp}}));
+            tx.send(req).unwrap();
+            h.frame();
+
+            assert!(!h.app.agent.busy(), "dispatch must not queue a cursor job at {speed}");
+            assert_eq!(h.app.agent.pos, Some(want), "dispatch updates cursor position at {speed}");
+            assert_eq!(h.app.agent.anchor, None, "dispatch clears previous world anchor at {speed}");
+            assert!(
+                h.app.agent.ripples.iter().any(|(at, _)| *at == want),
+                "dispatch emits click ripple at Break Link target for {speed}: {:?}",
+                h.app.agent.ripples
+            );
+            assert!(h.app.control_job.is_some(), "request offloaded to Break Link worker at {speed}");
+            assert!(reply.try_recv().is_err(), "worker is gated off-thread at {speed}");
+
+            h.app.apply_gate = None;
+            let _ = gate_tx.send(());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let got = loop {
+                h.frame();
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                assert!(std::time::Instant::now() < deadline, "Break Link worker timed out at {speed}");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            assert_eq!(got["ok"], true, "{got}");
+            assert!(h.app.session.doc.links.is_empty(), "link broken off-thread at {speed}");
+        }
     }
 }

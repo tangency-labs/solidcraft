@@ -57,6 +57,10 @@ const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is 
 const REACHES_CURVED_CUT: &str =
     "a profile reaches a curved cut on the wall that cannot be wrapped yet (only edges along the axis, round it and a plane's cut across it can)";
 const NOT_FITTING: &str = "the sketch is not fitting the selected target face. Either scale the face up or the sketch down";
+/// Why a wrap is refused where the sketch plane is square to the axis and the profiles lie apart
+/// in the direction that then moves nothing along the wall (#37064).
+const ACROSS_AXIS: &str =
+    "this sketch plane is square to the cylinder's axis, so the profiles would all land at one height; draw them on a plane along the axis";
 /// Why an emboss is refused where the pick is as near two sides of the body under a profile.
 const AMBIGUOUS_SIDE: &str = "the picked point is as near two sides of the body under a profile; pick a point nearer the side to raise";
 /// Why an emboss is refused where its profiles cover a pole of a freeform face (#21347).
@@ -288,6 +292,10 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
             // A sketch point's angle about the axis and height along it, as the wall lays it out.
             let (tx, ty) = (plane.x.dot(tangent0), plane.y.dot(tangent0));
             let laid = |p: Vec2| ((u0 + p.x * tx + p.y * ty) / r, z0 + p.x * kx + p.y * ky);
+            let centres: Vec<[f64; 2]> = regions.iter().map(|reg| reg.centroid()).map(|c| [c.x, c.y]).collect();
+            if cad_geom::cylinder::stacks_at_one_height([kx, ky], [tx, ty], &centres, tol) {
+                return Err(refuse(ACROSS_AXIS));
+            }
             let eps = 1e-9 * (1.0 + body.size());
             // On a face of the wall: within its angles and heights, where its edges give them.
             let on_wall = |(theta, height): (f64, f64)| {

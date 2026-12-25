@@ -2,6 +2,8 @@
 
 `file.export_step` with `pmi: true` writes the model annotations' datums, geometric tolerances and dimensions into the STEP file as AP242 semantic PMI, on the faces and edges they control. Without `pmi` the file is the same as before.
 
+In the app, tick **Include GD&T and dimensions** under **File > Export > CAD & 2D > STEP options**. It starts off for each export, and is greyed out when the model has no GD&T or dimensions. The status line says how many were written, and Messages lists each one that was not, with the reason. An export without the tick says on the status line that they were left out.
+
 ```json
 {
   "command": "file.export_step",
@@ -36,13 +38,13 @@ What is written:
 
 Not written yet, each listed in `not_written`: frames on a dimension other than Ø or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from the centre of a circle on more than one curved face or of an ellipse, a count on a dimension other than Ø or R, a datum or frame on a counted dimension, and fits between two classes (`H7/g6`).
 
-The export is flat: for a design with components, list the bodies in `bodies`. `face_names` and `stamp` work with `pmi`.
+The export is flat: for a design with components, list the bodies in `bodies`, or give `visible_only: true` (the app lists every placed body). `face_names` and `stamp` work with `pmi`.
 
 [samples/pmi-block.step](samples/pmi-block.step) is a 40 × 30 × 10 mm block with datums A and B, flatness, perpendicularity, a Ø position Ⓜ and circular runout, as the writer writes it today (a test keeps it current).
 
 ## Reading it back
 
-`file.insert_step` with `pmi: true` reads the semantic PMI of a STEP file read by SolidCraft's own reader and adds it as model annotations on the bodies the import made, on a new annotation plane named `STEP PMI`, square to the front view. Each datum and frame box is put beside the point its leader ends at. The reply's `pmi` gives the plane, how many datums and frames came in, and one line in `not_read` for each record that did not, with the reason.
+`file.insert_step` or `doc.open` with `pmi: true` (in the app, **Include GD&T and dimensions** in the options asked when a STEP file is opened or inserted) reads the semantic PMI of a STEP file read by SolidCraft's own reader and adds it as model annotations on the bodies the import made, on a new annotation plane named `STEP PMI`, square to the front view. Each datum and frame box is put beside the point its leader ends at. The reply's `pmi` gives the plane, how many datums and frames came in, and one line in `not_read` for each record that did not, with the reason.
 
 The kernel reads every record in the table above (`solidcraft_kernel::step_read_pmi`). It finds a face by the `ADVANCED_FACE` the imported face came from (every piece of a face the import cut), a `VERTEX_POINT` by the one imported vertex at its point (within that vertex's tolerance), and an `EDGE_CURVE` by the imported edge whose faces came from the file faces it bounds, or, when several edges bound the same two faces (a D-cut shaft's flat), by the one that runs between its ends' vertices. What that does not decide is listed, never guessed. Lengths are read in the file's length unit and angles in its plane angle unit, SI or conversion based.
 

@@ -52,6 +52,10 @@ pub enum FilletOverflow {
     /// The round rolls past the far edge on the face continued and is trimmed where it meets
     /// the face beyond, swallowing the edge (how fillets were built before #30466).
     RollPast,
+    /// As [`FilletOverflow::KeepEdges`], and a round filling an inner corner whose contact line
+    /// leaves its face partway across a sharp edge and comes back across it rolls on that edge
+    /// between the two crossings. Only to build again a round that was refused (#16948).
+    RideEdges,
 }
 
 /// How equal chamfers close a corner where every edge meeting it is chamfered (#14244).
@@ -74,6 +78,27 @@ pub enum ChamferSide {
     Distance(f64),
     /// The angle the chamfer makes with the first face, in radians.
     Angle(f64),
+}
+
+/// Which of an edge's two faces an unequal chamfer's first size is along: the one whose outward
+/// normal, at the middle of the edge, leans most along a direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FirstFace {
+    /// The direction, in the body's coordinates. `None`: their +Z, and where the two faces lean
+    /// alike but for rounding, rounding says which. One that is given was carried there from
+    /// another frame, so leans that differ by rounding alone count as alike, and on a body sewn
+    /// from two surfaces the one sewn first takes the size (the one the rest of the seam has, on a
+    /// seam across several faces), however the two were drawn.
+    pub along: Option<Vec3>,
+    /// The other face instead, also where the two lean alike.
+    pub flip: bool,
+}
+
+impl From<bool> for FirstFace {
+    /// The face that looks most along the body's +Z, the other with `flip`.
+    fn from(flip: bool) -> Self {
+        FirstFace { along: None, flip }
+    }
 }
 
 /// The chamfer of a thread's end, as the thread knows it: the cone through the circle
@@ -508,6 +533,10 @@ pub struct SweptCurve {
     pub segs: Vec<SpaceSeg>,
     /// The unit direction the sheet is swept along.
     pub along: Vec3,
+    /// The heights along `along`, below and above the curve, that its sheet spans: a closed curve
+    /// lying on the faces cuts them there only, not where its sweep meets them again (the far
+    /// side of a cylinder). `None`: the sheet runs on without end.
+    pub span: Option<[f64; 2]>,
 }
 
 impl<F> Clone for SplitTool<'_, F> {
@@ -622,7 +651,7 @@ pub trait Modelling: Backend {
         edges: &[Vec3],
         d1: f64,
         side: ChamferSide,
-        flip: bool,
+        first: impl Into<FirstFace>,
     ) -> Result<Self::Form, Self::Error>;
     /// The body hollowed to `thickness`, open at the faces nearest `open`.
     fn shell(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<Self::Form, Self::Error>;

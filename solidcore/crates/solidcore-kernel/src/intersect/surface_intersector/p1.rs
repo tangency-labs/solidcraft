@@ -648,6 +648,9 @@ pub struct SurfaceIntersector<'s> {
     pub(super) trace_knot_lines: [Option<KnotLines>; 2],
     /// The departing side of a knot crossing, kept until the tracer accepts the arriving point.
     pub(super) knot_departure: Option<(TsectId, TsectPnt)>,
+    /// The start points put on a `C0` knot line
+    /// ([`SurfaceIntersector::put_starts_on_knot_lines`]), of those not traced yet.
+    pub(super) knot_line_starts: Vec<TsectId>,
     /// `m_vUVDomain`: the domain of each surface.
     pub uv_domains: [Extent2d; 2],
     /// `m_bClosedU`.
@@ -951,6 +954,7 @@ impl<'s> SurfaceIntersector<'s> {
             surfaces: [surface1, surface2],
             trace_knot_lines,
             knot_departure: None,
+            knot_line_starts: Vec::new(),
             uv_domains: [surf1_uv_domain, surf2_uv_domain],
             closed_u: [closed_u0, closed_u1],
             closed_v: [closed_v0, closed_v1],

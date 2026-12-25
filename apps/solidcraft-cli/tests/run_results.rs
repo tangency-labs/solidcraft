@@ -56,6 +56,90 @@ fn body_count(path: &Path) -> Value {
     json_output(cli().arg("eval").arg(path).output().unwrap())["body_count"].clone()
 }
 
+/// Write to `path` the design of `s` with the model of `built` in it, as another version of
+/// SolidCraft that built the same features so would have saved it.
+fn save_as_another_version(path: &Path, s: &solidcraft_engine::Session, built: &solidcraft_engine::Session) {
+    use std::io::{Cursor, Read as _, Write as _};
+    let saved = built.model.saved(&built.doc).unwrap();
+    let bytes =
+        solidcraft_engine::io::write_design_container_with_cache(&s.doc, solidcraft_engine::io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut out = Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut out);
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+            manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+            manifest["build"] = json!(format!("{}/x86_64-windows", "1".repeat(40)));
+            manifest["app"] = json!("0.1.0-nightly.20200101");
+            data = serde_json::to_vec(&manifest).unwrap();
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap();
+    std::fs::write(path, out.into_inner()).unwrap();
+}
+
+/// `--in` with a design another version saved: a body that comes out differently is said on
+/// stderr and in the JSON report, and the run goes on with the rebuilt body and exits with 0, as
+/// before. One that comes out the same is not mentioned (#36738).
+#[test]
+fn a_design_whose_rebuild_differs_from_its_saved_model_says_so() {
+    let dir = Scratch::new();
+    let block = |height: f64| {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": height})).unwrap();
+        s
+    };
+    let (same, differs) = (dir.0.join("same.sc"), dir.0.join("differs.sc"));
+    save_as_another_version(&same, &block(30.0), &block(30.0));
+    save_as_another_version(&differs, &block(30.0), &block(40.0));
+    let script = dir.0.join("measure.json");
+    std::fs::write(&script, json!({"commands": [{"command": "inspect.measure", "params": {}}]}).to_string()).unwrap();
+    let volume = |report: &Value| report["total"]["volume_mm3"].as_f64().unwrap();
+    // 10 x 20 x 40 as it was saved, 10 x 20 x 30 rebuilt.
+    let what = "volume 8000.000 mm³ saved, 6000.000 mm³ rebuilt";
+
+    for args in [vec!["run", "--in"], vec!["run", "--quiet", "--json-out", "report.json", "--in"], vec!["eval", "--in"], vec!["eval"]] {
+        for (file, said) in [(&same, false), (&differs, true)] {
+            let output = cli().current_dir(&dir.0).args(&args).arg(file).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            let printed = if args.contains(&"--json-out") { std::fs::read(dir.0.join("report.json")).unwrap() } else { output.stdout };
+            let report: Value = serde_json::from_slice(&printed).unwrap();
+            assert!((volume(&report) - 6000.0).abs() < 1e-6, "{args:?}: the rebuilt body is used: {report}");
+            let lines = report["rebuilt_differently"].as_array().cloned().unwrap_or_default();
+            assert_eq!(lines.len(), usize::from(said), "{args:?}: {report}");
+            assert_eq!(stderr.matches("came out differently").count(), usize::from(said), "{args:?}: {stderr}");
+            for line in lines {
+                let line = line.as_str().unwrap();
+                assert!(line.starts_with("Block ") && line.contains(what) && line.ends_with("the rebuilt body is used"), "{line}");
+                assert!(stderr.contains(line), "{args:?}: {stderr}");
+            }
+        }
+    }
+
+    // With a script: the timings report has the field; a bare list of results stays a list.
+    let run = |more: &[&str]| cli().arg("run").arg(&script).arg("--in").arg(&differs).args(more).output().unwrap();
+    let timed = json_output(run(&["--results", "--timings"]));
+    assert_eq!(timed["rebuilt_differently"].as_array().map(Vec::len), Some(1), "{timed}");
+    let listed = run(&["--results"]);
+    assert!(String::from_utf8_lossy(&listed.stderr).contains(what), "{}", String::from_utf8_lossy(&listed.stderr));
+    assert_eq!(json_output(listed).as_array().map(Vec::len), Some(1));
+
+    // Saved by this version, the design has the rebuilt body: nothing is left to say.
+    let again = dir.0.join("again.sc");
+    assert!(cli().args(["run", "--quiet", "--in"]).arg(&differs).arg("--save").arg(&again).output().unwrap().status.success());
+    let reopened = cli().args(["eval", "--in"]).arg(&again).output().unwrap();
+    assert!(!String::from_utf8_lossy(&reopened.stderr).contains("came out differently"), "{}", String::from_utf8_lossy(&reopened.stderr));
+    assert!((volume(&json_output(reopened)) - 6000.0).abs() < 1e-6);
+}
+
 #[test]
 fn run_results_prints_the_copy_link_check_warning() {
     let dir = Scratch::new();

@@ -3026,6 +3026,7 @@ fn blend_curve3d_joins_two_drawn_ends_with_the_tangent_cubic() {
     assert_eq!(blend.control.map(|c| c.degree), Some(3), "kept as a cubic control point spline");
     assert_eq!(blend.pts, solidcraft_sketch::control_polyline(&blend.fit, 3));
     assert_eq!(blend.space, WireSpace::Component);
+    assert_eq!(blend.blend, None, "with no continuity named it keeps its shape, as before");
     // Joined to both ends: the blend follows an end that moves.
     assert_eq!(r["constraints"].as_array().map(Vec::len), Some(2), "{r}");
     run(&mut s, "sketch.move3d", json!({"wire": a, "index": 1, "by": [0, 0, 2]}));
@@ -3036,6 +3037,76 @@ fn blend_curve3d_joins_two_drawn_ends_with_the_tangent_cubic() {
     assert_eq!(restored.sketch(sketch).unwrap().wires, s.doc.sketch(sketch).unwrap().wires);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// #34066, the issue's example: the line (0, 0, 0)–(10, 0, 0) and the arc from A = (20, 5, 5)
+/// through (25, 10, 8) to (30, 15, 5), whose radius is R = 59/6 about C = (25, 10, −11/6) (its
+/// middle point is 3 above the chord's midpoint, a chord of half-length √50: R = (50 + 9)/6).
+/// With `continuity: g2` the blend is a quintic (six control points) whose curvature vector is
+/// zero where it leaves the line and (C − A)/R² where it meets the arc, 1/R long. It follows the
+/// arc when its middle point moves, keeps meeting it with the new arc's curvature, and its
+/// inner control points cannot be moved.
+#[test]
+fn blend_curve3d_g2_meets_the_curvature_of_the_issues_line_and_arc_and_follows_them() {
+    let (mut s, sketch) = sketch_3d();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[0,0,0],[10,0,0]]}))["curves"][0].as_str().unwrap().to_string();
+    let arc = run(&mut s, "sketch.arc3d", json!({"start":[20,5,5],"through":[25,10,8],"end":[30,15,5]}))["curves"][0].as_str().unwrap().to_string();
+    let r = run(&mut s, BLEND, json!({"a": format!("{line}.end"), "b": format!("{arc}.start"), "continuity": "g2"}));
+    let id = r["curves"][0].as_str().unwrap().to_string();
+    let jet = |s: &Session, wire: &str, t: f64| {
+        let c = stored_wire(s, sketch, wire).control_curve().unwrap();
+        match solidcraft_kernel::curves::curve_at(&c.curve, t, solidcraft_kernel::curves::CurveOrder::Jet).unwrap().unwrap() {
+            solidcraft_kernel::curves::CurveAt::Jet { tangent, curvature, .. } => (tangent, curvature),
+            other => panic!("{other:?}"),
+        }
+    };
+    let blend = stored_wire(&s, sketch, &id);
+    assert_eq!((blend.fit.len(), blend.control.map(|c| c.degree)), (6, Some(5)));
+    let rad = 59.0 / 6.0;
+    let (start, end) = (jet(&s, &id, 0.0), jet(&s, &id, 1.0));
+    near(start.0, Vec3::new(1.0, 0.0, 0.0));
+    near(start.1, Vec3::ZERO);
+    near(end.1, (Vec3::new(25.0, 10.0, -11.0 / 6.0) - Vec3::new(20.0, 5.0, 5.0)) * (1.0 / (rad * rad)));
+    assert!((end.1.len() - 1.0 / rad).abs() < 1e-9, "{end:?}");
+    // The arc bends: its middle point moves up, and the blend meets the new arc's curvature.
+    run(&mut s, "sketch.move3d", json!({"wire": arc, "index": 1, "to": [25, 10, 10]}));
+    let sk = s.doc.sketch(sketch).unwrap();
+    let new_arc = &sk.wires[sk.wire_index(&arc).unwrap()];
+    let (piece, t, _) = new_arc.end_piece(solidcraft_sketch::WireEnd::Start).unwrap();
+    let Some(solidcraft_kernel::curves::CurveAt::Jet { curvature, .. }) =
+        solidcraft_kernel::curves::curve_at(&piece, t, solidcraft_kernel::curves::CurveOrder::Jet).unwrap()
+    else {
+        panic!("no jet");
+    };
+    // Now the middle point is 5 above the chord: R = (50 + 25)/10 = 7.5.
+    assert!((curvature.len() - 1.0 / 7.5).abs() < 1e-9, "{curvature:?}");
+    near(jet(&s, &id, 1.0).1, curvature);
+    near(jet(&s, &id, 0.0).1, Vec3::ZERO);
+    // Its inner control points are the curves' to set.
+    let e = s.execute("sketch.move3d", &json!({"wire": id, "index": 2, "by": [0, 0, 1]})).unwrap_err().to_string();
+    assert!(e.contains("follows its curves"), "{e}");
+    let e = s.execute("sketch.move", &json!({"entities": [format!("{id}@2")], "spatial": {"translate": [0, 0, 1]}})).unwrap_err().to_string();
+    assert!(e.contains("follows its curves"), "{e}");
+    // A point index past any curve's is refused as no such point, never overflowing.
+    let huge = format!("{id}@18446744073709551615");
+    for params in [json!({"entities": [&huge], "translate": [1, 0]}), json!({"entities": [&huge], "spatial": {"translate": [0, 0, 1]}})] {
+        let e = s.execute("sketch.move", &params).unwrap_err();
+        assert!(!matches!(e, crate::EngineError::Internal(..)), "{e}");
+    }
+    // It is saved knowing what it follows.
+    let restored = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    assert_eq!(restored.sketch(sketch).unwrap().wires, s.doc.sketch(sketch).unwrap().wires);
+    assert!(stored_wire(&s, sketch, &id).blend.is_some());
+    // A driven dimension to an inner control point only measures; turned driving, it takes the
+    // blend over as one added driving does: it removes a freedom, so it is placed, and the blend
+    // keeps its shape from then on.
+    let k = run(&mut s, "sketch.dimension", json!({"entities": [format!("{id}.2"), format!("{arc}.end")], "driven": true}))["constraint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(stored_wire(&s, sketch, &id).blend.is_some());
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": false}));
+    assert_eq!(stored_wire(&s, sketch, &id).blend, None);
 }
 
 /// A box 40 × 20 × h (h = 10) with its top front edge, from (0, 0, h) to (40, 0, h), included in

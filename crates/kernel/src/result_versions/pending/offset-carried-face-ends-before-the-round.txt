@@ -1,0 +1,1 @@
+offset: a round put back by a face move, as in the fillet: one that would stop short after the other face gave way for a filled bore is refused (#38511)

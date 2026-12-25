@@ -49,11 +49,14 @@ fn distance_ok(x: f64) -> bool {
 /// kinds of their own as those kinds, a kernel status as the kernel's words for it, a result
 /// that is not a solid as [`Error::NotSolid`] (with the kernel's words where the kernel said
 /// why), and the rest as [`refused`] words them.
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     if e.not_solid_test().is_some() && detail.is_none() {
         return Error::NotSolid;
+    }
+    // (a kernel failure ops names by where it stopped is still the generic failure it was)
+    if let Some(code) = e.generic_status() {
+        return Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {code}")));
     }
     match e {
         Ops::Argument => Error::Argument,
@@ -67,9 +70,6 @@ fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
         Ops::Internal(what) => Error::Internal(what),
         Ops::BlendsNotFollowed { exact, why } => Error::BlendsNotFollowed { exact, why },
         Ops::DraftCutsThrough { at, depth } => Error::DraftCutsThrough { at, depth },
-        Ops::Status(code) => Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {code}"))),
-        // named by ops, still the generic failure it was as a bare status
-        Ops::NoSectorForNewEdgeuse => Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {}", solidcore_ops::error::FAILED))),
         e => refused(e, detail.unwrap_or_default()),
     }
 }

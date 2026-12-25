@@ -302,9 +302,9 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         edges: &[solidcore_record::Vec3],
         d1: f64,
         side: solidcraft_kernel_api::ChamferSide,
-        flip: bool,
+        first: solidcraft_kernel_api::FirstFace,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::chamfer_sides_carrying_face(Self::own(body)?, edges, d1, side, flip))
+        Self::held(crate::chamfer_sides_carrying_face(Self::own(body)?, edges, d1, side, first))
     }
 
     fn fillet_variable(

@@ -853,3 +853,54 @@ fn split_a_face_by_a_line_sketched_on_it() {
     let volume = body["volume_mm3"].as_f64().unwrap();
     assert!((volume - expected).abs() < 1e-6 * expected, "{volume}");
 }
+
+/// A circle projected onto the front of a cylinder (radius 40, height 100) and used to split its
+/// side cuts the patch it lies on, ∫ 2 sqrt(15² − y²) · 40 / sqrt(1600 − y²) dy = 719.99 mm², and
+/// leaves the back whole (#37175). A direction given sweeps it through the back too, and so does
+/// a split saved before that (`swept_through`).
+#[test]
+fn a_projected_circle_splits_only_the_side_of_a_cylinder_it_lies_on() {
+    let split = |direction: Value| {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 40, "height": 100, "body_name": "Cyl"}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "L"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 50], "radius": 15}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        let onto = json!({"curves": [{"sketch": "L", "curve": "c1"}], "face": [-40, 0, 50], "body": "Cyl", "direction": "curve"});
+        run(&mut s, "sketch.project_to_surface", onto);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.split_face", json!({"faces": [[-40, 0, 50]], "body": "Cyl", "sketch": "P", "direction": direction}));
+        s
+    };
+    let patches = |s: &mut Session| -> Vec<f64> {
+        let f = run(s, "model.faces", json!({"body": "Cyl"}));
+        let small = |a: &f64| (a - 719.99).abs() < 1.0;
+        f["faces"].as_array().unwrap().iter().filter_map(|x| x["area"].as_f64()).filter(small).collect()
+    };
+    let mut s = split(Value::Null);
+    assert_eq!((faces_volume(&mut s, "Cyl").0, patches(&mut s).len()), (4, 1));
+    assert!(face_at(&s, "Cyl", [-40., 0., 50.]).1.ends_with(":split:in]"));
+    assert!(face_at(&s, "Cyl", [40., 0., 50.]).1.ends_with(":split:out]"));
+    let mut through = split(json!([1, 0, 0]));
+    assert_eq!((faces_volume(&mut through, "Cyl").0, patches(&mut through).len()), (5, 2));
+
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    doc["features"].as_array_mut().unwrap().iter_mut().rev().find(|f| f["type"] == "split_face").unwrap()["swept_through"] = Value::Bool(true);
+    let mut old = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    assert_eq!(patches(&mut old).len(), 2, "a split saved before keeps both patches");
+    // Edited it still does, until the edit gives it a direction and takes that away again.
+    let redefine = |s: &mut Session, direction: Value| {
+        let f = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+        let params = json!({"faces": [[-40, 0, 50]], "body": "Cyl", "sketch": "P", "direction": direction});
+        run(s, "timeline.redefine", json!({"feature": f, "command": "solid.split_face", "params": params}));
+    };
+    redefine(&mut old, Value::Null);
+    assert_eq!(patches(&mut old).len(), 2, "an edited old split keeps both patches");
+    redefine(&mut old, json!([1, 0, 0]));
+    assert_eq!(patches(&mut old).len(), 2);
+    redefine(&mut old, Value::Null);
+    assert_eq!(patches(&mut old).len(), 1);
+    redefine(&mut s, Value::Null);
+    assert_eq!(patches(&mut s).len(), 1, "a new split stays on its side");
+}

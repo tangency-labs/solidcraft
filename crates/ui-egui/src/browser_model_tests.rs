@@ -360,6 +360,41 @@ fn bodies_folder_tells_surfaces_from_solids() {
 }
 
 #[test]
+fn swap_visibility_keeps_sketch_rows_and_viewport_in_step() {
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let own = part["occurrence"].as_u64().unwrap();
+    let mut sketches = Vec::new();
+    for x in [0, 10] {
+        sketches.push(h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap());
+        h.app.run("sketch.point", json!({"point":[x, 1]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"occurrence":own,"translate":[36,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("browser.visibility", json!({"items":[sketches[1]],"visible":false})).unwrap();
+    h.app.run("browser.visibility", json!({"paths":[[own]],"visible":false})).unwrap();
+    let rows = super::entries(&h.app, component, "sketches");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(rows.len(), 2);
+    let design = crate::context_menu::Target::Component { id: 0 };
+    assert!(
+        crate::context_menu::entries(&h.app, &design).iter().any(|item| {
+            item.id == "browser.visibility" && item.params.as_ref().is_some_and(|p| p["folder"] == "sketches" && p["visible"] == true)
+        })
+    );
+    let world = h.app.session.world_state().unwrap();
+    for (row, &id) in rows.iter().zip(&sketches) {
+        assert!(row.is_visible(&h.app, Some(&[own])));
+        assert!(crate::viewport::visible_sketches(&h.app).contains(&id));
+        let show_copy = id == sketches[1];
+        assert_eq!(row.is_visible(&h.app, Some(&[copy])), show_copy);
+        assert_eq!(!crate::viewport::sketch_copies_shown(&h.app, &world, id).is_empty(), show_copy);
+    }
+}
+
+#[test]
 fn construction_rows_include_points_and_axes() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("construct.point.vertex", json!({"point":{"point":[20,15,10]},"name":"Point1"})).unwrap();
@@ -390,11 +425,11 @@ fn construction_rows_include_points_and_axes() {
     // eyes read the session, as a plane's does, not what the row held when it was built.
     h.app.session.visibility.hidden_origin.push("Axis1".into());
     for row in &rows {
-        assert!(!row.is_visible(&h.app), "{} still shows an open eye", row.label);
+        assert!(!row.is_visible(&h.app, None), "{} still shows an open eye", row.label);
     }
     h.app.session.visibility.hidden_origin.clear();
     for row in &rows {
-        assert!(row.is_visible(&h.app), "{} still shows a closed eye", row.label);
+        assert!(row.is_visible(&h.app, None), "{} still shows a closed eye", row.label);
     }
     h.app.run("selection.delete", json!({"items": rows.iter().map(|r| r.sel.clone().unwrap()).collect::<Vec<_>>()})).unwrap();
     super::prepare_model(&mut h.app);

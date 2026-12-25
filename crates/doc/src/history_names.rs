@@ -48,7 +48,8 @@ pub struct Names {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FaceInfo {
     /// Names of the other faces merged into it. A reference to one of them is to a face that is
-    /// not this one as it was picked: a feature's reference by one finds nothing (`name_lookup`).
+    /// not this one as it was picked: a feature's reference by one finds nothing, but for a
+    /// fillet's or chamfer's edge that can only be one edge of this face (`name_lookup`, #37119).
     pub aliases: Vec<String>,
     /// Other names of this very face: the roles besides its first of a face the feature that
     /// built it made from several (a side drawn in collinear pieces is one face, made by each).
@@ -1220,6 +1221,36 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     }
     let root = crate::naming::strip_piece(name);
     (crate::naming::strip_piece(current) == root).then_some(Match::Stem)
+}
+
+/// Whether face `index` was made by merging the face stored as `name` into another: it holds that
+/// name as an alias, or the name without the faces that told a piece of it apart
+/// (`F4:side:a1#[F6:+x]` for the alias `F4:side:a1`), when those faces still bound the merged one.
+/// A piece told apart by a number alone says nothing about which part it was, so it answers only
+/// by its very name.
+pub(crate) fn merged_from(names: &Names, index: usize, name: &str) -> bool {
+    let Some(info) = names.info.get(index) else { return false };
+    let name = crate::persistent_name::written_now(name);
+    let name: &str = &name;
+    if info.aliases.iter().any(|a| a == name) {
+        return true;
+    }
+    let (core, at) = instance_suffix(name);
+    let Some((_, around)) = crate::piece_names::piece_parts(core) else { return false };
+    let stem = crate::naming::strip_piece(core);
+    !around.is_empty()
+        && around.iter().all(|f| {
+            // A copy's qualifier has its copy after it (`…#[F6:+x]@F9.1`), its bounds each their own.
+            info.bounds.contains(*f)
+                || info.bounds.iter().any(|bound| {
+                    let (bound, here) = instance_suffix(bound);
+                    here == at && (bound == *f || rounds_the_edge(bound, stem, f))
+                })
+        })
+        && info.aliases.iter().any(|a| {
+            let (alias, here) = instance_suffix(a);
+            here == at && alias == stem
+        })
 }
 
 /// A piece of a blend face, read out of its name: the blend of the edge's sides without their

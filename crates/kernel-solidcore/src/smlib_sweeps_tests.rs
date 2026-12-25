@@ -659,6 +659,34 @@ fn a_sweep_follows_a_free_form_path_as_a_curve() {
     close(volume(&b), 16.0 * 46.220575543, 1e-3, "twisted square along a Bézier");
 }
 
+#[test]
+fn a_sweep_wider_than_a_free_form_bend_is_refused_with_the_place_and_sizes() {
+    // #30862. The quadratic (-10, 10), (0, -10), (10, 10) is the parabola y = x² / 10, x from -10
+    // to 10: its tightest bend is at the origin, radius 1 / y'' = 5. The profile's x is the
+    // inside of the bend, square to the path's start direction (1, -2).
+    let seg = Seg2::Conic { a: Vec2::new(-10.0, 10.0), apex: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, 10.0), w: 1.0 };
+    let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
+    let across = Vec3::new(2.0, 1.0, 0.0).normalized().unwrap();
+    let plane = Plane { origin: Vec3::new(-10.0, 10.0, 0.0), x: across, y: Vec3::Z };
+    let rect = |lo: f64, hi: f64| region(Loop2::polygon(&[Vec2::new(lo, -2.0), Vec2::new(hi, -2.0), Vec2::new(hi, 2.0), Vec2::new(lo, 2.0)]));
+    let disc = |r: f64| region(Loop2::circle(Vec2::ZERO, r));
+    for profile in [disc(6.0), rect(-2.0, 6.0)] {
+        // As an evaluation runs it: the check is left to the feature's end.
+        let (swept, _) = crate::validating(crate::Validation::EachFeature, || smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false));
+        let e = swept.and_then(|b| crate::check_kept(&b)).unwrap_err().to_string();
+        assert!(e.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{e}");
+    }
+    // The length is 10 (sqrt 5 + asinh(2) / 2) = 29.578857151. A disc 0.01 inside the bend's
+    // radius, centred on the path: V = pi r² L (Pappus).
+    let length = 29.578857151;
+    let b = smlib_sweeps::sweep(&plane, &pieces_of(&disc(4.99)), &path, false).unwrap();
+    close(volume(&b), PI * 4.99 * 4.99 * length, 1e-3, "disc just inside the bend");
+    // 6 to the outside of the bend and 2 inside: nothing folds. The centroid lies 2 outside, so
+    // it travels L + 2 x the path's turn, 2 atan(2) = 2.214297435588; the area is 32.
+    let b = smlib_sweeps::sweep(&plane, &pieces_of(&rect(-6.0, 2.0)), &path, false).unwrap();
+    close(volume(&b), 32.0 * (length + 2.0 * 2.214297435588), 1e-3, "rectangle reaching outwards");
+}
+
 /// A ring about the origin: `outer` radius with a hole of radius `bore`.
 fn ring(outer: f64, bore: f64) -> Region2 {
     Region2 { outer: Loop2::circle(Vec2::ZERO, outer), holes: vec![Loop2::circle(Vec2::ZERO, bore)] }

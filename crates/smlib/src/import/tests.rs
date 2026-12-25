@@ -354,6 +354,57 @@ fn a_full_circle_keeps_its_axis_and_radius_in_the_adapter() {
     assert!(cad_geom::det::hypot(x, y) < 1e-12 && (radius - 5.0).abs() < 1e-12, "the NURBS form still has radius 5");
 }
 
+/// #32254: half a disc of radius 15 turned a full turn about an axis 0.00002 from its straight
+/// side, at (100000, -200000, 50000). SMLib's test for a cylinder reads anything up to 4e-5
+/// across as a point there, so the wall round the axis came back from its own record as a
+/// B-spline, which the check refused at its seam. It comes back as the cylinder written, to
+/// the last bit, and the body read passes the whole check.
+#[test]
+fn a_narrow_far_cylinder_comes_back_as_the_cylinder_written() {
+    let ([x, y, z], gap, r) = ([100000.0, -200000.0, 50000.0], 0.00002, 15.0);
+    let profile = [
+        crate::sweeps::Curve::Arc {
+            center: [x + gap, y, z + r],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: r,
+            start: 0.0,
+            end: std::f64::consts::PI,
+        },
+        crate::sweeps::Curve::Line { start: [x + gap, y, z + 2.0 * r], end: [x + gap, y, z] },
+    ];
+    let made = crate::Brep::revolve(&profile, [x, y, z], [0.0, 0.0, 1.0], std::f64::consts::TAU, true).unwrap();
+    let (written, _) = made.to_native_ordered().unwrap();
+    let read = crate::Brep::from_record(&written, true).unwrap();
+    let report = read.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let (again, _) = read.to_native_ordered().unwrap();
+    let cylinder = |body: &Record| {
+        body.faces.iter().find_map(|face| match &face.surface {
+            Surface::Cylinder { frame, radius } => Some((frame.origin, *radius)),
+            _ => None,
+        })
+    };
+    let wall = cylinder(&written).expect("the wall round the axis is written as a cylinder");
+    // Its radius is the gap to the rounding of x + gap (half a unit in the last place, 7.3e-12).
+    assert!((wall.1 - gap).abs() <= 7.3e-12, "{}", wall.1);
+    assert_eq!(cylinder(&again), Some(wall));
+}
+
+/// #32254: a hole of radius 0.0001 through a box at (5000, 30000), read back from its record,
+/// passes the whole check. The reader tries its seam tests on a copy, so that the B-rep it returns
+/// is untouched where no face fails them.
+#[test]
+fn a_very_thin_far_hole_reads_back_as_a_checked_solid() {
+    let block = crate::Brep::make_box([4997.0, 29997.0, 0.0], [6.0, 6.0, 6.8]).unwrap();
+    let tool = crate::Brep::make_cylinder([5000.0, 30000.0, -1.0], 0.0001, 8.8).unwrap();
+    let holed = block.boolean(&tool, crate::BooleanOp::Subtract).unwrap().expect("the box keeps its material");
+    let (written, _) = holed.to_native_ordered().unwrap();
+    let read = crate::Brep::from_record(&written, true).unwrap();
+    let report = read.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+}
+
 /// A 6 mm wide patch of an extruded circle of radius 3000 whose trims straddle the knot where
 /// the profile's seam lies (u = 4 of a half circle in two quarter spans): the cylinder takes the
 /// patch's own range, 0.002 rad round and 7 high, on the circle exactly. Fitted on the patch's

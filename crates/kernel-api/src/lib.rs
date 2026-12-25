@@ -138,8 +138,8 @@ pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
-    Axis2, BoolOp, ChamferCorner, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, Modelling, OffsetCorners,
-    OffsetKeptApart, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve, Taper, ThickWall, TrimKeep, UntrimHoles,
+    Axis2, BoolOp, ChamferCorner, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, FirstFace, Modelling,
+    OffsetCorners, OffsetKeptApart, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve, Taper, ThickWall, TrimKeep, UntrimHoles,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use picks::{CylinderFace, EdgeCircle, EndOpening, FacePicks};
@@ -149,8 +149,8 @@ pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{
-    FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace, WallLimits,
-    WallRelation, WallSide,
+    AreaSample, AreaSamples, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries, QueryRefused, SurfacePoint,
+    TrimmedFace, WallLimits, WallRelation, WallSide,
 };
 pub use refusals::{
     CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, OffsetCause, RepairRefusal,

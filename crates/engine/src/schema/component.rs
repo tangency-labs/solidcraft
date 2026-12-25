@@ -348,10 +348,17 @@ pub struct OccurrenceAlignResult {
     pub occurrences: Vec<u64>,
     /// Exact placement paths aligned, in order.
     pub paths: Vec<Vec<u64>>,
-    /// World-space rigid transform applied (column-major 4×4 matrix).
+    /// World-space rigid transform asked for (column-major 4×4 matrix). With `reverted`, joints
+    /// put some placement back, so not all of it happened.
     pub world_transform: [[f64; 4]; 4],
     /// True when `capture: false` kept the aligned positions as pending moves.
     pub pending: bool,
+    /// Present, and `true`, when joints hold a placement to something fixed and put it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverted: bool,
+    /// With `reverted`: the joint that holds it and what to change instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Aligned paths that sit inside a component placed more than once: they moved in every
     /// placement of it. Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

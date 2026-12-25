@@ -262,6 +262,38 @@ pub fn about(fixed: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> Matrix {
     ]
 }
 
+/// The scale by `factors` along X, Y and Z, or along the images of X, Y and Z under the rotation
+/// `turn`, that keeps `fixed` where it is. Along a direction `t` by the factor `k` it adds
+/// `(k - 1) t tᵀ` to the identity, so a direction with the factor 1 stays exactly as it was.
+#[must_use]
+pub fn scaling(fixed: [f64; 3], factors: [f64; 3], turn: Option<&Matrix>) -> Matrix {
+    let [kx, ky, kz] = factors;
+    let Some(turn) = turn else {
+        return [
+            [kx, 0.0, 0.0, 0.0],
+            [0.0, ky, 0.0, 0.0],
+            [0.0, 0.0, kz, 0.0],
+            [
+                fixed[0] * (1.0 - kx),
+                fixed[1] * (1.0 - ky),
+                fixed[2] * (1.0 - kz),
+                1.0,
+            ],
+        ];
+    };
+    let [x, y, z, _] = rows(turn);
+    let mut out = IDENTITY;
+    for (t, k) in [(x, kx), (y, ky), (z, kz)] {
+        let shares = [t[0], t[1], t[2], -vector::dot(t, fixed)];
+        for (row, share) in out.iter_mut().zip(shares) {
+            row[0] += share * t[0] * (k - 1.0);
+            row[1] += share * t[1] * (k - 1.0);
+            row[2] += share * t[2] * (k - 1.0);
+        }
+    }
+    out
+}
+
 /// Why [`rotation`] refuses a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnRefused {
@@ -508,6 +540,35 @@ pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quarter turn about Z sends X to Y, so the factor 2 of X acts along Y: (1, 3, 5) about
+    /// (1, 1, 0) goes to (1, 1 + 2·2, 5). Turned by a, the direction u = (cos a, sin a, 0) is
+    /// doubled and the one square to it stays.
+    #[test]
+    fn a_turned_scale_acts_along_the_turned_axes_and_keeps_its_point() {
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(p, q)| (p - q).abs() < 1e-12);
+        let fixed = [1.0, 1.0, 0.0];
+        let quarter = rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2).unwrap();
+        let m = scaling(fixed, [2.0, 1.0, 1.0], Some(&quarter));
+        assert!(near(apply_point(&m, [1.0, 3.0, 5.0]), [1.0, 5.0, 5.0]));
+        let m = scaling(fixed, [2.0, 1.0, 1.0], None);
+        assert!(near(apply_point(&m, [3.0, 3.0, 5.0]), [5.0, 3.0, 5.0]));
+
+        let angle = std::f64::consts::FRAC_PI_6;
+        let turn = rotation([0.0; 3], [0.0, 0.0, 1.0], angle).unwrap();
+        let (s, c) = crate::det::sin_cos(angle);
+        let m = scaling(fixed, [2.0, 1.0, 1.0], Some(&turn));
+        assert!(near(apply_point(&m, fixed), fixed));
+        assert!(near(
+            apply_point(&m, [1.0 + c, 1.0 + s, 0.0]),
+            [1.0 + 2.0 * c, 1.0 + 2.0 * s, 0.0]
+        ));
+        assert!(near(
+            apply_point(&m, [1.0 - s, 1.0 + c, 4.0]),
+            [1.0 - s, 1.0 + c, 4.0]
+        ));
+        assert!((linear_determinant(&m) - 2.0).abs() < 1e-12);
+    }
 
     #[test]
     fn recentring_encloses_a_displacement_smaller_than_one_ulp() {

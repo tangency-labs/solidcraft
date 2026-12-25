@@ -2304,7 +2304,7 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
     assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "{log:?}");
 }
 
-/// Real programs that look like SolidCraft's: copies of `sleep` named `solidcraft-cli` (a CLI,
+/// Real programs that look like SolidCraft's: copies of a sleeper named `solidcraft-cli` (a CLI,
 /// as an MCP client starts it) and `solidcraft` (a window), in a folder that stands for the
 /// installation. The update finds both, closes the CLI and leaves the window running.
 #[cfg(unix)]
@@ -2312,18 +2312,14 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
 fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_alone() {
     let install = scratch();
     let build = scratch();
-    let sleep = if cfg!(target_os = "macos") {
-        // macOS kills a copy of one of its own programs at launch, whatever it is signed with, so
-        // there a program of our own that only sleeps is built (a Mac that runs this has rustc).
-        let source = build.0.join("sleeper.rs");
-        std::fs::write(&source, "fn main() { let s = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(0); std::thread::sleep(std::time::Duration::from_secs(s)); }").unwrap();
-        let built = build.0.join("sleeper");
-        let out = std::process::Command::new("rustc").arg("-o").arg(&built).arg(&source).output().unwrap();
-        assert!(out.status.success(), "rustc: {}", String::from_utf8_lossy(&out.stderr));
-        built
-    } else {
-        PathBuf::from(["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap())
-    };
+    // A program of our own that only sleeps, built here (whoever runs this has rustc). A copy of the
+    // system's `sleep` does not run everywhere: macOS kills it at launch, and on Ubuntu 26.04 it is
+    // one program for many commands, which goes by its own name and so ends at once when renamed.
+    let source = build.0.join("sleeper.rs");
+    std::fs::write(&source, "fn main() { let s = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(0); std::thread::sleep(std::time::Duration::from_secs(s)); }").unwrap();
+    let sleep = build.0.join("sleeper");
+    let out = std::process::Command::new("rustc").arg("-o").arg(&sleep).arg(&source).output().unwrap();
+    assert!(out.status.success(), "rustc: {}", String::from_utf8_lossy(&out.stderr));
     for name in ["solidcraft-cli", "solidcraft"] {
         std::fs::copy(&sleep, install.0.join(name)).unwrap();
     }

@@ -2419,11 +2419,32 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             (Surf::simple_restore(kind)?, fill)
         }
-        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
+        FeatureKind::SurfaceFillet { a, b, picks_on_bodies, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies, .. } => {
             // Each face comes back at its saved point, on its own body: the point is also the
-            // side that is kept.
-            let face = |f: &FaceAt| crate::dialogs::face_sel_on(s, Some(f.body.as_ref()), f.point.0);
-            (Surf::simple_restore(kind)?, vec![vec![face(a)?], vec![face(b)?]])
+            // side that is kept. It is looked up where it is shown, a move not captured yet
+            // included, as Trim's points to keep are.
+            let st = s.model.state();
+            let frames = s.placed_document().body_frames_with_source(&st);
+            let shown_in = |f: &FaceAt| {
+                let name: &str = f.body.as_ref();
+                let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, own, ..)| own == name));
+                found.map_or(*frame, |(.., m)| *m)
+            };
+            let faces = |[of_a, of_b]: [Mat; 2]| -> Option<Vec<Vec<Sel>>> {
+                let face =
+                    |f: &FaceAt, m: &Mat| crate::dialogs::face_sel_shown_on(s, f.body.as_ref(), solidcraft_engine::doc::apply_point(m, f.point.0));
+                Some(vec![vec![face(a, &of_a)?], vec![face(b, &of_b)?]])
+            };
+            let fill = if *picks_on_bodies {
+                faces([shown_in(a), shown_in(b)])?
+            } else {
+                // Saved before #37978, both points are read in the frame of the first surface.
+                // Where they miss their faces there, they are shown where they were picked, in
+                // the feature's component, so that OK puts the round there.
+                let a_solid = st.body(a.body.as_ref()).is_some_and(|m| !m.body.is_surface());
+                faces([shown_in(if a_solid { b } else { a }); 2]).or_else(|| faces([*frame; 2]))?
+            };
+            (Surf::simple_restore(kind)?, fill)
         }
         FeatureKind::SurfaceMorph { body, faces, base, base_face, control, control_face, projection, .. } => {
             let source = if faces.is_empty() {

@@ -57,10 +57,10 @@ pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
 
 /// Another kernel's join of `bodies` (apart from each other) into one body of several pieces
 /// (`made`), adopted as [`made_of`], with what solidcore's join keeps on its result: each face's
-/// construction source, from the face of the piece it is (by the history), and the pieces'
-/// regularization protection. `with_history` keeps the history after, as solidcore's join of a
-/// union keeps it ([`crate::join_apart`]); solidcore's plain join of pieces keeps none
-/// ([`crate::ops::join_pieces`]), so the result names its faces as solidcore's does.
+/// construction source and whether it is unchecked, from the face of the piece it is (by the
+/// history), and the pieces' regularization protection. `with_history` keeps the history after, as
+/// solidcore's join of a union keeps it ([`crate::join_apart`]); solidcore's plain join of pieces
+/// keeps none ([`crate::ops::join_pieces`]), so the result names its faces as solidcore's does.
 ///
 /// # Errors
 /// The history the kernel gives does not check.
@@ -81,6 +81,9 @@ pub fn joined_pieces(made: Arc<dyn HeldBody>, bodies: &[&Body], with_history: bo
             Some(_) => {}
             None => log::warn!("join pieces: the registered kernel gives no history; the faces have no construction sources"),
         }
+    }
+    if let Some(unchecked) = body.history().map(|h| crate::rigor::unchecked_from(h, bodies)) {
+        body = body.with_unchecked_faces(unchecked);
     }
     if !with_history {
         body.history = None;

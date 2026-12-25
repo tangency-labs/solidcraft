@@ -2182,6 +2182,95 @@ mod tests {
         assert!(cubic_cleanup_corners(invalid, 0.024, 1e-4, &[], TextCorner::Pointed).is_none());
     }
 
+    #[test]
+    fn tangent_draft_preserves_the_lower_arc_and_holes_across_the_plane() {
+        use crate::tangent_draft::{contacts, fill};
+        let r = 10.0;
+        let angle = PI / 6.0;
+        let hole = Loop2::circle(Vec2::ZERO, 2.0).reversed();
+        for seam in [0.0, angle, PI, 1.5 * PI] {
+            let outer = Loop2::circle_from(Vec2::ZERO, r, seam);
+            let lines = contacts(&outer, Vec2::ZERO, r, angle, 1e-9);
+            assert_eq!(lines.len(), 2);
+            let mut section = Region2 {
+                outer,
+                holes: vec![hole.clone()],
+            };
+            fill(&mut section, &lines, 1e-9).unwrap();
+            // From the equator to each contact, a circular sector of angle a
+            // becomes a right triangle of area R² tan(a)/2.
+            let expected = 96.0 * PI + r * r * (det::tan(angle) - angle);
+            assert!((section.area() - expected).abs() < 1e-10);
+            assert_eq!(section.holes.as_slice(), std::slice::from_ref(&hole));
+            assert!((section.bounds().min.y + r).abs() < 1e-10);
+            assert!((section.bounds().max.x - r / det::cos(angle)).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn tangent_draft_meets_the_wall_at_and_near_the_circle_seam() {
+        use crate::tangent_draft::{contacts, fill};
+        let center = Vec2::new(0.0, 10.0);
+        let tol = 1e-9;
+        // At zero draft the vertical walls meet the ends of the upper semicircle.
+        // Moving the seam by 5e-10 radians leaves a 5e-9 mm piece, longer than tol.
+        for seam in [PI, 0.0, PI - 5e-10, PI + 5e-10, 1.5 * PI] {
+            let mut section = solid(Loop2::circle_from(center, 10.0, seam));
+            let lines = contacts(&section.outer, center, 10.0, 0.0, tol);
+            assert_eq!(lines.len(), 2);
+            fill(&mut section, &lines, tol).unwrap();
+            let edges = &section.outer.segs;
+            for (a, b) in edges.iter().zip(edges.iter().cycle().skip(1)) {
+                let gap = a.end().distance(b.start());
+                assert!(gap <= tol, "seam {seam}, gap {gap}");
+            }
+            assert!((section.area() - (200.0 + 50.0 * PI)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn tangent_draft_of_one_corner_stops_at_the_flat_base() {
+        use crate::tangent_draft::{contacts, fill};
+        let c = Vec2::new(4.0, 3.0);
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: Vec2::ZERO,
+                    b: Vec2::new(6.0, 0.0),
+                },
+                Seg2::Line {
+                    a: Vec2::new(6.0, 0.0),
+                    b: Vec2::new(6.0, 3.0),
+                },
+                Seg2::Arc {
+                    center: c,
+                    radius: 2.0,
+                    start: 0.0,
+                    sweep: FRAC_PI_2,
+                },
+                Seg2::Line {
+                    a: Vec2::new(4.0, 5.0),
+                    b: Vec2::new(0.0, 5.0),
+                },
+                Seg2::Line {
+                    a: Vec2::new(0.0, 5.0),
+                    b: Vec2::ZERO,
+                },
+            ],
+        };
+        let lines = contacts(&outer, c, 2.0, PI / 4.0, 1e-9);
+        assert_eq!(lines.len(), 1);
+        let mut section = Region2 {
+            outer,
+            holes: vec![],
+        };
+        fill(&mut section, &lines, 1e-9).unwrap();
+        let b = section.bounds();
+        assert_eq!(b.min, Vec2::ZERO);
+        assert!((b.max.x - (7.0 + 2.0 * 2.0_f64.sqrt())).abs() < 1e-10);
+        assert_eq!(section.outer.segs.len(), 5);
+    }
+
     fn square(x: f64, y: f64, size: f64) -> Loop2 {
         Loop2::polygon(&[
             Vec2::new(x, y),

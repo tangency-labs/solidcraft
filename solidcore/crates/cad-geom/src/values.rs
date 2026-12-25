@@ -229,9 +229,35 @@ impl Aabb3 {
             self.max - self.min
         }
     }
+    /// The point at the given fractions of the way from the least to the greatest corner.
+    #[must_use]
+    pub fn point_at_fractions(&self, fractions: Vec3) -> Vec3 {
+        let lerp = |low: f64, high: f64, fraction: f64| {
+            if low.is_sign_negative() == high.is_sign_negative() {
+                low + (high - low) * fraction
+            } else {
+                // The difference between opposite-sign corners can overflow even inside the box.
+                (1.0 - fraction) * low + fraction * high
+            }
+        };
+        Vec3::new(
+            lerp(self.min.x, self.max.x, fractions.x),
+            lerp(self.min.y, self.max.y, fractions.y),
+            lerp(self.min.z, self.max.z, fractions.z),
+        )
+    }
     /// The length of its diagonal.
     pub fn diagonal(&self) -> f64 {
         len(self.size())
+    }
+    /// The sum of the lengths of its two corner vectors, scaled before measuring.
+    #[must_use]
+    pub fn scaled_corner_lengths(&self, scale: f64) -> f64 {
+        let length = |corner: Vec3| {
+            let p = corner * scale;
+            crate::det::hypot(crate::det::hypot(p.x, p.y), p.z)
+        };
+        length(self.min) + length(self.max)
     }
 
     /// Which side of a plane holds this box, given its least and greatest signed heights.
@@ -369,6 +395,23 @@ impl Extend<Vec3> for Aabb3 {
 #[cfg(test)]
 mod image_bounds_tests {
     use super::{Aabb3, Vec3};
+
+    #[test]
+    fn fractions_of_a_box_whose_span_overflows_stay_finite() {
+        let b = Aabb3 {
+            min: Vec3::new(-1e308, -6.0, 4.0),
+            max: Vec3::new(1e308, -2.0, 12.0),
+        };
+        assert_eq!(
+            b.point_at_fractions(Vec3::new(0.5, 0.25, 0.75)),
+            Vec3::new(0.0, -5.0, 10.0)
+        );
+        // The small y and z terms cannot change the rounded length of either scaled corner.
+        assert_eq!(
+            b.scaled_corner_lengths(64. * f64::EPSILON),
+            128. * f64::EPSILON * 1e308
+        );
+    }
 
     #[test]
     fn half_space_clearance_preserves_contact_and_requires_every_margin() {

@@ -7411,7 +7411,7 @@
   "ui.spline": "Сплајн",
   "ui.split_body": "Раздвоји тело",
   "ui.split_body.cut_with": "Сечење помоћу",
-  "ui.split_body.cut_with.body": "Цело тело површи",
+  "ui.split_body.cut_with.body": "Цело тело",
   "ui.split_body.cut_with.extended": "Лице, продужено",
   "ui.split_body.cut_with.faces": "Изабрана лица",
   "ui.split_body.tool_faces": "Остала лица алата",

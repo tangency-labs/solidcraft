@@ -1178,9 +1178,10 @@ ignoring case. With `*` (any text) or `?` (any one character) in it, the whole n
 `*:1` finds every first instance. Each placement of a component is found on its own, so a bolt
 placed six times is listed six times, each under the components that hold it.
 
-Only the matches and their parents stay in the tree, opened for the search; closing a row there
-leaves the tree's own folds as they were, and the row stays closed while you tick other kinds (new
-text opens it again). The filter narrows the search to the kinds
+Only the matches and their parents stay in the tree. While text is typed they are opened for the
+search; closing a row there leaves the tree's own folds as they were, and the row stays closed
+while you tick other kinds (new text opens it again). With only kinds ticked, rows you closed stay
+closed, and a row you close or open there stays so when the filter goes. The filter narrows the search to the kinds
 you tick, each with how many it matches, or with nothing typed lists everything of those kinds;
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**

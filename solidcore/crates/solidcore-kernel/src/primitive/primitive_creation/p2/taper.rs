@@ -665,9 +665,20 @@ fn taper(
         for &start in chained.chain_starts.iter().rev() {
             loops.push(rest.split_off(start.min(rest.len())));
         }
+        let mut faces = Vec::new();
         for mut chain in loops.into_iter().rev() {
             // remove short curves and close resulting gaps from chain list
             crvs_cleanup(a.kernel(brep)?, &mut chain, brep_tol)?;
+            faces.push(chain);
+        }
+        if keep_curvature || tangent_planes {
+            // (not in the fork, solidcraft#38852) walls whose section split: one loop can lie in
+            // another (a slot leaning out that closes at its mouth), a hole in its cap. The cap
+            // of all of them together sorts them out
+            let all: Vec<Curve> = faces.into_iter().flatten().collect();
+            faces = if all.is_empty() { vec![] } else { vec![all] };
+        }
+        for chain in faces {
             let mut face = None;
             match a.planar_face(region, chain, brep_tol, &mut face) {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),

@@ -492,6 +492,9 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
         if expr::definition(text).is_some() {
             return Err(fail(format!("`{key}` is `{text}`: give a value, not a parameter definition")));
         }
+        if let Some(why) = expr::thousands_separator(text) {
+            return Err(fail(format!("`{key}`: {why}")));
+        }
         if let Some(other) = crate::sheet::rule_references(key, text).into_iter().next() {
             return Err(fail(format!("`{key}` uses `{other}`: a pack's values may use only the rule's own `Thickness`")));
         }

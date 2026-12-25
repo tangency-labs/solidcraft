@@ -65,6 +65,20 @@
 //! - So `x` is within `|F(x)| + 5 r |R(v)|` of the surface, and `8 r (|R| + |v| + |x -
 //!   O|)` (with `|R|` enclosed over the box) is at least `5 r |R(v)|`.
 //!
+//! **Own axes** ([`Local`]). Boxed in world coordinates, a circle about an axis that leans
+//! fills all three of them, so the terms of `phi''` that cancel on it do so only to the
+//! box's width and the segments run out. So a NURBS curve is first bounded in the surface's
+//! own axes. With `A` the matrix of the stored axes `X`, `Y`, `Z` (for a plane any third axis
+//! near orthonormal to its two), the surface is `O + A p(u, v)` exactly, `p` the same plane
+//! or cone in standard position. The curve is `sum N_i P_i w_i / sum N_i w_i`; its control
+//! points in those axes are rounded to `q_i`, and `C(t) - O - A c(t)`, `c` the curve of the
+//! `q_i`, is a mean with positive weights of the `P_i - O - A q_i`, so at most the largest of
+//! them, `e`, enclosed in intervals. `|A x| <= sqrt(1 + 3 r) |x| <= (1 + 2 r) |x|` for a
+//! frame off orthonormal by `r` (the row sums of `A^T A`), so where `c` is within
+//! `(tol - e) / (1 + 2 r)` of the standard surface, `C` is within `tol` of this one. Where
+//! that is not proved the curve is bounded in world coordinates as above, with every segment
+//! it had: what is proved there still is.
+//!
 //! The surface is taken as its formula with the stored axes; the rounding of its own
 //! evaluation is not bounded (as for planes). The semi-angle's tangent is taken within
 //! two ulps of the libm value.
@@ -76,13 +90,14 @@
 
 use super::{add, charge, cross, norm_up, scale, sub, FIRST_SEGMENTS, IV3, MAX_DEPTH, OP};
 use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
-use crate::blend::fillet_section::interval::{round_up, Ivl};
+use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
+use crate::surface::cone::Cone;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 
@@ -202,32 +217,23 @@ impl Analytic {
                 })
             }
             SurfaceKind::Cone(c) => {
-                let rev = c.rev();
-                let dom = rev.anal_uv_domain;
-                let turn = dom.u_max() - dom.u_min();
-                if turn.is_nan() || turn < 360.0 {
-                    return None;
-                }
-                let pos = rev.position();
+                let (r0, t, heights) = cone_form(c)?;
+                let pos = c.rev().position();
                 let z = v3(pos.z_axis());
                 let zz = dot(z, z);
-                let t = c.tan_semi_angle();
-                if !(zz.lo > 0.0 && finite(zz) && t.is_finite() && c.base_radius().is_finite()) {
+                if !(zz.lo > 0.0 && finite(zz)) {
                     return None;
                 }
                 let frame = frame_residual(&[v3(pos.x_axis()), v3(pos.y_axis()), z]);
                 if frame.is_nan() || frame > MAX_FRAME_RESIDUAL {
                     return None;
                 }
-                // within two ulps of the libm tangent
-                let ulp = f64::EPSILON * t.abs();
-                let heights = (!rev.is_out_of_bounds_enabled()).then(|| dom.v_interval());
                 Some(Self::Cone {
                     o: v3(pos.origin()),
                     z,
                     zz,
-                    r0: Ivl::from(c.base_radius()),
-                    t: Ivl::checked(t - 2.0 * ulp, t + 2.0 * ulp),
+                    r0,
+                    t,
                     heights,
                     frame,
                 })
@@ -333,6 +339,137 @@ impl Analytic {
             }
         };
         finite(e).then(|| e.mag())
+    }
+}
+
+/// A cone's `R0`, its semi-angle's tangent and the STEP heights it clamps to (`None` when it
+/// evaluates out of bounds); `None` for a cone of partial turn or one not finite.
+fn cone_form(c: &Cone) -> Option<(Ivl, Ivl, Option<Extent1d>)> {
+    let rev = c.rev();
+    let dom = rev.anal_uv_domain;
+    let turn = dom.u_max() - dom.u_min();
+    let t = c.tan_semi_angle();
+    if turn.is_nan() || turn < 360.0 || !(t.is_finite() && c.base_radius().is_finite()) {
+        return None;
+    }
+    // within two ulps of the libm tangent
+    let ulp = f64::EPSILON * t.abs();
+    let heights = (!rev.is_out_of_bounds_enabled()).then(|| dom.v_interval());
+    let t = Ivl::checked(t - 2.0 * ulp, t + 2.0 * ulp);
+    Some((Ivl::from(c.base_radius()), t, heights))
+}
+
+/// The most a frame may be off orthonormal for [`Local`]: far above any rounding, and small
+/// enough for `sqrt(1 + 3 r) <= 1 + 2 r` with room.
+const MAX_LOCAL_RESIDUAL: f64 = 1e-3;
+
+/// A NURBS curve and a plane or cone in the surface's own axes (module docs, "Own axes").
+pub(super) struct Local {
+    /// The curve of the control points in those axes.
+    curve: NurbsCurve,
+    /// The surface in standard position.
+    surface: Analytic,
+    /// How far the curve in those axes may be from the one it stands for.
+    error: f64,
+    /// The most the frame stretches a length by.
+    stretch: f64,
+}
+
+impl Local {
+    /// `cn` and `s` in `s`'s own axes, where `s` is a plane or cone the check covers.
+    pub(super) fn of(cn: &NurbsCurve, s: &Surface) -> Option<Self> {
+        let zero = v3(Vec3::ZERO);
+        let unit = |x, y, z| v3(Vec3::new(x, y, z));
+        let (pos, surface) = match s.kind() {
+            SurfaceKind::Plane(p) => {
+                let sc = p.uv_scale();
+                let bounds = (!p.base().is_out_of_bounds_enabled()).then(|| {
+                    let (x, y) = (unit(1.0, 0.0, 0.0), unit(0.0, 1.0, 0.0));
+                    (x, y, Ivl::from(sc.x), Ivl::from(sc.y), p.step_uv_domain())
+                });
+                let n = unit(0.0, 0.0, 1.0);
+                (p.position(), Analytic::Plane { o: zero, n, bounds })
+            }
+            SurfaceKind::Cone(c) => {
+                let (r0, t, heights) = cone_form(c)?;
+                let cone = Analytic::Cone {
+                    o: zero,
+                    z: unit(0.0, 0.0, 1.0),
+                    zz: Ivl::from(1.0),
+                    r0,
+                    t,
+                    heights,
+                    frame: 0.0,
+                };
+                (c.rev().position(), cone)
+            }
+            _ => return None,
+        };
+        let axes = [pos.x_axis(), pos.y_axis(), pos.z_axis()];
+        let [x, y, z] = axes.map(v3);
+        let r = frame_residual(&[x, y, z]);
+        if r.is_nan() || r > MAX_LOCAL_RESIDUAL {
+            return None;
+        }
+        let o = pos.origin();
+        let mut pw = Vec::new();
+        let mut error: f64 = 0.0;
+        for p in cn.pw.chunks_exact(4) {
+            let &[px, py, pz, w] = p else { return None };
+            let d = Vec3::new(px - w * o.x, py - w * o.y, pz - w * o.z);
+            let q = axes.map(|a| d.x * a.x + d.y * a.y + d.z * a.z);
+            let [qx, qy, qz] = q;
+            // what the rounded point misses, of `w (P - O)`
+            let made = add(
+                add(scale(x, Ivl::from(qx)), scale(y, Ivl::from(qy))),
+                scale(z, Ivl::from(qz)),
+            );
+            let meant = sub(v3(Vec3::new(px, py, pz)), scale(v3(o), Ivl::from(w)));
+            let off = round_up(norm_up(sub(meant, made)) / w);
+            if !(w > 0.0 && off.is_finite()) {
+                return None;
+            }
+            error = error.max(off);
+            pw.extend_from_slice(&[qx, qy, qz, w]);
+        }
+        let curve = NurbsCurve {
+            p: cn.p,
+            n: cn.n,
+            u: cn.u.clone(),
+            pw,
+        };
+        let stretch = round_up(1.0 + round_up(2.0 * r));
+        Some(Self {
+            curve,
+            surface,
+            error,
+            stretch,
+        })
+    }
+
+    /// Whether the curve over `interval` is proved within `tol` of the surface, within the
+    /// segment `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`on_analytic`].
+    pub(super) fn on(
+        &self,
+        k: &Kernel,
+        interval: Extent1d,
+        tol: f64,
+        budget: &mut usize,
+    ) -> Result<bool> {
+        let inner = round_down(round_down(tol - self.error) / self.stretch);
+        Ok(inner > 0.0
+            && on_analytic(
+                k,
+                &Path::Nurbs(&self.curve),
+                &self.surface,
+                interval,
+                inner,
+                budget,
+            )?)
     }
 }
 
@@ -452,8 +589,51 @@ pub(super) fn on_analytic(
 
 #[cfg(test)]
 mod tests {
+    use super::super::norm_down;
     use super::*;
     use crate::math::det;
+
+    /// The curve in a surface's own axes stands for the one given ([`Local`], module docs): put
+    /// back by the stored axes, each of its points is within `error` of the curve's, and that
+    /// is rounding only, for a rational curve 10 m out on leaning axes.
+    #[test]
+    fn a_curve_in_its_surfaces_axes_stands_for_the_one_given() {
+        let k = Kernel::default();
+        let at = Vec3::new(9_000.0, -10_000.0, 3_000.0);
+        let (x, y) = (Vec3::new(2.0, -2.0, 1.0), Vec3::new(1.0, 2.0, 2.0));
+        let s = Surface::from(
+            Cone::new_unbounded(&k, at, x, y, 8.0, 10.0, false, false).expect("cone"),
+        );
+        let SurfaceKind::Cone(c) = s.kind() else {
+            panic!("a cone")
+        };
+        let pos = c.rev().position();
+        // a quarter circle about the axis, 5 up it, as a rational quadratic
+        let (ax, ay, az) = (pos.x_axis(), pos.y_axis(), pos.z_axis());
+        let w = 0.5_f64.sqrt();
+        let mut pw = Vec::new();
+        for (a, b, w) in [(9.0, 0.0, 1.0), (9.0, 9.0, w), (0.0, 9.0, 1.0)] {
+            let p = at + ax * a + ay * b + az * 5.0;
+            pw.extend_from_slice(&[p.x * w, p.y * w, p.z * w, w]);
+        }
+        let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let given = NurbsCurve { p: 2, n: 3, u, pw };
+        let local = Local::of(&given, &s).expect("local");
+        assert!(local.error > 0.0 && local.error < 1e-10, "{}", local.error);
+        let point =
+            |c: &NurbsCurve, t: f64| curve_derivs_over(c, Ivl::from(t), 0, None).expect("point")[0];
+        for i in 0..=64 {
+            let t = f64::from(i) / 64.0;
+            let q = point(&local.curve, t);
+            let back = add(
+                add(scale(v3(ax), q.x), scale(v3(ay), q.y)),
+                add(scale(v3(az), q.z), v3(at)),
+            );
+            // (at least this far: the two enclosures' own widths are left out)
+            let off = norm_down(sub(point(&given, t), back));
+            assert!(off <= local.error, "{t}: {off} past {}", local.error);
+        }
+    }
 
     /// The cone-frame allowance's lemma (module docs): for axes off orthonormal by a
     /// residual `r`, every unit direction `w` across `Z` is within `5 r` of some

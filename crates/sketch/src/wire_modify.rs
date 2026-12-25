@@ -1158,6 +1158,8 @@ impl Sketch {
             remap_trim_constraints(&mut constraints, id, last_index, is_arc, true, true, Some(&created));
             self.wires.splice(wi..=wi, [first, second]);
             self.wire_constraints = constraints;
+            // A blend on the curve's end follows the second piece, which has that end now.
+            self.move_blend_ends(id, crate::wire_blend::WireEnd::End, &created);
             self.prune_wire_constraints();
             self.validate_wire_constraints()?;
             Ok(WireTrimOutcome::Split { kept: id.to_string(), created })

@@ -1540,7 +1540,37 @@ impl FilletCorner {
 
             let prev_geom = prev_solver.first_fillet_geom()?;
             let curr_geom = curr_solver.first_fillet_geom()?;
-            if is_set_back {
+            if self.pinch && !is_set_back {
+                // Not upstream (#35160): a pinch's rails on this face meet at the vertex
+                // (`FilletCorner::create`); the corner is then degenerate
+                // (`check_and_fix_degeneracy`). A setback asked for the corner (set after the
+                // corner was classified, `set_corner_setback`) builds the setback corner, as
+                // before: its edge loop below needs each vertex on the face it sets.
+                let vertex = self
+                    .vertex
+                    .ok_or_else(|| invalid("corner without vertex"))?;
+                {
+                    let fv = pseudo.fillet_vertex_mut(curr_fv)?;
+                    fv.set_point_class(PointClassType::Vertex, Some(EntityRef::Vertex(vertex)));
+                    fv.set_fillet_vertex_type(FilletVertexType::OnVertex);
+                }
+                for (geom, rail, solver) in [
+                    (prev_geom, prev_rail, prev_solver),
+                    (curr_geom, curr_rail, curr_solver),
+                ] {
+                    pseudo.make_rail_edgeuse_on(
+                        geom,
+                        rail,
+                        Some(curr_fv),
+                        unknown,
+                        None,
+                        lookup(corner, self),
+                        solver,
+                        target,
+                    )?;
+                }
+                self.vertices.push(curr_fv);
+            } else if is_set_back {
                 // Will insert a new vertex before curr vert
                 let new_v = new_corner_vertex(k, pseudo, corner)?;
                 {

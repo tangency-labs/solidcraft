@@ -36,23 +36,32 @@ pub use solidcraft_kernel_api::op_values::Frame;
 /// chain may close. Each is an edge of the body's record (its index) with whether the chain runs
 /// along it. Used with [`frames`], whose chain must be a chain of one face's own edges.
 pub fn chain(body: &Body, at: &[Vec3]) -> Result<Chain> {
+    chain_picked(body, at).map(|(chain, _)| chain)
+}
+
+/// [`chain`], with the edge each point picked (its index in the body's edge order), one per point
+/// in `at`: what a caller that names an edge by its pick finds in the chain.
+pub fn chain_picked(body: &Body, at: &[Vec3]) -> Result<(Chain, Vec<usize>)> {
     body.require_brep("blend")?;
     if at.is_empty() || at.len() > 10_000 || at.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid("pick 1 to 10000 points on the edges of a chain".into()));
     }
     let r = body.record();
+    let mut picked: Vec<usize> = Vec::with_capacity(at.len());
     let mut pool: Vec<usize> = Vec::new();
     // Each picked edge's number in the pick (from 1, its first pick), for a refusal to name it.
     let mut number: Vec<usize> = Vec::new();
     for (k, p) in at.iter().enumerate() {
         let e = crate::surfaces::edge_near(body, *p).ok_or_else(|| KernelError::Invalid("no edge near a picked point".to_string()))?;
+        picked.push(e);
         if !pool.contains(&e) {
             pool.push(e);
             number.push(k + 1);
         }
     }
-    let picked = pool.clone();
-    let numbered = |e: usize| picked.iter().position(|x| *x == e).and_then(|i| number.get(i).copied()).unwrap_or(0);
+    // Each edge once, as the chain is made of them; `picked` stays one per point.
+    let distinct = pool.clone();
+    let numbered = |e: usize| distinct.iter().position(|x| *x == e).and_then(|i| number.get(i).copied()).unwrap_or(0);
     let ends = |e: usize| r.edges.get(e).map(|x| x.vertices).ok_or_else(|| KernelError::Invalid("an edge reference".into()));
     let first = pool.remove(0);
     let mut chain = vec![(first, true)];
@@ -74,9 +83,56 @@ pub fn chain(body: &Body, at: &[Vec3]) -> Result<Chain> {
         chain.insert(0, (e, forward));
     }
     if !pool.is_empty() {
-        return Err(KernelError::Invalid(not_running_on(r, &chain, [start, end], &pool, &picked, numbered)));
+        return Err(KernelError::Invalid(not_running_on(r, &chain, [start, end], &pool, &distinct, numbered)));
     }
-    Ok(chain)
+    Ok((chain, picked))
+}
+
+/// The open loop edge `edge` of `body` (the record's edge index, which is the display's) lies on
+/// (the open-loop pick): when `edge` bounds one face (an edge
+/// of a sheet's boundary, or of a hole in it), every edge that bounds one face and runs on from it,
+/// vertex by vertex, round to it again, `edge` first and then in order round the loop. `None` when
+/// `edge` bounds two faces or none, when the open edges at a vertex on the way branch (more than
+/// two meet) or end (the loop does not close), and for a mesh body: the pick is then the edge
+/// alone. Read from the record's topology alone (each edge's uses and end vertices).
+pub fn open_loop_of_edge(body: &Body, edge: usize) -> Option<Vec<usize>> {
+    if body.is_mesh() {
+        return None;
+    }
+    let r = body.record();
+    if r.edges.get(edge).is_none_or(|x| x.uses.len() != 1) {
+        return None;
+    }
+    // Each vertex's open edges: an edge closed on one vertex is listed there twice.
+    let mut at: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    for (e, x) in r.edges.iter().enumerate().filter(|(_, x)| x.uses.len() == 1) {
+        for v in x.vertices {
+            at.entry(v).or_default().push(e);
+        }
+    }
+    let [start, mut v] = r.edges.get(edge)?.vertices;
+    // The walk checks each vertex it passes; the one it starts and ends at is checked here.
+    if at.get(&start).is_none_or(|x| x.len() != 2) {
+        return None;
+    }
+    let mut out = vec![edge];
+    let mut prev = edge;
+    // Each step takes a new edge, so the walk ends within the edge count.
+    while v != start {
+        let next = match at.get(&v).map(Vec::as_slice) {
+            Some(&[a, b]) if a == prev => b,
+            Some(&[a, b]) if b == prev => a,
+            _ => return None,
+        };
+        if out.contains(&next) || out.len() >= r.edges.len() {
+            return None;
+        }
+        out.push(next);
+        let [p, q] = r.edges.get(next)?.vertices;
+        v = if p == v { q } else { p };
+        prev = next;
+    }
+    Some(out)
 }
 
 /// The refusal of picked edges that do not run on from one another (#35276): which two picked

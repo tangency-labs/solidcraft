@@ -1,1 +1,0 @@
-blend: a line moved far from the origin (a cone's or cylinder's generator, an edge) keeps its direction to its last digits, where it was read off two moved points and 1e-11 off at 2e5, so a fillet or chamfer of a body far from the origin can differ in its last digits (#34135)

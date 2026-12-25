@@ -45,7 +45,8 @@ use super::{invalid, FilletBody, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_cliff_overflow::Refusal;
 use crate::blend::fillet_corner::p1::keeping_cause;
 use crate::blend::fillet_executive::p3::{
-    caught, ErrorInfo, FilletExecutive, FilletFinishAccess, StitchAttempt, StitchSettings,
+    caught, ErrorInfo, FilletExecutive, FilletFinishAccess, NoRoomReason, StitchAttempt,
+    StitchSettings,
 };
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::error::blend::BlendFailure;
@@ -1133,16 +1134,37 @@ impl FilletSession<'_> {
                 match valid {
                     Ok(true) => status,
                     Ok(false) => {
-                        let (crossing, meeting, run_ons) = lists;
-                        self.objects.bands_crossing_past_ends = crossing;
-                        self.objects.bands_meeting_at_free_ends = meeting;
-                        self.objects.run_ons_along_rails = run_ons;
+                        self.restore_band_lists(lists.clone());
                         self.executive.refuse_held_rail(held)
                     }
                     Err(stop) => Err(stop),
                 }
             }
             _ => status,
+        };
+        // (not upstream) an End's refusal for its size, held back while its round was carried
+        // on to the one facing it: returned as it was made where the blend then failed and
+        // names no size that builds, so the caller still learns one
+        let unsized_failure = (status.is_err() || split.is_err())
+            && !stopped(&status)
+            && !stopped(&split)
+            && !(self.executive.error.code == FilletErrorType::NoRoom as i32
+                && self.executive.fit_size().is_some_and(|fit| fit.size > 0.0));
+        let status = match self.executive.held_end.take_if(|_| unsized_failure) {
+            Some(held) => {
+                self.restore_band_lists(lists);
+                self.executive.refuse_held_end(held)
+            }
+            // likewise where a blend was run on all the way round to meet itself or those facing
+            // it: it is too large for its edge, with no size
+            None if unsized_failure && self.runs_all_round() => {
+                self.restore_band_lists(lists);
+                self.executive.record_no_room(
+                    NoRoomReason::CornersTakeWholeEdge,
+                    "Fillet Error: a blend run on past both ends of its edge, all the way round, does not build (the blend is larger than its edge allows)",
+                )
+            }
+            None => status,
         };
         // (not upstream) the blend face log is read after the split, whose faces replace
         // the round's
@@ -1192,6 +1214,20 @@ impl FilletSession<'_> {
             self.objects.bands_meeting_at_free_ends.clone(),
             self.objects.run_ons_along_rails.clone(),
         )
+    }
+
+    /// Whether a blend of the session was run on past both ends of its edge, all the way round
+    /// (`FilletSolver::runs_all_round`).
+    fn runs_all_round(&self) -> bool {
+        let mut solvers = self.objects.solvers.iter().flatten();
+        solvers.any(|solver| solver.base().runs_all_round)
+    }
+
+    /// Puts the session's lists of bands back as [`Self::band_lists`] read them.
+    fn restore_band_lists(&mut self, (crossing, meeting, run_ons): BandLists) {
+        self.objects.bands_crossing_past_ends = crossing;
+        self.objects.bands_meeting_at_free_ends = meeting;
+        self.objects.run_ons_along_rails = run_ons;
     }
 
     /// WR-459 (#17169): marks each face of the target, as filleting starts, with
@@ -2031,11 +2067,7 @@ mod ball_fit_tests {
             let Err(SolidError::FilletRefused { reason, fit, .. }) = result else {
                 panic!("r{radius}: {result:?}");
             };
-            assert_eq!(
-                reason,
-                Some(crate::blend::fillet_executive::NoRoomReason::BallDoesNotFit),
-                "r{radius}"
-            );
+            assert_eq!(reason, Some(NoRoomReason::BallDoesNotFit), "r{radius}");
             assert!(fit.size > 0.0 && fit.size <= 3.0, "r{radius}: {}", fit.size);
             assert_eq!(code, NO_ROOM, "r{radius}: NoRoom");
         }

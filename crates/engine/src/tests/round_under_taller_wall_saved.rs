@@ -20,14 +20,14 @@ fn holds(s: &mut Session, when: &str, want: &[(&str, f64, u64)]) {
 /// of 1 along their top edge, and a pin of radius 0.15 (Pin) comes down from z = 6 to that round, where it follows
 /// the arc. 0.69.0 made the arc's round in two faces with a seam between them.
 ///
-/// Rebuilt, the arc's round is one face: 11 faces for 12, the note says so, and the part is the same solid.
+/// Rebuilt, it is the same solid with the same 12 faces, so nothing is said about it.
 /// Each side of the arm adds `39 (60 - t)`, the corner under the arc and less the cylinder's part past
 /// `x = t`, where the arc touches the cylinder; the round takes 9.515955459281 (derived at the kernel's test
 /// `a_round_whose_contact_line_stays_under_the_taller_wall_past_the_last_edge_ends_on_it`). The pin still ends
 /// on the round: over its circle `5 - sqrt(1 - (11 - q)^2)`, `q` the distance from the arc's axis, comes to
 /// 0.303494926868.
 #[test]
-fn a_round_0_69_0_made_in_two_faces_becomes_one_and_a_pin_still_ends_on_it() {
+fn a_round_0_69_0_made_in_two_faces_rebuilds_the_same_and_a_pin_still_ends_on_it() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-under-taller-wall-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
@@ -41,10 +41,9 @@ fn a_round_0_69_0_made_in_two_faces_becomes_one_and_a_pin_still_ends_on_it() {
     let saved = [("B", part, 12), pin];
     holds(&mut s, "shown as saved", &saved);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("B came out differently") && said.contains("12 faces saved, 11 rebuilt"), "{said}");
-    assert!(!said.contains("Pin"), "{said}");
+    assert!(!said.contains("came out differently"), "{said}");
     holds(&mut s, "kept as saved", &saved);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.compute_all", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    holds(&mut s, "rebuilt", &[("B", part, 11), pin]);
+    holds(&mut s, "rebuilt", &saved);
 }

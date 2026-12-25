@@ -306,6 +306,63 @@ fn history_steps_are_commands_moving_the_marker_one_feature() {
     assert!(strict.doc.marker.is_none(), "the refused call changed nothing");
 }
 
+/// #33710: a marker command that moves nothing adds no undo step, so what Undo took back can still
+/// be redone. It used to end the redo history even when the marker stayed where it was.
+#[test]
+fn a_marker_move_that_changes_nothing_keeps_redo() {
+    let marker_commands = [
+        ("timeline.roll_to", json!({})),
+        ("timeline.roll_to", json!({"position": 1})),
+        ("timeline.rollback", json!({})),
+        ("timeline.step_forward", json!({})),
+        ("timeline.step_back", json!({})),
+        ("timeline.roll_to_start", json!({})),
+        ("timeline.roll_to_end", json!({})),
+    ];
+    for (cmd, params) in marker_commands {
+        let mut s = Session::default();
+        for _ in 0..2 {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        // An empty history has one marker place, the end, so every one of these stays put.
+        let (undo, redo) = (s.undo.len(), s.redo.len());
+        run(&mut s, cmd, params.clone());
+        assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{cmd} {params}: a marker that stays adds no step and keeps Redo");
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.features.len(), 2, "{cmd} {params}: both undone boxes come back");
+    }
+
+    // One undo of two: the marker is at the end, so the commands that name the end stay put too.
+    for (cmd, params) in [
+        ("timeline.roll_to", json!({"position": 1})),
+        ("timeline.roll_to", json!({"position": "end"})),
+        ("timeline.step_forward", json!({})),
+        ("timeline.roll_to_end", json!({})),
+    ] {
+        let mut s = Session::default();
+        for _ in 0..2 {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, cmd, params.clone());
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.features.len(), 2, "{cmd} {params}: the undone box comes back");
+    }
+
+    // A move that does move the marker is still an undoable step of its own.
+    let mut s = Session::default();
+    for _ in 0..2 {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    }
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    assert_eq!(s.doc.marker, Some(1));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.marker.is_none(), "undo puts the marker back at the end");
+}
+
 /// #7077: Repeat Last Command is a command (its key can change, command search finds it), but
 /// only the app has a tool to start, so a script's call is refused and changes nothing.
 #[test]
@@ -991,7 +1048,10 @@ fn deleting_the_last_feature_behind_the_marker_lets_things_move_into_a_component
             _ => json!({"occurrence": part["occurrence"], "parent": other["component"]}),
         };
         let refused = s.execute(command, &params).unwrap_err().to_string();
-        assert!(refused.contains("finish timeline rollback"), "{command}: BoxC is still behind the marker: {refused}");
+        assert!(
+            refused.contains("finish timeline rollback") && refused.contains("timeline.roll_to_end"),
+            "{command}: BoxC is still behind the marker: {refused}"
+        );
         run(&mut s, "timeline.delete", json!({"feature": "BoxC"}));
         assert_eq!(s.doc.marker, Some(s.doc.features.len()), "{command}: the marker stays at the end of the history");
         let reply = run(&mut s, command, params);
@@ -5279,6 +5339,97 @@ fn remove_history_leaves_a_painted_face_in_a_design_that_saves() {
     assert!(crate::recovery::restore_bytes(&copy, None).is_ok(), "the recovery copy opens");
 }
 
+/// The colour of the face of `body` at each point of `at`.
+fn face_colours_at(s: &Session, body: &str, at: &[[f64; 3]]) -> Vec<Option<String>> {
+    let state = s.model.state();
+    let b = state.body(body).unwrap_or_else(|| panic!("no body {body}"));
+    let shown = s.doc.face_colors(b);
+    let colour = |p: &[f64; 3]| {
+        let face = solidcraft_doc::appearance::one_face_at(b, (*p).into()).unwrap_or_else(|held| panic!("one face at {p:?}: {held:?}"));
+        shown.iter().find(|(index, _)| *index == face).map(|(_, look)| look.hex())
+    };
+    at.iter().map(colour).collect()
+}
+
+/// A face painted and then cut in two keeps its colour on both pieces when the body's history is
+/// removed, though the paint names the whole face and no face of the base feature is that one
+/// (#37256). The slot goes through the place the face was painted at, so neither piece is found by
+/// it. The colours stay on the same faces in the saved design.
+#[test]
+fn remove_history_keeps_the_colour_of_a_face_cut_in_two_since() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 60, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "appearance.assign", json!({"body": "Block", "faces": [[30, 10, 10]], "color": "#cc3300"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 5, "corner": [25, -10, 6], "operation": "cut", "targets": ["Block"]}));
+    // Both pieces of the top, the slot's floor and the bottom.
+    let at = [[10.0, 10.0, 10.0], [50.0, 10.0, 10.0], [30.0, 10.0, 6.0], [30.0, 10.0, 0.0]];
+    let red = Some("#cc3300".to_string());
+    let want = vec![red.clone(), red, None, None];
+    assert_eq!(face_colours_at(&s, "Block", &at), want, "before");
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!(out["broken"], json!([]), "{out}");
+    assert!(out.get("notes").is_none_or(|notes| *notes == json!([])), "no colour is lost: {out}");
+    assert_eq!(face_colours_at(&s, "Block", &at), want, "after");
+    let state = s.model.state();
+    let body = state.body("Block").unwrap();
+    let names = solidcraft_doc::naming::face_names(body);
+    let looks = &s.doc.appearances.faces;
+    assert_eq!(looks.len(), 2, "one appearance for each piece: {looks:?}");
+    for look in looks {
+        let face = solidcraft_doc::appearance::one_face_at(body, look.point).unwrap();
+        assert_eq!(look.name.as_ref(), names.get(face), "each is on its own piece, at a point inside it");
+    }
+    let file = s.design_container(solidcraft_io::DesignCompression::Fast, false, false).unwrap_or_else(|e| panic!("the design saves: {e}"));
+    assert_eq!(solidcraft_io::read_design(&file).unwrap().appearances.faces, *looks, "the file holds the appearances as the design has them");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.appearances.faces.len(), 1, "one undo step brings back the one appearance");
+    assert_eq!(face_colours_at(&s, "Block", &at), want, "undone");
+}
+
+/// One piece of a painted face painted again shows the later colour, before and after Remove
+/// History, and the other two pieces the earlier one.
+#[test]
+fn remove_history_keeps_a_later_colour_on_one_piece_of_a_painted_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 60, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "appearance.assign", json!({"body": "Block", "faces": [[5, 10, 10]], "color": "#cc3300"}));
+    for x in [15, 40] {
+        run(&mut s, "solid.box", json!({"length": 5, "width": 40, "height": 5, "corner": [x, -10, 6], "operation": "cut", "targets": ["Block"]}));
+    }
+    run(&mut s, "appearance.assign", json!({"body": "Block", "faces": [[30, 10, 10]], "color": "#0033cc"}));
+    let at = [[5.0, 10.0, 10.0], [30.0, 10.0, 10.0], [55.0, 10.0, 10.0]];
+    let want: Vec<_> = ["#cc3300", "#0033cc", "#cc3300"].map(|c| Some(c.to_string())).into();
+    assert_eq!(face_colours_at(&s, "Block", &at), want, "before");
+    let state = s.model.state();
+    assert_eq!(s.doc.painted_faces_found(state.body("Block").unwrap()), 3, "each painted piece counts once");
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert!(out.get("notes").is_none_or(|notes| *notes == json!([])), "no colour is lost: {out}");
+    assert_eq!(face_colours_at(&s, "Block", &at), want, "after");
+}
+
+/// A face painted at three places before it was cut shows the last colour. Only that one is put on
+/// both pieces, so the design does not grow by every colour the pieces hide.
+#[test]
+fn remove_history_puts_only_the_shown_colour_on_the_pieces_of_a_repainted_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 60, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+    for (x, colour) in [(5, "#cc3300"), (10, "#00cc33"), (50, "#0033cc")] {
+        run(&mut s, "appearance.assign", json!({"body": "Block", "faces": [[x, 10, 10]], "color": colour}));
+    }
+    run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 5, "corner": [25, -10, 6], "operation": "cut", "targets": ["Block"]}));
+    let at = [[10.0, 10.0, 10.0], [50.0, 10.0, 10.0]];
+    let want = vec![Some("#0033cc".to_string()); 2];
+    assert_eq!(face_colours_at(&s, "Block", &at), want, "before");
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert!(out.get("notes").is_none_or(|notes| *notes == json!([])), "no colour is lost: {out}");
+    assert_eq!(face_colours_at(&s, "Block", &at), want, "after");
+    assert_eq!(s.doc.appearances.faces.len(), 4, "one more, for the second piece: {:?}", s.doc.appearances.faces);
+}
+
 /// Remove History still rewrites an unsorted legacy multi-face edge name (`B|A`) when its faces
 /// move to the frozen base feature, rather than letting canonical re-sorting block the rename.
 #[test]
@@ -6714,6 +6865,42 @@ fn redefining_a_join_with_another_touching_choice_takes_it() {
     assert_eq!(redefined("one_body", join("separate")), 2);
     // An edit that doesn't name it keeps the feature's own.
     assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
+}
+
+/// A Coil's sizing record (#31021) stays only while it still gives the coil: a timeline edit
+/// of either given input, the derived one or (for an overall height) the section size leaves the
+/// record's height apart from turns times pitch, and the record goes. An edit that keeps them
+/// equal (the diameter of a centre-line height) keeps it.
+#[test]
+fn editing_a_coil_does_not_leave_a_stale_sizing_record() {
+    let coil = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["body_name"] = json!("Coil");
+        run(s, "solid.coil", p);
+        s.doc.features.last().unwrap().id
+    };
+    let sizing_of = |s: &Session, id| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+        _ => panic!("not a coil"),
+    };
+    let by_pitch = json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2});
+    let by_turns = json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2});
+    let overall = json!({"diameter": 20, "height": 50, "pitch": 5, "section_size": 2, "height_measure": "overall"});
+    for (made, set, kept) in [
+        (&by_pitch, json!({"turns": 8}), false),
+        (&by_pitch, json!({"pitch": 6}), false),
+        (&by_pitch, json!({"diameter": 30}), true),
+        (&by_turns, json!({"pitch": 6}), false),
+        (&by_turns, json!({"turns": 8}), false),
+        (&overall, json!({"section_size": 3}), false),
+        (&overall, json!({"diameter": 30}), true),
+    ] {
+        let mut s = Session::default();
+        let id = coil(&mut s, made.clone());
+        assert!(sizing_of(&s, id).is_some(), "{made}");
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+        assert_eq!(sizing_of(&s, id).is_some(), kept, "{made} then {set}");
+    }
 }
 
 /// A linked design's feature keeps the design's bodies as B-rep records. `timeline.inspect` leaves
