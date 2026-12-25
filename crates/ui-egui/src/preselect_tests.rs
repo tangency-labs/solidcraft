@@ -4058,6 +4058,39 @@ fn a_saved_point_that_picks_another_face_now_is_not_sent_for_the_named_face() {
     assert_eq!(picked(top), (index, top), "a saved point on its own face stays");
     let (found, point) = picked(bottom);
     assert_eq!((found, one_face_at(leaf, point)), (index, Ok(index)), "{point:?}");
+    // On an edge the named face shares now, the saved point picks neither face alone.
+    let edge = Vec3::new(4.0, 0.0, 0.005);
+    assert!(one_face_at(leaf, edge).is_err());
+    let (found, point) = picked(edge);
+    assert_eq!((found, one_face_at(leaf, point)), (index, Ok(index)), "{point:?}");
+}
+
+/// Spans and degree are at most 4096 together: the window says so itself, with its own labels,
+/// changes neither number, and takes the largest pair the command takes.
+#[test]
+fn rebuild_surface_says_when_spans_and_degree_are_too_many_together() {
+    use crate::dialogs_surface::{REBUILD_SPANS_AND_DEGREE, Surf};
+    let (mut app, crest) = wavy_sheet();
+    let mut d = start(&mut app, vec![crest_face(crest)], "surface.rebuild");
+    let mut sent = |spans: [u32; 2], degree: [u32; 2]| {
+        let Kind::Surface(Surf::Rebuild { degree_u, degree_v, spans_u, spans_v, .. }) = &mut d.kind else {
+            panic!("expected the Rebuild Surface dialog")
+        };
+        (*spans_u, *spans_v, *degree_u, *degree_v) = (spans[0], spans[1], degree[0], degree[1]);
+        apply_commands(&app, &d).map(|c| c[0].1["spans"].clone())
+    };
+    let most = REBUILD_SPANS_AND_DEGREE - 16;
+    assert_eq!(sent([most, 4], [16, 3]).unwrap(), json!({"u": most, "v": 4}));
+    assert_eq!(sent([4095, 4], [16, 3]).unwrap_err(), "Spans U plus Degree U can be at most 4096. Use fewer spans.");
+    assert_eq!(sent([4, most + 1], [3, 16]).unwrap_err(), "Spans V plus Degree V can be at most 4096. Use fewer spans.");
+
+    // The command draws the line at the same place (it reads its numbers before the body).
+    let mut refusal = |spans: u32| {
+        let params = json!({"body": "None", "faces": [[0, 0, 0]], "degree": {"u": 16, "v": 3}, "spans": {"u": spans, "v": 4}, "tolerance": "1 mm"});
+        app.session.execute("surface.rebuild", &params).unwrap_err().to_string()
+    };
+    assert!(refusal(most + 1).contains("4096"), "{}", refusal(most + 1));
+    assert!(!refusal(most).contains("4096"), "{}", refusal(most));
 }
 
 /// The distance a Rebuild Surface window shows is for the values it shows: a changed value takes

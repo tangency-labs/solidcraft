@@ -15,6 +15,7 @@
     "ui.rebuild_spans_u": "Spans U",
     "ui.rebuild_spans_v": "Spans V",
     "ui.rebuild_tolerance_tip": "How far the new face may be from the old one. A face that can't stay this close is not rebuilt: use more spans or a larger tolerance.",
+    "ui.rebuild_too_many_spans": "{spans} plus {degree} can be at most {limit}. Use fewer spans.",
     "ui.rebuild_within": "The surface moves by at most {distance}"
   },
   "en-GB": {
@@ -36,6 +37,7 @@
     "ui.rebuild_spans_u": "Abschnitte U",
     "ui.rebuild_spans_v": "Abschnitte V",
     "ui.rebuild_tolerance_tip": "Wie weit die neue Fläche von der alten entfernt sein darf. Eine Fläche, die nicht so nah bleiben kann, wird nicht neu aufgebaut: mehr Abschnitte oder eine größere Toleranz verwenden.",
+    "ui.rebuild_too_many_spans": "{spans} plus {degree} dürfen zusammen höchstens {limit} sein. Weniger Abschnitte verwenden.",
     "ui.rebuild_within": "Die Fläche verschiebt sich um höchstens {distance}"
   },
   "ar": {
@@ -54,6 +56,7 @@
     "ui.rebuild_spans_u": "المقاطع U",
     "ui.rebuild_spans_v": "المقاطع V",
     "ui.rebuild_tolerance_tip": "أقصى بُعد مسموح به للوجه الجديد عن القديم. الوجه الذي لا يمكنه البقاء بهذا القرب لا يُعاد بناؤه: استخدم مقاطع أكثر أو تفاوتًا أكبر.",
+    "ui.rebuild_too_many_spans": "يمكن أن يبلغ مجموع {spans} و{degree} {limit} على الأكثر. استخدم مقاطع أقل.",
     "ui.rebuild_within": "يتحرك السطح بمقدار {distance} على الأكثر"
   },
   "he": {
@@ -72,6 +75,7 @@
     "ui.rebuild_spans_u": "מקטעים U",
     "ui.rebuild_spans_v": "מקטעים V",
     "ui.rebuild_tolerance_tip": "המרחק המותר בין הפאה החדשה לישנה. פאה שלא יכולה להישאר קרובה כל כך לא תיבנה מחדש: יש להוסיף מקטעים או להגדיל את הסבולת.",
+    "ui.rebuild_too_many_spans": "הסכום של {spans} ושל {degree} יכול להיות לכל היותר {limit}. יש להשתמש בפחות מקטעים.",
     "ui.rebuild_within": "המשטח זז לכל היותר {distance}"
   },
   "ja": {
@@ -90,6 +94,7 @@
     "ui.rebuild_spans_u": "スパン U",
     "ui.rebuild_spans_v": "スパン V",
     "ui.rebuild_tolerance_tip": "新しい面が元の面から離れてよい距離です。この範囲に収まらない面は再構築されません。スパンを増やすか、公差を大きくしてください。",
+    "ui.rebuild_too_many_spans": "{spans}と{degree}の合計は{limit}以下にしてください。スパンを減らしてください。",
     "ui.rebuild_within": "サーフェスの移動量は最大 {distance} です"
   },
   "ko": {
@@ -108,6 +113,7 @@
     "ui.rebuild_spans_u": "스팬 U",
     "ui.rebuild_spans_v": "스팬 V",
     "ui.rebuild_tolerance_tip": "새 면이 원래 면에서 떨어질 수 있는 거리입니다. 이만큼 가깝게 유지할 수 없는 면은 재구성되지 않습니다. 스팬을 늘리거나 공차를 크게 하세요.",
+    "ui.rebuild_too_many_spans": "{spans}와 {degree}의 합은 최대 {limit}입니다. 스팬을 줄이세요.",
     "ui.rebuild_within": "서피스가 최대 {distance} 이동합니다"
   },
   "vi": {
@@ -126,6 +132,7 @@
     "ui.rebuild_spans_u": "Số đoạn U",
     "ui.rebuild_spans_v": "Số đoạn V",
     "ui.rebuild_tolerance_tip": "Mặt mới được cách mặt cũ bao xa. Mặt không thể giữ đủ gần sẽ không được dựng lại: hãy dùng nhiều đoạn hơn hoặc dung sai lớn hơn.",
+    "ui.rebuild_too_many_spans": "Tổng của {spans} và {degree} tối đa là {limit}. Hãy dùng ít đoạn hơn.",
     "ui.rebuild_within": "Mặt cong dịch chuyển tối đa {distance}"
   },
   "zh": {
@@ -144,6 +151,7 @@
     "ui.rebuild_spans_u": "U 向跨度",
     "ui.rebuild_spans_v": "V 向跨度",
     "ui.rebuild_tolerance_tip": "新面允许偏离原来的面多远。无法保持在此范围内的面不会重建：请增加跨度或增大公差。",
+    "ui.rebuild_too_many_spans": "{spans}与{degree}之和最多为 {limit}。请减少跨度。",
     "ui.rebuild_within": "曲面最多移动 {distance}"
   }
 }

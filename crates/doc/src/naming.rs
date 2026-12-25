@@ -2028,6 +2028,15 @@ pub fn face_pick_on_body(st: &ModelState, body: &str, name: &str, p: Vec3) -> Op
     Some((hit.face, hit.exact_pick(st, p).unwrap_or(hit.point)))
 }
 
+/// [`face_pick_on_body`] for a command that edits one face and refuses a pick on an edge: the
+/// point picks this face and no other (`FaceHit::sole_pick`), so a `p` that lies on an edge the
+/// face shares now is moved into the face. Where no point does (a face within the tolerance of
+/// another), [`face_pick_on_body`]'s point, which the command then refuses in its own words.
+pub fn sole_face_pick_on_body(st: &ModelState, body: &str, name: &str, p: Vec3) -> Option<(usize, Vec3)> {
+    let hit = crate::name_lookup::locate_owned_face(st, body, name, p)?;
+    Some((hit.face, hit.sole_pick(st, p).or_else(|| hit.exact_pick(st, p)).unwrap_or(hit.point)))
+}
+
 #[cfg(test)]
 mod tests {
     thread_local! {
@@ -2047,6 +2056,26 @@ mod tests {
         let mut st = ModelState::default();
         st.bodies = (0..13).map(|i| ModelBody::new(format!("Part{i}"), body.clone(), i + 1)).collect();
         st
+    }
+
+    // A saved pick that lies on an edge now: where one face must be picked it moves into the face
+    // it names; `face_pick_on_body` keeps it, as the features that follow a pick there need.
+    #[test]
+    fn a_pick_on_a_shared_edge_moves_into_its_face_only_for_a_sole_pick() {
+        use crate::appearance::one_face_at;
+        let st = lookup_bodies();
+        let b = &st.bodies[0];
+        let top = one_face_at(b, Vec3::new(2., 1., 1.)).unwrap();
+        let name = face_names(b)[top].clone();
+        let inside = Vec3::new(1.5, 0.5, 1.);
+        assert_eq!(sole_face_pick_on_body(&st, &b.name, &name, inside), Some((top, inside)), "a pick inside the face stays");
+        for (at, held) in [(Vec3::new(2., 0., 1.), 2), (Vec3::new(4., 1., 1.), 2), (Vec3::new(0., 0., 1.), 3)] {
+            assert_eq!(one_face_at(b, at).unwrap_err().len(), held, "{at:?}");
+            assert_eq!(face_pick_on_body(&st, &b.name, &name, at), Some((top, at)), "{at:?} stays for the other callers");
+            let (face, point) = sole_face_pick_on_body(&st, &b.name, &name, at).unwrap();
+            assert_eq!((face, one_face_at(b, point)), (top, Ok(top)), "{at:?} moved to {point:?}");
+            assert!(point.dist(at) < 0.5, "{at:?} moved to {point:?}, near where it was picked");
+        }
     }
 
     // #31540: picking six faces should not compare each name with all six faces.

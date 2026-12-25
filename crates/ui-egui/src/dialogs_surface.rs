@@ -722,8 +722,25 @@ const REBUILD_TOLERANCE: &str = "0.05";
 const REBUILD_DEGREES: std::ops::RangeInclusive<u32> = 1..=16;
 
 /// The numbers of spans `surface.rebuild` takes at degree 1. A higher degree takes that many
-/// fewer, and the command says so: a saved number is never changed by being shown.
+/// fewer ([`rebuild_counts_fit`]): a number is never changed by another one.
 const REBUILD_SPANS: std::ops::RangeInclusive<u32> = 1..=4095;
+
+/// The most spans and degree `surface.rebuild` takes together, each way.
+pub(crate) const REBUILD_SPANS_AND_DEGREE: u32 = 4096;
+
+/// Why Rebuild Surface's spans and degrees, along U and along V, are more than the command takes
+/// together, said with the window's own labels before any preview runs.
+fn rebuild_counts_fit(app: &SolveApp, spans: [u32; 2], degree: [u32; 2]) -> Result<(), String> {
+    let labels =
+        [(tr!(app, "ui.rebuild_spans_u"), tr!(app, "ui.rebuild_degree_u")), (tr!(app, "ui.rebuild_spans_v"), tr!(app, "ui.rebuild_degree_v"))];
+    for ((spans, degree), (spans_label, degree_label)) in spans.into_iter().zip(degree).zip(labels) {
+        if spans.saturating_add(degree) > REBUILD_SPANS_AND_DEGREE {
+            let limit = REBUILD_SPANS_AND_DEGREE.to_string();
+            return Err(tr!(app, "ui.rebuild_too_many_spans", spans = spans_label, degree = degree_label, limit = &limit));
+        }
+    }
+    Ok(())
+}
 
 /// The dialog for a surface command.
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
@@ -1878,8 +1895,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.match", json!({"body": body, "faces": faces, "target": target, "edges": edges}))
         }
-        Surf::Rebuild { .. } => {
+        Surf::Rebuild { degree_u, degree_v, spans_u, spans_v, .. } => {
             need(0, "the faces to rebuild")?;
+            rebuild_counts_fit(app, [*spans_u, *spans_v], [*degree_u, *degree_v])?;
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             ("surface.rebuild", json!({"body": body, "faces": faces}))
         }

@@ -14609,12 +14609,11 @@ pub(crate) fn named_refill_on_body(s: &Session, body: &str, name: &str, point: V
 }
 
 /// The face `name` on `body` for a window that sends its pick back: at the `saved` point while the
-/// engine still reads that as this face, else at a point that picks the face where it is now.
+/// engine still reads that as this face alone, else at a point that picks it where it is now.
 pub(crate) fn named_face_pick(s: &Session, body: &str, name: &str, saved: Vec3) -> Option<Sel> {
     let st = s.model.state();
     let source = st.body(body)?;
-    let (index, now) = solidcraft_engine::doc::naming::face_pick_on_body(&st, body, name, saved)?;
-    let point = if solidcraft_engine::doc::appearance::one_face_at(source, saved) == Ok(index) { saved } else { now };
+    let (index, point) = solidcraft_engine::doc::naming::sole_face_pick_on_body(&st, body, name, saved)?;
     world_sel(s, &st, source, index, point, false)
 }
 
