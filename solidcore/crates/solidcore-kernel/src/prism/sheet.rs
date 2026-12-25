@@ -1070,8 +1070,9 @@ fn loop_to_outline(
 /// lines, arcs and full circles are emitted; free-form edges and non-planar faces are refused.
 ///
 /// # Errors
-/// `Unsupported` for a non-analytic face, a face with more than [`MAX_FACE_OUTLINE_EDGES`] edges,
-/// a free-form boundary curve, or a boundary not read exactly; those of the topology walk.
+/// `Unsupported` for a non-analytic face, a face whose outward side is not known, a face with more
+/// than [`MAX_FACE_OUTLINE_EDGES`] edges, a free-form boundary curve, or a boundary not read
+/// exactly; those of the topology walk.
 pub fn planar_face_outline(
     k: &Kernel,
     b: &Brep,
@@ -1098,7 +1099,8 @@ pub fn planar_face_outline(
     }
     let (origin, _, _) = plane.is_planar();
     let natural_normal = plane.evaluate_normal();
-    let natural = super::measure::outward_is_natural(b, face).unwrap_or(true);
+    let natural = super::measure::outward_is_natural(b, face)
+        .ok_or_else(|| outline_refused("a face whose outward side is not known"))?;
     let outward = (if natural {
         natural_normal
     } else {
@@ -1164,5 +1166,37 @@ mod outline_tests {
             },
         ];
         assert_eq!(full_circle_loop(&frame, axis, &segs).unwrap(), None);
+    }
+
+    #[test]
+    fn planar_face_outline_refuses_face_with_unknown_outward_side() {
+        let mut k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let mut brep = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            10.0,
+            5.0,
+        )
+        .unwrap();
+        let face = get_faces(&brep).unwrap()[0];
+        let fu = crate::topology::face::p2::upward_faceuse(&brep, face)
+            .unwrap()
+            .unwrap();
+        let fu_rec = brep.faceuse_mut(fu).unwrap();
+        fu_rec.shell = None;
+        fu_rec.mate = None;
+        assert_eq!(crate::prism::measure::outward_is_natural(&brep, face), None);
+        let err = planar_face_outline(&k, &brep, face, 1e-6).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SolidError::Unsupported {
+                    operation: OP_OUTLINE,
+                    reason: "a face whose outward side is not known",
+                }
+            ),
+            "expected outward-side refusal, got {err:?}"
+        );
     }
 }

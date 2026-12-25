@@ -225,13 +225,26 @@ fn face_outlines_refuses_invalid_inputs_curved_faces_splines_and_meshes() {
     let curved = faces["faces"].as_array().unwrap().iter().find(|f| f["cylinder"].is_object()).unwrap();
     assert!(s.execute("model.face_outlines", &json!({"body": "Cylinder", "faces": [{"index": curved["index"]}]})).is_err());
 
-    // Planar face bounded by a free-form spline is refused (never flattened to a polyline),
+    // Planar faces bounded by a free-form spline are listed in `refused` when reading all planar
+    // faces (never flattened to a polyline) and return an error when explicitly requested,
     // including a nearly-straight spline within tolerance of its chord.
+    let output_schema = output_schema_for::<FaceOutlines>();
+    let schema_val = output_schema.as_value();
+
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SplineSketch"}));
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0], [10, -5]], "periodic": true}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new", "body_name": "Blob"}));
-    let spline_err = s.execute("model.face_outlines", &json!({"body": "Blob"})).unwrap_err().to_string();
+    let blob_all = run(&mut s, "model.face_outlines", json!({"body": "Blob"}));
+    assert!(conforms(schema_val, schema_val, &blob_all), "{blob_all}");
+    assert!(blob_all["faces"].as_array().unwrap().is_empty(), "{blob_all}");
+    let blob_refused = blob_all["refused"].as_array().unwrap();
+    assert_eq!(blob_refused.len(), 2, "{blob_all}");
+    for r in blob_refused {
+        assert!(r["reason"].as_str().unwrap().contains("free-form"), "{r}");
+    }
+    let spline_err =
+        s.execute("model.face_outlines", &json!({"body": "Blob", "faces": [{"index": blob_refused[0]["index"]}]})).unwrap_err().to_string();
     assert!(spline_err.contains("free-form"), "{spline_err}");
 
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "NearFlatSpline"}));
@@ -241,11 +254,79 @@ fn face_outlines_refuses_invalid_inputs_curved_faces_splines_and_meshes() {
     run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new", "body_name": "NearFlat"}));
-    let near_flat_err = s.execute("model.face_outlines", &json!({"body": "NearFlat"})).unwrap_err().to_string();
+    let near_flat_all = run(&mut s, "model.face_outlines", json!({"body": "NearFlat"}));
+    assert!(conforms(schema_val, schema_val, &near_flat_all), "{near_flat_all}");
+    let near_flat_faces = near_flat_all["faces"].as_array().unwrap();
+    assert_eq!(near_flat_faces.len(), 1, "{near_flat_all}");
+    assert_eq!(near_flat_faces[0]["loops"][0]["outer"].as_array().unwrap().len(), 4);
+    let near_flat_refused = near_flat_all["refused"].as_array().unwrap();
+    assert_eq!(near_flat_refused.len(), 4, "{near_flat_all}");
+    for r in near_flat_refused {
+        assert!(r["reason"].as_str().unwrap().contains("free-form"), "{r}");
+    }
+    let near_flat_err =
+        s.execute("model.face_outlines", &json!({"body": "NearFlat", "faces": [{"index": near_flat_refused[0]["index"]}]})).unwrap_err().to_string();
     assert!(near_flat_err.contains("free-form"), "{near_flat_err}");
 
     // Mesh bodies are refused.
     let mut mesh_session = crate::tests::mesh_convert::imported_box();
     let mesh_err = mesh_session.execute("model.face_outlines", &json!({"body": "Mesh"})).unwrap_err().to_string();
     assert!(mesh_err.contains("mesh bodies are not supported"), "{mesh_err}");
+}
+
+#[test]
+fn face_outlines_lists_refused_elliptical_face_and_returns_other_faces() {
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Slanted", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "SlantCut"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 10], [10, 18], [10, 25], [-10, 25]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "SlantCut", "distance": 20, "direction": "symmetric", "operation": "cut", "targets": ["Slanted"]}));
+
+    let output_schema = output_schema_for::<FaceOutlines>();
+    let schema_val = output_schema.as_value();
+
+    let all = run(&mut s, "model.face_outlines", json!({"body": "Slanted"}));
+    assert!(conforms(schema_val, schema_val, &all), "{all}");
+    assert!(all["next"].is_null(), "{all}");
+    let faces = all["faces"].as_array().unwrap();
+    let refused = all.get("refused").and_then(Value::as_array).unwrap_or_else(|| panic!("expected refused face in {all}"));
+    assert_eq!(faces.len(), 1, "{all}");
+    assert_eq!(refused.len(), 1, "{all}");
+
+    // The circular bottom cap is returned normally.
+    assert!((faces[0]["plane"]["normal"][2].as_f64().unwrap() + 1.0).abs() < 1e-9, "{all}");
+    let outer = faces[0]["loops"][0]["outer"].as_array().unwrap();
+    assert_eq!(outer.len(), 1);
+    assert_eq!(outer[0]["type"], "circle");
+    assert!((outer[0]["radius"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+    assert!((outer[0]["sweep_rad"].as_f64().unwrap() - TAU).abs() < 1e-9);
+
+    // The slanted elliptical cap is listed in `refused` with its reason, and fails when explicitly requested.
+    let slanted_index = refused[0]["index"].as_u64().unwrap();
+    assert!(refused[0]["reason"].as_str().unwrap().contains("free-form"), "{all}");
+    let explicit_err = s.execute("model.face_outlines", &json!({"body": "Slanted", "faces": [{"index": slanted_index}]})).unwrap_err().to_string();
+    assert!(explicit_err.contains("free-form"), "{explicit_err}");
+
+    // Paging visits both the returned face and the refused face in order.
+    let mut offset = 0u64;
+    let mut paged_faces = Vec::new();
+    let mut paged_refused = Vec::new();
+    loop {
+        let page = run(&mut s, "model.face_outlines", json!({"body": "Slanted", "limit": 1, "offset": offset}));
+        assert!(conforms(schema_val, schema_val, &page), "{page}");
+        for f in page["faces"].as_array().unwrap() {
+            paged_faces.push(f["index"].as_u64().unwrap());
+        }
+        if let Some(items) = page.get("refused").and_then(Value::as_array) {
+            for r in items {
+                paged_refused.push(r["index"].as_u64().unwrap());
+            }
+        }
+        let Some(next) = page["next"].as_u64() else { break };
+        assert_eq!(next, offset + 1);
+        offset = next;
+    }
+    assert_eq!(paged_faces, vec![faces[0]["index"].as_u64().unwrap()]);
+    assert_eq!(paged_refused, vec![slanted_index]);
 }

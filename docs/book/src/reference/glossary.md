@@ -473,8 +473,9 @@ The closed outer boundary and any inner hole boundaries of one planar face.
 
 - **In SolidCraft:** `model.face_outlines` reads exact analytic lines, arcs and full circles from
   the B-rep in model-space millimetres. Unsupported curves and mesh bodies are refused, never
-  replaced with a mesh. `offset`, `limit` and `next` page the selected faces; refresh face indices
-  after model edits.
+  replaced with a mesh; when reading all planar faces, any unsupported planar face is listed in
+  `refused` with its reason while the others are still returned. `offset`, `limit` and `next` page
+  the selected faces; refresh face indices after model edits.
 - **For translators:** the boundary of one planar face, not the silhouette of the whole body.
 
 ### feature

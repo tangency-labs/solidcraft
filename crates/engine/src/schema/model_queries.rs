@@ -52,11 +52,28 @@ pub struct FaceOutlines {
     pub body: String,
     /// Planar face outlines included in this page.
     pub faces: Vec<FaceOutline>,
+    /// Planar faces in this page whose exact outline was refused when reading all planar faces
+    /// (for example, a flat face with an elliptical or free-form boundary edge).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedFaceOutline>,
     /// Next zero-based position in the same face selection; `null` when this page reaches the end.
     pub next: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// One planar face whose exact outline could not be read when reading all planar faces.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RefusedFaceOutline {
+    /// Zero-based face index, as in `model.faces`.
+    pub index: usize,
+    /// Persistent face name from `model.faces`, when available.
+    pub name: Option<String>,
+    /// Whether the persistent face name is exact, as in `model.faces`.
+    pub exact: bool,
+    /// Why the face's exact outline was refused.
+    pub reason: String,
 }
 
 /// Exact analytic outline of one planar face.
