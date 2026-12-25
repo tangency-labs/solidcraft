@@ -5241,6 +5241,10 @@ mod tests {
         // Yaw 0.5, pitch 0.3: the line of sight, from the orbit camera's definition.
         let sight = [0.5_f64.det_sin() * 0.3_f64.det_cos(), 0.5_f64.det_cos() * 0.3_f64.det_cos(), -0.3_f64.det_sin()];
         assert!(looking.direction.iter().zip(sight).all(|(a, b)| (a - b).abs() < 1e-9), "{looking:?}");
+        h.app.run("view.delete", json!({"view": "Detail"})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("drawing:placement:angle:90").is_none(), "the placed view keeps its own direction");
+        assert_eq!(placed(&h), ViewDirection::Looking(looking));
         click(&mut h, "drawing:placement:orientation:top");
         assert_eq!(placed(&h), ViewDirection::Named(NamedView::Top), "the button turns the view just placed");
     }

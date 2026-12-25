@@ -305,7 +305,8 @@ impl Placement {
     }
 
     /// The Saved view choice: none, or one of the design's named views. With none saved there is
-    /// nothing to choose. One deleted or renamed since it was chosen is no longer chosen.
+    /// nothing to choose. Until the view is placed, one deleted or renamed since it was chosen is no
+    /// longer chosen.
     fn saved_field(&mut self, ui: &mut egui::Ui, doc: &Document) {
         let names = doc.named_views.iter().map(|view| view.name.as_str());
         let labels: Vec<&str> = std::iter::once(tr!("ui.drawing_panel.none")).chain(names).collect();
@@ -316,7 +317,10 @@ impl Placement {
             })
             .inner;
         crate::scenario::publish_handle("drawing:placement:saved_view", row.rect.right_center() - vec2(12.0, 0.0));
-        self.saved = chosen.checked_sub(1).and_then(|at| doc.named_views.get(at)).map(|view| view.name.clone());
+        // A placed view keeps the direction it copied, whatever becomes of the named view.
+        if self.parent.is_none() {
+            self.saved = chosen.checked_sub(1).and_then(|at| doc.named_views.get(at)).map(|view| view.name.clone());
+        }
     }
 
     fn style(&self) -> VisualStyle {
