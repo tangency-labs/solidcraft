@@ -586,3 +586,10 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
     expected.push("5 more fields or elements".into());
     assert_eq!(said.restore_into(&mut saved), expected);
 }
+
+#[test]
+fn an_equation_records_own_curve_comes_before_a_degrees_field() {
+    let flat = serde_json::json!({"curve": "w1", "degrees": {"curve": "w2"}});
+    assert_eq!(curve_of(&flat), Some("w1"));
+    assert_eq!(curve_of(&serde_json::json!({"degrees": {"curve": "w2"}})), Some("w2"));
+}

@@ -397,9 +397,10 @@ fn anchor_of(element: &Value) -> Option<Anchor> {
     element.get("name").and_then(Value::as_str).map(|name| Anchor::Name(name.to_string()))
 }
 
-/// The curve an equation record places: in the record, or in its `degrees` wrapper.
+/// The curve an equation record places: in the record, or in its `degrees` wrapper. The record's
+/// own comes first: on a record without the wrapper, a `degrees` field is a newer build's.
 fn curve_of(element: &Value) -> Option<&str> {
-    element.get("degrees").unwrap_or(element).get("curve").and_then(Value::as_str)
+    element.get("curve").or_else(|| element.get("degrees")?.get("curve")).and_then(Value::as_str)
 }
 
 /// Where in a list the first element with each id, name and equation curve is. [`Lists`]
