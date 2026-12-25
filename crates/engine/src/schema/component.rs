@@ -14,7 +14,7 @@ use super::check::{located, whole};
 use super::component_link::{ComponentRef, component_key, require};
 use super::edit::FailingFeature;
 use super::types::{
-    AngleExpr, AxisLine, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, picked_at, present,
+    AngleExpr, Direction3, IdOrName, LengthExpr, Move3, PatternAxis, Point3, PointExpr3, StringList, not_blank_pattern, picked_at, present,
 };
 use crate::cmd::{AboutForm, MirrorAs, about_form, mirror_as_form, mirror_symmetry_form};
 use crate::params;
@@ -980,7 +980,7 @@ impl<'de> Deserialize<'de> for About {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         if let Some(AboutForm::Axis(axis)) = about_form(&v).map_err(|why| D::Error::custom(whole(why)))? {
-            AxisLine::deserialize(axis).map_err(D::Error::custom)?;
+            PatternAxis::deserialize(axis).map_err(D::Error::custom)?;
         }
         Ok(About(v))
     }
@@ -992,7 +992,7 @@ impl JsonSchema for About {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
-        let axis = generator.subschema_for::<AxisLine>();
+        let axis = generator.subschema_for::<PatternAxis>();
         json_schema!({
             "description": "A point in mm, {\"point\": …} or {\"axis\": …}. A picked vertex, edge or face is a point on it in world mm; `body` beside it, the body's name as the view shows it (\"Block (Block:2)\"), says which placement of a part is meant.",
             "anyOf": [

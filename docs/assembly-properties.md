@@ -116,8 +116,8 @@ in world axes, in g·mm². The `total` object has:
   construction point's name. The reply is `{point, inertia_g_mm2}`: the whole tensor about that
   point, in world axes.
 - `{"axis": …}` with a straight or circular edge (`{"edge": [x, y, z]}`, a point on it), a
-  cylinder, cone or torus face (`{"face": [x, y, z]}`), `X`, `Y`, `Z`, a construction axis's name
-  or `{"origin", "dir"}`. The reply is `{axis: {origin, direction}, moment_g_mm2,
+  cylinder, cone or torus face (`{"face": [x, y, z]}`), `X`, `Y`, `Z`, a construction axis's name,
+  a sketch line (`{"sketch", "curve"}`) or `{"origin", "dir"}`. The reply is `{axis: {origin, direction}, moment_g_mm2,
   radius_of_gyration_mm}`: one moment, about that line, the same whichever way it points, and the
   distance from the line at which the whole mass would have it, √(moment / mass).
 

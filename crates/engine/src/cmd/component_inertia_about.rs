@@ -1,5 +1,5 @@
 //! What the properties commands take the moment of inertia about (`about`): a point, or a line
-//! such as an edge, a round face's axis or a construction axis (#10998).
+//! such as an edge, a round face's axis, a sketch line or a construction axis (#10998).
 use std::sync::Arc;
 
 use cad_geom::mass;
@@ -19,13 +19,13 @@ const POINT: &str = "`about` must be a point [x, y, z] in mm";
 const FORMS: &str = "`about` must be a point [x, y, z] in mm, {\"axis\": …} or {\"point\": …}";
 const POINT_FORMS: &str =
     "`about.point` must be a vertex {\"vertex\": [x, y, z]}, a construction point {\"construct_point\": name} or its name, or a point [x, y, z] in mm";
-const AXIS_FORMS: &str = "`about.axis` must be X, Y, Z, a construction axis, {\"origin\", \"dir\"}, {\"edge\": [x, y, z]} or {\"face\": [x, y, z]}";
+const AXIS_FORMS: &str = "`about.axis` must be X, Y, Z, a construction axis, {\"origin\", \"dir\"}, {\"edge\": [x, y, z]}, {\"face\": [x, y, z]} or {\"sketch\", \"curve\"}";
 
 /// `about` as given, before anything is looked up in the design.
 #[derive(Debug)]
 pub(crate) enum AboutForm<'a> {
     Point(Vec3),
-    /// `{axis: …}`'s value, as [`crate::schema::types::AxisLine`] takes it.
+    /// `{axis: …}`'s value, as [`crate::schema::types::PatternAxis`] takes it.
     Axis(&'a Value),
     PointRef(PointRef<'a>),
 }
@@ -224,12 +224,12 @@ impl Place<'_> {
     fn origin_point(&self, datum: &DatumRef) -> Result<Vec3> {
         match self.origin(datum)? {
             ConstructGeom::Point(p) => Ok(p),
-            _ => Err(self.refuse(POINT_FORMS)),
+            _ => Err(bad(self.cmd, POINT_FORMS)),
         }
     }
 
     /// The line `axis` names: an edge or round face of the model, X, Y, Z, a construction axis,
-    /// a component's origin axis or `{origin?, dir}`.
+    /// a component's origin axis, a sketch line or `{origin?, dir}`.
     fn axis(&self, axis: &Value) -> Result<(Vec3, Vec3)> {
         if is_model_axis(axis) {
             let (pick, what) = match geo_form(axis) {
@@ -245,8 +245,12 @@ impl Place<'_> {
         if let Some(name) = stored_axis_key(axis).as_deref().or_else(|| axis.as_str()) {
             return self.named_axis(name);
         }
-        if !axis.is_object() || is_sketch_curve_ref(axis) {
-            return Err(self.refuse(AXIS_FORMS));
+        if is_sketch_curve_ref(axis) {
+            let line = super::super::construct::geo(self.s, Some(axis), self.cmd, "about")?;
+            return construct::measured_axis(&self.s.doc, &*self.world()?, &line).map_err(|e| self.lost(e, "sketch line"));
+        }
+        if !axis.is_object() {
+            return Err(bad(self.cmd, AXIS_FORMS));
         }
         let (origin, direction, ..) = super::super::features::axis_line_exprs(self.s, &json!({ "axis": axis }), self.cmd)?;
         Ok((self.s.doc.eval_point(&origin).map_err(|e| self.refuse(e))?, direction))

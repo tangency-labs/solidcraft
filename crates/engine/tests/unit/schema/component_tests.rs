@@ -5,7 +5,7 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    ActivateParams, ActivateResult, CapturePositionParams, CapturePositionResult, CopyParams, CopyResult, CreateParams, CreateResult,
+    About, ActivateParams, ActivateResult, CapturePositionParams, CapturePositionResult, CopyParams, CopyResult, CreateParams, CreateResult,
     CycleColorParams, CycleColorResult, DeleteParams, DeleteResult, DragParams, DragResult, EditInPlaceParams, FinishEditParams, FromBodiesParams,
     FromBodiesResult, GroundParams, GroundResult, HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MirrorComponentsParams,
     MirrorComponentsResult, MoveBodiesParams, MoveBodiesResult, MoveFeaturesParams, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult,
@@ -297,6 +297,7 @@ fn the_check_reads_keys_as_the_handlers_do() {
         json!({"axis": {"type": "face", "at": [1, 2, 3], "name": "F1:side"}}),
         json!({"axis": "Hinge"}),
         json!({"axis": {"origin": ["r", 0, 0], "dir": [0, 0, 1]}}),
+        json!({"axis": {"sketch": "Line", "curve": "l1"}}),
         json!({"point": {"vertex": [0, 0, 0], "body": "Block"}}),
         json!({"point": {"construct_point": "Middle"}}),
         json!({"point": "Middle"}),

@@ -1710,6 +1710,11 @@ fn inertia_about_a_round_face_and_construction_geometry() {
         let (got, own) = (tensor(&r["total"]["inertia_about"]["inertia_g_mm2"]), tensor(&r["total"]["inertia_g_mm2"]));
         near(got[2][2], own[2][2]);
     }
+    // A line drawn in a sketch, along Y through X = 30.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, -20], [30, 20]], "ids": ["shaft"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    near(about_axis(&mut s, json!({"sketch": "Layout", "curve": "shaft"})).0, m * ((3.0 * 64.0 + 100.0) / 12.0 + 25.0));
     run(&mut s, "timeline.suppress", json!({"features": ["Hinge"], "suppressed": true}));
     let error = s.execute("component.properties", &json!({"component": "root", "about": {"axis": "Hinge"}})).unwrap_err().to_string();
     assert!(error.contains("`Hinge` is not in the model now"), "{error}");
