@@ -161,8 +161,8 @@ fn side_now(doc: &Document, st: &ModelState, feature: u64, was: &SideLine, at: V
 
 /// `name`, a face or an edge of `b`, a body of `st`, picked at `p`, with a side made from several
 /// sketch lines named by the one of them `p` lies on. Where a change to the sketch later parts the side, the
-/// name is that of the piece picked: of the line nearest to `p`. On the joint of two lines it is
-/// the one nearer to the line that gives the side its name.
+/// name is that of the piece picked. On the joint of two lines it is the one nearer to the line that gives
+/// the side its name; past the ends of them all `name` stays.
 pub(crate) fn named_by_line_at(st: &ModelState, b: &ModelBody, name: &str, p: Vec3) -> String {
     if !name.contains(":side:") || name.contains('~') {
         return name.into();
@@ -301,8 +301,9 @@ fn line_at(st: &ModelState, b: &ModelBody, name: &str, p: Vec3) -> Option<String
     let apart = |(a, b): (Vec2, Vec2)| own.map_or(0., |own| Seg2::Line { a: own.0, b: own.1 }.distance_to((a + b) * 0.5));
     let lines = std::iter::once(stem).chain(synonyms.iter().map(String::as_str));
     let lines: Vec<(f64, f64, &str)> = lines.filter_map(|n| line(n).map(|l| (past(l), apart(l), n))).collect();
-    let near = lines.iter().map(|(off, ..)| *off).fold(f64::INFINITY, f64::min) + on_tolerance(b);
-    let (_, _, line) = lines.into_iter().filter(|(off, ..)| *off <= near).min_by(|(_, a, _), (_, b, _)| a.total_cmp(b))?;
+    // Past every line the side is another feature's or a copy's.
+    let beside = lines.into_iter().filter(|(off, ..)| *off <= on_tolerance(b));
+    let (_, _, line) = beside.min_by(|(_, a, _), (_, b, _)| a.total_cmp(b))?;
     let now = format!("{line}{piece}");
     (now == name || synonyms.contains(&now)).then_some(now)
 }

@@ -290,9 +290,9 @@ fn a_pick_on_a_side_merged_from_three_or_four_lines_stays_on_its_piece_once_the_
 /// the design was saved and opened. Once a corner moves up by 3, the Offset Face is on the piece it is on in a plate drawn
 /// so from the start: extruded (`36405 + 6 * (35 h - 35 h * h / 6)`, `h = sqrt(1 + 9 / 1225)`), then joined to a block as
 /// the block's tool, or drafted by 5 degrees, which leans the side off its lines; and turned by 90 degrees, where the side
-/// is not named by its lines.
+/// is not named by its lines. On the plate joined to its mirror image, a pick at x = 90 is on the image's piece.
 #[test]
-fn a_pick_in_an_opened_design_and_on_a_joined_drafted_or_turned_side_stays_on_its_piece_once_the_side_parts() {
+fn a_pick_on_a_merged_side_of_an_opened_joined_drafted_turned_or_mirrored_plate_stays_on_its_piece() {
     let joint = -44.000000038;
     let built = |ends: [f64; 2], kind: &str, opened: bool| {
         let mut s = Session::default();
@@ -312,6 +312,10 @@ fn a_pick_in_an_opened_design_and_on_a_joined_drafted_or_turned_side_stays_on_it
         if kind == "joined" {
             run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Body2"], "operation": "join"}));
         }
+        if kind == "mirrored" {
+            let plane = json!({"origin": [45, 0, 0], "normal": [1, 0, 0]});
+            run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": plane, "combine": true}));
+        }
         if opened {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("plate.sc");
@@ -325,6 +329,7 @@ fn a_pick_in_an_opened_design_and_on_a_joined_drafted_or_turned_side_stays_on_it
         let at = match kind {
             "turned" => [40.0, 100.0 - turned, turned],
             "drafted" => [40.0, y - 3.0 * 0.08748866352592401 * (1.0 + slope * slope).sqrt(), 3.0],
+            "mirrored" => [90.0, joint, 3.0],
             _ => [40.0, y, 3.0],
         };
         run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": 1}));
@@ -336,6 +341,7 @@ fn a_pick_in_an_opened_design_and_on_a_joined_drafted_or_turned_side_stays_on_it
         ("extruded", "l1.start", [-41.0, -44.0]),
         ("joined", "l1.start", [-41.0, -44.0]),
         ("drafted", "l1.start", [-41.0, -44.0]),
+        ("mirrored", "l1.start", [-41.0, -44.0]),
         ("turned", "l2.end", [-44.0, -41.0]),
     ] {
         let (want, _) = volume_and_warnings(&mut built(ends, kind, false));
