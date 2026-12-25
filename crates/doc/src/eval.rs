@@ -1911,7 +1911,7 @@ fn profiles_cut_short_note() -> String {
 }
 
 /// Add `note` to a feature's warning.
-fn append_warning(warning: &mut Option<String>, note: String) {
+pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     *warning = Some(match warning.take() {
         Some(w) => format!("{w}; {note}"),
         None => note,
@@ -7086,7 +7086,8 @@ fn chain_fingerprint_unsalted(
     // A pose-only feature's placement is checked on its own ([`Model::poses`]), so moving the
     // parts it reads doesn't change the fingerprint of every feature after it (#12139).
     let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st, components) };
-    let mut fp = fingerprint(doc, prev, f, vals, rolled_back, steps) ^ placed ^ construct_digest(doc, vals, f, st, constructions, steps);
+    let mut fp =
+        fingerprint(doc, prev, f, vals, rolled_back, steps) ^ placed ^ construct_digest(doc, vals, f, st, constructions, steps) ^ mass_digest(doc, f, st);
     // When a referenced sketch is absent from the state before this feature (e.g. reordered later
     // in the timeline), the diagnostic names that sketch; hash its current document name so
     // renaming it refreshes the cached error without changing valid features' fingerprints (#9076).
@@ -8202,6 +8203,41 @@ fn hole_start_digest(doc: &Document, f: &Feature) -> u64 {
     h.finish()
 }
 
+/// What the bodies a step weighs ([`crate::weigh`]) add to its keys beside their geometry: each
+/// one's density and whether it counts towards the mass, neither of which the bodies hold. A
+/// material that changes nothing but the look, or another body's, leaves the step as it is. A
+/// name `st` lacks is a further placement's body (`Block (Part:2)`) or one joined into another
+/// since: every material and every body left out is read then. Nothing for a step that weighs
+/// nothing.
+fn mass_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64 {
+    let bodies = match &f.kind {
+        FeatureKind::ConstructionPoint { def } => def.bodies(),
+        _ => &[],
+    };
+    if bodies.is_empty() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "weighed bodies".hash(&mut h);
+    for crate::BodyName(name) in bodies {
+        name.hash(&mut h);
+        match st.and_then(|st| st.body(name)) {
+            Some(b) => {
+                let own = b.definition_name();
+                (doc.density(own).to_bits(), doc.adds_mass(own)).hash(&mut h);
+            }
+            None => {
+                doc.materials.hash(&mut h);
+                for m in &doc.user_materials {
+                    (&m.name, m.density.to_bits()).hash(&mut h);
+                }
+                doc.massless_bodies.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 impl EvalKey {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -8276,7 +8312,8 @@ impl EvalKey {
             ^ depth_digest(st)
             ^ missing_sketches_digest(doc, f, st)
             ^ skipped_sources_digest(doc, f, st)
-            ^ hole_start_digest(doc, f);
+            ^ hole_start_digest(doc, f)
+            ^ mass_digest(doc, f, Some(st));
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st_digest);
         let parts = (fp, local, reached, st_digest);
@@ -11579,6 +11616,9 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         FeatureKind::ConstructionPoint { def } => {
             for r in def.refs() {
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
+            }
+            for body in def.bodies() {
+                reads.placed_body(st, &body.0);
             }
         }
         FeatureKind::Move { rotate_about: Some(about), .. } => {
@@ -16913,7 +16953,7 @@ thread_local! {
 /// joined it into its target, which a later Combine may have joined on in turn (#17807). `None`
 /// when no such Combine took it (a cut or intersect consumes its tools: they are part of
 /// nothing), or the body it went into is gone too.
-fn joined_into<'d>(doc: &'d Document, state: &ModelState, f: &Feature, name: &str) -> Option<&'d str> {
+pub(crate) fn joined_into<'d>(doc: &'d Document, state: &ModelState, f: &Feature, name: &str) -> Option<&'d str> {
     let mut now: Option<&'d str> = None;
     for g in doc.features.iter().take_while(|g| g.id != f.id).filter(|g| !g.suppressed) {
         if let FeatureKind::Combine { target, tools, tool_features, operation: Operation::Join | Operation::NewBody, keep_tools: false, .. } = &g.kind
@@ -38559,9 +38599,13 @@ fn eval_feature_kind(
         }
         FeatureKind::ConstructionPoint { def } => {
             let cst = construction_state(doc, st, f.component)?;
-            let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
-            let p = crate::construct::resolve_point(&ctx, def)?;
-            let bodies = crate::construct::source_bodies(&ctx, &def.refs());
+            let (p, bodies) = if let crate::construct::PointDef::MassCenter { bodies } = def {
+                let weighed = crate::weigh::Weighed::at_step(doc, f, st, &cst, bodies, warning)?;
+                (weighed.center()?, weighed.bodies)
+            } else {
+                let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+                (crate::construct::resolve_point(&ctx, def)?, crate::construct::source_bodies(&ctx, &def.refs()))
+            };
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
                 name: f.name.clone(),

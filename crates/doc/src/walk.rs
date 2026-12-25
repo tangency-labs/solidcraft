@@ -804,14 +804,18 @@ fn plane_exprs_mut<'a>(refs: Vec<&'a mut GeoRef>, f: &mut dyn FnMut(ExprItemMut<
     }
 }
 
+/// The references of a construction made of picks and, where it is worked out from whole bodies,
+/// of the bodies `$bodies` and `$bodies_mut` list.
 macro_rules! construct_geometry {
-    () => {
+    ($($bodies:ident, $bodies_mut:ident)?) => {
         fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+            $(self.$bodies().iter().for_each(|b| f(Ref::Body(b)));)?
             for r in self.refs() {
                 r.walk_feature_refs(f, 0);
             }
         }
         fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+            $(self.$bodies_mut().iter_mut().for_each(|b| f(Ref::Body(b)));)?
             for r in self.refs_mut() {
                 r.walk_feature_refs_mut(f, 0);
             }
@@ -982,5 +986,5 @@ impl Walk for PointDef {
             other => plane_exprs_mut(other.refs_mut(), f),
         }
     }
-    construct_geometry!();
+    construct_geometry!(bodies, bodies_mut);
 }

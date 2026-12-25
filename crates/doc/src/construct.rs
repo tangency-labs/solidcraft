@@ -150,6 +150,9 @@ pub enum PointDef {
     /// At the average (the centroid) of two or more points (vertices, sketch points or points),
     /// whatever their order.
     Average { points: Vec<GeoRef> },
+    /// At the centre of mass of `bodies`, weighed together by the density of their materials as
+    /// they are at this step ([`crate::weigh`]). A body left out of the mass does not count.
+    MassCenter { bodies: Vec<crate::BodyName> },
 }
 
 /// Resolved construction geometry, kept in the model state by feature.
@@ -301,8 +304,9 @@ pub struct Construct {
     pub name: String,
     pub geom: ConstructGeom,
     /// The bodies it was built from, when every pick it reads lies on a body
-    /// ([`source_bodies`]): a later Move of all of them carries it along (#10127). Empty when
-    /// it also reads something fixed (a point, a plane, a sketch), which keeps it in place.
+    /// ([`source_bodies`]), or the bodies it was weighed from ([`crate::weigh`]): a later Move of
+    /// all of them carries it along (#10127). Empty when it also reads something fixed (a point,
+    /// a plane, a sketch), which keeps it in place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bodies: Vec<String>,
 }
@@ -2108,6 +2112,8 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             let pts = points.iter().map(|p| point(ctx, p)).collect::<Result<Vec<_>>>()?;
             Ok(kernel::datum::centroid(&pts)?)
         }
+        // Its bodies are weighed where the step is evaluated ([`crate::weigh::Weighed::at_step`]).
+        PointDef::MassCenter { .. } => Err(bad("a point at the center of mass is weighed, not made of picks")),
     }
 }
 
@@ -2504,12 +2510,29 @@ impl AxisDef {
 }
 
 impl PointDef {
+    /// The bodies it is worked out from as a whole, by name: a pick on a body is one of
+    /// [`Self::refs`].
+    pub fn bodies(&self) -> &[crate::BodyName] {
+        match self {
+            PointDef::MassCenter { bodies } => bodies,
+            _ => &[],
+        }
+    }
+
+    pub fn bodies_mut(&mut self) -> &mut [crate::BodyName] {
+        match self {
+            PointDef::MassCenter { bodies } => bodies,
+            _ => &mut [],
+        }
+    }
+
     pub fn refs(&self) -> Vec<&GeoRef> {
         match self {
             PointDef::At { point } => vec![point],
             PointDef::Center { of } => vec![of],
             PointDef::TwoEdges { a, b } => vec![a, b],
             PointDef::Average { points } => points.iter().collect(),
+            PointDef::MassCenter { .. } => Vec::new(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
             PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
             PointDef::AlongPath { path, .. } => vec![path],
@@ -2522,6 +2545,7 @@ impl PointDef {
             PointDef::Center { of } => vec![of],
             PointDef::TwoEdges { a, b } => vec![a, b],
             PointDef::Average { points } => points.iter_mut().collect(),
+            PointDef::MassCenter { .. } => Vec::new(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
             PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
             PointDef::AlongPath { path, .. } => vec![path],

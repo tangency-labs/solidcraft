@@ -52,6 +52,21 @@ pub fn faceted_area_properties(
     ))
 }
 
+/// The centre of mass of bodies weighed together, each given as its volume, its density and its
+/// own centre of mass. Each weighs its volume times its density over the largest density, so
+/// densities far below 1e-300 do not underflow the weights to zero. `None` where they weigh
+/// nothing together (no body, no volume) or the result is not finite.
+pub fn weighted_center(bodies: &[(f64, f64, Vec3)]) -> Option<Vec3> {
+    let top = bodies.iter().map(|&(_, density, _)| density).fold(0.0f64, f64::max);
+    let (mut mass, mut moment) = (0.0, Vec3::ZERO);
+    for &(volume, density, center) in bodies {
+        let weight = if top > 0.0 { volume * (density / top) } else { volume };
+        mass += weight;
+        moment += center * weight;
+    }
+    Some(moment / mass).filter(|c| mass.abs() > 1e-300 && c.is_finite())
+}
+
 /// Volume and centroidal inertia of a uniformly filled triangle mesh at unit density.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshMassProperties {
@@ -175,7 +190,24 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{closed_mesh_mass_properties, closed_surface_volume};
+    use super::{closed_mesh_mass_properties, closed_surface_volume, weighted_center};
+    use cad_values::Vec3;
+
+    /// Two 20 mm cubes 80 mm apart: midway at one density, (10·1 + 90·2)/3 = 63.333 with the far
+    /// one twice as dense, and the same for densities near the smallest number there is. Nothing
+    /// to weigh has no centre, rather than the origin.
+    #[test]
+    fn the_centre_of_two_cubes_follows_their_densities() {
+        let at = |near: f64, far: f64| {
+            weighted_center(&[(8000.0, near, Vec3::new(10.0, 10.0, 10.0)), (8000.0, far, Vec3::new(90.0, 10.0, 10.0))]).unwrap()
+        };
+        assert!(at(7.85, 7.85).dist(Vec3::new(50.0, 10.0, 10.0)) < 1e-12);
+        assert!(at(2.7, 5.4).dist(Vec3::new(190.0 / 3.0, 10.0, 10.0)) < 1e-12);
+        assert!(at(1e-307, 2e-307).dist(Vec3::new(190.0 / 3.0, 10.0, 10.0)) < 1e-9);
+        assert_eq!(weighted_center(&[]), None);
+        assert_eq!(weighted_center(&[(0.0, 7.85, Vec3::X)]), None);
+        assert_eq!(weighted_center(&[(f64::MAX, 7.85, Vec3::new(90.0, 0.0, 0.0))]), None);
+    }
 
     /// The unit cube from (1, 2, 3), as twelve outward triangles.
     fn cube() -> ([[f64; 3]; 8], [[u32; 3]; 12]) {
