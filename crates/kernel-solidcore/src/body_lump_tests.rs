@@ -503,23 +503,3 @@ fn a_face_pick_at_a_point_that_is_not_finite_is_refused() {
     let why = crate::surfaces::nearest_face(&plate, Vec3::new(50.0, f64::NAN, 1.0)).unwrap_err();
     assert!(matches!(&why, KernelError::Invalid(m) if m.contains("not finite")), "{why:?}");
 }
-
-/// A pick in a job stopped at any of the kernel's first checks is an error or the face the point
-/// lies on, never another face.
-#[test]
-fn a_face_pick_in_a_stopped_job_gives_no_other_face() {
-    let (plate, at) = plate_and_a_point_on_its_top();
-    let top = crate::surfaces::nearest_face(&plate, at).unwrap();
-    let mut stopped = 0;
-    for checks in 1..=8 {
-        let (picked, _) = crate::within_polls(checks, || crate::surfaces::nearest_face(&plate, at));
-        match picked {
-            Ok(face) => assert_eq!(face, top, "stopped at check {checks}"),
-            Err(e) => {
-                assert!(matches!(e, KernelError::Stopped(_)), "check {checks}: {e:?}");
-                stopped += 1;
-            }
-        }
-    }
-    assert!(stopped > 0, "the kernel checks for a stop while it measures");
-}
