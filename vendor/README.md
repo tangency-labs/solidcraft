@@ -74,9 +74,10 @@ its squash commit, and a squash merge rewrites it away. SolidCraft's changes can
 of egui the same way, with `git subtree split --prefix=vendor/egui` or `git subtree push
 --prefix=vendor/egui <egui fork> <branch>`.
 
-The shared viewport crate `solidcraft-viewport-egui` draws through egui-wgpu and relies on the
-fixes below (above all, the drawable acquired before paint callbacks are prepared: without it the
-cached offscreen picture is never drawn). Another workspace that uses that crate patches the egui
+The shared viewport crate `solidcraft-viewport-egui` draws through egui-wgpu and relies on a painter
+that acquires the drawable before paint callbacks are prepared: without it the cached offscreen
+picture is never drawn. `crates/window-gpu` is that painter and its window runner, on stock
+egui-wgpu; eframe's native runner is stock and doesn't. Another workspace that uses that crate patches the egui
 crates to this tree the same way, with
 `[patch.crates-io] egui-wgpu = { path = ".../vendor/egui/crates/egui-wgpu" }` and the same for the others.
 
@@ -93,35 +94,16 @@ SolidCraft changes to egui and eframe:
   see the writer queue. Tests:
   `a_nested_read_does_not_wait_on_a_waiting_writer` (egui) and
   `the_window_never_locks_its_context_inside_its_own_lock_while_a_check_runs` (`crates/ui-egui`).
-- `crates/egui/src/data/input/raw_input.rs`, `crates/egui/src/input_state/mod.rs`,
-  `crates/eframe/src/epi.rs`, `crates/eframe/src/native/{winit,wgpu,glow}_integration.rs`:
-  backport of emilk/egui#8768 (open upstream, against egui's `main`). `RawInput::repaint_on_pointer_move`
-  (default true) lets pointer motion alone ask for no further frame, and
-  `App::repaint_on_window_event` / `App::repaint_on_device_event` let a native app answer
-  `Some(false)` to process a winit event without painting. The motion is still delivered with
-  the next frame. Tests: `pointer_motion_repaints_unless_asked_not_to` (egui) and
-  `the_app_can_override_the_repaint_an_event_asks_for` (eframe). SolidCraft only: the two hooks
-  are asked about the root viewport's events alone, since the event does not name its window;
-  another window's events keep eframe's answer.
+- `crates/egui/src/data/input/raw_input.rs`, `crates/egui/src/input_state/mod.rs`:
+  backport of the egui half of emilk/egui#8768 (open upstream, against egui's `main`).
+  `RawInput::repaint_on_pointer_move` (default true) lets pointer motion alone ask for no further
+  frame. The motion is still delivered with the next frame. Test:
+  `pointer_motion_repaints_unless_asked_not_to` (egui). The hooks that process a winit event
+  without painting are our own runner's (`crates/window-gpu`, `App::repaint_on_window_event`).
 - `crates/egui/src/context.rs`, `crates/egui/src/lib.rs`: `Context::widget_hits_at(pos)`, the
   hit test the next pass would start with, run between passes against the last pass's widgets
   (`begin_pass` and it share `prev_pass_hits`); `WidgetHits` is exported for it. Test:
   `widget_hits_at_matches_the_next_pass`.
-- `crates/eframe/src/native/file_storage.rs`: `save_to_disk` writes the settings (`app.ron`) to a
-  temporary file beside them, syncs it and renames it over them, so the file always holds one
-  whole save. Two windows saving at once each truncated and wrote the same file, and a shorter
-  save left the tail of a longer one behind it (#4164). A rename the system refuses is tried
-  again for up to 150 ms (Windows refuses while another process has the file open). Only eframe's
-  runner (safe graphics mode) uses it: our own runner writes the file with
-  `apps/solidcraft/src/settings_file.rs`, which its tests cover
-  (`settings_saved_at_once_from_two_windows_stay_whole` in `apps/solidcraft/src/startup.rs`).
-- `crates/eframe/src/epi.rs`, `crates/eframe/src/native/run.rs`,
-  `crates/eframe/src/native/winit_integration.rs`: `NativeOptions::event_loop_ready` hands the app
-  the event loop's proxy before the loop starts (dropped when the options are cloned, like the other
-  native hooks), and `UserEvent::RunLogicNow { viewport_id }` runs that viewport's logic-only pass at
-  once. The control channel (#743) serves a request with it without waiting for the compositor's
-  next frame: on Wayland a window that gets no frames (off-screen, on another workspace) otherwise
-  stalled each request for up to a second. Normal redraws still paint.
 - `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`, `winit/src/platform/macos.rs`,
   `winit/src/platform_impl/macos/window_delegate.rs`: `ViewportCommand::TitlebarButtonsHidden(bool)`
   hides or shows the traffic lights of an open macOS window (winit's `with_titlebar_buttons_hidden`
@@ -141,12 +123,11 @@ SolidCraft changes to egui and eframe:
   under the pointer by that handle, and a window's title bar is laid out by its viewport: with
   the handle each window, the main one and every pop-out, publishes its own bar for one window
   procedure to answer from (`crates/ui-kit/src/window_chrome/caption.rs`, #13996).
-- `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`,
-  `crates/eframe/src/native/wgpu_integration.rs`: `ViewportBuilder::native_owner` /
+- `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`: `ViewportBuilder::native_owner` /
   `with_native_owner(ViewportId)` names the viewport whose native window owns this one, and
   egui-winit's `create_window_with_owner` creates the window with that live owner (winit's
-  `WindowAttributes::with_owned_by`, below). eframe's wgpu runner keeps an owned viewport pending
-  until its owner's window exists, and a changed owner recreates the window. SolidCraft's pop-out
+  `WindowAttributes::with_owned_by`, below). Our window runner (`crates/window-gpu`)
+  opens an owner's window before those it owns, and a changed owner recreates the window. SolidCraft's pop-out
   panels and views name the main window, so on Windows they stay above it and minimise with it
   (#20963, `crates/ui-kit/src/window_chrome.rs`). egui has no way to name an owner window.
 
@@ -170,19 +151,8 @@ changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui
 motion queued over those frames is joined by the app, in its raw input hook
 (`window_chrome::collapse_pointer_motion` in `crates/ui-kit`), not by egui-winit.
 
-SolidCraft changes to egui-wgpu (paths relative to `crates/egui-wgpu`; these lived in a
-separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
-- `src/lib.rs`, `src/winit.rs`: a window larger than the device's largest texture gets a surface
-  clamped to it (`clamp_surface_extent`, aspect ratio kept) and egui is drawn at the matching
-  smaller scale, instead of a `Surface::configure` validation panic (#869). The resize path and
-  an unsupported surface no longer unwrap.
-- `src/winit.rs`: acquire a drawable before preparing paint callbacks, so a skipped
-  surface frame cannot discard initialization commands for cached viewport meshes.
-- `src/renderer.rs`, `src/winit.rs`: `FrameCompositor`, an optional owner of a whole frame
-  (`Renderer::frame_compositor`, unset unless the blur behind panels is on, #8876), which
-  eframe's painter hands the frame to (`crates/ui-kit/src/blur_native.rs`). Our own runner's
-  painter (`crates/window-gpu`) has the same hook without a patch; this one goes when the app
-  runs there by default.
+SolidCraft changes nothing in egui-wgpu, and in eframe only the mouse buttons above. The desktop
+window runner and its painter are our own crate, `crates/window-gpu`.
 
 ## winit 0.30.13 (Apache-2.0, © The winit contributors, https://github.com/rust-windowing/winit)
 

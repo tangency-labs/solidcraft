@@ -6,7 +6,47 @@
 
 use crate::vec::VecExt as _;
 use solidcore::Vec3;
+use solidcore::eval::EvalCurve;
 use solidcore::eval::plan::{EvalSurface, uv::closed_curve};
+
+/// A surface that is an open spline moved straight along, as a side extruded from one is (#38082):
+/// the spline, and which parameter runs along it (0: u, 1: v). `None` for any other surface.
+pub(crate) fn straight_side(s: &EvalSurface) -> Option<(EvalCurve, usize)> {
+    let EvalSurface::Nurbs { degree, knots, count, ctrl, closed } = s else { return None };
+    [0, 1].into_iter().find_map(|d| {
+        let e = 1 - d;
+        if *degree.get(e)? != 1 || *count.get(e)? != 2 || *closed.get(d)? {
+            return None;
+        }
+        let n = *count.get(d)?;
+        // The net runs along u fastest: its two rows of the spline, as points and weights.
+        let row = |j: usize| (0..n).map(|i| ctrl.get(if d == 0 { j * n + i } else { i * 2 + j }).copied()).collect::<Option<Vec<_>>>();
+        let (near, far) = (row(0)?, row(1)?);
+        let at = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+        let by = at(far.first()?) - at(near.first()?);
+        // Every control point moved by one vector, to rounding, at its own weight.
+        if !near.iter().zip(&far).all(|(a, b)| a[3] == b[3] && (at(b) - at(a) - by).len() <= 1e-9 * by.len()) {
+            return None;
+        }
+        Some((EvalCurve::new(*degree.get(d)?, knots.get(d)?.clone(), near), d))
+    })
+}
+
+/// Whether a side of one of `triangles` cuts across the spline of a straight side ([`straight_side`],
+/// running along parameter `d`) by more than `tol`: the chord of the spline between the side's two
+/// parameters along it, settled on the control points of every knot span between them, so no bump
+/// is missed. With every side within, so is every triangle: it lies between chords of the spline.
+pub(crate) fn cuts_across(spline: &EvalCurve, d: usize, uv: &[[f64; 2]], triangles: &[[u32; 3]], tol: f64) -> bool {
+    let along = |i: u32| uv.get(i as usize).and_then(|q| q.get(d)).copied();
+    triangles.iter().any(|&[a, b, c]| {
+        [(a, b), (b, c), (c, a)].into_iter().any(|(i, j)| {
+            let (Some(x), Some(y)) = (along(i), along(j)) else { return false };
+            let ts = [x.min(y), x.max(y)];
+            let [Some((from, _)), Some((to, _))] = ts.map(|t| spline.eval(t)) else { return false };
+            spline.strays_from_chord(ts, [from, to], tol)
+        })
+    })
+}
 
 /// The knot lines of a spline surface, by the parameter they are at along u and along v,
 /// increasing, each once; over three periods where the surface closes on itself (a side may
@@ -121,6 +161,37 @@ mod tests {
         // Along its chord, but at another pace: not off it.
         let uneven = |q: [f64; 2]| Some(Vec3::new(0.1 * q[0] * q[0], 0.0, 0.0));
         assert_eq!(open.strays(uneven, [[0.0, 0.0], [10.0, 0.0]], [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)], 0.01), None);
+    }
+
+    /// #38082: a spline moved straight along is known whichever parameter runs along it, and a
+    /// triangle's side across a bump of it cuts across, however narrow; columns at the bump's
+    /// nodes do not.
+    #[test]
+    fn a_side_of_an_extruded_spline_cuts_across_a_bump_between_its_nodes() {
+        // Degree 1 along x from 0 to 10, a tooth 1 high on [2.9, 3.1], moved 5 along z.
+        let at = [0.0, 2.9, 3.0, 3.1, 10.0];
+        let knots: Vec<f64> = [0.0].into_iter().chain(at).chain([10.0]).collect();
+        let point = |i: usize, z: f64| [at[i], if i == 2 { 1.0 } else { 0.0 }, z, 1.0];
+        let along_u: Vec<[f64; 4]> = [0.0, 5.0].iter().flat_map(|z| (0..5).map(move |i| point(i, *z))).collect();
+        let along_v: Vec<[f64; 4]> = (0..5).flat_map(|i| [point(i, 0.0), point(i, 5.0)]).collect();
+        let up = vec![0.0, 0.0, 1.0, 1.0];
+        for (surface, d) in [
+            (EvalSurface::nurbs([1, 1], [knots.clone(), up.clone()], [5, 2], along_u), 0),
+            (EvalSurface::nurbs([1, 1], [up.clone(), knots.clone()], [2, 5], along_v), 1),
+        ] {
+            let (spline, found) = straight_side(&surface).expect("a straight side");
+            assert_eq!(found, d);
+            let uv: Vec<[f64; 2]> = [[0.0, 0.0], [10.0, 0.0], [3.0, 1.0], [2.9, 0.0], [2.9, 1.0]]
+                .iter()
+                .map(|q: &[f64; 2]| if d == 0 { *q } else { [q[1], q[0]] })
+                .collect();
+            assert!(cuts_across(&spline, d, &uv, &[[0, 1, 2]], 0.01), "a chord across the tooth");
+            assert!(!cuts_across(&spline, d, &uv, &[[0, 3, 4]], 0.01), "flat up to the tooth");
+        }
+        // Not moved straight: the far row's tooth is another height.
+        let bent: Vec<[f64; 4]> =
+            [(0.0, 1.0), (5.0, 2.0)].iter().flat_map(|&(z, h)| (0..5).map(move |i| [at[i], if i == 2 { h } else { 0.0 }, z, 1.0])).collect();
+        assert!(straight_side(&EvalSurface::nurbs([1, 1], [knots, up], [5, 2], bent)).is_none());
     }
 
     /// A turned profile's knots are along the profile, whichever parameter that is.
