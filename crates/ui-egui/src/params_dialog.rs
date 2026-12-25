@@ -2710,6 +2710,8 @@ mod tests {
     fn used_by_lists_and_opens_a_drawing_whose_sheet_sketch_reads_the_parameter() {
         let mut h = redesign_model();
         h.app.run("parameters.add", json!({"name":"line_w","expression":"40 mm"})).unwrap();
+        // An earlier drawing of the same name doesn't read it.
+        h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
         let made = h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
         h.app.run("drawing.sketch.create", json!({"owner":made["sheets"][0]["id"]})).unwrap();
         let line = h.app.run("sketch.line", json!({"points":[[60,150],[140,150]],"infer":false})).unwrap();
@@ -2732,8 +2734,8 @@ mod tests {
         h.step(&json!({"click":{"handle":"param:reader:line_w:Drawing:Plate"}})).unwrap();
         h.frames(2);
         assert!(crate::drawing_workspace::active(&h.app));
-        let plate = h.app.session.doc.drawings.iter().find(|d| d.name == "Plate").map(|d| d.id);
-        assert_eq!(h.app.session.open_drawing, plate);
+        let reads = h.app.session.doc.drawings.iter().find(|d| !d.sketches.is_empty()).map(|d| d.id);
+        assert!(reads.is_some() && h.app.session.open_drawing == reads, "{:?}", h.app.session.open_drawing);
     }
 
     #[test]
