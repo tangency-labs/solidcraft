@@ -633,12 +633,12 @@ fn a_circles_size_rows_can_be_marked_and_copied() {
         assert_eq!(copied(&mut h), [line], "{row}");
         assert!(circle_ends(&h).is_none(), "{row}: marking chooses nothing");
     }
-    let at = crate::scenario::rect_of("dialog:list:radius").unwrap();
+    let at = crate::scenario::rect_of("dialog:list:diameter").unwrap();
     h.frames(20);
-    h.call("ui.click", json!({"x": at.left() + 10.0, "y": at.center().y, "double": true}));
+    h.call("ui.click", json!({"x": at.left() + 14.0, "y": at.center().y, "double": true}));
     h.frames(2);
-    assert_eq!(copied(&mut h), ["R"], "a double-click marks the word");
-    assert!(circle_ends(&h).is_some(), "and draws the radius, not on and off again");
+    assert_eq!(copied(&mut h), ["Item"], "a double-click marks the word");
+    assert!(circle_ends(&h).is_some(), "and draws the diameter, not on and off again");
 }
 
 /// A circle of a placed part is drawn where the part is: the plate moved by (30, 20, 10) and turned

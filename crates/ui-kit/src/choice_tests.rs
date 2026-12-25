@@ -612,7 +612,7 @@ fn a_line_to_choose_keeps_its_text_to_mark_and_copy() {
     let line = registry::rect_of("dialog:list:radius").unwrap();
     let below = registry::rect_of("dialog:report:below").unwrap();
     let start = egui::pos2(line.left() + 1.0, line.center().y);
-    for (end, marked) in [(egui::pos2(start.x + 400.0, start.y), vec![LINE]), (egui::pos2(start.x + 400.0, below.center().y), vec![LINE, BELOW])] {
+    for (end, marked) in [(egui::pos2(line.right() - 1.0, start.y), vec![LINE]), (below.right_center() - egui::vec2(1.0, 0.0), vec![LINE, BELOW])] {
         let chosen = [pointer(start, true), vec![Event::PointerMoved(end)], pointer(end, false)].map(|events| step(events).0);
         assert_eq!(chosen, [false; 3], "a drag chooses nothing");
         let text = copied(&step(vec![Event::Copy]).1).unwrap();
@@ -620,7 +620,7 @@ fn a_line_to_choose_keeps_its_text_to_mark_and_copy() {
     }
     step(pointer(line.center(), true));
     assert!(step(pointer(line.center(), false)).0, "a click chooses");
-    assert_eq!(copied(&step(vec![Event::Copy]).1), None, "and marks nothing");
+    assert_eq!(copied(&step(vec![Event::Copy]).1).as_deref(), Some(LINE), "with nothing marked the clicked line is copied, as any label");
     ctx.memory_mut(|m| m.stop_text_input());
     step(key(Key::Tab));
     assert!(ctx.memory(|m| m.focused()).is_some(), "Tab reaches it");
