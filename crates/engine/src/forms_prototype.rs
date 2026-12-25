@@ -119,6 +119,9 @@ pub struct Form {
     pub(crate) authoring_component: u64,
     pub(crate) authoring_path: Option<Vec<u64>>,
     pub placement: crate::doc::forms::Placement,
+    /// The saved Form this one was opened from, and this one's [`Self::definition`] then
+    /// ([`Self::is_as_opened`]). Not in a recovery draft.
+    opened: Option<Arc<[crate::doc::forms::Definition; 2]>>,
     local_vertices: Arc<[Vec3]>,
     pub(crate) tool_original: Option<std::sync::Arc<Form>>,
     pub cage: Cage,
@@ -467,6 +470,7 @@ impl Form {
             authoring_component: 0,
             authoring_path: None,
             placement,
+            opened: None,
             local_vertices,
             tool_original: None,
             cage,
@@ -1472,6 +1476,16 @@ impl Form {
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(())
+    }
+    /// Note that `saved` is what this Form was just opened from.
+    pub(crate) fn note_opened(&mut self, saved: crate::doc::forms::Definition) {
+        self.opened = Some(Arc::new([saved, self.definition()]));
+    }
+    /// Whether this Form was opened from `saved` and is still as it was then. Both are compared
+    /// where they are: carried into a turned component's frame and back, a placement comes out
+    /// rounded differently.
+    pub(crate) fn is_as_opened(&self, saved: &crate::doc::forms::Definition) -> bool {
+        self.opened.as_deref().is_some_and(|[from, opened]| from == saved && *opened == self.definition())
     }
     pub(crate) fn same_authoring_source(&self, other: &Self) -> bool {
         self.repair == other.repair
