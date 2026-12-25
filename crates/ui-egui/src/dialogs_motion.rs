@@ -1639,14 +1639,20 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             Err(e) => *error = Some(e.clone()),
         }
     }
+    let joints_only = configs.is_empty() && model_params.is_empty();
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (generation, design_token_hash(app)).hash(&mut h);
+        // A frame of configuration or parameter keys carries the routes it draws: a route's
+        // eye (or the Cable routes folder's) changed meanwhile shows the frame again. A joint
+        // step draws the session's own routes, so the eyes are no reason to solve it again.
+        if !joints_only {
+            (app.session.folder_hidden("c0/routes"), &app.session.visibility.hidden_routes).hash(&mut h);
+        }
         h.finish()
     };
     let wanted = (u64::from(now), key);
-    let joints_only = configs.is_empty() && model_params.is_empty();
     // A step solving beside the window: its answer lands here, or it goes when it no longer
     // answers for what the dialog wants (the keys or the design changed, or the step it shows
     // was picked again). While it runs the dialog shows the last pose that landed, and playback
@@ -3228,6 +3234,15 @@ mod tests {
         assert_eq!(posed_route.len(), 1);
         assert!(posed_route[0].1[0].dist(original_route[0].1[0]) < 1e-6, "the grounded anchor stays put");
         assert!(posed_route[0].1[1].dist(original_route[0].1[1]) > 1.0, "the arm anchor follows the keyed pose");
+        // A route's eye changed while the study shows a frame draws that frame again: the
+        // hidden route's line goes, and comes back with its eye.
+        let route_id = h.app.session.doc.cable_routes[0].id;
+        h.app.run("browser.visibility", json!({"routes": [route_id], "visible": false})).unwrap();
+        h.frame();
+        assert!(preview_routes(&h.app).unwrap().is_empty(), "a hidden route draws no line in the study's frame");
+        h.app.run("browser.visibility", json!({"routes": [route_id], "visible": true})).unwrap();
+        h.frame();
+        assert_eq!(preview_routes(&h.app).unwrap().len(), 1, "the route shown again draws its line");
 
         // Scrubbing back to step 0 hits the Small cache cleanly.
         {

@@ -1207,6 +1207,16 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
+            // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
+            // the next computes. Its placement, axis, section shape, ends and operation are its
+            // setup.
+            "solid.coil" => &["diameter", "revolutions", "turns", "height", "pitch", "section_size", "start_angle"],
+            "solid.box" => &["length", "width", "height"],
+            "solid.cylinder" => &["radius", "diameter", "height"],
+            "solid.cone" => &["radius", "diameter", "top_radius", "top_diameter", "height"],
+            "solid.sphere" => &["radius", "diameter"],
+            "solid.torus" => &["major", "minor"],
+            "solid.wedge" => &["length", "width", "height", "top_x_min", "top_x_max", "top_z_min", "top_z_max"],
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.
