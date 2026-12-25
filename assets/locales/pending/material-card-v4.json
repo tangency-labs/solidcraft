@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.material_review.poisson_ratio": "Poisson's ratio",
+    "ui.material_review.reduction_of_area": "Reduction of area",
+    "ui.material_review.secondary_compression_modulus": "Secondary compression modulus",
+    "ui.material_review.secondary_modulus": "Secondary modulus"
+  },
+  "ar": {
+    "ui.material_review.poisson_ratio": "نسبة بواسون",
+    "ui.material_review.reduction_of_area": "انخفاض مساحة المقطع",
+    "ui.material_review.secondary_compression_modulus": "معامل المرونة الثانوي في الضغط",
+    "ui.material_review.secondary_modulus": "معامل المرونة الثانوي"
+  },
+  "de": {
+    "ui.material_review.poisson_ratio": "Querkontraktionszahl",
+    "ui.material_review.reduction_of_area": "Brucheinschnürung",
+    "ui.material_review.secondary_compression_modulus": "Sekundärer Druck-Elastizitätsmodul",
+    "ui.material_review.secondary_modulus": "Sekundärer Elastizitätsmodul"
+  },
+  "he": {
+    "ui.material_review.poisson_ratio": "יחס פואסון",
+    "ui.material_review.reduction_of_area": "הקטנת שטח החתך",
+    "ui.material_review.secondary_compression_modulus": "מודול אלסטיות משני בלחיצה",
+    "ui.material_review.secondary_modulus": "מודול אלסטיות משני"
+  },
+  "ja": {
+    "ui.material_review.poisson_ratio": "ポアソン比",
+    "ui.material_review.reduction_of_area": "絞り",
+    "ui.material_review.secondary_compression_modulus": "二次圧縮弾性率",
+    "ui.material_review.secondary_modulus": "二次弾性率"
+  },
+  "ko": {
+    "ui.material_review.poisson_ratio": "푸아송 비",
+    "ui.material_review.reduction_of_area": "단면 감소율",
+    "ui.material_review.secondary_compression_modulus": "2차 압축 탄성 계수",
+    "ui.material_review.secondary_modulus": "2차 탄성 계수"
+  },
+  "vi": {
+    "ui.material_review.poisson_ratio": "Hệ số Poisson",
+    "ui.material_review.reduction_of_area": "Độ co thắt tiết diện",
+    "ui.material_review.secondary_compression_modulus": "Mô đun đàn hồi thứ cấp khi nén",
+    "ui.material_review.secondary_modulus": "Mô đun đàn hồi thứ cấp"
+  },
+  "zh": {
+    "ui.material_review.poisson_ratio": "泊松比",
+    "ui.material_review.reduction_of_area": "断面收缩率",
+    "ui.material_review.secondary_compression_modulus": "二次压缩弹性模量",
+    "ui.material_review.secondary_modulus": "二次弹性模量"
+  }
+}
