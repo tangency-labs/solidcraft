@@ -607,6 +607,8 @@ fn issue_kind_tag(kind: IssueKind) -> &'static str {
         IssueKind::Repaired => "repaired",
         IssueKind::UnitAssumed => "unit_assumed",
         IssueKind::PositionUnitAssumed => "position_unit_assumed",
+        IssueKind::StatedDiffers => "stated_differs",
+        IssueKind::StatedNotChecked => "stated_not_checked",
         IssueKind::File => "file",
     }
 }
@@ -623,6 +625,8 @@ fn parse_issue_kind_tag(tag: &str) -> Option<IssueKind> {
         "repaired" => Some(IssueKind::Repaired),
         "unit_assumed" => Some(IssueKind::UnitAssumed),
         "position_unit_assumed" => Some(IssueKind::PositionUnitAssumed),
+        "stated_differs" => Some(IssueKind::StatedDiffers),
+        "stated_not_checked" => Some(IssueKind::StatedNotChecked),
         "file" => Some(IssueKind::File),
         _ => None,
     }
