@@ -71,6 +71,8 @@ pub(super) struct Exact {
     /// The edges of bodies drawn exact that the view draws and `hlr` doesn't, by shown body and edge:
     /// splits between two faces of one surface (#2455). The caller draws them from the mesh.
     pub split: Vec<(usize, usize)>,
+    /// Exact edges omitted under another stroke. Pick-only, in paper coordinates.
+    pub covered_edges: Vec<(usize, Source, Seg2)>,
     /// Pieces drawn by another piece, left out.
     pub covered: usize,
     /// Pieces whose visibility `hlr` couldn't tell, drawn as visible.
@@ -114,6 +116,8 @@ pub struct PreparedBodies {
     meshes: Option<(MeshesOf, Scene, Arc<Index>)>,
     /// The bodies' meshes, each kept on its own: a design change meshes only the bodies it changed.
     body_meshes: KeptMeshes,
+    /// Model-only mesh views, oldest first. Like the index, these can go under sheet pressure.
+    projections: Vec<Projection>,
     /// What `hlr` drew of scenes of these bodies, the latest last ([`FoundOf`]): a view that asks
     /// for a scene again, at another scale or in another style, draws from it.
     found: Vec<(FoundOf, Arc<hlr::Drawing>)>,
@@ -123,7 +127,7 @@ pub struct PreparedBodies {
 /// much ([`PreparedBodies::shrink`]): what is quickest to make again for the bytes it holds goes first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeptKind {
-    /// What finds the lines of the bodies' meshes: welding and sorting them again is quick.
+    /// The mesh index and any intervals a view kept for another style.
     Index,
     /// The bodies' meshes.
     Meshes,
@@ -159,9 +163,68 @@ struct FoundOf {
 /// tangent edges drawn or not.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct MeshesOf {
-    pub bodies: Vec<usize>,
-    pub chord: u64,
-    pub tangent_edges: bool,
+    bodies: Arc<[MeshPlacement]>,
+    chord: u64,
+    tangent_edges: bool,
+}
+
+/// The same model can be drawn against another configuration's definitions, changing
+/// which placements share a mesh. The scene and its projected intervals must agree.
+#[derive(PartialEq, Eq)]
+struct MeshPlacement {
+    index: usize,
+    group: usize,
+    transform: [[u64; 4]; 4],
+}
+
+impl MeshesOf {
+    pub(super) fn new(shown: &ShownSet, placed: &[Placed<'_>], chord: f64, tangent_edges: bool) -> Self {
+        let bodies = shown
+            .bodies
+            .iter()
+            .zip(placed)
+            .map(|(body, p)| MeshPlacement { index: body.index, group: p.group, transform: p.transform.map(|row| row.map(f64::to_bits)) })
+            .collect();
+        Self { bodies, chord: chord.to_bits(), tangent_edges }
+    }
+}
+
+/// A mesh view is tied to one immutable model state. Its ordered bodies, sampling,
+/// orientation and all relative placements must match. Paper placement and the choice
+/// of which owners to draw take effect only after the merge.
+#[derive(PartialEq, Eq)]
+pub(super) struct ProjectionOf {
+    meshes: MeshesOf,
+    basis: [[u64; 3]; 3],
+}
+
+impl ProjectionOf {
+    pub(super) fn new(meshes: MeshesOf, basis: &cad_values::Plane) -> Self {
+        Self { meshes, basis: [basis.origin, basis.x, basis.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)) }
+    }
+}
+
+/// What the sheet still needs once the meshes and their index have gone.
+pub(super) struct Sources {
+    pub tangent: Vec<Vec<bool>>,
+    pub shared_meshes: usize,
+    pub triangles: usize,
+}
+
+pub(super) struct Projection {
+    pub of: ProjectionOf,
+    pub intervals: mesh_lines::Intervals,
+    pub sources: Arc<Sources>,
+}
+
+impl Projection {
+    fn bytes(&self) -> usize {
+        let tangent = &self.sources.tangent;
+        let rows = tangent.capacity().saturating_mul(size_of::<Vec<bool>>());
+        let bodies = std::mem::size_of_val(&*self.of.meshes.bodies).saturating_add(2 * size_of::<usize>());
+        let sources = size_of::<Sources>() + 2 * size_of::<usize>();
+        tangent.iter().map(Vec::capacity).chain([rows, bodies, sources, self.intervals.bytes()]).fold(0, usize::saturating_add)
+    }
 }
 
 impl PreparedBodies {
@@ -174,8 +237,40 @@ impl PreparedBodies {
     pub(crate) const KEPT_BYTES: usize = 256 << 20;
 
     /// Whether these are, or can now become, the bodies of `state`.
-    fn serves(&mut self, state: &Arc<ModelState>) -> bool {
+    pub(super) fn serves(&mut self, state: &Arc<ModelState>) -> bool {
         Arc::ptr_eq(self.state.get_or_insert_with(|| state.clone()), state)
+    }
+
+    pub(super) fn projection(&self, of: &ProjectionOf) -> Option<&Projection> {
+        self.projections.iter().find(|view| view.of == *of)
+    }
+
+    /// At most four views together, also charged to the sheet's overall limit.
+    pub(super) fn keep_projection(&mut self, view: Projection) {
+        const MAX_VIEWS: usize = 4;
+        const MAX_BYTES: usize = 64 << 20;
+        if view.bytes().saturating_add(MAX_VIEWS * size_of::<Projection>()) > MAX_BYTES {
+            return;
+        }
+        if self.projections.len() == MAX_VIEWS {
+            self.projections.remove(0);
+        }
+        self.projections.push(view);
+        self.trim_projections(MAX_BYTES);
+    }
+
+    fn projection_bytes(&self) -> usize {
+        let slots = self.projections.capacity().saturating_mul(size_of::<Projection>());
+        self.projections.iter().map(Projection::bytes).fold(slots, usize::saturating_add)
+    }
+
+    fn trim_projections(&mut self, most: usize) {
+        while !self.projections.is_empty() && self.projection_bytes() > most {
+            self.projections.remove(0);
+        }
+        if self.projections.is_empty() {
+            self.projections = Vec::new();
+        }
     }
 
     /// The meshes `of` asks for and what finds their lines, as `make` makes them from the bodies'
@@ -239,7 +334,7 @@ impl PreparedBodies {
     /// The heap what is kept of `kind` holds once these rest.
     pub(crate) fn kept_bytes(&self, kind: KeptKind) -> usize {
         match kind {
-            KeptKind::Index => self.body_meshes.index.bytes(),
+            KeptKind::Index => self.body_meshes.index.bytes().saturating_add(self.projection_bytes()),
             KeptKind::Meshes => self.body_meshes.bytes(),
             KeptKind::Prepared => self.retained_body_bytes(),
             KeptKind::Found => self.found.iter().map(|(_, drawing)| found_bytes(drawing)).fold(0, usize::saturating_add),
@@ -251,7 +346,10 @@ impl PreparedBodies {
     /// they fit, as [`PreparedBodies::rest`] keeps them).
     pub(crate) fn shrink(&mut self, kind: KeptKind, most: usize) {
         match kind {
-            KeptKind::Index => self.body_meshes.index.trim(most),
+            KeptKind::Index => {
+                self.body_meshes.index.trim(most.saturating_sub(self.projection_bytes()));
+                self.trim_projections(most.saturating_sub(self.body_meshes.index.bytes()));
+            }
             KeptKind::Meshes => self.body_meshes.trim(most),
             KeptKind::Prepared => self.rest_within(most),
             KeptKind::Found => {
@@ -289,6 +387,7 @@ impl PreparedBodies {
     pub fn carry(&mut self, state: &Arc<ModelState>) {
         let Some(old) = self.state.clone().filter(|old| !Arc::ptr_eq(old, state)) else { return };
         self.meshes = None;
+        self.projections = Vec::new();
         self.body_meshes.only_of(state);
         let at: BTreeMap<&str, usize> = state.bodies.iter().enumerate().map(|(index, body)| (body.name.as_str(), index)).collect();
         let cell = |body: &solidcraft_doc::ModelBody| Arc::as_ptr(&body.display_identity()) as *const ();
@@ -406,6 +505,7 @@ pub(super) fn lines(
         let mut exact = Exact {
             drawn,
             split: Vec::new(),
+            covered_edges: Vec::new(),
             covered: 0,
             uncertain: 0,
             prepared: made,
@@ -627,6 +727,25 @@ impl Calls<'_> {
             let mut pieces = Vec::with_capacity(line.pieces.len());
             for piece in &line.pieces {
                 let Some(visibility) = shown_as(piece.visibility, piece.covered, hidden, &mut exact.covered, &mut exact.uncertain) else {
+                    // HLR drops coincident strokes. Keep their model references separate from
+                    // the painted paths, bounded per view. Never pick an end-on edge or a chord.
+                    const MAX_COVERED_EDGES: usize = 8192;
+                    if hidden
+                        && !of_reference
+                        && piece.covered
+                        // A coincident trim can be uncertain even when the cover pass has paired it.
+                        && matches!(piece.visibility, Visibility::Hidden | Visibility::Uncertain)
+                        && exact.covered_edges.len() < MAX_COVERED_EDGES
+                        && matches!(source, Source::Edge { .. })
+                    {
+                        let remaining = MAX_COVERED_EDGES - exact.covered_edges.len();
+                        for seg in covered_segments(piece).take(remaining) {
+                            let paper = self.frame.seg_to_paper(&seg.similar(&self.shift));
+                            if paper_arc_fits(&paper) {
+                                exact.covered_edges.push((i, source, paper));
+                            }
+                        }
+                    }
                     continue;
                 };
                 // An edge seen end on is a point on the lines that meet at its ends, so `hlr` gives it
@@ -647,6 +766,24 @@ impl Calls<'_> {
         }
         Ok(())
     }
+}
+
+/// HLR can split one circular edge into several rational quadratics. Keep each
+/// exact span with its edge, without flattening other conics or accepting chords.
+fn covered_segments(piece: &hlr::Piece) -> impl Iterator<Item = Seg2> {
+    let geometry = match piece.accuracy {
+        CurveAccuracy::Analytic => piece.geometry.as_slice(),
+        _ => &[],
+    };
+    geometry.iter().filter_map(move |&seg| {
+        let seg = match seg {
+            Seg2::Line { .. } if geometry.len() == 1 => seg,
+            Seg2::Arc { .. } => seg,
+            Seg2::Conic { a, apex, b, w } => circular(a, apex, b, w)?,
+            _ => return None,
+        };
+        (seg.length() > EPS).then_some(seg)
+    })
 }
 
 /// The parts of `path` (on the view's plane) inside `area`, each run end to end, and whether it was
@@ -1276,7 +1413,13 @@ mod tests {
             let index = mesh_lines::index(&scene, &[]).map_err(|e| crate::EngineError::BadParams { cmd: "test".into(), msg: e.to_string() })?;
             Ok((scene, index))
         };
-        let of = |chord: f64| MeshesOf { bodies: vec![0, 2], chord: chord.to_bits(), tangent_edges: true };
+        let of = |chord: f64| MeshesOf {
+            bodies: [0, 2]
+                .map(|index| MeshPlacement { index, group: index, transform: solidcraft_doc::IDENTITY.map(|row| row.map(f64::to_bits)) })
+                .into(),
+            chord: chord.to_bits(),
+            tangent_edges: true,
+        };
         let (state, other) = (Arc::new(ModelState::default()), Arc::new(ModelState::default()));
         let mut prepared = PreparedBodies::default();
         let first = prepared.meshes(&state, of(0.05), make).unwrap().1;
@@ -1350,6 +1493,31 @@ mod tests {
         let c = Vec2::new(1.0, 2.0);
         let (a, b) = (c + Vec2::new(5.0, 0.0), c + Vec2::new(0.0, 5.0));
         if clockwise { (b, c + Vec2::new(5.0, 5.0), a) } else { (a, c + Vec2::new(5.0, 5.0), b) }
+    }
+
+    #[test]
+    fn covered_picks_keep_both_quarters_of_a_circle_but_no_ellipse_or_sampled_path() {
+        let (a, apex, b) = quarter(false);
+        let w = FRAC_1_SQRT_2;
+        let mut piece = hlr::Piece {
+            t: [0.0, 1.0],
+            visibility: Visibility::Hidden,
+            covered: true,
+            geometry: vec![Seg2::Conic { a, apex, b, w }, Seg2::Conic { a: b, apex: Vec2::new(-4.0, 7.0), b: Vec2::new(-4.0, 2.0), w }],
+            accuracy: CurveAccuracy::Analytic,
+        };
+        let arcs: Vec<_> = covered_segments(&piece).collect();
+        assert_eq!(arcs.len(), 2);
+        assert!(arcs[0].start().dist(a) < EPS && arcs[1].end().dist(Vec2::new(-4.0, 2.0)) < EPS);
+        for arc in arcs {
+            let Seg2::Arc { center, radius, sweep, .. } = arc else { panic!("expected an analytic arc") };
+            assert!(center.dist(Vec2::new(1.0, 2.0)) < EPS && (radius - 5.0).abs() < EPS && (sweep - FRAC_PI_2).abs() < EPS);
+        }
+        piece.geometry = vec![Seg2::Conic { a, apex, b: Vec2::new(1.0, 5.0), w }];
+        assert!(covered_segments(&piece).next().is_none());
+        piece.geometry = vec![Seg2::Line { a, b }];
+        piece.accuracy = CurveAccuracy::Sampled { max_sample_deviation_mm: 0.01 };
+        assert!(covered_segments(&piece).next().is_none());
     }
 
     /// An uncertain piece is drawn as a visible stroke and counted; a covered piece is left out and
