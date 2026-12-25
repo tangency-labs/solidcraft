@@ -79,7 +79,7 @@ fn cone(b: &Body) -> usize {
 }
 
 fn flush() -> FillOptions {
-    FillOptions { face: Contour::Flat, second_face: None, depth: None }
+    FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None }
 }
 
 /// Pappus: the volume of `corners` (x, radius) turned a whole turn about x.

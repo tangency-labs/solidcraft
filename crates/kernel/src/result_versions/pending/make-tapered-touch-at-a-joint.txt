@@ -1,0 +1,1 @@
+make: a tapered extrusion whose rounded inside end is drawn in two arcs and reaches the wall across just where they join, or whose rounds touch one wall at all but the same height, splits there, where its walls ran through each other or it was refused (#39691)

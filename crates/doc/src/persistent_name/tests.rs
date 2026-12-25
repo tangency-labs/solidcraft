@@ -166,6 +166,31 @@ fn a_relief_wall_holds_the_edge_of_its_corner() {
     assert!(FaceName::parse("F4:relief(F2:side:l1|)").is_err());
 }
 
+/// A converted sheet's rim holds the edge of the body it was (`F3:side(…)`), and a wing bent up
+/// from it is told apart by that rim (`F4:edge:…`, #38345): both read, and a copy's features take
+/// the place of the ones copied inside them too, as in a relief wall.
+#[test]
+fn a_converted_rim_and_the_wing_on_it_are_copied_with_the_features_inside_them() {
+    let rim = "F3:side(F2:side:l2|F2:top)";
+    assert_eq!(face(rim), made(3, other("side(F2:side:l2|F2:top)")));
+    let wing = format!("F4:top#[F4:edge:{rim}]");
+    let read = face(&wing);
+    let [Suffix::Piece(q)] = read.suffixes.as_slice() else { panic!("{wing}") };
+    assert_eq!(q.around, [made(4, other(&format!("edge:{rim}")))]);
+    assert_eq!(edge(&format!("{wing}|{rim}#1")).faces.len(), 2);
+    let ids = std::collections::BTreeMap::from([(2, 12), (3, 13), (4, 14)]);
+    let copied = |name: &str| face(name).map(&mut |id, _| ids.get(&id.0).map(|n| FeatureId(*n)), &mut |_| None).map(|n| n.to_string());
+    assert_eq!(copied(rim).as_deref(), Some("F13:side(F12:side:l2|F12:top)"));
+    assert_eq!(copied(&wing).as_deref(), Some("F14:top#[F14:edge:F13:side(F12:side:l2|F12:top)]"));
+    assert_eq!(copied("F4:relief(F2:side:l1|F2:side:l2)#1").as_deref(), Some("F14:relief(F12:side:l1|F12:side:l2)#1"));
+    // The side of a converted sheet opposite the face it was.
+    assert_eq!(copied("F3:bottom:F2:top").as_deref(), Some("F13:bottom:F12:top"));
+    assert_eq!(copied("F3:bottom:F2:top#[F3:side(F2:side:l2|F2:top)]").as_deref(), Some("F13:bottom:F12:top#[F13:side(F12:side:l2|F12:top)]"));
+    assert_eq!(copied("F3:bottom:F9:top").as_deref(), Some("F13:bottom:F9:top"), "no copy of F9: as written");
+    // A name inside them that has no copy leaves the whole without one.
+    assert_eq!(copied("F3:side(F9:side:l2|F2:top)"), None);
+}
+
 #[test]
 fn what_made_a_face_and_its_kind() {
     assert_eq!(made_by("F2:side:l1@F7.2"), Some(2));
@@ -200,6 +225,10 @@ fn features_in_text_order() {
     assert_eq!(ids("F2:top#[F2:side:l2,F4:side:l2]"), vec![2, 2, 4]);
     assert_eq!(ids("F1:side:曲線F10"), vec![1]);
     assert!(ids("Body1:face:3").is_empty());
+    // A sheet's roles name an edge or a rim; a face a role is only written after is not counted.
+    assert_eq!(ids("F4:relief(F2:side:l1|F3:side:l2)#1"), vec![4, 2, 3]);
+    assert_eq!(ids("F4:top#[F4:edge:F3:side(F2:side:l2|F2:top)]"), vec![4, 4, 3, 2, 2]);
+    assert_eq!(ids("F13:bottom:F2:top"), vec![13]);
 }
 
 #[test]
@@ -259,6 +288,11 @@ fn hostile_names_never_panic() {
         "F1:relief()",
         "F1:relief(a|b",
         "F1:relief(a|b)x",
+        "F1:side(",
+        "F1:side(a|b)x",
+        "F1:edge:F2",
+        "F1:edge:F2:",
+        "F1:edge:F2:side(a|b)#1",
         "@F",
         "x@F1.",
         "x@F",

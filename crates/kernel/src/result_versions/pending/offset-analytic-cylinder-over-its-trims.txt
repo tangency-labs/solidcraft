@@ -1,0 +1,1 @@
+offset: Surface Extend's check for running back through the face, and a thicken or offset of a sheet, take a spline face read as the cylinder its trims lie on where the spline runs on past the face off the circle (checked over its trims, not the whole spline): the check runs where it said it could not, and the sheet thickens where it was refused (#35351)

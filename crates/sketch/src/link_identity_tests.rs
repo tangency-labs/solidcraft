@@ -1,5 +1,6 @@
 use super::*;
 use crate::{ConstraintKind, solve};
+use cad_geom::det::DetMath;
 
 fn square(size: f64) -> Vec<LinkGeom> {
     let pts = [Vec2::new(-size, -size), Vec2::new(size, -size), Vec2::new(size, size), Vec2::new(-size, size)];
@@ -8,6 +9,36 @@ fn square(size: f64) -> Vec<LinkGeom> {
 
 fn face() -> LinkSource {
     LinkSource::Face { body: "Case".into(), at: Vec3::ZERO }
+}
+
+/// #38476: a projected line that comes back from its other end, where the outline also gains an edge
+/// and is laid out again, keeps the way it ran, as it does where the outline is only resized: what
+/// turns about it or was offset from it stays on its side.
+#[test]
+fn a_projected_line_laid_out_again_from_its_other_end_keeps_its_direction() {
+    let names = |n: usize| (0..n).map(|i| format!("e{i}")).collect::<Vec<_>>();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &square(10.0)).unwrap();
+    sk.set_link_curve_edges(&link, &square(10.0), &names(4));
+    let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
+    let ends = |sk: &Sketch, id: &str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+        CurveKind::Line { a, b } => (sk.points[a].pos, sk.points[b].pos),
+        ref other => panic!("{other:?}"),
+    };
+    // Twice the size, a hole added, and the first edge given from its other end.
+    let mut fresh = square(20.0);
+    let LinkGeom::Line(a, b) = fresh[0] else { panic!() };
+    fresh[0] = LinkGeom::Line(b, a);
+    fresh.push(LinkGeom::Circle(Vec2::ZERO, 2.0));
+    let update = sk.update_link_named_detail(&link, &fresh, &names(5)).unwrap();
+    assert!(update.rebuilt, "another edge lays the outline out again");
+    assert_eq!(ends(&sk, &ids[0]), (a, b), "from -X to +X, as before");
+    assert_eq!(ends(&sk, &ids[1]), (b, Vec2::new(20.0, 20.0)));
+    assert!(solve(&mut sk).ok());
+    // The same outline again changes nothing.
+    let update = sk.update_link_named_detail(&link, &fresh, &names(5)).unwrap();
+    assert!(!update.rebuilt);
+    assert_eq!(ends(&sk, &ids[0]), (a, b));
 }
 
 #[test]
@@ -364,8 +395,9 @@ fn growing_face_retains_stationary_hole_arcs_and_shared_centre() {
 }
 
 #[test]
-fn touching_or_crossed_face_boundaries_refuse_without_retargeting_ids() {
-    for x in [9.0, 11.0] {
+fn crossed_face_boundaries_refuse_without_retargeting_ids() {
+    // A hole crossing the face's round edge from inside (9.5) and from outside (10.5).
+    for x in [9.5, 10.5] {
         let mut sk = Sketch::new();
         let link = sk.add_link(LinkKind::Project, face(), &[LinkGeom::Circle(Vec2::ZERO, 10.0), LinkGeom::Circle(Vec2::ZERO, 1.0)]).unwrap();
         let saved = sk.clone();
@@ -373,6 +405,107 @@ fn touching_or_crossed_face_boundaries_refuse_without_retargeting_ids() {
         assert_eq!(sk.points, saved.points);
         assert_eq!(sk.curves, saved.curves);
         assert!(sk.link(&link).unwrap().lost);
+    }
+}
+
+/// A hole whose circle is tangent to its face's outer edge touches the outer loop at one point
+/// and crosses nothing (#34281): the face projects and its link stays current, for a straight
+/// edge, a round one with the hole inside it, and a hole touching another hole from outside.
+#[test]
+fn a_hole_tangent_to_another_loop_projects_and_refreshes() {
+    let rect = |x1: f64, y1: f64| {
+        let p = [Vec2::ZERO, Vec2::new(x1, 0.0), Vec2::new(x1, y1), Vec2::new(0.0, y1)];
+        (0..4).map(|i| LinkGeom::Line(p[i], p[(i + 1) % 4])).collect::<Vec<_>>()
+    };
+    let with = |mut outer: Vec<LinkGeom>, holes: &[LinkGeom]| {
+        outer.extend_from_slice(holes);
+        outer
+    };
+    let faces = [
+        with(rect(20.0, 30.0), &[LinkGeom::Circle(Vec2::new(15.0, 15.0), 5.0)]),
+        with(vec![LinkGeom::Circle(Vec2::ZERO, 10.0)], &[LinkGeom::Circle(Vec2::new(9.0, 0.0), 1.0)]),
+        with(rect(40.0, 30.0), &[LinkGeom::Circle(Vec2::new(10.0, 15.0), 5.0), LinkGeom::Circle(Vec2::new(20.0, 15.0), 5.0)]),
+        // The edge's midpoint (20, 15), and the round edge's seam point (10, 0), lie within
+        // rounding of the hole but a long way from the point of tangency: they decide nothing.
+        with(rect(20.0, 30.0), &[LinkGeom::Circle(Vec2::new(15.0, 15.0001), 5.0)]),
+        with(vec![LinkGeom::Circle(Vec2::ZERO, 10.0)], &[LinkGeom::Circle(Vec2::new(8.99999999955, 8.99999999985e-5), 1.0)]),
+    ];
+    for (n, geom) in faces.iter().enumerate() {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), geom).unwrap();
+        assert_eq!(sk.link_curves(&link).len(), geom.len(), "face {n}");
+        assert!(!sk.update_link(&link, geom).unwrap(), "face {n}");
+        assert!(!sk.link(&link).unwrap().lost, "face {n}");
+    }
+    // The hole moved off the edge is followed; moved through it, it crosses and refuses.
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &faces[0]).unwrap();
+    let off = with(rect(20.0, 30.0), &[LinkGeom::Circle(Vec2::new(14.0, 15.0), 5.0)]);
+    sk.update_link(&link, &off).unwrap();
+    assert!(!sk.link(&link).unwrap().lost);
+    sk.update_link(&link, &faces[0]).unwrap();
+    assert!(!sk.link(&link).unwrap().lost);
+    let through = with(rect(20.0, 30.0), &[LinkGeom::Circle(Vec2::new(15.5, 15.0), 5.0)]);
+    assert!(sk.update_link(&link, &through).is_err());
+    assert!(sk.link(&link).unwrap().lost);
+}
+
+/// A hole tangent to its face's edge where the model has a corner point (#38026): the edge's arc
+/// starts there, or the edge and the hole both end there. The link is current, for a round and a
+/// straight edge, with the hole a rounding error short of the touch or past it.
+#[test]
+fn a_hole_tangent_to_an_edge_at_a_corner_point_projects() {
+    let arc = |c: Vec2, a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+    let circle = |c: Vec2, r: f64, seam: Vec2| {
+        let far = c - (seam - c).normalized().unwrap() * r;
+        [arc(c, seam, far), arc(c, far, seam)]
+    };
+    let mut faces = Vec::new();
+    for turn in [0.0, 0.3, 2.0, 3.5] {
+        let d = Vec2::from_angle(turn);
+        for gap in [-5e-8, -1e-9, 0.0, 1e-9, 5e-8] {
+            let (o, hole) = (Vec2::new(3.0, -7.0), Vec2::new(3.0, -7.0) + d * (9.0 + gap));
+            let corner = o + d * 10.0;
+            // The hole is a whole circle, and the edge's first arc starts a hair past the touch.
+            let past = o + Vec2::from_angle(turn + 1e-10) * 10.0;
+            faces.push([circle(o, 10.0, past).to_vec(), vec![LinkGeom::Circle(hole, 1.0)]].concat());
+            // Both circles end at the corner.
+            faces.push([circle(o, 10.0, corner), circle(hole, 1.0, corner)].concat());
+            // A straight edge, split at the corner, that the hole ends at too.
+            let (side, foot) = (d.perp() * 20.0, corner - d * 30.0);
+            let p = [corner - side, corner, corner + side, foot + side, foot - side];
+            let plate = (0..5).map(|i| LinkGeom::Line(p[i], p[(i + 1) % 5])).collect::<Vec<_>>();
+            faces.push([plate, circle(hole, 1.0, corner).to_vec()].concat());
+        }
+    }
+    for (n, geom) in faces.iter().enumerate() {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), geom).unwrap();
+        assert_eq!(sk.link_curves(&link).len(), geom.len(), "face {n}");
+        assert!(sk.update_link(&link, geom).is_ok(), "face {n}");
+        assert!(!sk.link(&link).unwrap().lost, "face {n}");
+    }
+}
+
+/// Loops that share a corner and also cross, or touch at another place, are still refused
+/// (#38026): only a tangency at the shared corner itself is a plain touch.
+#[test]
+fn loops_that_share_a_corner_and_meet_elsewhere_are_refused() {
+    let arc = |c: Vec2, a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+    let v = Vec2::new;
+    let edge =
+        [arc(Vec2::ZERO, v(10.0, 0.0), v(0.0, 10.0)), arc(Vec2::ZERO, v(0.0, 10.0), v(0.0, -10.0)), arc(Vec2::ZERO, v(0.0, -10.0), v(10.0, 0.0))];
+    // A circle through the corner (10, 0) that crosses the edge there and once more.
+    let crossing = [arc(v(10.0, 1.0), v(10.0, 0.0), v(10.0, 2.0)), arc(v(10.0, 1.0), v(10.0, 2.0), v(10.0, 0.0))];
+    // A hole from the corner to the far side of the edge, touching it at (-10, 0).
+    let touching =
+        [LinkGeom::Line(v(10.0, 0.0), v(-9.0, 1.0)), arc(v(-9.0, 0.0), v(-9.0, 1.0), v(-9.0, -1.0)), LinkGeom::Line(v(-9.0, -1.0), v(10.0, 0.0))];
+    for (name, hole) in [("crossing", &crossing[..]), ("touching elsewhere", &touching[..])] {
+        let geom = [&edge[..], hole].concat();
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &geom).unwrap();
+        assert!(sk.update_link(&link, &geom).is_err(), "{name}");
+        assert!(sk.link(&link).unwrap().lost, "{name}");
     }
 }
 
@@ -700,6 +833,8 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         frozen: false,
         hidden: false,
         omit_edges: Vec::new(),
+        scan_fit: false,
+        read_planes: None,
     });
     let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
     assert_eq!(ids.len(), 2, "the saved link holds the pair");
@@ -711,6 +846,7 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         outputs: vec![out_id],
         distance: -2.0,
         closed: false,
+        free_ends: false,
         topology: None,
     });
     sk.refresh_offsets().unwrap();
@@ -942,6 +1078,7 @@ fn halves_of_a_projected_circle_an_offset_follows_stay_halves() {
         outputs: outputs.clone(),
         distance: 1.0,
         closed: true,
+        free_ends: false,
         topology: None,
     });
     sk.refresh_offsets().unwrap();
@@ -2090,7 +2227,16 @@ fn renewing_a_face_link_refuses_curves_made_construction_or_followed_by_a_text()
             sk.curves.get_mut(first).unwrap().construction = true;
         } else {
             let style = crate::TextStyle { path: Some(sk.curves[first].id.clone()), ..Default::default() };
-            let text = LinkSource::Text { text: "O".into(), at: Vec2::ZERO, height: 1.0, angle: 0.0, font: None, style, exprs: Default::default() };
+            let text = LinkSource::Text {
+                text: "O".into(),
+                at: Vec2::ZERO,
+                height: 1.0,
+                angle: 0.0,
+                font: None,
+                color: None,
+                style,
+                exprs: Default::default(),
+            };
             sk.add_link(LinkKind::Text, text, &[LinkGeom::Circle(Vec2::new(30.0, 0.0), 0.5)]).unwrap();
         }
         let before = sk.clone();
@@ -2314,6 +2460,7 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
         outputs: vec![out_id],
         distance: 1.0,
         closed: false,
+        free_ends: false,
         topology: None,
     });
     osk.refresh_offsets().unwrap();
@@ -2410,4 +2557,112 @@ fn circular_face_repartition_keeps_saved_profile_curve_ids() {
         })
         .collect();
     assert!(sk.saved_circle_partition(&link, &shifted).is_none());
+}
+
+/// A tilted cylinder's Intersect saved as twenty chord lines, then drawn as its one exact
+/// ellipse: the lines go, so a constraint held on one of them goes with them and is reported
+/// (the sketch's warning names it), and the link holds only the ellipse.
+#[test]
+fn intersect_saved_as_chords_redrawn_as_one_ellipse_reports_the_constraint_on_a_chord() {
+    let (c, a, b) = (Vec2::new(10.0, 0.0), 50f64.sqrt(), 5.0);
+    let at = |k: usize| {
+        let t = k as f64 * std::f64::consts::TAU / 20.0;
+        Vec2::new(c.x + a * t.det_cos(), c.y + b * t.det_sin())
+    };
+    let chords: Vec<LinkGeom> = (0..20).map(|k| LinkGeom::Line(at(k), at(k + 1))).collect();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Intersect, face(), &chords).unwrap();
+    assert_eq!(sk.link_curves(&link).len(), 20);
+    let first = sk.link_curves(&link).into_iter().find(|ci| sk.curve_link_geom(*ci) == Some(chords[0].clone())).unwrap();
+    let mid = Vec2::new((at(0).x + at(1).x) / 2.0, (at(0).y + at(1).y) / 2.0);
+    let on_chord = sk.add_point(mid, None).unwrap();
+    let held = sk.add_constraint(ConstraintKind::PointOnCurve { p: on_chord, c: first }, None).unwrap();
+
+    let CurveKind::Line { a: p, b: q } = sk.curves[first].kind else { panic!("saved chord") };
+    // The dimension measures the chord between two analytically defined ellipse points,
+    // rather than taking a measurement reported by a particular tessellator.
+    let length = at(0).dist(at(1));
+    let dimension = sk.add_constraint(ConstraintKind::Distance { p, q, value: length }, None).unwrap();
+    let saved = serde_json::to_string(&sk).unwrap();
+    let mut sk: Sketch = serde_json::from_str(&saved).unwrap();
+    assert!(sk.constraints.iter().any(|k| k.id == dimension));
+
+    let ellipse = [LinkGeom::Ellipse { c, major: Vec2::new(c.x + a, c.y), minor: b }];
+    let update = sk.update_link_detail(&link, &ellipse).unwrap();
+    assert!(update.rebuilt);
+    assert_eq!(update.dropped.len(), 2, "both chord constraints are reported: {:?}", update.dropped);
+    assert!(update.dropped.contains(&held));
+    assert!(update.dropped.contains(&dimension));
+    assert!(!sk.constraints.iter().any(|k| k.id == held));
+    assert!(!sk.constraints.iter().any(|k| k.id == dimension));
+    let curves = sk.link_curves(&link);
+    assert_eq!(curves.len(), 1);
+    assert!(matches!(sk.curves[curves[0]].kind, CurveKind::Ellipse { .. }));
+    assert!(!sk.link(&link).unwrap().lost);
+}
+
+/// #37119: a ring (radii 5 and 3) with one slot. Its two edges were saved in three pieces each, cut
+/// where the circles' halves met, and are read as one arc each now, in another order.
+#[test]
+fn a_saved_slotted_ring_keeps_all_six_arc_ids_when_both_edges_are_read_whole() {
+    let c = Vec2::new(0.0, 0.0);
+    let at = |r: f64, y: f64| Vec2::new((r * r - y * y).sqrt(), y);
+    let arc = |a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+    let [(outer_from, outer_to), (inner_from, inner_to)] = [5.0, 3.0].map(|r| (at(r, 1.0), at(r, -1.0)));
+    let halves = |r: f64| [Vec2::new(0.0, r), Vec2::new(0.0, -r)];
+    let pieces = |a: Vec2, b: Vec2, r: f64| {
+        let [top, bottom] = halves(r);
+        [arc(a, top), arc(top, bottom), arc(bottom, b)]
+    };
+    let sides = [LinkGeom::Line(inner_from, outer_from), LinkGeom::Line(outer_to, inner_to)];
+    let saved = [&pieces(outer_from, outer_to, 5.0)[..], &sides, &pieces(inner_from, inner_to, 3.0)].concat();
+    let mut sketch = Sketch::new();
+    let link = sketch.add_link(LinkKind::Project, face(), &saved).unwrap();
+    let ids = |sketch: &Sketch| sketch.link_curves(&link).iter().map(|index| sketch.curves[*index].id.clone()).collect::<Vec<_>>();
+    let before = ids(&sketch);
+    let area = |r: f64| r * r * (std::f64::consts::PI - (1.0 / r).det_asin()) - (r * r - 1.0).sqrt();
+    let mut one_edge_moved = sketch.clone();
+
+    let fresh = [arc(inner_from, inner_to), sides[1].clone(), arc(outer_from, outer_to), sides[0].clone()];
+    sketch.update_link(&link, &fresh).unwrap();
+    assert_eq!(ids(&sketch), before);
+    let profiles = crate::find_profiles(&sketch);
+    assert_eq!(profiles.len(), 1);
+    assert!((profiles[0].area - (area(5.0) - area(3.0))).abs() < 1e-9, "{}", profiles[0].area);
+
+    // The saved pieces of an inner edge that is another size now are not kept.
+    let (from, to) = (at(3.5, 1.0), at(3.5, -1.0));
+    let moved = [arc(from, to), LinkGeom::Line(outer_to, to), arc(outer_from, outer_to), LinkGeom::Line(from, outer_from)];
+    one_edge_moved.update_link(&link, &moved).unwrap();
+    let profiles = crate::find_profiles(&one_edge_moved);
+    assert_eq!(profiles.len(), 1);
+    assert!((profiles[0].area - (area(5.0) - area(3.5))).abs() < 1e-9, "{}", profiles[0].area);
+}
+
+/// #38882: the slotted ring's outer edge saved in three pieces, beside a round hole saved as its two
+/// halves. Read as one arc and one circle now, both keep all their pieces.
+#[test]
+fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
+    let c = Vec2::new(0.0, 0.0);
+    let (hole, r) = (Vec2::new(-2.0, 0.0), 1.0);
+    let (from, to) = (Vec2::new(24f64.sqrt(), 1.0), Vec2::new(24f64.sqrt(), -1.0));
+    let (top, bottom) = (Vec2::new(0.0, 5.0), Vec2::new(0.0, -5.0));
+    let (left, right) = (hole - Vec2::new(r, 0.0), hole + Vec2::new(r, 0.0));
+    let arc = |c: Vec2, a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+    let chord = LinkGeom::Line(to, from);
+    let saved = [arc(c, from, top), arc(c, top, bottom), arc(c, bottom, to), chord.clone(), arc(hole, right, left), arc(hole, left, right)];
+    let mut sketch = Sketch::new();
+    let link = sketch.add_link(LinkKind::Project, face(), &saved).unwrap();
+    let ids = |sketch: &Sketch| sketch.link_curves(&link).iter().map(|index| sketch.curves[*index].id.clone()).collect::<Vec<_>>();
+    let before = ids(&sketch);
+    assert_eq!(before.len(), 6);
+
+    sketch.update_link(&link, &[LinkGeom::Circle(hole, r), chord, arc(c, from, to)]).unwrap();
+    assert_eq!(ids(&sketch), before);
+    // The disc less what the chord cuts off, with the hole and without.
+    let whole = 25.0 * (std::f64::consts::PI - 0.2f64.det_asin()) + 24f64.sqrt();
+    let mut areas: Vec<f64> = crate::find_profiles(&sketch).iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!((areas[0] - std::f64::consts::PI).abs() < 1e-9 && (areas[1] - (whole - std::f64::consts::PI)).abs() < 1e-9, "{areas:?}");
 }

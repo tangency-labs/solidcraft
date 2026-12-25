@@ -19,7 +19,7 @@
   "prefs.extra_navigation": "Ctrl+left drag on empty space orbits; hold Space to pan.",
   "prefs.font": "Font",
   "prefs.font_fallback": "Glyphs the chosen font lacks fall back to the built-in font, so no label shows an empty box.",
-  "prefs.font_sample": "The quick brown fox · Ø12.50 mm · 45.0° · 0123456789",
+  "prefs.font_sample": "The quick brown fox · ⌀12.50 mm · 45.0° · 0123456789",
   "prefs.font_unreadable": "The selected font could not be read.",
   "prefs.gesture_orbit": "Orbit",
   "prefs.gesture_pan": "Pan",

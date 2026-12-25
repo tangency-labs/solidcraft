@@ -1,0 +1,157 @@
+[
+ {
+  "command": "sketch.create",
+  "params": {
+   "plane": {
+    "origin": [
+     0,
+     30,
+     0
+    ],
+    "x_dir": [
+     1,
+     0,
+     0
+    ],
+    "y_dir": [
+     0,
+     0,
+     1
+    ]
+   },
+   "name": "H"
+  }
+ },
+ {
+  "command": "sketch.arc.three_point",
+  "params": {
+   "start": [
+    -30,
+    116.189500386
+   ],
+   "end": [
+    30,
+    116.189500386
+   ],
+   "through": [
+    0,
+    120
+   ]
+  }
+ },
+ {
+  "command": "sketch.finish",
+  "params": {}
+ },
+ {
+  "command": "surface.extrude",
+  "params": {
+   "sketch": "H",
+   "curves": [
+    "a1"
+   ],
+   "distance": 60,
+   "body_name": "Floor"
+  }
+ },
+ {
+  "command": "sketch.create",
+  "params": {
+   "plane": "XY",
+   "name": "Hole"
+  }
+ },
+ {
+  "command": "sketch.line",
+  "params": {
+   "points": [
+    [
+     -5.168740549,
+     0.690135753
+    ],
+    [
+     -2.816473841,
+     -4.388580787
+    ],
+    [
+     2.929327628,
+     -4.314070684
+    ],
+    [
+     5.212920502,
+     0.132763153
+    ],
+    [
+     2.052050935,
+     4.793876634
+    ],
+    [
+     -2.320946692,
+     4.669622326
+    ]
+   ],
+   "closed": true
+  }
+ },
+ {
+  "command": "sketch.finish",
+  "params": {}
+ },
+ {
+  "command": "surface.trim",
+  "params": {
+   "body": "Floor",
+   "curves": {
+    "sketch": "Hole"
+   },
+   "keep": [
+    [
+     -28,
+     -28,
+     116.687617167
+    ]
+   ]
+  }
+ },
+ {
+  "command": "surface.patch",
+  "params": {
+   "edges": [
+    [
+     -3.992607195,
+     -1.849222517,
+     119.93356114
+    ],
+    [
+     0.056426893,
+     -4.351325736,
+     119.999986733
+    ],
+    [
+     4.071124065,
+     -2.090653765,
+     119.930921571
+    ],
+    [
+     3.632485719,
+     2.463319894,
+     119.945008431
+    ],
+    [
+     -0.134447879,
+     4.73174948,
+     119.999924682
+    ],
+    [
+     -3.744843621,
+     2.67987904,
+     119.941553043
+    ]
+   ],
+   "body": "Floor",
+   "continuity": "g2",
+   "body_name": "Cover",
+   "crown": 0.2
+  }
+ }
+]

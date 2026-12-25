@@ -4,6 +4,7 @@
 //! edge came from.
 
 use serde_json::json;
+use solidcore_ops::net_sheet::{NetSheet, NetSheetRefusal};
 
 use crate::trace;
 use crate::{Brep, Result, core};
@@ -18,11 +19,47 @@ impl Brep {
         r
     }
 
+    /// Sew with `tolerance` as the pairing distance, without widening it by entity uncertainty.
+    pub fn stitch_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_at_requested_tolerance", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
     /// [`Brep::stitch`] without raising the body's tolerance to cover the widest sewn item: the
     /// result keeps the tolerances SMLib's own stitch gives it.
     pub fn stitch_uncovered(&self, tolerance: f64) -> Result<(Brep, bool)> {
         let r = core::merge::stitch_uncovered(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
         trace::call("stitch_uncovered", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
+    /// A sheet of one face on the B-spline surface a control net gives, over its whole natural
+    /// box (`solidcore_ops::net_sheet::sheet_from_net`: `points[i][j]` the point of u index `i`
+    /// and v index `j`, `degree` `[u, v]`, full knot vectors or none for clamped uniform, weights
+    /// laid out as the points for a rational surface), with what the sheet is. Traced as
+    /// `sheet_from_net` with the net as its parameters, so the kernel rig replays it. The outer
+    /// error is the call's; the inner one the net's typed refusal.
+    #[allow(clippy::type_complexity)]
+    pub fn sheet_from_net(
+        degree: [usize; 2],
+        knots: Option<[Vec<f64>; 2]>,
+        points: &[Vec<[f64; 3]>],
+        weights: Option<&[Vec<f64>]>,
+    ) -> Result<std::result::Result<(Brep, NetSheet), NetSheetRefusal>> {
+        let r = core::sheet_from_net(degree, knots.clone(), points, weights).map(|made| made.map(|(b, sheet)| (Brep::made_core(b), sheet)));
+        let traced: Result<&Brep> = match &r {
+            Ok(Ok((b, _))) => Ok(b),
+            Ok(Err(why)) => Err(crate::Error::Solidcore(why.to_string())),
+            Err(e) => Err(e.clone()),
+        };
+        trace::call(
+            "sheet_from_net",
+            &[],
+            &traced,
+            |b| vec![b.id],
+            || json!({"degree": degree, "knots": knots, "points": points, "weights": weights}),
+        );
         r
     }
 
@@ -32,5 +69,23 @@ impl Brep {
         let r = core::offset::offset_sheet(self.core(), distance).map(Brep::made_core);
         trace::made("offset_sheet", &[self], &r, || json!({"distance": distance}));
         r
+    }
+
+    /// This sheet's faces moved by `distance` along their normals as one sheet
+    /// (tangency-labs/solidcraft#32027): across a sharp edge the faces are extended until their
+    /// offsets meet, or trimmed where they cross; faces that close give the offset solid. A tagged
+    /// input's [`Brep::history`] names each face's source. Faces that do not face one way across
+    /// their shared edges are the caller's to turn first.
+    pub fn offset_sheet_joined(&self, distance: f64) -> Result<Brep> {
+        let r = core::offset::offset_sheet_joined(self.core(), distance).map(Brep::made_core);
+        trace::made("offset_sheet_joined", &[self], &r, || json!({"distance": distance}));
+        r
+    }
+
+    /// Whether two faces of this sheet turn sharply across an edge they share, for an offset by
+    /// `distance` (as the joined offset's construction classifies the edge): a sheet
+    /// [`Brep::offset_sheet_joined`] joins (one without is single or smooth faces).
+    pub fn turns_sharply(&self, distance: f64) -> Result<bool> {
+        core::offset::sheet_turns_sharply(self.core(), distance)
     }
 }

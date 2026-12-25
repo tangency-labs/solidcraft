@@ -1341,6 +1341,52 @@ fn window_is_one_and_a_half_cards_wide_with_its_actions_in_both_themes() {
     solidcraft_theme::set_dark(previous);
 }
 
+/// #33158. Design Properties at 125% on the right edge. Its content can measure
+/// half a pixel wider on alternate frames. The title must stay on the same pixel.
+#[test]
+fn a_right_aligned_window_keeps_its_painted_corner_at_fractional_scale() {
+    let scale = 1.25;
+    let half_pixel = 0.5 / scale;
+    for width in [1024.0, 1120.0] {
+        let ctx = crate::test_support::context();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 720.0));
+        let id = egui::Id::unique("fractional_window");
+        let pivot = egui::Align2::RIGHT_TOP;
+        // The remembered left edge is halfway between pixels. At the wider size
+        // the right edge runs half a pixel past the screen, so egui moves it in.
+        let at = egui::pos2(screen.right(), 40.0);
+        let state = egui::containers::AreaState {
+            pivot,
+            pivot_pos: Some(at + egui::vec2(half_pixel, 0.0)),
+            size: Some(egui::vec2(394.0 + half_pixel, 100.0)),
+            ..Default::default()
+        };
+        ctx.memory_mut(|m| m.areas_mut().set_state(egui::LayerId::new(egui::Order::Middle, id), state));
+        let mut left = Vec::new();
+        for frame in 0..6 {
+            let viewport = egui::ViewportInfo { native_pixels_per_point: Some(scale), ..Default::default() };
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+                ..Default::default()
+            };
+            registry::clear_handles();
+            crate::test_support::raw_frame(&ctx, input, |root| {
+                let outer = if frame % 2 == 0 { 394.0 } else { 394.0 + half_pixel };
+                let margin = Panel::card_frame(root.ctx()).total_margin().sum().x;
+                Window::new(id, "settings", "Design Properties").placed(pivot, at).surface(root.ctx(), false, |ui| {
+                    ui.set_width(outer - margin);
+                    header(ui, "settings", "Design Properties", || {});
+                    (false, Action::None)
+                });
+            });
+            left.push((registry::rect_of("dialog:header").unwrap().left() * scale).round());
+        }
+        assert!(left.windows(2).all(|pair| pair[0] == pair[1]), "title moved on a {width} pt screen: {left:?}");
+    }
+}
+
 #[test]
 fn escape_closes_a_window_unless_it_keeps_the_card_open() {
     for keep in [false, true] {
@@ -1843,7 +1889,7 @@ fn a_tool_card_asks_for_the_width_its_row_of_footer_actions_needs() {
                 let panel = Panel::new("Fillet", egui::Id::unique("row_of_actions"), anchor, vp, side, frame)
                     .actions(ok, cancel)
                     .width(width)
-                    .grow_label(grow_key);
+                    .grow_label(grow_key, design);
                 panel.window(&ctx).show(&ctx, |ui| {
                     let heading = FeatureOptions {
                         icon: "fillet",
@@ -1869,6 +1915,152 @@ fn a_tool_card_asks_for_the_width_its_row_of_footer_actions_needs() {
         assert!(targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()), "{ok}: {targets:?}");
         let spinner = registry::rect_of("dialog:footer:spinner").unwrap();
         assert!(spinner.left() >= footer.left() && spinner.right() <= targets[2].left(), "{ok}: {spinner:?} beside {targets:?}");
+    }
+}
+
+#[test]
+fn growing_card_width_settles_across_label_lengths_choices_and_display_scales() {
+    let t = Tokens::get();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    let mut failures = Vec::new();
+    for &scale in &[1.0_f32, 1.25, 1.5] {
+        for &layout in &[crate::LayoutMode::Floating, crate::LayoutMode::Docked] {
+            for &(label_len, choice_len, with_scroll) in
+                &[(28usize, 0usize, false), (28, 6, false), (28, 6, true), (8, 18, false), (8, 18, true), (52, 18, false), (18, 48, false)]
+            {
+                let with_dropdown = choice_len > 0;
+                let ctx = crate::test_support::context();
+                ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+                let window_id =
+                    egui::Id::unique(("settle", scale.to_bits(), layout == crate::LayoutMode::Docked, label_len, choice_len, with_scroll));
+                let grow_key = window_id.with("label_grow");
+                let label_text: String = "A".repeat(label_len);
+                let choice_text: String = "B".repeat(choice_len.max(2));
+                let mut rects = Vec::new();
+                let mut passes_list = Vec::new();
+                let mut last_trig = 0.0_f32;
+                let mut last_needed = 0.0_f32;
+                let mut last_capped = false;
+                for _ in 0..10 {
+                    let mut input = egui::RawInput { screen_rect: Some(vp), ..Default::default() };
+                    input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let ctx = ui.ctx().clone();
+                        let label_grow =
+                            ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - t.form_card_width).max(0.0));
+                        let choice_width = ctx.data(|d| d.get_temp::<f32>(Panel::choice_width_key(grow_key))).unwrap_or(0.0);
+                        let room = (vp.width() - t.space_24 - t.form_card_width - label_grow).max(0.0);
+                        let raw_choice_grow = (choice_width - (t.form_card_width + label_grow)).max(0.0);
+                        let choice_cap = t.form_card_width.min(room);
+                        last_capped = raw_choice_grow > choice_cap;
+                        let choice_grow = raw_choice_grow.min(choice_cap);
+                        let width = (t.form_card_width + label_grow + choice_grow).min(vp.width() - t.space_24);
+                        let side = crate::frame::Side::Right;
+                        let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                        let frame = Panel::feature_frame(&ctx, layout, side);
+                        let mut panel = Panel::new("Plugin", window_id, anchor, vp, side, frame)
+                            .actions("Run", "Cancel")
+                            .width(width)
+                            .grow_label(grow_key, t.form_card_width);
+                        if with_scroll {
+                            panel = panel.body_rows(4.0);
+                        }
+                        panel.window(&ctx).show(&ctx, |ui| {
+                            let heading = FeatureOptions {
+                                icon: "fillet",
+                                title: "Plugin",
+                                drag_key: "settle",
+                                moved: egui::Vec2::ZERO,
+                                docked: anchor,
+                                apply_label: None,
+                            };
+                            panel.feature(ui, heading, false, true, |ui| {
+                                let mut val = "6.00 mm".to_owned();
+                                row(ui, &label_text, |ui| field(ui, &mut val));
+                                if with_dropdown {
+                                    let mut sel = 0usize;
+                                    let options = [choice_text.as_str(), "Short"];
+                                    let r = choice_row(ui, "Cell shape", "settle_dd", &mut sel, &options);
+                                    last_trig = r.rect.width();
+                                    last_needed = ContentWidth::dropdown(ui, &options);
+                                }
+                                if with_scroll {
+                                    for k in 0..8 {
+                                        let mut s = format!("{k}");
+                                        row(ui, &format!("Field {k}"), |ui| field(ui, &mut s));
+                                    }
+                                }
+                                ComputeStatus { text: None, busy: false, applying: false }
+                            });
+                        });
+                    });
+                    out.textures_delta.clear();
+                    let rect = ctx.memory(|m| m.area_rect(window_id)).unwrap();
+                    rects.push(rect);
+                    passes_list.push(out.platform_output.num_completed_passes);
+                }
+                let tail = &rects[3..];
+                let w_span =
+                    tail.iter().map(|r| r.width()).fold(f32::NEG_INFINITY, f32::max) - tail.iter().map(|r| r.width()).fold(f32::INFINITY, f32::min);
+                let x_span =
+                    tail.iter().map(|r| r.left()).fold(f32::NEG_INFINITY, f32::max) - tail.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+                let multipass = passes_list[3..].iter().any(|&p| p > 1);
+                let clipped = with_dropdown && !last_capped && last_trig + 0.01 < last_needed;
+                if w_span > 0.01 || x_span > 0.01 || multipass || clipped {
+                    failures.push(format!(
+                        "scale={scale} layout={layout:?} label={label_len} choice={choice_len} scroll={with_scroll} w_span={w_span:.3} x_span={x_span:.3} passes={:?} trig={last_trig:.2} needed={last_needed:.2}",
+                        &passes_list[3..]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "FAILURES ({}):\n{}", failures.len(), failures.join("\n"));
+
+    // A growing card that starts wide (such as Equation Curve at 2x card width) keeps the wide
+    // 104 pt label column and 10 pt gutter for short labels, while a card whose pre-growth row
+    // width stays below the wide threshold (such as Frame at form_card_width + 2 * space_24)
+    // keeps the compact 70 pt label column and 8 pt gutter.
+    for (name, base_width, expected_label, expected_gap) in [
+        ("wide_card", t.form_card_width * 2.0, t.form_label_width + t.space_24 + t.space_10, t.space_10),
+        ("compact_plus_48", t.form_card_width + t.space_24 * 2.0, t.form_label_width, t.space_8),
+    ] {
+        let ctx = crate::test_support::context();
+        let window_id = egui::Id::unique(("wide_growing_baseline", name));
+        let grow_key = window_id.with("label_grow");
+        for _ in 0..3 {
+            registry::clear_handles();
+            let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0);
+            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
+                let side = crate::frame::Side::Right;
+                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                let frame = Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side);
+                let panel = Panel::new("Wide", window_id, anchor, vp, side, frame)
+                    .actions("OK", "Cancel")
+                    .width(base_width + label_grow)
+                    .grow_label(grow_key, base_width);
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading = FeatureOptions {
+                        icon: "fillet",
+                        title: "Wide",
+                        drag_key: "wide_baseline",
+                        moved: egui::Vec2::ZERO,
+                        docked: anchor,
+                        apply_label: None,
+                    };
+                    panel.feature(ui, heading, false, true, |ui| {
+                        let mut val = "10 mm".to_owned();
+                        row(ui, "X", |ui| field(ui, &mut val));
+                        ComputeStatus { text: None, busy: false, applying: false }
+                    });
+                });
+            });
+        }
+        let label_rect = registry::rect_of("dialog:label:X").unwrap();
+        let control_rect = registry::rect_of("dialog:control:X").unwrap();
+        let gap = control_rect.left() - label_rect.right();
+        assert!((label_rect.width() - expected_label).abs() < 0.5, "{name}: expected label {expected_label}, got {}", label_rect.width());
+        assert!((gap - expected_gap).abs() < 0.5, "{name}: expected gap {expected_gap}, got {gap}");
     }
 }
 

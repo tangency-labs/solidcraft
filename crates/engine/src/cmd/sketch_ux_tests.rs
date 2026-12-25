@@ -894,6 +894,78 @@ fn dragging_circles_and_arcs() {
     assert!(pt(&s, "a1.start").dist(v(70.0, 0.0)) < 1e-9, "{:?}", pt(&s, "a1.start"));
 }
 
+/// A circle whose diameter is dimensioned can't change size, so a drag on its edge moves it, the
+/// grabbed place staying under the pointer (#37811).
+#[test]
+fn dragging_the_edge_of_a_dimensioned_circle_moves_it() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [60, 0], "radius": 3}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": "6"}));
+    // Grabbed 3 mm right of the centre and taken by (7, 20): the centre goes to (67, 20).
+    let out = run(&mut s, "sketch.drag", json!({"entity": "c1", "from": [63, 0], "to": [70, 20]}));
+    assert!(pt(&s, "c1.center").dist(v(67.0, 20.0)) < 1e-9, "{:?}", pt(&s, "c1.center"));
+    assert!((snap(&s, "c1").1.unwrap_or(0.0) - 3.0).abs() < 1e-9);
+    assert_eq!(out["reached"].as_f64(), Some(1.0), "{out}");
+    let at = &out["at"];
+    assert!(v(at[0].as_f64().unwrap(), at[1].as_f64().unwrap()).dist(v(70.0, 20.0)) < 1e-9, "{out}");
+}
+
+/// Tangent to a large fixed circle, the same drag slides it round: the centres stay 20 + 3 apart,
+/// and it lands where dragging its centre the same way does (#37811).
+#[test]
+fn dragging_the_edge_of_a_dimensioned_tangent_circle_slides_it_round() {
+    let slid = |entity: &str, from: [f64; 2], to: [f64; 2]| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "c1"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [23, 0], "radius": 3}));
+        run(&mut s, "sketch.constraint.tangent", json!({"a": "c1", "b": "c2"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["c2"], "value": "6"}));
+        drag(&mut s, entity, from, to);
+        assert!((snap(&s, "c2").1.unwrap_or(0.0) - 3.0).abs() < 1e-6);
+        pt(&s, "c2.center")
+    };
+    let by_edge = slid("c2", [26.0, 0.0], [26.0, 8.0]);
+    let by_centre = slid("c2.center", [23.0, 0.0], [23.0, 8.0]);
+    assert!((by_edge.dist(v(0.0, 0.0)) - 23.0).abs() < 1e-6 && by_edge.y > 5.0, "{by_edge:?}");
+    assert!(by_edge.dist(by_centre) < 1e-9, "{by_edge:?} {by_centre:?}");
+}
+
+/// An Equal to a dimensioned circle holds the radius too; an Equal between two free circles
+/// does not, and the edge drag still resizes both (#37811).
+#[test]
+fn an_equal_circle_moves_by_its_edge_only_when_the_radius_is_held() {
+    for dimensioned in [true, false] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 40], "radius": 4}));
+        run(&mut s, "sketch.circle.center", json!({"center": [50, 40], "radius": 4}));
+        run(&mut s, "sketch.constraint.equal", json!({"a": "c1", "b": "c2"}));
+        if dimensioned {
+            run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "radius", "value": 4}));
+        }
+        // Grabbed at the right of c2 and taken 5 mm up and 3 mm right.
+        drag(&mut s, "c2", [54.0, 40.0], [57.0, 45.0]);
+        let (centre, radius) = (pt(&s, "c2.center"), snap(&s, "c2").1.unwrap_or(0.0));
+        // Free, the radius becomes the distance from (50, 40) to (57, 45): √(49 + 25).
+        let (at, r) = if dimensioned { (v(53.0, 45.0), 4.0) } else { (v(50.0, 40.0), 74f64.sqrt()) };
+        assert!(centre.dist(at) < 1e-6 && (radius - r).abs() < 1e-6, "{dimensioned}: {centre:?} {radius}");
+        assert!(pt(&s, "c1.center").dist(v(10.0, 40.0)) < 1e-6);
+        assert!((snap(&s, "c1").1.unwrap_or(0.0) - r).abs() < 1e-6);
+    }
+}
+
+/// An arc with a radius dimension, grabbed on its curve, moves whole (#37811).
+#[test]
+fn dragging_the_edge_of_a_dimensioned_arc_moves_it_with_its_ends() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.arc.center_point", json!({"center": [50, 30], "start": [60, 30], "end": [50, 40]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius", "value": 10}));
+    drag(&mut s, "a1", [57.07, 37.07], [62.07, 40.07]);
+    for (id, at) in [("a1.center", v(55.0, 33.0)), ("a1.start", v(65.0, 33.0)), ("a1.end", v(55.0, 43.0))] {
+        assert!(pt(&s, id).dist(at) < 1e-9, "{id}: {:?}", pt(&s, id));
+    }
+}
+
 #[test]
 fn dragging_a_conic_reads_rho_off_the_cursor_and_its_apex_slides_like_any_point() {
     let mut s = new_sketch();
@@ -1163,6 +1235,60 @@ fn a_failed_drag_step_keeps_the_last_solved_orientation() {
         eprintln!("pinned elbow, one-step moves across the line (move_point {move_point}): {flips}/50 flips");
         assert_eq!(flips, 0, "move_point {move_point}");
     }
+}
+
+/// #37797: `l3` starts at (4, 3), where a fixed radius of the circle of radius 5 ends, is tangent
+/// to the circle and ends on the fixed line y = 25. The only such line runs along 4x + 3y = 25, so
+/// its free end is at ((25 - 3 * 25) / 4, 25) = (-12.5, 25). The stored end is then moved to
+/// (-14, 25), which the evaluation solves back.
+fn held_tangent_line(start: [f64; 2]) -> Session {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [4, 3]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-90, 25], [90, 25]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1", "l1", "l2"], "fixed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 3], [-12, 25]]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l3.end", "b": "l2"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "l3", "b": "c1"}));
+    let id = s.active_sketch.unwrap();
+    let mut sk = super::sketch_store::read(&s.doc, id).unwrap().clone();
+    let (end, shared) = (sk.resolve_point("l3.end").unwrap(), sk.resolve_point("l1.end").unwrap());
+    sk.points[end].pos = v(-14.0, 25.0);
+    sk.points[shared].pos = v(start[0], start[1]);
+    let mut doc = (*s.doc).clone();
+    super::sketch_store::write(&mut doc, id, sk).unwrap();
+    s.set_doc(doc);
+    s
+}
+
+/// #37797: no step of a drag of a line with no freedom can be solved, and where the drag placed it
+/// the solver doesn't find its way back: the last solved state goes back instead.
+#[test]
+fn a_drag_of_a_held_line_that_cannot_solve_leaves_it_solved() {
+    let far = [500.0, -300.0];
+    for (command, p) in [
+        ("sketch.drag", json!({"entity": "l3.end", "from": [-12.5, 25.0], "to": far})),
+        ("sketch.drag", json!({"entity": "l3", "from": [-5.0, 14.0], "to": far})),
+        ("sketch.move_points", json!({"moves": [{"point": "l3.end", "to": far}, {"point": "l3.end", "to": [500.0, -290.0]}]})),
+    ] {
+        let mut s = held_tangent_line([4.0, 3.0]);
+        let r = run(&mut s, command, p.clone());
+        assert_eq!(r["sketch"]["solved"], json!(true), "{command} {p}: {r}");
+        // The tangent meets the circle at a fixed point of it, which the solver places to about
+        // 1e-3 along y = 25.
+        let end = pt(&s, "l3.end");
+        assert!(end.dist(v(-12.5, 25.0)) < 2e-3, "{command} {p}: {end:?}");
+    }
+}
+
+/// A sketch that fails before the drag keeps the step the drag placed: with the shared point at
+/// (0, 1), inside the circle, no line from it is tangent.
+#[test]
+fn a_drag_of_a_failing_sketch_keeps_the_step_it_placed() {
+    let mut s = held_tangent_line([0.0, 1.0]);
+    let r = run(&mut s, "sketch.drag", json!({"entity": "l3.end", "from": [-14.0, 25.0], "to": [500.0, -300.0]}));
+    assert_eq!(r["sketch"]["solved"], json!(false), "{r}");
+    assert!(pt(&s, "l3.end").dist(v(500.0, -300.0)) < 1e-9, "{r}");
 }
 
 /// After a failed step the drag follows as far as the geometry can, and `reached` says how far:
@@ -2278,6 +2404,29 @@ fn the_first_dimension_scales_a_profile_symmetric_about_the_sketch_axis() {
     }
 }
 
+/// #29994: a value placed in its stored form (`text_offset`, as the Dimension tool's automatic
+/// placement sends it) keeps that form when the first dimension scales the sketch, so it lands
+/// where the scaled preview showed it. The same spot sent only as a sketch point is converted
+/// against the sketch as the command leaves it, scaled ×2, and lands elsewhere: that point was
+/// the spot against the sketch before scaling.
+#[test]
+fn a_first_dimension_that_scales_the_sketch_keeps_its_text_offset() {
+    let stored = |offset: Option<[f64; 2]>| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, 20], "p1": [10, 30]}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l1.start", "b": "l1.end", "line": "y"}));
+        let mut p = json!({"entities": ["l1"], "value": "40 mm", "scale_sketch": true, "text_at": [0, 13]});
+        if let Some(o) = offset {
+            p["text_offset"] = json!(o);
+        }
+        let out = run(&mut s, "sketch.dimension", p);
+        assert_eq!(out["scaled"], 2.0, "{out}");
+        sketch(&s).constraints.last().and_then(|c| c.text).unwrap()
+    };
+    assert_eq!(stored(Some([0.0, -7.0])), v(0.0, -7.0), "kept as given");
+    assert!(stored(None).dist(v(0.0, -7.0)) > 1.0, "a sketch point alone is converted against the scaled sketch");
+}
+
 #[test]
 fn the_first_dimension_leaves_another_profile_on_the_same_sketch_axis_alone() {
     let mut s = new_sketch();
@@ -3002,8 +3151,41 @@ fn cancel_refuses_once_undo_has_gone_back_past_where_the_sketch_was_opened() {
     assert!(s.active_sketch.is_some());
     let before = s.doc.to_json();
     let e = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("Undo"), "{e}");
+    // What it names leaves the sketch from here; Undo, which led here, doesn't (#35188).
+    assert!(e.contains("Finish Sketch") && !e.contains("use Undo"), "{e}");
     assert_eq!(s.doc.to_json(), before, "nothing changed");
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.active_sketch, None);
+    assert!(s.doc.sketch(s.doc.features[0].id).unwrap().curves.is_empty(), "the sketch stays as Undo left it");
+}
+
+/// A sketch opened in the window that Undo has emptied goes when it is finished, so the refused
+/// Cancel Sketch says that instead of promising to leave it as it is (#35188). With something
+/// left in it, the sketch stays and the message says so.
+#[test]
+fn a_refused_cancel_says_when_finish_sketch_removes_the_emptied_sketch() {
+    for (drawn_first, goes) in [(1, true), (2, false)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for y in 0..drawn_first {
+            run(&mut s, "sketch.line", json!({"points": [[0, y], [10, y]], "infer": false}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        s.mark_sketch_entered_by_person();
+        run(&mut s, "sketch.line", json!({"points": [[0, 5], [10, 5]], "infer": false}));
+        // The line of this edit, then the last one drawn before it.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        let id = s.active_sketch.expect("the sketch is still open");
+        assert_eq!(s.doc.sketch(id).unwrap().curves.is_empty(), goes);
+        let e = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
+        assert_eq!(e.contains("Finish Sketch to leave it, which removes the sketch because it is empty now"), goes, "{e}");
+        assert_eq!(e.contains("Finish Sketch to leave it as it is now"), !goes, "{e}");
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.active_sketch, None);
+        assert_eq!(s.doc.feature(id).is_none(), goes, "Finish Sketch does what the message says");
+    }
 }
 
 /// A line tangent to a free circle, one end dragged off the line: the other end stays where it

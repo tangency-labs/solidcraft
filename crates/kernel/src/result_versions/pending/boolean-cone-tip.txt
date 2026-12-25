@@ -1,0 +1,1 @@
+boolean: a plane that cuts a cone just under its apex keeps the tip's seam, so an intersect leaves the tip as a solid and a tip within the tolerance is a touch, where both were refused or came back without a volume (#29866)

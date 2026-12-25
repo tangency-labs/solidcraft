@@ -1383,3 +1383,30 @@ fn trimming_or_breaking_a_patterned_circle_releases_the_pattern() {
         assert_eq!(sketch(&s).patterns.len(), 1);
     }
 }
+
+/// A circular pattern's `count` given as a number may be 1: the original alone, no copy and no
+/// relation, and the pattern can be edited to more copies and back. Given as an expression it must
+/// come to 2 to 500. The command's published text says both (it said 2 to 500 for both).
+#[test]
+fn circular_count_of_one_keeps_the_original_alone_and_an_expression_needs_two() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center":[20,0],"radius":1,"id":"seed"}));
+    let one = run(&mut s, "sketch.pattern.circular", json!({"entities":["seed"],"center":[0,0],"count":1}));
+    assert!(ids(&one["curves"]).is_empty(), "{one}");
+    assert_eq!(sketch(&s).curves.len(), 1);
+    let more = run(&mut s, "sketch.pattern.circular", json!({"pattern":one["pattern"],"count":3}));
+    assert_eq!(ids(&more["curves"]).len(), 2, "{more}");
+    let back = run(&mut s, "sketch.pattern.circular", json!({"pattern":one["pattern"],"count":1}));
+    assert!(ids(&back["curves"]).is_empty(), "{back}");
+    assert_eq!(sketch(&s).curves.len(), 1);
+    for (count, message) in [
+        (json!(0), "from 1 to 500"),
+        (json!(501), "from 1 to 500"),
+        (json!("1"), "from 2 to 500"),
+        (json!("1 + 0"), "from 2 to 500"),
+        (json!("3.5"), "from 2 to 500"),
+    ] {
+        let e = s.execute("sketch.pattern.circular", &json!({"entities":["seed"],"center":[0,0],"count":count})).unwrap_err().to_string();
+        assert!(e.contains(message), "{count}: {e}");
+    }
+}

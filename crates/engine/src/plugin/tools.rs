@@ -156,13 +156,19 @@ fn format_schema(entry: &Entry) -> Value {
 
 /// The refusal of a call that needs a grant `plugin` does not have.
 pub fn missing_grant(plugin: &str, grant: &str) -> EngineError {
-    EngineError::Other(format!("plugin `{plugin}` does not have the grant `{grant}`: {APPROVE}"))
+    refused(format!("plugin `{plugin}` does not have the grant `{grant}`: {APPROVE}"))
 }
 
 /// The refusal of something a `read` entry may not do: a host import (`write-file`) or an edit
 /// command, named in `what` ("import `write-file`", "command `solid.extrude`").
 fn read_only(plugin: &str, entry: &str, kind: &str, name: &str) -> EngineError {
-    EngineError::Other(format!("plugin `{plugin}` entry `{entry}` is a read entry and was refused the {kind} `{name}`: it may not change anything"))
+    refused(format!("plugin `{plugin}` entry `{entry}` is a read entry and was refused the {kind} `{name}`: it may not change anything"))
+}
+
+/// An explained refusal stays a refusal ([`EngineError::Refused`], shown as `reason` alone): a
+/// plugin that ran this one by name gets `permission_denied`, which ends its run too (#25682).
+fn refused(reason: String) -> EngineError {
+    EngineError::Refused { cmd: "plugin.run".into(), reason }
 }
 
 /// A failed `<plugin>.<entry>` call's error in words an agent can act on ([`explain`]), with the
@@ -174,7 +180,7 @@ pub fn explain_named(session: &Session, manifest: &Manifest, entry: &str, error:
         EngineError::PluginFailed(failure) => {
             // Keep the catalog's plugin, file and budget details beside the tool's structured refusal.
             match explain(failure.error.clone(), manifest, &grants, entry) {
-                EngineError::Other(explanation) => EngineError::Other(format!("{} {explanation}", failure.text())),
+                EngineError::Refused { cmd, reason } => EngineError::Refused { cmd, reason: format!("{} {reason}", failure.text()) },
                 _ => EngineError::PluginFailed(failure),
             }
         }
@@ -216,9 +222,7 @@ fn explain(error: HostError, manifest: &Manifest, grants: &Grants, entry: &str) 
                     if let Some(scope) = solidcraft_io::vfs::current_scope()
                         && scope.check(&grant.folder.to_string_lossy()).is_err()
                     {
-                        return EngineError::Other(format!(
-                            "plugin `{id}` has approval for `{permission}`, but this session cannot access the approved folder"
-                        ));
+                        return refused(format!("plugin `{id}` has approval for `{permission}`, but this session cannot access the approved folder"));
                     }
                 }
             }

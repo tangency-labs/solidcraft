@@ -128,6 +128,7 @@ use crate::nurbs::b_spline_surface::{
 use crate::nurbs::nurbs_crv::to_euclid;
 use crate::nurbs::nurbs_srf::copy_nurb_surface;
 use crate::surface::implicit;
+use crate::surface::surf_of_revolution::p1::circle_direction_is_lost;
 
 const OP_OFFSET: &str = "surface::cone::p2::Cone::create_offset_surface";
 const OP_NURB_CYLINDER: &str = "surface::cone::p2::Cone::is_nurb_surface_cylinder";
@@ -632,6 +633,34 @@ fn end_circles(
         // not a cone - Top or Bot circular isoParameter curve is degenerate or not an arc
         _ => Ok(EndCircles::NotCircular),
     }
+}
+
+/// How far apart the rounding of far coordinates can read the radii of two equal circles, the
+/// `ends` of a cylinder along the unit `axis`, whose centres' largest coordinates are `far`
+/// (#31451).
+///
+/// Each circle is fitted through three points of its arc, at angles 0, `t` and `2 t` (`t` is 0.45
+/// of the sweep). To first order the fit's radius moves by the points' moves along their own
+/// radii, weighted `1 / (2 - 2 cos t)`, `-cos t / (1 - cos t)` and `1 / (2 - 2 cos t)`: at most
+/// `(1 + |cos t|) / (1 - cos t)` times the largest of them, 7.4 for a quarter circle. A point
+/// moves by up to one rounding step in each coordinate, and along a radius only by that
+/// coordinate's share of it, at most `sqrt(1 - a^2)` where `a` is the axis's share. So a
+/// cylinder's distance along its own axis doesn't count.
+///
+/// A short arc's fit is worse without end, so the answer is at most 8 steps of the largest
+/// coordinate: setting the radii equal then moves the surface by no more than its coordinates'
+/// own rounding.
+fn radius_rounding(ends: (&IsoArc, &IsoArc), axis: Vec3, far: [f64; 3]) -> f64 {
+    let sweep = |arc: &IsoArc| (arc.end_ang - arc.start_ang).abs();
+    let cos = det::cos((0.45 * sweep(ends.0).min(sweep(ends.1))).to_radians());
+    let fit = (1.0 + cos.abs()) / (1.0 - cos).max(EFF_ZERO);
+    let across: f64 = [axis.x, axis.y, axis.z]
+        .into_iter()
+        .zip(far)
+        .map(|(a, far)| (1.0 - a * a).max(0.0).sqrt() * far)
+        .sum();
+    let largest = far.into_iter().fold(0.0, f64::max);
+    f64::EPSILON * (2.0 * fit * across).min(8.0 * largest)
 }
 
 /// Top/bot start angles, end angles or x axes vary by more than `ang_tol`.
@@ -1484,11 +1513,28 @@ impl Cone {
         let inside_out = nurb_z_axis.dot(bot.frame.z_axis()) < 0.0;
 
         // For the x-axis, use the one (top or bottom) at the beginning of the param
-        // range in that direction.
-        let x_axis = if inside_out {
-            top.frame.x_axis()
+        // range in that direction. Not upstream: where that circle is so narrow that its
+        // rounding would carry the cone's far end past the analytic check's tolerance
+        // ([`circle_direction_is_lost`]), the far circle's, which points the same way
+        // (`twisted` holds the two within the angle tolerance). A circle's x-axis is its
+        // start point less its centre over its radius, so it carries the coordinates'
+        // rounding over that radius: 3.8e-6 in radius, 100 mm from the origin, it is turned
+        // 4e-9 out of the circle's plane, and the cone's far end, 3.2 in radius, 1.3e-8 off
+        // its form.
+        let (start, far) = if inside_out {
+            (&top, &bot)
         } else {
-            bot.frame.x_axis()
+            (&bot, &top)
+        };
+        let coordinate = start
+            .frame
+            .origin()
+            .max_dimension()
+            .max(far.frame.origin().max_dimension());
+        let x_axis = if circle_direction_is_lost(start.radius, far.radius, coordinate) {
+            far.frame.x_axis()
+        } else {
+            start.frame.x_axis()
         };
 
         // get STEP YAxis from XAxis and StepZAxis. Keep `step_z_axis` as the frame's
@@ -1512,7 +1558,21 @@ impl Cone {
             };
 
         // when top and bot radius values are nearly equal - make them exactly equal
-        if (bot.radius - top.radius).abs() < EFF_ZERO * (1.0 + bot.radius) {
+        // Not upstream (#31451): or when they differ by no more than the rounding of the
+        // coordinates they were read from ([`radius_rounding`]). 2e5 from the origin that is
+        // 3e-10, far above the test by radius alone: a 5 mm round there was read as a cone with
+        // its apex 1e12 away.
+        let radius_rounding = radius_rounding(
+            (&top, &bot),
+            nurb_z_axis,
+            [
+                center_top.x.abs().max(center_bot.x.abs()),
+                center_top.y.abs().max(center_bot.y.abs()),
+                center_top.z.abs().max(center_bot.z.abs()),
+            ],
+        );
+        let radii_differ_by = (bot.radius - top.radius).abs();
+        if radii_differ_by < EFF_ZERO * (1.0 + bot.radius) || radii_differ_by <= radius_rounding {
             top.radius = bot.radius;
         }
 
@@ -3095,6 +3155,90 @@ mod tests {
         }
     }
 
+    /// A cone whose narrow end is 3.8e-6 from its apex (radius 3.76e-6, then 3.175 at 1.9077
+    /// up: a half-angle of 59 degrees), recognised from its own NURB at the origin, 100 mm and
+    /// 1,000 mm from it, with its axis along y and its x-axis along z. Its frame and the
+    /// angles of its parameters are taken where they keep their digits (the larger end
+    /// circle's x-axis; the larger end circle's sweep angles), so the recognised cone's
+    /// formula agrees with its own NURB at the converted parameters (test 8 of the surface
+    /// check) and with the input net, within that test's tolerance, wherever it sits. Taken
+    /// from the narrow end circle, whose x-axis and angles carry the coordinates' rounding
+    /// over 3.76e-6, the formula was 7.2e-9 from its own NURB at 100 mm (gate 1.05e-9).
+    #[test]
+    fn a_cone_ending_near_its_apex_is_recognised_wherever_it_sits() {
+        use crate::surface::surface::{Surface, SurfaceKind};
+        let k = kernel();
+        let (bot, top, height) = (3.760_021e-6, 3.175, 1.907_730_211);
+        // each orientation of the net, its parameters as made and stretched to [0, 1e9]
+        let forms = [false, true].into_iter().flat_map(|swap| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |inside| [false, true].map(|stretched| (swap, inside, stretched)))
+        });
+        for (at, (swap, inside, stretched)) in [0.0, 100.0, 1000.0]
+            .into_iter()
+            .flat_map(|at| forms.clone().map(move |form| (at, form)))
+        {
+            let place = Axis2Placement::new(
+                Point3::new(-at, -1.05 * at, 0.76 * at),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            );
+            let mut cone =
+                Cone::create_canonical(&k, &place, bot, top, height, swap, inside).unwrap();
+            if stretched {
+                cone.reparameterize(&k, &Extent2d::from_bounds(0.0, 0.0, 1.0e9, 1.0e9))
+                    .unwrap();
+            }
+            let net = cone.rev().base();
+            let found = Cone::is_nurb_surface_cone(&k, net, 1.0).unwrap().unwrap();
+            let s = Surface::new(SurfaceKind::Cone(Box::new(found)));
+            let SurfaceKind::Cone(c) = s.kind() else {
+                unreachable!()
+            };
+            let anal = c.rev().step_uv_domain();
+            for (fu, fv) in [(0.4567, 0.7654), (0.1, 0.05), (0.9, 0.95), (0.5, 0.5)] {
+                let step_uv = anal.evaluate(fu, fv);
+                let nurb_uv = s.convert_uv_from_step_to_nurbs(&k, step_uv).unwrap();
+                let p = s.evaluate_step_point(&k, step_uv).unwrap();
+                let gate = EFF_ZERO * 10.0 * (1.0 + p.max_dimension());
+                let own = p.distance(s.evaluate_point(&k, nurb_uv).unwrap());
+                let form = p.distance(net.evaluate_point(nurb_uv).unwrap());
+                let case = format!("{at} mm {swap} {inside} {stretched} ({fu}, {fv})");
+                assert!(own <= gate, "{case}: {own:e} from its NURB, gate {gate:e}");
+                assert!(
+                    form <= gate,
+                    "{case}: {form:e} from the input, gate {gate:e}"
+                );
+            }
+        }
+    }
+
+    /// A line through the axis sweeps a double cone: its end circles start half a turn apart,
+    /// which `twisted` refuses before either one's x-axis is taken, however narrow the near one.
+    #[test]
+    fn a_double_cone_through_its_apex_is_not_recognised_as_a_cone() {
+        use crate::curve::line::Line;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let k = kernel();
+        let origin = Vec3::new(128.0, 0.0, 0.0);
+        for near in [1.0 / 262_144.0, 1.0] {
+            let mut l = Line::from_points(
+                origin + Vec3::new(near, 0.0, 0.0),
+                origin + Vec3::new(-4.0, 0.0, 2.0),
+                3,
+            );
+            l.make_nurb().unwrap();
+            let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+            let mut s =
+                SurfOfRevolution::new(&k, Curve::from(l), origin, Vec3::X, Vec3::Y, domain, false)
+                    .unwrap();
+            s.make_nurb(&k).unwrap();
+            let found = Cone::is_nurb_surface_cone(&k, s.base(), 1.0).unwrap();
+            assert!(found.is_none(), "near radius {near}");
+        }
+    }
+
     #[test]
     fn nearly_flat_cone_keeps_its_analytic_parametrisation() {
         use crate::surface::implicit::AnalyticSupport;
@@ -3846,6 +3990,54 @@ mod tests {
         assert!(trunc.top_radius().abs() < 1e-12);
     }
 
+    /// tangency-labs/solidcraft#34135: the inner cone of a hollowed r 20000 cylinder, its rim
+    /// chamfered 3000 by 4000, 100 m from the origin and seamed at 0.6131 rad. The cone r
+    /// 20000 at height 26000 and 17000 at 30000 (0.75 in per unit up, its unit normal 0.8 out
+    /// and 0.6 up), offset 5999.99 inwards and trimmed to a band 0.004 high, is the cone of
+    /// radius `20000 - 0.8 * 5999.99 - 0.75 (h - (26000 - 0.6 * 5999.99))` at height `h`. The
+    /// move of its generator rounded the line's direction in far coordinates, and the band's
+    /// form, rebuilt from that line, was 1.9e-8 off.
+    #[test]
+    fn issue_34135_far_offset_cone_trimmed_to_a_band_stays_on_its_cone() {
+        let k = kernel();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        for base in [Vec3::ZERO, Vec3::new(100_000.0, -200_000.0, 50_000.0)] {
+            for seam in [0.0, 0.6131] {
+                let x = Vec3::new(det::cos(seam), det::sin(seam), 0.0);
+                let frame = Axis2Placement::new(base + 26_000.0 * z, x, z.cross(x));
+                let cone =
+                    Cone::create_canonical(&k, &frame, 20_000.0, 17_000.0, 4_000.0, false, false)
+                        .unwrap();
+                let mut offset = cone
+                    .create_offset_surface(&k, -5_999.99, 1e-6)
+                    .unwrap()
+                    .unwrap();
+                let whole = offset.rev().base().natural_uv_domain();
+                let (lo, span) = (whole.min(), whole.v_interval().length());
+                let band = Extent2d::from_bounds(
+                    lo.x,
+                    lo.y + 0.4 * span,
+                    whole.max().x,
+                    lo.y + 0.400_001 * span,
+                );
+                offset.trim_with_domain(&k, &band).unwrap();
+                // the net's points on the surface: those of weight 1 (the arcs' ends)
+                let mut on = 0;
+                for p in offset.rev().base().gw_nurb().unwrap().rows().flatten() {
+                    if p.w == 1.0 {
+                        let d = Vec3::new(p.x, p.y, p.z) - base;
+                        let want =
+                            20_000.0 - 0.8 * 5_999.99 - 0.75 * (d.z - (26_000.0 - 0.6 * 5_999.99));
+                        let off = Vec3::new(d.x, d.y, 0.0).length() - want;
+                        assert!(off.abs() < 1e-9, "base {base:?} seam {seam}: {off:e} off");
+                        on += 1;
+                    }
+                }
+                assert!(on >= 4, "base {base:?} seam {seam}: {on} points");
+            }
+        }
+    }
+
     /// The offset of a cone truncated at its new apex is reparameterised to the matching
     /// part of this NURB domain, anchored at the end that survives (an inside-out cone's
     /// NURB runs the generator backwards), so a point of the kept cone keeps its
@@ -4533,6 +4725,99 @@ mod tests {
                 valid && failed.is_empty(),
                 "{origin:?} r={radius} end={end_ang}: {failed:?}"
             );
+        }
+    }
+
+    /// #31451: a quarter cylinder turned and moved far from the origin, its net's coordinates
+    /// rounded there, is recognised with one radius at both ends. Its two end circles read radii
+    /// that differ by the coordinates' rounding (1e-10 at 2e5), which the test by radius alone
+    /// took for a taper: a cone with its apex 1e12 away. A real taper of 1e-7, some 300 times
+    /// that rounding at 2e5, stays a cone.
+    #[test]
+    fn a_turned_cylinder_far_from_the_origin_has_one_radius() {
+        let k = kernel();
+        let mut read_apart = 0;
+        for (n, at) in [1e4, 5e4, 2e5]
+            .into_iter()
+            .flat_map(|far| (0..8_u8).map(move |n| (n, far)))
+        {
+            let angle = 0.3 + 0.7 * f64::from(n);
+            let z = Vec3::new(det::cos(angle), 0.6, det::sin(angle))
+                .unitize()
+                .unwrap();
+            let x = z.cross(Vec3::new(0.2, -0.5, 0.8)).unitize().unwrap();
+            let origin = Point3::new(0.7 * at, -at, 0.4 * at);
+            let quarter = |top: f64| {
+                let mut cone = Cone::new_bounded(
+                    origin,
+                    x,
+                    z.cross(x),
+                    5.0,
+                    top,
+                    0.0,
+                    90.0,
+                    25.0,
+                    false,
+                    false,
+                    false,
+                );
+                cone.make_nurb(&k).unwrap();
+                cone.rev().base().clone()
+            };
+            let straight = quarter(5.0);
+            let found = Cone::is_nurb_surface_cone(&k, &straight, 1.0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.bot_radius(), found.top_radius(), "{at} {n}");
+            assert!(found.is_cylinder(), "{at} {n}");
+            assert!((found.bot_radius() - 5.0).abs() < 1e-9, "{at} {n}");
+
+            // the net does read two radii apart by more than the test by radius allows
+            let uv = straight.natural_uv_domain();
+            let end = |v: f64| {
+                let p = straight.evaluate_point(Point2::new(uv.min().x, v)).unwrap();
+                let (radius, _) = line_point_distance(origin, z, p);
+                radius
+            };
+            if (end(uv.min().y) - end(uv.max().y)).abs() > EFF_ZERO * 6.0 {
+                read_apart += 1;
+            }
+
+            let tapered = Cone::is_nurb_surface_cone(&k, &quarter(5.0 - 1e-7), 1.0)
+                .unwrap()
+                .unwrap();
+            assert!(!tapered.is_cylinder(), "{at} {n}");
+        }
+        assert!(read_apart > 0);
+    }
+
+    /// #31451: a cone's distance along its own axis doesn't round its radii, so it doesn't make a
+    /// real taper look like rounding. 1e8 along the axis, where a coordinate's rounding step is
+    /// 1.5e-8, radii of 1000 and 1000 - 1e-7 stay apart, along each coordinate axis.
+    #[test]
+    fn a_taper_far_out_along_the_axis_stays_a_cone() {
+        let k = kernel();
+        for (z, x) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
+            let mut cone = Cone::new_bounded(
+                Vec3::ZERO + z * 1e8,
+                x,
+                z.cross(x),
+                1000.0,
+                1000.0 - 1e-7,
+                0.0,
+                90.0,
+                1000.0,
+                false,
+                false,
+                false,
+            );
+            cone.make_nurb(&k).unwrap();
+            let found = Cone::is_nurb_surface_cone(&k, cone.rev().base(), 1.0)
+                .unwrap()
+                .unwrap();
+            assert!(!found.is_cylinder(), "{z:?}");
+            let taper = found.bot_radius() - found.top_radius();
+            assert!((taper - 1e-7).abs() < 1e-11, "{z:?}: {taper:e}");
         }
     }
 

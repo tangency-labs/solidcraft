@@ -1,0 +1,1 @@
+make: stop boundary trace only when leaving the UV domain (#36044)

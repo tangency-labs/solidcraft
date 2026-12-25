@@ -68,7 +68,10 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
         let id =
             source_occurrence(s, n).map_err(|e| bad(cmd, e.to_string()))?.ok_or_else(|| bad(cmd, format!("no component or occurrence `{n}`")))?;
         if s.doc.inactive_pattern_occurrences().contains(&id) {
-            return Err(bad(cmd, format!("`{n}` is a copy of a suppressed or rolled-back pattern")));
+            return Err(bad(
+                cmd,
+                format!("`{n}` is not placed now: its pattern is suppressed or rolled back, or the active configuration suppresses it"),
+            ));
         }
         if !sources.contains(&id) {
             sources.push(id);

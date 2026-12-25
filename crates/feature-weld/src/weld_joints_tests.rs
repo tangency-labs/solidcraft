@@ -267,6 +267,15 @@ fn weld_all_found_joints_makes_one_weld_per_joint_its_type_goes_in() {
         picks_on_their_faces(w, "line", &parts, &["Base", "Plate"]);
         let again = joint_of(w, [&base, &plate], DEFAULT_REACH_MM).unwrap().unwrap();
         assert_eq!(again, joints[*i].joint);
+        // each pick a little into its own face, off the other part: the builder finds a pick's
+        // part from its point, and two picks on the corner's line both named one part's own
+        // outside edge (Test_Frame's tube ends sitting flat on a tube)
+        for (p, (own, other)) in picks.iter().zip([(&base, &plate), (&plate, &base)]) {
+            let at = p.face.unwrap();
+            assert!(own.point_lies_on_face(p.index.unwrap(), at.into(), 1e-9).unwrap().is_some(), "{at:?} off its face");
+            assert!(other.face_within(at.into(), 0.05).unwrap().is_none(), "{at:?} on the other part");
+        }
+        crate::weld_build::build_weld(w, &[("Base", &base), ("Plate", &plate)]).unwrap_or_else(|e| panic!("joint {i}: {e}"));
     }
     // A butt or an edge weld goes in no inside corner; a spot is not made along a joint; a part
     // without a name gives none.
@@ -277,6 +286,29 @@ fn weld_all_found_joints_makes_one_weld_per_joint_its_type_goes_in() {
     }
     assert_eq!(welds_of("tack", &joints, &parts, &["Base", "Plate"]).welds.len(), 4);
     assert_eq!(welds_of("fillet", &joints, &parts, &["Base"]).not_applied, (0..4).map(|i| (i, NotApplied::NoPartName)).collect::<Vec<_>>());
+    // a fillet whose leg is longer than a run: no weld on that run (Test_Frame's 0.4 mm and 3.6 mm
+    // slivers under a 4.2 mm leg), here the plate's 8 mm ends under a 10 mm leg
+    let large = WeldSettings { weld_type: "fillet".into(), size: [("z".to_owned(), 10.0)].into_iter().collect(), ..Default::default() };
+    let large = welds_on_joints(&large, &joints, &parts, &["Base", "Plate"]);
+    assert_eq!((large.welds.len(), large.not_applied.len()), (2, 2), "{large:?}");
+    for (i, why) in &large.not_applied {
+        assert_eq!(*why, NotApplied::ShorterThanALeg);
+        close(length(&joints[*i].joint), 8.0);
+    }
+    // a plate modelled 0.3 mm into the base still gets its fillets and tacks; sunk a wall deep
+    // (3 mm, as Test_Frame's mitred tube walls lie in each other) its corners' weld space is inside
+    // the base: no weld there
+    for (z, made) in [(-0.3, 4), (-3.0, 0)] {
+        let plate = standing(z);
+        let parts = [&base, &plate];
+        let joints = find_joints_among(&parts, DEFAULT_REACH_MM).unwrap();
+        assert_eq!(joints.len(), 4, "foot at {z}: {joints:?}");
+        for weld_type in ["fillet", "tack"] {
+            let w = welds_of(weld_type, &joints, &parts, &["Base", "Plate"]);
+            assert_eq!(w.welds.len(), made, "{weld_type} at {z}: {w:?}");
+            assert!(w.not_applied.iter().all(|(_, why)| *why == NotApplied::InsideAPart), "{weld_type} at {z}: {w:?}");
+        }
+    }
 }
 
 #[test]
@@ -300,6 +332,26 @@ fn plates_end_to_end_take_butt_and_edge_welds_on_their_flush_faces() {
     }
     assert_eq!(welds_of("edge", &joints, &parts, &["Left", "Right"]).welds.len(), joints.len());
     assert!(welds_of("fillet", &joints, &parts, &["Left", "Right"]).not_applied.iter().all(|(_, why)| *why == NotApplied::WrongJoint));
+    // a block standing across the seam at y 15..25 cuts the top runs: each butt weld on a piece
+    // stays on its piece, not through the block (T241)
+    let block = cuboid([-5.0, 15.0, 10.0], [5.0, 25.0, 30.0]);
+    let parts = [&left, &right, &block];
+    let joints = find_joints_among(&parts, DEFAULT_REACH_MM).unwrap();
+    let butts = welds_of("butt", &joints, &parts, &["Left", "Right", "Block"]);
+    let cut: Vec<_> = butts.welds.iter().filter(|(i, _)| joints[*i].parts == [0, 1] && joints[*i].stretch.is_some()).collect();
+    assert_eq!(cut.len(), 2, "{joints:?}");
+    for (i, w) in cut {
+        let ys: Vec<f64> = joints[*i].joint.path.iter().map(|p| p[1]).collect();
+        let (lo, hi) = (ys[0].min(ys[1]), ys[0].max(ys[1]));
+        // (a face 1 mm high: 2 mm rises past half a circle over the 2 mm gap)
+        let w = WeldSettings { size: [("h".to_owned(), 1.0)].into_iter().collect(), ..w.clone() };
+        let got = crate::weld_build::build_weld(&w, &[("Left", &left), ("Right", &right)]).unwrap_or_else(|e| panic!("butt {i}: {e}"));
+        assert!(!got.bodies.is_empty());
+        for b in &got.bodies {
+            let bb = b.exact_bounds().unwrap();
+            assert!(bb.min.y >= lo - 1e-6 && bb.max.y <= hi + 1e-6, "{bb:?} past {lo}..{hi}");
+        }
+    }
 }
 
 #[test]
@@ -330,12 +382,32 @@ fn a_weld_on_a_run_another_part_cuts_keeps_its_stretch_and_builds_only_there() {
         for (got, want) in joint.path.iter().zip(joints[*i].joint.path) {
             assert!(Vec3::from(*got).dist(Vec3::from(want)) < 1e-6, "{got:?} against {want:?}");
         }
-        let options = solidcraft_kernel::FillOptions { face: solidcraft_kernel::Contour::Flat, second_face: None, depth: None };
+        let options = solidcraft_kernel::FillOptions { run_out: None, face: solidcraft_kernel::Contour::Flat, second_face: None, depth: None };
         let bead =
             crate::weld_fillet_apart::fillet_weld_between([&base, &wall], &joint, 6.0, &options, &saved, crate::weld_tolerance::Level::C).unwrap();
         let volume = bead.body.volume_at(1e-9).unwrap();
         assert!((volume - 18.0 * 55.0).abs() < 1e-6 * volume, "volume {volume}");
+        // the weld as the playground builds it: its stretch only, not the whole 120 mm corner
+        // through the plate (Test_Frame: 9-12 mm stretches built their tube's whole 28 mm side)
+        let built = |w: &WeldSettings| {
+            let got = crate::weld_build::build_weld(w, &[("Base", &base), ("Wall", &wall)]).unwrap_or_else(|e| panic!("{e}"));
+            got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>()
+        };
+        let (part, whole) = (built(&saved), built(&WeldSettings { stretch: None, ..saved.clone() }));
+        assert!((part / whole - 55.0 / 120.0).abs() < 0.01, "{part} of {whole}");
     }
+    // a tack weld on each piece: its tacks along the piece only, none through the plate
+    let tacks = welds_of("tack", &joints, &parts, &["Base", "Wall", "Plate"]);
+    let mut made = 0;
+    for (i, w) in tacks.welds.iter().filter(|(i, _)| joints[*i].parts == [0, 1] && joints[*i].stretch.is_some()) {
+        let got = crate::weld_build::build_weld(w, &[("Base", &base), ("Wall", &wall)]).unwrap_or_else(|e| panic!("tack {i}: {e}"));
+        for b in &got.bodies {
+            let bb = b.exact_bounds().unwrap();
+            assert!(bb.min.x >= 5.0 - 1e-6 || bb.max.x <= -5.0 + 1e-6, "a tack through the plate: {bb:?}");
+        }
+        made += got.bodies.len();
+    }
+    assert!(made > 0, "{tacks:?}");
     assert_eq!((base.try_record().unwrap(), wall.try_record().unwrap()), (&ra, &rb), "a part changed");
     // A weld on the whole run saves no stretch.
     let whole = welds.welds.iter().find(|(i, _)| joints[*i].stretch.is_none()).unwrap();

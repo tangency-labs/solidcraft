@@ -1,0 +1,26 @@
+{
+  "en": {
+    "update.not_installed": "The update didn't install (Windows Installer error {code}), so this is still the earlier version. Close every SolidCraft window and install the update again, or get the installer with Download in web browser.",
+    "update.not_installed_busy": "The update didn't install: Windows Installer was still busy with another installation. Wait for it to finish, or restart Windows, then install the update again."
+  },
+  "ar": {
+    "update.not_installed": "لم يُثبَّت التحديث (خطأ Windows Installer رقم {code})، لذا ما زال هذا هو الإصدار السابق. أغلق كل نوافذ SolidCraft وثبّت التحديث مرة أخرى، أو احصل على المثبّت عبر «تنزيل في متصفح الويب».",
+    "update.not_installed_busy": "لم يُثبَّت التحديث: كان Windows Installer لا يزال مشغولًا بتثبيت آخر. انتظر حتى ينتهي، أو أعد تشغيل Windows، ثم ثبّت التحديث مرة أخرى."
+  },
+  "he": {
+    "update.not_installed": "העדכון לא הותקן (שגיאת Windows Installer {code}), ולכן זו עדיין הגרסה הקודמת. סגרו את כל חלונות SolidCraft והתקינו את העדכון שוב, או הורידו את קובץ ההתקנה דרך 'הורדה בדפדפן האינטרנט'.",
+    "update.not_installed_busy": "העדכון לא הותקן: Windows Installer עדיין היה עסוק בהתקנה אחרת. המתינו לסיומה, או הפעילו מחדש את Windows, ואז התקינו את העדכון שוב."
+  },
+  "ja": {
+    "update.not_installed": "アップデートはインストールされませんでした (Windows Installer エラー {code})。以前のバージョンのままです。SolidCraft のウィンドウをすべて閉じてからもう一度インストールするか、「Webブラウザでダウンロード」でインストーラーを入手してください。",
+    "update.not_installed_busy": "アップデートはインストールされませんでした: Windows Installer が別のインストールを実行中でした。それが終わるまで待つか Windows を再起動してから、もう一度インストールしてください。"
+  },
+  "vi": {
+    "update.not_installed": "Bản cập nhật chưa được cài đặt (lỗi Windows Installer {code}), nên đây vẫn là phiên bản trước. Hãy đóng mọi cửa sổ SolidCraft rồi cài đặt lại bản cập nhật, hoặc tải về gói cài đặt để cài thủ công.",
+    "update.not_installed_busy": "Bản cập nhật chưa được cài đặt: Windows Installer vẫn đang bận với một lần cài đặt khác. Hãy đợi nó hoàn tất hoặc khởi động lại Windows, rồi cài đặt lại bản cập nhật."
+  },
+  "zh": {
+    "update.not_installed": "更新未安装（Windows Installer 错误 {code}），当前仍是之前的版本。请关闭所有 SolidCraft 窗口后重新安装更新，或通过“在网页浏览器中下载”获取安装程序。",
+    "update.not_installed_busy": "更新未安装：Windows Installer 仍在进行另一项安装。请等待其完成或重新启动 Windows，然后重新安装更新。"
+  }
+}

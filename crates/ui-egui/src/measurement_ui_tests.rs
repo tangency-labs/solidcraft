@@ -825,7 +825,7 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     let sp = result(&h)["spacing"].clone();
     assert_eq!((&sp["pattern"], &sp["even"]), (&json!("line"), &json!(true)), "{sp}");
     // Picked 200, 22.5, 111.25: items 1, 2, 3. The row runs from the end picked first: 1, 3, 2.
-    for want in ["Row of 3", "Gap 1–3  88.75 mm", "Gap 3–2  88.75 mm", "Span  177.50 mm", "Even spacing  88.75 mm", "Item 3  Ø  3.00 mm"] {
+    for want in ["Row of 3", "Gap 1–3  88.75 mm", "Gap 3–2  88.75 mm", "Span  177.50 mm", "Even spacing  88.75 mm", "Item 3  ⌀  3.00 mm"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
     assert_eq!(text.iter().filter(|s| *s == "88.75 mm").count(), 2, "each gap is labelled in the view: {text:?}");

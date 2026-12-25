@@ -1,0 +1,1 @@
+exchange: Repair Part refuses a patch that doubles a loose planar sheet into a shell with no volume (#39294)

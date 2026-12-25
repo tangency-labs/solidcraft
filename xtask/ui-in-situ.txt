@@ -87,7 +87,6 @@ crates/ui-egui/src/file_load.rs::show
 crates/ui-egui/src/file_load.rs::show_import_question
 crates/ui-egui/src/file_load.rs::show_refusal
 crates/ui-egui/src/forms_prototype.rs::repair_prompt
-crates/ui-egui/src/forms_prototype.rs::show
 crates/ui-egui/src/forms_prototype/tool_panel.rs::show
 crates/ui-egui/src/help.rs::about
 crates/ui-egui/src/help.rs::connect

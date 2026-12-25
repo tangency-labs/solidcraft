@@ -1,0 +1,1 @@
+blend: every edge of a block chamfered at half its least side builds the block cut by each chamfer's plane (a cube's rhombic dodecahedron) instead of refusing

@@ -1313,7 +1313,7 @@ pub struct IsoDrop {
 }
 
 impl IsoDrop {
-    const fn none() -> Self {
+    pub(super) const fn none() -> Self {
         Self {
             successful: false,
             max_drop_to_surf: 0.0,

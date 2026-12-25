@@ -1,0 +1,1 @@
+blend: a round bigger than the wall beside its edge ends on the wall's far edge where a line cuts the wall in two, as without the line, no longer rolled on past it under the part

@@ -9,30 +9,58 @@
 //! there, and its two pieces joined the other way round at the old seam. It is the same surface,
 //! one period further on past the new start, so the face lies on it once.
 
+use crate::kernel::SurfaceEval;
 use solidcore_record::brep::Surface as BSurface;
 
 use super::extend::{self, Lines};
 
 /// `surface` with its seam along `d` (0 for u, 1 for v) moved to `at`, inside its knot range;
-/// `None` where the surface is no spline, does not close exactly along `d` (each control line's
-/// two ends the same point and weight: a patch whose ends meet within the tolerance has had them
-/// made one when its face was added, `topology::closed_within`), has knots that are not clamped,
-/// or `at` is not inside its range. The result is the same surface: nothing is moved.
+/// `None` where the surface is no spline, does not close along `d` as the evaluator takes it (each
+/// control line's two ends the same point and weight to rounding: a patch whose ends meet within
+/// the tolerance has had them made one when its face was added, `topology::closed_within`), has
+/// knots that are not clamped, or `at` is not inside its range. The result is the same surface:
+/// nothing is moved but two ends a rounding apart, which become their mean.
 pub(crate) fn reseamed(surface: &BSurface, d: usize, at: f64) -> Option<BSurface> {
     let (rational, u_knots, v_knots, grid) = extend::grid(surface)?;
+    // Closed as the periods the face's trims are lifted by say it is: a file writes the two ends
+    // of a ring as separate points, which come out of its own arithmetic a rounding apart.
+    let closed = SurfaceEval::new(surface).ok()?.domain().period.get(d).copied().flatten().is_some();
+    if !closed {
+        return None;
+    }
     match d {
         // Along u the lines are the grid's columns (one per v index); along v its rows.
         0 => {
             let mut columns = extend::transpose(&grid)?;
+            join_ends(&mut columns);
             let u = reseam_direction(u_knots, &mut columns, at)?;
             extend::from_grid(rational, u, v_knots.clone(), extend::transpose(&columns)?)
         }
         1 => {
             let mut rows = grid;
+            join_ends(&mut rows);
             let v = reseam_direction(v_knots, &mut rows, at)?;
             extend::from_grid(rational, u_knots.clone(), v, rows)
         }
         _ => None,
+    }
+}
+
+/// Each closed line's two ends made one, their mean (themselves where they are the same).
+fn join_ends(lines: &mut Lines) {
+    for line in lines {
+        let (Some(&a), Some(&b)) = (line.first(), line.last()) else { continue };
+        let joint = std::array::from_fn(|i| match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) if x != y => 0.5 * (x + y),
+            (Some(x), _) => *x,
+            (None, _) => 0.0,
+        });
+        if let Some(x) = line.first_mut() {
+            *x = joint;
+        }
+        if let Some(x) = line.last_mut() {
+            *x = joint;
+        }
     }
 }
 

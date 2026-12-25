@@ -111,6 +111,8 @@ fn the_check_takes_what_the_schema_allows() {
         (swept(json!({"refine": null, "step": null, "index": null})), true),
         (swept(json!({"refine": 1000, "step": 1e9})), true),
         (swept(json!({"index": 0, "occurrences": ["Door", 2], "against": ["Block"], "report_gaps": true, "apply": false})), true),
+        (swept(json!({"occurrences": ["Door"], "against": "*", "exclude_pairs": [["Pin", "Barrel"]]})), true),
+        (swept(json!({"occurrences": ["Door"], "against": "Block"})), false),
         (swept(json!({"contact_sets": true})), true),
         (json!({"from": 0, "to": 90}), false),
         (swept(json!({"joint": [1]})), false),

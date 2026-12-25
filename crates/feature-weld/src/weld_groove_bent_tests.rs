@@ -98,7 +98,7 @@ fn outer(b: &Body) -> Vec<usize> {
 }
 
 fn flush() -> FillOptions {
-    FillOptions { face: Contour::Flat, second_face: None, depth: None }
+    FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None }
 }
 
 /// The volume of `section` (x across, y away from the bend's axis, toe at the origin) along both
@@ -179,6 +179,74 @@ fn a_sheet_with_a_shorter_flange_is_named() {
     }
 }
 
+/// BR14, BR15 (weld test guide): a butt weld with one bevel of the first flange picked, nothing
+/// else, builds the V along both flanges and round the bend, from the outside of the bend and from
+/// the inside: each plate's faces along the joint are found from the pick (bentpickone).
+#[test]
+fn a_v_between_bent_sheets_from_one_bevel_picked_runs_round_the_bend_bentpickone() {
+    use crate::weld::{WeldPick, WeldSettings};
+    for side in [-1.0, 1.0] {
+        let (left, right) = v_sheets(side, L2);
+        // the bevel's middle across, 15 along the first flange
+        let p = [-15.0, GAP / 2.0 + bevel() / 2.0, -side * (T - LAND) / 2.0];
+        let (_, index) = left.nearest_face(p.into()).unwrap();
+        let pick = WeldPick {
+            point: None,
+            edge: None,
+            face: Some(p),
+            body: Some("left".into()),
+            index: Some(index),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let s = WeldSettings {
+            weld_type: "butt".into(),
+            face: "flat".into(),
+            picks: [("groove".into(), vec![pick])].into_iter().collect(),
+            ..WeldSettings::default()
+        };
+        let got = crate::weld_build::build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("side {side}: {e}"));
+        let [bead] = &got.bodies[..] else { panic!("side {side}: {} bodies", got.bodies.len()) };
+        let (volume, want) = (bead.volume_at(1e-9).unwrap(), closed_form(&v_weld(side)));
+        assert!((volume - want).abs() <= 1e-6 * want, "side {side}: {volume} != {want}");
+    }
+}
+
+/// BR13 (weld test guide): a square butt with one end face picked, nothing else, fills the gap
+/// along both flanges and round the bend (bentpickend).
+#[test]
+fn a_square_butt_between_bent_sheets_from_one_end_face_runs_round_the_bend_bentpickend() {
+    use crate::weld::{WeldPick, WeldSettings};
+    let g = GAP / 2.0;
+    let left = sheet(&[(-W, -T), (-g, -T), (-g, 0.0), (-W, 0.0)], L2);
+    let right = sheet(&[(g, -T), (W, -T), (W, 0.0), (g, 0.0)], L2);
+    let p = [-15.0, g, T / 2.0];
+    let (_, index) = left.nearest_face(p.into()).unwrap();
+    let pick = WeldPick {
+        point: None,
+        edge: None,
+        face: Some(p),
+        body: Some("left".into()),
+        index: Some(index),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let s = WeldSettings {
+        weld_type: "butt".into(),
+        groove: "square".into(),
+        face: "flat".into(),
+        picks: [("groove".into(), vec![pick])].into_iter().collect(),
+        ..WeldSettings::default()
+    };
+    let got = crate::weld_build::build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{e}"));
+    let [bead] = &got.bodies[..] else { panic!("{} bodies", got.bodies.len()) };
+    let want = GAP * T * (L1 + L2) + FRAC_PI_2 * (R - T / 2.0) * GAP * T;
+    let volume = bead.volume_at(1e-9).unwrap();
+    assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
+}
+
 // ---- curved T joints (Q218 B) ----
 
 const STEM: f64 = 6.0;
@@ -232,6 +300,41 @@ fn a_bent_sheet_beveled_on_a_plate_is_filled_along_both_flanges_and_round_the_be
         assert!((volume - want).abs() <= 1e-6 * want, "side {side}: {volume} != {want}");
         assert!(got.notes().is_empty(), "{:?}", got.notes());
         assert_eq!([stem.try_record().unwrap().clone(), plate.try_record().unwrap().clone()], before, "the parts are only read");
+    }
+}
+
+/// BR16 (weld test guide): a bent sheet's bevel on the first flange picked, nothing else, builds
+/// along both flanges and round the bend onto the plate, not along the one flange picked
+/// (bentpicktee).
+#[test]
+fn a_bent_sheet_beveled_on_a_plate_from_one_bevel_picked_runs_round_the_bend_bentpicktee() {
+    use crate::weld::{WeldPick, WeldSettings};
+    for side in [-1.0, 1.0] {
+        let (stem, plate, _) = tee(side, 0.0);
+        // the bevel's middle, 15 along the first flange
+        let p = [-15.0, -BEVEL / 2.0, -side * BEVEL / 2.0];
+        let (_, index) = stem.nearest_face(p.into()).unwrap();
+        let pick = WeldPick {
+            point: None,
+            edge: None,
+            face: Some(p),
+            body: Some("stem".into()),
+            index: Some(index),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let s = WeldSettings {
+            weld_type: "butt".into(),
+            face: "flat".into(),
+            picks: [("groove".into(), vec![pick])].into_iter().collect(),
+            ..WeldSettings::default()
+        };
+        let got = crate::weld_build::build_weld(&s, &[("stem", &stem), ("plate", &plate)]).unwrap_or_else(|e| panic!("side {side}: {e}"));
+        let [bead] = &got.bodies[..] else { panic!("side {side}: {} bodies", got.bodies.len()) };
+        let want = closed_form(&[(0.0, 0.0), (BEVEL, side * BEVEL), (BEVEL, 0.0)]);
+        let volume = bead.volume_at(1e-9).unwrap();
+        assert!((volume - want).abs() <= 1e-6 * want, "side {side}: {volume} != {want}");
     }
 }
 

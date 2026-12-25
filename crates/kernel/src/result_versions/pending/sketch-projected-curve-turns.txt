@@ -1,0 +1,1 @@
+sketch: a sketch curve projected onto a surface is cut where it turns behind the face told on the curve itself as well as on its fitted projection, so the part past a cylinder's seam is kept and none runs on round the back (#36676)

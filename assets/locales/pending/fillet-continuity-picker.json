@@ -17,7 +17,7 @@
   },
   "de": {
     "ui.fillet_continuity_curvature_note": "Krümmungsstetig: ein Querschnitt ohne Knick in den Spiegelungen, wo er auf die angrenzenden Flächen trifft (G2).",
-    "ui.fillet_types_tip": "Konstanter Radius: ein Radius entlang der ganzen Kante.\nSehnenlänge: die Breite der Rundung bleibt gleich, in welchem Winkel die Flächen auch aufeinandertreffen.\nVariabler Radius: ein Radius an jedem Ende und weitere entlang der Kante, wenn Sie sie hinzufügen.\nSpline: der Radius entlang der Kante folgt Steuerradien, die Sie festlegen."
+    "ui.fillet_types_tip": "Konstanter Radius: ein Radius entlang der ganzen Kante.\nSehnenlänge: die Breite der Rundung bleibt gleich, in welchem Winkel die Flächen auch aufeinandertreffen.\nVariabler Radius: ein Radius an jedem Ende und weitere entlang der Kante, wenn Sie sie hinzufügen.\nSpline: der Radius entlang der Kante folgt Steuerradien, die Sie festlegen.\nZwei Abstände gibt jeder angrenzenden Fläche ihren eigenen Abstand."
   },
   "es": {
     "ui.fillet_continuity_curvature_note": "Curvatura continua: una sección sin quiebre en los reflejos donde se une a las caras adyacentes (G2).",
@@ -44,8 +44,8 @@
     "ui.fillet_types_tip": "一定半径: エッジ全体を通して1つの半径で丸めます。\n弦長: 面の交わる角度にかかわらず、フィレットの幅（弦長）を一定に保ちます。\n可変半径: 始点と終点の半径に加え、必要に応じてエッジ上に中間半径を追加して変化させます。\nスプライン: 設定した制御半径に沿ってエッジの半径を変化させます。\n2 つの距離: 隣接する2つの面それぞれに個別のセットバック距離を指定します。"
   },
   "ka": {
-    "ui.fillet_continuity_curvature_note": "სიმრუდის უწყვეტობით: კვეთი, რომელიც მეზობელ წახნაგებთან შეხვედრისას ანარეკლებს არ ტეხს (G2).",
-    "ui.fillet_types_tip": "მუდმივი რადიუსი: ერთი რადიუსი წიბოს მთელ სიგრძეზე.\nქორდის სიგრძე: მომრგვალების სიგანე უცვლელია, რა კუთხითაც არ უნდა ხვდებოდეს წახნაგები ერთმანეთს.\nცვლადი რადიუსი: რადიუსი თითოეულ ბოლოში და მეტი წიბოს გასწვრივ, თუ დაამატებთ.\nსპლაინი: რადიუსი წიბოს გასწვრივ თქვენ მიერ მითითებულ საკონტროლო რადიუსებს მიჰყვება."
+    "ui.fillet_continuity_curvature_note": "სიმრუდე (G2) ორივე მოსაზღვრე წახნაგის სიმრუდეს ემთხვევა, ამიტომ ანარეკლები მომრგვალებაში შეუფერხებლად გადადის.",
+    "ui.fillet_types_tip": "მუდმივი რადიუსი: ერთი რადიუსი წიბოს მთელ სიგრძეზე.\nქორდის სიგრძე: მომრგვალების სიგანე უცვლელია, რა კუთხითაც არ უნდა ხვდებოდეს წახნაგები ერთმანეთს.\nცვლადი რადიუსი: რადიუსი თითოეულ ბოლოში და მეტი წიბოს გასწვრივ, თუ დაამატებთ.\nსპლაინი: რადიუსი წიბოს გასწვრივ თქვენ მიერ მითითებულ საკონტროლო რადიუსებს მიჰყვება.\n„ორი მანძილი“ თითოეულ მოსაზღვრე წახნაგს საკუთარ დაშორებას აძლევს."
   },
   "ko": {
     "ui.fillet_continuity_curvature_note": "곡률 연속: 인접한 면과 만나는 곳에서 반사가 꺾이지 않는 단면(G2).",

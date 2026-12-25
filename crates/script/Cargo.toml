@@ -10,7 +10,6 @@ workspace = true
 
 [dependencies]
 rhai = { workspace = true }
-rquickjs = { workspace = true }
 oxc_allocator = { workspace = true }
 oxc_ast = { workspace = true }
 oxc_ast_visit = { workspace = true }
@@ -19,3 +18,10 @@ oxc_span = { workspace = true }
 oxc_syntax = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+# rquickjs-sys ships generated C bindings only for some targets (Linux, macOS, x64 and arm64
+# Windows, wasm). 32-bit Windows and FreeBSD have none, and generating them would add bindgen and
+# libclang, so there the TypeScript runtime is left out and `ts::TsRuntime::run` says so
+# (src/ts/unavailable.rs). Keep this list and the `cfg` in src/ts/mod.rs the same.
+[target.'cfg(not(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd")))'.dependencies]
+rquickjs = { workspace = true }

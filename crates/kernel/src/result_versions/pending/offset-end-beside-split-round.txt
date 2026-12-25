@@ -1,0 +1,1 @@
+offset: Offset Face moves the end of a part beside a variable fillet whose radius has a slight corner (#39536)

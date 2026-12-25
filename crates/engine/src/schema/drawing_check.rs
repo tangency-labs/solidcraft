@@ -27,7 +27,8 @@ pub enum FindingKind {
     Unmeasurable,
     /// One whose reference is on a suppressed feature.
     Suppressed,
-    /// A dimension, centre annotation or view that can't be worked out, a table the sheet doesn't draw, or a refused sheet note.
+    /// A dimension, centre annotation or view that can't be worked out, a flat pattern view that leaves its
+    /// perforations' holes out, a table the sheet doesn't draw, or a refused sheet note.
     Failed,
     /// A dimension whose text hides its value, or a title block cell whose typed text hides one.
     Overridden,
@@ -96,6 +97,7 @@ pub enum CheckedKind {
     RevisionTag,
     FeatureFrame,
     DatumFeature,
+    WeldAnnotation,
 }
 
 /// The record a finding names.

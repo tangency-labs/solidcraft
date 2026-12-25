@@ -59,11 +59,18 @@ pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(Stri
 }
 
 /// cadmpeg's STEP writer calls a product it has no name for `cadmpeg_model`; name it after the
-/// file instead, written as a STEP string so quotes and letters such as `ü` come through.
+/// file instead, written as a STEP string so quotes and letters such as `ü` come through. A build
+/// with no kernel to write STEP strings keeps `cadmpeg_model` rather than write a blank name.
 pub(crate) fn name_unnamed_products(step: String, file: &str) -> String {
     const PLACEHOLDER: &str = "'cadmpeg_model'";
     let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    if stem.trim().is_empty() || !step.contains(PLACEHOLDER) { step } else { step.replace(PLACEHOLDER, &solidcraft_kernel::step_string(&stem)) }
+    if stem.trim().is_empty() || !step.contains(PLACEHOLDER) {
+        return step;
+    }
+    match solidcraft_kernel::step_string(&stem) {
+        Some(name) => step.replace(PLACEHOLDER, &name),
+        None => step,
+    }
 }
 
 /// Restate in `ir` the surfaces of extrusion and of revolution cadmpeg's FreeCAD reader keeps
@@ -104,7 +111,7 @@ pub fn step_records(name: &str, bytes: &[u8], system: &str, max_bytes: u64) -> R
     let (codec, decoded) = decode(name, &ext, bytes, &["step"], max_bytes)?;
     let (ir, report, _) = decoded.into_parts();
     let (records, warnings, _) =
-        records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false).map_err(|e| e.to_string())?;
+        records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false, None).map_err(|e| e.to_string())?;
     Ok((records, warnings))
 }
 

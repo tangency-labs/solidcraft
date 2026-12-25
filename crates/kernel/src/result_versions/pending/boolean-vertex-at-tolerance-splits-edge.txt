@@ -1,0 +1,1 @@
+boolean: a cut whose vertex lies within the tolerance of an edge, to its rounding, splits the edge there, so a pocket exactly a tolerance short of a side is built where it failed its check; where the split body is refused or comes apart, the boolean runs again without the split

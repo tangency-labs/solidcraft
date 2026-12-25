@@ -1,0 +1,1 @@
+boolean: a plane a hair inside a face of a body over 10 m cuts the slab off where the kernel can hold it; the body was taken to lie wholly on one side (#32093)

@@ -1,0 +1,1 @@
+offset: a shell opened at the end of a loft through closed splines keeps the inner rim's vertex on the offset wall's seam, wherever the seam starts, where it was refused for a vertex beside the seam (#38184)

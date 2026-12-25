@@ -1,0 +1,1 @@
+offset: a shell is refused where a hole's wall comes back out past the side next to the one it runs into and that piece is neither in another wall nor reached from one; it was left out and the wall there came out too thin (#37123)

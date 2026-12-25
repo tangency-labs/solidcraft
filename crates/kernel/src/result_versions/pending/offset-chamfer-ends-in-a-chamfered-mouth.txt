@@ -1,0 +1,1 @@
+offset: a moved or offset face beside a chamfer that ends in a chamfer's own face puts that chamfer back with the face carried on only as far as it reaches, so it builds where it was refused (#38632)

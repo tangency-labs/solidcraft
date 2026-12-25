@@ -1,1 +1,0 @@
-offset: thickened tools use certified contact when choosing join targets, including results saved without a boolean tag (#13660)

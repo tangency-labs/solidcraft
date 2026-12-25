@@ -122,7 +122,8 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         // Placing, or an undo took the list away: nothing to edit, and the fields typed for it are
         // forgotten, so a redo that brings it back shows it as saved.
         app.drawing_workspace.parts_list = None;
-        if drawing_parts_list_tool_panel::placing(app, ctx, title, selected.is_none()) == Some(ui_kit::Action::Cancel) {
+        // Finish, Escape or the close button: each list was made at its click.
+        if drawing_parts_list_tool_panel::placing(app, ctx, title, selected.is_none()).is_some() {
             close_panel(app);
         }
         return;
@@ -133,6 +134,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     // The box changes the list at once, as it did before the card had fields (PR 20112): its own
     // undo step, outside Cancel, Apply and OK.
     let mut ticked = hardware;
+    let mut renumber = false;
     let columns = saved
         .columns
         .iter()
@@ -146,6 +148,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         row_height: &mut draft.row_height,
         columns,
         hardware: &mut ticked,
+        renumber: &mut renumber,
         refused: draft.checked.as_ref().err().map(String::as_str),
     };
     let answer = drawing_parts_list_tool_panel::editing(app, ctx, title, list);
@@ -156,6 +159,11 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         && let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(id), "set": {"list": {"press_in_hardware": ticked}}}))
     {
         app.set_status(error, true);
+    }
+    // Renumber runs the command the list's own menu runs, with the same table: its own undo step, outside
+    // Cancel, Apply and OK. A refusal goes to the status line, as for any command run.
+    if renumber {
+        let _ = app.run("drawing.parts_list.renumber", json!({"table": ids::encode(id)}));
     }
     match answer {
         Some(ui_kit::Action::Cancel) => {

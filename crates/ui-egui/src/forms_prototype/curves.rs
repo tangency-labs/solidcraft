@@ -261,6 +261,16 @@ pub(super) fn poll_for_test(app: &mut SolveApp) {
     poll(app);
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the source curves (see [`super::wait_for_workers`]).
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    if let Some(pending) = app.forms_prototype.curves.pending.as_mut() {
+        match pending.injected.as_mut() {
+            Some(injected) => super::wait_for_answer(injected),
+            None => super::wait_for_answer(&mut pending.done),
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

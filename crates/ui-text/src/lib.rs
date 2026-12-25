@@ -110,6 +110,11 @@ pub struct Catalog {
     packed_table: &'static [u8],
     /// [`Self::packed_table`] inflated, the first time it is read.
     table: OnceLock<Vec<u8>>,
+    /// A second table, deflated, with the texts in reading order ([`Catalog::with_reading`]), or
+    /// empty when [`Self::packed_table`] already holds them so.
+    packed_reading: &'static [u8],
+    /// [`Self::packed_reading`] inflated, the first time it is read.
+    reading_table: OnceLock<Vec<u8>>,
     messages: OnceLock<Messages>,
     /// The messages in display order, for a catalog with right-to-left text (see [`bidi`]).
     shown: OnceLock<Option<Messages>>,
@@ -129,6 +134,8 @@ impl Catalog {
             source,
             packed_table: &[],
             table: OnceLock::new(),
+            packed_reading: &[],
+            reading_table: OnceLock::new(),
             messages: OnceLock::new(),
             shown: OnceLock::new(),
             label_ids: OnceLock::new(),
@@ -150,12 +157,22 @@ impl Catalog {
             source,
             packed_table,
             table: OnceLock::new(),
+            packed_reading: &[],
+            reading_table: OnceLock::new(),
             messages: OnceLock::new(),
             shown: OnceLock::new(),
             label_ids: OnceLock::new(),
             ids: OnceLock::new(),
             ids_fingerprint: OnceLock::new(),
         }
+    }
+
+    /// The catalog with a table of its texts in reading order ([`numbered::encode`], deflated as
+    /// the other is), for one whose table is in display order (right-to-left text) and which
+    /// embeds no JSON: [`Locale::reading`] reads it.
+    pub const fn with_reading(mut self, packed_reading: &'static [u8]) -> Self {
+        self.packed_reading = packed_reading;
+        self
     }
 
     /// The messages in reading order, as the catalog holds them. An invalid catalog is logged and
@@ -214,19 +231,29 @@ impl Catalog {
     /// none. A table that does not inflate is logged and reads as empty, so its messages fall back
     /// to English.
     fn table(&'static self) -> &'static [u8] {
-        self.table.get_or_init(|| {
-            if self.packed_table.is_empty() {
-                return Vec::new();
+        self.table.get_or_init(|| self.inflate(self.packed_table))
+    }
+
+    /// The table that holds the texts in reading order: the second one where there is one.
+    fn reading_table(&'static self) -> &'static [u8] {
+        if self.packed_reading.is_empty() {
+            return self.table();
+        }
+        self.reading_table.get_or_init(|| self.inflate(self.packed_reading))
+    }
+
+    fn inflate(&self, packed: &[u8]) -> Vec<u8> {
+        if packed.is_empty() {
+            return Vec::new();
+        }
+        let mut table = Vec::new();
+        match std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(packed), &mut table) {
+            Ok(_) => table,
+            Err(error) => {
+                log::error!("invalid packed {} message table: {error}", self.id);
+                Vec::new()
             }
-            let mut table = Vec::new();
-            match std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(self.packed_table), &mut table) {
-                Ok(_) => table,
-                Err(error) => {
-                    log::error!("invalid packed {} message table: {error}", self.id);
-                    Vec::new()
-                }
-            }
-        })
+        }
     }
 
     /// The id of `msg`, when it was numbered among this catalog's ids.
@@ -249,10 +276,15 @@ impl Catalog {
 /// rather than the Web command, `ui.properties.frame` / `render.stage_frame` are coordinate
 /// or stage frames rather than camera framing, `ui.tab_slot.layout` / `ui.drawing_panel.layout`
 /// are sub-section layouts rather than the Layout tab, `update.button` is the app updater
-/// rather than a document update action, and `ui.sheet_jog.measure` (how a jog's offset is
+/// rather than a document update action, `ui.sheet_jog.measure` (how a jog's offset is
 /// measured) and `ui.model_gdt.measure` (what a model dimension measures) are rows of their
-/// dialogs rather than the Measure command (#28027).
+/// dialogs rather than the Measure command (#28027), and the joint plate's and its fabrication
+/// rules' words are read by id only so its "Arc" (a plate outline) doesn't replace shared
+/// labels (#21885).
 const READ_BY_ID_ONLY: &[&str] = &[
+    "ui.joint_plate_title",
+    "ui.joint_plate.",
+    "ui.joint_rules.",
     "ui.weld.",
     "ui.fit_close",
     "ui.fit_normal",
@@ -408,6 +440,13 @@ pub fn system_language() -> &'static str {
 
 static SYSTEM_LANGUAGE: OnceLock<&'static str> = OnceLock::new();
 
+/// The system's own locale tag, as the OS gives it (`en-AU`, `en_AU.UTF-8`; `navigator.language` in
+/// the browser), for what follows the region rather than the language, such as how a date is
+/// written. `None` when the system gives none.
+pub fn system_locale() -> Option<String> {
+    sys_locale::get_locale()
+}
+
 /// `cfg!(test)` for the tests outside this crate, which link it without that: their harness
 /// calls this first, so the system language reads as English on every PC.
 pub fn pin_system_language() {
@@ -466,12 +505,13 @@ impl Locale {
     /// only: `None` when the language lacks it. What a design stores, where [`Self::text`] is what
     /// egui draws (right-to-left lines in display order). A catalog that embeds its JSON reads it;
     /// one that left it out (a release build) reads its table, which holds reading order for every
-    /// language but a right-to-left one, so those must embed their JSON.
+    /// language but a right-to-left one, so those need a second table ([`Catalog::with_reading`])
+    /// or their JSON.
     pub fn reading(self, id: &str) -> Option<&'static str> {
         if !self.0.source.is_empty() {
             return self.0.messages().get(id).map(String::as_str);
         }
-        numbered::lookup(self.0.table(), Msg::of(id)?)
+        numbered::lookup(self.0.reading_table(), Msg::of(id)?)
     }
 
     /// The message with the id `id`: in this language, then in English, then the id itself. For

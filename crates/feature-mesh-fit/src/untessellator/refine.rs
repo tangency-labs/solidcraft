@@ -16,8 +16,9 @@ use super::par::par_map;
 use super::supergroup::{fit_on, holds, worst_distance};
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
+use cad_geom::bands::{self, half_step, half_turn, two_circles};
 use cad_geom::det::DetMath;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How many facets deep a group gives back from its boundary.
 const LAYERS: usize = 2;
@@ -322,6 +323,133 @@ pub fn plausible_types(mesh: &Mesh, groups: &mut [Group]) -> usize {
         changed += 1;
     }
     changed
+}
+
+/// How much more one row of facets must turn than the other for the three circles bounding them to be no sign of a
+/// sphere or torus: a CAD program's mesher steps evenly along an arc.
+const UNEVEN: f64 = 1.25;
+
+/// How many steps round the axis the longer row must turn more than, for uneven rows to be two bands. A mesher with
+/// equal steps both ways makes no row longer than one step, but leaves a short last row where a plane cuts a ball or
+/// ring, so uneven rows alone show nothing there; twice leaves room for steps along the arc coarser than round. Rows
+/// within it stay the sphere or torus, cones among them.
+const STEPS_ROUND: f64 = 2.0;
+
+/// How part_uneven_bands types two bands whose corners are on the sphere or torus too, so the mesh does not say which
+/// it was.
+pub(crate) const ALSO_ROUND: &str = "uneven bands, also on one sphere or torus: two cylinders or cones";
+
+/// The furthest the middle of a side of `tris` is from `s`.
+fn middle_off(tris: &[usize], mesh: &Mesh, s: &Surface) -> f64 {
+    bands::middle_off(tris.iter().map(|&t| [0, 1, 2].map(|k| mesh.corner(t, k))), &s.analytic())
+}
+
+/// `tris` in the parts that are joined other than across its sharpest edges.
+fn parted_at_sharpest(tris: &[usize], mesh: &Mesh) -> Vec<Vec<usize>> {
+    let mut left: BTreeSet<usize> = tris.iter().copied().collect();
+    let sharpest = tris.iter().flat_map(|&t| &mesh.adjacency[t]).filter(|e| left.contains(&e.neighbor)).fold(0.0, |most, e| e.angle.max(most));
+    let mut parts = Vec::new();
+    while let Some(first) = left.pop_first() {
+        let mut part = vec![first];
+        let mut i = 0;
+        while let Some(&t) = part.get(i) {
+            i += 1;
+            for e in &mesh.adjacency[t] {
+                // the edges of one rim bend alike, to the rounding of their corners
+                if e.angle < 0.9 * sharpest && left.remove(&e.neighbor) {
+                    part.push(e.neighbor);
+                }
+            }
+        }
+        part.sort_unstable();
+        parts.push(part);
+    }
+    parts
+}
+
+/// A band of facets between two circles round one axis, and the cylinder or cone it lies along.
+type Band = (Vec<usize>, Surface);
+
+/// The two bands that `tris`, on the sphere or torus `round`, really are: two rows of facets round one axis, each
+/// between two circles, lying along a cylinder or cone much nearer than along `round`, turning unevenly on it, and
+/// the longer one over STEPS_ROUND times as far as a step round the axis. Not when the row past one of them turns as
+/// far as it does about one centre: those two are a round in equal rows, and the other is what it runs into.
+/// Any three circles round one axis lie on a sphere or torus as exactly as on the cones between them.
+fn uneven_bands(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<[Band; 2]> {
+    let radius = match *round {
+        Surface::Sphere { radius, .. } => radius,
+        Surface::Torus { minor, .. } => minor,
+        Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } => return None,
+    };
+    let tol = mesh.exact();
+    let far = middle_off(tris, mesh, round);
+    if !(far > tol && radius > 0.0) {
+        return None;
+    }
+    let [a, b]: [Vec<usize>; 2] = parted_at_sharpest(tris, mesh).try_into().ok()?;
+    let along = |part: &[usize]| {
+        [Kind::Cylinder, Kind::Cone].into_iter().find_map(|k| {
+            let s = fit_region_as(k, part, mesh)?.surface;
+            (holds(part, mesh, &s, tol) && 2.0 * middle_off(part, mesh, &s) < far).then_some(s)
+        })
+    };
+    let (on_a, on_b) = (along(&a)?, along(&b)?);
+    let (origin, axis) = match on_a {
+        Surface::Cylinder { axis, point, .. } => (point, axis),
+        Surface::Cone { axis, apex, .. } => (apex, axis),
+        Surface::Plane { .. } | Surface::Sphere { .. } | Surface::Torus { .. } => return None,
+    };
+    let circles = |part: &[usize]| {
+        let corners = part.iter().flat_map(|&t| (0..3).map(move |k| mesh.corner(t, k)));
+        two_circles(corners, origin, axis, tol)
+    };
+    let (circles_a, circles_b) = (circles(&a)?, circles(&b)?);
+    // how far round the arc each row turns (half of it), from its chord
+    let (turn_a, turn_b) = (half_turn(circles_a, radius), half_turn(circles_b, radius));
+    let step = half_step(tris.iter().map(|&t| [0, 1, 2].map(|k| mesh.corner(t, k))), origin, axis, tol)?;
+    let long = turn_a.max(turn_b);
+    let own: BTreeSet<usize> = tris.iter().copied().collect();
+    let goes_on = [(&a, circles_a), (&b, circles_b)].into_iter().any(|(part, circles)| {
+        let past = part.iter().flat_map(|&t| &mesh.adjacency[t]).filter(|e| !own.contains(&e.neighbor));
+        bands::turns_on_alike(circles, past.map(|e| [0, 1, 2].map(|k| mesh.corner(e.neighbor, k))), origin, axis, tol)
+    });
+    (long > UNEVEN * turn_a.min(turn_b) && long > STEPS_ROUND * step && !goes_on).then_some([(a, on_a), (b, on_b)])
+}
+
+/// Every sphere or torus that is two bands of a cylinder or cone (uneven_bands) becomes those two faces: painting
+/// takes two bands as one group where their rim bends less than it takes for a crease, and the arc through their
+/// three circles can stand far out from both. Groups in a supergroup keep its surface. Returns how many groups were
+/// parted. Where the sphere or torus holds the corners too, the two are typed ALSO_ROUND. `owner` follows.
+pub fn part_uneven_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
+    let found = par_map(groups.len(), |i| {
+        let g = &groups[i];
+        if g.supergroup.is_some() {
+            return None;
+        }
+        uneven_bands(&g.tris, mesh, &g.fit?.surface)
+    });
+    let mut parted = 0;
+    for (gi, bands) in found.into_iter().enumerate() {
+        let Some(bands) = bands else { continue };
+        let painted = groups[gi].painted;
+        let round = groups[gi].fit.is_some_and(|f| worst_distance(&groups[gi].tris, mesh, &f.surface, mesh.exact()) <= mesh.exact());
+        let typed_by = if round { ALSO_ROUND } else { "uneven bands: two cylinders or cones, not the arc through their three circles" };
+        for (k, (tris, s)) in bands.into_iter().enumerate() {
+            let (fit, max_deviation) = fit_on(&tris, mesh, &s);
+            let id = if k == 0 { gi } else { groups.len() };
+            for &t in &tris {
+                owner[t] = id as i64;
+            }
+            let band = Group { id, tris, painted, kind: Some(s.kind()), fit: Some(fit), max_deviation, typed_by, supergroup: None, freeform: None };
+            if k == 0 {
+                groups[gi] = band;
+            } else {
+                groups.push(band);
+            }
+        }
+        parted += 1;
+    }
+    parted
 }
 
 /// The simplest analytic surface holding all of `tris` but a few facets exactly (fitted to all, then again without
@@ -1034,11 +1162,13 @@ const COAXIAL_APART: f64 = std::f64::consts::PI / 180.0;
 /// cylinder that was found (a counterbore, a boss round it): that axis leaves only the radius, which every vertex
 /// gives. Groups with no surface or only doubtful on theirs, and small exact ones (at most COAXIAL_FACETS facets),
 /// whose every vertex lies at one distance from an exact cylinder's axis, joined to each other, become one cylinder on that axis when each facet faces across it, all one
-/// way, and their vertices lie on at least COAXIAL_LINES lines round it. The first group takes the rest, left empty
+/// way, none is a flat too coarse for a facet of it (supergroup::Chords), and their vertices lie on at least
+/// COAXIAL_LINES lines round it. The first group takes the rest, left empty
 /// for the caller to drop; groups that change type leave their supergroups (`supergroup` None). Returns how many
 /// cylinders were found.
 pub fn coaxial_cylinders(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch: &Watch) -> usize {
     let tol = mesh.exact();
+    let chords = super::supergroup::Chords::of(mesh, groups);
     // the exact cylinders' axes, each once
     let mut axes: Vec<(V3, V3)> = Vec::new();
     for g in groups.iter() {
@@ -1108,7 +1238,9 @@ pub fn coaxial_cylinders(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], w
             let verts = corners(&tris);
             let (lo, hi) = verts.iter().map(|&v| norm(across(v))).fold((f64::INFINITY, 0.0f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
             let s = Surface::Cylinder { axis, point, radius: 0.5 * (lo + hi) };
-            if !on_cylinder(mesh, &tris, &s, tol) {
+            // the flats of a square or a nut round the axis are faces of their own
+            let chords = chords.round(&s);
+            if !on_cylinder(mesh, &tris, &s, tol) || set.iter().any(|&h| chords.too_coarse(&groups[h])) {
                 continue;
             }
             let mut lines: Vec<V3> = Vec::new();
@@ -2243,6 +2375,61 @@ pub fn regrow_freeform(mesh: &Mesh, groups: Vec<Group>, owner: &mut [i64], watch
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    /// Two rows of facets, 72 round, between circles on the torus of radii 0.4 and 11.8 about z, at these angles
+    /// round its tube.
+    fn two_rows(angles: [f64; 3]) -> Mesh {
+        rows_on(0.4, 11.8, 72, angles)
+    }
+
+    /// The same on the torus of radii `major` and `minor` (a sphere when `major` is 0), `n` round.
+    fn rows_on(major: f64, minor: f64, n: u32, angles: [f64; 3]) -> Mesh {
+        let at = |phi: f64, j: u32| {
+            let (s, c) = phi.to_radians().det_sin_cos();
+            let (sa, ca) = (std::f64::consts::TAU * f64::from(j % n) / f64::from(n)).det_sin_cos();
+            let r = major + minor * c;
+            [r * ca, r * sa, minor * s]
+        };
+        let mut p = Vec::new();
+        for j in 0..n {
+            for w in angles.windows(2) {
+                let q = [at(w[0], j), at(w[0], j + 1), at(w[1], j + 1), at(w[1], j)];
+                for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                    p.extend(t.into_iter().flatten());
+                }
+            }
+        }
+        let mut mesh = Mesh::new(p).unwrap();
+        mesh.set_tolerance(0.05).unwrap();
+        mesh
+    }
+
+    /// #38379: rows that turn 19 and 40 degrees are two cones; two that turn 30 each stay the torus they are on.
+    #[test]
+    fn unevenly_turning_bands_are_cones_not_a_torus() {
+        let torus = Surface::Torus { axis: [0.0, 0.0, 1.0], center: [0.0; 3], major: 0.4, minor: 11.8 };
+        let uneven = two_rows([-56.0, -37.0, 3.0]);
+        let all: Vec<usize> = (0..uneven.count).collect();
+        let bands = uneven_bands(&all, &uneven, &torus).unwrap();
+        assert!(bands.iter().all(|(tris, s)| tris.len() == 144 && s.kind() == Kind::Cone), "{bands:?}");
+        let even = two_rows([-56.0, -26.0, 4.0]);
+        assert!(uneven_bands(&all, &even, &torus).is_none());
+    }
+
+    /// A sphere and a torus, 24 round (15° a step), cut short: rows of 15° and 5.4° are uneven, but the longer is
+    /// no more than a step round, so each stays what it was.
+    #[test]
+    fn a_short_last_row_keeps_the_sphere_or_torus() {
+        let angles = [45.0, 60.0, 65.4];
+        let axis = [0.0, 0.0, 1.0];
+        let sphere = Surface::Sphere { center: [0.0; 3], radius: 14.71 };
+        let torus = Surface::Torus { axis, center: [0.0; 3], major: 0.4, minor: 14.71 };
+        for (major, round) in [(0.0, sphere), (0.4, torus)] {
+            let mesh = rows_on(major, 14.71, 24, angles);
+            let all: Vec<usize> = (0..mesh.count).collect();
+            assert!(uneven_bands(&all, &mesh, &round).is_none(), "{round:?}");
+        }
+    }
 
     /// Directions are counted round the circle: two 0.1° apart across ±180° are one, however the axis' frame
     /// falls.

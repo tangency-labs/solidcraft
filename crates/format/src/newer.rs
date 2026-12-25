@@ -185,7 +185,7 @@ impl NewerFile {
     pub fn restore_into(&self, value: &mut Value) -> Vec<String> {
         let mut put = Restore::default();
         if let Some(kept) = &self.kept {
-            apply(kept, value, &TOP, &mut put);
+            apply(kept, value, &TOP, false, &mut put);
         }
         if let Some(top) = value.as_object_mut() {
             for section in &self.sections {
@@ -584,9 +584,36 @@ struct Restore {
     lists: Lists,
 }
 
+/// Whether all `kept` holds, a section of the file, can go into `written`, the one this build
+/// writes, without changing anything there: what both have is the same, or a default in the file.
+/// Two records of different kinds differ in what they both say, so they are never mixed.
+fn goes_with(kept: &Value, written: &Value) -> bool {
+    match (kept, written) {
+        (Value::Object(kept), Value::Object(written)) => kept.iter().all(|(key, v)| written.get(key).is_none_or(|w| goes_with(v, w))),
+        _ => kept == written || looks_default(kept),
+    }
+}
+
+/// Put what `kept` has and `written` hasn't into `written`, at any depth.
+fn put_beside(kept: &Value, written: &mut Value) {
+    let (Value::Object(kept), Value::Object(written)) = (kept, written) else { return };
+    for (key, v) in kept {
+        match written.get_mut(key) {
+            Some(w) => put_beside(v, w),
+            None => {
+                written.insert(key.clone(), v.clone());
+            }
+        }
+    }
+}
+
 /// Put the kept fields back. An element that is gone was deleted here, its fields with it. One
 /// whose place can't be told any more, and a field whose record is gone, are named by `put`.
-fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
+///
+/// Elements that repeat an id or a name share the first one as their partner. `again` says that
+/// `value` is one an earlier element went back into: what is there may be that element's, so a field
+/// it has is left as it is, neither filled nor named.
+fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, again: bool, put: &mut Restore) {
     match kept {
         Kept::Field(_) => {}
         Kept::Fields(fields) => {
@@ -600,8 +627,17 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
                     (Kept::Field(v), None) => {
                         object.insert(key.clone(), v.clone());
                     }
+                    // Left out when the file was read, and written here since: the two go together,
+                    // or the file's is named.
+                    (Kept::Field(v @ Value::Object(_)), Some(written)) if !again => {
+                        if goes_with(v, written) {
+                            put_beside(v, written);
+                        } else {
+                            put.named.add(format_args!("field `{inner}`"));
+                        }
+                    }
                     (Kept::Field(_), Some(_)) => {}
-                    (sub, Some(inner_value)) => apply(sub, inner_value, &inner, put),
+                    (sub, Some(inner_value)) => apply(sub, inner_value, &inner, again, put),
                     // The list it was in is empty and not written: its elements were deleted.
                     (Kept::Items(_), None) => {}
                     (_, None) => put.named.add(format_args!("field `{inner}`")),
@@ -615,6 +651,7 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
             };
             // Taken when an element looks for its partner by id or name ([`Lists::find`]).
             let mut partners = None;
+            let mut filled = HashSet::new();
             for (anchor, sub) in items {
                 let found = match put.lists.find(&mut partners, list, anchor) {
                     Some(place) => list.get_mut(place).map(|element| (place, element)),
@@ -625,7 +662,7 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
                         // Fields only go back where the element has none, so it can gain an id or
                         // a name but never change one.
                         let (had_id, had_name) = (element.get("id").is_some(), element.get("name").is_some());
-                        apply(sub, element, path, put);
+                        apply(sub, element, path, again || !filled.insert(place), put);
                         // A name put back here is found by the elements after it, as it was when
                         // each of them looked through the list. A short list is looked through
                         // still, and a long one's index learns it.

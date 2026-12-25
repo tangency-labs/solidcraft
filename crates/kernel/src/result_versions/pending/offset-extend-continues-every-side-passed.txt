@@ -1,0 +1,1 @@
+offset: Surface Extend continues every side its grown trim passes, so an up-to extension can use a length that was refused before (#38551)

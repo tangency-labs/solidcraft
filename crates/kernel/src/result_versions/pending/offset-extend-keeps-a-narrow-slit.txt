@@ -1,0 +1,1 @@
+offset: a Surface Extend keeps a narrow slit or notch running in from another side of the sheet, where it was filled (#37723)

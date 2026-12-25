@@ -82,7 +82,7 @@ pub struct FileTransferParams {
     // "A valid path is required" is what a call without one hears.
     /// The saved design file to copy or move.
     #[serde(default, deserialize_with = "path_required")]
-    #[schemars(schema_with = "folder_path_schema", transform = drop_default)]
+    #[schemars(schema_with = "path_schema", transform = drop_default)]
     pub path: Option<String>,
     /// Where to put it, which also renames the file when the folder stays the same. Nothing is
     /// replaced: a call whose destination already exists is refused. Both ends must keep a
@@ -185,7 +185,7 @@ pub struct FileTrashParams {
     // Optional in the type and required in the schema (`path_only_required`).
     /// The saved design file to move to the system Trash.
     #[serde(default, deserialize_with = "path_required")]
-    #[schemars(schema_with = "folder_path_schema", transform = drop_default)]
+    #[schemars(schema_with = "path_schema", transform = drop_default)]
     pub path: Option<String>,
 }
 

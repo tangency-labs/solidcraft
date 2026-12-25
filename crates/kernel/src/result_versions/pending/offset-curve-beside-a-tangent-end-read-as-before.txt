@@ -1,0 +1,1 @@
+offset: a surface intersection curve beside a tangent end of a face is read against its own samples again, not against that end (takes out #35339), and a meeting of two walls that passes a crossing is no longer trimmed there
