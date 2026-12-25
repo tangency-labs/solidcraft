@@ -3380,6 +3380,113 @@ fn a_links_first_mesh_body_from_update_links_takes_no_held_name() {
     }
 }
 
+/// Saves at `path` a solid `Anchor` and a mesh cube for each (name, size), in that order, with a
+/// solid box named `solid` when given one.
+fn save_meshes(path: &Path, meshes: &[(&str, i32)], solid: Option<&str>) {
+    let mut src = Session::default();
+    run(&mut src, "solid.box", json!({"body_name": "Anchor", "length": 5, "width": 5, "height": 5, "corner": [0, 0, -20]}));
+    if let Some(solid) = solid {
+        run(&mut src, "solid.box", json!({"body_name": solid, "length": 7, "width": 7, "height": 7, "corner": [0, 0, -40], "operation": "new"}));
+    }
+    for (name, size) in meshes {
+        let stl = path.with_file_name(format!("{name}.stl"));
+        std::fs::write(&stl, cube_stl(*size).replace("solid cube", &format!("solid {name}"))).unwrap();
+        run(&mut src, "file.insert_mesh", json!({"path": stl}));
+    }
+    run(&mut src, "file.save_as", json!({"path": path}));
+}
+
+/// The name and size of every mesh cube shown, sorted.
+fn mesh_sizes(s: &Session) -> Vec<(String, i64)> {
+    let size = |b: &solidcraft_doc::ModelBody| (b.mesh_bounds().max.x - b.mesh_bounds().min.x).round() as i64;
+    let mut out: Vec<_> = s.model.state().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| (b.name.clone(), size(b))).collect();
+    out.sort_unstable();
+    out
+}
+
+/// A number a link gave a mesh body stays with that mesh through Update Links: not with its place,
+/// which another mesh can take when the design's meshes change order or one goes.
+#[test]
+fn a_numbered_mesh_name_follows_its_mesh_through_update_links() {
+    let both = [("Cube", 10), ("Other", 20)];
+    let swapped = [("Other", 20), ("Cube", 10)];
+    let other = [("Other", 20)];
+    for (case, (before, after)) in [(&both[..], &swapped[..]), (&both[..], &other[..]), (&both[..1], &other[..])].into_iter().enumerate() {
+        let dir = scratch(&format!("mesh-name-follows-{case}"));
+        let (first, second) = (dir.join("first.sc"), dir.join("second.sc"));
+        save_child(&first, "Cube", 5);
+        save_meshes(&second, before, None);
+        let mut host = Session::default();
+        let one = run(&mut host, "component.insert_design", json!({"path": first, "translate": [-20, 0, 0], "structure": true}));
+        run(&mut host, "timeline.suppress", json!({"feature": one["feature"], "suppressed": true}));
+        let two = run(&mut host, "component.insert_design", json!({"path": second, "translate": [40, 0, 0], "structure": false}));
+        let shown = |meshes: &[(&str, i32)]| -> Vec<(String, i64)> {
+            meshes.iter().map(|(n, size)| (if *n == "Cube" { "Cube (2)" } else { n }.to_string(), i64::from(*size))).collect()
+        };
+        assert_eq!(mesh_sizes(&host), shown(before), "case {case}");
+
+        save_meshes(&second, after, None);
+        run(&mut host, "component.update_links", json!({"component": two["component"]}));
+        let mut want = shown(after);
+        want.sort_unstable();
+        assert_eq!(mesh_sizes(&host), want, "case {case}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A name the user gave a link's mesh body goes with its mesh too, and stays in its place when the
+/// design has no mesh of that name any more.
+#[test]
+fn a_mesh_name_the_user_gave_is_kept_through_an_update() {
+    let mesh = |name: &str| super::MeshData {
+        name: name.into(),
+        positions: Vec::new().into(),
+        triangles: Vec::new().into(),
+        corner_normals: Vec::new().into(),
+        fan_diagonals: Vec::new().into(),
+        color: None,
+    };
+    let meshes = |names: &[&str]| names.iter().map(|n| mesh(n)).collect::<Vec<_>>();
+    for (stored, old, new, want) in [
+        (&["Lid"][..], &["Cube"][..], &["Block"][..], &["Lid"][..]),
+        (&["Lid", ""], &["Cube", "Other"], &["Other", "Cube"], &["", "Lid"]),
+        (&["Lid"], &["Cube"], &["Block", "Cube"], &["", "Lid"]),
+        (&["Cube (2)", "Cube (3)"], &["Cube", "Cube"], &["Cube"], &["Cube (2)"]),
+        (&["Cube (2)"], &["Cube"], &["Block"], &[""]),
+        (&["Cube (old)"], &["Cube"], &["Block"], &["Cube (old)"]),
+        (&[], &["Cube"], &["Block"], &[]),
+    ] {
+        let stored: Vec<String> = stored.iter().map(|n| n.to_string()).collect();
+        assert_eq!(super::names_of_updated_meshes(&stored, &meshes(old), &meshes(new)), want, "{stored:?} {old:?} {new:?}");
+    }
+}
+
+/// One update can bring a solid body and the first mesh body together, both of the design's own
+/// name for them, where the first of those is held: each gets a name of its own.
+#[test]
+fn an_update_that_brings_a_solid_and_the_first_mesh_names_them_apart() {
+    for structure in [false, true] {
+        let dir = scratch(&format!("held-solid-and-mesh-{structure}"));
+        let (first, second) = (dir.join("first.sc"), dir.join("second.sc"));
+        save_child(&first, "Cube", 5);
+        save_meshes(&second, &[], None);
+        let mut host = Session::default();
+        let one = run(&mut host, "component.insert_design", json!({"path": first, "translate": [-20, 0, 0], "structure": true}));
+        run(&mut host, "timeline.suppress", json!({"feature": one["feature"], "suppressed": true}));
+        let two = run(&mut host, "component.insert_design", json!({"path": second, "translate": [40, 0, 0], "structure": structure}));
+
+        save_meshes(&second, &[("Cube", 10)], Some("Cube"));
+        run(&mut host, "component.update_links", json!({"component": two["component"]}));
+        run(&mut host, "timeline.suppress", json!({"feature": one["feature"], "suppressed": false}));
+        let boxes = [[-20, 0, 0, -15, 2, 2], [40, 0, -40, 47, 7, -33], [40, 0, -20, 45, 5, -15], [40, 0, 0, 50, 10, 10]];
+        assert_eq!(mesh_and_solid_boxes(&host), boxes, "structure={structure}");
+        let names: Vec<String> = host.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let distinct: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!((names.len(), distinct.len()), (4, 4), "structure={structure}: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The design's own `Base`, x 0..10, joined with a tool x 5..15, which leaves one body x 0..15
 /// and the tool's name on its feature only. Returns that name: `Block`, or the one it is given.
 fn join_a_tool(host: &mut Session, named: bool) -> String {
