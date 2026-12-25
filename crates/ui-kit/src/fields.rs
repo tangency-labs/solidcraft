@@ -1525,6 +1525,7 @@ fn editor_with(
     let own_arrows = reserve > 0.0;
     let reserve = if !own_arrows && completion { expressions(ui.ctx()).map_or(0.0, |e| e.step_column(ui.ctx())) } else { reserve };
     let font = egui::FontId::monospace(t.font_label);
+    let holds_value = completion || value_font.is_some();
     let mut layouter = value_font.map(|font| move |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| super::value_galley(ui, text.as_str(), &font, None));
     let mut edit = text_input(egui::TextEdit::singleline(value)).hint_text(hint).font(font).background_color(t.input_fill()).clip_text(true);
     if let Some(layouter) = &mut layouter {
@@ -1546,7 +1547,7 @@ fn editor_with(
     }
     super::keyboard_focus::note_selects_on_arrival(ui.ctx(), response.id);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
-    if completion {
+    if holds_value {
         super::fold_typed_minus(&response, value);
     }
     if response.has_focus() {

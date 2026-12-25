@@ -2830,6 +2830,26 @@ fn number_fields_show_a_minus_sign_at_rest_and_a_hyphen_to_edit() {
     }
 }
 
+/// A real minus sign typed into an editor of a value is held as the `-` its owner reads, and one in
+/// words stays.
+#[test]
+fn a_real_minus_typed_into_a_value_editor_is_held_as_a_hyphen() {
+    for kind in VALUE_EDITORS.iter().chain(&WORD_EDITORS) {
+        let ctx = crate::test_support::context();
+        let id = egui::Id::unique("typed_minus");
+        let mut value = "1".to_owned();
+        let focus = Cell::new(id);
+        let mut draw = |ui: &mut Ui| focus.set(draw_editor(ui, kind, id, &mut value).id);
+        menu_frame(&ctx, vec![], &mut draw);
+        ctx.memory_mut(|m| m.request_focus(focus.get()));
+        menu_frame(&ctx, vec![], &mut draw);
+        select(&ctx, focus.get(), 0, 1);
+        menu_frame(&ctx, vec![egui::Event::Text("−5".into())], &mut draw);
+        menu_frame(&ctx, vec![], &mut draw);
+        assert_eq!(value, if VALUE_EDITORS.contains(kind) { "-5" } else { "−5" }, "{kind}");
+    }
+}
+
 /// A minus typed into a number field, either character, is read as one.
 #[test]
 fn a_typed_minus_is_read_in_a_number_field() {
