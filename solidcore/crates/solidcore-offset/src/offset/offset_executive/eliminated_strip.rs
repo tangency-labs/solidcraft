@@ -753,7 +753,8 @@ pub(super) fn rails(
 /// The two rails of original face `p` where it has no place in the body grown by `d`: a short
 /// wall between a corner of the void and one of the material ([`super::short_wall`]), such as
 /// between two slots that meet inside a block, whose cavity grows into the wall round it
-/// (solidcraft#37404). `None` for any other face.
+/// (solidcraft#37404). `None` for any other face, and beside one of `unmoved`, which the offset
+/// leaves in place.
 ///
 /// # Errors
 ///
@@ -764,6 +765,7 @@ pub(super) fn rails_outward(
     p: FaceId,
     d: f64,
     tan_tol_deg: f64,
+    unmoved: &[FaceId],
 ) -> Result<Option<[EdgeId; 2]>> {
     if k.short_walls.left_alone() {
         return Ok(None);
@@ -792,7 +794,10 @@ pub(super) fn rails_outward(
         let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
             continue;
         };
-        if e1 != e2 && f1 != f2 && super::short_wall::closes(k, b, p, [ua, ub], -d, parallel)? {
+        if e1 == e2 || f1 == f2 || unmoved.contains(&f1) || unmoved.contains(&f2) {
+            continue;
+        }
+        if super::short_wall::closes(k, b, p, [ua, ub], -d, parallel)? {
             k.short_walls.note();
             return Ok(Some([e1, e2]));
         }

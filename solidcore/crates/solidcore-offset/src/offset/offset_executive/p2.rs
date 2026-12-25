@@ -4835,6 +4835,7 @@ impl OffsetExecutive {
                 id,
                 self.offset_distance(),
                 self.tangency_tol_degrees(),
+                self.shell_faces(),
             )? {
                 self.collapsed_faces.push(id);
                 self.eliminated_strips.insert(id, rails);
