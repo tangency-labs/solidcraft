@@ -164,9 +164,11 @@ pub enum LinkSource {
     ConstructionPlane { feature: u64 },
     /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
-    /// own sketch (`direction`, #6994). `whole`: a curve that runs on round the face is kept or
-    /// left out whole, not cut to the side the projection meets first (a design saved by 0.69.0
-    /// or before, whose line across a whole cylinder is a closed ring and stays one).
+    /// own sketch (`direction`, #6994). With `past_edge`, a curve that runs past the face's edge
+    /// goes on along the face's surface continued until the curve ends (#34823); without, it
+    /// stops at the edge. `whole`: a curve that runs on round the face is kept or left out whole,
+    /// not cut to the side the projection meets first (a design saved by 0.69.0 or before, whose
+    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it.
     OnSurface {
         sketch: u64,
         curve: String,
@@ -174,6 +176,8 @@ pub enum LinkSource {
         at: Vec3,
         #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
         direction: SurfaceDirection,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        past_edge: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole: bool,
     },
@@ -468,6 +472,12 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// A section linked to a flat-shaded mesh after scan-aware arc fitting was introduced
+    /// (#34018): its loose fit keeps rounded corners as arcs. Absent (`false`) on sections linked
+    /// before this change, which keep the older fit so saved curves and downstream features still
+    /// follow edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scan_fit: bool,
     /// For a numbered edge link: a digest of the sketch planes that placed its source when the
     /// link was last read, set only when nothing in the history turns a body. While the design
     /// still gives the same digest, the direction the link holds tells which edge its number
@@ -540,6 +550,7 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            scan_fit: false,
             read_planes: None,
         }
     }
@@ -2598,8 +2609,9 @@ impl Sketch {
         let partition = self.saved_circle_partition(id, geom);
         let geom = partition.as_deref().unwrap_or(geom);
         let halves = self.saved_halves(id, geom);
-        let split = if halves.is_none()
-            && identities.is_empty()
+        let geom = halves.as_deref().unwrap_or(geom);
+        // Beside a hole kept as its halves, the other edges may have been saved in pieces too (#38882).
+        let split = if identities.is_empty()
             && self.link(id).is_some_and(|link| {
                 link.kind == LinkKind::Project
                     && matches!(link.source, LinkSource::Face { .. })
@@ -2610,7 +2622,7 @@ impl Sketch {
         } else {
             None
         };
-        let geom = halves.as_deref().or(split.as_deref()).unwrap_or(geom);
+        let geom = split.as_deref().unwrap_or(geom);
         let arcs = self.saved_arcs(id, geom);
         let geom = arcs.as_deref().unwrap_or(geom);
         let lay = match precomputed_lay.filter(|_| halves.is_none() && split.is_none() && arcs.is_none()) {

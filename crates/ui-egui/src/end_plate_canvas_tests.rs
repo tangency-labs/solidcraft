@@ -1517,8 +1517,8 @@ fn end_plate_face_plate_and_mating_surface_untick_each_other() {
 fn end_plate_mating_segment_shows_mating_fields() {
     let mut h = editor();
     let plate = ["Thickness", "Corner Chamfer", "Top Chamfer", "Bottom Chamfer", "Bolts", "Hole Edge Limit"];
-    let holes = ["Hole Ø", "Slot c-c", "Slot Direction", "Hole Top Chamfer", "Hole Bottom Chamfer"];
-    assert!(h.widget("Hole Ø").is_none() && h.widget("Bolts").is_some());
+    let holes = ["Hole ⌀", "Slot c-c", "Slot Direction", "Hole Top Chamfer", "Hole Bottom Chamfer"];
+    assert!(h.widget("Hole ⌀").is_none() && h.widget("Bolts").is_some());
     tick(&mut h, "Mating Surface");
     for label in holes {
         assert!(h.widget(label).is_some(), "{label} is shown");
@@ -1526,7 +1526,7 @@ fn end_plate_mating_segment_shows_mating_fields() {
     for label in plate {
         assert!(h.widget(label).is_none(), "{label} is the plate's");
     }
-    h.step(&json!({"widget": "18 mm", "near": "Hole Ø"})).unwrap();
+    h.step(&json!({"widget": "18 mm", "near": "Hole ⌀"})).unwrap();
     h.step(&json!({"key": "A", "ctrl": true})).unwrap();
     h.step(&json!({"text": "22 mm"})).unwrap();
     h.step(&json!({"key": "Tab"})).unwrap();
@@ -1538,7 +1538,7 @@ fn end_plate_mating_segment_shows_mating_fields() {
     click(&mut h, egui::accesskit::Role::Button, "End Plate");
     let k = editing(&h);
     assert!(!k.mating && crate::dialogs_end_plate::mating_on(&k.params));
-    assert!(h.widget("Bolts").is_some() && h.widget("Hole Ø").is_none());
+    assert!(h.widget("Bolts").is_some() && h.widget("Hole ⌀").is_none());
 }
 
 /// The Mating Faces line counts the inspect reply's kinds, their ends and the kinds in conflict;

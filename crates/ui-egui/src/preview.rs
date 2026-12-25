@@ -379,6 +379,8 @@ pub struct PreviewState {
     align_pose: Option<solidcraft_engine::doc::Mat>,
     pub interaction: Option<JointInteraction>,
     retain_joint_pose: bool,
+    frame_picks: Option<Box<crate::dialogs_align::frames::Picks>>,
+    shown_frame_picks: Option<Box<crate::dialogs_align::frames::Picks>>,
     /// Key of the commands whose result (or error) is shown.
     shown_key: Option<u64>,
     running: Option<(u64, Receiver<WorkerResult>)>,
@@ -713,6 +715,8 @@ impl PreviewState {
         self.align_ease = None;
         self.align_pose = None;
         self.retain_joint_pose = false;
+        self.frame_picks = None;
+        self.shown_frame_picks = None;
         self.straight.clear();
         self.moving.clear();
         self.detach();
@@ -817,6 +821,12 @@ impl PreviewState {
 
     fn apply(&mut self, key: u64, job: Job) {
         self.note_fit(self.stream_now, &job);
+        // An Align result is accepted only for its own command key. Its
+        // animation can still paint after the user picks a different frame.
+        // Those later paints must not associate the old pose with the new picks.
+        if job.is_ok() {
+            self.shown_frame_picks = self.frame_picks.clone();
+        }
         // An Align's result is eased to from where its bodies are shown (`step_align`).
         if let Ok(b) = &job
             && b.error.is_none()
@@ -840,6 +850,11 @@ impl PreviewState {
     #[cfg(test)]
     pub(crate) fn align_ease(&self) -> (bool, Option<solidcraft_engine::doc::Mat>) {
         (self.align_ease.is_some(), self.align_pose)
+    }
+
+    fn keep_pose(&self) -> bool {
+        (self.retain_joint_pose && self.interaction.is_some())
+            || (self.active && self.frame_picks.is_some() && self.frame_picks == self.shown_frame_picks)
     }
 
     fn show(&mut self, key: u64, job: Job) {
@@ -907,7 +922,7 @@ impl PreviewState {
             // them (a 1 mm extrusion still drawn at 0 mm), so nothing is drawn.
             Err(e) => {
                 self.evaluated = None;
-                if !self.retain_joint_pose || self.interaction.is_none() {
+                if !self.keep_pose() {
                     self.hide_scene();
                 }
                 self.plugin_view = None;
@@ -1273,6 +1288,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     crate::dialogs_assembly::update_alignment_order(app);
+    app.preview.frame_picks = crate::dialogs_align::frames::preview_picks(app);
     app.preview.retain_joint_pose = app.dialog.as_ref().is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d));
     // A Mirror's operation follows whether a copy meets the body it was made from: Join when one
     // overlaps or touches its body, New Body when none does. It is set once for each pick of
@@ -1307,7 +1323,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         // No dialog, or inputs still missing: nothing to preview, and a pick waiting for one is
         // not checked (`settle_pick` drops it).
         _ => {
-            if app.preview.retain_joint_pose && app.preview.interaction.is_some() {
+            if app.preview.keep_pose() {
                 app.preview.detach();
                 app.preview.running_stream_key = None;
                 app.preview.shown_key = None;
@@ -3353,6 +3369,26 @@ mod tests {
             update(app, ui.ctx());
             assert!(!app.preview.active, "the completed value reaches the scheduler immediately; no dialog clears this preview");
         });
+    }
+
+    #[test]
+    fn align_frame_match_does_not_relabel_an_old_animation_when_picks_change() {
+        use crate::dialogs_align::frames::preview_picks;
+        let mut h = crate::scenario::Harness::new();
+        h.app.start("solid.align");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("match_axes".into(), json!([true, true, true, true, true, true]));
+        d.awaiting_pick = false;
+        d.inputs[2].items = vec![solidcraft_engine::Sel::JointOrigin { name: "First".into() }];
+        let mut pv = PreviewState { frame_picks: preview_picks(&h.app), ..Default::default() };
+        pv.apply(1, Ok(pose()));
+        assert!(pv.keep_pose());
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![solidcraft_engine::Sel::JointOrigin { name: "Second".into() }];
+        pv.frame_picks = preview_picks(&h.app);
+        pv.show(1, Ok(pose()));
+        assert!(!pv.keep_pose());
+        pv.apply(2, Err("invalid alignment".into()));
+        assert!(!pv.active);
     }
 
     #[test]

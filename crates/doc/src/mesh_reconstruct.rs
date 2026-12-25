@@ -20,6 +20,8 @@ pub(crate) struct Reconstructed {
     pub facet_faces: usize,
     /// The tolerance the surfaces were fitted to (mm), after the fitter's limits.
     pub tolerance: f64,
+    /// Places read as two bands of cylinders or cones that could also be one round face.
+    pub also_round: usize,
 }
 
 /// `triangles` over `positions` rebuilt as a solid on fitted primitives within `tolerance` (mm).
@@ -52,7 +54,13 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
     if let Ok(measured) = solidcraft_kernel::measure(&body) {
         holds_the_meshs_volume(measured.volume, fitted.brep.mesh_volume, fitted.brep.volume_gap)?;
     }
-    Ok(Reconstructed { body, surface_faces: fitted.brep.surface_faces(), facet_faces: fitted.brep.facet_faces(), tolerance: fitted.tolerance })
+    Ok(Reconstructed {
+        body,
+        surface_faces: fitted.brep.surface_faces(),
+        facet_faces: fitted.brep.facet_faces(),
+        tolerance: fitted.tolerance,
+        also_round: fitted.also_round,
+    })
 }
 
 /// Refuses a solid whose `volume` differs from its `mesh`'s by more than `gap`, the most that can lie
