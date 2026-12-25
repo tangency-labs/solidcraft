@@ -3290,7 +3290,13 @@ fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)>
     let mut pieces: Vec<(usize, usize)> = Vec::new();
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
         let names = naming::names(b);
-        pieces.extend((0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly)).map(|f| (bi, f)));
+        // On a body copied before the cut, a piece's qualifier comes after the copy's instance
+        // (`F1:side@F3.1#[F5:side]` of `F1:side@F3.1`), where `matches` reads no instance.
+        let answers = |f: usize| {
+            crate::history_names::matches(&names, f, name).is_some_and(exactly)
+                || names.faces.get(f).is_some_and(|face| crate::history_names::descends(&crate::persistent_name::written_now(face), name))
+        };
+        pieces.extend((0..names.faces.len()).filter(|&f| answers(f)).map(|f| (bi, f)));
     }
     let (bi, _) = *pieces.first()?;
     if pieces.len() < 2 || pieces.iter().any(|(other, _)| *other != bi) {

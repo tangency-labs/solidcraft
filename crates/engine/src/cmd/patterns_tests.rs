@@ -14928,3 +14928,33 @@ fn offset_faces_on_every_strip_of_a_copied_ring_follow_a_lower_count() {
         assert!(rel(volume(&mut s), want) < 1e-6, "count {count}: {} mm³, expected {want} mm³", volume(&mut s));
     }
 }
+
+/// A body copied first and cut by the pattern afterwards (#29170): its strips are pieces of the copied
+/// side (`F1:side@F2.1#[…]`), and Offset Faces on every one of them follows a lower count and back.
+/// The original keeps its whole side.
+#[test]
+fn offset_faces_on_every_strip_of_a_copy_cut_after_copying_follow_the_count() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "18", "unit": "none"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Ring"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Ring"], "translate": [50, 0, 0], "copy": true}));
+    let (c, sn) = (10f64.to_radians().det_cos(), 10f64.to_radians().det_sin());
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2.5, "height": 12, "base": [50.0 + 20.0 * c, 20.0 * sn, -1], "operation": "cut", "targets": ["Ring (2)"], "name": "Pocket"}),
+    );
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["Pocket"], "axis": {"origin": [50, 0, 0], "dir": [0, 0, 1]}, "count": "n", "angle": "20 deg * (n - 1)", "name": "Pockets"}),
+    );
+    run(&mut s, "solid.offset_face", json!({"faces": offset_picks(50.0, 18), "distance": -2, "name": "Skin"}));
+    for count in [18, 16, 12, 18] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "count {count}: {errors:?}");
+        let want = PI * 20.0 * 20.0 * 10.0 + ring_volume(18.0, 8.0, count);
+        assert!(rel(volume(&mut s), want) < 1e-6, "count {count}: {} mm³, expected {want} mm³", volume(&mut s));
+    }
+}
