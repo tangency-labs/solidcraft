@@ -5163,3 +5163,55 @@ fn stop_at_contact_needs_one_free_component() {
     assert_eq!(why(&h), Some("move.stop_joined"));
     assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
 }
+
+/// A Move Type chosen while the stop is still looked for waits for it, and the switch then keeps
+/// how far the slider goes: the 30 mm gap along +X, and all 100 mm along -X, where nothing is.
+/// The stop found for +100 mm is never kept for the -100 mm typed after it.
+#[test]
+fn changing_the_move_type_waits_for_the_stop_at_contact() {
+    let choose = |h: &mut crate::scenario::Harness| {
+        let mut d = h.app.dialog.take().unwrap();
+        assert!(contact::type_after(&h.app, &mut d, ROTATE), "the stop is not known yet");
+        assert_eq!(contact::reached(&h.app, &d), None);
+        h.app.dialog = Some(d);
+        h.frames_after_preview(5);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::Move { mode: ROTATE, .. }), "switched once the stop is found");
+        assert_eq!(contact::type_chosen(d), None);
+        chain(d).expect("the move made so far")[3][0]
+    };
+    let reached = |x: f64| (30.0 - 0.001 - 1e-9..=30.0 + 1e-9).contains(&x);
+
+    // Before any stop is found.
+    let (mut h, ..) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    let kept = choose(&mut h);
+    assert!(reached(kept), "{kept}");
+
+    // After the distance changed, with the stop found for the last one still shown.
+    let (mut h, ..) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    h.frames_after_preview(3);
+    let shown = |h: &crate::scenario::Harness| contact::drawn(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[3][0];
+    assert!(reached(shown(&h)), "{}", shown(&h));
+    type_x(&mut h, "-100 mm");
+    assert!(reached(shown(&h)), "drawn there until the next stop is found: {}", shown(&h));
+    let kept = choose(&mut h);
+    assert!((kept + 100.0).abs() < 1e-9, "{kept}");
+}
+
+/// The command keeps no expression for the clearance, so `gap = 2 mm` is refused there as in the
+/// distances beside it, rather than making no parameter without a word. A type is then changed at
+/// once: there is no stop to wait for.
+#[test]
+fn stop_at_contact_refuses_a_definition_in_the_clearance() {
+    let (mut h, ..) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "gap = 2 mm");
+    let refusal = commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(refusal.contains("cannot define `gap`"), "{refusal}");
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(!contact::type_after(&h.app, &mut d, ROTATE));
+}

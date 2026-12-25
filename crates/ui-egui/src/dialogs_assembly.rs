@@ -4422,7 +4422,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     // creates a line-on-plane joint rather than a planar constraint.
     let placed =
         cmds.iter().zip(&preview.replies).find(|((c, _), _)| c.starts_with("assembly.constraint.") || c == "joint.create").map(|(_, r)| r.clone());
-    let contact = crate::dialogs_move::contact::Outcome::of_preview(s, cmds, &preview.replies);
+    let contact = crate::dialogs_move::contact::Previewed::of_preview(s, cmds, &preview.replies);
     let plugin_view = cmds.iter().zip(&preview.replies).rev().find(|((c, _), _)| c == "plugin.run").and_then(|(_, reply)| reply.get("view")).cloned();
     let before = preview.before.clone();
     let shown_after: Vec<_> = preview.after.sketches.iter().filter(|sketch| preview.shown_sketches.contains(&sketch.feature)).cloned().collect();
@@ -4443,7 +4443,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         // A plugin run's new bodies as Run leaves them: in their colours (#19707), and
         // see-through where they are, so a part shows through the stock around it (#33150).
         WorldScene::PluginRun
-    } else if let Some(body) = contact.as_ref().and_then(|outcome| outcome.limiting_body()) {
+    } else if let Some(body) = contact.as_ref().and_then(|stop| stop.limiting_body()) {
         WorldScene::Lit(body)
     } else {
         WorldScene::Feature
@@ -4478,7 +4478,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         }
         built.stopped = stopped;
         built.placed = placed;
-        built.report = contact.and_then(|outcome| serde_json::to_value(outcome).ok());
+        built.report = contact.and_then(|stop| serde_json::to_value(stop).ok());
         built.plugin_view = plugin_view;
         if plugin {
             // Match committed Fit with every sketch shown after the run, even unchanged ones.

@@ -103,10 +103,11 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     }
     let Kind::Move { mode, .. } = d.kind else { return };
     let enabled = matches!(move_constraint, MoveConstraint::Free);
-    let mut m = mode;
+    let mut m = contact::type_chosen(d).filter(|_| enabled).unwrap_or(mode);
     render(host, [Field::choice("move_type", "Move Type", &mut m, &TYPES).enabled(enabled)]);
-    if enabled && m != mode {
+    if !contact::type_after(app, d, m) && enabled && m != mode {
         switch_type(app, d, m);
+        host.request_repaint();
     }
 }
 
@@ -132,9 +133,10 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.remove("chain");
     }
     // A type whose picks are missing or whose values don't evaluate adds nothing.
+    let made = if contact::active(app, d) { contact::reached(app, d) } else { made(app, d) };
     if carried.is_none()
         && !restart
-        && let Some(made) = made(app, d)
+        && let Some(made) = made
     {
         let total = chain(d).map_or(made, |c| mat_mul(&made, &c));
         d.extra.insert("chain".into(), json!(total));
@@ -348,10 +350,11 @@ pub(crate) fn dragging(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && d.extra.contains_key("drag0"))
 }
 
-/// The current type's own move, when its picks and values make one.
+/// The current type's own move, when its picks and values make one. Stopped at contact, it is the
+/// one the preview shows, which can be for inputs since changed.
 fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
     if contact::active(app, d) {
-        return contact::made(app, d);
+        return contact::drawn(app, d);
     }
     match step(app, d) {
         Ok(Step::Made(p)) => transform(app, &p).ok(),

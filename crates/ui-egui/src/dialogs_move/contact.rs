@@ -11,15 +11,19 @@ use crate::SolveApp;
 use crate::dialogs::Dialog;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Content, Field};
+use cad_geom::affine;
+use cad_geom::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::{Mat, is_identity, rigid};
+use solidcraft_engine::doc::{Mat, is_identity};
 use solidcraft_engine::{Sel, Session};
 use solidcraft_ui_text::{format, tr_by_id};
 
 const STOP: &str = "stop_at_contact";
 const CLEARANCE: &str = "stop_clearance";
+/// The Move Type chosen while the stop is still looked for ([`type_after`]).
+const NEXT_TYPE: &str = "type_after_stop";
 /// The options Apply keeps for the next component, as it keeps Create Copy.
 pub(crate) const KEPT: [&str; 2] = [STOP, CLEARANCE];
 /// How close to the stop the search ends (mm).
@@ -27,9 +31,7 @@ const TOLERANCE: f64 = 0.001;
 
 /// What the command says of a move until contact, with the components the bodies are in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Outcome {
-    /// The whole translation asked for, in the world (mm): where the preview draws the component.
-    translate: [f64; 3],
+struct Outcome {
     clearance: f64,
     travel: f64,
     requested: f64,
@@ -43,17 +45,9 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    /// The outcome of previewing `cmds` on `s`, when one of them moves until contact.
-    pub(crate) fn of_preview(s: &Session, cmds: &[(String, Value)], replies: &[Value]) -> Option<Self> {
-        cmds.iter().zip(replies).filter(|((id, _), _)| id == "occurrence.move").find_map(|((_, params), reply)| {
-            let clearance = params.get("until_contact")?.get("clearance")?.as_f64()?;
-            Self::read(s, serde_json::from_value(params.get("translate")?.clone()).ok()?, clearance, reply)
-        })
-    }
-
     /// Reads an `occurrence.move` reply; `None` when it did not move until contact. `s` is the
     /// design before or after the move, which renames nothing.
-    fn read(s: &Session, translate: [f64; 3], clearance: f64, reply: &Value) -> Option<Self> {
+    fn read(s: &Session, clearance: f64, reply: &Value) -> Option<Self> {
         let reply = reply.get("until_contact").filter(|u| u.is_object())?;
         let frames = s.doc.body_frames(&s.model.state());
         let part = |body: &str| {
@@ -73,7 +67,6 @@ impl Outcome {
         };
         let stopped_by = reply.get("stopped_by").filter(|pair| pair.is_object()).map(|pair| [body(pair, "a"), body(pair, "b")]);
         Some(Self {
-            translate,
             clearance,
             travel: reply.get("travel_mm")?.as_f64()?,
             requested: reply.get("requested_mm")?.as_f64()?,
@@ -83,11 +76,6 @@ impl Outcome {
             overlapping: parts("overlapping_at_start"),
             unchecked: parts("unchecked"),
         })
-    }
-
-    /// The body of the moved component that limits the move, when something stops it.
-    pub(crate) fn limiting_body(&self) -> Option<&str> {
-        self.stopped_by.as_ref().map(|[mover, _]| mover.as_str())
     }
 
     /// Where the move ends: how far it went and what stopped it.
@@ -114,6 +102,43 @@ impl Outcome {
             .filter(|(_, parts)| !parts.is_empty())
             .map(|(id, parts)| (id, format(id, &[("parts", &parts.join(", "))])))
             .collect()
+    }
+}
+
+/// The stop a preview found, with the design and the move it was found for: the preview keeps the
+/// last one until the next is found, so a reader can tell which inputs it answers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Previewed {
+    /// [`Session::revision`] of the design it was found on.
+    revision: u64,
+    /// `occurrence.move`'s parameters.
+    asked: Value,
+    outcome: Outcome,
+}
+
+impl Previewed {
+    /// What previewing `cmds` on `s` found, when one of them moves until contact.
+    pub(crate) fn of_preview(s: &Session, cmds: &[(String, Value)], replies: &[Value]) -> Option<Self> {
+        cmds.iter().zip(replies).filter(|((id, _), _)| id == "occurrence.move").find_map(|((_, asked), reply)| {
+            let clearance = asked.get("until_contact")?.get("clearance")?.as_f64()?;
+            Some(Self { revision: s.revision, asked: asked.clone(), outcome: Outcome::read(s, clearance, reply)? })
+        })
+    }
+
+    /// The body of the moved component that limits the move, when something stops it.
+    pub(crate) fn limiting_body(&self) -> Option<&str> {
+        self.outcome.stopped_by.as_ref().map(|[mover, _]| mover.as_str())
+    }
+
+    /// Whether it was found for the move `asked` on the design as it is now.
+    fn answers(&self, app: &SolveApp, asked: &Value) -> bool {
+        self.revision == app.session.revision && self.asked == *asked
+    }
+
+    /// The part of the translation asked for that the component went.
+    fn travelled(&self) -> Option<Mat> {
+        let whole: [f64; 3] = serde_json::from_value(self.asked.get("translate")?.clone()).ok()?;
+        affine::translation(Vec3::ZERO.lerp(whole.into(), self.outcome.travel / self.outcome.requested).into()).ok()
     }
 }
 
@@ -160,7 +185,9 @@ pub(super) fn active(app: &SolveApp, d: &Dialog) -> bool {
 }
 
 fn clearance(app: &SolveApp, d: &Dialog) -> Result<f64, String> {
-    let mm = len(app, d.extra.get(CLEARANCE).and_then(Value::as_str).unwrap_or_default())?;
+    let text = d.extra.get(CLEARANCE).and_then(Value::as_str).unwrap_or_default();
+    crate::length_input::no_definition(text, tr_by_id("move.stop_clearance"))?;
+    let mm = len(app, text)?;
     if mm < 0.0 { Err(tr_by_id("dialog.clearance_invalid").to_string()) } else { Ok(mm) }
 }
 
@@ -194,30 +221,78 @@ pub(super) fn commands(app: &SolveApp, d: &Dialog, p: &Value) -> Result<Vec<(Str
     Ok(out)
 }
 
-/// The previewed move's outcome, while the dialog stops at contact.
-fn previewed(app: &SolveApp, d: &Dialog) -> Option<Outcome> {
+/// The stop the preview shows, while the dialog stops at contact. Until the stop for changed
+/// inputs is found, it is the one found last.
+fn shown(app: &SolveApp, d: &Dialog) -> Option<Previewed> {
     if !active(app, d) {
         return None;
     }
     serde_json::from_value(app.preview.report.clone()?).ok()
 }
 
-/// Where the preview has the component: moved as far as the command found, not all the way.
-pub(super) fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
-    let o = previewed(app, d).filter(|o| o.requested > 0.0)?;
-    Some(rigid(Vec3::from(o.translate) * (o.travel / o.requested), Vec3::ZERO, Vec3::Z, 0.0))
+/// The parameters of the move until contact the inputs ask for now, as the preview runs it.
+fn asked(app: &SolveApp, d: &Dialog) -> Option<Value> {
+    if !active(app, d) {
+        return None;
+    }
+    let cmds = crate::dialogs::preview_commands(app, d).ok()?;
+    cmds.into_iter().find(|(id, _)| id == "occurrence.move").map(|(_, params)| params)
 }
 
-/// The body that stops the previewed move, lit in the view. The preview draws the moving body
-/// that meets it lit as well ([`Outcome::limiting_body`]).
+/// The stop found for the inputs as they are now.
+fn found(app: &SolveApp, d: &Dialog) -> Option<Previewed> {
+    let asked = asked(app, d)?;
+    shown(app, d).filter(|stop| stop.answers(app, &asked))
+}
+
+/// Whether the stop for the inputs as they are now is still looked for. Inputs that make no move,
+/// and a move the command refused, have none to wait for. A preview without a stop is the plain
+/// move's, from before the option was ticked: the search has yet to start.
+fn searching(app: &SolveApp, d: &Dialog) -> bool {
+    let Some(asked) = asked(app, d) else { return false };
+    shown(app, d).map_or_else(|| !matches!(app.preview.answer(), Some(Err(_))), |stop| !stop.answers(app, &asked))
+}
+
+/// Where the preview draws the component: moved as far as the command found, not all the way.
+/// While the stop for changed inputs is looked for, that is still the one found last.
+pub(super) fn drawn(app: &SolveApp, d: &Dialog) -> Option<Mat> {
+    shown(app, d)?.travelled()
+}
+
+/// How far the inputs as they are now move the component, once that is found.
+pub(super) fn reached(app: &SolveApp, d: &Dialog) -> Option<Mat> {
+    found(app, d)?.travelled()
+}
+
+/// The Move Type chosen while the stop was still looked for, which the form shows meanwhile.
+pub(super) fn type_chosen(d: &Dialog) -> Option<usize> {
+    d.extra.get(NEXT_TYPE).and_then(Value::as_u64).and_then(|m| usize::try_from(m).ok())
+}
+
+/// Whether the switch from Translate to the Move Type `m` has to wait: it keeps how far the
+/// component went, which is not known while the stop is still looked for. `m` is then kept, and
+/// the switch is made in the frame that has the stop.
+pub(super) fn type_after(app: &SolveApp, d: &mut Dialog, m: usize) -> bool {
+    let waits = m != TRANSLATE && searching(app, d);
+    if waits {
+        d.extra.insert(NEXT_TYPE.into(), json!(m));
+    } else {
+        d.extra.remove(NEXT_TYPE);
+    }
+    waits
+}
+
+/// The body that stops the move the preview shows, lit in the view. The preview draws the moving
+/// body that meets it lit as well ([`Previewed::limiting_body`]), so both change together when
+/// the next stop is found.
 pub(crate) fn highlighted(app: &SolveApp) -> Vec<Sel> {
-    let outcome = app.dialog.as_ref().and_then(|d| previewed(app, d));
-    outcome.and_then(|o| o.stopped_by).map(|[_, name]| Sel::Body { name }).into_iter().collect()
+    let stop = app.dialog.as_ref().and_then(|d| shown(app, d));
+    stop.and_then(|stop| stop.outcome.stopped_by).map(|[_, name]| Sel::Body { name }).into_iter().collect()
 }
 
 /// The status line after OK: how far the component went and what stopped it, with what to check.
 pub(crate) fn status(app: &SolveApp, d: &Dialog, reply: &Value) -> Option<String> {
-    let o = Outcome::read(&app.session, [0.0; 3], clearance(app, d).ok()?, reply)?;
+    let o = Outcome::read(&app.session, clearance(app, d).ok()?, reply)?;
     Some(std::iter::once(o.summary(app)).chain(o.warnings().into_iter().map(|(_, text)| text)).collect::<Vec<_>>().join(" "))
 }
 
@@ -257,9 +332,9 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     let still = matches!(step(app, d), Ok(Step::Made(p)) if transform(app, &p).is_ok_and(|m| is_identity(&m)));
     if still {
         host.note([Field::content("stop_result", Content::Note(tr_by_id("move.stop_needs_distance")))]);
-    } else if app.preview.busy {
+    } else if searching(app, d) {
         host.note([Field::content("stop_result", Content::Note(tr_by_id("move.stop_searching")))]);
-    } else if let Some(o) = previewed(app, d) {
+    } else if let Some(Previewed { outcome: o, .. }) = found(app, d) {
         let summary = o.summary(app);
         host.note([Field::content("stop_result", Content::Note(&summary))]);
         for (id, text) in o.warnings() {
