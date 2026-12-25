@@ -11,7 +11,6 @@ use std::sync::{Mutex, PoisonError};
 
 use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
 use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
-use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
 use solidcraft_kernel::mesh_fit::{MeshFitError, separate_mesh_parts};
