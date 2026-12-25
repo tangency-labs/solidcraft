@@ -31,51 +31,54 @@ fn snapping(app: &mut SolveApp, ui: &mut egui::Ui) {
         .map(|id| check_width(ui, app.tr_by_id(id), true))
         .fold(0.0, f32::max);
         let controls_width = if available >= figure_width + t.space_14 + labels_width { available - figure_width - t.space_14 } else { available };
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
-            ui.spacing_mut().item_spacing.x = t.space_14;
-            if !crate::ui_kit::settings_search::suppress_chrome(ui) {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(figure_width.min(available), t.space_24 * 2.0 + t.space_16), egui::Sense::hover());
-                ui_kit::paint_sketch_guides(&ui.painter_at(rect), rect);
-            }
-            ui.allocate_ui_with_layout(egui::vec2(controls_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                check(
-                    ui,
-                    "sketch_tracking_guides",
-                    "prefs.sketch.tracking_guides",
-                    Some("prefs.sketch.tracking_guides_note"),
-                    &mut app.preferences.sketch_tracking_guides,
-                );
-                ui.add_enabled_ui(app.preferences.sketch_tracking_guides, |ui| {
+        ui_kit::settings_search::fold_empty(ui, |ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
+                ui.spacing_mut().item_spacing.x = t.space_14;
+                if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(figure_width.min(available), t.space_24 * 2.0 + t.space_16), egui::Sense::hover());
+                    ui_kit::paint_sketch_guides(&ui.painter_at(rect), rect);
+                }
+                ui.allocate_ui_with_layout(egui::vec2(controls_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     check(
                         ui,
-                        "sketch_tracking_points",
-                        "prefs.sketch.tracking_points",
-                        Some("prefs.sketch_tracking_points_note"),
-                        &mut app.preferences.sketch_tracking_points,
+                        "sketch_tracking_guides",
+                        "prefs.sketch.tracking_guides",
+                        Some("prefs.sketch.tracking_guides_note"),
+                        &mut app.preferences.sketch_tracking_guides,
                     );
+                    ui_kit::settings_search::enabled_group(ui, app.preferences.sketch_tracking_guides, |ui| {
+                        check(
+                            ui,
+                            "sketch_tracking_points",
+                            "prefs.sketch.tracking_points",
+                            Some("prefs.sketch_tracking_points_note"),
+                            &mut app.preferences.sketch_tracking_points,
+                        );
+                    });
+                    check(
+                        ui,
+                        "sketch_recent_snap",
+                        "prefs.sketch.recent_snap",
+                        Some("prefs.sketch_recent_snap_note"),
+                        &mut app.preferences.sketch_recent_snap,
+                    );
+                    check(
+                        ui,
+                        "sketch_align_points",
+                        "prefs.sketch.align_points",
+                        Some("prefs.sketch.align_points_note"),
+                        &mut app.preferences.sketch_align_points,
+                    );
+                    check(
+                        ui,
+                        "sketch_snap_to_visible_grid",
+                        "prefs.sketch.snap_to_visible_grid",
+                        Some("prefs.sketch_snap_to_visible_grid_note"),
+                        &mut app.preferences.sketch_snap_to_visible_grid,
+                    );
+                    setting::sketch_square_rectangles(app, ui);
                 });
-                check(
-                    ui,
-                    "sketch_recent_snap",
-                    "prefs.sketch.recent_snap",
-                    Some("prefs.sketch_recent_snap_note"),
-                    &mut app.preferences.sketch_recent_snap,
-                );
-                check(
-                    ui,
-                    "sketch_align_points",
-                    "prefs.sketch.align_points",
-                    Some("prefs.sketch.align_points_note"),
-                    &mut app.preferences.sketch_align_points,
-                );
-                check(
-                    ui,
-                    "sketch_snap_to_visible_grid",
-                    "prefs.sketch.snap_to_visible_grid",
-                    Some("prefs.sketch_snap_to_visible_grid_note"),
-                    &mut app.preferences.sketch_snap_to_visible_grid,
-                );
-                setting::sketch_square_rectangles(app, ui);
             });
         });
         let label_width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.hold_stop_snapping"));
@@ -191,7 +194,7 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Some("prefs.sketch.auto_dimensions_note"),
                     &mut app.preferences.sketch_auto_dimensions,
                 );
-                ui.add_enabled_ui(app.preferences.sketch_auto_dimensions, |ui| {
+                ui_kit::settings_search::enabled_group(ui, app.preferences.sketch_auto_dimensions, |ui| {
                     check(
                         ui,
                         "sketch_auto_locate",
@@ -207,7 +210,7 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Some("ui.first_dimension_scales_tip"),
                     &mut app.preferences.first_dimension_scales,
                 );
-                ui.add_enabled_ui(app.preferences.first_dimension_scales, |ui| {
+                ui_kit::settings_search::enabled_group(ui, app.preferences.first_dimension_scales, |ui| {
                     check(
                         ui,
                         "first_dimension_scales_about_origin",
@@ -399,59 +402,61 @@ fn opening(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn marks(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     ui_kit::settings_section(ui, "marks", tr!(app, "prefs.sketch.marks"), |ui| {
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
-            let available = ui.available_width();
-            let gap = ui.spacing().item_spacing.x;
-            let nominal = t.space_24 * 8.0 + t.space_16;
-            let fitted = (available - gap * 2.0) / 3.0;
-            let width = if fitted >= nominal { fitted } else { nominal.min(available) };
-            // Round down to whole device pixels so three borders fit along with both gaps.
-            let ppp = ui.ctx().pixels_per_point().max(0.5);
-            let width = (width.max(0.0) * ppp).floor() / ppp;
-            for (key, label, help, value, figure) in [
-                (
-                    "sketch_state_icons",
-                    "prefs.sketch.state_icons",
-                    "prefs.sketch_state_icons_note",
-                    &mut app.preferences.sketch_state_icons,
-                    ui_kit::paint_sketch_state_icons as fn(&egui::Painter, egui::Rect),
-                ),
-                (
-                    "sketch_conflict_colour",
-                    "prefs.sketch.conflict_colour",
-                    "prefs.sketch_conflict_colour_note",
-                    &mut app.preferences.sketch_conflict_colour,
-                    ui_kit::paint_sketch_conflict,
-                ),
-                (
-                    "hide_constraint_glyphs_zoomed_out",
-                    "prefs.sketch.hide_glyphs",
-                    "prefs.hide_constraint_glyphs_zoomed_out_note",
-                    &mut app.preferences.hide_constraint_glyphs_zoomed_out,
-                    ui_kit::paint_sketch_hide_glyphs,
-                ),
-            ] {
-                let response = ui_kit::toggle_tile(
-                    ui,
-                    &ui_kit::Card {
-                        label: solidcraft_ui_text::tr_by_id(label),
-                        sub: None,
-                        selected: *value,
-                        enabled: true,
-                        options: None,
-                        check: false,
-                        aspect: 120.0 / 64.0,
-                        figure: &figure,
-                    },
-                    width,
-                )
-                .backing_on_hover_text(solidcraft_ui_text::tr_by_id(help));
-                targets(key, &response);
-                if response.clicked() {
-                    *value = !*value;
+        ui_kit::settings_search::fold_empty(ui, |ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
+                let available = ui.available_width();
+                let gap = ui.spacing().item_spacing.x;
+                let nominal = t.space_24 * 8.0 + t.space_16;
+                let fitted = (available - gap * 2.0) / 3.0;
+                let width = if fitted >= nominal { fitted } else { nominal.min(available) };
+                // Round down to whole device pixels so three borders fit along with both gaps.
+                let ppp = ui.ctx().pixels_per_point().max(0.5);
+                let width = (width.max(0.0) * ppp).floor() / ppp;
+                for (key, label, help, value, figure) in [
+                    (
+                        "sketch_state_icons",
+                        "prefs.sketch.state_icons",
+                        "prefs.sketch_state_icons_note",
+                        &mut app.preferences.sketch_state_icons,
+                        ui_kit::paint_sketch_state_icons as fn(&egui::Painter, egui::Rect),
+                    ),
+                    (
+                        "sketch_conflict_colour",
+                        "prefs.sketch.conflict_colour",
+                        "prefs.sketch_conflict_colour_note",
+                        &mut app.preferences.sketch_conflict_colour,
+                        ui_kit::paint_sketch_conflict,
+                    ),
+                    (
+                        "hide_constraint_glyphs_zoomed_out",
+                        "prefs.sketch.hide_glyphs",
+                        "prefs.hide_constraint_glyphs_zoomed_out_note",
+                        &mut app.preferences.hide_constraint_glyphs_zoomed_out,
+                        ui_kit::paint_sketch_hide_glyphs,
+                    ),
+                ] {
+                    let response = ui_kit::toggle_tile(
+                        ui,
+                        &ui_kit::Card {
+                            label: solidcraft_ui_text::tr_by_id(label),
+                            sub: None,
+                            selected: *value,
+                            enabled: true,
+                            options: None,
+                            check: false,
+                            aspect: 120.0 / 64.0,
+                            figure: &figure,
+                        },
+                        width,
+                    )
+                    .backing_on_hover_text(solidcraft_ui_text::tr_by_id(help));
+                    targets(key, &response);
+                    if response.clicked() {
+                        *value = !*value;
+                    }
                 }
-            }
+            });
         });
         check(ui, "sketch_state_marks", "prefs.sketch_state_marks", Some("prefs.sketch_state_marks_note"), &mut app.preferences.sketch_state_marks);
         // Larger constraint glyphs, readable at any zoom (#10794).
@@ -593,7 +598,7 @@ fn check_width(ui: &egui::Ui, label: &str, help: bool) -> f32 {
 /// Standard checkbox, its hover help, and its existing field target.
 pub(super) fn check(ui: &mut egui::Ui, key: &str, label: &str, help: Option<&str>, value: &mut bool) -> egui::Response {
     let help = help.map(solidcraft_ui_text::tr_by_id);
-    ui.horizontal_top(|ui| {
+    let row = |ui: &mut egui::Ui| {
         let t = Tokens::get();
         let show_help = help.is_some() && !crate::ui_kit::settings_search::suppress_chrome(ui);
         let width = (ui.available_width() - if show_help { t.space_8 + t.space_12 + 1.0 } else { 0.0 }).max(0.0).min(check_width(
@@ -616,8 +621,8 @@ pub(super) fn check(ui: &mut egui::Ui, key: &str, label: &str, help: Option<&str
         } else {
             response
         }
-    })
-    .inner
+    };
+    ui_kit::settings_search::fold_empty(ui, |ui| ui.horizontal_top(row).inner)
 }
 
 fn targets(key: &str, response: &egui::Response) {

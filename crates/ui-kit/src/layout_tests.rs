@@ -287,6 +287,43 @@ fn mouse_mapping_search_keeps_main_gesture_chords_and_actions() {
     }
 }
 
+/// A row a search hides whole takes no room, and a row where only the button matches keeps its
+/// own, so the setting after it is not drawn over the button (#37116).
+#[test]
+fn a_search_folds_hidden_rows_and_keeps_room_for_a_lone_button() {
+    let tops = |query: &str| {
+        let ctx = crate::test_support::context();
+        let (mut before, mut forget, mut after) = (egui::Rect::NOTHING, egui::Rect::NOTHING, egui::Rect::NOTHING);
+        crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+            scope(ui, |ui| {
+                ui.set_width(280.0);
+                let _search = crate::settings_search::begin(ui, query, "prefs");
+                before = checkbox(ui, "Show the grid", &mut false).rect;
+                for _ in 0..4 {
+                    crate::settings_search::wrapped_row(ui, |ui| {
+                        checkbox(ui, "Hidden setting", &mut false);
+                    });
+                    crate::settings_search::enabled_group(ui, false, |ui| {
+                        checkbox(ui, "Hidden dependent setting", &mut false);
+                    });
+                }
+                crate::settings_search::wrapped_row(ui, |ui| {
+                    checkbox(ui, "Remember my choice", &mut false);
+                    forget = button(ui, "Forget grid answers", Button::Normal).rect;
+                });
+                after = checkbox(ui, "Snap to the grid", &mut false).rect;
+            });
+        });
+        (before, forget, after)
+    };
+    let (before, _, after) = tops("the grid");
+    let gap = after.top() - before.bottom();
+    assert!((0.0..Tokens::get().space_24).contains(&gap), "nine hidden rows leave {gap} points");
+    // "grid" finds both checkboxes and the button beside a hidden one.
+    let (before, button, after) = tops("grid");
+    assert!(button.top() >= before.bottom() && button.bottom() <= after.top(), "{before:?}, {button:?}, {after:?}");
+}
+
 #[test]
 fn status_lines_wrap_at_form_width_and_leave_room_for_the_next_row() {
     let previous_dark = solidcraft_theme::is_dark();

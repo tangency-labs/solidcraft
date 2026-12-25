@@ -81,6 +81,8 @@ struct State {
     unlabelled_rows: u32,
     key: String,
     hits: u32,
+    /// Buttons and badges shown for their own text (see [`note_extra_drawn`]).
+    extras_drawn: u32,
     page_index: usize,
     /// Rows whose own text matched, in the order they were drawn this pass.
     nav: Vec<PaintedHit>,
@@ -138,6 +140,7 @@ pub fn begin(ui: &Ui, filter: &str, prefix: &str) -> SearchFrame {
         state.hiding = 0;
         state.key.clear();
         state.hits = 0;
+        state.extras_drawn = 0;
         state.nav.clear();
         state.dirty = false;
         state.child_matched = false;
@@ -211,11 +214,23 @@ pub fn fold_empty<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     if !suppress_chrome(ui) {
         return add(ui);
     }
-    let before = hits(ui);
+    let before = drawn(ui);
     let mut child = ui.new_child(UiBuilder::new());
     let result = add(&mut child);
-    commit_search_child(ui, &child, before);
+    if drawn(ui) > before {
+        place_search_child(ui, &child);
+    }
     result
+}
+
+/// [`fold_empty`] for a wrapping row, such as a checkbox with its help icon or a row of cards.
+pub fn wrapped_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    fold_empty(ui, |ui| ui.horizontal_wrapped(add).inner)
+}
+
+/// [`fold_empty`] for settings that another setting turns on.
+pub fn enabled_group<R>(ui: &mut Ui, enabled: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    fold_empty(ui, |ui| ui.add_enabled_ui(enabled, add).inner)
 }
 
 /// [`fold_empty`] for a card or a table, which paints its frame even with nothing in it: a search
@@ -223,16 +238,27 @@ pub fn fold_empty<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn fold_empty_card(ui: &mut Ui, mut add: impl FnMut(&mut Ui)) {
     if suppress_chrome(ui) && ui.is_visible() {
         let mark = search_layout_mark(ui);
-        let before = hits(ui);
+        let before = drawn(ui);
         let mut probe = detached_child(ui, "prefs-search-card-probe", true);
         add(&mut probe);
-        let gained = hits(ui) > before;
+        let gained = drawn(ui) > before;
         restore_search_layout(ui, mark);
         if !gained {
             return;
         }
     }
     add(ui);
+}
+
+/// The settings a search has shown so far, and the buttons and badges, which are no result of
+/// their own but take room in the row they are in.
+fn drawn(ui: &Ui) -> u32 {
+    with(ui, |state| state.hits.saturating_add(state.extras_drawn)).unwrap_or(0)
+}
+
+/// A search shows a button or a badge for its own text.
+pub fn note_extra_drawn(ui: &Ui) {
+    with(ui, |state| state.extras_drawn = state.extras_drawn.saturating_add(1));
 }
 
 pub struct SearchLayoutMark {

@@ -3154,7 +3154,7 @@ fn window_system_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
         None => tr!(app, "settings.msaa_applies_on_restart").to_string(),
     };
     let row_width = (label_width + t.space_14 + t.space_24 * 10.0).min(ui.available_width());
-    ui.horizontal_wrapped(|ui| {
+    ui_kit::settings_search::wrapped_row(ui, |ui| {
         ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui_kit::settings_form(ui, label_width, |ui| {
                 ui_kit::settings_row_help(ui, tr!(app, "ui.window_system"), &text, |ui| {
@@ -18014,6 +18014,29 @@ mod settings_search_tests {
         assert!(row - heading < 45.0, "the row is under its heading, not {} points below", row - heading);
         assert!(next - row < 65.0, "the next section follows the row, not {} points below", next - row);
         assert!(next - row > row - heading, "the heading is nearer to its own row: {heading}, {row}, {next}");
+    }
+
+    /// The same inside a tool's row, among settings that another one turns on and beside help
+    /// icons: a result follows its section's heading, wherever it stands in the section (#37116).
+    #[test]
+    fn hidden_rows_before_a_result_take_no_room() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(2);
+        for (query, heading, target, room) in [
+            // The last settings of the Extrude row, after four with help icons and a dependent one.
+            ("isometric", "CREATE", "prefs:extrude_view_isometric", 60.0),
+            ("earlier view when", "CREATE", "prefs:extrude_view_return", 60.0),
+        ] {
+            h.app.prefs_window.shell.filter = query.into();
+            h.frames(20);
+            let top = h.widget(heading).unwrap_or_else(|| panic!("{query}: {heading} is shown"))[1];
+            let row = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("{query}: {target} is a result"));
+            let below = f64::from(row.top()) - top;
+            assert!(below < room, "{query}: {target} is {below} points below {heading}");
+        }
     }
 
     /// A page's heading stays at the top of the results while its settings scroll under it (#37116).

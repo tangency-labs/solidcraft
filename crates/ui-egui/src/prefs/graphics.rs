@@ -14,7 +14,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_heading(ui, tr!(app, "prefs.graphics"), tr!(app, "prefs.graphics_page.subtitle"));
         ui_kit::settings_section(ui, "preset", tr!(app, "navbar.preset"), |ui| {
             let width = ((ui.available_width() - t.space_10) / 2.0).max(t.space_24 * 8.0 + t.space_12).min(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
                 for (id, label, word) in [
                     ("default", "ui.graphics_default", "prefs.graphics_page.balanced"),
@@ -52,7 +52,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 |p, r| paint_graphics_figure(p, r, PreferenceFigure::Quality(64)),
             ];
             let notes = ["prefs.quality_fastest", "prefs.quality_default", "prefs.quality_smoother", "prefs.quality_slowest"];
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
                 for ((q, figure), note) in DisplayQuality::ALL.into_iter().zip(figures).zip(notes) {
                     let label_id = format!("ui.display_quality_{}", q.id());
@@ -171,8 +171,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("prefs:dark_parts_shading", response.rect);
             let response = setting::viewport_material_finish(app, ui).backing_on_hover_text(tr!(app, "prefs.viewport_material_finish_help"));
             crate::scenario::publish_target("prefs:viewport_material_finish", response.rect);
-            ui.add_enabled_ui(app.preferences.viewport_material_finish, |ui| look_choice(app, ui))
-                .response
+            let finish = app.preferences.viewport_material_finish;
+            ui_kit::settings_search::fold_empty(ui, |ui| ui.add_enabled_ui(finish, |ui| look_choice(app, ui)).response)
                 .on_hover_text(tr!(app, "prefs.viewport_look_help"));
         });
         ui_kit::settings_section(ui, "current_view", tr!(app, "prefs.graphics_page.current_view"), |ui| {
@@ -186,7 +186,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     paint_graphics_figure(p, r, PreferenceFigure::ContactShading(true));
                 }),
             ];
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
                 for (id, label, selected, figure) in tiles {
                     let response = ui_kit::toggle_tile(
@@ -217,7 +217,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
-            ui.add_enabled_ui(app.ui.ground_shadow, |ui| {
+            ui_kit::settings_search::enabled_group(ui, app.ui.ground_shadow, |ui| {
                 let response =
                     setting::ground_shadow_follows_model(app, ui).backing_on_hover_text(tr!(app, "prefs.ground_shadow_follows_model_help"));
                 crate::scenario::publish_handle("prefs:ground_shadow_follows_model", response.rect.center());
@@ -246,7 +246,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 });
                 ui_kit::row(ui, shadow_style, |ui| super::ground_shadow_selector(app, ui));
-                ui.add_enabled_ui(app.ui.perspective || app.ui.auto_ortho_faces, |ui| field_of_view_row(app, ui));
+                ui_kit::settings_search::enabled_group(ui, app.ui.perspective || app.ui.auto_ortho_faces, |ui| field_of_view_row(app, ui));
             });
         });
         ui_kit::settings_section(ui, "in_view", tr!(app, "prefs.graphics_page.in_view"), |ui| {
@@ -269,7 +269,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ),
                 ("show_frame_rate", "ui.frame_rate", "settings.frame_rate_note", app.preferences.show_frame_rate, ui_kit::paint_frame_rate),
             ];
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
                 for (id, label, help, selected, figure) in tiles {
                     let label = if id == "vertex_markers" { app.tr_label(label) } else { app.tr_by_id(label) };
@@ -309,14 +309,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
-            ui.add_enabled_ui(app.preferences.show_frame_rate, |ui| {
+            ui_kit::settings_search::enabled_group(ui, app.preferences.show_frame_rate, |ui| {
                 let response = ui_kit::checkbox(ui, tr!(app, "ui.frame_rate_details"), &mut app.preferences.frame_rate_details)
                     .backing_on_hover_text(tr!(app, "settings.frame_rate_details_note"));
                 crate::scenario::publish_target("prefs:frame_rate_details", response.rect);
             });
             let profile = setting::profile_operations(app, ui).backing_on_hover_text(tr!(app, "prefs.profile_operations_note"));
             crate::scenario::publish_target("prefs:profile_operations", profile.rect);
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 ui_kit::settings_inline_note(ui, tr!(app, "prefs.graphics_page.status_chips"));
                 for (id, label, help) in [
                     ("viewport_analysis_status", "ui.analysis", "prefs.viewport_analysis_status_help"),
@@ -354,7 +354,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 });
             });
             // Only badges tell moving joints from the rest.
-            ui.add_enabled_ui(app.preferences.joint_symbols != crate::joint_symbols::RING_AND_AXIS, |ui| {
+            ui_kit::settings_search::enabled_group(ui, app.preferences.joint_symbols != crate::joint_symbols::RING_AND_AXIS, |ui| {
                 let response = setting::highlight_moving_joints(app, ui).on_hover_text(tr!(app, "prefs.highlight_moving_joints_help"));
                 crate::scenario::publish_handle("prefs:highlight_moving_joints", response.rect.center());
             });
@@ -389,7 +389,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let reference = setting::reference_geometry_through_bodies(app, ui)
                 .backing_on_hover_text(tr!(app, "settings.reference_geometry_through_bodies_help"));
             crate::scenario::publish_target("dialog:Show reference geometry through bodies", reference.rect);
-            ui.add_enabled_ui(app.ui.show_grid, |ui| {
+            ui_kit::settings_search::enabled_group(ui, app.ui.show_grid, |ui| {
                 setting::grid_follows_view(app, ui).backing_on_hover_text(tr!(app, "ui.grid_follows_view_hint"));
             });
             let response = setting::single_surface_analysis(app, ui).backing_on_hover_text(tr!(app, "prefs.single_surface_analysis_help"));
@@ -656,7 +656,7 @@ fn graphics_card_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     let pending =
         app.services.graphics_adapter_at_start.as_deref().is_some_and(|at_start| !same_graphics_card(&app.preferences.graphics_adapter, at_start));
     let row_width = (label_width + t.space_14 + t.space_24 * 10.0).min(ui.available_width());
-    ui.horizontal_wrapped(|ui| {
+    ui_kit::settings_search::wrapped_row(ui, |ui| {
         ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui_kit::settings_form(ui, label_width, |ui| {
                 ui_kit::settings_row_help(ui, tr!(app, "prefs.graphics_card"), tr!(app, "prefs.graphics_card_restart"), |ui| {

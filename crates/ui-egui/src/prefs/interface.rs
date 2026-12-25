@@ -797,7 +797,7 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
             );
         });
         ui_kit::settings_section(ui, "toolbar_tabs", tr!(app, "prefs.toolbar_tabs"), |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 for tab in crate::workspace::choosable_tabs() {
                     let label = crate::toolbar::tab_title(app, tab);
                     let on = crate::workspace::tab_turned_on(app, tab);

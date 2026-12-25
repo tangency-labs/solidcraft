@@ -123,7 +123,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     "Show values beside their handles in the view",
                 ),
             ] {
-                ui.horizontal_wrapped(|ui| {
+                ui_kit::settings_search::wrapped_row(ui, |ui| {
                     let response = setting(app, ui);
                     let show_wheel = target == "step_values" && app.preferences.step_values;
                     let help = if show_wheel && app.preferences.wheel_focused_only { "prefs.wheel_focused_only_tip" } else { help };
@@ -243,7 +243,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui_kit::text(ui, tr!(app, "ui.sheet_page.calibration_note"), ui_kit::Text::Hint("drawing_calibration"));
         });
         ui_kit::settings_section(ui, "orientation", tr!(app, "prefs.orientation"), |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = t.space_10;
                 for (id, label, y_up) in [("z", "Z up", false), ("y", "Y up", true)] {
                     let subtitle = Some(if id == "z" { tr!(app, "prefs.default") } else { "" });
@@ -261,7 +261,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 let response = setting::offer_stand_up(app, ui).backing_on_hover_text(tr!(app, "prefs.stand_up_note"));
                 crate::scenario::publish_target("prefs:offer_stand_up", response.rect);
                 if !crate::ui_kit::settings_search::suppress_chrome(ui) {
@@ -293,14 +293,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 });
             });
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 let remember = setting::remember_stand_up(app, ui).on_hover_text(tr!(app, "prefs.remember_stand_up_note"));
                 crate::scenario::publish_handle("prefs:remember_stand_up", remember.rect.center());
                 if ui_kit::button(ui, tr!(app, "prefs.forget_stand_up"), ui_kit::Button::Normal).clicked() {
                     forget_stand_up(app);
                 }
             });
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 let reuse = setting::reuse_imports(app, ui).on_hover_text(tr!(app, "prefs.reuse_imports_note"));
                 crate::scenario::publish_handle("prefs:reuse_imports", reuse.rect.center());
                 let clear = ui_kit::button(ui, tr!(app, "prefs.clear_imports"), ui_kit::Button::Normal);
@@ -350,7 +350,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let response = setting::update_changed_links(app, ui);
             crate::scenario::publish_target("prefs:update_changed_links", response.rect);
             crate::scenario::publish_target("dialog:Update changed linked designs when a tab comes back", response.rect);
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 let response = setting::double_click_components(app, ui).backing_on_hover_text(tr!(app, "prefs.design_tools.double_click_help"));
                 crate::scenario::publish_target("prefs:double_click_components", response.rect);
                 crate::scenario::publish_target("dialog:Double-click a component to activate it, or to edit a linked one in place", response.rect);
@@ -369,7 +369,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let response = setting::joint_moving_first(app, ui);
             crate::scenario::publish_target("prefs:joint_moving_first", response.rect);
 
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 let response = setting::joint_drag_trackball(app, ui).backing_on_hover_text(tr!(app, "prefs.joint_drag_trackball_help"));
                 crate::scenario::publish_target("prefs:joint_drag_trackball", response.rect);
                 if !crate::ui_kit::settings_search::suppress_chrome(ui) {
@@ -377,7 +377,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             });
             // Components pasted from another design go to the target's origin (#17621).
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 let response = setting::paste_components_at_origin(app, ui);
                 crate::scenario::publish_target("prefs:paste_components_at_origin", response.rect);
                 if !crate::ui_kit::settings_search::suppress_chrome(ui) {
@@ -396,7 +396,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             ui_kit::text(ui, tr!(app, "ui.weld.standard.help"), ui_kit::Text::Hint("weld_symbol_standard"));
             for id in ["ui.weld.standard.jis", "ui.weld.standard.gb", "ui.weld.standard.gost"] {
-                ui.add_enabled_ui(false, |ui| ui_kit::text(ui, app.tr_by_id(id), ui_kit::Text::Inline));
+                ui_kit::settings_search::enabled_group(ui, false, |ui| ui_kit::text(ui, app.tr_by_id(id), ui_kit::Text::Inline));
             }
         });
     });
@@ -432,7 +432,7 @@ fn export_name(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
             ui_kit::text(ui, &tr!("prefs.slicer_file_name_sample", name = &format!("{sample}.3mf")), ui_kit::Text::Hint("slicer_file_name"));
         }
         // GLB export's node tree (#5296); off writes the flat file of SolidCraft 0.40.
-        ui.horizontal_wrapped(|ui| {
+        ui_kit::settings_search::wrapped_row(ui, |ui| {
             let response = setting::glb_export_hierarchy(app, ui);
             crate::scenario::publish_target("prefs:glb_export_hierarchy", response.rect);
             if !crate::ui_kit::settings_search::suppress_chrome(ui) {
@@ -440,7 +440,7 @@ fn export_name(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
             }
         });
         // STEP assembly export occurrence `:n` index suffixes (#31153).
-        ui.horizontal_wrapped(|ui| {
+        ui_kit::settings_search::wrapped_row(ui, |ui| {
             let response = setting::step_export_instance_suffix(app, ui);
             crate::scenario::publish_target("prefs:step_export_instance_suffix", response.rect);
             if !crate::ui_kit::settings_search::suppress_chrome(ui) {
