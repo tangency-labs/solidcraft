@@ -551,6 +551,23 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
         assert_eq!(r["omitted"], json!([format!("{what} ({command})")]), "{command}");
         run(&mut s, "edit.undo", json!({}));
     }
+    // No command sets an origin by itself: inserting a library's part does.
+    let arm = s.doc.components.iter().find(|c| c.name == "Arm").unwrap().id;
+    let origin = solidcraft_doc::part_origin::PartOrigin {
+        library: "fasteners".into(),
+        name: None,
+        version: "1.2.0".into(),
+        author: None,
+        license: None,
+        repository: None,
+        tag: None,
+        file: "arm.sc".into(),
+        sha256: "0".repeat(64),
+    };
+    s.doc_mut().set_part_origin(arm, Some(origin)).unwrap();
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    assert_eq!(r["omitted"], json!(["component origins (the library a part came from)"]));
+    s.doc_mut().set_part_origin(arm, None).unwrap();
     // A one-time mirror needs only the copy and its placement.
     run(&mut s, "component.mirror", json!({"components": ["Arm"], "plane": "YZ", "follow": false}));
     let r = run(&mut s, "timeline.export_script", json!({}));
