@@ -5193,18 +5193,27 @@ mod tests {
     /// tolerance times its area (under 100).
     #[test]
     fn a_ring_with_a_bore_of_degree_eleven_shells_closed_on_either_side_of_the_axis() {
+        // `2 + 0.3 sin(1.3 i)` for i from 0 to 11
+        const BORE: [f64; 12] = [
+            2.0,
+            2.289067455625158,
+            2.1546504115464393,
+            1.7936701522448077,
+            1.734963603283954,
+            2.0645359964263448,
+            2.2995630036123815,
+            2.095729508704806,
+            1.751652059274304,
+            1.7714049248242905,
+            2.1260501110479924,
+            2.296031589282384,
+        ];
         let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
         for side in [1.0, -1.0] {
-            let points = (0..12)
-                .map(|i| {
-                    let i = f64::from(i);
-                    [
-                        side * (2.0 + 0.3 * (1.3 * i).sin()),
-                        0.0,
-                        -3.0 + 6.0 * i / 11.0,
-                        1.0,
-                    ]
-                })
+            let points = BORE
+                .iter()
+                .zip(0..12)
+                .map(|(x, i)| [side * x, 0.0, -3.0 + 6.0 * f64::from(i) / 11.0, 1.0])
                 .collect::<Vec<_>>();
             let (low, high) = (points[0], points[11]);
             let profile = [

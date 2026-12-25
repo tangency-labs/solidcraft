@@ -3560,9 +3560,9 @@ mod tests {
             let nurb = NurbCurve::new(net, 11, knots).unwrap();
             Curve::from(BSplineCurve::from_nurb(nurb, 11, false))
         };
-        let behind = profile(&|i| -2.0 + 0.3 * (1.3 * i).sin());
-        let ahead = profile(&|i| 2.0 - 0.3 * (1.3 * i).sin());
-        let across = profile(&|i| -1.0 + 2.0 * i / 11.0 + 0.3 * (1.3 * i).sin());
+        let behind = profile(&|i| -2.0 + 0.3 * det::sin(1.3 * i));
+        let ahead = profile(&|i| 2.0 - 0.3 * det::sin(1.3 * i));
+        let across = profile(&|i| -1.0 + 2.0 * i / 11.0 + 0.3 * det::sin(1.3 * i));
         let mut wrong = Vec::new();
         for (name, gen, want) in [
             ("behind", &behind, -1.0),
@@ -3582,9 +3582,9 @@ mod tests {
             ];
             let nurb = NurbCurve::new(net, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
             let gen = Curve::from(BSplineCurve::from_nurb(nurb, 2, false));
-            match side(&gen) {
-                Ok(got) if got == 1.0 => {}
-                got => wrong.push(format!("middle weight {weight}: side {got:?}, not 1")),
+            let got = side(&gen);
+            if got.as_ref().ok() != Some(&1.0) {
+                wrong.push(format!("middle weight {weight}: side {got:?}, not 1"));
             }
         }
         for (name, gen) in [("behind", &behind), ("ahead", &ahead)] {
@@ -3611,7 +3611,7 @@ mod tests {
                             }
                         }
                         Ok(None) => {
-                            wrong.push(format!("{name}, swapped {swap}, by {d}: no offset"))
+                            wrong.push(format!("{name}, swapped {swap}, by {d}: no offset"));
                         }
                         Err(e) => wrong.push(format!("{name}, swapped {swap}, by {d}: {e}")),
                     }
