@@ -7663,6 +7663,62 @@ fn offset_corners_show_for_several_faces_or_a_chain() {
     assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1, expected);
 }
 
+/// The window remembers Advanced as it was left, folded by a plain offset too: one saved with a
+/// tolerance opens it once, leaves it folded after that if the user folds it, and opens it again
+/// the next time it is edited. A tolerance remembered for a new offset opens it as well.
+#[test]
+fn offset_opens_advanced_for_a_saved_tolerance_after_a_plain_one_left_it_folded() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let points = [Vec3::new(20.0, 15.0, 20.0), Vec3::new(40.0, 15.0, 10.0)];
+    let id = h
+        .app
+        .run(
+            "surface.offset",
+            json!({"faces": [[20, 15, 20], [40, 15, 10]], "body": "Block", "distance": "6 mm", "tolerance": "0.02 mm", "body_name": "Shifted"}),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let saved = h.app.session.doc.feature(id).unwrap().kind.clone();
+    let start = |h: &mut Harness| {
+        h.app.session.selection = points.map(|p| crate::dialogs::face_sel_on(&h.app.session, Some("Block"), p).unwrap()).to_vec();
+        h.app.start("surface.offset");
+        h.frames(4);
+        assert!(scenario::rect_of("dialog:section:Advanced").is_some(), "two faces have the section");
+    };
+    let in_view = || scenario::rect_of("dialog:row:Tolerance").is_some();
+    let press = |h: &mut Harness, step: Value| {
+        h.step(&step).unwrap();
+        h.frames(4);
+    };
+    start(&mut h);
+    assert!(!in_view(), "a plain offset leaves Advanced folded");
+    press(&mut h, json!({"widget": "Cancel"}));
+    assert!(h.app.dialog.is_none());
+
+    for _ in 0..2 {
+        h.app.edit_feature(id);
+        h.frames(4);
+        assert!(in_view(), "the saved tolerance is in view");
+        press(&mut h, json!({"click": {"handle": "dialog:section:Advanced"}}));
+        assert!(!in_view(), "folded by the user, it stays folded");
+        press(&mut h, json!({"widget": "OK"}));
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        assert_eq!(h.app.session.doc.feature(id).unwrap().kind, saved);
+    }
+
+    h.app.preferences.remember_dialog_values = true;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let edited = h.app.dialog.clone().unwrap();
+    press(&mut h, json!({"click": {"handle": "dialog:section:Advanced"}}));
+    press(&mut h, json!({"widget": "Cancel"}));
+    crate::dialogs::remember(&mut h.app, &edited);
+    start(&mut h);
+    assert!(in_view(), "the remembered tolerance is in view");
+}
+
 form_case!(surface_untrim_outer_boundary, "surface.untrim", ["Holes", "ui.untrim_outer"]);
 
 /// Untrim offers the full turn on a face that turns round an axis only. The choice changes the

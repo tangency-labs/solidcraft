@@ -36,6 +36,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             // Saved before the choice (#32027): each face moves on its own.
             apart: bool = false => corners.is_none_or(|c| c == solidcraft_engine::kernel::OffsetCorners::Apart),
             tolerance: String = String::new() => tolerance.as_ref().map(ToString::to_string).unwrap_or_default(),
+            // Open Advanced, which holds the tolerance, once when it is next drawn (one is in use).
+            show_advanced: bool = false => tolerance.is_some(),
         } => json!({"distance": distance, "corners": if *apart { "apart" } else { "extended" }});
         Stitch("surface.stitch", "STITCH", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
             FeatureKind::Stitch { tolerance, allow_open, stays_surface, .. }) {
@@ -867,7 +869,7 @@ pub(crate) fn rows(
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
         }
-        Surf::Offset { distance, chain, apart, tolerance } => {
+        Surf::Offset { distance, chain, apart, tolerance, show_advanced } => {
             enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
             // Corners and the tolerance are about faces that share an edge: one face alone has none.
             let several = *chain || items(inputs, 0).len() > 1;
@@ -887,7 +889,8 @@ pub(crate) fn rows(
                     [Field::advanced(
                         "offset_advanced",
                         vec![Field::expr("offset_tolerance", "Tolerance", tolerance, "0.01 mm").with_help(tr!("ui.offset_tolerance_tip"))],
-                    )],
+                    )
+                    .reveal(std::mem::take(show_advanced))],
                 );
             }
         }
