@@ -3856,11 +3856,9 @@ fn a_projection_past_the_edge_that_a_later_edit_cuts_short_warns() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "arm", "expression": "3 mm"}));
     run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [0, 10, 0], "body_name": "W"}));
-    for (operation, corner, size) in [
-        ("cut", [12, 5, 2], json!([6, 20, 6])),
-        ("join", [30, 4, 0], json!([2, 16, 10])),
-        ("join", [20, 4, 0], json!([10, 3, "arm"])),
-    ] {
+    for (operation, corner, size) in
+        [("cut", [12, 5, 2], json!([6, 20, 6])), ("join", [30, 4, 0], json!([2, 16, 10])), ("join", [20, 4, 0], json!([10, 3, "arm"]))]
+    {
         let params = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "operation": operation, "targets": ["W"]});
         run(&mut s, "solid.box", params);
     }
@@ -3874,7 +3872,8 @@ fn a_projection_past_the_edge_that_a_later_edit_cuts_short_warns() {
     run(&mut s, "sketch.finish", json!({}));
     let mut seen = |arm: &str| {
         run(&mut s, "parameters.change", json!({"name": "arm", "expression": arm}));
-        let wires = &s.model.state().sketch(sketch).unwrap().sketch.wires;
+        let state = s.model.state();
+        let wires = &state.sketch(sketch).unwrap().sketch.wires;
         let length = wires[0].pts[0].dist(*wires[0].pts.last().unwrap());
         (length.round(), s.model.result(sketch).and_then(|r| r.warning.clone()))
     };
