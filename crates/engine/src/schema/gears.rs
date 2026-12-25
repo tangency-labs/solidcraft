@@ -11,6 +11,7 @@ pub struct GearInsertParams {
     /// Module in millimetres: pitch diameter divided by tooth count. Above 0.
     pub module: f64,
     /// Number of teeth, 6 to 1000.
+    #[schemars(range(min = 6, max = 1000))]
     pub teeth: u32,
     /// Pressure angle in degrees, above 0 and at most 35 (default 20).
     #[serde(default)]
@@ -27,9 +28,11 @@ pub struct GearInsertParams {
     /// Points along each tooth flank, 2 to 64 (default 8). More points follow the involute
     /// more closely and build more slowly.
     #[serde(default)]
+    #[schemars(range(min = 2, max = 64))]
     pub flank_points: Option<u32>,
     /// Clearance coefficient from 0 to 0.6 of the module (default 0.25): the roots lie `module × (1 + clearance - profile_shift)` inside the pitch circle.
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 0.6))]
     pub clearance: Option<f64>,
     /// `thinner` (default): the backlash is taken off the teeth. `thicker`: it is added to them, for a mate that carries the whole clearance.
     #[serde(default)]
@@ -50,6 +53,7 @@ pub struct GearInsertParams {
     /// Helix angle on the pitch circle in degrees, from -45 to 45 (default 0: straight teeth).
     /// The teeth turn over the face width; a positive angle is a right-hand helix.
     #[serde(default)]
+    #[schemars(range(min = -45.0, max = 45.0))]
     pub helix_angle: Option<f64>,
     /// External helical gears only: two mirrored halves, each half the face width (default false).
     #[serde(default)]
@@ -60,7 +64,9 @@ pub struct GearInsertParams {
 }
 
 /// Change an inserted gear's values and rebuild its teeth in place; the component, its placement
-/// and its joints stay. One undo step.
+/// and its joints stay. A straight external gear without a built-in bore can keep holes
+/// drilled at positions after insertion. If an edit cannot keep them it leaves the design
+/// unchanged. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct GearEditParams {
@@ -71,6 +77,7 @@ pub struct GearEditParams {
     pub module: Option<f64>,
     /// New number of teeth, 6 to 1000.
     #[serde(default)]
+    #[schemars(range(min = 6, max = 1000))]
     pub teeth: Option<u32>,
     /// New pressure angle in degrees.
     #[serde(default)]
@@ -86,12 +93,14 @@ pub struct GearEditParams {
     pub backlash: Option<f64>,
     /// New clearance coefficient from 0 to 0.6 of the module : the roots lie `module × (1 + clearance - profile_shift)` inside the pitch circle.
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 0.6))]
     pub clearance: Option<f64>,
     /// `thinner`: the backlash is taken off the teeth. `thicker`: it is added to them, for a mate that carries the whole clearance.
     #[serde(default)]
     pub backlash_direction: Option<String>,
     /// New points per flank, 2 to 64.
     #[serde(default)]
+    #[schemars(range(min = 2, max = 64))]
     pub flank_points: Option<u32>,
     /// Make it an internal gear (true) or an external one (false).
     #[serde(default)]
@@ -105,8 +114,9 @@ pub struct GearEditParams {
     /// New offset of the axle hole along +X in millimetres.
     #[serde(default)]
     pub bore_offset: Option<f64>,
-    /// New helix angle in degrees; 0 makes the teeth straight.
+    /// New helix angle in degrees, from -45 to 45; 0 makes the teeth straight.
     #[serde(default)]
+    #[schemars(range(min = -45.0, max = 45.0))]
     pub helix_angle: Option<f64>,
     /// Make it a double helical gear (true) or not (false).
     #[serde(default)]

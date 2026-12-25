@@ -1,26 +1,50 @@
 {
   "en": {
-    "plugin_install.folder_deferred": "Asked when first needed"
+    "plugin_install.folder_deferred": "Asked when first needed",
+    "ui.plugin_folder_ask_kept": "Your choice is kept, so {plugin} can use this folder again later. You can change or remove it in Preferences > Plugins.",
+    "ui.plugin_folder_ask_purpose": "What for: {purpose}",
+    "ui.plugin_folder_ask_title": "{plugin} asks for a folder"
   },
   "ar": {
-    "plugin_install.folder_deferred": "يُطلب عند الحاجة إليه لأول مرة"
+    "plugin_install.folder_deferred": "يُطلب عند الحاجة إليه لأول مرة",
+    "ui.plugin_folder_ask_kept": "يُحفظ اختيارك، لذا يمكن لـ {plugin} استخدام هذا المجلد مرة أخرى لاحقًا. يمكنك تغييره أو إزالته من التفضيلات > الإضافات.",
+    "ui.plugin_folder_ask_purpose": "الغرض: {purpose}",
+    "ui.plugin_folder_ask_title": "يطلب {plugin} مجلدًا"
   },
   "de": {
-    "plugin_install.folder_deferred": "Wird beim ersten Bedarf angefragt"
+    "plugin_install.folder_deferred": "Wird beim ersten Bedarf angefragt",
+    "ui.plugin_folder_ask_kept": "Ihre Wahl wird gespeichert, sodass {plugin} diesen Ordner später wieder verwenden kann. Sie können sie unter Einstellungen > Plugins ändern oder entfernen.",
+    "ui.plugin_folder_ask_purpose": "Wofür: {purpose}",
+    "ui.plugin_folder_ask_title": "{plugin} fragt nach einem Ordner"
   },
   "he": {
-    "plugin_install.folder_deferred": "יתבקש בעת הצורך הראשון"
+    "plugin_install.folder_deferred": "יתבקש בעת הצורך הראשון",
+    "ui.plugin_folder_ask_kept": "הבחירה שלך נשמרת, כך ש-{plugin} יוכל להשתמש בתיקייה הזו שוב בהמשך. אפשר לשנות או להסיר אותה בהעדפות > תוספים.",
+    "ui.plugin_folder_ask_purpose": "לשם מה: {purpose}",
+    "ui.plugin_folder_ask_title": "{plugin} מבקש תיקייה"
   },
   "ja": {
-    "plugin_install.folder_deferred": "初めて必要になったときに確認します"
+    "plugin_install.folder_deferred": "初めて必要になったときに確認します",
+    "ui.plugin_folder_ask_kept": "選択は保存され、{plugin} は後でこのフォルダーを再び使用できます。環境設定 > プラグインで変更または削除できます。",
+    "ui.plugin_folder_ask_purpose": "用途: {purpose}",
+    "ui.plugin_folder_ask_title": "{plugin} がフォルダーを求めています"
   },
   "ko": {
-    "plugin_install.folder_deferred": "처음 필요할 때 요청합니다"
+    "plugin_install.folder_deferred": "처음 필요할 때 요청합니다",
+    "ui.plugin_folder_ask_kept": "선택한 내용은 저장되므로 {plugin}에서 나중에 이 폴더를 다시 사용할 수 있습니다. 환경설정 > 플러그인에서 변경하거나 제거할 수 있습니다.",
+    "ui.plugin_folder_ask_purpose": "용도: {purpose}",
+    "ui.plugin_folder_ask_title": "{plugin}에서 폴더를 요청합니다"
   },
   "vi": {
-    "plugin_install.folder_deferred": "Hỏi khi cần lần đầu"
+    "plugin_install.folder_deferred": "Hỏi khi cần lần đầu",
+    "ui.plugin_folder_ask_kept": "Lựa chọn của bạn được lưu lại, nên {plugin} có thể dùng lại thư mục này sau. Bạn có thể thay đổi hoặc xóa trong Tùy chọn > Plugin.",
+    "ui.plugin_folder_ask_purpose": "Mục đích: {purpose}",
+    "ui.plugin_folder_ask_title": "{plugin} yêu cầu một thư mục"
   },
   "zh": {
-    "plugin_install.folder_deferred": "首次需要时询问"
+    "plugin_install.folder_deferred": "首次需要时询问",
+    "ui.plugin_folder_ask_kept": "您的选择会被保存，{plugin} 以后可以再次使用此文件夹。您可以在“首选项 > 插件”中更改或移除。",
+    "ui.plugin_folder_ask_purpose": "用途：{purpose}",
+    "ui.plugin_folder_ask_title": "{plugin} 请求一个文件夹"
   }
 }

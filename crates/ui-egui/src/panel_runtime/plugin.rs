@@ -21,6 +21,8 @@ pub(super) const MAX_DEFAULT_HEIGHT: f32 = 1200.0;
 struct Snapshot {
     panels: BTreeMap<String, PanelSnapshot>,
     images: BTreeMap<String, BTreeMap<String, String>>,
+    /// Each plugin's package folder, for the pictures its kit controls show.
+    folders: BTreeMap<String, String>,
     actions: VecDeque<QueuedAction>,
     visibility: BTreeMap<(u64, String, String), u64>,
     document: String,
@@ -198,6 +200,7 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
         snapshot.run_failures.clone_from(&app.session.plugin_state.run_failures);
         snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
         snapshot.images.clear();
+        snapshot.folders.clone_from(&app.session.plugin_state.packages);
         for plugin in app.plugin_menu.listed.iter().chain(crate::plugin_slots::discovered_plugins(app)) {
             if !plugin.images.is_empty() && snapshot.panels.values().any(|panel| panel.plugin == plugin.id) {
                 snapshot.images.insert(plugin.id.clone(), plugin.images.clone());
@@ -214,28 +217,12 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
             current.panels.values().find(|panel| panel.plugin == plugin && panel.panel.id == event.panel && panel.approval == approval).cloned();
         drop(current);
         if let Some(panel) = panel {
-            let file = file_control(&panel.panel, &event.path);
-            // A change without a value asks the host to choose one: a file for a file control, a
-            // selection otherwise.
             if event.event == model::EventKind::Change && event.value.is_none() {
-                match file {
-                    Some(file) => browse_file(app, plugin, approval, entry, event, file),
-                    None => crate::plugin_menu::start_panel_picking(app, plugin, approval, entry, event),
-                }
+                crate::plugin_menu::start_panel_picking(app, plugin, approval, entry, event);
                 continue;
             }
-            let consent = match file.filter(|file| file.read) {
-                Some(_) => match file_consent(&plugin, &approval, &entry, &event) {
-                    Ok(consent) => consent,
-                    Err(reason) => {
-                        app.set_status(reason, true);
-                        continue;
-                    }
-                },
-                None => None,
-            };
             let params = json!({"approval":panel.approval,"params":event,"ui_event":event});
-            if let Err(reason) = crate::plugin_menu::run_panel(app, format!("{plugin}.{entry}"), params, consent) {
+            if let Err(reason) = crate::plugin_menu::run_panel(app, format!("{plugin}.{entry}"), params) {
                 app.set_status(reason, true);
             }
         }
@@ -365,58 +352,6 @@ fn claim_default_height(app: &mut crate::SolveApp, instance: &InstanceId, height
     Ok(())
 }
 
-/// A declared `file` control: what its file dialog shows, and whether it grants the chosen file.
-#[derive(Debug, PartialEq)]
-pub(super) struct FileControl {
-    pub(super) label: String,
-    pub(super) extensions: Vec<String>,
-    pub(super) read: bool,
-}
-
-pub(super) fn file_control(panel: &model::PanelSpec, id: &str) -> Option<FileControl> {
-    let node = panel.control_node(id).filter(|node| node.get("control").and_then(serde_json::Value::as_str) == Some("file"))?;
-    let text = |name: &str| node.get(name).and_then(serde_json::Value::as_str).unwrap_or_default();
-    Some(FileControl {
-        label: text("label").into(),
-        extensions: crate::ui_kit::plugin_ui::extensions(text("extensions")).unwrap_or_default(),
-        read: text("grant") == "read",
-    })
-}
-
-/// Open the file dialog for a file control; the chosen path goes back as its change.
-fn browse_file(app: &mut crate::SolveApp, plugin: String, approval: String, entry: String, event: model::UiEvent, file: FileControl) {
-    let extensions: Vec<&str> = file.extensions.iter().map(String::as_str).collect();
-    app.pick_file(&file.label, &extensions, move |app, path| {
-        if let Some(path) = path {
-            queue_selection(app, plugin, approval, entry, model::UiEvent { value: Some(model::UiValue::Text(path)), ..event });
-        }
-    });
-}
-
-/// The user chose or pasted this file in a file control with `grant: read`: consent to read it,
-/// for this one run of its entry. The engine checks the control again in the approved manifest.
-pub(super) fn file_consent(
-    plugin: &str,
-    approval: &str,
-    entry: &str,
-    event: &model::UiEvent,
-) -> Result<Option<solidcraft_engine::plugin::folders::DialogFolders>, String> {
-    use solidcraft_engine::plugin::folders;
-    let Some(model::UiValue::Text(path)) = event.value.as_ref().filter(|value| !matches!(value, model::UiValue::Text(path) if path.is_empty()))
-    else {
-        return Ok(None);
-    };
-    let file = folders::chosen(std::path::Path::new(path), folders::Chosen::File).map_err(|error| error.to_string())?;
-    Ok(Some(folders::DialogFolders {
-        plugin: plugin.into(),
-        approval: approval.into(),
-        entry: entry.into(),
-        folders: Vec::new(),
-        files: vec![solidcraft_engine::plugin::FileGrant { name: event.path.clone(), folder: file, read: true, write: false }],
-    }))
-}
-
-/// Queue an event that the host completed (a selection picked, a file chosen) as a panel action.
 pub(crate) fn queue_selection(app: &crate::SolveApp, plugin: String, approval: String, entry: String, event: model::UiEvent) {
     if let Some(integration) = app.panel_runtime.as_ref()
         && let Ok(mut state) = integration.plugins.0.try_borrow_mut()
@@ -512,6 +447,8 @@ impl PanelController for PluginController {
         }
         let units = panel.units.as_str();
         let images = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.images.get(&panel.plugin).cloned());
+        let folder = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.folders.get(&panel.plugin).cloned());
+        ui.ctx().data_mut(|data| data.insert_temp(folder_id(&panel.plugin), folder));
         let mut events = Vec::new();
         ui.push_id((&context.workspace.0, &self.id), |ui| {
             draw_with_images(ui, &panel, images.as_ref(), panel.panel.layout.root, &mut events, units, 0);
@@ -543,11 +480,52 @@ fn event(panel: &PanelSnapshot, kind: model::EventKind, path: &str, row: Option<
 }
 pub(super) type Actions = Vec<(String, model::UiEvent)>;
 
+/// The edits of a field a [`Draft`] waits for.
+const MAX_PENDING_EDITS: usize = 64;
+
+/// What a form field shows while the plugin has yet to answer its newest edit. The next edit goes on
+/// from this, not from the older value still in the panel's data.
 #[derive(Clone)]
-struct TextDraft {
-    observed_source: String,
-    value: String,
-    submitted: Option<String>,
+struct Draft<T> {
+    observed_source: T,
+    value: T,
+    /// The source values that will acknowledge the edits not answered yet, oldest first.
+    submitted: Vec<T>,
+}
+
+impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
+    /// The field's draft, brought up to date with the panel's `source` value.
+    fn load(ui: &egui::Ui, id: egui::Id, source: T) -> Self {
+        let Some(mut draft) = ui.ctx().data_mut(|data| data.get_temp::<Self>(id)) else {
+            return Self { observed_source: source.clone(), value: source, submitted: Vec::new() };
+        };
+        if draft.observed_source != source {
+            // Only an observed acknowledgement of the latest edit ends its pending state: one of an
+            // older edit, also an equal one (up, up, down), leaves the newer ones pending. It keeps
+            // the value as it was typed: one converted between units may differ in its last bit.
+            if let Some(at) = draft.submitted.iter().position(|submitted| *submitted == source) {
+                draft.submitted.drain(..=at);
+            } else if draft.submitted.is_empty() {
+                draft.value.clone_from(&source);
+            }
+            draft.observed_source = source;
+        }
+        draft
+    }
+
+    /// Keep the draft after its control drew. `submitted` is the source value that will
+    /// acknowledge an edit made in this frame; a `finished` edit goes back to following the panel.
+    fn store(mut self, ui: &egui::Ui, id: egui::Id, submitted: Option<T>, finished: bool) {
+        self.submitted.extend(submitted);
+        // The plugin may answer only some of the edits: the oldest are forgotten.
+        let forgotten = self.submitted.len().saturating_sub(MAX_PENDING_EDITS);
+        self.submitted.drain(..forgotten);
+        if finished {
+            self.submitted.clear();
+            self.value.clone_from(&self.observed_source);
+        }
+        ui.ctx().data_mut(|data| data.insert_temp(id, self));
+    }
 }
 
 fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
@@ -785,20 +763,17 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
     use crate::ui_kit::plugin_ui;
     let prefix = format!("plugin-panel:{}:{}", panel.plugin, panel.panel.id);
     let data = |path: &str| panel.data.get(path).map(ui_value_json);
-    // The browser build has no file dialog.
-    let browse = (!cfg!(target_arch = "wasm32")).then(|| tr!("ui.plugin_dialog_browse"));
-    let read_once = tr!("ui.plugin_panel_file_read_once");
-    let host = plugin_ui::Host { prefix: &prefix, data: &data, browse, read_once };
+    let pictures = ui.ctx().data(|data| data.get_temp::<Option<String>>(folder_id(&panel.plugin))).flatten().map(|folder| {
+        let folder = std::path::PathBuf::from(folder);
+        let approval = panel.approval.clone();
+        let read = move |ctx: &egui::Context, path: &str| crate::plugin_images::panel_picture(ctx, &folder, &approval, path);
+        std::sync::Arc::new(read) as plugin_ui::Pictures
+    });
+    let host = plugin_ui::Host { prefix: &prefix, data: &data, pictures };
     // Every `on_*` prop was checked against the manifest's command entries at install.
-    match plugin_ui::draw(ui, &controls.root, &host, &|_| true) {
-        Ok(drawn) => {
-            // Browse asks the host for a file: a change without a value, sent once chosen.
-            if let Some(browse) = drawn.browse
-                && let Some(entry) = controls.node(&browse.id).and_then(|node| node.get("on_change")).and_then(serde_json::Value::as_str)
-            {
-                actions.push((entry.into(), event(panel, model::EventKind::Change, &browse.id, None, None)));
-            }
-            for fired in drawn.fired {
+    match plugin_ui::draw(ui, &controls.root, panel.ui_version, &host, &|_| true) {
+        Ok(fired) => {
+            for fired in fired {
                 let (kind, row) = match fired.kind {
                     plugin_ui::EventKind::Press => {
                         (model::EventKind::Press, ui.ctx().data_mut(|data| data.get_temp::<Option<String>>(panel_selection_id(panel))).flatten())
@@ -819,6 +794,10 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
             ui.label(tr!("ui.plugin_panel_newer"));
         }
     }
+}
+
+fn folder_id(plugin: &str) -> egui::Id {
+    egui::Id::unique(("plugin-folder", plugin))
 }
 
 fn ui_value_json(value: &model::UiValue) -> serde_json::Value {
@@ -942,26 +921,33 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
                 }
             }
             model::FieldKind::Number | model::FieldKind::Length | model::FieldKind::Angle => {
-                let mut value = match current {
+                let source = match current {
                     Some(model::UiValue::Number(value)) => *value,
                     Some(model::UiValue::Integer(value)) => *value as f64,
                     _ => 0.0,
                 };
                 let (scale, unit) = crate::prefs::unit_scale(units);
                 let scale = if field.kind == model::FieldKind::Length { scale } else { 1.0 };
-                value *= scale;
                 let suffix = match field.kind {
                     model::FieldKind::Length => format!(" {unit}"),
                     model::FieldKind::Angle => "°".into(),
                     _ => String::new(),
                 };
-                if crate::ui_kit::row(ui, &field.label, |ui| {
-                    crate::ui_kit::number_field(ui, &mut value, f64::NEG_INFINITY..=f64::INFINITY, 0.1, &suffix)
-                })
-                .changed()
-                {
-                    changed = Some(model::UiValue::Number(value / scale));
+                // A draft is in the unit it was typed in: any change of units, a switch back too,
+                // starts again from the panel's value.
+                let id = ui.scope_id().with(&path);
+                let unit = id.with("unit");
+                if ui.ctx().data_mut(|data| data.get_temp::<String>(unit)).is_some_and(|was| was != suffix) {
+                    ui.ctx().data_mut(|data| data.remove::<Draft<f64>>(id));
                 }
+                ui.ctx().data_mut(|data| data.insert_temp(unit, suffix.clone()));
+                let mut draft = Draft::load(ui, id, source * scale);
+                let response = crate::ui_kit::row(ui, &field.label, |ui| {
+                    crate::ui_kit::number_field(ui, &mut draft.value, f64::NEG_INFINITY..=f64::INFINITY, 0.1, &suffix)
+                });
+                let sent = response.changed().then(|| draft.value / scale);
+                changed = sent.map(model::UiValue::Number);
+                draft.store(ui, id, sent.map(|sent| sent * scale), !response.has_focus() && !response.dragged());
             }
             model::FieldKind::Selection => {
                 let text = value_text(current, None, units);
@@ -977,30 +963,11 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
             model::FieldKind::Text => {
                 let id = ui.scope_id().with(&path);
                 let source = value_text(current, None, units);
-                let mut draft = ui.ctx().data_mut(|data| data.get_temp::<TextDraft>(id)).unwrap_or_else(|| TextDraft {
-                    observed_source: source.clone(),
-                    value: source.clone(),
-                    submitted: None,
-                });
-                if draft.observed_source != source {
-                    // Only an observed acknowledgement of the latest edit ends its pending state.
-                    if draft.submitted.as_ref() == Some(&source) {
-                        draft.submitted = None;
-                    }
-                    draft.observed_source.clone_from(&source);
-                }
-                if draft.submitted.is_none() {
-                    draft.value.clone_from(&source);
-                }
+                let mut draft = Draft::load(ui, id, source);
                 let (_, response) = crate::ui_kit::row(ui, &field.label, |ui| crate::ui_kit::text_field_reserving(ui, &mut draft.value, "", 0.0));
-                if response.changed() {
-                    draft.submitted = Some(draft.value.clone());
-                    changed = Some(model::UiValue::Text(draft.value.clone()));
-                }
-                if response.lost_focus() {
-                    draft.submitted = None;
-                }
-                ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                let sent = response.changed().then(|| draft.value.clone());
+                changed = sent.clone().map(model::UiValue::Text);
+                draft.store(ui, id, sent, response.lost_focus());
             }
         });
         if let (Some(value), Some(entry)) = (changed, &field.on_change) {

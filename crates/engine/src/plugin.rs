@@ -81,6 +81,8 @@ pub struct Grants {
 pub struct UserState {
     /// One UI request's consent, never serialised or persisted. Consumed before entering a guest.
     pub dialog_folders: Option<folders::DialogFolders>,
+    /// The files chosen for the plugin run under way, on that run's own session only.
+    pub(crate) run_files: Vec<FileGrant>,
     /// Trusted interactive open only; never populated from command parameters.
     pub import_prompt: Option<import_consent::Prompt>,
     /// Settings location supplied by the app or tests; otherwise the user's native settings folder.
@@ -406,6 +408,12 @@ const FILE_COMMANDS: &[&str] = &[
     "component.relink",
     "component.replace_with_link",
     "component.update_links",
+    "drawing.image.add",
+    "drawing.open_file",
+    "drawing.print",
+    "drawing.save_file",
+    "drawing.template.import",
+    "drawing.template.save",
     "inspect.where_used",
     "motion.export",
     "motion.export_animation",
@@ -463,6 +471,12 @@ fn input_only_command(id: &str) -> bool {
             | "component.relink"
             | "component.replace_with_link"
             | "component.update_links"
+            | "drawing.create"
+            | "drawing.image.add"
+            | "drawing.open_file"
+            | "drawing.template.apply"
+            | "drawing.template.import"
+            | "drawing.title_block.logo"
             | "inspect.where_used"
             | "file.insert_step"
             | "file.insert_mesh"
@@ -471,6 +485,26 @@ fn input_only_command(id: &str) -> bool {
             | "sketch.insert_dxf"
             | "sketch.insert_svg"
     )
+}
+
+/// Whether a drawing command is accessing an external file (`template`/`source` on `drawing.create`
+/// or `drawing.template.apply`, non-null `path` on `drawing.export`, or non-null `file` on
+/// `drawing.title_block.logo`) so it needs the `file` group and granted-folder scope without
+/// forcing plugins that only perform document-only drawing operations (blank/built-in drawings,
+/// inline SVG/DXF export without `path`, or removing a logo with `file: null`) to request `file`
+/// (#33495).
+fn drawing_file_access(name: &str, params: &Value) -> bool {
+    match name {
+        "drawing.create" | "drawing.template.apply" => {
+            let file_template =
+                params.get("template").and_then(Value::as_str).is_some_and(|t| solidcraft_doc::drawing::template::built_in(t).is_none());
+            let file_source = name == "drawing.create" && params.get("source").and_then(Value::as_str).is_some();
+            file_template || file_source
+        }
+        "drawing.export" => params.get("path").is_some_and(|v| !v.is_null()),
+        "drawing.title_block.logo" => params.get("file").is_some_and(|v| !v.is_null()),
+        _ => false,
+    }
 }
 
 /// Whether a plugin changed the design, sketch being edited, pending moves, visibility, the
@@ -500,20 +534,40 @@ fn newly_failing<'a>(before: &Session, after: &'a Session) -> Option<&'a solidcr
 /// Publish a successful plugin transaction. Selection-only runs need a redraw and keep the live model.
 fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
+    let analysis = computed.analysis;
+    let limits = computed.thickness_limits.clone();
     if changed_by(live, &computed) {
-        return live.accept_computed(computed);
+        live.accept_computed(computed)?;
+        adopt_analysis(live, analysis, limits);
+        return Ok(());
     }
     if live.selection != computed.selection || live.selection_all_bodies != computed.selection_all_bodies {
         live.selection = computed.selection;
         live.selection_all_bodies = computed.selection_all_bodies;
         live.refresh_display();
     }
+    adopt_analysis(live, analysis, limits);
     live.plugin_state.link_changes = computed.plugin_state.link_changes;
     std::sync::Arc::make_mut(&mut live.plugin_state.link_reads).extend(computed.plugin_state.link_reads.iter().copied());
     for message in computed.log {
         live.echo(message);
     }
     Ok(())
+}
+
+/// A surface analysis the run turned on stays on, as after the same command called directly: the
+/// activation counts even when the settings match the live ones, which decides what a later
+/// single-analysis policy keeps. (The run starts with none, so it cannot be seen turning one off.)
+fn adopt_analysis(live: &mut Session, analysis: Option<crate::SurfaceAnalysis>, limits: [Option<String>; 3]) {
+    let Some(analysis) = analysis else { return };
+    live.analysis = Some(analysis);
+    if matches!(analysis, crate::SurfaceAnalysis::Thickness { .. }) {
+        // The limits' expressions go with their values, so they follow the parameters.
+        live.thickness_limits = limits;
+    }
+    live.analyses_off(Some(analysis.command()));
+    live.status_analysis_changed(Some(crate::status_items::StatusId::SurfaceAnalysis));
+    live.refresh_display();
 }
 
 /// Both the manifest and the user must approve a folder for the intended access.
@@ -564,9 +618,21 @@ pub fn command_group(id: &str) -> Option<&'static str> {
         // Markups are a file beside the design, with their pictures.
         "file" | "library" | "markup" => Some("file"),
         "settings" | "ui" | "diagnostics" => Some("app"),
-        _ if FILE_COMMANDS.contains(&id) || id.starts_with("sketch.insert_") => Some("file"),
+        _ if FILE_COMMANDS.contains(&id) => Some("file"),
         _ => None,
     }
+}
+
+/// The sensitive group of a command call given its parameters, or `None` when the call acts on
+/// the open design alone. `sketch.insert_*` commands accept inline `text` in memory without
+/// touching disk and require `file` only when reading a file `path`; `drawing.*` file parameters
+/// follow the same rule.
+pub fn command_group_for(id: &str, params: &Value) -> Option<&'static str> {
+    if id.starts_with("sketch.insert_") {
+        let inline_text = params.get("text").is_some_and(Value::is_string) && params.get("path").is_none_or(Value::is_null);
+        return (!inline_text).then_some("file");
+    }
+    command_group(id).or_else(|| drawing_file_access(id, params).then_some("file"))
 }
 
 /// A command of the MCP catalog: every command that is built, by its exact id.
@@ -582,20 +648,44 @@ pub struct Package {
     pub component: Vec<u8>,
 }
 
+/// The entry `name` of a plugin's runtime. A name it has none of is refused with the names it
+/// has, since a mistyped name in a call is the likely cause.
+pub(crate) fn declared_entry<'a>(runtime: &'a RuntimeManifest, name: &str) -> Result<&'a Entry> {
+    runtime.entries.iter().find(|e| e.name == name).ok_or_else(|| {
+        let shown: String = name.chars().take(64).collect();
+        let cut = if shown.len() < name.len() { "..." } else { "" };
+        let mut has: Vec<&str> = runtime.entries.iter().map(|e| e.name.as_str()).take(20).collect();
+        if runtime.entries.len() > has.len() {
+            has.push("...");
+        }
+        let has = if has.is_empty() { "no entries".to_string() } else { has.join(", ") };
+        error(format!("no entry `{shown}{cut}`; the plugin has {has}"))
+    })
+}
+
+/// A file of a package, read at most `max` bytes. What goes wrong names the file: the operating
+/// system's words ("No such file or directory") name none, so a removed or mistyped plugin gave
+/// no hint which plugin or file it was.
+fn read_package_file(path: &Path, max: usize) -> Result<Vec<u8>> {
+    solidcraft_io::vfs::read(&path.to_string_lossy(), max).map_err(|e| error(format!("could not read {}: {e}", path.display())))
+}
+
 /// Reads through the caller's existing file scope; no permissions are added here.
 pub fn read_package(path: &str) -> Result<Package> {
     let dir = Path::new(path);
     let folder = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let manifest_path = dir.join("plugin.json");
-    let bytes = solidcraft_io::vfs::read(&manifest_path.to_string_lossy(), MAX_MANIFEST_BYTES).map_err(|e| error(e.to_string()))?;
+    let bytes = read_package_file(&manifest_path, MAX_MANIFEST_BYTES)?;
     let manifest = parse_package_manifest(&bytes, folder, dir)?;
     let component = if let Some(runtime) = &manifest.runtime {
         let module_path = dir.join(&runtime.module);
-        solidcraft_io::vfs::read(&module_path.to_string_lossy(), runtime.max_component_bytes()).map_err(|e| error(e.to_string()))?
+        read_package_file(&module_path, runtime.max_component_bytes())?
     } else {
         Vec::new()
     };
-    let requested_limits = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value.pointer("/runtime/limits").cloned());
+    let requested_limits = serde_json::from_slice::<Value>(craft_plugin::without_byte_order_mark(&bytes))
+        .ok()
+        .and_then(|value| value.pointer("/runtime/limits").cloned());
     let approval = resolved_package_hash(&bytes, &component, &manifest);
     Ok(Package { requested_limits, manifest, approval, component })
 }
@@ -678,7 +768,7 @@ pub(super) const MAX_FILES: usize = 1024;
 
 // Keep inline approvals unchanged. File layouts are part of the reviewed package too.
 pub(super) fn resolved_package_hash(text: &[u8], component: &[u8], manifest: &Manifest) -> String {
-    let external = serde_json::from_slice::<Value>(text).ok().is_some_and(|v| {
+    let external = serde_json::from_slice::<Value>(craft_plugin::without_byte_order_mark(text)).ok().is_some_and(|v| {
         v.pointer("/runtime/ui/panels")
             .and_then(Value::as_array)
             .is_some_and(|panels| panels.iter().any(|panel| panel.pointer("/layout/file").is_some()))
@@ -729,7 +819,7 @@ pub fn update_dialog(
     complete: bool,
 ) -> Result<dialog::Update> {
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let declared = runtime.entries.iter().find(|declared| declared.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(runtime, entry)?;
     let schema = conditions::bind_file_conditions(&declared.input_schema, None)?;
     update_dialog_with_schema(session, package, entry, values, protected, complete, &schema)
 }
@@ -751,7 +841,7 @@ fn update_dialog_with_schema(
         return Err(HostError::PermissionDenied { permission: "plugin grants need re-approval".into() }.into());
     }
     let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let declared = rt.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(rt, entry)?;
     let baseline = dialog::apply(schema, values, protected, None, false)?.values;
     if !declared.dialog_hook {
         return dialog::apply(schema, &baseline, protected, None, complete).map_err(Into::into);
@@ -979,7 +1069,7 @@ fn run_package(
     }
     let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
     host_limits_for(session, &package.manifest.id, &package.approval).check(&rt.limits)?;
-    let declared = rt.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(rt, entry)?;
     let fields = craft_plugin::directory_read_fields(&declared.input_schema)?;
     let prepared = if declared.dialog_hook {
         let protected = params.as_object().map(|v| v.keys().cloned().collect()).unwrap_or_default();
@@ -994,12 +1084,8 @@ fn run_package(
         None
     };
     let params = prepared.as_ref().unwrap_or(params);
-    let input_folders: Vec<_> = folders::for_entry(session, &package, entry, params, consent.as_ref())?
-        .into_iter()
-        .map(InputGrant::Folder)
-        .chain(folders::for_run_files(session, &package, entry, params, consent.as_ref())?.into_iter().map(InputGrant::RunFile))
-        .chain(folders::for_panel_event(session, &package, entry, ui_event, consent.as_ref())?.into_iter().map(InputGrant::File))
-        .collect();
+    let input_folders = folders::for_entry(session, &package, entry, params, consent.as_ref())?;
+    let run_files = folders::for_run_files(session, &package, entry, params, consent.as_ref())?;
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         // What this call may reach: the groups both the manifest asks for and the user granted,
@@ -1017,6 +1103,7 @@ fn run_package(
         scratch.plugin_state.workspace_hook = read_only;
         scratch.plugin_state.ui_caller = Some(package.manifest.id.clone());
         scratch.plugin_state.file_grants = grants.folders;
+        scratch.plugin_state.user.run_files = run_files;
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
         // Only `doc.info` reads it, and only with `doc`: skip the dirty check for every other run.
@@ -1067,7 +1154,7 @@ fn run_package(
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
-        let _ = (params, input_folders, ui_event, read_only);
+        let _ = (params, input_folders, run_files, ui_event, read_only);
         Err(error("plugin execution requires an x86-64 or AArch64 native build with the plugins feature"))
     }
 }
@@ -1109,27 +1196,10 @@ mod tests;
 mod tools;
 pub use tools::{explain_importer, explain_named, missing_grant, structured_error as structured_tool_error, tools};
 
-/// A read grant for one run: a folder from an entry's input field, or one file chosen in a panel
-/// `file` control.
-#[derive(Clone, Debug)]
-enum InputGrant {
-    Folder(FileGrant),
-    File(FileGrant),
-    RunFile(FileGrant),
-}
-
-impl InputGrant {
-    fn grant(&self) -> &FileGrant {
-        match self {
-            Self::Folder(grant) | Self::File(grant) | Self::RunFile(grant) => grant,
-        }
-    }
-}
-
 /// The application adapter owns a scratch transaction. Wasmtime sees only PluginHost.
 pub struct SolidCraftHost {
     pub session: Session,
-    input_folders: Vec<InputGrant>,
+    input_folders: Vec<FileGrant>,
     transaction: Option<Session>,
     sketch_exits: Vec<Option<u64>>,
     /// The last view command in this run. Cleared on rollback, like `sketch_exits`.
@@ -1314,8 +1384,9 @@ impl PluginHost for SolidCraftHost {
         if self.session.plugin_state.listener_design.is_some() && name == "pointcloud.deviation" {
             return Err(HostError::PermissionDenied { permission: format!("work command {name} from read entry") });
         }
+        let group = command_group_for(name, params);
         if self.session.plugin_state.listener_design.is_some()
-            && (command_group(name).is_some()
+            && (group.is_some()
                 || name.starts_with("render.")
                 || name.starts_with("jobs.")
                 || catalog_command(name).is_none_or(|command| command.effect != Effect::Read))
@@ -1324,15 +1395,12 @@ impl PluginHost for SolidCraftHost {
         }
         // A workspace hook may not reach files: only the input readers, which are confined to
         // read-only folders, and no other grouped command, whatever its declared effect.
-        if self.session.plugin_state.workspace_hook
-            && command_group(name).is_some_and(|group| !(matches!(group, "file" | "doc") && input_only_command(name)))
-        {
+        if self.session.plugin_state.workspace_hook && group.is_some_and(|group| !(matches!(group, "file" | "doc") && input_only_command(name))) {
             return Err(HostError::PermissionDenied { permission: format!("command {name} from a workspace hook") });
         }
         if catalog_command(name).is_none() {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
         }
-        let group = command_group(name);
         if let Some(group) = group
             && !self.groups.contains(group)
         {
@@ -1518,14 +1586,14 @@ impl PluginHost for SolidCraftHost {
             None => Ok(false),
         }
     }
-    fn granted_input_folders(&self) -> Vec<FileGrant> {
-        self.input_folders.iter().filter_map(|grant| if let InputGrant::Folder(grant) = grant { Some(grant.clone()) } else { None }).collect()
+    fn hidden_beside_import(&self, folder: &Path, relative: &Path) -> bool {
+        solidcraft_io::vfs::hidden_beneath(folder, relative)
     }
     fn granted_run_files(&self) -> Vec<FileGrant> {
-        self.input_folders.iter().filter_map(|grant| if let InputGrant::RunFile(grant) = grant { Some(grant.clone()) } else { None }).collect()
+        self.session.plugin_state.user.run_files.clone()
     }
-    fn granted_input_files(&self) -> Vec<FileGrant> {
-        self.input_folders.iter().filter_map(|grant| if let InputGrant::File(grant) = grant { Some(grant.clone()) } else { None }).collect()
+    fn granted_input_folders(&self) -> Vec<FileGrant> {
+        self.input_folders.clone()
     }
     fn granted_folders(&self) -> Vec<FileGrant> {
         let scope = solidcraft_io::vfs::current_scope();
@@ -1544,11 +1612,7 @@ impl PluginHost for SolidCraftHost {
             let allowed = if write { scope.check_new(&path.to_string_lossy()) } else { scope.check(&path.to_string_lossy()) };
             return allowed.map_err(|e| HostError::PermissionDenied { permission: e.to_string() });
         }
-        if self
-            .input_folders
-            .iter()
-            .any(|grant| matches!(grant, InputGrant::RunFile(file) if file.folder == path && if write { file.write } else { file.read }))
-        {
+        if self.session.plugin_state.user.run_files.iter().any(|file| file.folder == path && if write { file.write } else { file.read }) {
             return Ok(());
         }
         grant_covers(&self.session.plugin_state.file_grants, path, write)
@@ -1563,13 +1627,11 @@ impl PluginHost for SolidCraftHost {
             // The session's refusal names absolute folders and `--allow-path` roots; a plugin
             // only ever sees grant names and relative paths.
             return scope.check(&path.to_string_lossy()).map_err(|_| {
-                let grant =
-                    self.input_folders.iter().map(InputGrant::grant).find(|g| path.starts_with(&g.folder)).map_or("input", |g| g.name.as_str());
+                let grant = self.input_folders.iter().find(|g| path.starts_with(&g.folder)).map_or("input", |g| g.name.as_str());
                 HostError::PermissionDenied { permission: format!("folders:{grant}: not allowed in this session") }
             });
         }
-        let grants: Vec<FileGrant> = self.input_folders.iter().map(|grant| grant.grant().clone()).collect();
-        grant_covers(&grants, path, false)
+        grant_covers(&self.input_folders, path, false)
     }
     fn run_usage(&mut self, usage: craft_plugin::RunUsage) {
         self.usage = Some(usage);
@@ -1617,10 +1679,7 @@ fn grant_covers_or(grants: &[FileGrant], path: &Path, write: bool, missing: impl
         .max_by_key(|(depth, _)| *depth)
         .map(|(_, relative)| relative)
         .ok_or_else(|| HostError::PermissionDenied { permission: missing() })?;
-    if relative.components().any(|c| {
-        let name = c.as_os_str().to_string_lossy();
-        name.starts_with('.') || (cfg!(windows) && name.eq_ignore_ascii_case("AppData"))
-    }) {
+    if relative.components().any(|c| solidcraft_io::vfs::hidden(c.as_os_str())) {
         return Err(HostError::PermissionDenied { permission: "hidden file path requires an explicit caller scope grant".into() });
     }
     Ok(())
@@ -1639,6 +1698,16 @@ pub fn resolve_call(s: &Session, id: &str, params: &Value) -> Result<Option<Valu
     }
     let approval =
         params.get("approval").and_then(Value::as_str).ok_or_else(|| crate::params::bad(id, "approval from plugin.inspect is required"))?;
+    // A key left beside `params` would be dropped and the entry run without it, so it is refused,
+    // as plugin.run refuses a key it does not have.
+    const CALL_KEYS: [&str; 4] = ["approval", "params", "ui_event", "expected_design"];
+    if let Some(key) = params.as_object().and_then(|call| call.keys().find(|key| !CALL_KEYS.contains(&key.as_str()))) {
+        let shown: String = key.chars().take(64).collect();
+        return Err(crate::params::bad(
+            id,
+            format!("unknown key `{shown}`: the call takes {}; the entry's inputs go in `params`", CALL_KEYS.join(", ")),
+        ));
+    }
     let inputs = params.get("params").cloned().unwrap_or(json!({}));
     // Preserve direct calls' input pass-through; tool callers validate their listed schema.
     // `named`: a refusal comes back in words an agent can act on (`tools::explain`).

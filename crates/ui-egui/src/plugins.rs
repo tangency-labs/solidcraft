@@ -973,6 +973,7 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
                 crate::scenario::publish_target("prefs:plugins:install_url", url.rect);
                 if url.clicked() {
                     app.plugin_install.url = Some(String::new());
+                    app.plugin_install.url_focus = true;
                 }
             }
         });
@@ -1247,6 +1248,8 @@ pub(crate) fn folder_grant_params(
     request: &craft_plugin::FilePermission,
     path: Option<String>,
 ) -> serde_json::Value {
+    sync_policy(app);
+    let expected = app.session.plugin_state.grants.get(&plugin.id).cloned();
     let mut grants = app
         .session
         .plugin_state
@@ -1265,7 +1268,7 @@ pub(crate) fn folder_grant_params(
         });
     }
     let folders: Vec<_> = grants.folders.iter().map(|g| serde_json::json!({"name":g.name,"path":g.folder,"read":g.read,"write":g.write})).collect();
-    serde_json::json!({"path":plugin.path,"approval":plugin.approval,"approve":{
+    serde_json::json!({"path":plugin.path,"approval":plugin.approval,"expected":{"grants":expected},"approve":{
         "folders":folders,"command_groups":grants.command_groups,"fuel":grants.fuel,"memory_mib":grants.memory_mib,"input_folder":grants.input_folder
     }})
 }
@@ -1488,6 +1491,27 @@ mod tests {
         change_folder_grant(&mut h.app, &plugin, request, None);
         tick(&mut h.app, &h.ctx, true);
         assert!(h.app.session.plugin_state.grants["workshop-helper"].folders.is_empty());
+    }
+
+    #[test]
+    fn folder_edits_preserve_shared_revocations_before_building_replacement() {
+        use serde_json::json;
+        use solidcraft_engine::plugin::grant_store;
+        let mut h = crate::scenario::Harness::new();
+        let root = h.dir.join("installed");
+        h.app.session.plugin_state.plugins_dir = Some(root.clone());
+        let path = package(&h, "workshop-helper");
+        h.app.session.execute("plugin.install", &json!({"path":zip_package(&path),"approve":{"command_groups":["file"]}})).unwrap();
+        persist_grants(&mut h.app).unwrap();
+        let (plugin, _) = read_plugin(&root.join("workshop-helper"), "workshop-helper").unwrap();
+        let mut narrowed = h.app.session.plugin_state.grants["workshop-helper"].clone();
+        narrowed.command_groups.clear();
+        grant_store::write(&root, "workshop-helper", &narrowed).unwrap();
+        change_folder_grant(&mut h.app, &plugin, &plugin.folder_requests[0], Some(h.dir.display().to_string()));
+        tick(&mut h.app, &h.ctx, true);
+        let stored = grant_store::read_all(&root);
+        assert!(stored["workshop-helper"].command_groups.is_empty());
+        assert_eq!(stored["workshop-helper"].folders.len(), 1);
     }
 
     fn zip_package(path: &Path) -> PathBuf {
@@ -2203,6 +2227,101 @@ mod tests {
         assert!(crate::scenario::rect_of("prefs:plugins:file_only").is_none());
         click_page(&mut h.app, &ctx, &dir, "prefs:plugins:install_url");
         assert!(h.app.plugin_install.url.is_some(), "the URL form opens");
+    }
+
+    /// Install from URL… hands the keyboard to its repository field, as other one-field prompts
+    /// do, so typing fills it and not the Preferences search behind the dialog (#35802). Also
+    /// while the window itself is not focused (the control channel types into it then, as an
+    /// agent driving the app or a display without a window manager does): egui's field still
+    /// takes the text, so Preferences must leave it alone.
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn install_from_url_field_takes_the_keyboard_from_preferences_search() {
+        for window_unfocused in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.prefs", serde_json::json!({"open": "Plugins"}));
+            h.frames(3);
+            h.step(&serde_json::json!({"click": {"handle": "prefs:plugins:install_url"}})).expect("press Install from URL…");
+            h.window_unfocused = window_unfocused;
+            h.frames(3);
+            assert!(crate::scenario::rect_of("prefs:plugins:url").is_some(), "the URL form is open");
+            h.step(&serde_json::json!({"text": "abc"})).expect("type an address");
+            h.frames(2);
+            assert_eq!(h.app.prefs_window.shell.filter, "", "typed text went to Preferences search (window unfocused: {window_unfocused})");
+            assert_eq!(
+                h.app.plugin_install.url.as_deref(),
+                Some("abc"),
+                "the repository field holds the typed text (window unfocused: {window_unfocused})"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "mas"))]
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// The URL form's field takes the keyboard once when the form opens, not on every frame: Tab
+    /// moves on to Cancel (Review package waits for an address), typing then still stays out of the
+    /// Preferences search, and Space presses Cancel (#35802).
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn install_from_url_tab_reaches_cancel_and_space_presses_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", serde_json::json!({"open": "Plugins"}));
+        h.frames(3);
+        h.step(&serde_json::json!({"click": {"handle": "prefs:plugins:install_url"}})).expect("press Install from URL…");
+        h.frames(3);
+        let field = h.ctx.memory(|m| m.focused()).expect("the repository field has the keyboard");
+        h.frame_with(vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)]);
+        h.frames(3);
+        let now = h.ctx.memory(|m| m.focused());
+        assert!(now.is_some() && now != Some(field), "Tab leaves the repository field: {now:?}");
+        h.frame_with(vec![egui::Event::Text("xyz".into())]);
+        h.frames(2);
+        assert_eq!(h.app.prefs_window.shell.filter, "", "typing after Tab went to Preferences search");
+        assert_eq!(h.app.plugin_install.url.as_deref(), Some(""), "typing after Tab went to the repository field");
+        h.frame_with(vec![key(egui::Key::Space, true)]);
+        h.frame_with(vec![key(egui::Key::Space, false)]);
+        h.frames(2);
+        assert!(h.app.plugin_install.url.is_none(), "Space pressed Cancel");
+        assert!(h.app.plugin_install.ask.is_none() && !busy(&h.app), "Cancel fetched nothing");
+    }
+
+    /// On Home, Preferences draws before the URL form, so it reads the form's claim on the keys a
+    /// frame late: once the form closes, the next frame's typing goes to the Preferences search
+    /// again rather than nowhere (#35802). The window is unfocused so that only the form's own
+    /// claim is under test, not its field's.
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn typing_right_after_the_url_form_closes_reaches_preferences_search() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = true;
+        h.call("ui.prefs", serde_json::json!({"open": "Plugins"}));
+        h.frames(3);
+        h.step(&serde_json::json!({"click": {"handle": "prefs:plugins:install_url"}})).expect("press Install from URL…");
+        h.window_unfocused = true;
+        h.frames(3);
+        assert!(h.app.home.open, "Preferences shows over Home");
+        let field = crate::scenario::rect_of("prefs:plugins:url").expect("the URL form is open");
+        // The form's Cancel: Preferences' own footer has one too, further down.
+        let cancel = crate::scenario::handles("dialog:Cancel")
+            .into_iter()
+            .map(|(_, at)| at)
+            .filter(|at| at.y > field.bottom())
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("the form's Cancel");
+        h.frame_with(vec![egui::Event::PointerMoved(cancel)]);
+        let button =
+            |pressed| egui::Event::PointerButton { pos: cancel, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![button(true)]);
+        h.frame_with(vec![button(false)]);
+        assert!(h.app.plugin_install.url.is_none(), "Cancel closed the form");
+        h.frame_with(vec![egui::Event::Text("q".into())]);
+        h.frames(2);
+        assert_eq!(h.app.prefs_window.shell.filter, "q", "typing right after the form closed went nowhere");
     }
 
     /// The Mac App Store build (`mas`, issue #26091) installs plugins from a file only: Install

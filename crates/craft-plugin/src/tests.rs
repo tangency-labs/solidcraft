@@ -1180,9 +1180,25 @@ fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
         json!({"control": "label", "id": "a", "text": {"bind": "relative"}}),
         json!({"control": "label", "id": "a", "Text": "x"}),
         json!({"control": "label", "id": "a", "text": ["no", "lists"]}),
+        json!({"control": "label", "id": "a", "text": "x", "role": null}),
+        json!({"control": "label", "id": "a", "text": "x", "style": {"error": "x"}}),
         json!("not a node"),
     ] {
         assert!(parse(&root(refused.clone())).is_err(), "{refused}");
+    }
+    // A control this app doesn't know installs, as before: only its panel says so.
+    assert!(parse(&root(json!({"control": "color-wheel", "id": "a"}))).is_ok());
+    // Version 3's kit calls take any JSON and snake_case names; version 2 has neither.
+    for (tree, version_3) in [
+        (json!({"control": "text_area", "id": "a"}), true),
+        (json!({"control": "text", "id": "a", "style": {"report": ["x", null]}}), true),
+        (json!({"control": "text", "id": "a", "style": {"report": ["no\u{7}bells"]}}), false),
+        (json!({"control": "text", "id": "a", "text": {"bind": "relative"}}), false),
+    ] {
+        let mut value = root(tree);
+        assert!(parse(&value).is_err(), "{value}");
+        value["runtime"]["ui"]["ui_version"] = json!(3);
+        assert_eq!(parse(&value).is_ok(), version_3, "{value}");
     }
     let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
     for level in 0..ui::CONTROLS_MAX_DEPTH {
@@ -2534,20 +2550,6 @@ fn folder_read_annotations_are_explicit_bounded_and_only_on_top_level_directorie
 }
 
 #[test]
-fn a_schema_file_field_is_plain_text_that_grants_nothing() {
-    // Read access to one chosen file is a panel `file` control's `grant`, not a schema annotation.
-    let file = json!({"type":"string","format":"file"});
-    let mut value = manifest();
-    value["capabilities"] = json!(["commands@0.2", "folders@0.1"]);
-    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"mesh":file}}}]);
-    assert!(parse(&value).is_ok());
-    assert!(directory_read_fields(&value["runtime"]["entries"][0]["input_schema"]).unwrap().is_empty());
-    value["runtime"]["entries"][0]["input_schema"] =
-        json!({"type":"object","properties":{"mesh":{"type":"string","format":"file","x-solidcraft-grant":"read"}}});
-    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })));
-}
-
-#[test]
 fn folder_read_annotations_under_other_schema_keywords_are_rejected_at_manifest_load() {
     let directory = json!({"type":"string","format":"directory","x-solidcraft-grant":"read"});
     let plain_directory = json!({"type":"string","format":"directory"});
@@ -2675,6 +2677,19 @@ fn theme_files_must_be_theme_json() {
     assert!(theme::check_file("night", b"not json").is_err());
     let big = format!(r#"{{"format":"solidcraft-theme/1","name":"N","pad":"{}"}}"#, "x".repeat(theme::MAX_THEME_BYTES));
     assert!(matches!(theme::check_file("night", big.as_bytes()), Err(HostError::LimitExceeded { .. })));
+}
+
+#[test]
+fn a_byte_order_mark_is_not_part_of_a_manifest_or_theme_file() {
+    let marked = |bytes: &[u8]| [b"\xEF\xBB\xBF".as_slice(), bytes].concat();
+    let text = serde_json::to_vec(&manifest()).unwrap();
+    assert_eq!(parse_manifest(&marked(&text), "sample").unwrap().id, parse_manifest(&text, "sample").unwrap().id);
+    // An old plugin with the mark is still told what is wrong with it.
+    let mut old = manifest();
+    old["runtime"]["api"] = json!("craft:plugin@0.0.1");
+    let refused = parse_manifest(&marked(&serde_json::to_vec(&old).unwrap()), "sample").unwrap_err();
+    assert!(matches!(refused, HostError::UnsupportedCapability { .. }), "{refused}");
+    theme::check_file("night", &marked(br#"{"format":"solidcraft-theme/1","name":"Night","base":"dark"}"#)).unwrap();
 }
 
 #[test]
@@ -2838,6 +2853,45 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
 }
 
 #[test]
+fn entry_review_metadata_is_optional_bounded_and_round_trips() {
+    let mut value = manifest();
+    let legacy = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert!(legacy.title.is_none());
+    assert!(legacy.description.is_none());
+    for (field, cap) in [("title", 80), ("description", 240)] {
+        value["runtime"]["entries"] = json!([{"name":"make"}]);
+        value["runtime"]["entries"][0][field] = json!("é".repeat(cap));
+        let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+        let encoded = serde_json::to_value(&entry).unwrap();
+        assert_eq!(encoded[field], "é".repeat(cap));
+        let decoded: Entry = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.title, entry.title);
+        assert_eq!(decoded.description, entry.description);
+        for bad in ["a".repeat(cap + 1), "bad\u{0000}text".into(), "bad\ntext".into()] {
+            value["runtime"]["entries"][0][field] = json!(bad);
+            assert!(parse(&value).is_err(), "{field}");
+        }
+    }
+    value["runtime"]["entries"] = json!([{"name":"make","title":"  Make a part  ","description":" Summary "}]);
+    let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(entry.title.as_deref(), Some("Make a part"));
+    assert_eq!(entry.description.as_deref(), Some("Summary"));
+    value["runtime"]["entries"][0]["title"] = json!("   ");
+    assert!(parse(&value).is_err());
+    // Only invisible characters: the review would show a blank label instead of the id.
+    for invisible in ["\u{200B}", "\u{200D}\u{FEFF}", "\u{00AD}\u{2060}", "\u{3164}"] {
+        value["runtime"]["entries"][0]["title"] = json!(invisible);
+        assert!(parse(&value).is_err(), "{invisible:?} has no visible text");
+    }
+    value["runtime"]["entries"][0]["title"] = json!("\u{200B}Make");
+    assert!(parse(&value).is_ok(), "an invisible character beside visible text is kept");
+    let schema = schemars::schema_for!(Manifest).to_value();
+    let declared = &schema["$defs"]["DeclaredEntry"]["properties"];
+    assert!(declared.get("title").is_some());
+    assert!(declared.get("description").is_some());
+}
+
+#[test]
 fn folder_errors_capability_is_additive_and_versioned() {
     let mut value = manifest();
     value["capabilities"] = json!(["commands@0.1", "folder-errors@0.1"]);
@@ -2871,11 +2925,61 @@ fn file_dialog_fields_validate_modes_placement_and_typed_answers() {
 }
 
 #[test]
+fn file_dialog_schema_preserves_field_conditions() {
+    let schema = json!({"type":"object","required":["source"],"properties":{
+        "use":{"type":"boolean"},
+        "source":{"type":"object","x-solidcraft-file-dialog":"open",
+            "x-solidcraft-visible-when":{"field":"use","eq":true},
+            "x-solidcraft-enabled-when":{"field":"use","eq":true}}
+    }});
+    let listed = strict_input_schema(&schema);
+    for key in ["x-solidcraft-visible-when", "x-solidcraft-enabled-when"] {
+        assert_eq!(listed["properties"]["source"][key], schema["properties"]["source"][key]);
+    }
+    check_input(&schema, &json!({"use":false})).unwrap();
+    check_input(&listed, &json!({"use":false})).unwrap();
+    assert!(check_input(&listed, &json!({"use":true})).is_err());
+}
+
+#[test]
+fn file_dialog_discovery_ignores_literal_values() {
+    for name in ["default", "const", "x-solidcraft-file-dialog"] {
+        let field = json!({"type":"object","x-solidcraft-file-dialog":"open"});
+        let mut schema = json!({"type":"object","properties":{}});
+        schema["properties"][name] = field.clone();
+        assert_eq!(file_dialog_fields(&schema).unwrap(), BTreeMap::from([(name.into(), false)]));
+        schema["properties"][name] = json!({"type":"object","properties":{"nested":field}});
+        assert!(file_dialog_fields(&schema).is_err());
+    }
+    for key in ["default", "const", "enum", "examples", "x-solidcraft-defaults"] {
+        let mut property = json!({"type":"object"});
+        property[key] = json!({"x-solidcraft-file-dialog":"open"});
+        let mut schema = json!({"type":"object","properties":{"literal":property}});
+        assert!(file_dialog_fields(&schema).unwrap().is_empty());
+        schema["properties"]["source"] = json!({"type":"object","x-solidcraft-file-dialog":"open"});
+        assert_eq!(file_dialog_fields(&schema).unwrap(), BTreeMap::from([("source".into(), false)]));
+    }
+}
+
+#[test]
+fn file_dialog_published_schema_checks_path_byte_and_control_limits() {
+    let schema = json!({"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"}}});
+    let listed = strict_input_schema(&schema);
+    assert!(listed["properties"]["source"]["oneOf"][1]["properties"]["path"]["pattern"].is_string());
+    for (path, valid) in [("é".repeat(2048), true), ("é".repeat(2049), false), ("a\nb".into(), false), ("a\u{85}b".into(), false)] {
+        let input = json!({"source":{"status":"selected","path":path}});
+        assert_eq!(check_input(&schema, &input).is_ok(), valid);
+        assert_eq!(check_input(&listed, &input).is_ok(), valid);
+    }
+}
+
+#[test]
 fn optional_file_permissions_are_boolean_and_require_the_capability() {
     let mut value = manifest();
     value["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true}]});
     assert!(!parse(&value).unwrap().runtime.unwrap().permissions.files[0].optional);
     value["runtime"]["permissions"]["files"][0]["optional"] = json!(true);
+    value["runtime"]["permissions"]["files"][0]["purpose"] = json!("Saves the parts of the lesson");
     assert!(parse(&value).is_err());
     value["capabilities"] = json!(["commands@0.1", "deferred-folders@0.1"]);
     assert!(parse(&value).unwrap().runtime.unwrap().permissions.files[0].optional);
@@ -2890,4 +2994,19 @@ fn optional_file_permissions_are_boolean_and_require_the_capability() {
         value["runtime"]["permissions"]["files"][0]["optional"] = invalid;
         assert!(parse(&value).is_err());
     }
+}
+
+#[test]
+fn an_optional_folder_says_what_it_is_for() {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.1", "deferred-folders@0.1"]);
+    value["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"optional":true}]});
+    assert!(parse(&value).is_err(), "the window that asks for the folder has nothing to say");
+    for refused in [json!(""), json!("  "), json!("\u{200B}"), json!("two\nlines"), json!("a".repeat(241))] {
+        value["runtime"]["permissions"]["files"][0]["purpose"] = refused.clone();
+        assert!(parse(&value).is_err(), "{refused}");
+    }
+    value["runtime"]["permissions"]["files"][0]["purpose"] = json!("Saves the parts of the lesson");
+    let folder = parse(&value).unwrap().runtime.unwrap().permissions.files.remove(0);
+    assert_eq!(folder.purpose.as_deref(), Some("Saves the parts of the lesson"));
 }

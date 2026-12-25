@@ -11,9 +11,10 @@ use crate::{Effect, EntryKind, HostError, Result, RuntimeManifest, invalid, plai
 mod controls;
 pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
 
-/// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
-/// 3 adds the `file` control.
-pub const UI_VERSION: u32 = 3;
+/// 2 adds the `controls` widget: a tree of the app's own UI kit controls. 3 is a tree of calls to the
+/// kit's functions. The app can draw it, but it isn't offered yet: `ui-provider.describe` can't return
+/// a `controls` widget, so none of such a panel's entries would run (#36013).
+pub const UI_VERSION: u32 = 2;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
 pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
@@ -53,15 +54,6 @@ pub struct PanelSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_height: Option<f32>,
     pub layout: Layout,
-}
-impl PanelSpec {
-    /// The `controls` node with this id, in any of the panel's `controls` widgets.
-    pub fn control_node(&self, id: &str) -> Option<&serde_json::Map<String, Value>> {
-        self.layout.nodes.iter().find_map(|node| match &node.widget {
-            Widget::Controls(controls) => controls.node(id),
-            _ => None,
-        })
-    }
 }
 fn shown() -> bool {
     true
@@ -545,10 +537,6 @@ impl Declarations {
     pub fn panel(&self, id: &str) -> Option<&PanelSpec> {
         self.panels.iter().find(|panel| panel.id == id)
     }
-    /// The declared `controls` node with this id in a panel.
-    pub fn control_node(&self, panel: &str, id: &str) -> Option<&serde_json::Map<String, Value>> {
-        self.panel(panel)?.control_node(id)
-    }
     /// Resolve an action only through the declaration, never a plugin-supplied command id.
     pub fn action_command(&self, plugin: &str, node: u32, event: &UiEvent) -> Result<String> {
         event.validate()?;
@@ -903,7 +891,7 @@ pub(crate) fn resolve_layout_files(manifest: &mut Value, read: &mut impl FnMut(&
             if total > MAX_LAYOUT_FILES_BYTES {
                 return Err(refuse("plugin layout files exceed 1 MiB in total".into()));
             }
-            let value: Value = serde_json::from_slice(&bytes).map_err(|e| refuse(e.to_string()))?;
+            let value: Value = serde_json::from_slice(crate::without_byte_order_mark(&bytes)).map_err(|e| refuse(e.to_string()))?;
             // Report a malformed layout against its file, before manifest deserialization.
             serde_json::from_value::<Layout>(value.clone()).map_err(|e| refuse(e.to_string()))?;
             files.insert(file.clone(), value.clone());

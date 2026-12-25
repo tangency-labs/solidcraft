@@ -27,6 +27,13 @@ mod browser {
             finished: std::sync::mpsc::Sender<BrowserPreviewOutcome>,
             ctx: &egui::Context,
         ) -> Result<(), String>;
+        fn submit_gear_preview(
+            &self,
+            request: Vec<u8>,
+            cancelled: std::rc::Rc<std::cell::Cell<bool>>,
+            finished: std::sync::mpsc::Sender<crate::preview::BrowserGearOutcome>,
+            ctx: &egui::Context,
+        ) -> Result<(), String>;
     }
 
     pub type BrowserPreviewOutcome = Result<BrowserPreview, String>;
@@ -362,7 +369,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             #[cfg(target_arch = "wasm32")]
             let received = received.map(BrowserPreview::into_preview).map_err(localized_error);
             state.ready = Some((pending.key, received));
-            app.forms_prototype.uploaded = 0;
+            app.forms_prototype.scene_serial = app.forms_prototype.scene_serial.wrapping_add(1);
             if desired != Some(pending.key) {
                 state.requested = None;
             }
@@ -427,13 +434,71 @@ pub(super) fn wait_for_worker(app: &mut SolveApp) {
         super::wait_for_answer(&mut pending.done);
     }
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn in_flight(app: &SolveApp) -> bool {
     app.forms_prototype.combination.pending.is_some()
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Edit Face in Form mode, a cylinder's side (radius 10, height 20) with its top row dragged
+    /// out to radius 15: the view shows, before Finish, exactly the body Finish then makes (the
+    /// same mesh, point for point), never the cage's subdivision surface. Its top is at radius 15,
+    /// its base still at 10, and the design is the cylinder until Finish, which makes the
+    /// frustum, pi 20 (10^2 + 10 15 + 15^2) / 3.
+    #[test]
+    fn the_edit_face_preview_is_the_body_finish_makes() {
+        use std::f64::consts::PI;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.step(&json!({"call":"ui.resize","params":{"width":1280,"height":720}})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        let opened = h.app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut h.app);
+        h.frames(3);
+        assert!(edit_face(&h.app) && ready(&h.app).is_none(), "nothing moved: nothing to preview");
+        let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+        let (ids, out): (Vec<usize>, Vec<[f64; 3]>) =
+            points.iter().enumerate().filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9).map(|(i, p)| (i, [1.5 * p[0], 1.5 * p[1], p[2]])).unzip();
+        assert!(!ids.is_empty());
+        h.app.run("form.prototype.set_vertices", json!({"vertices": ids, "positions": out})).unwrap();
+        for _ in 0..600 {
+            if result(&h.app).is_some() {
+                break;
+            }
+            wait_for_worker(&mut h.app);
+            h.frames(1);
+        }
+        let preview = match result(&h.app) {
+            Some(Ok(preview)) => preview,
+            other => panic!("no preview of the edit: {:?}", other.map(|r| r.as_ref().err())),
+        };
+        assert!(ready(&h.app).is_some(), "the view draws the preview in place of the subdivision surface");
+        let shown = preview.entries.iter().find(|e| e.name.as_deref() == Some("Can")).expect("the preview shows Can");
+        let shown = shown.mesh.clone();
+        assert_eq!(preview.replaced, BTreeSet::from(["Can".to_owned()]));
+        let widest = |z: f64| shown.positions.iter().filter(|p| (p.z - z).abs() < 1e-6).map(|p| (p.x * p.x + p.y * p.y).sqrt()).fold(0.0, f64::max);
+        assert!((widest(20.0) - 15.0).abs() < 1e-6 && (widest(0.0) - 10.0).abs() < 1e-6, "{} {}", widest(20.0), widest(0.0));
+        let volume = |name: &str, app: &SolveApp| solidcraft_kernel::measure(&app.session.model.state().body(name).unwrap().body).unwrap().volume;
+        let cylinder = PI * 100.0 * 20.0;
+        assert!((volume("Can", &h.app) - cylinder).abs() <= 1e-6 * cylinder, "the preview changes nothing");
+        // Finish as the card runs it (its parameters, form.prototype.commit), on the window thread.
+        // The card's button hands it to a worker, and a click that lands while other Form work is
+        // in flight can be passed over; this test is about the preview, not that button.
+        let params = controls::finish_params(&mut h.app).unwrap();
+        h.app.run("form.prototype.commit", params).unwrap();
+        h.frames(2);
+        assert!(h.app.session.forms_prototype.is_none(), "Finish closes Form mode");
+        let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
+        assert!((volume("Can", &h.app) - frustum).abs() <= 1e-6 * frustum, "{}", volume("Can", &h.app));
+        let world = doc::world_state(&h.app.session.doc, &h.app.session.model.state()).unwrap();
+        let finished = world.body("Can").unwrap().mesh();
+        assert_eq!(finished.triangles, shown.triangles, "the preview's triangles are Finish's");
+        assert_eq!(finished.positions.len(), shown.positions.len());
+        let apart = finished.positions.iter().zip(&shown.positions).map(|(a, b)| (*a - *b).len()).fold(0.0, f64::max);
+        assert!(apart < 1e-9, "the preview's points are Finish's, {apart} apart");
+    }
 
     #[test]
     fn combined_preview_keeps_hidden_component_occurrences_hidden() {
@@ -589,30 +654,23 @@ mod tests {
         app.forms_prototype.elements.insert(Element::Face(0));
         app.forms_prototype.hover = Some(Element::Face(1));
         let proj = crate::viewport::projection(&app, egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
-        let ctx = egui::Context::default();
         let draw = |app: &mut SolveApp| {
-            let _ = crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(proj.rect), ..Default::default() }, |ui| {
-                super::super::render(app, ui, &proj)
-            });
-            super::super::viewport_frame(app, &proj, 1.0, app.forms_prototype.uploaded)
+            super::super::view_scene(app, &proj);
+            (app.preview.slot.lock().unwrap().clone().unwrap().tris, app.preview.replaced.clone())
         };
-        let before = draw(&mut app);
-        assert!(!before.hl_slot.lock().unwrap().as_ref().unwrap().tris.is_empty());
+        let (before, _) = draw(&mut app);
+        assert!(!before.is_empty());
         app.session.execute("form.prototype.finish_options", &json!({"operation":"join","tolerance":"0.05 mm"})).unwrap();
         controls::load(&mut app);
         app.forms_prototype.combination.ready = Some((key(&app).unwrap(), Ok(preview)));
         assert!(ready(&app).is_some());
-        let combined = draw(&mut app);
-        assert_ne!(combined.hl_key, before.hl_key);
-        assert!(!combined.slot.lock().unwrap().as_ref().unwrap().tris.is_empty(), "the actual combined CAD result still renders");
-        assert!(
-            combined.hl_slot.lock().unwrap().as_ref().unwrap().tris.is_empty(),
-            "source-face tints must not survive over a replacement Boolean preview"
-        );
+        let (combined, replaced) = draw(&mut app);
+        assert!(!combined.is_empty(), "the actual combined CAD result still renders");
+        assert_ne!(combined, before, "the combined result, not the tinted source surface, is drawn");
+        assert!(replaced.iter().any(|name| name == "Base"), "the main view hides the body the result replaces: {replaced:?}");
         app.forms_prototype.show_combination = false;
-        let restored = draw(&mut app);
-        assert_ne!(restored.hl_key, combined.hl_key);
-        assert!(!restored.hl_slot.lock().unwrap().as_ref().unwrap().tris.is_empty(), "source highlights return when the combined preview is hidden");
+        let (restored, _) = draw(&mut app);
+        assert_eq!(restored, before, "the source surface and its tints return when the combined preview is hidden");
     }
 
     /// Edit Face in Form mode previews the Edit Face Finish adds, not the cage's subdivision

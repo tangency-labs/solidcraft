@@ -388,7 +388,7 @@ fn browser_reuses_unchanged_rows_and_refreshes_live_state_and_replaced_documents
         h.app.tree.cache.as_ref().unwrap().occurrences.get([second].as_slice()).unwrap().folders[0].as_ref().unwrap().entries().next().unwrap();
     assert_eq!(entry.row_key.strip_prefix("b:"), Some(second_body.as_str()));
     assert!(entry.is_selected(&h.app));
-    assert!(!entry.is_visible(&h.app));
+    assert!(!entry.is_visible(&h.app, Some(&[second])));
     assert!(h.app.session.body_visible(&first_body));
     assert_eq!(row(&h), before, "selection or visibility rebuilt stable row data");
 
@@ -1045,14 +1045,28 @@ fn dragging_selected_occurrence_rows_onto_the_top_of_a_sibling_reorders_them_tog
     h.frames(3);
 
     let row = |id: u64| crate::scenario::handle_at(&format!("row:occurrence:{id}")).unwrap();
+    let undo = h.app.session.undo.len();
     let (from, to) = (row(d), row(a));
     assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
     h.frames(3);
 
     let expected = [b, d, a, c].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).to_vec();
     assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&expected), "both selected rows move before A");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "flat sibling reorder is a single undo step");
     assert!(row(b).y < row(d).y && row(d).y < row(a).y && row(a).y < row(c).y, "the selected rows keep their relative order");
     assert!(h.app.session.doc.occurrences.iter().all(|o| o.parent == 0), "none moved into another");
+
+    // Reordering siblings displayed in non-ascending id order keeps their displayed order.
+    h.app.run("browser.order", json!({"folder": "components", "order": [b.to_string(), a.to_string(), c.to_string(), d.to_string()]})).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Occurrence { path: vec![b] }, Sel::Occurrence { path: vec![a] }]})).unwrap();
+    h.frames(3);
+    let undo = h.app.session.undo.len();
+    let (from, to) = (row(a), row(d));
+    assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
+    h.frames(3);
+    let expected = [c, b, a, d].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).to_vec();
+    assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&expected), "dragged siblings keep displayed order");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "flat sibling reorder remains a single undo step");
 }
 
 /// #10218: the design's Sketches folder offers Move Sketches to the Part They're On for its
@@ -1276,6 +1290,33 @@ fn save_selection_lists_a_named_selection_whose_select_picks_the_components_agai
     let update = menu.iter().find(|i| i.id == "named_selection.update").unwrap();
     context_menu::run_item(&mut h.app, update, egui::Pos2::ZERO);
     assert_eq!(h.app.session.doc.named_selections[0].items.len(), 1);
+}
+
+/// #33830: the Select icon on a named selection picks its parts and leaves the keyboard
+/// free, so Isolate (Ctrl+I) works on that selection.
+#[test]
+fn isolate_works_after_the_select_button_on_a_named_selection() {
+    use crate::test_support::click;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut placed = Vec::new();
+    for name in ["LED1", "LED2", "USB"] {
+        placed.push(h.app.run("component.create", json!({"name": name})).unwrap()["occurrence"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    let kept = vec![Sel::Occurrence { path: vec![placed[0]] }, Sel::Occurrence { path: vec![placed[1]] }];
+    h.app.session.selection = kept.clone();
+    h.app.run("named_selection.save", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.settle();
+    click(&mut h, "namedselection:0:select");
+    assert_eq!(h.app.session.selection, kept, "Select picks the saved parts again");
+    assert!(!h.ctx.egui_wants_keyboard_input(), "the Select button does not hold the keyboard");
+    h.call("ui.key", json!({"key": "I", "cmd": true}));
+    h.frames(2);
+    assert!(h.app.session.visibility.before_isolate.is_some(), "Isolate ran");
+    assert!(!h.app.session.occurrence_hidden(&[placed[0]]) && !h.app.session.occurrence_hidden(&[placed[1]]));
+    assert!(h.app.session.occurrence_hidden(&[placed[2]]), "the part that was not in the selection is hidden");
 }
 
 /// A part inside an assembly, active, with a closed sketch of its own on XY: (harness, assembly,
