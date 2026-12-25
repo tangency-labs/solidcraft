@@ -349,7 +349,7 @@ fn a_click_picks_what_the_show_choice_shows() {
     h.app.cam.yaw += std::f64::consts::PI;
     h.frames(2);
     let p = h.at(&json!({"world": [10, 15, 10]})).unwrap();
-    let behind = crate::view_pick::section_plane_at(&h.app, pos2(p[0], p[1])).expect("the cut face from behind");
+    let behind = crate::view_pick::section_plane_at(&h.app, pos2(p[0] as f32, p[1] as f32)).expect("the cut face from behind");
     assert_eq!((behind.origin.y, behind.normal.y), (15.0, 1.0));
     h.app.cam = front;
     h.app.run("inspect.section", json!({"show_as": "outline"})).unwrap();
