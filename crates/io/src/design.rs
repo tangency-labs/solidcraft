@@ -5327,7 +5327,7 @@ mod tests {
             .unwrap();
         let second = "b".repeat(64);
         cache.write(&second, &doc, &saved, &reply).unwrap();
-        assert!(cache.read(&key).is_some());
+        assert!(path.exists());
         let third = "c".repeat(64);
         cache.write(&third, &doc, &saved, &reply).unwrap();
         assert!(cache.read(&key).is_none(), "oldest entry evicted without touching recent ones");
@@ -5349,6 +5349,167 @@ mod tests {
             assert_eq!(std::fs::read(&target).unwrap(), b"keep this design");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #35637: entries written by earlier SolidCraft versions are dropped once they have gone
+    /// unused for the other-build grace period (7 days), while fresh entries of another version
+    /// used side by side stay intact and `read()` refreshes an entry's modified time.
+    #[test]
+    fn import_cache_drops_earlier_build_entries_before_budget_is_full() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-import-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let body = native_geometry().bodies.remove(0);
+        let text = solidcraft_kernel::step_export_bodies(
+            &[solidcraft_kernel::ExportBody { body: &body, name: "Box".into(), color: None }],
+            &solidcraft_kernel::StepHeader::default(),
+        )
+        .unwrap();
+        let mut doc = Document::new("Box");
+        doc.add_feature(crate::step_import_feature(text.as_bytes(), "box.step").unwrap().kind, None).unwrap();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).unwrap();
+        let reply = json!({"content_sha256": digest(text.as_bytes())});
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        let age_entry = |p: &std::path::Path| {
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(old_time).unwrap();
+        };
+
+        // Write a real entry, then rewrite its manifest to look like an earlier SolidCraft version
+        // (0.66.0, different commit & evaluation source, no `identity` in cache/import.json).
+        let old_legacy_key = "1".repeat(64);
+        cache.write(&old_legacy_key, &doc, &saved, &reply).unwrap();
+        let old_legacy_path = dir.join(format!("{old_legacy_key}.sc"));
+        let make_stale_entry = |src: &std::path::Path, dst: &std::path::Path, version: &str, keep_binding_id: bool| {
+            let mut entries = parts(&std::fs::read(src).unwrap());
+            let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+            manifest["app"] = json!(version);
+            manifest["build"] = json!("0000000000000000000000000000000000000000/x86_64-linux");
+            manifest["evaluation"] = json!(format!("{}/x86_64-linux", "0".repeat(64)));
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            let mut binding: Value = serde_json::from_slice(&entries["cache/import.json"]).unwrap();
+            if let Some(obj) = binding.as_object_mut() {
+                if keep_binding_id {
+                    obj.insert("identity".into(), json!(["solidcraft-model-cache/10", "solidcraft-truck-adapter/4", version, "old/x86_64-linux"]));
+                    obj.insert("evaluation".into(), json!(format!("{}/x86_64-linux", "0".repeat(64))));
+                } else {
+                    obj.remove("identity");
+                    obj.remove("evaluation");
+                }
+            }
+            entries.insert("cache/import.json".into(), serde_json::to_vec(&binding).unwrap());
+            std::fs::write(dst, package(&entries)).unwrap();
+        };
+        make_stale_entry(&old_legacy_path, &old_legacy_path, "0.66.0", false);
+        age_entry(&old_legacy_path);
+
+        // Also place an aged tagged earlier-version entry (with `"identity"` in `cache/import.json`).
+        let old_tagged_key = "2".repeat(64);
+        let old_tagged_path = dir.join(format!("{old_tagged_key}.sc"));
+        make_stale_entry(&old_legacy_path, &old_tagged_path, "0.67.0", true);
+        age_entry(&old_tagged_path);
+
+        // Also place an aged legacy unframed `.step-import` (as 0.55–0.71 wrote) and an aged
+        // framed `.step-import` from another build alongside a current one.
+        let old_legacy_step_path = dir.join(format!("{}.step-import", "7".repeat(64)));
+        std::fs::write(&old_legacy_step_path, b"raw-legacy-deflate-bytes").unwrap();
+        age_entry(&old_legacy_step_path);
+        let old_framed_step_path = dir.join(format!("{}.step-import", "8".repeat(64)));
+        let write_other_framed_step = |dst: &std::path::Path| {
+            let old_id = b"[\"solidcraft-model-cache/10\",\"solidcraft-truck-adapter/4\",\"solidcore\",\"0000/x86_64-linux\"]";
+            let mut framed = Vec::new();
+            framed.extend_from_slice(b"SCIMP01\0");
+            framed.extend_from_slice(&(old_id.len() as u32).to_le_bytes());
+            framed.extend_from_slice(old_id);
+            framed.extend_from_slice(b"payload");
+            std::fs::write(dst, framed).unwrap();
+        };
+        write_other_framed_step(&old_framed_step_path);
+        age_entry(&old_framed_step_path);
+
+        // Place fresh entries from another build used side by side (both `.sc` and `.step-import`):
+        // these must NOT be dropped while still within the 7-day grace period.
+        let fresh_other_sc_path = dir.join(format!("{}.sc", "a".repeat(64)));
+        make_stale_entry(&old_legacy_path, &fresh_other_sc_path, "0.71.0", true);
+        let fresh_other_step_path = dir.join(format!("{}.step-import", "b".repeat(64)));
+        write_other_framed_step(&fresh_other_step_path);
+        let fresh_unframed_step_path = dir.join(format!("{}.step-import", "c".repeat(64)));
+        std::fs::write(&fresh_unframed_step_path, b"fresh-0.71-deflate-bytes").unwrap();
+
+        // Keep an unrelated file and a current-build `.step-import` entry alongside the cache.
+        let unrelated = dir.join("my-design.sc");
+        std::fs::write(&unrelated, b"leave me").unwrap();
+        let store = cache.step_store().expect("test build trusts step import store");
+        let stored_key = "3".repeat(64);
+        store.write(&stored_key, b"converted-step-bytes");
+
+        // Write two current-build entries with plenty of budget left (default 512 MiB).
+        let current_key = ImportCache::key(text.as_bytes(), "box.step", &json!({}));
+        let second_current_key = "4".repeat(64);
+        cache.write(&current_key, &doc, &saved, &reply).unwrap();
+        cache.write(&second_current_key, &doc, &saved, &reply).unwrap();
+
+        assert!(!old_legacy_path.exists(), "aged legacy earlier-version .sc entry must be dropped when a new entry is written");
+        assert!(!old_tagged_path.exists(), "aged tagged earlier-version .sc entry must be dropped when a new entry is written");
+        assert!(!old_legacy_step_path.exists(), "aged legacy unframed .step-import entry must be dropped when a new entry is written");
+        assert!(!old_framed_step_path.exists(), "aged earlier-build framed .step-import entry must be dropped when a new entry is written");
+        assert!(fresh_other_sc_path.exists(), "fresh other-build .sc entry must stay while within grace period");
+        assert!(fresh_other_step_path.exists(), "fresh other-build framed .step-import entry must stay while within grace period");
+        assert!(fresh_unframed_step_path.exists(), "fresh other-build unframed .step-import entry must stay while within grace period");
+        assert!(cache.read(&current_key).is_some(), "first current-build entry must remain readable");
+        assert!(cache.read(&second_current_key).is_some(), "second current-build entry must remain readable");
+        assert_eq!(store.read(&stored_key).as_deref(), Some(b"converted-step-bytes".as_slice()), "current-build stored step import stays intact");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"leave me", "unrelated files must stay untouched");
+
+        // An aged current-build `.sc` entry stays intact on `prune_stale()`, and `read()` refreshes
+        // its modified time so another build sharing the folder sees it as recently used.
+        let current_path = dir.join(format!("{current_key}.sc"));
+        age_entry(&current_path);
+        assert_eq!(cache.prune_stale().unwrap(), 0, "fresh other-build and aged current-build entries stay on prune_stale");
+        assert!(current_path.exists(), "aged current-build .sc entry must stay");
+        assert!(cache.read(&current_key).is_some(), "aged current-build .sc entry remains readable");
+        let refreshed = std::fs::metadata(&current_path).unwrap().modified().unwrap();
+        assert!(
+            std::time::SystemTime::now().duration_since(refreshed).unwrap_or_default() < std::time::Duration::from_secs(60),
+            "read() must refresh modified time on .sc cache hit"
+        );
+
+        // `prune_stale()` drops aged other-build `.sc` and `.step-import` entries at startup
+        // without needing a new write, while keeping fresh other-build entries intact.
+        let startup_stale_sc = dir.join(format!("{}.sc", "5".repeat(64)));
+        make_stale_entry(&current_path, &startup_stale_sc, "0.55.0", false);
+        age_entry(&startup_stale_sc);
+        let startup_stale_step = dir.join(format!("{}.step-import", "9".repeat(64)));
+        std::fs::write(&startup_stale_step, b"legacy-step-import").unwrap();
+        age_entry(&startup_stale_step);
+        assert!(startup_stale_sc.exists() && startup_stale_step.exists());
+        assert_eq!(cache.prune_stale().unwrap(), 2, "prune_stale drops both aged dead entries");
+        assert!(!startup_stale_sc.exists() && !startup_stale_step.exists());
+        assert!(
+            fresh_other_sc_path.exists() && fresh_other_step_path.exists() && fresh_unframed_step_path.exists(),
+            "fresh other-build entries stay after prune_stale"
+        );
+        assert!(cache.read(&current_key).is_some());
+        assert!(cache.read(&second_current_key).is_some());
+        assert_eq!(store.read(&stored_key).as_deref(), Some(b"converted-step-bytes".as_slice()));
+        assert_eq!(cache.prune_stale().unwrap(), 0, "second prune_stale is a no-op");
+
+        // A `keep_other_builds()` sub-cache (like `opened-designs`) keeps older-build entries even
+        // past the grace period so `read_design` can still adopt them across updates.
+        let cross = cache.within("opened-designs").keep_other_builds();
+        let cross_key = ImportCache::design_key(&doc.to_json(), "/designs/box.sc");
+        cross.write(&cross_key, &doc, &saved, &json!({})).unwrap();
+        let cross_path = dir.join("opened-designs").join(format!("{cross_key}.sc"));
+        make_stale_entry(&cross_path, &cross_path, "0.66.0", false);
+        age_entry(&cross_path);
+        assert_eq!(cross.prune_stale().unwrap(), 0, "keep_other_builds must not prune older-build entries");
+        let cross_other_key = "6".repeat(64);
+        cross.write(&cross_other_key, &doc, &saved, &json!({})).unwrap();
+        assert!(cross_path.exists(), "keep_other_builds must retain older-build entry across writes");
+        let (_, is_current) = cross.read_design(&cross_key).expect("older-build opened-design entry remains readable");
+        assert!(!is_current, "older-build opened-design entry is reported as stale");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #17697 review: a pending import-cache write stays visible to every reader until it is
