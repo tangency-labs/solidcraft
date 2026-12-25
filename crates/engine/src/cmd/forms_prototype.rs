@@ -2491,7 +2491,6 @@ mod tests {
                     let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(id).unwrap().kind else { panic!("Form") };
                     definition.smooth_star_points
                 };
-                eprintln!("ZP {tolerance}: first finish marked {}", mark(&s));
                 assert_eq!(mark(&s), holds, "{tolerance}: finished for the first time");
                 // As saved when the fit still held, and as an older version saved it.
                 let crate::doc::FeatureKind::Form { definition, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind else { panic!("Form") };
@@ -2504,11 +2503,10 @@ mod tests {
                 let (steps, before) = (s.undo.len(), crate::doc::forms::fits_on_this_thread());
                 s.execute("form.prototype.commit", &json!({})).unwrap();
                 let fits = crate::doc::forms::fits_on_this_thread() - before;
-                eprintln!("ZP {tolerance} {marked}: fits {fits}, steps {}, mark {}", s.undo.len() - steps, mark(&s));
                 assert!(s.model.result(id).unwrap().error.is_none());
                 assert_eq!(s.undo.len(), steps + 1, "{tolerance}, marked {marked}");
                 assert_eq!(mark(&s), marked && holds, "{tolerance}, marked {marked}");
-                assert!(fits <= if marked && !holds { 2 } else { 1 }, "{tolerance}, marked {marked}: {fits} fits");
+                assert_eq!(fits, 1, "{tolerance}, marked {marked}");
             }
         }
     }
