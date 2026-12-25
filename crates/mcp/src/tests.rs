@@ -9396,6 +9396,46 @@ fn resource_subscribe_and_unsubscribe_validate_uris_and_enforce_limit() {
     assert_eq!(s.subscribed_resources(), ["solidcraft://commands"]);
 }
 
+/// Every URI `resources/read` serves can be subscribed to, the ones made from templates included.
+#[test]
+fn resource_templates_can_be_subscribed_to() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "My Box"}}));
+    tool(&mut s, "execute", json!({"command": "sketch.create", "params": {"plane": "XY"}}));
+    tool(&mut s, "execute", json!({"command": "sketch.finish", "params": {}}));
+    let design_uris = ["solidcraft://body/My%20Box", "solidcraft://feature/1", "solidcraft://sketch/Sketch1"];
+    let fixed_uris = ["solidcraft://command/solid.box", "solidcraft://skill/solidcraft-modeling/SKILL.md"];
+    for uri in design_uris.iter().chain(&fixed_uris) {
+        let sub = call(&mut s, 1, "resources/subscribe", json!({"uri": uri}));
+        assert_eq!(sub["result"], json!({}), "{uri}: {sub}");
+    }
+    for uri in [
+        "solidcraft://body/Nothing",
+        "solidcraft://sketch/Nothing",
+        "solidcraft://feature/999",
+        "solidcraft://command/no.such",
+        "solidcraft://skill/x/y",
+    ] {
+        for method in ["resources/subscribe", "resources/unsubscribe"] {
+            let refused = call(&mut s, 2, method, json!({"uri": uri}));
+            assert_eq!(refused["error"]["code"], -32002, "{method} {uri}: {refused}");
+        }
+    }
+    let _ = s.take_notifications();
+
+    // An edit updates what reflects the design, not the command or skill documents.
+    tool(&mut s, "set_parameter", json!({"name": "width", "value": 20}));
+    let updated: Vec<Value> = s.take_notifications().iter().map(|n| n["params"]["uri"].clone()).collect();
+    assert_eq!(updated, design_uris);
+
+    // Deleting the body keeps its subscription valid: subscribing again and unsubscribing succeed.
+    tool(&mut s, "new_design", json!({"name": "Fresh"}));
+    for method in ["resources/subscribe", "resources/unsubscribe"] {
+        let reply = call(&mut s, 3, method, json!({"uri": "solidcraft://body/My%20Box"}));
+        assert_eq!(reply["result"], json!({}), "{method}: {reply}");
+    }
+}
+
 #[test]
 fn mutating_tools_emit_resource_list_changed_and_updated_notifications() {
     use std::cell::RefCell;

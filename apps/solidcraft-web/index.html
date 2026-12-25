@@ -41,6 +41,33 @@
   <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-sc/OFL.txt" data-target-path="fonts/noto-sans-sc" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-tc/NotoSansTC-Regular.otf" data-target-path="fonts/noto-sans-tc" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-tc/OFL.txt" data-target-path="fonts/noto-sans-tc" />
+  <script>
+    // A script of this page that doesn't arrive (a dropped connection, or an old copy of the
+    // page just after an update) gives no error that `fail` below sees, and the loading screen would
+    // stand still. Reload once in this tab, which also asks for a newer page; then say so.
+    // Only for the app's own script, which is written into the page and so has no `src`: another
+    // one, such as a browser extension's, says nothing about the app.
+    (() => {
+      const key = "solidcraft.reloaded-for-files";
+      let reloading = false;
+      addEventListener("error", (e) => {
+        if (reloading || window.wasmBindings || !(e.target instanceof HTMLScriptElement) || e.target.src) return;
+        try {
+          if (!sessionStorage.getItem(key)) {
+            sessionStorage.setItem(key, "1");
+            reloading = true;
+            setTimeout(() => { if (!window.wasmBindings) location.reload(); }, 1000);
+            return;
+          }
+        } catch {}
+        const bar = document.getElementById("solidcraft_progress"), text = document.getElementById("solidcraft_progress_text");
+        if (!text) return;
+        if (bar) bar.hidden = true;
+        text.textContent = "Some files didn\u2019t arrive. Check your connection, then reload the page.";
+      }, true);
+      addEventListener("TrunkApplicationStarted", () => { try { sessionStorage.removeItem(key); } catch {} });
+    })();
+  </script>
   <link data-trunk rel="css" href="../../assets/styles/web/loading.css" />
   <link data-trunk rel="copy-file" href="../../assets/branding/logo/solidcraft-mark.svg" />
   <!-- Installable as an app (manifest.webmanifest); the icons are the Linux exports of the app mark. -->
