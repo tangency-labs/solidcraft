@@ -90,3 +90,129 @@ fn only_edges_light_up_under_the_tool() {
     h.step(&json!({"move": {"world": [10, 0, 20]}})).unwrap();
     assert!(matches!(h.app.viewport.hover, Some(Hit::Edge { .. })), "{:?}", h.app.viewport.hover);
 }
+
+/// Sheet `name`: the line from `from` to `to` extruded `height` along Z.
+fn sheet(h: &mut crate::scenario::Harness, name: &str, from: [f64; 2], to: [f64; 2], height: f64) {
+    let sketch = format!("{name} path");
+    h.app.run("sketch.create", json!({"plane": "XY", "name": sketch})).unwrap();
+    h.app.run("sketch.line", json!({"points": [from, to]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": sketch, "distance": height, "body_name": name})).unwrap();
+}
+
+/// A click in the middle of what the Continuity tool's card published as `id`.
+fn click_card(h: &mut crate::scenario::Harness, id: &str) {
+    let at = crate::scenario::rect_of(id).unwrap_or_else(|| panic!("no {id}")).center();
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+}
+
+/// Two surface bodies that are not joined (#40197): a click in the first field, on one body and on
+/// the other measures the seam between them as the command does, pins its numbers and the open
+/// piece's length, lists both in the details, and leaves the design as it was. Without a field
+/// picked a click measures an edge inside one body, as before.
+#[test]
+fn two_fields_measure_the_seam_between_two_bodies() {
+    let mut h = crate::scenario::Harness::new();
+    sheet(&mut h, "Side", [0.0, 0.0], [20.0, 0.0], 8.0);
+    sheet(&mut h, "Top", [20.0, 0.0], [32.0, 0.0], 5.0);
+    h.settle();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"start": "inspect.continuity"})).unwrap();
+    h.frame();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("inspect.continuity"));
+    assert_eq!(between(), Between::EMPTY);
+    // A face is not taken until a field asks for a body.
+    let face = Hit::Face { body: "Side".into(), index: 0, point: Vec3::new(10.0, 0.0, 4.0) };
+    assert!(!takes("inspect.continuity", &face));
+    click_card(&mut h, "continuity_between:0");
+    assert_eq!(between().active, Some(0));
+    assert!(takes("inspect.continuity", &face));
+    h.step(&json!({"click": {"world": [10, 0, 4]}})).unwrap();
+    assert_eq!(between().sides[0], Some(BetweenSide { body: "Side".into(), edge: None }), "{:?}", h.app.status);
+    assert_eq!(between().active, Some(1), "the other field is next");
+    assert!(h.app.session.continuity.is_empty(), "nothing to measure with one body");
+    h.step(&json!({"click": {"world": [27, 0, 2.5]}})).unwrap();
+    assert_eq!(between().active, None);
+    assert_eq!((h.app.session.continuity.len(), h.app.session.continuity_open.len()), (1, 1), "{:?}", h.app.status);
+    let labels = marks();
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert!(labels[1].starts_with("Open 3"), "{labels:?}");
+
+    // The same numbers as the command, asked either way.
+    let shown = h.app.session.continuity[0].clone();
+    let v = h.app.run("inspect.continuity", json!({"between": ["Top", "Side"]})).unwrap();
+    assert_eq!(v["seams"][0]["length_mm"], json!(shown.details.length_mm));
+    assert_eq!(v["seams"][0]["gap_mm"]["value"], json!(shown.details.gap_mm));
+    assert_eq!(h.app.session.undo.len(), undo, "no undo step");
+
+    // The button again turns it off, and starts with empty fields the next time.
+    h.step(&json!({"start": "inspect.continuity"})).unwrap();
+    assert!(!h.app.session.continuity_shown() && h.app.tool.is_none());
+    h.frame();
+    assert!(crate::scenario::rect_of("continuity_between").is_none(), "the card goes with the tool");
+}
+
+/// Two bodies selected before the tool starts are measured at once, and so is a free edge of each;
+/// the search distance in the fields and in the details is one setting.
+#[test]
+fn selected_bodies_are_measured_when_the_tool_starts() {
+    use solidcraft_engine::Sel;
+    let mut h = crate::scenario::Harness::new();
+    sheet(&mut h, "Side", [0.0, 0.0], [20.0, 0.0], 8.0);
+    sheet(&mut h, "Top", [20.3, 0.0], [32.0, 0.0], 8.0);
+    h.settle();
+    h.app.session.selection = vec![Sel::Body { name: "Side".into() }, Sel::Body { name: "Top".into() }];
+    h.step(&json!({"start": "inspect.continuity"})).unwrap();
+    assert_eq!(h.app.session.continuity.len(), 1, "{:?}", h.app.status);
+    assert!((h.app.session.continuity[0].details.gap_mm - 0.3).abs() < 1e-9);
+    assert_eq!(marks(), [format!("Gap {}", crate::prefs::show_mm(&h.app, 0.3, 1))]);
+    // Closer than the slit nothing is one seam. Both bodies' edges then are outline, none asked for.
+    BETWEEN.with(|b| b.borrow_mut().search_mm = 0.1);
+    measure_between(&mut h.app);
+    assert_eq!((h.app.session.continuity.len(), h.app.session.continuity_open.len()), (0, 0), "{:?}", h.app.status);
+    h.app.run("inspect.continuity", json!({"clear": true})).unwrap();
+    h.app.tool = None;
+
+    let edge = |h: &crate::scenario::Harness, body: &str, at: Vec3| {
+        let st = h.app.session.world_state().unwrap();
+        let index =
+            solidcraft_engine::kernel::pick_open_edges(&st.body(body).unwrap().body, &[solidcraft_engine::kernel::EdgePick::Point(at)]).unwrap()[0];
+        Sel::Edge { body: body.into(), index, point: at }
+    };
+    h.app.session.selection = vec![edge(&h, "Side", Vec3::new(20.0, 0.0, 4.0)), edge(&h, "Top", Vec3::new(20.3, 0.0, 4.0))];
+    h.step(&json!({"start": "inspect.continuity"})).unwrap();
+    assert!(between().sides.iter().flatten().all(|side| side.edge.is_some()), "{:?}", between());
+    assert_eq!(h.app.session.continuity.len(), 1, "{:?}", h.app.status);
+    BETWEEN.with(|b| b.borrow_mut().search_mm = 0.1);
+    measure_between(&mut h.app);
+    assert_eq!((h.app.session.continuity.len(), h.app.session.continuity_open.len()), (0, 2), "the picked edges are open");
+
+    // The details edit the same measurement: a wider search finds the seam again.
+    let effect = h.app.session.status_items().into_iter().find(|item| item.command == "inspect.continuity").unwrap();
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.findings.len(), 2, "{:?}", details.findings.iter().map(|f| &f.value).collect::<Vec<_>>());
+    assert!(details.findings.iter().all(|f| f.warning && f.value.starts_with("Open 8")), "{:?}", details.findings[0].value);
+    let search = details.settings.iter().find(|s| s.id == "search").expect("a search distance").value.clone();
+    let crate::ui_kit::DetailValue::Length { value, units, decimals } = search else { panic!("a length") };
+    assert!((value - 0.1).abs() < 1e-12);
+    let wider = crate::ui_kit::DetailValue::Length { value: 0.4, units, decimals };
+    let owner = crate::viewport_status::identity(&effect);
+    crate::viewport_details::dispatch(&mut h.app, &egui::Context::default(), &owner, crate::ui_kit::DetailEvent::Change("search".into(), wider));
+    assert_eq!((h.app.session.continuity.len(), h.app.session.continuity_open.len()), (1, 0), "{:?}", h.app.status);
+    assert!((between().search_mm - 0.4).abs() < 1e-12, "the fields follow");
+}
+
+/// What the analysis cannot take is not put in a field, and the status line says why.
+#[test]
+fn a_solid_is_no_side_of_a_seam_between_bodies() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "inspect.continuity"})).unwrap();
+    h.frame();
+    click_card(&mut h, "continuity_between:1");
+    h.step(&json!({"click": {"world": [10, 10, 20]}})).unwrap();
+    assert_eq!(between().sides, [None, None]);
+    assert!(format!("{:?}", h.app.status).contains("no open edge"), "{:?}", h.app.status);
+    assert_eq!(h.app.session.continuity.len(), 12, "the seams shown stay");
+}

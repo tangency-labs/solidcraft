@@ -358,7 +358,7 @@ fn drawable(app: &SolveApp, l: &DragMotions) -> bool {
         && super::section_planes(app).is_empty()
         && app.session.active_sketch.is_none()
         && app.session.analysis.is_none()
-        && app.session.continuity.is_empty()
+        && !app.session.continuity_shown()
         && app.session.isocurves.is_empty()
         && app.session.control_nets.is_empty()
         && !app.preview.active
