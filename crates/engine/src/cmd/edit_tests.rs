@@ -6286,6 +6286,16 @@ fn package_without_history_leaves_out_what_a_newer_version_saved() {
     assert!(!out.session.doc.to_json().contains("CustomerBracket"));
     assert_eq!(out.session.doc.format, format_string(FORMAT));
     assert!(out.left_out.iter().any(|l| l.contains("newer SolidCraft")), "{:?}", out.left_out);
+
+    // A part of the file this version has no use for is left out too, also when it is all there is.
+    file.as_object_mut().unwrap().remove("future_history");
+    let mut s = Session::new(Document::from_json(&file.to_string()).unwrap());
+    let newer = std::sync::Arc::make_mut(s.doc_mut().newer_file.as_mut().unwrap());
+    assert!(newer.not_understood.is_empty(), "{:?}", newer.not_understood);
+    newer.parts.push(("future/history.bin".into(), vec![1_u8, 2, 3].into()));
+    let out = flattened(&s, &FlattenOptions::default()).unwrap();
+    assert!(out.session.doc.newer_file.is_none());
+    assert!(out.left_out.iter().any(|l| l.contains("newer SolidCraft")), "{:?}", out.left_out);
 }
 
 /// `direction: null` on a hole (#24113) clears an explicit direction: the hole drills along its

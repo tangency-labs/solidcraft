@@ -323,7 +323,7 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     // What a newer SolidCraft saved and this one can't read may be anything, history too. Without it
     // the copy is a design of this version's format.
     if let Some(file) = flat.newer_file.take() {
-        if !file.not_understood.is_empty() {
+        if !file.not_understood.is_empty() || !file.parts.is_empty() {
             left_out.push("what a newer SolidCraft saved in the design and this version can't read".into());
         }
         flat.format = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT);
