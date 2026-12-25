@@ -17,7 +17,7 @@ pub enum AnalysisMode {
     /// The highlight of one straight light, the line through `through` along `direction` (world,
     /// unit length): a band where the line through the surface point along its normal passes the
     /// light within `width` / 2 (mm), on the side of the face the light is on. It stays where it
-    /// is on the model as the view turns.
+    /// is on the model as the view turns, and is drawn at least about 1.5 pixels wide.
     LightLine { direction: Vec3, through: Vec3, width: f64 },
     /// Faces by draft angle (degrees) to `pull`.
     Draft { pull: Vec3, angle: f64 },

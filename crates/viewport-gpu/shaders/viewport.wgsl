@@ -586,8 +586,9 @@ fn solid(i: TOut, front: bool, outer: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
+    let line = light_line(i, outer);
     if (clipped(i.wp)) { discard; }
-    return solid_shaded(i, front, outer, k, ndv, fw);
+    return solid_shaded(i, front, k, ndv, fw, line);
 }
 
 /// `solid` while no section is shown, so with nothing to cut away: no `discard` in it. A GPU
@@ -598,17 +599,18 @@ fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
-    return solid_shaded(i, front, front, k, ndv, fw);
+    return solid_shaded(i, front, k, ndv, fw, light_line(i, front));
 }
 
-/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
-fn solid_shaded(i: TOut, front: bool, outer: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
+/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before, and `line` its shade
+/// under the light line, which takes one too.
+fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32, line: f32) -> vec4<f32> {
     if (!front && sectioned()) { return cap_color(i); }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
         if (u.ana.x > 8.5) {
-            return light_line(i, outer);
+            return out_color(vec4<f32>(vec3<f32>(line), 1.0));
         }
         if (u.ana.x > 7.5) {
             if (thickness_shaded(i)) {
@@ -845,35 +847,40 @@ fn thickness_shaded(i: TOut) -> bool {
     return u.pull.x > 0.5 && i.v < u.ana.y - eps_max;
 }
 
-/// The highlight of one straight light, the line along `pull.xyz` through the point
-/// (`ana.z`, `ana.w`, `pull.w`): white where the line through the surface point along its normal
-/// passes the light within `ana.y`. It takes the place and the normal alone, not the view, so it
-/// stays where it is on the model as the view turns. Measured as a distance the band is as wide
-/// as asked on every flat face, however the face leans, and even along a round that runs across
-/// the light.
-fn light_line(i: TOut, outer: bool) -> vec4<f32> {
-    // The normal of the side the eye sees: both sides of an open surface can face the light.
-    var n = normalize(i.n);
-    if (!outer) { n = -n; }
-    let light = u.pull.xyz;
-    let reach = vec3<f32>(u.ana.z, u.ana.w, u.pull.w) - i.wp;
-    // Straight to the light: the part along it says only which of its points was given.
-    let to = reach - light * dot(reach, light);
-    let across = cross(light, n);
-    let lean = length(across);
-    // A normal along the light runs beside it, and rounding would pick the way across from pixel
-    // to pixel (a flat face flickered so, #2153): there it is the distance between the two.
-    var miss = length(to);
-    if (lean > 1e-3) { miss = abs(dot(across, to)) / lean; }
-    // Not on the far side, whose normals meet the light behind the face. A light lying in the
-    // face itself counts as in front of it, whichever way rounding turns.
-    if (miss <= u.ana.y && dot(to, n) >= -1e-3 * u.ana.y) {
-        return out_color(vec4<f32>(vec3<f32>(0.95), 1.0));
+/// The light line (mode 9), the highlight of one straight light: the line along `pull.xyz` through
+/// the point (`ana.z`, `ana.w`, `pull.w`). White where the line through the surface point along
+/// its normal passes the light within `ana.y`, else a middle grey; 0 in every other mode. It takes
+/// the place and the normal alone, not the view, so it stays where it is on the model as the view
+/// turns. Measured as a distance the band is as wide as asked on every flat face, however the face
+/// leans, and even along a round that runs across the light. Called before any branch that
+/// returns, for its derivative (see `solid`).
+fn light_line(i: TOut, outer: bool) -> f32 {
+    var shade = 0.0;
+    if (u.ana.x > 8.5) {
+        // The normal of the side the eye sees: both sides of an open surface can face the light.
+        let n = normalize(i.n) * select(-1.0, 1.0, outer);
+        let light = u.pull.xyz;
+        let reach = vec3<f32>(u.ana.z, u.ana.w, u.pull.w) - i.wp;
+        // Straight to the light: the part along it says only which of its points was given.
+        let to = reach - light * dot(reach, light);
+        let across = cross(light, n);
+        let lean = length(across);
+        // A normal along the light runs beside it, and rounding would pick the way across from
+        // pixel to pixel (a flat face flickered so, #2153): there it is the distance between the
+        // two. Else signed, so that it runs evenly through the middle of the band.
+        let miss = select(length(to), dot(across, to) / max(lean, 1e-3), lean > 1e-3);
+        // A tight round narrows the band to less than a pixel, which would draw as loose dots:
+        // the line is never thinner than about 1.5 px.
+        let reached = abs(miss) <= max(u.ana.y, 0.75 * fwidth(miss));
+        // Not on the far side, whose normals meet the light behind the face. A light lying in the
+        // face itself counts as in front of it, whichever way rounding turns.
+        let front = dot(to, n) >= -1e-3 * u.ana.y;
+        // Greys by a lamp that stands still too: they tell the faces apart beside the one line,
+        // and the same spot keeps its colour from every view.
+        let grey = 0.36 + 0.12 * dot(n, vec3<f32>(-0.36, -0.48, 0.8));
+        shade = select(grey, 0.95, reached && front);
     }
-    // Greys by a lamp that stands still too: they tell the faces apart beside the one line, and
-    // the same spot keeps its colour from every view.
-    let grey = 0.36 + 0.12 * dot(n, vec3<f32>(-0.36, -0.48, 0.8));
-    return out_color(vec4<f32>(vec3<f32>(grey), 1.0));
+    return shade;
 }
 
 /// Surface analysis colours, with `k` the surface's curvature worked out by the caller.

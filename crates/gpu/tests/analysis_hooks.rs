@@ -424,6 +424,24 @@ fn a_light_line_along_a_cylinder_is_one_straight_line_on_the_near_side() {
     assert!(on >= 50 && off >= 200, "{on} on the line, {off} beside it");
 }
 
+/// A band narrower than a pixel is still one unbroken line of a pixel or two: 0.01 mm on the
+/// cylinder's side, where a pixel is well over ten times as wide.
+#[test]
+fn a_light_line_finer_than_a_pixel_stays_unbroken() {
+    let Some(c) = capturer() else { return };
+    let light = Light { direction: Vec3::Z, through: Vec3::new(0.0, 50.0, 0.0), width: 0.05 };
+    let cam = Camera { yaw: from(StandardView::Back).yaw + 0.2, ..from(StandardView::Back) };
+    let at = pixels_of(c, solid(cylinder()), Vec::new(), light, cam);
+    for step in -140..=140 {
+        let z = f64::from(step) * 0.1;
+        // Points close enough to miss no pixel, 20 degrees to either side of the line.
+        let across = (-200..=200).map(|k| (f64::from(k) * 0.1).to_radians()).map(|turn| Vec3::new(10.0 * turn.sin(), 10.0 * turn.cos(), z));
+        let lit = across.filter(|&p| bright(at(p))).map(|p| cam.to_screen(p, f64::from(SIDE), f64::from(SIDE), RADIUS).unwrap().0 as u32);
+        let columns: std::collections::BTreeSet<u32> = lit.collect();
+        assert!((1..=2).contains(&columns.len()), "at {z} the line is in the columns {columns:?}");
+    }
+}
+
 /// The same cylinder with a light along X at y = 50, z = 7: the arc at z = 7, as wide at the sides
 /// as in the middle, on the half that faces the light. The flat ends stay plain.
 #[test]
