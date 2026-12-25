@@ -1177,7 +1177,7 @@ fn a_body_an_older_version_kept_is_there_once_when_its_feature_builds_again() {
         s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
     });
     let rounded = 6000.0 - (4.0 - std::f64::consts::PI) * 20.0;
-    for (mut s, said) in opened_both_ways(&path) {
+    for (s, said) in opened_both_ways(&path) {
         let now = volumes(&s);
         assert!(now.len() == 1 && now[0].0 == "Block" && (now[0].1 - rounded).abs() < 1e-6, "{now:?}: {said}");
         let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
@@ -1261,7 +1261,7 @@ fn a_body_an_older_version_kept_hides_one_that_came_out_differently() {
 }
 
 /// Two bodies that were both there when the design was saved, the Remove feature deleted by hand,
-/// are both meant: nothing is left out and nothing is said.
+/// are both meant: nothing is left out and nothing is said, and both stay after Undo.
 #[test]
 fn a_kept_body_and_its_rebuilt_one_both_shown_when_saved_stay_two() {
     let dir = tempfile::tempdir().unwrap();
@@ -1272,9 +1272,15 @@ fn a_kept_body_and_its_rebuilt_one_both_shown_when_saved_stay_two() {
     let two = volumes(&s);
     assert_eq!(two.len(), 3, "the two Blocks and Other: {two:?}");
     let path = with_stale_model(dir.path(), "two.sc", &s.doc, &s.model.saved(&s.doc).unwrap());
-    for (s, said) in opened_both_ways(&path) {
+    for (mut s, said) in opened_both_ways(&path) {
         assert_eq!(volumes(&s), two, "{said}");
         assert!(!said.contains("again"), "{said}");
+        // Undo takes neither away: not right after opening, and not after a change.
+        assert!(s.execute("edit.undo", &json!({})).is_err(), "nothing to undo: {said}");
+        assert_eq!(volumes(&s), two, "{said}");
+        s.execute("browser.visibility", &json!({"items": ["Other"], "visible": false})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volumes(&s), two, "{said}");
     }
     crate::wait_for_kept_designs();
 }
