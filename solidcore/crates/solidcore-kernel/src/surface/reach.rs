@@ -40,8 +40,10 @@
 use crate::blend::fillet_section::station::{as_b_spline, Nurbs};
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::global_solver::SolverOperation;
 use crate::geom::nurbs_enclosure::nurbs_partials_over_box;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Vec3;
@@ -163,6 +165,80 @@ pub fn side_curve(k: &Kernel, s: &Surface, dom: &Extent2d, side: BoxSide) -> Res
         s.create_iso_parametric_curve(k, param, side.at(dom), 0.0, Some(dom), false)?
             .curve,
     )
+}
+
+/// The fewest parts each knot span of a curve is cut into by [`curves_on_sides`].
+const SPAN_PARTS: u32 = 9;
+
+/// Whether every curve of `curves` (over its interval) stays on the sides `sides` of `s`'s box
+/// `dom`: sampled along every knot span, each sample within `on` of one of the sides'
+/// iso-curves (by the iso-curve's own gap more, where it is approximated). A span has more
+/// samples than its curve has degrees, so one that meets a straight side at all of them runs
+/// along it, and cannot leave it and come back in between. With the box's
+/// sides covered by the edges of a face, this says the face has no edge inside the box: no
+/// notch or slit, however narrow.
+///
+/// # Errors
+///
+/// Those of the iso-curves, the knots, the evaluations and the point drops.
+pub fn curves_on_sides(
+    k: &Kernel,
+    s: &Surface,
+    dom: &Extent2d,
+    sides: &[BoxSide],
+    curves: &[(&Curve, Extent1d)],
+    on: f64,
+) -> Result<bool> {
+    let mut isos = Vec::new();
+    for &side in sides {
+        let param = if side.is_u() {
+            SurfParamType::U
+        } else {
+            SurfParamType::V
+        };
+        let iso = s.create_iso_parametric_curve(k, param, side.at(dom), 0.0, Some(dom), false)?;
+        isos.push((iso.curve, on + iso.max_gap_3d));
+    }
+    for &(curve, interval) in curves {
+        let (lo, hi) = (interval.min(), interval.max());
+        let (knots, _) = curve.knots(k, Some(&interval))?;
+        let parts = u32::try_from(curve.degree()?)
+            .unwrap_or(SPAN_PARTS)
+            .max(SPAN_PARTS);
+        let mut from = lo;
+        for to in knots.into_iter().filter(|&t| t > lo && t < hi).chain([hi]) {
+            for i in 0..=parts {
+                let t = from + (to - from) * f64::from(i) / f64::from(parts);
+                // the last sample is the span's end itself, whatever the sum rounds to
+                let t = if i == parts { to } else { t };
+                let p = curve.evaluate_point(k, t)?;
+                if !on_one(k, &isos, p)? {
+                    return Ok(false);
+                }
+            }
+            from = to;
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `p` is within its tolerance of one of the curves `isos`.
+fn on_one(k: &Kernel, isos: &[(Curve, f64)], p: Vec3) -> Result<bool> {
+    for (iso, tol) in isos {
+        let foot = iso.drop_point(
+            k,
+            &iso.natural_interval(),
+            p,
+            None,
+            *tol,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if foot.success && foot.distance <= *tol {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `s` continued straight (Ruled) past each side of `sides` until its far side there is

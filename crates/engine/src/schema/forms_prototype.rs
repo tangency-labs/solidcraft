@@ -463,6 +463,7 @@ pub struct Smooth {
     pub strength: f64,
     /// 1 to 100.
     #[serde(default = "one")]
+    #[schemars(range(min = 1, max = 100))]
     pub iterations: usize,
     /// Control points unless `surface` is given.
     #[serde(default = "control_points")]
@@ -536,6 +537,7 @@ pub struct MakeCircular {
     /// on a body.
     pub line: Option<super::types::AxisLine>,
     /// Number of equal sectors around the axis, 2..64.
+    #[schemars(range(min = 2, max = 64))]
     pub sectors: usize,
     #[serde(default)]
     pub keep: CircularKeep,
@@ -611,6 +613,21 @@ pub struct Topology {
     pub fill_mode: FillMode,
     /// CAD fit tolerance in millimetres for refined Fill, Erase and Fill or cap removal.
     pub tolerance: Option<f64>,
+    /// Bridge: rows of faces across the gap, 1 to 64. Each row after the first adds a ring of
+    /// points between the two openings.
+    #[serde(default = "one")]
+    pub segments: usize,
+    /// Bridge: turns the pairing of the two openings' points by this many points, negative the
+    /// other way. 0 pairs the nearest points.
+    #[serde(default)]
+    pub offset: i64,
+    /// Bridge with several segments: how far the rings follow the direction of the faces at both
+    /// openings, from 0 (straight lines between the openings) to 1 (the default).
+    #[serde(default = "full_blend")]
+    pub blend: f64,
+}
+fn full_blend() -> f64 {
+    1.0
 }
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

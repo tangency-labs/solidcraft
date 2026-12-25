@@ -8,6 +8,13 @@
 //! rails there have no length. Built here as the face's limiting topology: the face gone, the
 //! blends meeting along the ridge or at the apex.
 //!
+//! The same build serves blends a little short of the limit that the traced build cannot make:
+//! a strip of the face narrower than the kernel's fit margin left
+//! ([`FilletSession::polygons_near_their_limit`](solidcore::blend::fillet_executive::session::FilletSession::polygons_near_their_limit)),
+//! which the intersection keeps (or, narrower than its own tolerance, merges into the ridge).
+//! Within the tolerance of the limit the caller asks for rounds at the limit itself, so their
+//! rims are one edge rather than two surfaces a tolerance apart.
+//!
 //! The kernel decides the event from the face's own geometry
 //! ([`FilletSession::polygons_taken_at_their_limit`](solidcore::blend::fillet_executive::session::FilletSession::polygons_taken_at_their_limit):
 //! every face taken is taken within the edges' tolerance of its bound, none past it), so a
@@ -20,6 +27,13 @@
 //! (the face's), and the blends have one size. The third edge is convex too: at an inside corner
 //! of the face (a plus's) a blend alone ends at the corner, where the blends together go on to
 //! meet, and the intersection would keep the wedge between.
+//!
+//! Chamfers need no mitres: a chamfer of a straight edge between two planes, built alone, is the
+//! part cut by the chamfer's plane, so the chamfers alone intersected are the part cut by every
+//! chamfer's plane, corners of three chamfers included (a cube 6 across, its twelve edges
+//! chamfered at 3: the rhombic dodecahedron `|x| + |y|, |y| + |z|, |z| + |x| <= 3` about its
+//! centre). Every edge at their ends is convex, as a mitre's third edge is: at an inside corner
+//! a chamfer alone ends at the corner, not at its plane.
 //!
 //! Volumes of the limiting bodies (pinned in the blend tests): a block `L × W × H` (`L ≥ W`), its
 //! four top edges chamfered at `W / 2`, keeps `L W (H − W/2) + W² (3L − W) / 12` (a hip roof);
@@ -102,14 +116,28 @@ pub(super) fn at_limit_apart(
             if !straight {
                 return Ok(Ok(None));
             }
-            // each end a mitre: a vertex of three edges, two of them picked
+            // a chamfer of a straight edge between planes, alone, is the part cut by its plane
+            // (its ends cut through the planes it ends on), so the chamfers alone intersected
+            // are the part cut by every chamfer's plane, however many meet at a convex corner
+            let mut mitres = kind == Blend::Round;
+            if kind == Blend::Chamfer {
+                for f in edge::faces(b, e, None)? {
+                    let planar = match solidcore::topology::face::p2::surface(b, f)? {
+                        Some(surface) => surface.is_planar(k, solidcore::math::EFF_ZERO)?.is_planar,
+                        None => false,
+                    };
+                    mitres |= !planar;
+                }
+            }
+            // each end of any other a mitre: a vertex of three edges, two of them picked. No edge
+            // at an end of either is concave: there the blend alone ends at the corner
             for v in edge::vertices(b, e, None)? {
                 let Some(v) = v else {
                     return Ok(Ok(None));
                 };
                 let at = vertex::edges(b, v, None)?;
                 let picks = at.iter().filter(|x| picked.contains(x)).count();
-                if at.len() != 3 || picks != 2 {
+                if mitres && (at.len() != 3 || picks != 2) {
                     return Ok(Ok(None));
                 }
                 for third in at.into_iter().filter(|x| !picked.contains(x)) {
@@ -142,19 +170,22 @@ pub(super) fn at_limit_apart(
             }
             None => (snapshot.copy()?, None),
         };
-        let made = match blend_impl_in(
-            &alone,
-            mapped.as_ref(),
-            kind,
-            &[i],
-            &[size],
-            &[],
-            &[],
-            Corners::Filled,
-            inner,
-            InTurn::Yes,
-            SplitEnds::No,
-        ) {
+        let alone_made = crate::attempts::run("ops.blend.taken_whole_alone", || {
+            blend_impl_in(
+                &alone,
+                mapped.as_ref(),
+                kind,
+                &[i],
+                &[size],
+                &[],
+                &[],
+                Corners::Filled,
+                inner,
+                InTurn::Yes,
+                SplitEnds::No,
+            )
+        });
+        let made = match alone_made {
             Ok(made) => made.made,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => return Ok(None),
@@ -171,17 +202,24 @@ pub(super) fn at_limit_apart(
         })??;
         out = Some(match out {
             None => alone,
-            Some(so_far) => match crate::boolean::boolean(so_far, alone, BooleanOp::Intersect)? {
-                Some(both) => both,
-                None => return Ok(None),
-            },
+            Some(so_far) => {
+                match crate::attempts::run_opt("ops.blend.taken_whole_intersect", || {
+                    crate::boolean::boolean(so_far, alone, BooleanOp::Intersect)
+                })? {
+                    Some(both) => both,
+                    None => return Ok(None),
+                }
+            }
         });
     }
     let Some(out) = out else {
         return Ok(None);
     };
     let made = with_body("taken_whole_at_limit", &out, |k, b| {
-        if let Err(e) = done(k, b, expect, options.contract)? {
+        let finished = crate::attempts::run("ops.blend.taken_whole_done", || {
+            done(k, b, expect, options.contract)
+        })?;
+        if let Err(e) = finished {
             return Ok(Err(e));
         }
         let mut made = Vec::new();

@@ -321,6 +321,47 @@ fn a_material_name_cut_before_a_space_is_trimmed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A material name a STEP file states is made one a material library can carry: at most 128
+/// bytes, the ` (imported 1)` copy of a name at the limit included, and no control character. So
+/// `library.export` still writes the design.
+#[test]
+fn a_step_material_name_is_one_a_material_library_carries() {
+    let dir = temp_dir("material-bytes");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": single}));
+    let single = std::fs::read_to_string(&single).unwrap();
+    let mut n = Session::default();
+    let mut material_of = |name: &str, density: &str, k: usize| {
+        let text = single
+            .replace("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')", &format!("DESCRIPTIVE_REPRESENTATION_ITEM('{name}','{name}')"))
+            .replace("POSITIVE_RATIO_MEASURE(7.85)", &format!("POSITIVE_RATIO_MEASURE({density})"));
+        let path = dir.join(format!("{k}.step")).to_string_lossy().to_string();
+        std::fs::write(&path, text).unwrap();
+        run(&mut n, "file.insert_step", json!({"path": path}));
+        let last = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+        n.doc.body_material(&last)
+    };
+    // 100 two-byte characters: 200 bytes.
+    let wide = "\\X2\\00E9\\X0\\".repeat(100);
+    let long = "x".repeat(128);
+    let made = [
+        material_of(&wide, "7.0", 1),
+        material_of(&long, "7.0", 2),
+        material_of(&long, "8.0", 3),
+        material_of(&long, "8.0", 4),
+        material_of("Oak\\X2\\0007\\X0\\wood", "0.7", 5),
+    ];
+    let copy = format!("{} (imported 1)", "x".repeat(115));
+    assert_eq!(made, ["é".repeat(64), long, copy.clone(), copy, "Oak wood".to_string()]);
+    assert_eq!(n.doc.user_materials.len(), 4, "the copy is made once");
+    let library = dir.join("materials.json").to_string_lossy().to_string();
+    run(&mut n, "library.export", json!({"path": library}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Physical materials go out as STEP material properties and come back (#25169): a Steel plate
 /// comes in as built-in Steel (7.85 g/cm³), a body of a design material as that material with its
 /// density, made in the new design (once, however often the file is inserted), and a body of the
@@ -2225,6 +2266,7 @@ fn split_to_files_writes_metadata_from_step() {
             author: "Jane Doe".into(),
             organization: "ACME".into(),
             description: "A bracket".into(),
+            ..Default::default()
         },
     );
     patch_product(

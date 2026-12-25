@@ -380,6 +380,16 @@ pub struct PointMove {
     pub by: [f64; 3],
 }
 
+/// Control points moved together by one displacement, each by its weight of it: what an Edit Face
+/// adds to its field for a move that follows an expression ([`ControlNets::field_plus`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeightedMove {
+    /// Each point's `(u, v)` index in the field's net and its weight: 1 moves it all the way.
+    pub points: Vec<([usize; 2], f64)>,
+    /// The displacement, in the body's units.
+    pub by: [f64; 3],
+}
+
 /// One face's edit: its index in the body's record and the edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaceEdit {
@@ -546,8 +556,9 @@ pub enum NetEditRefused {
     #[error("edge {edge} would go from G{before} to {} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)", reached(*.after))]
     ContinuityLost { edge: usize, before: u8, after: Option<u8>, angle_before_deg: f64, angle_after_deg: f64 },
     /// An offset field ([`ControlNets::field_face`]) moves a side of face `face`, whose control net
-    /// is no longer the one the field was made on (its point counts differ), so the points of that
-    /// side that move cannot be named. Make the edit again on the face as it is now.
+    /// is no longer the one the field was made on, and another face uses that side's edge (or the
+    /// face uses it twice), so the neighbour's points that move with it cannot be named. An edge of
+    /// this face alone follows the new net. Make the edit again on the face as it is now.
     #[error("face {face}'s control net changed since its edit was made, and the edit moves one of its sides")]
     NetChanged { face: usize },
     /// The fit would sample more points, or its certified bound cut the surfaces into more patch
@@ -782,10 +793,11 @@ pub trait ControlNets: Backend {
     }
 
     /// `body` with face `face` (its index in the body's record) displaced in place by `field`
-    /// over the face's own parameter box (Edit Face): the same faces, edges, vertices and loops in
-    /// the same order. The face must be on a B-spline surface of its own and be that surface's
-    /// whole box; an analytic face is refused (not supported yet). A side the field does not move
-    /// keeps its edge exactly; a side it moves is followed by the face across it.
+    /// over the face's own parameter box (Edit Face): the same faces, edges, vertices and loops,
+    /// faces and edges in the same order (vertices are numbered as the record lists them). The
+    /// face must be on a B-spline surface of its own and be that surface's whole box; an analytic
+    /// face is refused (not supported yet). A side the field does not move keeps its edge exactly;
+    /// a side it moves is followed by the face across it.
     ///
     /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
     ///
@@ -809,6 +821,19 @@ pub trait ControlNets: Backend {
     /// held by a lock.
     fn face_field(&self, body: &Self::Form, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {
         let _ = (body, face, moves, locks);
+        Err(NetEditRefused::Unsupported)
+    }
+
+    /// `field` with each of `moves` added: its points displaced by its displacement, each by its
+    /// weight of it. No moves give the field back as it is.
+    ///
+    /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetEditRefused`]: a field that is not its net, a point outside it, a weight or
+    /// displacement that is not finite.
+    fn field_plus(&self, field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField, NetEditRefused> {
+        let _ = (field, moves);
         Err(NetEditRefused::Unsupported)
     }
 }
