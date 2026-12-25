@@ -21,12 +21,12 @@ use solidcraft_doc::drawing::{Drawing, OnSheet, SheetComponent};
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Warning;
-use solidcraft_geom::table::BALLOONED;
+use solidcraft_geom::table::{BALLOONED, Row};
 use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use crate::drawing_scene::sheet_id;
-use crate::drawing_table_paper::{Unplaced, drawing_space, place};
+use crate::drawing_table_paper::{Unplaced, drawing_space, place, rows_of};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_table::{
@@ -73,7 +73,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&REVISION_TABLE_CONTRACT)
         .output(output_schema_for::<TableResult>)
-        .params("sheet: id or name → as drawing.table.add with kind revision: the drawing's revision rows, at the sheet's bottom left. One undo step; no model is evaluated."),
+        .params("sheet: id or name; first?: {revision?, description?, designer?, checker?, date?, hidden?}: when the drawing has no revision yet, its first row, added with the table (the revision, when not given, the drawing's first number) → as drawing.table.add with kind revision: the drawing's revision rows, at the sheet's bottom left. The ribbon's button gives the first row First Issue, today's date and Drawn the name last given. One undo step; no model is evaluated."),
     CommandSpec::new(EDIT, "Edit Table", crate::checked!("drawing.table.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .in_drawing()
@@ -84,8 +84,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "table: its id; set: {sheet?, list?: {component?, levels?, group_by?, group_children?, show_purchased_contents?, press_in_hardware?: a row for each kind of press-in hardware, true on a new list, mass?: \
              {unit: g|kg|lb, decimals}}, columns?, heading?: top|bottom, row_height_mm?, cap_mm?, filter?, overrides?, place?: \
              {anchor: {corner, offset_mm?}} or {at: [x, y]}}, columns, filter ({only?, ballooned?: sheet|drawing: only the rows \
-             a balloon there reads, text?}) and overrides as a drawing saves them → as \
-             drawing.table.add. One undo step, none when nothing changes.",
+             a balloon there reads, text?}) and overrides ([{row, column, text}]: row, a row's key or its part number, saved \
+             as the key) as a drawing saves them → as drawing.table.add, warnings naming any override that names no row. \
+             One undo step, none when nothing changes.",
         ),
     CommandSpec::new(DELETE, "Delete Table", crate::checked!("drawing.table.delete", delete))
         .icon("delete")
@@ -127,12 +128,26 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 /// `drawing.revision_table`: `drawing.table.add` with kind `revision`, the ribbon's Revision Table.
+/// With `first`, a drawing with no revision yet gets its first row too, in the same undo step.
 fn add_revision_table(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RevisionTableParams = crate::schema::read(REVISION_TABLE, p)?;
-    add(s, &serde_json::json!({"sheet": request.sheet, "kind": "revision"}))
+    let first = match request.first {
+        Some(set) if s.drawing(REVISION_TABLE)?.revisions.rows().is_empty() => {
+            let id = s.drawing(REVISION_TABLE)?.clone().allocate_id(&mut s.ids).map_err(|e| bad(REVISION_TABLE, e.to_string()))?;
+            Some((id, set))
+        }
+        _ => None,
+    };
+    let add_params = serde_json::json!({"sheet": request.sheet, "kind": "revision"});
+    add_with(s, &add_params, first)
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
+    add_with(s, p, None)
+}
+
+/// `drawing.table.add`, and with `first` a revision row added in the same undo step.
+fn add_with(s: &mut Session, p: &Value, first: Option<(u64, crate::schema::drawing_revision::RowSet)>) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
     let record = s.drawing(ADD)?.clone();
     let sheet = sheet_id(&record, &request.sheet, ADD)?;
@@ -142,17 +157,30 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     let has_place = request.set.place.is_some();
+    let overridden = request.set.overrides.is_some();
     let mut table = SheetTable { id, sheet, table: kind.default_table(), place: kind.default_place(), kind };
     apply(s, &record, &mut table, request.set, ADD)?;
+    // The first row is part of the table's size: it is cleared of the others with the row in it.
+    let add_first = |d: &mut Drawing| -> Result<()> {
+        if let Some((row, set)) = &first {
+            let record = Arc::make_mut(&mut d.revisions);
+            record.add(None, *row).map_err(|e| bad(REVISION_TABLE, e.to_string()))?;
+            super::drawing_revision::apply(record, *row, set, REVISION_TABLE)?;
+        }
+        Ok(())
+    };
+    let warnings = if overridden { named_rows(s, &record, &mut table, ADD)? } else { Vec::new() };
     if !has_place {
-        clear_default_place(s, &record, &mut table);
+        let mut with_first = record.clone();
+        add_first(Arc::make_mut(&mut with_first))?;
+        clear_default_place(s, &with_first, &mut table);
     }
     let list = listed(&table);
     s.edit_drawing(ADD, |d| {
         d.tables.add([Arc::new(table)]);
-        Ok(())
+        add_first(d)
     })?;
-    answer(s, ADD, id, list)
+    answer(s, ADD, id, list, warnings)
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -161,7 +189,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let record = s.drawing(EDIT)?.clone();
     let mut table = record.tables.by_id(id).ok_or_else(|| bad(EDIT, format!("the drawing has no table {}", ids::encode(id))))?.clone();
     let before = listed(&table);
+    let overridden = request.set.overrides.is_some();
     apply(s, &record, &mut table, request.set, EDIT)?;
+    let warnings = if overridden { named_rows(s, &record, &mut table, EDIT)? } else { Vec::new() };
     let list = listed(&table).filter(|list| Some(*list) != before);
     s.edit_drawing(EDIT, |d| {
         let at = d.tables.index_of(id).ok_or_else(|| bad(EDIT, format!("the drawing has no table {}", ids::encode(id))))?;
@@ -170,7 +200,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    answer(s, EDIT, id, list)
+    answer(s, EDIT, id, list, warnings)
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -249,7 +279,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         warnings: Vec::new(),
     };
     // A command waits for a font search, as an export does, so the answer is final.
-    match place(s, &d, table, drawing_space(sheet), &PaperFonts::new(&d.font, &d.language, true)) {
+    let resolved = d.resolved_sheet(sheet).map_err(|error| crate::params::bad(INSPECT, error.to_string()))?;
+    match place(s, &d, table, drawing_space(&resolved), &PaperFonts::new(&d.font, &d.language, true)) {
         Err(Unplaced::Failed(why)) => (reply.status, reply.why) = ("failed", Some(why)),
         Err(Unplaced::Pending) => (reply.status, reply.why) = ("failed", Some("its font is still being looked for".into())),
         Ok(placed) => {
@@ -301,7 +332,10 @@ fn clear_default_place(s: &Session, d: &Drawing, table: &mut SheetTable) {
         return;
     }
     let Some(sheet) = d.sheets.iter().find(|one| one.id == table.sheet) else { return };
-    let Ok(room) = Room::on(sheet, ADD) else { return };
+    // The sheet as it is drawn: on an explicit-ASME sheet the zone strip moves the drawing space
+    // and the title block in, as the inspect reply above reads them.
+    let Ok(sheet) = d.resolved_sheet(sheet) else { return };
+    let Ok(room) = Room::on(&sheet, ADD) else { return };
     let fonts = PaperFonts::new(&d.font, &d.language, true);
     let others: Vec<Aabb2> = d
         .tables
@@ -379,6 +413,38 @@ fn apply(s: &Session, d: &Drawing, table: &mut SheetTable, set: TableSet, cmd: &
     Ok(())
 }
 
+/// `table`'s overrides, just given, each naming its row by the row's key. One that names a row by
+/// its part number instead is saved under that row's key, when one row has the number; one that
+/// names no row changes nothing on the sheet, so it is kept and said (#29787).
+fn named_rows(s: &Session, d: &Drawing, table: &mut SheetTable, cmd: &str) -> Result<Vec<String>> {
+    // Too many overrides, or too long, are refused before each is looked for among the rows.
+    table.table.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    let Ok(rows) = rows_of(s, d, table) else { return Ok(Vec::new()) };
+    let mut warnings = Vec::new();
+    for o in &mut table.table.overrides {
+        if rows.iter().any(|row| row.key == o.row) {
+            continue;
+        }
+        let numbered: Vec<&Row> =
+            rows.iter().filter(|row| row.fields.get("part_number").is_some_and(|number| !number.is_empty() && *number == o.row)).collect();
+        match numbered.as_slice() {
+            [row] => o.row = row.key.clone(),
+            [] => warnings.push(format!(
+                "the override of `{}` for row `{}` names no row: name a row by its key (drawing.table.inspect lists them) or its part number",
+                o.column, o.row
+            )),
+            _ => warnings.push(format!(
+                "the override of `{}` for row `{}` names {} rows by part number: name one by its key (drawing.table.inspect lists them)",
+                o.column,
+                o.row,
+                numbered.len()
+            )),
+        }
+    }
+    table.table.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(warnings)
+}
+
 /// `set` on a parts list of `d`, in the words it saves them in: a component found in the design it
 /// lists ([`Session::drawn`]).
 fn apply_list(s: &Session, d: &Drawing, list: &mut PartsList, set: ListSet, cmd: &str) -> Result<()> {
@@ -417,8 +483,7 @@ fn merged<T: serde::Serialize + serde::de::DeserializeOwned, const N: usize>(rec
 }
 
 /// Table `id` of the open drawing, with `list`'s view numbered when it is new here.
-fn answer(s: &mut Session, cmd: &str, id: u64, list: Option<PartsList>) -> Result<Value> {
-    let mut warnings = Vec::new();
+fn answer(s: &mut Session, cmd: &str, id: u64, list: Option<PartsList>, mut warnings: Vec<String>) -> Result<Value> {
     if let Some(list) = list
         && let Err(why) = super::bom::keep_shown_numbers(s, &list.request())
     {

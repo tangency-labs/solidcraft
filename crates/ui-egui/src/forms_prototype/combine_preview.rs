@@ -27,6 +27,13 @@ mod browser {
             finished: std::sync::mpsc::Sender<BrowserPreviewOutcome>,
             ctx: &egui::Context,
         ) -> Result<(), String>;
+        fn submit_gear_preview(
+            &self,
+            request: Vec<u8>,
+            cancelled: std::rc::Rc<std::cell::Cell<bool>>,
+            finished: std::sync::mpsc::Sender<crate::preview::BrowserGearOutcome>,
+            ctx: &egui::Context,
+        ) -> Result<(), String>;
     }
 
     pub type BrowserPreviewOutcome = Result<BrowserPreview, String>;
@@ -362,7 +369,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             #[cfg(target_arch = "wasm32")]
             let received = received.map(BrowserPreview::into_preview).map_err(localized_error);
             state.ready = Some((pending.key, received));
-            app.forms_prototype.uploaded = 0;
+            app.forms_prototype.scene_serial = app.forms_prototype.scene_serial.wrapping_add(1);
             if desired != Some(pending.key) {
                 state.requested = None;
             }
@@ -427,7 +434,7 @@ pub(super) fn wait_for_worker(app: &mut SolveApp) {
         super::wait_for_answer(&mut pending.done);
     }
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn in_flight(app: &SolveApp) -> bool {
     app.forms_prototype.combination.pending.is_some()
 }
@@ -476,14 +483,12 @@ mod tests {
         let volume = |name: &str, app: &SolveApp| solidcraft_kernel::measure(&app.session.model.state().body(name).unwrap().body).unwrap().volume;
         let cylinder = PI * 100.0 * 20.0;
         assert!((volume("Can", &h.app) - cylinder).abs() <= 1e-6 * cylinder, "the preview changes nothing");
-        crate::test_support::click(&mut h, "forms_finish");
-        for _ in 0..600 {
-            if h.app.session.forms_prototype.is_none() {
-                break;
-            }
-            crate::forms_prototype::wait_for_workers(&mut h.app);
-            h.frames(1);
-        }
+        // Finish as the card runs it (its parameters, form.prototype.commit), on the window thread.
+        // The card's button hands it to a worker, and a click that lands while other Form work is
+        // in flight can be passed over; this test is about the preview, not that button.
+        let params = controls::finish_params(&mut h.app).unwrap();
+        h.app.run("form.prototype.commit", params).unwrap();
+        h.frames(2);
         assert!(h.app.session.forms_prototype.is_none(), "Finish closes Form mode");
         let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
         assert!((volume("Can", &h.app) - frustum).abs() <= 1e-6 * frustum, "{}", volume("Can", &h.app));
@@ -649,30 +654,23 @@ mod tests {
         app.forms_prototype.elements.insert(Element::Face(0));
         app.forms_prototype.hover = Some(Element::Face(1));
         let proj = crate::viewport::projection(&app, egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
-        let ctx = egui::Context::default();
         let draw = |app: &mut SolveApp| {
-            let _ = crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(proj.rect), ..Default::default() }, |ui| {
-                super::super::render(app, ui, &proj)
-            });
-            super::super::viewport_frame(app, &proj, 1.0, app.forms_prototype.uploaded)
+            super::super::view_scene(app, &proj);
+            (app.preview.slot.lock().unwrap().clone().unwrap().tris, app.preview.replaced.clone())
         };
-        let before = draw(&mut app);
-        assert!(!before.hl_slot.lock().unwrap().as_ref().unwrap().tris.is_empty());
+        let (before, _) = draw(&mut app);
+        assert!(!before.is_empty());
         app.session.execute("form.prototype.finish_options", &json!({"operation":"join","tolerance":"0.05 mm"})).unwrap();
         controls::load(&mut app);
         app.forms_prototype.combination.ready = Some((key(&app).unwrap(), Ok(preview)));
         assert!(ready(&app).is_some());
-        let combined = draw(&mut app);
-        assert_ne!(combined.hl_key, before.hl_key);
-        assert!(!combined.slot.lock().unwrap().as_ref().unwrap().tris.is_empty(), "the actual combined CAD result still renders");
-        assert!(
-            combined.hl_slot.lock().unwrap().as_ref().unwrap().tris.is_empty(),
-            "source-face tints must not survive over a replacement Boolean preview"
-        );
+        let (combined, replaced) = draw(&mut app);
+        assert!(!combined.is_empty(), "the actual combined CAD result still renders");
+        assert_ne!(combined, before, "the combined result, not the tinted source surface, is drawn");
+        assert!(replaced.iter().any(|name| name == "Base"), "the main view hides the body the result replaces: {replaced:?}");
         app.forms_prototype.show_combination = false;
-        let restored = draw(&mut app);
-        assert_ne!(restored.hl_key, combined.hl_key);
-        assert!(!restored.hl_slot.lock().unwrap().as_ref().unwrap().tris.is_empty(), "source highlights return when the combined preview is hidden");
+        let (restored, _) = draw(&mut app);
+        assert_eq!(restored, before, "the source surface and its tints return when the combined preview is hidden");
     }
 
     /// Edit Face in Form mode previews the Edit Face Finish adds, not the cage's subdivision

@@ -136,6 +136,47 @@ fn a_field_follows_the_surface_after_its_net_changes_upstream() {
     }
 }
 
+/// A field added to the same surface on other knots, by hand. The surface is degree 2 along u
+/// with the points (0, ·, 0), (5, ·, 4), (10, ·, 0), so x = 10u and z = 8u(1 - u), and linear
+/// along v with y = 20v. The field moves the first row by -1 in x, so D = (-(1 - u)^2, 0, 0).
+/// With a knot put in at u = 0.5 and v raised to degree 2 the surface is the same on another
+/// net, and the sum is (10u - (1 - u)^2, 20v, 8u(1 - u)) at every point.
+#[test]
+fn a_field_and_a_surface_on_other_knots_add_point_by_point() {
+    let net: Vec<Vec<CPoint>> = [(0.0, 0.0), (5.0, 4.0), (10.0, 0.0)]
+        .iter()
+        .map(|&(x, z)| {
+            [0.0, 20.0]
+                .iter()
+                .map(|&y| CPoint::new(x, y, z, NOW))
+                .collect()
+        })
+        .collect();
+    let s = Surface::new(
+        net,
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let by = Vec3::new(-1.0, 0.0, 0.0);
+    let field =
+        OffsetField::from_moves(&s, &[((0, 0), by), ((0, 1), by)], Locks::default()).unwrap();
+    let other = insert_knots(&s, &[0.5], Direction::U).unwrap();
+    let other = elevate_degree(&other, 1, Direction::V).unwrap();
+    assert!(!field.on_net(&other));
+    let out = field.apply(&other).unwrap();
+    for (u, v) in grid() {
+        let expected = Vec3::new(
+            10.0 * u - (1.0 - u) * (1.0 - u),
+            20.0 * v,
+            8.0 * u * (1.0 - u),
+        );
+        assert!(at(&out, u, v).distance(expected) < 1e-12, "({u}, {v})");
+    }
+}
+
 /// Locked sides keep the surface's boundary curves and its continuity with the faces beyond
 /// them: with every side held to G2, the edges, the cross-boundary tangents and the second
 /// cross-boundary derivatives are unchanged along all four sides, while the inside moved.
@@ -320,4 +361,29 @@ fn a_rational_net_takes_its_points_moved_with_their_weights() {
     }
     // The two straight sides lean out with the rim; the bottom stays.
     assert_eq!(moved_sides(&s, &edited).unwrap(), [true, true, false, true]);
+}
+
+/// Points added to a field by their weights are the field of all the moves made at once, a point
+/// named twice by both weights; a point past the net and a number that is not finite are refused.
+#[test]
+fn weighted_points_add_to_a_field_as_their_moves() {
+    let s = wing();
+    let (first, by) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, -4.0, 8.0));
+    let kept = OffsetField::from_moves(&s, &[((2, 3), first)], Locks::default()).unwrap();
+    let sum = kept
+        .plus(&[((2, 3), 0.5), ((4, 4), 1.0), ((4, 4), 0.25)], by)
+        .unwrap();
+    let at_once = OffsetField::from_moves(
+        &s,
+        &[((2, 3), first + by * 0.5), ((4, 4), by * 1.25)],
+        Locks::default(),
+    )
+    .unwrap();
+    assert_eq!(sum, at_once);
+    assert_eq!(kept.plus(&[], by).unwrap(), kept, "no points, no change");
+    assert!(kept.plus(&[((7, 0), 1.0)], by).is_err(), "seven rows");
+    assert!(kept.plus(&[((0, 0), f64::NAN)], by).is_err());
+    assert!(kept
+        .plus(&[((0, 0), 1.0)], Vec3::new(f64::INFINITY, 0.0, 0.0))
+        .is_err());
 }

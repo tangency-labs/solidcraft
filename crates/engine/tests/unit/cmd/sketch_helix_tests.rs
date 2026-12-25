@@ -164,8 +164,15 @@ fn hostile_helix_parameters_are_refused() {
         json!({"face": [10, 0, 20], "turns": 2, "start": {"point": [0, 0, 5]}}),
         json!({"face": [10, 0, 20], "turns": 2, "direction": "up"}),
         json!({"turns": 2}),
+        // An angle past what a design file holds (1e9 either way) was saved in the link, and the
+        // design then did not open again: "damaged design: the number 10000000000 is out of range".
+        json!({"face": [10, 0, 20], "turns": 2, "end": {"angle": 1e10}}),
+        json!({"face": [10, 0, 20], "turns": 2, "start": {"angle": -1e10}}),
+        json!({"face": [10, 0, 20], "turns": 2, "end": {"angle": 1e300}}),
     ] {
+        let saved = s.doc.to_json();
         assert!(s.execute("sketch.helix", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), saved, "{p}: a refused helix changed the design");
     }
 }
 

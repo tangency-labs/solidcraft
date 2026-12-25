@@ -44,6 +44,7 @@ pub(crate) mod vec;
 
 use crate::math::det;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -540,7 +541,10 @@ fn prepare_until(
                 Analytic::Cone { apex, a, .. } => Some((apex, a)),
                 _ => None,
             };
-            let mut h = [0., 0.];
+            let mut h = match analytic {
+                Analytic::Torus { major, minor, .. } => surface::outer_tube(major, minor),
+                _ => [0., 0.],
+            };
             if let Some((p, a)) = axis {
                 let along = trim::uses(f)
                     .filter_map(|u| local_curves.get(u.edge as usize))
@@ -1001,7 +1005,9 @@ pub struct Stats {
     pub unexpected_transitions: usize,
     /// Visibility rays cast.
     pub rays: usize,
-    /// Ray tests against curved surfaces.
+    /// Faces whose box a visibility ray was tested against.
+    pub face_box_tests: usize,
+    /// Ray tests against the surfaces of the faces whose box the ray meets.
     pub surface_ray_tests: usize,
     /// Milliseconds per phase: curves and silhouettes, crossings, classification, coverage.
     /// Zero where the platform has no clock (`wasm32-unknown-unknown`).
@@ -1058,10 +1064,20 @@ struct Ctx<'a> {
     boxes: Vec<([f64; 2], [f64; 2], f64)>,
     /// Screen-space uniform grid over `boxes` for large scenes, so visibility rays test only
     /// overlapping placements instead of linearly scanning the entire scene (#20484).
-    placement_index: Option<PlacementIndex>,
+    placement_index: Option<ScreenGrid>,
+    /// The faces of a body seen along the visibility rays, for a body turned one way, so a ray
+    /// tests only the faces it can meet instead of every face of the body. Each is built by the
+    /// first ray that reaches such a body: a call that casts no rays builds none.
+    face_grids: Vec<OnceLock<FaceGrid>>,
+    /// The grid of each placement: placements of one body turned alike share it.
+    face_grid_of: Vec<usize>,
+    /// What tells a point inside each body from one outside, built for the first point that
+    /// needs it; `None` for a body that cannot tell.
+    insides: Vec<OnceLock<Option<Inside>>>,
     // Totals over all workers. Each worker adds its share as it goes, so a budget holds for
     // the whole call and the sums do not depend on which thread did what.
     rays: AtomicUsize,
+    face_box_tests: AtomicUsize,
     surface_tests: AtomicUsize,
     transitions: AtomicUsize,
     max_rays: usize,
@@ -1233,12 +1249,25 @@ fn context<'a>(
         (whi - wlo).len().max(1e-6)
     };
     let eps_other = 1e-12 * scale;
-    let placement_index = PlacementIndex::new(&boxes, eps_other);
+    let placement_index = ScreenGrid::new(&boxes, eps_other);
+    let mut face_grid_of = Vec::new();
+    let mut grid_at: std::collections::BTreeMap<(usize, [u64; 9]), usize> =
+        std::collections::BTreeMap::new();
+    for p in scene {
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+        let [a, b, c] = p.rotation;
+        let turn = [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z].map(bits);
+        let next = grid_at.len();
+        face_grid_of.push(*grid_at.entry((p.body, turn)).or_insert(next));
+    }
+    let face_grids = grid_at.iter().map(|_| OnceLock::new()).collect();
+    let insides = defs.iter().map(|_| OnceLock::new()).collect();
+    let eps_own = 1e-6 * scale;
     Ok(Ctx {
         defs,
         scene,
         view: *view,
-        eps_own: 1e-6 * scale,
+        eps_own,
         // Hits on other bodies closer than rounding are ignored, the rest up to eps_own are
         // uncertain: the work is done in a frame at the scene's centre, so rounding is about
         // 1e-16 of the coordinates, far below 1e-12 of the scene.
@@ -1246,7 +1275,11 @@ fn context<'a>(
         scale,
         boxes,
         placement_index,
+        face_grids,
+        face_grid_of,
+        insides,
         rays: AtomicUsize::new(0),
+        face_box_tests: AtomicUsize::new(0),
         surface_tests: AtomicUsize::new(0),
         transitions: AtomicUsize::new(0),
         max_rays: opts.max_rays,
@@ -1402,7 +1435,8 @@ fn lines_of_within(
     // it stands: placements that share both (repeated parts turned alike) share one tracing.
     let key = |p: &Placement| {
         let dl = p.local_dir(view.d);
-        (p.body, dl.x.to_bits(), dl.y.to_bits(), dl.z.to_bits())
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+        (p.body, bits(dl.x), bits(dl.y), bits(dl.z))
     };
     // Per tracing, how many placements share it and the faces whose silhouettes are needed: all
     // of them (`None`) when one of its placements' lines are wanted, else those whose screen box
@@ -1587,7 +1621,7 @@ fn lines_of_within(
                         },
                         samples: Vec::new(),
                         sags: Vec::new(),
-                        splits: Vec::new(),
+                        splits: s.turns.clone(),
                     });
                 }
             }
@@ -1704,6 +1738,7 @@ fn lines_of_within(
             usize::from(p.visibility == Visibility::Uncertain && !p.covered);
     }
     stats.rays = ctx.rays.load(Ordering::Relaxed);
+    stats.face_box_tests = ctx.face_box_tests.load(Ordering::Relaxed);
     stats.surface_ray_tests = ctx.surface_tests.load(Ordering::Relaxed);
     stats.unexpected_transitions = ctx.transitions.load(Ordering::Relaxed);
     // Output geometry, back in the caller's frame.
@@ -3236,6 +3271,11 @@ fn piece_geometry(
 /// A cell of the crossing grid holding more chords than this finds its pairs through a finer
 /// grid of its own ([`crossings`]): below it, testing every pair costs less than the grid.
 const CROWDED: usize = 32;
+/// The groups crossings are gathered in by pair, each on its own worker ([`crossings`]).
+const PAIR_GROUPS: usize = 64;
+/// A crossing of two tracks: the first track, its chord and the fraction along it, then the
+/// second track's.
+type Crossing = (usize, usize, f64, usize, usize, f64);
 /// The entries a crowded cell's finer grid holds at most, for each chord on it.
 const CROWD_ENTRIES: usize = 16;
 
@@ -4013,21 +4053,32 @@ fn crossings_past_of(
     let tests = found
         .iter()
         .fold(0usize, |n, (_, tests)| n.saturating_add(*tests));
-    let found: Vec<(usize, usize, f64, usize, usize, f64)> =
-        found.into_iter().flat_map(|(found, _)| found).collect();
+    let rows_found: Vec<Vec<Crossing>> = found.into_iter().map(|(found, _)| found).collect();
     // Curves that nearly coincide in projection (two fitted copies of one intersection, say)
     // cross each other again and again within their tolerance; visibility changes only where
     // the coincidence starts or ends, so such a pair keeps only its outermost crossings.
-    let mut by_pair: std::collections::BTreeMap<
-        (usize, usize),
-        Vec<(usize, usize, f64, usize, usize, f64)>,
-    > = std::collections::BTreeMap::new();
-    for c in found {
-        by_pair
-            .entry((c.0.min(c.3), c.0.max(c.3)))
-            .or_default()
-            .push(c);
-    }
+    //
+    // Each pair's crossings are gathered in the order found (row by row), into one of
+    // [`PAIR_GROUPS`] groups by pair, every group on its own worker. Which order the pairs come in
+    // changes nothing: a track's cuts are sorted before they are read ([`classify_track`]).
+    let pair = |c: &Crossing| (c.0.min(c.3), c.0.max(c.3));
+    let group_of = |c: &Crossing| {
+        let (a, b) = pair(c);
+        // In u64, so the mix is the same where usize is 32 bits wide (wasm).
+        let mix = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        mix.checked_rem(PAIR_GROUPS as u64).unwrap_or(0) as usize
+    };
+    let parted = ctx.map(&rows_found, 1, |row| {
+        let mut parts: Vec<Vec<Crossing>> = vec![Vec::new(); PAIR_GROUPS];
+        for c in row {
+            if let Some(part) = parts.get_mut(group_of(c)) {
+                part.push(*c);
+            }
+        }
+        Ok(parts)
+    })?;
+    drop(rows_found);
     // Each curve's largest chord sag, read by every pair of crossings tested below: worked out
     // once here instead of over all its chords for each pair.
     let max_sag: Vec<f64> = tracks_ro
@@ -4035,49 +4086,73 @@ fn crossings_past_of(
         .map(|t| t.sags.iter().fold(0., |m: f64, v| m.max(*v)))
         .collect();
     let sag = |t: usize| max_sag.get(t).copied().unwrap_or(0.);
-    let mut found = Vec::new();
-    for (_, mut list) in by_pair {
-        if list.len() > 8 {
-            list.sort_by(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
-            // Collapse only when the curves stay within their sag of each other between every
-            // pair of consecutive crossings (one curve seen twice); a curve that weaves across
-            // another keeps all its crossings.
-            let together = list.windows(2).all(|w| {
-                let (Some(x), Some(y)) = (w.first(), w.get(1)) else {
-                    return false;
-                };
-                let (Some(ta), Some(tb)) = (tracks_ro.get(x.0), tracks_ro.get(x.3)) else {
-                    return false;
-                };
-                let mid = 0.5
-                    * (sample_param(tracks_ro, x.0, x.1, x.2)
-                        + sample_param(tracks_ro, y.0, y.1, y.2));
-                let Some(pa) = ctx.scene.get(ta.placement) else {
-                    return false;
-                };
-                let q = ctx.view.screen(pa.apply(ta.c3().at(mid)));
-                let reach = 4. * (sag(x.0) + sag(x.3)) + tol;
-                // Only the other curve's chords between its two crossings (and one either side).
-                let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
-                tb.samples
-                    .get(j0..j1.min(tb.samples.len()))
-                    .is_some_and(|run| {
-                        run.windows(2).any(|w| match (w.first(), w.get(1)) {
-                            (Some(a), Some(b)) => point_segment(q, a.1, b.1) <= reach,
-                            _ => false,
+    let groups: Vec<usize> = (0..PAIR_GROUPS).collect();
+    let kept = ctx.map(&groups, 1, |&g| {
+        // The group's crossings, in the order found, then by pair (a stable sort keeps each
+        // pair's in the order found).
+        let mut all: Vec<Crossing> = parted
+            .iter()
+            .flat_map(|parts| parts.get(g).into_iter().flatten().copied())
+            .collect();
+        all.sort_by_key(pair);
+        let mut kept = Vec::new();
+        let mut from = 0usize;
+        while let Some(first) = all.get(from) {
+            let key = pair(first);
+            let to = all
+                .get(from..)
+                .and_then(|rest| rest.iter().position(|d| pair(d) != key))
+                .map_or(all.len(), |n| from + n);
+            let mut list = all.get(from..to).unwrap_or(&[]).to_vec();
+            from = to;
+            if list.len() > 8 {
+                if ctx.cancelled() {
+                    return Err(HlrError::Cancelled);
+                }
+                list.sort_by(|a, b| (a.1 as f64 + a.2).total_cmp(&(b.1 as f64 + b.2)));
+                // Collapse only when the curves stay within their sag of each other between every
+                // pair of consecutive crossings (one curve seen twice); a curve that weaves across
+                // another keeps all its crossings.
+                let together = list.windows(2).all(|w| {
+                    let (Some(x), Some(y)) = (w.first(), w.get(1)) else {
+                        return false;
+                    };
+                    let (Some(ta), Some(tb)) = (tracks_ro.get(x.0), tracks_ro.get(x.3)) else {
+                        return false;
+                    };
+                    let mid = 0.5
+                        * (sample_param(tracks_ro, x.0, x.1, x.2)
+                            + sample_param(tracks_ro, y.0, y.1, y.2));
+                    let Some(pa) = ctx.scene.get(ta.placement) else {
+                        return false;
+                    };
+                    let q = ctx.view.screen(pa.apply(ta.c3().at(mid)));
+                    let reach = 4. * (sag(x.0) + sag(x.3)) + tol;
+                    // Only the other curve's chords between its two crossings (and one either side).
+                    let (j0, j1) = (x.4.min(y.4).saturating_sub(1), x.4.max(y.4) + 2);
+                    tb.samples
+                        .get(j0..j1.min(tb.samples.len()))
+                        .is_some_and(|run| {
+                            run.windows(2).any(|w| match (w.first(), w.get(1)) {
+                                (Some(a), Some(b)) => point_segment(q, a.1, b.1) <= reach,
+                                _ => false,
+                            })
                         })
-                    })
-            });
-            if together {
-                let (Some(first), Some(last)) = (list.first().copied(), list.last().copied())
-                else {
-                    continue;
-                };
-                list = vec![first, last];
+                });
+                if together {
+                    let (Some(first), Some(last)) = (list.first().copied(), list.last().copied())
+                    else {
+                        continue;
+                    };
+                    list = vec![first, last];
+                }
             }
+            kept.extend(list);
         }
-        found.extend(list);
-    }
+        Ok(kept)
+    })?;
+    drop(parted);
+    let found: Vec<Crossing> = kept.into_iter().flatten().collect();
     let count = found.len();
     let refined = ctx.map(&found, 256, |&(ta, ia, u, tb, ib, v)| {
         Ok(refine(
@@ -4759,15 +4834,120 @@ fn classify_point(
     own_eps: f64,
     world: Vec3,
 ) -> Visibility {
-    let mut tests = 0usize;
+    let mut tests = RayTests::default();
     let state = classify_point_counted(ctx, placement, own, own_eps, world, &mut tests);
-    ctx.surface_tests.fetch_add(tests, Ordering::Relaxed);
+    ctx.face_box_tests.fetch_add(tests.boxes, Ordering::Relaxed);
+    ctx.surface_tests
+        .fetch_add(tests.surfaces, Ordering::Relaxed);
     state
 }
 
-/// Placed bodies' screen boxes on a uniform grid, so each visibility ray tests only the placements
-/// whose screen box reaches it (plus any large placement spanning many cells).
-struct PlacementIndex {
+/// What the rays of one point were tested against.
+#[derive(Default)]
+struct RayTests {
+    /// Faces' boxes.
+    boxes: usize,
+    /// Faces' surfaces.
+    surfaces: usize,
+}
+
+/// The faces of one body seen along the rays cast in one direction. It is all in the body's
+/// frame, where the rays are tested against the faces: a placement's rotation is only nearly
+/// one, so a point carried through it and back is not quite where it was.
+struct FaceGrid {
+    /// A view along the rays, and the grid over the faces' boxes on its screen. `None` for a
+    /// body of few faces.
+    seen: Option<(View, ScreenGrid)>,
+}
+
+impl FaceGrid {
+    /// For rays along `d`, seen with `up` up the screen, with each face's box grown by twice
+    /// `pad` there.
+    fn new(faces: &[FaceData], d: Vec3, up: Vec3, pad: f64) -> FaceGrid {
+        let seen = || {
+            let view = View::new(d, up).ok()?;
+            let boxes: Vec<_> = faces
+                .iter()
+                .map(|f| {
+                    let (mut slo, mut shi, mut dmin) = ([f64::MAX; 2], [f64::MIN; 2], f64::MAX);
+                    for k in 0..8 {
+                        let c = Vec3::new(
+                            if k & 1 == 0 { f.lo.x } else { f.hi.x },
+                            if k & 2 == 0 { f.lo.y } else { f.hi.y },
+                            if k & 4 == 0 { f.lo.z } else { f.hi.z },
+                        );
+                        let s = view.screen(c);
+                        slo = [slo[0].min(s[0]), slo[1].min(s[1])];
+                        shi = [shi[0].max(s[0]), shi[1].max(s[1])];
+                        dmin = dmin.min(c.dot(view.d));
+                    }
+                    (slo, shi, dmin)
+                })
+                .collect();
+            Some((view, ScreenGrid::new(&boxes, pad)?))
+        };
+        FaceGrid { seen: seen() }
+    }
+
+    /// The faces a ray through `p` may meet, each at most once; `None` when it may be any.
+    fn candidates(&self, p: Vec3, pad: f64) -> Option<impl Iterator<Item = usize> + '_> {
+        let (view, grid) = self.seen.as_ref()?;
+        let at = view.screen(p);
+        if !(at[0].is_finite() && at[1].is_finite()) {
+            return None;
+        }
+        let (bucket, large) = grid.candidates(at, pad);
+        Some(bucket.iter().chain(large).copied())
+    }
+}
+
+/// How a point is told to be inside a body: the directions rays are cast in from it, in the
+/// body's frame, each with the body's faces seen along it, so a ray tests only the faces it can
+/// meet.
+struct Inside {
+    /// How far along the visibility ray the point tested lies.
+    step: f64,
+    rays: Vec<(Vec3, FaceGrid)>,
+}
+
+impl Inside {
+    /// `None` for a body whose crossings cannot be counted for certain.
+    fn of(def: &Prepared, eps_own: f64) -> Option<Inside> {
+        // Parity needs every crossing: only a plane, quadric or torus is crossed in closed form,
+        // with all its roots. A spline face's grid solve may find one of two crossings in a cell,
+        // and one missed flips the answer, so a body with one is left uncertain.
+        let exact = |f: &FaceData| match f.analytic {
+            Analytic::Other => false,
+            Analytic::Plane => matches!(f.surface, S3::Plane { .. }),
+            _ => true,
+        };
+        if !def.closed || def.faces.iter().any(|f| f.bound > 0. || !exact(f)) {
+            return None;
+        }
+        // A short way along the ray: far past the hits the visibility rays leave out as the
+        // point's own (`eps_own`), and small beside the body.
+        let size = (def.hi - def.lo).len();
+        let step = (1e3 * eps_own).min(1e-3 * size).max(10. * eps_own);
+        // Directions no face of a modelled body is likely to run along.
+        let directions = [
+            Vec3::new(0.537_7, 0.329_1, 0.776_1),
+            Vec3::new(-0.612_3, 0.701_9, -0.363_8),
+            Vec3::new(0.243_6, -0.857_2, 0.453_9),
+        ];
+        let rays = directions
+            .iter()
+            .filter_map(|d| d.normalized())
+            // The grid grows its boxes by twice the pad: more than the faces' boxes, grown by
+            // the step on each axis, reach past their own on the screen.
+            .map(|d| (d, FaceGrid::new(&def.faces, d, Vec3::new(0., 0., 1.), step)))
+            .collect();
+        Some(Inside { step, rays })
+    }
+}
+
+/// Screen boxes, of placed bodies or of one body's faces, on a uniform grid, so each visibility
+/// ray tests only those whose screen box reaches it (plus any large one spanning many cells).
+struct ScreenGrid {
     lo: [f64; 2],
     hi: [f64; 2],
     cell: [f64; 2],
@@ -4776,9 +4956,9 @@ struct PlacementIndex {
     large: Vec<usize>,
 }
 
-impl PlacementIndex {
-    /// Builds a screen-space grid when there are enough placements to beat a linear scan.
-    fn new(boxes: &[([f64; 2], [f64; 2], f64)], pad: f64) -> Option<PlacementIndex> {
+impl ScreenGrid {
+    /// Builds a screen-space grid when there are enough boxes to beat a linear scan.
+    fn new(boxes: &[([f64; 2], [f64; 2], f64)], pad: f64) -> Option<ScreenGrid> {
         if boxes.len() <= 16 {
             return None;
         }
@@ -4795,7 +4975,7 @@ impl PlacementIndex {
             ((hi[0] - lo[0]) / n as f64).max(1e-12),
             ((hi[1] - lo[1]) / n as f64).max(1e-12),
         ];
-        let mut index = PlacementIndex {
+        let mut index = ScreenGrid {
             lo,
             hi,
             cell,
@@ -4839,8 +5019,15 @@ impl PlacementIndex {
         [f(0), f(1)]
     }
 
-    /// Candidate placement indices whose screen box may contain `screen` (each at most once).
-    fn candidates(&self, screen: [f64; 2]) -> (&[usize], &[usize]) {
+    /// The indices of the boxes that may contain `screen`, grown by `pad` (each at most once).
+    fn candidates(&self, screen: [f64; 2], pad: f64) -> (&[usize], &[usize]) {
+        let inside = screen[0] >= self.lo[0] - pad
+            && screen[0] <= self.hi[0] + pad
+            && screen[1] >= self.lo[1] - pad
+            && screen[1] <= self.hi[1] + pad;
+        if !inside {
+            return (&[], &[]);
+        }
         let c = self.cell_of(screen);
         let bucket: &[usize] = self
             .buckets
@@ -4857,7 +5044,7 @@ fn classify_point_counted(
     own: &[usize],
     own_eps: f64,
     world: Vec3,
-    tests: &mut usize,
+    tests: &mut RayTests,
 ) -> Visibility {
     let screen = ctx.view.screen(world);
     let depth = world.dot(ctx.view.d);
@@ -4885,17 +5072,21 @@ fn classify_point_counted(
                 return false;
             };
             let (p0, dl) = (q.local(world), q.local_dir(toward));
-            for (fi, f) in def.faces.iter().enumerate() {
+            let check_face = |fi: usize| -> bool {
+                let Some(f) = def.faces.get(fi) else {
+                    return false;
+                };
+                tests.boxes += 1;
                 let is_own = qi == placement && own.contains(&fi);
                 let Some([l0, l1]) = slab(p0, dl, f.lo, f.hi) else {
-                    continue;
+                    return false;
                 };
                 let eps = if is_own { own_eps } else { ctx.eps_other };
                 let range = [l0.max(eps), l1];
                 if !(range[1] >= range[0]) {
-                    continue;
+                    return false;
                 }
-                *tests += 1;
+                tests.surfaces += 1;
                 hits.clear();
                 f.surface.ray_as(&f.analytic, p0, dl, range, &mut hits);
                 // A face drawn from a surface within ε of what it is crosses the ray within
@@ -4965,22 +5156,27 @@ fn classify_point_counted(
                         }
                     }
                 }
+                false
+            };
+            let grid = ctx
+                .face_grid_of
+                .get(qi)
+                .and_then(|&at| ctx.face_grids.get(at))
+                .map(|g| {
+                    g.get_or_init(|| {
+                        let up = q.local_dir(ctx.view.y);
+                        FaceGrid::new(&def.faces, dl, up, ctx.eps_other)
+                    })
+                });
+            match grid.and_then(|g| g.candidates(p0, ctx.eps_other)) {
+                Some(mut faces) => faces.any(check_face),
+                None => (0..def.faces.len()).any(check_face),
             }
-            false
         };
         match &ctx.placement_index {
             Some(index) if screen[0].is_finite() && screen[1].is_finite() => {
-                let pad = ctx.eps_other;
-                if screen[0] >= index.lo[0] - pad
-                    && screen[0] <= index.hi[0] + pad
-                    && screen[1] >= index.lo[1] - pad
-                    && screen[1] <= index.hi[1] + pad
-                {
-                    let (bucket, large) = index.candidates(screen);
-                    bucket.iter().chain(large.iter()).any(|&qi| check(qi))
-                } else {
-                    false
-                }
+                let (bucket, large) = index.candidates(screen, ctx.eps_other);
+                bucket.iter().chain(large).any(|&qi| check(qi))
             }
             _ => (0..ctx.scene.len()).any(check),
         }
@@ -5011,7 +5207,7 @@ fn runs_inside_its_body(
     placement: usize,
     world: Vec3,
     toward: Vec3,
-    tests: &mut usize,
+    tests: &mut RayTests,
 ) -> bool {
     let Some(q) = ctx.scene.get(placement) else {
         return false;
@@ -5019,49 +5215,39 @@ fn runs_inside_its_body(
     let Some(def) = ctx.defs.get(q.body) else {
         return false;
     };
-    // Parity needs every crossing: only a plane, quadric or torus is crossed in closed form,
-    // with all its roots. A spline face's grid solve may find one of two crossings in a cell,
-    // and one missed flips the answer, so a body with one is left uncertain.
-    let exact = |f: &FaceData| match f.analytic {
-        Analytic::Other => false,
-        Analytic::Plane => matches!(f.surface, S3::Plane { .. }),
-        _ => true,
-    };
-    if !def.closed || def.faces.iter().any(|f| f.bound > 0. || !exact(f)) {
+    let inside = ctx.insides.get(q.body);
+    let inside = inside.and_then(|i| i.get_or_init(|| Inside::of(def, ctx.eps_own)).as_ref());
+    let Some(Inside { step, rays }) = inside else {
         return false;
-    }
-    // A short way along the ray: far past the hits the visibility rays leave out as the point's
-    // own (`eps_own`), and small beside the body.
-    let size = (def.hi - def.lo).len();
-    let step = (1e3 * ctx.eps_own).min(1e-3 * size).max(10. * ctx.eps_own);
+    };
+    let step = *step;
     let inside = q.local(world + toward * step);
-    // Directions no face of a modelled body is likely to run along.
-    let directions = [
-        Vec3::new(0.537_7, 0.329_1, 0.776_1),
-        Vec3::new(-0.612_3, 0.701_9, -0.363_8),
-        Vec3::new(0.243_6, -0.857_2, 0.453_9),
-    ];
     let mut hits: Vec<Hit> = Vec::new();
+    // Each face's box grown by the step, so a face the point lies on or beside is not cut off by
+    // its box's side through the point.
+    let pad = Vec3::new(step, step, step);
     // The first direction whose every crossing is clear answers; one that is not is left.
-    let parity = directions.iter().find_map(|d| {
-        let d = d.normalized()?;
-        let mut crossings = 0usize;
-        // Each face's box grown by the step, so a face the point lies on or beside is not cut
-        // off by its box's side through the point.
-        let pad = Vec3::new(step, step, step);
-        for f in &def.faces {
+    let parity = rays.iter().find_map(|(d, grid)| {
+        let d = *d;
+        // Whether the ray crosses face `fi`, as a count; `None` where that is unsure.
+        let crossings_of = |fi: usize| -> Option<usize> {
+            let Some(f) = def.faces.get(fi) else {
+                return Some(0);
+            };
+            tests.boxes += 1;
             let Some([l0, l1]) = slab(inside, d, f.lo - pad, f.hi + pad) else {
-                continue;
+                return Some(0);
             };
             // From a step behind the point (`slab` starts at it): a surface it lies on, or
             // within rounding of, is crossed near it on one side or the other, and is seen.
             let range = [l0.min(-step), l1];
             if !(range[1] >= range[0]) {
-                continue;
+                return Some(0);
             }
-            *tests += 1;
+            tests.surfaces += 1;
             hits.clear();
             f.surface.ray_as(&f.analytic, inside, d, range, &mut hits);
+            let mut crossings = 0;
             for h in &hits {
                 // Nearer than half the step, the point may be on either side of the surface.
                 if h.grazing || h.lam.abs() <= 0.5 * step {
@@ -5079,7 +5265,14 @@ fn runs_inside_its_body(
                     crossings += 1;
                 }
             }
-        }
+            Some(crossings)
+        };
+        let crossings: usize = match grid.candidates(inside, 2. * step) {
+            Some(faces) => faces.map(crossings_of).sum::<Option<usize>>()?,
+            None => (0..def.faces.len())
+                .map(crossings_of)
+                .sum::<Option<usize>>()?,
+        };
         Some(crossings % 2 == 1)
     });
     parity == Some(true)
