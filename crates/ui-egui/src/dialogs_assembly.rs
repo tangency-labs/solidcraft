@@ -4596,6 +4596,16 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     // Offset X and Y go along side A's solved plane (Perpendicular and Angle joints turn it away
     // from Component 2's); the arrows show the same axes.
     let a_normal = matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if !f.as_built).then(|| solved_a_normal(app, d)).flatten();
+    // Unchanged Edit Joint sides keep their saved origin (corner, face normal, alignment) instead
+    // of recomputing from the lossy `side_pick` selection (#32129).
+    let saved_sides: [Option<(usize, SnapPt)>; 2] = match &d.kind {
+        Kind::Assembly(Asm::Joint(f)) if f.editing.is_some() => [0, 1].map(|row| {
+            let idx = f.side_start(row);
+            let input = d.inputs.get(idx)?;
+            saved_joint_side_snap(app, f, row, input).map(|snap| (idx, snap))
+        }),
+        _ => [None, None],
+    };
     let aligning = alignment_side(&d.kind, d.active).is_some();
     let center = matches!(&d.kind, Kind::Assembly(Asm::Constrain(f)) if f.center);
     let between_origin = matches!(&d.kind, Kind::Assembly(Asm::JointOrigin { between_faces: true, .. }));
@@ -4676,7 +4686,12 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         .filter(|(_, i)| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES)
         .filter_map(|(n, i)| {
             let color = if between_origin || n < side_0_end { t.accent } else { t.warning };
-            i.items.first().and_then(|x| snap_in(app, i, x).map(|snap| (placed_snap(app, x, snap), color)))
+            saved_sides
+                .iter()
+                .flatten()
+                .find(|(idx, _)| *idx == n)
+                .map(|(_, snap)| (snap.clone(), color))
+                .or_else(|| i.items.first().and_then(|x| snap_in(app, i, x).map(|snap| (placed_snap(app, x, snap), color))))
         })
         .collect();
     for (n, (s, c)) in picked.iter().enumerate() {
@@ -4752,6 +4767,39 @@ fn alignment_marker(app: &SolveApp, sel: &Sel, center_frame: Option<(Vec3, Vec3)
         snap.z = Vec3::new(frame[0][0], frame[0][1], frame[0][2]);
     }
     Some(placed_snap(app, &authored, snap))
+}
+
+/// Resolve an unchanged Edit Joint side from the joint's saved origin on the displayed pose, so
+/// corner and normal details omitted by `side_pick` remain accurate in the gizmo (#32129).
+fn saved_joint_side_snap(app: &SolveApp, f: &JointForm, row: usize, input: &SelInput) -> Option<SnapPt> {
+    let id = f.editing?;
+    if f.between_faces[row] || f.between_sides[row].is_some() {
+        return None;
+    }
+    let selected = input.items.first()?;
+    if Some(selected) != f.sides[row].as_ref() || input.from_face.iter().any(|(sel, ..)| sel == selected) {
+        return None;
+    }
+    let joint = app.session.doc.assembly.joints.iter().find(|j| j.id == id)?;
+    let origin = if row == 0 { &joint.a } else { &joint.b };
+    let doc = app
+        .preview
+        .interaction
+        .as_ref()
+        .filter(|_| app.preview.active && !app.preview.rolled_back)
+        .map_or(&*app.session.doc, |interaction| &*interaction.document);
+    let state = app.session.model.state();
+    let frame = doc.origin_world(&state, origin).ok()?;
+    let at = Vec3::new(frame[3][0], frame[3][1], frame[3][2]);
+    let z = Vec3::new(frame[2][0], frame[2][1], frame[2][2]).normalized()?;
+    let kind = match &origin.snap {
+        Snap::FaceCenter { .. } | Snap::Plane { .. } => SnapKind::FaceCenter,
+        Snap::CircleCenter { .. } => SnapKind::CircleCenter,
+        Snap::Edge { corner: Some(_), .. } | Snap::Point { .. } | Snap::SketchPoint { .. } | Snap::Frame { .. } => SnapKind::Vertex,
+        Snap::Edge { corner: None, .. } | Snap::Axis { .. } => SnapKind::EdgeMid,
+        Snap::BetweenFaces { .. } => SnapKind::FaceCenter,
+    };
+    Some(SnapPt { at, z, kind, param: json!({}) })
 }
 
 fn placed_snap(app: &SolveApp, sel: &Sel, mut snap: SnapPt) -> SnapPt {
