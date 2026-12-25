@@ -18,7 +18,7 @@ const GRADES: [(&str, f64); 6] = [("6", 10.0), ("7", 16.0), ("8", 25.0), ("9", 4
 
 /// Where the standard's value isn't the rounded rule: the grade, the step by its upper end, and the
 /// width in micrometres.
-const KEPT: [(&str, f64, f64); 20] = [
+const KEPT: &[(&str, f64, f64)] = &[
     ("6", 3.0, 6.0),
     ("6", 6.0, 8.0),
     ("6", 400.0, 36.0),
@@ -58,8 +58,8 @@ fn width(grade: &str, nominal: f64) -> Option<f64> {
     let (grade, factor) = GRADES.into_iter().find(|(name, _)| *name == grade)?;
     let at = STEPS.iter().position(|end| nominal <= *end)?;
     let end = *STEPS.get(at)?;
-    if let Some((.., kept)) = KEPT.into_iter().find(|(of, step, _)| *of == grade && *step == end) {
-        return Some(kept);
+    if let Some((.., kept)) = KEPT.iter().find(|(of, step, _)| *of == grade && *step == end) {
+        return Some(*kept);
     }
     let start = at.checked_sub(1).and_then(|before| STEPS.get(before)).copied().unwrap_or(1.0);
     let mean = (start * end).sqrt();

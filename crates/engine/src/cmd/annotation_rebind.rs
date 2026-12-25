@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, on_body_tolerance};
 use cad_geom::loop_lines::parallel;
+use cad_geom::sketch::apart_along;
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
 use solidcraft_doc::annotations::{AnnotationId, AnnotationPlane, ModelControls, features_named};
@@ -718,12 +719,8 @@ impl<'a> End<'a> {
             CurveKind::Line { a, .. } => of.point(a),
             _ => None,
         };
-        let near = |old: Option<Vec2>, new: Option<Vec2>| {
-            old.zip(new).is_some_and(|(old, new)| match self.dir.filter(|_| !self.round) {
-                Some(dir) => (new - old).dot(dir).abs() <= reach,
-                None => new.dist(old) <= reach,
-            })
-        };
+        let way = self.dir.filter(|_| !self.round);
+        let near = |old: Option<Vec2>, new: Option<Vec2>| old.zip(new).is_some_and(|(old, new)| apart_along(old, new, way).0 <= reach);
         points.iter().all(|(old, new)| near(self.saved.point(*old), sketch.point(*new)))
             && curves.iter().all(|(old, new)| near(anchor(self.saved, *old), anchor(sketch, *new)))
     }
