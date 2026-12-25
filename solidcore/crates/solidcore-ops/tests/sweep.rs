@@ -8288,6 +8288,8 @@ fn loft_strip_without_area_finds_curves_on_one_line() {
 /// have no strip with an area, and are still refused.
 #[test]
 fn a_loft_sheet_leaves_out_a_strip_on_a_line() {
+    // the sections, the degree, the area and the columns that make a face
+    type Case = (&'static str, Vec<Vec<Curve>>, u32, f64, Vec<usize>);
     rig_fixes();
     let chain = |pts: &[[f64; 2]], d: f64| -> Vec<Curve> {
         pts.windows(2)
@@ -8316,8 +8318,6 @@ fn a_loft_sheet_leaves_out_a_strip_on_a_line() {
         [10.0, 0.0, 10.0],
         [0.0, 0.0, 10.0],
     ]);
-    // the sections, the degree, the area and the columns that make a face
-    type Case = (&'static str, Vec<Vec<Curve>>, u32, f64, Vec<usize>);
     let cases: Vec<Case> = vec![
         (
             "an L by its leg",

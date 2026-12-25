@@ -1450,11 +1450,22 @@ impl PrimitiveCreation {
                         .filter_map(move |&b| map.as_ref()?.get(b))
                 })
                 .collect();
-            let lines = if leave_out_lines {
-                Some(a.brep(brep)?.tolerance())
-            } else {
-                None
-            };
+            // (the strips between the sections' curves, for the walls on a line left out)
+            let mut strips: Vec<f64> = Vec::new();
+            if leave_out_lines {
+                for ((_, spans), map) in loop_spans
+                    .iter()
+                    .filter(|(l, _)| *l == layer)
+                    .zip(maps.iter().flatten())
+                {
+                    let map = map.as_ref();
+                    strips.extend(spans.breaks.iter().filter_map(|&b| map?.get(b)));
+                }
+                strips.sort_by(f64::total_cmp);
+                strips.dedup();
+            }
+            let tol = a.brep(brep)?.tolerance();
+            let lines = leave_out_lines.then_some((strips.as_slice(), tol));
             a.skin_faces(brep, surface, domain, &vertices, lines, &mut made)?;
             new_faces.extend_from_slice(&made);
             if trace.is_some() && untraced.is_none() {

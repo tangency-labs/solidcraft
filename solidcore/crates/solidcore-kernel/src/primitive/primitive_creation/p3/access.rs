@@ -169,15 +169,16 @@ pub trait PrimitiveAccess: SweepAccess {
     /// A skin wall retains the ordinary continuity splits, and also splits at drawn
     /// section vertices whose turn exceeds [`SKIN_CORNER_ANGLE_DEG`]. `vertices` contains
     /// the exact line-to-line loop breaks mapped to the surface's V parameters; fitted
-    /// span joints and knots across sections must not introduce additional walls. A wall
-    /// within `leave_out_lines` of one straight line is left out when that is given.
+    /// span joints and knots across sections must not introduce additional walls. With
+    /// `leave_out_lines` (the V parameters where the sections' curves meet, and a distance), the
+    /// strip between two curves within that distance of one straight line is left out.
     fn skin_faces(
         &mut self,
         brep: BrepId,
         surface: Surface,
         domain: Extent2d,
         vertices: &[f64],
-        leave_out_lines: Option<f64>,
+        leave_out_lines: Option<(&[f64], f64)>,
         faces: &mut Vec<FaceId>,
     ) -> Result<()> {
         faces.clear();
