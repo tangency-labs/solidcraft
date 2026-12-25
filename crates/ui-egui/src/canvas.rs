@@ -4131,7 +4131,6 @@ fn measure_line(
     }
     // A radius has one arrowhead, on the circle (ISO 129-1): its centre keeps the dot.
     let span = measured_span(painter, sa, sb, t.manipulator, [arrows && which != Shown::Radius, arrows]);
-    let ends = span.reach;
     let sign = match which {
         Shown::Diameter => DIAMETER_SIGN,
         Shown::Radius => "R",
@@ -4148,7 +4147,7 @@ fn measure_line(
     // rim of a circle, which stays clear.
     let (at, own) = if circle.is_some() {
         let out = vec2(along.x.signum(), along.y.signum());
-        (ends[1], egui::Rect::from_center_size(ends[1] + out * (size * 0.5 + vec2(6.0, 6.0)), size))
+        (span.reach[1], egui::Rect::from_center_size(span.reach[1] + out * (size * 0.5 + vec2(6.0, 6.0)), size))
     } else {
         let mid = sa + along * 0.5;
         (mid, egui::Rect::from_min_size(mid + vec2(10.0, -14.0), size))
@@ -4157,13 +4156,14 @@ fn measure_line(
     if circle.is_some() {
         // Close up, the rim can be near the view's edge or past it.
         rect = label_in_view(proj, rect);
-    } else {
-        pick_numbers(painter, ends[0], ends[1], rect);
     }
     crate::scenario::publish_target("measure:label", rect);
-    if circle.is_none() && app.preferences.measure_axis_distances {
-        let taken = std::iter::once(rect).chain(span.head_rects()).collect();
-        measure_components(app, ui, painter, proj, a, b, taken, labels, dual);
+    if circle.is_none() {
+        let taken: Vec<egui::Rect> = std::iter::once(rect).chain(span.head_rects()).collect();
+        pick_numbers(painter, span.reach, &taken);
+        if app.preferences.measure_axis_distances {
+            measure_components(app, ui, painter, proj, a, b, taken, labels, dual);
+        }
     }
     span.paint_heads(painter, t.manipulator);
     if rect != own {
@@ -4308,12 +4308,12 @@ fn measure_spacing(
 }
 
 /// "1" and "2" beside the measured line's ends (#6020), as the panel lists the picks: each just
-/// past its end, away from the line and from the distance `label`.
-fn pick_numbers(painter: &egui::Painter, sa: Pos2, sb: Pos2, label: egui::Rect) {
+/// past its end, away from the line and from what is `taken`: the distance's label, the arrowheads.
+fn pick_numbers(painter: &egui::Painter, [sa, sb]: [Pos2; 2], taken: &[egui::Rect]) {
     let t = Tokens::get();
     let galleys = ["1", "2"].map(|n| painter.layout_no_wrap(n.to_string(), egui::FontId::proportional(t.font_label), t.text));
     let size = galleys.iter().map(|g| g.size()).fold(egui::Vec2::ZERO, |a, b| a.max(b)) + vec2(8.0, 4.0);
-    let rects = pick_number_rects(sa, sb, size, label);
+    let rects = pick_number_rects(sa, sb, size, taken);
     for ((n, galley), rect) in ["1", "2"].into_iter().zip(galleys).zip(rects) {
         painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, t.manipulator), egui::StrokeKind::Inside);
         painter.galley(rect.center() - galley.size() * 0.5, galley, t.text);
@@ -4322,10 +4322,10 @@ fn pick_numbers(painter: &egui::Painter, sa: Pos2, sb: Pos2, label: egui::Rect) 
 }
 
 /// Where "1" and "2" go, each `size` (text and padding): just past its end of the line, away
-/// from it. Where that would cover the distance `label` or the other number (ends on one spot or
+/// from it. Where that would cover what is `taken` or the other number (ends on one spot or
 /// a few pixels apart, as two faces measured at their shared corner, #11833), the first free spot
 /// around its end instead, so the two never hide each other.
-fn pick_number_rects(sa: Pos2, sb: Pos2, size: egui::Vec2, label: egui::Rect) -> [egui::Rect; 2] {
+fn pick_number_rects(sa: Pos2, sb: Pos2, size: egui::Vec2, taken: &[egui::Rect]) -> [egui::Rect; 2] {
     let side = size.x.max(size.y);
     let reach = side * 0.5 + 8.0;
     let along = (sb - sa).normalized();
@@ -4334,13 +4334,13 @@ fn pick_number_rects(sa: Pos2, sb: Pos2, size: egui::Vec2, label: egui::Rect) ->
     // Below, left, then the other ways round; the distance label sits up and to the right.
     let around =
         [vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(-0.7, 0.7), vec2(0.0, -1.0), vec2(-0.7, -0.7), vec2(1.0, 0.0), vec2(0.7, 0.7), vec2(0.7, -0.7)];
-    let place = |at: Pos2, out: egui::Vec2, taken: Option<egui::Rect>| {
+    let place = |at: Pos2, out: egui::Vec2, other: Option<egui::Rect>| {
         let towards = |d: egui::Vec2| egui::Rect::from_center_size(at + d * reach, vec2(side, size.y));
         let first = towards(out);
         std::iter::once(first)
             .chain(around.iter().map(|d| towards(*d)))
             .chain(around.iter().map(|d| towards(*d * 2.0)))
-            .find(|r| !r.intersects(label) && taken.is_none_or(|t| !r.intersects(t)))
+            .find(|r| taken.iter().chain(&other).all(|t| !r.intersects(*t)))
             .unwrap_or(first)
     };
     let a = place(sa, out_a, None);
@@ -5440,7 +5440,7 @@ mod tests {
         }
         for (sa, sb) in cases {
             let label = label_at(sa, sb);
-            let [a, b] = pick_number_rects(sa, sb, size, label);
+            let [a, b] = pick_number_rects(sa, sb, size, &[label]);
             assert!(!a.intersects(b), "{sa:?} {sb:?}: 1 {a:?} and 2 {b:?} overlap");
             for (n, r, own) in [("1", a, sa), ("2", b, sb)] {
                 assert!(!r.intersects(label), "{sa:?} {sb:?}: {n} {r:?} covers the distance {label:?}");
@@ -5449,7 +5449,7 @@ mod tests {
         }
         // A long line: each number just past its own end, as before.
         let (sa, sb) = (egui::pos2(100.0, 400.0), egui::pos2(300.0, 200.0));
-        let [a, b] = pick_number_rects(sa, sb, size, label_at(sa, sb));
+        let [a, b] = pick_number_rects(sa, sb, size, &[label_at(sa, sb)]);
         let along = (sb - sa).normalized();
         assert!((a.center() - (sa - along * 17.0)).length() < 1e-3 && (b.center() - (sb + along * 17.0)).length() < 1e-3, "{a:?} {b:?}");
     }
