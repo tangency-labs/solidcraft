@@ -1071,6 +1071,18 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
     out
 }
 
+/// The component being worked in, and the placement path to it ([`Session::active_component`]).
+pub(crate) type ActiveComponent = (u64, Option<Vec<u64>>);
+
+/// A step that changed the component being worked in (making a component activates it): where it
+/// went from and to. Undo goes back to `from` and Redo on to `to`, so history leaves the user in
+/// the component the step was made in, not at the top of the design.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveSwitch {
+    pub(crate) from: ActiveComponent,
+    pub(crate) to: ActiveComponent,
+}
+
 /// Which undo step a [`Snapshot`] is. Two steps can hold the same state (hiding a body, showing it
 /// and hiding it again), and a full history keeps its length, so neither the contents nor the place
 /// in the history tells one step from another.
@@ -1125,6 +1137,8 @@ pub struct Snapshot {
     pub numbers: Vec<(u64, solidcraft_doc::bom::View)>,
     /// The Section Analysis before a step that changed it (none: the step left it alone).
     pub section: Option<SectionState>,
+    /// The component the step switched to, when it did: see [`ActiveSwitch`].
+    pub(crate) active_switch: Option<ActiveSwitch>,
     /// The model's evaluation at this step, for the newest steps only
     /// ([`Session::trim_step_evaluations`]): taking the step offers it to the evaluation, so
     /// undoing an edit in the middle of a long timeline takes the results the features had
@@ -1157,6 +1171,7 @@ impl Snapshot {
             part: None,
             numbers: Vec::new(),
             section: None,
+            active_switch: None,
             evaluated: None,
         }
     }
@@ -1183,6 +1198,7 @@ impl Snapshot {
             part: None,
             numbers: Vec::new(),
             section: None,
+            active_switch: None,
             evaluated: None,
         }
     }
@@ -1210,6 +1226,7 @@ impl Snapshot {
             part: self.part,
             numbers: self.numbers.clone(),
             section: self.section.clone(),
+            active_switch: self.active_switch.clone(),
             evaluated: None,
         }
     }
@@ -1463,18 +1480,98 @@ pub struct ComputedCommands {
     /// The editor's own document, which the steps the editor session recorded start from, and the
     /// mark they were all taken after ([`Session::copied_at`]).
     editor_rollback: Option<(Arc<Document>, StepId)>,
+    /// How long the computed history was when [`Self::execute_step`] began the last step, which
+    /// the next ones with its id fold into.
+    step_undo: Option<usize>,
 }
 
 struct ComputedCommand {
     id: String,
     params: Value,
+    /// Each command run into this step, in order: its parameters and whether it changed anything.
+    /// One the next ones with its id were folded into ([`ComputedCommands::execute_step`]) holds
+    /// them all, and the recovery journal replays them all: a frame's parameters can say where to
+    /// go from where the one before left the design (`joint.reach`'s `at`).
+    runs: Vec<(Value, bool)>,
     before: Arc<Document>,
     after: Arc<Document>,
     changed: bool,
     reply: Value,
 }
 
+impl ComputedCommand {
+    /// Run `id` on `computed` and note what it changed.
+    fn run(computed: &mut Session, id: &str, params: &Value) -> Result<ComputedCommand> {
+        let before = computed.doc.clone();
+        let active_sketch = computed.active_sketch;
+        let sketching_view = computed.sketching_view;
+        let active_sheet_sketch = computed.active_sheet_sketch.clone();
+        let open_drawing = computed.open_drawing;
+        let pending_moves = computed.pending_moves.clone();
+        let form_replay_before = computed.form_replay_revision();
+        let pending_move_records = computed.pending_move_records.clone();
+        let pending_joint_bases = computed.pending_joint_bases.clone();
+        let reply = computed.execute(id, params)?;
+        let changed = !Arc::ptr_eq(&before, &computed.doc)
+            || active_sketch != computed.active_sketch
+            || sketching_view != computed.sketching_view
+            || active_sheet_sketch != computed.active_sheet_sketch
+            || open_drawing != computed.open_drawing
+            || pending_moves != computed.pending_moves
+            || computed.form_replay_revision() != form_replay_before
+            || pending_move_records != computed.pending_move_records
+            || pending_joint_bases != computed.pending_joint_bases
+            || id.starts_with("select.");
+        Ok(ComputedCommand {
+            id: id.to_string(),
+            params: params.clone(),
+            runs: vec![(params.clone(), changed)],
+            before,
+            after: computed.doc.clone(),
+            changed,
+            reply,
+        })
+    }
+}
+
 impl ComputedCommands {
+    /// Run one more command on the computed copy, after the ones it holds: a gesture's next frame
+    /// (a joint drag with contact sets on runs `joint.reach` on a copy at each pointer move). A
+    /// command with the same id as the last one run here is folded into it: one step from the
+    /// first one's start to this one's result, with this one's parameters and reply, and one undo
+    /// step, the first one's, so a long gesture keeps one copy of the design in its history rather
+    /// than one per frame; the recovery journal still gets every frame, as when each runs on the
+    /// design. The source is not touched.
+    pub fn execute_step(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let undo = self.computed.undo.len();
+        let stop = self.computed.stop.clone();
+        let step = stop.within(|| ComputedCommand::run(&mut self.computed, id, params))?;
+        let reply = step.reply.clone();
+        match (self.steps.last_mut(), self.step_undo) {
+            (Some(last), Some(start)) if last.id == step.id => {
+                // The first of these steps left its undo step already: this one's goes.
+                if undo > start {
+                    self.computed.undo.truncate(undo);
+                }
+                last.params = step.params;
+                last.runs.extend(step.runs);
+                last.changed |= step.changed;
+                last.after = step.after;
+                last.reply = step.reply;
+            }
+            _ => {
+                self.step_undo = Some(undo);
+                self.steps.push(step);
+            }
+        }
+        Ok(reply)
+    }
+
+    /// The design as the computed commands leave it.
+    pub fn computed_doc(&self) -> &Arc<Document> {
+        &self.computed.doc
+    }
+
     /// Read-only Forms feedback from this exact, still-unaccepted transaction.
     /// Displaying it does not change the source design or its recovery journal.
     pub fn form_preview(&self) -> Option<&forms_prototype::Form> {
@@ -2372,6 +2469,12 @@ fn same_but_for_the_id_counter(a: &Document, b: &Document) -> bool {
 }
 
 impl Session {
+    /// Where the component being worked in went since `from`, as the undo step of what did it keeps it.
+    fn active_switch_since(&self, from: &ActiveComponent) -> Option<ActiveSwitch> {
+        let to = (self.active_component, self.active_occurrence_path.clone());
+        (to != *from).then(|| ActiveSwitch { from: from.clone(), to })
+    }
+
     /// The Section Analysis as an undo step keeps it.
     pub fn section_state(&self) -> SectionState {
         SectionState {
@@ -6596,6 +6699,11 @@ impl Session {
         let r = match r {
             Ok(r) => Ok(r),
             Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => Err(EngineError::BadParams { cmd: spec.id.to_string(), msg }),
+            // A handler that returns serde's own text ("missing field `x`") gets the contract's
+            // words for the same mistake, which name the parameter and the value.
+            Err(EngineError::BadParams { cmd, msg }) if schema::is_raw_serde(&msg) => {
+                Err(EngineError::BadParams { cmd, msg: schema::reword_raw_serde(spec.contract, params, msg) })
+            }
             Err(e) => Err(e),
         };
         // What a link keeps for its linked design's own is that design's to change. A command
@@ -6697,6 +6805,7 @@ impl Session {
                         // A new step ends what could be redone in its part; the other parts' redo
                         // steps still hold, as undo puts back only the part a step changed.
                         let part = before.part;
+                        before.active_switch = self.active_switch_since(&active_before);
                         self.undo.push(before);
                         self.trim_undo_history();
                         self.redo.retain(|step| step.part != part);
@@ -7846,34 +7955,22 @@ impl Session {
                 reply
             };
             let changed = !Arc::ptr_eq(&before, &computed.doc);
-            steps.push(ComputedCommand { id: "timeline.roll_to".into(), params, before, after: computed.doc.clone(), changed, reply });
+            steps.push(ComputedCommand {
+                id: "timeline.roll_to".into(),
+                runs: vec![(params.clone(), changed)],
+                params,
+                before,
+                after: computed.doc.clone(),
+                changed,
+                reply,
+            });
         }
         for (id, params) in commands {
-            let before = computed.doc.clone();
-            let active_sketch = computed.active_sketch;
-            let sketching_view = computed.sketching_view;
-            let active_sheet_sketch = computed.active_sheet_sketch.clone();
-            let open_drawing = computed.open_drawing;
-            let pending_moves = computed.pending_moves.clone();
-            let form_replay_before = computed.form_replay_revision();
-            let pending_move_records = computed.pending_move_records.clone();
-            let pending_joint_bases = computed.pending_joint_bases.clone();
-            let reply = computed.execute(id, params)?;
-            let changed = !Arc::ptr_eq(&before, &computed.doc)
-                || active_sketch != computed.active_sketch
-                || sketching_view != computed.sketching_view
-                || active_sheet_sketch != computed.active_sheet_sketch
-                || open_drawing != computed.open_drawing
-                || pending_moves != computed.pending_moves
-                || computed.form_replay_revision() != form_replay_before
-                || pending_move_records != computed.pending_move_records
-                || pending_joint_bases != computed.pending_joint_bases
-                || id.starts_with("select.");
-            steps.push(ComputedCommand { id: id.clone(), params: params.clone(), before, after: computed.doc.clone(), changed, reply });
+            steps.push(ComputedCommand::run(&mut computed, id, params)?);
         }
         // What the source was primed with stays out of the session that is adopted (#6901).
         computed.unprime();
-        Ok(ComputedCommands { source: self, computed, steps, editor_original, editor_rollback: None })
+        Ok(ComputedCommands { source: self, computed, steps, editor_original, editor_rollback: None, step_undo: None })
     }
 
     /// Adopt evaluated commands only if their document and authoring context are still current.
@@ -7911,7 +8008,13 @@ impl Session {
             before.visibility.clone_from(&self.visibility);
         }
         for step in &prepared.steps {
-            crash::accepted_command(self, &step.before, &step.after, &step.id, &step.params, step.changed);
+            // Every command folded into the step, in order, as a replay runs them: the first from
+            // the design the step began on, the others each from where the one before left it.
+            let mut before = &step.before;
+            for (params, changed) in &step.runs {
+                crash::accepted_command(self, before, &step.after, &step.id, params, *changed);
+                before = &step.after;
+            }
             // Computed off the window thread on a scratch copy, which counts nothing: each command
             // that changed the design is the person's operation here, with the time it took.
             #[cfg(feature = "usage-stats")]

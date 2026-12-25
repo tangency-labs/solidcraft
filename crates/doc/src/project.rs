@@ -4231,13 +4231,20 @@ pub(crate) fn refresh_sketch_links_with(
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
         let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
             let outlines = sk.saved_text_source_geometry_with_missing(&source);
-            // A static text's stored source describes its stored curves. Explicit edits generate
-            // new curves before recording a new source. Keep the old curve IDs only when this
-            // refresh is for the same source and would otherwise substitute a font (#23843).
+            // A static text's stored source describes its stored curves, and so does a text whose
+            // only expression is a font parameter resolving to the same saved family. Explicit edits
+            // generate new curves before recording a new source. Keep the old curve IDs only when
+            // this refresh is for the same source and would otherwise substitute a font (#23843).
+            let same_saved_source = exprs.is_empty()
+                || (exprs.has_only_font()
+                    && sketch_id
+                        .and_then(|id| doc.sketch(id).ok())
+                        .and_then(|stored| stored.link(&l.id))
+                        .is_some_and(|stored| stored.source == source));
             if let Ok(solidcraft_sketch::SavedTextGeometry { note: Some(note), .. }) = &outlines
                 && source == l.source
                 && style.path.is_none()
-                && exprs.is_empty()
+                && same_saved_source
                 && !l.lost
                 && !sk.link_curves(&l.id).is_empty()
             {

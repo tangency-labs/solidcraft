@@ -64,7 +64,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 /// Paths for a complete and a partial import, and the exact warning for the missing box.

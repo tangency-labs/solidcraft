@@ -13270,6 +13270,100 @@ fn text_expression_parameter_change_to_missing_glyph_surfaces_model_warning() {
 }
 
 #[test]
+fn text_font_parameter_updates_linked_labels_and_keeps_heights() {
+    const CHILD: &str = "SOLIDCRAFT_TEST_FONT_PARAM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let font_dir = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cmd::sketch_modify::tests::text_font_parameter_updates_linked_labels_and_keeps_heights", "--nocapture"])
+            .env("SOLIDCRAFT_FONT_DIRS", font_dir)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && out.contains("1 passed"), "{out}{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+
+    // Repository-owned BIZ UDPGothic ("I" is 17.6385 mm² at 10 mm; Liberation Sans "I" is 13.5557 mm²).
+    const OTHER_FONT: &str = "BIZ UDPGothic";
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "LabelFont", "unit": "text", "expression": solidcraft_sketch::DEFAULT_FONT_FAMILY}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch_id = s.active_sketch.unwrap();
+
+    let first = run(&mut s, "sketch.text", json!({"text": "I", "at": [0, 0], "height": 11, "font": "=LabelFont"}));
+    let second = run(&mut s, "sketch.text", json!({"text": "I", "at": [0, 20], "height": 8, "font": "=LabelFont"}));
+    assert_eq!(first["exprs"]["font"], json!("LabelFont"));
+    assert_eq!(second["exprs"]["font"], json!("LabelFont"));
+    let first_link = first["link"].as_str().unwrap().to_string();
+    let second_link = second["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let snapshot = |s: &Session, link_id: &str| {
+        let state = s.model.state();
+        let solved = state.sketch(sketch_id).unwrap();
+        let sk = &solved.sketch;
+        let link = sk.link(link_id).expect("text link");
+        let (font, expr_font, height) = match &link.source {
+            LinkSource::Text { font, height, exprs, .. } => (font.clone(), exprs.font.clone(), *height),
+            other => panic!("expected text link, got {other:?}"),
+        };
+        let curves: Vec<Vec<Vec2>> = sk.link_curves(link_id).into_iter().map(|ci| sk.polyline(ci)).collect();
+        assert!(!curves.is_empty(), "link {link_id} should have outlines");
+        let link_curve_ids: std::collections::HashSet<&str> = sk.link_curves(link_id).into_iter().map(|ci| sk.curves[ci].id.as_str()).collect();
+        let area: f64 = solved
+            .profiles
+            .iter()
+            .filter(|profile| profile.curve_ids().iter().all(|id| link_curve_ids.contains(id.as_str())))
+            .map(|profile| profile.area)
+            .sum();
+        (font, expr_font, height, curves, area)
+    };
+
+    let (first_font_before, first_expr_before, first_height_before, first_outlines_before, first_area_before) = snapshot(&s, &first_link);
+    let (second_font_before, second_expr_before, second_height_before, second_outlines_before, second_area_before) = snapshot(&s, &second_link);
+    assert_eq!(first_font_before.as_deref(), Some(solidcraft_sketch::DEFAULT_FONT_FAMILY));
+    assert_eq!(second_font_before.as_deref(), Some(solidcraft_sketch::DEFAULT_FONT_FAMILY));
+    assert_eq!(first_expr_before.as_deref(), Some("LabelFont"));
+    assert_eq!(second_expr_before.as_deref(), Some("LabelFont"));
+    assert!((first_height_before - 11.0).abs() < 1e-9);
+    assert!((second_height_before - 8.0).abs() < 1e-9);
+    assert!((first_area_before - 13.5557 * 1.1 * 1.1).abs() < 2e-3, "{first_area_before}");
+    assert!((second_area_before - 13.5557 * 0.8 * 0.8).abs() < 2e-3, "{second_area_before}");
+
+    run(&mut s, "parameters.change", json!({"name": "LabelFont", "expression": OTHER_FONT}));
+    assert_eq!(s.model.result(sketch_id).and_then(|res| res.error.as_deref()), None);
+    assert_eq!(s.model.result(sketch_id).and_then(|res| res.warning.as_deref()), None);
+
+    let (first_font_after, first_expr_after, first_height_after, first_outlines_after, first_area_after) = snapshot(&s, &first_link);
+    let (second_font_after, second_expr_after, second_height_after, second_outlines_after, second_area_after) = snapshot(&s, &second_link);
+    assert_eq!(first_font_after.as_deref(), Some(OTHER_FONT));
+    assert_eq!(second_font_after.as_deref(), Some(OTHER_FONT));
+    assert_eq!(first_expr_after.as_deref(), Some("LabelFont"));
+    assert_eq!(second_expr_after.as_deref(), Some("LabelFont"));
+    assert!((first_height_after - 11.0).abs() < 1e-9);
+    assert!((second_height_after - 8.0).abs() < 1e-9);
+    assert_ne!(first_outlines_after, first_outlines_before, "first label outlines should follow the new font");
+    assert_ne!(second_outlines_after, second_outlines_before, "second label outlines should follow the new font");
+    assert!((first_area_after - 17.6385 * 1.1 * 1.1).abs() < 2e-3, "{first_area_after}");
+    assert!((second_area_after - 17.6385 * 0.8 * 0.8).abs() < 2e-3, "{second_area_after}");
+
+    // Choosing a literal font on one label unlinks only that label.
+    run(&mut s, "sketch.edit", json!({"sketch": sketch_id}));
+    run(&mut s, "sketch.edit_text", json!({"link": second_link, "font": OTHER_FONT}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "LabelFont", "expression": solidcraft_sketch::DEFAULT_FONT_FAMILY}));
+    let (first_font_final, first_expr_final, _, _, _) = snapshot(&s, &first_link);
+    let (second_font_final, second_expr_final, _, _, _) = snapshot(&s, &second_link);
+    assert_eq!(first_font_final.as_deref(), Some(solidcraft_sketch::DEFAULT_FONT_FAMILY));
+    assert_eq!(first_expr_final.as_deref(), Some("LabelFont"));
+    assert_eq!(second_font_final.as_deref(), Some(OTHER_FONT));
+    assert_eq!(second_expr_final, None);
+}
+
+#[test]
 fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "px", "unit": "mm", "expression": "80 mm"}));

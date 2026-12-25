@@ -1,7 +1,6 @@
 //! Kill the process while it saves: the design file is always the old version or the new one,
 //! whole, and opens.
 
-use std::process::Command;
 use std::time::Duration;
 
 fn round_of(path: &std::path::Path) -> Option<String> {
@@ -12,12 +11,11 @@ fn round_of(path: &std::path::Path) -> Option<String> {
 
 #[test]
 fn killed_mid_save_the_old_file_survives() {
-    let exe = env!("CARGO_BIN_EXE_solidcraft-cli");
     let dir = std::env::temp_dir().join(format!("solidcraft-kill-mid-save-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("design.solidcraft");
-    let ok = Command::new(exe).args(["save-stress", &path.to_string_lossy(), "1"]).status().unwrap();
+    let ok = crate::cli_support::command().args(["save-stress", &path.to_string_lossy(), "1"]).status().unwrap();
     assert!(ok.success());
     assert_eq!(round_of(&path).as_deref(), Some("0"));
     let mut kills = 0;
@@ -25,7 +23,7 @@ fn killed_mid_save_the_old_file_survives() {
     let modified = || std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     for i in 0..25u64 {
         let before = modified();
-        let mut child = Command::new(exe).args(["save-stress", &path.to_string_lossy(), "100000"]).spawn().unwrap();
+        let mut child = crate::cli_support::command().args(["save-stress", &path.to_string_lossy(), "100000"]).spawn().unwrap();
         // Wait until it is in its save loop (its first save replaced the file) and has reached a
         // round that varies from kill to kill, however busy the machine is; then kill it a
         // varying while later.

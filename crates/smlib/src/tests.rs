@@ -169,6 +169,8 @@ const NO_KERNEL: &[&str] = &[
     "left_a_ride",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
+    // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
+    "from_profile",
     // what an error already in hand stands for, no kernel call
     "is_generic_kernel_failure",
     "is_axis_inside_face",
@@ -237,6 +239,7 @@ const ANSWERING: &[&str] = &[
     "split_body",
     "split_body_by_sheet",
     "trim_sheet",
+    "trim_sheet_by_solid",
     "split_sheet",
     "untrim_face",
     "extend_sheet",
@@ -442,6 +445,8 @@ fn every_entry_point_answers() {
     let sheet = says("planar_faces", Brep::planar_faces(&lines)).unwrap();
     says("split_body_by_sheet", a.split_body_by_sheet(&sheet, 0));
     says("trim_sheet", a.trim_sheet(&sheet, &[p(5.0, 5.0, 5.0)]));
+    says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, Some(p(5.0, 5.0, 5.0)), &[]));
+    says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, None, &[p(5.0, 5.0, 5.0)]));
     says("split_sheet", a.split_sheet(&sheet));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));

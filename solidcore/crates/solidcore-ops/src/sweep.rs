@@ -86,6 +86,8 @@ pub use solidcore::curve::arc::{Join, OnOneCircle};
 /// Which comparison of a path the kernel left undecided ([`Error::PathUndecided`]).
 pub use solidcore::curve::path::PathCheck;
 pub use solidcore::geom::certified::Verdict;
+/// The part of a drafted profile whose wall closes before the far end.
+pub use solidcore::sweep::api_brep::ClosingPart;
 /// Why [`DraftCorner::Curvature`] could not close a corner ([`Error::DraftCornerRefused`]): the
 /// kernel's own reasons.
 pub use solidcore::sweep::api_brep::TaperCornerRefusal as CornerRefusal;

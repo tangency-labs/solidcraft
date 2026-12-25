@@ -571,6 +571,17 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   until the face is extended, and neither raises the edge by more than upstream's distance.
   Where the two offset edges part at a vertex (`offset_edges_meet`) both raise their edge to their
   own distance, as any trim does, and the edge spans the gap there.
+- **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall
+  collapses, a curve mated across one round ends past the round's end, across the next
+  collapsed round, on the face D beyond it. Where D is tangent to one of the curve's two faces,
+  X, along an original edge T (the cylinder and the diagonal round beside an upright round's
+  foot), X's and D's offsets are tangent along T's offset: D's offset meets the curve only
+  tangentially there, and the three offsets fix no point. The curve ends where T's offset
+  crosses the curve's other face's offset (`tangent_seam_end`, `offset_geometry_creation.rs`),
+  a transversal crossing, whatever D's grazing cut gave
+  (`a_shell_past_a_chain_of_thin_rounds_meets_at_the_corner_of_a_tangent_edge`,
+  `solidcore-ops/src/offset/tests.rs`). The cut landed 0.1 short at a wall of 1 and the loop's
+  gap closure bridged the rest, which the shell's boolean split off as inside-out slivers.
 - **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
   bridged: a cap from the edge to its offset, one wall away, so the wall ends square
   (`edgeuse_offset`'s shell-tangent gap, `reconcile_shell_tangent_rails`). A round is never

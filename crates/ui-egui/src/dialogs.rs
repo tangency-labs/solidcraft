@@ -1968,12 +1968,12 @@ impl Dialog {
                     continuity: [solidcraft_engine::kernel::Continuity::G0; 2],
                 },
                 {
-                    let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
+                    let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::LOFT_RAIL_TIP);
                     vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
                 },
             ),
             "solid.sweep" => Dialog::new(Kind::Sweep { operation: usize::from(has_bodies), opts: crate::dialogs_sweep::SweepOpts::default() }, {
-                let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
+                let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SWEEP_RAIL_TIP);
                 vec![
                     SelInput::new("Profile", PROFILES | PLANAR_FACES, true),
                     SelInput::new("Path", CURVES | EDGES, true).chains(),
@@ -3641,6 +3641,7 @@ impl Dialog {
             }
         }
         if cleared {
+            crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
             self.list_hover = None;
             self.pick_refused = Some("dialog.places_cleared");
         }
@@ -3866,6 +3867,7 @@ impl Dialog {
         {
             self.active = 1;
         }
+        crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
         self.error = None;
         self.sync_thread(s);
         self.sync_material(s);
@@ -4060,6 +4062,7 @@ impl Dialog {
         if accepted || !add {
             clear_hole_saved_targets(self, self.active);
         }
+        crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
         // A marquee that took something is the pick a waiting pick field waited for (#10428).
         if accepted {
             self.awaiting_pick = false;
@@ -4289,6 +4292,7 @@ impl Dialog {
         {
             self.profiles_picked_in.insert(*sketch);
         }
+        crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
         self.list_hover = None;
         self.error = None;
         if matches!(self.kind, Kind::Frame(_)) {
@@ -6928,6 +6932,7 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     }
     let Some(inp) = d.inputs.get_mut(i) else { return };
     inp.items.clear();
+    crate::dialogs_surface::drop_changed_trim_keeps(&d.kind, &d.inputs, &mut d.extra);
     if i == 0 {
         d.profile_selection_changed = true;
         d.picked_edges.clear();
@@ -11805,6 +11810,13 @@ fn path_sels(
         Some(body) => path_edges.iter().filter_map(|p| edge_sel_on(s, Some(body.0.as_str()), p.0)).collect(),
         None => path.iter().map(|id| crate::selection::curve_pick(id, path_sketch.0, s.active_sketch)).collect(),
     }
+}
+
+/// The path of `f`, a Sweep, Surface Sweep or Pipe along the edges of `body`, as the Path input's
+/// picks: each edge where its stored name finds it now, else at its saved point (#35212).
+pub(crate) fn edge_path_sels(s: &Session, f: &solidcraft_engine::doc::Feature, body: &solidcraft_engine::doc::BodyName) -> Vec<Sel> {
+    let points = solidcraft_engine::doc::edge_path_points(&s.doc, &s.model.state(), f);
+    points.into_iter().filter_map(|p| edge_sel_on(s, Some(body.0.as_str()), p)).collect()
 }
 
 /// Whether `command` makes a construction plane or axis, which Reverse normal or Reverse
@@ -16751,7 +16763,6 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             path_sketch,
             path,
             path_body,
-            path_edges,
             operation,
             targets: _,
             target_features: _,
@@ -16780,7 +16791,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 // The path is a chain of a body's edges or the curves of a sketch (#2216).
                 // A body's edge is looked for on the body the path was picked on (#2216).
                 inp.items = match path_body {
-                    Some(body) => path_edges.iter().filter_map(|p| edge_sel_on(s, Some(body.0.as_str()), p.0)).collect(),
+                    Some(body) => edge_path_sels(s, &f, body),
                     None => path
                         .iter()
                         .filter_map(|e| {
@@ -17258,7 +17269,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let mut d = start("solid.pipe")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = path_sels(s, path_sketch, path, path_body, path_edges);
+                inp.items = match path_body {
+                    Some(body) => edge_path_sels(s, &f, body),
+                    None => path_sels(s, path_sketch, path, path_body, path_edges),
+                };
             }
             d
         }
@@ -17388,6 +17402,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names))?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
+            // A path along a body's edges shows the edges the feature's stored names find (#35212).
+            if let FeatureKind::SurfaceSweep { path_body: Some(body), .. } = other
+                && let Some(inp) = d.inputs.get_mut(1)
+            {
+                inp.items = edge_path_sels(s, &f, body);
+            }
             d
         }
     };

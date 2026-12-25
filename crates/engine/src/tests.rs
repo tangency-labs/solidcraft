@@ -2619,10 +2619,13 @@ mod seam_point_follows_height_saved;
 mod shell_a_duct_whose_quick_try_gaps;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
+mod shell_both_hollow_touching_saved;
 mod shell_corner_slid_saved;
 mod shell_hollow_touching_pocket_saved;
 mod shell_lost_pocket_saved;
+mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
+mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
@@ -7080,6 +7083,129 @@ fn a_pipe_round_a_closed_edge_is_a_torus() {
     assert!(rel(v, want) < 1e-4, "{v} vs {want}");
     let deps = run(&mut s, "timeline.dependents", json!({"feature": "Can"}));
     assert_eq!(deps["would_fail"].as_array().map(Vec::len), Some(1), "{deps}");
+}
+
+/// #35212: a pipe along a body's edge stays on that edge when an earlier feature moves it. A
+/// 40 x 20 x 10 block stands at y = dy, and the pipe is picked on its bottom front edge (x 0 to 40,
+/// z = 0) where it stands at dy = 0. A pick reaches an edge only within 5 % of the body's size
+/// (about 2.3 mm here), so at dy = 30 the stored point is far from the edge; the pipe follows the
+/// edge it was picked on, not the point. A 4 mm pipe along 40 mm is pi * 2^2 * 40, a cylinder about
+/// the line y = 30, z = 0, so its box is x 0 to 40, y 28 to 32, z -2 to 2. After a save and reopen
+/// it is the same; and a design saved without the edge's name, as before, reads its point as it did.
+#[test]
+fn a_pipe_follows_the_edge_it_was_picked_on_when_an_earlier_feature_moves_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "0 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, "dy", 0], "body_name": "Block"}));
+    run(&mut s, "solid.pipe", json!({"path_body": "Block", "path_edges": [[20, 0, 0]], "diameter": 4, "body_name": "Tube"}));
+    let want = PI * 4.0 * 40.0;
+    let check = |s: &mut Session, y: f64| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Tube"]}));
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-4, "{v} vs {want}");
+        let bb = &m["bodies"][0]["bbox"];
+        let at = |k: &str, i: usize| bb[k][i].as_f64().unwrap();
+        for (got, want) in
+            [(at("min", 0), 0.0), (at("max", 0), 40.0), (at("min", 1), y - 2.0), (at("max", 1), y + 2.0), (at("min", 2), -2.0), (at("max", 2), 2.0)]
+        {
+            assert!((got - want).abs() < 1e-6, "y = {y}: {bb}");
+        }
+    };
+    check(&mut s, 0.0);
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "30 mm"}));
+    check(&mut s, 30.0);
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"edge_names\""), "{saved}");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    check(&mut reopened, 30.0);
+    // Saved without the edge's name, the point alone is read: an edge within its reach is found.
+    let mut old: Value = serde_json::from_str(&saved).unwrap();
+    let features = old["features"].as_array_mut().unwrap();
+    for f in features.iter_mut().filter(|f| f.get("edge_names").is_some()) {
+        f.as_object_mut().unwrap().remove("edge_names");
+    }
+    let mut older = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    run(&mut older, "parameters.change", json!({"name": "dy", "expression": "1 mm"}));
+    check(&mut older, 1.0);
+}
+
+/// #35212: a pipe stays on the edge it was picked on where another edge has moved onto the saved
+/// point. A 1000 x 1 x 10 block stands at y = dy, and a 0.4 mm pipe is picked on its bottom back
+/// edge, y = 1 and z = 0 at dy = 0. At dy = 1 the bottom front edge runs through the saved point,
+/// and the back edge is at y = 2: 1 mm off, well within the reach of a pick on a body this long.
+/// The pipe is the cylinder of radius 0.2 about the line y = 2, z = 0: its box is x 0 to 1000,
+/// y 1.8 to 2.2, z -0.2 to 0.2, and its volume pi * 0.2^2 * 1000.
+#[test]
+fn a_pipe_keeps_its_edge_when_another_edge_moves_onto_the_saved_point() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "0 mm"}));
+    run(&mut s, "solid.box", json!({"length": 1000, "width": 1, "height": 10, "corner": [0, "dy", 0], "body_name": "Strip"}));
+    run(&mut s, "solid.pipe", json!({"path_body": "Strip", "path_edges": [[500, 1, 0]], "diameter": 0.4, "body_name": "Tube"}));
+    for (dy, y) in [("0 mm", 1.0), ("1 mm", 2.0)] {
+        run(&mut s, "parameters.change", json!({"name": "dy", "expression": dy}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Tube"]}));
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, PI * 0.04 * 1000.0) < 1e-4, "dy = {dy}: {v} vs {}", PI * 40.0);
+        let bb = &m["bodies"][0]["bbox"];
+        let at = |k: &str, i: usize| bb[k][i].as_f64().unwrap();
+        for (got, want) in
+            [(at("min", 0), 0.0), (at("max", 0), 1000.0), (at("min", 1), y - 0.2), (at("max", 1), y + 0.2), (at("min", 2), -0.2), (at("max", 2), 0.2)]
+        {
+            assert!((got - want).abs() < 1e-6, "dy = {dy}: {bb}");
+        }
+    }
+}
+
+/// #35212: a sweep along a body's edge follows it as a pipe does. The 40 x 20 x 10 block stands at
+/// y = dy and the circle of radius 2 on YZ is centred at y = dy, on the block's bottom front edge
+/// (picked at dy = 0). At dy = 30 the sweep is pi * 2^2 * 40 about the line y = 30, z = 0: its box
+/// is x 0 to 40, y 28 to 32, z -2 to 2.
+#[test]
+fn a_sweep_follows_the_edge_it_was_picked_on_when_an_earlier_feature_moves_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "0 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, "dy", 0], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+    run(&mut s, "sketch.circle.center", json!({"center": ["dy", 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", json!({"sketch": "Prof", "path_body": "Block", "path_edges": [[20, 0, 0]], "operation": "new", "body_name": "Rail"}));
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "30 mm"}));
+    let m = run(&mut s, "inspect.measure", json!({"bodies": ["Rail"]}));
+    let v = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(v, PI * 4.0 * 40.0) < 1e-4, "{v} vs {}", PI * 160.0);
+    let bb = &m["bodies"][0]["bbox"];
+    let at = |k: &str, i: usize| bb[k][i].as_f64().unwrap();
+    for (got, want) in
+        [(at("min", 0), 0.0), (at("max", 0), 40.0), (at("min", 1), 28.0), (at("max", 1), 32.0), (at("min", 2), -2.0), (at("max", 2), 2.0)]
+    {
+        assert!((got - want).abs() < 1e-6, "{bb}");
+    }
+}
+
+/// #35212, the report: a Pipe along the rim of an Offset Surface (a 1000 mm box's +X face, offset
+/// by d, with the chain on) built at d = 100, and failed at d = 171, 71 mm from its point, as far
+/// as 5 % of the offset sheet (1414 mm across) reaches. The rim edge at y = 0 is a line along Z from
+/// 0 to 1000 at x = 1000 + d, so a 20 mm pipe on it is pi * 10^2 * 1000 with its box x from
+/// 1000 + d - 10 to 1000 + d + 10, y -10 to 10.
+#[test]
+fn a_pipe_along_the_rim_of_an_offset_surface_follows_it_when_the_distance_changes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "100 mm"}));
+    run(&mut s, "solid.box", json!({"length": 1000, "width": 1000, "height": 1000, "corner": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "surface.offset", json!({"body": "Box", "faces": [[1000, 500, 500]], "chain": true, "distance": "d", "body_name": "Off"}));
+    run(&mut s, "solid.pipe", json!({"path_body": "Off", "path_edges": [[1100, 0, 500]], "diameter": 20, "body_name": "Pipe"}));
+    let want = PI * 100.0 * 1000.0;
+    for d in [171.0, 100.0, 300.0] {
+        run(&mut s, "parameters.change", json!({"name": "d", "expression": format!("{d} mm")}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Pipe"]}));
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-4, "d = {d}: {v} vs {want}");
+        let bb = &m["bodies"][0]["bbox"];
+        let at = |k: &str, i: usize| bb[k][i].as_f64().unwrap();
+        for (got, want) in [(at("min", 0), 990.0 + d), (at("max", 0), 1010.0 + d), (at("min", 1), -10.0), (at("max", 1), 10.0)] {
+            assert!((got - want).abs() < 1e-6, "d = {d}: {bb}");
+        }
+    }
 }
 
 /// #14418: a pipe of diameter 6 (A) and a sweep of a circle of radius 3 (B) along one 90 degree

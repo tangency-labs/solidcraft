@@ -245,19 +245,15 @@ pub enum LinkSource {
         /// Bold or italic, alignment, spacing and the curve the text follows.
         #[serde(default, skip_serializing_if = "crate::text::TextStyle::is_plain")]
         style: crate::text::TextStyle,
-        /// The expressions behind the numbers above that were typed as expressions (boxed: most
-        /// texts have none, and the other links stay small).
+        /// The expressions behind the values above (boxed so other links stay small).
         #[serde(default, skip_serializing_if = "TextExprs::is_empty")]
         exprs: Box<TextExprs>,
     },
 }
 
-/// The expressions behind a text's numbers that were typed as expressions: its place (`x`, `y`),
-/// its height, its angle and its spacing (`letter_spacing` in mm, `line_spacing` a factor); and behind its words (`text`), an expression of the design's text
-/// parameters. A number or text without an expression is the one typed. The numbers and words
-/// of `LinkSource::Text` are what the expressions gave last: the document evaluates them against
-/// its parameters before the text's outlines are rebuilt (`Document::apply_text_values`), and
-/// the sketch crate, which knows no parameters, only keeps them.
+/// Expressions behind a text's position, height, angle, spacing, words and font family.
+/// `LinkSource::Text` keeps the last values. The document evaluates the expressions against
+/// its parameters before rebuilding the outlines (`Document::apply_text_values`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextExprs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +271,9 @@ pub struct TextExprs {
     /// The words: text parameters and quoted texts joined by `+` (`Label + '-L'`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Name of the text parameter that supplies the font family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
 }
 
 impl TextExprs {
@@ -282,8 +281,13 @@ impl TextExprs {
         *self == TextExprs::default()
     }
 
-    /// The expressions of numbers set, each with what it sets (the words' expression is of
-    /// texts, not numbers: [`TextExprs::text`]).
+    /// Whether only the font family follows a parameter (position, size, angle, spacing and words
+    /// are all stored literally).
+    pub fn has_only_font(&self) -> bool {
+        matches!(self, Self { x: None, y: None, height: None, angle: None, letter_spacing: None, line_spacing: None, text: None, font: Some(_) })
+    }
+
+    /// The numeric expressions and the values they control.
     pub fn list(&self) -> Vec<(&'static str, &String)> {
         [
             ("Text X", &self.x),
@@ -1592,14 +1596,15 @@ impl Sketch {
             .collect()
     }
 
-    /// The expressions of the words of the sketch's texts (of text parameters).
+    /// Text expressions for the words and font families of the sketch's texts.
     pub fn text_word_exprs(&self) -> Vec<&String> {
         self.links
             .iter()
             .filter_map(|l| match &l.source {
-                LinkSource::Text { exprs, .. } => exprs.text.as_ref(),
+                LinkSource::Text { exprs, .. } => Some(exprs),
                 _ => None,
             })
+            .flat_map(|e| e.text.iter().chain(&e.font))
             .collect()
     }
 
@@ -1608,9 +1613,10 @@ impl Sketch {
         self.links
             .iter_mut()
             .filter_map(|l| match &mut l.source {
-                LinkSource::Text { exprs, .. } => exprs.text.as_mut(),
+                LinkSource::Text { exprs, .. } => Some(exprs),
                 _ => None,
             })
+            .flat_map(|e| e.text.iter_mut().chain(&mut e.font))
             .collect()
     }
 
