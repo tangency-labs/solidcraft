@@ -28,6 +28,12 @@
 //! bounded ([`WIDE_ARC_SLACK`]). A wider arc still, and any curve but a line and an arc, is not
 //! judged: the answer is [`Walls::Unsure`], as where the search runs out ([`PAIR_BOXES`],
 //! [`ALL_BOXES`]) or the walls only touch.
+//!
+//! **Tangent joints.** Where two pieces of the outline meet tangent (a rounded tooth's tip), the
+//! skin gives the pieces beside the joint a parameter of their own, lines too ([`super::runs`],
+//! "Tangent joints"), which is not taken into account: up to 0.025 of the piece has been measured.
+//! There the answer is close, not proved, and a pairing that only just stays apart can be read as
+//! crossed.
 
 use super::{cross2, det, dot, len, Seg2, Vec2, MIN_EDGE};
 
@@ -47,11 +53,13 @@ const PAIR_BOXES: usize = 4_000;
 /// The most boxes all the walls of a loft are searched on.
 const ALL_BOXES: usize = 1_000_000;
 /// How far the share of the angle a wide arc has gone may be from its parameter, for each unit of
-/// the parameter from the nearer end. Read off the surfaces the skin makes, it is 0.026 for an arc
-/// of 91 degrees and 0.097 for one of 178; one rational quadratic span of 90 degrees has 0.0997.
+/// the parameter from the nearer end, where no joint beside it is tangent. The arc is two rational
+/// quadratic spans of half the sweep, whose angle leaves the end `sin h / h` times as fast as the
+/// parameter, `h` a quarter of the sweep: `1 - sin h / h` is at most 0.0997, at half a turn. Read
+/// off the surfaces the skin makes, it is 0.026 for 91 degrees and 0.098 for 180.
 const WIDE_ARC_SLACK: f64 = 0.12;
 /// The parameter from an end past which [`WIDE_ARC_SLACK`] grows no further: the difference is
-/// largest near an eighth of the way and at most 0.012 (0.010 for the single span).
+/// largest near an eighth of the way, 0.0122 at half a turn as measured.
 const WIDE_ARC_REACH: f64 = 0.12;
 /// How far under a quarter turn an arc must be for its one span to be relied on (radians).
 const QUARTER_MARGIN: f64 = 1e-6;
