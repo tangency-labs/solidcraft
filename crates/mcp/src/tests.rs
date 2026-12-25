@@ -4275,7 +4275,10 @@ fn a_bridged_read_back_is_only_of_what_the_app_wrote() {
         (Some("ui.screenshot" | "ui.render"), _) => {
             let path = req["params"]["path"].as_str().unwrap();
             let _ = std::fs::remove_file(path);
-            std::os::unix::fs::symlink(&target, path).unwrap();
+            let mine = crate::scratch_dir().unwrap().join("late.txt");
+            std::fs::write(&mine, "not a picture").unwrap();
+            let leads_to = if path.ends_with("late.png") { &mine } else { &target };
+            std::os::unix::fs::symlink(leads_to, path).unwrap();
             json!({"ok": true, "result": {"path": path, "width": 64, "height": 48}})
         }
         (Some("document.inspect"), _) => json!({"ok": true, "result": {"timeline": []}}),
@@ -4302,12 +4305,11 @@ fn a_bridged_read_back_is_only_of_what_the_app_wrote() {
 
         // Whether only a picture may be handed over is settled before the app writes: a path that
         // leads into the server's own folder afterwards does not lift it.
-        let mine = tempfile::Builder::new().tempfile_in(crate::scratch_dir().unwrap()).unwrap();
-        let late = design.join("late.png");
-        let back = crate::tools::ReadBack::before_writing(&remote, &late.to_string_lossy());
-        std::os::unix::fs::symlink(mine.path(), &late).unwrap();
-        assert!(vfs::check(&late.to_string_lossy()).is_ok() && back.needed(), "the path leads into its own folder now");
-        assert!(!crate::tools::ReadBack::before_writing(&remote, &mine.path().to_string_lossy()).needed());
+        let late = design.join("late.png").to_string_lossy().to_string();
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"path": late, "source": "model"}));
+        assert_eq!(vfs::read(&late, 100).unwrap(), b"not a picture", "the path leads into its own folder now");
+        assert!(reply["isError"] == true && reply.to_string().contains("not a PNG picture"), "{reply}");
+        assert!(!reply["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"), "{reply}");
     });
 }
 
