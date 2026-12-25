@@ -36,7 +36,8 @@ pub enum StarFit {
     SharedTangentPlane,
     /// As Finish fits: with that tangent plane at the first sampling level where either fit
     /// reaches the tolerance, on the samples that level has anyway, and each root on its own
-    /// where only that reaches it. It refuses nothing [`Self::Independent`] fits.
+    /// where only that reaches it. A star point where the plane would make the seams kink more,
+    /// as where many edges meet, goes without. It refuses nothing [`Self::Independent`] fits.
     SharedWhereItFits,
 }
 
@@ -49,7 +50,8 @@ pub struct Fit {
     pub charts: Vec<PatchChart>,
     pub sampled_deviation: f64,
     pub subdivision_level: usize,
-    /// The roots at each smooth star point share one tangent plane there.
+    /// The roots at each smooth star point share one tangent plane there. With
+    /// [`StarFit::SharedWhereItFits`], at one or more of them.
     pub shared_star_planes: bool,
 }
 
@@ -489,7 +491,8 @@ fn fit_grid_parameters(samples: &[Vec3], parameters: &[f64], tangents: &CornerTa
 
 /// The root corners `(root, corner)` around a smooth star point, in cyclic order: the edge to
 /// one's previous corner is the edge to the following one's next corner.
-type StarRing = Vec<(usize, usize)>;
+type StarRing = Vec<StarRingCorner>;
+type StarRingCorner = (usize, usize);
 
 impl Cage {
     /// The patches of a [`StarFit::SharedTangentPlane`] fit and the edges between them. `None`
@@ -938,6 +941,52 @@ mod tests {
             let [a, b] = charts.as_slice() else { panic!("closed Sphere needs both source charts") };
             let gap = fit.patches[a.face].widest_gap_along(a.uv, &fit.patches[b.face], b.uv, 32).unwrap();
             assert!(gap < 1e-10, "{gap}");
+        }
+    }
+    /// A sphere's poles, where 12 or 16 edges meet, kinked by up to 14° with the plane and by less
+    /// than 4° without it. The points where three edges meet keep theirs.
+    #[test]
+    fn a_star_point_goes_without_a_tangent_plane_that_makes_its_seams_kink_more() {
+        use super::StarFit::{Independent, SharedWhereItFits};
+        use cad_geom::det::DetMath;
+        for (segments, tolerance, edges) in [([3, 3, 1], 0.1, 12), ([4, 4, 1], 0.2, 16)] {
+            let sphere = super::super::primitives::Parameters { kind: "sphere".into(), dimensions: [40.0; 3], segments, ..Default::default() };
+            let mut cage = sphere.build().unwrap();
+            if cage.faces.iter().any(|f| f.len() != 4) {
+                cage = cage.step().unwrap();
+            }
+            let topology = cage.topology().unwrap();
+            // The widest kink along the seams at the points where `valence` edges meet.
+            let widest = |fit: &super::Fit, valence: usize| {
+                let (mut widest, mut seams) = (0.0_f64, 0);
+                for edge in &topology.edges {
+                    if ![edge.a, edge.b].iter().any(|&v| topology.incident[v].len() == valence) {
+                        continue;
+                    }
+                    seams += 1;
+                    for k in 0..=200 {
+                        let t = f64::from(k) / 200.0;
+                        let normal = |f: usize| {
+                            let face = &cage.faces[f];
+                            let i = (0..4).find(|&i| super::super::key(face[i], face[(i + 1) % 4]) == super::super::key(edge.a, edge.b)).unwrap();
+                            let s = if face[i] == edge.a { t } else { 1.0 - t };
+                            let (_, du, dv) = fit.patches[f].derivs([[s, 0.0], [1.0, s], [1.0 - s, 1.0], [0.0, 1.0 - s]][i]).unwrap();
+                            du.cross(dv)
+                        };
+                        let (a, b) = (normal(edge.faces[0]), normal(edge.faces[1]));
+                        widest = widest.max(a.cross(b).length().det_atan2(a.dot(b)).to_degrees());
+                    }
+                }
+                assert!(seams > 0, "{segments:?}: no point with {valence} edges");
+                widest
+            };
+            let own = cage.fit_patches_with(tolerance, Independent).unwrap();
+            let shared = cage.fit_patches_with(tolerance, SharedWhereItFits).unwrap();
+            assert!(shared.shared_star_planes && shared.sampled_deviation <= tolerance);
+            let (before, after) = (widest(&own, edges), widest(&shared, edges));
+            assert!(after < 4.0 && after < before + 0.05, "{segments:?}, a pole: {after}° after {before}°");
+            let (before, after) = (widest(&own, 3), widest(&shared, 3));
+            assert!(after < before / 2.0, "{segments:?}, three edges: {after}° after {before}°");
         }
     }
     #[test]
