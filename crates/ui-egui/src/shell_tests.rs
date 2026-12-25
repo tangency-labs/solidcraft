@@ -2260,6 +2260,36 @@ fn a_larger_interface_scale_in_a_narrow_window_keeps_drawing() {
 }
 
 #[test]
+fn history_centres_its_buttons_in_a_side_column_but_not_in_the_bottom_row() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.history_play_button = true;
+    h.call("ui.resize", json!({"width":1280,"height":800}));
+    // Play is the middle one of the five buttons.
+    let play = |h: &Harness| {
+        let card = h.app.shell.history.expect("the History is drawn");
+        (crate::scenario::handle_at("history:play").expect("Play is drawn") - card.center_top(), card)
+    };
+    for _ in 0..2 {
+        h.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        h.frames(8);
+        let (at, card) = play(&h);
+        assert!(at.x.abs() < 1.0, "a side column centres Play: {at:?} in {card:?}");
+        // The bottom row as the 2D Timeline, made so narrow that its buttons wrap below the header.
+        h.app.run("view.history_layout", json!({"dock":"bottom"})).unwrap();
+        h.app.preferences.timeline_2d = true;
+        h.frames(8);
+        h.app.run_panel_command("panel.resize", &json!({"target":{"type":"instance","id":"history"},"size":{"width":300,"height":300}})).unwrap();
+        h.frames(8);
+        let (at, card) = play(&h);
+        assert!(card.width() < 320.0 && at.y > crate::panel_runtime::HostMetrics::default().header_height, "the buttons wrap: {at:?} in {card:?}");
+        assert!(at.x > 20.0, "the bottom row keeps its buttons at the end: {at:?} in {card:?}");
+        h.app.preferences.timeline_2d = false;
+        h.frames(4);
+    }
+}
+
+#[test]
 fn docked_assistant_beside_an_inverted_view_area_does_not_panic() {
     // A surface reconfigure can leave the view area inside out, its left past its right (#9492).
     for side in ["right", "left"] {
