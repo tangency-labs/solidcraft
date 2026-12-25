@@ -13038,6 +13038,42 @@ fn a_design_of_one_sketch_tangent_to_a_spline_saved_by_0_72_0_says_it_moved() {
     named(&said);
 }
 
+/// The same design with the circle's centre fixed where 0.72.0 left it, 0.5 mm too deep: nothing can
+/// move, so the open says that the sketch is not solved (#39671).
+#[test]
+fn a_design_of_one_sketch_whose_saved_tangent_cannot_be_put_right_says_it_is_not_solved() {
+    let design = json!({
+        "format": "solidcraft/101", "name": "solo", "next_id": 2, "units": "mm",
+        "params": [{"expr": "3 mm", "model": true, "name": "d1", "unit": "mm"}],
+        "features": [{"id": 1, "name": "Loose", "plane": {"name": "XY", "type": "origin"}, "suppressed": false, "type": "sketch", "sketch": {
+            "constraints": [{"c": 1, "id": "k1", "param": "d1", "type": "radius", "value": 3.0}, {"a": 1, "b": 0, "id": "k2", "type": "tangent"}],
+            "counters": {"c": 1, "k": 2, "p": 4, "s": 1},
+            "curves": [
+                {"construction": false, "control": true, "degree": 3, "fixed": true, "id": "s1", "pts": [1, 2, 3, 4], "type": "spline"},
+                {"c": 5, "construction": false, "id": "c1", "r": 3.0, "type": "circle"},
+            ],
+            "points": [
+                {"fixed": true, "id": "origin", "pos": [0.0, 0.0]},
+                {"fixed": false, "id": "p1", "pos": [0.0, 0.0]},
+                {"fixed": false, "id": "p2", "pos": [20.0, 40.0]},
+                {"fixed": false, "id": "p3", "pos": [60.0, 40.0]},
+                {"fixed": false, "id": "p4", "pos": [80.0, 0.0]},
+                {"fixed": true, "id": "c1.center", "pos": [-0.6441338726084977, 4.135975242925755]},
+            ],
+        }}],
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixed.solidcraft");
+    std::fs::write(&path, design.to_string()).unwrap();
+    let mut s = Session::default();
+    let reply = run(&mut s, "doc.open", json!({"path": path}));
+    let mut said: Vec<String> = reply["warnings"].as_array().into_iter().flatten().filter_map(|w| Some(w.as_str()?.to_string())).collect();
+    said.extend(s.settle_recheck(true));
+    let lines: Vec<&String> = said.iter().filter(|line| line.contains("not solved in this version")).collect();
+    assert!(matches!(lines.as_slice(), [line] if line.starts_with("Loose: ")), "{said:?}");
+    assert!(said.iter().all(|line| !line.contains("came out differently")), "{said:?}");
+}
+
 /// A `timeline.edit` that replaces a Hole's To plane with a point on a face makes that point a
 /// face pick again: it takes the face's name, as a hole made to that point does (#8527).
 #[test]

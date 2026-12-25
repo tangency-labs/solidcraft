@@ -47,10 +47,47 @@ pub fn piece_reach(seg: &Seg2) -> f64 {
     }
 }
 
+/// Where the gap turns twice between two steps, its rate has the same sign at both: of three steps in
+/// a row, each a parameter with its rate, the two the rate dips to zero between, and a parameter
+/// between them where it has the other sign (or is zero). `None` where it doesn't dip that far. The dip
+/// is found by the parabola through the three: beside a line a cubic's rate is one, and beside a
+/// round, or on a curve of a higher degree, it is close to one over so short a stretch.
+fn dip(
+    at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>,
+    i: usize,
+    other: Partner,
+    mut steps: [(f64, f64); 3],
+) -> Option<[(f64, f64); 3]> {
+    for _ in 0..8 {
+        let [a, b, c] = steps;
+        let (ab, bc) = ((b.1 - a.1) / (b.0 - a.0), (c.1 - b.1) / (c.0 - b.0));
+        let bend = (bc - ab) / (c.0 - a.0);
+        // The parabola's lowest or highest point, and the two steps it lies between.
+        let t = 0.5 * (a.0 + b.0 - ab / bend);
+        let (lo, hi) = if t < b.0 { (a, b) } else { (b, c) };
+        // (`t` is not a number where the three are the same)
+        if t.is_nan() || t <= lo.0 || t >= hi.0 || lo.1 * hi.1 <= 0.0 {
+            return None;
+        }
+        let sign = lo.1.signum();
+        let near = (lo.1 * sign).min(hi.1 * sign);
+        if sign * (a.1 + (t - a.0) * (ab + bend * (t - b.0))) > 0.5 * near {
+            return None;
+        }
+        let (q, d) = at(i, t)?;
+        let middle = (t, other.rate(q, d));
+        steps = [lo, middle, hi];
+        if middle.1 * sign <= 0.0 {
+            return Some(steps);
+        }
+    }
+    None
+}
+
 /// How near a free-form curve is to touching `other`: `at(i, t)` is the point and the derivative of its piece `i`
 /// of `pieces` at `t` in 0..=1. The gap turns where its rate changes sign between two steps; there
-/// the turn is narrowed down on the curve itself, so the gap is exact however sharply it changes
-/// beside a small circle, and up to an open curve's very ends (#39671). `reach(i)` is a distance
+/// (or dips past zero and back between them, [`dip`]) the turn is narrowed down on the curve itself, so
+/// the gap is exact however sharply it changes beside a small circle, and up to an open curve's very ends (#39671). `reach(i)` is a distance
 /// from piece `i`'s start that none of it is farther away than: moving by that much changes the gap by
 /// no more, so a piece that can't come as near as a turn already found is not walked. `None`: no
 /// exact curve.
@@ -98,6 +135,7 @@ pub fn turning_gap(
         {
             take(other.gap(q));
         }
+        let mut earlier = None;
         for k in 1..=TURN_STEPS {
             let t = k as f64 / TURN_STEPS as f64;
             let (q, d) = at(i, t)?;
@@ -105,6 +143,13 @@ pub fn turning_gap(
             if turns(from.1, to.1) {
                 take(other.gap(turn_between(&|t| at(i, t), other, from, to)?));
             }
+            if let Some(earlier) = earlier
+                && let Some([lo, middle, hi]) = dip(at, i, other, [earlier, from, to])
+            {
+                take(other.gap(turn_between(&|t| at(i, t), other, lo, middle)?));
+                take(other.gap(turn_between(&|t| at(i, t), other, middle, hi)?));
+            }
+            earlier = Some(from);
             from = to;
         }
     }
@@ -171,6 +216,45 @@ mod tests {
             let at = |_: usize, t: f64| Some((bowl.point_at(t), bowl.derivative(t)));
             let found = turning_gap(1, &at, &|_| piece_reach(&bowl), other).unwrap();
             assert!((found - gap).abs() < 1e-12, "{off}: {found}");
+        }
+    }
+
+    /// A curve whose gap to the line y = 0 turns at 0.501 and at 0.54, both between two steps, and that
+    /// touches it at the second: that touch is found. So it is with the two turns in the first and in the last
+    /// step, and beside a round so large that it is nearly that line. Moved off the line by less than
+    /// it wiggles, it is that far from touching.
+    #[test]
+    fn two_turns_between_two_steps_are_both_found() {
+        for (first, second) in [
+            (0.501, 0.54),
+            (0.003, 0.037),
+            (0.963, 0.997),
+            (0.51, 0.5101),
+        ] {
+            // The cubic with that rate, zero at `second`, by its control points.
+            let rate = |t: f64| 10000.0 * (t - first) * (t - second);
+            let from_start = |t: f64| {
+                10000.0 * (t * t * t / 3.0 - (first + second) * t * t / 2.0 + first * second * t)
+            };
+            let (y0, y3) = (-from_start(second), from_start(1.0) - from_start(second));
+            for off in [0.0, 1e-6] {
+                let seg = Seg2::Cubic {
+                    p0: Vec2::new(0.0, y0 + off),
+                    p1: Vec2::new(100.0 / 3.0, y0 + rate(0.0) / 3.0 + off),
+                    p2: Vec2::new(200.0 / 3.0, y3 - rate(1.0) / 3.0 + off),
+                    p3: Vec2::new(100.0, y3 + off),
+                };
+                let at = |_: usize, t: f64| Some((seg.point_at(t), seg.derivative(t)));
+                let line = Partner::Line(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0));
+                let round = Partner::Round(Vec2::new(100.0 * second, -1e7), 1e7);
+                for other in [line, round] {
+                    let found = turning_gap(1, &at, &|_| piece_reach(&seg), other).unwrap();
+                    assert!(
+                        (found - off).abs() < 1e-7,
+                        "{first} {second} {off}: {found}"
+                    );
+                }
+            }
         }
     }
 }
