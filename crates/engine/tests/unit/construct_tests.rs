@@ -1890,6 +1890,119 @@ fn a_vertex_whose_body_is_gone_does_not_move_to_another_bodys_corner() {
     }
 }
 
+/// A 40 × 30 × 10 block extruded from the sketch `S`, its lines `a` (y = 0), `b` (x = 40),
+/// `c` (y = 30) and `d` (x = 0).
+fn drawn_block(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for (a, b, id) in [([0, 0], [40, 0], "a"), ([40, 0], [40, 30], "b"), ([40, 30], [0, 30], "c"), ([0, 30], [0, 0], "d")] {
+        run(s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": 10, "body_name": "Base"}));
+}
+
+/// A construction point `P` on the corner at `at`.
+fn pin_corner(s: &mut Session, at: [i32; 3]) -> u64 {
+    run(s, "construct.point.vertex", json!({"point": {"vertex": at}, "name": "P"}))["feature"].as_u64().unwrap()
+}
+
+/// A corner that is still there after a change is found: a face beside it split in two, both
+/// faces split, the body combined with others and then moved, and the sketch sides that made it
+/// deleted and drawn again further out.
+#[test]
+fn a_vertex_that_is_still_there_is_found_after_its_edges_change() {
+    let boxed = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Base"}));
+    };
+    // The top face, then the top and the y = 30 side, split at x = 20 before the box grows.
+    for faces in [json!([[10, 10, 10]]), json!([[10, 10, 10], [10, 30, 5]])] {
+        let mut s = crate::session();
+        boxed(&mut s);
+        run(&mut s, "solid.split_face", json!({"faces": faces, "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
+        run(&mut s, "timeline.suppress", json!({"feature": "SplitFace1", "suppressed": true}));
+        pin_corner(&mut s, [40, 30, 10]);
+        run(&mut s, "timeline.suppress", json!({"feature": "SplitFace1", "suppressed": false}));
+        run(&mut s, "timeline.edit", json!({"feature": "Box1", "set": {"length": 55}}));
+        assert!(near(point(&s, "P"), Vec3::new(55.0, 30.0, 10.0)), "{faces}: {:?}", point(&s, "P"));
+    }
+    // A pocket across the top edge near the corner, then the box made longer.
+    let mut s = crate::session();
+    boxed(&mut s);
+    run(&mut s, "solid.box", json!({"corner": [30, 25, 5], "length": 5, "width": 10, "height": 10, "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    pin_corner(&mut s, [40, 30, 10]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": false}));
+    run(&mut s, "timeline.edit", json!({"feature": "Box1", "set": {"length": 55}}));
+    assert!(near(point(&s, "P"), Vec3::new(55.0, 30.0, 10.0)), "pocket: {:?}", point(&s, "P"));
+    let mut s = crate::session();
+    boxed(&mut s);
+    run(&mut s, "solid.box", json!({"corner": [60, 0, 0], "length": 10, "width": 10, "height": 20, "body_name": "Post"}));
+    run(&mut s, "solid.box", json!({"corner": [35, 0, 0], "length": 30, "width": 10, "height": 5, "body_name": "Bar"}));
+    run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Post", "Bar"], "operation": "join"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Combine1", "suppressed": true}));
+    pin_corner(&mut s, [70, 10, 20]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Combine1", "suppressed": false}));
+    run(&mut s, "timeline.edit", json!({"feature": "Box2", "set": {"corner": [62, 0, 0]}}));
+    assert!(near(point(&s, "P"), Vec3::new(72.0, 10.0, 20.0)), "combined: {:?}", point(&s, "P"));
+    // Three sides drawn again 15 further out, and one side drawn again 1 further out.
+    let cases = [
+        (json!(["a", "b", "c"]), json!([[0, 0], [55, 0], [55, 30], [0, 30]]), 55.0),
+        (json!(["b"]), json!([[40, 0], [41, 0], [41, 30], [40, 30]]), 41.0),
+    ];
+    for (gone, drawn, x) in cases {
+        let mut s = crate::session();
+        drawn_block(&mut s);
+        let id = pin_corner(&mut s, [40, 30, 10]);
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        run(&mut s, "sketch.delete", json!({"entities": gone}));
+        run(&mut s, "sketch.line", json!({"points": drawn}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None, "{drawn}");
+        assert!(near(point(&s, "P"), Vec3::new(x, 30.0, 10.0)), "{drawn}: {:?}", point(&s, "P"));
+    }
+}
+
+/// A corner that is gone asks to be picked again: an edge of it rounded, a pocket that takes it,
+/// the bevel it was on turned off, and its sketch corner drawn again as an arc, with two corners as near.
+#[test]
+fn a_vertex_that_is_gone_from_its_own_body_still_asks() {
+    let asks = |s: &Session, id: u64, what: &str| {
+        let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("reselect it"), "{what}: {error:?}");
+    };
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 30, 5]], "radius": 4}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Fillet1", "suppressed": true}));
+    let id = pin_corner(&mut s, [40, 30, 10]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Fillet1", "suppressed": false}));
+    asks(&s, id, "rounded");
+    // A pocket that takes the corner and the edge down from it.
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    run(&mut s, "solid.box", json!({"corner": [30, 25, -1], "length": 20, "width": 10, "height": 12, "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    let id = pin_corner(&mut s, [40, 30, 10]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": false}));
+    asks(&s, id, "pocketed");
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges": [[40, 30, 5]], "distance": 4}));
+    let id = pin_corner(&mut s, [36, 30, 10]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Chamfer1", "suppressed": true}));
+    asks(&s, id, "bevel off");
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    let id = pin_corner(&mut s, [40, 30, 10]);
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["b", "c"]}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 25]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 25], "through": [38.5, 28.5], "end": [35, 30]}));
+    run(&mut s, "sketch.line", json!({"points": [[35, 30], [0, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    asks(&s, id, "drawn round");
+}
+
 /// In a component moved 50 mm along X, picks given in the world land on its geometry, and the
 /// axis and point move with the occurrence.
 #[test]
