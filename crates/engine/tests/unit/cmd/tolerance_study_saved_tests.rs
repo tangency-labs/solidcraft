@@ -205,7 +205,7 @@ fn a_source_that_cannot_be_read_as_the_design_is_says_how_it_stands() {
     let mut study = fit(fixed.clone());
     study["definition"]["name"] = json!("Long fit");
     let e = refused(&mut s, "tolerance.study.create", study.clone());
-    assert!(e.contains("row 1 `Housing span`") && e.contains("fixed to another configuration"), "{e}");
+    assert!(e.contains("row 1 `Housing span`") && e.contains("its view keeps a configuration, position or exploded view of its own"), "{e}");
     // The other command keeps reading each view as the view shows it.
     let stack = json!({"contributors": [fixed], "trials": 1});
     assert_eq!(exec(&mut s, "inspect.tolerance_stack", stack)["nominal"], 40.0);
@@ -253,6 +253,79 @@ fn a_study_whose_limits_slid_past_each_other_can_still_be_edited() {
     assert!(e.contains("measure `Assembly gap`: `requirement`"), "{e}");
     edit(&mut s, "Slid", json!([{"op": "edit_measure", "measure": "gap", "set": {"requirement": {"lower": "play"}}}]));
     assert_eq!(evaluate(&mut s, "Slid")["satisfied"], true);
+}
+
+/// The limits of a requirement slid past each other, and only its target is changed: that is no new
+/// mistake, and the new target is checked all the same. 0.5 - 0.1 = 0.4 from the target.
+#[test]
+fn a_new_target_is_checked_beside_limits_that_slid_past_each_other() {
+    let mut s = crate::session();
+    exec(&mut s, "parameters.add", json!({"name": "most", "expression": "1 mm"}));
+    let mut study = fit(length("30 mm"));
+    study["definition"]["measures"][0]["requirement"] = json!({"lower": "0 mm", "upper": "most"});
+    exec(&mut s, "tolerance.study.create", study);
+    exec(&mut s, "parameters.change", json!({"name": "most", "expression": "-1 mm"}));
+    let set = |lower: &str, target: &str| {
+        let requirement = json!({"lower": lower, "upper": "most", "target": target});
+        json!([{"op": "edit_measure", "measure": "gap", "set": {"requirement": requirement}}])
+    };
+    for (changes, why) in [
+        (set("0 mm", "gone"), "measure `Assembly gap`: `requirement.target`: unknown parameter `gone`"),
+        (set("0.2 mm", "0.1 mm"), "measure `Assembly gap`: `requirement`: the lower limit (0.2) must be <= the upper limit (-1)"),
+    ] {
+        let e = refused(&mut s, "tolerance.study.edit", json!({"study": "Fit", "changes": changes}));
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    edit(&mut s, "Fit", set("0 mm", "0.1 mm"));
+    exec(&mut s, "parameters.change", json!({"name": "most", "expression": "1 mm"}));
+    let r = evaluate(&mut s, "Fit");
+    assert_eq!((&r["satisfied"], &r["measures"][0]["target"]), (&json!(true), &json!({"value": 0.1, "distance": 0.4})));
+}
+
+/// A parameter drives a nominal size so far that its sizes are lost beside it (1e20 mm, where doubles
+/// are 16384 apart). The study can still be edited, and no new row like that gets in.
+#[test]
+fn a_study_whose_sizes_were_lost_beside_the_nominal_can_still_be_edited() {
+    let mut s = crate::session();
+    exec(&mut s, "parameters.add", json!({"name": "span", "expression": "30 mm"}));
+    let sizes = json!({"sizes": {"lower": "29 mm", "upper": "31 mm"}});
+    let mut study = fit(length("span"));
+    study["definition"]["variables"][0]["limits"] = sizes.clone();
+    exec(&mut s, "tolerance.study.create", study);
+    exec(&mut s, "parameters.change", json!({"name": "span", "expression": "1e20 mm"}));
+    let e = refused(&mut s, "tolerance.study.evaluate", json!({"study": "Fit"}));
+    assert!(e.contains("study `Fit`, row 1 `Housing span`: the nominal size (1e20) is too far from the size 29.0"), "{e}");
+    edit(&mut s, "Fit", json!([{"op": "rename", "name": "Far"}, {"op": "edit_variable", "variable": "insert", "set": {"limits": "exact"}}]));
+    let shim = json!([{"op": "add_variable", "variable": {"id": "shim", "nominal": length("span"), "limits": sizes}}]);
+    let e = refused(&mut s, "tolerance.study.edit", json!({"study": "Far", "changes": shim}));
+    assert!(e.contains("row 3 `shim`: the nominal size (1e20)"), "{e}");
+    // 30 - 29.5, and at least 29 - 29.5.
+    edit(&mut s, "Far", json!([{"op": "edit_variable", "variable": "housing", "set": {"nominal": length("30 mm")}}]));
+    assert_eq!(gap(&evaluate(&mut s, "Far")), (0.5, -0.5));
+}
+
+/// The study has to be complete after the last change, not after each: a variable goes first and the
+/// equation that named it after that. 30 - 29 = 1, at least 1 - 0.25.
+#[test]
+fn a_variable_can_be_removed_before_the_equation_that_names_it() {
+    let mut s = crate::session();
+    exec(&mut s, "tolerance.study.create", fit(length("30 mm")));
+    let before = s.doc.clone();
+    let remove = json!({"op": "remove_variable", "variable": "insert"});
+    let name = json!({"op": "edit_measure", "measure": "gap", "set": {"name": "Play"}});
+    let e = refused(&mut s, "tolerance.study.edit", json!({"study": "Fit", "changes": [remove, name]}));
+    assert!(e.contains("variable `insert` is removed and still in the equation of measure `Play`: change the equation too"), "{e}");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc), "all changes or none");
+
+    let equation = json!({"linear": [{"variable": "housing", "factor": 1}], "constant": "-29 mm"});
+    let changed = edit(&mut s, "Fit", json!([remove, {"op": "edit_measure", "measure": "gap", "set": {"equation": equation}}]));
+    assert_eq!(changed["changed"], json!(["insert", "gap"]));
+    assert_eq!(gap(&evaluate(&mut s, "Fit")), (1.0, 0.75));
+    exec(&mut s, "edit.undo", json!({}));
+    // Another variable may take the place of the one removed, under its id.
+    let again = json!({"op": "add_variable", "variable": {"id": "insert", "nominal": length("29 mm"), "limits": "exact"}});
+    edit(&mut s, "Fit", json!([remove, again]));
+    assert_eq!(gap(&evaluate(&mut s, "Fit")), (1.0, 0.75));
 }
 
 /// The other way round: a source that is lost already does not let a new mistake in, on its own row or
@@ -394,7 +467,7 @@ fn saving_a_study_refuses_what_it_could_not_evaluate() {
         (json!([{"op": "rename", "name": "Tolerance Study 1"}]), "change 1, there is already"),
         (
             json!([{"op": "rename", "name": "New"}, {"op": "remove_variable", "variable": "insert"}]),
-            "change 2, variable `insert` is in the equation of measure `Assembly gap`",
+            "variable `insert` is removed and still in the equation of measure `Assembly gap`",
         ),
         (json!([{"op": "remove_measure", "measure": "gap"}]), "`measures` must contain at least 1"),
         (json!([{"op": "edit_variable", "variable": "gone", "set": {}}]), "change 1, the study has no variable with the id `gone`"),
@@ -499,7 +572,7 @@ fn a_case_changes_what_it_names_and_follows_the_study_in_the_rest() {
             {"op": "edit_measure", "measure": "gap", "set": alone}, {"op": "remove_variable", "variable": "insert"}
         ]}),
     );
-    assert!(e.contains("change 2, case `rough` changes variable `insert`"), "{e}");
+    assert!(e.contains("variable `insert` is removed and case `rough` still changes it: change the case too"), "{e}");
     edit(&mut s, "Copy", json!([{"op": "move_case", "case": "rough", "to": 1}, {"op": "remove_case", "case": "tighter"}]));
     let cases = inspect(&mut s, "Copy")["cases"].clone();
     assert_eq!(cases, json!([{"id": "rough", "name": "rough", "state": "linked", "changes": change}]));
@@ -582,7 +655,7 @@ fn a_case_reads_a_drawing_dimension_in_its_pose() {
         })
     };
     let e = refused(&mut s, "tolerance.study.create", study(&fixed));
-    assert!(e.contains("row 1 `reach`") && e.contains("fixed to another configuration, position"), "{e}");
+    assert!(e.contains("row 1 `reach`") && e.contains("its view keeps a configuration, position or exploded view of its own"), "{e}");
     exec(&mut s, "tolerance.study.create", study(&free));
     let placed = s.doc.occurrences.clone();
     let mut s = reopened(&s);
@@ -598,7 +671,7 @@ fn a_case_reads_a_drawing_dimension_in_its_pose() {
     // The other position's dimension is refused where the case is made, and leaves the study as it is.
     let mixed = json!({"id": "mixed", "pose": turned(45.0), "changes": [{"variable": "reach", "nominal": fixed}]});
     let e = refused(&mut s, "tolerance.study.edit", json!({"study": "Reach", "changes": [{"op": "add_case", "case": mixed}]}));
-    assert!(e.contains("case `mixed`, row 1 `reach`") && e.contains("fixed to another"), "{e}");
+    assert!(e.contains("case `mixed`, row 1 `reach`") && e.contains("position or exploded view of its own"), "{e}");
 
     exec(&mut s, "joint.delete", json!({"joint": "Hinge"}));
     let e = refused(&mut s, "tolerance.study.evaluate", json!({"study": "Reach", "case": "half"}));

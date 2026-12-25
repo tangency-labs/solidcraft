@@ -960,7 +960,7 @@ pub enum ParameterUser {
     PartNumber { component: u64, name: String },
     /// A row (a variable or a measure) of a saved tolerance study that reads it.
     ToleranceStudy {
-        #[schemars(with = "u64")]
+        #[schemars(schema_with = "super::tolerance_study::study_id_schema")]
         study: solidcraft_doc::ids::ObjectId,
         name: String,
         row: String,

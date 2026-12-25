@@ -4,6 +4,7 @@
 use thiserror::Error;
 
 use super::equation::MAX_TERMS;
+use super::limits::SIZE_ACCURACY;
 use super::{MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_VARIABLES, RequirementRefusal};
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -45,6 +46,8 @@ pub enum VariableRefusal {
     LimitsCrossed { lower: f64, upper: f64 },
     #[error("the sizes at the limits overflowed finite double precision")]
     Overflow,
+    #[error("the nominal size ({nominal:?}) is too far from the size {size:?} to work out their difference to {SIZE_ACCURACY:e} mm")]
+    SizeLost { nominal: f64, size: f64 },
 }
 
 /// Why a closing dimension is refused. An equation kind of its own may add its reasons here.

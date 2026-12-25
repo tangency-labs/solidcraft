@@ -278,14 +278,24 @@ fn set_measure(m: &mut StudyMeasure, StudyMeasureSet { name, equation, requireme
     }
 }
 
-fn check_unused(t: &ToleranceStudy, variable: &str, cmd: &str) -> Result<()> {
-    if let Some(m) = t.measures.iter().find(|m| m.equation.linear.iter().any(|term| term.variable == variable)) {
-        return Err(bad(cmd, format!("variable `{variable}` is in the equation of measure `{}`: change that first", m.shown_name())));
+/// Refuses an edit that removes a variable of `before` and leaves it in an equation or a case of `after`.
+/// Asked after the last change: one that takes the variable out may follow the one that removes it.
+fn check_removed(before: &ToleranceStudy, after: &ToleranceStudy, cmd: &str) -> Result<()> {
+    let removed = |id: &str| before.variables.iter().any(|v| v.id == id) && !after.variables.iter().any(|v| v.id == id);
+    for m in &after.measures {
+        if let Some(term) = m.equation.linear.iter().find(|term| removed(&term.variable)) {
+            let why =
+                format!("variable `{}` is removed and still in the equation of measure `{}`: change the equation too", term.variable, m.shown_name());
+            return Err(bad(cmd, why));
+        }
     }
-    match t.cases.iter().find(|c| c.changes.iter().any(|change| change.variable == variable)) {
-        Some(c) => Err(bad(cmd, format!("case `{}` changes variable `{variable}`: change that first", c.shown_name()))),
-        None => Ok(()),
+    for c in &after.cases {
+        if let Some(change) = c.changes.iter().find(|change| removed(&change.variable)) {
+            let why = format!("variable `{}` is removed and case `{}` still changes it: change the case too", change.variable, c.shown_name());
+            return Err(bad(cmd, why));
+        }
     }
+    Ok(())
 }
 
 /// Makes one change of the study at place `own`. The id of the row it is about, if it is about one.
@@ -311,7 +321,6 @@ fn change(s: &Session, own: usize, t: &mut ToleranceStudy, change: &StudyChange,
         }
         StudyChange::RemoveVariable { variable } => {
             let at = variable_at(t, variable, cmd)?;
-            check_unused(t, variable, cmd)?;
             t.variables.remove(at);
             variable
         }
@@ -433,6 +442,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let id = change(s, at, &mut after, one, EDIT).map_err(|e| at_place(e, &format!("change {}", i.saturating_add(1)), EDIT))?;
         changed.extend(id.filter(|id| !changed.contains(id)));
     }
+    check_removed(before, &after, EDIT)?;
     after.validate().map_err(|e| invalid(EDIT, e))?;
     super::tolerance_study_cases::check(s, &after, Some(before)).map_err(|e| at_command(e, EDIT))?;
     let edited = ToleranceStudyEdited { study: after.id, name: after.name.clone(), changed };

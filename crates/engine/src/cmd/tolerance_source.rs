@@ -64,8 +64,8 @@ impl<'a> Sources<'a> {
     }
 
     /// The rows of a tolerance study on `s`, whose joints are in `pose`. All are read in that one state:
-    /// a drawing view fixed to another configuration, position or exploded view is refused, as a sum over
-    /// it would mix two assemblies.
+    /// a drawing view that keeps a configuration, position or exploded view of its own is refused, as a sum
+    /// over it could mix two assemblies.
     pub(super) fn of_study(s: &'a Session, pose: Pose) -> Self {
         let repair = "choose another source or enter a value (`tolerance.study.edit` changes a saved study)";
         Self { s, row: "row", repair, one_state: Some(pose), parameters: OnceCell::new(), views: ViewSessions::new(s) }
@@ -133,7 +133,8 @@ impl<'a> Sources<'a> {
         }
     }
 
-    /// Refuses a view that does not show the one state the rows are read in.
+    /// Refuses a view that does not follow the one state the rows are read in. A view's own position is
+    /// not compared with the design's: refused is also one whose values are the same now.
     fn check_state(&self, view: &ResolvedView) -> Read<()> {
         let Some(pose) = &self.one_state else { return Ok(()) };
         let shows = self.views.choice(view);
@@ -142,7 +143,7 @@ impl<'a> Sources<'a> {
         }
         no(
             StudyLinkState::OtherState,
-            "its view is fixed to another configuration, position or exploded view than the study is read in; \
+            "its view keeps a configuration, position or exploded view of its own, and the study is read in the design's; \
              dimension a view that follows the design, or enter a value",
         )
     }

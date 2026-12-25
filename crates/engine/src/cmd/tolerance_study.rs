@@ -85,7 +85,7 @@ fn variable(input: &StudyVariableInput, row: &str, lengths: &mut Sources<'_>) ->
             if lower > upper {
                 return Err(bad(CMD, format!("{row}: the smallest size ({lower}) must be <= the largest size ({upper})")));
             }
-            Limits { lower: lower - nominal, upper: upper - nominal }
+            Limits::between(nominal, lower, upper).map_err(|why| bad(CMD, format!("{row}: {why}")))?
         }
     };
     Ok(Variable::new(name(&input.id, input.name.as_ref()), nominal, limits))
@@ -292,7 +292,7 @@ pub(super) fn evaluated(s: &Session, definition: &StudyDefinition, pose: Pose) -
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
-    let params: ToleranceStudyParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
+    let params: ToleranceStudyParams = crate::schema::read(CMD, p)?;
     let (mut used, mut row) = (None, configuration(s));
     let (id, name, evaluated) = match (params.study, params.definition, params.case) {
         (Some(key), None, None) => {

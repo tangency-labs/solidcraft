@@ -11,7 +11,7 @@ use solidcraft_doc::ids::ObjectId;
 use super::drawing_view::{ConfigurationParam, PoseParam};
 use super::tolerance_study::{
     StudyDefinition, StudyEquationInput, StudyLimitsInput, StudyMeasureInput, StudyNominalInput, StudyReading, StudyRequirementInput,
-    StudyVariableInput, optional_study_schema, study_schema,
+    StudyVariableInput, optional_study_schema, study_id_schema, study_schema,
 };
 use super::types::present;
 
@@ -129,7 +129,7 @@ pub enum StudyChange {
     EditVariable { variable: String, set: StudyVariableSet },
     /// Move a variable to place `to` (from 0).
     MoveVariable { variable: String, to: usize },
-    /// Remove a variable that no equation and no case names.
+    /// Remove a variable. After the last change no equation and no case may name it.
     RemoveVariable { variable: String },
     /// Add a measure at place `at` (from 0; default: last).
     AddMeasure {
@@ -198,7 +198,7 @@ pub struct ToleranceStudyKeyParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceStudyNamed {
     /// Its id.
-    #[schemars(with = "u64")]
+    #[schemars(schema_with = "study_id_schema")]
     pub study: ObjectId,
     pub name: String,
     /// The ids of its variables.
@@ -213,7 +213,7 @@ pub struct ToleranceStudyNamed {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceStudyEdited {
     /// Its id.
-    #[schemars(with = "u64")]
+    #[schemars(schema_with = "study_id_schema")]
     pub study: ObjectId,
     pub name: String,
     /// The ids of the rows that were added, changed, moved or removed, each once, in the changes' order.
@@ -231,7 +231,7 @@ pub struct ToleranceStudyListed {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceStudySummary {
     /// Its id.
-    #[schemars(with = "u64")]
+    #[schemars(schema_with = "study_id_schema")]
     pub study: ObjectId,
     pub name: String,
     /// How many variables it has.
@@ -265,7 +265,8 @@ pub enum StudyLinkState {
     Ambiguous,
     /// The dimension was found again, and not on an exact reference.
     Inexact,
-    /// The dimension's view shows another configuration or position than the study is read in.
+    /// The dimension's view keeps a configuration, position or exploded view of its own, and the study is
+    /// read in the design's.
     OtherState,
     /// The source exists and gives no length now, such as a parameter with an error.
     Unreadable,
@@ -323,7 +324,7 @@ fn as_given<T: JsonSchema>(_: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceStudyInspected {
     /// Its id.
-    #[schemars(with = "u64")]
+    #[schemars(schema_with = "study_id_schema")]
     pub study: ObjectId,
     /// The study as `tolerance.study.create` takes it.
     #[schemars(schema_with = "as_given::<StudyDefinition>")]
