@@ -514,6 +514,10 @@ fn first_that_builds(ways: &[Way]) -> Result<Body> {
             Ok(())
         }
     });
+    // cancelled while the ways after one that builds were ending: no result, as from any call
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let mut last = Err(Error::Unsupported(NOT_JOINED));
     for run in runs {
         match run.end.into_inner().unwrap_or_else(PoisonError::into_inner) {
@@ -3453,6 +3457,19 @@ mod tests {
     fn a_way_that_is_cancelled_ends_the_search() {
         let cancelled = || Err(Error::Cancelled);
         let stopped = first_that_builds(&[&unbuilt, &cancelled, &|| cube(1.0)]).err();
+        assert!(matches!(stopped, Some(Error::Cancelled)));
+    }
+
+    /// A cancel that comes when a way has built already leaves no solid either.
+    #[test]
+    fn a_cancel_after_a_way_has_built_is_the_answer() {
+        let token = crate::cancel::CancelToken::new();
+        let built = || {
+            let made = cube(1.0);
+            token.cancel();
+            made
+        };
+        let stopped = crate::cancel::within(&token, || first_that_builds(&[&built])).err();
         assert!(matches!(stopped, Some(Error::Cancelled)));
     }
 }

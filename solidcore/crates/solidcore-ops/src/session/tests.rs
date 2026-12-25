@@ -999,6 +999,44 @@ fn a_boolean_out_of_fuel_is_refused_and_one_within_it_builds() {
     );
 }
 
+/// Recurses until it is `far` bytes of stack below `top`, and gives how far it came.
+fn down(top: usize, far: usize) -> usize {
+    let frame = std::hint::black_box([1u8; 16 * 1024]);
+    let used = top.abs_diff(std::ptr::from_ref(&frame) as usize);
+    if used >= far {
+        used
+    } else {
+        // the frame is read after the call, so each call keeps its own
+        down(top, far).max(usize::from(frame[0]))
+    }
+}
+
+/// The threads `map_parallel` starts have the kernel's stack: work 10 MiB deep runs on them, past
+/// the 2 MiB Rust gives a thread and the 8 MiB `cargo` sets for a test's.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn map_parallel_gives_its_threads_the_kernels_stack() {
+    const FAR: usize = 10 << 20;
+    let deep = |_: usize| {
+        // long enough for each thread to take an item
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let top = 0u8;
+        Ok(down(std::ptr::from_ref(&top) as usize, FAR))
+    };
+    // this thread takes a share too, so it needs the stack as well
+    let went = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || map_parallel((0..16).collect(), deep))
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    assert!(
+        went.len() == 16 && went.iter().all(|far| *far >= FAR),
+        "{went:?}"
+    );
+}
+
 /// #30917: `fuel::counting` measures the fuel spent by finished (and limited) ops calls on this
 /// thread, while leaving ordinary unlimited calls outside the scope without a counter on their
 /// normal parallel path.
