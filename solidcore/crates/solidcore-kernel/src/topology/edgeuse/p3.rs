@@ -153,6 +153,7 @@ use crate::topology::edgeuse::p1::{
 };
 use crate::topology::edgeuse::p2::BinormalEval;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, ObjectHandle};
+use std::sync::Arc;
 
 const OP: &str = "topology::edgeuse::p3";
 
@@ -929,35 +930,42 @@ const UV_DROP_MEMO_CAPACITY: usize = 8192;
 /// path is kept: its only edit of the B-rep is clearing and restoring the face surface's
 /// owner, which a hit still does. Bounded by [`UV_DROP_MEMO_CAPACITY`] with deterministic
 /// FIFO eviction. A hit is what the drop makes again; clearing it changes no result, only
-/// speed.
+/// speed. The drops are kept behind an [`Arc`]: a kernel's threads share one memo, and a
+/// curve copied or freed under its lock kept the others waiting.
 #[derive(Debug, Default)]
 pub(crate) struct UvDropMemo {
-    drops: std::collections::BTreeMap<ContentId, CreatedUvTrimCurve>,
+    drops: std::collections::BTreeMap<ContentId, Arc<CreatedUvTrimCurve>>,
     order: std::collections::VecDeque<ContentId>,
 }
 
 impl UvDropMemo {
     /// The drop made before for `key`, if kept.
-    fn get(&self, key: ContentId) -> Option<CreatedUvTrimCurve> {
+    fn get(&self, key: ContentId) -> Option<Arc<CreatedUvTrimCurve>> {
         self.drops.get(&key).cloned()
     }
 
-    /// Keeps `drop` for `key`, evicting the oldest entry past [`UV_DROP_MEMO_CAPACITY`].
-    fn insert(&mut self, key: ContentId, drop: CreatedUvTrimCurve) {
+    /// Keeps `drop` for `key`, evicting the oldest entry past [`UV_DROP_MEMO_CAPACITY`]. What
+    /// it no longer keeps, for the caller to free once the memo is unlocked.
+    #[must_use]
+    fn insert(
+        &mut self,
+        key: ContentId,
+        drop: Arc<CreatedUvTrimCurve>,
+    ) -> Vec<Arc<CreatedUvTrimCurve>> {
+        let mut freed = Vec::new();
         if let Some(existing) = self.drops.get_mut(&key) {
-            *existing = drop;
-            return;
+            freed.push(core::mem::replace(existing, drop));
+            return freed;
         }
         while self.order.len() >= UV_DROP_MEMO_CAPACITY {
             match self.order.pop_front() {
-                Some(old) => {
-                    self.drops.remove(&old);
-                }
+                Some(old) => freed.extend(self.drops.remove(&old)),
                 None => break,
             }
         }
         self.order.push_back(key);
         self.drops.insert(key, drop);
+        freed
     }
 }
 
@@ -1419,7 +1427,7 @@ fn create_uv_trim_curve_fitted(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(key);
             if let Some(hit) = hit {
-                return Ok(hit);
+                return Ok((*hit).clone());
             }
         }
         // whether the first `DropCurve` made one curve, the drop the memo keeps
@@ -1710,11 +1718,14 @@ fn create_uv_trim_curve_fitted(
                 if let Some(key) = memo_key
                     .filter(|_| ii == 0 && one_first_drop && !attached && accept == memo_accept)
                 {
-                    k.caches
+                    let kept = Arc::new(created.clone());
+                    let freed = k
+                        .caches
                         .uv_drop_memo
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(key, created.clone());
+                        .insert(key, kept);
+                    drop(freed);
                 }
                 return Ok(created);
             }
