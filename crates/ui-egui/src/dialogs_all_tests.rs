@@ -2009,7 +2009,7 @@ fn cell_grid_direction_follows_the_mode_until_it_is_set() {
     // The window opens with nothing picked: what was drawn is picked in it.
     let start_on = |h: &mut Harness, sketch: u64| {
         h.step(&json!({"start": "solid.cell_grid"})).unwrap();
-        let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch);
+        let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch).unwrap();
         assert_eq!(drawn.len(), 1, "one drawn profile");
         h.app.dialog.as_mut().unwrap().inputs[0].items = drawn;
         h.frames(3);
@@ -2084,7 +2084,7 @@ fn cell_grid_direction_looks_at_every_profile_and_target() {
     }
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("select.clear", json!({})).unwrap();
-    let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch);
+    let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch).unwrap();
     assert_eq!(drawn.len(), 2);
     let open = |h: &mut Harness, profiles: &[Sel], bodies: Vec<Sel>, mode: usize| {
         h.app.dialog = None;
@@ -2141,7 +2141,7 @@ fn cell_grid_direction_looks_at_every_profile_and_target() {
     h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [35, 35]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("select.clear", json!({})).unwrap();
-    let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch);
+    let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch).unwrap();
     open(&mut h, &drawn, Vec::new(), 0);
     assert_eq!(direction(&h), 1, "a plate 0.05 mm thick");
 }
