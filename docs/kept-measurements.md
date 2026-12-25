@@ -48,12 +48,12 @@ Each measurement has a `state`, and each of its items too. Only an `ok` one has 
 
 - `ok`: everything was found and measured.
 - `not_now`: something it measures is not in the model now but still in the design: a feature that makes it is suppressed or behind the history marker, or another configuration is active. It comes back by itself.
-- `lost`: what made it was deleted or replaced, or its placed component was removed. `measurement.edit` with new `items` picks it again.
+- `lost`: what made it was deleted or replaced, or its placed component was removed or replaced by another one. `measurement.edit` with new `items` picks it again.
 - `unchecked`: it is there but could not be measured, or a newer version saved a value this one does not know.
 
 Faces, edges and bodies are found as a [review markup](review-markups.md) finds them, by the same code: by the lasting name, then by the point picked, and through a renamed or joined body. A body another feature made, given a deleted body's name, does not take over its measurements.
 
-They are looked up in the body's own component, then measured in the placement they were picked in, kept with its full path. So a moved component keeps its measurements and gives the new distance, and two placements of one component stay two things. A position not captured yet counts, as does an exploded view: the number belongs to what is shown.
+They are looked up in the body's own component, then measured in the placement they were picked in, kept with its full path. So a moved component keeps its measurements and gives the new distance, and two placements of one component stay two things. A part extracted to a file of its own, replaced with a link, or brought back by Break Link keeps them too. Where the placement can't be told any more, the measurement is lost: it never takes the number of another placement. A position not captured yet counts, as does an exploded view: the number belongs to what is shown.
 
 ## What is saved
 

@@ -956,7 +956,7 @@ fn fifty_kept_measurements_are_measured_when_asked_and_only_what_changed() {
     let edit = |s: &mut Session, r: &str| timed(s, "timeline.edit", json!({"feature": "Pin", "set": {"radius": r}})).0;
     let without: Vec<_> = ["4.8", "4.7", "4.9"].iter().map(|r| edit(&mut s, r)).collect();
     let on = |body: &str, r: f64, i: usize| {
-        let (sin, cos) = (i as f64 * std::f64::consts::TAU / 50.0).sin_cos();
+        let (sin, cos) = cad_geom::det::sin_cos(i as f64 * std::f64::consts::TAU / 50.0);
         json!({"type": "face", "body": body, "at": [20.0 + r * cos, 20.0 + r * sin, 5.0]})
     };
     for i in 0..50 {
