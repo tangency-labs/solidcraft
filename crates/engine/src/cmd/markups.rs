@@ -541,7 +541,7 @@ fn from_selection(s: &Session) -> Option<Anchor> {
 }
 
 /// The name of the placed component at `path`, when each step sits in the component before it.
-pub(super) fn occurrence_name(s: &Session, path: &[u64]) -> Option<String> {
+fn occurrence_name(s: &Session, path: &[u64]) -> Option<String> {
     let mut parent = 0;
     let mut name = None;
     for id in path {
