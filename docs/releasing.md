@@ -141,6 +141,8 @@ Find the `release.yml` Actions run for the recorded SHA and `release` branch, an
 specific run. The workflow builds Linux (both architectures, including Flatpak), macOS,
 Windows, FreeBSD, and web packages. Once every required job succeeds it creates a draft
 `SolidCraft v<version>` with the artifacts, `SHA256SUMS.txt`, install notes, and generated changes.
+The first job writes `THIRD-PARTY-LICENSES.txt` from that commit's `Cargo.lock` and every package is
+built with it, so the packages can list more than the committed file, which is rewritten once a night.
 
 The Flatpak is not required. A failed Flatpak job (a Flathub outage, an aarch64 failure) leaves
 that bundle out of the draft: the run shows the Flatpak job red and a "Flatpak left out" warning,
