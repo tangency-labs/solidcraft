@@ -645,6 +645,52 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#37182): when a shell refused because a merged vertex
+/// reaches another one closes the narrow gaps in its offset faces' loops.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GapClosing {
+    /// At once, by a second offset.
+    #[default]
+    AfterRefusal,
+    /// Not at all: the caller has other ways to make the shell, and closes them after those.
+    Never,
+    /// In the first offset already, the only one: the shell was refused with them left open.
+    First,
+}
+
+/// Not upstream (tangency-labs/solidcraft#37182): how a shell takes the narrow gaps in its offset
+/// faces' loops, and whether one was refused with them left open where closing them may build it.
+#[derive(Debug, Default)]
+pub struct NarrowGaps {
+    closing: Cell<GapClosing>,
+    met: Cell<bool>,
+}
+
+impl NarrowGaps {
+    /// When they are closed.
+    #[must_use]
+    pub fn closing(&self) -> GapClosing {
+        self.closing.get()
+    }
+
+    /// Closes them so from here on, with no refusal noted yet.
+    pub fn close(&self, closing: GapClosing) {
+        self.closing.set(closing);
+        self.met.set(false);
+    }
+
+    /// Notes that a shell was refused with them left open.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Whether one was refused so.
+    #[must_use]
+    pub fn met(&self) -> bool {
+        self.met.get()
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -3034,6 +3080,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#37182): how a shell takes the narrow gaps in its
+    /// offset faces' loops.
+    pub narrow_gaps: NarrowGaps,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3252,6 +3301,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            narrow_gaps: NarrowGaps::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3398,6 +3448,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            narrow_gaps: NarrowGaps::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),

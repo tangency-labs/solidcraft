@@ -1,0 +1,1 @@
+offset: a shell refused at a merged vertex is made every other way before its narrow gaps are closed, as in 0.71.0 (#39539)
