@@ -12,8 +12,10 @@
 //! sphere that best stands in for a closed mesh ([`simple_shape`], a robot export's collisions).
 //!
 //! The statistics of parts that vary are here too, on plain numbers: normal probabilities
-//! ([`normal_tail`]), processes and their repeatable draws ([`process_spread`]), means that move ([`process_drift`]), values that vary
-//! together ([`correlation`], [`shared_spread`]) and what a count of failures proves ([`failure_limit`]).
+//! ([`normal_tail`]), processes and their repeatable draws ([`process_spread`]), means that move
+//! ([`process_drift`]), values that vary together ([`correlation`], [`shared_spread`]), what a count
+//! of failures proves ([`failure_limit`]) and the clearance a chain of toleranced lengths leaves
+//! ([`tolerance_stack`]).
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
@@ -117,6 +119,7 @@ pub mod strip;
 pub mod surf;
 pub mod symmetry;
 pub mod tangent_draft;
+pub mod tolerance_stack;
 pub mod torus_view;
 pub mod trial_counts;
 pub mod values;
