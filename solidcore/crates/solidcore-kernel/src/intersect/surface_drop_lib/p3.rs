@@ -4285,7 +4285,11 @@ impl Surface {
             let mut better = Vec::new();
             let mut drop_to_surf = 0.0;
             let mut approx_dev = 0.0;
-            for ((c, &dist), &dev) in out.uv_curves.drain(..).zip(&distances).zip(&deviations) {
+            for ((c, &dist), &dev) in std::mem::take(&mut out.uv_curves)
+                .into_iter()
+                .zip(&distances)
+                .zip(&deviations)
+            {
                 if dist < approx_tol_3d {
                     better.push(c);
                     if drop_to_surf < dist {
