@@ -72,6 +72,23 @@
 //! stays refused (#23885). A chain piece cut by a fitted face stops the rule for E like a
 //! grazing piece that is no part of the chain.
 //!
+//! **Only for an edge that lies along the faces, all of it.** A piece near E at a small angle is
+//! no sign that E should lie on G. A plane that dips 1e-3 into the arched top of an extruded bar
+//! cuts the bar's end face beside the arch in just such a piece, and what lies between the two is
+//! the material the operands share. Taken as on E, the piece was gone, the strip of the top above
+//! the plane read as coincident with it, and the intersection came back empty and the cut
+//! uncut, up to 5e-3 deep. Two things tell the bead's edge from the arch's:
+//! - *E can be off by its construction* ([`is_fitted`]). Where all the faces at E are on analytic
+//!   surfaces, E is where they meet, known to its own tolerance, and a piece farther from it than
+//!   that is another curve. The bead's walls are fitted nets.
+//! - *E stays beside G* ([`lies_along`]). The whole of E is proved within [`ALONG`] body tolerances
+//!   of each face whose pieces would be merged, on an enclosure. The bead's edges are, their steep
+//!   ends included (6.5e-3 off the cylinder at radius 40, where the chain is under 5e-3); the arch
+//!   leaves the plane by its whole height. This is what tells them apart where the arch comes from
+//!   a file as a net.
+//!
+//! Where either fails the curves are imprinted as before.
+//!
 //! **What it leaves alone.** An edge whose curve is a line or a conic is exact, not an
 //! approximation of where it should lie: a cut that takes a thin strip off a straight or a
 //! circular edge is imprinted as before. A closed edge is left to the run test's seam
@@ -126,8 +143,11 @@
 //! (1e-3 at a body tolerance of 1e-5) that is under the tolerance for every `c` up to 80 per
 //! unit of length, a radius of 0.0125.
 //!
-//! Not covered: the bead of the first rule at other sizes can still fail where a steep piece at the
-//! bead's end meets the raised edge (radius 30 with height 8, radius 28 with height 8).
+//! Not covered: an edge of a face on a net that is within [`ALONG`] body tolerances of G over its
+//! whole length by design (an arch under 1e-2 high, read from a file as a net) is still taken for
+//! one that should lie on G. And the bead of the first rule at other sizes can still fail where a
+//! steep piece at the bead's end meets the raised edge (radius 30 with height 8, radius 28 with
+//! height 8).
 
 use std::collections::BTreeMap;
 
@@ -137,6 +157,10 @@ use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
 use crate::kernel::Kernel;
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
+use crate::surface::implicit::{curve_off_bound, AnalyticSupport};
+use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face;
 use crate::topology::{edge, Brep, EdgeId, VertexId};
@@ -153,6 +177,12 @@ const OP_SHARED: &str =
 /// The tolerance the rule may give an edge, in body tolerances: half of
 /// [`LARGE_SMALL_SIZE_RATIO`] (module docs, "The limit").
 const LIMIT: f64 = 0.5 * LARGE_SMALL_SIZE_RATIO;
+
+/// How far from a face an edge that should lie on it may stray anywhere, in body tolerances: at
+/// [`LARGE_SMALL_SIZE_RATIO`] no tolerance the kernel's check accepts puts the edge on the face
+/// (module docs, "Only for an edge that lies along the faces, all of it"). Its chain is held to
+/// [`LIMIT`]; its steep ends, imprinted as they are, may stray farther.
+const ALONG: f64 = LARGE_SMALL_SIZE_RATIO;
 
 /// How far beside an edge both operands have a curve may run and still be that edge, in body
 /// tolerances (module docs, "An edge both operands have"): over a wider strip two faces of
@@ -193,11 +223,12 @@ type EdgePairs<O> = (O, Vec<(usize, bool)>);
 /// parameters on the edge its two ends drop onto.
 type Run = (usize, usize, usize, [f64; 2]);
 
-/// For each open B-spline edge of either operand whose grazing curves from the other
-/// operand's faces, all of them exact, lie within one certified distance of the edge, under
-/// [`LIMIT`] body tolerances: raises the edge's tolerance to that distance and classifies
-/// those intervals as on the edge (module docs). Returns the number of intervals
-/// classified.
+/// For each open B-spline edge of either operand that may be off by its own construction
+/// ([`is_fitted`]), whose grazing curves from the other operand's faces, all of them exact, lie
+/// within one certified distance of the edge, under [`LIMIT`] body tolerances, and which lies
+/// along those faces over its whole length ([`lies_along`]): raises the edge's tolerance to
+/// that distance and classifies those intervals as on the edge (module docs). Returns the number
+/// of intervals classified.
 ///
 /// # Errors
 ///
@@ -270,6 +301,9 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         let Some((eb, id)) = edge_of(&*brep, e) else {
             continue;
         };
+        if !is_fitted(eb, id)? {
+            continue;
+        }
         let (edge_tol, body_tol) = (edge::tolerance(eb, id)?, eb.tolerance());
         let limit = LIMIT * body_tol;
 
@@ -360,6 +394,25 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         if !all_near || !any_returns {
             continue;
         }
+        // The chain is the edge's own error only where the edge should lie on the faces that cut
+        // it: a chain beside an edge that leaves them bounds material of its own
+        let mut cutting: Vec<&Surface> = Vec::new();
+        let mut last = None;
+        for &(pi, ..) in &runs {
+            if last.replace(pi) == Some(pi) {
+                continue;
+            }
+            let Some(pair) = intersections.get(pi) else {
+                continue;
+            };
+            let other = if second { pair.0 } else { pair.1 };
+            if let Some((ob, EntityRef::Face(f))) = brep.topology_entity(other) {
+                cutting.extend(face::surface(ob, f)?);
+            }
+        }
+        if !lies_along(k, eb, id, &cutting, ALONG * body_tol)? {
+            continue;
+        }
 
         brep.set_topology_tolerance(k, e, gap, true, true)?;
         for (pi, kk, ll, params) in runs {
@@ -378,6 +431,69 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         }
     }
     Ok(merged)
+}
+
+/// Whether edge `e` may lie off its place by the error of its own construction: one of its faces
+/// is on a fitted surface, or on none. Between analytic surfaces only, the edge is where they
+/// meet, known to its own tolerance (module docs, "Only for an edge that lies along the faces").
+///
+/// # Errors
+///
+/// Those of the edge's face walk and of the surfaces' kinds.
+fn is_fitted(b: &Brep, e: EdgeId) -> Result<bool> {
+    for f in edge::faces(b, e, None)? {
+        let exact = match face::surface(b, f)? {
+            Some(surface) => surface.is_analytic()?,
+            None => false,
+        };
+        if !exact {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the B-spline edge `e` is proved within `limit` of each of `surfaces` over its whole
+/// length, on an enclosure: of a plane, a cylinder or a cone as it runs on past its face
+/// ([`curve_off_bound`]), of any other surface over its own domain
+/// ([`curve_surface_gap_bound_within`]). `false` where no bound is found.
+///
+/// # Errors
+///
+/// Those of the edge and domain queries, the curve's copy and trim, and the bounds; the kernel's
+/// unported and cancelled statuses.
+fn lies_along(k: &Kernel, b: &Brep, e: EdgeId, surfaces: &[&Surface], limit: f64) -> Result<bool> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    let mut interval = edge::interval(b, e)?;
+    let mut piece = curve.copy(k)?;
+    if !interval.are_same(&piece.natural_interval()) {
+        piece.trim(k, &mut interval, TrimMode::Notify)?;
+    }
+    let CurveKind::BSpline(piece) = piece.kind() else {
+        return Ok(false);
+    };
+    for surface in surfaces {
+        k.check_cancelled(OP)?;
+        let unbounded = match AnalyticSupport::of(surface).map(|s| s.implicit()) {
+            Some(implicit) => curve_off_bound(piece, &implicit)?,
+            None => None,
+        };
+        let gap = if unbounded.is_some() {
+            unbounded
+        } else {
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            let range = [interval.min(), interval.max()];
+            let within = [limit, limit];
+            curve_surface_gap_bound_within(k, surface, &domain, piece, range, limit, within, false)?
+        };
+        // written so that a NaN bound is not near
+        if !gap.is_some_and(|g| g < limit) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// An edge's ends, with its B-rep and the edge.
