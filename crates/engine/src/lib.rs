@@ -1287,14 +1287,23 @@ pub(crate) struct SketchEntry {
 }
 
 /// A copy of a session that evaluates commands ahead of it ([`Session::ahead`]), and the
-/// checkpoint it goes back to when one of them fails, if any ([`Session::ahead_for_batch`]).
-pub struct Ahead(Session, Option<u64>);
+/// checkpoint it goes back to when one of them fails, if any ([`Session::ahead_for_batch`]), and
+/// whether it leaves a run of sketch moves to its last one ([`Ahead::with_moves_together`]).
+pub struct Ahead(Session, Option<u64>, bool);
 
 impl Ahead {
     /// What the evaluation computes, kept for the run that follows here whatever the evaluation
     /// cache drops meanwhile: hand it to [`solidcraft_doc::Model::keep`] for that run.
     pub fn kept(&self) -> Arc<solidcraft_doc::KeptResults> {
         self.0.model.kept().unwrap_or_default()
+    }
+
+    /// With `on`, a run of moves of sketch points is evaluated once, for a session that runs them
+    /// so ([`batch_params::evaluate_together`]). Without it each move is evaluated, as a session
+    /// that runs them one by one will need every design between them (#39688).
+    pub fn with_moves_together(mut self, on: bool) -> Ahead {
+        self.2 = on;
+        self
     }
 
     /// Run `commands` (their results stay in the shared evaluation cache, and in [`Ahead::kept`]),
@@ -1322,10 +1331,10 @@ impl Ahead {
         step: &std::sync::atomic::AtomicUsize,
         display: bool,
     ) -> Result<(Arc<Document>, Evaluated)> {
-        let Ahead(mut copy, rollback) = self;
+        let Ahead(mut copy, rollback, moves_together) = self;
         let stop = copy.stop.clone();
         stop.within(|| {
-            if let Err(e) = copy.run_in_place(commands, Some(step)) {
+            if let Err(e) = copy.run_in_place(commands, Some(step), moves_together) {
                 // A batch goes back to its checkpoint when a step fails: the copy too, so the
                 // design it goes back to is evaluated here and kept for that restore.
                 if let Some(id) = rollback
@@ -8668,7 +8677,7 @@ impl Session {
         copy.redo.clone_from(&self.redo);
         copy.sketch_entry.clone_from(&self.sketch_entry);
         copy.model.keep(Some(Arc::default()));
-        Ahead(copy, None)
+        Ahead(copy, None, false)
     }
 
     /// [`Session::ahead`] for `commands`: the copy also takes the checkpoints they go back to
@@ -8709,13 +8718,20 @@ impl Session {
     }
 
     fn preview_in_place(mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<(Self, Vec<Value>)> {
-        let replies = self.run_in_place(commands, step)?;
+        // A preview shows only the design the commands end with.
+        let replies = self.run_in_place(commands, step, true)?;
         Ok((self, replies))
     }
 
     /// Run `commands` on this session in turn (a run of edits evaluates once, as a window's batch
-    /// runs it): their replies, or the error of the first that fails, which ends them.
-    fn run_in_place(&mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<Vec<Value>> {
+    /// runs it; one of moves of sketch points only with `moves_together`): their replies, or the
+    /// error of the first that fails, which ends them.
+    fn run_in_place(
+        &mut self,
+        commands: &[(String, Value)],
+        step: Option<&std::sync::atomic::AtomicUsize>,
+        moves_together: bool,
+    ) -> Result<Vec<Value>> {
         self.plugin_state.defer_user_settings();
         if commands.is_empty() {
             return Err(EngineError::Other("nothing to preview".into()));
@@ -8726,10 +8742,12 @@ impl Session {
                 step.store(i + 1, std::sync::atomic::Ordering::Relaxed);
             }
             // A run of edits evaluates once, as a window's batch runs it.
-            let next = commands.get(i + 1);
-            self.set_defer_edit_refreshes(
-                next.is_some_and(|(next, next_params)| batch_params::evaluate_together((id.as_str(), params), (next.as_str(), next_params))),
-            );
+            let this = (id.as_str(), params);
+            let defers = commands.get(i + 1).is_some_and(|(next, next_params)| {
+                let next = (next.as_str(), next_params);
+                batch_params::evaluate_together(this, next) && (moves_together || !batch_params::moves_together(this, next))
+            });
+            self.set_defer_edit_refreshes(defers);
             let r = self.execute(id, params);
             self.set_defer_edit_refreshes(false);
             let r = r?;

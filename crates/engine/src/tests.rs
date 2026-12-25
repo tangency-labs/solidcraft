@@ -14003,6 +14003,25 @@ fn a_run_of_deferred_sketch_moves_evaluates_the_design_once() {
     assert!(rel(volume(&mut s), 25500.0) < 1e-9, "{}", volume(&mut s));
 }
 
+/// #39688: moves evaluated ahead on a copy are evaluated one by one, for a session that runs them so,
+/// unless they are asked for together: then only the design after the last is there.
+#[test]
+fn sketch_moves_evaluated_ahead_are_those_the_session_runs() {
+    let step = |near: [i32; 2], to: [i32; 2]| ("sketch.move_points".to_string(), json!({"sketch": "First", "moves": [{"near": near, "to": to}]}));
+    let commands = vec![step([40, 30], [50, 30]), step([50, 30], [60, 30])];
+    for together in [false, true] {
+        let mut s = two_free_plates();
+        let ahead = s.ahead().with_moves_together(together);
+        let kept = ahead.kept();
+        ahead.evaluate(&commands).unwrap();
+        s.model.keep(Some(kept));
+        run(&mut s, "sketch.move_points", commands[0].1.clone());
+        s.model.keep(None);
+        assert_eq!(s.model.last_recomputed == 0, !together, "together {together}: {} built again", s.model.last_recomputed);
+        assert!(rel(volume(&mut s), 25500.0) < 1e-9, "{}", volume(&mut s));
+    }
+}
+
 /// #39688: a move in a sketch that reads what an earlier move of its run changed, through a link or
 /// a driven dimension's value, starts from the design with that move, as one by one.
 #[test]
@@ -14012,6 +14031,7 @@ fn a_deferred_sketch_move_reads_the_design_after_the_moves_before_it() {
         let at = |end: &str| sk.point(sk.resolve_point(&format!("{id}.{end}")).unwrap()).unwrap();
         (at("start"), at("end"))
     };
+    let mut replies = Vec::new();
     for deferred in [false, true] {
         // `Reader` projects the guide line of `Guide`, which moves from x = 10 to x = 20.
         let mut s = Session::default();
@@ -14029,7 +14049,9 @@ fn a_deferred_sketch_move_reads_the_design_after_the_moves_before_it() {
         let guide = json!([{"point": "guide.start", "to": [20, -30]}, {"point": "guide.end", "to": [20, 30]}]);
         run(&mut s, "sketch.move_points", json!({"sketch": "Guide", "moves": guide}));
         s.set_defer_edit_refreshes(false);
-        run(&mut s, "sketch.move_point", json!({"sketch": "Reader", "point": "free.end", "to": [60, 5]}));
+        // `near` finds the projected end only where the guide's move put it.
+        let near = json!([{"near": [20, 30], "to": [20, 30]}, {"point": "free.end", "to": [60, 5]}]);
+        run(&mut s, "sketch.move_points", json!({"sketch": "Reader", "moves": near}));
         let (a, b) = line(&s, reader, &projected);
         assert!((a.x - 20.0).abs() < 1e-9 && (b.x - 20.0).abs() < 1e-9, "deferred {deferred}: {a:?} {b:?}");
 
@@ -14046,10 +14068,12 @@ fn a_deferred_sketch_move_reads_the_design_after_the_moves_before_it() {
         s.set_defer_edit_refreshes(deferred);
         run(&mut s, "sketch.move_points", json!({"sketch": "Gauge", "moves": [{"point": "measured.end", "to": [30, 50]}]}));
         s.set_defer_edit_refreshes(false);
-        run(&mut s, "sketch.move_points", json!({"sketch": "Follower", "moves": [{"point": "follows.start", "to": [0, 81]}]}));
+        replies.push(run(&mut s, "sketch.move_points", json!({"sketch": "Follower", "moves": [{"point": "follows.start", "to": [0, 81]}]})));
         let (a, b) = line(&s, follower, "follows");
         assert!((a.dist(b) - 30.0).abs() < 1e-6, "deferred {deferred}: {a:?} {b:?}");
     }
+    // Solved for the gauge's new value, not its old one: the point ends where it does one by one.
+    assert_eq!(replies[0], replies[1]);
 }
 
 /// A hole's `direction: null` in a run of deferred edits (#26506) looks for the face at its

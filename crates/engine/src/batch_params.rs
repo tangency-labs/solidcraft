@@ -52,6 +52,12 @@ pub fn evaluate_together(step: (&str, &Value), next: (&str, &Value)) -> bool {
     edit_run(step.0, step.1).is_some_and(|run| edit_run(next.0, next.1) == Some(run))
 }
 
+/// [`evaluate_together`] for a run of moves of sketch points: a host that runs its steps one by one
+/// (a script, a batch without `rollback`, a background tab's batch) evaluates each of them.
+pub fn moves_together(step: (&str, &Value), next: (&str, &Value)) -> bool {
+    [step, next].iter().all(|(id, params)| edit_run(id, params) == Some(EditRun::SketchMoves))
+}
+
 /// The parameters a plain `parameters.change` step sets, with their expressions: `{name,
 /// expression}` (or `value`), or `{changes}`. `None` for any other step or form (a rename, a
 /// unit, a comment, a deletion), which then runs as it is.
@@ -198,6 +204,9 @@ mod tests {
         assert!(evaluate_together((points, &named), (points, &named)));
         assert!(evaluate_together((point, &named), (points, &named)));
         assert!(evaluate_together((timeline, &edit), (timeline, &edit)));
+        assert!(moves_together((point, &named), (points, &named)));
+        assert!(!moves_together((timeline, &edit), (timeline, &edit)));
+        assert!(!moves_together((points, &named), (points, &open)));
         assert!(!evaluate_together((points, &named), (points, &open)));
         assert!(!evaluate_together((points, &open), (points, &named)));
         assert!(!evaluate_together((points, &named), (timeline, &edit)));

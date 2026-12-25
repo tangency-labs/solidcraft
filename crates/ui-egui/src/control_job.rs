@@ -964,7 +964,8 @@ type Evaluation = (Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>, Option
 /// Evaluate `commands` ahead on a copy of the session, on a worker (with the folder scope
 /// `request` names, stopping early once `ticket` is cancelled). What it computes is kept for the
 /// run here. The readings `reads` a batch starts with are answered first, on a copy of their own
-/// ([`reads_ahead`]): what they answer comes back too.
+/// ([`reads_ahead`]): what they answer comes back too. `shown`: `session` is the window's shown
+/// design, not a background tab's ([`leaves_moves_together`]).
 #[allow(clippy::too_many_arguments)]
 fn evaluate_ahead_for(
     session: &solidcraft_engine::Session,
@@ -975,12 +976,15 @@ fn evaluate_ahead_for(
     ticket: &Ticket,
     commands: Vec<(String, Value)>,
     reads: Vec<(String, Value)>,
+    shown: bool,
 ) -> Option<Evaluation> {
     let scope = crate::control::request_scope_for_request(session, method, request, in_chat_turn).ok()?;
     let ahead = if commands.is_empty() {
         session.ahead()
     } else {
-        session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands))
+        session
+            .ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands))
+            .with_moves_together(leaves_moves_together(method, request, shown))
     };
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands, reads.len());
@@ -1019,7 +1023,7 @@ fn begin_ahead(
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
     let reads = reads_ahead(&req.method, &req.params);
-    begin_ahead_for(&app.session, &app.preferences.language, req, commands, reads, tries)
+    begin_ahead_for(&app.session, &app.preferences.language, req, commands, reads, tries, true)
 }
 
 fn begin_ahead_for(
@@ -1029,9 +1033,10 @@ fn begin_ahead_for(
     commands: Vec<(String, Value)>,
     reads: Vec<(String, Value)>,
     tries: u8,
+    shown: bool,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
     let (rx, kept, steps, answers) =
-        evaluate_ahead_for(session, language, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands.clone(), reads)?;
+        evaluate_ahead_for(session, language, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands.clone(), reads, shown)?;
     Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, answers }, rx, steps))
 }
 
@@ -1361,7 +1366,7 @@ impl Ahead {
     ) -> Option<Ahead> {
         let label = label(app, &reads.first().or(commands.first())?.0);
         let (done, kept, steps, answers) =
-            evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands.clone(), reads)?;
+            evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands.clone(), reads, true)?;
         let (doc, revision) = (app.session.doc.clone(), app.session.revision);
         Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries, answers })
     }
@@ -1638,6 +1643,20 @@ fn batch_ahead(p: &Value) -> Vec<(usize, (String, Value))> {
 /// the default): it takes that checkpoint before its first step (`control::batch_steps`).
 fn rolls_back(method: &str, request: &Value) -> bool {
     method == "engine.batch" && request.get("rollback").and_then(Value::as_bool) != Some(false)
+}
+
+/// Whether the window runs each run of sketch moves of `request` evaluating the design once, as the
+/// copy it is computed on may then too (`Ahead::with_moves_together`): a batch of the shown design
+/// that goes back to a checkpoint (`control::batch_steps`), with no step the copy passes over
+/// ([`batch_ahead`]) between two moves. Else the window needs the design after each move.
+fn leaves_moves_together(method: &str, request: &Value, shown: bool) -> bool {
+    if !shown || !rolls_back(method, request) || !crate::control::defer_edit_runs() {
+        return false;
+    }
+    let ahead = batch_ahead(request);
+    !ahead.iter().zip(ahead.iter().skip(1)).any(|((i, (command, params)), (j, (next, next_params)))| {
+        i + 1 != *j && solidcraft_engine::batch_params::moves_together((command.as_str(), params), (next.as_str(), next_params))
+    })
 }
 
 /// How many of a batch's `edit.checkpoint` steps come before `commands`, the last of the steps it
@@ -2839,7 +2858,8 @@ impl SolveApp {
                 let reads = reads_ahead(&job.req.method, &job.req.params);
                 if (!same || slot.session.revision != revision)
                     && tries < MAX_TRIES
-                    && let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &job.req, commands, reads, tries + 1)
+                    && let Some((work, rx, steps)) =
+                        begin_ahead_for(&slot.session, &bg.preferences.language, &job.req, commands, reads, tries + 1, false)
                 {
                     job.req.ticket.computing(false);
                     slot.jobs.chat_jobs.job = Some(ControlJob { work, done: rx, steps: Some(steps), ..job });
@@ -3592,7 +3612,7 @@ fn offload_background_chat_control(
     // on a copy too, and the design changes after them computed ahead.
     let (reads, commands) = ahead_here(&req.method, &req.params);
     let Some(first) = reads.first().or(commands.first()).map(|(c, _)| c.clone()) else { return Some(req) };
-    let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, reads, 0) else { return Some(req) };
+    let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, reads, 0, false) else { return Some(req) };
     let job = ControlJob { label: label_for(&bg.preferences.language, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
     if within_wait_duration(apply_off_thread, &job.done).is_some() {
         let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
@@ -4568,6 +4588,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #39688: the copy leaves a run of sketch moves to its last one only where the window does:
+    /// not for a script, a batch without `rollback`, a background tab, or moves with a step between
+    /// them that the copy passes over.
+    #[test]
+    fn a_copy_evaluates_sketch_moves_together_only_as_the_window_does() {
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let moves = |x: i32| step("sketch.move_points", json!({"sketch": "Base", "moves": [{"near": [x, 0], "to": [x + 1, 0]}]}));
+        let run = json!({"commands": [moves(0), moves(1), step("view.front", json!({}))]});
+        assert!(leaves_moves_together("engine.batch", &run, true));
+        assert!(!leaves_moves_together("engine.batch", &run, false));
+        assert!(!leaves_moves_together("engine.script", &run, true));
+        let mut kept = run.clone();
+        kept["rollback"] = json!(false);
+        assert!(!leaves_moves_together("engine.batch", &kept, true));
+        let parted = json!({"commands": [moves(0), step("view.front", json!({})), moves(1)]});
+        assert!(!leaves_moves_together("engine.batch", &parted, true));
     }
 
     /// #25448: the steps of a batch that leave the design as it is (a measure, an inspection, a
