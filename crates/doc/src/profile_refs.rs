@@ -106,24 +106,37 @@ struct SelectionRecovery {
     rebuilt_spline: bool,
 }
 
-fn rebuilt_whole_profile(ss: &SolvedSketch, identity: &WholeProfileBoundary, recovery: &SelectionRecovery) -> Option<usize> {
+fn rebuilt_whole_profile(ss: &SolvedSketch, identity: &WholeProfileBoundary, recovery: &SelectionRecovery) -> Option<(usize, Option<String>)> {
     if !ss.profiles.iter().any(|p| p.spline_boundary_holes().is_some()) {
         return None;
     }
     let source = recovery.source.get_or_init(|| solidcraft_sketch::source_profiles(&ss.sketch)).as_ref()?;
     let boundaries = recovery.source_boundaries.get_or_init(|| source.iter().map(whole_boundary).collect());
     let original = source.get(whole_index(boundaries, &ss.name, identity).ok()?)?;
-    // Require one oriented cycle. Two curves can bound lenses on
-    // either side of a crossing, in indistinguishable orders.
-    let index = unique_curve_cycle(ss, &curve_runs(&original.outer_curves), None)?;
-    let region = ss.profiles.get(index)?;
-    if region.spline_boundary_holes()? != identity.holes
-        || !region.contains(original.interior_probe()?)
-        || !original.contains(region.interior_probe()?)
+    // A complete outer loop still names the face even when it is a
+    // single circle. Only the two splines of the saved hole may split.
+    let mut whole = ss.profiles.iter().enumerate().filter(|(_, p)| p.whole_outer_curves() == Some(&identity.outer));
+    let (index, region, note) = if let [hole] = identity.holes.as_slice()
+        && let Some((index, region)) = whole.next()
+        && whole.next().is_none()
+        && region.split_spline_hole(hole)
+        && hole.iter().all(|id| is_spline(&ss.sketch, id) && !is_offset_output(&ss.sketch, id))
     {
+        (index, region, None)
+    } else {
+        // Two curves can bound lenses on either side of a crossing,
+        // in indistinguishable orders.
+        let index = unique_curve_cycle(ss, &curve_runs(&original.outer_curves), None)?;
+        let region = ss.profiles.get(index)?;
+        if region.spline_boundary_holes()? != identity.holes {
+            return None;
+        }
+        (index, region, Some(cut_note(ss, &identity.outer, 1)))
+    };
+    if !region.contains(original.interior_probe()?) || !original.contains(region.interior_probe()?) {
         return None;
     }
-    Some(index)
+    Some((index, note))
 }
 
 // A free curve was saved once if the IDs alone named the face. Repeated
@@ -214,11 +227,55 @@ fn cut_note(ss: &SolvedSketch, curves: &[String], count: usize) -> String {
     format!("the profile of {} bounded by {} is cut by another curve now; using the {} pieces inside it ({ISLANDS})", ss.name, quoted(curves), count)
 }
 
-/// Lenient evaluation of [`ProfileSel::WholeBoundaries`] (#35262): matches exact complete
-/// boundaries first; when a non-offset profile's outer boundary no longer exists after a sketch
-/// edit (trimmed, split, or cut by a chord line), falls back via [`fallback_loop`] with a
-/// localized warning note just like [`ProfileSel::Curves`]. Offset outputs and hole-only changes
-/// remain strictly exact.
+// Keep the complete hole reference when one side of the outer boundary
+// crosses another cubic with the same ends. Taking both pieces would cut
+// the intervening lens. Saving the outside curves alone would lose the holes.
+fn boundary_with_lens(ss: &SolvedSketch, saved: &WholeProfileBoundary, pieces: &[usize]) -> Option<usize> {
+    let &[a, b] = pieces else { return None };
+    if saved.holes.is_empty() || saved.outer.len() < 3 {
+        return None;
+    }
+    let ends = |id: &str| {
+        let curve = ss.sketch.curves.get(ss.sketch.curve_index(id)?)?;
+        if !matches!(&curve.kind,solidcraft_sketch::CurveKind::Spline{pts,control:true,degree:3,..} if pts.len()==4)
+            || is_offset_output(&ss.sketch, id)
+        {
+            return None;
+        }
+        let (u, v) = curve.kind.ends()?;
+        Some([ss.sketch.point(u)?, ss.sketch.point(v)?])
+    };
+    for (index, other) in [(a, b), (b, a)] {
+        let region = ss.profiles.get(index)?;
+        let lens = ss.profiles.get(other)?;
+        // The two cubics can stop sharing a tangent without losing
+        // their crossing. Check their ends below in either graph.
+        if region.source_holes()? != saved.holes || !lens.source_holes()?.is_empty() {
+            continue;
+        }
+        let pair = curve_runs(&lens.outer_curves);
+        let &[first, second] = pair.as_slice() else { return None };
+        let [p, q] = ends(first)?;
+        let [u, v] = ends(second)?;
+        let outer: BTreeSet<_> = region.outer_curves.iter().map(String::as_str).collect();
+        if ([p, q] == [u, v] || [p, q] == [v, u])
+            && outer.len() == saved.outer.len() + 1
+            && saved.outer.iter().all(|id| outer.contains(id.as_str()))
+            && pair.iter().all(|id| outer.contains(id))
+            && pair.iter().filter(|id| saved.outer.iter().any(|c| c == **id)).count() == 1
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Match the complete boundaries of [`ProfileSel::WholeBoundaries`] first (#35262).
+/// If a sketch edit removes the outer boundary of a non-offset profile, try [`fallback_loop`].
+/// Offset boundaries must agree with the recorded boundaries.
+/// If the outer loop stays the same, `rebuilt_whole_profile` can accept
+/// two holes when a crossing divides the only hole in the profile.
+/// Each hole must have the same two spline IDs as the initial hole.
 fn whole_profile_indices_lenient(
     ss: &SolvedSketch,
     profiles: &[WholeProfileBoundary],
@@ -246,9 +303,9 @@ fn whole_profile_indices_lenient(
         // or an ambiguous pick must not fall through to a closest match.
         // A newly resolved spline crossing needs proof from the original graph.
         if solidcraft_sketch::profile_by_curves(&ss.profiles, &identity.outer) != Err(solidcraft_sketch::CurvePick::Missing) {
-            let index = rebuilt_whole_profile(ss, identity, recovery).ok_or(missing)?;
+            let (index, note) = rebuilt_whole_profile(ss, identity, recovery).ok_or(missing)?;
             recovery.rebuilt_spline = true;
-            notes.push(cut_note(ss, &identity.outer, 1));
+            notes.extend(note);
             if !indices.contains(&index) {
                 indices.push(index);
             }
@@ -271,14 +328,18 @@ fn whole_profile_indices_lenient(
         let Some((found, note)) = fallback_loop(ss, &identity.outer, &recovery.unresolved) else {
             return Err(missing);
         };
+        if let Some(index) = boundary_with_lens(ss, identity, &found) {
+            recovery.rebuilt_spline = true;
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+            continue;
+        }
         // A third spline can cut a complete lens extremely close to a
         // common end. A trim can use a partial boundary, a saved lens
         // must still cover both splines, including the small end.
         let split_lens = identity.outer.len() == 2
-            && identity
-                .outer
-                .iter()
-                .all(|id| ss.sketch.curves.iter().any(|c| &c.id == id && matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. })))
+            && identity.outer.iter().all(|id| is_spline(&ss.sketch, id))
             && found.iter().any(|&i| ss.profiles.get(i).is_some_and(Profile::has_exact_outer));
         if split_lens {
             let pieces = found.iter().filter_map(|&i| ss.profiles.get(i)).collect::<Vec<_>>();
@@ -410,6 +471,175 @@ pub fn profile_selection_indices_lenient(ss: &SolvedSketch, selection: &ProfileS
     Ok((indices, notes))
 }
 
+// Only a move of an inner control of one of the cubics with common ends.
+// Neither moving an endpoint nor adding a divider is such an edit.
+struct SplineMove<'a> {
+    moved: &'a str,
+    group: BTreeSet<&'a str>,
+}
+
+impl<'a> SplineMove<'a> {
+    fn between(before: &solidcraft_sketch::Sketch, after: &'a solidcraft_sketch::Sketch) -> Option<Self> {
+        use solidcraft_sketch::CurveKind;
+        if before.points.len() != after.points.len() || before.curves != after.curves {
+            return None;
+        }
+        let mut changed = before.points.iter().zip(&after.points).enumerate().filter(|(_, (a, b))| a.pos != b.pos);
+        let (point, _) = changed.next()?;
+        if changed.next().is_some() {
+            return None;
+        }
+        let cubics = after.curves.iter().filter_map(|curve| {
+            let CurveKind::Spline { pts, control: true, degree: 3, periodic: false, .. } = &curve.kind else { return None };
+            let &[a, u, v, b] = pts.as_slice() else { return None };
+            if curve.construction || curve.centerline || curve.link.is_some() {
+                return None;
+            }
+            Some((curve.id.as_str(), [after.point(a)?, after.point(b)?], u == point || v == point))
+        });
+        let (moved, [a, b], _) = cubics.clone().find(|(_, _, changed)| *changed)?;
+        let group: BTreeSet<_> = cubics.filter(|(_, ends, _)| *ends == [a, b] || *ends == [b, a]).map(|(id, _, _)| id).collect();
+        (group.len() > 1).then_some(Self { moved, group })
+    }
+
+    fn follow(
+        &self,
+        before: &SolvedSketch,
+        after: &SolvedSketch,
+        pick: &ProfileSel,
+        initial: impl FnOnce() -> Option<(&'a SolvedSketch, &'a ProfileSel)>,
+    ) -> Option<ProfileSel> {
+        // Use the face that actually made the cut. For an older file the
+        // strict span count can name the neighbour instead.
+        let (before, indices) = match profile_selection_indices_lenient(before, pick) {
+            Ok((indices, _)) => (before, indices),
+            Err(_) => {
+                let (start, original) = initial()?;
+                let (indices, _) = profile_selection_indices_lenient(start, original).ok()?;
+                if start.sketch == after.sketch && indices.len() == 1 && profile_selection_indices_lenient(after, original).ok()?.0 == indices {
+                    return Some(original.clone());
+                }
+                let change = SplineMove::between(&start.sketch, &after.sketch)?;
+                if change.moved != self.moved {
+                    return None;
+                }
+                (start, indices)
+            }
+        };
+        let &[index] = indices.as_slice() else { return None };
+        let old = before.profiles.get(index)?;
+        let sides = spline_sides(&before.sketch, old)?;
+        let holes = old.source_holes()?;
+        if !sides.keys().any(|id| self.group.contains(id.as_str()))
+            || sides.keys().chain(holes.iter().flatten()).any(|id| is_offset_output(&before.sketch, id))
+        {
+            return None;
+        }
+        let current = profile_selection_indices_lenient(after, pick).ok();
+        // Keep a split lens together. A move of another spline can split
+        // the picked region without changing either of its two sides.
+        let anchored = sides.keys().any(|id| !self.group.contains(id.as_str()));
+        if !anchored && current.as_ref().is_some_and(|(v, _)| v.len() > 1) {
+            return None;
+        }
+        let mut matches = after.profiles.iter().enumerate().filter(|(_, face)| {
+            if face.source_holes() != Some(holes) || !face.outer_curves.iter().any(|id| self.group.contains(id.as_str())) {
+                return false;
+            }
+            let Some(now) = spline_sides(&after.sketch, face) else { return false };
+            if now == sides {
+                // Both the click and the old probe can fall outside a
+                // moving lens. Require a unique overlap on the same sides.
+                return face.contains_probe_of(old) || old.contains_probe_of(face);
+            }
+            // One spline can take over part of another's boundary. The
+            // remaining curves must still bound the face on the same side.
+            anchored
+                && sides.iter().all(|(id, side)| {
+                    if self.group.contains(id.as_str()) {
+                        id == self.moved || now.get(id).is_none_or(|s| s == side)
+                    } else {
+                        now.get(id) == Some(side)
+                    }
+                })
+                && now.keys().all(|id| sides.contains_key(id) || self.group.contains(id.as_str()))
+                && face.contains_probe_of(old)
+                && old.contains_probe_of(face)
+        });
+        let (found, _) = matches.next()?;
+        if matches.next().is_some() || current.is_some_and(|(v, _)| v == [found]) {
+            return None;
+        }
+        let captured = capture_profile_selection(after, &[found]).ok()?;
+        // A curve list names only the outside. Never discard the IDs
+        // needed to detect a missing hole on a subsequent rebuild.
+        if !holes.is_empty() && matches!(pick, ProfileSel::WholeBoundaries { .. }) && matches!(captured, ProfileSel::Curves { .. }) {
+            return None;
+        }
+        if !matches!(captured, ProfileSel::Curves { .. } | ProfileSel::WholeBoundaries { .. })
+            || profile_selection_indices_lenient(after, &captured).ok()?.0 != [found]
+        {
+            return None;
+        }
+        Some(captured)
+    }
+}
+
+impl crate::Document {
+    /// Keep a cut on the same region while both solved sketches are available.
+    /// Use the ordinary stored reference so a cold rebuild makes the same cut.
+    pub fn follow_spline_cuts(
+        &mut self,
+        before: &SolvedSketch,
+        sketch: &solidcraft_sketch::Sketch,
+        initial: Option<(&SolvedSketch, &crate::Document)>,
+        worked: impl Fn(u64) -> bool,
+    ) {
+        let Some(change) = SplineMove::between(&before.sketch, sketch) else { return };
+        let after = OnceCell::new();
+        for feature in &mut self.features {
+            let crate::FeatureKind::Extrude { sketch: id, profiles, operation: crate::Operation::Cut, thin: None, .. } = &mut feature.kind else {
+                continue;
+            };
+            let single = |profiles: &ProfileSel| match profiles {
+                ProfileSel::Curves { loops, .. } => loops.len() == 1,
+                ProfileSel::WholeBoundaries { profiles } => profiles.len() == 1,
+                _ => false,
+            };
+            if id.0 != before.feature || !single(profiles) || !worked(feature.id) {
+                continue;
+            }
+            let Some(ss) = after.get_or_init(|| {
+                let found = solidcraft_sketch::find_profiles_checked(sketch);
+                (!found.incomplete).then(|| SolvedSketch {
+                    feature: before.feature,
+                    name: before.name.clone(),
+                    plane: before.plane,
+                    report: before.report.clone(),
+                    ends: before.ends.clone(),
+                    profiles_3d: Vec::new(),
+                    sketch: sketch.clone(),
+                    profiles: found.profiles,
+                })
+            }) else {
+                return;
+            };
+            let original = || {
+                let (start, doc) = initial?;
+                let crate::FeatureKind::Extrude { sketch, profiles, operation: crate::Operation::Cut, thin: None, .. } =
+                    &doc.feature(feature.id)?.kind
+                else {
+                    return None;
+                };
+                (sketch == id && single(profiles)).then_some((start, profiles))
+            };
+            if let Some(new) = change.follow(before, ss, profiles, original) {
+                *profiles = new;
+            }
+        }
+    }
+}
+
 /// The regions to show in the editor and whether a spline crossing
 /// required recovery of a saved pick. A trim warning alone does not.
 pub fn profile_selection_for_edit(ss: &SolvedSketch, selection: &ProfileSel) -> Result<(Vec<usize>, bool)> {
@@ -504,8 +734,8 @@ fn drawn_again(want: &Loop3d, curves: &BTreeSet<&str>, left: &BTreeSet<&str>, no
     2 * left.len() >= curves.len() && left.is_subset(now) && others.peek().is_some() && others.all(|id| want.is_newer(id))
 }
 
-/// What a feature's profile selection falls back to when evaluated: one note per curve loop that
-/// no longer bounds a profile exactly; empty when everything matched exactly (or nothing did).
+/// Warnings from the evaluation of a saved profile selection. A spline crossing
+/// can change the number of loops without a warning if the same region is still identifiable.
 pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<String> {
     if !matches!(
         selection,
@@ -728,6 +958,10 @@ pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &
             })
         })
         .collect()
+}
+
+fn is_spline(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
+    sketch.curves.iter().any(|c| c.id == id && matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. }))
 }
 
 /// A curve that is a line, an arc or a circle, and not the output of a free-form offset.

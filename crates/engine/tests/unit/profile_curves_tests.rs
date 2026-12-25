@@ -607,6 +607,189 @@ fn a_new_spline_cut_can_still_take_the_right_region_by_point_index_or_curves() {
     }
 }
 
+fn move_control(s: &mut Session, near: [f64; 2], to: [f64; 2]) {
+    run(s, "sketch.edit", json!({"sketch":"S"}));
+    run(s, "sketch.move_points", json!({"moves":[{"near":near,"to":to}]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+// The first spline is y = 2x - x²/6. On the second, x = 18t - 6t².
+// Integrate the difference in y against (18 - 12t) dt between crossings.
+fn spline_pair_plate(b: f64, c: f64) -> Session {
+    plate_with_splines(300., &[[[0., 0.], [4., 8.], [8., 8.], [12., 0.]], [[0., 0.], [6., b], [10., c], [12., 0.]]])
+}
+
+#[test]
+fn moving_a_spline_control_keeps_the_cut_above_both_curves() {
+    for hole in [false, true] {
+        let mut s = spline_pair_plate(12., 0.);
+        run(&mut s, "sketch.line", json!({"points":[[12,0],[6,18],[0,0]]}));
+        if hole {
+            run(&mut s, "sketch.circle.center", json!({"center":[6,10],"radius":0.5}));
+        }
+        let before = if hole { 60. - std::f64::consts::PI / 4. } else { 60. };
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", cut_at([6., 12.]));
+        check_spline_plate(&s, 2., before, &[[6., 12.]]);
+        move_control(&mut s, [10., 0.], [10., 3.]);
+        // The second spline rises above the first by 6t²(1-t)(1/2-t) up to t = 1/2.
+        let area = before - 51. / 160.;
+        check_cut_and_reopen(&s, 3_600_000., area);
+        check_plate_side(&s, [6., 12.], [4.125, 5.45]);
+        if hole {
+            assert_eq!(block_warning(&s), None);
+            check_plate_side(&s, [6., 12.], [6., 10.]);
+        }
+        run(&mut s, "edit.undo", json!({}));
+        check_spline_plate(&s, 2., before, &[[6., 12.]]);
+        run(&mut s, "edit.redo", json!({}));
+        check_spline_plate(&s, 2., area, &[[6., 12.]]);
+        if hole {
+            for separate_tangents in [false, true] {
+                let mut opened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+                if separate_tangents {
+                    move_control(&mut opened, [6., 12.], [6., 12.1]);
+                    assert_eq!(last_error(&opened), None);
+                    check_plate_side(&opened, [6., 12.], [4.125, 5.45]);
+                    check_plate_side(&opened, [6., 12.], [6., 10.]);
+                }
+                assert_eq!(block_warning(&opened), None);
+                run(&mut opened, "sketch.edit", json!({"sketch":"S"}));
+                run(&mut opened, "sketch.delete", json!({"entities":["c1"]}));
+                run(&mut opened, "sketch.finish", json!({}));
+                assert!(last_error(&opened).is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn moving_a_control_can_add_a_second_lens_on_the_same_sides() {
+    let cut = [10.125, 3.08];
+    for direct in [false, true] {
+        let mut s = spline_pair_plate(12., 25. / 8.);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", cut_at(cut));
+        if direct {
+            run(&mut s, "sketch.move_points", json!({"sketch":"S","moves":[{"near":[6,12],"to":[6,11.875]}]}));
+        } else {
+            move_control(&mut s, [6., 12.], [6., 95. / 8.]);
+        }
+        // 6t(1-t)(t-1/8)(1/2-t). The cut is on [1/2,1], not [0,1/8].
+        check_spline_plate(&s, 2., 33. / 64., &[cut]);
+        check_plate_side(&s, cut, [1.1015625, 1.996]);
+        let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+        for reuse in [true, false] {
+            let (opened, _) = Session::opened_container_at(&bytes, "plate.sc", solidcraft_kernel::Validation::default(), reuse).unwrap();
+            check_spline_plate(&opened, 2., 33. / 64., &[cut]);
+            check_plate_side(&opened, cut, [1.1015625, 1.996]);
+        }
+    }
+}
+
+#[test]
+fn the_spline_crossing_can_move_past_the_pick_point() {
+    for path in [&[3., 3.5][..], &[3., 4.1, 3.5], &[3., 3.25, 4.1, 3.5], &[3., 3.25, 4.1, 3.]] {
+        let mut s = spline_pair_plate(12., 3.);
+        run(&mut s, "sketch.finish", json!({}));
+        let click = [8.90625, 4.54];
+        run(&mut s, "solid.extrude", cut_at(click));
+        // The crossing in 6t²(1-t)(r-t) moves from r = 1/2 to 3/4.
+        check_spline_plate(&s, 2., 99. / 160., &[click]);
+        let saved = extrude_kind(&s);
+        run(&mut s, "sketch.edit", json!({"sketch":"S"}));
+        // The right lens disappears at 4.1. A previous frame can already
+        // have changed the span counts that name it.
+        for pair in path.windows(2) {
+            run(&mut s, "sketch.move_points", json!({"moves":[{"near":[10,pair[0]],"to":[10,pair[1]]}]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        if path.last() == Some(&3.) {
+            assert_eq!(extrude_kind(&s), saved);
+            check_spline_plate(&s, 2., 99. / 160., &[click]);
+        } else {
+            check_spline_plate(&s, 2., 57. / 640., &[[11.15625, 1.53]]);
+            check_plate_side(&s, [11.15625, 1.53], click);
+        }
+    }
+}
+
+#[test]
+fn moving_a_spline_control_starts_from_the_cut_rebuilt_from_the_old_file() {
+    let mut s = saved_spline_plate("twins");
+    let saved = extrude_kind(&s);
+    check_plate_side(&s, LEFT_SPLINE_PICK, RIGHT_SPLINE_PICK);
+    let [x, y] = [12.566252359943908, 6.27652967870101];
+    move_control(&mut s, [x, y], [x, y + 1e-8]);
+    let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for plate in [&s, &reopened] {
+        assert_eq!(last_error(plate), None);
+        assert_eq!(extrude_kind(plate), saved);
+        check_plate_side(plate, LEFT_SPLINE_PICK, RIGHT_SPLINE_PICK);
+    }
+}
+
+#[test]
+fn a_spline_hole_can_split_at_the_end_but_cannot_disappear() {
+    for circle in [false, true] {
+        let near = [1.23346164173147, -0.3012868597748559];
+        let mut s = plate_with_splines(
+            300.,
+            &[
+                [[0., 0.], [0.8332857377177334, 0.37410113682803364], [1.3065632347567822, -0.2725543780020126], [2., 0.]],
+                [[0., 0.], [0.6424535387861556, 0.2884275925294998], near, [2., 0.]],
+            ],
+        );
+        let area = if circle {
+            run(&mut s, "sketch.circle.center", json!({"center":[1,1],"radius":5}));
+            25. * std::f64::consts::PI
+        } else {
+            run(&mut s, "sketch.line", json!({"points":[[-4,-4],[6,-4],[6,6],[-4,6]],"closed":true}));
+            100.
+        };
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", cut_at([1., 3.]));
+        let saved = extrude_kind(&s);
+        move_control(&mut s, near, [1.2334591664041141, -0.3012750600211272]);
+        // Integral of y dx around the two cubics. The small end contributes less than 1e-12.
+        let mut opened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        for plate in [&s, &opened] {
+            check_spline_plate(plate, 2., area - 0.067_922_009_665, &[[1., 3.]]);
+            assert_eq!(extrude_kind(plate), saved);
+            assert_eq!(block_warning(plate), None);
+            let ss = &plate.model.state().sketches[0];
+            let (found, rebuilt) = solidcraft_doc::profile_selection_for_edit(ss, &saved).unwrap();
+            assert!(rebuilt);
+            assert_eq!(ss.profiles[found[0]].region.holes.len(), 2);
+        }
+        run(&mut opened, "sketch.edit", json!({"sketch":"S"}));
+        run(&mut opened, "sketch.delete", json!({"entities":["s2"]}));
+        run(&mut opened, "sketch.finish", json!({}));
+        assert!(last_error(&opened).is_some());
+    }
+}
+
+#[test]
+fn moving_a_control_keeps_the_cut_above_three_crossing_splines() {
+    let near = [59.172181387258725, -15.838761588490275];
+    let mut s = plate_with_splines(
+        300.,
+        &[
+            [[0., 0.], near, [131.7854746438927, 68.28434484172959], [200., 0.]],
+            [[0., 0.], [37.88418772641946, -10.140552592532456], [131.81455101760446, 68.20987558996082], [200., 0.]],
+            [[0., 0.], [78.71624768252615, -15.838761588490275], [131.84460406387396, 68.1831585878017], [200., 0.]],
+        ],
+    );
+    run(&mut s, "sketch.line", json!({"points":[[200,0],[134.42240201457972,131.14771215286072],[0,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", cut_at([120., 80.]));
+    move_control(&mut s, near, [59.17107597707914, -15.844610175080488]);
+    // Integrate up to the two lines from s3, s2, s3, s1 in turn. They exchange
+    // places at x = 4.1307995992, 149.7069500916 and 199.5517246275.
+    check_cut_and_reopen(&s, 3_600_000., 9_895.503_612_55);
+    check_plate_side(&s, [195., 5.], [195., 4.74]);
+}
+
 #[test]
 fn a_spline_pick_cannot_change_sides_when_the_tangents_separate() {
     let mut s = saved_spline_plate("twins");

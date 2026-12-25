@@ -1,0 +1,1 @@
+sketch: keep the cut on the selected side when moving a spline control point changes the crossings (#31524)

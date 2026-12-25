@@ -185,6 +185,10 @@ holes as the initial profile.
 
 A different profile can have the same span counts. For paired splines, SolidCraft can
 record the side of each curve to distinguish the selected profile from its neighbour.
+For an **Extrude** cut with one selected profile, SolidCraft can compare profiles
+before and after you move one middle control point of a cubic spline.
+The curve sides, hole IDs and interior points must identify one region.
+For this method, **Thin Extrude** must be off.
 
 Any other free-curve pick saved span by span (as older versions saved them) keeps its exact meaning:
 after such a change it is an error until the profile is picked again. Commands still check a pick with the exact rule, so a curve list that names no profile is

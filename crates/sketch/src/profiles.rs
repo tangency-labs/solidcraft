@@ -122,6 +122,17 @@ impl Profile {
         self.complete_holes.as_deref()
     }
 
+    /// A crossing near an end can split one spline hole in two. Both
+    /// loops must use the same two curves and have exact boundaries.
+    pub fn split_spline_hole(&self, hole: &[String]) -> bool {
+        hole.len() == 2
+            && self.hole_curves.len() == 2
+            && !self.unresolved_boundary
+            && self.hole_curves.iter().enumerate().all(|(i, ids)| {
+                self.exact_loops.contains(&(i + 1)) && ids.iter().all(|id| hole.contains(id)) && hole.iter().all(|id| ids.contains(id))
+            })
+    }
+
     /// Is the outer loop in a component with paired splines? A projection
     /// can leave a piece bounded entirely by lines in that component.
     pub fn has_exact_outer(&self) -> bool {
@@ -240,6 +251,14 @@ impl Profile {
             return Some(self.region.interior_point());
         }
         cad_geom::profile::interior_point_with(&self.region, |p| self.contains(p))
+    }
+
+    /// Compare a face before and after a spline edit on the actual curves,
+    /// even if the move has separated the tangents in one of the sketches.
+    pub fn contains_probe_of(&self, other: &Self) -> bool {
+        !self.unresolved_boundary
+            && !other.unresolved_boundary
+            && cad_geom::profile::interior_point_with(&other.region, |p| other.encloses(p, true)).is_some_and(|p| self.encloses(p, true))
     }
 
     /// A projected edge can divide the drawn profile. An edge that also
@@ -2825,7 +2844,7 @@ pub fn source_profiles(sk: &Sketch) -> Option<Vec<Profile>> {
     let groups = islands(sk, &searched_curves(sk));
     let mut found = Vec::new();
     for group in groups {
-        let island = trace_island(sk, &group, MAX_EDGES, &[]);
+        let island = trace_island(sk, &group, MAX_EDGES, &[], &mut HashSet::new());
         if island.incomplete {
             return None;
         }
@@ -2840,10 +2859,17 @@ pub fn source_profiles(sk: &Sketch) -> Option<Vec<Profile>> {
 }
 
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
-    trace_island(sk, curves, max_edges, curves)
+    let mut retraced = HashSet::new();
+    let island = trace_island(sk, curves, max_edges, curves, &mut retraced);
+    if retraced.is_empty() {
+        return island;
+    }
+    // The tangents separated, but a crossing still fell between the chords.
+    // Check the affected cubics against their boundaries once before caching.
+    trace_island(sk, curves, max_edges, curves, &mut retraced)
 }
 
-fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidates: &[usize]) -> Island {
+fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidates: &[usize], retraced: &mut HashSet<usize>) -> Island {
     let tol = MERGE_TOL * 10.0;
     let mut incomplete = false;
     let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
@@ -2860,6 +2886,7 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
     let mut cubics = std::collections::HashMap::new();
     let mut pairs = paired_cubics(sk, spline_candidates, &mut unresolved, &mut straight, &mut cubics);
     let mut paired_curves: HashSet<_> = pairs.keys().flat_map(|&(i, j)| [i, j]).collect();
+    paired_curves.extend(retraced.iter().copied());
     let mut crossed = std::collections::HashMap::new();
     let boundary_cuts =
         paired_boundary_cuts(sk, curves, &mut paired_curves, &mut pairs, &cubics, &mut unresolved, &mut crossed).unwrap_or_else(|| {
@@ -3851,6 +3878,24 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
         for e in &edges {
             if paired_curves.contains(&e.curve) && failed.contains(&find(&mut comp, e.u)) {
                 unresolved.insert(e.curve);
+            }
+        }
+    }
+    if solidcraft_kernel::HAS_KERNEL && !incomplete && !cubics.is_empty() && retraced.is_empty() {
+        // A cubic with a second route between its ends is not a bridge.
+        // Its two half-edges cannot belong to the same face. Different
+        // stretches of the same curve can, so compare edges, not IDs.
+        let mut seen = HashSet::new();
+        for face in &loops {
+            seen.clear();
+            for &(h, _) in &face.outer_edges {
+                if !seen.insert(h / 2)
+                    && let Some(edge) = edges.get(h / 2)
+                    && cubics.contains_key(&edge.curve)
+                    && !paired_curves.contains(&edge.curve)
+                {
+                    retraced.insert(edge.curve);
+                }
             }
         }
     }

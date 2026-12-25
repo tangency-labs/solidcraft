@@ -286,6 +286,14 @@ For an outer loop with three or more curves, SolidCraft can use the sequence of 
 After the cuts, this sequence must identify only one region. The hole IDs must agree with
 the recorded hole IDs.
 
+If a spline crossing divides the only hole in a profile into two holes, SolidCraft can keep
+the two holes. The outer loop must stay the same. Each hole must have the same two spline IDs
+as the initial hole.
+
+For an **Extrude** cut with one selected profile, SolidCraft can compare profiles before
+and after you move one of the two middle control points. The cubic splines must have
+the same endpoints and four control points each. For this method, **Thin Extrude** must be off.
+
 If a spline divides a profile between two full splines, SolidCraft can use the pieces together.
 The pieces must include the full length of each boundary spline and have the same holes as
 the initial profile.
