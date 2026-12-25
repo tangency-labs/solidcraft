@@ -1803,13 +1803,15 @@ pub fn outline_part(a: Vec3, b: Vec3, planes: &[SectionPlane], own: usize) -> Op
     // A wall facing this one can lie nearer behind it than the nudge goes, which would take the
     // outline out of the slab between them: it goes no deeper than the slab's middle. The thinnest
     // slab ([`crate::SLICE_MIN_MM`]) has one outline there, not one for each wall.
+    let at = |v: Vec3| [v.x, v.y, v.z];
+    let depth = |from: Vec3, p: Vec3| solidcraft_kernel::affine::distance_along(at(from), at(c.normal), at(p));
     let mut beyond = 0.0f64;
-    for (i, d) in planes.iter().enumerate().filter(|(i, d)| *i != own && d.normal.dot(c.normal) < -1.0 + 1e-12) {
-        let room = -d.normal.dot(pa - d.origin);
+    for (i, d) in planes.iter().enumerate().filter(|(i, d)| *i != own && d.normal == -c.normal) {
+        let room = depth(d.origin, pa);
         if i < own && room < crate::SLICE_MIN_MM * 1.001 {
             return None;
         }
-        beyond = beyond.max(c.normal.dot(c.origin - a) - room / 2.0);
+        beyond = beyond.max(depth(a, c.origin) - room / 2.0);
     }
     let (a, b) = (a + c.normal * beyond, b + c.normal * beyond);
     (lo < hi).then(|| (a + (b - a) * lo, a + (b - a) * hi))
