@@ -1239,7 +1239,8 @@ fn sketches_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document) 
 /// [`sketches_differing`] for a design opened from a file without a saved model to compare with, such
 /// as one with no body: its sketches as the file has them stored, which is as they were last solved.
 /// Only for one an older build saved ([`Document::tangents_estimated`]), and only of the sketches with
-/// such a tangent: any other can be stored as it was before something it is linked to moved.
+/// such a tangent: any other can be stored as it was before something it is linked to moved. The file
+/// doesn't say whether a sketch was solved, so one that isn't now is said to be so, not to have changed.
 pub(super) fn stored_sketches_differing(s: &Session) -> Vec<String> {
     if !s.doc.tangents_estimated {
         return Vec::new();
@@ -1248,7 +1249,12 @@ pub(super) fn stored_sketches_differing(s: &Session) -> Vec<String> {
     let differs = |f: &solidcraft_doc::Feature| {
         let FeatureKind::Sketch { sketch, .. } = &f.kind else { return None };
         let now = state.sketch(f.id).filter(|_| solidcraft_sketch::tangent_read_from_gap(sketch))?;
-        Some(sketch_as_rebuilt(&f.name, &sketch_moved(sketch, &now.sketch)?))
+        match (sketch_moved(sketch, &now.sketch), now.report.ok()) {
+            (None, true) => None,
+            (Some(moved), true) => Some(sketch_as_rebuilt(&f.name, &moved)),
+            (Some(moved), false) => Some(sketch_as_rebuilt(&f.name, &format!("{moved}, and its constraints are not solved"))),
+            (None, false) => Some(format!("{}: its constraints are not solved in this version of SolidCraft", f.name)),
+        }
     };
     s.doc.features.iter().filter_map(differs).collect()
 }

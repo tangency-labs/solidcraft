@@ -1032,7 +1032,7 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
 
 /// The last change to where a line or circle tangent to a free-form curve touches it: see
 /// [`Document::tangents_estimated`].
-const TANGENTS_EXACT: &str = "tangent-not-just-through-a-freeform-end";
+pub(crate) const TANGENTS_EXACT: &str = "tangent-not-just-through-a-freeform-end";
 
 /// The change since which a two-sided extrude's caps are named by the end they close: see
 /// [`crate::old_cap_names`].
