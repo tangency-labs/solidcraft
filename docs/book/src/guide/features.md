@@ -471,9 +471,10 @@ The distances change linearly between points by default. Turn on **Smooth** for 
 curve that still goes through every point and keeps the distances positive between them.
 Choose **Two Distances** to set each side independently. The chamfer uses the full edge,
 which must have square ends. Faces and edges whose bounds overlap the chamfer cut region must
-be planar and straight, respectively; holes, rounds and other curved geometry elsewhere on the
-body are allowed. Zero distances are not supported. In `solid.chamfer`, omit `start_offset` and
-`end_offset` or set them to zero; omit the unsupported `transition_length`.
+be planar and straight, respectively. Holes, rounds and other shapes elsewhere on the body are
+allowed as long as they stay below the chamfer's slope carried on across the body; a boss taller
+than its distance from the edge is refused. Zero distances are not supported. In `solid.chamfer`,
+omit `start_offset` and `end_offset` or set them to zero; omit the unsupported `transition_length`.
 
 For example, on a 40 × 30 × 10 mm box at the origin, the top and front faces share a 40 mm edge.
 

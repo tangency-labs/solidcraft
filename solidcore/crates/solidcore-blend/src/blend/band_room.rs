@@ -892,8 +892,8 @@ fn chamfer_polyhedral_bounds(
             Some(SurfaceKind::Plane(_))
         ) {
             let (bounds, tight_bounds) = chamfer_curved_face_bounds(k, b, f)?;
-            if chamfer_region_overlaps_box(p, q, t, u, controls, cubic, &bounds, tolerance, 8) {
-                if chamfer_region_overlaps_box(
+            if chamfer_region_overlaps_box(p, q, t, u, controls, cubic, &bounds, tolerance, 8)
+                && chamfer_region_overlaps_box(
                     p,
                     q,
                     t,
@@ -903,11 +903,11 @@ fn chamfer_polyhedral_bounds(
                     &tight_bounds,
                     tolerance,
                     8,
-                ) {
-                    return Err(unsupported(
-                        "curved face bounds overlap the chamfer cut region",
-                    ));
-                }
+                )
+            {
+                return Err(unsupported(
+                    "curved face bounds overlap the chamfer cut region",
+                ));
             }
         }
     }
@@ -1075,6 +1075,20 @@ fn chamfer_box_clear(
     bounds: &Extent3d,
     tolerance: f64,
 ) -> bool {
+    const EDGES: &[[usize; 2]; 12] = &[
+        [0, 1],
+        [0, 2],
+        [0, 4],
+        [1, 3],
+        [1, 5],
+        [2, 3],
+        [2, 6],
+        [3, 7],
+        [4, 5],
+        [4, 6],
+        [5, 7],
+        [6, 7],
+    ];
     let run = q - p;
     let angle = t.dot(u);
     let gram = 1.0 - angle * angle;
@@ -1092,22 +1106,11 @@ fn chamfer_box_clear(
     };
     let corners = extent_corners(bounds);
     let tolerance = tolerance / gram;
-    const EDGES: &[[usize; 2]; 12] = &[
-        [0, 1],
-        [0, 2],
-        [0, 4],
-        [1, 3],
-        [1, 5],
-        [2, 3],
-        [2, 6],
-        [3, 7],
-        [4, 5],
-        [4, 6],
-        [5, 7],
-        [6, 7],
-    ];
     EDGES.iter().all(|[a, b]| {
-        let (mut from, mut to) = (coords(corners[*a]), coords(corners[*b]));
+        let (Some(&a), Some(&b)) = (corners.get(*a), corners.get(*b)) else {
+            return false;
+        };
+        let (mut from, mut to) = (coords(a), coords(b));
         if from.x > to.x {
             std::mem::swap(&mut from, &mut to);
         }
