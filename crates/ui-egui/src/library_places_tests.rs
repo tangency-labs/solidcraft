@@ -291,6 +291,11 @@ fn picks_made_on_a_background_tab_are_kept_and_every_tab_reads_the_same_ones() {
     assert_eq!(h.app.preferences.library_recent, [looks[0].clone(), materials[2].clone()], "copies made there are recent, newest first");
     assert_eq!(entries(&run(&mut h, "library.entry.picks", json!({})), "recent"), [json!(looks[0]), json!(materials[2])]);
 
+    run(&mut h, "solid.box", json!({"body_name": "Front", "length": 10, "width": 10, "height": 10}));
+    run(&mut h, "material.assign", json!({"bodies": ["Front"], "entry": materials[3]}));
+    let picks = behind(&mut h, "library.entry.picks", json!({}));
+    assert_eq!(entries(&picks, "recent").first(), Some(&json!(materials[3])), "the background tab lists the shown tab's copy");
+
     // A batch's next step sees the step before it.
     let star = json!({"command": "library.entry.favorite", "params": {"entry": materials[1], "favorite": false}});
     let steps = json!([star, {"command": "library.entry.picks", "params": {}}]);
@@ -330,8 +335,11 @@ fn a_look_star_past_the_render_librarys_limit_is_refused() {
 
     let background = h.app.session.document_id.clone();
     assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
-    let out = h.call_queued("engine.execute", json!({"document": background, "command": "library.entry.favorite", "params": star})).0;
-    assert!(out["error"].as_str().is_some_and(|why| why.contains("at most 256")), "{out}");
+    let look = json!({"look": {"name": "Shop blue", "color": [20, 40, 200]}, "favorite": true});
+    for (id, params) in [("library.entry.favorite", star), ("appearance.favorite", look)] {
+        let out = h.call_queued("engine.execute", json!({"document": background, "command": id, "params": params})).0;
+        assert!(out["error"].as_str().is_some_and(|why| why.contains("at most 256")), "{id}: {out}");
+    }
     assert_eq!(h.app.preferences.render_library_favorites, full, "nothing was added or lost");
 }
 
@@ -364,4 +372,64 @@ fn a_look_star_of_an_offline_library_is_refused_not_reported_gone() {
     assert_eq!(h.app.preferences.render_library_favorites, with_star);
     run(&mut h, "appearance.favorite", json!({"look": look, "favorite": false}));
     assert_eq!(h.app.preferences.render_library_favorites.len(), with_star.len() - 1, "the way it names works");
+    run(&mut h, "library.entry.favorite", json!({"entry": steel, "favorite": false}));
+}
+
+/// A design in a background tab reads the user's libraries as they are now: a library added while
+/// it was behind is starred from, an entry written there is seen by the shown tab, and one changed
+/// in the shown tab is starred by its new look (#35760).
+#[test]
+fn a_background_tab_stars_from_the_libraries_as_they_are_now() {
+    let shop = Shop::new("behind");
+    let mut h = Harness::new();
+    let background = h.app.session.document_id.clone();
+    assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+    let behind = |h: &mut Harness, id: &str, params: Value| -> Value {
+        let out = h.call_queued("engine.execute", json!({"document": background, "command": id, "params": params})).0;
+        assert_eq!(out["ok"], json!(true), "{id}: {out}");
+        out["result"].clone()
+    };
+    run(&mut h, "library.places.add", json!({"path": shop.path(), "kind": "library"}));
+    h.frame();
+    finish(&mut h);
+    let blue = |color: [u8; 3]| json!({"kind": "appearance", "value": {"name": "Shop blue", "color": color, "opacity": 1.0}});
+    let added = behind(&mut h, "library.entry.add", json!({"library": "user.behind", "definition": blue([20, 40, 200])}));
+    let listed = run(&mut h, "library.entry.list", json!({"library": "user.behind"}));
+    assert_eq!(listed["entries"][0]["id"], added["entry"], "the shown tab sees the entry written behind it: {listed}");
+    let edit = json!({"entry": added["entry"], "revision": listed["entries"][0]["revision"], "definition": blue([10, 20, 150])});
+    run(&mut h, "library.entry.edit", edit);
+    let starred = behind(&mut h, "library.entry.favorite", json!({"entry": added["entry"], "favorite": true}));
+    assert_eq!(starred["look"]["color"], json!("#0a1496"), "the look as it is now");
+}
+
+/// A dry run's batch (`discard`) leaves the user's picks as they were, in the shown tab and in a
+/// background one: its client puts only the design back.
+#[test]
+fn a_dry_run_leaves_the_picks_as_they_were() {
+    let mut h = Harness::new();
+    run(&mut h, "solid.box", json!({"body_name": "Specimen", "length": 10, "width": 10, "height": 10}));
+    let (materials, looks) = (built_in(&mut h, "material"), built_in(&mut h, "appearance"));
+    let step = |id: &str, params: Value| json!({"command": id, "params": params});
+    let dry = json!({"discard": true, "commands": [
+        step("library.entry.favorite", json!({"entry": materials[0], "favorite": true})),
+        step("library.entry.favorite", json!({"entry": looks[0], "favorite": true})),
+        step("material.assign", json!({"bodies": ["Specimen"], "entry": materials[1]})),
+        step("library.entry.picks", json!({})),
+    ]});
+    let picks = |h: &Harness| {
+        let p = &h.app.preferences;
+        (p.library_favorites.clone(), p.library_recent.clone(), p.render_library_favorites.clone())
+    };
+    let before = picks(&h);
+    let out = h.call("engine.batch", dry.clone());
+    assert_eq!(out["result"]["completed"], json!(4), "{out}");
+    assert_eq!(out["result"]["results"][3]["favorites"][0]["entry"], json!(materials[0]), "its own steps see them: {out}");
+    assert_eq!(picks(&h), before, "in the shown tab");
+
+    let mut behind = dry;
+    behind["document"] = json!(h.app.session.document_id);
+    assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+    let out = h.call_queued("engine.batch", behind).0;
+    assert_eq!(out["result"]["completed"], json!(4), "{out}");
+    assert_eq!(picks(&h), before, "in a background tab");
 }

@@ -474,13 +474,10 @@ pub(crate) fn keep_favorite(prefs: &mut crate::prefs::Prefs, reply: &Value) -> R
     } else if favorites.len() < MAX_FAVORITES || favorites.contains(&key) {
         favorites.insert(key);
     } else {
-        return Err(format!("the Render library keeps at most {MAX_FAVORITES} favorites; take one away first"));
+        let locale = solidcraft_ui_text::Locale::for_language(&prefs.language);
+        return Err(tr!(locale, "render.library_favorites_full", limit = &MAX_FAVORITES.to_string()));
     }
     Ok(())
-}
-/// The Render library lists its favourites again: a command changed them.
-pub(crate) fn favorites_changed(app: &mut SolveApp) {
-    super::library::invalidate(app);
 }
 
 fn selection_name(app: &SolveApp, sel: &Sel) -> String {

@@ -528,7 +528,12 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, app.session.param_check, &["view.pick"]) {
         return ok(refusal.reply(steps.len(), rollback));
     }
-    batch_steps(app, &q, defer_edit_runs())
+    let held = q.discard.then(|| crate::library_picks::Held::of(&app.preferences));
+    let outcome = batch_steps(app, &q, defer_edit_runs());
+    if let Some(held) = held {
+        held.put_back(&mut app.preferences);
+    }
+    outcome
 }
 
 /// Whether a batch's runs of `timeline.edit` steps evaluate the design once
@@ -2710,9 +2715,11 @@ pub(crate) struct BackgroundSavedEvent {
 
 /// Window-wide configuration and shared collectors passed to background-tab tool execution
 /// without borrowing the foreground tab's session, camera, or UI state. All of the configuration
-/// is only read, except the user's library picks ([`crate::library_picks::keep`]).
+/// is only read, except the user's libraries and library picks ([`crate::library_picks::keep`]).
 pub(crate) struct BackgroundContext<'a> {
     pub(crate) preferences: &'a mut crate::prefs::Prefs,
+    /// The user's libraries, which each command reads and a library write updates.
+    pub(crate) library_places: &'a mut crate::library_places::Places,
     pub(crate) policy: &'a crate::policy::Policy,
     pub(crate) keymap: &'a crate::keymap::Keymap,
     pub(crate) viewport_dark: bool,
@@ -3060,6 +3067,7 @@ fn execute_background(
     crate::print_face_ui::sync(session, bg.preferences);
     crate::dialogs_library::sync(session, bg.preferences);
     crate::library_picks::sync(session, bg.preferences);
+    crate::library_places::give(session, bg.library_places);
 
     let fit_command = !matches!(id, "view.fit" | "view.home" | "view.navigate" | "select.mode");
     let history_may_fit = session.undo.len() <= 2 || matches!(id, "edit.undo" | "edit.restore_checkpoint" | "sketch.finish");
@@ -3072,8 +3080,12 @@ fn execute_background(
         Some(reply) => Ok(reply),
         None => session.execute(id, &params).map_err(|e| e.to_string()),
     };
-    // The user's library picks, as the window's own commands keep them.
+    // The user's libraries and library picks, as the window's own commands keep them.
     let result = match result {
+        Ok(v) if crate::library_places::writes(id) => {
+            crate::library_places::adopt(session, bg.library_places);
+            Ok(v)
+        }
         Ok(v) if crate::library_picks::takes(id) => crate::library_picks::keep(bg.preferences, id, &v).map(|starred_look| {
             bg.starred_look |= starred_look;
             v
@@ -3181,9 +3193,14 @@ fn batch_background(
         }
     }
     let answers = bg.read_answers.clone();
-    ok(batch_on(session, &q, answers.as_deref(), |session, id, params| {
+    let held = q.discard.then(|| crate::library_picks::Held::of(bg.preferences));
+    let reply = batch_on(session, &q, answers.as_deref(), |session, id, params| {
         execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)
-    }))
+    });
+    if let Some(held) = held {
+        held.put_back(bg.preferences);
+    }
+    ok(reply)
 }
 
 /// The steps of a batch run on `session`, each by `run`, as the window runs them: a background
