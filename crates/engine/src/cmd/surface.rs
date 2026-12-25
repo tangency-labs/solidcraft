@@ -9566,6 +9566,46 @@ mod tests {
         assert_eq!(s.world_state().unwrap().body("W").unwrap().body.face_count(), 1);
     }
 
+    /// A flat strip that runs back through its own face is refused: the inner side of the ring of
+    /// tube 10 about radius 40, 1.8 radians either way, turned 340°, area
+    /// 340° · (1440 − 200 sin 1.8). Off its side at y = 0 the strip, 36 wide, goes along −y; at
+    /// tube angle φ from the inside it meets the ring again (its outer half, at π − φ) where
+    /// y² = (40 + 10 cos φ)² − (40 − 10 cos φ)² = 1600 cos φ. That is in the sheet for φ from
+    /// π − 1.8 to π/2, so at up to 40 · √(−cos 1.8) = 19.07, and past the sheet's end 20° short of
+    /// closing from about 14: 3 mm clears it, 20 mm runs through.
+    #[test]
+    fn a_tangent_extension_that_runs_back_through_its_ring_is_refused() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        let (start, end) = (on_circle(40.0, -10.0, -1.8), on_circle(40.0, -10.0, 1.8));
+        run(&mut s, "sketch.arc.three_point", json!({"start": start, "through": [30, 0], "end": end}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "P", "curves": ["a1"], "axis": "y", "angle": 340, "body_name": "W"}));
+        let extend = |d: f64| json!({"body": "W", "edges": [[30, 0, 0]], "distance": d, "mode": "tangent"});
+        let e = s.execute("surface.extend", &extend(20.0)).unwrap_err().to_string();
+        assert!(e.contains("run back through the face it extends"), "{e}");
+        let got = run(&mut s, "surface.extend", extend(3.0));
+        assert!(got.get("warning").is_none_or(|w| w.is_null()), "{got}");
+        let want = 340.0_f64.to_radians() * (1440.0 - 200.0 * 1.8_f64.det_sin()) + 36.0 * 3.0;
+        assert!((area(&s, "W") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "W"));
+    }
+
+    /// Round the axis of a surface turned from a free curve Tangent runs off flat all along too:
+    /// it came out one face, flat, 3 mm at the side's middle only (reaching y = −3.348), with a
+    /// warning. The strip is as wide as the curve, 3 long all along.
+    #[test]
+    fn a_tangent_extension_round_a_turned_spline_is_as_long_all_along() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"sketch": "P", "points": [[20, 0], [26, 8], [22, 16], [27, 24]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "P", "curves": ["s1"], "axis": "y", "angle": 90, "body_name": "W"}));
+        let got = run(&mut s, "surface.extend", json!({"body": "W", "edges": [[26, 0, -8]], "distance": 3, "mode": "tangent"}));
+        assert!(got.get("warning").is_none_or(|w| w.is_null()), "{got}");
+        assert!((bbox(&s, "W").min.y + 3.0).abs() < 1e-6, "{:?}", bbox(&s, "W"));
+        assert_eq!(s.world_state().unwrap().body("W").unwrap().body.face_count(), 2);
+    }
+
     /// The ball of [`a_tangent_extension_off_a_sphere_torus_or_cone_runs_off_flat`], its rim
     /// extended 3 mm in Tangent mode, saved by the 0.72.0 release CLI (`solidcraft-cli run
     /// --save`), which kept it on the sphere: 900 · π/2 · sin 0.7 = 910.741299. It opens shown as

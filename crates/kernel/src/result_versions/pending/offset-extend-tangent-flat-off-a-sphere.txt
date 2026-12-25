@@ -1,1 +1,1 @@
-offset: Surface Extend, Tangent, runs off flat from a sphere and round the axis of a cone or torus, where it followed the surface
+offset: Surface Extend, Tangent, runs off flat from a sphere and round the axis of a cone, a torus or another turned surface, as far all along the edge, where it followed the surface or met the distance at the middle only

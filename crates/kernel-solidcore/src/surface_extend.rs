@@ -9,8 +9,8 @@
 //!   surface across the edge goes on straight along its tangent there (solidcore's Ruled
 //!   continuation), so a bent surface runs off straight instead of curling back. An edge
 //!   trimmed within a curved surface (whose trim would grow along the bending surface), or a
-//!   whole side of a sphere or round the axis of a cone or torus, runs off as the law strip at
-//!   0° instead: flat, tangent to the surface, square to the edge;
+//!   whole side of a sphere or round the axis of a cone, a torus or any other turned surface but
+//!   a cylinder, runs off as the law strip at 0° instead: flat, tangent to the surface, square to the edge;
 //! - curvature: continued keeping the surface's curvature across the edge too (G2).
 //!
 //! The face is extended where it is its surface's whole parameter box and the edge is a whole
@@ -265,15 +265,17 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
         ExtendLimit::EachOther => each_other(body, &picked, opts.mode).map(alone),
     };
     // Tangent off an edge trimmed within a curved surface, or off a whole side of a face past
-    // which its surface would go on bending (a sphere, round the axis of a cone or torus). Where
-    // the surface is straight across the picked edges (a cylinder's arc moved along its rulings),
-    // the trim grown along it is the flat run-off itself: one face, as natural grows
-    // it. Where it bends across them, the flat run-off is built from the edges themselves, the law
-    // strip at 0° (tangent to the surface, square to the edge), sewn on. Where no such strip can be built (strips off a corner whose
-    // far edges don't meet), a whole side runs off flat with the distance met at its middle, and
-    // a note says so; a trimmed edge has no such run-off, and the trim is grown along the
-    // surface, as it was before tangent ran off flat, so a design that built then still
-    // builds; the note says it bends.
+    // which its surface would go on bending (a sphere, round the axis of any other surface of
+    // revolution but a cylinder). Where the surface is straight across the picked edges (a
+    // cylinder's arc moved along its rulings), the trim grown along it is the flat run-off itself:
+    // one face, as natural grows it. Where it bends across them, the flat run-off is built from the
+    // edges themselves, the law strip at 0° (tangent to the surface, square to the edge), sewn on;
+    // off a whole side it is refused where it runs back through the face, as the face grown there
+    // is ([`strip_runs_back`]). Where no such strip can be built (strips off a corner whose far
+    // edges don't meet), a whole side runs off flat with the distance met at its middle, and a note
+    // says so; a trimmed edge has no such run-off, and the trim is grown along the surface, as it
+    // was before tangent ran off flat, so a design that built then still builds; the note says it
+    // bends.
     match out {
         Err(KernelError::Invalid(m)) if opts.mode == ExtendMode::Tangent && m.contains(solidcore_ops::extend::FLAT_RUN_OFF_OF_A_TRIMMED_EDGE) => {
             let edges: BTreeSet<usize> = picked.iter().map(|(e, _)| *e).collect();
@@ -295,31 +297,48 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
             if straight_across(&record, &picked, reach, far_tolerance(body.size(), reach))? {
                 return grown(notes);
             }
-            let strip = match opts.limit {
-                ExtendLimit::Distance(d) => law(body, at, edges.len(), 0.0, d).map(alone),
-                ExtendLimit::UpTo(tool) => law_up_to(body, at, &record, &edges, 0.0, tool).map(alone),
-                _ => Err(KernelError::Invalid(m.clone())),
-            };
-            strip.or_else(|refused| {
-                if let (ExtendLimit::Distance(d), 1) = (opts.limit, body.face_count()) {
+            // Whole sides grown flat, the distance met at their middle; none for a trimmed edge.
+            let at_middle = || match opts.limit {
+                ExtendLimit::Distance(d) if body.face_count() == 1 => {
                     match continued(body, at, &picked, d, ExtendMode::Tangent, false).map_err(KernelError::from) {
-                        Err(KernelError::Invalid(m)) if m.contains(solidcore_ops::extend::FLAT_RUN_OFF_OF_A_TRIMMED_EDGE) => {}
-                        flat => {
-                            let (out, ..) = flat?;
-                            notes.extend(runs_back_through_nothing(body, &out, &picked, opts.mode, halts)?);
-                            let why = match refused {
-                                KernelError::Invalid(m) => m,
-                                e => e.to_string(),
-                            };
-                            notes.extend(at.iter().map(|p| ExtendNote::MiddleOnly { at: *p, uniform_up_to: None, why: why.clone() }));
-                            return Ok(alone(out));
-                        }
+                        Err(KernelError::Invalid(m)) if m.contains(solidcore_ops::extend::FLAT_RUN_OFF_OF_A_TRIMMED_EDGE) => None,
+                        flat => Some(flat.map(|(out, ..)| out)),
                     }
                 }
-                let out = grown(notes)?;
-                notes.push(ExtendNote::TangentFollowsSurface);
-                Ok(out)
-            })
+                _ => None,
+            };
+            let strip = match opts.limit {
+                ExtendLimit::Distance(d) => law_strip(body, at, 0.0, d).and_then(|strip| Ok((sewn_to(body, &strip, edges.len())?, Some(strip)))),
+                ExtendLimit::UpTo(tool) => law_up_to(body, at, &record, &edges, 0.0, tool).map(|out| (out, None)),
+                _ => Err(KernelError::Invalid(m.clone())),
+            };
+            match strip {
+                Ok((out, strip)) => {
+                    if let (Some(strip), 1) = (strip, body.face_count()) {
+                        let checked = crossing_verdict(strip_runs_back(&strip, body), halts);
+                        // A trimmed edge's strip stands as it did, unchecked.
+                        if checked != Ok(None) && at_middle().is_some() {
+                            notes.extend(checked?);
+                        }
+                    }
+                    Ok(alone(out))
+                }
+                Err(refused) => {
+                    if let Some(flat) = at_middle() {
+                        let out = flat?;
+                        notes.extend(runs_back_through_nothing(body, &out, &picked, opts.mode, halts)?);
+                        let why = match refused {
+                            KernelError::Invalid(m) => m,
+                            e => e.to_string(),
+                        };
+                        notes.extend(at.iter().map(|p| ExtendNote::MiddleOnly { at: *p, uniform_up_to: None, why: why.clone() }));
+                        return Ok(alone(out));
+                    }
+                    let out = grown(notes)?;
+                    notes.push(ExtendNote::TangentFollowsSurface);
+                    Ok(out)
+                }
+            }
         }
         out => out,
     }
@@ -1313,6 +1332,23 @@ fn crossing_verdict(got: Result<bool>, halts: impl Fn(&KernelError) -> bool) -> 
         Err(e) if halts(&e) || matches!(e, KernelError::Stopped(_)) => Err(e),
         Err(e) => Ok(Some(ExtendNote::SelfCrossingUnchecked { why: e.failed_words().unwrap_or_else(|| e.to_string()) })),
     }
+}
+
+/// Whether `strip`, a flat run-off standing on edges of one-face `body`, runs back through its
+/// face ([`crosses_the_face`], each face of the strip): off the inner side of a ring turned nearly
+/// all the way round, a long one meets the ring's other end. Its lines are tangent to the face,
+/// and a line tangent to a cylinder, a cone or a sphere meets it nowhere else, so those are not read.
+fn strip_runs_back(strip: &Body, body: &Body) -> Result<bool> {
+    use crate::FaceSurface::{Cone, Cylinder, Sphere};
+    if matches!(crate::face_surface(body, 0), Some(Cylinder { .. } | Cone { .. } | Sphere { .. })) {
+        return Ok(false);
+    }
+    for f in 0..strip.face_count() {
+        if crosses_the_face(&crate::surfaces::taken(strip, strip.record(), &[(f, false)])?, body)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Points along each meeting curve [`crosses_the_face`] reads, besides its ends.
