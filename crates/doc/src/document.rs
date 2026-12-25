@@ -8200,9 +8200,31 @@ pub struct LinkedBodyProperties {
     /// inheritance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_path: Vec<String>,
+    /// The mass the source design gave the body when last read. None marks links saved before
+    /// this was inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_mass: Option<LinkedMass>,
+    /// Whether `body.mass` set the body in this design, also to what the source says: Update
+    /// Links then keeps its mass as it is here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mass_set_here: bool,
+}
+
+/// The mass a linked design gives a body ([`Document::body_masses`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkedMass {
+    /// In kg; None when the design gives none, so the body weighs what its material says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kg: Option<f64>,
 }
 
 impl LinkedBodyProperties {
+    /// Whether the link recorded all it inherits from the source body. A link saved by an earlier
+    /// version has not, so its design is read again even when the file is the same.
+    pub fn is_recorded(&self) -> bool {
+        self.faces.is_some() && self.given_mass.is_some()
+    }
+
     pub fn fingerprint(material: &UserMaterial) -> Result<String> {
         use sha2::{Digest, Sha256};
         let bytes = serde_json::to_vec(material).map_err(|e| DocError::Invalid(e.to_string()))?;
@@ -10270,16 +10292,6 @@ impl Document {
     /// ([`Self::body_masses`]); `None` when it weighs what its material says.
     pub fn body_mass(&self, body: &str) -> Option<f64> {
         self.body_masses.get(body).copied().filter(|m| m.is_finite() && *m > 0.0 && *m <= Self::MAX_BODY_MASS)
-    }
-
-    /// The mass a body weighs (kg) when `computed` is what its volume and material give: its
-    /// given mass, or `computed`; zero for a body left out of the mass. Where inertia is worked
-    /// out from the mass, it scales with it.
-    pub fn weighed_mass(&self, body: &str, computed: f64) -> f64 {
-        if !self.adds_mass(body) {
-            return 0.0;
-        }
-        self.body_mass(body).unwrap_or(computed)
     }
 
     pub fn collision_shape(&self, body: &str) -> CollisionShape {

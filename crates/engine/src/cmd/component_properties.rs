@@ -411,6 +411,7 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
             None => {}
         }
     }
+    crate::cmd::component_link::keep_mass_set_here(s, &bodies);
     let first = bodies.first().map(String::as_str).unwrap_or_default();
     let mut out = json!({"bodies": bodies, "include": s.doc.adds_mass(first)});
     if let Some(kg) = s.doc.body_mass(first) {

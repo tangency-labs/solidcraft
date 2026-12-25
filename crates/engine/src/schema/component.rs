@@ -2827,7 +2827,8 @@ pub struct BodyMassParams {
     /// physical properties, the bill of materials, the joint tools and every export: its centre
     /// of mass stays its shape's and its inertia scales with the mass; it keeps its material and
     /// look. One `body` only; `null` takes the given mass off (any bodies), so it weighs what its
-    /// material says again. Above 0, at most 1e9.
+    /// material says again. Above 0, at most 1e9. A body of a linked design has the mass given in
+    /// that design until this command sets the body here.
     #[serde(default)]
     pub mass: Option<f64>,
 }

@@ -1682,6 +1682,8 @@ struct SourceProperties {
     /// Names of the browser body groups from the top of the body's component folder down to the
     /// group holding it (empty when ungrouped), carried into the linked component (#26207).
     folder: Vec<String>,
+    /// The mass the design gives this body with `body.mass` (kg).
+    mass: Option<f64>,
 }
 
 struct LruNode<K, V> {
@@ -3783,7 +3785,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                 None => Vec::new(),
             };
             let folder = part.doc.model_body_group_path(source);
-            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder }
+            let mass = part.doc.body_mass(key);
+            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, mass }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -4264,6 +4267,54 @@ fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
     made_body_slots(s, feature).into_iter().filter(|(name, _)| alive.contains(name.as_str())).collect()
 }
 
+/// Records on the links that brought in `bodies` that `body.mass` set them in this design, so
+/// Update Links keeps the choice, also one that is what the linked design says today.
+pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
+    if s.doc.links.is_empty() {
+        return;
+    }
+    let chosen: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let makers: std::collections::HashSet<u64> =
+        s.model.state().bodies.iter().filter(|b| chosen.contains(b.name.as_str())).map(|b| b.feature).collect();
+    let mut set: Vec<(u64, usize)> = Vec::new();
+    for (component, link) in s.doc.links.iter().filter(|(_, link)| makers.contains(&link.feature)) {
+        let slots = linked_body_slots(s, link.feature).into_iter().filter(|(name, _)| chosen.contains(name.as_str()));
+        set.extend(slots.map(|(_, slot)| (*component, slot)));
+    }
+    for (component, slot) in set {
+        let Some(link) = s.doc_mut().links.get_mut(&component) else { continue };
+        // A link saved before links kept what they inherit has no entries yet.
+        if link.inherited.len() <= slot {
+            link.inherited.resize(slot.saturating_add(1), LinkedBodyProperties::default());
+        }
+        if let Some(body) = link.inherited.get_mut(slot) {
+            body.mass_set_here = true;
+        }
+    }
+}
+
+/// Gives the linked body `name` the mass its source body has, unless `body.mass` set it in this
+/// design, and records in `next` what the source says. Whether its mass changed.
+fn inherit_mass(s: &mut Session, name: &str, source: &SourceProperties, next: &mut LinkedBodyProperties) -> bool {
+    let here = s.doc.body_masses.get(name).copied();
+    // One that differs from what the link last took was set here, by a version that kept no record.
+    next.mass_set_here |= here != next.given_mass.and_then(|mass| mass.kg);
+    next.given_mass = Some(solidcraft_doc::LinkedMass { kg: source.mass });
+    if next.mass_set_here || here == source.mass {
+        return false;
+    }
+    match source.mass {
+        // Left out of the mass here: it takes none.
+        Some(_) if !s.doc.adds_mass(name) => {
+            next.mass_set_here = true;
+            return false;
+        }
+        Some(kg) => s.doc_mut().body_masses.insert(name.to_string(), kg),
+        None => s.doc_mut().body_masses.remove(name),
+    };
+    true
+}
+
 /// Every body the link feature `feature` made, a later feature's removals included, each with the
 /// slot of the linked body it came from. (Those still in the model when the feature has no result.)
 fn made_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
@@ -4466,7 +4517,7 @@ fn prune_removed_hidden_bodies(
 /// values are kept independently for material and appearance, so overriding one does not
 /// stop updates of the other. Session::execute makes this part of the command's undo step.
 fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperties]) -> Result<bool> {
-    inherit_properties_after(s, component, sources, &mut false)
+    inherit_properties_after(s, component, sources, true, &mut false)
 }
 
 /// [`inherit_properties`] for the links of one update, one after the other. `settled` tells
@@ -4474,7 +4525,11 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
 /// materials, so the consolidation this one starts with has nothing left to do (it finds no copy
 /// to merge, and prunes only the copies the links hold, which are referenced by being held).
 /// It is set once this link has ended the same way.
-fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], settled: &mut bool) -> Result<bool> {
+///
+/// Without `take_mass` the bodies keep the mass they have, and a link with no record of it stays
+/// so, for Update Links to read: opening a design ([`settle_old_links`]) has no undo step, so it
+/// must not change what the design weighs.
+fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], take_mass: bool, settled: &mut bool) -> Result<bool> {
     if !s.doc.links.contains_key(&component) {
         return Ok(false);
     }
@@ -4556,8 +4611,18 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         let (faces, face_changed) = inherit_faces(s, name, source, old);
         next.faces = Some(faces);
         changed |= face_changed;
+        if take_mass {
+            changed |= inherit_mass(s, name, source, &mut next);
+        }
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
+        }
+    }
+    // A body that a later feature removed is not visited above. Without a record, a link of an
+    // earlier version would have its design evaluated at every update.
+    if take_mass {
+        for body in inherited.iter_mut().filter(|body| body.faces.is_some()) {
+            body.given_mass.get_or_insert_default();
         }
     }
     if !appearance_changes.is_empty() {
@@ -6244,7 +6309,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
             settled_skip[slot] = true;
             continue;
         }
-        let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some()));
+        let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded));
         // An older link may have the same bodies without a record of the source's suppressions.
         let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
         let kept_faces = s
@@ -6505,7 +6570,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 let kept_faces = s
                     .doc
                     .feature(link.feature)
-                    .filter(|_| link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some())))
+                    .filter(|_| {
+                        link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded))
+                    })
                     .filter(|_| !holds_unsettled_expressions(&s.doc, comp, &link))
                     .map(|f| digest(f.link_faces.as_slice()));
                 if let Some((known, properties, metadata, body_names)) = kept_faces.and_then(|faces| {
@@ -6891,8 +6958,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 }
             }
             PostRefreshEntry::Inherit { comp, cname, properties, changed } => {
-                let changed =
-                    inherit_properties_after(s, comp, &properties, &mut settled)? || changed || tree_changed.get(&comp).copied().unwrap_or(false);
+                let changed = inherit_properties_after(s, comp, &properties, !only_if_unchanged, &mut settled)?
+                    || changed
+                    || tree_changed.get(&comp).copied().unwrap_or(false);
                 if changed {
                     updated.push(cname);
                 } else {
