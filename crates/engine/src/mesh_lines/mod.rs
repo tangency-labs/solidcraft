@@ -35,6 +35,7 @@ pub(crate) use projection::Path;
 pub(crate) use projection::View;
 pub(crate) use projection::clip;
 pub(crate) use scene::Index;
+pub(crate) use scene::Intervals;
 pub(crate) use scene::drawing;
 pub(crate) use scene::drawing_from;
 #[cfg(test)]
