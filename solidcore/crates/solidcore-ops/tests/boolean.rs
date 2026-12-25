@@ -9732,6 +9732,35 @@ fn a_block_whose_side_crosses_a_toruss_thin_ring_still_cuts_it() {
     }
 }
 
+/// solidcraft#31834: the common part of a ring and a block 2.2e-5 deep in its top whose side runs
+/// through the ring's axis is half of the thin ring there, 1.6402 of the first. An intersection of
+/// their faces is missed, and the whole ring, or the whole block, came back as a valid body. It is
+/// the thin part or a refusal, in either order.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_torus_and_a_block_through_its_axis_never_share_a_whole_body() {
+    all_fixes();
+    let (r, deep) = (8000.0, 2.2e-5_f64);
+    let h = (2.0 * r * deep).sqrt();
+    for major in [30000.0, 24000.0, 12000.0] {
+        let half = PI * major * (2.0 / 3.0) * (2.0 * h) * deep;
+        let reach = 3.0 * (major + r);
+        let torus = solidcore_ops::make_torus([0.0; 3], major, r).unwrap();
+        let block = make_box([0.0, -reach, r - deep], [reach, 2.0 * reach, r]).unwrap();
+        for (a, b) in [(&torus, &block), (&block, &torus)] {
+            match boolean_settled(a, b, BooleanOp::Intersect) {
+                Ok(made) => {
+                    let got = made.as_ref().map_or(0.0, volume);
+                    // (faces as large as the torus's: a few roundings of its volume)
+                    let rounding = 4e-15 * 2.0 * PI * PI * major * r * r;
+                    assert!((got - half).abs() <= rounding, "{major}: {got}, not {half}");
+                }
+                Err(e) => assert!(!matches!(e, Error::Internal(..)), "{major}: {e}"),
+            }
+        }
+    }
+}
+
 /// solidcraft#31834: planes only just deeper than the intersection tolerance (2e-5). The meridian's
 /// middle is past the tolerance and the points a quarter of the way in from either crossing, at
 /// three quarters of that depth, are not. The two crossings were called one, and the boolean was
