@@ -3946,7 +3946,7 @@ fn a_loft_whose_wall_passes_through_its_axis_is_refused() {
             .expect_err("the wall passes through the axis")
             .to_string();
         assert!(message.contains("through one point"), "{axis:?}: {message}");
-        let free = solidcore_ops::sweep::loft(&near, 2, true).unwrap();
+        let free = loft(&near, 2, true).unwrap();
         assert!(free.check(CheckLevel::All).unwrap().is_valid());
         let even = rings([(0.0, 8.0), (10.0, 6.0), (20.0, 5.0)]);
         lofted(&even, [LoftEnd::Free, end]);
