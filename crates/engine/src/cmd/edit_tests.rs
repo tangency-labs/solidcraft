@@ -6195,6 +6195,33 @@ fn package_without_history_clears_the_weld_sequence_with_the_welds() {
     assert!(out.session.doc.weld_sequence.is_empty(), "no sequence left pointing at welds that are gone");
 }
 
+/// Packaging without history leaves out the names only the history knew (#39588): of a step that was
+/// deleted, and of a body before it was renamed.
+#[test]
+fn package_without_history_leaves_out_the_names_of_deleted_steps_and_earlier_names_of_bodies() {
+    use crate::cmd::package_flatten::{FlattenOptions, flattened};
+
+    let mut s = flatten_assembly();
+    let spare =
+        json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Spare", "name": "CustomerStep"});
+    run(&mut s, "solid.box", spare);
+    run(&mut s, "timeline.delete", json!({"feature": "CustomerStep"}));
+    run(&mut s, "body.rename", json!({"body": "OtherBody", "name": "Body41"}));
+    run(&mut s, "body.rename", json!({"body": "Body41", "name": "Lid"}));
+    let text = |s: &Session| serde_json::to_string(&*s.doc).unwrap();
+    let design = text(&s);
+    assert!(design.contains("CustomerStep") && design.contains("Body41"), "the design itself keeps both names");
+
+    let out = flattened(&s, &FlattenOptions::default()).unwrap();
+    assert!(out.session.model.state().body("Lid").is_some(), "the body is there under the name it has now");
+    let copy = text(&out.session);
+    for name in ["CustomerStep", "Body41"] {
+        assert!(!copy.contains(name), "{name} is in the copy: {copy}");
+        assert!(!out.left_out.iter().any(|l| l.contains(name)), "{:?}", out.left_out);
+    }
+    assert_eq!(text(&s), design, "the design it came from is not changed");
+}
+
 /// `direction: null` on a hole (#24113) clears an explicit direction: the hole drills along its
 /// face's normal again, in one undoable step.
 #[test]

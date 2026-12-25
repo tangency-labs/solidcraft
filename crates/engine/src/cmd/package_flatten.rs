@@ -9,7 +9,8 @@
 //! drawings and timeline folders go. Components, their placements and names, the bodies' names,
 //! looks, materials and the assembly tree stay; joints stay with their face references moved to
 //! the base features' faces, unless they hold a mesh body. Everything left out is named in the
-//! reply, never dropped silently. The design passed in is not changed.
+//! reply, never dropped silently, but for the names of deleted features and earlier names of bodies:
+//! those are not in the copy, and the reply does not repeat them. The design passed in is not changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -233,6 +234,10 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.timeline_groups.clear();
     flat.plane_extents.clear();
     flat.browser_groups.clear();
+    // Names only the history knew: of deleted steps, and of bodies as they were called before. Nothing
+    // in the copy refers to them, and sent along they tell what the design was made from (#39588).
+    flat.deleted_feature_names.clear();
+    flat.reserved_body_names.clear();
     let keep = |b: &String| bodies.contains(b.as_str());
     flat.body_components.retain(|b, _| keep(b));
     flat.body_offsets.retain(|b, _| keep(b));
