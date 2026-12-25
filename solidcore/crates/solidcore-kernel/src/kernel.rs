@@ -461,16 +461,18 @@ impl ContactReadings {
     /// an operation that failed may succeed by one: none where no curve was in doubt.
     pub fn other_curves(&self) -> impl Iterator<Item = DoubtfulCurves> {
         let given = self.given.load(Ordering::Relaxed);
+        let has = |bit: u8| given & bit != 0;
+        let (kept, dropped) = (has(Self::SHARED_RUN_KEPT), has(Self::LOOSE_END_DROPPED));
         [
+            (kept || dropped, DoubtfulCurves::SharedRuns),
+            // (with no loose end, both choices drop the same)
             (
-                Self::SHARED_RUN_KEPT | Self::LOOSE_END_DROPPED,
-                DoubtfulCurves::SharedRuns,
+                has(Self::LOOSE_END_KEPT) || (kept && dropped),
+                DoubtfulCurves::All,
             ),
-            (Self::LOOSE_END_KEPT, DoubtfulCurves::All),
         ]
         .into_iter()
-        .filter(move |(bits, _)| given & bits != 0)
-        .map(|(_, other)| other)
+        .filter_map(|(differs, other)| differs.then_some(other))
     }
 }
 
@@ -3705,6 +3707,27 @@ mod tests {
             UpstreamFixes::all().flags().count(),
             UpstreamFixes::NAMES.len()
         );
+    }
+
+    /// Each choice that would drop other curves than were dropped is offered, and no other.
+    #[test]
+    fn the_other_choices_of_doubtful_curves_differ_from_the_one_made() {
+        use DoubtfulCurves::{All, SharedRuns};
+        let offered = |run_kept: bool, ends: &[bool]| {
+            let r = ContactReadings::default();
+            if run_kept {
+                r.note_shared_run_kept();
+            }
+            ends.iter().for_each(|&dropped| r.note_loose_end(dropped));
+            r.other_curves().collect::<Vec<_>>()
+        };
+        assert_eq!(offered(false, &[]), []);
+        assert_eq!(offered(true, &[]), [SharedRuns]);
+        assert_eq!(offered(false, &[true]), [SharedRuns]);
+        assert_eq!(offered(false, &[false]), [All]);
+        assert_eq!(offered(true, &[true]), [SharedRuns, All]);
+        assert_eq!(offered(true, &[false]), [SharedRuns, All]);
+        assert_eq!(offered(false, &[true, false]), [SharedRuns, All]);
     }
 
     #[test]

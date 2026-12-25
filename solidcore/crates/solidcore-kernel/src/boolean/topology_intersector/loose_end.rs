@@ -112,16 +112,24 @@ fn faces_run_together<O: ClassObject>(
     tol: f64,
 ) -> Result<bool> {
     let (f1, f2, _, fi, _) = pair;
-    let [_, uv1, uv2] = &fi.cc_curves;
+    let [curves, uv1, uv2] = &fi.cc_curves;
     let Some(cc) = fi.cc1.get(ci) else {
         return Ok(false);
     };
+    // (a curve without a hit has no classification, so the lists don't run along with those;
+    // and one that lost a curve names none)
+    let Some(at) = curves.iter().position(|&h| Some(h) == cc.curve()) else {
+        return Ok(false);
+    };
+    if uv1.len() != curves.len() || uv2.len() != curves.len() {
+        return Ok(false);
+    }
     let interval = cc.at(0)?.interval;
     let normal = |f: O, uv: &[O], t: f64| -> Result<Option<Vec3>> {
         let Some((b, id)) = face_of(g, f) else {
             return Ok(None);
         };
-        let Some(curve) = uv.get(ci).and_then(|&h| g.curve(h)) else {
+        let Some(curve) = uv.get(at).and_then(|&h| g.curve(h)) else {
             return Ok(None);
         };
         let (Some(surface), Some(p)) = (
