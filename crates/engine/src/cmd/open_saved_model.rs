@@ -1410,6 +1410,15 @@ fn keep_bodies(
     if candidates.is_empty() && (total > 0 || used.is_empty()) {
         return (warnings, BTreeMap::new());
     }
+    // Rebuilt bodies that are a saved one under another name, by the saved one: where the rebuild
+    // finds a body more, those after it are named one on, and the last has no saved body of its name
+    // to be replaced by. Kept as well as the saved one, it would be in the design twice (#39055).
+    let mut renamed: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for extra in rebuilt.bodies.iter().filter(|b| saved_state.body(&b.name).is_none() && linked_component(&before.doc, b).is_none()) {
+        if let Some((body, ..)) = candidates.iter().find(|(body, ..)| difference(body, Some(extra)).is_none()) {
+            renamed.entry(body.name.as_str()).or_default().push(extra.name.clone());
+        }
+    }
     // A step edited since the design opened makes what the edit asks for, not what was saved.
     let steps: BTreeSet<u64> = model.built_features().into_iter().filter(|id| opened.feature(*id) == before.doc.feature(*id)).collect();
     let mut of_saved = made_of_saved(&before.doc, &steps, saved_state, &rebuilt);
@@ -1429,6 +1438,7 @@ fn keep_bodies(
             if !*still_built {
                 removed.remove(&body.name);
             }
+            removed.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
             let removed: Vec<BodyName> = removed.into_iter().map(BodyName).collect();
             match keep_body(&mut doc, &before.doc, body, &removed, frozen) {
                 Ok(k) => kept.push(Kept { index: i, why: why.clone(), ..k }),
