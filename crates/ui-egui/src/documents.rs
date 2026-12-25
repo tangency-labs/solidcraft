@@ -3910,6 +3910,8 @@ pub fn request_quit(app: &mut SolveApp) {
     if app.file_picker_busy() || app.docs.closing_busy.is_some() {
         return;
     }
+    // Someone is here to answer: the background programs at work are asked about.
+    app.updater.at_quit.unattended = false;
     if app.docs.quitting.is_none() {
         // Quit replaces a pending tab-close group with this window's complete set. The
         // legacy preference keeps an existing individual question before moving on.
@@ -8183,29 +8185,26 @@ mod tests {
     #[test]
     fn inspection_snapshots_drop_stale_sampled_geometry_but_keep_requested_settings() {
         use cad_values::Vec3;
-        use solidcraft_engine::{CombPick, CombView, IsoPick, SurfaceAnalysis};
+        use solidcraft_engine::{IsoPick, SurfaceAnalysis};
         let mut session = solidcraft_engine_app::session();
+        session.execute("solid.cylinder", &serde_json::json!({"name": "Cylinder", "radius": 10, "height": 20})).unwrap();
+        session.execute("inspect.curvature_comb", &serde_json::json!({"edges": [[10, 0, 20]], "density": 4})).unwrap();
         session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0 });
         session.colored_components = Some(());
         session.isocurves = vec![IsoPick { body: "Body1".into(), at: Vec3::ZERO, count: 4 }];
-        session.comb = Some(CombView {
-            picks: vec![CombPick::Edge { at: Vec3::ZERO }],
-            density: 4,
-            length: 1.0,
-            fixed_scale: None,
-            scale: 1.0,
-            teeth: vec![vec![[Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)]]],
-        });
+        let before = session.comb().unwrap();
         let saved = session.inspect();
         session.revision += 1;
         session.set_inspect(saved.clone());
-        assert!(session.comb.is_some(), "a view-only revision preserves sampled geometry");
-        session.doc_mut().name.push_str(" changed");
+        assert!(std::sync::Arc::ptr_eq(&before, &session.comb().unwrap()), "a view-only revision preserves sampled geometry");
+        session.execute("timeline.edit", &serde_json::json!({"feature": "Cylinder", "set": {"radius": "6"}})).unwrap();
         session.set_inspect(saved);
         let comb = session.comb.as_ref().unwrap();
-        assert!(comb.teeth.is_empty(), "a changed document cannot restore old comb teeth");
+        let reading = session.comb().unwrap();
+        assert_ne!(before.teeth, reading.teeth, "a changed document cannot restore old comb teeth");
+        assert_eq!(reading.teeth[0].len(), 4);
         assert_eq!(comb.density, 4, "the requested comb settings remain available");
-        assert_eq!(comb.picks, vec![CombPick::Edge { at: Vec3::ZERO }]);
+        assert_eq!(comb.picks.len(), 1);
         assert!(session.continuity.is_empty());
         assert_eq!(session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0 }));
         assert!(session.colored_components.is_some());

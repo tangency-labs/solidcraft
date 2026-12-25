@@ -73,7 +73,7 @@ original geometric reference independently of those choices.
 
 Booleans run in SMLib, with no retries or fallbacks: a Boolean SMLib cannot do exactly is an
 error that names why, never a nudged or approximate result. The retry reports the old kernel's Booleans
-kept (`boolean_diagnostics` in `timeline.inspect` and `doc.inspect`) are gone with them.
+kept (`boolean_diagnostics` in `timeline.inspect` and `document.inspect`) are gone with them.
 
 ## Results
 
