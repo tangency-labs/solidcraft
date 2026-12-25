@@ -18,7 +18,13 @@ const LABEL: &str = "Create Sketch from Section";
 /// The entry of a cut face's menu: a sketch on the cut `on`, the one under the pointer (of a
 /// slice, the wall that was clicked). None while a sketch is edited.
 pub(crate) fn menu_item(app: &SolveApp, on: SectionPlane) -> Option<Item> {
-    app.session.active_sketch.is_none().then(|| crate::context_menu::cmd(app, CMD, LABEL).with(params(on, crate::context_menu::sel_bodies(app))))
+    if app.session.active_sketch.is_some() {
+        return None;
+    }
+    // Every body selected at once is what the command takes by itself; named one by one they may be
+    // more than a list can hold.
+    let bodies = if app.session.all_bodies_selected() { Vec::new() } else { crate::context_menu::sel_bodies(app) };
+    Some(crate::context_menu::cmd(app, CMD, LABEL).with(params(on, bodies)))
 }
 
 /// The button of the Section Analysis dialog `d`, on the plane it shows; off until it has one.

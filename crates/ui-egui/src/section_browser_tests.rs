@@ -893,6 +893,21 @@ fn a_cut_faces_menu_makes_a_sketch_from_a_section() {
     pick(&mut h, "Create Sketch from Section");
     assert!(h.app.session.model.state().sketches.is_empty(), "the plane does not cut the selected body");
     assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("Aside")), "{:?}", h.app.status);
+    // Every body selected at once is asked for as such: a list of more than 10,000 names is refused.
+    menu_at(&mut h, [22.0, 20.0, 10.0]);
+    let entry = |h: &Harness| {
+        let items = context_menu::items(&h.app, &Target::Viewport);
+        items.iter().find(|i| i.id == "sketch.from_section").expect("Create Sketch from Section").clone()
+    };
+    let bodies = |item: &crate::ui_kit::Item| item.params.as_ref().and_then(|p| p.get("bodies").cloned());
+    assert_eq!(bodies(&entry(&h)), Some(json!(["Aside"])));
+    h.app.session.clear_selection();
+    h.app.session.selection_all_bodies = true;
+    let item = entry(&h);
+    assert_eq!(bodies(&item), None);
+    context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
+    h.frames(3);
+    assert_eq!(sketched_areas(&h), [600.0], "the cut of the box, the one body there");
 }
 
 /// #17996: the Section Analysis dialog's button sketches the plane the dialog shows, before the
