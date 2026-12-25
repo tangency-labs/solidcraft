@@ -1488,5 +1488,7 @@ fn a_cut_face_is_measured_but_is_no_face_of_the_body() {
     h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
     assert_eq!(cut_faces(&h).len(), 1);
     h.app.start("solid.shell");
+    h.frames(3);
     assert_eq!(refused(&h), Some("cut_face.no_model_face"));
+    assert!(crate::scenario::rect_of("dialog:pick_refused").is_some(), "it is read under the form, though the thickness has the keyboard");
 }

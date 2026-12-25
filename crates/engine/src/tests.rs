@@ -5951,7 +5951,7 @@ fn a_cut_face_is_picked_and_measured() {
     assert!(back.dist(Vec3::Y) < 2e-6, "{back:?}");
 
     // It is no face of the body: deleting it is refused with the reason, and nothing changed.
-    let e = s.execute("edit.delete", &json!({})).unwrap_err().to_string();
+    let e = s.execute("selection.delete", &json!({"items": s.selection})).unwrap_err().to_string();
     assert!(e.contains("belongs to the Section Analysis"), "{e}");
     assert!(Arc::ptr_eq(&doc, &s.doc));
 }
