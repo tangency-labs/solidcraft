@@ -1,7 +1,8 @@
 //! Translate's Stop at contact: one component moves along the typed distances until one of its
 //! bodies first comes within the clearance of another body. The dialog only fills in
 //! `occurrence.move`'s `until_contact` and reads the reply. The command finds the stop, on the
-//! preview's worker and beside the window on OK, so the window never waits for the search.
+//! preview's worker and beside the window on OK, so the window never waits for the search. The
+//! browser runs both on the window's own thread, so the option is not available there.
 
 use super::{
     Kind, MoveConstraint, OBJECT_BODIES, Step, TRANSLATE, captures, chain, constraint, copies, expanded_placements, is_grounded, items, len, object,
@@ -157,9 +158,12 @@ fn moves_bodies(d: &Dialog) -> bool {
     if picks.is_empty() { object(d) == OBJECT_BODIES } else { picks.iter().any(|s| !matches!(s, Sel::Occurrence { .. })) }
 }
 
-/// Why the picks and options can't stop at contact: the command moves one free component, from
-/// where it stands, and captures it.
+/// Why the move can't stop at contact: the search needs a thread beside the window, and the
+/// command moves one free component, from where it stands, and captures it.
 pub(super) fn unavailable(app: &SolveApp, d: &Dialog) -> Option<&'static str> {
+    if cfg!(target_arch = "wasm32") {
+        return Some("move.stop_needs_desktop");
+    }
     if moves_bodies(d) {
         return Some("move.stop_needs_component");
     }
