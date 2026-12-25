@@ -1474,7 +1474,13 @@ impl Sketch {
     }
 
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
-        if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
+        if in_range(p) {
+            Ok(p)
+        } else if p.is_finite() {
+            Err(SketchError::Invalid(format!("the point {:?} is outside the range of a sketch (+-{MAX_COORD} mm)", [p.x, p.y])))
+        } else {
+            Err(SketchError::Invalid("a point of a sketch must have finite coordinates".into()))
+        }
     }
 
     /// Add a free point (or reuse an existing one within `merge_tol` of `p` when `merge_tol > 0`).
