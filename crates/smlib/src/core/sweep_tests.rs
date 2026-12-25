@@ -530,6 +530,44 @@ fn sweep_placed_reports_the_motions() {
     check_motions(&turned, &quarter_turn());
 }
 
+/// A path of two lines that turns by 1e-6 where they meet, as rounded coordinates leave a straight
+/// one: the disc of radius 1 sweeps one wall (3 faces with the caps) and ends where the path ends,
+/// 1e-5 off the first line. Every section square to x is the disc, so V = π · 20.
+#[test]
+fn a_sweep_along_two_nearly_collinear_lines_ends_where_its_path_does() {
+    let (placed, faces, size) = timed("nearly collinear", || {
+        let disc = [circle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0)];
+        let path = [line([0.0; 3], [10.0, 0.0, 0.0]), line([10.0, 0.0, 0.0], [20.0, 1e-5, 0.0])];
+        let (b, placed) = sweep_placed(&disc, &path, SweepFrame::Follow, true).unwrap();
+        (placed, counts(&b).unwrap()[0], volume(&b, 1e-8).unwrap())
+    });
+    assert!(near(placed[2].t, [20.0, 1e-5, 0.0]), "{placed:?}");
+    assert_eq!(faces, 3);
+    assert!(rel(size, 20.0 * PI) < 1e-9, "{size}");
+}
+
+/// A line, then a quarter turn about z of radius 10, turning with the path: a disc of radius 1 is
+/// swept exactly piece by piece, a cylinder and a torus between two caps, V = π (10 + 10 π/2). The
+/// motions are none, half of the path's length (all of the line, then (5π/2 - 5)/10 of a radian)
+/// and all of it.
+#[test]
+fn a_line_into_an_arc_sweeps_a_cylinder_and_a_torus() {
+    let (placed, got, size) = timed("line into arc", || {
+        let Op::Sweep(profile, path, frame, cap) = case("sweep_along_a_bent_path").op else { panic!() };
+        let (b, placed) = sweep_placed(&profile, &path, frame, cap).unwrap();
+        let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap();
+        (placed, kinds(&rec), volume(&b, 1e-8).unwrap())
+    });
+    assert_eq!(got, BTreeMap::from([("cylinder".to_owned(), 1), ("plane".to_owned(), 2), ("torus".to_owned(), 1)]));
+    assert!(rel(size, PI * (10.0 + 10.0 * FRAC_PI_2)) < 1e-9, "{size}");
+    // turned by `a` about z through (10, 10, 0), after the move of 10 along x
+    let turned = |a: f64| {
+        let (c, s) = (a.det_cos(), a.det_sin());
+        Affine { m: [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]], t: [10.0 + 10.0 * s, 10.0 - 10.0 * c, 0.0] }
+    };
+    check_motions(&placed, &[translate([0.0; 3]), turned((2.5 * PI - 5.0) / 10.0), turned(FRAC_PI_2)]);
+}
+
 /// A diagonal 10 above a 10 x 10 x 10 box's top, projected down onto the top: the same diagonal
 /// at z = 10.
 #[test]
