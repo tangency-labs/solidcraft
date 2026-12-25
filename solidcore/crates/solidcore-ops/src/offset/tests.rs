@@ -24872,6 +24872,83 @@ fn a_snap_fit_arm_open_at_its_top_keeps_the_wall_of_its_hooks_slope() {
     }
 }
 
+/// The opening of a snap-fit arm between its hook and a wall that leans back at the far side,
+/// over a back wall x = -4. In the section the leaning wall's inset meets the open plane at
+/// `x = -t / n`, `n` the x part of its normal, and the back wall's inset is `x = t - 4`. Up to
+/// `t = 4 / (1 + 1 / n)` = 1.950 the cavity is the section with each line but the open one moved
+/// in by `t`; the hook's flat and the wall's top have no inset left. Past it the back wall's
+/// inset ends the cavity above the open plane, which is refused rather than cut into that wall.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn a_shell_open_between_a_hook_and_a_leaning_wall_keeps_the_back_wall_or_is_refused() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let (flat, open_line, top) = (4, 5, 7);
+    let at = [
+        [-4.0, -2.0],
+        [0.0, 0.0],
+        [14.231, 0.0],
+        [14.231, 3.193028],
+        [12.711, 4.795],
+        [12.711, 3.501],
+        [0.0, 3.501],
+        [-1.173, 7.132],
+        [-4.0, 9.001],
+    ];
+    let next = |i: usize| at[(i + 1) % at.len()];
+    let profile: Vec<Curve> = (0..at.len())
+        .map(|i| Curve::Line {
+            start: [at[i][0], at[i][1], 0.0],
+            end: [next(i)[0], next(i)[1], 0.0],
+        })
+        .collect();
+    let area = |p: &[[f64; 2]]| {
+        let ends = p.iter().zip(p.iter().cycle().skip(1));
+        ends.map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() / 2.0
+    };
+    let depth = 11.904;
+    let outside = depth * area(&at);
+    for t in [1.6, 1.8, 1.9573] {
+        let up = [0.0, 0.0, 1.0];
+        let b = extrude(&profile, up, depth, 0.0, DraftCorner::Curvature, true).unwrap();
+        assert!(rel(volume(&b), outside) < 1e-12, "{}", volume(&b));
+        let o = order(&b);
+        let open = through(&b, &o, [6.0, 3.501, depth / 2.0]);
+        let result = shell(&b, &o, &[open], -t);
+        if t > 1.95 {
+            assert!(result.is_err(), "{t}");
+            assert!(rel(volume(&b), outside) < 1e-12, "{t}: left changed");
+            continue;
+        }
+        result.unwrap_or_else(|e| panic!("{t}: {e:?}"));
+        // each line as its outward normal and distance, moved in
+        let lines: Vec<[f64; 3]> = (0..at.len())
+            .filter(|&i| i != flat && i != top)
+            .map(|i| {
+                let (x, y) = (next(i)[0] - at[i][0], next(i)[1] - at[i][1]);
+                let long = x.hypot(y);
+                let n = [y / long, -x / long];
+                let inset = if i == open_line { 0.0 } else { t };
+                [n[0], n[1], n[0] * at[i][0] + n[1] * at[i][1] - inset]
+            })
+            .collect();
+        let cavity: Vec<[f64; 2]> = lines
+            .iter()
+            .zip(lines.iter().cycle().skip(1))
+            .map(|(a, b)| {
+                let det = a[0] * b[1] - b[0] * a[1];
+                [
+                    (a[2] * b[1] - b[2] * a[1]) / det,
+                    (a[0] * b[2] - b[0] * a[2]) / det,
+                ]
+            })
+            .collect();
+        let want = outside - (depth - 2.0 * t) * area(&cavity);
+        assert!(rel(volume(&b), want) < 1e-9, "{t}: {} {want}", volume(&b));
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{t}");
+    }
+}
+
 /// The capsule of [`capsule_with_its_rim_in_three`] with a cube of side 1 cut from its rim at
 /// x = -5, shelled 1 inward and open at the dome (#34220). The cut leaves two rim pieces on the
 /// same wall, 1 apart across the notch: not pieces of one edge that a seam splits. The dome does

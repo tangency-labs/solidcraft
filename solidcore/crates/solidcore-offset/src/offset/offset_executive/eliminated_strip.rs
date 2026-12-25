@@ -990,8 +990,9 @@ fn meets_open_face(
 
 /// Whether `x`, on the open face `open` carried past the strip `p`, lies farther than `d`
 /// inside each inset face beside `open` that runs along `along`. A wall that rises from the
-/// open face at a reflex edge moves away from the opening, so `x` need only be in front of it.
-/// `false` where that cannot be told.
+/// open face at a reflex edge moves away from the opening, so `x` need only be in front of it,
+/// and the inset of the wall must reach the open plane ([`rising_inset_reaches`]). `false`
+/// where that cannot be told.
 fn inside_sides(
     b: &Brep,
     p: FaceId,
@@ -1006,6 +1007,9 @@ fn inside_sides(
         return Ok(false);
     };
     let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(false);
+    };
+    let Some(top) = plane(b, open)? else {
         return Ok(false);
     };
     let uses = eu::loopuse_edgeuses(b, *lu)?;
@@ -1039,7 +1043,10 @@ fn inside_sides(
             None => return Ok(false),
         };
         let clear = if rises {
-            ahead > tolerance
+            let Some(foot) = end_point(b, u)? else {
+                return Ok(false);
+            };
+            ahead > tolerance && rising_inset_reaches(b, g, side, [open, p], top, foot, d, unmoved)?
         } else {
             ahead < -d - tolerance
         };
@@ -1049,6 +1056,68 @@ fn inside_sides(
         bounded = true;
     }
     Ok(bounded)
+}
+
+/// Whether the inset of the wall `g` (plane `side`), which rises from the open face at `foot`,
+/// still bounds the cavity where it meets the open plane `top`. Where `g` leans back over a
+/// thin wall, the inset of the face behind it can cross that of `g` above the open plane, and
+/// the cavity ends at the crossing. So the meeting line must be inside the inset of each face
+/// next to `g` that has the opening behind it; one beyond a round stands for the round. Of a
+/// wall that does not lean back this needs no answer from a neighbour that is not a plane, as
+/// the two insets then part towards the opening. `false` where it cannot be told.
+#[allow(clippy::too_many_arguments)]
+fn rising_inset_reaches(
+    b: &Brep,
+    g: FaceId,
+    side: Plane,
+    skip: [FaceId; 2],
+    top: Plane,
+    foot: Point3,
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let along = side.normal.cross(top.normal);
+    let leans = side.normal.dot(top.normal) > gamma(64);
+    let (Some(meets), Some(fu)) = (
+        meet_on_open(foot, side, top, d),
+        face2::outer_faceuse(b, g)?,
+    ) else {
+        return Ok(false);
+    };
+    for &lu in &b.faceuse(fu)?.loopuses {
+        for u in eu::loopuse_edgeuses(b, lu)? {
+            let Some((_, mut r)) = neighbour(b, g, u)? else {
+                return Ok(false);
+            };
+            if skip.contains(&r) {
+                continue;
+            }
+            let mut behind = plane(b, r)?;
+            if behind.is_none() {
+                if let Some((_, _, next)) = across(b, r, g)? {
+                    (r, behind) = (next, plane(b, next)?);
+                }
+            }
+            let Some(behind) = behind else {
+                if leans {
+                    return Ok(false);
+                }
+                continue;
+            };
+            // an end of the section, or a face the opening is in front of (over a window)
+            if behind.normal.dot(along).abs() > gamma(64)
+                || behind.normal.dot(foot - behind.origin) >= -tolerance
+            {
+                continue;
+            }
+            let inset = if unmoved.contains(&r) { 0.0 } else { d };
+            if behind.normal.dot(meets - behind.origin) >= -inset - tolerance {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Encloses a stored coordinate by `f64::EPSILON * |x|` so decisions at large absolute
