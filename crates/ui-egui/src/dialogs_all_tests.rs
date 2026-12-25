@@ -2461,8 +2461,11 @@ fn surface_extrude_rows_follow_the_direction_the_taper_and_the_start() {
     use crate::dialogs_surface::Surf;
     let with = |side: usize, lean: &'static str, starts: bool| {
         move |d: &mut Dialog| {
-            let Kind::Surface(Surf::Extrude { direction, taper, taper_present, offset_start, .. }) = &mut d.kind else { panic!("surface extrude") };
-            (*direction, *taper, *taper_present, *offset_start) = (side, lean.into(), lean != "0 deg", starts);
+            let Kind::Surface(Surf::Extrude { direction, taper, taper_present, offset_start, show_advanced, .. }) = &mut d.kind else {
+                panic!("surface extrude")
+            };
+            (*direction, *taper, *taper_present) = (side, lean.into(), lean != "0 deg");
+            (*offset_start, *show_advanced) = (starts, starts);
         }
     };
     let check = |labels: &[&str], absent: &[&str], set: &dyn Fn(&mut Dialog)| check_form_with("surface.extrude", labels, absent, set);

@@ -9542,8 +9542,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis: fresh, .. }),
         ) => *axis = fresh.clone(),
         // The corner rule and the taper come back; what the edited feature was saved with does not.
-        (Kind::Surface(crate::dialogs_surface::Surf::Extrude { corner_saved, taper_kept, .. }), _) => {
-            (*corner_saved, *taper_kept) = (false, false);
+        // A start that comes back opens the section it is in.
+        (Kind::Surface(crate::dialogs_surface::Surf::Extrude { corner_saved, taper_kept, offset_start, show_advanced, .. }), _) => {
+            (*corner_saved, *taper_kept, *show_advanced) = (false, false, *offset_start);
         }
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;

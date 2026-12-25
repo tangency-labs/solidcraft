@@ -150,7 +150,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// `distance2`: Two Sides' second distance. `corner`: how the taper closes a sharp
             /// corner (none: the command chooses); `corner_saved`: the edited feature has a rule,
             /// which the command can change but not take off. `start`: how far from the sketch
-            /// the walls begin, while `offset_start`.
+            /// the walls begin, while `offset_start`. `show_advanced`: open Advanced, which
+            /// holds Start, once when the window is next drawn (a start is in use).
             Extrude {
                 distance: String,
                 direction: usize,
@@ -165,6 +166,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 corner_saved: bool,
                 start: String,
                 offset_start: bool,
+                show_advanced: bool,
             },
             /// `axis`: a stored {origin, dir} axis, used while no axis is picked. `angle2`: how far
             /// to turn the other way, while `two_sides`.
@@ -755,6 +757,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             corner_saved: false,
             start: crate::dialogs::length_default(&app.session, "5"),
             offset_start: false,
+            show_advanced: false,
         },
         "surface.revolve" => {
             Surf::Revolve { angle: "360 deg".into(), symmetric: false, two_sides: false, angle2: REVOLVE_ANGLE_2.into(), axis: None }
@@ -937,6 +940,7 @@ pub(crate) fn rows(
             corner_saved,
             start,
             offset_start,
+            show_advanced,
         } => {
             let mut extent = if *to_object {
                 1
@@ -1029,15 +1033,14 @@ pub(crate) fn rows(
                 }
             }
             // Extrude's Start, without From Object, which a surface extrude does not take yet.
-            let expanded = *offset_start;
-            let mut start_mode = usize::from(expanded);
+            let mut start_mode = usize::from(*offset_start);
             let [plane, offset, _] = crate::dialogs::EXTRUDE_STARTS;
             let starts = [plane, offset];
             let mut fields = vec![Field::choice("se_start", "Start", &mut start_mode, &starts)];
-            if expanded {
+            if *offset_start {
                 fields.push(Field::expr("start_offset", "Offset", start, ""));
             }
-            enter |= render(host, [Field::section("se_advanced", "Advanced", expanded, fields)]);
+            enter |= render(host, [Field::section("se_advanced", "Advanced", false, fields).reveal(std::mem::take(show_advanced))]);
             *offset_start = start_mode == 1;
         }
         Surf::Untrim { holes, outer, in_place, .. } => {
@@ -1616,6 +1619,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             corner_saved,
             start,
             offset_start,
+            ..
         } => {
             need(0, "profiles or curves to extrude")?;
             let mut p = sheet_picks(app, items(inputs, 0))?;
@@ -2507,6 +2511,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 corner_saved: extent.corner.is_some(),
                 start: length_or(extent.start_offset.as_deref(), "5"),
                 offset_start: extent.start_offset.is_some(),
+                show_advanced: extent.start_offset.is_some(),
             };
             let mut ins = inputs(&k);
             if let Some(input) = ins.first_mut() {

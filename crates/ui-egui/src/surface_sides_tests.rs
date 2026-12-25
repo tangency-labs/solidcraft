@@ -292,6 +292,46 @@ fn surface_extrude_starts_at_an_offset_and_goes_back_to_the_profile_plane() {
     assert_eq!(extent(&h).start_offset, None, "the start stays off");
 }
 
+/// The window remembers Advanced as it was left, folded by a plain extrude too: one saved with a
+/// start opens it once, leaves it folded after that if the user folds it, and opens it again the
+/// next time it is edited. A start remembered for a new extrude opens it as well.
+#[test]
+fn surface_extrude_opens_advanced_for_a_saved_start_after_a_plain_one_left_it_folded() {
+    let mut h = walls(json!({"distance":"10 mm"}));
+    h.app.run("surface.extrude", json!({"sketch":"Base","distance":"10 mm","start_offset":"3 mm","name":"Raised","body_name":"High"})).unwrap();
+    h.frames(4);
+    let edit = |h: &mut Harness, feature: &str| {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":feature}})).unwrap();
+        h.frames(8);
+    };
+    edit(&mut h, "Wall");
+    assert!(!shown(&mut h, "Start"), "a plain extrude leaves Advanced folded");
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    h.frames(4);
+
+    for _ in 0..2 {
+        edit(&mut h, "Raised");
+        assert!(shown(&mut h, "Start") && shown(&mut h, "Offset"), "the saved start is in view");
+        h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+        h.frames(8);
+        assert!(!shown(&mut h, "Start") && !shown(&mut h, "Offset"), "folded by the user, it stays folded");
+        ok(&mut h);
+        let FeatureKind::SurfaceExtrude { extent, .. } = &h.app.session.doc.find_feature("Raised").unwrap().kind else { panic!("surface extrude") };
+        assert_eq!(extent.start_offset.as_deref(), Some("3 mm"));
+    }
+
+    h.app.preferences.remember_dialog_values = true;
+    edit(&mut h, "Raised");
+    let raised = h.app.dialog.clone().unwrap();
+    h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    h.frames(4);
+    crate::dialogs::remember(&mut h.app, &raised);
+    h.step(&json!({"start":"surface.extrude"})).unwrap();
+    h.frames(8);
+    assert!(shown(&mut h, "Offset"), "the remembered start is in view");
+}
+
 /// Corners shows while the taper leans the walls. Automatic saves no rule; a saved rule can be
 /// changed but, as the command cannot take it off, Automatic is not offered then.
 #[test]
