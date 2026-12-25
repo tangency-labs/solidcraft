@@ -486,6 +486,33 @@ fn axis_through_an_edge() {
     assert!(s.execute("construct.axis.edge", &json!({"edge": {"edge": [65, 0, 10]}})).is_err());
 }
 
+/// A hinge: a pin of radius 4 about y = 33, z = 4, made first, and a leaf standing in it from
+/// z = 7. The leaf's end edge is picked at (40, 30.5, 7), where the pin's
+/// rim is 4 - sqrt(2.5² + 3²) = 0.095 away. The rim is within reach of the pick, but the axis is
+/// the leaf's edge. So too between two plates 0.1 apart, where both edges are straight.
+#[test]
+fn axis_through_an_edge_beside_another_bodys_edge_takes_the_nearer() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [33, 4], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 29, 7], "length": 40, "width": 3, "height": 30, "body_name": "Leaf"}));
+    run(&mut s, "construct.axis.edge", json!({"edge": {"edge": [40, 30.5, 7]}, "name": "E"}));
+    let (o, d) = axis(&s, "E");
+    assert!(parallel(d, Vec3::Y) && on_line(o, d, Vec3::new(40.0, 29.0, 7.0)), "{o:?} {d:?}");
+
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 3, "height": 30, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 3.1, 0], "length": 40, "width": 3, "height": 30, "body_name": "B"}));
+    for y in [3.0, 3.1] {
+        let name = format!("At {y}");
+        run(&mut s, "construct.axis.edge", json!({"edge": {"edge": [20, y, 30]}, "name": name}));
+        let (o, d) = axis(&s, &name);
+        assert!(parallel(d, Vec3::X) && on_line(o, d, Vec3::new(0.0, y, 30.0)), "{y}: {o:?} {d:?}");
+    }
+}
+
 /// Every axis reports the command that made it and the parameter each of its saved references
 /// belongs under (`picked_axis_refs`), which is what Edit Feature fills the command's form from.
 #[test]

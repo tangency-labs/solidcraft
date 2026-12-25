@@ -2439,12 +2439,18 @@ impl GeoRef {
                 }
             }
             GeoRef::Edge { at, name: name @ None } => {
+                // The nearest body, as [`edge_pick`] finds the edge: another body's edge may lie
+                // within reach too. Of edges that coincide, the first body's.
+                let mut nearest: Option<(f64, &ModelBody)> = None;
                 for b in bodies(st) {
                     let tol = (b.body.size() * 1e-3).max(1e-3);
-                    if b.body.nearest_edge(*at, tol).ok().flatten().is_some_and(|(_, d)| d <= tol * 10.0) {
-                        *name = crate::naming::edge_names_at(b, &[*at]).into_iter().next().filter(|n| !n.is_empty());
-                        break;
+                    let Some((_, d)) = b.body.nearest_edge(*at, tol).ok().flatten() else { continue };
+                    if d <= tol * 10.0 && nearest.is_none_or(|(best, _)| d < best - 1e-6) {
+                        nearest = Some((d, b));
                     }
+                }
+                if let Some((_, b)) = nearest {
+                    *name = crate::naming::edge_names_at(b, &[*at]).into_iter().next().filter(|n| !n.is_empty());
                 }
             }
             GeoRef::Vertex { at, edges: edges @ None } => {
