@@ -19,9 +19,14 @@
 //! straight section fold at the wedge) are not an error: [`Section::NoChamfer`] says so, and
 //! the caller measures the size on the straight section instead.
 //!
+//! A cone's section square to an edge is no circle, and it changes along the edge as the cone
+//! narrows. Beside a flat its two distances are measured on that section itself, at the one
+//! station the caller names ([`beside_a_cone`]).
+//!
 //! Not upstream (solidcore's). Deviations: none. No recursion.
 
 use crate::error::{Result, SolidError};
+use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::det;
 use crate::surface::procedural_blend::chamfer::ChamferSize;
 
@@ -373,6 +378,110 @@ pub(crate) fn knife(kappa: [f64; 2], distances: [f64; 2]) -> Result<Section> {
     })
 }
 
+/// A cone about the unit `axis` through `origin`, of radius `radius + tan_angle h` at `h` along
+/// the axis from `origin` (`surface::implicit::Implicit::Cone`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConeAbout {
+    pub(crate) origin: Point3,
+    pub(crate) axis: Vec3,
+    pub(crate) radius: f64,
+    pub(crate) tan_angle: f64,
+}
+
+impl ConeAbout {
+    /// `p`'s vector square to the axis, and the cone's radius at its height.
+    fn beside(&self, p: Point3) -> (Vec3, f64) {
+        let v = p - self.origin;
+        let h = v.dot(self.axis);
+        (v - self.axis * h, self.radius + self.tan_angle * h)
+    }
+
+    /// Whether `p` is inside the cone's nappe of positive radius, or on it.
+    fn holds(&self, p: Point3) -> bool {
+        let (out, radius) = self.beside(p);
+        radius > 0.0 && out.length() <= radius
+    }
+
+    /// The cone's unit normal away from its axis at `p` on it; `None` on the axis.
+    fn outward(&self, p: Point3) -> Option<Vec3> {
+        let out = self.beside(p).0.unitize().ok()?;
+        (out - self.axis * self.tan_angle).unitize().ok()
+    }
+}
+
+/// The offsets `[off the flat, off the cone]` of the chamfer of distances `[on the flat, on the
+/// cone]` at the point `at` of an edge between a flat and the cone `cone`. `into_flat` and
+/// `into_cone` are the unit directions square to the edge there into the two faces. Each distance
+/// is the straight line from `at` to its foot in the plane square to the edge, as in [`offsets`].
+///
+/// The foot on the cone is the point of the cone itself at that distance in that plane, not of
+/// the circle that bends with it: along a ruling, with the flat through the apex, the circle's
+/// foot is off by about `sin^2 a (d / rho)^2 / 8` of the distance `d`, for the half angle `a` and
+/// the radius `rho` (2e-5 for 1 on a cone of radius 10 and 4 in 30, but 1/64 for half the radius
+/// at 45 degrees). The point `P` that stands off both faces is on the cone's normal there, which
+/// leaves that plane, and stands over the foot on the flat: `(P - at) . into_flat` is the
+/// flat's distance.
+///
+/// `None` where there is no such chamfer: a distance that is not finite and positive, faces
+/// tangent at the edge, a cone that is not that far across, or a point that does not stand off
+/// both faces inside the wedge, short of the cone's axis where the cone bends towards the flat.
+pub(crate) fn beside_a_cone(
+    at: Point3,
+    into_flat: Vec3,
+    into_cone: Vec3,
+    cone: &ConeAbout,
+    distances: [f64; 2],
+) -> Option<[f64; 2]> {
+    let [on_flat, on_cone] = distances;
+    if !distances.iter().all(|d| d.is_finite() && *d > 0.0) {
+        return None;
+    }
+    // off each face towards the other, square to the face in the section
+    let off_flat = (into_cone - into_flat * into_cone.dot(into_flat))
+        .unitize()
+        .ok()?;
+    let off_cone = (into_flat - into_cone * into_flat.dot(into_cone))
+        .unitize()
+        .ok()?;
+    // the cone bends to its axis, away from its tangent `into_cone`
+    let bends_to_flat = cone.outward(at)?.dot(off_cone) < 0.0;
+    let to_axis = if bends_to_flat { off_cone } else { -off_cone };
+    let foot = |turn: f64| {
+        let (s, c) = det::sin_cos(turn);
+        at + (into_cone * c + to_axis * s) * on_cone
+    };
+    // the tangent is outside the cone; turned towards the axis, the distance's end meets it
+    let (mut outside, mut inside) = (0.0, 0.5 * crate::math::PI);
+    if !cone.holds(foot(inside)) {
+        return None;
+    }
+    for _ in 0..80 {
+        let middle = 0.5 * (outside + inside);
+        if cone.holds(foot(middle)) {
+            inside = middle;
+        } else {
+            outside = middle;
+        }
+    }
+    let foot = foot(inside);
+    let outward = cone.outward(foot)?;
+    let normal = if bends_to_flat { -outward } else { outward };
+    let reach = normal.dot(into_flat);
+    if reach.abs() <= 1e-12 {
+        return None;
+    }
+    let off_the_cone = (on_flat - (foot - at).dot(into_flat)) / reach;
+    let off_the_flat = (foot - at + normal * off_the_cone).dot(off_flat);
+    // the cone's normal meets the axis this far from the foot, its centre of curvature
+    let to_centre = cone.beside(foot).0.length() * (1.0 + cone.tan_angle * cone.tan_angle).sqrt();
+    let stands_off = off_the_flat.is_finite()
+        && off_the_cone.is_finite()
+        && off_the_flat > 0.0
+        && off_the_cone > 0.0
+        && (!bends_to_flat || off_the_cone < to_centre);
+    stands_off.then_some([off_the_flat, off_the_cone])
+}
+
 /// The arc length along a face that bends by `kappa` to the point the straight distance `d`
 /// from the edge, or `None` where its circle is not `d` across.
 pub(crate) fn arc_at(kappa: f64, d: f64) -> Option<f64> {
@@ -706,5 +815,88 @@ mod tests {
         );
         assert!(matches!(past, Ok(Section::NoChamfer(_))), "{past:?}");
         assert!(offsets(4.0, [0.0, 0.0], ChamferSize::Distances([1.0, 1.0])).is_err());
+    }
+
+    /// The cone of radius 12 at z = 0 narrowing by 4 in 30 about the z axis.
+    fn narrowing() -> ConeAbout {
+        ConeAbout {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 12.0,
+            tan_angle: -4.0 / 30.0,
+        }
+    }
+
+    /// The cone cut through its axis by the plane y = 0, the material at y < 0 (#38176), at the
+    /// middle of its edge, (10, 0, 15). With `t = 4/30` and `c = 1 / sqrt(1 + t^2)`, the section
+    /// square to the ruling is the conic `Y^2 = 2 p X - (1 - t^2) X^2` of depth `Y` under the flat
+    /// at `X` along it, `p = 10 / c`. Its point 1 from the edge has `t^2 X^2 + 2 p X = 1`, so
+    /// `X = 1 / (p + sqrt(p^2 + t^2))` and `Y = sqrt(1 - X^2)`. The cone's unit normal there, to
+    /// the axis, has the parts `(p - (1 - t^2) X) / D` along the flat and `-Y / D` down, `D = p +
+    /// t^2 X`. So the offset from the cone is `r = (1 - X) D / (p - (1 - t^2) X)` and the one from
+    /// the flat `Y - r Y / D`. The other side of the flat (a bore: the material at y < 0 outside
+    /// the cone) has the flat's foot at X = -1 and the normal turned: `r = (1 + X) D / (p - (1 -
+    /// t^2) X)` and `Y + r Y / D`.
+    #[test]
+    fn a_cone_s_foot_is_the_asked_distance_from_the_edge_on_its_own_section() {
+        let t: f64 = 4.0 / 30.0;
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let p = 10.0 / c;
+        let x = 1.0 / (p + (p * p + t * t).sqrt());
+        let y = (1.0 - x * x).sqrt();
+        let d = p + t * t * x;
+        let along = (p - (1.0 - t * t) * x) / d;
+        let at = Point3::new(10.0, 0.0, 15.0);
+        // square to the ruling (-t, 0, 1) in the flat, towards the axis
+        let inward = Vec3::new(-c, 0.0, -t * c);
+        let down = Vec3::new(0.0, -1.0, 0.0);
+        let solid = beside_a_cone(at, inward, down, &narrowing(), [1.0, 1.0]).unwrap();
+        let r = (1.0 - x) / along;
+        assert!(close(solid[1], r), "{solid:?} against {r}");
+        assert!(close(solid[0], y - r * y / d), "{solid:?}");
+        let bore = beside_a_cone(at, -inward, down, &narrowing(), [1.0, 1.0]).unwrap();
+        let r = (1.0 + x) / along;
+        assert!(close(bore[1], r), "{bore:?} against {r}");
+        assert!(close(bore[0], y + r * y / d), "{bore:?}");
+    }
+
+    /// A cone that does not narrow is a cylinder, whose section is a circle: the offsets are
+    /// those [`offsets`] gives there, on a flat through the axis and on one 9 beside it, where the
+    /// circle of radius 12 meets the flat at `acos(-9 / 12)`.
+    #[test]
+    fn a_cylinder_s_offsets_are_its_circle_s() {
+        let cylinder = ConeAbout {
+            tan_angle: 0.0,
+            ..narrowing()
+        };
+        for beside in [0.0_f64, 9.0] {
+            let across = (144.0 - beside * beside).sqrt();
+            let at = Point3::new(across, beside, 15.0);
+            let into_flat = Vec3::new(-1.0, 0.0, 0.0);
+            let into_cone = Vec3::new(beside / 12.0, -across / 12.0, 0.0);
+            for size in [[1.0, 1.0], [0.8, 1.2]] {
+                let got = beside_a_cone(at, into_flat, into_cone, &cylinder, size).unwrap();
+                let wedge = det::acos(-beside / 12.0);
+                let want = fits(wedge, [0.0, 1.0 / 12.0], ChamferSize::Distances(size));
+                assert!(
+                    close(got[0], want[0]) && close(got[1], want[1]),
+                    "{beside} {size:?}: {got:?} against {want:?}"
+                );
+            }
+        }
+    }
+
+    /// No chamfer: a distance past the cone's far side (20 across at that height), and one that
+    /// is not positive.
+    #[test]
+    fn a_distance_a_cone_is_not_across_has_no_chamfer() {
+        let c = 1.0 / (1.0_f64 + 16.0 / 900.0).sqrt();
+        let at = Point3::new(10.0, 0.0, 15.0);
+        let inward = Vec3::new(-c, 0.0, -4.0 / 30.0 * c);
+        let down = Vec3::new(0.0, -1.0, 0.0);
+        for size in [[1.0, 25.0], [1.0, 0.0], [f64::NAN, 1.0]] {
+            let got = beside_a_cone(at, inward, down, &narrowing(), size);
+            assert_eq!(got, None, "{size:?}");
+        }
     }
 }
