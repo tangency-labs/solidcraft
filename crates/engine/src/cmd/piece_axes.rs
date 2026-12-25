@@ -18,11 +18,12 @@ fn kept_names(doc: &Document) -> BTreeSet<&str> {
 }
 
 /// Whether a feature after the timeline marker of `doc` refers to a numbered piece whose direction is
-/// not kept: only the whole timeline shows it.
+/// not kept: only the whole timeline shows it. The name the piece has now decides: the one from before
+/// a later cut can be kept for another feature's pick, and says nothing about this one.
 pub(crate) fn rolled_back_pieces_uncounted(doc: &Document, marker: usize) -> bool {
     let kept = kept_names(doc);
     let mut past = doc.features.iter().skip(marker).filter(|f| !f.suppressed).flat_map(solidcraft_doc::numbered_pieces_of);
-    past.any(|numbered| !numbered.names().any(|name| kept.contains(name)))
+    past.any(|numbered| !kept.contains(numbered.pieces))
 }
 
 impl Session {
@@ -89,5 +90,34 @@ impl Session {
             return counted.all(|other| other.as_ref() == Some(&axis)).then(|| may_have.iter().map(|f| (f.id, axis.clone())).collect());
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pick on a piece cut again, `F2:top#[F9:side:l1]#2`, made after the marker: that `F2:top` is
+    /// kept for an earlier pick does not tell how the pieces of the later cut are counted.
+    #[test]
+    fn a_direction_kept_from_before_a_cut_does_not_stand_for_the_pieces_after_it() {
+        let on = |name: &str| solidcraft_doc::FeatureKind::ConstructionPlane {
+            plane: solidcraft_doc::PlaneRef::Face {
+                plane: cad_values::Plane::XY,
+                at: cad_values::Vec3::ZERO,
+                name: Some(name.into()),
+                anchor: None,
+                centred: true,
+            },
+        };
+        let axis = |pieces: &str| PieceAxis { pieces: pieces.into(), along: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], faces: Vec::new() };
+        let mut doc = Document::new("Rolled back");
+        let first = doc.add_feature(on("F2:top#1"), None).unwrap();
+        doc.add_feature(on("F2:top#[F9:side:l1]#2"), None).unwrap();
+        assert!(rolled_back_pieces_uncounted(&doc, 1));
+        doc.feature_mut(first).unwrap().piece_axes = vec![axis("F2:top")];
+        assert!(rolled_back_pieces_uncounted(&doc, 1));
+        doc.feature_mut(first).unwrap().piece_axes.push(axis("F2:top#[F9:side:l1]"));
+        assert!(!rolled_back_pieces_uncounted(&doc, 1));
     }
 }
