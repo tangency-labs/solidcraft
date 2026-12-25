@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/fillet-split-bevel-one-round-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with one bevelled edge and a line across its faces, both edges of the bevel rounded, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

@@ -130,3 +130,61 @@ fn a_split_bevel_that_0_71_0_rounded_away_opens_as_saved() {
     assert_eq!(refusal(&s, "Rounds"), None);
     assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
 }
+
+/// The volume 0.71.0 gave the block at radius 14 with the lines: the top's edge with the left side, met
+/// as if there were no bevel, rounded past the left side's foot.
+const ONE_ROUND_0_71_0: f64 = 7102.798893965624;
+
+/// The volumes of [`rounded_beside_a_steep_bevel`] by hand, for each radius. At 10 one ball touches the top
+/// and the left side and nothing of the bevel is left: 24 mm of (26 x 13 less (1 - pi/4) 100). From 14 on
+/// that ball would touch the left side below its foot, and both rounds stay: 24 mm of the section whose
+/// two arcs, one touching the top and the bevel's line, the other that line and the left side, meet
+/// in a crease over the bevel. The section is the polygon through both ends of the arcs and the crease,
+/// and the two arcs' segments.
+const STEEP_BEVEL: [(f64, f64); 4] = [(10.0, 7596.95559215388), (14.0, 7583.37553771163), (18.0, 7442.58420815818), (22.0, 7278.36296335955)];
+
+/// A 26 x 13 block, 24 long, one long edge bevelled 4 x 6, both edges of the bevel rounded with
+/// `radius`. With `lines`, a line at y = -16 crosses all five faces first.
+fn rounded_beside_a_steep_bevel(radius: f64, lines: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [26, 0], [26, 13], [4, 13], [0, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 24, "operation": "new", "body_name": "Block"}));
+    if lines {
+        for face in [[13.0, -1.0, 0.0], [26.0, -1.0, 6.5], [15.0, -1.0, 13.0], [2.0, -1.0, 10.0], [0.0, -1.0, 3.5]] {
+            run(&mut s, "solid.split_face", json!({"faces": [face], "body": "Block", "plane": {"origin": [0, -16, 0], "normal": [0, 1, 0]}}));
+        }
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[4, -3, 13], [0, -3, 7]], "radius": radius}));
+    s
+}
+
+/// #39728: two rounds that use up the bevel between them, with a line across it. Only one was built,
+/// over the bevel, and it took the other's edge away: at 14 that left far less than both rounds do.
+#[test]
+fn two_rounds_that_use_up_a_split_bevel_are_both_built() {
+    for (radius, want) in STEEP_BEVEL {
+        for lines in [false, true] {
+            let mut s = rounded_beside_a_steep_bevel(radius, lines);
+            assert!(rel(volume(&mut s), want) < 1e-9, "radius {radius}, lines {lines}: {} vs {want}", volume(&mut s));
+        }
+    }
+}
+
+/// #39728: `fillet-split-bevel-one-round-0.71.0.sc`, saved by SolidCraft 0.71.0, is the block above with
+/// the lines at radius 14, which 0.71.0 gave one round only. It opens as saved, the note says Block came
+/// out differently, and Undo shows both rounds.
+#[test]
+fn a_split_bevel_0_71_0_gave_one_round_gets_both_when_its_design_is_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-split-bevel-one-round-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - ONE_ROUND_0_71_0).abs() < 1e-6, "shown as 0.71.0 saved it at first: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert!((volume(&mut s) - ONE_ROUND_0_71_0).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let want = 7583.37553771163;
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
+}
