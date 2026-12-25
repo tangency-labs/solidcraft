@@ -1575,6 +1575,45 @@ fn a_height_on_an_assemblys_plane_stays_a_width_after_a_move_that_is_not_capture
     }
 }
 
+/// #36558: a plane's sketch is read from the placement its component is active at, and what its
+/// dimensions measure is looked for there. The block is placed again 200 further along X and active
+/// there, and a post of the design stays at x 300. The height of either is 30 between its bottom and its
+/// top, by two corners or by the edge between them, and still is with the whole design active again.
+#[test]
+fn a_height_stays_a_width_on_a_plane_of_a_part_that_is_active_at_its_second_placement() {
+    for (body, x) in [("Box", 200), ("Post", 300)] {
+        let corners = json!([{"vertex": [x, 0, 0], "body": body}, {"vertex": [x, 0, 30], "body": body}]);
+        for picked in [corners, json!([{"edge": [x, 0, 15], "body": body}])] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 20, "width": 50, "height": 30, "body_name": "Post"}));
+            let part = run(&mut s, "component.create", json!({"name": "Block"}));
+            run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 30, "operation": "new", "body_name": "Box"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let copy = run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [200, 0, 0]}))["occurrence"].clone();
+            run(&mut s, "component.activate", json!({"component": part["component"], "occurrence": copy, "path": [copy]}));
+            let plane =
+                run(&mut s, "annotation.plane.add", json!({"component": part["component"], "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+            run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": picked, "type": "vertical", "text_at": [-20, 15]}));
+            let on = json!({"dimension": "k1"});
+            let position =
+                json!({"plane": plane, "controls": on, "at": [-60, 15], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true});
+            run(&mut s, "annotation.frame.add", position);
+            for active in ["the second placement", "the design"] {
+                if active == "the design" {
+                    run(&mut s, "component.activate", json!({"component": 0}));
+                }
+                let row = format!("{picked}, active: {active}");
+                let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on, "characteristic": "position"}));
+                let round = choices["options"].as_array().unwrap().iter().find(|option| option["name"] == "diameter").unwrap();
+                assert_eq!((&choices["shape"], &round["rule"]), (&json!("width"), &json!("zone_shape")), "{row}: {choices}");
+                let checked = run(&mut s, "annotation.check", json!({}));
+                assert_eq!(checked["counts"], json!([{"kind": "zone_shape", "count": 1}]), "{row}: {checked}");
+                assert!(checked.get("unchecked").is_none(), "{row}: {checked}");
+            }
+        }
+    }
+}
+
 /// #36558: a part shown turned after a move that isn't captured has other faces above each other. From
 /// the corner at the origin up to the one across the block is its height of 30 as made, between the top
 /// and the bottom, which is datum A. Turned a quarter about X it is the block's width of 50, between two
