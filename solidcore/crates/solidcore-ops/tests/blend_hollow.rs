@@ -1031,7 +1031,7 @@ fn a_rim_that_would_fall_in_two_keeps_its_corner() {
 /// [`rimmed_plate`] with a post joined to it.
 fn rimmed_plate_with(corner: [f64; 3], size: [f64; 3]) -> Body {
     let post = make_box(corner, size).unwrap();
-    solidcore_ops::boolean::boolean(rimmed_plate(), post, BooleanOp::Union)
+    boolean::boolean(rimmed_plate(), post, BooleanOp::Union)
         .unwrap()
         .unwrap()
 }
