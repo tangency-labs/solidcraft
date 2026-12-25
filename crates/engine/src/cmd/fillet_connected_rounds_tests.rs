@@ -2487,6 +2487,47 @@ fn corner_rounds_near_the_top_rounds_radius_build_on_a_drafted_box() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// tangency-labs/solidcraft#37708: the box leaning 15 degrees with R 8 round its top, and a slot 0.3
+/// wide and 0.1 high run in through the far wall that ends 0.25 past where the ball of the corner
+/// edge's round of 4 reaches deepest with its centre 5.305 up. That round opens the slot, between two
+/// of the stations it is judged at. 0.72.0 built it without a word and left the slot out: it took off
+/// the 36.178312 mm³ of the box without a slot, with a face more. The opened slot leaves
+/// 0.3 x 0.1 mm of it, 0.2529 mm deep on average, to be taken by nobody: 36.170726 mm³ is right.
+/// The round is refused for the hollow, as wherever a station meets one.
+///
+/// Up to r 3.233 the ball stays short of the slot, and r 3 takes off what it does without it
+/// (20.284043 mm³, integrated as `corner_rounds_near_the_top_rounds_radius_build_on_a_drafted_box`).
+#[test]
+fn a_corner_round_into_a_thin_slot_is_refused_and_a_smaller_one_builds() {
+    let (lean, r, up) = (f64::to_radians(15.0), 4.0, 5.305);
+    let (sin, cos, tan) = (lean.det_sin(), lean.det_cos(), lean.det_tan());
+    // the ball's centre is `out` from the corner lines of the box at z = 18, along both walls, and
+    // its deepest point toward the corner `deep` from it along (cos, cos, 2 sin)
+    let out = (18.0 - up) * tan - r / cos;
+    let deep = r / (2.0 * cos * cos + 4.0 * sin * sin).sqrt();
+    let open = [50.0 + out + deep * cos, 30.0 + out + deep * cos, up + 2.0 * deep * sin];
+    let mut s = Session::default();
+    leaning_box(&mut s, 15.0, 15.0);
+    let top = 4.0 * tan;
+    let rim = [[25.0, -top, 14.0], [50.0 + top, 15.0, 14.0], [25.0, 30.0 + top, 14.0], [-top, 15.0, 14.0]];
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8, "edges": rim}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"origin": [-60, open[1] - 0.15, open[2] - 0.05], "length": open[0] + 0.25 + 60.0, "width": 0.3, "height": 0.1, "body_name": "T"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
+    let before = valid_volume(&mut s, "P");
+    let low = 15.0 * tan;
+    let corner = [[50.0 + low, 30.0 + low, 3.0]];
+    let refused = s.execute("solid.fillet", &json!({"body": "P", "radius": r, "edges": corner}));
+    let error = refused.map(|_| before - valid_volume(&mut s, "P")).unwrap_err().to_string();
+    assert!(error.contains("break through a wall into the hollow behind it"), "{error}");
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": 3, "edges": corner}));
+    let taken = before - valid_volume(&mut s, "P");
+    assert!((taken - 20.284_043).abs() < 1e-5, "{taken} mm³ off");
+}
+
 /// tangency-labs/solidcraft#36776: the top edges at R and the corner edges at a smaller r in one
 /// fillet with a radius per edge make the solid that two fillets make. Also where the walls lean
 /// by different angles, so that the top's rounds reach down a corner edge by different lengths

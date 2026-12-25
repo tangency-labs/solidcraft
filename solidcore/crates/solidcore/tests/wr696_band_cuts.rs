@@ -297,6 +297,43 @@ fn rims_that_cannot_cut_or_break_through_run_no_intersection() {
     assert!(k.work_counters.band_face_solves() > 0);
 }
 
+/// tangency-labs/solidcraft#37708: a round r 6 along the top edge of a wall that is upright for 1,
+/// bends by 0.1 rad on a radius of 20 and leans in from there (y down in the profile's plane): its
+/// ball touches the leaning face, two smooth edges below the edge's own. That face touches the band
+/// all along, so nothing between the stations tells it clear, and it shares no edge with the blended
+/// faces; the search for a hollow there halved the 30 long edge down to 1/2000 of the radius,
+/// over ten thousand sections, each intersected with the face. It is the face the round is on, not
+/// one it breaks through: the check needs none. (Whether the round then builds is not asked: 0.72.0
+/// refuses it, past its faces.)
+#[test]
+fn a_face_the_ball_rests_on_is_not_searched_between_the_stations() {
+    let mut k = kernel();
+    let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+    let (bend, radius) = (0.1_f64, 20.0);
+    let (sin, cos) = (det::sin(bend), det::cos(bend));
+    let low = p(20.0 + radius * cos, 19.0 - radius * sin);
+    let foot = p(low.x - low.y * sin / cos, 0.0);
+    let line = |a, b| Curve::from(curves::create_line_segment(a, b).unwrap());
+    let arc = curves::create_arc(p(20.0, 19.0), radius, -bend.to_degrees(), 0.0).unwrap();
+    let profile = [
+        line(p(0.0, 0.0), foot),
+        line(foot, low),
+        Curve::from(arc),
+        line(p(40.0, 19.0), p(40.0, 20.0)),
+        line(p(40.0, 20.0), p(0.0, 20.0)),
+        line(p(0.0, 20.0), p(0.0, 0.0)),
+    ];
+    let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+    let mut b = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 30.0, true).unwrap();
+    k.work_counters.reset();
+    let _ = blend(&mut k, &mut b, Point3::new(40.0, 20.0, 15.0), 6.0, 1);
+    let work = &k.work_counters;
+    assert!(work.band_middles_classified() > 0, "the band is checked");
+    let solves = work.band_face_solves();
+    eprintln!("{solves} sections intersected with a face");
+    assert!(solves <= 500, "{solves} sections intersected with a face");
+}
+
 /// Tangency tests of rims chamfered 0.5 on a 40 x 40 x 10 plate with `n` x `n` holes of
 /// radius 2 at pitch `40 / n`, and the chamfered volume against Pappus's (as above).
 fn holed_plate_rim_tangency_tests(n: u32) -> u64 {

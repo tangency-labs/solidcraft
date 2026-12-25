@@ -1342,6 +1342,13 @@ fn thin_stations(
             .zip(b)
             .fold(0.0, |m, (&p, &q)| smos_max(m, p.distance(q)))
     };
+    // the faces a section's ball rests on: the solver's own where it names no others
+    let supports = [support_face(solver, 0)?, support_face(solver, 1)?];
+    let rests_on = |s: &FoundSection, face: FaceId| {
+        s.rests
+            .map_or(supports, |on| on.map(Some))
+            .contains(&Some(face))
+    };
     let mut solved: BTreeMap<u64, Option<StationSection>> = BTreeMap::new();
     let mut broken: BTreeMap<u64, bool> = BTreeMap::new();
     let deciding: Vec<usize> = cache
@@ -1407,10 +1414,7 @@ fn thin_stations(
                     at,
                     rests: section.rests,
                 };
-                if [&from, &middle, &to]
-                    .iter()
-                    .all(|s| s.rests.is_some_and(|on| on.contains(&id)))
-                {
+                if [&from, &middle, &to].iter().all(|s| rests_on(s, id)) {
                     continue;
                 }
                 // a quarter more than to the stretch's ends, as the section turns on the way
