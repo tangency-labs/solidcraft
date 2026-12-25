@@ -14,12 +14,34 @@ pub struct Requirement {
 /// Why a requirement is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Error)]
 pub enum RequirementRefusal {
-    #[error("give `min`, `max` or both")]
+    #[error("give a lower limit, an upper limit or both")]
     Empty,
-    #[error("`min` and `max` must be finite")]
+    #[error("the limits must be finite")]
     NotFinite,
-    #[error("`min` ({min}) must be <= `max` ({max})")]
+    #[error("the lower limit ({min}) must be <= the upper limit ({max})")]
     Crossed { min: f64, max: f64 },
+}
+
+/// How the worst case stands to one limit of a requirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Met,
+    /// The worst case reaches the limit, which meets it. Also where only rounding could tell on
+    /// which side of the limit it is.
+    AtLimit,
+    Violated,
+}
+
+/// One limit of a requirement against the worst case on its side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Check {
+    pub limit: Limit,
+    pub required: f64,
+    /// The worst value on that side.
+    pub actual: f64,
+    /// How far `actual` keeps inside `required`: below 0 when violated, 0 at the limit.
+    pub margin: f64,
+    pub status: Status,
 }
 
 /// A limit of the requirement that the worst case passes.
@@ -64,49 +86,64 @@ impl Requirement {
         }
     }
 
-    /// The limits `closing` passes. Reaching a limit meets it, also where rounding puts the
-    /// computed value a hair past it: 30 ±0.2 less 29.6 ±0.2 leaves 0 on paper and -1.4e-15 in
-    /// doubles, which meets a minimum of 0.
-    pub(super) fn violations(self, closing: &Closing) -> Vec<Violation> {
-        let lower = self.min.and_then(|required| violation(closing, Limit::Lower, required));
-        let upper = self.max.and_then(|required| violation(closing, Limit::Upper, required));
+    /// The limits this requirement has, the lower one first, against `closing`'s worst case.
+    /// Reaching a limit meets it, also where rounding puts the computed value a hair past it:
+    /// 30 ±0.2 less 29.6 ±0.2 leaves 0 on paper and -1.4e-15 in doubles, which meets a minimum of 0.
+    #[must_use]
+    pub fn checks(self, closing: &Closing) -> Vec<Check> {
+        let lower = self.min.map(|required| check(closing, Limit::Lower, required));
+        let upper = self.max.map(|required| check(closing, Limit::Upper, required));
         lower.into_iter().chain(upper).collect()
+    }
+
+    pub(super) fn violations(self, closing: &Closing) -> Vec<Violation> {
+        self.checks(closing).iter().filter(|c| c.status == Status::Violated).map(|c| violation(closing, c)).collect()
     }
 }
 
-fn violation(closing: &Closing, limit: Limit, required: f64) -> Option<Violation> {
-    // How far `value` is past the limit; below 0 inside it.
-    let past = |value: f64| match limit {
-        Limit::Lower => required - value,
-        Limit::Upper => value - required,
-    };
-    let rounding = closing.rounding + required.abs() * f64::EPSILON;
+/// How far `value` keeps inside the limit; below 0 past it.
+fn margin(limit: Limit, required: f64, value: f64) -> f64 {
+    match limit {
+        Limit::Lower => value - required,
+        Limit::Upper => required - value,
+    }
+}
+
+/// What rounding may have moved in a comparison with `required`.
+fn rounding(closing: &Closing, required: f64) -> f64 {
+    closing.rounding + required.abs() * f64::EPSILON
+}
+
+fn check(closing: &Closing, limit: Limit, required: f64) -> Check {
     let actual = match limit {
         Limit::Lower => closing.range.min,
         Limit::Upper => closing.range.max,
     };
-    let by = past(actual);
-    if by <= rounding {
-        return None;
-    }
+    let margin = margin(limit, required, actual);
+    let (margin, status) = if margin.abs() <= rounding(closing, required) {
+        (0.0, Status::AtLimit)
+    } else if margin < 0.0 {
+        (margin, Status::Violated)
+    } else {
+        (margin, Status::Met)
+    };
+    Check { limit, required, actual, margin, status }
+}
+
+fn violation(closing: &Closing, check: &Check) -> Violation {
+    let &Check { limit, required, actual, .. } = check;
     let mut causes: Vec<Cause> = closing
         .influences
         .iter()
         .filter_map(|influence| {
             let (at, shift, towards) = match limit {
                 Limit::Lower => (influence.min_at, influence.to_min, -influence.to_min),
-                Limit::Upper => (other(influence.min_at), influence.to_max, influence.to_max),
+                Limit::Upper => (influence.min_at.other(), influence.to_max, influence.to_max),
             };
             (towards > 0.0).then_some(Cause { variable: influence.variable, sensitivity: influence.sensitivity, at, shift })
         })
         .collect();
     causes.sort_by(|a, b| b.shift.abs().total_cmp(&a.shift.abs()));
-    Some(Violation { limit, required, actual, by, nominal_outside: past(closing.nominal) > rounding, causes })
-}
-
-fn other(limit: Limit) -> Limit {
-    match limit {
-        Limit::Lower => Limit::Upper,
-        Limit::Upper => Limit::Lower,
-    }
+    let nominal_outside = margin(limit, required, closing.nominal) < -rounding(closing, required);
+    Violation { limit, required, actual, by: -check.margin, nominal_outside, causes }
 }
