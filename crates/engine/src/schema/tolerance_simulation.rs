@@ -3,47 +3,33 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::tolerance_study::{StudyClosingInput, StudyProcessReport, StudyRequirement, StudyVariableInput};
+use super::tolerance_study::{StudyClosingInput, StudyProcessInput, StudyProcessReport, StudyRequirement, StudyVariableInput};
 
 /// `tolerance.study.simulate`: draws parts from their processes, builds the closing dimensions from
 /// them and counts how the attempts end. The same request gives the same reply.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ToleranceSimulationParams {
-    /// 1 to 256 input dimensions. Each one a closing dimension uses needs a `process` of kind
-    /// `normal` or `bounded`: limits alone do not say how parts vary.
+    /// 1 to 256 input dimensions. One that a closing dimension uses cannot have the
+    /// process `limits_only`: limits alone do not say how parts vary.
     pub variables: Vec<StudyVariableInput>,
     /// 1 to 64 dimensions to build in each attempt.
     pub closing_dimensions: Vec<StudyClosingInput>,
-    /// Attempts to build the assembly. Default: 10000. A very large study takes fewer than 1000000;
+    /// The process of each variable without its own. Default: `from_limits`.
+    #[serde(default)]
+    pub default_process: Option<StudyProcessInput>,
+    /// Attempts to build the assembly. Default: 10000. A very large study takes fewer than 500000;
     /// the refusal says how many.
     #[serde(default)]
-    #[schemars(range(min = 1, max = 1_000_000))]
+    #[schemars(range(min = 1, max = 500_000))]
     pub trials: Option<u64>,
     /// Picks the random parts. Default: 42. The same seed gives the same parts.
     #[serde(default)]
     pub seed: Option<u64>,
-    /// One-sided confidence of `failed_ppm_at_least` and `failed_ppm_at_most`. Default: 0.95.
+    /// Confidence of `failed_ppm_at_least` and `failed_ppm_at_most`. Default: 0.95.
     #[serde(default)]
     #[schemars(range(min = 0.5, max = 0.999_999))]
     pub confidence: Option<f64>,
-    /// Failed assemblies in a million that are still accepted, above 0 and below 1000000. Default:
-    /// none; the reply then has no `verdict`.
-    #[serde(default)]
-    #[schemars(extend("exclusiveMinimum" = 0, "exclusiveMaximum" = 1_000_000))]
-    pub max_failure_ppm: Option<f64>,
-}
-
-/// What a run says about `max_failure_ppm`.
-#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SimulationVerdict {
-    /// `failed_ppm_at_most` of the whole assembly is accepted.
-    Pass,
-    /// Its `failed_ppm_at_least` is not.
-    Fail,
-    /// The accepted rate is between the two; more trials may tell.
-    Undecided,
 }
 
 /// How attempts ended. Each attempt is counted once.
@@ -57,19 +43,25 @@ pub struct SimulationCounts {
     pub not_assembled: u64,
     /// The calculation found no answer: neither good nor failed.
     pub unsolved: u64,
-    /// Good attempts in percent if every unsolved one failed.
+    /// Good attempts in percent of all attempts, if every unsolved one failed.
     pub good_percent_min: f64,
-    /// Good attempts in percent if every unsolved one was good.
+    /// Good attempts in percent of all attempts, if every unsolved one was good.
     pub good_percent_max: f64,
-    /// Failed attempts (`outside` and `not_assembled`) in a million.
+    /// Good attempts in percent of those that were solved. Absent when none was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub good_percent_of_solved: Option<f64>,
+    /// Failed attempts (`outside` and `not_assembled`) in a million attempts.
     pub failed_ppm_min: f64,
-    /// Failed attempts in a million if every unsolved one failed.
+    /// Failed attempts in a million attempts, if every unsolved one failed.
     pub failed_ppm_max: f64,
-    /// The true failure rate is at least this, with the one-sided `confidence`.
+    /// Lower end of the true failure rate in a million, with the reply's `confidence`. It covers
+    /// chance only, not a wrong process.
     pub failed_ppm_at_least: f64,
-    /// The true failure rate is at most this, with the one-sided `confidence`. Above 0 even when no
-    /// attempt failed.
+    /// Upper end of the true failure rate in a million. Above 0 even when no attempt failed.
     pub failed_ppm_at_most: f64,
+    /// Whether one end has the whole confidence, because the other is certain: with no failure the
+    /// lower end is 0. Otherwise each end has half of the doubt.
+    pub one_sided: bool,
 }
 
 /// The values a closing dimension took, good or not, in mm.
@@ -78,11 +70,21 @@ pub struct SimulationValues {
     /// Mean.
     pub mean: f64,
     /// Standard deviation of the sample.
-    pub sigma: f64,
-    /// Smallest.
+    pub std_dev: f64,
+    /// Smallest seen. Not a limit: more attempts may go further.
     pub min: f64,
-    /// Largest.
+    /// Largest seen. Not a limit.
     pub max: f64,
+    /// 1 % of the values are below.
+    pub p01: f64,
+    /// 5 % of the values are below.
+    pub p05: f64,
+    /// 50 % of the values are below.
+    pub p50: f64,
+    /// 95 % of the values are below.
+    pub p95: f64,
+    /// 99 % of the values are below.
+    pub p99: f64,
 }
 
 /// The attempts at one closing dimension.
@@ -107,24 +109,22 @@ pub struct SimulationClosingReport {
 /// `tolerance.study.simulate`'s reply. A cancelled run is refused and has none.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceSimulationReply {
-    /// Attempts made.
+    /// Attempts asked for.
     pub trials: u64,
+    /// Attempts made. The same: a cancelled run has no reply.
+    pub completed: u64,
     /// The seed used.
     pub seed: u64,
+    /// Names how parts are drawn. The same seed repeats a run only with the same generator.
+    pub generator: String,
     /// The confidence used.
     pub confidence: f64,
-    /// The accepted failure rate, as given.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_failure_ppm: Option<f64>,
-    /// Absent without `max_failure_ppm`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verdict: Option<SimulationVerdict>,
-    /// Whole assemblies: good when every closing dimension is. One that failed for certain counts
-    /// as failed even if another of its dimensions is unsolved.
+    /// Whole assemblies: good when every closing dimension is. One that fails two counts once.
+    /// One that failed for certain counts as failed even if another of its dimensions is unsolved.
     pub assembly: SimulationCounts,
     /// The closing dimensions in the request's order.
     pub closing_dimensions: Vec<SimulationClosingReport>,
-    /// The processes the parts were drawn from, in the request's order.
+    /// The process used for each variable, in the request's order.
     pub processes: Vec<StudyProcessReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

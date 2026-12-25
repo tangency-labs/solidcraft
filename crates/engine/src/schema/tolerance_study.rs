@@ -21,52 +21,77 @@ pub struct StudyVariableInput {
     /// Lower deviation in mm, with its sign (`-0.05`). Default: 0.
     #[serde(default)]
     pub minus: Option<f64>,
-    /// How its production spreads. Default: only the limits are known.
+    /// How its production spreads. Default: the study's `default_process`.
     #[serde(default)]
     pub process: Option<StudyProcessInput>,
+    /// Which random values `tolerance.study.simulate` draws for this variable. Default: derived from
+    /// its name, so the order of the variables never matters; give it to keep the values when the
+    /// name changes. No two variables may share one. Nothing else reads it.
+    #[serde(default)]
+    pub draw_number: Option<u32>,
 }
 
 /// How the production of a dimension spreads. The limits say which parts are accepted, a process
-/// which parts are made: it changes neither the worst case nor `satisfied`. Its values are sizes in
-/// mm, not deviations.
+/// which parts are made: it changes neither the worst case nor `satisfied`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StudyProcessInput {
-    /// Only the limits are known. No size within them is called likelier than another.
-    LimitsOnly {},
-    /// A normal distribution. It has no ends, so some parts fall outside the limits.
-    Normal {
-        /// Mean size. Default: the middle of the limits.
+    /// Assumed from the limits and centred between them. The default.
+    FromLimits {
+        /// The distribution. Default: normal. The others end at the limits.
         #[serde(default)]
-        mean: Option<f64>,
-        /// Measured standard deviation in mm. Cannot be combined with `sigma_level`.
-        #[serde(default)]
-        #[schemars(range(min = 0.0))]
-        sigma: Option<f64>,
-        /// Takes half the width of the limits as this many standard deviations. Default: 3. Above 0
-        /// and at most 12.
+        shape: Option<StudyProcessShape>,
+        /// For `normal`: standard deviations from the middle to a limit. Default: 3. Above 0 and at
+        /// most 12.
         #[serde(default)]
         #[schemars(schema_with = "super::tolerance_stack::sigma_schema")]
         sigma_level: Option<f64>,
     },
-    /// Never outside two ends, as after sorting.
+    /// A known normal distribution. Give either `std_dev` or `cp`. It has no ends, so some parts fall
+    /// outside the limits.
+    Normal {
+        /// How far the mean is from the middle of the limits, in mm, with its sign. Default: 0.
+        #[serde(default)]
+        mean_offset: Option<f64>,
+        /// Standard deviation in mm.
+        #[serde(default)]
+        #[schemars(range(min = 0.0))]
+        std_dev: Option<f64>,
+        /// Capability Cp, above 0: the standard deviation is the width of the limits / (6 Cp).
+        #[serde(default)]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        cp: Option<f64>,
+    },
+    /// Never outside two ends of its own: bought or sorted parts.
     Bounded {
         /// Which sizes between the ends are likely. Default: uniform.
         #[serde(default)]
-        shape: Option<StudyProcessShape>,
-        /// Smallest size made. Default: the lower limit.
-        #[serde(default)]
-        min: Option<f64>,
-        /// Largest size made. Default: the upper limit.
-        #[serde(default)]
-        max: Option<f64>,
+        shape: Option<StudyBoundedShape>,
+        /// Smallest size made, in mm (a size, not a deviation).
+        lower: f64,
+        /// Largest size made, in mm.
+        upper: f64,
     },
+    /// Only the limits are known. It counts in full, as in the worst case.
+    LimitsOnly {},
+}
+
+/// How sizes are distributed.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyProcessShape {
+    /// A normal distribution.
+    Normal,
+    /// All sizes between two ends alike.
+    Uniform,
+    /// Mostly the middle, falling in a straight line to none at the ends.
+    Triangular,
 }
 
 /// Which sizes between its ends a bounded process makes.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum StudyProcessShape {
+pub enum StudyBoundedShape {
     /// All alike.
     Uniform,
     /// Mostly the middle, falling in a straight line to none at the ends.
@@ -130,6 +155,9 @@ pub struct ToleranceStudyParams {
     pub variables: Vec<StudyVariableInput>,
     /// 1 to 64 dimensions to evaluate.
     pub closing_dimensions: Vec<StudyClosingInput>,
+    /// The process of each variable without its own. Default: `from_limits`.
+    #[serde(default)]
+    pub default_process: Option<StudyProcessInput>,
 }
 
 /// One of a dimension's two limits.
@@ -197,38 +225,55 @@ pub struct StudyViolation {
     pub causes: Vec<StudyCause>,
 }
 
-/// The kind of a known process.
+/// Where a variable's process comes from.
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum StudyProcessKind {
-    /// A normal distribution.
-    Normal,
-    /// Bounded, all sizes alike.
-    Uniform,
-    /// Bounded, mostly the middle.
-    Triangular,
+pub enum StudyProcessSource {
+    /// The variable's own `process`.
+    Variable,
+    /// The study's `default_process`.
+    Study,
+    /// Neither was given: normal, 3 standard deviations from the middle of the limits to each.
+    Default,
 }
 
-/// The numbers used for one variable's process.
+/// Parts of a normal process outside the drawing's limits. They are stated and not cut off.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyOutsideLimits {
+    /// Below the lower limit, in a million parts of this variable.
+    pub below_ppm: f64,
+    /// Above the upper limit, in a million parts of this variable.
+    pub above_ppm: f64,
+}
+
+/// The process used for one variable. One known only by its limits has no `distribution` and no
+/// numbers.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyProcessReport {
     /// The variable's name.
     pub variable: String,
-    /// Its distribution.
-    pub kind: StudyProcessKind,
+    /// Where the process comes from.
+    pub source: StudyProcessSource,
+    /// Whether the numbers were assumed from the drawing's limits.
+    pub from_limits: bool,
+    /// How sizes are distributed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distribution: Option<StudyProcessShape>,
     /// Mean size in mm.
-    pub mean: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean: Option<f64>,
     /// Standard deviation in mm.
-    pub sigma: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub std_dev: Option<f64>,
     /// Smallest size made, in mm. Absent for a normal process, which has no ends.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub min: Option<f64>,
+    pub lower: Option<f64>,
     /// Largest size made, in mm. Absent for a normal process.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max: Option<f64>,
-    /// Whether a number was left out and taken from the drawing's limits: an assumption, not a
-    /// measurement.
-    pub from_limits: bool,
+    pub upper: Option<f64>,
+    /// Parts outside the drawing's limits. Only for a normal process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_limits: Option<StudyOutsideLimits>,
 }
 
 /// A variable's share of a closing dimension's variance.
@@ -259,10 +304,10 @@ pub struct StudySpreadReport {
     pub mean_min: f64,
     /// Highest mean in mm.
     pub mean_max: f64,
-    /// Standard deviation in mm of the variables with a process.
-    pub sigma: f64,
+    /// Standard deviation in mm of the variables not in `limits_only`.
+    pub std_dev: f64,
     /// How many standard deviations `min` and `max` are beyond the mean.
-    pub range_sigmas: f64,
+    pub range_std_devs: f64,
     /// Lower end of the statistical range in mm, no lower than bounded processes allow.
     pub min: f64,
     /// Upper end of the statistical range in mm, no higher than bounded processes allow.
@@ -270,9 +315,9 @@ pub struct StudySpreadReport {
     /// Whether every process is normal. If not, `failures` takes the sum as normal all the same and
     /// is an estimate.
     pub all_normal: bool,
-    /// The variables without a process.
+    /// The variables of which only the limits are known.
     pub limits_only: Vec<String>,
-    /// What each variable with a process adds to the variance, in the equation's order.
+    /// What each other variable adds to the variance, in the equation's order.
     pub variance_shares: Vec<StudyVarianceShare>,
     /// Expected failures; with `limits_only` variables the most there can be. Absent without a
     /// requirement.
@@ -301,7 +346,7 @@ pub struct StudyClosingReport {
     pub violations: Vec<StudyViolation>,
     /// What each variable of the equation adds, in the equation's order.
     pub contributions: Vec<StudyContribution>,
-    /// How it spreads in production. Absent when none of its variables has a process.
+    /// How it spreads in production. Absent when only the limits of all its variables are known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spread: Option<StudySpreadReport>,
 }
@@ -313,7 +358,7 @@ pub struct ToleranceStudyReply {
     pub satisfied: bool,
     /// The closing dimensions in the request's order.
     pub closing_dimensions: Vec<StudyClosingReport>,
-    /// The processes as used, in the request's order. Empty when it gives none.
+    /// The process used for each variable, in the request's order.
     pub processes: Vec<StudyProcessReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

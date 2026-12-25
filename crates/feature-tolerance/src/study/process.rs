@@ -1,61 +1,69 @@
-//! How the production of a dimension spreads, apart from the limits its drawing gives.
+//! How the production of a dimension spreads, apart from the limits its drawing gives (#36588).
 //!
 //! Limits say which parts are accepted. A process says which parts are made. Neither follows from
-//! the other: a process may be off centre, or wider than its limits. A process whose numbers are
-//! left out is filled in from the limits, and its [`Spread`] says so.
+//! the other: a process may be off centre, or wider than its limits. Where nothing is known,
+//! [`Process::FromLimits`] assumes one, and [`Spread::from_limits`] says so.
 
+use cad_geom::normal_tail::Normal;
 use cad_geom::process_spread::ProcessKind;
 use thiserror::Error;
 
 use super::{Range, Variable};
 
-/// Standard deviations a normal process fits between its mean and either limit when nobody says.
+/// Standard deviations assumed between the middle of the limits and either one.
 const DEFAULT_LEVEL: f64 = 3.0;
-/// Most standard deviations a normal process may be said to fit there.
+/// Most standard deviations that may be assumed there.
 const MAX_LEVEL: f64 = 12.0;
 
-/// What is known of a dimension's production. All values are sizes, not deviations.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// What is known of a dimension's production.
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Process {
-    /// Nothing but that parts keep to the limits: no value is likelier than another, and none can
-    /// be drawn.
-    #[default]
-    LimitsOnly,
-    /// A normal distribution. It has no ends, so some parts fall outside the limits.
-    Normal {
-        /// Default: the middle of the limits.
-        mean: Option<f64>,
-        spread: NormalSpread,
-    },
-    /// Between two ends, as after sorting or a stop on the machine.
-    Bounded {
+    /// Nothing is known, and the limits stand in for it: centred between them.
+    FromLimits {
         shape: Shape,
-        /// Default: the drawing's lower limit.
-        min: Option<f64>,
-        /// Default: the drawing's upper limit.
-        max: Option<f64>,
+        /// Standard deviations from the middle to a limit. Only [`Shape::Normal`] reads it.
+        sigma_level: f64,
     },
+    /// A known normal distribution. It has no ends, so some parts fall outside the limits.
+    Normal {
+        /// How far its mean is from the middle of the limits, in mm, with its sign.
+        mean_offset: f64,
+        width: NormalWidth,
+    },
+    /// Between two ends of its own, as sizes in mm: bought or sorted parts.
+    Bounded { shape: BoundedShape, lower: f64, upper: f64 },
+    /// Only that parts keep to the limits: no size is likelier than another, and none can be drawn.
+    LimitsOnly,
+}
+
+impl Default for Process {
+    fn default() -> Self {
+        Self::FromLimits { shape: Shape::Normal, sigma_level: DEFAULT_LEVEL }
+    }
 }
 
 /// How wide a normal process is.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum NormalSpread {
-    /// The measured standard deviation in mm.
-    Sigma(f64),
-    /// Half the width of the limits is this many standard deviations.
-    Level(f64),
+pub enum NormalWidth {
+    /// The standard deviation in mm.
+    StdDev(f64),
+    /// The capability Cp: the width of the limits is `6 Cp` standard deviations.
+    Cp(f64),
 }
 
-impl Default for NormalSpread {
-    fn default() -> Self {
-        Self::Level(DEFAULT_LEVEL)
-    }
+/// The shape assumed between limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Shape {
+    #[default]
+    Normal,
+    Uniform,
+    Triangular,
 }
 
 /// Where between its ends a bounded process puts most parts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Shape {
+pub enum BoundedShape {
     /// Everywhere alike.
     #[default]
     Uniform,
@@ -66,16 +74,20 @@ pub enum Shape {
 /// Why a process is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Error)]
 pub enum ProcessRefusal {
-    #[error("`mean` must be finite")]
-    Mean,
-    #[error("`sigma` must be finite and >= 0")]
-    Sigma,
+    #[error("`mean_offset` must be finite")]
+    Offset,
+    #[error("`std_dev` must be finite and >= 0")]
+    StdDev,
+    #[error("`cp` must be finite and > 0")]
+    Cp,
+    #[error("`cp` needs a lower and an upper limit that differ: give `std_dev` instead")]
+    CpWithoutLimits,
     #[error("`sigma_level` must be above 0 and at most {MAX_LEVEL}")]
     Level,
-    #[error("`min` and `max` must be finite")]
+    #[error("`lower` and `upper` must be finite")]
     Ends,
-    #[error("`min` ({min}) must be <= `max` ({max})")]
-    EndsCrossed { min: f64, max: f64 },
+    #[error("`lower` ({lower}) must be <= `upper` ({upper})")]
+    EndsCrossed { lower: f64, upper: f64 },
     #[error("the values overflowed finite double precision")]
     Overflow,
 }
@@ -87,56 +99,74 @@ pub struct Spread {
     pub mean: f64,
     /// The standard deviation.
     pub sigma: f64,
-    /// The smallest and the largest size made, for a bounded process.
+    /// The smallest and the largest size made, when there are any.
     pub ends: Option<Range>,
-    /// At least one number was not given and came from the drawing's limits.
+    /// The process was assumed from the limits.
     pub from_limits: bool,
+    /// The share of parts, 0 to 1, below the lower and above the upper limit. Only for a normal
+    /// process; it is stated and not cut off.
+    pub outside_limits: Option<(f64, f64)>,
 }
 
 impl Variable {
     /// The process in numbers, `None` when only the limits are known.
     pub fn spread(&self) -> Result<Option<Spread>, ProcessRefusal> {
         let limits = Range { min: self.nominal + self.limits.lower, max: self.nominal + self.limits.upper };
-        let spread = match self.process {
+        let half = 0.5 * (self.limits.upper - self.limits.lower);
+        let sigma = |kind: ProcessKind, half: f64, level: f64| kind.sigma(half, level).ok_or(ProcessRefusal::Overflow);
+        let (kind, mean, sigma, ends) = match self.process {
             Process::LimitsOnly => return Ok(None),
-            Process::Normal { mean, spread } => {
-                if mean.is_some_and(|m| !m.is_finite()) {
-                    return Err(ProcessRefusal::Mean);
+            Process::FromLimits { shape, sigma_level } => {
+                if !(sigma_level > 0.0 && sigma_level <= MAX_LEVEL) {
+                    return Err(ProcessRefusal::Level);
                 }
-                let sigma = match spread {
-                    NormalSpread::Sigma(sigma) if sigma.is_finite() && sigma >= 0.0 => sigma,
-                    NormalSpread::Sigma(_) => return Err(ProcessRefusal::Sigma),
-                    NormalSpread::Level(level) if level > 0.0 && level <= MAX_LEVEL => {
-                        ProcessKind::Normal.sigma(0.5 * (self.limits.upper - self.limits.lower), level).ok_or(ProcessRefusal::Overflow)?
-                    }
-                    NormalSpread::Level(_) => return Err(ProcessRefusal::Level),
+                let (kind, ends) = match shape {
+                    Shape::Normal => (ProcessKind::Normal, None),
+                    Shape::Uniform => (ProcessKind::Uniform, Some(limits)),
+                    Shape::Triangular => (ProcessKind::Triangular, Some(limits)),
                 };
-                Spread {
-                    kind: ProcessKind::Normal,
-                    mean: mean.unwrap_or_else(|| middle(limits)),
-                    sigma,
-                    ends: None,
-                    from_limits: mean.is_none() || matches!(spread, NormalSpread::Level(_)),
-                }
+                (kind, middle(limits), sigma(kind, half, sigma_level)?, ends)
             }
-            Process::Bounded { shape, min, max } => {
-                if [min, max].into_iter().flatten().any(|v| !v.is_finite()) {
+            Process::Normal { mean_offset, width } => {
+                if !mean_offset.is_finite() {
+                    return Err(ProcessRefusal::Offset);
+                }
+                let sigma = match width {
+                    NormalWidth::StdDev(std_dev) if std_dev.is_finite() && std_dev >= 0.0 => std_dev,
+                    NormalWidth::StdDev(_) => return Err(ProcessRefusal::StdDev),
+                    NormalWidth::Cp(cp) if !(cp.is_finite() && cp > 0.0) => return Err(ProcessRefusal::Cp),
+                    NormalWidth::Cp(_) if half == 0.0 => return Err(ProcessRefusal::CpWithoutLimits),
+                    NormalWidth::Cp(cp) => sigma(ProcessKind::Normal, half, 3.0 * cp)?,
+                };
+                (ProcessKind::Normal, middle(limits) + mean_offset, sigma, None)
+            }
+            Process::Bounded { shape, lower, upper } => {
+                if !lower.is_finite() || !upper.is_finite() {
                     return Err(ProcessRefusal::Ends);
                 }
-                let ends = Range { min: min.unwrap_or(limits.min), max: max.unwrap_or(limits.max) };
-                if ends.min > ends.max {
-                    return Err(ProcessRefusal::EndsCrossed { min: ends.min, max: ends.max });
+                if lower > upper {
+                    return Err(ProcessRefusal::EndsCrossed { lower, upper });
                 }
                 let kind = match shape {
-                    Shape::Uniform => ProcessKind::Uniform,
-                    Shape::Triangular => ProcessKind::Triangular,
+                    BoundedShape::Uniform => ProcessKind::Uniform,
+                    BoundedShape::Triangular => ProcessKind::Triangular,
                 };
-                // The level is a normal process's only.
-                let sigma = kind.sigma(0.5 * (ends.max - ends.min), DEFAULT_LEVEL).ok_or(ProcessRefusal::Overflow)?;
-                Spread { kind, mean: middle(ends), sigma, ends: Some(ends), from_limits: min.is_none() || max.is_none() }
+                let ends = Range { min: lower, max: upper };
+                (kind, middle(ends), sigma(kind, 0.5 * (upper - lower), DEFAULT_LEVEL)?, Some(ends))
             }
         };
-        if spread.mean.is_finite() { Ok(Some(spread)) } else { Err(ProcessRefusal::Overflow) }
+        let outside_limits = if kind == ProcessKind::Normal {
+            let made = Normal::new(mean, sigma).map_err(|_| ProcessRefusal::Overflow)?;
+            // A part on its limit keeps it, also where adding up the size rounded.
+            let room = |limit: f64| 2.0 * f64::EPSILON * (limit.abs() + self.nominal.abs());
+            Some((made.below(limits.min - room(limits.min)), made.above(limits.max + room(limits.max))))
+        } else {
+            None
+        };
+        if !mean.is_finite() {
+            return Err(ProcessRefusal::Overflow);
+        }
+        Ok(Some(Spread { kind, mean, sigma, ends, from_limits: matches!(self.process, Process::FromLimits { .. }), outside_limits }))
     }
 }
 

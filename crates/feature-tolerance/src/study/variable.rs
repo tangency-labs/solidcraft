@@ -12,14 +12,23 @@ pub struct Variable {
     pub name: String,
     pub nominal: f64,
     pub limits: Limits,
-    /// How its production spreads. [`Variable::new`] leaves it at [`Process::LimitsOnly`].
+    /// How its production spreads. [`Variable::new`] leaves it assumed from the limits.
     pub process: Process,
+    /// Which random values a simulation draws for it. `None` derives it from the name.
+    pub draw_number: Option<u32>,
 }
 
 impl Variable {
     #[must_use]
     pub fn new(name: impl Into<String>, nominal: f64, limits: Limits) -> Self {
-        Self { name: name.into(), nominal, limits, process: Process::LimitsOnly }
+        Self { name: name.into(), nominal, limits, process: Process::default(), draw_number: None }
+    }
+
+    /// Which column of random values a simulation draws for this variable: its own number, or one
+    /// made from its name (FNV-1a), never its place in the study.
+    #[must_use]
+    pub fn draw_column(&self) -> u32 {
+        self.draw_number.unwrap_or_else(|| self.name.bytes().fold(0x811C_9DC5, |hash: u32, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)))
     }
 
     /// The dimension's size at one of its limits.
