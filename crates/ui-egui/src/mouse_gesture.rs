@@ -23,6 +23,7 @@
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
+use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 
@@ -1162,7 +1163,7 @@ mod tests {
         h.app.preferences.language = "de".into();
         h.call("ui.resize", json!({"width":1400,"height":900}));
         let tools = ["surface.loft", "repeat", "delete", "undo", "ui.workspace.design"];
-        h.app.preferences.mouse_gestures.set_tools(Studio::Surface, tools.iter().map(|id| id.to_string()).collect());
+        h.app.preferences.navigation.mouse_gestures.set_tools(Studio::Surface, tools.iter().map(|id| id.to_string()).collect());
         h.app.gesture.editor.open = true;
         h.app.gesture.editor.studio = Studio::Surface;
         h.frames(6);
@@ -1173,14 +1174,14 @@ mod tests {
         for label in [loft, "Wiederholen", "Löschen", "Rückgängig", "Design-Arbeitsbereich"] {
             assert!(h.widget(label).is_some(), "missing localized tool {label}");
         }
-        assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Surface), tools);
+        assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Surface), tools);
 
         h.app.preferences.language = "en".into();
         h.frames(3);
         for label in ["Surface Loft", "Repeat", "Delete", "Undo", "Design workspace"] {
             assert!(h.widget(label).is_some(), "missing English tool {label}");
         }
-        assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Surface), tools);
+        assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Surface), tools);
     }
 
     #[test]
@@ -1202,7 +1203,7 @@ mod tests {
         h.app.home.open = false;
         h.app.preferences.language = language.into();
         h.call("ui.resize", json!({"width":1400,"height":900}));
-        h.app.preferences.mouse_gestures.set_tools(Studio::Surface, vec!["undo".into(), "surface.extrude".into()]);
+        h.app.preferences.navigation.mouse_gestures.set_tools(Studio::Surface, vec!["undo".into(), "surface.extrude".into()]);
         h.app.gesture.editor.open = true;
         h.app.gesture.editor.studio = Studio::Surface;
         h.frames(6);
@@ -1239,7 +1240,7 @@ mod tests {
 
         click(&mut h, &format!("dialog:list:{id}"));
         assert!(!egui::Popup::is_any_open(&h.ctx));
-        assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Surface), [id, "surface.extrude"]);
+        assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Surface), [id, "surface.extrude"]);
     }
 
     #[test]
