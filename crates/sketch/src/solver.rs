@@ -710,7 +710,8 @@ impl State<'_> {
         };
         let segs = self.segs(f);
         if !segs.is_empty() {
-            return turning_gap(segs.len(), &|i, t| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t))), other);
+            let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
+            return turning_gap(segs.len(), &at, &|i| segs.get(i).map_or(f64::INFINITY, piece_reach), other);
         }
         // A general weighted spline has no exact pieces: its record, from knot to knot.
         let CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(nurbs), .. } = &self.sk.curves.get(f)?.kind else { return None };
@@ -726,7 +727,7 @@ impl State<'_> {
                 _ => None,
             }
         };
-        turning_gap(breaks.len().saturating_sub(1), &at, other)
+        turning_gap(breaks.len().saturating_sub(1), &at, &|_| f64::INFINITY, other)
     }
     /// Where a point at share `at` of curve `c`'s length lies, with trial values.
     fn along(&self, c: usize, at: f64) -> Vec2 {
@@ -987,27 +988,56 @@ impl Partner {
     }
 }
 
+/// How far from its start a piece of a free-form curve can go: it stays among its control points.
+fn piece_reach(seg: &Seg2) -> f64 {
+    let far = |from: Vec2, to: &[Vec2]| to.iter().map(|p| p.dist(from)).fold(0.0, f64::max);
+    match seg {
+        Seg2::Line { a, b } => a.dist(*b),
+        Seg2::Cubic { p0, p1, p2, p3 } => far(*p0, &[*p1, *p2, *p3]),
+        Seg2::Conic { a, apex, b, w } if *w >= 0.0 => far(*a, &[*apex, *b]),
+        Seg2::Bezier { n, p } => far(p[0], p.get(..=usize::from(*n)).unwrap_or(p)),
+        Seg2::Arc { .. } | Seg2::Conic { .. } => f64::INFINITY,
+    }
+}
+
 /// [`touch_gap`] on the exact curve: `at(i, t)` is the point and the derivative of its piece `i`
 /// of `pieces` at `t` in 0..=1. The gap turns where its rate changes sign between two steps; there
 /// the turn is narrowed down on the curve itself, so the gap is exact however sharply it changes
-/// beside a small circle, and up to an open curve's very ends (#39671). `None`: no exact curve.
-fn turning_gap(pieces: usize, at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>, other: Partner) -> Option<f64> {
+/// beside a small circle, and up to an open curve's very ends (#39671). `reach(i)` is a distance
+/// from piece `i`'s start that none of it is farther away than: moving by that much changes the gap by
+/// no more, so a piece that can't come as near as a turn already found is not walked. `None`: no
+/// exact curve.
+fn turning_gap(pieces: usize, at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>, reach: &dyn Fn(usize) -> f64, other: Partner) -> Option<f64> {
     let last = pieces.checked_sub(1)?;
     let (start, end) = (at(0, 0.0)?.0, at(last, 1.0)?.0);
     let closed = start.dist(end) < 1e-9;
-    let mut best: Option<f64> = None;
-    let mut take = |g: f64| {
-        if best.is_none_or(|b| g.abs() < b.abs()) {
-            best = Some(g);
+    let best = std::cell::Cell::new(None::<f64>);
+    let take = |g: f64| {
+        if best.get().is_none_or(|b| g.abs() < b.abs()) {
+            best.set(Some(g));
         }
     };
     let turns = |x: f64, y: f64| (x <= 0.0 && y >= 0.0) || (x >= 0.0 && y <= 0.0);
-    // Where the pieces meet at a corner, the gap turns at the corner itself.
-    let mut before = if closed { at(last, 1.0).map(|(q, d)| other.rate(q, d)) } else { None };
-    for i in 0..pieces {
+    // An open curve's ends count too, as in [`touch_gap`].
+    if !closed {
+        take(other.gap(start));
+        take(other.gap(end));
+    }
+    // The nearest any point of each piece can be, those that can be nearest first.
+    let mut nearest = (0..pieces).map(|i| Some((other.gap(at(i, 0.0)?.0).abs() - reach(i), i))).collect::<Option<Vec<_>>>()?;
+    nearest.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    for (least, i) in nearest {
+        if best.get().is_some_and(|b| least > b.abs()) {
+            break;
+        }
         let (q, d) = at(i, 0.0)?;
         let mut from = (0.0, other.rate(q, d));
-        if before.is_some_and(|b| turns(b, from.1)) {
+        // Where the pieces meet at a corner, the gap turns at the corner itself.
+        let before = if i > 0 { Some(i - 1) } else { closed.then_some(last) };
+        if let Some(before) = before
+            && let Some((q0, d0)) = at(before, 1.0)
+            && turns(other.rate(q0, d0), from.1)
+        {
             take(other.gap(q));
         }
         for k in 1..=TURN_STEPS {
@@ -1019,14 +1049,8 @@ fn turning_gap(pieces: usize, at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>, o
             }
             from = to;
         }
-        before = Some(from.1);
     }
-    // An open curve's ends count too, as in [`touch_gap`].
-    if !closed {
-        take(other.gap(start));
-        take(other.gap(end));
-    }
-    best
+    best.get()
 }
 
 /// The point where the gap's rate is zero between the parameters `lo` and `hi`, each with its
