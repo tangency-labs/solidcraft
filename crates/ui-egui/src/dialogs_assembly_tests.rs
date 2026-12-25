@@ -6737,7 +6737,7 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
         h.app.run("sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"})).unwrap();
         h.app.run("sketch.line", json!({"points": [[0, 30], [60, 30]], "ids": ["a"]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
-        h.app.run(command, json!({"sketch": "R", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, 0, 1]})).unwrap()["feature"]
+        h.app.run(command, json!({"sketch": "R", "curves": ["a"], "thickness": 3, "draft": "2 deg", "pull": [0, 0, 1]})).unwrap()["feature"]
             .as_u64()
             .unwrap()
     }
@@ -6746,7 +6746,7 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
             "surface.extrude to a point in the air",
             Box::new(|h| {
                 sketch(h, "S", json!("XY"), [0, 0], [40, 40]);
-                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": "all", "to": [20, 15, 30]})).unwrap()["feature"].as_u64().unwrap()
+                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [20, 15, 30]})).unwrap()["feature"].as_u64().unwrap()
             }),
         ),
         (
@@ -6754,7 +6754,7 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
             Box::new(move |h| {
                 block(h);
                 sketch(h, "S", json!("XY"), [5, 5], [15, 15]);
-                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": "all", "to": [30, 20, 20]})).unwrap()["feature"].as_u64().unwrap()
+                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [30, 20, 20]})).unwrap()["feature"].as_u64().unwrap()
             }),
         ),
         (
