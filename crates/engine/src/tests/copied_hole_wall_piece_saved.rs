@@ -171,10 +171,12 @@ fn a_pick_on_a_wall_of_0_70_0_that_is_gone_is_not_made_on_the_side_its_line_ends
 /// picked on, unwarned: the right one 405672.042, as above, the left one 405702.
 #[test]
 fn a_new_pick_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
-    // The joint of l1 and l2 is at x = 20/3. A pick 0.1 mm beside it is on the nearer line.
+    // The joint of l1 and l2 is at x = 20/3. A pick 0.1 mm beside it is on the nearer line, and one on a joint on l2, the
+    // line at the side's middle.
     let (right, left) = (405672.042, 405702.0);
     let picks = [(12.0, "F3:side:l1", right), (-12.0, "F3:side:l3", left), (6.767, "F3:side:l1", right), (6.567, "F3:side:l2", left)];
-    for (x, line, want) in picks {
+    let joints = [(20.0 / 3.0, "F3:side:l2", left), (-20.0 / 3.0, "F3:side:l2", left)];
+    for (x, line, want) in picks.into_iter().chain(joints) {
         let mut s = Session::default();
         pocket_with_a_merged_side(&mut s, x);
         let offset = s.doc.features.last().unwrap();
@@ -204,6 +206,110 @@ fn a_new_pick_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
         let (volume, warnings) = volume_and_warnings(&mut s);
         assert!((volume - want).abs() < 5e-3 && warnings.len() == sharp, "{picks}: {volume} against {want}, {warnings:?}");
         assert!(warnings.iter().all(|told| told.contains("is still sharp because tangent_chain: false")), "{picks}: {warnings:?}");
+    }
+}
+
+/// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 10, 3.8e-8 mm off straight, from
+/// the left or from the right. A pick on the joint is on the line at the side's middle, the left one. So is a pick on a
+/// copy of the plate, and one on the plate made twice as large from its left corner, where x = 30 is over the right line
+/// of the sketch but on the left piece: the sketch is not under these. Once the right corner moves up by 3, which parts
+/// the side: `6 * (90 * 68 - 35 * 3 / 2)` = 36405, and Offset Face by 1 on the left piece adds `6 * (55 - 35 / 6)`, as
+/// the sloped side meets the moved one at x = 10 - 35 / 3; on the plate of twice the size `12 * (110 - 35 / 6)`.
+#[test]
+fn a_pick_on_the_joint_or_on_a_copied_or_scaled_merged_side_is_on_its_middle_line_drawn_either_way() {
+    let (joint, plate) = (-44.000000038, 36405.0);
+    let copied = json!({"bodies": ["Body1"], "translate": [100, 0, 0], "copy": true});
+    let scaled = json!({"bodies": ["Body1"], "factor": 2, "origin": [-45, -44, 0]});
+    let steps = [(10, None, 1.0, 0.0), (80, Some(("solid.move", copied)), 1.0, plate), (30, Some(("solid.scale", scaled)), 2.0, 0.0)];
+    let from_left = [[-45.0, -44.0], [10.0, joint], [45.0, -44.0], [45.0, 24.0], [10.0, 24.0], [-45.0, 24.0]];
+    let from_right = [[-45.0, 24.0], [10.0, 24.0], [45.0, 24.0], [45.0, -44.0], [10.0, joint], [-45.0, -44.0]];
+    for (outline, line, corner) in [(from_left, "F2:side:l1", "l2.end"), (from_right, "F2:side:l5", "l3.end")] {
+        for (x, step, size, rest) in &steps {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+            run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
+            run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
+            if let Some((command, params)) = step {
+                run(&mut s, command, params.clone());
+            }
+            run(&mut s, "solid.offset_face", json!({"faces": [[x, -44, 3]], "distance": 1}));
+            let names = &s.doc.features.last().unwrap().face_names;
+            assert!(names.len() == 1 && names[0].starts_with(line), "at {x}: {names:?} against {line}");
+            run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": [45, -41]}));
+            let (_, warnings) = volume_and_warnings(&mut s);
+            let bodies = run(&mut s, "inspect.measure", json!({}))["bodies"].clone();
+            let volume: f64 = bodies.as_array().unwrap().iter().map(|body| body["volume_mm3"].as_f64().unwrap()).sum();
+            let want = plate * size * size * size + 6.0 * size * (55.0 * size - 35.0 / 6.0) + rest;
+            assert!((volume - want).abs() < 2e-3 && warnings.is_empty(), "{line}, at {x}: {volume} against {want}, {warnings:?}");
+        }
+    }
+}
+
+/// #35622: the same plate with that side drawn as more lines, and then its left corner moved up by 3.
+/// - Four lines that meet at x = 25, -5 and -30: a pick on the joint at -30 is on the line from there to -5, drawn from
+///   the left or from the right, and not on the short one, which parts from the side and leaves
+///   `6 * (90 * 68 - 15 * 3 / 2)` = 36585. Offset Face by 1 on the 75 mm left adds `6 * (75 + 70) / 2` = 435.
+/// - Three lines that meet at x = 30 and 0, the first of them exactly on the side: a pick at -20 is on the third all the
+///   same. `6 * (90 * 68 - 45 * 3 / 2)` = 36315 is left, and Offset Face by 1 on the sloped piece, `h = sqrt(1 + 1 / 225)`
+///   down, adds `6 * (45 * h - 7.5 * h * h)`.
+#[test]
+fn a_pick_on_a_side_merged_from_three_or_four_lines_stays_on_its_piece_once_the_side_parts() {
+    let h = (1.0_f64 + 1.0 / 225.0).sqrt();
+    let four = [(25.0, 3.8e-8), (-5.0, -3.8e-8), (-30.0, 3.8e-8)];
+    let three = [(30.0, 0.0), (0.0, 3.8e-8)];
+    for (joints, from_left, x, line, corner, want) in [
+        (&four[..], false, -30.0, "F2:side:l3", "l4.end", 37020.0),
+        (&four[..], true, -30.0, "F2:side:l7", "l5.end", 37020.0),
+        (&three[..], false, -20.0, "F2:side:l3", "l3.end", 36315.0 + 6.0 * (45.0 * h - 7.5 * h * h)),
+    ] {
+        let mut outline = vec![[45.0, -44.0]];
+        outline.extend(joints.iter().map(|(x, off)| [*x, -44.0 - off]));
+        outline.extend([[-45.0, -44.0], [-45.0, 24.0]]);
+        outline.extend(joints.iter().rev().map(|(x, _)| [*x, 24.0]));
+        outline.push([45.0, 24.0]);
+        if from_left {
+            outline.reverse();
+        }
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        for (x, off) in joints {
+            run(&mut s, "sketch.line", json!({"points": [[*x, -44.0 - off], [*x, 24.0]]}));
+        }
+        run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[x, -44, 3]], "distance": 1}));
+        assert_eq!(s.doc.features.last().unwrap().face_names, [line], "from left {from_left}");
+        run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": [-45, -41]}));
+        let (volume, warnings) = volume_and_warnings(&mut s);
+        assert!((volume - want).abs() < 2e-3 && warnings.is_empty(), "{line}, from left {from_left}: {volume} against {want}, {warnings:?}");
+    }
+}
+
+/// #35622: a loft from such a plate's outline, whose bottom is two lines that meet at x = 10, and whose top has a corner
+/// there. A place on it that the app offers for a connector is said to be on a line only where that line is: the bottom's
+/// right end is not the end of the line at its middle.
+#[test]
+fn a_loft_connector_is_not_placed_past_the_end_of_a_merged_sides_line() {
+    let corners = [[-45.0, -44.0], [10.0, -44.000000038], [45.0, -44.0], [45.0, 24.0], [10.0, 25.0], [-45.0, 24.0]];
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": [corners[1], corners[4]]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "T"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -20], [20, -20], [20, 20], [-20, 20]], "closed": true}));
+    let params = json!({"sections": [{"sketch": "S", "profiles": "all"}, {"sketch": "T"}], "operation": "new"});
+    let handles = s.loft_handles("solid.loft", &params).unwrap();
+    let outline = &handles.sections[0].outline;
+    assert_eq!(outline.len(), 6, "{outline:?}");
+    for point in outline {
+        let own = point.curve.iter().map(|curve| (curve, point.fraction));
+        for (curve, fraction) in own.chain(point.before.iter().map(|label| (&label.curve, label.fraction))) {
+            let line: usize = curve[1..].parse().unwrap();
+            let (from, to) = (corners[line - 1], corners[line % 6]);
+            let off = (0..2).map(|k| (from[k] + (to[k] - from[k]) * fraction - point.at[k]).abs()).fold(0.0, f64::max);
+            assert!(off < 1e-6, "{curve} at {fraction} is {off} mm off {:?}", point.at);
+        }
     }
 }
 

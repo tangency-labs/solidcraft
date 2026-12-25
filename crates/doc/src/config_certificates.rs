@@ -401,6 +401,12 @@ pub(crate) struct ExactSketchCurves<'a> {
 }
 
 impl<'a> ExactSketchCurves<'a> {
+    /// [`new`](Self::new), without the lines that lie a hair off a segment they are merged into:
+    /// for a place on a curve, as each of them holds only a part of the segment.
+    pub(crate) fn exactly(sketch: &'a SolvedSketch) -> Self {
+        Self { chords: false, ..Self::new(sketch) }
+    }
+
     /// Prepare only bounded analytic curves, once per certification pass. Point lookup
     /// and segment allocation must not be repeated for every generated face.
     pub(crate) fn new(sketch: &'a SolvedSketch) -> Self {
@@ -546,12 +552,16 @@ impl ExactSketchCurves<'_> {
     /// curves (the outline of several adjacent profiles extruded together), is drawn on all of
     /// them: the set is exact and fixed by the sketch, so its face is named by it (the first its
     /// name, the others aliases) rather than not at all. A line merged into the segment that lies a
-    /// hair off it is one of them, but in an older design (#35622). Empty when it lies on none.
+    /// hair off it is one of them, but in an older design (#35622): the first line that lies on it
+    /// exactly is still the first, and where none does, the line at the segment's middle. Empty when
+    /// it lies on none.
     pub(crate) fn find_all_along(&self, generated: &Seg2) -> Vec<String> {
-        if let Some(id) = self.find_along(generated) {
+        // The one line that lies on the segment exactly can hold a part of it only, merged with others.
+        let one = if self.chords { self.find(generated) } else { self.find_along(generated) };
+        if let Some(id) = one {
             return vec![id];
         }
-        let runs_along = |original: &Seg2| {
+        let runs_along = |original: &Seg2, chords: bool| {
             if exact_segment_contains(original, generated) {
                 return true;
             }
@@ -559,7 +569,7 @@ impl ExactSketchCurves<'_> {
             let direction = b - a;
             let scale = direction.len().max((d - c).len()).max(1.);
             let on_line = direction.cross(c - a).abs() <= 1e-10 * scale * scale && direction.cross(d - a).abs() <= 1e-10 * scale * scale;
-            let merged = self.chords && cad_geom::numbered::merged_into_chord(a, b, c, d, 1e-6);
+            let merged = chords && cad_geom::numbered::merged_into_chord(a, b, c, d, 1e-6);
             if direction.len() <= 1e-12 || !(on_line || merged) {
                 return false;
             }
@@ -567,11 +577,20 @@ impl ExactSketchCurves<'_> {
             tc.min(td).max(0.) < tc.max(td).min(1.) - 1e-9
         };
         let pick = |linked: bool| -> Vec<String> {
-            self.segments
-                .iter()
-                .filter(|(_, l, originals)| *l == linked && originals.iter().any(runs_along))
-                .map(|(id, _, _)| (*id).to_owned())
-                .collect()
+            let on = |originals: &[Seg2], chords: bool| originals.iter().any(|original| runs_along(original, chords));
+            let mut found: Vec<_> = self.segments.iter().filter(|(_, l, originals)| *l == linked && on(originals, self.chords)).collect();
+            let first = found.iter().position(|(_, _, originals)| on(originals, false)).or_else(|| {
+                let Seg2::Line { a, b } = *generated else { return None };
+                let off = |originals: &[Seg2]| originals.iter().map(|o| o.distance_to((a + b) * 0.5)).fold(f64::INFINITY, f64::min);
+                // Of two lines that meet at the middle, the first in the sketch, not one by rounding.
+                let near = found.iter().map(|(_, _, originals)| off(originals)).fold(f64::INFINITY, f64::min) + 1e-6 * a.dist(b).max(1.);
+                found.iter().position(|(_, _, originals)| off(originals) <= near)
+            });
+            if let Some(first) = first {
+                let first = found.remove(first);
+                found.insert(0, first);
+            }
+            found.into_iter().map(|(id, _, _)| (*id).to_owned()).collect()
         };
         let drawn = pick(false);
         if drawn.is_empty() { pick(true) } else { drawn }

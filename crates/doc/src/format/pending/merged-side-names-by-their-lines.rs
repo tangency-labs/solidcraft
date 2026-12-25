@@ -1,5 +1,5 @@
 //! A side made from sketch lines that meet a hair off straight (the solver leaves such joints) is
-//! named by those lines: the first its name, the others names it answers to as well (#35622).
+//! named by those lines: one its name, the others names it answers to as well (#35622).
 //! 0.72.0 and before found no line under such a side and guessed its name from its middle, so a
 //! change of size could give the side another name, and a fillet on it lost its edge. An older
 //! design's stored names mean the guessed ones, so this step marks each of its sketches that has

@@ -160,7 +160,8 @@ fn side_now(doc: &Document, st: &ModelState, feature: u64, was: &SideLine, at: V
 
 /// `name`, a face or an edge of `b` picked at `p`, with a side made from several sketch lines
 /// named by the one of them `p` lies on. Where a change to the sketch later parts the side, the
-/// name is that of the piece picked: of the line nearest to `p`. Unchanged where two are as near.
+/// name is that of the piece picked: of the line nearest to `p`. On the joint of two lines it is
+/// the one nearer to the line that gives the side its name.
 pub(crate) fn named_by_line_at(b: &ModelBody, name: &str, p: Vec3) -> String {
     if !name.contains(":side:") || name.contains('~') {
         return name.into();
@@ -175,8 +176,47 @@ pub(crate) fn named_by_line_at(b: &ModelBody, name: &str, p: Vec3) -> String {
     now.join("|")
 }
 
-/// The name of side `name` of `b` after its line under `p`. `None` when the body was moved or
-/// copied since the side was made: its sketch is not under it then.
+/// Whether a feature of `kind` leaves a side of the body it changes where it was, apart from what
+/// it cuts from it, joins to it, rounds or moves out of its plane. Every other kind counts as one
+/// that moves or resizes the whole body (Move, Align, Scale, a transfer to another component).
+fn leaves_sides_in_place(kind: &FeatureKind) -> bool {
+    matches!(
+        kind,
+        FeatureKind::Extrude { .. }
+            | FeatureKind::Revolve { .. }
+            | FeatureKind::Sweep { .. }
+            | FeatureKind::Loft { .. }
+            | FeatureKind::Pipe { .. }
+            | FeatureKind::SolidSweep { .. }
+            | FeatureKind::Coil { .. }
+            | FeatureKind::Box { .. }
+            | FeatureKind::Cylinder { .. }
+            | FeatureKind::Sphere { .. }
+            | FeatureKind::Torus { .. }
+            | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
+            | FeatureKind::Hole { .. }
+            | FeatureKind::Thread { .. }
+            | FeatureKind::Combine { .. }
+            | FeatureKind::Split { .. }
+            | FeatureKind::SplitFace { .. }
+            | FeatureKind::Fillet { .. }
+            | FeatureKind::Chamfer { .. }
+            | FeatureKind::VertexChamfer { .. }
+            | FeatureKind::Shell { .. }
+            | FeatureKind::Draft { .. }
+            | FeatureKind::OffsetFace { .. }
+            | FeatureKind::DeleteFace { .. }
+            | FeatureKind::Emboss { .. }
+            | FeatureKind::Rib { .. }
+            | FeatureKind::Boss { .. }
+            | FeatureKind::Pattern { .. }
+            | FeatureKind::Mirror { .. }
+    )
+}
+
+/// The name of side `name` of `b` after its line under `p`. `None` when the body was moved,
+/// resized or copied since the side was made: its sketch is not under it then.
 fn line_at(b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
     let FaceName { base: Base::Made { feature, role: Role::Side { profile: None, .. } }, suffixes, .. } = FaceName::parse(name).ok()? else {
         return None;
@@ -193,7 +233,7 @@ fn line_at(b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
         if origin.feature.id == feature.0 {
             break origin;
         }
-        if matches!(origin.feature.kind, FeatureKind::Move { .. } | FeatureKind::Align { .. }) {
+        if !leaves_sides_in_place(&origin.feature.kind) {
             return None;
         }
         body = origin.before.body(&body.name)?;
@@ -203,20 +243,18 @@ fn line_at(b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
     let prefix = format!("F{}:side:", feature.0);
     let at = ss.plane.to_local(p);
     let reach = crate::name_lookup::pick_reach(b);
-    let off = |n: &str| {
+    let line = |n: &str| {
         let curve = n.strip_prefix(&prefix).and_then(|id| ss.sketch.curves.iter().position(|c| c.id == id));
         let segs = curve.map(|k| ss.sketch.segs(k));
-        if let Some([line @ Seg2::Line { .. }]) = segs.as_deref() { Some(line.distance_to(at)).filter(|off| *off <= reach) } else { None }
+        if let Some([line @ Seg2::Line { .. }]) = segs.as_deref() { Some(*line) } else { None }
     };
+    let own = line(stem);
+    let apart = |l: &Seg2| own.map_or(0., |own| own.distance_to(l.mid()));
     let lines = std::iter::once(stem).chain(synonyms.iter().map(String::as_str));
-    let mut lines: Vec<(f64, &str)> = lines.filter_map(|n| Some((off(n)?, n))).collect();
-    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let line = match lines.as_slice() {
-        [(_, line)] => *line,
-        // A pick on the joint of two lines is on neither for certain.
-        [(near, line), (next, _), ..] if next - near > on_tolerance(b) => *line,
-        _ => return None,
-    };
+    let lines: Vec<(f64, f64, &str)> =
+        lines.filter_map(|n| line(n).map(|l| (l.distance_to(at), apart(&l), n))).filter(|(off, ..)| *off <= reach).collect();
+    let near = lines.iter().map(|(off, ..)| *off).fold(f64::INFINITY, f64::min) + on_tolerance(b);
+    let (_, _, line) = lines.into_iter().filter(|(off, ..)| *off <= near).min_by(|(_, a, _), (_, b, _)| a.total_cmp(b))?;
     let now = format!("{line}{piece}");
     (now == name || synonyms.contains(&now)).then_some(now)
 }

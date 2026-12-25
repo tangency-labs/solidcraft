@@ -428,7 +428,7 @@ struct Lookup<'a, 'b> {
 
 impl<'a, 'b> Lookup<'a, 'b> {
     fn new(sec: &'a ShapeSection<'b>) -> Self {
-        let curves = ExactSketchCurves::new(sec.ss);
+        let curves = ExactSketchCurves::exactly(sec.ss);
         let seg_curves: Vec<Option<String>> =
             sec.segs.iter().map(|seg| curves.find_free_form(seg).or_else(|| curves.find_all_along(seg).into_iter().next())).collect();
         let mut pieces = BTreeMap::new();
