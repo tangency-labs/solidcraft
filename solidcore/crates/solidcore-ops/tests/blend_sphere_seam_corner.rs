@@ -275,3 +275,65 @@ fn rounds_that_only_end_at_the_spheres_pole_build_as_on_its_equator() {
         }
     }
 }
+
+/// As [`corner_rounded`] with the box's upright edge on the pole, the box turned about the
+/// sphere's axis by `spin` degrees before the join.
+fn corner_rounded_about(spin: f64, picks: &[[f64; 3]], r: f64) -> Body {
+    all_fixes();
+    let sphere = make_sphere([0.0; 3], 50.0).unwrap();
+    let bx = make_box([0.0; 3], [20.0, 20.0, 75.0]).unwrap();
+    let a = spin.to_radians();
+    bx.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], a).unwrap())
+        .unwrap();
+    let b = boolean(sphere, bx, BooleanOp::Union).unwrap().unwrap();
+    let edges: Vec<usize> = picks
+        .iter()
+        .map(|&[x, y, z]| {
+            edge_at(
+                &b,
+                [x * a.cos() - y * a.sin(), x * a.sin() + y * a.cos(), z],
+            )
+        })
+        .collect();
+    let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("spin {spin}, r {r}, {picks:?}: {e:?}"));
+    assert_eq!(made.dropped, vec![false; picks.len()]);
+    b.check_solid().unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    b
+}
+
+/// A corner on the sphere's pole, whichever way it points about the axis
+/// (tangency-labs/solidcraft#36945 and #36944). The sphere is the same all round and the box
+/// turned about its axis is the same solid turned, so each volume and area is that of the corner
+/// on the equator, off the seam and the poles. Where neither of the box's sides lay on the seam,
+/// the seam was one more edge at the pole: the two arcs came out 1.08 mm^3 short at r 4 and the
+/// three edges were refused. One arc alone, the seam along the other side's arc, was not a closed
+/// solid (the first arc turned 270 degrees, the other one as built).
+#[test]
+fn a_corner_on_the_spheres_pole_rounds_the_same_whichever_way_it_points() {
+    let [arc, other_arc, upright] = AT_CORNER;
+    for r in [2.0, 4.0, 6.0] {
+        for picks in [
+            vec![arc],
+            vec![arc, other_arc],
+            vec![arc, other_arc, upright],
+            vec![other_arc],
+        ] {
+            let equator = corner_rounded(-90.0, &picks, r);
+            let (w, c) = (volume(&equator), area(&equator));
+            for spin in [0.0, 37.0, 90.0, 180.0, 270.0] {
+                let turned = corner_rounded_about(spin, &picks, r);
+                let (v, a) = (volume(&turned), area(&turned));
+                assert!(
+                    (v - w).abs() <= 1e-7 * w,
+                    "{picks:?} r {r} turned {spin}: volume {v} vs {w}"
+                );
+                assert!(
+                    (a - c).abs() <= 1e-6 * c,
+                    "{picks:?} r {r} turned {spin}: area {a} vs {c}"
+                );
+            }
+        }
+    }
+}

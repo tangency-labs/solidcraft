@@ -1,1 +1,0 @@
-exchange: a cylinder face read back keeps the axis and radius it was written with where SMLib's test finds it off them by more than 1e-12, the kernel proves the written ones on its form and the written cylinder passes the kernel's check of a surface (else it stays as found), as far from the origin (#29904)

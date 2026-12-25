@@ -417,6 +417,34 @@ fn a_hidden_joint_still_drives_and_shows_while_picked() {
     assert!(!drawn(&h).iter().any(|(j, _)| *j == hinge));
 }
 
+/// Shift-click picks the rows from the last one clicked instead of what was picked before, a joint
+/// included, so Delete can't take the joint with them. With Ctrl as well the rows are added to it.
+#[test]
+fn a_range_of_other_rows_lets_go_of_a_picked_joint_unless_it_is_added() {
+    for add in [false, true] {
+        let mut h = harness();
+        let hinge = id(&h, "Hinge");
+        click(&mut h, "row:Hinge");
+        h.step(&json!({"click": {"handle": "row:A:1"}, "ctrl": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [hinge], "Ctrl-click adds to the joint");
+        h.step(&json!({"click": {"handle": "row:C:1"}, "shift": true, "ctrl": add})).unwrap();
+        h.frames(3);
+        let picked: Vec<u64> = h
+            .app
+            .session
+            .selection
+            .iter()
+            .filter_map(|sel| match sel {
+                solidcraft_engine::Sel::Occurrence { path } => path.last().copied(),
+                _ => None,
+            })
+            .collect();
+        assert!(["A:1", "B:1", "C:1"].iter().all(|name| picked.contains(&occurrence(&h, name))), "add={add}: {picked:?}");
+        assert_eq!(h.app.tree.picked_joints, if add { vec![hinge] } else { Vec::new() }, "add={add}");
+    }
+}
+
 #[test]
 fn hovering_a_joint_row_lights_its_glyph_until_the_pointer_leaves() {
     let mut h = harness();

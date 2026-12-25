@@ -178,6 +178,7 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Direction as NurbDirection;
 use crate::nurbs::srf_tool;
 use crate::surface::offset_surface::SS_UNKNOWN;
+use crate::surface::procedural_blend::chamfer::StationSize;
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p3::{out_of_bounds_enabled, set_out_of_bounds_enabled};
 use crate::surface::surface::p5::{SS_UMAX, SS_UMIN};
@@ -323,8 +324,9 @@ impl SolverRails for FilletSolver {
 
     fn set_offsets(&mut self, radius: f64) -> Result<()> {
         self.check_station_radius(radius, OP)?;
-        // the radius is rail 0's offset; rail 1's is it times the station's ratio (T-7073)
-        for (rail, r) in [(0, radius), (1, radius * self.station_ratio)] {
+        // each rail's offset is the radius times the station's weight for it (T-7073)
+        let [w0, w1] = self.station_weights;
+        for (rail, r) in [(0, radius * w0), (1, radius * w1)] {
             let d = r * self.orientation(rail)?;
             self.rail_mut(rail)?.set_offset_distance(d);
         }
@@ -1307,10 +1309,10 @@ impl ConstantDistanceFs {
             .copied()
             .ok_or_else(|| SolidError::invalid_input(OP, "no user doubles"))?;
 
-        // Not upstream (T-7073): two different station setbacks put rail 1's offset at the
-        // ratio the solve that found the point stamped on it
-        if let Some(ratio) = self.solver.station_ratio_of(tsect_pnt) {
-            self.solver.station_ratio = ratio;
+        // Not upstream (T-7073): two different station offsets are the radius times the
+        // multiples the solve that found the point stamped on it
+        if let Some(weights) = self.solver.station_weights_of(tsect_pnt) {
+            self.solver.station_weights = weights;
         }
         // save fillet radius and set OffsetSurface Offset distances
         self.solver.set_offsets(radius)?;
@@ -1433,54 +1435,65 @@ impl ConstantDistanceFs {
         // set sDiff1 = vector between current rail points (desire sDiff1.Length == m_dDistance
         let diff1 = p_f - p_g;
 
-        // Not upstream (T-7073): two different setbacks held at every station. The radius is
-        // rail 0's offset, `r1(p)`, and rail 1's is `rho(p)` times it, `p = nF . nG`; `rho` and
-        // its derivative `drho` enter the centre's rows (`(1, 0)` otherwise).
-        let unequal = match self.solver.station_setbacks() {
-            Some([a, b]) if a != b => Some([a, b]),
-            _ => None,
+        // Not upstream (T-7073): two different offsets held at every station. The radius is the
+        // one that stays positive, and each rail's offset is `w(p)` times it, `p = nF . nG`; the
+        // weights and their derivatives enter the centre's rows (`(1, 0)` otherwise).
+        let unequal = self.solver.station_size().filter(|size| !size.one_offset());
+        let tangent = |_| {
+            SolidError::blend_trace(
+                OP_CD_JAC,
+                TraceFailure::EdgeFacesTangent {
+                    dot: Some(n_f.dot(n_g)),
+                },
+            )
         };
-        let (rho, drho) = match unequal {
-            Some([a, b]) => {
-                let p = n_f.dot(n_g);
-                let den = b + p * a;
-                ((a + p * b) / den, (b * b - a * a) / (den * den))
-            }
-            None => (1.0, 0.0),
+        let scaled = match unequal {
+            Some(size) => Some((size, size.scale(n_f.dot(n_g)).map_err(tangent)?)),
+            None => None,
         };
+        let ([w0, w1], [dw0, dw1]) = scaled
+            .as_ref()
+            .map_or(([1.0; 2], [0.0; 2]), |(_, s)| (s.weights, s.d_weights));
 
         // set sDiff2 = vector between points on the fillet center curve (desire sDiff2.Length == 0.0)
-        let diff2 = diff1 + radius * (n_f - rho * n_g);
+        let diff2 = diff1 + radius * (w0 * n_f - w1 * n_g);
 
-        let (value, row, diverged) = if let Some([a, b]) = unequal {
-            let ([target, _], [dr_dp, _]) =
-                crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
-                    [a, b],
-                    n_f.dot(n_g),
-                )
-                .map_err(|_| {
-                    SolidError::blend_trace(
-                        OP_CD_JAC,
-                        TraceFailure::EdgeFacesTangent {
-                            dot: Some(n_f.dot(n_g)),
-                        },
-                    )
-                })?;
+        // what the radius misses its value by, times `per`, is the last equation
+        let (value, per, row, diverged) = if let Some((size, scale)) = scaled {
+            let target = scale.radius;
+            // For a distance and an angle the radius is `c / D(p)`, `c = d cos theta`, and `D`
+            // nears 0 where the wedge leaves the angle little room: there `r - c / D` is far from
+            // linear in the feet and Newton leaves the section. `D r - c`, the same root, is not:
+            // its derivative is `D dr + r D' dp`, `D' = -D (dr/dp) / (c / D)`.
+            let (per, dr_dp) = match size {
+                StationSize::Setbacks(_) => (1.0, scale.d_radius),
+                StationSize::Angle(held) => (
+                    held.distance * crate::math::det::cos(held.angle) / target,
+                    scale.d_radius * radius / target,
+                ),
+            };
+            let widest = match size {
+                StationSize::Setbacks([a, b]) => a.max(b),
+                // the chord is no longer than the two offsets' lengths together
+                StationSize::Angle(held) => held.distance.max(target * (w0.abs() + w1.abs())),
+            };
             (
                 radius - target,
+                per,
                 (
-                    -dr_dp * n_g.dot(unit_n_f_du),
-                    -dr_dp * n_g.dot(unit_n_f_dv),
-                    -dr_dp * n_f.dot(unit_n_g_du),
-                    -dr_dp * n_f.dot(unit_n_g_dv),
-                    1.0,
+                    -per * dr_dp * n_g.dot(unit_n_f_du),
+                    -per * dr_dp * n_g.dot(unit_n_f_dv),
+                    -per * dr_dp * n_f.dot(unit_n_g_du),
+                    -per * dr_dp * n_f.dot(unit_n_g_dv),
+                    per,
                 ),
-                diff1.length() > 20.0 * a.max(b),
+                diff1.length() > 20.0 * widest,
             )
         } else if let Some(setback) = self.solver.station_setback() {
             let (target, dr_dp) = equal_setback_radius(setback, [n_f, n_g])?;
             (
                 radius - target,
+                1.0,
                 (
                     -dr_dp * n_g.dot(unit_n_f_du),
                     -dr_dp * n_g.dot(unit_n_f_dv),
@@ -1494,6 +1507,7 @@ impl ConstantDistanceFs {
             let value = diff1.dot(diff1) - self.distance * self.distance;
             (
                 value,
+                1.0,
                 (
                     2.0 * diff1.dot(du_f),
                     2.0 * diff1.dot(dv_f),
@@ -1511,14 +1525,27 @@ impl ConstantDistanceFs {
             let s1 = add(surf1_off, 1, OP)?;
             let s2 = add(surf2_off, 1, OP)?;
 
-            // the centre's columns: with rail 1's offset `rho(p) R`, moving a foot also turns
-            // `rho` through `p` (`drho = 0` for equal offsets, upstream's rows)
-            let g = radius * drho;
-            let c_uf = du_f + radius * unit_n_f_du - n_g * (g * n_g.dot(unit_n_f_du));
-            let c_vf = dv_f + radius * unit_n_f_dv - n_g * (g * n_g.dot(unit_n_f_dv));
-            let c_ug = -du_g - radius * rho * unit_n_g_du - n_g * (g * n_f.dot(unit_n_g_du));
-            let c_vg = -dv_g - radius * rho * unit_n_g_dv - n_g * (g * n_f.dot(unit_n_g_dv));
-            let c_r = n_f - rho * n_g;
+            // the centre's columns: with the offsets `w(p) R`, moving a foot also turns the
+            // weights through `p` (`dw = 0` for equal offsets, upstream's rows)
+            let turn = radius * dw0 * n_f - radius * dw1 * n_g;
+            let c_uf = du_f + radius * w0 * unit_n_f_du + turn * n_g.dot(unit_n_f_du);
+            let c_vf = dv_f + radius * w0 * unit_n_f_dv + turn * n_g.dot(unit_n_f_dv);
+            let c_ug = -du_g - radius * w1 * unit_n_g_du + turn * n_f.dot(unit_n_g_du);
+            let c_vg = -dv_g - radius * w1 * unit_n_g_dv + turn * n_f.dot(unit_n_g_dv);
+            let c_r = w0 * n_f - w1 * n_g;
+            // the first offset point `F + w0 R nF`, beyond its motion at a fixed offset
+            self.solver.station_rates = unequal
+                .filter(|size| matches!(size, StationSize::Angle(_)))
+                .map(|_| {
+                    let turned = |dp: f64| radius * dw0 * dp * n_f;
+                    [
+                        (surf1_off, turned(n_g.dot(unit_n_f_du))),
+                        (s1, turned(n_g.dot(unit_n_f_dv))),
+                        (surf2_off, turned(n_f.dot(unit_n_g_du))),
+                        (s2, turned(n_f.dot(unit_n_g_dv))),
+                        (last_column, w0 * n_f),
+                    ]
+                });
             for (a, b, c, d, e) in [
                 (c_uf.x, c_vf.x, c_ug.x, c_vg.x, c_r.x),
                 (c_uf.y, c_vf.y, c_ug.y, c_vg.y, c_r.y),
@@ -1536,7 +1563,7 @@ impl ConstantDistanceFs {
 
         // Compute function values - distance vector between offset points on fillet center curve
         //                           distance between points on rail curves
-        for v in [diff2.x, diff2.y, diff2.z, value] {
+        for v in [diff2.x, diff2.y, diff2.z, per * value] {
             set_f(f, *num_equations, v, OP)?;
             *num_equations = add(*num_equations, 1, OP)?;
         }
@@ -1554,7 +1581,7 @@ impl ConstantDistanceFs {
         }
 
         // set offset surface distances = current radius solution
-        self.solver.station_ratio = rho;
+        self.solver.station_weights = [w0, w1];
         self.solver.set_offsets(radius)?;
 
         // See if we have converged
@@ -1642,7 +1669,7 @@ impl ConstantDistanceFs {
         // For equal setbacks the radius is d cot(phi / 2), unbounded as the
         // normal separation phi decreases to zero. The reference wedge only
         // seeds the solve, so retain the whole nonnegative finite range.
-        let upper = if self.solver.station_setbacks().is_some() {
+        let upper = if self.solver.station_size().is_some() {
             f64::MAX
         } else {
             self.distance * 10.0
@@ -1651,7 +1678,7 @@ impl ConstantDistanceFs {
             Extent1d::from_min_max(0.0, upper);
         periodicities.push(false);
         let mut approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
-        if let Some(setbacks) = self.solver.station_setbacks() {
+        if let Some(size) = self.solver.station_size() {
             let uv0_idx = if rail_index == 0 {
                 surface1_index
             } else {
@@ -1679,13 +1706,9 @@ impl ConstantDistanceFs {
                 }
                 if ok {
                     let p = inward[0].dot(inward[1]);
-                    if let Ok(([r0, r1], _)) =
-                        crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
-                            setbacks, p,
-                        )
-                    {
-                        approx_radius = r0;
-                        self.solver.station_ratio = r1 / r0;
+                    if let Ok(scale) = size.scale(p) {
+                        approx_radius = scale.radius;
+                        self.solver.station_weights = scale.weights;
                     }
                 }
             }
@@ -4640,6 +4663,99 @@ mod tests {
                 TraceFailure::EdgeFacesTangent { .. }
             ))
         ));
+    }
+
+    /// Every derivative the section's Newton step uses, against central differences of the same
+    /// equations, where a distance and an angle are held on a curved wall. The section plane's
+    /// row left out how the first offset turns with the wedge, so the step converged linearly.
+    #[test]
+    fn a_held_angle_s_section_has_the_derivatives_of_its_equations() {
+        use crate::blend::fillet_solver::p1::FilletSphereSolveEnfo;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::plane::Plane;
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(-1.0, -1.0, 1.0, 1.0);
+        let twisted = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                p(0.0, 0.0, 0.0),
+                p(0.3, 1.0, 0.0),
+                p(-0.6, 0.1, 1.0),
+                p(0.1, 1.2, 1.0),
+            )
+            .unwrap(),
+        );
+        let flat = Surface::from(Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        for (second, angle) in [(false, 0.3), (true, 0.3), (false, 0.8), (true, 0.8)] {
+            for wall_first in [true, false] {
+                let size = ChamferSize::DistanceAngle {
+                    distance: 0.1,
+                    angle,
+                };
+                let chamfer = ChamferDefinition::new(size, 2.0)
+                    .unwrap()
+                    .angle_at_every_station(second)
+                    .unwrap();
+                let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
+                solver.chamfer = Some(chamfer);
+                solver.orientations = if wall_first { [-1.0, 1.0] } else { [1.0, -1.0] };
+                let faces = if wall_first {
+                    [&twisted, &flat]
+                } else {
+                    [&flat, &twisted]
+                };
+                for (i, face) in faces.into_iter().enumerate() {
+                    solver.surfaces[i] = Some(OffsetSurfaceSlot {
+                        key: i as u64,
+                        surface: OffsetSurface::new(
+                            &k,
+                            0.0,
+                            face.copy(&k).unwrap(),
+                            SurfaceId::Free(i as u32),
+                            SS_UNKNOWN,
+                        )
+                        .unwrap(),
+                    });
+                }
+                let mut fs = ConstantDistanceFs {
+                    solver,
+                    distance: 0.2,
+                };
+                let mut plane = FilletSphereSolveEnfo::new(Vec3::new(0.3, 1.0, 0.4), 0.2, &mut fs);
+                let at = [0.4, 0.3, 0.45, 0.35, 0.12];
+                let mut f = [0.0; 5];
+                let mut j = Matrix::new(5, 5);
+                plane.evaluate(&k, &at, &mut f, Some(&mut j)).unwrap();
+                let h = 1e-6;
+                for column in 0..5 {
+                    let mut side = |step: f64| {
+                        let mut x = at;
+                        x[column] += step;
+                        let mut f = [0.0; 5];
+                        plane.evaluate(&k, &x, &mut f, None).unwrap();
+                        f
+                    };
+                    let (after, before) = (side(h), side(-h));
+                    for row in 0..5 {
+                        let slope = (after[row] - before[row]) / (2.0 * h);
+                        let ours = j.at(row, column).unwrap();
+                        // central differences: h^2 of the third derivative, and rounding / h
+                        assert!(
+                            (ours - slope).abs() < 1e-8 * (1.0 + slope.abs()),
+                            "row {row} column {column}: {ours} for {slope} \
+                             (angle {angle}, second {second}, wall first {wall_first})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
