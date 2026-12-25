@@ -1457,7 +1457,8 @@ impl Net {
     pub(super) fn runs_one_way(&self, normal: Vec3) -> Result<bool> {
         let [(u0, u1), (v0, v1)] = self.range;
         for along_u in [true, false] {
-            let (mut rises, mut falls) = (false, false);
+            // which way it runs: as at the middle of the first box
+            let mut way: Option<f64> = None;
             let mut boxes = vec![[u0, u1, v0, v1]];
             let mut seen = 0_usize;
             let proved = loop {
@@ -1466,17 +1467,28 @@ impl Net {
                 };
                 seen += 1;
                 let (u, v) = (0.5 * (a + b), 0.5 * (c + d));
-                let about = self.at(u, v)?.map(|(p, _, _)| p);
-                let rate = self
-                    .jet_as(Ivl::new(a, b), Ivl::new(c, d), Form::Lines, about)?
-                    .map(|jet| dot(if along_u { jet.su } else { jet.sv }, point(normal)));
-                let (up, down) = rate.map_or((false, false), |r| (r.lo > 0.0, r.hi < 0.0));
-                if up || down {
-                    rises |= up;
-                    falls |= down;
-                    if rises && falls {
-                        break false;
-                    }
+                // a middle that runs the other way, or level (round the axis, along an extrusion's
+                // outline), is no proof: the boxes need not be used up on it
+                let Some((about, su, sv)) = self.at(u, v)? else {
+                    break false;
+                };
+                let slope = (if along_u { su } else { sv }).dot(normal);
+                let way = *way.get_or_insert(slope.signum());
+                let runs_on = slope * way > 0.0;
+                if !runs_on {
+                    break false;
+                }
+                let decided = self
+                    .jet_as(Ivl::new(a, b), Ivl::new(c, d), Form::Lines, Some(about))?
+                    .map(|jet| dot(if along_u { jet.su } else { jet.sv }, point(normal)))
+                    .is_some_and(|rate| {
+                        if way > 0.0 {
+                            rate.lo > 0.0
+                        } else {
+                            rate.hi < 0.0
+                        }
+                    });
+                if decided {
                     continue;
                 }
                 if seen + boxes.len() + 4 > ONE_WAY_BOXES {

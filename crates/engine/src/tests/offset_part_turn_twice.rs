@@ -149,7 +149,7 @@ fn built_or_refused(s: &mut Session, case: &str, done: Result<Value, impl std::f
         Ok(_) => {
             let volume = volume(s);
             println!("case: {case}: built, {volume} against {want}");
-            ((volume - want).abs() >= 1e-2).then(|| format!("{case}: {volume} against {want}"))
+            ((volume - want).abs() >= 1e-2_f64.min(1e-4 * want)).then(|| format!("{case}: {volume} against {want}"))
         }
         Err(e) => {
             println!("case: {case}: refused");
@@ -234,6 +234,32 @@ fn a_spline_wall_the_end_meets_twice_keeps_its_lip() {
         if done.is_ok() {
             wrong.push(format!("dipping, end by {d}: built without its crest"));
         }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Three more parts whose wall leans over the moved end by 0.0024, 0.0093 and 0.0198 mm. Two moves in
+/// give the volume of one, or the second is refused. The volumes are half the turn times the integral of
+/// the radius squared round the wall's circle, from the inside of the lip; from its far side they would
+/// be 854.614, 174.508 and 13.1015.
+#[test]
+fn a_second_move_under_a_smaller_lip_keeps_it() {
+    let parts = [
+        ([7.951, 10.176, 6.981, 3.968], 331.71_f64, "solid.transform_face", [0.2296, 0.8272], 983.4787),
+        ([8.545, 9.574, 8.465, 1.766], 197.34, "solid.offset_face", [0.1827, 0.4466], 198.6627),
+        ([3.449, 4.039, 3.483, 0.883], 126.39, "solid.transform_face", [0.0237, 0.1066], 13.657_565),
+    ];
+    let mut wrong = Vec::new();
+    for (arc, turn, command, [first, second], want) in parts {
+        let half = turn * std::f64::consts::PI / 360.0;
+        let params = |z: f64, d: f64| {
+            let at = json!([cad_geom::det::cos(half), cad_geom::det::sin(half), z]);
+            if command == "solid.offset_face" { json!({"faces": [at], "distance": -d}) } else { json!({"face": at, "translate": [0, 0, d]}) }
+        };
+        let mut s = revolved(arc, turn);
+        run(&mut s, command, params(0.0, first));
+        let done = s.execute(command, &params(first, second));
+        wrong.extend(built_or_refused(&mut s, &format!("second move, {turn} degrees"), done, want));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
