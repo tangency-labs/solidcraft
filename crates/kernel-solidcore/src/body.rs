@@ -2690,6 +2690,9 @@ impl Body {
     /// [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body and the
     /// kernel's failure.
     pub fn surface_distances(&self, points: &[Vec3], slack: f64) -> Result<Vec<Option<(f64, Option<bool>)>>> {
+        if !(slack.is_finite() && slack >= 0.0) {
+            return Err(KernelError::Invalid("surface distances: the slack is not a length".into()));
+        }
         self.on_copies("surface distances", points, |own, order, _, xyz| own.surface_distances(order, xyz, slack))
     }
 
