@@ -97,10 +97,13 @@ impl Tx {
     }
 
     /// Start a text just placed with what the dialog showed: everything but where it stands
-    /// (its position, and the curve the last text followed).
-    fn carry(&mut self, last: &Tx) {
+    /// (its position, and the curve the last text followed). A font that was just `refused` stays
+    /// out: the text keeps the one it was placed in.
+    fn carry(&mut self, last: &Tx, refused: Option<&str>) {
         self.text.clone_from(&last.text);
-        self.font.clone_from(&last.font);
+        if refused != Some(last.font.as_str()) {
+            self.font.clone_from(&last.font);
+        }
         self.color = last.color;
         self.style.bold = last.style.bold;
         self.style.italic = last.style.italic;
@@ -124,11 +127,16 @@ pub(crate) struct LastText {
 }
 
 impl LastText {
-    /// `sketch.text`'s height: the expression where this design can work it out to a height the
-    /// command takes, else the size it had.
-    fn height(&self, doc: &solidcraft_engine::doc::Document) -> Value {
-        let usable = |e: &&String| doc.eval(e, ValueKind::Length).is_ok_and(|v| v > 1e-6 && v < 1e5);
-        self.height_expr.as_ref().filter(usable).map_or_else(|| json!(self.height), |e| json!(e))
+    /// The fonts and heights to try in turn: another design may not know the parameter behind the
+    /// height, or read it as no height at all, and the font can be gone (uninstalled, its file
+    /// moved). The last one, the built-in font at the size in mm, always works.
+    fn choices(&self) -> Vec<(&str, Value)> {
+        let mut fonts = vec![self.font.as_str()];
+        if !self.font.is_empty() {
+            fonts.push("");
+        }
+        let heights: Vec<Value> = self.height_expr.iter().map(|e| json!(e)).chain([json!(self.height)]).collect();
+        fonts.into_iter().flat_map(|font| heights.iter().map(move |height| (font, height.clone()))).collect()
     }
 }
 
@@ -467,22 +475,19 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
 pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
     let open = if waiting(app) { app.dialog.take() } else { None };
-    let mut params = json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height});
-    let mut font = false;
-    if let Some(last) = &app.last_text {
-        params["height"] = last.height(&app.session.doc);
-        if !last.font.trim().is_empty() {
-            params["font"] = json!(last.font);
-            font = true;
+    let last = app.last_text.clone();
+    let choices = last.as_ref().map_or_else(|| vec![("", json!(height))], LastText::choices);
+    let mut placed = Err(String::new());
+    let mut font = "";
+    // A refusal on the way stays in the status line: it says why the font or height is another.
+    for (name, height) in choices {
+        font = name;
+        placed = app.run("sketch.text", json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height, "font": name}));
+        if placed.is_ok() {
+            break;
         }
     }
-    let mut placed = app.run("sketch.text", params.clone());
-    // The last font can be gone (uninstalled, its file moved, or known to another design only):
-    // the text is placed all the same, in the built-in font.
-    if font && placed.is_err() {
-        params["font"] = Value::Null;
-        placed = app.run("sketch.text", params);
-    }
+    let refused = last.as_ref().map(|last| last.font.as_str()).filter(|name| *name != font);
     let curve = placed.as_ref().ok().and_then(|v| v["curves"].get(0)?.as_str().map(str::to_owned));
     match curve.and_then(|curve| kind_for(app, &curve)) {
         Some(Kind::Text(mut tx)) => {
@@ -492,7 +497,7 @@ pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
             app.dialog = Some(match open {
                 Some(mut d) => {
                     if let Kind::Text(last) = &d.kind {
-                        tx.carry(last);
+                        tx.carry(last, refused);
                     }
                     d.inputs = inputs_for(&tx);
                     d.kind = Kind::Text(tx);
@@ -1793,6 +1798,29 @@ mod tests {
         assert_eq!(looks(&h)[1], (PLACEHOLDER.to_string(), None, 2.5));
         ok(&mut h);
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+        // `Width - 1` is 11.7 mm in the design it came from and nothing in one drawn in inches:
+        // the size stays, and so does the font.
+        h.app.run("parameters.add", json!({"name":"Width","expression":"12.7 mm"})).unwrap();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.last_text = Some(LastText { font: SECOND_FONT.into(), height: 11.7, height_expr: Some("Width - 1".into()) });
+        h.step(&json!({"start":"sketch.text"})).unwrap();
+        h.step(&json!({"click":{"sketch":[-5,5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(looks(&h)[2], (PLACEHOLDER.to_string(), Some(SECOND_FONT.to_string()), 11.7));
+
+        // A font that goes away after Apply does not come back with the dialog's other settings.
+        h.step(&json!({"text":"B"})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(2);
+        let gone = "No Such Font 36875";
+        h.app.last_text = Some(LastText { font: gone.into(), height: 2.5, height_expr: None });
+        set_font(&mut h, gone);
+        h.step(&json!({"click":{"sketch":[-5,-8]}})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).font, "");
+        assert!(h.app.dialog.as_ref().unwrap().error.is_none());
+        assert_eq!((looks(&h)[3].0.as_str(), &looks(&h)[3].1), ("B", &None));
     }
 
     /// #36875: Apply keeps the text and the dialog, and the next click places another text with
@@ -1839,7 +1867,7 @@ mod tests {
     /// go together and the texts applied stay. Cancel on the next text takes only that one away.
     #[test]
     fn ending_after_apply_keeps_the_applied_text() {
-        for end in ["Escape", "Cancel", "tool", "place"] {
+        for end in ["Escape", "Enter", "Cancel", "tool", "place"] {
             let (mut h, undo) = text_tool();
             h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
             h.step(&json!({"text":"A"})).unwrap();
@@ -1848,7 +1876,7 @@ mod tests {
             h.frames(2);
             assert!(waiting(&h.app), "{end}");
             match end {
-                "Escape" => h.step(&json!({"key":"Escape"})).unwrap(),
+                "Escape" | "Enter" => h.step(&json!({"key":end})).unwrap(),
                 "Cancel" => h.step(&json!({"widget":"Cancel"})).unwrap(),
                 "tool" => h.app.start("sketch.line"),
                 _ => {

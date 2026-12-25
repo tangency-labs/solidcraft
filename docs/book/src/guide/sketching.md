@@ -289,11 +289,6 @@ not two numbers or expressions, a `height` or `angle` that is neither (or a `hei
 expression that cannot be worked out with a message, instead of drawing the text with a default; left out, they
 keep their defaults.
 
-The **Text** tool starts each new text with the font and height of the one placed before it, until
-SolidCraft closes. To place several, choose **Apply** instead of **Done**: the text is kept, the dialog
-stays open with its settings, and the next click in the sketch places another text with the words
-selected, ready to be typed over. **Esc** ends the run and keeps the texts already applied.
-
 Right-click a letter's filled interior or outline and choose **Edit Text**. You can also
 start **Edit Text** first and click the letter. All outlines belonging to that text are
 highlighted while the dialog is open. A profile bounded by multiple text sources or other
@@ -302,6 +297,11 @@ Change the text, font, baseline X/Y, height or angle, then confirm with **OK**; 
 keeps the original text. Position and height use the document's units. The four fields take
 expressions: one that names a parameter (`plate_width / 2`) stays an expression, is shown as typed
 when the dialog is opened again, and keeps the text following the parameter.
+
+The **Text** tool starts each new text with the font and height of the one placed before it, until
+SolidCraft closes. To place several, choose **Apply** instead of **Done**: the text is kept, the dialog
+stays open with its settings, and the next click in the sketch places another text with the words
+selected, ready to be typed over. **Esc** ends the run and keeps the texts already applied.
 
 To work on the letters' shapes themselves, right-click the text and choose **Explode Text**
 (`sketch.break_link` with the text's `link`). Its outlines stay where they are as ordinary
