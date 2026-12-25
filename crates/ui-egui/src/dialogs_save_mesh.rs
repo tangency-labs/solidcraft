@@ -34,7 +34,9 @@ use solidcraft_engine::slicers::{self, Slicer};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
-use crate::selection::{BODIES, PLANAR_FACES, SelInput};
+#[cfg(test)]
+use crate::selection::BODIES;
+use crate::selection::{PLANAR_FACES, SelInput};
 use solidcraft_engine::Sel;
 
 /// The formats, as shown and as `file.save_mesh` names them.
