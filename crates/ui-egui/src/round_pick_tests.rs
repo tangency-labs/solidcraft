@@ -116,6 +116,66 @@ fn axis_inputs_take_only_edges_and_faces_that_have_an_axis() {
     assert_eq!(d.candidate(&h.app.session, &hit(&cap)), None);
 }
 
+/// Beside the shaft, an elliptic post: a straight edge of a block and the post's rim, as picks.
+fn straight_and_ellipse(h: &mut Harness) -> (Sel, Sel) {
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 40, 0], "body_name": "Block"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Oval"})).unwrap();
+    h.app.run("sketch.ellipse", json!({"center": [0, 80], "major": [10, 80], "minor_radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch": "Oval", "distance": 10, "operation": "new", "body_name": "Post"})).unwrap();
+    h.frames(2);
+    let st = h.app.session.world_state().unwrap();
+    let edge = |body: &str, want: &dyn Fn(&[Vec3]) -> bool| {
+        let edges = &st.body(body).unwrap().mesh().edges;
+        let index = edges.iter().position(|e| want(e)).unwrap();
+        Sel::Edge { body: body.into(), index, point: crate::viewport::polyline_mid(&edges[index]) }
+    };
+    (edge("Block", &|_| true), edge("Post", &|e| e.len() > 2 && e.iter().all(|p| p.z > 9.0)))
+}
+
+/// #39315: these two fields lit up and held a pick that their command then refused.
+#[test]
+fn axis_through_edge_and_cylinder_take_only_what_their_command_builds_from() {
+    let mut h = shaft();
+    let (straight, ellipse) = straight_and_ellipse(&mut h);
+    let (wall, rim, cap) = picks(&h);
+    let cases = [
+        ("construct.axis.edge", vec![&straight], vec![&rim, &ellipse]),
+        ("construct.axis.through_cylinder", vec![&wall, &rim, &straight], vec![&cap, &ellipse]),
+    ];
+    for (cmd, takes, refuses) in cases {
+        for sel in takes {
+            h.app.session.selection.clear();
+            h.app.start(cmd);
+            let d = h.app.dialog.take().unwrap();
+            assert_eq!(d.candidate(&h.app.session, &hit(sel)), Some(sel.clone()), "{cmd} takes {sel:?}");
+            // Selected first, it fills the field, and the command builds the axis from it.
+            h.app.session.selection = vec![sel.clone()];
+            h.app.start(cmd);
+            let d = h.app.dialog.take().unwrap();
+            assert_eq!(d.inputs[0].items, vec![sel.clone()], "{cmd} starts with {sel:?}");
+            for (id, params) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+                h.app.run(&id, params).unwrap();
+            }
+        }
+        for sel in refuses {
+            h.app.session.selection.clear();
+            h.app.start(cmd);
+            let mut d = h.app.dialog.take().unwrap();
+            assert_eq!(d.candidate(&h.app.session, &hit(sel)), None, "{cmd} does not take {sel:?}");
+            // The command refuses it, so the field loses nothing.
+            d.inputs[0].items = vec![sel.clone()];
+            for (id, params) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+                assert!(h.app.run(&id, params).is_err(), "{cmd} refuses {sel:?}");
+            }
+            h.app.session.selection = vec![sel.clone()];
+            h.app.start(cmd);
+            let d = h.app.dialog.take().unwrap();
+            assert!(d.inputs[0].items.is_empty(), "{cmd} starts without {sel:?}");
+        }
+    }
+}
+
 #[test]
 fn revolve_keeps_a_round_pick_as_a_reference_and_reopens_it() {
     let mut h = shaft();
