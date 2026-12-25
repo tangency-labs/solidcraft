@@ -3779,7 +3779,7 @@ pub fn face_intersect_breps_cached(
                     Some(curve) if !touching => {
                         let uv1 = uv_curves1.get(ii).and_then(Option::as_ref);
                         let uv2 = uv_curves2.get(ii).and_then(Option::as_ref);
-                        let mut enclose = |breps: &mut CapBreps<'_>| {
+                        let enclose = |breps: &mut CapBreps<'_>| {
                             enclose_cap(
                                 k,
                                 breps,
