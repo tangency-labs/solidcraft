@@ -4748,6 +4748,128 @@ fn a_patterned_combine_counts_every_body_of_its_tool_feature() {
     }
 }
 
+/// A separate rib's copy that lies entirely inside the part has no wall to make: it is left out
+/// with its number, and the other copies are made. The block is 40 × 20 × 10 = 8000. The sketch
+/// is at z = 5 and the line at y = 25, beside the block, so the wall 30 long, 2 thick and 3 deep
+/// is 180. A copy 15 nearer is at y = 10, its whole wall (y 9 to 11) inside the block; one 30
+/// nearer is at y = −5, outside it again, and 180. The mirror in y = 17.5 puts its copy at y = 10.
+#[test]
+fn new_body_rib_copies_buried_in_the_part_are_left_out() {
+    let ribbed = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"corner":[0,0,0],"name":"Box","body_name":"Block"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":5,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,25],[35,25]],"ids":["a"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.rib",
+            json!({"sketch":"R","curves":["a"],"direction":"normal","depth":3,"thickness":2,
+            "operation":"new","name":"Rib","body_name":"Divider"}),
+        );
+        s
+    };
+    let pattern = |count: u32| {
+        json!({"features":["Rib"],"dir1":[0,-1,0],"spacing1":15,"count1":count,"name":"Copies",
+            "body_name_template":"Wall {i}","body_name_start":7})
+    };
+    let note = "copy 2 of `Rib` lies entirely inside the part and was left out";
+
+    let mut s = ribbed();
+    let reply = run(&mut s, "solid.pattern.rectangular", pattern(3));
+    assert_eq!(reply["warning"].as_str(), Some(note), "{reply}");
+    // The buried copy keeps its number: the copy after it is still the second one named.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut reopened] {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        assert_eq!(body_names(s), ["Block", "Divider", "Wall 8"]);
+        for (name, expected) in [("Block", 8000.0), ("Divider", 180.0), ("Wall 8", 180.0)] {
+            assert!(rel(body_volume(s, name), expected) < 1e-8, "{name}");
+        }
+    }
+
+    let mut s = ribbed();
+    let reply = run(&mut s, "solid.mirror", json!({"features":["Rib"],"plane":{"origin":[0,17.5,0],"normal":[0,1,0]}}));
+    assert_eq!(reply["warning"].as_str(), Some(note), "{reply}");
+    assert_eq!(body_names(&s), ["Block", "Divider"]);
+    assert!(rel(body_volume(&mut s, "Divider"), 180.0) < 1e-8);
+
+    // Widened to 40, the block holds the original too: no wall is left anywhere, so refused.
+    let mut s = ribbed();
+    let reply = run(&mut s, "solid.pattern.rectangular", pattern(2));
+    let id = reply["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.edit", json!({"feature":"Box","set":{"width":"40"}}));
+    let error = s.model.result(id).unwrap().error.clone();
+    assert!(error.is_some(), "{:?}", s.model.result(id));
+}
+
+/// A buried copy of a separate rib keeps its stored name where the pattern or mirror also copies
+/// something else, here a cut, so the copy after it keeps its own. The block is 40 × w × 10 and
+/// the plate 10 × 45 × 10 = 4500, above and clear of the ribs. A 2 × 2 notch through the plate
+/// at y = 30, and its copies 15 and 30 nearer, take 3 × 40, leaving 4380. The rib's wall at
+/// y = 25 is 30 × 2 × 3 = 180. At w = 5 both its copies, at y = 10 and y = −5, are beside the block; at w = 20 the one at
+/// y = 10 is inside it. Mirrored in y = 17.5, that rib lands at y = 10, buried, and a second rib
+/// at y = 40 lands at y = −5, outside.
+#[test]
+fn buried_rib_copies_in_mixed_plans_keep_the_other_copies_names() {
+    let rib = |s: &mut Session, sketch: &str, y: u32, name: &str, body: &str| {
+        run(s, "sketch.create", json!({"plane":"XY","offset":5,"name":sketch}));
+        run(s, "sketch.line", json!({"points":[[5,y],[35,y]],"ids":["a"]}));
+        run(s, "sketch.finish", json!({}));
+        run(
+            s,
+            "solid.rib",
+            json!({"sketch":sketch,"curves":["a"],"direction":"normal","depth":3,"thickness":2,
+            "operation":"new","name":name,"body_name":body}),
+        );
+    };
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":5,"height":10,"corner":[0,0,0],"name":"Box","body_name":"Block"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length":10,"width":45,"height":10,"corner":[100,-5,50],"operation":"new_body","name":"Base","body_name":"Plate"}),
+    );
+    rib(&mut s, "R", 25, "Rib", "Divider");
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":20,"corner":[102,30,45],"operation":"cut","targets":["Plate"],"name":"Notch"}));
+    let reply = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features":["Rib","Notch"],"dir1":[0,-1,0],"spacing1":15,"count1":3,"name":"Copies","body_names":["Wall A","Wall B"]}),
+    );
+    assert_eq!(reply["warning"].as_str(), None, "{reply}");
+    assert_eq!(body_names(&s), ["Block", "Plate", "Divider", "Wall A", "Wall B"]);
+
+    let id = reply["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.edit", json!({"feature":"Box","set":{"width":"20"}}));
+    let note = "copy 2 of `Rib` lies entirely inside the part and was left out";
+    assert_eq!(s.model.result(id).unwrap().warning.as_deref(), Some(note));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut reopened] {
+        assert_eq!(body_names(s), ["Block", "Plate", "Divider", "Wall B"]);
+        for (name, expected) in [("Plate", 4380.0), ("Divider", 180.0), ("Wall B", 180.0)] {
+            assert!(rel(body_volume(s, name), expected) < 1e-8, "{name}");
+        }
+    }
+    run(&mut s, "timeline.edit", json!({"feature":"Box","set":{"width":"5"}}));
+    assert_eq!(body_names(&s), ["Block", "Plate", "Divider", "Wall A", "Wall B"]);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"corner":[0,0,0],"name":"Box","body_name":"Block"}));
+    rib(&mut s, "R", 25, "Rib", "Divider");
+    rib(&mut s, "Q", 40, "Second", "Other");
+    let reply = run(
+        &mut s,
+        "solid.mirror",
+        json!({"features":["Rib","Second"],"plane":{"origin":[0,17.5,0],"normal":[0,1,0]},"body_names":["Wall A","Wall B"]}),
+    );
+    assert_eq!(reply["warning"].as_str(), Some(note), "{reply}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&s, &reopened] {
+        assert_eq!(body_names(s), ["Block", "Divider", "Other", "Wall B"]);
+    }
+}
+
 /// #4593: a rib is the source of a pattern or mirror. Each copy is built again where it is, its
 /// walls run until they meet the body there. An 80 × 80 × 5 plate with a 16 × 16 × 30 boss in the
 /// middle; the rib's triangle (8, 5)-(8, 25)-(30, 5) in the XZ plane, 4 thick, is 880 mm³.

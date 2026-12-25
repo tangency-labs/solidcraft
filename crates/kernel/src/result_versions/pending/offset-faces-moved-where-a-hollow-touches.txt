@@ -1,0 +1,1 @@
+offset: moving the faces of a part where a closed hollow touches another cut at one point, as Shell in direction both does, moves the hollow on its own, where the part came out with walls missing (#38844)

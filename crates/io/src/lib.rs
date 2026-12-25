@@ -165,6 +165,7 @@ pub use point_cloud::MAX_POINT_CLOUD_BYTES;
 pub use point_cloud::is_ply_path;
 pub use point_cloud::is_point_cloud_path;
 pub use point_cloud::read_point_cloud;
+mod polygon;
 pub mod processes;
 pub mod safe_write;
 pub mod safe_zip;
@@ -1154,6 +1155,8 @@ pub(crate) fn mesh_objects_read(
         [only] if !only.name.trim().is_empty() => only.name.clone(),
         _ => mesh_stem(file),
     };
+    // A mesh body keeps a colour but no opacity: a see-through one takes it as its appearance.
+    let looks = if objects.iter().any(|o| o.transparency > 0.0) { objects.iter().map(see_through_look).collect() } else { Vec::new() };
     // Drop the decoded arrays before building a body from the packed arrays.
     let mut meshes: Vec<_> = objects
         .into_iter()
@@ -1179,8 +1182,19 @@ pub(crate) fn mesh_objects_read(
         kind: solidcraft_doc::FeatureKind::MeshImport { file: file_name, meshes },
         warnings,
     };
-    let import = GltfImport { feature, plan: MeshPlan::default(), looks: Vec::new() };
+    let import = GltfImport { feature, plan: MeshPlan::default(), looks };
     Ok(formats::Imported::Mesh(Box::new(formats::MeshRead { import, y_up: None, prepared: Some(prepared) })))
+}
+
+/// The appearance of a see-through object, or `None` for an opaque one.
+fn see_through_look(o: &MeshObject) -> Option<solidcraft_doc::appearance::Look> {
+    if o.transparency <= 0.0 {
+        return None;
+    }
+    let color = o.color?.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let opacity = f64::from(1.0 - o.transparency).clamp(0.0, 1.0);
+    let name = solidcraft_doc::appearance::unnamed_colour(color, opacity);
+    Some(solidcraft_doc::appearance::Look { name, ..solidcraft_doc::appearance::Look::custom(color, opacity) })
 }
 
 /// How closely an exported mesh follows curved faces: its chord tolerance as a share of each
