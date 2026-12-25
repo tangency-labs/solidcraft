@@ -145,3 +145,26 @@ fn a_varying_thickness_given_on_its_own_is_dropped_with_a_warning() {
     }
     assert_eq!(settled("5", false), None);
 }
+
+/// Distances of another feature that only a newer build can read, and what they go with, go back
+/// into the file as they came, whatever this build changes of the feature: that build then sees
+/// that they are not the feature's any more. Nothing was dropped here, and nothing says so.
+#[test]
+fn a_note_on_distances_this_build_cannot_read_goes_back_with_them() {
+    let mut d = Document::new("Shells");
+    let kind = json!({"type": "surface_offset", "body": "L", "faces": [[10, 0, 5], [20, 10, 5]], "distance": "5"});
+    d.add_feature(serde_json::from_value(kind).unwrap(), Some("Each")).unwrap();
+    let mut file = saved(&d);
+    file["format"] = json!(format_string(FORMAT + 2));
+    let own = json!([{"of": 1, "size": "10"}]);
+    let note = json!({"distance": "5", "picks": [[10.0, 0.0, 5.0], [20.0, 10.0, 5.0]]});
+    file["features"][0]["own"] = own.clone();
+    file["features"][0]["distances_saved_with"] = note.clone();
+    let mut opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
+    if let FeatureKind::SurfaceOffset { distance, .. } = &mut opened.features[0].kind {
+        *distance = "7".into();
+    }
+    let back = &saved(&opened)["features"][0];
+    assert_eq!((&back["distance"], &back["own"], &back["distances_saved_with"]), (&json!("7"), &own, &note));
+}

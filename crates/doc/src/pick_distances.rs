@@ -46,9 +46,11 @@ pub struct SavedWith {
 /// Nothing of it is the feature's: no input, reference or pick to walk.
 impl crate::walk::Walk for SavedWith {}
 
-/// The field a [`SavedWith`] is saved in, and those that go with it.
+/// The field a [`SavedWith`] is saved in.
 const NOTE: &str = "distances_saved_with";
-const FIELDS: [&str; 1] = ["varying"];
+/// The distances this build reads beside a feature's one: the kind of feature, by the name a file
+/// has it under, and the field they are saved in.
+const READ: [(&str, &str); 1] = [("thicken", "varying")];
 
 /// Two picks this near (mm) are one: a window gives a pick back through its body's placement,
 /// which rounds.
@@ -200,10 +202,15 @@ pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<S
 /// Leave out of `raw`, a feature of a newer build's file, the distances [`settle`] dropped from
 /// what was read of it (`known`): they were read, so they are not kept as something this build
 /// can't read.
+///
+/// Only those. A note on a feature [`settle`] dropped nothing of goes with distances that this build
+/// can't read: it goes back into the file with them, or a later build would take them for the
+/// feature's whatever was changed here.
 pub(crate) fn leave_out_dropped(raw: &mut Map<String, Value>, known: &Map<String, Value>) {
-    if raw.contains_key(NOTE) && !known.contains_key(NOTE) {
-        raw.remove(NOTE);
-        for field in FIELDS {
+    for (kind, field) in READ {
+        let given = raw.get(field).is_some_and(|given| !given.is_null() && given.as_array().is_none_or(|each| !each.is_empty()));
+        if given && !known.contains_key(field) && raw.get("type").and_then(Value::as_str) == Some(kind) {
+            raw.remove(NOTE);
             raw.remove(field);
         }
     }
