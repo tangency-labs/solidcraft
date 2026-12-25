@@ -1007,13 +1007,14 @@ pub struct WriteStamps {
 }
 
 /// Compact write stamps for the B-rep arenas that determine a face's loops, edges,
-/// vertices, UV trims, and tolerances (`faces`, `faceuses`, `loopuses`, `edgeuses`,
-/// `vertexuses`, `vertices`, `edges`), sharing one [`Origin`].
+/// vertices, UV trims, and tolerances (`faces`, `faceuses`, `loops`, `loopuses`,
+/// `edgeuses`, `vertexuses`, `vertices`, `edges`), sharing one [`Origin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FaceTopologyStamps {
     origin: Origin,
     faces: u64,
     faceuses: u64,
+    loops: u64,
     loopuses: u64,
     edgeuses: u64,
     vertexuses: u64,
@@ -1035,6 +1036,7 @@ impl FaceTopologyStamps {
         b.faces.origin() == &self.origin
             && b.faces.writes() == self.faces
             && b.faceuses.writes() == self.faceuses
+            && b.loops.writes() == self.loops
             && b.loopuses.writes() == self.loopuses
             && b.edgeuses.writes() == self.edgeuses
             && b.vertexuses.writes() == self.vertexuses
@@ -1056,7 +1058,7 @@ impl FaceTopologyStamps {
                 .is_ok_and(|f| f.faceuse == faceuse && f.surface.is_some())
     }
 
-    /// Zero-allocation check against `b`'s boundary arenas (`faceuses`, `loopuses`,
+    /// Zero-allocation check against `b`'s boundary arenas (`faceuses`, `loops`, `loopuses`,
     /// `edgeuses`, `vertexuses`, `vertices`, `edges`), ignoring writes to `faces` (such as
     /// temporary `clear_surface_owner` scopes).
     #[must_use]
@@ -1064,6 +1066,7 @@ impl FaceTopologyStamps {
     pub(crate) fn matches_boundary(&self, b: &Brep) -> bool {
         b.faces.origin() == &self.origin
             && b.faceuses.writes() == self.faceuses
+            && b.loops.writes() == self.loops
             && b.loopuses.writes() == self.loopuses
             && b.edgeuses.writes() == self.edgeuses
             && b.vertexuses.writes() == self.vertexuses
@@ -1080,6 +1083,7 @@ impl Brep {
             origin: self.faces.origin().clone(),
             faces: self.faces.writes(),
             faceuses: self.faceuses.writes(),
+            loops: self.loops.writes(),
             loopuses: self.loopuses.writes(),
             edgeuses: self.edgeuses.writes(),
             vertexuses: self.vertexuses.writes(),

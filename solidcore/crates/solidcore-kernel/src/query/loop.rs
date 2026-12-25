@@ -1656,7 +1656,11 @@ struct IndexedInnerLoop {
 
 impl IndexedInnerLoop {
     fn build(k: &Kernel, b: &Brep, face: FaceId, loop_id: LoopId, loopuse_id: LoopuseId) -> Self {
-        let Ok(eus) = eu1::loopuse_edgeuses(b, loopuse_id) else {
+        // (a loop without its own loop use is walked for every point, as
+        // [`WalkExclusion::excludes`] leaves it to the walk, which refuses it)
+        let has_use = b.loop_(loop_id).is_ok_and(|l| l.loopuse.is_some());
+        let edgeuses = has_use.then(|| eu1::loopuse_edgeuses(b, loopuse_id).ok());
+        let Some(eus) = edgeuses.flatten() else {
             return Self {
                 loop_id,
                 loopuse_id,

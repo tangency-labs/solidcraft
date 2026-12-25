@@ -74,6 +74,11 @@ impl FacePointMemo {
         })
     }
 
+    fn of(&mut self, b: &Brep, face: FaceId) -> Option<&mut KeptFace> {
+        let at = self.position(b, face)?;
+        self.kept.get_mut(at)
+    }
+
     fn keep(&mut self, b: &Brep, face: FaceId, searches: Searches) {
         // (an entry of an earlier state of this B-rep never answers again)
         self.kept
@@ -158,7 +163,8 @@ fn kept_or_built(k: &Kernel, b: &Brep, face: FaceId) -> Option<Arc<FacePointCach
 }
 
 /// [`super::p3::check_face_coordinates`], which walks the vertices and edges of `face` only once
-/// while a kept entry of it answers; its surface is checked every time.
+/// while a kept entry of it answers; its surface is checked every time. A walk that could not
+/// box every edge (one failed, or was cancelled) proves nothing and is done again.
 ///
 /// # Errors
 ///
@@ -169,22 +175,21 @@ pub(super) fn check_face_coordinates(
     face: FaceId,
     operation: &'static str,
 ) -> Result<()> {
+    if !k.memoize_curve_caches {
+        return super::p3::check_face_coordinates(k, b, face, operation);
+    }
     let checked = with_memo(k, |memo| {
-        memo.position(b, face)
-            .and_then(|at| memo.kept.get(at))
+        memo.of(b, face)
             .is_some_and(|kept| kept.coordinates_checked)
     });
-    super::p3::check_face_coordinates_checked(k, b, face, checked, operation)?;
-    if !checked {
+    if !checked && super::p3::check_boundary_coordinates(k, b, face, operation)? {
         with_memo(k, |memo| {
-            if let Some(at) = memo.position(b, face) {
-                if let Some(kept) = memo.kept.get_mut(at) {
-                    kept.coordinates_checked = true;
-                }
+            if let Some(kept) = memo.of(b, face) {
+                kept.coordinates_checked = true;
             }
         });
     }
-    Ok(())
+    super::p3::check_surface_coordinates(k, b, face, operation)
 }
 
 #[cfg(test)]
@@ -202,6 +207,11 @@ mod tests {
     use crate::query::face::p2::{point_classify, PointClassifyOptions};
     use crate::topology::edgeuse::p1 as eu1;
     use crate::topology::loopuse;
+
+    /// The points asked on faces with many loops: answered by kept searches, and scanned for.
+    fn counts(k: &Kernel) -> (u64, u64) {
+        with_memo(k, |memo| (memo.searched, memo.scanned))
+    }
 
     /// The class, object and gap of the point `uv` of `f`, by the loops alone: the surface's own
     /// trimmed cache is dropped first, since it would answer most points.
@@ -347,5 +357,108 @@ mod tests {
         let mut b = create_planar_faces(&mut k, &sides).unwrap();
         let f = busiest_face(&b);
         assert_same_classes(&mut b, f);
+    }
+
+    /// A plate with a face of 16 holes, its trims made, and that face.
+    fn holed(k: &mut Kernel) -> (Brep, FaceId) {
+        let plate = create_box(k, Point3::new(0.0, 0.0, 0.0), 8.0, 8.0, 1.0).unwrap();
+        let tool = pins(k, 0..4, 4);
+        let mut b = boolean_difference(k, plate, tool).unwrap();
+        let f = busiest_face(&b);
+        crate::topology::face::p3::create_uv_trim_curves(k, &mut b, f, false, None).unwrap();
+        (b, f)
+    }
+
+    fn scanning() -> Kernel {
+        Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        }
+    }
+
+    /// A loop without its loop use is an error for every point, also far from the loop, and
+    /// also once the searches are kept.
+    #[test]
+    fn a_loop_without_a_use_is_refused_for_every_point() {
+        let mut k = Kernel::default();
+        let (mut b, f) = holed(&mut k);
+        let loops = crate::topology::face::p2::loops(&b, f, false, None).unwrap();
+        let middle = b.face(f).unwrap().uv_domain.evaluate(0.5, 0.5);
+        let k = Kernel::default();
+        for _ in 0..3 {
+            let class = class_at(&k, &mut b, f, middle, 1e-5);
+            assert!(class.starts_with("Ok"), "{class}");
+        }
+        assert_eq!(counts(&k), (2, 1));
+        b.loop_mut(*loops.last().unwrap()).unwrap().loopuse = None;
+        let scanned = class_at(&scanning(), &mut b, f, middle, 1e-5);
+        assert!(scanned.starts_with("Err"), "{scanned}");
+        for _ in 0..3 {
+            assert_eq!(class_at(&k, &mut b, f, middle, 1e-5), scanned);
+        }
+        assert_eq!(counts(&k), (4, 2));
+    }
+
+    /// A write to a loop, and a refresh of the cached topology, make the searches again, and
+    /// then they are kept as before.
+    #[test]
+    fn searches_are_made_again_after_a_refresh_and_then_kept() {
+        let mut k = Kernel::default();
+        let (mut b, f) = holed(&mut k);
+        let k = Kernel::default();
+        let known = |b: &Brep| with_memo(&k, |memo| memo.of(b, f).is_some());
+        for round in 1..4 {
+            for _ in 0..5 {
+                searches(&k, &b, f);
+            }
+            assert_eq!(counts(&k), (4 * round, round));
+            assert!(known(&b));
+            if round == 1 {
+                let l = b.face(f).unwrap().loops[1];
+                let _ = b.loop_mut(l).unwrap();
+            } else {
+                b.refresh_cached_topology();
+            }
+            assert!(!known(&b));
+        }
+    }
+
+    /// The coordinates are only taken as checked where every edge was boxed, and with the memos
+    /// off they are checked every time.
+    #[test]
+    fn coordinates_count_as_checked_only_after_a_whole_walk() {
+        let mut k = Kernel::default();
+        let (mut b, f) = holed(&mut k);
+        let k = Kernel::default();
+        let checked = |k: &Kernel, b: &Brep| {
+            searches(k, b, f);
+            check_face_coordinates(k, b, f, "test").unwrap();
+            with_memo(k, |memo| memo.of(b, f).unwrap().coordinates_checked)
+        };
+        assert!(checked(&k, &b));
+
+        // an edge that cannot be boxed: a curve without a definition
+        let e = crate::topology::face::p4::edges(&b, f, None, false, None).unwrap()[0];
+        let empty = Curve::from(crate::nurbs::b_spline_curve::p1::BSplineCurve::default());
+        let curve = b.edge_mut(e).unwrap().curve.replace(empty);
+        assert!(!checked(&k, &b));
+        assert!(!checked(&k, &b));
+        b.edge_mut(e).unwrap().curve = curve;
+        assert!(checked(&k, &b));
+
+        // a vertex out of bounds, said to be checked
+        let v = crate::topology::edge::start_vertex(&b, e).unwrap().unwrap();
+        b.vertex_mut(v).unwrap().point.x = 1e200;
+        searches(&k, &b, f);
+        assert!(check_face_coordinates(&k, &b, f, "test").is_err());
+        with_memo(&k, |memo| {
+            memo.of(&b, f).unwrap().coordinates_checked = true;
+        });
+        assert!(check_face_coordinates(&k, &b, f, "test").is_ok());
+        let k = Kernel {
+            memoize_curve_caches: false,
+            ..k
+        };
+        assert!(check_face_coordinates(&k, &b, f, "test").is_err());
     }
 }

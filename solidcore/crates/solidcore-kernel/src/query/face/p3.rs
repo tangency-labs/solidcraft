@@ -456,39 +456,84 @@ pub fn check_face_coordinates(
     f: FaceId,
     operation: &'static str,
 ) -> Result<()> {
+    check_boundary_coordinates(k, b, f, operation)?;
+    check_surface_coordinates(k, b, f, operation)
+}
+
+/// The part of [`check_face_coordinates`] that reads the vertices and edges of `f`: whether all
+/// of them were read and boxed. `false` where a list or a box failed or was cancelled, which that
+/// check passes over: such an answer holds for this call alone.
+///
+/// # Errors
+///
+/// Those of [`check_face_coordinates`].
+pub(super) fn check_boundary_coordinates(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    operation: &'static str,
+) -> Result<bool> {
     use crate::limits::exceeds_coordinate_bound as beyond;
-    let point_beyond = |p: Point3| beyond(p.x) || beyond(p.y) || beyond(p.z);
-    let box_beyond = |e: &Extent3d| {
-        (0..3).any(|i| {
-            let (lo, hi) = (e.min_at(i), e.max_at(i));
-            lo <= hi && (beyond(lo) || beyond(hi))
-        })
-    };
     let refuse = || {
         Err(SolidError::invalid_input(
             operation,
             "face geometry coordinate above 1e150 (HANG-29)",
         ))
     };
+    if b.face(f).is_err() {
+        return Ok(false);
+    }
+    let vertices = face_vertices(b, f, false, None);
+    let mut all_read = vertices.is_ok();
+    for v in vertices.unwrap_or_default() {
+        match b.vertex(v).map(|v| v.point) {
+            Ok(p) if beyond(p.x) || beyond(p.y) || beyond(p.z) => return refuse(),
+            Ok(_) => {}
+            Err(_) => all_read = false,
+        }
+    }
+    let edges = face_edges(b, f);
+    all_read &= edges.is_ok();
+    for e in edges.unwrap_or_default() {
+        match qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false) {
+            Ok(boxes) => {
+                if boxes
+                    .normal
+                    .as_ref()
+                    .is_some_and(box_exceeds_coordinate_bound)
+                {
+                    return refuse();
+                }
+            }
+            Err(_) => all_read = false,
+        }
+    }
+    Ok(all_read)
+}
+
+/// The part of [`check_face_coordinates`] that reads the surface of `f`.
+///
+/// # Errors
+///
+/// Those of [`check_face_coordinates`].
+pub(super) fn check_surface_coordinates(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    operation: &'static str,
+) -> Result<()> {
     let Ok(face) = b.face(f) else {
         return Ok(());
     };
-    for v in face_vertices(b, f, false, None).unwrap_or_default() {
-        if b.vertex(v).is_ok_and(|v| point_beyond(v.point)) {
-            return refuse();
-        }
-    }
-    for e in face_edges(b, f).unwrap_or_default() {
-        if let Ok(boxes) = qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false) {
-            if boxes.normal.as_ref().is_some_and(box_beyond) {
-                return refuse();
-            }
-        }
-    }
     if let Some(s) = face.surface.as_ref() {
         let uv_domain = face.uv_domain;
-        if surface_bounding_box(k, b, f, s, &uv_domain).is_ok_and(|e| box_beyond(&e)) {
-            return refuse();
+        if surface_bounding_box(k, b, f, s, &uv_domain)
+            .is_ok_and(|e| box_exceeds_coordinate_bound(&e))
+        {
+            return Err(SolidError::invalid_input(
+                operation,
+                "face geometry coordinate above 1e150 (HANG-29)",
+            ));
         }
     }
     Ok(())
@@ -558,21 +603,7 @@ pub(crate) fn check_face_coordinates_checked(
     if !verts_and_edges_checked {
         return check_face_coordinates(k, b, f, operation);
     }
-    let Ok(face) = b.face(f) else {
-        return Ok(());
-    };
-    if let Some(s) = face.surface.as_ref() {
-        let uv_domain = face.uv_domain;
-        if surface_bounding_box(k, b, f, s, &uv_domain)
-            .is_ok_and(|e| box_exceeds_coordinate_bound(&e))
-        {
-            return Err(SolidError::invalid_input(
-                operation,
-                "face geometry coordinate above 1e150 (HANG-29)",
-            ));
-        }
-    }
-    Ok(())
+    check_surface_coordinates(k, b, f, operation)
 }
 
 // ---- SmFace::CalculateTightBoundingBox --------------------------------------------------------
