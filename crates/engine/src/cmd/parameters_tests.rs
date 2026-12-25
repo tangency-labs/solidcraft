@@ -925,6 +925,17 @@ fn csv_import_accepts_a_bom_before_the_header() {
     assert_eq!(row(&run(&mut s, "parameters.list", json!({})), "A")["value"], 5.0);
 }
 
+/// Windows Notepad and others put a byte order mark in front of a `.json` file. The list is still
+/// JSON, not a CSV with odd quoting.
+#[test]
+fn json_import_accepts_a_bom_before_the_list() {
+    let mut s = Session::default();
+    let json = "\u{feff}\r\n[{\"name\":\"A\",\"expression\":\"5\"}]";
+    let imported = run(&mut s, "parameters.import", json!({"text": json}));
+    assert_eq!(imported["imported"], json!(["A"]));
+    assert_eq!(row(&run(&mut s, "parameters.list", json!({})), "A")["value"], 5.0);
+}
+
 #[test]
 fn csv_import_with_an_unclosed_quote_leaves_parameters_alone() {
     let mut s = Session::default();
