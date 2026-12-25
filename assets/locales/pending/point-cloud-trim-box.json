@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.point_cloud_trim": "Trim to Box",
+    "ui.point_cloud_trim_hint": "Drag its faces in the view."
+  },
+  "ar": {
+    "ui.point_cloud_trim": "قص إلى صندوق",
+    "ui.point_cloud_trim_hint": "اسحب أوجهه في العرض."
+  },
+  "de": {
+    "ui.point_cloud_trim": "Auf Quader zuschneiden",
+    "ui.point_cloud_trim_hint": "Seiten in der Ansicht ziehen."
+  },
+  "he": {
+    "ui.point_cloud_trim": "חיתוך לתיבה",
+    "ui.point_cloud_trim_hint": "גררו את הפאות בתצוגה."
+  },
+  "ja": {
+    "ui.point_cloud_trim": "ボックスでトリム",
+    "ui.point_cloud_trim_hint": "ビューで面をドラッグします。"
+  },
+  "ko": {
+    "ui.point_cloud_trim": "상자로 자르기",
+    "ui.point_cloud_trim_hint": "뷰에서 면을 드래그하세요."
+  },
+  "vi": {
+    "ui.point_cloud_trim": "Cắt theo hộp",
+    "ui.point_cloud_trim_hint": "Kéo các mặt trong khung nhìn."
+  },
+  "zh": {
+    "ui.point_cloud_trim": "按方框裁剪",
+    "ui.point_cloud_trim_hint": "在视图中拖动各面。"
+  }
+}

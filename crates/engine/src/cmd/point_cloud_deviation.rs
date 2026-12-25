@@ -205,8 +205,9 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
             indices.len()
         ));
     }
-    if !cloud.filters.is_empty() || !cloud.visible {
-        warnings.push("the cloud's filters and visibility change only what the view shows: every point was a candidate to measure".to_string());
+    if !cloud.filters.is_empty() || cloud.trim.is_some() || !cloud.visible {
+        warnings
+            .push("the cloud's filters, trim box and visibility change only what the view shows: every point was a candidate to measure".to_string());
     }
     // How exactly the cloud stores its points: its coordinates are 32-bit floats from its origin,
     // then placed.

@@ -10080,7 +10080,8 @@ mod glass_tests {
             ..Default::default()
         };
         cloud_cell(&mut segments, &bead);
-        let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 20.0 };
+        let style =
+            CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 20.0, trim: None, anchor: [0.0; 3] };
         let empty = Arc::new(Vec::new());
         frame.clouds.push(GpuCloud { id: 1, version: 1, dots: Arc::new(dots), segments: Arc::new(segments), triangles: empty, style });
         let has = |img: &[u8], f: &dyn Fn(&[u8; 4]) -> bool| img.as_chunks::<4>().0.iter().any(f);
@@ -10099,6 +10100,20 @@ mod glass_tests {
         let filtered = render_frame(&mut renderer, &device, &queue, &frame, true);
         assert!(!has(&filtered, &green), "the bead's 5 lies outside the range");
         assert!(has(&filtered, &|p| p[0] > 200 && p[1] < 90 && p[2] < 90), "the dot, without that value, in the palette's red");
+        // A trim box 2 wide about the dot keeps it and leaves out the bead; one about the bead's
+        // middle keeps that part of it and leaves out the dot.
+        frame.clouds[0].style.filters[0] = CloudFilter::Off;
+        frame.clouds[0].style.mode = ColorMode::Own;
+        let blue = |p: &[u8; 4]| p[2] > 200 && p[0] < 30;
+        frame.clouds[0].style.trim = Some([[1.0, 0.0, 0.0, -5.0], [0.0, 1.0, 0.0, -5.0], [0.0, 0.0, 1.0, 0.0]]);
+        let about_dot = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert!(has(&about_dot, &blue) && !has(&about_dot, &green), "the box about the dot keeps only the dot");
+        frame.clouds[0].style.trim = Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 3.0], [0.0, 0.0, 1.0, 0.0]]);
+        let about_bead = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert!(!has(&about_bead, &blue) && has(&about_bead, &green), "the box about the bead's middle keeps the bead there");
+        let count = |img: &[u8]| img.as_chunks::<4>().0.iter().filter(|p| green(p)).count();
+        assert!(count(&about_bead) < count(&own), "and cuts its ends off: {} of {} pixels", count(&about_bead), count(&own));
+        frame.clouds[0].style.trim = None;
         frame.clouds.clear();
         let hidden = render_frame(&mut renderer, &device, &queue, &frame, true);
         assert!(!has(&hidden, &|p| p[0] > 200 && p[1] < 90 && p[2] < 90), "hiding the cloud removes it");
@@ -10130,7 +10145,7 @@ mod glass_tests {
             cloud_cell(&mut segments, &bead);
             let mut filters: [CloudFilter; 4] = Default::default();
             filters[0] = CloudFilter::Values { offset: 0, mask };
-            let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters, point_size: 1.0 };
+            let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters, point_size: 1.0, trim: None, anchor: [0.0; 3] };
             let empty = Arc::new(Vec::new());
             frame.clouds.push(GpuCloud { id: 1, version, dots: empty.clone(), segments: Arc::new(segments), triangles: empty, style });
             let img = render_frame(&mut renderer, &device, &queue, &frame, true);
@@ -10163,7 +10178,8 @@ mod glass_tests {
         let mut draw = |version: u64, segments: Vec<u8>, triangles: Vec<u8>| {
             let mut frame = test_frame(GpuScene::default(), 1.0);
             frame.view_proj = view_proj;
-            let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 1.0 };
+            let style =
+                CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 1.0, trim: None, anchor: [0.0; 3] };
             let dots = Arc::new(Vec::new());
             frame.clouds.push(GpuCloud { id: 1, version, dots, segments: Arc::new(segments), triangles: Arc::new(triangles), style });
             render_frame(&mut renderer, &device, &queue, &frame, true)

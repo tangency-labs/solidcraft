@@ -5,7 +5,8 @@ use serde_json::Value;
 use solidcraft_doc::Mat;
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::point_cloud::{
-    ColorBy, Colors, Complex, Filter, Keep, MAX_COORD, MAX_FILTERS, MAX_NAMES, MAX_POINTS, POINT_SIZE, PointCloud, Points, UNITS, Up, unit_scale,
+    ColorBy, Colors, Complex, Filter, Keep, MAX_COORD, MAX_FILTERS, MAX_NAMES, MAX_POINTS, POINT_SIZE, PointCloud, Points, TrimBox, UNITS, Up,
+    unit_scale,
 };
 
 use super::CommandSpec;
@@ -13,7 +14,7 @@ use crate::params::{bad, bool_, str_};
 use crate::schema::point_cloud::{
     PointCloudDeleteParams, PointCloudDeleteResult, PointCloudEditParams, PointCloudEditResult, PointCloudFilter, PointCloudFilterKeeps,
     PointCloudInfo, PointCloudInsertParams, PointCloudInsertResult, PointCloudListParams, PointCloudListResult, PointCloudProperty,
-    PointCloudReloadParams, PointCloudReloadResult,
+    PointCloudReloadParams, PointCloudReloadResult, trim_corners,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -35,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("edit")
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<PointCloudEditResult>)
-        .params("cloud: id or name; name?; visible?; point_size?: pixels (0.5…16); color_by?: file|single|height or a property's name (the file's colours, the default; one colour; a ramp by height, blue low to red high; or by any property of the file, a ramp over its values or a palette for whole numbers); color?: [r, g, b] 0…1 (the single colour; given alone it sets color_by single, null sets color_by file); color_range?: [low, high] the ramp runs between (design Z in mm by height), or null for the automatic range (by height all but the lowest and highest 2 % of the points; by a property the values it takes over what the filters keep); height_range?: the same as color_range; units?: mm|cm|m|in|ft (the file's length unit: the points are scaled from the unit they came in as); up?: z|y (the file's up axis: the points are turned from the one they came in with, in the cloud's own frame, so its placement is kept); matrix?: [12 or 16 numbers] (where the cloud sits: a rigid row-major 3x4 or 4x4 matrix, as occurrence.move takes it); tolerance?; filters?: [{property, range: [low, high]} or {property, values: [whole numbers]} for a property with named values], or null (only what every filter keeps is shown) → cloud"),
+        .params("cloud: id or name; name?; visible?; point_size?: pixels (0.5…16); color_by?: file|single|height or a property's name (the file's colours, the default; one colour; a ramp by height, blue low to red high; or by any property of the file, a ramp over its values or a palette for whole numbers); color?: [r, g, b] 0…1 (the single colour; given alone it sets color_by single, null sets color_by file); color_range?: [low, high] the ramp runs between (design Z in mm by height), or null for the automatic range (by height all but the lowest and highest 2 % of the points; by a property the values it takes over what the filters keep); height_range?: the same as color_range; units?: mm|cm|m|in|ft (the file's length unit: the points are scaled from the unit they came in as); up?: z|y (the file's up axis: the points are turned from the one they came in with, in the cloud's own frame, so its placement is kept); matrix?: [12 or 16 numbers] (where the cloud sits: a rigid row-major 3x4 or 4x4 matrix, as occurrence.move takes it); tolerance?; filters?: [{property, range: [low, high]} or {property, values: [whole numbers]} for a property with named values], or null (only what every filter keeps is shown); trim?: [[x, y, z], [x, y, z]] (a box, least corner first, in mm in the cloud's placement before matrix, so it moves with the cloud: only what lies inside is shown, the points are kept; units and up carry it along), true (the box round the points), or false or null (no box) → cloud"),
     CommandSpec::new("pointcloud.reload", "Reload Point Cloud", crate::checked!("pointcloud.reload", reload))
         .icon("import")
         .contract(&RELOAD_CONTRACT)
@@ -52,7 +53,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<PointCloudListResult>)
-        .params("→ clouds: [{cloud, name, file, source (the file's path, read again by pointcloud.reload), points, segments, triangles, source_points, units, up, visible, point_size, color_by (file, single, height or a property's name), color, colored, properties: [{name, integer, span, names}], filters, color_range (the ramp's now, exact over what the filters keep), height_range (the ramp's own range or the automatic one by height), height_auto, bounds: [[x,y,z], [x,y,z]] in the design, matrix}]"),
+        .params("→ clouds: [{cloud, name, file, source (the file's path, read again by pointcloud.reload), points, segments, triangles, source_points, units, up, visible, point_size, color_by (file, single, height or a property's name), color, colored, properties: [{name, integer, span, names}], filters, color_range (the ramp's now, exact over what the filters keep), height_range (the ramp's own range or the automatic one by height), height_auto, bounds: [[x,y,z], [x,y,z]] in the design, matrix, trim: [[x,y,z], [x,y,z]] in the placement or null}]"),
 ];
 
 fn units_of(p: &Value, cmd: &str) -> Result<Option<(&'static str, f64)>> {
@@ -278,6 +279,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         filters: filters(p, cmd)?.unwrap_or_default(),
         source: std::path::absolute(path).map(|a| a.to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string()),
         max_points: Some(max_points as u64),
+        trim: None,
     };
     // The points are read as the file has them, then stood up, before `center` looks at them.
     cloud.set_up(up);
@@ -315,6 +317,25 @@ pub(super) fn find(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
     s.doc.point_clouds.iter().position(|c| c.id.to_string() == key || c.name == key).ok_or_else(|| bad(cmd, format!("no point cloud `{key}`")))
 }
 
+/// A trim box asked for: the box round the points, the box given, or none.
+enum Trim {
+    Bounds,
+    Box([[f64; 3]; 2]),
+    Off,
+}
+
+/// `trim`: absent (the box is kept), or the box the cloud is trimmed to from now on.
+fn trim_of(p: &Value, cmd: &str) -> Result<Option<Trim>> {
+    match p.get("trim") {
+        None => Ok(None),
+        Some(Value::Null | Value::Bool(false)) => Ok(Some(Trim::Off)),
+        Some(Value::Bool(true)) => Ok(Some(Trim::Bounds)),
+        Some(v) => trim_corners(v)
+            .map(|b| Some(Trim::Box(b)))
+            .ok_or_else(|| bad(cmd, "`trim` must be [[x, y, z], [x, y, z]], least corner first, each within 1e9; true; false; or null")),
+    }
+}
+
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "pointcloud.edit";
     let i = find(s, p, cmd)?;
@@ -323,6 +344,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let filters = filters(p, cmd)?;
     let units = units_of(p, cmd)?;
     let up = up_of(p, cmd)?;
+    let trim = trim_of(p, cmd)?;
     let placement = match p.get("matrix") {
         None | Some(Value::Null) => None,
         Some(m) => Some(super::component::matrix::rigid(m, super::component::matrix::tolerance(p, cmd)?, cmd)?),
@@ -341,6 +363,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         if f != 1.0 {
             c.origin = c.origin * f;
             c.points = Points::new(c.points.values().iter().map(|v| (f64::from(*v) * f) as f32).collect());
+            c.trim = c.trim.map(|t| t.scaled(f));
         }
         c.units = unit.into();
     }
@@ -356,6 +379,16 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     set_colors(&mut c, colors.0, colors.1, colors.2);
     if let Some(f) = filters {
         c.filters = f;
+    }
+    if let Some(t) = trim {
+        c.trim = match t {
+            Trim::Off => None,
+            Trim::Bounds => {
+                let (lo, hi) = c.local_bounds().ok_or_else(|| bad(cmd, format!("point cloud `{}` has no points to trim to", c.name)))?;
+                Some(TrimBox { min: [lo.x, lo.y, lo.z], max: [hi.x, hi.y, hi.z] })
+            }
+            Trim::Box([min, max]) => Some(TrimBox { min, max }),
+        };
     }
     check_properties(&c, cmd)?;
     if let Some(v) = bool_(p, "visible") {
@@ -381,7 +414,7 @@ fn reload_limit(c: &PointCloud) -> usize {
 }
 
 /// Read the cloud's file again where it was read from, keeping its name, placement, units, up
-/// axis and how it is shown.
+/// axis, trim box and how it is shown.
 /// The path comes from the design, which may be someone else's, so it is a design path: one on
 /// another computer is refused from its text until the user allows that server.
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
@@ -402,8 +435,9 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
         EngineError::Other(format!("{path}: {e}"))
     })?;
     let read = solidcraft_io::read_point_cloud(&bytes, &path, scale, max_points).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    // The file is read as it has its points, then stood up as the cloud was.
-    let up = c.up;
+    // The file is read as it has its points, then stood up as the cloud was. The trim box
+    // already stands so: it stays out of the turn.
+    let (up, trim) = (c.up, c.trim.take());
     c.up = Up::Z;
     c.origin = read.origin;
     c.points = Points::new(read.points.into());
@@ -411,6 +445,7 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     c.source_points = read.source_points;
     c.complex = read.complex;
     c.set_up(up);
+    c.trim = trim;
     // What the file no longer has is no longer coloured or filtered by.
     let names: Vec<String> = c.property_names().map(str::to_string).collect();
     c.filters.retain(|f| names.contains(&f.property) && !picks_from_no_names(&c.complex, f));
@@ -487,6 +522,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
             height_auto: c.height_range.is_none(),
             bounds: bounds(c),
             matrix: matrix_rows(&c.transform),
+            trim: c.trim.map(|t| [t.min, t.max]),
         })
         .collect();
     serde_json::to_value(PointCloudListResult { clouds, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
@@ -573,6 +609,101 @@ mod tests {
         assert_eq!(opened.point_clouds, s.doc.point_clouds);
         s.execute("pointcloud.delete", &json!({"cloud": id})).unwrap();
         assert!(s.doc.point_clouds.is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The points a cloud's point filter keeps, by index: its trim box decides here.
+    fn kept(s: &Session) -> Vec<usize> {
+        let c = &s.doc.point_clouds[0];
+        let f = c.point_filter();
+        (0..c.len()).filter(|i| c.world_point(*i).is_some_and(|w| f.keeps(*i, w))).collect()
+    }
+
+    #[test]
+    fn a_trim_box_keeps_what_lies_inside_and_follows_the_cloud_through_units_up_and_moves() {
+        let d = dir("trim");
+        let path = ply(&d, "four.ply", &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 1.0, 0.0], [3.0, 2.0, 1.0]], false);
+        let mut s = Session::default();
+        let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+        let trim = |s: &mut Session| s.execute("pointcloud.list", &json!({})).unwrap()["clouds"][0]["trim"].clone();
+        assert_eq!(trim(&mut s), json!(null), "no box at first");
+        assert_eq!(kept(&s), [0, 1, 2, 3]);
+        // `true`: the box round the points, which keeps them all.
+        s.execute("pointcloud.edit", &json!({"cloud": id, "trim": true})).unwrap();
+        assert_eq!(trim(&mut s), json!([[0.0, 0.0, 0.0], [3.0, 2.0, 1.0]]));
+        assert_eq!(kept(&s), [0, 1, 2, 3], "a point on a side is inside");
+        // A box from x = 0.5 to 2.5 keeps the middle two.
+        s.execute("pointcloud.edit", &json!({"cloud": id, "trim": [[0.5, -1, -1], [2.5, 5, 5]]})).unwrap();
+        assert_eq!(kept(&s), [1, 2]);
+        // Fit frames what is shown: the points' box cut down to the trim box's x.
+        let framed = crate::view::bounds(&s).unwrap();
+        assert_eq!([framed.min.x, framed.max.x], [0.5, 2.5], "{framed:?}");
+        // The cloud's own bounds stay those of all its points.
+        assert_eq!(s.execute("pointcloud.list", &json!({})).unwrap()["clouds"][0]["bounds"], json!([[0.0, 0.0, 0.0], [3.0, 2.0, 1.0]]));
+        // In centimetres the points are ten times as far apart, and so is the box: the same two.
+        s.execute("pointcloud.edit", &json!({"cloud": id, "units": "cm"})).unwrap();
+        assert_eq!(trim(&mut s), json!([[5.0, -10.0, -10.0], [25.0, 50.0, 50.0]]));
+        assert_eq!(kept(&s), [1, 2]);
+        // Turned to stand Y up, the box turns with the points (Y to Z, Z to -Y).
+        s.execute("pointcloud.edit", &json!({"cloud": id, "up": "y"})).unwrap();
+        assert_eq!(trim(&mut s), json!([[5.0, -50.0, -10.0], [25.0, 10.0, 50.0]]));
+        assert_eq!(kept(&s), [1, 2]);
+        // Read again from the same file, the cloud stands Y up as before, and its box stays put.
+        s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
+        assert_eq!(trim(&mut s), json!([[5.0, -50.0, -10.0], [25.0, 10.0, 50.0]]));
+        assert_eq!(kept(&s), [1, 2]);
+        // Moved and turned in the design, the box moves with the cloud.
+        s.execute("pointcloud.edit", &json!({"cloud": id, "matrix": [0, -1, 0, 100, 1, 0, 0, -40, 0, 0, 1, 7]})).unwrap();
+        assert_eq!(kept(&s), [1, 2]);
+        // A box with its corners the wrong way round, or not a box, is refused and changes nothing.
+        for bad in [json!([[1, 0, 0], [0, 1, 1]]), json!([[0, 0], [1, 1]]), json!("box"), json!([[0, 0, 0], [1e10, 1, 1]])] {
+            assert!(s.execute("pointcloud.edit", &json!({"cloud": id, "trim": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(kept(&s), [1, 2]);
+        // Kept with the design file.
+        let file = solidcraft_io::write_design_container(&s.doc).unwrap();
+        assert_eq!(solidcraft_io::read_design(&file).unwrap().point_clouds, s.doc.point_clouds);
+        // `false` takes the box away, and undo brings it back.
+        s.execute("pointcloud.edit", &json!({"cloud": id, "trim": false})).unwrap();
+        assert_eq!((trim(&mut s), kept(&s)), (json!(null), vec![0, 1, 2, 3]));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(kept(&s), [1, 2]);
+        s.execute("pointcloud.edit", &json!({"cloud": id, "trim": null})).unwrap();
+        assert_eq!(kept(&s), [0, 1, 2, 3]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_point_on_a_side_of_the_trim_box_stays_inside_when_the_units_change() {
+        // 0.7 is not a single-precision number: scaled to centimetres the point rounds to 7.0,
+        // past the box's side scaled exactly (6.99999988...), and must still be kept.
+        let d = dir("trim-units");
+        let path = ply(&d, "two.ply", &[[0.0, 0.0, 0.0], [0.7, 0.0, 0.0]], false);
+        let mut s = Session::default();
+        let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+        s.execute("pointcloud.edit", &json!({"cloud": id, "trim": true})).unwrap();
+        assert_eq!(kept(&s), [0, 1]);
+        for units in ["cm", "m", "in", "mm"] {
+            s.execute("pointcloud.edit", &json!({"cloud": id, "units": units})).unwrap();
+            assert_eq!(kept(&s), [0, 1], "in {units}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_trim_box_far_from_zero_is_as_tight_as_near_it() {
+        // The points are kept as single-precision offsets from the first one: 0 and 10 exactly.
+        // A box ending 1 mm past the first point leaves out the second, 9 mm past its side, as the
+        // same scan near zero does; the room for rounding is not taken from the 1e8 mm out.
+        let d = dir("trim-far");
+        for at in [0.0, 1e8] {
+            let path = d.join(format!("two-{at}.xyz"));
+            std::fs::write(&path, format!("{} 0 0\n{} 0 0\n", at, at + 10.0)).unwrap();
+            let mut s = Session::default();
+            let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+            s.execute("pointcloud.edit", &json!({"cloud": id, "trim": [[at, -1, -1], [at + 1.0, 1, 1]]})).unwrap();
+            assert_eq!(kept(&s), [0], "at {at}");
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 
