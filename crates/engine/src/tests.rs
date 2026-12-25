@@ -8144,6 +8144,45 @@ fn volumes_of(s: &Session, prefix: &str) -> Vec<f64> {
     v
 }
 
+/// A part of the body the curves pass by comes out once, not once for each side of the cut. The body
+/// is two blocks of 20 × 10 × 10 that do not touch.
+#[test]
+fn split_body_by_a_curve_beside_a_part_of_the_body_keeps_that_part_once() {
+    let ring = std::f64::consts::PI * 4.0 * 10.0;
+    for (curves, extend, want) in [
+        (vec!["ring"], true, vec![ring, 2000.0 - ring, 2000.0]),
+        (vec!["a", "b"], true, vec![500.0, 1500.0, 2000.0]),
+        (vec!["short"], false, vec![1000.0, 1000.0, 2000.0]),
+        // Across both parts, each is cut.
+        (vec!["c", "d"], true, vec![1000.0; 4]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Two"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 20, 0], "operation": "join", "targets": ["Two"]}));
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [15, 5], "radius": 2, "id": "ring"}));
+        for (id, a, b) in
+            [("a", [10, -5], [10, 5]), ("b", [10, 5], [30, 5]), ("short", [10, -5], [10, 15]), ("c", [10, -5], [10, 35]), ("d", [10, 35], [30, 35])]
+        {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.split_body", json!({"body": "Two", "sketch": sk, "curves": curves, "extend": extend}));
+        let got = volumes_of(&s, "Two");
+        assert!(got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| rel(*a, *b) < 1e-9), "{curves:?}: {got:?} against {want:?}");
+    }
+    // By a face of another body, a point on the part passed by naming the piece that keeps the name.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 20, 0], "body_name": "Two"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "join", "targets": ["Two"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 30, "base": [15, 5, -10], "body_name": "Pin"}));
+    run(&mut s, "solid.split_body", json!({"body": "Two", "tool": {"body": "Pin", "point": [17, 5, 15]}, "keep_name_at": [10, 25, 5]}));
+    let got = volumes_of(&s, "Two");
+    assert!(got.len() == 3 && got.iter().zip([ring, 2000.0 - ring, 2000.0]).all(|(a, b)| rel(*a, b) < 1e-9), "by a face: {got:?}");
+    let kept = solidcraft_kernel::measure(&s.world_state().unwrap().body("Two").unwrap().body).unwrap().volume;
+    assert!(rel(kept, 2000.0) < 1e-9, "{kept}");
+}
+
 /// Split Body by sketch curves that are not one straight line (#1552, #7492): the curve, or the
 /// chain of curves, swept along the sketch's normal through the body, its open ends continued
 /// along their tangents past the body. Every value is worked out by hand:

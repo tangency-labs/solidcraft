@@ -1769,7 +1769,8 @@ const SPLIT_BODY: &str = "split body";
 
 /// `body` cut in two by `cut` (SMLib's slice of its tagged copy, giving the parts behind and in
 /// front of the tool's surface), the parts in the tool's order of sides (`flip`: the tool's side
-/// is its surface's back), each solid of a part its own body. The body whole where the tool
+/// is its surface's back), each solid of a part its own body. A solid of the body that an open tool
+/// passes by comes with the parts on both sides; it is given once. The body whole where the tool
 /// cuts nothing.
 fn sliced(
     body: &Body,
@@ -1783,7 +1784,7 @@ fn sliced(
         let Some((back, front)) = cut(&sb).map_err(|e| failed(SPLIT_BODY, e))? else { return Ok(vec![whole()]) };
         // SMLib's sides are the surface's; the tool's are the face's.
         let sides = if flip { [front, back] } else { [back, front] };
-        let (mut parts, mut cut) = (Vec::new(), false);
+        let (mut parts, mut cut, mut passed) = (Vec::new(), false, Vec::new());
         for side in &sides {
             let (part, h) = brought_back(SPLIT_BODY, body, &ob, side)?;
             // The section comes from no face of the body.
@@ -1796,6 +1797,15 @@ fn sliced(
             }
             for lump in lumps {
                 let h = crate::boolean_record::through(&lump, 0, part.history());
+                // Passed by: no face of it is the section's.
+                if let Some(h) = h.as_ref().filter(|h| h.faces.iter().all(|f| !f.origins.is_empty())) {
+                    let mut from: Vec<_> = h.faces.iter().flat_map(|f| f.origins.iter().copied()).collect();
+                    from.sort_unstable();
+                    if passed.contains(&from) {
+                        continue;
+                    }
+                    passed.push(from);
+                }
                 parts.push(lump.with_checked_history(h, &counts));
             }
         }
