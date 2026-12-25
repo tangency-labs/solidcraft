@@ -6709,6 +6709,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 missing: gone,
                 lit,
                 turn: Some(&turn_at),
+                rows: None,
             }),
             colour: None,
         };
@@ -6766,6 +6767,7 @@ impl PickSlot {
                 missing: 0,
                 lit: None,
                 turn: Some(&*self.list_turn),
+                rows: None,
             }),
             colour: None,
         }
