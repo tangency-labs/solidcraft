@@ -105,6 +105,10 @@ sysinfo = { workspace = true }
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 trash = { workspace = true }
 
+# ReplaceFileW on Windows keeps a replaced file's identity (src/safe_write.rs); safe wrapper, MIT.
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
+
 [dev-dependencies]
 solidcraft-sketch = { workspace = true }
 solidcraft-testkit = { workspace = true }

@@ -275,7 +275,66 @@ fn set_path_permissions(p: &Path, perms: &fs::Permissions) -> std::io::Result<()
 // Retrying only the already-synced atomic rename avoids rewriting a large image
 // or deleting/truncating its existing target. ACL/read-only/other permanent
 // refusals still fail. No file lock is broken and no security setting is changed.
+
+/// Replace `destination` with `source`, keeping the replaced file's identity (file ID, creation
+/// time, ACLs). `Ok(true)`: replaced; `Ok(false)`: not applicable or failed without changing either
+/// name, so the caller can fall back to a rename. A backup name is passed so that a partial
+/// `ReplaceFileW` failure still leaves the old contents recoverable.
+#[cfg(windows)]
+fn replace_file_w(source: &Path, destination: &Path) -> std::io::Result<bool> {
+    let (Some(source_str), Some(destination_str)) = (source.to_str(), destination.to_str()) else {
+        return Ok(false);
+    };
+    let backup = temp_beside(destination, "replaced");
+    let Some(backup_str) = backup.to_str() else {
+        return Ok(false);
+    };
+    match winsafe::ReplaceFile(destination_str, source_str, Some(backup_str), winsafe::co::REPLACEFILE::default()) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(true)
+        }
+        Err(error) if error == winsafe::co::ERROR::UNABLE_TO_MOVE_REPLACEMENT => {
+            // With a backup name both files keep their original names.
+            Ok(false)
+        }
+        Err(error) if error == winsafe::co::ERROR::UNABLE_TO_MOVE_REPLACEMENT_2 => {
+            // The old destination is at `backup` and the new content is still at its temporary
+            // name. Finish the save with a rename; if that fails, put the old destination back.
+            if fs::rename(source, destination).is_ok() {
+                let _ = fs::remove_file(&backup);
+                Ok(true)
+            } else if fs::rename(&backup, destination).is_ok() {
+                Ok(false)
+            } else {
+                Err(std::io::Error::from_raw_os_error(error.raw() as i32))
+            }
+        }
+        Err(_) => Ok(false),
+    }
+}
+
+/// Remove a temporary file left by a failed replace. On Windows, ReplaceFileW can remove the
+/// destination before it fails; keep the temporary file then, because it can be the only copy of
+/// the new contents.
+fn remove_rejected_temp(temp: &Path, destination: &Path) {
+    #[cfg(windows)]
+    if !destination.exists() {
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = destination;
+    let _ = fs::remove_file(temp);
+}
+
 fn replace_synced(source: &Path, destination: &Path) -> std::io::Result<()> {
+    // On Windows, ReplaceFileW replaces the file while keeping its identity (file ID,
+    // creation time, ACLs), so synced folders such as OneDrive/SharePoint keep
+    // their version history. Fall back to a rename when it cannot be used.
+    #[cfg(windows)]
+    if destination.exists() && replace_file_w(source, destination)? {
+        return Ok(());
+    }
     // A read-only target is refused for good: fail at once rather than wait for it.
     let read_only = fs::metadata(destination).is_ok_and(|m| m.permissions().readonly());
     let windows = cfg!(windows);
@@ -355,7 +414,7 @@ fn link_backup(path: &Path) -> std::io::Result<bool> {
     }
     if let Err(e) = replace_synced(&bak_tmp, &backup_path(path)) {
         // Only the second name this call just made: the old file keeps its own.
-        let _ = fs::remove_file(&bak_tmp);
+        remove_rejected_temp(&bak_tmp, &backup_path(path));
         return Err(e);
     }
     Ok(true)
@@ -518,7 +577,7 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
             .and_then(|_| if cancelled() { Err(cancelled_error()) } else { Ok(()) })
             .and_then(|_| replace_synced(&bak_tmp, &backup_path(path)));
         if let Err(e) = r {
-            let _ = fs::remove_file(&bak_tmp);
+            remove_rejected_temp(&bak_tmp, &backup_path(path));
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
@@ -533,7 +592,7 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
         return Err(cancelled_error());
     }
     if let Err(e) = replace_synced(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
+        remove_rejected_temp(&tmp, path);
         return Err(e);
     }
     sync_dir(path);
@@ -883,7 +942,7 @@ fn write_atomic_no_follow_mode(path: &Path, bytes: &[u8], still: impl FnOnce() -
     // A rename replaces the name itself, so a link put there since the check above goes, and the
     // file it pointed to stays as it was.
     if let Err(e) = still().and_then(|()| replace_synced(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
+        remove_rejected_temp(&tmp, path);
         return Err(e);
     }
     sync_dir(path);
