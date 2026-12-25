@@ -598,7 +598,8 @@ fn point_mass_center(s: &mut Session, p: &Value) -> Result<Value> {
 /// The bodies a construction placed by the mass weighs (`bodies`), each once and by the name its
 /// step finds it by. In the root every placement of a component is there and keeps its own name
 /// (`Block (Part:2)`); a step inside a component sees each body once, so a further placement of
-/// the component's own body is that body there, and one of another component's is refused.
+/// the component's own body is that body there. Two placements of it, which weigh twice in the
+/// root, and a further placement of another component's body are refused there.
 fn weighed_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<BodyName>> {
     let names = string_list(cmd, p, "bodies")?;
     if names.is_empty() {
@@ -607,11 +608,14 @@ fn weighed_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<BodyName>> {
     let model = s.model.state();
     let mut placed = None;
     let mut out: Vec<BodyName> = Vec::new();
-    for name in names {
+    for (i, name) in names.iter().enumerate() {
+        if names[..i].contains(name) {
+            continue;
+        }
         let mut found = name.as_str();
-        if model.body(&name).is_none() {
+        if model.body(name).is_none() {
             let placed = placed.get_or_insert_with(|| s.placed_document().body_frames_with_source(&model));
-            match placed.iter().find(|(world, ..)| *world == name) {
+            match placed.iter().find(|(world, ..)| world == name) {
                 Some(_) if s.active_component == 0 => {}
                 Some((_, own, owner, ..)) if *owner == s.active_component => found = own,
                 Some((_, own, ..)) => {
@@ -625,12 +629,18 @@ fn weighed_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<BodyName>> {
                 // The step an edit changes may weigh a body that a later one used up: its own
                 // evaluation says whether the body is there.
                 None if s.redefining.is_some() => {}
-                None => return Err(bad(cmd, super::no_body(&name, model.bodies.iter().map(|b| b.name.as_str())))),
+                None => return Err(bad(cmd, super::no_body(name, model.bodies.iter().map(|b| b.name.as_str())))),
             }
         }
-        if !out.iter().any(|b| *b == found) {
-            out.push(found.into());
+        if out.iter().any(|b| *b == found) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{found}` is chosen at more than one placement, and a step inside its component sees it once: activate the root to weigh them"
+                ),
+            ));
         }
+        out.push(found.into());
     }
     Ok(out)
 }

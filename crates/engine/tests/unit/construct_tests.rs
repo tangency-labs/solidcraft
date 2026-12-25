@@ -1051,6 +1051,14 @@ fn a_point_at_the_center_of_mass_works_in_a_moved_component_and_over_placements(
     run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [200, 0, 0]}));
     let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
     assert_eq!(names, ["Block", "Block (Part:2)"]);
+    // Inside the component the body is there once: either placement is the body itself, and the
+    // two together are not.
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Block (Part:2)"], "name": "Again"}));
+    assert!(exactly(point(&s, "Again"), Vec3::new(110.0, 10.0, 10.0)), "{:?}", point(&s, "Again"));
+    let refused = s.execute("construct.point.mass_center", &json!({"bodies": names})).unwrap_err().to_string();
+    assert!(refused.contains("`Block` is chosen at more than one placement"), "{refused}");
+    run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "construct.point.mass_center", json!({"bodies": names, "name": "Both"}));
     let both = mass_center(&mut s, json!(names));
     assert!(exactly(point(&s, "Both"), both), "{:?} {both:?}", point(&s, "Both"));
