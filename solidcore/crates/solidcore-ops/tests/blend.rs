@@ -44613,11 +44613,10 @@ fn bored_cone_boss(
 /// at, and to the same volume. The walls' ends at the round are trimmed at each corner of the
 /// prism's lid and floor, where the round carries on tangent from the edge and must not be taken
 /// for a face that crosses it. For one of the edge's two faces that is asked at the edge's far
-/// end, as upstream does, so the shell with the larger radius on top is refused where its mirror
-/// image builds: of a body read back from its record, as a design's is, whose edges' faces come in
-/// another order than those of the body as extruded. To ask it at the near end built this one, but
-/// moved or refused shells beside a ball and beside a loft that built before (#38780). So the read
-/// back body may be refused, with that reason, and where it builds its volume is the closed form's.
+/// end, as upstream does, so one of two mirror images was refused: which one hung on the order of
+/// the edges' faces, another in a body read back from its record, as a design's is. To ask it at
+/// the near end first moved or refused shells beside a ball and beside a loft (#38780), so that is
+/// done where the shell is refused for it (`ShellRules::NearEndTangency`).
 ///
 /// At each height the round leaves out `c r²` of the corner, `c` from the rounded prism's own
 /// volume. The walls end square at the round's two rails, `r` from the balls' centre line, so the
@@ -44625,7 +44624,7 @@ fn bored_cone_boss(
 /// beyond the centre line, `(r - wall)² / tan(half the angle)`, plus what the round and its two
 /// rails enclose, `(1 / tan(half the angle) - c) r²`, from the floor's top to the lid's underside.
 #[test]
-fn a_prism_shelled_open_at_its_variable_round_is_right_or_refused_from_either_end() {
+fn a_prism_shelled_open_at_its_variable_round_is_right_from_either_end() {
     all_fixes();
     let side = 60.0;
     for (degrees, length, small, large, wall) in [
@@ -44687,16 +44686,8 @@ fn a_prism_shelled_open_at_its_variable_round_is_right_or_refused_from_either_en
                 + (1.0 / half.tan() - c) * squares(low, high, 0.0);
             let want = rounded - cavity;
             for (b, order, from) in [(b, &order, "as made"), (&read.0, &read.1, "read back")] {
-                if let Err(e) = solidcore_ops::shell(b, order, &round, -wall) {
-                    let why = e.to_string();
-                    assert!(
-                        from == "read back"
-                            && r1 > r0
-                            && why.contains("where it is tangent to an open face"),
-                        "{case}, {from}: {why}"
-                    );
-                    continue;
-                }
+                solidcore_ops::shell(b, order, &round, -wall)
+                    .unwrap_or_else(|e| panic!("{case}, {from}: {e}"));
                 let report = b.check(CheckLevel::All).unwrap();
                 assert!(report.is_valid(), "{case}, {from}: {}", report.text);
                 let got = volume(b);

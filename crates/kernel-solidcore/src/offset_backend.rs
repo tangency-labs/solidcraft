@@ -415,15 +415,23 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     };
     let by = |t: f64, rules: ShellRules| solidcore_ops::session::settling_node_ends(|| once(t, rules), stands);
     // A shell the kernel still refuses is tried last by the rules for a curved wall that touches
-    // its neighbours at a corner (solidcore#3776): after every way that builds it without them, so
-    // that what builds without them keeps its body. A fast run leaves them to the certified run,
+    // its neighbours at a corner (solidcore#3776), and one refused for a gap beside an open face it
+    // is tangent to by asking for that tangency at the edge's near end ([`ShellRules::after`]):
+    // after every way that builds it without them, so that what builds without them keeps its body. A fast run leaves them to the certified run,
     // which may build the shell without them; it says so, or the evaluation could keep its refusal
     // as final. That holds with no certified run behind it too: a preview would show, and offer to
     // later picks, a body OK does not make.
     let attempt = |t: f64| {
         let first = by(t, ShellRules::Usual);
         let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
-        if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
+        if !refused || stands(&first) {
+            return first;
+        }
+        let mut others = first.as_ref().err().and_then(|refusal| refusal.1.as_ref()).map_or_else(Vec::new, rules_after);
+        if !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
+            others.retain(|rules| *rules != ShellRules::TouchingWalls);
+        }
+        if others.is_empty() {
             return first;
         }
         if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
@@ -431,7 +439,8 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             return first;
         }
         let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
-        solidcore_ops::session::settling_by(first, || by(t, ShellRules::TouchingWalls), stands).map_err(|refusal| {
+        let tried = others.into_iter().fold(first, |done, rules| solidcore_ops::session::settling_by(done, || by(t, rules), stands));
+        tried.map_err(|refusal| {
             let (error, failure) = *refusal;
             Box::new((crate::failure::remember(error, code), failure))
         })
@@ -505,6 +514,14 @@ pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
 /// corner ([`gap_left_open`]), which a fast run refuses at once and finally (#37063).
 fn rules_may_cure(e: &SmError) -> bool {
     !matches!(e, SmError::Argument | SmError::NoRoom | SmError::WallLeavesNoRoom { .. }) && gap_left_open(e).is_none()
+}
+
+/// The rules to try in turn for a shell the usual ones refused with `e` ([`ShellRules::after`]).
+fn rules_after(e: &SmError) -> Vec<ShellRules> {
+    match e {
+        SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => ShellRules::after(refusal).to_vec(),
+        _ => vec![ShellRules::TouchingWalls],
+    }
 }
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
