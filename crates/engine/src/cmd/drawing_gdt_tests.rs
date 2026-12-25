@@ -747,6 +747,56 @@ fn a_model_annotations_leader_stays_on_its_face_when_the_face_changes() {
     assert_eq!(ends(&s), lost);
 }
 
+/// The kernel is asked where a model annotation's leader ends once for a body, a face and a point, not
+/// again after every change to the design: a change to another body, before or after it in the timeline,
+/// asks nothing, and one to its own body asks for it anew.
+#[test]
+fn a_model_annotations_leader_is_asked_for_again_only_when_its_body_face_or_point_changes() {
+    use solidcraft_doc::annotations::{LeaderEnd, leader_ends_asked};
+    let mut s = Session::default();
+    for (name, value) in [("before", "5"), ("height", "10"), ("after", "5")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value, "unit": "mm"}));
+    }
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": "before", "corner": [200, 0, 0], "operation": "new", "body_name": "First"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": "height", "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": "after", "corner": [300, 0, 0], "operation": "new", "body_name": "Last"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [60, 20, 10]}, "at": [60, 19]}));
+    let flatness = json!({"plane": plane, "controls": {"face": [15, 0, 5]}, "at": [24, 19], "characteristic": "flatness", "tolerance_mm": 0.05});
+    run(&mut s, "annotation.frame.add", flatness);
+    // Where the datum's leader and the frame's end, each on its own face, and how often the kernel was asked.
+    let check = |s: &Session, top: f64, asked: usize, why: &str| {
+        let before = leader_ends_asked();
+        let plane = &s.doc.annotations.planes[0];
+        for (controls, at) in [(&plane.datums[0].controls, [60.0, 20.0, top]), (&plane.frames[0].controls, [15.0, 0.0, 5.0])] {
+            let end = s.doc.resolve_model_controls(&s.model, plane, controls).1.unwrap_or_else(|| panic!("{why}: no end"));
+            assert!(end.at.dist(Vec3::from(at)) < 1e-6, "{why}: {:?}, not {at:?}", end.at);
+        }
+        assert_eq!(leader_ends_asked() - before, asked, "{why}");
+    };
+    // Placing them asked already.
+    check(&s, 10.0, 0, "as placed");
+    for name in ["before", "after"] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": "8 mm"}));
+        check(&s, 10.0, 0, name);
+    }
+    run(&mut s, "parameters.change", json!({"name": "height", "expression": "30 mm"}));
+    check(&s, 30.0, 2, "a higher plate");
+    check(&s, 30.0, 0, "the same plate");
+    // Another point of a face, and the same point for another face: the front one ends right below it.
+    let plate = &s.model.state().body("Plate").unwrap().body.clone();
+    let face = |at: [f64; 3]| plate.faces_within(at.into(), 1e-6).unwrap()[0].0;
+    let (top, front) = (face([60.0, 20.0, 30.0]), face([15.0, 0.0, 5.0]));
+    for (index, near, at) in [(top, [50.0, 20.0, 31.0], [50.0, 20.0, 30.0]), (front, [50.0, 20.0, 31.0], [50.0, 0.0, 30.0])] {
+        let before = leader_ends_asked();
+        for _ in 0..2 {
+            let end = LeaderEnd::on_face(plate, index, near.into()).unwrap();
+            assert!(end.face == Some(index) && end.at.dist(Vec3::from(at)) < 1e-6, "{end:?}, not {at:?}");
+        }
+        assert_eq!(leader_ends_asked() - before, 1, "{near:?} on face {index}");
+    }
+}
+
 /// Annotate mode: what is done in it is one undo step at Finish; Cancel puts the design back as
 /// it was when the mode began, in one step Undo brings back; another edit finishes it first.
 #[test]

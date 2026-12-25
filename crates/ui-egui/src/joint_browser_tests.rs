@@ -1660,7 +1660,7 @@ fn a_frame_on_a_curved_face_ends_in_the_preview_as_it_does_once_placed() {
     // Each box is on the side of the rod its leader ends on, so the rod doesn't hide the sign.
     let (front, top) = (frame("front", [-60.0, 40.0]), frame("top", [20.0, -40.0]));
     let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
-    let looked_up = || crate::model_gdt::FACE_END_EVALS.with(std::cell::Cell::get);
+    let looked_up = solidcraft_engine::doc::annotations::leader_ends_asked;
     let (outline, middle): ([f64; 3], [f64; 3]) = ([-10.0, 0.0, 15.0], [0.0, -10.0, 15.0]);
     for (view, frame, end, expected) in [("front", front, middle, "dot"), ("front", front, outline, "arrowhead"), ("top", top, middle, "arrowhead")] {
         look(&mut h, view);
@@ -1679,6 +1679,33 @@ fn a_frame_on_a_curved_face_ends_in_the_preview_as_it_does_once_placed() {
         crate::model_gdt::run(&mut h.app, k, &d.inputs).unwrap();
         look(&mut h, view);
         assert_eq!(leader_sign(&h, ink, end.into()), Some(expected), "placed at {end:?} from the {view}");
+        assert_eq!(looked_up() - before, 1, "the placed one's end is the one the preview looked up");
+    }
+}
+
+/// The placed annotations' ends are looked up again only for a changed body, however often the design changes:
+/// a change to another body looks up none, one to their own looks up each once, and the arrow follows the face.
+#[test]
+fn a_change_to_another_body_looks_up_no_placed_leader_again() {
+    let (mut h, plane) = plate_with_a_front_plane();
+    h.app.run("parameters.add", json!({"name": "other", "expression": "10", "unit": "mm"})).unwrap();
+    h.app
+        .run("solid.box", json!({"length": 10, "width": 10, "height": "other", "corner": [120, 0, 0], "operation": "new", "body_name": "Other"}))
+        .unwrap();
+    for (face, at) in [([15.0, 0.0, 5.0], [24.0, 45.0]), ([70.0, 20.0, 10.0], [60.0, 55.0])] {
+        let frame = json!({"plane": plane, "controls": {"face": face}, "at": at, "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap();
+    }
+    look(&mut h, "front");
+    let ink = solidcraft_theme::Tokens::get().text;
+    let looked_up = solidcraft_engine::doc::annotations::leader_ends_asked;
+    for (name, value, top, asked) in [("other", "20 mm", 10.0, 0), ("height", "30 mm", 30.0, 2), ("other", "15 mm", 30.0, 0)] {
+        let before = looked_up();
+        h.app.run("parameters.change", json!({"name": name, "expression": value})).unwrap();
+        look(&mut h, "front");
+        let signs = [[15.0, 0.0, 5.0], [70.0, 20.0, top]].map(|at| leader_sign(&h, ink, at.into()));
+        assert_eq!(signs, [Some("dot"), Some("arrowhead")], "{name} at {value}");
+        assert_eq!(looked_up() - before, asked, "look-ups with {name} at {value}");
     }
 }
 

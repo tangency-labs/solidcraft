@@ -27,7 +27,8 @@
 //! without I, O and Q; a frame names at most three datums; at most [`MAX_PLANES`] planes, and at
 //! most [`MAX_PER_PLANE`] frames and as many datums on each.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
@@ -182,10 +183,97 @@ impl LeaderEnd {
     /// The end on face `index` of `body` of a leader put at `near`, in the body's frame: the kernel's
     /// closest point on the face as it is trimmed, and the face's normal there, both exact. None when
     /// the kernel finds no closest point, as on a mesh body.
+    ///
+    /// The kernel copies the whole body for each question, and the view asks for every annotation
+    /// after any change to the design, so an answer is kept ([`LeaderEnds`]) and asked for again only
+    /// for another body, face or point.
     pub fn on_face(body: &solidcraft_kernel::Body, index: usize, near: Vec3) -> Option<LeaderEnd> {
+        if let Some(known) = LEADER_ENDS.with(|ends| ends.borrow_mut().find(body, index, near)) {
+            return known;
+        }
+        let end = Self::ask(body, index, near);
+        // Work told to stop can have found nothing for that alone.
+        let keep = !crate::progress::cancelled();
+        LEADER_ENDS.with(|ends| {
+            let mut ends = ends.borrow_mut();
+            ends.asked += 1;
+            if keep {
+                ends.keep(body, index, near, end);
+            }
+        });
+        end
+    }
+
+    /// [`LeaderEnd::on_face`], asked of the kernel.
+    fn ask(body: &solidcraft_kernel::Body, index: usize, near: Vec3) -> Option<LeaderEnd> {
         let at = solidcraft_kernel::point_closest(near, body, solidcraft_kernel::Members::Faces(&[index])).ok()??.to;
         Some(LeaderEnd { at, normal: body.face_normal_at(index, at).ok().flatten(), face: Some(index) })
     }
+}
+
+/// How many answers [`LeaderEnds`] takes before it lets go of the ones not asked for since it last did:
+/// more than the annotations of a large design, and it holds at most twice as many.
+const KEPT_ENDS: usize = 4096;
+
+/// A face's index in its body and the exact point a leader was put at.
+type EndAsked = (usize, [u64; 3]);
+/// The answers to the same question on different bodies.
+type EndsFound = HashMap<EndAsked, Vec<(solidcraft_kernel::WeakBodyIdentity, Option<LeaderEnd>)>>;
+
+/// What the kernel answered [`LeaderEnd::on_face`], each for the very body it was asked on: a body
+/// changed in any way is another one. The bodies are held weakly, so none is kept alive.
+#[derive(Default)]
+struct LeaderEnds {
+    /// The answers given or used since `older` was let go, and how many.
+    recent: EndsFound,
+    count: usize,
+    /// The ones before them: used again, one moves to `recent`.
+    older: EndsFound,
+    /// How often the kernel was asked.
+    asked: usize,
+}
+
+thread_local! {
+    /// Kept per thread: the window's thread asks for the annotations it draws, and never waits for another.
+    static LEADER_ENDS: RefCell<LeaderEnds> = RefCell::default();
+}
+
+impl LeaderEnds {
+    fn key(index: usize, near: Vec3) -> EndAsked {
+        (index, [near.x, near.y, near.z].map(f64::to_bits))
+    }
+
+    fn find(&mut self, body: &solidcraft_kernel::Body, index: usize, near: Vec3) -> Option<Option<LeaderEnd>> {
+        let key = Self::key(index, near);
+        let known = |ends: &EndsFound| ends.get(&key)?.iter().find(|(of, _)| of.matches(body)).map(|(_, end)| *end);
+        if let Some(end) = known(&self.recent) {
+            return Some(end);
+        }
+        let end = known(&self.older)?;
+        self.keep(body, index, near, end);
+        Some(end)
+    }
+
+    fn keep(&mut self, body: &solidcraft_kernel::Body, index: usize, near: Vec3, end: Option<LeaderEnd>) {
+        if self.count >= KEPT_ENDS {
+            self.older = std::mem::take(&mut self.recent);
+            self.count = 0;
+        }
+        self.count += 1;
+        let same = self.recent.entry(Self::key(index, near)).or_default();
+        // The body this one replaced, once nothing else has it.
+        let before = same.len();
+        same.retain(|(of, _)| of.is_alive());
+        self.count -= before - same.len();
+        same.push((body.weak_identity(), end));
+    }
+}
+
+/// How often this thread has asked the kernel where a leader ends on a face ([`LeaderEnd::on_face`]):
+/// for tests.
+#[doc(hidden)]
+pub fn leader_ends_asked() -> usize {
+    LEADER_ENDS.with(|ends| ends.borrow().asked)
 }
 
 /// A datum feature on the model: the drawing datum's content, hosted on a plane.

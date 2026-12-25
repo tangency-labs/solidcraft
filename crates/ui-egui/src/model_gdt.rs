@@ -23,8 +23,6 @@
 //!   text, OK: `sketch.dimension` with the plane as the sketch, as a sketch dimension is made. Its
 //!   value is then edited, dragged and toleranced as any shown sketch dimension is.
 
-use std::cell::RefCell;
-
 use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Value, json};
@@ -470,36 +468,17 @@ fn leader_end(k: &Tool, sel: &Sel) -> Option<Vec3> {
     }
 }
 
-thread_local! {
-    /// The end on the face picked, as last looked up ([`end_as_placed`]), with the body (by identity,
-    /// held weakly), the face and the point it was looked up for.
-    static FACE_END: RefCell<Option<(solidcraft_kernel::WeakBodyIdentity, usize, Vec3, LeaderEnd)>> = const { RefCell::new(None) };
-    /// How often it was looked up.
-    #[cfg(test)]
-    pub(crate) static FACE_END_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// The leader's end for `sel`, the pick in Feature, as the placed one will have it: on a face its exact
 /// point nearest [`leader_end`], which is on the facets the view draws, with the face's normal there
-/// ([`LeaderEnd::on_face`]). The kernel copies the whole body for each look-up, so a face's end is
-/// looked up again only when the pick or its body changed, not at every frame.
+/// ([`LeaderEnd::on_face`], which asks the kernel only when the pick or its body changed, not at every
+/// frame).
 fn end_as_placed(app: &SolveApp, k: &Tool, sel: &Sel) -> Option<LeaderEnd> {
     let at = leader_end(k, sel)?;
     let Sel::Face { body, index, .. } = sel else { return Some(LeaderEnd { at, normal: None, face: None }) };
     let picked = LeaderEnd { at, normal: None, face: Some(*index) };
     let world = crate::open_meshing::shown_world(app);
     let Some(body) = world.body(body).map(|b| &b.body) else { return Some(picked) };
-    let known = FACE_END.with(|last| {
-        let last = last.borrow();
-        last.as_ref().filter(|(of, face, near, _)| face == index && *near == at && of.matches(body)).map(|(.., end)| *end)
-    });
-    Some(known.unwrap_or_else(|| {
-        #[cfg(test)]
-        FACE_END_EVALS.with(|n| n.set(n.get() + 1));
-        let end = LeaderEnd::on_face(body, *index, at).unwrap_or(picked);
-        FACE_END.with(|last| *last.borrow_mut() = Some((body.weak_identity(), *index, at, end)));
-        end
-    }))
+    Some(LeaderEnd::on_face(body, *index, at).unwrap_or(picked))
 }
 
 /// What it controls, as `annotation.*.add` takes it: a face by the point picked on it (where its
