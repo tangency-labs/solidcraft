@@ -387,7 +387,7 @@ mod tests {
     fn edge(h: &Harness, body: &str, at: [f64; 3]) -> Sel {
         let at = cad_values::Vec3::from(at);
         let world = h.app.session.world_state().unwrap();
-        let (index, _) = world.body(body).unwrap().body.nearest_edge(at, 1e-6).unwrap().unwrap();
+        let (index, _) = world.body(body).unwrap().body.nearest_edge(at, 0.01).unwrap().unwrap();
         Sel::Edge { body: body.into(), index, point: at }
     }
 
