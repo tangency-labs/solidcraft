@@ -2075,12 +2075,12 @@ fn plain_zero(text: &str) -> bool {
 }
 
 /// The value of a plain number with an optional unit word (`10`, `2.5 mm`, `-1 in`); `None` for
-/// an expression.
+/// an expression, a number times a parameter (`-2 gap`) included.
 fn plain_number(text: &str) -> Option<f64> {
     let t = &*typed(text.trim());
     let (number, unit) = t.split_at(t.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(t.len()));
     let unit_only = unit.trim().chars().all(|c| c.is_ascii_alphabetic() || c == '"' || c == '\'');
-    if unit_only { number.parse::<f64>().ok() } else { None }
+    if unit_only && solidcraft_engine::doc::expr::is_literal(t) { number.parse::<f64>().ok() } else { None }
 }
 
 /// The joint's own `offset_x` and `offset_y` for Offset X and Y shown as `texts` (worth

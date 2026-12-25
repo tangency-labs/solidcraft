@@ -1492,8 +1492,9 @@ fn paste_block<S: GridSource>(
                 }
                 if row < rows {
                     write(state, source, shown, columns, row, col, value, false, &mut edits, out);
-                } else if grows && columns.get(col).is_some_and(|c| c.kind.writable()) {
-                    edits.push(Edit::Set { row: RowRef::New(row - rows), col, text: value.clone() });
+                } else if grows && let Some(kind) = columns.get(col).map(|c| &c.kind).filter(|kind| kind.writable()) {
+                    let text = if kind.is_value() { typed(value).into_owned() } else { value.clone() };
+                    edits.push(Edit::Set { row: RowRef::New(row - rows), col, text });
                 }
             }
             if row >= rows && !grows {

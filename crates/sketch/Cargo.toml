@@ -30,7 +30,6 @@ cad-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
 harfrust = { workspace = true }
 solidcraft-geom = { workspace = true }
-solidcraft-display-units = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

@@ -103,6 +103,12 @@ fn typed(raw: &str) -> Json {
     Json::String(t.to_string())
 }
 
+/// What finds a key: its text with the case ignored, a number's with a `-` whichever minus it is
+/// written with, in the file or in a script.
+fn index_key(key: &str) -> String {
+    if typed(key).is_number() { solidcraft_display_units::typed(key).to_lowercase() } else { key.to_lowercase() }
+}
+
 /// A key cell as text: a string as it is, a number as written plainly.
 pub fn key_text(v: &Json) -> Option<String> {
     match v {
@@ -138,9 +144,7 @@ impl Table {
             }
             let cells: Vec<Json> = rec.iter().map(|c| typed(c)).collect();
             let Some(key) = rec.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else { return Err(format!("row {line}: the key cell is empty")) };
-            // A number is found by its plain text (`key_text`), whichever minus the file writes it with.
-            let key = if cells.first().is_some_and(Json::is_number) { solidcraft_display_units::typed(key) } else { key.into() };
-            if index.insert(key.to_lowercase(), rows.len()).is_some() {
+            if index.insert(index_key(key), rows.len()).is_some() {
                 return Err(format!("row {line}: the key `{key}` is repeated"));
             }
             rows.push(cells);
@@ -148,9 +152,9 @@ impl Table {
         Ok(Table { columns, rows, index })
     }
 
-    /// The row for a key (case ignored), as its columns' values.
+    /// The row for a key (case ignored, any minus of a number), as its columns' values.
     pub fn row(&self, key: &str) -> Option<Vec<(&str, &Json)>> {
-        let cells = self.rows.get(*self.index.get(&key.to_lowercase())?)?;
+        let cells = self.rows.get(*self.index.get(&index_key(key))?)?;
         Some(self.columns.iter().map(String::as_str).zip(cells.iter()).collect())
     }
 

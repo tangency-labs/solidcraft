@@ -6439,6 +6439,11 @@ fn offsets_typed_as_expressions_stay_expressions_on_a_turned_part() {
         }
     }
     assert_eq!(frame_offsets(&offset_map(&up, 1.0).unwrap(), ["−4 mm", "0"], [-4.0, 0.0]), [json!(0.0), json!("-4 mm")]);
+    // A number times a parameter is no plain number: the joint keeps following the parameter.
+    for times in ["−2 gap", "-2 gap"] {
+        let sent = frame_offsets(&m, [times, "0"], [-8.0, 0.0]);
+        assert!(sent.iter().all(|v| v.as_str().is_some_and(|text| text.contains("(-2 gap)"))), "{sent:?}");
+    }
 }
 
 #[test]
