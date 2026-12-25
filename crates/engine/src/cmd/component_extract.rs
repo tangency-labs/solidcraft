@@ -5151,6 +5151,9 @@ mod tests {
         let id = part.doc.occurrences.iter().find(|o| o.name == "Plate:2").unwrap().id;
         run(&mut part, "config.configure", json!({"occurrences": [id]}));
         run(&mut part, "config.row", json!({"name": "Default", "values": {format!("suppress_occurrence:{id}"): true}}));
+        // Editing a row doesn't apply it, not even the active one's.
+        run(&mut part, "config.activate", json!({"row": "Default"}));
+        assert_eq!(shapes(&part), plates(&[(20, 10)]), "suppressed in the part");
         run(&mut part, "file.save", json!({"path": dir.join("rig.sc")}));
         let mut s = Session::default();
         let comp = run(&mut s, "component.insert_design", json!({"path": dir.join("rig.sc")}))["component"].as_u64().unwrap();
