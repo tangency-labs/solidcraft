@@ -1,0 +1,1 @@
+offset: a round wire coiled within about 2e-5 of touching a cylinder on its own axis, its section square to the axis, is combined with it instead of refused (#37611)

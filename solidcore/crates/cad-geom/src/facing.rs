@@ -67,12 +67,32 @@ pub fn same_way_round(a: Vec3, b: Vec3, gap: Vec3) -> bool {
     (a - b).dot(gap) > 0.0
 }
 
+/// Whether the unit normals `a` and `b` point the same way: the cosine of the angle between them
+/// is at least `least_cos`.
+#[must_use]
+pub fn normals_agree(a: Vec3, b: Vec3, least_cos: f64) -> bool {
+    a.dot(b) >= least_cos
+}
+
+/// Whether two directions point against each other, more than a right angle apart.
+#[must_use]
+pub fn opposed(a: Vec3, b: Vec3) -> bool {
+    a.dot(b) < 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
+    }
+
+    #[test]
+    fn directions_past_a_right_angle_are_opposed() {
+        let x = v(1.0, 0.0, 0.0);
+        assert!(opposed(x, v(-1.0, 0.0, 0.0)) && opposed(x, v(-0.1, 5.0, 0.0)));
+        assert!(!opposed(x, x) && !opposed(x, v(0.0, 1.0, 0.0)) && !opposed(x, v(0.1, 5.0, 0.0)));
     }
 
     #[test]
@@ -111,5 +131,17 @@ mod tests {
         assert!(same_way_round(v(0.0, 0.0, 1.0), v(0.1, 0.0, 0.0), gap));
         assert!(!same_way_round(v(0.0, 0.0, -1.0), v(0.1, 0.0, 0.0), gap));
         assert!(!same_way_round(v(1.0, 1.0, 1.0), v(1.0, 1.0, 1.0), gap));
+    }
+
+    #[test]
+    fn normals_agree_down_to_the_least_cosine() {
+        let x = v(1.0, 0.0, 0.0);
+        assert!(normals_agree(x, x, 1.0));
+        // (0.6, 0.8, 0) is a unit vector: its cosine with x is 1 * 0.6 = 0.6.
+        let turned = v(0.6, 0.8, 0.0);
+        assert!(normals_agree(x, turned, 0.5));
+        assert!(!normals_agree(x, turned, 0.99));
+        // Opposite normals have a cosine of -1.
+        assert!(!normals_agree(x, v(-1.0, 0.0, 0.0), 0.99));
     }
 }
