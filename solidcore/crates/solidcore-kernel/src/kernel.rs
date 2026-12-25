@@ -569,7 +569,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 93;
+const COUNTERS: usize = 97;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -715,6 +715,10 @@ pub struct WorkCounters {
     tangent_rollover_tests: Cell<u64>,
     fillet_record_visits: Cell<u64>,
     rollover_edge_visits: Cell<u64>,
+    crease_turn_stations: Cell<u64>,
+    rollover_body_copies: Cell<u64>,
+    band_middles_classified: Cell<u64>,
+    band_meet_searches: Cell<u64>,
     meeting_target_reads: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
@@ -1300,6 +1304,32 @@ impl WorkCounters {
         self.rollover_edge_visits.get()
     }
 
+    /// Points at which a blend measured how far the faces beside an edge turn, to find the
+    /// creases a contact may roll past before any round is built. Not the fork's.
+    #[must_use]
+    pub fn crease_turn_stations(&self) -> u64 {
+        self.crease_turn_stations.get()
+    }
+
+    /// Copies of the whole body a blend's roll-over pass made for its concavity tests. Not the fork's.
+    #[must_use]
+    pub fn rollover_body_copies(&self) -> u64 {
+        self.rollover_body_copies.get()
+    }
+
+    /// Middles of a blend's sections classified against the part, to tell whether the blend
+    /// takes all of it. Not the fork's.
+    #[must_use]
+    pub fn band_middles_classified(&self) -> u64 {
+        self.band_middles_classified.get()
+    }
+
+    /// Pairs of bands on one face searched along their edges for the size at which they meet. Not the fork's.
+    #[must_use]
+    pub fn band_meet_searches(&self) -> u64 {
+        self.band_meet_searches.get()
+    }
+
     /// Asked vertices a shell's meeting walk read to know whether every one is joined to its
     /// start (`topology_traverser::shell_meeting_walk`). Not the fork's (#6478).
     #[must_use]
@@ -1582,6 +1612,10 @@ impl WorkCounters {
         self.tangent_rollover_tests.set(0);
         self.fillet_record_visits.set(0);
         self.rollover_edge_visits.set(0);
+        self.crease_turn_stations.set(0);
+        self.rollover_body_copies.set(0);
+        self.band_middles_classified.set(0);
+        self.band_meet_searches.set(0);
         self.meeting_target_reads.set(0);
         self.shells.set(0);
         self.booleans.set(0);
@@ -1686,6 +1720,30 @@ impl WorkCounters {
     pub fn add_rollover_edge_visits(&self, edges: u64) {
         self.rollover_edge_visits
             .set(self.rollover_edge_visits.get().saturating_add(edges));
+    }
+
+    /// Counts one point of a crease measured by a blend.
+    pub fn add_crease_turn_station(&self) {
+        self.crease_turn_stations
+            .set(self.crease_turn_stations.get().saturating_add(1));
+    }
+
+    /// Counts one copy of the body by a blend's roll-over pass.
+    pub fn add_rollover_body_copy(&self) {
+        self.rollover_body_copies
+            .set(self.rollover_body_copies.get().saturating_add(1));
+    }
+
+    /// Counts one section's middle classified against the part.
+    pub fn add_band_middle_classified(&self) {
+        self.band_middles_classified
+            .set(self.band_middles_classified.get().saturating_add(1));
+    }
+
+    /// Counts one pair of bands searched for the size at which they meet.
+    pub fn add_band_meet_search(&self) {
+        self.band_meet_searches
+            .set(self.band_meet_searches.get().saturating_add(1));
     }
 
     /// Counts `reads` of asked vertices by a meeting walk.
@@ -2074,6 +2132,10 @@ impl WorkCounters {
             tangent_rollover_tests,
             fillet_record_visits,
             rollover_edge_visits,
+            crease_turn_stations,
+            rollover_body_copies,
+            band_middles_classified,
+            band_meet_searches,
             meeting_target_reads,
             shells,
             booleans,
@@ -2169,6 +2231,10 @@ impl WorkCounters {
             tangent_rollover_tests,
             fillet_record_visits,
             rollover_edge_visits,
+            crease_turn_stations,
+            rollover_body_copies,
+            band_middles_classified,
+            band_meet_searches,
             meeting_target_reads,
             shells,
             booleans,
