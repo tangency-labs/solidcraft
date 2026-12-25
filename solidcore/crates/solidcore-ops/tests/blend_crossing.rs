@@ -1567,6 +1567,93 @@ fn a_wide_low_boss_foot_round_rolls_onto_the_round_above_it() {
     assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
 
+/// What rounding the top edge of a boss of radius `radius` and height `height` by `top`, then
+/// its foot by `foot` onto that round, adds to the volume, over pi: the sections of
+/// [`boss_rounded_top_then_foot`], with a = `radius` - `top` and zc = `height` - `top`.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn low_boss_rounds_change(radius: f64, height: f64, top: f64, foot: f64) -> f64 {
+    let g = |c: f64, s: f64, r: f64, t: f64| {
+        let chord = (r * r - t * t).max(0.0).sqrt();
+        c * c * t + s * c * (t * chord + r * r * det::asin(t / r)) + r * r * t - t * t * t / 3.0
+    };
+    let (a, zc) = (radius - top, height - top);
+    let reach = top + foot;
+    let q = a + (reach * reach - (foot - zc) * (foot - zc)).sqrt();
+    let zt = zc + (foot - zc) * top / reach;
+    let off = radius * radius * top - g(a, 1.0, top, top);
+    let added = g(q, -1.0, foot, zt - foot)
+        - g(q, -1.0, foot, -foot)
+        - radius * radius * zc
+        - g(a, 1.0, top, zt - zc);
+    added - off
+}
+
+/// A boss's foot rounded by more than the boss is high, after its top edge: the ball touches
+/// the line of the boss wall above the wall's end, and rolls on the top's round (SolidCraft
+/// #37515). The boss of radius 10, 1 high, on a disc r 20, 10 high: 12913.305. The wide boss
+/// of radius 36.09, 1.946 high, on a disc r 81.1827, 7.218 thick: 157550.264.
+#[test]
+fn a_foot_round_taller_than_its_boss_rolls_onto_the_round_above_it() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    for (disc, thick, radius, height, top, foot, volume_wanted) in [
+        (20.0, 10.0, 10.0, 1.0, 0.2, 2.5, 12_913.305),
+        (81.1827, 7.218, 36.09, 1.946, 0.7227, 2.07, 157_550.264),
+    ] {
+        let plate = make_cylinder([0.0; 3], disc, thick).unwrap();
+        let boss = make_cylinder([0.0, 0.0, thick], radius, height).unwrap();
+        let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let at = [edge_at(&part, [0.0, -radius, thick + height])];
+        blend(&part, Blend::Round, &at, &[top], &[], Corners::Filled).unwrap();
+        let at = [edge_at(&part, [0.0, -radius, thick])];
+        blend(&part, Blend::Round, &at, &[foot], &[], Corners::Filled).unwrap();
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        let want = pi
+            * (disc * disc * thick
+                + radius * radius * height
+                + low_boss_rounds_change(radius, height, top, foot));
+        assert!((want - volume_wanted).abs() < 1e-3, "{want}");
+        let got = volume(&part);
+        assert!(rel(got, want) < 1e-7, "{radius}: {got} {want}");
+    }
+}
+
+/// The roll above the wall's end that then fails is refused as it is without the roll, naming the
+/// size that fits (SolidCraft #37515): a boss of radius 10.538, 0.4748 high, on a disc r 20, 5
+/// thick, its top rounded by 0.178, then its foot by 0.7084. The wall left under the top's round
+/// is 0.4748 - 0.178 = 0.2968 high, so the size named is under that. At the named size r the foot
+/// round is the square r by r less a quarter disc, turned about the axis: area r^2 (1 - pi/4),
+/// first moment about the wall r^3 (5/6 - pi/4), so it adds 2 pi r^2 (R (1 - pi/4) +
+/// r (5/6 - pi/4)) (Pappus).
+#[test]
+fn a_foot_round_too_large_for_its_low_boss_names_a_size_that_fits() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let (disc, thick, radius, height, top, foot) = (20.0, 5.0, 10.538, 0.4748, 0.178, 0.7084);
+    let plate = make_cylinder([0.0; 3], disc, thick).unwrap();
+    let boss = make_cylinder([0.0, 0.0, thick], radius, height).unwrap();
+    let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let at = [edge_at(&part, [0.0, -radius, thick + height])];
+    blend(&part, Blend::Round, &at, &[top], &[], Corners::Filled).unwrap();
+    let at = [edge_at(&part, [0.0, -radius, thick])];
+    let refused = blend(&part, Blend::Round, &at, &[foot], &[], Corners::Filled);
+    let Err(Error::TooLarge {
+        size, builds: true, ..
+    }) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert!(size > 0.29 && size < height - top, "{size}");
+    blend(&part, Blend::Round, &at, &[size], &[], Corners::Filled).unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+    // the top round takes the same section off the boss's corner, its moment inward
+    let added = 2.0 * size * size * (radius * (1.0 - pi / 4.0) + size * (5.0 / 6.0 - pi / 4.0));
+    let taken = 2.0 * top * top * (radius * (1.0 - pi / 4.0) - top * (5.0 / 6.0 - pi / 4.0));
+    let want = pi * (disc * disc * thick + radius * radius * height + added - taken);
+    let got = volume(&part);
+    assert!(rel(got, want) < 1e-7, "{got} {want}");
+}
+
 /// SolidCraft #19967's block, 5 tall: a tangent chain (the wall x = 4.5 and the arc r 4.5 on to
 /// `P`) and the V edge from `Q` to the origin, with a 0.687 wall `PQ` between them, and the
 /// mirror image on the left. Returns the part and the bottom edges of the chain and of the V.
