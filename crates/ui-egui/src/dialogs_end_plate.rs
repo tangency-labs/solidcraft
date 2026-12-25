@@ -780,7 +780,7 @@ pub fn preview(app: &SolveApp, k: &EndPlate, cmds: &mut Vec<(String, Value)>) {
 }
 
 pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
-    let FeatureKind::FrameEndPlate { ends, plate, holes, bolt, slot, face, mating, direction, .. } = kind else { return None };
+    let FeatureKind::FrameEndPlate { ends, plate, holes, bolt, slot, face, mating, trim_unsupported, direction, .. } = kind else { return None };
     let (_, mut inputs) = start(app, "frame.end_plate")?;
     // No mark: a redefine keeps the type's own.
     let mut params = json!({
@@ -799,6 +799,9 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind) -> Option<(Kind,
     }
     if let Some(m) = mating {
         params["mating"] = serde_json::to_value(m).ok()?;
+    }
+    if *trim_unsupported {
+        params["trim_unsupported"] = json!(true);
     }
     let mut k = EndPlate { feature: Some(id), ..EndPlate::default() };
     let state = app.session.model.state();

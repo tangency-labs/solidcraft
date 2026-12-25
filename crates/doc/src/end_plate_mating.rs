@@ -150,14 +150,10 @@ pub fn mating_face(
     let plate = [Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }];
     // In front the nearest face; behind, each body's nearest.
     let (mut front, mut backs): (Option<Found>, Vec<Found>) = (None, Vec::new());
-    // ponytail: bodies placed in another component or with an offset are not candidates (their
-    // frame isn't mapped); map them when a frame bolts across components.
-    let candidates =
-        st.bodies.iter().filter(|b| b.name != fr.body && doc.model_body_component(b) == f.component && doc.model_body_offset(b).is_none());
     let (lo, hi) = outline
         .iter()
         .fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
-    for b in candidates {
+    for b in candidates(doc, st, f, fr) {
         let bounds = b.body.exact_bounds().ok();
         let tol = tolerance_for(bounds.as_ref());
         // A body whose box misses the plate's prism, from `into` behind its outer face to
@@ -232,6 +228,13 @@ pub fn mating_face(
     Ok(Some(found.face))
 }
 
+/// The bodies the plate of `fr` can bolt to: those of the feature's component but the end's member.
+// ponytail: bodies placed in another component or with an offset are not candidates (their
+// frame isn't mapped); map them when a frame bolts across components.
+pub(crate) fn candidates<'a>(doc: &'a Document, st: &'a ModelState, f: &'a Feature, fr: &'a EndFrame) -> impl Iterator<Item = &'a ModelBody> {
+    st.bodies.iter().filter(|b| b.name != fr.body && doc.model_body_component(b) == f.component && doc.model_body_offset(b).is_none())
+}
+
 /// Whether most of face `a`'s overlap with the plate lies inside `b`'s body, in its section just
 /// past `a` (by [`INSIDE`], into `a`'s own material); never for two faces of one body, nor when
 /// the kernel won't section `b` or intersect it (then the nearer face stands, as without it).
@@ -251,7 +254,7 @@ fn inside(a: &Found, b: &Found, outer: &Plane, n: Vec3) -> bool {
 
 /// Faces `faces` of `b` as regions in plate coordinates, those that lie `gap` beyond `outer` along
 /// `n` and face against `n`; none when none does.
-fn face_regions(b: &ModelBody, faces: &[usize], outer: &Plane, n: Vec3, gap: f64, tol: f64) -> kernel::Result<Vec<Region2>> {
+pub(crate) fn face_regions(b: &ModelBody, faces: &[usize], outer: &Plane, n: Vec3, gap: f64, tol: f64) -> kernel::Result<Vec<Region2>> {
     let Some(at) = Plane::new(outer.origin + n * gap, outer.x, outer.y) else { return Ok(Vec::new()) };
     Ok(kernel::planar_faces_on(&b.body, &at, tol)?
         .into_iter()
@@ -330,14 +333,14 @@ fn tolerance(b: &ModelBody) -> f64 {
 }
 
 /// The kernel's zone tolerance for a body with box `bounds` (1000 mm when none).
-fn tolerance_for(bounds: Option<&solidcraft_geom::Aabb3>) -> f64 {
+pub(crate) fn tolerance_for(bounds: Option<&solidcraft_geom::Aabb3>) -> f64 {
     let size = bounds.map_or(1000.0, |bb| (bb.max - bb.min).len());
     kernel::affine::zone_tolerance_for_size(if size.is_finite() { size } else { 1000.0 })
 }
 
 /// Whether box `bb` lies wholly outside `from..=to` along `d` from `origin`: its corners all
 /// before `from` or all past `to`. Never for a box with a non-finite corner.
-fn misses(bb: &solidcraft_geom::Aabb3, origin: Vec3, d: Vec3, from: f64, to: f64) -> bool {
+pub(crate) fn misses(bb: &solidcraft_geom::Aabb3, origin: Vec3, d: Vec3, from: f64, to: f64) -> bool {
     let (mut a, mut z) = (f64::INFINITY, f64::NEG_INFINITY);
     for k in 0..8 {
         let pick = |bit: usize, lo: f64, hi: f64| if k & bit == 0 { lo } else { hi };
@@ -348,7 +351,7 @@ fn misses(bb: &solidcraft_geom::Aabb3, origin: Vec3, d: Vec3, from: f64, to: f64
     a.is_finite() && z.is_finite() && (z < from || a > to)
 }
 
-fn area(r: &Region2) -> f64 {
+pub(crate) fn area(r: &Region2) -> f64 {
     let a = |lp: &Loop2| kernel::affine::loop_signed_area(lp).map_or(0.0, |s| s.value.abs());
     a(&r.outer) - r.holes.iter().map(a).sum::<f64>()
 }
@@ -774,7 +777,7 @@ fn cut(st: &mut ModelState, c: &Cuts) -> Vec<String> {
             continue;
         }
         let hands = [1, -1].map(|h| ends.iter().any(|e| e.frame.hand == h));
-        let solids = match hole_tool_nums(c, t).and_then(|p| both_hands(&p, &t.holes, hands, hole_tool)) {
+        let solids = match hole_tool_nums(c, t).and_then(|p| both_hands(&p, &t.holes, &[], hands, |p, h, _| hole_tool(p, h))) {
             Ok(s) => s,
             Err(e) => {
                 lines.push(format!("{}: couldn't cut the mating holes: {e}", names(&ends)));
@@ -858,7 +861,7 @@ fn hole_tool_nums(c: &Cuts, t: &Tool) -> crate::Result<PlateNums> {
 /// chamfered holes ([`plate_solid`], as the end plate's own): the holes and their chamfer cones,
 /// reaching OVERSHOOT in front of the member's face. No face of the slab lies in one of the plate's.
 fn hole_tool(p: &PlateNums, holes: &[HoleAt]) -> crate::Result<kernel::Body> {
-    let plate = plate_solid(p, holes)?;
+    let plate = plate_solid(p, holes, &[])?;
     let (lo, hi) = (Vec2::new(p.x0 + OVERSHOOT, p.y0 + OVERSHOOT), Vec2::new(p.x1 - OVERSHOOT, p.y1 - OVERSHOOT));
     let slab = Region2 { outer: Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]), holes: Vec::new() };
     let mut slabs = kernel::extrude(&Plane::XY, std::slice::from_ref(&slab), OVERSHOOT, p.t - OVERSHOOT)?;

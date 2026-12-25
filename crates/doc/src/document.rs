@@ -2839,6 +2839,10 @@ pub enum FeatureKind {
         /// Holes through the member face each end plate bolts to; never set with `face`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mating: Option<crate::end_plate::Mating>,
+        /// The parts of the plates with nothing underneath at any end are cut off, worked out
+        /// again at each evaluation (`end_plate_support`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        trim_unsupported: bool,
         #[serde(default)]
         direction: crate::end_cap::Direction,
     },

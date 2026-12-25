@@ -13116,6 +13116,49 @@ fn mating_of(s: &Session, name: &str) -> Option<solidcraft_doc::end_plate::Matin
 
 const VERDICTS: [&str; 7] = ["flat", "root_radius", "corner_radius", "behind", "off", "open", "proud"];
 
+/// A plate 40 past the column's flange: inspect gives that part with hatch lines whether it is cut
+/// off or not, `trim_unsupported` cuts it, and an edit that leaves it out, a split and a saved file
+/// keep the setting.
+#[test]
+fn end_plate_trims_what_has_nothing_underneath_and_inspect_hatches_it() {
+    let (mut s, end) = beam_onto_column();
+    let params = |more: Value| {
+        let mut p = json!({"faces": [end], "name": "Plates",
+            "plate": {"x0": -60, "x1": 140, "y0": -60, "y1": 60, "thickness": 10}, "holes": [{"x": 120, "y": 0}]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    run(&mut s, "frame.end_plate", params(json!({})));
+    let hole = PI * 81.0;
+    assert!(rel(measured(&mut s, "EP-1.1").1, (200.0 * 120.0 - hole) * 10.0) < 1e-6);
+    let inspect = |s: &mut Session| run(s, "frame.end_plate.inspect", json!({"feature": "Plates"}));
+    let whole = inspect(&mut s);
+    let part = &whole["unsupported"]["parts"][0];
+    assert_eq!((&whole["unsupported"]["can_trim"], &whole["unsupported"]["reason"]), (&json!(true), &Value::Null), "{whole}");
+    assert_eq!((&part["everywhere"], &part["face"], &part["ends"]), (&json!(true), &json!(false), &json!([])), "{part}");
+    let xs: Vec<f64> = part["outline"][0].as_array().unwrap().iter().map(|q| q[0].as_f64().unwrap()).collect();
+    assert!(xs.len() >= 4 && xs.iter().all(|x| (100.0 - 1e-6..=140.0 + 1e-6).contains(x)), "{part}");
+    let hatch = part["hatch"].as_array().unwrap();
+    assert!((5..200).contains(&hatch.len()) && hatch.iter().all(|l| l[0][0].as_f64().unwrap() >= 100.0 - 1e-6), "{part}");
+    assert!(!whole["checks"].to_string().contains("unsupported"), "{whole}");
+    // Cut off, with the hole that stood there named.
+    let redefine = |s: &mut Session, p: Value| run(s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": p}));
+    redefine(&mut s, params(json!({"trim_unsupported": true})));
+    let cut = 160.0 * 120.0 * 10.0;
+    assert!(rel(measured(&mut s, "EP-1.1").1, cut) < 1e-6);
+    let r = inspect(&mut s);
+    assert_eq!(r["unsupported"], whole["unsupported"], "shown the same, cut or not");
+    assert!(r["checks"].to_string().contains("hole 1 is in an unsupported area that was removed"), "{r}");
+    redefine(&mut s, params(json!({})));
+    assert!(rel(measured(&mut s, "EP-1.1").1, cut) < 1e-6, "left out, the type's setting stays");
+    let mut back = Session::new();
+    back.doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    back.refresh();
+    assert!(rel(measured(&mut back, "EP-1.1").1, cut) < 1e-6);
+    redefine(&mut s, params(json!({"trim_unsupported": false})));
+    assert!(rel(measured(&mut s, "EP-1.1").1, (200.0 * 120.0 - hole) * 10.0) < 1e-6);
+}
+
 #[test]
 fn end_plate_mating_cuts_the_column_and_inspect_lists_its_kind() {
     let (mut s, end) = beam_onto_column();
@@ -13396,9 +13439,9 @@ fn end_plate_split_moves_ends_and_renames_in_one_undo() {
     // The new type comes right after the one it was split from, with a copy of every type field.
     assert_eq!(s.doc.feature_index(id), Some(source + 1));
     let type_of = |s: &Session, id: u64| match s.doc.feature(id).unwrap().kind.clone() {
-        solidcraft_doc::FeatureKind::FrameEndPlate { mark, ends, plate, holes, bolt, slot, face, mating, direction, variant } => (
+        solidcraft_doc::FeatureKind::FrameEndPlate { mark, ends, plate, holes, bolt, slot, face, mating, trim_unsupported, direction, variant } => (
             (mark, ends.iter().map(|e| e.number).collect::<Vec<_>>()),
-            format!("{variant:?} {plate:?} {holes:?} {bolt:?} {slot:?} {face:?} {mating:?} {direction:?}"),
+            format!("{variant:?} {plate:?} {holes:?} {bolt:?} {slot:?} {face:?} {mating:?} {trim_unsupported} {direction:?}"),
         ),
         k => panic!("{k:?}"),
     };

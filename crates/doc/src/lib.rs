@@ -50,6 +50,7 @@ mod driven_own;
 pub mod end_cap;
 pub mod end_plate;
 pub mod end_plate_mating;
+pub mod end_plate_support;
 mod envelope;
 mod eval;
 pub mod expr;

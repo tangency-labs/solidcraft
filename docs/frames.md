@@ -737,6 +737,24 @@ the end, so it lasts through save, undo, edits and Split.
 {"command": "frame.end_plate", "params": {"faces": [{"face": [18.5, 0, 300], "body": "Post", "index": 7}, {"face": [18.5, 0, 0], "body": "Post", "index": 6, "turn": 180}]}}
 ```
 
+## An end plate's unsupported areas
+
+The **Edit Plate** sketch hatches in red the parts of the plate with nothing underneath: where it reaches
+past the member it bolts to. A fainter hatch marks a part that only some of the type's ends have nothing
+under; point at it to see which. **Remove unsupported areas**, right of Snap, cuts the red parts off
+(`trim_unsupported` in the command). The cut follows the model: it is worked out again when the member
+underneath or the plate changes, and unticking gives the whole plate back.
+
+- A flat face of any body that touches the outer plate counts as support, all bodies together, and a
+  rounded tube's edges count out to its full width. A plate held off its member by a gap has no support.
+- The plate always keeps the rectangle round its own member, and parts under 1 mm wide are left alone.
+- A type stays one shape: only what is unsupported at every end is cut. An end with nothing underneath at
+  all has no say.
+- Holes are never moved or deleted from the type. One in the cut, or nearer to it than the Hole Edge Limit,
+  is named under the checks.
+- A cut that would split the plate is not made: the whole plate is built, with a warning.
+- A face plate gets the same cut. Corner chamfers stay on the corners that are left; new corners are square.
+
 ## Rotate Member
 
 **Rotate Member** (WELDMENTS › MODIFY, `frame.rotate_member`) turns one member about its own line

@@ -663,7 +663,18 @@ fn editor() -> crate::scenario::Harness {
 
 /// [`editor`] on `posts` 300 mm posts 100 apart (`Post`, `Post2`, …), the end at `first` picked.
 fn editor_on(posts: usize, first: [f64; 3]) -> crate::scenario::Harness {
+    editor_under(posts, first, &[])
+}
+
+/// [`editor_on`], with a 20 thick box over the posts' tops for each of `boxes` (its x from, to),
+/// 200 across.
+fn editor_under(posts: usize, first: [f64; 3], boxes: &[[i32; 2]]) -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
+    for [x0, x1] in boxes {
+        let p = json!({"length": x1 - x0, "width": 200, "height": 20, "center": [f64::from(x0 + x1) / 2.0, 0, 310], "operation": "new"});
+        let r = h.call("engine.execute", json!({"command": "solid.box", "params": p}));
+        assert_eq!(r["ok"], true, "{r}");
+    }
     for i in 0..posts {
         let (body, path) =
             if i == 0 { ("Post".to_string(), "Post path".to_string()) } else { (format!("Post{}", i + 1), format!("Post path {}", i + 1)) };
@@ -1044,6 +1055,56 @@ fn end_plate_dialog_and_window_keep_clear_of_history() {
     std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
     h.frames(2);
     assert!(h.widget("0.5\"").is_some() && h.widget("5 mm").is_none(), "inch steps in an inch design");
+}
+
+/// The post's plate reaches 20 past the box over it: that part is hatched, and Remove unsupported
+/// areas sends the setting (one Undo step), unticked as `false` so an edited type loses it.
+#[test]
+fn end_plate_unsupported_areas_are_hatched_and_the_tick_box_removes_them() {
+    let mut h = editor_under(1, [18.5, 0.0, 300.0], &[[-100, 20]]);
+    open_window(&mut h);
+    // In the window's toolbar, not the dialog's body `tick` scrolls.
+    let press = |h: &mut crate::scenario::Harness| {
+        let at = h.widget("Remove unsupported areas").expect("the tick box");
+        h.step(&json!({"click": at})).unwrap();
+        h.frames_after_preview(30);
+    };
+    let k = editing(&h);
+    let answer = &k.inspect.as_ref().unwrap()["unsupported"];
+    assert_eq!((&answer["can_trim"], unsupported_parts(Some(answer), false).count()), (&json!(true), 1), "{answer}");
+    let (part, t) = (unsupported_parts(Some(answer), false).next().unwrap(), Tokens::get());
+    let view = View { scale: 1.0, pan: Vec2::ZERO };
+    let ctx = egui::Context::default();
+    let painter = egui::Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
+    paint_unsupported(&painter, &view, part, &t);
+    let shapes = ctx.graphics(|g| g.get(egui::LayerId::background()).map_or(0, |l| l.all_entries().count()));
+    assert!(shapes > 5, "hatch lines and the outline: {shapes}");
+    assert_eq!(unsupported_at(&k, [30.0, 0.0]), None, "nowhere supported: nothing to name");
+    press(&mut h);
+    assert_eq!(sent(&h)["trim_unsupported"], json!(true));
+    press(&mut h);
+    assert_eq!(sent(&h)["trim_unsupported"], json!(false));
+    // Where only some ends have nothing, the pointer is told which.
+    let mut k = editing(&h);
+    let square = json!([[[20, -40], [40, -40], [40, 40], [20, 40]]]);
+    k.inspect.as_mut().unwrap()["unsupported"]["parts"] = json!([
+        {"face": false, "everywhere": false, "ends": [3], "outline": square, "hatch": []},
+        {"face": false, "everywhere": false, "ends": [1], "outline": square, "hatch": []},
+        {"face": true, "everywhere": false, "ends": [2], "outline": square, "hatch": []}]);
+    assert_eq!(unsupported_at(&k, [30.0, 0.0]).as_deref(), Some("Unsupported at EP-1.1, EP-1.3"));
+    assert_eq!(unsupported_at(&k, [0.0, 0.0]), None);
+}
+
+/// With nothing over the post the tick box is greyed.
+#[test]
+fn end_plate_with_nothing_underneath_greys_remove_unsupported_areas() {
+    let mut h = editor();
+    open_window(&mut h);
+    assert!(editing(&h).inspect.as_ref().unwrap()["unsupported"]["can_trim"] == json!(false));
+    let at = h.widget("Remove unsupported areas").expect("the tick box");
+    h.step(&json!({"click": at})).unwrap();
+    h.frames_after_preview(5);
+    assert!(sent(&h).get("trim_unsupported").is_none());
 }
 
 /// Top Chamfer is the member side: it comes first and edits the stored `bottom` (z = 0), and
