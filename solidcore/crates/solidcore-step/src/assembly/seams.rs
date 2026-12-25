@@ -3803,10 +3803,15 @@ impl Assembly<'_> {
         Ok((self.within_reach(v, gap) && self.farthest_end(v, on)? <= super::MAX_TOLERANCE).then_some(on))
     }
 
+    /// The edges that end at vertex `v`, but the seams [`Self::align_wall_starts`] takes out.
+    fn edges_at(&self, v: u32) -> impl Iterator<Item = (&EdgeB, u32)> {
+        self.edges.iter().zip(0..).filter(move |(x, e)| x.vertices.contains(&v) && !self.loose_seams.contains(e))
+    }
+
     /// How far `on` is from vertex `v` or from the end of an edge at it, at most.
     fn farthest_end(&self, v: u32, on: Vec3) -> R<f64> {
         let mut farthest = on.dist(self.vpoint(v)?);
-        for e in self.edges.iter().filter(|e| e.vertices.contains(&v)) {
+        for (e, _) in self.edges_at(v) {
             let c = CurveEval::new(&e.curve).map_err(|m| m.to_string())?;
             for (t, at) in e.interval.into_iter().zip(e.vertices) {
                 if at == v {
@@ -3836,7 +3841,7 @@ impl Assembly<'_> {
     /// Vertex `v` may be moved `gap` (mm) round its circle: within the tolerance, or within [`SHORT_PIECE`] where whole
     /// circles that may start elsewhere are all that ends there, for they stay the same circles.
     fn within_reach(&self, v: u32, gap: f64) -> bool {
-        let mut at_v = self.edges.iter().zip(0..).filter(|(x, _)| x.vertices.contains(&v));
+        let mut at_v = self.edges_at(v);
         // the edges are gone through only for a gap that needs it: a plate has a wall for each of its holes
         gap <= self.tol || gap <= SHORT_PIECE && at_v.all(|(x, e)| x.vertices == [v, v] && self.may_start_elsewhere(e))
     }
@@ -3878,16 +3883,16 @@ impl Assembly<'_> {
     }
 
     /// The two closed edges at the ends of face `fi`, a whole wall with a seam of the file's: its one loop runs round the
-    /// one, along the seam, round the other and back. `None` for any other face, and for one with pcurves of its own.
-    fn circles_of_own_seam(&self, fi: usize) -> Option<[(u32, bool); 2]> {
+    /// one, along the seam, round the other and back. And that seam. `None` for any other face, and for one with pcurves of its own.
+    fn circles_of_own_seam(&self, fi: usize) -> Option<([(u32, bool); 2], u32)> {
         let face = self.faces.get(fi).filter(|f| f.given.is_none())?;
         let [Bound::Edges(es)] = face.loops.as_slice() else { return None };
         let &[a, b, c, d] = es.as_slice() else { return None };
         let along = |x: (u32, bool), y: (u32, bool)| x.0 == y.0 && x.1 != y.1;
         if along(b, d) {
-            Some([a, c])
+            Some(([a, c], b.0))
         } else if along(a, c) {
-            Some([b, d])
+            Some(([b, d], a.0))
         } else {
             None
         }
@@ -3920,7 +3925,7 @@ impl Assembly<'_> {
         let periods = super::natural_periods(&face.surface).map(|n| n.then_some(TAU));
         let poles: Vec<Vec3> = axis(&face.surface).iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
         let ends: Vec<Vec<(u32, bool)>> = match self.circles_of_own_seam(fi) {
-            Some(circles) => circles.map(|c| vec![c]).to_vec(),
+            Some((circles, _)) => circles.map(|c| vec![c]).to_vec(),
             None => face.loops.iter().map(|l| if let Bound::Edges(es) = l { es.clone() } else { Vec::new() }).collect(),
         };
         for es in &ends {
@@ -3963,11 +3968,19 @@ impl Assembly<'_> {
     fn align_wall_starts(&mut self) -> R<()> {
         self.seam_ends = self.seam_ends_as_written();
         let mut walls: Vec<(usize, [u32; 2])> = Vec::new();
+        // the walls with a seam of their own: it holds no vertex back, for one it ends at moves only when it is taken out
+        let own_seams: Vec<(usize, [(u32, bool); 2], u32)> =
+            (0..self.faces.len()).filter_map(|fi| self.circles_of_own_seam(fi).map(|(circles, seam)| (fi, circles, seam))).collect();
+        self.loose_seams = own_seams.iter().map(|(_, _, seam)| *seam).collect();
         let mut seamed: HashSet<usize> = HashSet::new();
+        let mut taken_out: HashSet<u32> = HashSet::new();
         for fi in 0..self.faces.len() {
             if let Some(ends) = self.wall_starts(fi)? {
                 walls.push((fi, ends));
-            } else if let (Some(circles), Some(face)) = (self.circles_of_own_seam(fi), self.faces.get(fi))
+            }
+        }
+        for (fi, circles, _) in own_seams {
+            if let Some(face) = self.faces.get(fi)
                 && let Some(ends) = self.starts_of_wall(face, circles)?
             {
                 walls.push((fi, ends));
@@ -4010,13 +4023,14 @@ impl Assembly<'_> {
             }
             if round {
                 for (fi, _) in own.iter().filter(|_| remake) {
-                    self.take_seam_out(*fi);
+                    taken_out.extend(self.take_seam_out(*fi));
                 }
                 for (v, on) in seats {
                     self.move_vertex(v, on)?;
                 }
             }
         }
+        self.loose_seams = taken_out;
         self.seam_ends = self.seam_ends_as_written();
         Ok(())
     }
@@ -4034,13 +4048,11 @@ impl Assembly<'_> {
         self.seats_at_one_angle(run, &self.seam_ends_but_of(&own))
     }
 
-    /// Face `fi`, a wall with a seam of its own, is bounded by the closed edges at its ends alone.
-    fn take_seam_out(&mut self, fi: usize) {
-        if let Some(circles) = self.circles_of_own_seam(fi)
-            && let Some(face) = self.faces.get_mut(fi)
-        {
-            face.loops = circles.map(|c| Bound::Edges(vec![c])).to_vec();
-        }
+    /// Face `fi`, a wall with a seam of its own, is bounded by the closed edges at its ends alone. The seam it had.
+    fn take_seam_out(&mut self, fi: usize) -> Option<u32> {
+        let (circles, seam) = self.circles_of_own_seam(fi)?;
+        self.faces.get_mut(fi)?.loops = circles.map(|c| Bound::Edges(vec![c])).to_vec();
+        Some(seam)
     }
 
     /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]), those in
