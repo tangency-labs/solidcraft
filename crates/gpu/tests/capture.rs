@@ -948,6 +948,31 @@ fn a_light_line_stands_where_a_cylinder_faces_the_light() {
         let cam = Camera { yaw: front_view.yaw + turn, pitch: front_view.pitch + 0.2, ..front_view };
         assert_eq!(shown(&s, &cam, &row(180.0)), front, "turned by {turn}");
     }
+
+    // A box 60 by 40 by 20 whose top runs into a round of radius 10 along the front, under the
+    // same light: a band 3.74 mm wide up the middle of the round. The top is square to the light,
+    // and where it turns into the round there is no stray line along the edge.
+    let mut s =
+        session(&[("solid.box", json!({"length": 60, "width": 40, "height": 20})), ("solid.fillet", json!({"edges": [[30, 0, 20]], "radius": 10}))]);
+    s.execute("inspect.zebra", &json!({"pattern": "light_line"})).unwrap();
+    let cam = view::home_camera(&s).unwrap();
+    let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+    let scene = view::scene_with_guides(&s, &cam, &[], guides).unwrap();
+    let img = c.rgba(&scene, &cam, SIZE.0, SIZE.1).unwrap();
+    let white = |p: Vec3| {
+        let (x, y, _) = cam.to_screen(p, f64::from(SIZE.0), f64::from(SIZE.1), scene.radius).unwrap();
+        pixels(&img).nth((y as u32 * SIZE.0 + x as u32) as usize).unwrap()[..3].iter().all(|&v| v > 225)
+    };
+    for x in (8..=228).map(|k| f64::from(k) * 0.25).filter(|x| ((x - 30.0).abs() - 1.87).abs() > 0.6) {
+        for up in [10.0_f64, 30.0, 50.0, 70.0] {
+            let (sin, cos) = up.to_radians().sin_cos();
+            let on_round = Vec3::new(x, 10.0 - 10.0 * cos, 10.0 + 10.0 * sin);
+            assert_eq!(white(on_round), (x - 30.0).abs() < 1.87, "on the round at x {x}, {up} degrees up");
+        }
+        for y in (0..=8).map(|k| 10.0 + 0.25 * f64::from(k)) {
+            assert!(!white(Vec3::new(x, y, 20.0)), "a stray line beside the round at x {x}, y {y}");
+        }
+    }
 }
 
 fn colors_of(c: [[f32; 3]; 2]) -> [[u8; 3]; 2] {

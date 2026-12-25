@@ -870,8 +870,11 @@ fn light_line(i: TOut, outer: bool) -> f32 {
         // two. Else signed, so that it runs evenly through the middle of the band.
         let miss = select(length(to), dot(across, to) / max(lean, 1e-3), lean > 1e-3);
         // A tight round narrows the band to less than a pixel, which would draw as loose dots:
-        // the line is never thinner than about 1.5 px.
-        let reached = abs(miss) <= max(u.ana.y, 0.75 * fwidth(miss));
+        // the line is never thinner than about 1.5 px. Where the normal comes along the light
+        // within the next pixels the distance jumps (it changes sides, or to the case above),
+        // which is no line.
+        let steady = lean > 1e-3 + 2.0 * length(fwidth(n));
+        let reached = abs(miss) <= max(u.ana.y, select(0.0, 0.75 * fwidth(miss), steady));
         // Not on the far side, whose normals meet the light behind the face. A light lying in the
         // face itself counts as in front of it, whichever way rounding turns.
         let front = dot(to, n) >= -1e-3 * u.ana.y;

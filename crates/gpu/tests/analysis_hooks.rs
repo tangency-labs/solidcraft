@@ -407,7 +407,7 @@ fn a_light_line_along_a_cylinder_is_one_straight_line_on_the_near_side() {
     let along = Light { through: Vec3::new(0.0, 50.0, -400.0), ..light };
     let same = pixels_of(c, solid(cylinder()), Vec::new(), along, from(StandardView::Back));
     let (mut on, mut off) = (0, 0);
-    for step in -30..=30 {
+    for step in -30i32..=30 {
         let turn = (f64::from(step) * 2.0).to_radians();
         let n = Vec3::new(turn.sin(), turn.cos(), 0.0);
         for z in [-14.0, -8.0, 0.0, 5.0, 14.0] {
@@ -465,6 +465,14 @@ fn a_light_line_across_a_cylinder_is_an_arc_on_the_side_of_the_light() {
             assert_eq!(bright(left(n * 10.0 + Vec3::Z * 7.0)), step > 0, "{} degrees from the left", step * 5);
         }
         assert!(!bright(top(Vec3::new(9.0 * turn.sin(), 0.0, 15.0))), "the flat end is plain");
+    }
+    // In the middle of this view the normal comes along the light and goes on past it. The way to
+    // the light changes sides there, which is no line: not at any height off the arc.
+    for step in -20..=20 {
+        let y = f64::from(step) * 0.1;
+        for z in [-14.0, -9.0, -3.0, 2.0, 12.0, 14.0] {
+            assert!(!bright(left(Vec3::new(-10.0, y, z))), "a stray line at y {y}, z {z}");
+        }
     }
 }
 
