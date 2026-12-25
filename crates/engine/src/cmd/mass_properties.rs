@@ -42,7 +42,7 @@ const CMD: &str = "assembly.mass_properties";
 const CONTRACT: TypedContract<AssemblyMassParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties", crate::checked!("assembly.mass_properties", run))
-    .icon("measure")
+    .icon("mass_properties")
     .noundo()
     .contract(&CONTRACT)
     .output(output_schema_for::<AssemblyMassResult>)
