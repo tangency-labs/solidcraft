@@ -13171,6 +13171,47 @@ fn combine_cut_offset_leaves_a_clearance() {
     assert!(rel(vol(&s, "Block"), 32000.0 - 8.0f64.det_powi(3)) < 1e-9, "{}", vol(&s, "Block"));
 }
 
+/// solidcore#3690: a tool with a side extruded from a control-point spline cuts with its clearance.
+/// The side's offset has a joint where the kernel extends the side along its end tangents, and no
+/// fit across that joint came within the written face's tolerance, so the cut was refused.
+///
+/// The tool's section lies between the parabola y = 1.5 x - 0.01875 x² and its chord y = 0,
+/// 0 <= x <= 80: area A = 1600, perimeter P = 80 + (a √(1 + a²) + asinh a) / 0.0375 with a = 1.5,
+/// the slope at its ends. Grown by d with sharp corners, a section gains P d + d² (φ + 2 cot(φ/2)):
+/// the parabola turns by 2 φ, φ = atan a, and each of its two corners, of angle φ, is a kite of
+/// area d² cot(φ/2). The tool stands on the block's bottom face, so the pocket is 10 + d deep.
+/// Every wall point is within the face's tolerance, 1e-5, of the exact offset, and the curved wall
+/// is less than 125 long and at most 11 deep: the volume is within 0.014 of the closed form.
+#[test]
+fn combine_cut_offset_of_a_side_extruded_from_a_spline() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [40, 60], [80, 0]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [80, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new_body", "body_name": "Key"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 120, "width": 80, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Key"], "operation": "cut", "keep_tools": true, "offset": "gap"}));
+    let a = 1.5f64;
+    let phi = a.det_atan();
+    let perimeter = 80.0 + (a * (1.0 + a * a).sqrt() + a.det_asinh()) / 0.0375;
+    for d in [1.0, 0.1] {
+        run(&mut s, "parameters.change", json!({"name": "gap", "expression": format!("{d} mm")}));
+        let state = s.model.state();
+        let block = &state.body("Block").unwrap().body;
+        let section = 1600.0 + perimeter * d + d * d * (phi + 2.0 / (phi / 2.0).det_tan());
+        let want = 192_000.0 - section * (10.0 + d);
+        let v = solidcraft_kernel::measure(block).unwrap().volume;
+        assert!((v - want).abs() < 0.014, "offset {d}: {v} vs {want}");
+        // the block's 6 faces, 12 edges and 8 vertices, and the pocket's two walls and floor
+        assert_eq!((block.face_count(), block.edge_count(), block.vertex_count()), (9, 18, 12), "offset {d}");
+        assert!(block.is_manifold_solid().unwrap(), "offset {d}");
+        let key = solidcraft_kernel::measure(&state.body("Key").unwrap().body).unwrap().volume;
+        assert!(rel(key, 16_000.0) < 1e-9, "the tool is not grown: {key}");
+    }
+}
+
 /// With `offset_edges: round` the grown cube's edges and corners are rounded with the offset
 /// as their radius: every point within d of the cube (Steiner's formula for a box of side a),
 /// a³ + 6 a² d + 3 π a d² + (4/3) π d³, comes out of the block.
