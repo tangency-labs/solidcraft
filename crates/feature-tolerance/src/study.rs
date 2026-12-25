@@ -7,8 +7,8 @@
 //! case, checks both limits of its requirement and names the variables behind each violated one.
 //!
 //! How a dimension comes out of production is a [`Process`], kept apart from its limits: limits say
-//! what a drawing allows, a process what is made. Where processes are known, a result also has a
-//! [`ClosingSpread`]. The worst case and the requirement check never read a process.
+//! what a drawing allows, a process what is made. A result has a
+//! [`ClosingSpread`] unless only limits are known. The worst case and the requirement check never read a process.
 //!
 //! Every length is in mm. Variables are named by their index here; names are for messages.
 //!
@@ -40,7 +40,7 @@ mod variable;
 pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};
 pub use equation::{Equation, EquationKind, Linear, Term};
 pub use limits::{Limit, Limits, Range};
-pub use process::{NormalSpread, Process, ProcessRefusal, Shape, Spread};
+pub use process::{BoundedShape, NormalWidth, Process, ProcessRefusal, Shape, Spread};
 pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, row, shown};
 pub use requirement::{Cause, Requirement, RequirementRefusal, Violation};
 pub use spread::{ClosingSpread, FailureRates, RANGE_SIGMAS, VarianceShare};

@@ -42,28 +42,30 @@ housing at 30.3 mm. The variable that moves the gap most comes first.
 
 ## How production spreads
 
-The limits of a drawing say which parts are accepted. A variable's `process` says which parts are
-made, and the two are kept apart: a process changes neither the worst case nor `satisfied`. Its values
-are sizes in mm.
+The limits of a drawing say which parts are accepted. A `process` says which parts are made. The two are
+kept apart: a process changes neither the worst case nor `satisfied`. Give a variable its own `process`, or
+the study a `default_process` for all variables without one.
 
-- **`{"kind": "normal"}`** is a normal distribution. Give the measured `mean` and `sigma`. Without them
-  the mean is the middle of the limits and the limits are 3 standard deviations (`sigma_level`) away.
-- **`{"kind": "bounded"}`** never leaves `min` to `max`, by default the limits. `shape` is `uniform` (the
-  default) or `triangular`.
-- **`{"kind": "limits_only"}`**, or no process, says that nothing but the limits is known.
+- **`from_limits`** (the default) assumes a process centred between the limits. `shape` is `normal`,
+  `uniform` or `triangular`. For `normal`, the limits are `sigma_level` standard deviations (3) away.
+- **`normal`** is known production: `std_dev` in mm, or a capability `cp`, which gives the width of the
+  limits / (6 Cp). ±0.3 mm at Cp 1 gives 0.1 mm. `mean_offset` moves its mean away from the middle of the
+  limits.
+- **`bounded`** never leaves its own ends, the sizes `lower` and `upper`, as with bought or sorted parts.
+  `shape` is `uniform` (the default) or `triangular`.
+- **`limits_only`** says that nothing but the limits is known. It counts in full, as in the worst case.
 
-`processes` in the reply lists the numbers used. `from_limits` marks those that were assumed from the
-limits and not given.
+`processes` in the reply lists what was used for each variable and its `source`: the variable, the study
+or the default. A normal process also makes parts outside its limits. `outside_limits` states how many;
+they are not cut off.
 
-With `"process": {"kind": "normal"}` on both parts of the example, the gap gets a `spread`: σ is
-√(0.1² + 0.1333²) = 0.166667 mm, so 99.73 % of the gaps lie within ±3σ, from -0.1 to 0.9 mm. The insert
-makes 64 % of the variance and the housing 36 %. About 8,198 of a million gaps are below 0 and 159 above
-1 mm.
+In the example, the gap's standard deviation is √(0.1² + 0.1333²) = 0.166667 mm, so 99.73 % of the gaps
+lie within three of them, from -0.1 to 0.9 mm. The insert makes 64 % of the variance and the housing 36 %.
+About 8,198 of a million gaps are below 0 and 159 above 1 mm.
 
-A variable known only by its limits is counted at its worst: it moves the mean (`mean_min`, `mean_max`)
-by its whole range, and the failure rate on each side is the one at the worse end. `all_normal: false`
-says that other shapes took part, so the failure rate is an estimate. The variables are taken as
-independent of each other.
+A `limits_only` variable moves the mean (`mean_min`, `mean_max`) by its whole range, and the failure rate
+on each side is the one at the worse end. `all_normal: false` says that other shapes took part, so the
+failure rate is an estimate. The variables are taken as independent of each other.
 
 A refusal names the row, counted from 0, and its name:
 ``closing_dimensions[0] (`Gap`): terms[1]: the study has no variable `Insrt` ``.
