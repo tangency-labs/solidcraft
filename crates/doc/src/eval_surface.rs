@@ -1187,6 +1187,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             spline_as_samples,
             stays_surface,
             whole_curves,
+            edge_path_stays,
         } => {
             let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
@@ -1206,6 +1207,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let body = sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?;
                 let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
                 push_sheet(st, f, traced);
+                stays_a_surface(st, *stays_surface && *edge_path_stays);
                 return Ok(());
             }
             let ps = super::require_sketch(doc, st, path_sketch.0, "sketch")?;

@@ -17402,6 +17402,8 @@ pub(crate) fn legacy_closed_sheet(app: &SolveApp, f: &solidcraft_engine::doc::Fe
     let extended = match &f.kind {
         FeatureKind::SurfaceRevolve { stays_surface: false, .. }
         | FeatureKind::SurfaceSweep { stays_surface: false, .. }
+        // Saved before a sweep along a body's edges followed the setting (#36288).
+        | FeatureKind::SurfaceSweep { path_body: Some(_), edge_path_stays: false, .. }
         | FeatureKind::SurfaceLoft { stays_surface: false, .. }
         | FeatureKind::SurfaceOffset { stays_surface: false, .. }
         | FeatureKind::SurfaceRuled { stays_surface: false, .. } => None,

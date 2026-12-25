@@ -465,6 +465,153 @@ fn renaming_the_path_body_keeps_a_sweep_along_its_edges() {
     assert!((measure(&s, "Rib").volume - before).abs() < 1e-6 * before);
 }
 
+/// Whether body `name` is a surface body, and whether it is a closed solid.
+fn kind(s: &Session, name: &str) -> (bool, bool) {
+    let st = s.world_state().unwrap();
+    let b = st.body(name).unwrap();
+    (b.is_surface(), b.is_closed())
+}
+
+/// #36288: a 2 mm square ring swept along a cylinder's top edge (radius 10) closes, and stays a
+/// surface body as it does along a sketch's circle: its walls are the cylinders of radius 11 and
+/// 9, 2 high, and two annuli between them, 2π·(11 + 9)·2 + 2·π(11² − 9²) = 160π mm². A cut with
+/// it asks for Stitch, which makes the solid, π(11² − 9²)·2 = 80π mm³. `stays_surface: false`
+/// makes that solid at once.
+#[test]
+fn a_closed_surface_sweep_along_an_edge_stays_a_surface() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "body_name": "Cyl"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Prof"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [9, -21], "p1": [11, -19]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ring = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
+    for (name, stays) in [("Default", None), ("Asked", Some(true)), ("Solid", Some(false))] {
+        let mut p = ring.clone();
+        p["body_name"] = json!(name);
+        if let Some(stays) = stays {
+            p["stays_surface"] = json!(stays);
+        }
+        run(&mut s, "surface.sweep", p);
+        let solid = stays == Some(false);
+        assert_eq!(kind(&s, name), (!solid, solid), "{name}");
+        let area = measure(&s, name).area;
+        assert!((area - 160.0 * PI).abs() < 160.0 * PI * 1e-6, "{name}: {area}");
+    }
+    // A design this build saves keeps what each sweep was asked for when it opens again. A sweep
+    // 0.69.0 adds to that design says `stays_surface` without `edge_path_stays` (the file keeps
+    // its newer format number), and is the solid 0.69.0 showed.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for (asked_as_0_69_0, asked) in [(false, (true, false)), (true, (false, true))] {
+        if asked_as_0_69_0 {
+            let of_asked = |f: &&mut Value| f["body_names"].as_array().is_some_and(|n| n.contains(&json!("Asked")));
+            let f = saved["features"].as_array_mut().unwrap().iter_mut().find(of_asked).unwrap();
+            assert_eq!(f.as_object_mut().unwrap().remove("edge_path_stays"), Some(json!(true)));
+            assert_eq!(f["stays_surface"], true);
+        }
+        let again = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        for (name, want) in [("Default", (true, false)), ("Asked", asked), ("Solid", (false, true))] {
+            assert_eq!(kind(&again, name), want, "{name} reopened, as 0.69.0 adds it: {asked_as_0_69_0}");
+        }
+    }
+    let volume = measure(&s, "Solid").volume;
+    assert!((volume - 80.0 * PI).abs() < 80.0 * PI * 1e-6, "{volume}");
+    let err = s.execute("solid.combine", &json!({"target": "Cyl", "tools": ["Default"], "operation": "cut"})).unwrap_err().to_string();
+    assert!(err.contains("Default is a surface body: Stitch it into a solid first."), "{err}");
+    run(&mut s, "surface.stitch", json!({"bodies": ["Default"]}));
+    assert_eq!(kind(&s, "Default"), (false, true));
+    let volume = measure(&s, "Default").volume;
+    assert!((volume - 80.0 * PI).abs() < 80.0 * PI * 1e-6, "{volume}");
+}
+
+/// `edge-path-closed-sweep-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the ring
+/// above, saved with `stays_surface: true` but built as a solid (#36288), then cut from the
+/// cylinder with the ring kept. It keeps that solid, 80π mm³, and the cut after it: the groove
+/// takes the part of the ring inside the cylinder (radius 9 to 10, 1 high), leaving
+/// π·10²·20 − π(10² − 9²)·1 = 1981π mm³. Nothing is said to have come out differently, a rebuild
+/// from the timeline alone gives the same, and a redefine keeps the solid. Asked to stay a
+/// surface, the sweep does, and the cut says what to do.
+#[test]
+fn a_closed_sweep_along_an_edge_saved_by_0_69_0_keeps_its_solid() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edge-path-closed-sweep-0.69.0.sc");
+    let check = |s: &Session, when: &str| {
+        assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_none_or(|r| r.error.is_none())), "{when}: a feature fails");
+        assert_eq!(kind(s, "Ring"), (false, true), "{when}");
+        for (name, want) in [("Ring", 80.0 * PI), ("Cyl", 1981.0 * PI)] {
+            let got = measure(s, name).volume;
+            assert!((got - want).abs() < want * 1e-6, "{when}: {name} {got} vs {want}");
+        }
+    };
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path}));
+    check(&s, "opened");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    check(&s, "rechecked");
+    check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "rebuilt from the timeline");
+    let ring = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
+    run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": ring}));
+    check(&s, "redefined");
+    let mut asked = ring;
+    asked["stays_surface"] = json!(true);
+    let answer = s.execute("timeline.redefine", &json!({"feature": "RingSweep", "command": "surface.sweep", "params": asked}));
+    let cut = s.doc.features.iter().find(|f| f.name == "Groove").unwrap().id;
+    let error = match answer {
+        Ok(_) => {
+            assert_eq!(kind(&s, "Ring"), (true, false), "asked to stay a surface");
+            s.model.result(cut).unwrap().error.clone().unwrap_or_default()
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(error.contains("Ring is a surface body: Stitch it into a solid first."), "{error}");
+}
+
+/// The same 0.69.0 design, its sweep moved onto a sketch's circle of radius 10 at the same
+/// height: along a sketch's curves the saved `stays_surface: true` was always followed, so the
+/// ring is a surface body, as 0.69.0 makes it, of the same 160π mm². Redefined along the edge
+/// first, with no setting or a null one, it keeps its solid and the setting it follows later.
+#[test]
+fn a_sweep_along_an_edge_saved_by_0_69_0_moved_onto_a_sketch_follows_its_setting() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edge-path-closed-sweep-0.69.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.delete", json!({"feature": "Groove"}));
+    run(&mut s, "timeline.delete", json!({"feature": "RingSweep"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The sweep again as 0.69.0 saved it, now after the sketch it moves onto.
+    let ring = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]], "name": "RingSweep", "body_name": "Ring"});
+    run(&mut s, "surface.sweep", ring);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let f = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    assert_eq!(f.as_object_mut().unwrap().remove("edge_path_stays"), Some(json!(true)));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert_eq!(kind(&s, "Ring"), (false, true));
+    let along = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
+    let mut null = along.clone();
+    null["stays_surface"] = Value::Null;
+    for params in [along, null] {
+        run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": params.clone()}));
+        assert_eq!(kind(&s, "Ring"), (false, true), "{params}");
+        let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let sweep = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "RingSweep").unwrap();
+        assert_eq!((&sweep["stays_surface"], sweep.get("edge_path_stays")), (&json!(true), None), "{params}");
+    }
+    let onto = json!({"sketch": "Prof", "path_sketch": "Path", "path": ["c"]});
+    run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": onto}));
+    assert_eq!(kind(&s, "Ring"), (true, false));
+    let area = measure(&s, "Ring").area;
+    assert!((area - 160.0 * PI).abs() < 160.0 * PI * 1e-6, "{area}");
+    // A redefine keeps what the feature is now: moved back onto the edge, a surface body.
+    let back = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
+    run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": back}));
+    assert_eq!(kind(&s, "Ring"), (true, false));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let sweep = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "RingSweep").unwrap();
+    assert_eq!((&sweep["path_body"], sweep.get("edge_path_stays")), (&json!("Cyl"), Some(&json!(true))), "{sweep}");
+}
+
 /// A 40 x 30 x 10 block with an elliptical hole through it (half-axes 12 along X and 5 along Y,
 /// so the hole's rim bends with radius 5² / 12 ≈ 2.08 at the ends of its long axis) and a circle
 /// of `radius` square to the hole's top rim where it crosses the YZ plane, at (0, 5, 10).
