@@ -288,21 +288,29 @@ fn a_pick_on_a_side_merged_from_three_or_four_lines_stays_on_its_piece_once_the_
 
 /// #35622: the same plate with that side drawn as two lines that meet at x = 10, picked at x = 40 as drawn and after
 /// the design was saved and opened. Once a corner moves up by 3, the Offset Face is on the piece it is on in a plate drawn
-/// so from the start: extruded straight (`36405 + 6 * (35 h - 35 h * h / 6)`, `h = sqrt(1 + 9 / 1225)`), or drafted by 5
-/// degrees, which leans the side off its lines; and turned by 90 degrees, where the side is not named by its lines.
+/// so from the start: extruded (`36405 + 6 * (35 h - 35 h * h / 6)`, `h = sqrt(1 + 9 / 1225)`), then joined to a block as
+/// the block's tool, or drafted by 5 degrees, which leans the side off its lines; and turned by 90 degrees, where the side
+/// is not named by its lines.
 #[test]
-fn a_pick_in_an_opened_design_and_on_a_drafted_or_turned_side_stays_on_its_piece_once_the_side_parts() {
+fn a_pick_in_an_opened_design_and_on_a_joined_drafted_or_turned_side_stays_on_its_piece_once_the_side_parts() {
     let joint = -44.000000038;
-    let built = |ends: [f64; 2], angle: f64, turned: bool, opened: bool| {
+    let built = |ends: [f64; 2], kind: &str, opened: bool| {
         let mut s = Session::default();
+        if kind == "joined" {
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [-10, 20, -5], "operation": "new"}));
+        }
         let outline = json!([[45, ends[0]], [10, joint], [-45, ends[1]], [-45, 24], [10, 24], [45, 24]]);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
         run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
         run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
-        if turned {
-            run(&mut s, "solid.revolve", json!({"profiles": "all", "axis": {"origin": [0, 100, 0], "dir": [1, 0, 0]}, "angle": angle}));
+        if kind == "turned" {
+            run(&mut s, "solid.revolve", json!({"profiles": "all", "axis": {"origin": [0, 100, 0], "dir": [1, 0, 0]}, "angle": 90}));
         } else {
-            run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6, "taper": angle}));
+            let taper = if kind == "drafted" { 5 } else { 0 };
+            run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6, "taper": taper, "operation": "new"}));
+        }
+        if kind == "joined" {
+            run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Body2"], "operation": "join"}));
         }
         if opened {
             let dir = tempfile::tempdir().unwrap();
@@ -313,26 +321,31 @@ fn a_pick_in_an_opened_design_and_on_a_drafted_or_turned_side_stays_on_its_piece
         }
         let slope = (joint - ends[0]) / 35.0;
         let y = ends[0] + 5.0 * slope;
-        let half = (100.0 - y) * 0.5_f64.sqrt();
-        let lean = if angle > 0.0 { 3.0 * 0.08748866352592401 * (1.0 + slope * slope).sqrt() } else { 0.0 };
-        let at = if turned { [40.0, 100.0 - half, half] } else { [40.0, y - lean, 3.0] };
+        let turned = (100.0 - y) * 0.5_f64.sqrt();
+        let at = match kind {
+            "turned" => [40.0, 100.0 - turned, turned],
+            "drafted" => [40.0, y - 3.0 * 0.08748866352592401 * (1.0 + slope * slope).sqrt(), 3.0],
+            _ => [40.0, y, 3.0],
+        };
         run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": 1}));
         s
     };
     let h = (1.0 + 9.0 / 1225.0_f64).sqrt();
-    let straight = 36405.0 + 6.0 * (35.0 * h - 35.0 * h * h / 6.0);
-    for (angle, turned, corner, ends) in
-        [(0.0, false, "l1.start", [-41.0, -44.0]), (5.0, false, "l1.start", [-41.0, -44.0]), (90.0, true, "l2.end", [-44.0, -41.0])]
-    {
-        let (want, _) = volume_and_warnings(&mut built(ends, angle, turned, false));
-        assert!(angle > 0.0 || (want - straight).abs() < 2e-3, "{want} against {straight}");
+    let extruded = 36405.0 + 6.0 * (35.0 * h - 35.0 * h * h / 6.0);
+    for (kind, corner, ends) in [
+        ("extruded", "l1.start", [-41.0, -44.0]),
+        ("joined", "l1.start", [-41.0, -44.0]),
+        ("drafted", "l1.start", [-41.0, -44.0]),
+        ("turned", "l2.end", [-44.0, -41.0]),
+    ] {
+        let (want, _) = volume_and_warnings(&mut built(ends, kind, false));
+        assert!(kind != "extruded" || (want - extruded).abs() < 2e-3, "{want} against {extruded}");
         for opened in [false, true] {
-            let mut s = built([-44.0, -44.0], angle, turned, opened);
-            let to = if turned { [-45, -41] } else { [45, -41] };
+            let mut s = built([-44.0, -44.0], kind, opened);
+            let to = if kind == "turned" { [-45, -41] } else { [45, -41] };
             run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": to}));
             let (volume, warnings) = volume_and_warnings(&mut s);
-            let told = format!("{angle} degrees, turned {turned}, opened {opened}: {volume} against {want}, {warnings:?}");
-            assert!(rel(volume, want) < 1e-7 && warnings.is_empty(), "{told}");
+            assert!(rel(volume, want) < 1e-7 && warnings.is_empty(), "{kind}, opened {opened}: {volume} against {want}, {warnings:?}");
         }
     }
 }
