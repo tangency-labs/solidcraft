@@ -43,6 +43,7 @@ pub(super) fn fit_neighborhood(cage: &Cage, tolerance: f64) -> Result<Option<Fit
         sampled_deviation: local.sampled_deviation,
         subdivision_level: local.subdivision_level,
         shared_star_planes: false,
+        tied_star_seams: false,
     }))
 }
 

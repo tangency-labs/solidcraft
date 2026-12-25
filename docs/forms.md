@@ -570,8 +570,10 @@ are the seams of a sharp cage point (a vertex crease).
 
 At a smooth star point (other than four cage edges meet there, none of them
 creased for good) Finish gives the patches one tangent plane, so they meet there
-without a kink. Along the seams that end there a kink of up to about 3° can
-remain; a smaller fit tolerance makes it smaller. Where many edges meet, as at
+without a kink. On simple shapes a kink of up to about 3°
+can remain along the seams that end there. Where the cage bends sharply, as at
+the foot of a pulled-out face, it can be much larger; a smaller fit tolerance
+usually makes it smaller. Where many edges meet, as at
 the poles of a sphere, the plane can make those seams kink more: such a point
 goes without it. Where that fit doesn't reach
 the tolerance, for a Form with refined faces or a Match, and for one with a

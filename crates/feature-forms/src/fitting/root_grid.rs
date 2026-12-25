@@ -1,4 +1,5 @@
 //! Common symmetric parameters keep reversed neighboring boundary curves identical.
+use super::seams::Ties;
 use super::*;
 use solidcraft_geom::tess::{nurbs_surface, uv};
 
@@ -47,7 +48,8 @@ impl Cage {
         let mut last = f64::INFINITY;
         let exact = super::regular::patches(self)?;
         let rings = if stars == StarFit::SharedTangentPlane { self.star_rings()? } else { Vec::new() };
-        let tried = if stars == StarFit::SharedWhereItFits { self.star_rings()? } else { Vec::new() };
+        let tried = if matches!(stars, StarFit::SharedWhereItFits | StarFit::TiedWhereItFits) { self.star_rings()? } else { Vec::new() };
+        let ties = if stars == StarFit::TiedWhereItFits && !tried.is_empty() { Some(self.ties(&tried, &exact)?) } else { None };
         let start = if rings.is_empty() { minimum_level } else { minimum_level.max(STAR_LEVEL) };
         let mut over_budget = None;
         for level in (start..=6).chain((minimum_level..start).rev()) {
@@ -58,14 +60,20 @@ impl Cage {
             let fitted = self.patch_grids(level).and_then(|grids| {
                 let fine = self.patch_grids(level + 1)?;
                 let limit = Limit::SameParameters(tolerance);
-                let Some(own) = fit(&grids, &fine, level, limit, &mut last, Some(&exact), &rings)? else { return Ok(None) };
+                let Some(own) = fit(&grids, &fine, level, limit, &mut last, Some(&exact), Stars::Planes(&rings))? else { return Ok(None) };
                 // The planes are tried only where the roots fitted on their own reach the tolerance,
                 // so a cage they never reach it for costs nothing more. A fit with planes that
                 // cannot be made is no refusal.
                 let mut worst = f64::INFINITY;
+                if let Some(ties) = &ties
+                    && let Ok(Some(tied)) = fit(&grids, &fine, level, limit, &mut worst, Some(&exact), Stars::Tied(ties))
+                    && smoother_with_a_plane(&tried, &tied, &own)?.len() == tried.len()
+                {
+                    return Ok(Some(tied));
+                }
                 let mut shared_at = tried.clone();
                 while !shared_at.is_empty()
-                    && let Ok(Some(shared)) = fit(&grids, &fine, level, limit, &mut worst, Some(&exact), &shared_at)
+                    && let Ok(Some(shared)) = fit(&grids, &fine, level, limit, &mut worst, Some(&exact), Stars::Planes(&shared_at))
                 {
                     let smoother = smoother_with_a_plane(&shared_at, &shared, &own)?;
                     if smoother.len() == shared_at.len() {
@@ -100,7 +108,7 @@ impl Cage {
         let sampled = |level: usize| Ok::<_, super::super::SubdivisionError>((level, self.patch_grids(level)?, self.patch_grids(level + 1)?));
         let (level, grids, fine) = (2..=5).rev().find_map(|level| sampled(level).ok()).ok_or_else(|| bad("root surface sampling budget exceeded"))?;
         let mut last = f64::INFINITY;
-        let fitted = fit(&grids, &fine, level, Limit::AcrossSurface(tolerance), &mut last, Some(&exact), &[])?;
+        let fitted = fit(&grids, &fine, level, Limit::AcrossSurface(tolerance), &mut last, Some(&exact), Stars::Planes(&[]))?;
         // Its stations are not a basis to check again at the same parameters.
         fitted
             .map(|fit| Fit { root_basis: None, ..fit })
@@ -163,6 +171,15 @@ fn ring_kink(ring: &[StarRingCorner], patches: &[&NurbsSurface], first: f64) -> 
     widest
 }
 
+/// What [`fit`] keeps at the smooth star points.
+#[derive(Clone, Copy)]
+pub(crate) enum Stars<'a> {
+    /// One tangent plane at each of these; with none, every root is fitted on its own.
+    Planes(&'a [StarRing]),
+    /// One tangent plane along the seams that end there.
+    Tied(&'a Ties),
+}
+
 pub(crate) fn fit(
     grids: &[Vec<Vec3>],
     fine: &[Vec<Vec3>],
@@ -170,8 +187,12 @@ pub(crate) fn fit(
     limit: Limit,
     last: &mut f64,
     exact: Option<&[Option<NurbsSurface>]>,
-    rings: &[StarRing],
+    stars: Stars,
 ) -> Result<Option<Fit>> {
+    let (rings, ties) = match stars {
+        Stars::Planes(rings) => (rings, None),
+        Stars::Tied(ties) => (&[][..], Some(ties)),
+    };
     let tolerance = limit.tolerance();
     let span = 1_usize << level;
     let width = span + 1;
@@ -188,6 +209,7 @@ pub(crate) fn fit(
     loop {
         let parameters: Vec<_> = indices.iter().map(|&i| i as f64 / span as f64).collect();
         let tangents = corner_tangents(rings, grids, span, &indices, &parameters)?;
+        let mut tied = ties.map(|t| t.patches(grids, width, &indices, &parameters)).transpose()?.unwrap_or_default();
         let mut patches = Vec::with_capacity(grids.len());
         let mut worst = 0.0_f64;
         let mut at = [0, 0];
@@ -200,6 +222,8 @@ pub(crate) fn fit(
             }
             let patch = if let Some(Some(patch)) = exact.and_then(|p| p.get(root)) {
                 patch.clone()
+            } else if let Some(patch) = tied.remove(&root) {
+                patch
             } else {
                 fit_grid_parameters(&samples, &parameters, tangents)?
             };
@@ -237,7 +261,8 @@ pub(crate) fn fit(
                 patches,
                 sampled_deviation: worst,
                 subdivision_level: level,
-                shared_star_planes: !rings.is_empty(),
+                shared_star_planes: !rings.is_empty() || ties.is_some(),
+                tied_star_seams: ties.is_some(),
             }));
         }
         let previous = indices.len();

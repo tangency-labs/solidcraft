@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod regular;
 pub(super) mod root_grid;
+mod seams;
 
 fn grid_samples_exceed_budget(roots: usize, width: usize) -> bool {
     roots.saturating_mul(width.saturating_mul(width)) > 500_000
@@ -39,6 +40,9 @@ pub enum StarFit {
     /// own where the plane does not reach it there. A star point where the plane would make the seams kink more,
     /// as where many edges meet, goes without. It refuses nothing [`Self::Independent`] fits.
     SharedWhereItFits,
+    /// [`Self::SharedWhereItFits`], but first with one tangent plane along the whole of every seam
+    /// that ends at such a point, on the same samples.
+    TiedWhereItFits,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +57,8 @@ pub struct Fit {
     /// The roots at each smooth star point share one tangent plane there. With
     /// [`StarFit::SharedWhereItFits`], at one or more of them.
     pub shared_star_planes: bool,
+    /// The two roots along each seam at a smooth star point share their tangent planes all along it.
+    pub tied_star_seams: bool,
 }
 
 impl Fit {
@@ -193,6 +199,7 @@ impl RootBasis {
             sampled_deviation: deviation,
             subdivision_level: self.level,
             shared_star_planes: false,
+            tied_star_seams: false,
         })
     }
 }
@@ -429,6 +436,7 @@ impl Cage {
                     sampled_deviation: worst,
                     subdivision_level: level,
                     shared_star_planes: false,
+                    tied_star_seams: false,
                 });
             }
             best = best.min(worst);
@@ -854,6 +862,9 @@ mod tests {
             star_worst
         };
         let (own, shared) = (measured(super::StarFit::Independent), measured(super::StarFit::SharedWhereItFits));
+        // (the angle comes from a cosine beside 1: 1e-6° is its rounding)
+        let tied = measured(super::StarFit::TiedWhereItFits);
+        assert!(tied < 1e-5, "with the tangents tied along the seams: {tied} deg");
         assert!(own > 5.0, "each patch fitted on its own: {own} deg");
         assert!(shared < 2.0 && shared * 5.0 < own, "with one tangent plane at the star points: {shared} deg");
     }
