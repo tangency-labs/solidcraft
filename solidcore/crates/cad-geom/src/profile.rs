@@ -453,6 +453,10 @@ pub trait Seg2Geom {
     /// a billionth of its largest coordinate: the union of its parts' control boxes, halved until
     /// each lies within the box of the points reached on the curve grown by that much.
     fn bounds(&self) -> Aabb2;
+    /// As [`Seg2Geom::bounds`] on the parameter interval `0 <= t0 < t1 <= 1`.
+    /// Measuring a span keeps both parameters, even closer to an end than
+    /// [`Seg2Geom::MIN_SPLIT`] permits when making separate pieces.
+    fn bounds_between(&self, t0: f64, t1: f64) -> Aabb2;
     /// Its length along the curve.
     fn length(&self) -> f64;
     /// The nearest to either end, in parameter, that [`Seg2Geom::split_at`] splits a segment.
@@ -762,27 +766,47 @@ impl Seg2Geom for Seg2 {
         }
     }
     fn bounds(&self) -> Aabb2 {
+        self.bounds_between(0.0, 1.0)
+    }
+    fn bounds_between(&self, t0: f64, t1: f64) -> Aabb2 {
+        let interval = [t0, t1];
         match *self {
-            Seg2::Line { a, b } => [a, b].into_iter().collect(),
+            Seg2::Line { .. } => end_box(self, interval),
             Seg2::Arc {
                 center,
                 radius,
                 start,
                 sweep,
-            } => crate::sketch::arc_bounds(center, radius, start, sweep),
+            } => crate::sketch::arc_bounds(center, radius, start + sweep * t0, sweep * (t1 - t0)),
             Seg2::Cubic { p0, p1, p2, p3 } => {
                 // A third of the derivative: d0 (1 - t)² + 2 d1 (1 - t) t + d2 t².
                 let (d0, d1, d2) = (p1 - p0, p2 - p1, p3 - p2);
-                turning_box(self, d0 - d1 * 2.0 + d2, (d1 - d0) * 2.0, d0)
+                turning_box(self, interval, d0 - d1 * 2.0 + d2, (d1 - d0) * 2.0, d0)
             }
             Seg2::Conic { a, apex, b, w } => {
                 // The conic is N(t) / d(t) in the power basis ([`Seg2Geom::derivatives`]); the
                 // numerator of its derivative, N' d - N d', loses its cubic terms.
                 let (n0, n1, n2) = (a, apex * (2.0 * w) - a * 2.0, a - apex * (2.0 * w) + b);
                 let (e1, e2) = (2.0 * (w - 1.0), 2.0 * (1.0 - w));
-                turning_box(self, n2 * e1 - n1 * e2, (n2 - n0 * e2) * 2.0, n1 - n0 * e1)
+                turning_box(
+                    self,
+                    interval,
+                    n2 * e1 - n1 * e2,
+                    (n2 - n0 * e2) * 2.0,
+                    n1 - n0 * e1,
+                )
             }
-            Seg2::Bezier { n, ref p } => halved_box(bez(n, p)),
+            Seg2::Bezier { n, ref p } => {
+                // Restrict the control polygon to [0, t1], then keep its tail from t0.
+                let controls = bez(n, p);
+                let head = (t1 < 1.0).then(|| casteljau(controls, t1).1);
+                let controls = head.as_deref().unwrap_or(controls);
+                if t0 > 0.0 {
+                    halved_box(&casteljau(controls, t0 / t1).2)
+                } else {
+                    halved_box(controls)
+                }
+            }
         }
     }
     fn length(&self) -> f64 {
@@ -1329,13 +1353,25 @@ impl Region2Geom for Region2 {
 }
 
 // Helpers of Seg2Geom.
-/// The box round a curve's ends and the points where its x or its y turns: the roots inside
-/// (0, 1) of `a t² + b t + c`, taken per coordinate, which has the sign of the curve's derivative.
-fn turning_box(seg: &Seg2, a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
-    let mut bounds: Aabb2 = [seg.start(), seg.end()].into_iter().collect();
-    for t in roots_inside(a.x, b.x, c.x)
+/// Keep the stored endpoints at the ends of the full segment.
+fn end_box(seg: &Seg2, interval: [f64; 2]) -> Aabb2 {
+    interval
         .into_iter()
-        .chain(roots_inside(a.y, b.y, c.y))
+        .map(|t| match t {
+            0.0 => seg.start(),
+            1.0 => seg.end(),
+            _ => seg.point_at(t),
+        })
+        .collect()
+}
+
+/// Include each turn of x or y inside the interval. Solve on the original curve
+/// so even a rational piece keeps its parameter.
+fn turning_box(seg: &Seg2, interval: [f64; 2], a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
+    let mut bounds = end_box(seg, interval);
+    for t in roots_inside(interval, a.x, b.x, c.x)
+        .into_iter()
+        .chain(roots_inside(interval, a.y, b.y, c.y))
         .flatten()
     {
         bounds.add(seg.point_at(t));
@@ -1343,16 +1379,16 @@ fn turning_box(seg: &Seg2, a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
     bounds
 }
 
-/// The roots of `a t² + b t + c` strictly inside (0, 1), by the form that loses no digits to
+/// The roots of `a t² + b t + c` strictly inside `(lo, hi)`, by the form that loses no digits to
 /// cancellation (`q = -(b + sign(b) √disc) / 2`, roots `q / a` and `c / q`); a linear or a
 /// constant one has its root, or none, as `q / a` or `c / q` is not finite.
-fn roots_inside(a: f64, b: f64, c: f64) -> [Option<f64>; 2] {
+fn roots_inside([lo, hi]: [f64; 2], a: f64, b: f64, c: f64) -> [Option<f64>; 2] {
     let disc = b * b - 4.0 * a * c;
     if disc.is_nan() || disc < 0.0 {
         return [None, None];
     }
     let q = -0.5 * (b + det::sqrt(disc).copysign(b));
-    let inside = |t: f64| (t > 0.0 && t < 1.0).then_some(t);
+    let inside = |t: f64| (t > lo && t < hi).then_some(t);
     [inside(q / a), inside(c / q)]
 }
 
@@ -2651,6 +2687,57 @@ mod tests {
                 }),
             "{got:?}"
         );
+    }
+
+    /// Each arch runs left to right and is monotone in y near either end. In the
+    /// middle half its height peaks at t = 1/2 (Bernstein weights 1:2:1 before
+    /// the conic weight, 1:3:3:1 and 1:4:6:4:1 respectively).
+    #[test]
+    fn interval_bounds_keep_short_ends_and_interior_turns() {
+        let v = Vec2::new;
+        let (a, b) = (v(0.0, 0.0), v(4.0, 0.0));
+        let line = Seg2::Line { a, b };
+        let arc = Seg2::Arc {
+            center: v(2.0, 0.0),
+            radius: 2.0,
+            start: PI,
+            sweep: -PI,
+        };
+        let conic = Seg2::Conic {
+            a,
+            apex: v(2.0, 2.0),
+            b,
+            w: 0.5,
+        };
+        let cubic = bezier(&[a, v(1.0, 4.0), v(3.0, 4.0), b]).unwrap();
+        let quartic = bezier(&[a, v(1.0, 2.0), v(2.0, 4.0), v(3.0, 2.0), b]).unwrap();
+        let d = Seg2::MIN_SPLIT / 4.0;
+        for (s, peak) in [
+            (line, 0.0),
+            (arc, 2.0),
+            (conic, 2.0 / 3.0),
+            (cubic, 3.0),
+            (quartic, 2.5),
+        ] {
+            for (lo, hi) in [(0.0, d), (1.0 - d, 1.0)] {
+                let ends: Aabb2 = [s.point_at(lo), s.point_at(hi)].into_iter().collect();
+                let span = s.bounds_between(lo, hi);
+                assert!(
+                    span.min.dist(ends.min) < 1e-12 && span.max.dist(ends.max) < 1e-12,
+                    "{s:?} {span:?}"
+                );
+            }
+            let middle = s.bounds_between(0.25, 0.75);
+            assert!(
+                (middle.min.x - s.point_at(0.25).x).abs() < 1e-12,
+                "{s:?} {middle:?}"
+            );
+            assert!(
+                (middle.max.x - s.point_at(0.75).x).abs() < 1e-12,
+                "{s:?} {middle:?}"
+            );
+            assert!((middle.max.y - peak).abs() < 1e-12, "{s:?} {middle:?}");
+        }
     }
 
     /// #34336: a region's box is its pieces' boxes together, so it follows a curve, not its

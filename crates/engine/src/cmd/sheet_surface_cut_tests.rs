@@ -1216,6 +1216,27 @@ fn bend_zone_on_a_diagonal_uses_crossings_and_arc_extremes() {
     }
 }
 
+/// The reply mirrors y, so the shown strip ends 2e-6 mm above the x axis.
+/// There the upper semicircle has run only asin(2e-9)/π of its sweep.
+/// Extending that interval to the minimum split would reach π·1e-6 mm.
+#[test]
+fn bend_zone_stops_at_a_crossing_near_the_start_of_an_arc() {
+    let mut sheet = Flanged::new().sheet;
+    let bend = &mut sheet.bends[0];
+    let v = Vec2::new;
+    bend.zone.outer = Loop2::polygon(&[v(995.0, -2e-6), v(1001.0, -2e-6), v(1001.0, 50.0), v(995.0, 50.0)]).ccw();
+    bend.start = v(998.0, -2e-6);
+    bend.end = v(998.0, 50.0);
+    sheet.regions = vec![Region2 { outer: disc(Vec2::ZERO, 1000.0), holes: Vec::new() }];
+
+    let flat = super::super::surface_flat_json(&sheet).unwrap();
+    let zones: Vec<[f64; 4]> = serde_json::from_value(flat["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1);
+    for (got, want) in zones[0].into_iter().zip([995.0, 1000.0, -50.0, 2e-6]) {
+        assert!((got - want).abs() < 1e-7, "{zones:?}");
+    }
+}
+
 /// A circle of radius `r` round `c`.
 fn disc(c: Vec2, r: f64) -> Loop2 {
     Loop2 { segs: vec![Seg2::Arc { center: c, radius: r, start: 0.0, sweep: PI }, Seg2::Arc { center: c, radius: r, start: PI, sweep: PI }] }.ccw()

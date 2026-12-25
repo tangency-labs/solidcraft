@@ -764,12 +764,9 @@ fn include_inside(bounds: &mut Aabb2, s: &Seg2, other: &Region2, other_box: Aabb
         if start.dist(end) <= ON_GRID && start.dist(mid) <= ON_GRID {
             continue;
         }
-        // Keep the crossings themselves: split_at keeps its parameter a
-        // minimum distance from either end. Curves can also turn in between.
-        let mut span: Aabb2 = [start, end].into_iter().collect();
-        if !matches!(s, Seg2::Line { .. }) {
-            span = span.union(&s.part(a, b).bounds());
-        }
+        // Measure to the crossings themselves, including any turns between them.
+        // Making a separate piece would move splits very close to either end.
+        let span = s.bounds_between(a, b);
         if bounds.contains(span.min) && bounds.contains(span.max) {
             continue;
         }
