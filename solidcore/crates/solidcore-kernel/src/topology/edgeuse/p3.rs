@@ -3063,7 +3063,7 @@ pub fn trim_raise_distance(
     // ([`Kernel::with_long_trims_sampled`]): the trim's distance is sampled, not proved
     // ([`sampled_trim_raise_distance`]). Where it is not sampled, it is proved as with the
     // setting on, but for the import, which takes upstream's raise there as it does everywhere
-    // else: the sewn body is checked with the proof whatever this raise is.
+    // else. Neither is a bound: the sewn body's check measures the edge's gaps at samples too.
     let sewn_import = knots > SEWN_EDGE_KNOTS && k.caches.sample_long_trim_raise;
     if sewn_import || k.uncertified() {
         let sampled = sampled_trim_raise_distance(k, b, eu, e, trim, upstream)?;

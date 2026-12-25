@@ -3447,7 +3447,8 @@ impl Kernel {
     /// one proof cuts the edge at each of its knots first: a part with a thread's edges of
     /// 8,192 arcs took most of an hour to open (tangency-labs/solidcraft#37409). For a part that
     /// `topology::edgeuse::p3::has_very_long_edges` says it of. The result's
-    /// check is not sampled by this.
+    /// check is the one every stitch has. As with [`Kernel::with_sampled_trim_raise`], a faster
+    /// proof is what removes this path.
     #[doc(hidden)]
     pub fn with_long_trims_sampled<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
         let held = std::mem::replace(&mut self.caches.sample_long_trim_raise, true);
