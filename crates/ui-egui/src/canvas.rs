@@ -4194,7 +4194,7 @@ fn measure_end(painter: &egui::Painter, at: Pos2) {
 /// than a pixel apart have no direction to point in and keep their dots. Returns how far the
 /// line reaches at either end, for what is placed past it.
 fn measured_span(painter: &egui::Painter, a: Pos2, b: Pos2, colour: Color32, arrows: [bool; 2]) -> [Pos2; 2] {
-    use solidcraft_sketch::{DimFrame, DimSizes, DimText, dim_layout_sized};
+    use solidcraft_engine::sketch::{DimFrame, DimSizes, DimText, dim_layout_sized};
     let mut reach = [a, b];
     let mut heads = [None; 2];
     let at = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
