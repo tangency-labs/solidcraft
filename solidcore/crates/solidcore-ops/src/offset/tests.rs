@@ -24496,6 +24496,7 @@ fn a_flat_moved_out_to_a_grooves_axis_under_the_side_of_a_boss_builds() {
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_flat_moved_out_closes_a_side_hole_in_line_with_a_pocket() {
+    type Taken<'a> = &'a dyn Fn(f64) -> f64;
     all_fixes();
     let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
     let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
@@ -24512,7 +24513,7 @@ fn a_flat_moved_out_closes_a_side_hole_in_line_with_a_pocket() {
     let two_degrees = PI / 90.0;
     let upright = |d: f64| 3.26 * 3.26 * (0.24 + d);
     let widening = |d: f64| 3.26 * (3.0 * (1.0 + d) + 0.3 * (d * d - 1.0));
-    let bodies: [(&str, Body, Option<Body>, &dyn Fn(f64) -> f64); 3] = [
+    let bodies: [(&str, Body, Option<Body>, Taken); 3] = [
         ("pocket and arm", square(), Some(arm), &upright),
         (
             "pocket turned",
