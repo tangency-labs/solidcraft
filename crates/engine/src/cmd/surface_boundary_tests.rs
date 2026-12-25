@@ -799,6 +799,40 @@ fn a_failed_spline_fit_keeps_its_cause() {
     assert!(errors.iter().all(|e| e.starts_with("boundary surface: the fit of") && !e.contains("status")), "{errors:?}");
 }
 
+/// tangency-labs/solidcraft#36482: the issue's triangle (0,0), (20,0), (10,15) crowned by 0.3
+/// is a height over its flat plane, so Thicken must not refuse it as folding.
+///
+/// The offset's other checks are not decided by hand: the control points are 0.57 mm apart and
+/// up to about 7 mm high, so a second difference over the spacing squared can reach 41 /mm
+/// along one direction (50 /mm would fold a 0.02 mm wall). When the wall builds, its volume is
+/// held to thickness × area. The area is at least the triangle's 150 mm², and at most
+/// 150 + the integrals of |h_u| and |h_v|: the loop's size is 25.8 mm (the diagonal of its box,
+/// 1.02 × 8√5 each way), the height rises and falls at most once along a line, by at most
+/// 8 mm, over lines spread across 18 mm, so 2 × 2 × 8 × 18 = 576 more. The wall's volume
+/// differs from t × area by t²/2 times the integral of the two curvatures at most; each line
+/// turns by at most 2π, about 230 rad·mm in all, 0.05 mm³: under 2% of the 3 mm³ or more.
+#[test]
+fn a_steeply_crowned_triangle_is_not_refused_as_folding() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let corners = [[0.0, 0.0], [20.0, 0.0], [10.0, 15.0], [0.0, 0.0]];
+    let curves: Vec<String> = corners.windows(2).map(|w| line(&mut s, w[0], w[1])).collect();
+    let r = run(&mut s, "surface.boundary", json!({"curves": curves, "crown": 0.3}));
+    let sheet = first(&r["created_bodies"]);
+    let (area, _) = areas(&mut s, &sheet);
+    assert!(area > 150.0 && area < 726.0, "the crowned triangle: {area}");
+    let thickness = 0.02;
+    match s.execute("surface.thicken", &json!({"bodies": [sheet], "thickness": "0.02", "body_name": "T"})) {
+        Ok(_) => {
+            let m = run(&mut s, "inspect.measure", json!({"bodies": ["T"]}));
+            let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+            let want = thickness * area;
+            assert!((volume - want).abs() < 0.1 * want, "{volume} vs {want}");
+        }
+        Err(e) => assert!(!e.to_string().contains("doubles back"), "{e}"),
+    }
+}
+
 /// The design of `boundary-surface-out-of-order-0.69.0.sc`: half circles of radius 10, each from
 /// (10, 0) to (−10, 0) through (0, 10), sketched on XY at z = 0, 20 and 10 (Z0, Z20, Z10), and two
 /// 3D sketch lines across, (±10, 0, 0) to (±10, 0, 20) (Across). Boundary is the open Boundary

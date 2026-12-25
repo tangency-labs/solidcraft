@@ -510,6 +510,45 @@ fn cylinder_with_displaced_boundary(offset: f64) -> brep::Brep {
     }
 }
 
+/// A curve that stops 0.2 mm short of its corner, as a repaired import keeps it: the radius-4
+/// rim starts at 0.5 rad and its vertex stands at 0.45 rad, 2 * 4 * sin(0.025) =
+/// 8 * (0.025 - 0.025^3 / 6) = 0.1999792 mm from it. That is how far the pcurve is off the rim's
+/// end node (the vertex), and `(1 - s)` of it along the line that leaves the same vertex. A chord
+/// of 0.01 mm accepts ten times itself, 0.1 mm, so only the vertex's own 0.2 mm covers the gap.
+#[test]
+fn a_curve_short_of_its_vertex_meshes_within_the_vertex_tolerance() {
+    let corner = [4.0 * det::cos(0.45), 4.0 * det::sin(0.45), 0.0];
+    for (tolerance, meshes) in [(1e-6, false), (0.2, true)] {
+        let mut record = cylinder_with_displaced_boundary(0.0);
+        record.vertices[0] = brep::Vertex {
+            point: corner,
+            tolerance,
+        };
+        let Curve::Line { start, .. } = &mut record.edges[3].curve else { panic!("edge 3 is a line") };
+        *start = corner;
+        match plan(&record, &crate::MeshTolerance::chord(0.01), 8.0) {
+            Ok((plan, stats)) => {
+                assert!(
+                    meshes && stats.unmeshed.is_empty(),
+                    "tolerance {tolerance}: {stats:?}"
+                );
+                let (mesh, refused) = plan.evaluate();
+                assert!(refused.is_empty() && !mesh.triangles.is_empty(), "{refused:?}");
+                let kept = mesh.positions.iter().any(|p| [p.x, p.y, p.z] == corner);
+                assert!(kept, "the mesh keeps the vertex's point");
+            }
+            // The only face is refused, so the plan is.
+            Err(e) => {
+                let why = e.to_string();
+                assert!(
+                    !meshes && why.contains("edge 0: node 0: its pcurve is 0.199979"),
+                    "{why}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn solid_mesh_cancels_only_a_same_face_exact_retrace() {
     let mut b = cylinder_with_displaced_boundary(0.0);

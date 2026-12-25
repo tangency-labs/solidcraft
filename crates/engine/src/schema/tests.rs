@@ -910,7 +910,8 @@ fn face_and_edge_refs_match_the_pick_readers() {
 }
 
 /// The pick lists take 1 to 4096 faces ([`crate::schema::MAX_FACE_PICKS`], #28161) and 1 to
-/// 1000 edges, as `face_points` and `edge_points` do, and so do their schemas.
+/// 4096 edges ([`crate::schema::MAX_EDGE_PICKS`], #35335), as `face_points` and `edge_points` do,
+/// and so do their schemas.
 #[test]
 fn pick_lists_match_the_list_readers() {
     let faces = input_schema_for::<FaceRefs>();
@@ -933,9 +934,11 @@ fn pick_lists_match_the_list_readers() {
         assert_eq!(parse::<EdgeRefs>(v.clone()).is_some(), accepted, "{v}");
         assert_eq!(conforms(edges, edges, &v), accepted, "edges {v}");
     }
-    // The limits differ: the first list longer than each one is refused, and the longest is taken.
+    // The first list longer than each limit is refused, and the longest is taken.
     let face_limit = crate::schema::MAX_FACE_PICKS;
-    for (n, face, edge) in [(1001, true, false), (face_limit, true, false), (face_limit + 1, false, false)] {
+    let edge_limit = crate::schema::MAX_EDGE_PICKS;
+    assert_eq!(edge_limit, face_limit);
+    for (n, face, edge) in [(1001, true, true), (edge_limit, true, true), (edge_limit + 1, false, false)] {
         let v = json!(vec![point.clone(); n]);
         assert_eq!(parse::<FaceRefs>(v.clone()).is_some(), face, "{n} faces");
         assert_eq!(conforms(faces, faces, &v), face, "{n} faces in the schema");
@@ -943,7 +946,7 @@ fn pick_lists_match_the_list_readers() {
         assert_eq!(conforms(edges, edges, &v), edge, "{n} edges in the schema");
     }
     assert_eq!(faces["maxItems"], face_limit);
-    assert_eq!(edges["maxItems"], 1000);
+    assert_eq!(edges["maxItems"], edge_limit);
     // Names are faces, not edges; `{body, index}` is an edge, not a face.
     let mixed = json!(["F1", {"body": "A", "index": 0}]);
     assert!(parse::<FaceRefs>(json!(["F1"])).is_some() && parse::<EdgeRefs>(json!(["F1"])).is_none());
@@ -1054,7 +1057,11 @@ fn shared_types_keep_the_handlers_messages() {
         ("solid.shell", json!({"thickness": 1, "faces": [true]}), json!({"faces": [true]})),
         ("solid.shell", json!({"thickness": 1, "faces": [""]}), json!({"faces": [""]})),
         ("solid.fillet", json!({"radius": 1, "edges": {}}), json!({"edges": {}})),
-        ("solid.fillet", json!({"radius": 1, "edges": vec![[0, 0, 0]; 1001]}), json!({"edges": vec![[0, 0, 0]; 1001]})),
+        (
+            "solid.fillet",
+            json!({"radius": 1, "edges": vec![[0, 0, 0]; crate::schema::MAX_EDGE_PICKS + 1]}),
+            json!({"edges": vec![[0, 0, 0]; crate::schema::MAX_EDGE_PICKS + 1]}),
+        ),
         ("solid.fillet", json!({"radius": 1, "edges": [[1, 2]]}), json!({"edges": [[1, 2]]})),
         ("solid.fillet", json!({"radius": 1, "edges": [{"body": "Body1", "index": "0"}]}), json!({"edges": [{"body": "Body1", "index": "0"}]})),
         ("solid.sweep", json!({"path_sketch": true, "path": ["l1"]}), json!({"path_sketch": true})),
