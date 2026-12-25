@@ -7,6 +7,7 @@
 //! constants; they still bound profiles and take constraints and dimensions like any curve.
 
 use cad_geom::det::DetMath;
+use cad_geom::edge_ends::same_place;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
@@ -26,6 +27,9 @@ mod kept;
 mod loops;
 #[path = "link_rebuild.rs"]
 mod rebuild;
+
+pub use kept::NameNow;
+
 /// Most entities a single link may produce.
 pub const MAX_LINK_ENTITIES: usize = 20_000;
 
@@ -966,7 +970,7 @@ fn same_shape(a: &LCurve, b: &LCurve) -> bool {
 
 /// Whether two readings of a linked point are the same point: within [`same_geometry`]'s tolerance.
 fn near_point(p: Vec2, q: Vec2) -> bool {
-    p.dist(q) <= SAME_TOL * (1.0 + p.len().max(q.len()))
+    same_place(p, q, SAME_TOL)
 }
 
 /// How far (relative) a re-read link may move and still be the same geometry.

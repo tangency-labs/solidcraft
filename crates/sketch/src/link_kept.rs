@@ -7,14 +7,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::discriminant;
 
+use cad_geom::edge_ends::{EndsNow, ends_now};
 use cad_values::Vec2;
 
 use super::rebuild::only;
-use super::{Link, LinkKind, near_point, same_curve};
+use super::{Link, LinkKind, LinkSource, SAME_TOL, near_point, same_curve};
 use crate::model::{Constraint, Curve, CurveKind, Result, SPoint, Sketch, SketchError};
 
 /// How the id of a link that keeps geometry ends, after the id of the projection it comes from.
 const KEPT: &str = ".kept";
+
+/// What the name saved with a kept curve finds on the model now, by the names that has there: the name
+/// of the edge the curve was projected from, or of the face a section was cut from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NameNow {
+    /// The one edge or face it is: the same one, named otherwise since, or the piece left of it.
+    One(String),
+    /// Those that may each be it or a piece of it, which the name alone doesn't tell.
+    Pieces(Vec<String>),
+}
 
 /// What became of the points and curves of a saved sketch that were kept, by index: here, in the
 /// sketch they are kept in.
@@ -158,8 +169,10 @@ impl Sketch {
     /// Put what [`Sketch::keep_dimensions`] kept back on the projections it comes from, as they were
     /// just read: a dimension goes back when all it measures is there again, and one that isn't
     /// found goes, with everything that was kept. A curve of the sketch's own that ends on a kept
-    /// point moves with it, or ends where it did.
-    pub fn find_kept_dimensions(&mut self) {
+    /// point moves with it, or ends where it did. `name_now` looks up on the model, for a projection
+    /// and a name saved with one of its curves, what has that name's edge now ([`NameNow`]): it is
+    /// asked for the names the projection doesn't have.
+    pub fn find_kept_dimensions(&mut self, name_now: impl Fn(&Link, &str) -> Option<NameNow>) {
         let links: Vec<Link> = self.links.iter().filter(|l| l.kept_from().is_some()).cloned().collect();
         if links.is_empty() {
             return;
@@ -167,7 +180,7 @@ impl Sketch {
         let (mut points, mut curves) = (BTreeMap::new(), BTreeMap::new());
         for link in &links {
             let kept = self.link_curves(&link.id);
-            let found = self.kept_curves_now(link, &kept);
+            let found = self.kept_curves_now(link, &kept, &name_now);
             points.extend(self.link_points(&link.id).into_iter().map(|p| (p, self.kept_point_now(p, link, &kept, &found))));
             curves.extend(kept.iter().map(|c| (*c, found.get(c).copied())));
         }
@@ -193,21 +206,41 @@ impl Sketch {
         self.links.retain(|l| l.kept_from().is_none());
     }
 
-    /// Which curve of its projection each of the `kept` curves of `link` is now: the one curve on the
-    /// edge of its name, of the same kind, or else the one that lies just where it did.
-    fn kept_curves_now(&self, link: &Link, kept: &[usize]) -> BTreeMap<usize, usize> {
-        let from = link.kept_from().unwrap_or_default();
-        let now = self.link_curves(from);
-        let names = self.link(from).map(|l| l.curve_edges.as_slice()).filter(|names| names.len() == now.len()).unwrap_or_default();
-        let read: Vec<_> = now.iter().filter_map(|c| Some((*c, self.curve_reading(*c)?))).collect();
+    /// Which curve of its projection each of the `kept` curves of `link` is now: the one on the edge
+    /// of its name, of the same kind, or on the edge `name_now` says that is. Of several it is the one
+    /// that lies just where it did. What only lies there, on an edge of another name, isn't it: a hole
+    /// can come to lie where another one went. A curve is looked for by its place alone where there is
+    /// no name to go by, its own or the projection's: in a design saved before curves had them, and on
+    /// edges without an exact one.
+    fn kept_curves_now(&self, link: &Link, kept: &[usize], name_now: &impl Fn(&Link, &str) -> Option<NameNow>) -> BTreeMap<usize, usize> {
         let mut out = BTreeMap::new();
+        let Some(from) = link.kept_from().and_then(|from| self.link(from)) else { return out };
+        let now = self.link_curves(&from.id);
+        let names = Some(from.curve_edges.as_slice()).filter(|names| names.len() == now.len()).unwrap_or_default();
+        let has_names = names.iter().any(|name| !name.is_empty());
+        let on = |wanted: &[String]| -> Vec<usize> {
+            names.iter().zip(&now).filter(|(name, _)| !name.is_empty() && wanted.contains(*name)).map(|(_, k)| *k).collect()
+        };
+        let read: Vec<_> = now.iter().filter_map(|c| Some((*c, self.curve_reading(*c)?))).collect();
         for (i, c) in kept.iter().enumerate() {
             let (Some(curve), Some(was)) = (self.curves.get(*c), self.curve_reading(*c)) else { continue };
-            let name = link.curve_edges.get(i).filter(|name| !name.is_empty());
-            let named = only(names.iter().zip(&now).filter(|(edge, _)| Some(*edge) == name).map(|(_, k)| *k));
-            let named = named.filter(|k| self.curves.get(*k).is_some_and(|k| discriminant(&k.kind) == discriminant(&curve.kind)));
-            let in_place = || read.iter().find(|(_, fresh)| same_curve(&was, fresh)).map(|(k, _)| *k);
-            if let Some(k) = named.or_else(in_place) {
+            let in_place = |among: &[usize]| read.iter().find(|(k, fresh)| among.contains(k) && same_curve(&was, fresh)).map(|(k, _)| *k);
+            let found = match link.curve_edges.get(i).filter(|name| has_names && !name.is_empty()) {
+                None => in_place(&now),
+                Some(name) => {
+                    let (mut those, mut told) = (on(std::slice::from_ref(name)), true);
+                    if those.is_empty() {
+                        (those, told) = match name_now(from, name) {
+                            Some(NameNow::One(name)) => (on(&[name]), true),
+                            Some(NameNow::Pieces(pieces)) => (on(&pieces), false),
+                            None => continue,
+                        };
+                    }
+                    only(those.iter().copied()).filter(|_| told).or_else(|| in_place(&those))
+                }
+            };
+            let same_kind = |k: &usize| self.curves.get(*k).is_some_and(|k| discriminant(&k.kind) == discriminant(&curve.kind));
+            if let Some(k) = found.filter(same_kind) {
                 out.insert(*c, k);
             }
         }
@@ -248,27 +281,28 @@ impl Sketch {
     }
 
     /// The end of `now` that end `p` of `was`, the same edge as it was, is. The order of its ends says
-    /// so where their places agree: both moved alike, or one is where it was. An edge that went and
-    /// came back can be read from its other end, though, and one turned half way round then looks
-    /// like one that only moved: that isn't told, but for a line that lies just where it did.
+    /// so where their places agree ([`ends_now`]). An edge that went and came back can be read from its
+    /// other end, though, and one turned half way round then looks like one that only moved: that isn't
+    /// told, but for a line that lies just where it did.
     fn same_end(&self, was: &Curve, now: &Curve, p: usize) -> Option<usize> {
         let ((from, to), (start, end)) = (was.kind.ends()?, now.kind.ends()?);
-        let (a, b, a_now, b_now) = (self.point(from)?, self.point(to)?, self.point(start)?, self.point(end)?);
-        if near_point(b_now - a, a_now - b) {
-            let in_place = matches!(now.kind, CurveKind::Line { .. }) && near_point(a, b_now) && near_point(b, a_now);
-            return in_place.then_some(if p == from { end } else { start });
+        let (before, after) = ([self.point(from)?, self.point(to)?], [self.point(start)?, self.point(end)?]);
+        match ends_now(before, after, SAME_TOL)? {
+            EndsNow::InOrder => Some(if p == from { start } else { end }),
+            EndsNow::Swapped if matches!(now.kind, CurveKind::Line { .. }) => Some(if p == from { end } else { start }),
+            EndsNow::Swapped => None,
         }
-        let in_order = near_point(a_now - a, b_now - b) || near_point(a, a_now) || near_point(b, b_now);
-        in_order.then_some(if p == from { start } else { end })
     }
 
-    /// The point of its projection a point of `link` on no curve, kept at `at`, is now: all there is of
-    /// a projected vertex, or else the one that lies just where it did.
+    /// The point of its projection a point of `link` on no curve, kept at `at`, is now. A projection of
+    /// one thing alone, as a vertex or an edge seen end-on, is that point wherever it went. A point has
+    /// no name of its own, so of a face's or a body's it is the one that lies just where it did.
     fn kept_lone_point_now(&self, link: &Link, at: Vec2) -> Option<usize> {
         let from = link.kept_from()?;
         let ends: BTreeSet<usize> = self.link_curves(from).into_iter().filter_map(|c| self.curves.get(c)).flat_map(|c| c.kind.point_ids()).collect();
         let lone: Vec<usize> = self.link_points(from).into_iter().filter(|p| !ends.contains(p)).collect();
-        let all = only(lone.iter().copied()).filter(|_| ends.is_empty() && link.kind != LinkKind::Intersect);
+        let alone = link.kind != LinkKind::Intersect && !matches!(link.source, LinkSource::Face { .. } | LinkSource::Body { .. });
+        let all = only(lone.iter().copied()).filter(|_| alone && ends.is_empty());
         all.or_else(|| lone.into_iter().find(|p| self.point(*p).is_some_and(|q| near_point(q, at))))
     }
 }
