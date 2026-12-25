@@ -57,3 +57,36 @@ fn faces_welded_by_a_surface_offset_saved_by_0_69_0_say_they_came_out_differentl
     run(&mut opened, "edit.undo", json!({}));
     check(&mut opened, 8, 2, "rebuilt");
 }
+
+/// #37149: SolidCraft 0.71.0 saved `surface-offset-slanted-corner-0.71.0.sc`: a floor 60 wide,
+/// stitched along the line from (0, 20) to (60, 80) to a wall 50 high, and both faces offset by -3
+/// into the corner (Moved). 0.71.0 could not prove that a side of the small triangle at the
+/// corner's end lies on its plane, and kept the faces apart: two shells of 4 edges, the floor
+/// 60 (20 + 80) / 2 = 3000 and the wall 50 L with L = 60 sqrt 2, their sizes before the offset. This
+/// build joins them: one shell of 9 edges, as 0.71.0 joins the same sheet at a slope of 1 in 10.
+/// By hand the floor ends at the wall's moved face, 3 L less, and the wall at the floor's, 47 high.
+#[test]
+fn a_slanted_corner_a_surface_offset_saved_by_0_71_0_left_apart_says_it_came_out_differently() {
+    let moved = |s: &mut Session, edges: u64, shells: u64, area: f64, what: &str| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Moved"]}));
+        let b = &m["bodies"][0];
+        let kernel = &b["kernel"];
+        assert_eq!(
+            (kernel["faces"].as_u64(), kernel["edges"].as_u64(), kernel["shells"].as_u64()),
+            (Some(2), Some(edges), Some(shells)),
+            "{what}: {b}"
+        );
+        assert!(rel(b["area_mm2"].as_f64().unwrap(), area) < 1e-9, "{what}: {b}");
+    };
+    let long = 60.0 * 2f64.sqrt();
+    let (apart, joined) = (3000.0 + 50.0 * long, 3000.0 - 3.0 * long + 47.0 * long);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-offset-slanted-corner-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    moved(&mut opened, 8, 2, apart, "shown as 0.71.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Moved"), "{said}");
+    moved(&mut opened, 8, 2, apart, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    moved(&mut opened, 9, 1, joined, "rebuilt");
+}

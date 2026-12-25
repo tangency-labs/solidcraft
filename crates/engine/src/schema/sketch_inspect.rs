@@ -200,7 +200,8 @@ pub struct CurvatureCombParams {
     #[schemars(schema_with = "multiplier_schema")]
     pub length: Option<f64>,
     /// Keep the combs shown and add these, every comb again at one scale. With nothing picked it
-    /// draws those shown again with this call's options.
+    /// draws those shown again with this call's options. Saved picks that cannot be drawn are
+    /// reported in `missing`.
     #[serde(default, deserialize_with = "flag")]
     pub add: Option<bool>,
     /// Turn the analysis off.
@@ -281,6 +282,10 @@ pub struct CurvatureCombs {
     pub combs: Vec<Comb>,
     /// The tooth length per unit of curvature used for every comb (mm²).
     pub scale: f64,
+    /// With `add`, English messages naming each missing saved pick and why it could not be drawn.
+    /// Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -302,16 +307,25 @@ pub struct Comb {
     pub min_radius: Option<f64>,
 }
 
+/// Whether a count is zero, so the reply leaves it out.
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// What `inspect.minimum_radius` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MinimumRadii {
     /// Each curve, edge or face looked at.
     pub items: Vec<RadiusItem>,
     /// The smallest measured radius (mm); `null` when no finite radius was measured.
-    /// Refused faces are excluded; their items carry notes naming the unmeasured faces.
+    /// Refused faces are excluded (see `unmeasured`).
     pub min_radius: Option<f64>,
     /// Where that is; `null` with it.
     pub at: Option<[f64; 3]>,
+    /// How many of the faces could not be measured, so that `min_radius` leaves them out: a
+    /// tighter bend may be on one. Their items carry a `note`. Absent when every face was read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unmeasured: usize,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
