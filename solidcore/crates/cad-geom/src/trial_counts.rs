@@ -46,6 +46,13 @@ impl TrialCounts {
         self.share(self.good)
     }
 
+    /// The share of good trials among those that were solved. `None` when none was.
+    #[must_use]
+    pub fn good_share_of_solved(&self) -> Option<f64> {
+        let solved = self.good + self.failed();
+        (solved > 0).then(|| self.good as f64 / solved as f64)
+    }
+
     /// The share of failed trials among those counted. `None` before the first trial.
     #[must_use]
     pub fn failed_share(&self) -> Option<RateRange> {
@@ -60,62 +67,36 @@ impl TrialCounts {
         })
     }
 
-    /// The failure rates the counts leave possible, each end with one-sided `confidence`: the
-    /// lower one if every unsolved trial was good, the upper one if every one failed.
-    pub fn failure_limits(&self, confidence: f64) -> Result<RateRange, LimitRefused> {
+    /// The failure rates the counts leave possible with this `confidence`, for a number of trials
+    /// fixed beforehand: the lower one if every unsolved trial was good, the upper one if every one
+    /// failed. Each end takes half of the doubt. Where no trial failed for certain the lower one is 0
+    /// without any, and where all did or may have the upper one is 1, so the other end takes it all.
+    pub fn failure_limits(&self, confidence: f64) -> Result<FailureLimits, LimitRefused> {
         let trials = self.trials();
-        Ok(RateRange {
-            min: failure_rate_lower(self.failed(), trials, confidence)?,
-            max: failure_rate_upper(self.failed() + self.unsolved, trials, confidence)?,
+        let (least, most) = (self.failed(), self.failed() + self.unsolved);
+        let one_sided = least == 0 || most == trials;
+        let side = if one_sided {
+            confidence
+        } else {
+            0.5 * (1.0 + confidence)
+        };
+        Ok(FailureLimits {
+            rate: RateRange {
+                min: failure_rate_lower(least, trials, side)?,
+                max: failure_rate_upper(most, trials, side)?,
+            },
+            one_sided,
         })
     }
 }
 
-/// The mean, standard deviation and ends of values seen one after another, without keeping them
-/// (B. P. Welford, "Note on a method for calculating corrected sums of squares and products",
-/// Technometrics 4, 1962). The result depends on the order of the values, not on their batches.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct RunningSpread {
-    count: u64,
-    mean: f64,
-    squares: f64,
-    ends: Option<RateRange>,
-}
-
-impl RunningSpread {
-    /// Takes in one value.
-    pub fn add(&mut self, value: f64) {
-        self.count += 1;
-        let before = value - self.mean;
-        self.mean += before / self.count as f64;
-        self.squares += before * (value - self.mean);
-        self.ends = Some(self.ends.map_or(
-            RateRange {
-                min: value,
-                max: value,
-            },
-            |ends| RateRange {
-                min: ends.min.min(value),
-                max: ends.max.max(value),
-            },
-        ));
-    }
-
-    /// The mean and the sample standard deviation (0 for one value); `None` without values.
-    #[must_use]
-    pub fn mean_and_sigma(&self) -> Option<(f64, f64)> {
-        match self.count {
-            0 => None,
-            1 => Some((self.mean, 0.0)),
-            n => Some((self.mean, (self.squares / (n - 1) as f64).sqrt())),
-        }
-    }
-
-    /// The smallest and the largest value; `None` without values.
-    #[must_use]
-    pub fn ends(&self) -> Option<(f64, f64)> {
-        self.ends.map(|ends| (ends.min, ends.max))
-    }
+/// The failure rates that counts leave possible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FailureLimits {
+    /// The lowest and the highest, 0 to 1.
+    pub rate: RateRange,
+    /// Only one end is in doubt and has the whole confidence.
+    pub one_sided: bool,
 }
 
 #[cfg(test)]
@@ -133,6 +114,7 @@ mod tests {
             unsolved: 2,
         };
         assert_eq!(counts.trials(), 100);
+        assert_eq!(counts.good_share_of_solved(), Some(90.0 / 98.0));
         assert_eq!(
             counts.good_share(),
             Some(RateRange {
@@ -148,16 +130,30 @@ mod tests {
             })
         );
         let limits = counts.failure_limits(0.95).unwrap();
-        assert_eq!(
-            limits.min,
-            failure_rate_lower(8, 100, 0.95).unwrap(),
-            "the unsolved ones good"
-        );
-        assert_eq!(
-            limits.max,
-            failure_rate_upper(10, 100, 0.95).unwrap(),
-            "the unsolved ones failed"
-        );
+        // The unsolved ones good, then failed; both ends in doubt.
+        assert_eq!(limits.rate.min, failure_rate_lower(8, 100, 0.975).unwrap());
+        assert_eq!(limits.rate.max, failure_rate_upper(10, 100, 0.975).unwrap());
+        assert!(!limits.one_sided);
+    }
+
+    /// The concept's example (#36588): 81 of 10,000 are 0.81 %, with a 95 % range of 0.64 to 1.01 %.
+    #[test]
+    fn a_count_of_failures_has_a_range() {
+        let counts = TrialCounts {
+            good: 9_919,
+            outside: 81,
+            ..TrialCounts::default()
+        };
+        let rate = counts.failure_limits(0.95).unwrap().rate;
+        assert_eq!((rate.min * 1e4).round(), 64.0);
+        assert_eq!((rate.max * 1e4).round(), 101.0);
+        let all = TrialCounts {
+            not_assembled: 3,
+            ..TrialCounts::default()
+        };
+        let limits = all.failure_limits(0.95).unwrap();
+        assert!(limits.one_sided && limits.rate.max == 1.0);
+        assert_eq!(limits.rate.min, failure_rate_lower(3, 3, 0.95).unwrap());
     }
 
     #[test]
@@ -171,36 +167,19 @@ mod tests {
             Some(RateRange { min: 0.0, max: 0.0 })
         );
         let limits = counts.failure_limits(0.95).unwrap();
-        assert_eq!(limits.min, 0.0);
-        assert_eq!((limits.max * 1e8).round() / 100.0, 299.53);
+        assert!(limits.one_sided && limits.rate.min == 0.0);
+        assert_eq!((limits.rate.max * 1e8).round() / 100.0, 299.53);
         // Two unsolved ones may have failed.
         let doubtful = TrialCounts {
             good: 9_998,
             unsolved: 2,
             ..TrialCounts::default()
         };
-        assert!(doubtful.failure_limits(0.95).unwrap().max > 2.0 * limits.max);
+        assert!(doubtful.failure_limits(0.95).unwrap().rate.max > 2.0 * limits.rate.max);
         assert_eq!(TrialCounts::default().good_share(), None);
         assert_eq!(
             TrialCounts::default().failure_limits(0.95),
             Err(LimitRefused::Trials)
         );
-    }
-
-    /// 2, 4, 4, 4, 5, 5, 7, 9: mean 5, squares 32, so sqrt(32 / 7). A large offset loses nothing.
-    #[test]
-    fn a_running_spread_matches_the_sum_of_squares() {
-        let mut spread = RunningSpread::default();
-        assert_eq!((spread.mean_and_sigma(), spread.ends()), (None, None));
-        for value in [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0] {
-            spread.add(1e6 + value);
-        }
-        let (mean, sigma) = spread.mean_and_sigma().unwrap();
-        assert!((mean - 1_000_005.0).abs() < 1e-9);
-        assert!((sigma - (32.0_f64 / 7.0).sqrt()).abs() < 1e-9);
-        assert_eq!(spread.ends(), Some((1_000_002.0, 1_000_009.0)));
-        let mut one = RunningSpread::default();
-        one.add(3.0);
-        assert_eq!(one.mean_and_sigma(), Some((3.0, 0.0)));
     }
 }

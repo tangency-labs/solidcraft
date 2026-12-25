@@ -1,4 +1,4 @@
-//! How a closing dimension spreads when its variables' processes are known.
+//! How a closing dimension spreads, from its variables' processes.
 
 use cad_geom::process_spread::ProcessKind;
 use cad_geom::spread_sum::{Part, spread_sum};

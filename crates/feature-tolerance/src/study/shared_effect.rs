@@ -9,11 +9,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_geom::process_spread::ProcessKind;
 use cad_geom::shared_spread::{own_spread, shared_part};
 use thiserror::Error;
 
 use super::refusal::name_refusal;
-use super::{Influence, MAX_VARIABLES, NameRefusal, Process, Study, StudyRefusal, Variable};
+use super::variable::name_column;
+use super::{Influence, MAX_VARIABLES, NameRefusal, Study, StudyRefusal, Variable};
 
 /// One cause that moves several variables at once. It has no process of its own: it is normal, about
 /// a mean of 0.
@@ -22,7 +24,7 @@ pub struct SharedEffect {
     /// Unique among the study's shared effects.
     pub name: String,
     /// Its standard deviation in mm.
-    pub sigma: f64,
+    pub std_dev: f64,
     pub acts_on: Vec<ActsOn>,
 }
 
@@ -35,6 +37,15 @@ pub struct ActsOn {
     pub factor: f64,
 }
 
+impl SharedEffect {
+    /// Which column of random values a simulation draws for it: one made from its name, which a
+    /// variable of the same name does not share.
+    #[must_use]
+    pub fn draw_column(&self) -> u32 {
+        name_column(&format!("shared effect\n{}", self.name))
+    }
+}
+
 /// Why a shared effect is refused.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum SharedEffectRefusal {
@@ -42,8 +53,8 @@ pub enum SharedEffectRefusal {
     Name(NameRefusal),
     #[error("shared_effects[{first}] has the same name")]
     NameTaken { first: usize },
-    #[error("`sigma` must be finite and >= 0")]
-    Sigma,
+    #[error("`std_dev` must be finite and >= 0")]
+    StdDev,
     #[error("`acts_on` must name at least 1 variable")]
     NoVariables,
     #[error("acts_on[{item}]: the study has no such variable")]
@@ -52,10 +63,10 @@ pub enum SharedEffectRefusal {
     NamedTwice { item: usize, variable: String },
     #[error("acts_on[{item}]: `factor` must be finite and non-zero")]
     Factor { item: usize },
-    #[error("acts_on[{item}]: `{variable}` needs a `process` of kind `normal`")]
+    #[error("acts_on[{item}]: `{variable}` needs a normal `process`")]
     NotNormal { item: usize, variable: String },
     #[error(
-        "acts_on[{item}]: the shared part of `{variable}` is larger than its whole spread, which includes it: give the effect a smaller `sigma` or `factor`"
+        "acts_on[{item}]: the shared part of `{variable}` is larger than its whole spread, which includes it: give the effect a smaller `std_dev` or `factor`"
     )]
     TooLarge { item: usize, variable: String },
 }
@@ -92,7 +103,7 @@ impl<'a> Shared<'a> {
                 // The variables were checked, so there is a spread.
                 let sigma = variable.spread().ok().flatten().map_or(0.0, |s| s.sigma);
                 let parts = parts.entry(acts.variable).or_default();
-                parts.push(acts.factor * effect.sigma);
+                parts.push(acts.factor * effect.std_dev);
                 let left =
                     own_spread(sigma, parts).ok_or_else(|| refused(SharedEffectRefusal::TooLarge { item, variable: variable.name.clone() }))?;
                 own.insert(acts.variable, left);
@@ -101,7 +112,7 @@ impl<'a> Shared<'a> {
         Ok(Self { effects, own })
     }
 
-    /// What `variable`, whose whole spread is `sigma`, has of it on its own.
+    /// What `variable`, whose whole spread is `std_dev`, has of it on its own.
     pub fn own(&self, variable: usize, sigma: f64) -> f64 {
         self.own.get(&variable).copied().unwrap_or(sigma)
     }
@@ -115,15 +126,15 @@ impl<'a> Shared<'a> {
         let sensitivity: BTreeMap<usize, f64> = influences.iter().map(|i| (i.variable, i.sensitivity)).collect();
         let parts = self.effects.iter().enumerate().map(|(index, effect)| {
             let loads: Vec<(f64, f64)> = effect.acts_on.iter().filter_map(|a| Some((*sensitivity.get(&a.variable)?, a.factor))).collect();
-            (!loads.is_empty()).then(|| (index, shared_part(effect.sigma, &loads)))
+            (!loads.is_empty()).then(|| (index, shared_part(effect.std_dev, &loads)))
         });
         parts.flatten().collect()
     }
 }
 
 fn check(effect: &SharedEffect, variables: &[Variable]) -> Result<(), SharedEffectRefusal> {
-    if !effect.sigma.is_finite() || effect.sigma < 0.0 {
-        return Err(SharedEffectRefusal::Sigma);
+    if !effect.std_dev.is_finite() || effect.std_dev < 0.0 {
+        return Err(SharedEffectRefusal::StdDev);
     }
     if effect.acts_on.is_empty() {
         return Err(SharedEffectRefusal::NoVariables);
@@ -138,7 +149,7 @@ fn check(effect: &SharedEffect, variables: &[Variable]) -> Result<(), SharedEffe
         if !acts.factor.is_finite() || acts.factor == 0.0 {
             return Err(SharedEffectRefusal::Factor { item });
         }
-        if !matches!(variable.process, Process::Normal { .. }) {
+        if !variable.spread().is_ok_and(|s| s.is_some_and(|s| s.kind == ProcessKind::Normal)) {
             return Err(SharedEffectRefusal::NotNormal { item, variable: name() });
         }
     }

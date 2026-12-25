@@ -7,7 +7,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 fn request() -> Value {
     json!({
-        "variables": [{"name": "Bore", "nominal": 10, "tolerance": 0.03, "process": {"kind": "bounded"}}],
+        "variables": [{"name": "Bore", "nominal": 10, "tolerance": 0.03, "process": {"kind": "bounded", "lower": 9.97, "upper": 10.02}}],
         "closing_dimensions": [{"name": "Size", "equation": {"kind": "linear", "terms": [{"variable": "Bore"}]}}],
         "trials": 100
     })
@@ -17,7 +17,7 @@ fn request() -> Value {
 fn schema_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ToleranceSimulationParams>(),
-        &["closing_dimensions", "confidence", "max_failure_ppm", "seed", "shared_effects", "trials", "variables"],
+        &["closing_dimensions", "confidence", "default_process", "seed", "shared_effects", "trials", "variables"],
     );
 }
 
@@ -27,7 +27,7 @@ fn tolerance_simulation_replies_with_its_schema() {
     let schema = schema.as_value();
     let mut judged = request();
     judged["closing_dimensions"][0]["requirement"] = json!({"min": 9.98});
-    judged["max_failure_ppm"] = json!(1000);
+    judged["default_process"] = json!({"kind": "from_limits", "shape": "triangular"});
     judged["seed"] = json!(0);
     judged["confidence"] = json!(0.99);
     for p in [request(), judged] {
