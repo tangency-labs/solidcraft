@@ -2616,6 +2616,25 @@ fn a_construction_plane_keeps_the_size_it_is_given() {
     assert_eq!(s.doc.plane_extents.get(&id), Some(&[-5.0, -2.0, 45.0, 32.0]));
 }
 
+/// #37111: a sketch whose construction plane was deleted says so and points to Redefine Sketch
+/// Plane, instead of "unknown construction plane `<id>`"; redefining it onto XY builds it again
+/// with its curve.
+#[test]
+fn a_sketch_whose_plane_was_deleted_says_so_and_names_redefine() {
+    let mut s = crate::session();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Lid"}));
+    run(&mut s, "sketch.create", json!({"plane": "Lid", "name": "Top"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let top = s.doc.find_feature("Top").map(|f| f.id).unwrap_or_else(|| panic!("no sketch Top"));
+    run(&mut s, "timeline.delete", json!({"feature": "Lid"}));
+    let error = s.model.results.iter().find(|r| r.id == top).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("plane this sketch is on was deleted") && error.contains("Redefine Sketch Plane"), "{error}");
+    assert!(!error.contains("unknown"), "{error}");
+    run(&mut s, "sketch.redefine", json!({"sketch": "Top", "plane": "XY"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
 /// #6074: a tangent plane on a face that is not a plane, cylinder, cone, sphere or torus, here
 /// a sheet extruded from a spline. The spline's control points (0, 0), (10, 0), (20, 0),
 /// (30, 30) make one cubic Bézier with x = 30t and y = 30t³, so the wall is y = x³/900 for

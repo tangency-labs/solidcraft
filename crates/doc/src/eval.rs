@@ -41017,6 +41017,20 @@ pub(crate) fn import_warning<S: AsRef<str>>(warnings: &[S]) -> Option<String> {
     Some(format!("{}{more}", shown.join("; ")))
 }
 
+/// The error of a sketch whose plane `plane` did not resolve because it is a construction plane
+/// no longer in the timeline: it says so and how to move the sketch, where "unknown construction
+/// plane `9`" read as an empty sketch, though its curves are all kept (#37111). Id 0, a name an
+/// older design could not resolve when it opened, never named a plane and keeps its own error.
+fn deleted_sketch_plane(doc: &Document, plane: &PlaneRef) -> Option<DocError> {
+    match plane {
+        PlaneRef::Construction { feature, .. } if feature.0 != 0 && !doc.features.iter().any(|f| f.id == feature.0) => Some(DocError::Invalid(
+            "the construction plane this sketch is on was deleted; its curves are kept: use Redefine Sketch Plane to put the sketch on another plane"
+                .into(),
+        )),
+        _ => None,
+    }
+}
+
 /// A sketch feature: its links refreshed against the model before it, solved, its profiles
 /// found. `lost_names` says what a link whose named face or edge is gone does: the evaluation
 /// fails the sketch ([`crate::project::LostNames::Fail`]); a failed sketch shown for editing
@@ -41078,7 +41092,8 @@ fn eval_sketch(
         (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => legacy_sheet_plane(doc, vals, &fst, plane, f.component)?,
         (None, PlaneRef::Face { plane: picked, at, name, anchor: None, .. }) => face_plane(&fst, picked, *at, name.as_deref())?,
         (None, other) => {
-            (doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, other)?, 0, f.component, Some(&fst))?, None)
+            let resolved = doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, other)?, 0, f.component, Some(&fst));
+            (resolved.map_err(|e| deleted_sketch_plane(doc, other).unwrap_or(e))?, None)
         }
     };
     let plane = crate::project::translated_sketch_plane(plane, sketch)?;
