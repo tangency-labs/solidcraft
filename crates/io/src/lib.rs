@@ -1825,7 +1825,9 @@ pub fn obj(meshes: &[(String, Mesh)]) -> String {
 /// name.
 ///
 /// Only the colour of the body travels: the colours of single faces and the transparency of a
-/// body are left out, as a face colour needs material groups inside one object.
+/// body are left out, as a face colour needs material groups inside one object. A body without a
+/// colour beside ones that have one is written in the default grey: OBJ keeps the last material
+/// until another is named, so without its own it would show in the colour of the body before it.
 ///
 /// Positions and normals are each written once per distinct value, so a face's vertices are
 /// shared while the normals keep edges between faces sharp. Names are written as they are (OBJ
@@ -1835,14 +1837,22 @@ pub fn obj_files(bodies: &[ObjBody<'_>], mtl_name: &str) -> ObjFiles {
     obj_files_checked(bodies, &[], mtl_name)
 }
 
+/// The material of the bodies without a colour. No body's own has this name: [`safe_name`] writes
+/// no hyphen.
+const OBJ_NO_COLOR: &str = "no-colour";
+
 /// [`obj_files`], using each body's optional topology check when known from its B-rep.
 fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: &str) -> ObjFiles {
     let materials = material_names(bodies);
     let mut obj = String::from("# SolidCraft OBJ export (mm)\n");
     let mut mtl = String::new();
-    if materials.iter().any(|m| m.is_some()) {
+    let colored = materials.iter().any(|m| m.is_some());
+    if colored {
         obj += &format!("mtllib {mtl_name}\n");
         mtl = String::from("# SolidCraft material library\n");
+        if materials.iter().any(|m| m.is_none()) {
+            mtl += &format!("newmtl {OBJ_NO_COLOR}\nKd {}\n", kd(GLB_DEFAULT_COLOR.map(|c| f32::from(c) / 255.0)));
+        }
     }
     let mut warnings = Vec::new();
     let (mut vbase, mut nbase) = (1usize, 1usize);
@@ -1852,6 +1862,8 @@ fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: 
         if let (Some(material), Some(color)) = (materials.get(i).and_then(|m| m.as_deref()), b.color) {
             obj += &format!("usemtl {material}\n");
             mtl += &format!("newmtl {material}\nKd {}\n", kd(color));
+        } else if colored {
+            obj += &format!("usemtl {OBJ_NO_COLOR}\n");
         }
         let (text, vb, nb, note) = mesh_text(b.mesh, checks.get(i).copied(), vbase, nbase);
         if let Some(note) = note {
@@ -4097,6 +4109,17 @@ mod tests {
         assert!(files.obj.contains("\nusemtl Body1\n"), "{}", files.obj);
         assert!(files.mtl.contains("\nnewmtl Body1\n"), "{}", files.mtl);
         assert!(files.mtl.contains("Kd 0.816 0.188 0.188"), "{}", files.mtl);
+        assert!(!files.mtl.contains("no-colour"), "every body has a colour of its own: {}", files.mtl);
+        // A material holds until the next `usemtl`: a body without a colour names one too, or it
+        // would show in the red of the body before it. Without any colour there is no library.
+        let mesh = m.state().bodies[0].mesh();
+        let body = |name, color| ObjBody { name, mesh: &mesh, color };
+        let files = obj_files(&[body("Red", Some([1.0, 0.0, 0.0])), body("Bare", None), body("Plain", None)], "part.mtl");
+        let used: Vec<&str> = files.obj.lines().filter(|l| l.starts_with("o ") || l.starts_with("usemtl ")).collect();
+        assert_eq!(used, ["o Red", "usemtl Red", "o Bare", "usemtl no-colour", "o Plain", "usemtl no-colour"]);
+        assert_eq!(files.mtl, "# SolidCraft material library\nnewmtl no-colour\nKd 0.690 0.729 0.776\nnewmtl Red\nKd 1.000 0.000 0.000\n");
+        let files = obj_files(&[body("Bare", None)], "part.mtl");
+        assert!(files.mtl.is_empty() && !files.obj.contains("usemtl") && !files.obj.contains("mtllib"), "{}", files.obj);
         // The export that writes one file names no material library it cannot write.
         let o = String::from_utf8(export(&st, &[], Format::OBJ, "part").unwrap()).unwrap();
         assert!(!o.contains("mtllib"), "{o}");
@@ -6099,3 +6122,44 @@ mod tests {
 pub const BRACKET_FCSTD: &[u8] = include_bytes!("native_cad/fixtures/bracket.FCStd");
 /// Path for file-based readers of `crates/io/src/native_cad/fixtures/bracket.FCStd`.
 pub const BRACKET_FCSTD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_cad/fixtures/bracket.FCStd");
+
+/// The bracket's file with two drawing views of its Body added to Document.xml, one placed by a
+/// projection group's item.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn bracket_with_drawing_views() -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(BRACKET_FCSTD)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "Document.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        let views = [("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")];
+        let declared: String = views.iter().zip(3573..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
+        let data: String = views
+            .iter()
+            .map(|(_, n)| {
+                format!(
+                    r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="Source" type="App::PropertyLinkList"><LinkList count="1"><Link value="Bracket"/></LinkList></Property></Properties></Object>"#
+                )
+            })
+            .collect();
+        let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="Bracket"/></ObjectDeps>"#)).collect();
+        let xml = xml
+            .replace(r#"<Objects Count="14" Dependencies="1">"#, r#"<Objects Count="16" Dependencies="1">"#)
+            // The dependencies are listed in the objects' order, before the first of them.
+            .replacen("<Object type=", &format!("{depends}<Object type="), 1)
+            .replace("</Objects>", &format!("{declared}</Objects>"))
+            .replace(r#"<ObjectData Count="14">"#, r#"<ObjectData Count="16">"#)
+            .replace("</ObjectData>", &format!("{data}</ObjectData>"));
+        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(xml.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
