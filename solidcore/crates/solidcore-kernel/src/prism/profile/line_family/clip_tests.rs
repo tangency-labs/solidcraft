@@ -2029,3 +2029,184 @@ fn near_line((c, d): Segment, a: Vec2, b: Vec2) -> bool {
     let off = |q: Vec2| (b - a).perp().dot(q - a).abs() / b.dist(a);
     off(c) < TOL && off(d) < TOL
 }
+
+fn regular_polygon_hole(center: Vec2, radius: f64, sides: usize) -> Loop2 {
+    use crate::math::det;
+    let mut pts = Vec::with_capacity(sides);
+    for i in 0..sides {
+        let angle = TAU * (i as f64) / (sides as f64);
+        pts.push((
+            center.x + radius * det::cos(angle),
+            center.y + radius * det::sin(angle),
+        ));
+    }
+    polygon(&pts)
+}
+
+#[test]
+fn perforated_plate_with_100_round_holes_hatches_within_work_budget() {
+    // Reproduces issue #40218: 200 x 200 mm plate with a 10 x 10 grid of 6 mm
+    // diameter holes (18-sided polygons as flattened at FLATTEN_MM = 0.05) spaced 18 mm apart.
+    let mut holes = Vec::with_capacity(100);
+    let mut centers = Vec::with_capacity(100);
+    let radius = 3.0;
+    let start = 19.0;
+    for row in 0..10 {
+        for col in 0..10 {
+            let center = p(start + f64::from(col) * 18.0, start + f64::from(row) * 18.0);
+            centers.push(center);
+            holes.push(regular_polygon_hole(center, radius, 18));
+        }
+    }
+    let region = Region2 {
+        outer: rectangle(0.0, 0.0, 200.0, 200.0),
+        holes,
+    };
+    // Offset origin slightly off the exact 45-degree corner (200, 200), matching
+    // a drawing view placed on a sheet (where cos(pi/4) - sin(pi/4) doesn't straddle 0).
+    let pos_family = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: 2.5,
+        dashes: vec![],
+    }];
+    let neg_family = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: -2.5,
+        dashes: vec![],
+    }];
+    let marks = clip(&pos_family, &region).expect("100-hole plate must hatch within budget");
+    let neg_marks = clip(&neg_family, &region).expect("negative delta_y must also hatch");
+    assert_eq!(marks.len(), neg_marks.len());
+    assert!(
+        marks.len() > 200,
+        "expected hundreds of clipped hatch segments"
+    );
+    let total_length: f64 = marks
+        .iter()
+        .map(|m| match *m {
+            Mark::Line { a, b } => {
+                // Midpoint of every hatch stroke must lie strictly outside every hole's incircle.
+                let mid = p((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                let inradius = radius * crate::math::det::cos(PI / 18.0) - 1e-6;
+                for &c in &centers {
+                    assert!(
+                        mid.dist(c) >= inradius,
+                        "hatch segment midpoint {mid:?} fell inside hole at {c:?}"
+                    );
+                }
+                a.dist(b)
+            }
+            Mark::Dot { .. } => panic!("continuous family must not produce dots"),
+        })
+        .sum();
+    // Analytic expectation: (plate area - 100 * 18-gon area) / 2.5 mm spacing.
+    let hole_area = 0.5 * 18.0 * radius * radius * crate::math::det::sin(TAU / 18.0);
+    let expected_length = (200.0 * 200.0 - 100.0 * hole_area) / 2.5;
+    assert!(
+        (total_length - expected_length).abs() < 200.0,
+        "total hatch length {total_length} deviated too far from area/spacing {expected_length}"
+    );
+}
+
+#[test]
+fn high_vertex_single_loop_hatches_within_work_budget() {
+    // 2,000-sided polygon exceeds 2,000,000 work steps under O(m^2) simple() checks.
+    let region = Region2 {
+        outer: regular_polygon_hole(p(100.0, 100.0), 80.0, 2000),
+        holes: vec![],
+    };
+    let pattern = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: 5.0,
+        dashes: vec![],
+    }];
+    let marks = clip(&pattern, &region).expect("2,000-vertex single loop must hatch within budget");
+    assert!(marks.len() > 20);
+}
+
+#[test]
+fn sweep_validation_handles_vertical_edges_shared_x_concave_outer_and_invalid_holes() {
+    // Multiple rectangular holes sharing exact x-coordinates (vertical edges aligned).
+    let aligned_holes = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(10.0, 5.0, 20.0, 15.0),
+            rectangle(10.0, 25.0, 20.0, 35.0),
+            rectangle(25.0, 5.0, 35.0, 35.0),
+        ],
+    };
+    let (line, _) = horizontal(&aligned_holes, 10.0);
+    assert_spans(&line, &[(0.0, 10.0), (20.0, 25.0), (35.0, 40.0)]);
+
+    // Concave U-shaped outer polygon: hole in solid arm succeeds, hole in pocket fails.
+    let u_outer = polygon(&[
+        (0.0, 0.0),
+        (30.0, 0.0),
+        (30.0, 30.0),
+        (20.0, 30.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (10.0, 30.0),
+        (0.0, 30.0),
+    ]);
+    let hole_in_arm = Region2 {
+        outer: u_outer.clone(),
+        holes: vec![rectangle(2.0, 15.0, 8.0, 25.0)],
+    };
+    let (line, _) = horizontal(&hole_in_arm, 20.0);
+    assert_spans(&line, &[(0.0, 2.0), (8.0, 10.0), (20.0, 30.0)]);
+
+    let hole_in_pocket = Region2 {
+        outer: u_outer,
+        holes: vec![rectangle(12.0, 15.0, 18.0, 25.0)],
+    };
+    let err = PreparedRegion::new(&hole_in_pocket, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("hole is not strictly inside outer boundary"));
+
+    // Nested holes (including shared x alignment).
+    let nested = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(5.0, 5.0, 35.0, 35.0),
+            rectangle(10.0, 10.0, 20.0, 20.0),
+        ],
+    };
+    let err = PreparedRegion::new(&nested, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("holes must not overlap or nest"));
+
+    // Holes touching along a shared vertical edge.
+    let touching_edge = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(5.0, 5.0, 15.0, 15.0),
+            rectangle(15.0, 5.0, 25.0, 15.0),
+        ],
+    };
+    let err = PreparedRegion::new(&touching_edge, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("region boundaries touch or intersect"));
+
+    // Holes touching at a single vertex.
+    let touching_vertex = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(5.0, 5.0, 15.0, 15.0),
+            rectangle(15.0, 15.0, 25.0, 25.0),
+        ],
+    };
+    let err = PreparedRegion::new(&touching_vertex, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("region boundaries touch or intersect"));
+
+    // Self-intersecting bowtie outer loop.
+    let bowtie = Region2 {
+        outer: polygon(&[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]),
+        holes: vec![],
+    };
+    let err = PreparedRegion::new(&bowtie, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("boundary is not a simple loop"));
+}
