@@ -12470,11 +12470,21 @@ fn chamfer_sides_impl_in(
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
 /// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too, the
 /// rest goes as if it had not run.
+///
+/// Where the held chamfer has no room on a face and the one offset runs off that face at the same
+/// place, at another size than the one asked, the refusal stands ([`open_chains_one_offset_leaves_too`]):
+/// a slanted cut that leaves a cylinder's wall 0.003 below its top took from a half to five times
+/// the chamfer asked with one offset, by where the cylinder's seam lay, without a word
+/// (solidcraft#38168).
+///
+/// [`open_chains_one_offset_leaves_too`]: solidcore::blend::fillet_executive::session::open_chains_one_offset_leaves_too
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
+        noting_narrow_rims, open_chains_held_stationwise, open_chains_one_offset_leaves_too,
+        with_open_chains_one_offset,
     };
     let before = open_chains_held_stationwise();
+    let leaving = open_chains_one_offset_leaves_too();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
@@ -12492,6 +12502,8 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         Err(e) if open_chains_held_stationwise() == before => return Err(e),
         Err(e) => e,
     };
+    // read before the seams are cleared: that attempt is not to count here
+    let leaves_too = open_chains_one_offset_leaves_too() != leaving;
     match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -12500,9 +12512,11 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         Err(_) => {}
     }
     match refused {
+        // no room for the one offset either, and it is not the size asked
+        Error::NoRoom | Error::TooLarge { .. } if leaves_too => Err(refused),
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
-        // is refused too: a size main builds is never refused here. Then the held chamfer's
+        // is refused too: a size main builds is refused only above. Then the held chamfer's
         // refusal, naming its own fit, is the answer
         Error::TooLarge { .. } => match again() {
             Ok(built) => Ok(built),

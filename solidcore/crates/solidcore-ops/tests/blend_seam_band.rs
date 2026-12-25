@@ -1371,6 +1371,69 @@ fn a_chamfer_on_a_slanted_flat_has_one_size_wherever_the_seam_is() {
     );
 }
 
+/// solidcraft#38168: a cylinder r 14.54, `height` tall, its seam at `seam` degrees, with
+/// everything past the plane x - 0.7636 z = -2.532 cut off. The slanted edge starts and ends on
+/// the bottom rim at +-100.03 degrees and is highest at z = (14.54 + 2.532) / 0.7636 = 22.3573, at
+/// 0 degrees. A chamfer of `size` on it: what it takes, or the refusal.
+fn chamfered_under_the_top(height: f64, seam: f64, size: f64) -> Result<f64, String> {
+    let (r, x0, lean) = (14.54_f64, -2.532, 0.7636_f64);
+    let stock = seam_at(make_cylinder([0.0; 3], r, height).unwrap(), seam);
+    // the half space x >= 0 leant about Y so that +X is the cut's normal (1, 0, -lean), and
+    // moved along that normal onto the cut
+    let tool = make_box([0.0, -50.0, -150.0], [150.0, 100.0, 300.0]).unwrap();
+    let turn = rotation([0.0; 3], [0.0, 1.0, 0.0], lean.atan()).unwrap();
+    let along = x0 / (1.0 + lean * lean);
+    let onto = translation([along, 0.0, -along * lean]).unwrap();
+    tool.transform(&then(&turn, &onto).unwrap()).unwrap();
+    let b = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let whole = volume(&b);
+    // on the edge at x = 3.88117, some 75 degrees from its highest point
+    let x = x0 + lean * 8.3986;
+    let pick = edge_within(&b, [x, -(r * r - x * x).sqrt(), 8.3986], 1e-2);
+    blended_counts(&b, Blend::Chamfer, size, &[pick]).map(|made| whole - made.0)
+}
+
+/// solidcraft#38168: where the cut leaves the wall 0.0027 below the top, no chamfer's line runs
+/// along the wall past the slanted edge's highest point. One offset for the edge was used there
+/// instead, without a word. An offset `d tan(w / 2)`, measured where the faces' wedge is `w`, is a
+/// chamfer of another size at each other wedge, and the wedge runs from 82.0 degrees at the
+/// edge's ends to 142.6 at its highest point: measured there, a chamfer of 0.432 is 1.47 at the
+/// ends. With the seam on the edge the measured point moved with it. The chamfer of 0.432 takes
+/// 5.583 (`d^2 / 2` times the sine of the wedge, along the edge), and 2.71 to 29.65 came off, by
+/// the seam. It is refused, wherever the seam is, and so it is with the wall 0.0927 below the top.
+#[test]
+fn a_chamfer_without_room_under_the_top_is_refused_wherever_the_seam_is() {
+    all_fixes();
+    for seam in [-0.37, -45.37, -90.37, -105.37, -180.37, -345.37] {
+        for (height, size) in [(22.36, 0.432), (22.36, 0.13), (22.45, 0.432)] {
+            let got = chamfered_under_the_top(height, seam, size);
+            assert!(
+                matches!(&got, Err(e) if e.starts_with("NoRoom") || e.starts_with("TooLarge")),
+                "{height} tall, seam at {seam}, {size}: {got:?}"
+            );
+        }
+    }
+    // one edge, its offset measured at the highest point: 0.432 there, where 0.3427 is left
+    let got = chamfered_under_the_top(22.7, 170.0, 0.432);
+    assert!(
+        matches!(&got, Err(e) if e.starts_with("TooLarge")),
+        "22.7 tall: {got:?}"
+    );
+}
+
+/// The same cut with 1.0027 of wall left above the edge has room for a chamfer of 0.432, which
+/// takes the 5.583 of [`a_chamfer_without_room_under_the_top_is_refused_wherever_the_seam_is`]. The
+/// integral leaves out how the wall bends in the section and the two ends: within 3 %.
+#[test]
+fn a_chamfer_with_room_under_the_top_keeps_its_size() {
+    all_fixes();
+    for seam in [120.0, 170.0, 240.0] {
+        let got = chamfered_under_the_top(23.36, seam, 0.432)
+            .unwrap_or_else(|e| panic!("seam at {seam}: {e}"));
+        assert!((got - 5.583).abs() < 0.17, "seam at {seam}: took {got}");
+    }
+}
+
 /// solidcraft#37468: a chamfer of 0.147 on the slanted edge of a cylinder r 20.64, 35.36 tall, with
 /// everything past the plane x = 2.618 - 10.508 z / 35.36 cut off, has one size wherever the seam
 /// is. The section at the edge's lower end does not lie on both faces, so its solve moved off to

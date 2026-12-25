@@ -134,6 +134,8 @@ thread_local! {
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many of those one offset fits no better ([`open_chains_one_offset_leaves_too`]).
+    static OPEN_CHAINS_ONE_OFFSET_LEAVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
 }
@@ -196,6 +198,15 @@ pub fn open_chains_held_stationwise() -> u64 {
     OPEN_CHAINS_STATIONWISE.with(std::cell::Cell::get)
 }
 
+/// How many chains or single edges this thread has refused for want of room on a face where one
+/// offset for the chain runs off that face at the same place, and is another size than the one
+/// asked besides (solidcraft#38168): a count that only grows. A caller whose blend failed with the
+/// count moved has nothing to gain from [`with_open_chains_one_offset`].
+#[must_use]
+pub fn open_chains_one_offset_leaves_too() -> u64 {
+    OPEN_CHAINS_ONE_OFFSET_LEAVES.with(std::cell::Cell::get)
+}
+
 /// `f`, with the chains and single edges [`open_chains_held_stationwise`] counts chamfered with
 /// one offset for the chain, as before T-7073 and #30528, not station by station.
 pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
@@ -218,6 +229,12 @@ fn open_chains_one_offset() -> bool {
 /// Count one chain taken station by station ([`open_chains_held_stationwise`]).
 fn note_open_chain_stationwise() {
     OPEN_CHAINS_STATIONWISE.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// Count one open chain that one offset does not fit either
+/// ([`open_chains_one_offset_leaves_too`]).
+fn note_one_offset_leaves_too() {
+    OPEN_CHAINS_ONE_OFFSET_LEAVES.with(|c| c.set(c.get().wrapping_add(1)));
 }
 pub use original_trim::{OriginalSurfaceDeletion, OriginalSurfaceSelection};
 
@@ -656,8 +673,9 @@ struct SessionObjects<'target> {
     knife_chamfers: Vec<EdgeId>,
     /// (not upstream, T-7073) The edges of open chains `prepare_chamfers_along` holds station by
     /// station, which main keeps on one offset: the held chamfer's room checks
-    /// (`check_station_room`) are theirs alone.
-    open_held_chamfers: Vec<EdgeId>,
+    /// (`check_station_room`) are theirs alone. Each with the one offset its chain has otherwise,
+    /// and the least offset the size asks for along it.
+    open_held_chamfers: Vec<(EdgeId, [f64; 2])>,
     /// (not upstream, #36730) The edges beside a curved face that keep their own offset where
     /// their chain's edges between planes have another (`steady_beside_planes`).
     own_offset_chamfers: Vec<EdgeId>,

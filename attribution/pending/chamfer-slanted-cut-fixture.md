@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/chamfer-slanted-cut-of-one-offset-0.69.0.sc | SolidCraft contributors | Original design saved with the SolidCraft 0.69.0 release: a cylinder cut by a slanted plane, its slanted edge chamfered; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |
