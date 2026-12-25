@@ -852,6 +852,21 @@ and a kept plane misses a kept cone or cylinder that crossed the old plane there
 proved apart from it near the vertex (`quadric::plane_apart_near`, `reach.rs`
 `corner_passes_wall`). Building these bodies is open.
 
+**A flat top that leaves a flat beside it** (solidcraft#38495). A cone with a flat down its side,
+its top raised: the rim draws in, and past some height it no longer reaches the flat. The corners
+of the top, the flat, and the cone have no image, the top is a whole disc, and the flat's edge with
+the cone closes over in an arch. The local operation does not make that. Trimmed as if the
+corners were there, the faces used to close into a solid that was too big. The two planes keep their
+directions, so the line where they meet moves straight, and the discriminant of the cone's (or
+cylinder's or ball's) equation on it is a quadratic in the distance moved. Its first root is where
+the line leaves the side (`reach.rs` `line_leaves`). The root is taken from enclosed coefficients
+and rounded down, so the distance is never past the contact, however slight the taper. A move past
+it is refused naming that distance (`OffsetFailure::PastSide`), the smallest of all the moved
+face's corners (`first_to_part`). This is decided before `corner_passes_wall`: the raised top is
+apart from the cone near the old corner as well, but the radius that proof holds in is not a
+distance the top could move. A plane that turns is not decided there and stays with
+`corner_passes_wall`. Building these bodies is open.
+
 **A given surface's side.** A face's new surface is turned to face the way its old one did by
 comparing the two normals. Upstream reads the new normal at the middle of the new surface's
 domain; for a full cylinder given to a round that point is across the axis, where the normal

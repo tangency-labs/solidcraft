@@ -36,7 +36,7 @@
 use crate::blend::fillet_section::certificate::{
     curve_derivs_over, curve_derivs_over_about, NurbsCurve,
 };
-use crate::blend::fillet_section::interval::{box3, round_up, Ivl};
+use crate::blend::fillet_section::interval::{box3, round_down, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::CurveKind;
@@ -2843,8 +2843,7 @@ fn ring_clear_of(k: &Kernel, ring: &Implicit, others: &[Exact], tolerance: f64) 
     };
     let reach = round_up(round_up(minor + slack) + tolerance);
     let side = round_up(major);
-    let down = crate::blend::fillet_section::interval::round_down;
-    let span = |c: f64| Ivl::new(down(c - side), round_up(c + side));
+    let span = |c: f64| Ivl::new(round_down(c - side), round_up(c + side));
     let still = V3 {
         x: Ivl::from(0.0),
         y: Ivl::from(0.0),
@@ -6220,6 +6219,7 @@ fn corner_sections_part(
     faces: [Option<FaceId>; 3],
     three: [&Exact; 3],
     is_moved: &dyn Fn(Option<FaceId>) -> bool,
+    tangent_sine: f64,
     tolerance: f64,
 ) -> Result<Option<SolidError>> {
     let mut plane = None;
@@ -6247,25 +6247,241 @@ fn corner_sections_part(
     let Some(largest) = sections_part(old, new, a, c, tolerance) else {
         return Ok(None);
     };
+    let side = smaller_section(old, (first, a), (second, c));
+    let tolerances = [tangent_sine, tolerance];
+    let why = first_to_part(
+        k,
+        b,
+        face,
+        [old, new],
+        (side, largest),
+        is_moved,
+        tolerances,
+    )?;
+    Ok(Some(Failure::new(LOCAL_OP, why).into_error()))
+}
+
+/// The face of the two on cones or cylinders square to the plane `at` whose circle in it is the
+/// smaller.
+fn smaller_section(at: Tangent, a: (FaceId, &Implicit), c: (FaceId, &Implicit)) -> FaceId {
     let radius = |q: &Implicit| match *q {
         Implicit::Cone {
             origin,
             axis,
             radius,
             tan_angle,
-        } => radius + tan_angle * (old.point - origin).dot(axis),
+        } => radius + tan_angle * (at.point - origin).dot(axis),
         _ => f64::INFINITY,
     };
-    let side = if radius(a) <= radius(c) {
-        first
+    if radius(a.1) <= radius(c.1) {
+        a.0
     } else {
-        second
+        c.0
+    }
+}
+
+/// (not in the fork, solidcraft#38495) How far the plane `old` of a moved face could move towards
+/// its new plane `new` before the line where it meets the kept plane `kept` leaves the kept cone,
+/// cylinder or sphere `q`, which that line crossed at the vertex `p`, where `new` is at or past
+/// that: the top of a cone with a flat down its side draws in as it rises, and past some height
+/// its rim no longer reaches the flat, so there is no corner of the three.
+///
+/// The planes keep their directions, so the line keeps its own, `u`, and at the plane's height
+/// `s` over the old one it runs through `x0 + s w`, `x0` on the old line and `w` the step along
+/// `kept` that rises by 1. The quadric's equation is of degree 2, so on the line it is
+/// `a t^2 + (b0 + b1 s) t + (c0 + c1 s + c2 s^2)`, and its discriminant
+/// `(b0 + b1 s)^2 - 4 a (c0 + c1 s + c2 s^2)` is a quadratic in `s`: above 0 while the line
+/// crosses the quadric, 0 where it touches it. The nearest root on the side the plane moves to is
+/// where the line leaves it.
+///
+/// Every coefficient is enclosed ([`along_line`], whose rate in `s` gives `b1` and `c1`, and whose
+/// `a` along `w` is `c2`), and the distance returned is a lower bound of that root
+/// ([`first_root_from_below`]): never past where they touch. The cone's part of them is taken
+/// from its radius, so a slight taper `m` counts as `-m^2`, not as `1 - (1 + m^2)`.
+///
+/// `None` for another surface, a plane that turns, a line not proved more than `tangent_sine`
+/// from tangent to the quadric at `p`, a line that never leaves it, or a plane that stops short
+/// of where it does by more than `tolerance`.
+fn line_leaves(
+    p: Vec3,
+    [old, new]: [Tangent; 2],
+    kept: Tangent,
+    q: &Implicit,
+    tangent_sine: f64,
+    tolerance: f64,
+) -> Option<f64> {
+    if old.normal.cross(new.normal).length() > EFF_ZERO {
+        return None;
+    }
+    let line = planes_line(p, old, kept, tangent_sine)?;
+    // `w = (na |nb|^2 - nb (na.nb)) |na| / |na x nb|^2`: square to `nb`, and 1 along `na / |na|`
+    let (na, nb) = (Dv::constant(old.raw), Dv::constant(kept.raw));
+    let across = na.cross(nb);
+    let rise = na.dot(na).sqrt() / across.dot(across);
+    let w = na.scale(nb.dot(nb)).sub(nb.scale(na.dot(nb))).scale(rise);
+    let values = |v: Dv| V3 {
+        x: v.x.v,
+        y: v.y.v,
+        z: v.z.v,
     };
-    let why = OffsetFailure::PastSide {
+    let moving = Trace {
+        x0: Dv::of(values(line.x0), values(w)),
+        ..line
+    };
+    let on = along_line(q, &moving)?;
+    let rising = along_line(q, &Trace { u: w, ..line })?;
+    // the discriminant `d2 s^2 + d1 s + d0`, `s` counted towards the new plane
+    let moved = old.normal.dot(new.point - old.point);
+    let d0 = on.disc.v;
+    let d1 = on.disc.d * Ivl::from(1.0_f64.copysign(moved));
+    let d2 = on.b.d.square() - Ivl::from(4.0) * on.a.v * rising.a.v;
+    let gradient = quadric::gradient_at(q, p)?;
+    let tangent = gradient.dot(gradient).v * Ivl::from(tangent_sine).square();
+    // (a bound not a number decides nothing: not crossing)
+    let crosses = d0.lo > tangent.hi;
+    if !crosses {
+        return None;
+    }
+    let largest = first_root_from_below([d0, d1, d2])?;
+    (moved.abs() >= largest - tolerance).then_some(largest)
+}
+
+/// A lower bound of the least `s > 0` with `d2 s^2 + d1 s + d0 = 0`, for enclosed coefficients and
+/// `d0 > 0`; `None` where there is proved to be no such `s`, or nothing finite bounds it.
+///
+/// That root is `2 d0 / (r - d1)`, `r = (d1^2 - 4 d2 d0)^0.5`, whatever the sign of `d2`, and
+/// there is one only where `r > d1`. For `d1 > 0` that difference cancels, but then `d2 < 0` and
+/// the root is also `(d1 + r) / (-2 d2)`: the larger of the two bounds holds.
+fn first_root_from_below([d0, d1, d2]: [Ivl; 3]) -> Option<f64> {
+    let inner = d1.square() - Ivl::from(4.0) * d2 * d0;
+    if inner.hi < 0.0 {
+        return None;
+    }
+    let r = inner.sqrt();
+    let below = (r - d1).hi;
+    if below <= 0.0 {
+        return None;
+    }
+    let mut least = round_down(2.0 * d0.lo / below);
+    if d1.lo > 0.0 {
+        if d2.lo >= 0.0 {
+            return None;
+        }
+        least = least.max(round_down((d1 + r).lo / (-2.0 * d2.lo)));
+    }
+    (least > 0.0 && least.is_finite()).then_some(least)
+}
+
+/// (not in the fork, solidcraft#38495) The refusal of the move of the plane face `face` from
+/// `planes[0]` to `planes[1]` past the end of a side beside it, [`OffsetFailure::PastSide`]:
+/// of all its corners of three faces that part on the way ([`line_leaves`], [`sections_part`])
+/// the first to do so, starting from `found`, the side and the distance of the corner at hand. So
+/// the distance it names is one below which no corner is lost.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the surfaces' exact classes.
+fn first_to_part(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    planes: [Tangent; 2],
+    found: (FaceId, f64),
+    is_moved: &dyn Fn(Option<FaceId>) -> bool,
+    [tangent_sine, tolerance]: [f64; 2],
+) -> Result<OffsetFailure> {
+    let (mut side, mut largest) = found;
+    let class = |f: FaceId| -> Result<Option<Exact>> {
+        match crate::topology::face::p2::surface(b, f)? {
+            Some(s) => exact_class(k, s, tolerance),
+            None => Ok(None),
+        }
+    };
+    for vertex in crate::topology::face::p4::vertices(b, face, None, false, None)? {
+        let around = faces_around(b, vertex, Some(face))?;
+        let &[f, g] = around.as_slice() else {
+            continue;
+        };
+        if is_moved(Some(f)) || is_moved(Some(g)) {
+            continue;
+        }
+        let p = crate::topology::vertex::point(b, vertex)?;
+        let parts = match (class(f)?, class(g)?) {
+            (Some(Exact::Plane(kept)), Some(Exact::Quadric(q))) => {
+                line_leaves(p, planes, kept, &q, tangent_sine, tolerance).map(|room| (g, room))
+            }
+            (Some(Exact::Quadric(q)), Some(Exact::Plane(kept))) => {
+                line_leaves(p, planes, kept, &q, tangent_sine, tolerance).map(|room| (f, room))
+            }
+            (Some(Exact::Quadric(a)), Some(Exact::Quadric(c))) => {
+                let [old, new] = planes;
+                sections_part(old, new, &a, &c, tolerance)
+                    .map(|room| (smaller_section(old, (f, &a), (g, &c)), room))
+            }
+            _ => None,
+        };
+        if let Some((beside, room)) = parts.filter(|&(_, room)| room < largest) {
+            (side, largest) = (beside, room);
+        }
+    }
+    Ok(OffsetFailure::PastSide {
         face,
         side,
         largest,
+    })
+}
+
+/// (not in the fork, solidcraft#38495) The reason a corner of two planes and a cone, cylinder or
+/// sphere, the `three` surfaces of `faces` at the vertex at `p`, has no image, where one plane's
+/// face moves, the other two stay, and the planes' line has left the quadric on the way
+/// ([`line_leaves`]): [`OffsetFailure::PastSide`], naming how far the plane could move
+/// ([`first_to_part`]). Past that the edge of the two planes is gone and the moved face's edge
+/// with the quadric closes on itself, which the local move does not make: trimmed as if the
+/// corner were there, the faces close into a solid that is not the moved one. `None` otherwise:
+/// the corner is left to [`corner_passes_wall`].
+///
+/// # Errors
+///
+/// Those of [`first_to_part`] and of the old plane's exact class.
+fn corner_line_leaves(
+    k: &Kernel,
+    b: &Brep,
+    p: Vec3,
+    faces: [Option<FaceId>; 3],
+    three: [&Exact; 3],
+    is_moved: &dyn Fn(Option<FaceId>) -> bool,
+    tolerances: [f64; 2],
+) -> Result<Option<SolidError>> {
+    let mut moved = None;
+    let mut kept = None;
+    let mut wall = None;
+    for (&f, c) in faces.iter().zip(three) {
+        let Some(f) = f else {
+            return Ok(None);
+        };
+        match c {
+            Exact::Plane(t) if is_moved(Some(f)) => moved = Some((f, *t)),
+            Exact::Plane(t) => kept = Some(*t),
+            Exact::Quadric(q) if !is_moved(Some(f)) => wall = Some((f, q)),
+            _ => return Ok(None),
+        }
+    }
+    let (Some((face, new)), Some(kept), Some((side, q))) = (moved, kept, wall) else {
+        return Ok(None);
     };
+    let [tangent_sine, tolerance] = tolerances;
+    let old = match crate::topology::face::p2::surface(b, face)? {
+        Some(s) => exact_class(k, s, tolerance)?,
+        None => None,
+    };
+    let Some(Exact::Plane(old)) = old else {
+        return Ok(None);
+    };
+    let planes = [old, new];
+    let Some(largest) = line_leaves(p, planes, kept, q, tangent_sine, tolerance) else {
+        return Ok(None);
+    };
+    let why = first_to_part(k, b, face, planes, (side, largest), is_moved, tolerances)?;
     Ok(Some(Failure::new(LOCAL_OP, why).into_error()))
 }
 
@@ -6278,8 +6494,9 @@ fn corner_sections_part(
 /// more than the B-rep tolerance of the vertex ([`quadric::plane_apart_near`]): the moved
 /// plane passes the kept wall there (a notch through the rim of a drafted block's side,
 /// passed leaning in or left inside the top leaning out), so the vertex has no image and the
-/// wall would have to be cut back or closed ([`OffsetFailure::SideMissesFace`]). `None`
-/// otherwise: the corner adds no reach, as before.
+/// wall would have to be cut back or closed ([`OffsetFailure::SideMissesFace`]). Asked after
+/// [`corner_line_leaves`], which knows how far a plane that keeps its direction could move: `h`
+/// is only a radius the proof held in. `None` otherwise: the corner adds no reach, as before.
 ///
 /// # Errors
 ///
@@ -6564,24 +6781,42 @@ fn corner(
                     let meeting = corner_with_quadric(p, x, y, q, at.tangent_sine, at.tolerance);
                     match meeting {
                         CornerMeeting::Within(reach) => Some(reach),
-                        // (solidcraft#18252) the planes' line apart from the quadric at a
-                        // corner of three faces: a moved plane that passes a kept wall
-                        // there is refused naming the wall, where that is proved
+                        // the planes' line apart from the quadric at a corner of three
+                        // faces: refused with the reason, where one is proved
                         CornerMeeting::Nowhere
                             if others.len() == 2
                                 && planes_line(p, x, y, at.tangent_sine).is_some() =>
                         {
                             let faces = [at.own, Some(*fc), Some(*fd)];
-                            let named = corner_passes_wall(
+                            // (solidcraft#38495) a plane that keeps its direction and whose
+                            // line with the kept plane has left the wall on the way: how
+                            // far it could move is known. Asked first: the new plane is
+                            // apart from the wall near the vertex there too, which says
+                            // nothing of the distance
+                            let named = corner_line_leaves(
                                 k,
                                 b,
-                                at.vertex,
                                 p,
                                 faces,
                                 three,
                                 is_moved,
-                                at.tangent_sine,
+                                [at.tangent_sine, at.tolerance],
                             )?;
+                            // (solidcraft#18252) or any other moved plane that passes a
+                            // kept wall there: refused naming the wall
+                            let named = match named {
+                                Some(named) => Some(named),
+                                None => corner_passes_wall(
+                                    k,
+                                    b,
+                                    at.vertex,
+                                    p,
+                                    faces,
+                                    three,
+                                    is_moved,
+                                    at.tangent_sine,
+                                )?,
+                            };
                             if let Some(named) = named {
                                 return Err(named);
                             }
@@ -6779,6 +7014,7 @@ fn corner(
                                                 faces,
                                                 three,
                                                 is_moved,
+                                                at.tangent_sine,
                                                 at.tolerance,
                                             )?,
                                         };
@@ -8167,6 +8403,44 @@ mod tests {
             at(plane(Vec3::new(0.0, 0.0, 1.0), Vec3::Z)),
             CornerMeeting::Nowhere
         );
+    }
+
+    /// How far a cone's top can rise before it leaves the flat y = 5 down its side is never
+    /// overstated, however slight the taper (solidcraft#38495). The cone's radius is 25 at z = 0
+    /// and 25 - 15e-6 z above, so 10 at its top z = 1e6 and 5, the flat's distance, at
+    /// z = 20 / 15e-6, which is 5 / 15e-6 = 1e6 / 3 = 333333.3333 above the top. Lowered, its top
+    /// widens and never leaves the flat. A top that stops at 333333 still reaches it. The same
+    /// cone drawn in to 10 over 50 leaves it at 5 / 0.3 = 50 / 3, and a cylinder never does.
+    #[test]
+    fn a_slight_cones_top_leaves_its_flat_no_later_than_the_distance_named() {
+        let plane = |o: Vec3, n: Vec3| Tangent {
+            point: o,
+            normal: n,
+            raw: n,
+        };
+        let room = |tan_angle: f64, top: f64, by: f64| {
+            let cone = Implicit::Cone {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                radius: 25.0,
+                tan_angle,
+            };
+            let r = 25.0 + tan_angle * top;
+            let p = Vec3::new(sqrt(r * r - 25.0), 5.0, top);
+            let planes = [top, top + by].map(|z| plane(Vec3::Z * z, Vec3::Z));
+            let flat = plane(Vec3::Y * 5.0, Vec3::Y);
+            line_leaves(p, planes, flat, &cone, 1e-3, 1e-6)
+        };
+        let slight = -15.0 / 1_000_000.0;
+        let largest = room(slight, 1e6, 400_000.0).unwrap();
+        let want = 1e6 / 3.0;
+        assert!(largest <= want && want - largest < 1e-7, "{largest}");
+        assert_eq!(room(slight, 1e6, 333_333.0), None);
+        assert_eq!(room(slight, 1e6, -400_000.0), None);
+        let largest = room(-0.3, 50.0, 17.0).unwrap();
+        let want = 50.0 / 3.0;
+        assert!(largest <= want && want - largest < 1e-11, "{largest}");
+        assert_eq!(room(0.0, 50.0, 1e6), None);
     }
 
     /// A kept straight edge along z through (10, 0), from the vertex (10, 0, 10), and a

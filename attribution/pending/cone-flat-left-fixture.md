@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/cone-flat-left-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated cone with a flat down its side and an Offset Face, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |
