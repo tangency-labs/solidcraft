@@ -24573,6 +24573,69 @@ fn a_flat_moved_out_to_a_grooves_axis_under_the_side_of_a_boss_builds() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// (#33705, review) A block 17.92 x 22.9 x 12.11 with a blind hole into its side (radius 2.51,
+/// its axis 1.21 below the top, 4.35 deep) that breaks through the top, and a pocket in the top
+/// behind the hole, narrower than the opening. The top moved out past 1.3 closes the hole. The
+/// room over it between the pocket's two sides reaches the old top nowhere, and stands as the
+/// room beside it does: those sides are no wall there. It was told by nothing, and the move was
+/// refused at 1.3. With the reviewer's pocket and arm; with the pocket turned 2 degrees; and with
+/// a pocket whose end toward the hole leans over it, 3 out past the hole's end.
+///
+/// The hole is then its whole cylinder: the block at its new height less that and the pocket.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_out_closes_a_side_hole_in_line_with_a_pocket() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let turned = |b: Body, about: [f64; 3], angle: f64| {
+        let turn = crate::affine::rotation(about, [0.0, 0.0, 1.0], angle).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    let square = || make_box([6.37, 4.66, 11.87], [3.26, 3.26, 60.0]).unwrap();
+    // its end toward the hole at x = 6 - 0.6 (z - 12.11), the other at x = 9, its floor at 11.11
+    let leaning = [(-9.0, 11.11), (-6.6, 11.11), (-3.0, 17.11), (-9.0, 17.11)];
+    let leaning = turned(x_prism(&leaning, 4.66, 3.26), [0.0; 3], PI / 2.0);
+    let arm = make_box([13.12, 8.06, 8.45], [1.32, 20.84, 1.056]).unwrap();
+    let two_degrees = PI / 90.0;
+    let upright = |d: f64| 3.26 * 3.26 * (0.24 + d);
+    let widening = |d: f64| 3.26 * (3.0 * (1.0 + d) + 0.3 * (d * d - 1.0));
+    let bodies: [(&str, Body, Option<Body>, &dyn Fn(f64) -> f64); 3] = [
+        ("pocket and arm", square(), Some(arm), &upright),
+        (
+            "pocket turned",
+            turned(square(), [8.0, 6.29, 0.0], two_degrees),
+            None,
+            &upright,
+        ),
+        ("pocket with a leaning end", leaning, None, &widening),
+    ];
+    let mut wrong = Vec::new();
+    for (name, pocket, arm, taken) in bodies {
+        let mut b = op(
+            make_box([0.0; 3], [17.92, 22.9, 12.11]).unwrap(),
+            pocket,
+            cut,
+        );
+        let mut beside = 0.0;
+        if let Some(arm) = arm {
+            b = op(b, arm, union);
+            beside = 1.32 * 6.0 * 1.056; // what of it is out of the block
+        }
+        let b = op(b, x_cylinder(-60.0, 6.21, 10.9, 2.51, 64.35), cut);
+        for d in [1.31, 1.76, 3.0] {
+            let hole = PI * 2.51 * 2.51 * 4.35;
+            let want = 17.92 * 22.9 * (12.11 + d) - taken(d) - hole + beside;
+            let got = face_at_z_moved(&b.copy().unwrap(), 12.11, (15.5, 20.0), d);
+            if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+                wrong.push(format!("{name}, out {d}: {got:?}, expected {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// (solidcraft#31522) A 60 x 40 x 20 block, its upright edges rounded R and its bottom r > R: the
 /// ball does not roll round the corner, and the corner is a spline patch with one side
 /// collapsed, at the vertex on the bottom face. In the shell the patch's offset is taken on its

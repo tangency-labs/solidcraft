@@ -660,6 +660,38 @@ fn own_part(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: &Brep) -> Result
     Ok(Found::Tools(vec![part]))
 }
 
+/// For each of `supports`, the others that the moved faces' edges on it end at.
+fn ends_on(b: &Brep, m: &Moved<'_>, supports: &[AnalyticSupport]) -> Result<Vec<Vec<usize>>> {
+    // the edges of the moved faces: the surface beside each, and its ends
+    let mut rim = Vec::new();
+    for &f in m.picked {
+        for e in face4::edges(b, f, None, false, None)? {
+            for g in edge::faces(b, e, None)? {
+                if m.picked.contains(&g) {
+                    continue;
+                }
+                let on = face_ops::surface(b, g)?
+                    .and_then(AnalyticSupport::of)
+                    .and_then(|s| supports.iter().position(|t| same_surface(t, &s, m.tol)));
+                if let Some(on) = on {
+                    rim.push((on, <[_; 2]>::from(edge::start_end_vertices(b, e)?)));
+                }
+            }
+        }
+    }
+    let mut ends = vec![Vec::new(); supports.len()];
+    for (t, corners) in &rim {
+        for (other, theirs) in &rim {
+            if other != t && corners.iter().flatten().any(|v| theirs.contains(&Some(*v))) {
+                if let Some(ends) = ends.get_mut(*t) {
+                    ends.push(*other);
+                }
+            }
+        }
+    }
+    Ok(ends)
+}
+
 /// The cells of `layer`, cut by the whole surfaces of the faces beside the moved ones, that
 /// stand on the moved faces.
 #[allow(
@@ -723,6 +755,8 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     let mut taken: Vec<Option<Option<FaceId>>> = Vec::new();
     // whether a cell stands beside them and has a piece that does not reach the plane
     let mut mixed: Vec<bool> = Vec::new();
+    // whether a cell had pieces of both kinds
+    let mut split: Vec<bool> = Vec::new();
     for (cell, _) in &mut cells {
         let mut on: Option<FaceId> = None;
         let mut off = false;
@@ -753,6 +787,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
         // A piece of a cell that stands beside them, where another stands on them, is another
         // place of the same surfaces (the far side of a ball that a bar on the moved face runs
         // through): it is no part of the move, and is taken out of the cell.
+        split.push(on.is_some() && off);
         if on.is_some() && off {
             let editing = cell.editing_enabled();
             cell.set_editing_enabled(true);
@@ -767,7 +802,15 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     }
     // A cell that does not reach the old plane lies past where two of the surfaces cross (a
     // shaft's sides past their corner, inside a wider head). The cells that reach the plane
-    // tell how such a cell stands, by three rules:
+    // tell how such a cell stands.
+    //
+    // First, a surface that runs along the way of the move (a pocket's upright side) stays where
+    // it is. Along its line in the old plane it changes from a wall to none only where an edge of
+    // the moved faces on it ends, and there another surface passes. So between the same sides of
+    // the surfaces its edges end at, it is a wall at every height or at none: where the cells that
+    // reach the plane stand alike across it, a cell past the plane stands as the one across it
+    // does (the room over a side hole that has closed, between the sides of a pocket behind it).
+    // This is told before the rest, which goes by the lines of the other surfaces, by three rules:
     //
     // A surface that runs along the way of the move (a step between a shaft and its head)
     // parts the layer into sections for the surfaces whose line in the old plane it cuts (not
@@ -828,6 +871,46 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
                 .enumerate()
                 .all(|(x, (p, q))| (p != q) == over.contains(&x))
         })
+    };
+    // the surfaces that the moved faces' edges on each surface end at
+    let ends = ends_on(b, m, &supports)?;
+    // what the upright surfaces say of the cell `i`, as `tell` does
+    let tell_upright = |i: usize, taken: &[Option<Option<FaceId>>]| {
+        let known = |j: usize| taken.get(j).copied().flatten();
+        let at_plane = |j: usize| known(j).filter(|_| reaches.get(j) == Some(&true));
+        let mut says: Vec<Option<FaceId>> = Vec::new();
+        let Some(sides) = signs.get(i) else {
+            return (says, false);
+        };
+        for (t, ends) in ends.iter().enumerate() {
+            if !supports.get(t).is_some_and(upright) {
+                continue;
+            }
+            let Some(stand) = across(sides, &[t]).and_then(known) else {
+                continue;
+            };
+            let mut met = false;
+            let mut wall = false;
+            for (j, other) in signs.iter().enumerate() {
+                if ends.iter().any(|&x| sides.get(x) != other.get(x)) {
+                    continue;
+                }
+                let Some(x) = across(other, &[t]) else {
+                    continue;
+                };
+                if let (Some(here), Some(there)) = (at_plane(j), at_plane(x)) {
+                    met = true;
+                    wall = wall
+                        || here.is_some() != there.is_some()
+                        || [j, x].iter().any(|&c| split.get(c) == Some(&true));
+                }
+            }
+            if met && !wall {
+                says.push(stand);
+            }
+        }
+        let told = !says.is_empty();
+        (says, told)
     };
     // what the rules say of the cell `i`, told by the others: `Some` it stands (on which face),
     // `None` not; and whether one of them has a sign for it
@@ -891,16 +974,25 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     };
     loop {
         let mut found: Vec<(usize, Option<FaceId>)> = Vec::new();
-        for i in 0..signs.len() {
-            if taken.get(i).copied().flatten().is_some() {
-                continue;
+        for upright_only in [true, false] {
+            if !found.is_empty() {
+                break;
             }
-            let (says, told) = tell(i, &taken);
-            let on = says.iter().find_map(|stand| *stand);
-            match (on, says.iter().any(Option::is_none)) {
-                (Some(_), true) => return Ok(Found::Answer(None)),
-                (stand, _) if told => found.push((i, stand)),
-                _ => {}
+            for i in 0..signs.len() {
+                if taken.get(i).copied().flatten().is_some() {
+                    continue;
+                }
+                let (says, told) = if upright_only {
+                    tell_upright(i, &taken)
+                } else {
+                    tell(i, &taken)
+                };
+                let on = says.iter().find_map(|stand| *stand);
+                match (on, says.iter().any(Option::is_none)) {
+                    (Some(_), true) => return Ok(Found::Answer(None)),
+                    (stand, _) if told => found.push((i, stand)),
+                    _ => {}
+                }
             }
         }
         if found.is_empty() {
