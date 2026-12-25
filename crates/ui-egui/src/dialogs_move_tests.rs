@@ -5060,11 +5060,25 @@ fn stop_at_contact(h: &mut crate::scenario::Harness, clearance: &str) {
 /// a longest travel of 20 mm is free. The search ends at most its 0.001 mm tolerance short.
 #[test]
 fn translate_stops_a_component_at_first_contact_or_at_the_clearance() {
-    for (x, clearance, far, stopped) in [("100 mm", "0 mm", 30.0, true), ("100 mm", "2 mm", 28.0, true), ("20 mm", "0 mm", 20.0, false)] {
+    let text = |id: &str, travel: &str| {
+        let args = [
+            ("travel", travel),
+            ("requested", if id == "move.stop_free" { travel } else { "100.00 mm" }),
+            ("clearance", "2.00 mm"),
+            ("part", "Stop:1"),
+        ];
+        solidcraft_ui_text::format(id, &args)
+    };
+    for (x, clearance, far, says) in [
+        ("100 mm", "0 mm", 30.0, text("move.stop_touches", "30.00 mm")),
+        ("100 mm", "2 mm", 28.0, text("move.stop_clear_of", "28.00 mm")),
+        ("20 mm", "0 mm", 20.0, text("move.stop_free", "20.00 mm")),
+    ] {
+        let stopped = x == "100 mm";
         let (mut h, slider, _) = slider_and_stop();
         type_x(&mut h, x);
         stop_at_contact(&mut h, clearance);
-        h.settle();
+        h.frames_after_preview(3);
         assert_eq!(command_ids(&h), ["occurrence.move"], "the command captures it");
         let reached = |mm: f64| mm <= far + 1e-9 && mm >= far - 0.001 - 1e-9;
 
@@ -5072,15 +5086,14 @@ fn translate_stops_a_component_at_first_contact_or_at_the_clearance() {
         assert!(reached(shown[3][0]), "{x}, {clearance}: previewed at {}", shown[3][0]);
         let lit: Vec<Sel> = if stopped { vec![body("Slider body"), body("Stop body")] } else { Vec::new() };
         assert_eq!(contact::highlighted(&h.app), lit, "{x}, {clearance}");
+        assert!(h.widget(&says).is_some(), "the form says: {says}");
         assert!(placement_x(&h, slider).abs() < 1e-9, "nothing moves until OK");
 
         press_ok(&mut h);
         assert!(h.app.dialog.is_none());
         assert!(reached(placement_x(&h, slider)), "{x}, {clearance}: moved to {}", placement_x(&h, slider));
         assert!(h.app.session.pending_moves.is_empty(), "captured");
-        let status = h.app.status.clone().expect("a status line").0;
-        assert_eq!(status.contains("Stop"), stopped, "it names what stopped it: {status}");
-        assert_eq!(status == solidcraft_ui_text::format("move.stop_free", &[("requested", "20.00 mm")]), !stopped, "{status}");
+        assert_eq!(h.app.status.clone().map(|s| s.0), Some(says), "the status line says it too");
 
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(placement_x(&h, slider).abs() < 1e-9, "one Undo takes it back");
