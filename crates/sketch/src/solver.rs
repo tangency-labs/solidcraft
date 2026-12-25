@@ -3369,6 +3369,25 @@ impl SmoothJoint {
         let turn = cad_geom::sketch::along(leaves(a)?, leaves(b)?);
         (turn.abs() > 0.5).then_some(turn < 0.0)
     }
+
+    /// This joint of `from` in `to`, by the ids of its entities; `None` where one of them is gone
+    /// or a curve has other end points.
+    fn found_in(&self, from: &Sketch, to: &Sketch) -> Option<SmoothJoint> {
+        let point = |i: usize| -> Option<usize> {
+            let id = &from.points.get(i)?.id;
+            // Nearly always the same place in the table.
+            if to.points.get(i).is_some_and(|p| p.id == *id) { Some(i) } else { to.points.iter().position(|p| p.id == *id) }
+        };
+        let id = &from.constraints.get(self.constraint)?.id;
+        let constraint = to.constraints.iter().position(|c| c.id == *id)?;
+        let (ConstraintKind::Tangent { a, b } | ConstraintKind::Smooth { a, b }) = to.constraints.get(constraint)?.kind else { return None };
+        let end = |(curve, p): (usize, usize), now: usize| -> Option<(usize, usize)> {
+            let (was, is) = (from.curves.get(curve)?, to.curves.get(now)?);
+            let ((start, end), ends) = (was.kind.ends()?, is.kind.ends()?);
+            (was.id == is.id && (point(start)?, point(end)?) == ends).then_some((now, point(p)?))
+        };
+        Some(SmoothJoint { constraint, ends: [end(self.ends[0], a)?, end(self.ends[1], b)?] })
+    }
 }
 
 /// The joints of `sk` that Tangent and Curvature constraints hold and its curves run through
@@ -3406,16 +3425,13 @@ fn doubled_joints(sk: &Sketch, joints: &[SmoothJoint]) -> Vec<String> {
 /// The Tangent and Curvature constraints (by id) at joints that the curves of `before` run through
 /// smoothly and that double back in a sharp point in `after`, the same sketch solved for other
 /// values. A [`solve_with`] does not look at that, [`solve_after_edit`] does: ask this before the
-/// result of the first is stored as the state the second starts from. Empty when the two sketches
-/// are not the same entities (an offset was rebuilt with other curves).
+/// result of the first is stored as the state the second starts from. A joint is looked for in
+/// `after` by the ids of its constraint, its curves and their end points, so entities that came or
+/// went elsewhere (an offset curve that gained points) hide none; one whose own entities changed
+/// is not among them.
 pub fn joints_doubled_back(before: &Sketch, after: &Sketch) -> Vec<String> {
-    let same = before.points.len() == after.points.len()
-        && before.curves.len() == after.curves.len()
-        && before.constraints.len() == after.constraints.len()
-        && before.points.iter().zip(&after.points).all(|(p, q)| p.id == q.id)
-        && before.curves.iter().zip(&after.curves).all(|(c, d)| c.id == d.id)
-        && before.constraints.iter().zip(&after.constraints).all(|(c, d)| c.id == d.id);
-    if same { doubled_joints(after, &smooth_joints(before)) } else { Vec::new() }
+    let joints: Vec<SmoothJoint> = smooth_joints(before).iter().filter_map(|joint| joint.found_in(before, after)).collect();
+    doubled_joints(after, &joints)
 }
 
 /// The layout that reads every point and radius of `sk` where it is, with no variables.
