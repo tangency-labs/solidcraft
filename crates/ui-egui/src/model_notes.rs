@@ -39,6 +39,8 @@ pub struct Draft {
     pub text: String,
     /// The colour its callout is filled with, when it has one.
     pub color: Option<NoteColor>,
+    /// The colour the edited note had when the edit began: only a choice made since is sent.
+    pub color_before: Option<NoteColor>,
 }
 
 /// A callout's fill: `surface`, coloured when the note has a colour, with the text still readable.
@@ -88,7 +90,7 @@ pub(crate) fn edit(app: &mut SolveApp, note: ObjectId) {
         // The point stays where it is: only the text and the colour are edited.
         d.inputs.clear();
         d.active = 0;
-        d.kind = Kind::Note(Draft { note: Some(note), anchor: Some(anchor), picked: None, text, color });
+        d.kind = Kind::Note(Draft { note: Some(note), anchor: Some(anchor), picked: None, text, color, color_before: color });
     }
 }
 
@@ -174,7 +176,7 @@ pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(S
             return Err(tr!(app, "ui.note_type_first").into());
         }
         let mut params = json!({"note": note, "text": text});
-        if app.session.doc.notes.iter().any(|n| n.id == note && n.color != k.color) {
+        if k.color != k.color_before {
             params["color"] = json!(k.color.map_or("default", NoteColor::name));
         }
         return Ok(vec![("note.update".into(), params)]);
@@ -371,7 +373,7 @@ mod tests {
         let h = crate::scenario::Harness::new();
         let app = &h.app;
         let inputs = start(app, ADD).map(|(_, inputs)| inputs).unwrap_or_default();
-        let draft = |text: &str, anchor: Option<[f64; 3]>| Draft { note: None, anchor, picked: None, text: text.into(), color: None };
+        let draft = |text: &str, anchor: Option<[f64; 3]>| Draft { note: None, anchor, text: text.into(), ..Draft::default() };
         assert!(commands(app, &draft("Check this", None), &inputs).is_err(), "no point picked yet");
         assert!(commands(app, &draft("  \n", Some([1.0, 2.0, 3.0])), &inputs).is_err(), "no text typed yet");
         let ok = commands(app, &draft("Check this\n", Some([1.0, 2.0, 3.0])), &inputs).unwrap_or_default();
@@ -384,14 +386,21 @@ mod tests {
             }
             sel
         };
-        let clicked = Draft { note: None, anchor: Some([1.0, 0.0, 10.0]), picked: Some(face(1.0)), text: "Here".into(), color: None };
+        let clicked = Draft { note: None, anchor: Some([1.0, 0.0, 10.0]), picked: Some(face(1.0)), text: "Here".into(), ..Draft::default() };
         let mut inputs = inputs;
         assert!(commands(app, &clicked, &inputs).is_err(), "a cleared Point leaves no anchor");
         inputs[0].items = vec![face(5.0)];
         assert_eq!(commands(app, &clicked, &inputs).unwrap_or_default()[0].1["anchor"], json!([5.0, 0.0, 10.0]), "a new pick, its own point");
         inputs[0].items = vec![face(1.0)];
         assert_eq!(commands(app, &clicked, &inputs).unwrap_or_default()[0].1["anchor"], json!([1.0, 0.0, 10.0]));
-        let edit = Draft { note: Some(ObjectId::numbered(7)), anchor: Some([0.0; 3]), picked: None, text: "New text".into(), color: None };
+        let edit = Draft { note: Some(ObjectId::numbered(7)), anchor: Some([0.0; 3]), text: "New text".into(), ..Draft::default() };
         assert_eq!(commands(app, &edit, &[]).unwrap_or_default(), vec![("note.update".to_string(), json!({"note": 7, "text": "New text"}))]);
+        // Only a colour chosen in this edit is sent, so a change made elsewhere meanwhile stays.
+        let (red, green) = (Some(NoteColor::Red), Some(NoteColor::Green));
+        for (before, now, sent) in [(red, red, None), (red, green, Some("green")), (red, None, Some("default")), (None, green, Some("green"))] {
+            let edit = Draft { color: now, color_before: before, ..edit.clone() };
+            let params = commands(app, &edit, &[]).unwrap_or_default()[0].1.clone();
+            assert_eq!(params.get("color").and_then(Value::as_str), sent, "{before:?} to {now:?}");
+        }
     }
 }

@@ -650,9 +650,13 @@ pub fn deepened_for(ink: Color32, fill: Color32) -> Option<Color32> {
     (0..=15_u8).map(|step| darkened(fill, f32::from(step) * 0.02)).find(|deeper| contrast_ratio(ink, *deeper) >= 4.5)
 }
 
-/// `surface` coloured with `hue`, as strongly (at most half) as `ink` still reads on it at 4.5:1.
+/// `surface` coloured with `hue`, as strongly (at most half) as `ink` still reads on it at 4.5:1,
+/// whatever lies behind: a translucent surface gets more opaque where that takes it.
 pub fn tinted(surface: Color32, hue: Color32, ink: Color32) -> Color32 {
-    (0..=9_u8).map(|step| surface.lerp_to_gamma(hue, 0.5 - f32::from(step) * 0.05)).find(|fill| contrast_ratio(ink, *fill) >= 4.5).unwrap_or(surface)
+    (0..=9_u8)
+        .map(|step| readable_fill(surface.lerp_to_gamma(hue, 0.5 - f32::from(step) * 0.05), &[ink], 1.0))
+        .find(|fill| reads_on(*fill, &[ink]))
+        .unwrap_or(surface)
 }
 
 /// Composite a translucent foreground over an opaque background in sRGB for contrast checks.
@@ -790,13 +794,16 @@ pub fn panel_composite_bounds(source: Color32, background: Color32) -> (Color32,
     (Color32::from_rgb(r0, g0, b0), Color32::from_rgb(r1, g1, b1))
 }
 
+/// Whether every ink reads at 4.5:1 on `fill`, over black and over white.
+fn reads_on(fill: Color32, inks: &[Color32]) -> bool {
+    [Color32::BLACK, Color32::WHITE].iter().all(|background| {
+        let ground = composite(fill, *background);
+        inks.iter().all(|ink| contrast_ratio(composite(*ink, ground), ground) >= 4.5)
+    })
+}
+
 fn readable_fill(fill: Color32, inks: &[Color32], scale: f32) -> Color32 {
-    let readable = |candidate| {
-        [Color32::BLACK, Color32::WHITE].iter().all(|background| {
-            let ground = composite(candidate, *background);
-            inks.iter().all(|ink| contrast_ratio(composite(*ink, ground), ground) >= 4.5)
-        })
-    };
+    let readable = |candidate| reads_on(candidate, inks);
     // A sampled/retargeted colour that already reads must stay bit-exact, including alpha.
     if scale >= 1.0 && readable(fill) {
         return fill;

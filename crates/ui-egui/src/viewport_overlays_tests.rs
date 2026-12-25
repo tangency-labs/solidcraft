@@ -3637,12 +3637,17 @@ fn a_notes_callout_has_the_color_chosen_for_it() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
     assert_eq!(fill(&h), Tokens::get().panel, "without a color it looks as it always did");
 
-    for t in [Tokens::light(), Tokens::dark()] {
+    // A translucent panel, as Onyx has, lets the view through: the text reads over black and white.
+    let clear = |t: Tokens| Tokens { panel: Color32::from_rgba_unmultiplied(t.panel.r(), t.panel.g(), t.panel.b(), 204), ..t };
+    for t in [Tokens::light(), Tokens::dark(), clear(Tokens::light()), clear(Tokens::dark())] {
         let mut fills = vec![t.panel];
         for color in NoteColor::ALL {
             let [r, g, b] = color.hue();
             let fill = solidcraft_theme::tinted(t.panel, Color32::from_rgb(r, g, b), t.text);
-            assert!(solidcraft_theme::contrast_ratio(t.text, fill) >= 4.5, "{color:?}");
+            for behind in [Color32::BLACK, Color32::WHITE] {
+                let seen = solidcraft_theme::composite(fill, behind);
+                assert!(solidcraft_theme::contrast_ratio(t.text, seen) >= 4.5, "{color:?} over {behind:?}");
+            }
             assert!(!fills.contains(&fill), "{color:?} looks like another one");
             fills.push(fill);
         }

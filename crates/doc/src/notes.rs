@@ -83,9 +83,9 @@ impl NoteColor {
     }
 }
 
-/// A colour this version doesn't know leaves the note without one rather than refusing the design.
+/// A colour this version doesn't know, whatever its form, leaves the note without one rather than refusing the design.
 fn read_color<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<NoteColor>, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.and_then(|name| NoteColor::from_name(&name)))
+    Ok(serde_json::Value::deserialize(d)?.as_str().and_then(NoteColor::from_name))
 }
 
 fn is_root(component: &u64) -> bool {
@@ -153,8 +153,10 @@ mod tests {
         }
         let mut saved = serde_json::to_value(note(1)).unwrap();
         assert!(saved.get("color").is_none(), "a note without a color saves as before");
-        saved["color"] = "teal".into();
-        assert_eq!(serde_json::from_value::<Note>(saved).unwrap(), note(1));
+        for unknown in [serde_json::json!("teal"), serde_json::json!([1, 2, 3]), serde_json::Value::Null] {
+            saved["color"] = unknown;
+            assert_eq!(serde_json::from_value::<Note>(saved.clone()).unwrap(), note(1));
+        }
     }
 
     #[test]
