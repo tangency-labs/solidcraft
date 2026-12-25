@@ -78,6 +78,39 @@ fn reassigned_body_is_an_independent_base_feature() {
     near(volume(&mut s, new), 8.0);
 }
 
+/// #39649: Paste New of a component with a closed surface body (a circle of radius 1.5 swept round
+/// one of radius 10) made outside it, so the copy takes it as an independent base: the copy is a
+/// closed surface body too, with the ring's 60π² mm² by Pappus' theorem and no volume, also after
+/// the design is saved and opened, not the solid of 45π² mm³ it was.
+#[test]
+fn an_independent_base_of_a_closed_surface_body_stays_a_surface_body() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Tube"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 0], "radius": 1.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.sweep", json!({"sketch": "Tube", "curves": ["c1"], "path_sketch": "Path", "path": ["c1"], "body_name": "R"}));
+    let part = component(&mut s, "Part");
+    run(&mut s, "component.move_bodies", json!({"component": part, "bodies": ["R"]}));
+    let copied = copy(&mut s, part);
+    assert_eq!(copied["frozen_bodies"], json!(["R"]));
+    let new = copied["component"].as_u64().unwrap();
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (s, when) in [(&s, "pasted"), (&reopened, "reopened")] {
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 2, "{when}");
+        for owner in [part, new] {
+            let body = st.bodies.iter().find(|b| b.component == owner).unwrap();
+            assert!(body.is_closed_sheet() && !body.is_closed(), "{when}: {}", body.name);
+            let area = solidcraft_kernel::measure(&body.body).unwrap().area;
+            assert!((area - 60.0 * PI * PI).abs() < 1e-4, "{when}: {} has {area}", body.name);
+        }
+    }
+}
+
 #[test]
 fn deleting_an_independent_base_keeps_the_copied_component() {
     let mut s = Session::default();

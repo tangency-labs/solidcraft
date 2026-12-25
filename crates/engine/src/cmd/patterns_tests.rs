@@ -14015,6 +14015,131 @@ fn copies_of_a_closed_surface_loft_stay_surface_bodies() {
     }
 }
 
+/// A circle of radius 1.5 swept round one of radius 10 about Z (`Sweep`, body `R`): a closed
+/// surface body, its area 60π² by Pappus' theorem and the solid Stitch makes of it 45π².
+fn a_closed_surface_ring() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Tube"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 0], "radius": 1.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sweep = json!({"sketch": "Tube", "curves": ["c1"], "path_sketch": "Path", "path": ["c1"], "name": "Sweep", "body_name": "R"});
+    run(&mut s, "surface.sweep", sweep);
+    s
+}
+
+/// Each body's name and whether it is a surface body (`true`) or a closed solid (`false`).
+fn surface_bodies(s: &Session) -> Vec<(String, bool)> {
+    let st = s.model.state();
+    st.bodies
+        .iter()
+        .map(|b| {
+            assert_ne!(b.is_surface(), b.is_closed(), "{}", b.name);
+            (b.name.clone(), b.is_surface())
+        })
+        .collect()
+}
+
+/// The design as one saved before #39649 opens: no feature says that it keeps closed surfaces.
+fn saved_before_kept_surfaces(s: &Session) -> Session {
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for f in saved["features"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("keeps_closed_surfaces");
+    }
+    Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
+}
+
+/// #39649: whatever copies the closed surface body of [`a_closed_surface_ring`], or moves it into
+/// another component, every body is a closed surface body of the ring's area with no volume, also
+/// after the design is saved and opened. Before, each copy was a solid of 45π² mm³. Stitch still
+/// makes that solid of the last of them.
+#[test]
+fn copies_of_a_closed_surface_body_stay_surface_bodies() {
+    let pattern = ("solid.pattern.rectangular", json!({"bodies": ["R"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 40, "name": "Copy"}));
+    let moved = ("solid.move", json!({"bodies": ["R"], "translate": [0, 0, 40], "copy": true, "name": "Copy"}));
+    let joined = json!({"bodies": ["R"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 40, "join": true});
+    let circular = json!({"bodies": ["R"], "axis": {"origin": [50, 0, 0], "dir": [0, 0, 1]}, "count": 3});
+    let again = json!({"features": ["Copy"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60});
+    let cases = [
+        (vec![pattern.clone()], 2),
+        (vec![("solid.pattern.rectangular", joined)], 2),
+        (vec![("solid.pattern.circular", circular)], 3),
+        (vec![moved.clone()], 2),
+        (vec![("solid.mirror", json!({"bodies": ["R"], "plane": {"origin": [0, 0, 20], "normal": [0, 0, 1]}}))], 2),
+        (vec![moved, ("solid.pattern.rectangular", again)], 3),
+        (vec![pattern, ("solid.mirror", json!({"features": ["Copy"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}))], 4),
+        (
+            vec![
+                ("component.create", json!({"name": "Part", "grounded": false})),
+                ("component.move_bodies", json!({"component": "Part", "bodies": ["R"]})),
+            ],
+            1,
+        ),
+    ];
+    for (steps, count) in cases {
+        let what = format!("{steps:?}");
+        let mut s = a_closed_surface_ring();
+        assert_eq!(surface_bodies(&s), [("R".to_string(), true)], "the source");
+        for (command, params) in steps {
+            let r = run(&mut s, command, params);
+            assert!(r["error"].is_null() && r["warning"].is_null(), "{what}: {r}");
+        }
+        let check = |s: &mut Session, when: &str| {
+            let kinds = surface_bodies(s);
+            assert!(kinds.len() == count && kinds.iter().all(|(_, surface)| *surface), "{what} {when}: {kinds:?}");
+            let m = run(s, "inspect.measure", json!({}));
+            for b in m["bodies"].as_array().unwrap() {
+                assert!(b["volume_mm3"].is_null(), "{what} {when}: {b}");
+                assert!(rel(b["area_mm2"].as_f64().unwrap(), 60.0 * PI * PI) < 1e-6, "{what} {when}: {b}");
+            }
+        };
+        check(&mut s, "made");
+        check(&mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "reopened");
+        let last = surface_bodies(&s).pop().unwrap().0;
+        run(&mut s, "surface.stitch", json!({"bodies": [last]}));
+        let st = s.model.state();
+        let solids: Vec<_> = st.bodies.iter().filter(|b| b.is_closed()).collect();
+        assert_eq!(solids.len(), 1, "{what}: one stitched");
+        assert!(rel(solids[0].volume().unwrap(), 45.0 * PI * PI) < 1e-6, "{what}: {:?}", solids[0].volume());
+    }
+}
+
+/// #39649: a design saved before copies of a closed surface body stayed surface bodies keeps the
+/// solids its copies were, and what is built with them: a block 40 x 40 x 10 cut by the pattern's
+/// copy, which lies inside it, loses the ring's 45π² mm³. An edit of the old pattern keeps its copies solids; a Move
+/// given Copy by an edit copies as one made now, and so does a new one.
+#[test]
+fn a_design_saved_before_copies_kept_closed_surfaces_opens_with_its_solids() {
+    let named = |names: &[(&str, bool)]| names.iter().map(|(n, surface)| ((*n).to_string(), *surface)).collect::<Vec<_>>();
+    let mut s = a_closed_surface_ring();
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["R"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 40, "name": "Copies"}));
+    let block = json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 40], "body_name": "Block"});
+    run(&mut s, "solid.box", block);
+    let mut old = saved_before_kept_surfaces(&s);
+    let cut = json!({"target": "Block", "tools": ["R (2)"], "operation": "cut"});
+    let refused = s.execute("solid.combine", &cut).unwrap_err().to_string();
+    assert!(refused.contains("R (2) is a surface body: Stitch it into a solid first."), "{refused}");
+
+    assert_eq!(surface_bodies(&old), named(&[("R", true), ("R (2)", false), ("Block", false)]));
+    run(&mut old, "solid.combine", cut);
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&old.doc.to_json()).unwrap());
+    let volume_of = |s: &Session, name: &str| s.model.state().body(name).and_then(solidcraft_doc::ModelBody::volume).unwrap();
+    assert!(rel(volume_of(&old, "Block"), 16000.0 - 45.0 * PI * PI) < 1e-6, "{}", volume_of(&old, "Block"));
+    run(&mut old, "timeline.edit", json!({"feature": "Copies", "set": {"pattern.count1": 3}}));
+    let solids = surface_bodies(&old).iter().filter(|(_, surface)| !surface).count();
+    assert_eq!(solids, 2, "the block and the third copy, the second used by the cut: {:?}", surface_bodies(&old));
+
+    let mut s = a_closed_surface_ring();
+    run(&mut s, "solid.move", json!({"bodies": ["R"], "translate": [0, 0, 40], "name": "Move"}));
+    let mut old = saved_before_kept_surfaces(&s);
+    assert_eq!(surface_bodies(&old), named(&[("R", true)]));
+    let params = json!({"bodies": ["R"], "translate": [0, 0, 40], "copy": true});
+    run(&mut old, "timeline.redefine", json!({"feature": "Move", "command": "solid.move", "params": params}));
+    assert_eq!(surface_bodies(&old).iter().map(|(_, surface)| *surface).collect::<Vec<_>>(), [true, true]);
+}
+
 /// A 120 x 120 x 10 plate (144000 mm³, 6 faces), the start of the face pattern tests (#32080).
 fn a_face_pattern_plate() -> Session {
     let mut s = Session::default();

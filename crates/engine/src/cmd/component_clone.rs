@@ -739,7 +739,10 @@ fn freeze_body_snapshot(
         return Err(bad(CMD, mesh_error));
     }
     let offset = source.model_body_offset(base).copied().unwrap_or(solidcraft_doc::IDENTITY);
-    let geometry = solidcraft_kernel::transform_matrix(&base.body, offset)?;
+    // A closed surface body is one by the model's mark, which the kernel's record does not hold:
+    // its shell is written as a surface, so the copy is no solid (#39649).
+    let shape = base.exchange_body()?;
+    let geometry = solidcraft_kernel::transform_matrix(&shape, offset)?;
     // Kept as the kernel's own record, face for face: written to STEP and read back, an imported
     // body that needs repair came back as another shape, and a large component took minutes
     // (#35940, #27695).
@@ -2175,8 +2178,15 @@ fn build_to(
     for body in state.bodies.iter().filter(|b| selected.contains(&source.model_body_component(b))) {
         let new = bodies.get(&body.name).ok_or_else(|| bad(CMD, format!("body {} has no clone identity", body.name)))?;
         let cloned = copied_bodies.get(new.as_str()).ok_or_else(|| bad(CMD, format!("copy did not reproduce body {}", body.name)))?;
-        let a = solidcraft_kernel::transform_matrix(&body.body, *source.model_body_offset(body).unwrap_or(&solidcraft_doc::IDENTITY))?;
-        let b = solidcraft_kernel::transform_matrix(&cloned.body, *scratch.doc.model_body_offset(cloned).unwrap_or(&solidcraft_doc::IDENTITY))?;
+        // An independent base of a closed surface body holds a surface shell where the source has a
+        // solid's record and the model's mark: compared as the surface bodies both are.
+        let (shape, again) = if body.body.is_surface() == cloned.body.is_surface() {
+            (std::borrow::Cow::Borrowed(&body.body), std::borrow::Cow::Borrowed(&cloned.body))
+        } else {
+            (body.exchange_body()?, cloned.exchange_body()?)
+        };
+        let a = solidcraft_kernel::transform_matrix(&shape, *source.model_body_offset(body).unwrap_or(&solidcraft_doc::IDENTITY))?;
+        let b = solidcraft_kernel::transform_matrix(&again, *scratch.doc.model_body_offset(cloned).unwrap_or(&solidcraft_doc::IDENTITY))?;
         // The copy holds the very record the source has where it stands: every measure below would
         // agree, and measuring takes most of a large paste. `cloned`, not `b`: moving a body by
         // nothing can still round its record.

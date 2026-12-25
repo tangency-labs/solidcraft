@@ -6504,6 +6504,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         profile_frame,
         plate_face_history,
         closed_surface_models,
+        keeps_closed_surfaces,
         kind,
     } = a;
     let (
@@ -6544,6 +6545,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
         && *closed_surface_models == b.closed_surface_models
+        && *keeps_closed_surfaces == b.keeps_closed_surfaces
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -27759,7 +27761,7 @@ fn pattern_bodies(
             copy_modelled_threads(st, &p.mb.name, &name, f.id, &local, false)?;
             st.threads.extend(threads);
             copy_sheet(st, &p.mb.name, &name, &local);
-            let mut mb = ModelBody::traced_new(name, copy, f.id);
+            let mut mb = copied_body(f, &p.mb, name, copy);
             // A copy is its source moved: it is drawn from the source's triangles and display plans,
             // moved, rather than meshed and planned again for every copy. Its measure is the
             // source's one measure moved (the copy's own exact box).
@@ -33773,7 +33775,7 @@ fn replay_planned(
                     if number_members && let Some((named, _)) = &mut produced {
                         record_pattern_output(named, &name, output, placements_per_copy * copy_list.len(), first_member);
                     }
-                    st.bodies.push(ModelBody::traced_new(name, moved, f.id));
+                    st.bodies.push(copied_body(f, mb, name, moved));
                     if keep_output_slots {
                         made_slots.push(slot);
                     }
@@ -37266,7 +37268,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::BodyTransfer { bodies, from, to, transform } => {
-            crate::body_transfer::evaluate(doc, st, &crate::plain(bodies), *from, *to, *transform)
+            crate::body_transfer::evaluate(doc, st, f, &crate::plain(bodies), *from, *to, *transform)
         }
         FeatureKind::SheetBase { .. }
         | FeatureKind::SheetContour { .. }
@@ -38734,8 +38736,7 @@ fn eval_feature_kind(
                             copy_modelled_threads(st, &p.mb.name, &name, f.id, &p.copy, true)?;
                             st.threads.extend(threads);
                             copy_sheet(st, &p.mb.name, &name, &p.copy);
-                            let mut body = ModelBody::traced_new(name, *mirrored, f.id);
-                            body.sheet = p.mb.sheet;
+                            let mut body = copied_body(f, &p.mb, name, *mirrored);
                             if !placements.is_empty() {
                                 body.mirrored_mesh = placed_mesh::PlacedMesh::mirrored(&p.mb, &body.body, &p.copy).map(Arc::new);
                             }
@@ -39596,7 +39597,7 @@ fn eval_feature_kind(
                         let traced = moved_copy(&mb, nb, 1);
                         let name = copy_body_name(st, f, output, &mb.name);
                         copy_sheet(st, &mb.name, &name, &motion);
-                        let mut copy_mb = ModelBody::traced_new(name, traced, f.id);
+                        let mut copy_mb = copied_body(f, &mb, name, traced);
                         copy_mb.repair_issue = mb.repair_issue.as_ref().map(|issue| retarget_repair_issue(issue, &mb.name, &copy_mb.name));
                         st.bodies.push(copy_mb);
                     } else if let Some(slot) = st.bodies.get_mut(i) {
@@ -40255,6 +40256,14 @@ fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool, before: Ve
 /// named after the source's.
 fn moved_copy(source: &ModelBody, copy: Body, instance: usize) -> Traced {
     Traced::step(copy, &[&source.before_as(crate::lineage::Operand::Copy { body: source.name.clone(), instance })])
+}
+
+/// The body `f` makes of `copy`, a moved copy of `source` ([`moved_copy`]): the one place every
+/// copy of a whole body is made, so a copy is the kind of body its source is (#39649).
+fn copied_body(f: &Feature, source: &ModelBody, name: String, copy: Traced) -> ModelBody {
+    let mut body = ModelBody::traced_new(name, copy, f.id);
+    body.sheet = f.keeps_as_surface(source);
+    body
 }
 
 /// Meshes validated by the import reader for a newly added MeshImport feature.
