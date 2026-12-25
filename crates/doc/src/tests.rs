@@ -3676,6 +3676,59 @@ fn a_damaged_library_receipt_reads_as_damaged_and_is_not_saved() {
     assert!(read.user_materials[0].origin.as_ref().is_some_and(|o| !o.is_damaged()), "the well-formed receipt reads");
 }
 
+/// #39531: a component's origin saves and reads back, and a component without one saves no `origin`
+/// key. One in a shape no origin has never stops the design from opening: it reads as none.
+#[test]
+fn a_part_origin_saves_reads_back_and_is_none_when_damaged() {
+    use crate::part_origin::PartOrigin;
+    let mut doc = Document::new("origins");
+    let bolt = doc.add_component(Some("Bolt"), 0).unwrap();
+    assert!(!doc.to_json().contains("\"origin\""), "a design without origins saves none");
+    let origin = PartOrigin {
+        library: "maker.fasteners".into(),
+        name: Some("Fasteners".into()),
+        version: "1.2.0".into(),
+        author: Some("A Maker".into()),
+        license: Some("MIT".into()),
+        repository: None,
+        tag: Some("v1.2.0".into()),
+        file: "Fasteners/M3/bolt.sc".into(),
+        sha256: "a".repeat(64),
+    };
+    let before = doc.clone();
+    doc.set_part_origin(bolt, Some(origin.clone())).unwrap();
+    assert!(doc.differs_only_in_part_properties(&before), "an origin changes no geometry");
+    let back = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(back.part_origin(bolt), Some(&origin));
+    assert!(doc.set_part_origin(0, Some(origin.clone())).is_err(), "the design itself has none");
+    assert!(doc.set_part_origin(bolt, Some(PartOrigin { file: "../bolt.sc".into(), ..origin })).is_err());
+    let saved: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    let mut damaged = vec![serde_json::json!("MIT"), serde_json::json!(7), serde_json::json!([]), serde_json::json!({"library": "x"})];
+    for (key, value) in [
+        ("library", serde_json::json!("x".repeat(100_000))),
+        ("license", serde_json::json!("MIT\u{1b}[2J")),
+        ("author", serde_json::json!("A\nB")),
+        ("name", serde_json::json!("\u{202e}TIM")),
+        ("version", serde_json::json!(1.2)),
+        ("version", serde_json::json!(" ")),
+        ("file", serde_json::json!("/etc/passwd")),
+        ("file", serde_json::json!("a/../../b.sc")),
+        ("sha256", serde_json::json!("A".repeat(64))),
+        ("sha256", serde_json::Value::Null),
+    ] {
+        let mut origin = saved["components"][0]["origin"].clone();
+        origin[key] = value;
+        damaged.push(origin);
+    }
+    for origin in damaged {
+        let mut file = saved.clone();
+        file["components"][0]["origin"] = origin;
+        let read = Document::from_json(&file.to_string()).unwrap();
+        assert_eq!(read.part_origin(bolt), None, "{}", file["components"][0]["origin"]);
+        assert!(!read.to_json().contains("\"origin\""));
+    }
+}
+
 #[test]
 fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     use crate::appearance::Look;

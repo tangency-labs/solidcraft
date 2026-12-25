@@ -31,6 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use solidcraft_doc::joints::{Coupling, Joint, JointOrigin, MotionLink, Size};
+use solidcraft_doc::part_origin::PartOrigin;
 use solidcraft_doc::{Document, LinkTree, Mat, Metadata, ModelState};
 
 use crate::{EngineError, Result, Session};
@@ -44,6 +45,8 @@ pub(super) struct SourceComponent {
     pub parent: u64,
     pub metadata: Metadata,
     pub properties: BTreeMap<String, String>,
+    /// The published library that design took it from.
+    pub origin: Option<PartOrigin>,
 }
 
 /// One of the linked design's placements.
@@ -177,6 +180,7 @@ impl SourceTree {
                         parent: c.parent,
                         metadata: c.metadata.clone(),
                         properties: c.properties.clone(),
+                        origin: c.origin.clone(),
                     });
                     queue.push_back(c.id);
                 }
@@ -691,6 +695,10 @@ fn sync_doc_inner(
             }
             if x.properties != c.properties {
                 x.properties.clone_from(&c.properties);
+                changed = true;
+            }
+            if x.origin != c.origin {
+                x.origin.clone_from(&c.origin);
                 changed = true;
             }
             if x.parent != parent {

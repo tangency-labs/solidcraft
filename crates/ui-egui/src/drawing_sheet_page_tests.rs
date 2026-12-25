@@ -9078,6 +9078,65 @@ fn parts_list_panel_renumber_closes_the_gaps_in_one_step() {
     assert!(table_of(&h, id).id == id && crate::scenario::handle_at("drawing:parts_list:row_height").is_some(), "the card stays open");
 }
 
+/// Source and license adds its columns with Apply, before the column only the editor reads, and
+/// takes them out again, with a filter and a typed cell on one: the list is then as it was.
+#[test]
+fn parts_list_panel_source_box_adds_and_removes_its_columns() {
+    use solidcraft_engine::doc::drawing::table::source_columns;
+    let mut h = assembly_sheet();
+    // Room for the three columns the box adds to the card, so that the box stays in sight.
+    h.call("ui.resize", json!({"width": 1400, "height": 1600}));
+    let id = list_with_panel(&mut h);
+    let before = table_of(&h, id);
+    let sources = source_columns().len();
+    assert_eq!(sources, 3);
+    h.step(&json!({"click": {"handle": "drawing:parts_list:sources"}})).unwrap();
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    let with = table_of(&h, id).table.columns;
+    assert_eq!(with.len(), before.table.columns.len() + sources);
+    assert!(source_columns().iter().all(|source| with.iter().any(|column| column.name == source.name)));
+    assert_eq!(with.last().map(|column| &column.name), before.table.columns.last().map(|column| &column.name));
+    let license = &source_columns()[2].name;
+    let set = json!({"filter": {"text": [{"column": license, "contains": "MIT"}]}, "overrides": [{"row": "a", "column": license, "text": "x"}]});
+    h.call("engine.execute", json!({"command": "drawing.table.edit", "params": {"table": solidcraft_engine::doc::ids::encode(id), "set": set}}));
+    h.frames(3);
+    assert_eq!(table_of(&h, id).table.overrides.len(), 1);
+    h.step(&json!({"click": {"handle": "drawing:parts_list:sources"}})).unwrap();
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(table_of(&h, id), before);
+}
+
+/// A list with a column of the user's own named `source` shows the box unticked: ticking it adds the
+/// three columns beside that one, and unticking it gives the list back.
+#[test]
+fn parts_list_panel_source_box_leaves_a_column_of_the_same_name_alone() {
+    let mut h = assembly_sheet();
+    h.call("ui.resize", json!({"width": 1400, "height": 1600}));
+    let id = list_with_panel(&mut h);
+    let mut columns = table_of(&h, id).table.columns;
+    let mut own = columns[0].clone();
+    (own.name, own.heading) = ("source".into(), "BOUGHT AT".into());
+    columns.insert(0, own);
+    h.call(
+        "engine.execute",
+        json!({"command": "drawing.table.edit", "params": {"table": solidcraft_engine::doc::ids::encode(id), "set": {"columns": columns}}}),
+    );
+    h.frames(3);
+    let before = table_of(&h, id);
+    assert_eq!(before.table.columns[0].heading, "BOUGHT AT");
+    for added in [3, 0] {
+        h.step(&json!({"click": {"handle": "drawing:parts_list:sources"}})).unwrap();
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.frames(3);
+        let now = table_of(&h, id);
+        assert_eq!(now.table.columns.len(), before.table.columns.len() + added);
+        assert_eq!(now.table.columns[0], before.table.columns[0]);
+    }
+    assert_eq!(table_of(&h, id), before);
+}
+
 /// A row height or width that isn't a size the list can have, or no column shown, is refused
 /// before anything is sent: the list and the undo steps stay as they were.
 #[test]

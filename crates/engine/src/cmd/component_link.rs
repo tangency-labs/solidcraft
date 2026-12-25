@@ -35,6 +35,7 @@ use crate::schema::component_link::{
     MovedOccurrence, RelinkParams, RelinkResult, RemovedMotionLink, ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams,
     SetLinkParametersResult, UpdateLinksParams, UpdateLinksResult,
 };
+use crate::schema::part_origin::PartOriginInfo;
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -115,7 +116,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          without joints stays rigid) → joints; with reuse and a link to the file there already → occurrence, component, and \
          warnings when `structure` is not how that link keeps the design (component.link_mode changes a link); a design with more \
          components than a link keeps (5000, or 20000 occurrences) is refused with `structure: true`, and with `flexible` alone \
-         comes in as one component, with a warning",
+         comes in as one component, with a warning. A file in a parts library installed from the Workshop also notes where it came \
+         from on the new component (component.links and component.metadata give it as origin)",
     ),
     CommandSpec::new("component.update_links", "Update Links", crate::checked!("component.update_links", update_links))
         .icon("update")
@@ -223,7 +225,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          reads it again; null when not found or the link is older than this record), structure (whether the link keeps the linked \
          design's components as components inside the linked one), flexible (its flexible occurrences, by id), then host (the \
          network location); state (missing, unreadable, not_allowed: a network location not allowed or outside the folders this \
-         agent may use) and reason when the file can't be reached",
+         agent may use) and reason when the file can't be reached; origin? (the installed parts library it was inserted from: \
+         library, name?, version, author?, license?, repository?, tag?, file, sha256 of the file then), and with it \
+         origin_changed (whether the linked file's bytes are no longer those; null when the file can't be read)",
     ),
 ];
 
@@ -5223,6 +5227,9 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         c.metadata = metadata.clone();
         c.properties = free_properties(&metadata);
     }
+    if let Some(origin) = source.file().and_then(|file| crate::library_record::origin_of(file, &bytes)) {
+        s.doc_mut().set_part_origin(comp, Some(origin))?;
+    }
     let source_names = sf.body_names.clone();
     let id = s.doc_mut().add_feature(sf.kind, Some(&name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
@@ -7962,6 +7969,16 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let poses_before = snapshot_occurrence_poses(s);
     let records_before = RelinkRecords::of(s);
     let (path, geometry_changed, mut warnings, _) = take_design(s, comp, &link, &file, configuration, keep, sync, cmd)?;
+    // The component shows this file now: where it came from is this file's origin, or none.
+    let origin = crate::library_record::origin_of(&file, &bytes);
+    // The bodies come from a read of their own: an origin holds the digest of that same file.
+    let taken = s.doc.links.get(&comp).and_then(|link| link.file_sha256.as_deref());
+    if origin.is_some() && taken.is_some_and(|kept| !FileDigests::of(&bytes, false).matches_with_bytes(kept, &bytes)) {
+        return Err(bad(cmd, "the file was saved again while it was being read; relink it again"));
+    }
+    if s.doc.part_origin(comp) != origin.as_ref() {
+        s.doc_mut().set_part_origin(comp, origin)?;
+    }
     // Every joint and motion link the relink removed is named, with why.
     let (removed_joints, removed_motion_links) = records_before.removed(s, &mut warnings);
     // Report the solver's diagnostics and any per-joint frame deviations or occurrence pose
@@ -9198,11 +9215,40 @@ enum ListEntry {
     },
 }
 
+/// Whether the file component `component` is linked to is no longer the one its origin records:
+/// `None` when it has no origin or no link, the file isn't found or may not be read, or the link is
+/// one whose file is not read to list it ([`left_out`]).
+fn origin_changed(s: &Session, component: u64) -> Option<bool> {
+    let origin = s.doc.part_origin(component)?;
+    let link = s.doc.links.get(&component).filter(|link| !link.path.is_empty() && !left_out(&s.doc, component, link))?;
+    let own = s.path.as_deref();
+    if link_refusal(own, &link.path).is_some() {
+        return None;
+    }
+    let file = resolve(own, &link.path);
+    let any = link.importer.is_some();
+    // An importer's file outside the design's folder waits for its folder to be allowed.
+    if any && importer_file_refusal(s, &file).is_some() {
+        return None;
+    }
+    file_sha256_against(&file, own, any, &origin.sha256).map(|now| now != origin.sha256)
+}
+
+/// The origin of component `component` and whether its file changed since, as replies give them:
+/// neither for a component without one.
+pub(super) fn origin_reply(s: &Session, component: u64) -> (Option<PartOriginInfo>, Option<Option<bool>>) {
+    match s.doc.part_origin(component) {
+        Some(origin) => (Some(PartOriginInfo::from(origin)), Some(origin_changed(s, component))),
+        None => (None, None),
+    }
+}
+
 /// `component.links`: every linked component with its design file, whether the file is there and
 /// still what this design last read, and how the link keeps the design.
 fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
     let own = s.path.as_deref();
     let comp_names: std::collections::HashMap<u64, String> = s.doc.components.iter().map(|c| (c.id, c.name.clone())).collect();
+    let with_origin: std::collections::HashSet<u64> = s.doc.components.iter().filter(|c| c.origin.is_some()).map(|c| c.id).collect();
     let mut entries: Vec<ListEntry> = Vec::with_capacity(s.doc.links.len());
     let mut unique_shown: Vec<String> = Vec::new();
     let mut seen_shown = std::collections::HashSet::new();
@@ -9278,14 +9324,15 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
         let mut digest_meta: std::collections::HashMap<(PathBuf, bool), DigestJobMeta> = std::collections::HashMap::new();
         let mut digest_keys: Vec<(PathBuf, bool)> = Vec::new();
         for entry in &entries {
-            let ListEntry::LookUp { shown, abs, any, kept_sha256, is_left_out, .. } = entry else { continue };
+            let ListEntry::LookUp { c, shown, abs, any, kept_sha256, is_left_out, .. } = entry else { continue };
             if *is_left_out || kept_sha256.is_none() {
                 continue;
             }
             let Some((Some(true), _, stamp)) = statuses.get(shown) else {
                 continue;
             };
-            let needs = kept_sha256.as_deref().is_some_and(|k| !k.starts_with(CONTENT_DIGEST_PREFIX));
+            // An origin keeps the file's whole digest, so both are worked out in one reading.
+            let needs = with_origin.contains(c) || kept_sha256.as_deref().is_some_and(|k| !k.starts_with(CONTENT_DIGEST_PREFIX));
             let key = (abs.clone(), *any);
             match digest_meta.entry(key.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut existing) => {
@@ -9362,12 +9409,14 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
         let structure = s.doc.links.get(&c).is_some_and(|link| link.tree.is_some());
         (structure, flexible_occurrences(s, c))
     };
+    let taken_from = |c: u64| if with_origin.contains(&c) { origin_reply(s, c) } else { (None, None) };
     let links: Vec<LinkInfo> = entries
         .into_iter()
         .map(|entry| match entry {
             ListEntry::Empty { c, name, configuration } => {
                 recorded_stamps.insert(c, None);
                 let (structure, flexible) = keeping(c);
+                let (origin, origin_changed) = taken_from(c);
                 LinkInfo::Looked {
                     component: c,
                     configuration,
@@ -9381,11 +9430,14 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     flexible,
                     state: None,
                     reason: None,
+                    origin,
+                    origin_changed,
                 }
             }
             ListEntry::ImporterNotAllowed { c, name, configuration, importer, path, shown, reason } => {
                 recorded_stamps.insert(c, None);
                 let (structure, flexible) = keeping(c);
+                let (origin, origin_changed) = taken_from(c);
                 LinkInfo::Looked {
                     component: c,
                     configuration,
@@ -9399,10 +9451,13 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     flexible,
                     state: Some(LinkState::NotAllowed),
                     reason: Some(reason),
+                    origin,
+                    origin_changed,
                 }
             }
             ListEntry::Network { c, name, configuration, importer, path, shown, host } => {
                 recorded_stamps.insert(c, None);
+                let (origin, origin_changed) = taken_from(c);
                 LinkInfo::Network {
                     component: c,
                     configuration,
@@ -9414,10 +9469,13 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     state: LinkState::NotAllowed,
                     reason: format!("on the network location \\\\{host}, which is not allowed"),
                     host,
+                    origin,
+                    origin_changed,
                 }
             }
             ListEntry::Device { c, name, configuration, importer, path, shown } => {
                 recorded_stamps.insert(c, None);
+                let (origin, origin_changed) = taken_from(c);
                 LinkInfo::Device {
                     component: c,
                     configuration,
@@ -9428,6 +9486,8 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     found: None,
                     state: LinkState::Unreadable,
                     reason: "names a device, not a file".into(),
+                    origin,
+                    origin_changed,
                 }
             }
             ListEntry::LookUp { c, name, configuration, importer, path, shown, abs, any, kept_sha256, is_left_out } => {
@@ -9470,6 +9530,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     None => (None, None),
                 };
                 let (structure, flexible) = keeping(c);
+                let (origin, origin_changed) = taken_from(c);
                 LinkInfo::Looked {
                     component: c,
                     configuration,
@@ -9483,6 +9544,8 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     flexible,
                     state,
                     reason,
+                    origin,
+                    origin_changed,
                 }
             }
         })
@@ -14644,6 +14707,20 @@ mod tests {
         let mut opened = Session::default();
         run(&mut opened, "doc.open", json!({"path": &assembly, "linked_bodies": "folder"}));
         assert!(opened.doc.links.iter().all(|(&c, l)| left_out(&opened.doc, c, l)), "both links must be left out");
+        // One came from an installed library: its file is not read to say whether it changed.
+        let from_library = *opened.doc.links.iter().find(|(_, link)| link.path.ends_with("part_a.sc")).unwrap().0;
+        let origin = solidcraft_doc::part_origin::PartOrigin {
+            library: "maker.parts".into(),
+            name: None,
+            version: "1.2.0".into(),
+            author: None,
+            license: Some("MIT".into()),
+            repository: None,
+            tag: None,
+            file: "part_a.sc".into(),
+            sha256: "a".repeat(64),
+        };
+        opened.doc_mut().set_part_origin(from_library, Some(origin)).unwrap();
         let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_file_digests();
         let calls_before = solidcraft_io::vfs::file_calls();
@@ -14653,6 +14730,7 @@ mod tests {
         assert_eq!(solidcraft_io::vfs::file_calls() - calls_before, 2, "one stat per unique left-out link");
         let rows = listed["links"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "{listed}");
+        assert_eq!((&rows[0]["origin"]["library"], &rows[0]["origin_changed"]), (&json!("maker.parts"), &Value::Null), "{listed}");
         assert_eq!(
             (rows[0]["name"].as_str(), &rows[0]["found"], &rows[0]["changed"], &rows[0]["state"]),
             (Some("LeftA"), &json!(true), &json!(true), &Value::Null)

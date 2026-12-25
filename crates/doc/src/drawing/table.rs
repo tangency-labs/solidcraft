@@ -176,6 +176,13 @@ impl PartsList {
             if !row.finish.is_empty() {
                 fields.insert("finish".to_string(), row.finish.clone());
             }
+            // Which published library the part came from, under names of their own: a part's free
+            // property `source` or `license` stays what its column shows.
+            for (key, value) in SOURCE_KEYS.into_iter().zip([&row.source, &row.source_version, &row.license]) {
+                if !value.is_empty() {
+                    fields.insert(key.to_string(), value.clone());
+                }
+            }
             // In one of the row it is listed under, as a list reads; `count` has them all.
             let quantity = match row.each_quantity.unwrap_or(row.quantity) {
                 Quantity::Count => Some(row.each.to_string()),
@@ -288,6 +295,16 @@ impl Kind {
         };
         Place::Anchor { corner, offset_mm: [0.0, 0.0] }
     }
+}
+
+/// The row values, and the columns, that say which published library a part came from.
+const SOURCE_KEYS: [&str; 3] = ["library_source", "library_version", "library_license"];
+
+/// The columns that say which published library a row's parts came from, that library's version and
+/// the license it states. A new parts list has none of them.
+pub fn source_columns() -> [Column; 3] {
+    let [source, version, license] = SOURCE_KEYS;
+    [column(source, "SOURCE", HAlign::Left), column(version, "SOURCE VERSION", HAlign::Left), column(license, "LICENSE", HAlign::Left)]
 }
 
 fn sized(column: Column, width_mm: f64) -> Column {

@@ -63,6 +63,9 @@ fn bom_row(id: u64, item: u32, count: u64) -> bom::Row {
         description: String::new(),
         revision: String::new(),
         finish: String::new(),
+        source: String::new(),
+        source_version: String::new(),
+        license: String::new(),
         properties: Default::default(),
         materials: Vec::new(),
         statics: Vec::new(),
@@ -80,6 +83,27 @@ fn bom_of(rows: Vec<bom::Row>) -> Bom {
     let mut list = Bom::default();
     list.rows = rows;
     list
+}
+
+/// Where a part came from is a row's to show, in columns a new list doesn't have; a part's free
+/// property `source` keeps its own column, with an origin or without.
+#[test]
+fn a_rows_source_shows_in_columns_a_new_list_does_not_have() {
+    let mut bought = bom_row(7, 1, 4);
+    (bought.source, bought.source_version, bought.license) = ("Fasteners".into(), "1.2.0".into(), "MIT".into());
+    bought.properties.insert("source".into(), "Stores".into());
+    let mut own = bom_row(8, 2, 1);
+    own.properties.insert("source".into(), "Shop".into());
+    let list = parts_list(MassFormat::default());
+    let rows = list.rows(&bom_of(vec![bought, own]), "mm");
+    let field = |row: usize, key: &str| rows[row].fields.get(key).map(String::as_str);
+    let origin = |row: usize| source_columns().map(|column| field(row, &column.name));
+    assert_eq!((origin(0), field(0, "source")), ([Some("Fasteners"), Some("1.2.0"), Some("MIT")], Some("Stores")));
+    assert_eq!((origin(1), field(1, "source")), ([None; 3], Some("Shop")));
+    let mut table = Kind::PartsList(list).default_table();
+    assert!(!table.columns.iter().any(|c| source_columns().iter().any(|s| s.name == c.name)));
+    table.columns.extend(source_columns());
+    table.validate().unwrap();
 }
 
 /// Every value of a row reads as a list shows it, a value it hasn't got is left out for the table to

@@ -77,7 +77,8 @@ pub(super) fn component(s: &mut Session, p: &Value) -> Result<Value> {
         com: o.com,
         inertia: o.inertia,
     });
-    super::reply(PropertiesResult { component: id, name, properties, physical_override, param_warnings: Vec::new() })
+    let (origin, origin_changed) = crate::cmd::component_link::origin_reply(s, id);
+    super::reply(PropertiesResult { component: id, name, properties, physical_override, origin, origin_changed, param_warnings: Vec::new() })
 }
 
 pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
@@ -105,7 +106,11 @@ pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         .occurrence_placement_with(&path, &s.uncaptured_moves())
         .ok()
         .map(|p| OccurrencePlacement { in_parent: pose(&p.local), world: pose(&p.world) });
-    super::reply(OccurrencePropertiesResult { occurrence: id, name, properties, placement, placements, param_warnings: Vec::new() })
+    // One part's: several measured together have no single source.
+    let component = doc.occurrences.iter().find(|o| o.id == id && with.is_empty()).map(|o| o.component);
+    let (origin, origin_changed) = component.map_or((None, None), |component| crate::cmd::component_link::origin_reply(s, component));
+    let param_warnings = Vec::new();
+    super::reply(OccurrencePropertiesResult { occurrence: id, name, properties, placement, placements, origin, origin_changed, param_warnings })
 }
 
 /// The most placements `with` takes: a selection, not a design's every placement.

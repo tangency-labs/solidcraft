@@ -1,5 +1,5 @@
 //! The Bill of Materials panel: `assembly.bom`'s rows (flat or top level, grouped by part
-//! number or by definition, a part's sub-parts in its row or not), with Export CSV… and Export
+//! number or by definition, a part's sub-parts in its row or not, where each part came from or not), with Export CSV… and Export
 //! JSON…. Picking a row edits its part
 //! number, description and revision (`metadata::BOM_KEYS`), a typed-in material and the finish (with a
 //! list of common finishes) through one `component.metadata.set`
@@ -28,8 +28,10 @@ pub struct BomPanel {
     pub by_definition: bool,
     /// A part with a part number keeps its sub-parts (a bolt's washers and nut) in its row.
     pub group_children: bool,
-    /// The rows for (design revision, top, by_definition, group_children).
-    cache: Option<(u64, [bool; 3], Rc<Value>)>,
+    /// Columns for the published library each part came from, its version and its license.
+    pub sources: bool,
+    /// The rows for (design revision, top, by_definition, group_children, sources).
+    cache: Option<(u64, [bool; 4], Rc<Value>)>,
     /// The picked row's index, its fields as edited (one for each of [`edit_keys`]), and what each of
     /// its components holds as far as Apply knows: the row's fields when it was picked, then what
     /// Apply last wrote to that component (by component id). A row grouped by part number shows the
@@ -82,13 +84,13 @@ impl BomPanel {
 
     fn params(&self) -> Value {
         json!({"levels": if self.top { "top" } else { "flat" }, "group_by": [if self.by_definition { "definition" } else { "part_number" }],
-            "group_children": self.group_children})
+            "group_children": self.group_children, "sources": self.sources})
     }
 
     /// The bill of materials for the design as it is now (computed again only after a change).
     fn rows(&mut self, app: &mut SolveApp) -> Rc<Value> {
         let revision = app.session.revision;
-        let key = [self.top, self.by_definition, self.group_children];
+        let key = [self.top, self.by_definition, self.group_children, self.sources];
         if let Some((r, k, v)) = &self.cache
             && (*r, *k) == (revision, key)
         {
@@ -140,6 +142,9 @@ fn text(row: &Value, k: &str) -> String {
 
 /// The value columns after the item picker.
 const COLUMN_KEYS: [&str; 7] = ["part_number", "description", "count", "revision", "definition", MATERIAL, FINISH];
+
+/// The columns after them while the panel shows where the parts came from.
+const SOURCE_KEYS: [&str; 3] = ["source", "source_version", "license"];
 
 /// The keys a picked row edits, in the order of [`BomPanel::fields`]: [`BOM_KEYS`], then the static
 /// material and the finish.
@@ -324,6 +329,13 @@ fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
         let response = crate::ui_kit::checkbox(ui, tr!("bom.group_children"), &mut d.group_children);
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
     });
+    // The rows stay the same ones, so the picked row stays picked.
+    ui.push_id("bom-sources", |ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        let response = crate::ui_kit::checkbox(ui, tr!("bom.sources"), &mut d.sources);
+        solidcraft_ui_registry::publish_target("bom:sources", response.rect);
+        crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+    });
     if was != (d.top, d.by_definition, d.group_children) {
         d.clear_pick();
     }
@@ -356,7 +368,7 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
         part_width = part_width.max(ui_kit::ContentWidth::label(ui, &text(row, "part_number")));
         qty_width = qty_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "count")));
     }
-    let columns = vec![
+    let mut columns = vec![
         ui_kit::Column::new(tr!("bom.column.item"), 0.0).min_content_width(item_width.min(t.control_height * 2.0)),
         ui_kit::Column::new("Part number", 0.0).min_content_width(part_width.min(available * 0.3)),
         ui_kit::Column::new("Description", 1.0).flex().min_content_width(ui_kit::ContentWidth::label(ui, "Description") + t.space_4),
@@ -366,7 +378,14 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
         ui_kit::Column::new("Material", 0.0),
         ui_kit::Column::new(tr!("ui.design_properties.finish"), 0.0),
     ];
-    let keys = COLUMN_KEYS.to_vec();
+    let mut keys = COLUMN_KEYS.to_vec();
+    if d.sources {
+        keys.extend(SOURCE_KEYS);
+        columns.extend(
+            [tr!("ui.part_origin.title"), tr!("bom.column.source_version"), tr!("ui.design_properties.license")]
+                .map(|heading| ui_kit::Column::new(heading, 0.0)),
+        );
+    }
     // Every column stays reachable: a narrow panel scrolls the table sideways.
     // Inline labels retain native text selection and copying; only parent items pick a part.
     let rest = |cells: &mut ui_kit::TableRow<'_>, row: &Value| {
@@ -540,6 +559,10 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
         h.frames(2);
         assert!(h.widget("PL-100").is_some(), "the list follows the change");
+        assert!(h.widget("Source version").is_none(), "off until asked for");
+        h.step(&json!({"click": {"handle": "bom:sources"}})).unwrap();
+        h.frames(2);
+        assert!(h.widget("Source version").is_some());
     }
 
     #[test]

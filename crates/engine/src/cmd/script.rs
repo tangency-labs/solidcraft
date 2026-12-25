@@ -51,7 +51,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
          features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
          design does not have. Also listed in omitted, having no step: drawings, notes, design notes, model annotations, welds, \
-         weld standard and symbol appearance, bodies excluded from mass, component mass overrides, joint dynamics, \
+         weld standard and symbol appearance, bodies excluded from mass, component mass overrides, component origins, joint dynamics, \
          BOM types of placed parts, saved BOM item numbers, intended contacts, links from mirrored parts to their sources, \
          named selections, spur gear settings, collision shapes, edge display of bodies, construction plane sizes, \
          the design's Front and Top, plugin data, render settings, bend notes, plugin screens, the materials imported files gave their bodies",
@@ -671,7 +671,7 @@ script_fields! {
 script_fields! {
     solidcraft_doc::Component,
     handled: [id, name, parent, metadata, properties, name_split],
-    reported: [identification_color, identification_color_index, physical_override],
+    reported: [identification_color, identification_color_index, physical_override, origin],
     other: [history_hidden],
 }
 script_fields! {
@@ -721,6 +721,7 @@ fn timeline_steps(
         (doc.weld_symbol_look.is_none(), "weld symbol appearance (weld.symbol.look)"),
         (doc.massless_bodies.is_empty(), "bodies excluded from mass (body.mass)"),
         (doc.components.iter().all(|c| c.physical_override.is_none()), "component mass overrides (component.physical_override)"),
+        (doc.components.iter().all(|c| c.origin.is_none()), "component origins (the library a part came from)"),
         (doc.assembly.joints.iter().all(|j| j.dynamics.iter().all(Option::is_none)), "joint dynamics (joint.dynamics)"),
         (doc.occurrences.iter().all(|o| o.bom_type.is_none()), "BOM types of placed parts (occurrence.bom_type)"),
         (doc.assembly.item_numbers.is_empty(), "saved BOM item numbers (assembly.bom.item.set)"),

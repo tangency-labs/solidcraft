@@ -450,7 +450,7 @@ fn start_download(app: &mut SolveApp, ctx: &egui::Context, item: Resolved) {
             let result = fetched.and_then(|(path, file)| match worker.kind {
                 Kind::Part => {
                     let root = library_root.ok_or_else(|| Refusal::Download("no data folder".into()))?;
-                    let folder = library::install_file(file, &root, &worker.id, &worker.version.to_string());
+                    let folder = library::install_file(file, &root, &worker.id, &worker.version.to_string(), Some(&library::record_of(&worker)));
                     let _ = std::fs::remove_file(&path);
                     let _ = std::fs::remove_dir(&dir);
                     // Unpacked from the checked handle: nothing left to check before use.
