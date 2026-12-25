@@ -1,6 +1,6 @@
 //! Solid feature commands: extrude, revolve, fillet, chamfer, primitives, combine, move.
 
-use cad_values::Vec3;
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::{

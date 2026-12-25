@@ -9,7 +9,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::Document;
-use solidcraft_geom::MeshGeom;
+use solidcraft_geom::{MeshGeom, Vec3Geom};
 
 use crate::Session;
 
@@ -219,7 +219,7 @@ fn a_moved_profile_stands_the_offset_away_all_round() {
     for (name, draw, inside) in shapes {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [-30, -30, 0], "body_name": "Hub"}));
-        sketch(&mut s, "Shape", |s| draw(s));
+        sketch(&mut s, "Shape", draw);
         let pick = json!([{"point": inside}]);
         let part = json!({"sketch": "Shape", "profiles": pick, "from": [0, 0, -5], "distance": 20, "operation": "new", "body_name": "Part"});
         run(&mut s, "solid.extrude", part);

@@ -128,7 +128,7 @@ fn bevels(pieces: &[Seg2], distance: f64) -> Vec<Seg2> {
     let mut first = pieces.first();
     for (i, piece) in pieces.iter().enumerate() {
         let next = pieces.get(i + 1).filter(|next| met(piece, next));
-        let after = next.or(first.filter(|first| met(piece, first)));
+        let after = next.or_else(|| first.filter(|first| met(piece, first)));
         if next.is_none() {
             first = pieces.get(i + 1);
         }
