@@ -436,6 +436,42 @@ pub fn outside_convex(boundary: &Loop2, corners: &[Vec2], margin: f64) -> Vec<Lo
     parts
 }
 
+/// The part of `boundary` (lines and arcs) inside the convex polygon `corners` (counter-clockwise)
+/// or no more than `margin` outside each of its sides, as [`clip_half_plane`] makes it. A side of
+/// no length bounds nothing, and a polygon of fewer than three corners holds nothing.
+#[must_use]
+pub fn inside_convex(boundary: &Loop2, corners: &[Vec2], margin: f64) -> Loop2 {
+    if corners.len() < 3 {
+        return Loop2::default();
+    }
+    corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .fold(boundary.clone(), |inside, (a, b)| {
+            let out = -(*b - *a).perp();
+            let length = out.length();
+            if length.is_nan() || length <= EPS {
+                return inside;
+            }
+            clip_half_plane(&inside, *a + out * (margin / length), out)
+        })
+}
+
+/// How far each of `points` lies off the line through `a` and `b`, in their order. None for a line
+/// of no length.
+#[must_use]
+pub fn distances_off_line(points: &[Vec2], a: Vec2, b: Vec2) -> Vec<f64> {
+    let across = (b - a).perp();
+    let length = across.length();
+    if length.is_nan() || length <= EPS {
+        return Vec::new();
+    }
+    points
+        .iter()
+        .map(|p| ((*p - a).dot(across) / length).abs())
+        .collect()
+}
+
 /// `boundary` (lines and arcs, counter-clockwise) with its corners cut back, and whether a cut was
 /// limited.
 ///

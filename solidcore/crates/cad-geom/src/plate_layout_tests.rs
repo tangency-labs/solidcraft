@@ -742,3 +742,50 @@ fn outside_convex_leaves_what_the_polygon_does_not_hold() {
     // No polygon holds nothing.
     assert!((area(&outside_convex(&ten, &corners(3.0, 7.0)[..2], 0.0)) - 100.0).abs() < 1e-9);
 }
+
+#[test]
+fn inside_convex_leaves_what_the_polygon_holds() {
+    let corners = |lo: f64, hi: f64| [v(lo, lo), v(hi, lo), v(hi, hi), v(lo, hi)];
+    let ten = square(0.0, 10.0);
+    let area = |corners: &[Vec2], margin: f64| inside_convex(&ten, corners, margin).signed_area();
+    assert!((area(&corners(3.0, 7.0), 0.0) - 16.0).abs() < 1e-9);
+    // Half a millimetre wider each way, and narrower.
+    assert!((area(&corners(3.0, 7.0), 0.5) - 25.0).abs() < 1e-9);
+    assert!((area(&corners(3.0, 7.0), -0.5) - 9.0).abs() < 1e-9);
+    // Over one corner of the square, clear of it, and touching it at a corner.
+    assert!((area(&corners(6.0, 14.0), 0.0) - 16.0).abs() < 1e-9);
+    assert!(
+        inside_convex(&ten, &corners(20.0, 24.0), 0.0)
+            .segs
+            .is_empty()
+    );
+    assert!(
+        inside_convex(&ten, &corners(10.0, 24.0), 0.0)
+            .segs
+            .is_empty()
+    );
+    assert!(
+        inside_convex(&ten, &corners(3.0, 7.0)[..2], 0.0)
+            .segs
+            .is_empty()
+    );
+}
+
+#[test]
+fn distances_off_a_line_are_square_to_it() {
+    let off = distances_off_line(
+        &[v(0.0, 0.0), v(5.0, 0.0), v(7.0, 1.0)],
+        v(0.0, 0.0),
+        v(4.0, 3.0),
+    );
+    // Off the line 3x = 4y: 0, 15/5 and 17/5.
+    assert!(
+        off.len() == 3
+            && off
+                .iter()
+                .zip([0.0, 3.0, 3.4])
+                .all(|(got, want)| (got - want).abs() < 1e-12),
+        "{off:?}"
+    );
+    assert!(distances_off_line(&[v(1.0, 1.0)], v(2.0, 2.0), v(2.0, 2.0)).is_empty());
+}

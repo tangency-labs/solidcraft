@@ -10164,6 +10164,47 @@ fn full_length_flanges_round_a_wide_cornered_plate_cut_no_relief_into_each_other
     assert!(bends.len() == 8 && bends.iter().all(|l| (l - side).abs() < 1e-5), "{bends:?}");
 }
 
+/// #34074: bends too close to sew apart keep the relief that parts them. Both parts here built
+/// before flanges at a wide corner lost theirs, and were refused with none ("sew: ambiguous edge
+/// contact").
+#[test]
+fn bends_that_lie_against_each_other_at_a_corner_keep_their_relief() {
+    // Both bends start 1 inside the edges of the square corner at (80, 0), so the end of the
+    // second lies along the first. The far corner cuts off dx × dy.
+    let (dx, dy, height) = (80.0 - 64.37513230917766, 60.0 - 47.77878855434254, 12.46);
+    let up = 60.0 - dy;
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S1", "thickness": "1 mm", "bend_radius": "1 mm", "relief_width": "0.5 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [80.0, 0.0], [80.0, up], [80.0 - dx, 60.0], [0.0, 60.0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    for mid in [[80.0, up / 2.0, 0.0], [40.0, 0.0, 0.0]] {
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [mid], "height": height, "position": "material_outside", "start_setback": "1e-7 mm", "end_setback": "1e-7 mm"}),
+        );
+    }
+    let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    // By hand: the plate less the 1 wide strips the bends start inside its edges by, which share
+    // the corner's square; the flanges, `up` and 79 long, the second stopping at the first's
+    // start; and the relief 0.5 wide and deep at the far corner, up to the slanted side there.
+    let plate = 80.0 * 60.0 - dx * dy / 2.0 - (80.0 + up - 1.0);
+    let flanges = (up + 79.0) * (FRAC_PI_2 * 1.5 + height - 2.0);
+    let relief = 0.5 * (1.5 - 0.25 * dx / dy);
+    let want = plate + flanges - relief;
+    assert!(rel(v, want) < 1e-5, "{v} vs {want}");
+
+    // The first bend stops 0.00001 short of the second's line at a wide corner.
+    let pts = [[0.0, 0.0], [80.0, 0.0], [80.0, 50.0], [68.0, 60.0], [0.0, 60.0]];
+    let (near, hair) = (Some("0.3 mm"), Some("1e-5 mm"));
+    let (_, v) = flanges_one_by_one(&pts, None, &[(2, [near, hair]), (1, [near, hair])]);
+    // The reliefs, 0.5 wide and deep, take less than 0.5 from the plate.
+    let want = 4740.0 + (50.0 + 244.0_f64.sqrt() - 0.6) * FLANGE_PER_MM;
+    assert!(v < want && v > want - 0.5, "{v} vs {want}");
+}
+
 /// The bends' lengths in the flat pattern, in the order the bends were made.
 fn bend_lengths(s: &mut Session) -> Vec<f64> {
     flat(s)["bends"].as_array().cloned().unwrap_or_default().iter().map(|b| b["length"].as_f64().unwrap_or(f64::NAN)).collect()

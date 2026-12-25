@@ -6,7 +6,7 @@
 //! breadth-first walk over the joints, each joint followed once, and every subdivision
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
 use cad_geom::det::DetMath;
-use cad_geom::plate_layout::{clip_half_plane, outside_convex};
+use cad_geom::plate_layout::{clip_half_plane, distances_off_line, inside_convex, outside_convex};
 use cad_geom::sketch::{outline_bends, outline_turns, turns_in_within};
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -34,6 +34,13 @@ const REACH_TOL: f64 = 1e-3;
 
 /// A panel's edge this close (mm) to a bend zone's end ends with it.
 const EDGE_TOL: f64 = 1e-6;
+
+/// Two bends less than twice this apart (mm) are too close to sew apart: well over the kernel's own
+/// tolerance, and far less than any set-back made to part them.
+const CONTACT_GAP: f64 = 1e-4;
+
+/// Two bends meet along more than this (mm); less is a corner's point.
+const CONTACT_REACH: f64 = 1e-2;
 
 /// How far (mm) a rip's cut points may lie off the line through its ends and still be drawn as it.
 const RIP_TOL: f64 = 1e-9;
@@ -1404,6 +1411,28 @@ fn past_is_taken(region: &Region2, within: [(Vec2, Vec2); 3], others: &[&TakenBa
     left.iter().all(|l| l.segs.is_empty())
 }
 
+/// Whether two bends in the panel `region` need a relief to part them. They do where they take some
+/// of the same metal or one's end lies along the other, for more than [`CONTACT_REACH`], as where
+/// both start inside the edges of a square corner; and where one stops a hair short of the line the
+/// other runs along, which leaves a step in the outline too small to sew. Bends that only meet at
+/// the corner's point need none.
+fn need_parting(region: &Region2, a: &TakenBand, b: &TakenBand) -> bool {
+    let hair = |of: &TakenBand, by: &TakenBand| {
+        // The two sides that run along the joint.
+        let [p, q, r, s] = by.corners;
+        [(p, q), (r, s)]
+            .into_iter()
+            .flat_map(|(from, to)| distances_off_line(&of.corners, from, to))
+            .any(|off| off > EDGE_TOL && off <= 2.0 * CONTACT_GAP)
+    };
+    if hair(a, b) || hair(b, a) {
+        return true;
+    }
+    let both = inside_convex(&inside_convex(&region.outer, &a.corners, CONTACT_GAP), &b.corners, CONTACT_GAP);
+    let bounds: Box2 = both.segs.iter().flat_map(|s| extremes(s, &[Vec2::X, Vec2::Y])).collect();
+    !both.segs.is_empty() && bounds.size().len() > CONTACT_REACH
+}
+
 /// The bend's zone, and what each panel loses to it. `taken` has the bands every bend of the sheet
 /// takes from its panels.
 fn add_zone(
@@ -1517,7 +1546,12 @@ fn add_zone(
                 (frame.at(u, from), frame.toward_b * sign),
                 (frame.at(u, to), frame.toward_b * -sign),
             ];
-            !kept_end(out_dir) && past_is_taken(&region_place.region(region), within, &others)
+            let region = region_place.region(region);
+            // Bends too close there keep the relief that parts them: without it their faces touch,
+            // and the body does not sew.
+            let own = taken.iter().find(|x| x.joint == j && x.panel == panel);
+            let close = || own.is_some_and(|own| others.iter().any(|x| need_parting(&region, own, x)));
+            !kept_end(out_dir) && past_is_taken(&region, within, &others) && !close()
         };
         let supported = |r: &Relief, u: f64, out_dir: f64| {
             let (w, slot_depth) = match *r {
