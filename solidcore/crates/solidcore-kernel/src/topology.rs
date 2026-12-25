@@ -1018,8 +1018,8 @@ pub(crate) struct FaceTopologyStamps {
     faces: u64,
     faceuses: u64,
     loopuses: u64,
-    edgeuses: u64,
-    vertexuses: u64,
+    /// Of `edgeuses` and `vertexuses` together ([`Brep::use_writes_but_fills`]).
+    edge_and_vertex_uses: u64,
     vertices: u64,
     edges: u64,
 }
@@ -1033,8 +1033,7 @@ impl FaceTopologyStamps {
             && b.faces.writes() == self.faces
             && b.faceuses.writes() == self.faceuses
             && b.loopuses.writes() == self.loopuses
-            && b.edgeuses.writes_but_fills() == self.edgeuses
-            && b.vertexuses.writes_but_fills() == self.vertexuses
+            && b.use_writes_but_fills() == self.edge_and_vertex_uses
             && b.vertices.writes() == self.vertices
             && b.edges.writes() == self.edges
     }
@@ -1048,8 +1047,7 @@ impl FaceTopologyStamps {
         b.faces.origin() == &self.origin
             && b.faceuses.writes() == self.faceuses
             && b.loopuses.writes() == self.loopuses
-            && b.edgeuses.writes_but_fills() == self.edgeuses
-            && b.vertexuses.writes_but_fills() == self.vertexuses
+            && b.use_writes_but_fills() == self.edge_and_vertex_uses
             && b.vertices.writes() == self.vertices
             && b.edges.writes() == self.edges
     }
@@ -1064,11 +1062,20 @@ impl Brep {
             faces: self.faces.writes(),
             faceuses: self.faceuses.writes(),
             loopuses: self.loopuses.writes(),
-            edgeuses: self.edgeuses.writes_but_fills(),
-            vertexuses: self.vertexuses.writes_but_fills(),
+            edge_and_vertex_uses: self.use_writes_but_fills(),
             vertices: self.vertices.writes(),
             edges: self.edges.writes(),
         }
+    }
+
+    /// How many writes the edge uses and vertex uses have had together, without those that only
+    /// filled an empty cache ([`Stamped::fill`]). Neither count ever goes back, so the sum is
+    /// the same only while both are.
+    fn use_writes_but_fills(&self) -> u64 {
+        self.edgeuses
+            .writes()
+            .wrapping_add(self.vertexuses.writes())
+            .wrapping_sub(self.edgeuses.origin().fills())
     }
 
     /// Current arena write stamps covering every authoritative source of `Face::loops` and

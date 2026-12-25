@@ -15,22 +15,31 @@
 //!
 //! A write that only fills a cache of a value that was empty ([`Stamped::fill`]) counts as a
 //! write too, and is told apart for a reader that does not depend on the cache
-//! ([`Stamped::writes_but_fills`]).
+//! ([`Origin::fills`]). The shared origin counts them, once for the B-rep: a word more in each
+//! field would make every [`super::Brep`] hundreds of bytes larger.
 //!
 //! A [`WriteLog`] notes the items an arena's accessors write; the arena's stamp tells
 //! whether it saw every write.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// The identity of one B-rep value, shared by its fields: an allocation of its own,
-/// compared by address.
+/// compared by address. It holds how many writes of those fields only filled an empty cache
+/// ([`Stamped::fill`]).
 #[derive(Debug, Clone)]
-pub(crate) struct Origin(Arc<()>);
+pub(crate) struct Origin(Arc<AtomicU64>);
 
 impl Origin {
     /// An origin no other live value has.
     pub(crate) fn new() -> Self {
-        Self(Arc::new(()))
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    /// How many writes of the value's fields only filled an empty cache ([`Stamped::fill`]).
+    /// The count needs no ordering: a fill has the B-rep to itself (`&mut`).
+    pub(crate) fn fills(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -54,8 +63,6 @@ pub(crate) struct Stamped<T> {
     value: T,
     origin: Origin,
     writes: u64,
-    /// Of `writes`, those that only filled an empty cache ([`Self::fill`]).
-    fills: u64,
 }
 
 impl<T> Stamped<T> {
@@ -65,7 +72,6 @@ impl<T> Stamped<T> {
             value,
             origin: origin.clone(),
             writes: 0,
-            fills: 0,
         }
     }
 
@@ -86,17 +92,11 @@ impl<T> Stamped<T> {
     }
 
     /// Mutable access of a caller that only fills a cache which was empty: a write, as
-    /// `deref_mut`, that [`Self::writes_but_fills`] leaves out.
+    /// `deref_mut`, that [`Origin::fills`] counts too, for a reader to whom an empty cache and
+    /// a filled one are the same.
     pub(crate) fn fill(&mut self) -> &mut T {
-        self.fills = self.fills.wrapping_add(1);
+        self.origin.0.fetch_add(1, Ordering::Relaxed);
         self
-    }
-
-    /// How many mutable accesses this field has had without those that only filled an empty
-    /// cache ([`Self::fill`]): for a reader to whom an empty cache and a filled one are the
-    /// same.
-    pub(crate) const fn writes_but_fills(&self) -> u64 {
-        self.writes.wrapping_sub(self.fills)
     }
 
     /// The value's stamp now.
@@ -193,15 +193,26 @@ mod tests {
 
     #[test]
     fn a_filled_cache_moves_the_stamp_but_not_the_count_without_fills() {
+        let but_fills = |v: &Stamped<Vec<i32>>| v.writes() - v.origin().fills();
         let mut v = Stamped::new(vec![1, 2], &Origin::new());
         v.push(3);
-        let (stamp, but_fills) = (v.stamp(), v.writes_but_fills());
+        let (stamp, before) = (v.stamp(), but_fills(&v));
         v.fill().push(4);
         assert_eq!(*v, [1, 2, 3, 4]);
         assert_ne!(v.stamp(), stamp);
-        assert_eq!(v.writes_but_fills(), but_fills);
+        assert_eq!(but_fills(&v), before);
         v.push(5);
-        assert_ne!(v.writes_but_fills(), but_fills);
+        assert_ne!(but_fills(&v), before);
+    }
+
+    /// A B-rep has more than thirty stamped fields, and callers keep B-reps by value: a field
+    /// carries its origin and its count of writes, and nothing more.
+    #[test]
+    fn a_stamp_adds_two_words_to_a_field() {
+        assert_eq!(
+            size_of::<Stamped<u64>>(),
+            size_of::<u64>() + size_of::<Arc<()>>() + size_of::<u64>()
+        );
     }
 
     #[test]
