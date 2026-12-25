@@ -330,19 +330,21 @@ pub fn renumbering_patterns(doc: &Document) -> BTreeSet<u64> {
         }
     }
     let copiers: HashMap<u64, &FeatureKind> = doc.features.iter().filter(|f| sources(&f.kind).is_some()).map(|f| (f.id, &f.kind)).collect();
-    let mut found = BTreeSet::new();
-    // In the order of the timeline: a feature copies earlier ones only.
+    // In the order of the timeline, where a feature copies earlier ones. One that a hostile file lets
+    // copy a later one, or itself, counts as one whose numbers move.
+    let (mut found, mut earlier) = (BTreeSet::new(), BTreeSet::new());
     for feature in &doc.features {
         let nested: BTreeSet<u64> = sources(&feature.kind).unwrap_or_default().iter().map(|id| id.0).filter(|id| copiers.contains_key(id)).collect();
         let renumbers = match &feature.kind {
             FeatureKind::Pattern { pattern: PatternKind::Rectangular { dir2: Some(_), .. }, .. } => true,
             FeatureKind::Pattern { .. } => !nested.is_empty(),
-            FeatureKind::Mirror { .. } => nested.len() > 1 || !nested.is_disjoint(&found),
+            FeatureKind::Mirror { .. } => nested.len() > 1 || !nested.is_disjoint(&found) || !nested.is_subset(&earlier),
             _ => false,
         };
         if renumbers {
             found.insert(feature.id);
         }
+        earlier.insert(feature.id);
     }
     found
 }
@@ -840,8 +842,8 @@ mod tests {
         assert!(three.values().all(|(_, id)| id.own.is_ok()), "{three:?}");
         assert_eq!((two.len(), three.len(), kept(&two, &three)), (2, 3, 2));
 
-        let mirror =
-            json!({"id": 4, "name": "Mirror", "type": "mirror", "features": [2, 3], "plane": {"origin": [0, 30, 0], "x": [1, 0, 0], "y": [0, 0, 1]}});
+        let mirror = json!({"id": 4, "name": "Mirror", "type": "mirror", "features": [2, 3], "plane":
+                {"type": "custom", "plane": {"origin": [0, 30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}});
         let mirrored = |count| ids(&[plate(), bore(2, 8.0, 8.0), along(count), mirror.clone()]);
         let ((none, two), (_, three)) = (mirrored(2), mirrored(3));
         assert!(none.is_empty());
@@ -860,11 +862,12 @@ mod tests {
     }
 
     /// The numbers of the copies of several patterns in one mirror run on from one to the next, and a
-    /// mirror of a pattern in two directions moves as that does. Hostile links are no loop.
+    /// mirror of a pattern in two directions moves as that does. Features that copy each other are no
+    /// endless loop, and their copies have no id.
     #[test]
     fn a_mirror_moves_numbers_as_what_it_copies_does() {
         let mut doc = Document::new("Patterns");
-        let mirror = |id: u64, of: &[u64]| json!({"id": id, "name": format!("M{id}"), "type": "mirror", "features": of, "plane": {"origin": [0, 0, 0], "x": [0, 1, 0], "y": [0, 0, 1]}});
+        let mirror = |id: u64, of: &[u64]| json!({"id": id, "name": format!("M{id}"), "type": "mirror", "features": of, "plane": {"type": "origin", "name": "YZ"}});
         let x = [1.0, 0.0, 0.0];
         let features = [
             bore(2, 8.0, 8.0),
@@ -881,6 +884,6 @@ mod tests {
             mirror(13, &[12]),
         ];
         doc.features = serde_json::from_value(json!(features)).unwrap();
-        assert_eq!(renumbering_patterns(&doc), BTreeSet::from([3, 7, 8, 9, 11]));
+        assert_eq!(renumbering_patterns(&doc), BTreeSet::from([3, 7, 8, 9, 11, 12, 13]));
     }
 }
