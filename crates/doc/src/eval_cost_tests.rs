@@ -6319,20 +6319,27 @@ fn tools_in_any_kind_of_contact_leave_what_cuts_one_by_one_leave() {
     }
 }
 
-/// Every box crosses every other box, like the slots of a circular cut through the centre
-/// of a disc (#40521). No two tools can be grouped.
+/// Only the boxes outside the crossing group can be cut together (#40521).
 #[test]
 fn split_apart_stops_when_crossing_tools_cannot_be_grouped() {
-    let tools: Vec<_> = (0..24)
-        .map(|i| {
-            let x = f64::from(i);
-            kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 30.0, 4.0, 4.0)).unwrap()
-        })
-        .collect();
-    // Eight tools fit the pair budget. Six unions with the first tool leave at most one isolated tool.
+    let piece = |x: f64| kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 30.0, 4.0, 4.0)).unwrap();
+    let tools: Vec<_> = (0..24).map(|i| piece(f64::from(i))).collect();
+    // Four unions settle all eight crossing tools, even beside two isolated tools.
     let (split, small) = measure(|| super::split_apart(&tools[..8]));
     assert!(split.is_none());
-    assert!(small.apart_unions <= 6, "{} unions", small.apart_unions);
+    assert_eq!(small.apart_unions, 4);
+    let mut mixed = tools[..8].to_vec();
+    mixed.extend([piece(100.0), piece(200.0)]);
+    let (split, work) = measure(|| super::split_apart(&mixed));
+    let (apart, meeting) = split.unwrap();
+    assert_eq!(apart, [8, 9]);
+    assert_eq!(meeting, (0..8).collect::<Vec<_>>());
+    assert_eq!(work.apart_unions, 4);
+    // An odd group needs a deferred pair to identify the last crossing tool.
+    mixed.remove(0);
+    let (split, odd) = measure(|| super::split_apart(&mixed));
+    assert_eq!(split.unwrap().0, [7, 8]);
+    assert_eq!(odd.apart_unions, 4);
     // For 24 tools the boxes alone exceed the budget (276 pairs against a limit of 192).
     let (split, dense) = measure(|| super::split_apart(&tools));
     assert!(split.is_none());

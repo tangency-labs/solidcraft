@@ -16827,18 +16827,27 @@ fn close_tool_pairs(bodies: &[Body], limit: usize) -> Option<Vec<(usize, usize)>
 fn split_apart(bodies: &[Body]) -> Option<(Vec<usize>, Vec<usize>)> {
     let close = close_tool_pairs(bodies, bodies.len().saturating_mul(MAX_CLOSE_PAIRS_PER_TOOL))?;
     let mut meets = vec![false; bodies.len()];
+    // Prefer pairs where one union can rule out both tools. Revisit a pair with just one
+    // unknown tool only if that tool has not found a neighbour in the meantime.
+    let mut deferred = Vec::new();
     let mut remaining = bodies.len();
     for (i, j) in close {
-        if meets[i] && meets[j] {
-            continue;
-        }
-        if !apart_by_union(bodies.get(i)?, bodies.get(j)?) {
-            for k in [i, j] {
-                if !meets[k] {
-                    meets[k] = true;
-                    remaining -= 1;
-                }
+        if meets[i] != meets[j] {
+            deferred.push((i, j));
+        } else if !meets[i] && !apart_by_union(bodies.get(i)?, bodies.get(j)?) {
+            meets[i] = true;
+            meets[j] = true;
+            remaining -= 2;
+            if remaining < 2 {
+                return None;
             }
+        }
+    }
+    for (i, j) in deferred {
+        if meets[i] != meets[j] && !apart_by_union(bodies.get(i)?, bodies.get(j)?) {
+            meets[i] = true;
+            meets[j] = true;
+            remaining -= 1;
             if remaining < 2 {
                 return None;
             }
