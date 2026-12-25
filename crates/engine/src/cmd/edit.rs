@@ -6395,7 +6395,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // map a world plane themselves, or capture a face directly in the authoring frame. Surface
         // from Net neither: a `world` net is taken into the component's frame by its constructor,
         // as a new one is (a `component` net is kept as given).
-        // The surface commands and Pipe take their picks in the world, as a new one does, and no
+        // The commands of `picks_stay_world` take their picks in the world, as a new one does, and no
         // table row maps them: their constructors take them into the component's frame.
         let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim" | "surface.from_net") || crate::frames::picks_stay_world(spec.id))
             .then(crate::frames::world_geometry);
