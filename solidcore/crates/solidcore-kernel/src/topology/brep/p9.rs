@@ -608,19 +608,23 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
 /// up to [`CLEAR_RAYS`] rays that meet `b` at a clear angle ([`meets_clearly`]) read it. They aim
 /// at points spread evenly over those of `edges` at `parameters`. One alone does not decide: a few
 /// clear rays are read wrong too, at an edge whose faces meet almost flat, and their targets lie
-/// side by side. `None` where no region has more than half of the clear rays.
+/// side by side. `None` where no region has more than half of the clear rays. They are fired at a
+/// copy: a ray fire may add UV trim curves, and what is built from `b` later would come out
+/// differently for having been asked.
 ///
 /// # Errors
 ///
-/// A cancellation; those of the evaluations, and of the rays with no upstream status.
+/// A cancellation; those of the copy, the evaluations, and of the rays with no upstream status.
 fn region_by_clear_rays(
     k: &Kernel,
     query: &BrepQuery<'_>,
-    b: &mut Brep,
+    b: &Brep,
     edges: &[EdgeId],
     parameters: &[f64],
     start: Point3,
 ) -> Result<Option<RegionId>> {
+    let mut copy = b.clone_standing_for_self()?;
+    let query = BrepQuery::new(query.effective_identity());
     let targets: Vec<(EdgeId, f64)> = edges
         .iter()
         .flat_map(|&e| parameters.iter().map(move |&parameter| (e, parameter)))
@@ -639,12 +643,12 @@ fn region_by_clear_rays(
         let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
         let aim = curve.evaluate_point(k, record.interval.evaluate(parameter))? - start;
         let Ok(aim) = aim.unitize() else { continue };
-        let hit = query.ray_fire_live(k, b, start, aim, tolerance, None);
+        let hit = query.ray_fire_live(k, &mut copy, start, aim, tolerance, None);
         let Some(hit) = crate::error::native_failure(hit)? else {
             continue;
         };
         let Some(region) = hit.region else { continue };
-        if meets_clearly(k, b, &hit, aim)? != Some(true) {
+        if meets_clearly(k, &copy, &hit, aim)? != Some(true) {
             continue;
         }
         clear += 1;
@@ -4082,7 +4086,7 @@ mod tests {
         let edges = brep_edges(&b).unwrap();
         let start = Point3::new(30.0, 30.0, 40.0);
         assert_eq!(
-            region_by_clear_rays(&k, &query, &mut b, &edges, &[0.12345, 0.56789], start).unwrap(),
+            region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start).unwrap(),
             outside
         );
     }
