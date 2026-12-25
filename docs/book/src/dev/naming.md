@@ -66,7 +66,8 @@ curve the profile segment lies on exactly; nothing is sampled.
   the body's name to its largest piece, and keeps it on that piece afterwards (`name_kept_by`); a
   cut that first splits several bodies keeps the order of their faces. A Split Body made since #39553
   gives the name to its largest piece in the same way, unless `keep_name_at` picks another or a whole
-  solid cuts, whose inside keeps the name.
+  solid cuts, whose inside keeps the name. A copy of the split carries the record, with the ids and
+  face names of the copied body.
 
 Names are worked out lazily, on first request, and shared by a body's clones.
 
