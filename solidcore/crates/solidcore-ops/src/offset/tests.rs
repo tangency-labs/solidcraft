@@ -25767,6 +25767,18 @@ fn check_shell_of_ball(
 }
 
 #[test]
+fn open_shell_of_ball_when_the_inset_corner_misses_the_sphere() {
+    check_shell_of_ball(
+        5.208595709510513,
+        [-4.049876037995392, -3.5788370901901647, -2.7282107198870733],
+        [8.099752075990784, 7.157674180380329, 4.519088493114014],
+        0.476686862,
+        true,
+        79.888_312_599,
+    );
+}
+
+#[test]
 fn open_shell_of_ball_at_a_narrow_corner() {
     check_shell_of_ball(
         16.04582187030565,
@@ -25802,8 +25814,52 @@ fn closed_shell_of_ball_at_large_scale() {
         [2975.059852995001, 4289.25299997716, 1836.8515199769586],
         49.76109898738206,
         false,
-        2_325_999_385.8,
+        2_325_999_385.733,
     );
+}
+
+/// A swept rectangle read back from its record splits the spherical trims
+/// differently from a primitive box. Two lenses share one arc of the +Y
+/// wall. Their chords run along X at the lid and along Z at the right side.
+#[test]
+fn closed_shell_of_ball_with_two_crossings_on_one_wall_arc() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let (x, y, z) = (-1893.0418779257495, -2116.467750780661, -757.4199074107249);
+    let (dx, dy, dz) = (2975.059852995001, 4289.25299997716, 1836.8515199769586);
+    let corners = [
+        [x, y, z],
+        [x + dx, y, z],
+        [x + dx, y + dy, z],
+        [x, y + dy, z],
+    ];
+    let profile: Vec<_> = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect();
+    let block = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        dz,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let ball = make_sphere([0.0; 3], 2410.5082781520036).unwrap();
+    let read = |body: Body| Body::from_record(&body.to_record().unwrap().0, true).unwrap();
+    let clipped = crate::boolean::boolean(read(block).0, read(ball).0, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let (body, order) = read(clipped);
+    shell_with(&body, &order, &[], -49.76109898738206, Contract::Closed).unwrap();
+    let (shell, _) = read(body);
+    let report = shell.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    shell.check_solid().unwrap();
+    let v = shell.volume(1e-10).unwrap();
+    assert!((v - 2_325_999_385.733).abs() < 0.001, "shell volume {v}");
 }
 
 #[test]

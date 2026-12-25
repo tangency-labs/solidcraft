@@ -2805,6 +2805,7 @@ impl OffsetExecutive {
         // each a face on the surface turned over (the loop runs round the region the
         // other way).
         let mut walled: Vec<Vec<usize>> = Vec::new();
+        let mut lenses = Vec::new();
         for chain in &floor_loops {
             let mut input = FaceCurvesInput::default();
             input.loops.push(chain.len());
@@ -2862,21 +2863,8 @@ impl OffsetExecutive {
                 )?
                 .unwrap_or(false);
                 if passing {
-                    // The opening can be elsewhere on the body. Both walls
-                    // still need the same chord across this discarded lens.
                     if !spherical.is_empty() {
-                        self.cut_spherical_lens(
-                            kernel,
-                            original,
-                            b,
-                            f,
-                            &spherical,
-                            &joined,
-                            &stretches,
-                            chain,
-                            tol_3d,
-                            notifications,
-                        )?;
+                        lenses.push(chain);
                     }
                     continue;
                 }
@@ -2938,6 +2926,23 @@ impl OffsetExecutive {
             }
         }
 
+        // Classify every lens before splitting any wall. Two lenses can
+        // share one wall edge. After the first cut its source maps to both
+        // surviving pieces, only one of which reaches the next crossing.
+        for chain in lenses {
+            self.cut_spherical_lens(
+                kernel,
+                original,
+                b,
+                f,
+                &spherical,
+                &joined,
+                &stretches,
+                chain,
+                tol_3d,
+                notifications,
+            )?;
+        }
         for chain in &walled {
             self.extend_walls_across(kernel, original, b, f, &stretches, chain, notifications)?;
         }
@@ -3104,7 +3109,7 @@ impl OffsetExecutive {
     /// the merge to intersect the other against an already split boundary.
     /// Only interior hits on both bounded edges count.
     fn shallow_spherical_crossings(
-        &self,
+        &mut self,
         kernel: &Kernel,
         original: &Brep,
         b: &Brep,
@@ -3206,13 +3211,10 @@ impl OffsetExecutive {
                     // shorter secants without inserting two vertices.
                     let half = 0.5 * (hi - lo);
                     if half <= tol_3d {
-                        // Touch also covers a line strictly outside the
-                        // sphere. There the bounded walls pinch within the
-                        // model tolerance without a chord to join them.
-                        let distance = hit.distance(centre);
-                        if distance > sphere.radius() && !are_same(distance, sphere.radius()) {
-                            return Err(walls_touch(WallContact::Touch));
-                        }
+                        // Touch includes a line just outside the ball. There
+                        // is no chord to cut, but the two rims still need
+                        // the spherical patch between them during the merge.
+                        self.grazing_spheres.extend(self.faceuse_to_faces.firsts(f));
                         continue;
                     }
                     let mut clearance = half;
@@ -3235,7 +3237,9 @@ impl OffsetExecutive {
                 }
             }
         }
-        if !shallow {
+        if shallow {
+            self.grazing_spheres.extend(self.faceuse_to_faces.firsts(f));
+        } else {
             contacts.clear();
         }
         Ok(contacts)
