@@ -3770,7 +3770,8 @@ pub fn face_intersect_breps_cached(
             //
             // Supported analytic and plane/B-spline pairs are decided by the proved interval
             // enclosure (`cap_enclosure::enclose_cap`); pair kinds without an enclosure yet
-            // (such as B-spline/B-spline) and caps across a B-spline's seam fall through explicitly to the legacy sampled check.
+            // (such as B-spline/B-spline), caps across a B-spline's seam and blends without a
+            // certified bound fall through explicitly to the legacy sampled check.
             let mut caps: Vec<Point3> = Vec::new();
             let mut patches = PairPatches::default();
             let mut ii = 0;

@@ -910,11 +910,11 @@ fn a_flat_face_grazing_a_closed_spline_skin_on_its_seam_touches_it() {
             assert_eq!(seam.curves_3d.is_empty(), touches, "{what}");
             if touches {
                 assert!(!points.is_empty(), "{what}");
+                // a touch lies within the tolerance of the skin: the side is that near it up
+                // to sqrt(2 * 10 * (h + tol)) from the middle of the loop, to second order
                 let contact = Point3::new(side, 0.0, 0.0);
-                assert!(
-                    points.iter().all(|q| q.distance(contact) <= loop_radius),
-                    "{what}"
-                );
+                let near = (2.0 * 10.0 * (h + tol)).sqrt() + tol;
+                assert!(points.iter().all(|q| q.distance(contact) <= near), "{what}");
             }
         }
     }

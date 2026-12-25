@@ -17,8 +17,8 @@
 //!   quadtree and a certified 2D rational Bézier ray-caster (exact integer ray-direction
 //!   rotation through the same query point, never jittering the query point).
 //!
-//! Unsupported pair kinds (for example B-spline vs. B-spline), and caps across the seam of a
-//! closed B-spline, return
+//! Unsupported pair kinds (for example B-spline vs. B-spline), caps across the seam of a
+//! closed B-spline, and blends without a certified bound return
 //! [`CapVerdict::Unsupported`] so callers can explicitly retain the legacy sampled fallback
 //! until general-pair enclosures land. Supported pair kinds distinguish proved crossings
 //! ([`CapVerdict::KeepCrossing`]) from cases the enclosure could not decide
@@ -93,7 +93,8 @@ pub(crate) enum CapVerdict {
     /// or failed geometric query). Callers keep the crossing and count the decline.
     Undecided,
     /// Pair kind has no enclosure yet, or the cap of a plane/B-spline pair lies across the
-    /// B-spline's seam (or its curve is open), where the enclosure proves nothing.
+    /// B-spline's seam (or its curve is open), or its blend has no certified bound: the
+    /// enclosure proves nothing there.
     Unsupported,
 }
 
@@ -2088,7 +2089,9 @@ fn enclose_plane_bspline_in_box(
     cut_at_seam: &mut bool,
 ) -> Result<CapVerdict> {
     if bsp_data.uncertified {
-        return Ok(CapVerdict::Undecided);
+        // A blend built with "Certify geometry" off has only a sampled bound: nothing to prove
+        // a cap with.
+        return Ok(CapVerdict::Unsupported);
     }
     let Some(uv_curve) = uv_bsp else {
         return Ok(CapVerdict::Undecided);
