@@ -6,7 +6,8 @@
 //! exists a design also lives on the computer's disk, saved and opened through the browser's file
 //! dialogs (`disk.rs`). An autosave of unsaved work is kept in OPFS and offered again after a
 //! reload or a crash. With "keep unsaved work in this browser" on, each open design's unsaved
-//! changes are kept there instead, one copy per design (`keep.rs`, #10220).
+//! changes are kept there instead, one copy per design (`keep.rs`, #10220); so they are when
+//! several designs are unsaved or another tab is open, as the autosave holds one (#39401).
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -96,6 +97,8 @@ pub struct Files {
     pub kept_failed: RefCell<std::collections::HashMap<String, f64>>,
     /// Copies earlier pages left, newer than their design's last save: offered at start.
     pub keep_offered: RefCell<Vec<keep::Entry>>,
+    /// Another tab was open when this page started: the one autosave is that tab's (#39401).
+    pub autosave_shared: Cell<bool>,
     /// Renames whose copy is not stored yet, as (old name, new name): both names are held until
     /// it is (`disk::rename_waits`, `disk::save_waits`).
     renaming: RefCell<Vec<(String, String)>>,
@@ -441,12 +444,17 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
                     // before writing its display metadata.
                     *files.recovery.borrow_mut() = Some(("Untitled".into(), None));
                 }
+                let live = live_pages().await;
+                files.autosave_shared.set(keep::others_open(&files.keep_page.borrow(), &live));
                 // Do not offer work its own page intentionally left. Keep the files: another
                 // tab can write shared recovery after our snapshot, so deleting here is unsafe.
-                if given_up {
+                // Nor work whose page is still open: it is that tab's backup (#39401).
+                let in_use = meta.as_ref().and_then(crate::recovery_owner).is_some_and(|owner| live.iter().any(|page| page == owner));
+                if given_up || in_use {
                     *files.recovery.borrow_mut() = None;
                 }
-                sort_kept(&files, kept, &live_pages().await);
+                let left = |page: &str| files.suppress_recovery_after_leave.get() && reload_owner.as_deref() != Some(page) && was_left(page);
+                sort_kept(&files, kept, &live, left);
             }
             Err(e) => files.say(format!("browser storage: {e}"), true),
         }
@@ -805,7 +813,7 @@ pub fn leaving(files: &Files) {
     // This page may have returned from BFCache after another same-tab page changed the
     // session value. A real departure/reload must identify this page again, not that one.
     let _ = remember_page(&files.keep_page.borrow());
-    if !files.suppress_recovery_after_leave.get() || !files.autosave_owned.get() {
+    if !files.suppress_recovery_after_leave.get() || (!files.autosave_owned.get() && files.kept.borrow().is_empty()) {
         return;
     }
     let Ok(storage) = local() else { return };
@@ -1250,12 +1258,15 @@ fn kept_copies(all: &[(String, Vec<u8>, f64)]) -> Found {
 }
 
 /// Offer the copies earlier pages left that hold unsaved work, and remove those their design's
-/// later save made stale (and parts without the rest), leaving open pages' copies alone.
-fn sort_kept(files: &Rc<Files>, found: Found, live: &[String]) {
+/// later save made stale (and parts without the rest), leaving open pages' copies alone. `left`:
+/// whether the user left a page with recovery turned off.
+fn sort_kept(files: &Rc<Files>, found: Found, live: &[String], left: impl Fn(&str) -> bool) {
+    let now = js_sys::Date::now();
     let mut offered = Vec::new();
     let mut gone = Vec::new();
     for (e, saved) in found.copies {
-        match keep::fate(&e, live, saved) {
+        let left = keep::page_of(&e.id).is_some_and(&left);
+        match keep::fate_if_left(keep::fate(&e, live, saved), left, e.changed_at, now) {
             keep::Fate::Offer => offered.push(e),
             keep::Fate::Drop => gone.push(e.id),
             keep::Fate::Leave => {}
