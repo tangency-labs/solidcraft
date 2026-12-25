@@ -1557,9 +1557,25 @@ struct Link {
     asked: bool,
 }
 
+/// Whether the first and last of three walls in a row, all moved in by `at`, face one another where
+/// the middle one shrinks to the point `x`: both corners turn the same way, by more than half a
+/// turn together. The outline closes there and the two do not meet beyond: the tip they bound is
+/// gone with the wall between them.
+fn tip_goes(walls: [Section; 3], at: f64, x: P2, tol: f64) -> Option<bool> {
+    let [a, b, c] = walls;
+    let [a, b, c] = [
+        a.inset(at, tol)?.normal(x),
+        b.inset(at, tol)?.normal(x),
+        c.inset(at, tol)?.normal(x),
+    ];
+    let (first, second, both) = (cross(a, b), cross(b, c), cross(a, c));
+    Some(first * second > 0.0 && first * both <= 0.0)
+}
+
 /// Whether some of the asked wall is left at the inset `d` once the walls beside it that close
 /// before it are taken out, the first one each time. The first and the last wall of `row` stay.
-/// `None` where that is not decided: a corner too flat to follow, or one lost on the way.
+/// `None` where that is not decided: a corner too flat to follow, one lost on the way, or a tip
+/// that is gone as a whole ([`tip_goes`]).
 fn outlives(row: &[Link], d: f64, tol: f64, parallel: f64) -> Option<bool> {
     let mut row = row.to_vec();
     let mut left = d;
@@ -1593,6 +1609,11 @@ fn outlives(row: &[Link], d: f64, tol: f64, parallel: f64) -> Option<bool> {
         };
         if own.is_some_and(|own| own <= at + tol) {
             return Some(false);
+        }
+        if let Some([prev, wall, after]) = row.get(before..before + 3) {
+            if tip_goes([prev.section, wall.section, after.section], at, x, tol)? {
+                return None;
+            }
         }
         let mut moved = Vec::new();
         for (j, link) in row.iter().enumerate() {
@@ -2230,6 +2251,35 @@ mod tests {
         row[2].asked = true;
         assert_eq!(outlives(&row, 0.9, 1e-6, 1e-3), Some(false));
         assert_eq!(outlives(&row, 0.3, 1e-6, 1e-3), Some(true));
+    }
+
+    /// A tip of three walls that turn by 98 and 112 degrees, more than half a turn together, with a
+    /// reentrant right angle past the short one P (0.82). N between them (4.47) is gone first, at
+    /// `4.47 / (tan 49.1 + tan 55.8) = 1.70`, and the tip with it: P does not live on between the
+    /// first wall and the last, though P alone would close only at `0.82 / (tan 55.8 - 1) = 1.74`.
+    #[test]
+    fn a_tip_that_closes_takes_its_last_wall_along() {
+        let link = |n: P2, next: P2, asked| Link {
+            section: Section::Line { n, c: dot(n, next) },
+            next,
+            asked,
+        };
+        let row = [
+            link(
+                [0.498_018_6, 0.867_166_3],
+                [1.649_922_2, 4.158_742_9],
+                false,
+            ),
+            link([-0.929_519_3, 0.368_773_6], [0.0, 0.0], false),
+            link([0.0, -1.0], [0.820_407_5, 0.0], true),
+            link([-1.0, 0.0], [0.820_407_5, 0.0], false),
+        ];
+        assert_eq!(
+            outlives(&row, 1.6, 1e-6, 1e-3),
+            Some(true),
+            "before either goes"
+        );
+        assert_eq!(outlives(&row, 2.0, 1e-6, 1e-3), None);
     }
 
     /// A wall of a body that grows closes where the same wall of a cavity in a block does: a side
