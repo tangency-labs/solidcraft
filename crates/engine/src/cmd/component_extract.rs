@@ -293,6 +293,19 @@ fn surface_agreement(old: &ModelBody, old_face: usize, new: &ModelBody, new_face
     }
 }
 
+/// Whether two round faces widen alike along their axes: two cylinders, or two cones of one half
+/// angle. [`surface_agreement`] compares axes only, so it cannot tell a countersink's cone from
+/// the bore under it. True for every pair with a face that is not round.
+fn same_taper(old: &ModelBody, old_face: usize, new: &ModelBody, new_face: usize) -> bool {
+    use solidcraft_kernel::FaceSurface;
+    match (solidcraft_kernel::face_surface(&old.body, old_face), solidcraft_kernel::face_surface(&new.body, new_face)) {
+        (Some(FaceSurface::Cone { half_angle: a, .. }), Some(FaceSurface::Cone { half_angle: b, .. })) => (a - b).abs() <= 1e-9,
+        (Some(FaceSurface::Cylinder { .. }), Some(FaceSurface::Cone { .. }))
+        | (Some(FaceSurface::Cone { .. }), Some(FaceSurface::Cylinder { .. })) => false,
+        _ => true,
+    }
+}
+
 /// Whether two faces have compatible analytic surface orientations for automatic re-binding:
 /// planar normals must agree within 60° (rejecting perpendicular/opposite faces), cylindrical or
 /// conical axes must align within 60°, and planar vs. round classes must not swap.
@@ -338,7 +351,7 @@ fn at_point_tolerance(b: &ModelBody) -> f64 {
 /// did. A face that moved (a block made 1 mm taller) is not the face, however near it is.
 fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in_place: bool) -> Option<String> {
     use solidcraft_doc::{
-        appearance::{face_index_at, faces_within, pick_tolerance},
+        appearance::{face_index_at, faces_within},
         naming,
     };
     // `new` with the bodies called `body` first, each group in its order.
@@ -349,10 +362,15 @@ fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in
     if let Some(hit) = naming::locate_face(old, name, near) {
         let old_body = old.bodies.get(hit.body);
         let ranked = old_body.is_some_and(|ob| has_a_lie(ob, hit.face));
-        // In place, the point the face named had, on its exact surface (`hit.point` is on its
-        // display mesh, off a curved face by the mesh's sag).
-        let exact = |ob: &ModelBody| ob.body.point_lies_on_face(hit.face, hit.point, pick_tolerance(ob)).ok().flatten();
-        let was = if in_place { old_body.and_then(exact).unwrap_or(hit.point) } else { hit.point };
+        // The point the face named had, on the face itself as trimmed: `hit.point` is on its display
+        // mesh, off a curved face by the mesh's sag, and off a flat one too beside a hole. For a
+        // joint on a hole's edge it can be the middle of a mesh segment, inside the hole and too
+        // far from both faces of the edge for `faces_within` to find them (#39269).
+        let exact = |ob: &ModelBody| {
+            let at = [hit.point.x, hit.point.y, hit.point.z];
+            ob.body.closest_to_point(&[hit.face], &[], at).ok().flatten().map(|c| Vec3::from(c.to))
+        };
+        let was = old_body.and_then(exact).unwrap_or(hit.point);
         return same_first(old_body.map_or("", |b| b.name.as_str())).into_iter().find_map(|b| {
             let i = face_index_at(b, hit.point)?;
             // In place, only the faces that still hold that point can be the face.
@@ -362,24 +380,28 @@ fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in
                 return holds(i).then(|| naming::face_names(b).get(i).cloned()).flatten();
             };
             let agreement = |j: usize| surface_agreement(ob, hit.face, b, j);
+            let tapers_alike = |j: usize| same_taper(ob, hit.face, b, j);
             // A face within 60° of the face named that lies just as it did, or any such face when
             // the face named has no lie to compare: no other face at the point can do better.
-            if holds(i) && compatible_face_surface(ob, hit.face, b, i) && (!ranked || agreement(i) >= 1.0 - 1e-12) {
+            if holds(i) && compatible_face_surface(ob, hit.face, b, i) && (!ranked || (agreement(i) >= 1.0 - 1e-12 && tapers_alike(i))) {
                 return naming::face_names(b).get(i).cloned();
             }
             // A point on an edge (an edge snap's) lies on both faces of the edge, and `face_index_at`
             // takes either. Of the faces at the point within 60° of the face named, the one whose
             // normal or axis agrees best is the face: the other face of the edge can be within 60°
             // too (the end of a tube mitred at 45°), and the first of them used to take the name.
-            // Faces that agree equally (a cylinder and a cone on one axis) keep the first.
+            // Of faces that agree equally (a bore and its countersink, on one axis), the first that
+            // tapers as the face named did is the face, else the one picked at the point, else the first.
             let at: Vec<usize> = match held {
                 Some(held) => held,
-                None => std::iter::once(i).chain(faces_within(b, hit.point, at_point_tolerance(b)).into_iter().filter(|&j| j != i)).collect(),
+                None => std::iter::once(i).chain(faces_within(b, was, at_point_tolerance(b)).into_iter().filter(|&j| j != i)).collect(),
             };
             let fits: Vec<(usize, f64)> =
                 at.into_iter().filter(|&j| compatible_face_surface(ob, hit.face, b, j)).map(|j| (j, agreement(j))).collect();
             let most = fits.iter().map(|&(_, a)| a).fold(f64::NEG_INFINITY, f64::max);
-            let (best, _) = fits.into_iter().find(|&(_, a)| a >= most - 1e-9)?;
+            let equal: Vec<usize> = fits.into_iter().filter(|&(_, a)| a >= most - 1e-9).map(|(j, _)| j).collect();
+            let best =
+                equal.iter().copied().find(|&j| tapers_alike(j)).or_else(|| equal.contains(&i).then_some(i)).or_else(|| equal.first().copied())?;
             naming::face_names(b).get(best).cloned()
         });
     }
