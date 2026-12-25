@@ -1119,7 +1119,7 @@ enum Passed {
 fn zigzag(sides: &[Side], i: usize) -> bool {
     let n = sides.len();
     let way = |j: usize| {
-        let side = sides.get(j % n).filter(|s| s.sweep == 0.0)?;
+        let side = sides.get(j.checked_rem(n)?).filter(|s| s.sweep == 0.0)?;
         Some(side.ends[1] - side.ends[0])
     };
     match (way(i + n - 1), way(i), way(i + 1)) {
