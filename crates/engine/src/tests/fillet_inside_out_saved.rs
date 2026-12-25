@@ -229,3 +229,29 @@ fn a_split_plate_0_71_0_rounded_past_its_side_opens_as_saved() {
     let (_, want) = PAST_THE_SIDE[1];
     assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
 }
+
+/// #39728: a line that leans across the faces beside a bevel that two rounds use up. With the bevel gone
+/// one ball touches the top and the left side's foot, and the volume is that of the section by hand. The
+/// line on the side stopped short of the new edge and the round was trimmed at it.
+#[test]
+fn a_leaning_line_beside_a_used_up_bevel_changes_nothing() {
+    let want = 21508.570314489723;
+    for lines in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [46, 0], [46, 29], [10, 29], [0, 23]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 22, "operation": "new", "body_name": "Block"}));
+        if lines {
+            for face in [[23.0, -1.0, 0.0], [46.0, -1.0, 14.5], [28.0, -1.0, 29.0], [5.0, -1.0, 26.0], [0.0, -1.0, 11.5]] {
+                run(
+                    &mut s,
+                    "solid.split_face",
+                    json!({"faces": [face], "body": "Block", "plane": {"origin": [23, -13, 15], "normal": [0.06, 1, 0.013]}}),
+                );
+            }
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[10, -2, 29], [0, -2, 23]], "radius": 48}));
+        assert!(rel(volume(&mut s), want) < 1e-9, "lines {lines}: {} vs {want}", volume(&mut s));
+    }
+}
