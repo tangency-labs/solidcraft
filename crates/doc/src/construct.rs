@@ -1057,15 +1057,7 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             line_of_edge(b, i)
         }
         GeoRef::Face { at, name, body } => {
-            let (b, fi) = if let Some(name) = name {
-                let hit = crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), name, *at)
-                    .ok_or_else(|| DocError::reselect(name))?;
-                let body = st.bodies.get(hit.body).ok_or_else(|| DocError::reselect(name))?;
-                (body, hit.face)
-            } else {
-                let (body, face, _) = face_of(st, *at, name, body)?;
-                (body, face)
-            };
+            let (b, fi) = axis_face(st, *at, name, body)?;
             // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
             match kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()) {
                 Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),
@@ -1074,6 +1066,29 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
         }
         _ => Err(bad(MODEL_AXIS_REFS)),
     }
+}
+
+/// The body and the face index of the face an axis is taken from ([`model_line`]): the named
+/// face, else the face at `at`.
+fn axis_face<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &Option<crate::BodyName>) -> Result<(&'a ModelBody, usize)> {
+    if let Some(name) = name {
+        let hit = crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), name, at).ok_or_else(|| DocError::reselect(name))?;
+        let body = st.bodies.get(hit.body).ok_or_else(|| DocError::reselect(name))?;
+        return Ok((body, hit.face));
+    }
+    let (body, face, _) = face_of(st, at, name, body)?;
+    Ok((body, face))
+}
+
+/// The size of the body whose round face `g` names, when `g` is a face an axis is read off
+/// ([`model_axis`]): the length over which that axis is known to the kernel's zone tolerance
+/// (a face held as a spline is the surface the kernel finds within that tolerance of it).
+/// `None` for any other reference, and for a body of no finite size above 0.
+pub fn axis_face_body_size(st: &ModelState, g: &GeoRef) -> Result<Option<f64>> {
+    let GeoRef::Face { at, name, body } = g else { return Ok(None) };
+    let (b, _) = axis_face(st, *at, name, body)?;
+    let size = b.body.size();
+    Ok((size.is_finite() && size > 0.0).then_some(size))
 }
 
 /// A flat face that meets the straight body edge `g` picks, as its body's name, its index and a

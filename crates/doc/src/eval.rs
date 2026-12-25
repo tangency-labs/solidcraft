@@ -20747,7 +20747,7 @@ pub(crate) fn revolve_axis(
         }
         AxisRef::SketchLine { curve, sketch: Some(owner) } => {
             let (o, d) = sketch_line(*owner, curve)?;
-            line_in_sketch_plane(ss, o, d)
+            line_in_sketch_plane(ss, o, d, DRAWN_AXIS)
         }
         AxisRef::SketchAxis { axis } => match axis.to_ascii_lowercase().as_str() {
             "x" => Ok((Vec2::ZERO, Vec2::X)),
@@ -20767,14 +20767,26 @@ pub(crate) fn revolve_axis(
             }
             Ok((pl.to_local(Vec3::ZERO), Vec2::new(d.dot(pl.x), d.dot(pl.y))))
         }
-        AxisRef::Line { origin, dir } => line_in_sketch_plane(ss, point(vals, origin)?, dir.0),
+        AxisRef::Line { origin, dir } => line_in_sketch_plane(ss, point(vals, origin)?, dir.0, DRAWN_AXIS),
         AxisRef::Model { geo } => {
             let (o, d) = crate::construct::model_axis_in(doc, st, geo, component)?;
-            line_in_sketch_plane(ss, o, d)
+            match crate::construct::axis_face_body_size(st, geo)? {
+                // An axis read off a round face is known to the kernel's zone tolerance, the one it
+                // finds the face's surface within (a torus a STEP file holds as a spline with 8 to 12
+                // digits, #40515): it lies in the sketch plane where it stays within that tolerance
+                // of it across its body, its point within the tolerance and its lean within the
+                // tolerance over the body's size. Never less than a drawn axis is allowed.
+                Some(size) => {
+                    let zone = kernel::profiles::zone_tolerance().map_err(|e| DocError::Invalid(format!("the revolve axis: {e}")))?;
+                    let slack = AxisSlack { lean: (zone / size).max(DRAWN_AXIS.lean), height: zone.max(DRAWN_AXIS.height) };
+                    line_in_sketch_plane(ss, o, d, slack)
+                }
+                None => line_in_sketch_plane(ss, o, d, DRAWN_AXIS),
+            }
         }
         AxisRef::Construction { feature } => {
             let (o, d) = construct(*feature)?;
-            line_in_sketch_plane(ss, o, d)
+            line_in_sketch_plane(ss, o, d, DRAWN_AXIS)
         }
     }
 }
@@ -20802,12 +20814,23 @@ pub(super) fn axis_state<'a>(doc: &Document, st: &'a ModelState, comp: u64, axis
     }
 }
 
+/// How far a revolve axis may leave its sketch's plane and still lie in it: the sine of the angle
+/// its direction leans out of the plane, and the height of its point above the plane (mm).
+#[derive(Clone, Copy)]
+struct AxisSlack {
+    lean: f64,
+    height: f64,
+}
+
+/// What a drawn or typed axis, or one of a sketch or an edge, may leave its sketch's plane by.
+const DRAWN_AXIS: AxisSlack = AxisSlack { lean: 1e-9, height: 1e-6 };
+
 /// A world line through `origin` along `dir` in the sketch's plane coordinates, or an error when it
-/// does not lie in the sketch plane.
-fn line_in_sketch_plane(ss: &SolvedSketch, origin: Vec3, dir: Vec3) -> Result<(Vec2, Vec2)> {
+/// leaves the sketch plane by more than `slack` ([`DRAWN_AXIS`] but for an axis read off a face).
+fn line_in_sketch_plane(ss: &SolvedSketch, origin: Vec3, dir: Vec3, slack: AxisSlack) -> Result<(Vec2, Vec2)> {
     let pl = &ss.plane;
     let d = dir.normalized().ok_or_else(|| DocError::Invalid("revolve axis has no direction".into()))?;
-    if d.dot(pl.normal()).abs() > 1e-9 || pl.height(origin).abs() > 1e-6 {
+    if d.dot(pl.normal()).abs() > slack.lean || pl.height(origin).abs() > slack.height {
         return Err(DocError::Invalid("the revolve axis does not lie in the sketch plane".into()));
     }
     Ok((pl.to_local(origin), Vec2::new(d.dot(pl.x), d.dot(pl.y))))
