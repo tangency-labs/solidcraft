@@ -49,6 +49,9 @@ const NEARER: f64 = 10.0;
 /// leans across the cylinder, which stands for a curve the file does not give.
 const UNBOUNDED: [f64; 2] = [f64::NEG_INFINITY, f64::INFINITY];
 
+/// The entities that an edge's curve may stand under, as [`Builder::edge_geometry`] reads it.
+const EDGE_WRAPPERS: &[&str] = &["SURFACE_CURVE", "SEAM_CURVE", "INTERSECTION_CURVE", "BOUNDED_SURFACE_CURVE", "TRIMMED_CURVE"];
+
 /// The arc an edge written as a chord is: from its frame's x axis through `angle` counterclockwise
 /// about the cylinder's axis.
 #[derive(Clone, Debug)]
@@ -316,7 +319,8 @@ impl Builder<'_, '_> {
     /// `faces_that_share_a_long_loop_are_not_all_looked_through_for_chords`.
     ///
     /// The splines beside the chords have at most four control points gone through for each entity
-    /// ([`Builder::span`]): an edge takes a few bytes to name a long spline again too.
+    /// ([`Builder::span`]): an edge takes a few bytes to name a long spline again too. And of the
+    /// other faces only a plane's surface is read, once for the face ([`Builder::face_plane`]).
     pub(super) fn chord_arcs(&mut self, faces: &[u64]) -> HashMap<u64, ChordArc> {
         let mut seen = HashSet::new();
         let faces: Vec<u64> = faces.iter().filter_map(|&f| self.face_entity(f, 0).ok()).filter(|f| seen.insert(*f)).collect();
@@ -352,13 +356,10 @@ impl Builder<'_, '_> {
                 return HashMap::new();
             }
             let Some(e) = self.ex.get(face) else { continue };
+            let plane = self.face_plane(e);
             for (edge, _) in face_edge_uses(self.ex, e).into_iter().flatten() {
                 let Some(circle) = circles.get(&edge) else { continue };
-                let surface = self.face_surface(e);
-                let flat = match surface.as_deref().and_then(untrimmed) {
-                    Some((Surface::Plane { position }, _)) => circle.lies_on(v3(position.origin), v3(position.axis)),
-                    _ => false,
-                };
+                let flat = plane.is_some_and(|(origin, normal)| circle.lies_on(origin, normal));
                 let [all, planes] = uses.entry(edge).or_default();
                 (*all, *planes) = (*all + 1, *planes + usize::from(flat));
             }
@@ -388,6 +389,18 @@ impl Builder<'_, '_> {
 
     fn face_surface(&mut self, face: &Entity) -> Option<std::sync::Arc<Surface>> {
         self.reader.surface(face.params().get(2)?.as_ref_id()?).ok()
+    }
+
+    /// The origin and the unit normal of the plane `face` lies on. A surface of another kind is told
+    /// by its name and not read: a B-spline's has a net of control points to go through. Pinned by
+    /// `a_faces_spline_surface_is_not_read_to_look_for_chords`.
+    fn face_plane(&mut self, face: &Entity) -> Option<(Vec3, Vec3)> {
+        if self.under(face.params().get(2), &["RECTANGULAR_TRIMMED_SURFACE", "SURFACE_REPLICA"]) != Some("PLANE") {
+            return None;
+        }
+        let surface = self.face_surface(face)?;
+        let (Surface::Plane { position }, _) = untrimmed(&surface)? else { return None };
+        Some((v3(position.origin), v3(position.axis)))
     }
 
     /// ADVANCED_FACE or FACE_SURFACE `face`, where it lies on a cylinder and has a line across it:
@@ -438,8 +451,8 @@ impl Builder<'_, '_> {
                 let (foot, low, high) = if up { (a, start, end) } else { (b, end, start) };
                 rulings.push(Ruling { key: (angle(foot).to_bits(), side.edge), low, high, slack: a.dist(b), face_ccw: up != outward });
             } else {
-                let curve = side.geometry.filter(|_| !side.line);
-                let span = curve.map(|id| *spans.entry(id).or_insert_with(|| self.span(id, origin, axis, points)));
+                let curve = side.geometry.filter(|_| !side.line).and_then(|id| self.bounded_curve(id));
+                let span = curve.map(|(id, controls)| *spans.entry(id).or_insert_with(|| self.span(id, controls, origin, axis, points)));
                 let [from, to] = span.unwrap_or(UNBOUNDED);
                 stops.push([from.min(start).min(end), to.max(start).max(end)]);
             }
@@ -473,43 +486,61 @@ impl Builder<'_, '_> {
         Some(Side { edge, along, geometry: p.get(3).and_then(Param::as_ref_id), line: self.is_line(p.get(3)), heights, across })
     }
 
-    /// Heights along `axis` from `origin` between which all of the curve `id` lies: those of its
-    /// whole circle or ellipse, or of its spline's control points. No bound for a curve of another
-    /// kind, and none once the control points gone through come to `points`, so a chord beside
-    /// the curve stays as written. Pinned by
-    /// `splines_that_many_edges_share_are_not_gone_through_for_each`.
-    fn span(&mut self, id: u64, origin: Vec3, axis: Vec3, points: &mut usize) -> [f64; 2] {
-        if *points == 0 {
+    /// The curve under an EDGE_CURVE's geometry `id` where [`Builder::span`] can bound it: a circle,
+    /// an ellipse or a spline, or a replica of one. With it, how many control points reading it goes
+    /// through, told without reading it: the length of its longest list, as a broken one may have
+    /// more knots or weights than points.
+    fn bounded_curve(&self, id: u64) -> Option<(u64, usize)> {
+        let (id, _) = self.below(id, EDGE_WRAPPERS)?;
+        let (_, shape) = self.below(id, &["CURVE_REPLICA"])?;
+        let spline = ["B_SPLINE_CURVE_WITH_KNOTS", "BEZIER_CURVE", "UNIFORM_CURVE", "QUASI_UNIFORM_CURVE"];
+        if shape.is_complex() || spline.contains(&shape.name()) {
+            let lists = shape.records.iter().flat_map(|r| &r.params).filter_map(Param::as_list);
+            return Some((id, lists.map(<[Param]>::len).max().unwrap_or(0)));
+        }
+        ["CIRCLE", "ELLIPSE"].contains(&shape.name()).then_some((id, 0))
+    }
+
+    /// Heights along `axis` from `origin` between which all of the curve `id` of
+    /// [`Builder::bounded_curve`] lies: those of its whole circle or ellipse, or of its spline's
+    /// control points. No bound for a curve that does not read, and none once the control points
+    /// gone through come to `points`, so a chord beside the curve stays as written.
+    ///
+    /// Its `controls` are taken off `points` before it is read, so one that fails to read costs as
+    /// much as another; it is not read again, and costs nothing more. Pinned by
+    /// `splines_that_many_edges_share_are_not_gone_through_for_each` and
+    /// `a_spline_that_does_not_read_is_gone_through_once_and_counted`.
+    fn span(&mut self, id: u64, controls: usize, origin: Vec3, axis: Vec3, points: &mut usize) -> [f64; 2] {
+        if *points == 0 || self.reader.curve_failed(id) {
             return UNBOUNDED;
         }
-        let Ok(curve) = self.edge_geometry(id, 0) else { return UNBOUNDED };
-        let controls = match &curve {
-            Curve::BSpline(b) => b.points.len(),
-            Curve::Polyline(p) => p.len(),
-            _ => 0,
-        };
         *points = points.saturating_sub(controls);
         #[cfg(test)]
         {
             self.chord_points += controls;
         }
-        heights_of(&curve, origin, axis)
+        self.edge_geometry(id, 0).map_or(UNBOUNDED, |curve| heights_of(&curve, origin, axis))
     }
 
     /// Whether an EDGE_CURVE's geometry is a LINE, written bare, as a surface curve's 3D curve or
     /// trimmed, as [`Builder::edge_geometry`] reads it.
     fn is_line(&self, geometry: Option<&Param>) -> bool {
-        self.under(geometry, &["SURFACE_CURVE", "SEAM_CURVE", "INTERSECTION_CURVE", "BOUNDED_SURFACE_CURVE", "TRIMMED_CURVE"]) == Some("LINE")
+        self.under(geometry, EDGE_WRAPPERS) == Some("LINE")
     }
 
     /// The name of the entity `reference` names, below `wrappers` that each name theirs first.
     fn under(&self, reference: Option<&Param>, wrappers: &[&str]) -> Option<&str> {
-        let mut e = self.ex.get(reference?.as_ref_id()?)?;
+        Some(self.below(reference?.as_ref_id()?, wrappers)?.1.name())
+    }
+
+    /// The first entity from `id` down that is none of the `wrappers`, which each name theirs first.
+    fn below(&self, mut id: u64, wrappers: &[&str]) -> Option<(u64, &Entity)> {
         for _ in 0..=MAX_NESTING {
-            if !wrappers.contains(&e.name()) {
-                return Some(e.name());
+            let e = self.ex.get(id)?;
+            if e.is_complex() || !wrappers.contains(&e.name()) {
+                return Some((id, e));
             }
-            e = self.ex.get(e.params().get(1)?.as_ref_id()?)?;
+            id = e.params().get(1)?.as_ref_id()?;
         }
         None
     }

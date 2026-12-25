@@ -12870,6 +12870,95 @@ fn splines_that_many_edges_share_are_not_gone_through_for_each() {
     assert!(points < 4 * entities + 1000 && points < 30_000, "{points} points for {entities} entities");
 }
 
+/// The entity that `text` writes.
+fn entity_of(text: &str) -> p21::Entity {
+    let file = format!("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1={text};\nENDSEC;\nEND-ISO-10303-21;\n");
+    p21::parse(&file).unwrap().get(1).unwrap().clone()
+}
+
+/// Which faces hold an edge's arc is told by the kind of their surfaces, and a spline's is not read
+/// for it: a face on a net of 100 control points with impossible knots, whose loop uses one chord 20
+/// times, costs none of them, where reading it at each use went through 2000. That chord has uses on
+/// no cylinder and no plane now, so it stays as written, and with it the other one of its wall, whose
+/// outline is not known any more; the two of the other wall are arcs.
+#[test]
+fn a_faces_spline_surface_is_not_read_to_look_for_chords() {
+    let mut ring = ring_cells(&[0.0, 90.0], &[0.0, 12.0], &ring_rows(&["#."]), TOL_Q, None);
+    let ex = &mut ring.file;
+    let bound = ex.get(ring.faces[0]).unwrap().params()[1].as_list().unwrap()[0].as_ref_id().unwrap();
+    let wire = ex.get(bound).unwrap().params()[1].as_ref_id().unwrap();
+    let uses = ex.get(wire).unwrap().params()[1].as_list().unwrap().to_vec();
+    let edge_of = |used: &Param| ex.get(used.as_ref_id().unwrap()).unwrap().params()[3].as_ref_id().unwrap();
+    let chord = uses.iter().find(|used| ring.chords.contains_key(&edge_of(used))).unwrap().clone();
+    let start = ex.get(edge_of(&chord)).unwrap().params()[1].as_ref_id().unwrap();
+    let corner = ex.get(start).unwrap().params()[1].as_ref_id().unwrap();
+    let row = format!("({})", vec![format!("#{corner}"); 50].join(","));
+    let surface = ex.entities.keys().next_back().unwrap() + 1;
+    let net = format!("B_SPLINE_SURFACE_WITH_KNOTS('',1,1,({row},{row}),.UNSPECIFIED.,.F.,.F.,.F.,(9,9),(9,9),(0.,1.),(0.,1.),.UNSPECIFIED.)");
+    ex.entities.insert(surface, entity_of(&net));
+    let wire = add_copy(ex, wire, 1, Param::List(vec![chord; 20]));
+    let bound = add_copy(ex, bound, 1, Param::Ref(wire));
+    let face = add_copy(ex, ring.faces[0], 1, Param::List(vec![Param::Ref(bound)]));
+    ex.entities.get_mut(&face).unwrap().records[0].params[2] = Param::Ref(surface);
+    let faces: Vec<u64> = ring.faces.iter().copied().chain([face]).collect();
+    let (arcs, controls, why) = with_builder(&ring.file, |b| {
+        let arcs = b.chord_arcs(&faces).len();
+        (arcs, b.reader.controls, [b.reader.surface(surface).err(), b.reader.surface(surface).err()])
+    });
+    assert_eq!((arcs, controls), (2, 0));
+    // It is a surface that does not read, and says why again without another look at its points.
+    assert!(why[0].is_some() && why[0] == why[1], "{why:?}");
+    assert_eq!(with_builder(&ring.file, |b| ([(); 3].map(|()| b.reader.surface(surface).is_err()), b.reader.controls)), ([true; 3], 100));
+}
+
+/// A spline whose knots do not fit is found out only after its control points were gone through. One
+/// of 1000, under a trimmed curve of its own in each of 60 edges on both walls, is gone through once
+/// for all of them, not again for the second wall. Of 60 such splines, one for each edge, their points
+/// end at four for each entity, and the last one started, as those of splines that read do. The
+/// chords beside a curve that does not read stay as written: here all four, of both walls.
+#[test]
+fn a_spline_that_does_not_read_is_gone_through_once_and_counted() {
+    let ring = ring_cells(&[0.0, 90.0], &[0.0, 12.0], &ring_rows(&["#."]), TOL_Q, None);
+    let looked = |splines: usize| {
+        let mut file = ring.file.clone();
+        let mut broken = Vec::new();
+        for wall in 0..2 {
+            let of = |file: &p21::Exchange, id: u64, at: usize| file.get(id).unwrap().params()[at].as_ref_id().unwrap();
+            let bound = file.get(ring.faces[wall]).unwrap().params()[1].as_list().unwrap()[0].as_ref_id().unwrap();
+            let wire = of(&file, bound, 1);
+            let mut uses = file.get(wire).unwrap().params()[1].as_list().unwrap().to_vec();
+            let used = uses[0].as_ref_id().unwrap();
+            let edge = of(&file, used, 3);
+            let vertex = of(&file, edge, 1);
+            let corner = of(&file, vertex, 1);
+            for i in 0..30 {
+                if broken.len() < splines {
+                    let id = file.entities.keys().next_back().unwrap() + 1;
+                    let points = vec![format!("#{corner}"); 1000].join(",");
+                    let text = format!("B_SPLINE_CURVE_WITH_KNOTS('',1,({points}),.UNSPECIFIED.,.F.,.F.,(9,9),(0.,1.),.UNSPECIFIED.)");
+                    file.entities.insert(id, entity_of(&text));
+                    broken.push(id);
+                }
+                let spline = broken[(30 * wall + i) % broken.len()];
+                let trimmed = file.entities.keys().next_back().unwrap() + 1;
+                let text = format!("TRIMMED_CURVE('',#{spline},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.)");
+                file.entities.insert(trimmed, entity_of(&text));
+                let closed = add_copy(&mut file, edge, 2, Param::Ref(vertex));
+                file.entities.get_mut(&closed).unwrap().records[0].params[3] = Param::Ref(trimmed);
+                uses.push(Param::Ref(add_copy(&mut file, used, 3, Param::Ref(closed))));
+            }
+            file.entities.get_mut(&wire).unwrap().records[0].params[1] = Param::List(uses);
+        }
+        let (arcs, controls) = with_builder(&file, |b| (b.chord_arcs(&ring.faces).len(), b.reader.controls));
+        (arcs, controls, file.entities.len())
+    };
+    let (arcs, controls, _) = looked(1);
+    assert_eq!((arcs, controls), (0, 1000), "one spline for all");
+    let (arcs, controls, entities) = looked(60);
+    assert_eq!(arcs, 0, "a spline each: {controls} control points");
+    assert!(controls >= 1000 && controls < 4 * entities + 1000, "{controls} control points for {entities} entities");
+}
+
 /// Stairs of five steps, one 90 degrees wide and four 29. The chords of the narrow ones lie 0.19 and
 /// 0.32 mm off their cylinders in the middle, which an edge's tolerance covers, and those of the
 /// wide one 1.8 and 2.9 mm, which none does. All are arcs written the same way, so all are read as
