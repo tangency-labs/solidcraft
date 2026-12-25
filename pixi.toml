@@ -196,6 +196,10 @@ cmd = "cargo xtask ui-text-ids"
 description = "Model decisions use exact geometry, not meshes"
 cmd = "cargo xtask mesh-decisions"
 
+[tasks.step-records]
+description = "The list of STEP record types matches the reader"
+cmd = "cargo xtask step-records"
+
 [tasks.app-geometry]
 description = "The apps compute no geometry (shrink-only allowlist)"
 cmd = "cargo xtask app-geometry"

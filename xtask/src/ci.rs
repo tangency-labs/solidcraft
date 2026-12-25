@@ -200,7 +200,7 @@ fn runner(check: &str) -> Option<Runner> {
 }
 
 /// The steps [`run`] always makes, whatever changed: one for each `p.step(` call there.
-const ALWAYS_STEPS: usize = 19;
+const ALWAYS_STEPS: usize = 20;
 
 /// How many steps a run makes: the ones every run makes and the path gates that are on.
 fn total_steps(plan: &[(&'static Gate, bool, String)]) -> usize {
