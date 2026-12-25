@@ -372,3 +372,85 @@ fn hostile_domes_are_refused() {
         let _ = dome_loop(5, &mut point, 1e-4, 0.5, 9);
     }
 }
+
+/// A crowned fill of a loop that is not planar (#37458): over a circle of radius 25 lifted to
+/// x²/100 the crown adds the dome of the flat circle, H·(1 − r²/R²)² with H the crown times 1.02
+/// times the diagonal of the circle's 50 × 50 box, and leaves the loop within the tolerance.
+#[test]
+fn a_crown_on_a_lifted_circle_adds_a_surface_of_revolution() {
+    let flat = circle(25.0);
+    let mut point = |k: usize, t: f64| {
+        let [x, y] = flat.get(k)?(t);
+        Some(Vec3::new(x, y, x * x / 100.0))
+    };
+    let fill = crate::fill::fill_loop(4, &mut point, 1e-4, 0.0).unwrap();
+    for crown in [0.12, -0.25] {
+        let made = dome_on_fill(&fill, 4, &mut point, 1e-4, crown, 1).unwrap();
+        let h = crown * 1.02 * 50.0 * 2.0f64.sqrt();
+        for i in 0..=25 {
+            for j in 0..36 {
+                let (r, a) = (f64::from(i), f64::from(j) * PI / 18.0);
+                let q = [r * a.det_cos(), r * a.det_sin()];
+                let p = Vec3::new(q[0], q[1], 0.0) - fill.origin;
+                let (u, v) = (p.dot(fill.axes[0]), p.dot(fill.axes[1]));
+                let plain = fill.surface.eval(u, v).unwrap();
+                let rise = made.surface.eval(p.dot(made.axes[0]), p.dot(made.axes[1]));
+                let rise = rise.unwrap() - plain;
+                let want = h * crate::powi(1.0 - r * r / 625.0, 2);
+                assert!((rise.dot(fill.normal) - want).abs() < 2e-4 * h.abs());
+                assert!(rise.dist(fill.normal * rise.dot(fill.normal)) < 1e-9);
+            }
+        }
+        for k in 0..4 {
+            for i in 0..50 {
+                let on = point(k, f64::from(i) / 50.0).unwrap();
+                let p = on - fill.origin;
+                let at = made.surface.eval(p.dot(made.axes[0]), p.dot(made.axes[1]));
+                let at = at.unwrap();
+                assert!(at.dist(on) <= 2e-4);
+            }
+        }
+    }
+}
+
+/// A long loop's fill has its longer side along its own `u`, where the dome's runs across: the
+/// rise is still the dome's, highest over the rectangle's centre by its symmetry, with its
+/// symmetries, and the loop stays put.
+#[test]
+fn a_crown_on_a_long_lifted_loop_is_centred() {
+    let sides = polygon(&[[-40.0, -10.0], [40.0, -10.0], [40.0, 10.0], [-40.0, 10.0]]);
+    let mut point = |k: usize, t: f64| {
+        let [x, y] = sides.get(k)?(t);
+        Some(Vec3::new(x, y, x * x / 400.0))
+    };
+    let fill = crate::fill::fill_loop(4, &mut point, 1e-3, 0.0).unwrap();
+    let [u, v] = fill.surface.domain();
+    assert!(
+        u[1] - u[0] > v[1] - v[0],
+        "the case with the axes the other way"
+    );
+    let made = dome_on_fill(&fill, 4, &mut point, 1e-3, 0.1, 1).unwrap();
+    let h = 0.1 * (u[1] - u[0]).det_hypot(v[1] - v[0]);
+    let rise = |x: f64, y: f64| {
+        let p = Vec3::new(x, y, 0.0) - fill.origin;
+        let (u, v) = (p.dot(fill.axes[0]), p.dot(fill.axes[1]));
+        let raised = made.surface.eval(p.dot(made.axes[0]), p.dot(made.axes[1]));
+        (raised.unwrap() - fill.surface.eval(u, v).unwrap()).dot(fill.normal)
+    };
+    assert!(
+        (rise(0.0, 0.0) - h).abs() < 1e-3 * h,
+        "{} {h}",
+        rise(0.0, 0.0)
+    );
+    for (x, y) in [(10.0, 3.0), (30.0, 6.0), (36.0, 1.0)] {
+        for (a, b) in [(-x, y), (x, -y), (-x, -y)] {
+            assert!((rise(a, b) - rise(x, y)).abs() < 1e-3 * h);
+        }
+    }
+    for side in &sides {
+        for i in 0..40 {
+            let on = side(f64::from(i) / 40.0);
+            assert!(rise(on[0], on[1]).abs() < 2e-3);
+        }
+    }
+}

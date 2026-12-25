@@ -117,6 +117,23 @@ fn unreadable_limits_and_an_empty_pair_list_are_refused_not_defaulted() {
     assert!(s.model.state().body("Plate").is_some(), "{reply}");
 }
 
+/// An aspect limit past what a design file holds (1e9 either way) was stored in the feature, and
+/// the design then did not open again: "damaged design: the number 10000000000 is out of range".
+#[test]
+fn an_aspect_limit_past_what_a_design_file_holds_is_refused() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
+    let saved = s.doc.to_json();
+    for min_aspect in [json!(1e10), json!(1e300), json!(-1e10)] {
+        let p = json!({"body": "Plate", "max_thickness": "11 mm", "min_aspect": min_aspect});
+        for id in ["surface.midsurface", "surface.midsurface_analyze"] {
+            let e = s.execute(id, &p).unwrap_err().to_string();
+            assert!(e.contains("`min_aspect`") && e.contains("below 1e9"), "{id} {min_aspect}: {e}");
+        }
+        assert_eq!(s.doc.to_json(), saved, "{min_aspect}: a refused call changed the design");
+    }
+}
+
 /// A plate 40 x 30 x 10 spans sqrt(1200) / 10 = 3.46 times its thickness: below the default 5
 /// it needs a decision, but with `min_aspect: 0` it is sure and built. The feature keeps the 0,
 /// so its rebuild judges by the same limit, and the warning asks for no decision.

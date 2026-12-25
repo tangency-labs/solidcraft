@@ -564,7 +564,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     let naming = own
         .as_ref()
         .map_or(0, |old| app.session.doc.annotations.frames_of(component).filter(|f| f.datums.iter().any(|d| &d.identifier == old)).count());
-    let given = Given { standard, letters: &letters, own, naming, on_model: true };
+    let given = Given { standard, letters: &letters, own, naming, on_model: true, old_zones: false };
     k.fields.refused = None;
     if let Some(chosen) = host.gdt_fields(&mut k.fields, &given)
         && let Err(error) = app.run("annotation.standard", json!({"component": component, "standard": chosen}))

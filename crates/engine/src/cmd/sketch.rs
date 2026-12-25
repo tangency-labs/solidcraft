@@ -2327,6 +2327,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             part: None,
             numbers: Vec::new(),
             section,
+            active_switch: None,
             evaluated: None,
         });
         s.trim_undo_history();

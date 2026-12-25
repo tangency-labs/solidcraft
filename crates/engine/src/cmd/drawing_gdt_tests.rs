@@ -126,6 +126,129 @@ fn a_size_dimension_makes_a_feature_of_size_for_position() {
     assert_eq!(deleted["feature_frames"], json!([frame["frame"]]));
 }
 
+/// A turned part, Ø20 × 40 along Z, on a front view at 1:1, with datum A on its end face and its
+/// Ø20 dimension between its silhouettes: the view's id and the dimension's.
+fn turned() -> (Session, String, Value) {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 40}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1"}))["view"].as_str().unwrap().to_owned();
+    let dimension = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"cylinder": {"face": [10, 0, 20]}}}))["dimension"].clone();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": {"edge": [0, -10, 0]}, "at": [0, -25]}));
+    (s, view, dimension)
+}
+
+/// The Ø and the R of the hole in [`fixture`]'s box, and the length of its top edge.
+fn box_sizes(s: &mut Session, view: &str, top: usize, hole: usize) -> [Value; 3] {
+    [
+        json!({"radial": {"edge": {"body": "Box", "index": hole}, "diameter": true}}),
+        json!({"radial": {"edge": {"body": "Box", "index": hole}, "diameter": false}}),
+        json!({"length": {"edge": {"body": "Box", "index": top}, "direction": "horizontal"}}),
+    ]
+    .map(|kind| run(s, "drawing.dimension.add", json!({"view": view, "kind": kind}))["dimension"].clone())
+}
+
+/// #35504: a runout frame at a diameter dimension controls the surface the diameter measures, in
+/// either standard. It takes no leader: it sits by its dimension.
+#[test]
+fn runout_goes_on_a_diameter_dimension_with_the_rules_it_has_on_a_face() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let (mut s, view, dimension) = turned();
+    for (standard, characteristic, text) in [("iso", "circular_runout", "↗ | 0.05 | A"), ("asme", "total_runout", "⌰ | 0.05 | A")] {
+        run(&mut s, STANDARD, json!({"standard": standard}));
+        let frame = run(
+            &mut s,
+            FRAME_ADD,
+            json!({"view": view, "controls": {"dimension": dimension}, "at": [20, 20], "characteristic": characteristic, "tolerance_mm": 0.05, "datums": [{"letters": "A"}]}),
+        );
+        assert_eq!((frame["text"].as_str(), frame["status"].as_str()), (Some(text), Some("ok")), "{frame}");
+        assert!(frame["attention"].as_array().is_none_or(Vec::is_empty), "{frame}");
+        assert_eq!(frame["record"]["controls"], json!({"dimension": dimension}), "it stays tied to its dimension");
+    }
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+    // Circular runout's symbol has one filled arrowhead and total runout's two: a leader's would be one more.
+    for (characteristic, arrowheads) in [(Characteristic::CircularRunout, 1), (Characteristic::TotalRunout, 2)] {
+        let id = d.feature_frames.iter().find(|f| f.characteristic == characteristic).unwrap().id;
+        let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame && g.object == id).expect("the frame is drawn");
+        assert_eq!(group.items.iter().filter(|i| matches!(i, Item::Fill { .. })).count(), arrowheads, "{characteristic:?}");
+    }
+    // The other rules of runout are as on a face: a datum, a width zone and no material modifier.
+    for (extra, why) in [
+        (json!({"datums": []}), "requires a datum"),
+        (json!({"diameter": true}), "diameter zone"),
+        (json!({"material": "maximum"}), "material modifier"),
+    ] {
+        let mut p = json!({"view": view, "controls": {"dimension": dimension}, "at": [20, 20], "characteristic": "total_runout", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let refusal = refused(&mut s, FRAME_ADD, p);
+        assert!(refusal.contains(why), "{refusal}");
+    }
+}
+
+/// Runout on a radius or a length is refused with what to pick, by add and by edit. A frame whose
+/// diameter dimension is later shown as a radius is kept, and needs attention until it is one again.
+#[test]
+fn runout_stays_refused_on_other_sizes_with_what_to_pick() {
+    let (mut s, view, top, hole) = fixture();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let [round, radius, length] = box_sizes(&mut s, &view, top, hole);
+    let add = |dimension: &Value, characteristic: &str| json!({"view": view, "controls": {"dimension": dimension}, "at": [20, 20], "characteristic": characteristic, "tolerance_mm": 0.05, "datums": [{"letters": "A"}]});
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for other in [&radius, &length] {
+        for characteristic in ["circular_runout", "total_runout"] {
+            let why = refused(&mut s, FRAME_ADD, add(other, characteristic));
+            assert!(why.contains("pick") && why.contains("diameter dimension"), "{why}");
+        }
+    }
+    // The other characteristics of a surface stay refused on the diameter too.
+    for characteristic in ["line_profile", "surface_profile"] {
+        assert!(refused(&mut s, FRAME_ADD, add(&round, characteristic)).contains("controls a surface"));
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refusal changes nothing");
+    // Editing keeps the same rule: runout goes on the diameter, and can't be moved to the radius.
+    let frame = run(&mut s, FRAME_ADD, add(&round, "perpendicularity"))["frame"].clone();
+    run(&mut s, FRAME_EDIT, json!({"frame": frame, "set": {"characteristic": "circular_runout"}}));
+    assert_eq!(run(&mut s, FRAME_INSPECT, json!({"frame": frame}))["text"], "↗ | 0.05 | A");
+    assert!(refused(&mut s, FRAME_EDIT, json!({"frame": frame, "set": {"controls": {"dimension": radius}}})).contains("diameter dimension"));
+    // The dimension's own later change never refuses or removes the frame.
+    let attention = |s: &mut Session| run(s, FRAME_INSPECT, json!({"frame": frame}))["attention"].to_string();
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": round, "set": {"diameter": false}}));
+    let now = attention(&mut s);
+    assert!(now.contains("diameter dimension"), "{now}");
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": round, "set": {"diameter": true}}));
+    let now = attention(&mut s);
+    assert!(!now.contains("diameter dimension"), "{now}");
+}
+
+/// `drawing.gdt.choices` says of each pick what adding a frame there does: a characteristic is open
+/// when one of its simplest frames (a width or a diameter zone, with or without a datum) is taken.
+#[test]
+fn choices_agree_with_what_adding_takes_on_each_kind_of_pick() {
+    let (mut s, view, top, hole) = fixture();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let [round, radius, length] = box_sizes(&mut s, &view, top, hole);
+    for standard in ["iso", "asme"] {
+        run(&mut s, STANDARD, json!({"standard": standard}));
+        for (pick, controls) in [
+            ("surface", edge(top)),
+            ("diameter", json!({"dimension": round})),
+            ("size", json!({"dimension": radius})),
+            ("size", json!({"dimension": length})),
+        ] {
+            let choices = run(&mut s, CHOICES, json!({"pick": pick, "characteristic": "circular_runout"}));
+            for choice in choices["characteristics"].as_array().unwrap() {
+                let taken = [(false, true), (false, false), (true, true), (true, false)].into_iter().any(|(diameter, datum)| {
+                    let datums = if datum { json!([{"letters": "A"}]) } else { json!([]) };
+                    let frame = json!({"view": view, "controls": controls, "at": [20, 20], "characteristic": choice["name"], "tolerance_mm": 0.05, "diameter": diameter, "datums": datums, "dry_run": true});
+                    s.execute(FRAME_ADD, &frame).is_ok()
+                });
+                assert_eq!(choice.get("why_not").is_none(), taken, "{standard}, {pick}: {choice}");
+            }
+        }
+    }
+}
+
 /// The fixture hole's rim on the front face (y = 0), each piece of it: the edges on the circle of
 /// radius 6 about (40, 0, 15), found as the fixture finds the hole (the kernel may hold a circle as
 /// one closed edge or in pieces). Together they go the whole way round once: their drawn lengths add

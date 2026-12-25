@@ -634,6 +634,10 @@ struct SessionObjects<'target> {
     /// the fillet surfaces noted before the merge where their radius law turns, which the
     /// split after it finds again ([`law_corners`]).
     radius_corner_surfaces: Vec<law_corners::RadiusCornerSurface>,
+    /// Not the fork's (tangency-labs/solidcraft#29652): each round built exactly at its law's
+    /// corners in the intermediate body, before the trim at the creases, with a face it was
+    /// built into there ([`law_corners`]).
+    round_faces: Vec<(crate::blend::fillet_geom::p1::FilletGeomId, FaceId)>,
     /// (not upstream) The last Setback refusal noted, as data, for `DoFilleting` to return
     /// once its later steps have made it their own failure (`edge_refusals`).
     setback_refusal: Option<crate::blend::blend_refusal::BlendRefusal>,
@@ -2438,6 +2442,7 @@ impl<'target> FilletSession<'target> {
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),
+                round_faces: Vec::new(),
                 setback_refusal: None,
                 blend_face_marks: Vec::new(),
                 chamfer_corner: None,

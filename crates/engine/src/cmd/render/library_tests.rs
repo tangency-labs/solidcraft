@@ -938,3 +938,28 @@ fn cpu_sun_rig_keeps_existing_path_adaptive_seed_and_profile_and_rejects_unknown
     assert!(Arc::ptr_eq(&doc, &s.doc));
     assert_eq!(s.undo.len(), undo);
 }
+
+#[test]
+fn removing_a_surface_binding_or_a_stage_from_a_setup_that_does_not_exist_is_refused_and_creates_nothing() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":4,"body_name":"Panel"})).unwrap();
+    s.execute("render.settings.set", &json!({"name":"Real","set":{"job":{"method":"gpu_path","options":{}}}})).unwrap();
+    let target = json!({"definition":"Panel","feature":1,"component":0,"occurrence_path":[]});
+    let before = s.doc.clone();
+    let history = (s.revision, s.undo.len(), s.redo.len());
+    for (command, params) in [
+        ("render.library.surface.unbind", json!({"name":"Typo","target":target})),
+        ("render.library.surface.unbind", json!({"name":"Typo","target":target,"set":{}})),
+        ("render.stage.clear", json!({"name":"Typo"})),
+        ("render.stage.clear", json!({"name":"Typo","set":{}})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("there is no render setup named `Typo`"), "{command}: {error}");
+        assert_eq!(*s.doc, *before, "{command} left the design changed");
+        assert!(!s.doc.render.setups.contains_key("Typo"), "{command} created a setup");
+        assert_eq!((s.revision, s.undo.len(), s.redo.len()), history, "{command} left an undo step");
+    }
+    // A setup that exists still unbinds and clears, with or without a binding to remove.
+    s.execute("render.library.surface.unbind", &json!({"name":"Real","target":target})).unwrap();
+    s.execute("render.stage.clear", &json!({"name":"Real"})).unwrap();
+}

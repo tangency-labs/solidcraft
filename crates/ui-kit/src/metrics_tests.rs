@@ -36,7 +36,7 @@ fn a_growing_form_widens_past_the_cap_and_publishes_the_card_extra() {
     for _ in 0..3 {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(300.0);
-            scope_grow(ui, key, |ui| {
+            scope_grow(ui, key, 300.0, |ui| {
                 let mut value = String::new();
                 row(ui, long, |ui| field(ui, &mut value));
             });

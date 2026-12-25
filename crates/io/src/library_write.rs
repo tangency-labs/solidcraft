@@ -101,11 +101,11 @@ impl Libraries {
                 return match status {
                     Some(Status::Available) => Ok((scan, library)),
                     Some(Status::Unavailable(why)) => Err(format!("the library {id} at {} {why}", library.shown_at())),
-                    None => Err(format!("no library {id} is listed")),
+                    None => Err(format!("no library {id:?} is listed")),
                 };
             }
         }
-        Err(format!("no library {id} is listed"))
+        Err(format!("no library {id:?} is listed"))
     }
 
     /// The library `id`, when it may be written: never the built-in one, nor one in a read-only
@@ -124,7 +124,8 @@ impl Libraries {
 
     /// The entry `id` with its library, and the file it was read from.
     fn listed_entry(&self, id: &str) -> Result<(&Library, &Listed, Entry), String> {
-        let library_id = id.split_once('/').map(|(library, _)| library).ok_or_else(|| format!("{id}: an entry id is <library id>/<entry id>"))?;
+        let library_id =
+            id.split_once('/').map(|(library, _)| library).ok_or_else(|| format!("an entry id is <library id>/<entry id>, not {id:?}"))?;
         let (_, library) = self.find(library_id)?;
         let listed = library
             .entries

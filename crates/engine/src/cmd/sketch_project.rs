@@ -1913,7 +1913,8 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let mut skipped = Vec::new();
     let mut first_error = None;
     for (sketch, curve) in sources {
-        let on_surface = LinkSource::OnSurface { sketch, curve: curve.clone(), body: body.clone(), at, direction, past_edge, whole: false };
+        let on_surface =
+            LinkSource::OnSurface { sketch, curve: curve.clone(), body: body.clone(), at, direction, past_edge, whole: false, fitted_turns: false };
         match one_link_noting_cut(s, cmd, LinkKind::Project, on_surface) {
             Ok((made, cut)) => {
                 if cut {

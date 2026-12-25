@@ -135,6 +135,36 @@ pub struct CornerRefusal {
     pub reason: TaperCornerRefusal,
     /// The corner's point on the profile curves.
     pub corner: Point3,
+    /// Where a wall closes ([`TaperCornerRefusal::WallCloses`]), when it is known to be below
+    /// the far end.
+    pub closes: Option<WallClosing>,
+}
+
+/// Where a drafted wall closes before the far end (SolidCraft change, solidcraft#36572).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallClosing {
+    /// The share of the height it closes at, above 0 and below 1.
+    pub share: f64,
+    /// What closes there.
+    pub part: ClosingPart,
+}
+
+/// The part of the profile that closes ([`WallClosing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClosingPart {
+    /// The strip between two parallel lines, twice as wide as the section is offset there.
+    Strip,
+    /// An arc, its radius the section's offset there.
+    Arc,
+    /// Walls that meet otherwise: the offset there gives no size of the profile.
+    Other,
+}
+
+impl WallClosing {
+    /// `part` closing at `share` of the height; none when that is not below the far end.
+    pub(super) fn below_far_end(share: f64, part: ClosingPart) -> Option<Self> {
+        (share > 0.0 && share < 1.0).then_some(Self { share, part })
+    }
 }
 
 /// One profile curve, as its wall reads it (`sm_DraftWall`).
@@ -1050,7 +1080,19 @@ pub(super) fn lines_and_arcs(
 
 /// A refusal of `reason` at `corner`.
 const fn refuse(reason: TaperCornerRefusal, corner: Point3) -> Walls {
-    Err(CornerRefusal { reason, corner })
+    Err(CornerRefusal {
+        reason,
+        corner,
+        closes: None,
+    })
+}
+
+/// [`refuse`] of a wall that closes, at `corner`: `part` of the profile, at `f`.
+fn refuse_closing_at(corner: Point3, f: f64, part: ClosingPart) -> Walls {
+    refuse(TaperCornerRefusal::WallCloses, corner).map_err(|refusal| CornerRefusal {
+        closes: WallClosing::below_far_end(f, part),
+        ..refusal
+    })
 }
 
 /// The far end's curves, or the refused corner.
@@ -1141,7 +1183,8 @@ fn read_wall(
 }
 
 /// The walls of the profile, read from its segments (the first loop of
-/// `sm_CreateCurvatureKeepingWalls`).
+/// `sm_CreateCurvatureKeepingWalls`). Of the arcs that close before the far end, the one that
+/// closes lowest is refused (SolidCraft change, solidcraft#36572: the fork refuses the first).
 fn read_walls(
     k: &Kernel,
     input: &WallsInput<'_>,
@@ -1155,26 +1198,34 @@ fn read_walls(
                 return Ok(Err(CornerRefusal {
                     reason: TaperCornerRefusal::NotExact,
                     corner: start,
+                    closes: None,
                 }));
             }
         };
         walls.push(w);
     }
     // the arcs the draft uses up: a round between two walls ends in its cone's apex
-    // (solidcraft#38114), any other is refused
+    // (solidcraft#38114), any other is refused, the one that closes lowest
     let mut apexes = Vec::new();
+    let mut lowest: Option<(f64, CornerRefusal)> = None;
     for (i, (w, pc)) in walls.iter().zip(&canon.curves).enumerate() {
         if !(w.arc && w.radius - w.shrink <= input.tol) {
             continue;
         }
-        if !runs_out(&walls, i, input)? {
-            let corner = pc.evaluate_point(k, pc.natural_interval().mid())?;
-            return Ok(Err(CornerRefusal {
+        let share = w.radius / w.shrink;
+        if runs_out(&walls, i, input)? {
+            apexes.push((i, min2(share, 1.0)));
+        } else if lowest.as_ref().is_none_or(|(least, _)| share < *least) {
+            let refusal = CornerRefusal {
                 reason: TaperCornerRefusal::WallCloses,
-                corner,
-            }));
+                corner: pc.evaluate_point(k, pc.natural_interval().mid())?,
+                closes: WallClosing::below_far_end(share, ClosingPart::Arc),
+            };
+            lowest = Some((share, refusal));
         }
-        apexes.push((i, min2(w.radius / w.shrink, 1.0)));
+    }
+    if let Some((_, refusal)) = lowest {
+        return Ok(Err(refusal));
     }
     for (i, f) in apexes {
         walls.get_mut(i).ok_or_else(|| defect(WALL_INDEX))?.apex = Some(f);
@@ -1345,7 +1396,13 @@ fn sharp_seam(
     let p2 = seam.p - seam.f0 * h;
     let x2 = seam.x - seam.f1 * h;
     let f_mid = 0.5 * (seam.f0 + seam.f1);
-    let refusal = |reason| Ok(Err(CornerRefusal { reason, corner: p2 }));
+    let refusal = |reason| {
+        Ok(Err(CornerRefusal {
+            reason,
+            corner: p2,
+            closes: None,
+        }))
+    };
     let Some(mut mid) = crossing(a, b, f_mid, n, p2, toward) else {
         return refusal(TaperCornerRefusal::Apart);
     };
@@ -1890,16 +1947,34 @@ impl Sections<'_> {
         Ok(refuse(reason, seam.p - seam.f0 * self.h))
     }
 
+    /// Refuses a wall as [`TaperCornerRefusal::WallCloses`] at piece `p`'s low end, `part` of
+    /// the profile closing at `f`.
+    fn refuse_closing(&self, p: usize, f: f64, part: ClosingPart) -> Result<Walls> {
+        let seam = at_ref(&self.pieces, p)?.seam;
+        Ok(refuse_closing_at(seam.p - seam.f0 * self.h, f, part))
+    }
+
     /// Refuses live wall `w` as [`TaperCornerRefusal::Apart`] at the corner of the piece it
     /// starts or ends at whose walls do not cross at `f`: where the continued curves part,
-    /// as at a tip drafted outward, which may be its end.
-    fn refuse_apart(&self, w: usize, f: f64) -> Result<Walls> {
+    /// as at a tip drafted outward, which may be its end. Two lines face to face that have come
+    /// together by `f`, within `tol`, do not cross for another reason: the strip between them has
+    /// closed, as where a reflex corner reaches the other side at the height the strip's end wall
+    /// closes at, and rounding takes it first (SolidCraft change, solidcraft#36572).
+    fn refuse_apart(&self, w: usize, f: f64, tol: f64) -> Result<Walls> {
         let p = at(&self.ins, w)?;
         let p = if self.at(p, f)?.is_some() {
             at(&self.outs, w)?
         } else {
             p
         };
+        let piece = at_ref(&self.pieces, p)?;
+        let (a, b) = (at_ref(self.walls, piece.a)?, at_ref(self.walls, piece.b)?);
+        if !a.arc && !b.arc && a.dir.dot(b.dir) < -1.0 + EFF_ZERO_SQRT {
+            let met = (b.start - a.start).dot(a.offset) / (a.offset - b.offset).dot(a.offset);
+            if met > 0.0 && met <= f + tol / self.h.length() {
+                return self.refuse_closing(p, met, ClosingPart::Strip);
+            }
+        }
         self.refuse(TaperCornerRefusal::Apart, p)
     }
 }
@@ -2614,7 +2689,7 @@ fn walls_closing_at_apexes(
             let wall = sections.wall(w)?;
             let (mut start, hint) = at(&sections.spans, w)?;
             let Some(mut len) = sections.length(w, f_cur, &mut start, hint)? else {
-                return sections.refuse_apart(w, f_cur);
+                return sections.refuse_apart(w, f_cur, tol);
             };
             let mut f_lo = f_cur;
             let mut f_hi = top;
@@ -2626,7 +2701,7 @@ fn walls_closing_at_apexes(
                 let f = f_cur + (top - f_cur) * f64::from(k) / f64::from(SECTION_STEPS);
                 let mut s = start;
                 let Some(l) = sections.length(w, f, &mut s, len)? else {
-                    return sections.refuse_apart(w, f);
+                    return sections.refuse_apart(w, f, tol);
                 };
                 if l <= 0.0 {
                     closes = true;
@@ -2656,7 +2731,7 @@ fn walls_closing_at_apexes(
                 let f = 0.5 * (f_lo + f_hi);
                 let mut s = start;
                 let Some(l) = sections.length(w, f, &mut s, len)? else {
-                    return sections.refuse_apart(w, f);
+                    return sections.refuse_apart(w, f, tol);
                 };
                 if l > 0.0 {
                     if f <= f_lo {
@@ -2728,7 +2803,7 @@ fn walls_closing_at_apexes(
         let w = round.unwrap_or(w_event);
         let w_in = at(&sections.ins, w)?;
         if sections.wall(w)?.point {
-            return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+            return sections.refuse_closing(w_in, f_event, ClosingPart::Other);
         }
         if round.is_some() {
             // still between the walls it was drawn between: with one of them closed before it,
@@ -2736,7 +2811,7 @@ fn walls_closing_at_apexes(
             for p in [w_in, at(&sections.outs, w)?] {
                 let piece = at_ref(&sections.pieces, p)?;
                 if piece.kind != PieceKind::Ruling || piece.seam.f0 > 0.0 {
-                    return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                    return sections.refuse_closing(w_in, top, ClosingPart::Arc);
                 }
             }
             *ran_out
@@ -2760,7 +2835,7 @@ fn walls_closing_at_apexes(
             sections.at(w_in, f)?,
             sections.at(at(&sections.outs, w)?, f)?,
         ) else {
-            return sections.refuse_apart(w, f);
+            return sections.refuse_apart(w, f, tol);
         };
         let mut apex = 0.5 * (xa + xb);
         let pinch = apex + f * sections.h;
@@ -2781,7 +2856,7 @@ fn walls_closing_at_apexes(
                 return Ok(refuse(TaperCornerRefusal::WallCloses, pinch));
             }
             Closure::Ambiguous => {
-                return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                return sections.refuse_closing(w_in, f, ClosingPart::Other);
             }
             Closure::Open => {}
         }
@@ -2799,7 +2874,7 @@ fn walls_closing_at_apexes(
         let mut collapsed = false;
         for _ in 0..=count {
             if live_count < 3 || wa == wb {
-                return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                return sections.refuse_closing(w_in, f, ClosingPart::Other);
             }
             let ta = tangent_at(sections.wall(wa)?, apex)?;
             let tb = tangent_at(sections.wall(wb)?, apex)?;
@@ -2816,7 +2891,7 @@ fn walls_closing_at_apexes(
                 if ea.distance(eb) > tol {
                     // they close where the rest of the section is open: refused where they
                     // meet, at its height (as `walls_meet`)
-                    return Ok(refuse(TaperCornerRefusal::WallCloses, apex + f * h));
+                    return Ok(refuse_closing_at(apex + f * h, f, ClosingPart::Strip));
                 }
                 let end = 0.5 * (ea + eb);
                 sections.pieces.push(Piece {
@@ -2852,13 +2927,13 @@ fn walls_closing_at_apexes(
                         break;
                     }
                     Closure::Ambiguous => {
-                        return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                        return sections.refuse_closing(w_in, f, ClosingPart::Strip);
                     }
                     Closure::Open => {}
                 }
                 live_count = loop_count(&live, &next, c)?;
                 if live_count < 3 || c == wb || d == wa {
-                    return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
+                    return sections.refuse_closing(w_in, f, ClosingPart::Strip);
                 }
                 wa = c;
                 wb = d;

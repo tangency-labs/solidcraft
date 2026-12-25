@@ -1046,7 +1046,7 @@ In addition to tools, the MCP server exposes read-only resources, resource templ
   - `check-parameters` (`parameters?`, `ranges?`) — sweep driving parameters without mutating the saved design.
   - `diagnose-feature` (`feature?`) — inspect failing or warning timeline features and apply a minimal fix.
   - `assembly-clearance` (`occurrences?`, `joint?`) — verify grounding, static clearances, and motion interference.
-- **Autocompletion** (`completion/complete`): completes template variables (body names, sketch names, feature ids/names, command ids, skill names and files) and prompt arguments (including prioritizing failing or warning features first for `diagnose-feature`).
+- **Autocompletion** (`completion/complete`): completes template variables (body names, sketch names, feature ids/names, command ids, skill names and files; `file` lists only the chosen skill's files when the client names it in `context.arguments`) and prompt arguments (including prioritizing failing or warning features first for `diagnose-feature`).
 
 #### Resource subscriptions
 
@@ -1218,6 +1218,12 @@ still succeeds. Combine numeric and visual checks after each stage:
   with `summary: true` (`volume_mm3`, `bbox`, `faces`, `closed`).
 - **Hole and boss positions:** call `body_topology` with `faces: "cylinders"` to inspect every
   merged cylindrical axis, origin, radius, and extent in a few lines.
+- **Hole spacing:** before export, pass the two cylindrical hole faces as `items` to `measure`.
+  For parallel holes, compare `center_distance` (the distance between the axes) with the
+  spacing on the drawing. For example, if each centre moves 0.04 mm outwards, both stay
+  within 0.05 mm of their targets, but the spacing grows from 40.00 to 40.08 mm. For a
+  drawing that specifies 40.00 ± 0.05 mm, that is 0.03 mm over the limit. Adjust the pitch
+  and measure again.
 - **Assembly overlaps and clearances:** call `execute` with `inspect.clearance` or
   `inspect.interference` (and `inspect.compare` to compare bodies).
 - **Parametric robustness:** call `check_parameters` (`{"set": {"width": "60 mm"}}`) to rebuild,

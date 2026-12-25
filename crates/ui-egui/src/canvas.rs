@@ -3205,7 +3205,7 @@ fn weld_corners_view(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d:
     let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.ctx().dragged_id().is_none());
     let mut told = None;
     for (k, at) in weld_corner_points(p, proj) {
-        let Some(&(point, now, swaps)) = p.preview_corners.get(k) else { continue };
+        let Some(&(point, now, swaps, rounds)) = p.preview_corners.get(k) else { continue };
         let over = hover.is_some_and(|h| corner_box(at).contains(h));
         if !swaps {
             if over {
@@ -3215,12 +3215,12 @@ fn weld_corners_view(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d:
         }
         let r = crate::motion::handle(ui, corner_box(at), egui::Id::unique("sc_weld_corner").with(k), egui::Sense::click());
         if r.clicked() {
-            p.turn_corner(point, now);
+            p.turn_corner(point, now, rounds);
         }
         painter.circle(at, 6.0, t.panel, Stroke::new(1.5, if over { t.accent } else { t.text }));
         if over {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            let next = match p.corner_next(now) {
+            let next = match p.corner_next(now, rounds) {
                 "mitred" => tr!("ui.weld.corner.to_mitred"),
                 "rounded" => tr!("ui.weld.corner.to_rounded"),
                 _ => tr!("ui.weld.corner.to_wrapped"),

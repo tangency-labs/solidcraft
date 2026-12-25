@@ -5339,6 +5339,58 @@ fn joint_eye_note(folder_shown: bool) -> Option<String> {
     (!folder_shown).then(|| tr!("browser.hidden_by_folder", folder = tr!("ui.joints")))
 }
 
+/// The Cable routes folder under the Joints folder: a row per saved cable route, each with an eye
+/// that hides its centreline in the view (`browser.visibility` `routes`, an undo step saved with
+/// the design). The folder's own eye hides every centreline without changing each route's eye.
+/// A route's Cable body is a body: its eye is in the Bodies folder.
+pub fn browser_routes(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, depth: usize) {
+    use crate::browser::{Row, Spec, is_open, node_row, toggle};
+    let routes: Vec<(u64, String)> = app.session.doc.cable_routes.iter().map(|r| (r.id, r.name.clone())).collect();
+    if routes.is_empty() {
+        return;
+    }
+    let key = "c0/routes";
+    let label = tr!("ui.cable_routes");
+    let start_open = crate::browser::rows_start_open(app);
+    let open = is_open(app, key, start_open);
+    let folder_shown = !app.session.folder_hidden(key);
+    let r = node_row(
+        rows,
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), eye: Some(folder_shown), icon: "trace", label, dim: !folder_shown, ..Default::default() },
+    );
+    if r.eye {
+        crate::browser::toggle_folder(app, key);
+    } else if r.fold || r.clicked {
+        toggle(app, key, start_open);
+    }
+    if !open {
+        return;
+    }
+    let hidden = (!folder_shown).then(|| tr!("browser.hidden_by_folder", folder = label));
+    for (id, name) in routes {
+        let visible = !app.session.visibility.hidden_routes.contains(&id);
+        let route_key = format!("route:{id}");
+        let r = node_row(
+            rows,
+            Spec { key: &route_key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                eye: Some(visible),
+                icon: "trace",
+                label: &name,
+                name: true,
+                dim: !visible || !folder_shown,
+                eye_note: hidden.as_deref().filter(|_| visible),
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            let _ = app.run("browser.visibility", json!({ "routes": [id], "visible": !visible }));
+        }
+    }
+}
+
 /// The Joints folder at the top of the Browser: a row per joint (double-click edits, the menu
 /// edits, drives, suppresses or deletes). Returns the joint whose row is under the pointer.
 pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, depth: usize) -> Option<u64> {
