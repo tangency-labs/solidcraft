@@ -1148,7 +1148,8 @@ impl Document {
                 })
                 .collect::<Result<_>>()?
         } else {
-            let mut records = split_csv(text.strip_prefix('\u{feff}').unwrap_or(text), '\n');
+            let text = crate::csv::line_feeds(text.strip_prefix('\u{feff}').unwrap_or(text));
+            let mut records = split_csv(&text, '\n');
             let header_line = records.next().unwrap_or_default();
             let separator = crate::csv::separator(header_line);
             let header = csv_fields(header_line, separator)?;
