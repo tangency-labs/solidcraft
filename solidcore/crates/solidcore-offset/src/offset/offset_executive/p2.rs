@@ -3397,11 +3397,14 @@ impl OffsetExecutive {
             // refused, as it was before such a face was rebuilt. (solidcraft#36213) So is an inset
             // of a body with a ball's zone in a round: where the round's corner stands on the
             // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
-            // the sliver, and the difference gave the body back unhollowed.
+            // the sliver, and the difference gave the body back unhollowed. (solidcraft#40687) A
+            // round whose radius rises to its corner has no zone there, and lost its hollow the
+            // same way: an inset that keeps a face for fewer than half of the walls is asked too.
             if (self.rebuilt_with_seam
                 || (self.inset()
                     && (!self.round_ends.faces.is_empty()
-                        || super::cavity::has_ball_zone(original)?)))
+                        || super::cavity::has_ball_zone(original)?
+                        || super::cavity::keeps_few_walls(original, self.shell_faces(), &result)?)))
                 && manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
                 && brep_is_manifold_solid(original)?

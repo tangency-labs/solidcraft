@@ -445,6 +445,19 @@ pub(super) fn has_ball_zone(body: &Brep) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether `cavity`, what an inset of `body` with the faces `open` left open keeps, has a face for
+/// fewer than half of the walls (solidcraft#40687): a merge that closed only a sliver of the hollow
+/// keeps two faces of a body of eight. A correct hollow can lose walls too, so this only says where
+/// [`solid_where_hollow`] is worth asking.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub(super) fn keeps_few_walls(body: &Brep, open: &[FaceId], cavity: &Brep) -> Result<bool> {
+    let walls = bp1::faces(body, None)?.len().saturating_sub(open.len());
+    Ok(bp1::faces(cavity, None)?.len().saturating_mul(2) < walls)
+}
+
 /// The `points` whose nearest point on every one of `walls` is at least `clear` away, and whose
 /// nearest points on no two walls of `pairs` lie within `margin` of each other: each wall's nearest
 /// point solved on the exact trimmed face. A point whose solve fails is dropped.

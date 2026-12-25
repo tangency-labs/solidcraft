@@ -675,6 +675,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   regions kept, a pocket of the cavity was lost, and the offset is refused. The margin is ten
   times the largest tolerance at stake (the offsets' approximation tolerance, and the body's and
   the offset's tolerances). A lost pocket that no point reaches still passes.
+  An inset asks this also for a body with a ball's zone in a round, and where it keeps a face for
+  fewer than half of the walls (`cavity::keeps_few_walls`): a merge can close only a sliver of the
+  hollow where a corner of a round's radius stands beside the hollow's end wall
+  (`a_shell_with_a_bulge_beside_the_hollows_end_wall_is_not_left_solid`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
