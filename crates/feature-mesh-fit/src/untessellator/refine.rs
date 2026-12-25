@@ -788,6 +788,12 @@ impl Rows {
         length >= chord(shortest, self.radius) - 2.0 * tol && length <= chord(longest, self.radius) + 2.0 * tol
     }
 
+    /// Each row turns about as far round the arc as the mesh's steps do round the axis, as a mesher that keeps one angle
+    /// has them.
+    fn as_the_steps(&self) -> bool {
+        self.turns.iter().all(|turn| turn.max(self.step) <= AS_FAR * turn.min(self.step))
+    }
+
     /// They are not the arc through their three circles, but two bands, or a round and what it runs into (goes_on).
     fn off_round(&self, tol: f64) -> bool {
         self.uneven(tol) && !self.cut_short(tol)
@@ -858,13 +864,39 @@ pub fn leave_as_facets(g: &mut Group) {
     (g.kind, g.fit, g.max_deviation, g.freeform, g.typed_by) = (None, None, f64::NAN, None, UNDECIDED);
 }
 
-/// Whether `tris`, on the torus `round`, may as well be two bands, though nothing says that they are (Rows::off_round):
-/// their rows turn unevenly, or the torus is of no plausible size. A sphere is left out, three circles being on one
-/// only by a rare chance, and so is a torus that goes on as a round.
-fn may_be_bands(tris: &[usize], mesh: &Mesh, round: &Surface) -> bool {
+/// Whether group `gi`, on the torus `round`, may as well be two bands, though nothing says that they are
+/// (Rows::off_round): any three circles round one axis are on some torus, so two rows that turn alike may be two equally
+/// long bands. They are taken for a round without a word where they turn as far as the mesh's steps round the axis do
+/// (Rows::as_the_steps), or where a face beside them runs on smoothly from it (runs_smoothly_into), as a shaft does from
+/// the round at its end. A sphere is left out, three circles being on one only by a rare chance, and so is a torus that
+/// goes on as a round.
+fn may_be_bands(gi: usize, mesh: &Mesh, groups: &[Group], owner: &[i64], round: &Surface) -> bool {
+    let tris = &groups[gi].tris;
     let Some(at) = tris.first().map(|&t| mesh.centroids[t]) else { return false };
-    rows_on_round(tris, mesh, round)
-        .is_some_and(|rows| rows.ring && !rows.goes_on && (rows.uneven(mesh.exact()) || implausible(round, at, mesh.diagonal)))
+    rows_on_round(tris, mesh, round).is_some_and(|rows| {
+        let told = rows.uneven(mesh.exact()) || implausible(round, at, mesh.diagonal);
+        rows.ring && !rows.goes_on && (told || !rows.as_the_steps() && !runs_smoothly_into(gi, mesh, groups, owner, round))
+    })
+}
+
+/// Angles that differ by no more than this many times are one angle of a mesher's.
+const AS_FAR: f64 = 1.1;
+
+/// Two surfaces that bend less than this (degrees) where they meet run smoothly into each other.
+const SMOOTH: f64 = 2.0;
+
+/// Whether `round`, the surface of group `gi`, runs smoothly into that of a group beside it.
+fn runs_smoothly_into(gi: usize, mesh: &Mesh, groups: &[Group], owner: &[i64], round: &Surface) -> bool {
+    let least = SMOOTH.to_radians().det_cos();
+    groups[gi].tris.iter().any(|&t| {
+        mesh.adjacency[t].iter().any(|e| {
+            let beside = usize::try_from(owner[e.neighbor]).ok().filter(|&h| h != gi).and_then(|h| groups.get(h));
+            let Some(s) = beside.and_then(|g| g.fit).map(|f| f.surface) else { return false };
+            let past = [0, 1, 2].map(|k| mesh.corner(e.neighbor, k));
+            let shared: Vec<V3> = [0, 1, 2].map(|k| mesh.corner(t, k)).into_iter().filter(|p| past.contains(p)).collect();
+            shared.len() == 2 && shared.iter().all(|&p| dot(round.normal(p), s.normal(p)).abs() >= least)
+        })
+    })
 }
 
 /// What part_uneven_bands makes of a sphere or torus.
@@ -894,7 +926,7 @@ pub fn part_uneven_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]
         match rows_on_round(&g.tris, mesh, &round).filter(|rows| rows.off_round(mesh.exact())) {
             Some(rows) if rows.goes_on => Some(Reading::Undecided),
             Some(rows) => Some(Reading::Bands(rows.bands)),
-            None => may_be_bands(&g.tris, mesh, &round).then_some(Reading::AlsoBands),
+            None => may_be_bands(i, mesh, groups, owner, &round).then_some(Reading::AlsoBands),
         }
     });
     let mut parted = 0;
@@ -3354,16 +3386,17 @@ mod tests {
         // nor on a torus near it: the arc that touches the ellipse at its widest
         let near = Surface::Torus { axis: [0.0, 0.0, 1.0], center: [0.0; 3], major: 6.0 - 100.0 / 6.0, minor: 100.0 / 6.0 };
         assert!(uneven_bands(&groups[0].tris, &mesh, &near).is_none());
-        assert!(!may_be_bands(&groups[0].tris, &mesh, &near));
+        assert!(!may_be_bands(0, &mesh, &groups, &owner, &near));
     }
 
     /// Rows of 15° and 5.4° on a torus, 24 round (15° a step), are a ring cut short or two cones. The torus stays, and
     /// stands `14.71 (1 - cos 7.5°)`, 0.126 mm, off the slant sides of the longer row, so it is marked for the
-    /// conversion to say. Two equal rows are the ring, with nothing to say.
+    /// conversion to say. Two equal rows are the ring, with nothing to say, where they turn as far as the steps round do.
+    /// Equal rows of 25° may as well be two equally long cones, so they are marked too.
     #[test]
     fn a_ring_that_may_be_two_bands_is_marked() {
         let ring = Surface::Torus { axis: [0.0, 0.0, 1.0], center: [0.0; 3], major: 10.0, minor: 14.71 };
-        for (angles, typed_by) in [([45.0, 60.0, 65.4], ALSO_BANDS), ([45.0, 60.0, 75.0], "")] {
+        for (angles, typed_by) in [([45.0, 60.0, 65.4], ALSO_BANDS), ([45.0, 60.0, 75.0], ""), ([45.0, 70.0, 95.0], ALSO_BANDS)] {
             let mesh = rows_on(10.0, 14.71, 24, angles);
             let mut groups = one_group(&mesh, Some(ring));
             let mut owner = vec![0i64; mesh.count];
