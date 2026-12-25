@@ -4421,4 +4421,14 @@ EOF
         let expected_vol = std::f64::consts::FRAC_PI_4 * 100.0 * 5.0;
         assert!(m.shells >= 1 && (m.volume - expected_vol).abs() < 0.05, "got {m:?} vs expected {expected_vol}");
     }
+
+    /// A polyline segment with a bulge so small that its arc's centre is farther than a sketch
+    /// reaches cannot be drawn as an arc. The drawing is refused saying how far a sketch reaches,
+    /// not with the bare position of the centre.
+    #[test]
+    fn a_bulge_whose_arc_centre_is_out_of_reach_names_the_range() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n2\n70\n0\n10\n0\n20\n0\n42\n1e-9\n10\n10\n20\n0\n0\nENDSEC\n0\nEOF\n";
+        let e = Session::default().execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap_err().to_string();
+        assert!(e.contains("[5.0, 2500000000.0]") && e.contains("outside the range of a sketch (+-1000000000 mm)"), "{e}");
+    }
 }

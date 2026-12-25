@@ -21,7 +21,9 @@ use solidcore_ops::{
     blend, make_box, make_cone, make_sphere, session, Blend, Body, BooleanOp, CheckLevel, Contract,
     Corners, Error, PointClass,
 };
-use solidcore_record::brep::{Brep as Record, Surface};
+use solidcore_record::brep::{
+    Brep as Record, Curve as RecordCurve, Curve2, Loop as RecordLoop, Surface,
+};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
 fn all_fixes() {
@@ -21563,5 +21565,81 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
         );
         let report = joined.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "leg={leg}: {}", report.text);
+    }
+}
+
+/// A quarter of a rod whose two arcs lie on the first two quadrants of their circles, knots at
+/// 0, 1 and 2, and run to `end`: 1 is the quarter exactly. A STEP file writes such an edge where
+/// an arc's vertex is a rounding off the quadrant point: the edge's interval is the vertex's
+/// projection onto the whole circle, a hair past or short of the circle's own knot.
+fn quarter_rod(radius: f64, height: f64, end: f64) -> Body {
+    let rod = solidcore_ops::make_cylinder([0.0; 3], radius, height).unwrap();
+    let corner = make_box([0.0, 0.0, -1.37], [21.43, 21.43, 29.77]).unwrap();
+    let quarter = boolean(rod, corner, BooleanOp::Intersect).unwrap().unwrap();
+    let (mut record, _) = quarter.to_record().unwrap();
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let mut arcs = Vec::new();
+    for (i, e) in record.edges.iter_mut().enumerate() {
+        let RecordCurve::Circle { frame, .. } = &e.curve else {
+            continue;
+        };
+        let z = frame.origin[2];
+        let pole = |x: f64, y: f64, w: f64| [x * radius * w, y * radius * w, z * w, w];
+        e.nurbs = Some(RecordCurve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            homogeneous: vec![
+                pole(1.0, 0.0, 1.0),
+                pole(1.0, 1.0, w),
+                pole(0.0, 1.0, 1.0),
+                pole(-1.0, 1.0, w),
+                pole(-1.0, 0.0, 1.0),
+            ],
+        });
+        e.interval = [0.0, end];
+        arcs.push(u32::try_from(i).unwrap());
+    }
+    assert_eq!(arcs.len(), 2);
+    for f in &mut record.faces {
+        for l in &mut f.loops {
+            let RecordLoop::Edges { edges } = l else {
+                continue;
+            };
+            for u in edges.iter_mut().filter(|u| arcs.contains(&u.edge)) {
+                let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
+                    &mut u.pcurve;
+                let last = knots[knots.len() - 1];
+                for t in knots {
+                    *t *= end / last;
+                }
+            }
+        }
+    }
+    Body::from_record(&record, false).unwrap().0
+}
+
+/// An edge split by a boolean keeps its own ends too, and the trim of a rational curve moves an
+/// end that lies within a pole of a knot onto the knot (`knot_within_pole`): the far end of an
+/// arc that runs a rounding past its circle's quadrant point. The piece's interval then ended at
+/// the knot, and its faces' UV trims where the edge had ended: a body its own check fails
+/// (`SmEdgeuse` tests 25 and 26) and `to_record` refuses ("pcurve interval differs from its
+/// edge's"). The trims end with their edge.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
+    all_fixes();
+    let (r, h, x): (f64, f64, f64) = (8.37, 13.73, 5.23);
+    let area = 0.5 * (x * det::sqrt(r * r - x * x) + r * r * det::asin(x / r));
+    // (past the knot and short of it, by 1.5e-8 and 5.9e-8 mm)
+    for off in [0.0, 1.3e-9, 5e-9, -1.3e-9, -5e-9] {
+        let part = quarter_rod(r, h, 1.0 + off);
+        let own = part.check(CheckLevel::All).unwrap();
+        assert!(own.is_valid(), "{off:e}: {}", own.text);
+        // the slab keeps the arcs' far ends
+        let slab = make_box([-1.91, -1.91, -2.61], [1.91 + x, 21.43, 29.77]).unwrap();
+        let cut = boolean(part, slab, BooleanOp::Intersect).unwrap().unwrap();
+        assert!(near(volume(&cut), area * h), "{off:e}: {}", volume(&cut));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{off:e}: {}", report.text);
+        cut.to_record().unwrap();
     }
 }
