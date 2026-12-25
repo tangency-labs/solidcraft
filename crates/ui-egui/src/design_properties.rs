@@ -235,8 +235,23 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 /// A refusal goes to the status line.
 pub fn open_object(app: &mut SolveApp, command: &str, params: &Value, fallback: String) {
     close_object(app);
+    measure_object(app, command, params, fallback);
+}
+
+/// Measure again what the window shows: what its moment of inertia is about changed.
+pub(crate) fn measure_again(app: &mut SolveApp) {
+    let Some(asked) = &app.menu.props_of else { return };
+    let (command, params, fallback) = (asked.command.clone(), asked.params.clone(), asked.fallback.clone());
+    measure_object(app, &command, &params, fallback);
+}
+
+/// [`open_object`] in the window as it stands: what its moment of inertia is about stays.
+fn measure_object(app: &mut SolveApp, command: &str, params: &Value, fallback: String) {
+    app.menu.props = None;
+    app.menu.props_measuring = None;
     app.menu.props_follows = Some(app.session.selection.clone());
     app.menu.props_of = Some(Asked { command: command.to_string(), params: params.clone(), fallback: fallback.clone(), design: design(app) });
+    let params = &crate::inertia_about_row::with_about(app, command, params);
     // A large assembly takes seconds to measure, which froze the window (#5203): measured on a
     // copy beside it, the card shows when done. Headless and in tests (no wait set), here.
     // The worker reports how many bodies it has measured, and stops when the card closes (#8706).
@@ -273,6 +288,7 @@ pub fn close_object(app: &mut SolveApp) {
     app.menu.props_measuring = None;
     app.menu.props_follows = None;
     app.menu.props_of = None;
+    crate::inertia_about_row::reset(app);
 }
 
 /// What the Properties window measured, and the design it measured.
@@ -305,7 +321,8 @@ fn follow_design(app: &mut SolveApp) {
         close_object(app);
         return;
     }
-    open_object(app, &command, &params, fallback);
+    app.menu.props_about.retry();
+    measure_object(app, &command, &params, fallback);
 }
 
 /// What Properties measures for `selection`: the one placement selected, several placements
@@ -349,7 +366,10 @@ fn follow_selection(app: &mut SolveApp) {
         return;
     }
     match selected_object(&app.session.selection) {
-        Some((command, params, fallback)) => open_object(app, command, &params, fallback),
+        Some((command, params, fallback)) => {
+            app.menu.props_about.retry();
+            measure_object(app, command, &params, fallback);
+        }
         None => app.menu.props_follows = Some(app.session.selection.clone()),
     }
 }
@@ -388,6 +408,8 @@ fn opened(app: &mut SolveApp, reply: Result<Value, String>, fallback: String) {
             let title = v["name"].as_str().filter(|_| !several).map(str::to_string).unwrap_or(fallback);
             app.menu.props = Some((title, v));
         }
+        // What the moment of inertia is about was refused: the row says why, without a value.
+        Err(e) if crate::inertia_about_row::refused(app, &e) => measure_again(app),
         Err(e) => {
             // No window came up: there is nothing to follow the selection (#24463).
             app.menu.props_follows = None;
@@ -510,13 +532,13 @@ fn tensor(v: &Value) -> Option<[[f64; 3]; 3]> {
     Some([row(v.get(0)?)?, row(v.get(1)?)?, row(v.get(2)?)?])
 }
 
-fn point(v: &Value) -> Option<Vec3> {
+pub(crate) fn point(v: &Value) -> Option<Vec3> {
     Some(Vec3::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?))
 }
 
 /// `x` with the length decimals, or with more where those would leave fewer than three
 /// significant digits; never a signed zero.
-fn number_text(app: &SolveApp, x: f64) -> String {
+pub(crate) fn number_text(app: &SolveApp, x: f64) -> String {
     let decimals = i32::from(app.preferences.length_decimals.min(8));
     let lead = if x == 0.0 || !x.is_finite() { 0 } else { x.abs().det_log10().floor() as i32 };
     let digits = decimals.max(2 - lead).clamp(0, 12);
@@ -572,6 +594,35 @@ fn inertia_rows(app: &SolveApp, total: &Value) -> Vec<(String, Vec<String>)> {
     rows
 }
 
+/// Draws `rows` of [`inertia_rows`], with a button under the tensor that copies it whole as
+/// `copy`; whether a value was copied.
+fn show_inertia_rows(app: &SolveApp, ui: &mut egui::Ui, rows: &[(String, Vec<String>)], copy: Option<&str>, copy_hint: &str) -> bool {
+    let mut copied = false;
+    for (n, (label, cells)) in rows.iter().enumerate() {
+        ui_kit::row(ui, label, |ui| {
+            ui.columns(cells.len(), |columns| {
+                for (i, (column, cell)) in columns.iter_mut().zip(cells).enumerate() {
+                    let name = cell_name(label, cells.len(), i, cell);
+                    copied |= ui_kit::copy_cell(column, cell, &name, true, copy_hint);
+                }
+            })
+        });
+        // Under the tensor's last row: copy it whole.
+        if n == 2
+            && let Some(text) = copy
+        {
+            ui_kit::row(ui, "", |ui| {
+                let button = ui_kit::button(ui, tr!(app, "ui.properties.copy_matrix"), ui_kit::Button::Small);
+                crate::scenario::publish_handle("properties:copy_inertia", button.rect.center());
+                if button.clicked() {
+                    ui.ctx().copy_text(text.to_owned());
+                }
+            });
+        }
+    }
+    copied
+}
+
 /// The window's title: just Properties for the whole design (its name would only be the
 /// file's), else with the name of the component, placement or bodies it measured.
 fn window_title(title: &str, v: &Value) -> String {
@@ -600,6 +651,7 @@ fn axis_label(n: usize) -> String {
 /// out of it (#8095) in the principal axis colours, never the X, Y and Z ones, and named at its
 /// tip as the window's row names it, "Principal axis 1" (#24488).
 pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    crate::inertia_about_row::overlay(app, painter, proj);
     let Some((centre, axes, reach)) = app.menu.props.as_ref().and_then(|(_, v)| centre_and_axes(v)) else { return };
     let Some(at) = proj.to_screen(centre) else { return };
     let tk = solidcraft_theme::Tokens::view();
@@ -772,8 +824,14 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         .map(|(name, count)| with_count(name, count))
         .collect();
     let omitted_text = (!omitted.is_empty()).then(|| tr!("ui.properties.inertia_omitted", bodies = &omitted.join(", ")));
-    let inertia = inertia_rows(app, total);
-    let note = tr!("ui.properties.inertia_note", unit = unit);
+    let about = crate::inertia_about_row::reading(app, total);
+    let mut about_asked = None;
+    // The tensor about the centre of mass, or about the point picked.
+    let (inertia_of, note) = match &about {
+        Some(crate::inertia_about_row::Reading::Point { total, note }) => (total, note.clone()),
+        _ => (total, tr!("ui.properties.inertia_note", unit = unit)),
+    };
+    let inertia = inertia_rows(app, inertia_of);
     // A component's closed bodies have mass, but a mesh that would not close gave no tensor.
     let unavailable = inertia.is_empty()
         && total["inertia_g_mm2"].is_null()
@@ -783,8 +841,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         tr!(app, "ui.properties.inertia").to_string(),
         tr!(app, "ui.properties.inertia_unavailable").to_string(),
     );
-    let copy = shown_tensor(app, total).map(|t| tensor_text(&t));
-    let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
+    let copy = shown_tensor(app, inertia_of).map(|t| tensor_text(&t));
     let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
     let mut copied = false;
     let heading = window_title(&title, &v);
@@ -819,6 +876,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
             }
             if !inertia.is_empty() || unavailable {
                 ui_kit::section(ui, "sc_props_inertia", &section, true, |ui| {
+                    about_asked = crate::inertia_about_row::show(app, ui);
                     if unavailable {
                         ui_kit::text(ui, &unavailable_text, ui_kit::Text::Note("inertia_unavailable"));
                         if let Some(text) = &omitted_text {
@@ -826,27 +884,17 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                         return;
                     }
-                    ui_kit::text(ui, &note, ui_kit::Text::Note("inertia_note"));
-                    for (n, (label, cells)) in inertia.iter().enumerate() {
-                        ui_kit::row(ui, label, |ui| {
-                            ui.columns(cells.len(), |columns| {
-                                for (i, (column, cell)) in columns.iter_mut().zip(cells).enumerate() {
-                                    let name = cell_name(label, cells.len(), i, cell);
-                                    copied |= ui_kit::copy_cell(column, cell, &name, true, &copy_hint);
-                                }
-                            })
-                        });
-                        // Under the tensor's last row: copy it whole.
-                        if n == 2
-                            && let Some(text) = &copy
-                        {
-                            ui_kit::row(ui, "", |ui| {
-                                let button = ui_kit::button(ui, &copy_label, ui_kit::Button::Small);
-                                crate::scenario::publish_handle("properties:copy_inertia", button.rect.center());
-                                if button.clicked() {
-                                    ui.ctx().copy_text(text.clone());
-                                }
-                            });
+                    match &about {
+                        Some(crate::inertia_about_row::Reading::Nothing) => {}
+                        Some(crate::inertia_about_row::Reading::Line(values)) => {
+                            for (label, value) in values {
+                                let name = format!("{label}: {value}");
+                                ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, value, &name, false, &copy_hint));
+                            }
+                        }
+                        _ => {
+                            ui_kit::text(ui, &note, ui_kit::Text::Note("inertia_note"));
+                            copied |= show_inertia_rows(app, ui, &inertia, copy.as_deref(), &copy_hint);
                         }
                     }
                 });
@@ -854,6 +902,9 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         });
     if copied {
         app.set_status(tr!("ui.properties.value_copied"), false);
+    }
+    if let Some(asked) = about_asked {
+        crate::inertia_about_row::act(app, asked);
     }
     if closed || action == ui_kit::Action::Cancel {
         close_object(app);
