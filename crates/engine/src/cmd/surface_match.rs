@@ -370,4 +370,151 @@ mod tests {
         assert!((rebuilt - 484.0).abs() < 1e-3, "rebuilt with the bite: {rebuilt}");
         assert_eq!(edges, 6);
     }
+
+    /// What `s`'s failing features say.
+    #[cfg(feature = "solidcore")]
+    fn failing(s: &Session) -> Vec<String> {
+        s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect()
+    }
+
+    /// The `[i, j]` of the point nearest (25/18, 10, 0) in the control net of `body`'s one face:
+    /// the matched sheet's point second from the kept side x = 0, halfway along it. The net can
+    /// come back with u and v the other way round, so the index is read off its points.
+    #[cfg(feature = "solidcore")]
+    fn second_from_kept(s: &mut Session, body: &str) -> [usize; 2] {
+        let r = run(s, "model.control_net", json!({"body": body, "face": {"index": 0}}));
+        let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+        let away = |p: [f64; 3]| (p[0] - 25.0 / 18.0).abs() + (p[1] - 10.0).abs() + p[2].abs();
+        let points = rows.iter().enumerate().flat_map(|(i, row)| row.iter().enumerate().map(move |(j, p)| ([i, j], *p)));
+        points.min_by(|a, b| away(a.1).total_cmp(&away(b.1))).expect("a net").0
+    }
+
+    /// The message's way on for a sheet of one trimmed face.
+    #[cfg(feature = "solidcore")]
+    const WAY_ON: &str = "use Untrim on it with Restore outer boundary, edit the new body that makes, then cut that body again (trimmed)";
+
+    /// `match-kept-corner-bite-edited-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI:
+    /// the design of [`surface_match_keeps_a_corner_cut_at_the_kept_side`], matched, then one
+    /// inner point of the matched face moved up 0.7 mm by Edit Face. 0.72.0 lost the bite, so the
+    /// face was whole. It opens as saved: 450 mm² and what the raised point adds, 450.773 mm², 4
+    /// edges. Rebuilt now, the match keeps the bite, so the face is trimmed (and turned over), and
+    /// Edit Face says that and the way on, not to edit the face again, which is refused.
+    ///
+    /// The way on is then taken after Undo, which shows the match with its bite (484 mm²):
+    /// - Untrim gives the whole 25 × 20 plane, 500 mm².
+    /// - The same move there raises the face by 0.7·(4/9)·(2/3) = 5.6/27 mm at most: the point's
+    ///   weight is the cubic Bernstein peak 4/9 across and the uniform cubic B-spline peak 2/3
+    ///   along.
+    /// - The point's four spans along are 1/32 each, so it moves only y from 8.75 to 11.25, clear
+    ///   of the bite (y < 4): the bite cut again takes 16 mm² off, within 1e-3 (two 4 mm lines,
+    ///   each within the cut's tolerance), and leaves the 6 edges the match has.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_edit_on_a_matched_face_saved_by_0_72_0_names_a_way_on_that_works() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/match-kept-corner-bite-edited-0.72.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let (saved, edges) = area_and_edges(&mut s);
+        assert!((saved - 450.773_278_586).abs() < 1e-6, "shown as 0.72.0 saved it at first: {saved}");
+        assert_eq!(edges, 4);
+        let said = s.settle_recheck(true).join(" ");
+        println!("#34302 edited fixture: {said}");
+        assert!(said.contains("it is now trimmed") && said.contains(WAY_ON), "{said}");
+        assert!(!said.contains("it was reversed") && !said.contains("edit the face again"), "{said}");
+        let (kept, _) = area_and_edges(&mut s);
+        assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept} vs {saved}");
+
+        run(&mut s, "edit.undo", json!({}));
+        let (matched, edges) = area_and_edges(&mut s);
+        assert!((matched - 484.0).abs() < 1e-3, "rebuilt with the bite: {matched}");
+        assert_eq!(edges, 6);
+        assert!(failing(&s).iter().any(|e| e.contains(WAY_ON)), "{:?}", failing(&s));
+        // Editing the trimmed face again is refused, as the message has it.
+        let again = json!({"body": "A", "face": [15, 10, 0], "moves": [{"at": second_from_kept(&mut s, "A"), "by": [0, 0, 0.7]}]});
+        let refused = s.execute("surface.edit_face", &again).expect_err("a trimmed face").to_string();
+        assert!(refused.contains("(trimmed)"), "{refused}");
+
+        // The way on: Untrim, edit, cut.
+        run(&mut s, "surface.untrim", json!({"face": {"body": "A", "point": [15, 10, 0]}, "outer": true, "body_name": "Whole"}));
+        let at = second_from_kept(&mut s, "Whole");
+        let whole = |s: &mut Session| {
+            let m = run(s, "inspect.measure", json!({}));
+            let b = m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "Whole")).cloned().expect("body Whole");
+            let num = |v: &Value| v.as_f64().unwrap_or_else(|| panic!("{b}"));
+            (num(&b["area_mm2"]), num(&b["bbox"]["max"][2]), b["kernel"]["edges"].as_u64().expect("an edge count"))
+        };
+        let (flat, _, edges) = whole(&mut s);
+        assert!((flat - 500.0).abs() < 1e-3, "untrimmed: {flat}");
+        assert_eq!(edges, 4);
+        run(&mut s, "surface.edit_face", json!({"body": "Whole", "face": [15, 10, 0], "moves": [{"at": at, "by": [0, 0, 0.7]}]}));
+        let (edited, top, _) = whole(&mut s);
+        assert!((top - 5.6 / 27.0).abs() < 1e-6, "the point's rise on the surface: {top}");
+        run(&mut s, "surface.trim", json!({"body": "Whole", "curves": {"sketch": "N"}, "keep": [15, 10, 0]}));
+        let (cut, top, edges) = whole(&mut s);
+        println!("#34302 way on: whole {flat} mm², edited {edited} mm², cut {cut} mm², {edges} edges, {top} mm high");
+        assert!((edited - 16.0 - cut).abs() < 1e-3, "the bite cut again: {edited} then {cut}");
+        assert!((top - 5.6 / 27.0).abs() < 1e-6, "the edit is still there: {top}");
+        assert_eq!(edges, 6);
+    }
+
+    /// What an Edit Face says of a face changed before it fits the change. The uncut sheet of
+    /// [`corner_bite`], matched to the flat edge x = 25 (stitched to its neighbour when `sewn`),
+    /// one inner point of it moved up by Edit Face, then a feature put in the timeline before the
+    /// edit:
+    /// - Reverse Normal alone: reversed, and the face takes an edit made again.
+    /// - Trim of the corner, which turns the sheet's one face over as well: trimmed, with the way
+    ///   on, where 0.72.0 said reversed and to edit it again, which is refused.
+    /// - Trim of the corner of the stitched body: trimmed, without that way, since a face copied
+    ///   out of the body and cut again would not be the body edited.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_edit_face_says_what_an_earlier_feature_did_to_its_face() {
+        let broken_by = |sewn: bool, feature: &str, params: Value| {
+            let mut s = Session::default();
+            for (name, x, body) in [("S", [0, 20], "A"), ("T", [25, 35], "Tg")] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x[0], 0], "p1": [x[1], 20]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": name, "body_name": body}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "N"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, -1], "p1": [4, 4]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1", "name": "Before"}));
+            let at = second_from_kept(&mut s, "A");
+            let mut moves = json!([{"at": at, "by": [0, 0, 0.7]}]);
+            let mut before = "Before";
+            if sewn {
+                run(&mut s, "surface.stitch", json!({"bodies": ["A", "Tg"], "name": "Sewn"}));
+                before = "Sewn";
+                let r = run(&mut s, "model.control_net", json!({"body": "A", "face": [15, 10, 0]}));
+                // The stitched face's net can be the other way round.
+                if r["count"]["u"].as_u64().is_some_and(|n| at[0] as u64 >= n) {
+                    moves = json!([{"at": [at[1], at[0]], "by": [0, 0, 0.7]}]);
+                }
+            }
+            run(&mut s, "surface.edit_face", json!({"body": "A", "face": [15, 10, 0], "moves": moves}));
+            assert_eq!(failing(&s), Vec::<String>::new());
+            run(&mut s, feature, params);
+            run(&mut s, "timeline.reorder", json!({"feature": "Earlier", "after": before, "allow_errors": true}));
+            let said = failing(&s);
+            println!("sewn {sewn}, {feature}: {said:?}");
+            assert_eq!(said.len(), 1, "{said:?}");
+            (s, said.concat())
+        };
+        let reverse = json!({"body": "A", "name": "Earlier"});
+        let trim = json!({"body": "A", "curves": {"sketch": "N"}, "keep": [15, 10, 0], "name": "Earlier"});
+
+        let (mut s, said) = broken_by(false, "surface.reverse_normal", reverse);
+        assert!(said.contains("it was reversed") && said.ends_with("edit the face again") && !said.contains("Untrim"), "{said}");
+        let at = second_from_kept(&mut s, "A");
+        run(&mut s, "surface.edit_face", json!({"body": "A", "face": [15, 10, 0], "moves": [{"at": at, "by": [0, 0, 0.7]}]}));
+
+        let (_, said) = broken_by(false, "surface.trim", trim.clone());
+        assert!(said.contains("it is now trimmed") && said.ends_with(WAY_ON) && !said.contains("reversed"), "{said}");
+
+        let (_, said) = broken_by(true, "surface.trim", trim);
+        assert!(said.contains("it is now trimmed") && said.ends_with("(trimmed)"), "{said}");
+        assert!(!said.contains("Untrim") && !said.contains("reversed"), "{said}");
+    }
 }
