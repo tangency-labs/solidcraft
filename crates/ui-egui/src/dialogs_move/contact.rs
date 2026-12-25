@@ -195,13 +195,16 @@ fn clearance(app: &SolveApp, d: &Dialog) -> Result<f64, String> {
     if mm < 0.0 { Err(tr_by_id("dialog.clearance_invalid").to_string()) } else { Ok(mm) }
 }
 
-/// What OK runs for the solid.move parameters `p`: the component until contact, which is captured
-/// with it, then Capture Position for whatever else is pending.
+/// What OK runs for the solid.move parameters `p`: Capture Position for whatever is pending, then
+/// the component until contact, which captures itself. The other way round, an earlier move of the
+/// component left pending would go into its placement as numbers, without the parameters it follows.
 pub(super) fn commands(app: &SolveApp, d: &Dialog, p: &Value) -> Result<Vec<(String, Value)>, String> {
     let clearance = clearance(app, d)?;
     let m = transform(app, p)?;
     let mut out = Vec::new();
-    let mut moved = None;
+    if !app.session.uncaptured_moves().is_empty() || app.session.uncaptured_joint_count() > 0 {
+        out.push(("component.capture_position".to_string(), json!({})));
+    }
     if !is_identity(&m)
         && let Some(path) = placements(d).first()
         && let Some(&occurrence) = path.last()
@@ -217,10 +220,6 @@ pub(super) fn commands(app: &SolveApp, d: &Dialog, p: &Value) -> Result<Vec<(Str
             params["move_grounded"] = json!(true);
         }
         out.push(("occurrence.move".to_string(), params));
-        moved = Some(occurrence);
-    }
-    if app.session.uncaptured_moves().keys().any(|id| Some(*id) != moved) || app.session.uncaptured_joint_count() > 0 {
-        out.push(("component.capture_position".to_string(), json!({})));
     }
     Ok(out)
 }

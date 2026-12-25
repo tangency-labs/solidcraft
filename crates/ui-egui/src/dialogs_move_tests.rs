@@ -5215,3 +5215,33 @@ fn stop_at_contact_refuses_a_definition_in_the_clearance() {
     let mut d = h.app.dialog.take().unwrap();
     assert!(!contact::type_after(&h.app, &mut d, ROTATE));
 }
+
+/// An earlier move of the slider left pending, 5 mm by the parameter `dx`, is captured before the
+/// slider goes on to the stop at 30 mm, so it still follows `dx`: at 8 mm the slider is
+/// 8 - 5 = 3 mm further on. One Undo of the move leaves the earlier one pending again.
+#[test]
+fn stop_at_contact_keeps_the_expression_of_a_move_left_pending() {
+    let (mut h, slider, _) = slider_and_stop();
+    let dialog = h.app.dialog.take();
+    h.app.run("parameters.add", json!({"name": "dx", "expression": "5 mm"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": slider, "translate": ["dx", 0, 0], "capture": false})).unwrap();
+    h.app.dialog = dialog;
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    assert_eq!(command_ids(&h), ["component.capture_position", "occurrence.move"]);
+    h.frames_after_preview(3);
+    press_ok(&mut h);
+    let stands_at = |h: &crate::scenario::Harness, want: f64| {
+        let x = placement_x(h, slider);
+        assert!(x <= want + 1e-9 && x >= want - 0.001 - 1e-9, "at {x}, not {want}");
+    };
+    stands_at(&h, 30.0);
+    assert!(h.app.session.pending_moves.is_empty(), "both are captured");
+    h.app.run("parameters.change", json!({"name": "dx", "expression": "8 mm"})).unwrap();
+    stands_at(&h, 33.0);
+    h.app.run("edit.undo", json!({})).unwrap();
+    stands_at(&h, 30.0);
+    h.app.run("edit.undo", json!({})).unwrap();
+    stands_at(&h, 5.0);
+    assert!(h.app.session.pending_moves.contains_key(&slider));
+}
