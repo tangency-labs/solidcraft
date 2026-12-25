@@ -2425,6 +2425,29 @@ pub(crate) fn recovered_axis_face_at<'a>(st: &'a ModelState, on: Option<&str>, n
     found.min_by(|a, b| a.2.total_cmp(&b.2)).map(|(b, face, _)| (b, face))
 }
 
+/// Whether body `b` still has some of the face saved as `name`: that face, one it was merged into, or any
+/// piece of it, whatever number or index the name gives the piece.
+pub(crate) fn has_part_of_face(b: &ModelBody, name: &str) -> bool {
+    /// The wall of a round tool that a name gives an index (`F4:bore:side` of `F4:bore:side:1`), which
+    /// can have changed ([`recover_renumbered_round_face`]).
+    fn indexed_wall(name: &str) -> Option<&str> {
+        let (wall, index) = strip_piece(name).rsplit_once(':')?;
+        (wall.ends_with(":side") && !index.is_empty() && index.bytes().all(|digit| digit.is_ascii_digit())).then_some(wall)
+    }
+    if legacy_name(name).is_some() {
+        return false;
+    }
+    let normalized = numbered_name_now(name);
+    let name = normalized.as_deref().unwrap_or(name);
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    let wall = indexed_wall(name);
+    let names = naming::names(b);
+    (0..names.faces.len()).any(|face| {
+        crate::history_names::matches_read(&names, face, name, wanted.as_ref()).is_some()
+            || (wall.is_some() && names.faces.get(face).is_some_and(|own| indexed_wall(own) == wall))
+    })
+}
+
 /// The face a stored face name finds, on any body: the face with that name, or the named piece
 /// told apart by the faces around it, or a numbered piece of a face that is whole now (see
 /// [`recover_numbered_face_in`]). `None` when no face does, or several do.
@@ -3730,7 +3753,7 @@ pub fn face_has_name(b: &ModelBody, index: usize, name: &str) -> bool {
 
 /// Whether some face of a body matches the stored name directly (without neighbour-overlap
 /// fallback).
-fn body_has_exact_face_named(b: &ModelBody, name: &str) -> bool {
+pub(crate) fn body_has_exact_face_named(b: &ModelBody, name: &str) -> bool {
     let names = naming::names(b);
     (0..names.faces.len()).any(|i| crate::history_names::matches(&names, i, name).is_some_and(exactly))
 }
@@ -5035,7 +5058,16 @@ mod tests {
         }
         assert!(one.bodies.iter().chain(&two.bodies).all(|b| b.cached_mesh().is_none()), "a body was meshed");
         assert!(axis(&one, saved, 60.0, Some("Gone")).is_err(), "the face of another body, off the point");
-        assert!(axis(&one, "F1:side#[F8:side:l1,F8:side:l2]", 60.0, None).is_err());
+        let others = "F1:side#[F8:side:l1,F8:side:l2]";
+        assert!(axis(&one, others, 60.0, None).is_err());
+        // The point says which pin only while the pin it was saved on is there: moved away, it is refused,
+        // not read as the other pin.
+        let far = ModelState::default().with_bodies(vec![pin("Pin", 0.0), pin("Pin (Pin:2)", 100.0)]);
+        for (x, on, want) in [(5.0, None, 0.0), (105.0, Some("Pin (Pin:2)"), 100.0), (5.0, Some("Gone"), 0.0)] {
+            let (origin, _) = axis(&far, others, x, on).unwrap();
+            assert!((origin.x - want).abs() < 1e-9, "{on:?} at {x}: {origin}");
+        }
+        assert!(axis(&far, others, 5.0, Some("Pin (Pin:2)")).is_err(), "the other pin");
     }
 
     /// #10998: a round wall saved as a numbered piece (`F1:side#1`) that is one face now is found on the
@@ -5073,6 +5105,7 @@ mod tests {
             assert!((origin.x - want).abs() < 1e-9, "{on:?} at {x} beside {second}: {origin}");
         }
         assert!(axis(100.0, 55.0, None).is_err(), "a point on neither");
+        assert!(axis(100.0, 5.0, Some("Pin (Pin:2)")).is_err(), "the pin it was saved on was moved away from the point");
     }
 
     /// #10998: a plain pick takes the face the point is on, not one whose plane it lies in. The point is
