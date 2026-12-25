@@ -1564,9 +1564,11 @@ fn tangent_edges_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing)
 }
 
 /// One setting of the open drawing, by `drawing.set`: an error is the status line's.
-fn change_drawing(app: &mut SolveApp, key: &str, value: Value) {
+pub(super) fn change_drawing(app: &mut SolveApp, key: &str, value: Value) {
     let mut params = json!({});
     params[key] = value;
+    // The short reply: the full one weighs the title blocks' mass on this thread (#36128).
+    params["reply"] = json!("short");
     if let Err(error) = app.run("drawing.set", params) {
         app.set_status(error, true);
     }

@@ -179,6 +179,8 @@ pub(super) struct Edit {
     /// names, by name. OK sets those the value still names with it, in one undo step; Cancel
     /// drops them.
     params: std::collections::BTreeMap<String, String>,
+    /// The text a box on a drawing's sheet opened with; empty for every other box.
+    opened_with: String,
     /// A drawing's dimension or note, edited on its sheet with the same box: `expr` is its text
     /// and `param` what the box is headed. None: a sketch dimension's value.
     sheet: Option<SheetText>,
@@ -551,6 +553,7 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
 fn open_draft(param: String, expr: String, draft: DimensionDraft) {
     EDIT.with(|edit| {
         *edit.borrow_mut() = Some(Edit {
+            opened_with: String::new(),
             param,
             expr,
             at: None,
@@ -598,6 +601,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
     let live = Some(Live { origin: pointer, moved: false, typed: false });
     EDIT.with(|edit| {
         *edit.borrow_mut() = Some(Edit {
+            opened_with: String::new(),
             param,
             expr,
             at: None,
@@ -1351,6 +1355,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
     let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
+            opened_with: String::new(),
             param,
             expr,
             at: Some(d.text.center()),
@@ -1523,6 +1528,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
     };
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
+            opened_with: String::new(),
             param,
             expr,
             at: Some(d.text.center()),
@@ -1555,6 +1561,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
 pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: Pos2) {
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
+            opened_with: text.clone(),
             param: title.to_owned(),
             expr: text,
             at: Some(at),
@@ -1580,6 +1587,16 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
     });
 }
 
+/// Enter in the box on a sheet with no frame drawn, after typing `typed` over its text if given.
+#[cfg(test)]
+pub(crate) fn enter_sheet_box(app: &mut SolveApp, typed: Option<&str>) {
+    let Some(mut e) = EDIT.with(|e| e.borrow_mut().take()) else { panic!("no box is open") };
+    if let Some(typed) = typed {
+        e.expr = typed.to_owned();
+    }
+    settle(app, e, Some(true), false);
+}
+
 /// What on a drawing's sheet the inline editor is open on, if anything.
 pub(crate) fn sheet_editing() -> Option<SheetText> {
     EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.sheet.clone()))
@@ -1593,7 +1610,7 @@ pub(crate) fn show_sheet_editor(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Enter in the box on a sheet: the typed text becomes the dimension's or the note's.
-fn change_sheet_text(app: &mut SolveApp, target: SheetText, typed: &str) -> Result<serde_json::Value, String> {
+fn change_sheet_text(app: &mut SolveApp, target: SheetText, typed: &str, opened: &str) -> Result<serde_json::Value, String> {
     let encode = solidcraft_engine::doc::ids::encode;
     let typed = typed.trim();
     match target {
@@ -1612,18 +1629,21 @@ fn change_sheet_text(app: &mut SolveApp, target: SheetText, typed: &str) -> Resu
                 .map_err(|err| shown_error("drawing.dimension.edit", &err))
         }
         SheetText::TitleCell { sheet, cell } => {
-            // As the sheet shows the cell now, and the value a typed text hides.
-            let read = app.run("drawing.inspect", json!({}))?;
-            let shown = read["sheets"]
-                .as_array()
-                .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
-                .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.as_str())))
-                .cloned()
-                .unwrap_or_default();
-            if shown["text"].as_str() == Some(typed) || (typed.is_empty() && shown["value"].is_null()) {
-                return Ok(read);
+            // What the box opened with, left as it was, is no change: a mass not measured when it
+            // opened is never saved as typed text (#36128).
+            if typed == opened.trim() {
+                return Ok(serde_json::Value::Null);
             }
-            let own = typed.is_empty() || shown["value"].as_str() == Some(typed);
+            // As the sheet shows the cell now, and the value a typed text hides. Not from
+            // `drawing.inspect`, which weighs on this thread.
+            let cells = solidcraft_engine::drawing_scene::title_cells(&mut app.session, sheet)
+                .map_err(|err| shown_error("drawing.sheet.set", &err.to_string()))?;
+            let shown = cells.into_iter().find(|shown| shown.name == cell);
+            let value = shown.as_ref().and_then(|shown| shown.replaced.as_deref());
+            if shown.as_ref().is_some_and(|shown| shown.text == typed) || (typed.is_empty() && value.is_none()) {
+                return Ok(serde_json::Value::Null);
+            }
+            let own = typed.is_empty() || value == Some(typed);
             let mut texts = serde_json::Map::new();
             texts.insert(cell, if own { serde_json::Value::Null } else { json!(typed) });
             app.run("drawing.sheet.set", json!({"sheet": encode(sheet), "title_block_overrides": texts}))
@@ -2989,6 +3009,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
     let expr = app.session.doc.param(param).map(|p| p.expr.clone()).unwrap_or_default();
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
+            opened_with: String::new(),
             param: param.to_string(),
             expr,
             at: None,
@@ -3653,7 +3674,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             // Only confirming Create variable after a refusal substitutes a definition.
             let submitted = e.expr.clone();
             let result = if let Some(target) = e.sheet.clone() {
-                change_sheet_text(app, target, &e.expr)
+                change_sheet_text(app, target, &e.expr, &e.opened_with)
             } else if let Some(draft) = &e.draft {
                 if draft.valid(app) {
                     let mut params = draft.params(&submitted);

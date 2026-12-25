@@ -143,6 +143,13 @@ pub(crate) fn in_the_model(s: &mut Session, id: &str, p: Value) -> Value {
 /// `s` saved to a file called `file` (its extension picks the form) and opened from it in a new
 /// session, with its drawing `drawing` open there.
 pub(crate) fn reopened(s: &mut Session, drawing: u64, file: &str) -> Session {
+    let mut opened = opened_from_file(s, file);
+    run(&mut opened, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    opened
+}
+
+/// [`reopened`], with no drawing opened yet.
+fn opened_from_file(s: &mut Session, file: &str) -> Session {
     // A folder of each call's own: tests run side by side in one process.
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let folder = crate::tests::Folder::new(&format!("reopened-{}", CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -150,7 +157,16 @@ pub(crate) fn reopened(s: &mut Session, drawing: u64, file: &str) -> Session {
     run(s, "file.save", json!({"path": path}));
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": path}));
-    run(&mut opened, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    opened
+}
+
+/// `s`'s design and its drawing open, saved and opened from the file in a new session: with no body
+/// weighed, as a design just opened is. `drawing.open` is asked for the drawing's identity only, as
+/// its whole inspection (the default reply, `drawing.create`'s too) weighs the title block's mass.
+fn opened_cold(s: &mut Session) -> Session {
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    let mut opened = opened_from_file(s, "cold.sc");
+    run(&mut opened, "drawing.open", json!({"drawing": drawing, "reply": "short"}));
     opened
 }
 
@@ -1754,6 +1770,289 @@ fn adding_a_dimension_never_waits_for_its_texts_font() {
     assert!(inspected.get("layout").is_some() && inspected["layout_why"] != json!(waits), "{inspected}");
 }
 
+/// Bodies side by side, and a drawing of them whose default title block shows their mass, opened from
+/// its file: none is measured yet. The session and the sheet.
+fn weighed_by_the_title_block() -> (Session, u64) {
+    let mut s = Session::default();
+    for i in 0..4 {
+        let name = format!("Block {i}");
+        let block = json!({"length": 10, "width": 10, "height": 10, "corner": [30 * i, 0, 0], "body_name": name, "operation": "new_body"});
+        run(&mut s, "solid.box", block);
+    }
+    run(&mut s, "drawing.create", json!({"reply": "short"}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    (opened_cold(&mut s), sheet)
+}
+
+/// The Note tool's preview reads every note on the sheet, a mass field's among them, and measures
+/// no body's volume.
+#[test]
+fn a_note_preview_beside_a_mass_field_measures_no_volume() {
+    let mut s = Session::default();
+    for i in 0..4 {
+        let name = format!("Block {i}");
+        let block = json!({"length": 10, "width": 10, "height": 10, "corner": [30 * i, 0, 0], "body_name": name, "operation": "new_body"});
+        run(&mut s, "solid.box", block);
+    }
+    run(&mut s, "drawing.create", json!({"reply": "short"}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    sheet_note(&mut s, sheet, [20.0, 80.0], json!([{"field": {"source": "component", "key": "mass"}}]));
+    let s = opened_cold(&mut s);
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
+    note_preview_scene(&s, &json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [20, 40], "content": "General"})).unwrap();
+    assert_eq!(unmeasured(&s), 4);
+}
+
+/// How many bodies of the model have no volume kept yet.
+fn unmeasured(s: &Session) -> usize {
+    s.model.state().bodies.iter().filter(|body| !body.has_cached_volume()).count()
+}
+
+/// What the title block's mass cell shows on the sheet last extracted.
+fn mass_shown(s: &Session) -> String {
+    s.drawing_scenes.last.as_ref().unwrap().cells.iter().find(|cell| cell.name == "mass").unwrap().text.clone()
+}
+
+/// The mass is set once the volumes are measured, and then the sheet is the one `build` gives. Until
+/// then the cell shows what a mass that can't be measured does, and the page is told work is waiting.
+#[test]
+fn a_title_blocks_mass_is_set_once_its_volumes_are_measured() {
+    let (mut s, sheet) = weighed_by_the_title_block();
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(unmeasured(&s), 4);
+    assert_eq!(next_kind(&mut s), Some("weigh"));
+    let unknown = mass_shown(&s);
+    let shown = settled(&mut s, sheet);
+    assert_eq!(unmeasured(&s), 0);
+    assert_ne!(mass_shown(&s), unknown, "the mass is in");
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+}
+
+/// The volumes are measured by the job [`begin`] hands out, run on another thread, as well as by
+/// [`step`]: and the next read has the mass. Nothing then waits, and the sheet isn't read again and
+/// again.
+#[test]
+fn a_job_measures_the_volumes_beside_the_window() {
+    let (mut s, sheet) = weighed_by_the_title_block();
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
+    extract(&mut s, sheet).unwrap();
+    let job = begin(&mut s).expect("the volumes wait");
+    assert!(matches!(job.0, Work::Weigh(_)) && job.view().is_none());
+    assert_eq!(unmeasured(&s), 4, "handing out the job measures nothing");
+    let done = std::thread::spawn(move || job.run()).join().unwrap();
+    assert!(finish(&mut s, done));
+    assert_eq!(unmeasured(&s), 0);
+    let shown = settled(&mut s, sheet);
+    assert!(!mass_shown(&s).is_empty());
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+    assert!(next_kind(&mut s).is_none() && begin(&mut s).is_none() && !step(&mut s), "nothing is waiting");
+    assert_eq!(extract(&mut s, sheet).unwrap().generation, shown.generation, "the sheet isn't set again");
+}
+
+/// Nothing waits behind the measure of volumes: the work comes in the order views, their dimensions,
+/// a picture's setup and bands, then the volumes.
+#[test]
+fn views_are_drawn_before_the_volumes_are_measured() {
+    let (mut s, sheet, _) = front_and_top();
+    let documents = json!({"source": ids::encode(s.drawing("test").unwrap().sources[0].id), "component": 0});
+    let block = solidcraft_geom::title_block::default_block();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block, "documents": documents}));
+    let mut s = opened_cold(&mut s);
+    assert_eq!(unmeasured(&s), 1, "no body is weighed yet");
+    extract(&mut s, sheet).unwrap();
+    let kinds = taken(&mut s);
+    assert_eq!((kinds.first(), kinds.last()), (Some(&"view"), Some(&"weigh")), "{kinds:?}");
+    assert_eq!(unmeasured(&s), 0);
+}
+
+/// A shaded view's picture is set up and drawn before the volumes are measured.
+#[test]
+fn a_pictures_bands_come_before_the_volumes() {
+    let (mut s, sheet, _) = shaded_front([200.0, 150.0]);
+    let documents = json!({"source": ids::encode(s.drawing("test").unwrap().sources[0].id), "component": 0});
+    let block = solidcraft_geom::title_block::default_block();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block, "documents": documents}));
+    let mut s = opened_cold(&mut s);
+    assert_eq!(unmeasured(&s), 1, "no body is weighed yet");
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(taken(&mut s), ["view", "picture setup", "bands", "weigh"]);
+    assert_eq!(unmeasured(&s), 0);
+}
+
+/// A parts list with a mass column weighs beside the window too: its rows show no mass until then.
+#[test]
+fn a_parts_lists_masses_are_measured_beside_the_window() {
+    let mut s = Session::default();
+    for (name, part) in [("Plate", "P-100"), ("Bolt", "B-200")] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": part}));
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(&mut d.sheets[0]).set_title_block(None);
+    let sheet = d.sheets[0].id;
+    s.doc_mut().put_drawing(Arc::new(d));
+    run(&mut s, "drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": "parts_list"}));
+    let mut s = opened_cold(&mut s);
+    assert_eq!(unmeasured(&s), 2, "no body is weighed yet");
+    let unweighed = extract(&mut s, sheet).unwrap();
+    assert_eq!(unmeasured(&s), 2, "the list weighed on the caller's thread");
+    assert_eq!(next_kind(&mut s), Some("weigh"));
+    let before = bytes(&unweighed.scene);
+    let shown = settled(&mut s, sheet);
+    assert_eq!(unmeasured(&s), 0);
+    assert_ne!(bytes(&shown.scene), before, "the masses are in");
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+}
+
+/// The model changing while the volumes are measured: the job's answer is harmless, and the next read
+/// asks for what is still missing.
+#[test]
+fn a_model_change_while_the_volumes_are_measured_leaves_the_rest_to_the_next_read() {
+    let (mut s, sheet) = weighed_by_the_title_block();
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
+    extract(&mut s, sheet).unwrap();
+    let job = begin(&mut s).expect("the volumes wait");
+    // Its identity alone, as the whole inspection would weigh the new body here.
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap()), "reply": "short"});
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Late", "operation": "new_body"}));
+    run(&mut s, "drawing.open", drawing);
+    // Whether the answer is taken or not, the bodies it measured stay measured.
+    finish(&mut s, job.run());
+    assert!(unmeasured(&s) > 0, "the new body is not weighed yet");
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(next_kind(&mut s), Some("weigh"), "the new body's volume is missing");
+    let shown = settled(&mut s, sheet);
+    assert_eq!(unmeasured(&s), 0);
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+}
+
+/// A title block that shows the material alone weighs nothing, and shows it at once.
+#[test]
+fn a_title_blocks_material_is_shown_without_weighing() {
+    use solidcraft_geom::cell::{Content, Format, Part, Source};
+    use solidcraft_geom::title_block::CellKind;
+    let (mut s, sheet) = weighed_by_the_title_block();
+    let source = s.drawing("test").unwrap().sources[0].id;
+    let mut block = solidcraft_geom::title_block::default_block();
+    for cell in &mut block.cells {
+        if let CellKind::Text(text) = &mut cell.kind {
+            text.content = Content(vec![Part::Field { source: Source::Component, key: "material".into(), format: Format::default() }]);
+        }
+    }
+    let documents = json!({"source": ids::encode(source), "component": 0});
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block, "documents": documents}));
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
+    let shown = settled(&mut s, sheet);
+    assert_eq!(unmeasured(&s), 4, "no volume was measured");
+    assert!(next_kind(&mut s).is_none(), "and none waits to be");
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+}
+
+/// A deferred drawing, its title block showing the mass, held since the model changed: its views are
+/// drawn from before, and the volumes of the model as it is now are not measured yet. The session and
+/// the sheet.
+fn held_with_a_mass() -> (Session, u64) {
+    let (mut s, sheet, _) = front_and_top();
+    let documents = json!({"source": ids::encode(s.drawing("test").unwrap().sources[0].id), "component": 0});
+    let block = solidcraft_geom::title_block::default_block();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block, "documents": documents}));
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    settled(&mut s, sheet);
+    run(&mut s, "drawing.close", json!({}));
+    let block = s.doc.features[0].id;
+    run(&mut s, "timeline.edit", json!({"feature": block.to_string(), "set": {"height": 40}}));
+    // Its identity alone, as the whole inspection would weigh the changed body here.
+    let mut drawing = drawing;
+    drawing["reply"] = json!("short");
+    run(&mut s, "drawing.open", drawing);
+    (s, sheet)
+}
+
+/// A held drawing's mass is measured beside the window too, by the job and by [`step`], while its
+/// views stay as they were, held; and then nothing waits.
+#[test]
+fn a_held_drawings_mass_is_measured_beside_the_window() {
+    for by_job in [true, false] {
+        let (mut s, sheet) = held_with_a_mass();
+        assert!(unmeasured(&s) > 0, "the changed body is not weighed yet");
+        let held = extract(&mut s, sheet).unwrap();
+        assert_eq!(run(&mut s, "drawing.status", json!({}))["held"], json!(true));
+        assert!(unmeasured(&s) > 0, "the caller's thread measured a volume");
+        let unknown = mass_shown(&s);
+        if by_job {
+            let job = begin(&mut s).expect("the volumes wait, though the drawing is held");
+            assert!(matches!(job.0, Work::Weigh(_)));
+            assert!(finish(&mut s, job.run()));
+        } else {
+            assert!(!step(&mut s), "nothing but the volumes waits");
+        }
+        assert_eq!(unmeasured(&s), 0);
+        let shown = extract(&mut s, sheet).unwrap();
+        assert_ne!(mass_shown(&s), unknown, "the mass is in");
+        assert_eq!((shown.stale.len(), held.stale.len(), s.drawing_scenes.projections), (2, 2, 0), "its views stay held");
+        assert!(begin(&mut s).is_none() && !step(&mut s), "nothing is waiting");
+        assert_eq!(extract(&mut s, sheet).unwrap().generation, shown.generation, "the sheet isn't set again");
+    }
+}
+
+/// The copy a background export runs on exports a held drawing with the real mass, though no volume
+/// was measured before.
+#[test]
+fn a_held_drawing_exports_its_mass_from_a_scratch_copy() {
+    let (mut s, sheet) = held_with_a_mass();
+    assert!(unmeasured(&s) > 0, "the changed body is not weighed yet");
+    extract(&mut s, sheet).unwrap();
+    let unknown = mass_shown(&s);
+    assert!(unmeasured(&s) > 0);
+    let mut copy = s.scratch_as_shown();
+    copy.execute("drawing.export", &json!({"sheet": ids::encode(sheet), "format": "svg"})).unwrap();
+    assert_ne!(mass_shown(&copy), unknown, "the export shows the mass");
+}
+
+/// The pickers' `settle` never measures a volume: a reader of lines on the window's thread asks no more
+/// of it than before.
+#[test]
+fn settling_for_a_picker_measures_no_volume() {
+    let (mut s, sheet) = weighed_by_the_title_block();
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
+    extract(&mut s, sheet).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    settle(&mut s, &d);
+    assert_eq!(unmeasured(&s), 4);
+    assert_eq!(next_kind(&mut s), Some("weigh"), "still waiting for its measure");
+}
+
+/// A body still without its volume after a measure (a cell filled for another shape) is not waited for
+/// again: the next read weighs it, once, and nothing is left waiting. A test can't make the model keep
+/// such a body, so one is put among those the sheet waits for.
+#[test]
+fn a_body_whose_volume_cell_was_filled_for_another_shape_is_weighed_once() {
+    let (mut s, sheet) = weighed_by_the_title_block();
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
+    extract(&mut s, sheet).unwrap();
+    let unknown = mass_shown(&s);
+    let state = s.model.state();
+    let mut stuck = state.bodies[0].clone();
+    stuck.volume();
+    stuck.body = state.bodies[1].body.clone();
+    assert!(!stuck.has_cached_volume());
+    s.drawing_scenes.last.as_mut().unwrap().unweighed = Arc::new(vec![stuck]);
+    assert_eq!(next_kind(&mut s), Some("weigh"));
+    let shown = settled(&mut s, sheet);
+    assert_eq!(unmeasured(&s), 0);
+    assert_ne!(mass_shown(&s), unknown, "the mass is in");
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+    assert!(next_kind(&mut s).is_none() && begin(&mut s).is_none() && !step(&mut s), "nothing is waiting");
+    assert_eq!(extract(&mut s, sheet).unwrap().generation, shown.generation, "the sheet isn't set again");
+}
+
 /// The model's state alone changing, the design and the sheet as they were, sets the title
 /// block's text again: its mass is read from the state, not the design.
 #[test]
@@ -1780,6 +2079,18 @@ fn a_title_blocks_text_follows_the_model_state_alone() {
     s.model = without_tower;
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
     assert_ne!(shown(&s), with_tower, "the mass read from the model's state as it is");
+}
+
+/// The window's read of a sheet weighs no body on its own thread (#36128): the default title block
+/// shows the design's mass, and a design of thousands of parts would freeze the window for seconds.
+/// The volumes are measured beside the window, so after the read none is cached yet.
+#[test]
+fn extract_measures_no_volume_on_the_callers_thread() {
+    let (mut s, sheet) = weighed_by_the_title_block();
+    let before = unmeasured(&s);
+    assert_eq!(before, 4, "no body is weighed before the sheet is read");
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(unmeasured(&s), before, "reading the sheet measured a volume on its own thread");
 }
 
 /// Closing the drawing drops its scenes and the world states they hold, and keeps each view's lines,
@@ -10115,6 +10426,7 @@ fn next_kind(s: &mut Session) -> Option<&'static str> {
     next(s, &d, &on, &state).map(|next| match next {
         Next::View(..) => "view",
         Next::Dimensions(_) => "dimensions",
+        Next::Weigh => "weigh",
         Next::Fills => "fills",
         Next::Sketches => "sketches",
         Next::Images => "images",
@@ -10135,6 +10447,7 @@ fn taken(s: &mut Session) -> Vec<&'static str> {
                     Work::View(_) => "view",
                     Work::Picture(_) => "picture setup",
                     Work::Image(_) => "images",
+                    Work::Weigh(_) => "weigh",
                 };
                 assert_eq!(handed, kind, "begin hands out the next work");
                 assert!(finish(s, job.run()));

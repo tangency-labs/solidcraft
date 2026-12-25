@@ -29,8 +29,9 @@ use super::CommandSpec;
 use super::design_link::{absolute, link_presence, same_file, stored};
 use crate::params::{bad, str_};
 use crate::schema::drawing::{
-    DrawingCreateParams, DrawingOpenParams, DrawingReplyKind, DrawingSetParams, DrawingSheetShortReply, DrawingShortReply, SheetTemplateChange,
-    TemplateApplyParams, TemplateApplyResult, TemplateEntry, TemplateListParams, TemplateListResult, TemplateSaveParams, TemplateSaveResult,
+    DrawingCreateParams, DrawingOpenParams, DrawingReplyKind, DrawingSetParams, DrawingSetShortReply, DrawingSheetShortReply, DrawingShortReply,
+    SheetTemplateChange, TemplateApplyParams, TemplateApplyResult, TemplateEntry, TemplateListParams, TemplateListResult, TemplateSaveParams,
+    TemplateSaveResult,
 };
 use crate::schema::drawing_view::{EndStyleParam, LineGroupParam, TangentEdgesParam};
 use crate::schema::{TypedContract, output_schema_for};
@@ -109,7 +110,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("settings")
         .doc_only()
         .contract(&SET_CONTRACT)
-        .params("name?, profile?: a built-in drafting profile id or complete profile record, copied to this drawing and used to format its dimensions. language?: a BCP 47 tag, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: 3.5); a dimension may still set a height of its own. line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly (a view's own choice wins). revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). length_format?: how a dimension writes a length: decimal (the default), or fractional_inch, as 1 3/8 where the drawing's unit is the inch; fraction_denominator?: 2, 4, 8, 16 (the default), 32 or 64, what fractional_inch rounds to. One undo step."),
+        .params("name?, profile?: a built-in drafting profile id or complete profile record, copied to this drawing and used to format its dimensions. language?: a BCP 47 tag, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: 3.5); a dimension may still set a height of its own. line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly (a view's own choice wins). revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). length_format?: how a dimension writes a length: decimal (the default), or fractional_inch, as 1 3/8 where the drawing's unit is the inch; fraction_denominator?: 2, 4, 8, 16 (the default), 32 or 64, what fractional_inch rounds to. One undo step. reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}], font, font_note})"),
     CommandSpec::new("drawing.properties", "Drawing Properties", properties).in_drawing().icon("settings").noundo().doc_only().params(
         "→ metadata: the drawing's properties as saved (other tools' keys too); properties: project, part_number, revision, author, organization, description, material, finish and license, each its text or null. The design properties' rules (document.metadata).",
     ),
@@ -417,12 +418,17 @@ fn drawing_reply(s: &mut Session, reply: DrawingReplyKind) -> Result<Value> {
     if reply == DrawingReplyKind::Full {
         return inspect(s, &Value::Null);
     }
+    serde_json::to_value(short_reply(s)?).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The open drawing's identity and its sheets', with view counts: nothing of the model is read.
+fn short_reply(s: &Session) -> Result<DrawingShortReply> {
     let d = s.drawing("drawing.inspect")?;
     let mut views = BTreeMap::<u64, usize>::new();
     for view in &d.views {
         *views.entry(view.sheet).or_default() += 1;
     }
-    let reply = DrawingShortReply {
+    Ok(DrawingShortReply {
         id: ids::encode(d.id),
         name: d.name.clone(),
         sheets: d
@@ -434,8 +440,7 @@ fn drawing_reply(s: &mut Session, reply: DrawingReplyKind) -> Result<Value> {
                 views: views.get(&sheet.id).copied().unwrap_or_default(),
             })
             .collect(),
-    };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    })
 }
 
 fn close(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -767,6 +772,7 @@ fn title_block_cells(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.set";
     let request: DrawingSetParams = crate::schema::read(cmd, p)?;
+    let reply = request.reply;
     s.edit_drawing(cmd, |d| {
         if let Some(profile) = request.profile {
             d.drafting_profile = Some(profile.0);
@@ -810,7 +816,16 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    inspect(s, &Value::Null)
+    if reply == DrawingReplyKind::Full {
+        return inspect(s, &Value::Null);
+    }
+    // `font` and `font_note` as `inspect` gives them: the note depends on the font and the font
+    // folders alone, not on any sheet's text.
+    let DrawingShortReply { id, name, sheets } = short_reply(s)?;
+    let font = s.drawing(cmd)?.font.clone();
+    let font_note = solidcraft_sketch::paper_font_note(&solidcraft_sketch::font_dirs(), &font);
+    let reply = DrawingSetShortReply { id, name, sheets, font, font_note };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// The drawing's length format after `drawing.set` names a `format` and a `denominator`, either or

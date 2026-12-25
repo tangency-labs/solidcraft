@@ -96,8 +96,10 @@ pub(crate) fn after_open(app: &mut SolveApp) {
     if !app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &design)) {
         return;
     }
-    let made =
-        app.run("drawing.create", json!({})).and_then(|made| app.run("drawing.save_file", json!({"path": drawing})).map(|saved| (made, saved)));
+    // The short reply: the full one weighs the title block's mass on this thread (#36128).
+    let made = app
+        .run("drawing.create", json!({"reply": "short"}))
+        .and_then(|made| app.run("drawing.save_file", json!({"path": drawing})).map(|saved| (made, saved)));
     match made {
         Ok((made, saved)) => {
             if let Some(id) = made["id"].as_str().and_then(solidcraft_engine::doc::ids::decode) {

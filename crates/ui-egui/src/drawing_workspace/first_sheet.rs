@@ -247,6 +247,8 @@ fn create(app: &mut SolveApp, mut params: Value) -> bool {
     {
         params["name"] = json!(name);
     }
+    // The short reply: the full one weighs the title block's mass on this thread (#36128).
+    params["reply"] = json!("short");
     match app.run("drawing.create", params) {
         Ok(_) => {
             app.drawing_workspace.return_to = None;

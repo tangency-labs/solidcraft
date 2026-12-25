@@ -82,7 +82,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_doc::bom::{Tree, Unlisted};
+use solidcraft_doc::ModelBody;
+use solidcraft_doc::bom::{self, Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
 use solidcraft_doc::drawing::dimension::{self, Dimension, DimensionKind};
@@ -1387,6 +1388,8 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
     }
     extract(s, sheet)?;
     settle(s, d);
+    // Not part of `settle`, which the pickers share: they run on the window's thread.
+    weigh_now(s);
     let shown = extract(s, sheet)?;
     // A held view's dimensions, notes and balloons are out of date with it: listed after the views,
     // never read again here against its old lines. `stale_dimensions`, `stale_notes` and
@@ -1425,9 +1428,12 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
 
 /// Draws what is waiting on the sheet last extracted, as the sheet page would: each view once, then
 /// each view's dimensions once, so a script reads what the page shows.
+/// It runs no weigh job ([`step_within`] with no weighing): a reader that needs the mass does it
+/// after ([`weigh_now`]).
 pub(crate) fn settle(s: &mut Session, d: &Drawing) {
     for _ in 0..=d.views.len().saturating_mul(2).saturating_add(d.sketches.len()).saturating_add(d.fills.len()) {
-        if !step(s) {
+        let started = web_time::Instant::now();
+        if !step_work(s, &mut || started.elapsed() >= PICTURE_STEP, false) {
             break;
         }
     }
@@ -2696,6 +2702,12 @@ struct SheetText {
 /// Added on a copy of the session, so nothing is added and no undo step made. What the Note tool
 /// previews while the note follows the pointer.
 pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Scene> {
+    // Never weighing, as this is the window's thread: a mass not measured yet previews as an
+    // unmeasurable one's.
+    bom::without_weighing(|| read_note_preview(s, params)).0
+}
+
+fn read_note_preview(s: &Session, params: &serde_json::Value) -> Result<Scene> {
     const ADD: &str = "drawing.note.add";
     let mut copy = s.scratch();
     let reply = copy.execute(ADD, params)?;
@@ -2719,6 +2731,11 @@ pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Sce
 /// note. What the Revision Tag tool previews under the pointer; and whether its text still waits for
 /// a font to fall back to, so the preview is not yet the tag as it will be drawn.
 pub fn revision_tag_preview_scene(s: &Session, params: &serde_json::Value) -> Result<(Scene, bool)> {
+    // Without weighing, as [`note_preview_scene`]: it reads every note on the sheet.
+    bom::without_weighing(|| read_revision_tag_preview(s, params)).0
+}
+
+fn read_revision_tag_preview(s: &Session, params: &serde_json::Value) -> Result<(Scene, bool)> {
     const ADD: &str = "drawing.revision.tag.add";
     let mut copy = s.scratch();
     let reply = copy.execute(ADD, params)?;
@@ -4376,7 +4393,9 @@ struct Inputs {
 /// The last answer of [`extract`], for the sheet, drawing, design, world state, lettering and serial
 /// it was for: the same six again return it as it is. Its title block's cells and their text set on
 /// paper hold for the same first five ([`Assembled::reads`]), so views drawn set no text, and its
-/// scene is used again for the same inputs, cells and faces.
+/// scene is used again for the same inputs, cells and faces. A mass whose volumes aren't measured
+/// yet is left out of them, and they are read again once the volumes are in
+/// ([`Assembled::unweighed`]).
 struct Assembled {
     sheet: u64,
     drawing: Arc<Drawing>,
@@ -4394,6 +4413,15 @@ struct Assembled {
     /// Whether a text of the block, of a note on the sheet, of a label or of a table waits for a font to fall back to: until it
     /// doesn't, the block is set again on each [`extract`], and the sheet put together with it is never reused.
     pending: bool,
+    /// The bodies whose volume the block, notes and tables were read without, which weighed as
+    /// unmeasurable meanwhile ([`bom::without_weighing`]): [`Next::Weigh`] measures them beside the
+    /// window, and the sheet is read again once they are ([`Assembled::weighed_since`]). Shared, as
+    /// each [`extract`] that reads nothing again keeps it.
+    unweighed: Arc<Vec<ModelBody>>,
+    /// Whether a measure of them has run and one still has no volume kept (a body whose cell was
+    /// filled for another shape): the sheet is then read once more with weighing, as before, and not
+    /// waited for again.
+    tried: bool,
     serial: u64,
     inputs: Inputs,
     reference_statuses: Vec<(u64, bool, Option<String>)>,
@@ -4411,6 +4439,17 @@ impl Assembled {
             && Arc::ptr_eq(&self.drawing, d)
             && Arc::ptr_eq(&self.doc, doc)
             && Arc::ptr_eq(&self.state, state)
+    }
+
+    /// Whether the bodies it was read without are all measured now (even to none), or were tried,
+    /// so reading again gives the mass.
+    fn weighed_since(&self) -> bool {
+        !self.unweighed.is_empty() && (self.tried || self.unweighed.iter().all(ModelBody::has_cached_volume))
+    }
+
+    /// Whether a body it was read without still has no volume, and a measure hasn't been tried.
+    fn weighing(&self) -> bool {
+        !self.tried && self.unweighed.iter().any(|body| !body.has_cached_volume())
     }
 }
 
@@ -4809,6 +4848,13 @@ pub fn standing(s: &mut Session, d: &Drawing) -> Standing {
     Standing { views, annotations }
 }
 
+/// The text cells of sheet `sheet`'s title block as the window's sheet shows them, read as
+/// [`extract`] reads them, without weighing: for editing one in place.
+pub fn title_cells(s: &mut Session, sheet: u64) -> Result<Vec<CellText>> {
+    extract(s, sheet)?;
+    Ok(s.drawing_scenes.last.as_ref().map(|last| last.cells.clone()).unwrap_or_default())
+}
+
 /// Sheet `sheet` of the drawing open, as the provider last drew it: at once, as nothing is drawn
 /// here. The first call for a sheet gives its border, with every view out of date.
 pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
@@ -4828,7 +4874,9 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let reference_statuses: Vec<_> =
         if has_marks { s.model.results.iter().map(|r| (r.id, r.skipped, r.error.clone())).collect() } else { Vec::new() };
     let designs: Vec<Option<Arc<DesignHidden>>> = on.iter().map(|(_, view, _)| view.design.clone()).collect();
-    let last = s.drawing_scenes.last.as_ref().filter(|last| !last.pending && last.reads(sheet, &d, &s.doc, &state, &lettering));
+    // Read again once the volumes it was read without are in, as for a font ([`Assembled::weighed_since`]).
+    let last =
+        s.drawing_scenes.last.as_ref().filter(|last| !last.pending && last.reads(sheet, &d, &s.doc, &state, &lettering) && !last.weighed_since());
     if let Some(last) = last
         && last.serial == s.drawing_scenes.serial
         && last.reference_statuses == reference_statuses
@@ -4836,20 +4884,34 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     {
         return Ok(last.answer.clone());
     }
+    // A measure ran and left a body without its volume: read once more, weighing, so what stays is cached.
+    let weigh_here = s.drawing_scenes.last.as_ref().is_some_and(|last| last.tried && last.reads(sheet, &d, &s.doc, &state, &lettering));
     let resolved = resolve_paper(&d, sheet)?;
     let record = resolved.as_ref();
     // The title block's cells, the sheet's notes, its views' labels and its tables are read and set again only for another
     // sheet, drawing, design, model or lettering (a name or a mass can change them), not for each view drawn.
-    let (cells, text, notes, labels, tables, pending) = match last {
-        Some(last) => (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false),
+    let (cells, text, notes, labels, tables, pending, unweighed) = match last {
+        Some(last) => {
+            (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false, last.unweighed.clone())
+        }
         None => {
-            let cells = cell_texts(s, &d, sheet);
-            let (text, block_pending) = block_text(record, &lettering, &cells, false)?;
-            let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
-            let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, false);
-            let tables = sheet_tables(s, &d, record, &lettering, false);
-            let pending = block_pending || notes_pending || labels_pending || tables.pending;
-            (cells, Arc::new(text), Arc::new(notes), Arc::new(labels), Arc::new(tables), pending)
+            // The block, sheet notes, labels and tables are read without weighing, as this is the
+            // window's thread: a mass whose volumes aren't measured shows as an unmeasurable one's,
+            // until [`step`] or [`begin`]'s job has them and this reads again. After a measure that
+            // left a body without its volume, it weighs once. Known gap: a note on a view with a mass
+            // field still weighs, here ([`set_waiting_dimensions`]) and in [`step`].
+            let read = || -> Result<_> {
+                let cells = cell_texts(s, &d, sheet);
+                let (text, block_pending) = block_text(record, &lettering, &cells, false)?;
+                let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
+                let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, false);
+                let tables = sheet_tables(s, &d, record, &lettering, false);
+                let pending = block_pending || notes_pending || labels_pending || tables.pending;
+                Ok((cells, text, notes, labels, tables, pending))
+            };
+            let (read, unweighed) = if weigh_here { (read(), Vec::new()) } else { bom::without_weighing(read) };
+            let (cells, text, notes, labels, tables, pending) = read?;
+            (cells, Arc::new(text), Arc::new(notes), Arc::new(labels), Arc::new(tables), pending, Arc::new(unweighed))
         }
     };
     let doc = s.doc.clone();
@@ -5022,6 +5084,8 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         labels,
         tables,
         pending,
+        unweighed,
+        tried: false,
         serial,
         inputs,
         reference_statuses,
@@ -5125,7 +5189,8 @@ const PICTURE_STEP: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Does the provider's next piece of work on the sheet last extracted (`Next`), and says whether more
 /// is waiting: a short piece of work for the UI's tick, one view's projection, one read of a view's
-/// dimensions, one fill or sketch, or an image's or a picture's bands for about [`PICTURE_STEP`].
+/// dimensions, one fill or sketch, an image's or a picture's bands for about [`PICTURE_STEP`], or last
+/// the volumes the sheet's mass waits for.
 /// Text that waits for its font is no work for it: [`extract`] sets it, and its answer says so
 /// ([`SheetView::waiting_for_fonts`]).
 pub fn step(s: &mut Session) -> bool {
@@ -5135,8 +5200,22 @@ pub fn step(s: &mut Session) -> bool {
 
 /// [`step`], whose picture bands stop once `spent` says so: it is asked after each band.
 fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
-    let Some((d, on, state)) = drawable(s) else { return false };
-    let Some(work) = next(s, &d, &on, &state) else {
+    step_work(s, spent, true)
+}
+
+/// [`step_within`], measuring no volume when `weigh` is false: the work [`settle`] does for the pickers.
+fn step_work(s: &mut Session, spent: &mut dyn FnMut() -> bool, weigh: bool) -> bool {
+    let Some((d, on, state)) = drawable(s) else {
+        // A drawing held draws nothing, but its mass is still measured.
+        if !weigh {
+            return false;
+        }
+        if let Some(job) = held_weigh(s) {
+            finish_weigh(s, job.run());
+        }
+        return held_weigh(s).is_some();
+    };
+    let Some(work) = next_with(s, &d, &on, &state, weigh) else {
         s.drawing_scenes.picturing = None;
         return false;
     };
@@ -5147,6 +5226,14 @@ fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
             finish_view(s, done);
         }
         Next::Dimensions(stale) => step_dimensions(s, &d, &on, &state, stale),
+        // [`begin`]'s job beside the window, done here first with none in hand.
+        Next::Weigh => {
+            // No picture is waiting (it comes first), so none is being drawn.
+            s.drawing_scenes.picturing = None;
+            if let Some(job) = weigh_job(s, &d, &state) {
+                finish_weigh(s, job.run());
+            }
+        }
         Next::Fills => step_fill(s, &d),
         Next::Sketches => step_sketch(s, &d),
         // Its decode is [`begin`]'s job beside the window, done here first with none in hand.
@@ -5160,7 +5247,7 @@ fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
         }
         Next::Bands => draw_bands(s, spent),
     }
-    next(s, &d, &on, &state).is_some()
+    next_with(s, &d, &on, &state, weigh).is_some()
 }
 
 fn fills_waiting(s: &mut Session, d: &Arc<Drawing>) -> bool {
@@ -5251,10 +5338,18 @@ enum Next<'a> {
     PictureSetup((u64, Picture, DrawnFrom)),
     /// More bands of the picture being drawn, the first out of date.
     Bands,
+    /// The volumes the sheet's text was read without ([`Assembled::unweighed`]): their measure, so the
+    /// next [`extract`] sets the mass. The last kind, so no view, picture or other work waits behind it.
+    Weigh,
 }
 
 /// What [`drawable`]'s `d`, `on` and `state` have the provider do next; None when nothing waits.
 fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)], state: &Arc<ModelState>) -> Option<Next<'a>> {
+    next_with(s, d, on, state, true)
+}
+
+/// [`next`], with no [`Next::Weigh`] when `weigh` is false.
+fn next_with<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)], state: &Arc<ModelState>, weigh: bool) -> Option<Next<'a>> {
     if let Some((id, view, _)) = on.iter().find(|(id, view, _)| !s.drawing_scenes.fresh(*id, state, view)) {
         return Some(Next::View(*id, view));
     }
@@ -5278,7 +5373,10 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if images::waiting(s) {
         return Some(Next::Images);
     }
-    let (view, picture, from) = waiting_picture(s, on, state)?;
+    // The last kind of work: nothing else waits behind the volumes, which the page's one job at a time measures.
+    let Some((view, picture, from)) = waiting_picture(s, on, state) else {
+        return (weigh && weigh_job(s, d, state).is_some()).then_some(Next::Weigh);
+    };
     let drawing = |p: &Picturing| p.view == view && p.source == picture.source && p.from.same(&from);
     Some(if s.drawing_scenes.picturing.as_ref().is_some_and(drawing) { Next::Bands } else { Next::PictureSetup((view, picture, from)) })
 }
@@ -5286,14 +5384,15 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
 /// A shown set, and the world state it was worked out for.
 type ShownFor = (Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>);
 
-/// Work beside the window, one view's lines, a picture's setup or an image's decode: [`begin`] asks
-/// for it, [`Job::run`] does it anywhere, and [`finish`] takes it.
+/// Work beside the window, one view's lines, a picture's setup, an image's decode or the volumes a
+/// mass waits for: [`begin`] asks for it, [`Job::run`] does it anywhere, and [`finish`] takes it.
 pub struct Job(Work);
 
 enum Work {
     View(ViewJob),
     Picture(PictureJob),
     Image(images::ImageJob),
+    Weigh(WeighJob),
 }
 
 /// A job's work, for [`finish`].
@@ -5304,15 +5403,16 @@ enum Worked {
     View(Box<ViewDone>),
     Picture(Box<PictureDone>),
     Image(Box<images::ImageDone>),
+    Weigh(WeighDone),
 }
 
 impl Job {
-    /// The view whose lines this works out, or none for a picture's setup or an image's decode: for
-    /// a log line.
+    /// The view whose lines this works out, or none for a picture's setup, an image's decode or a
+    /// measure of volumes: for a log line.
     pub fn view(&self) -> Option<u64> {
         match &self.0 {
             Work::View(job) => Some(job.ticket.view),
-            Work::Picture(_) | Work::Image(_) => None,
+            Work::Picture(_) | Work::Image(_) | Work::Weigh(_) => None,
         }
     }
 
@@ -5322,6 +5422,7 @@ impl Job {
             Work::View(job) => Worked::View(Box::new(job.run())),
             Work::Picture(job) => Worked::Picture(Box::new(job.run())),
             Work::Image(job) => Worked::Image(Box::new(job.run())),
+            Work::Weigh(job) => Worked::Weigh(job.run()),
         })
     }
 }
@@ -5495,18 +5596,20 @@ pub(crate) mod copy_panics {
 
 /// Asks for the work [`step`] would do next that takes long, to do beside the window: the first view
 /// out of date on the sheet last extracted or, once its dimensions are read too, the decode of the
-/// first image waiting, then the setup of the first picture out of date. None when nothing such is
-/// waiting (an image decoded and a picture set up draw their bands in [`step`]), or while a deferred
-/// drawing holds. One request per drawing: asking for that drawing again replaces its earlier
-/// request, without cancelling another visible drawing's work.
+/// first image waiting, then the setup of the first picture out of date, and last the measure of the
+/// volumes its mass waits for. A drawing held is only asked for that measure. None when nothing such
+/// is waiting (an image decoded and a picture set up draw their bands in [`step`]), or while a
+/// deferred drawing holds, for anything else. One request per drawing: asking for that drawing again
+/// replaces its earlier request, without cancelling another visible drawing's work.
 pub fn begin(s: &mut Session) -> Option<Job> {
-    let (d, on, state) = drawable(s)?;
+    let Some((d, on, state)) = drawable(s) else { return held_weigh(s).map(|job| Job(Work::Weigh(job))) };
     match next(s, &d, &on, &state)? {
         Next::View(id, view) => {
             let near = neighbours(&d, id, &s.drawing_scenes.boxes(&on));
             Some(Job(Work::View(job_for(s, &d, id, view.clone(), state, near))))
         }
         Next::Images => images::job(s).map(|job| Job(Work::Image(job))),
+        Next::Weigh => weigh_job(s, &d, &state).map(|job| Job(Work::Weigh(job))),
         Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(job))),
         Next::Dimensions(_) | Next::Fills | Next::Sketches | Next::Bands => None,
     }
@@ -5560,6 +5663,7 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
         Worked::View(done) => done.ticket.drawing,
         Worked::Picture(done) => done.ticket.drawing,
         Worked::Image(done) => done.drawing(),
+        Worked::Weigh(done) => done.drawing,
     };
     let previous = s.open_drawing;
     if previous != Some(drawing) {
@@ -5573,12 +5677,78 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
         Worked::View(done) => finish_view(s, *done),
         Worked::Picture(done) => finish_picture(s, *done),
         Worked::Image(done) => images::finish(s, *done),
+        Worked::Weigh(done) => finish_weigh(s, done),
     };
     if previous != Some(drawing) {
         s.open_drawing = previous;
         forget_closed(s);
     }
     accepted
+}
+
+/// The volumes the sheet last extracted shows a mass without, to measure beside the window
+/// ([`Assembled::unweighed`]): the measure of each body is its own, kept by the body, so it holds
+/// for whatever the design has become when it ends, and the next [`extract`] asks for what is still
+/// missing. None when the sheet was read for another state of the design, or nothing is missing.
+fn weigh_job(s: &Session, d: &Arc<Drawing>, state: &Arc<ModelState>) -> Option<WeighJob> {
+    let (sheet, drawing) = (s.drawing_scenes.sheet?, s.open_drawing?);
+    let last = s.drawing_scenes.last.as_ref()?;
+    (last.reads(sheet, d, &s.doc, state, &Lettering::of(s, d)) && last.weighing()).then(|| WeighJob { drawing, bodies: last.unweighed.clone() })
+}
+
+/// The measure of volumes a sheet's mass waits for. It holds the bodies alone, which share their volumes
+/// with the design's, and never reads the session.
+struct WeighJob {
+    /// The drawing open when it was asked for.
+    drawing: u64,
+    bodies: Arc<Vec<ModelBody>>,
+}
+
+/// A measure of volumes done, for [`finish`].
+struct WeighDone {
+    drawing: u64,
+    bodies: Arc<Vec<ModelBody>>,
+}
+
+impl WeighJob {
+    /// Measures the volumes, on any thread. A body that can't be measured keeps that as its answer.
+    fn run(self) -> WeighDone {
+        bom::measure_volumes(&self.bodies);
+        WeighDone { drawing: self.drawing, bodies: self.bodies }
+    }
+}
+
+/// [`finish`] for a measure of volumes: they are kept by their bodies, so there is nothing to take, but
+/// a body still without one (a stopped measure, or a cell filled for another shape) isn't waited for
+/// again: the next [`extract`] reads the sheet once more, weighing, as it did before. Says whether it
+/// measured all.
+fn finish_weigh(s: &mut Session, done: WeighDone) -> bool {
+    let WeighDone { bodies, .. } = done;
+    let measured = bodies.iter().all(ModelBody::has_cached_volume);
+    if !measured && let Some(last) = s.drawing_scenes.last.as_mut().filter(|last| Arc::ptr_eq(&last.unweighed, &bodies)) {
+        last.tried = true;
+    }
+    measured
+}
+
+/// [`weigh_job`] for the drawing open when it is held: [`drawable`] gives nothing then, and the mass
+/// is read for it all the same.
+fn held_weigh(s: &mut Session) -> Option<WeighJob> {
+    forget_closed(s);
+    let (Ok(d), Ok(state)) = (s.drawing(CMD).cloned(), s.world_state()) else { return None };
+    if !s.drawing_scenes.holds(&d, &state) {
+        return None;
+    }
+    weigh_job(s, &d, &state)
+}
+
+/// Measures here what the sheet last extracted shows a mass without, for a reader that needs the sheet
+/// finished (an export), as [`build`] weighs: on the caller's thread, held or not.
+fn weigh_now(s: &mut Session) {
+    let (Ok(d), Ok(state)) = (s.drawing(CMD).cloned(), s.world_state()) else { return };
+    if let Some(job) = weigh_job(s, &d, &state) {
+        finish_weigh(s, job.run());
+    }
 }
 
 /// [`finish`] for a view's lines: nothing they were asked from has changed, the drawing, the model

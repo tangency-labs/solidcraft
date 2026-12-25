@@ -739,7 +739,8 @@ impl FileAction {
 fn new_drawing(app: &mut SolveApp) {
     let entered = !crate::drawing_workspace::active(app);
     let made = crate::workspace::enter(app, "drawing").and_then(|()| {
-        app.run("drawing.create", json!({})).map(drop).inspect_err(|_| {
+        // The short reply: the full one weighs the title block's mass on this thread (#36128).
+        app.run("drawing.create", json!({"reply": "short"})).map(drop).inspect_err(|_| {
             if entered {
                 let _ = crate::workspace::enter(app, "design");
             }
@@ -5531,6 +5532,38 @@ mod header_report_tests {
         let first = h.app.run("drawing.inspect", json!({})).unwrap()["sheets"][0]["id"].clone();
         assert!(first.is_string());
         assert_eq!(crate::drawing_sheet_page::inspect(&h.app)["sheet"], first, "the first sheet is shown");
+    }
+
+    /// New Drawing, from the File menu or started by name (command search, a shortcut), on a design
+    /// just opened from its file weighs no body on the window's thread (#36128). No frame is drawn,
+    /// so nothing else can have measured one.
+    #[test]
+    fn new_drawing_measures_no_volume() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-drawing-new-cold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plate.solidcraft").to_string_lossy().into_owned();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("file.save", json!({"path": path})).unwrap();
+        let unmeasured = |h: &crate::scenario::Harness| {
+            let state = h.app.session.model.state();
+            !state.bodies.is_empty() && state.bodies.iter().all(|body| !body.has_cached_volume())
+        };
+        for by_name in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("doc.open", json!({"path": path})).unwrap();
+            assert!(unmeasured(&h), "a design just opened has no body measured");
+            if by_name {
+                h.app.start("drawing.create");
+            } else {
+                FileAction::NewDrawing.run(&mut h.app);
+            }
+            assert_eq!(h.app.session.doc.drawings.len(), 1, "started by name: {by_name}");
+            assert!(unmeasured(&h), "New Drawing measures none, started by name: {by_name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A New Drawing the command refuses (the preferred template is gone) leaves the user in Design

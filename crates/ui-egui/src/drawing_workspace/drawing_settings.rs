@@ -25,12 +25,12 @@ pub(crate) struct Settings {
     font_filter: String,
     /// The engine's note on why the drawing's text is set in the built-in font, with the font it
     /// was made for: made again only when the drawing's font changes (a pick, an undo, a redo).
-    font_note: Option<(String, Note)>,
+    pub(super) font_note: Option<(String, Note)>,
 }
 
 /// A font's note, or the lookup still making it. The lookup reads the font folders: cold, a few
 /// hundred milliseconds for a font that isn't installed, so it runs on a worker, not in a frame.
-enum Note {
+pub(super) enum Note {
     Ready(Option<String>),
     #[cfg(not(target_arch = "wasm32"))]
     Looking(crate::starting::Worker<Option<String>>),
@@ -127,9 +127,11 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// Run `drawing.set` with one key: one undo step. Its reply carries the font's note, so a font pick
 /// needs no second look at the font folders. A refusal goes to the status line, as a sheet's does.
-fn apply(app: &mut SolveApp, settings: &mut Settings, key: &str, value: Value) {
+pub(super) fn apply(app: &mut SolveApp, settings: &mut Settings, key: &str, value: Value) {
     let mut params = json!({});
     params[key] = value;
+    // The short reply: the full one weighs the title blocks' mass on this thread (#36128).
+    params["reply"] = json!("short");
     match app.run(COMMAND, params) {
         Ok(reply) => {
             if let Some(font) = reply["font"].as_str() {
