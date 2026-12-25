@@ -1224,8 +1224,7 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
-    // Everything else one by one. A sketch has one eye for all its copies: it shows if any copy
-    // is to show (a copy to hide then needs its hidden placement).
+    // Keep a sketch's shared eye on if any of its copies is to show.
     let mut hidden_bodies: Vec<String> = Vec::new();
     let mut sketch_shows: BTreeMap<u64, bool> = BTreeMap::new();
     let (mut to_hide, mut to_show): (Vec<Shown>, Vec<Shown>) = (Vec::new(), Vec::new());
@@ -1240,27 +1239,32 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, show) in &sketch_shows {
         (if *show { &mut to_show } else { &mut to_hide }).push(Shown::Sketch(*id));
     }
-    // A copy to hide whose sketch stays shown for another copy, at a placement not hidden whole:
-    // that placement's own Sketches folder hides it, where every sketch copy there is to hide.
-    // Where a placement holds sketch copies to hide beside ones to show, no setting hides one
-    // sketch at one placement only (the view has no per-placement sketch eye), so those copies
-    // stay shown: the swap shows too much there rather than hiding what should show.
-    let mut sketches_at: BTreeMap<&[u64], (bool, bool)> = BTreeMap::new();
+    // Hide a placement's Sketches folder where all its sketches are to hide. Where a sibling
+    // needs to show, hide only the copies whose shared eye stays on for another placement.
+    let mut sketches_at: BTreeMap<&[u64], (bool, Vec<u64>)> = BTreeMap::new();
     for (item, path, shown) in &drawn {
         if let Swapped::Sketch(id) = item
             && !path.is_empty()
             && !covered(&hidden, path)
         {
-            let (all_shown, eye_stays) = sketches_at.entry(path.as_slice()).or_insert((true, false));
+            let (all_shown, hide) = sketches_at.entry(path.as_slice()).or_insert_with(|| (true, Vec::new()));
             *all_shown &= *shown;
-            *eye_stays |= sketch_shows.get(id).copied().unwrap_or(false);
+            if *shown && sketch_shows.get(id) == Some(&true) {
+                hide.push(*id);
+            }
         }
     }
-    let sketch_folders: Vec<String> = sketches_at
-        .into_iter()
-        .filter(|(_, (all_shown, eye_stays))| *all_shown && *eye_stays)
-        .map(|(path, _)| format!("{}/sketches", Session::folder_scope(path)))
-        .collect();
+    let mut sketch_folders = Vec::new();
+    let mut hidden_sketch_copies: BTreeMap<u64, BTreeSet<Vec<u64>>> = BTreeMap::new();
+    for (path, (all_shown, hide)) in sketches_at {
+        if all_shown && !hide.is_empty() {
+            sketch_folders.push(format!("{}/sketches", Session::folder_scope(path)));
+        } else {
+            for id in hide {
+                hidden_sketch_copies.entry(id).or_default().insert(path.to_vec());
+            }
+        }
+    }
     for (name, shown) in &origin {
         (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Origin(name.clone()));
     }
@@ -1281,6 +1285,7 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     }
     set_items_visible(s, &to_hide, false);
     set_items_visible(s, &to_show, true);
+    s.visibility.hidden_sketch_copies.extend(hidden_sketch_copies);
     s.refresh_display();
     let changed = OwnStates::of(&before).changed(&s.visibility);
     s.swap_memory = Some(Box::new(SwapMemory { doc: s.doc.clone(), before, after: s.visibility.clone(), open }));
@@ -1631,6 +1636,7 @@ struct OwnStates {
     occurrences: Vec<Vec<u64>>,
     origin: Vec<String>,
     hidden_sketches: Vec<u64>,
+    hidden_sketch_copies: BTreeMap<u64, BTreeSet<Vec<u64>>>,
     shown_sketches: Vec<u64>,
     joints: Vec<u64>,
     joint_origins: Vec<String>,
@@ -1647,6 +1653,7 @@ impl OwnStates {
             occurrences: v.hidden_occurrences.clone(),
             origin: v.hidden_origin.clone(),
             hidden_sketches: v.hidden_sketches.clone(),
+            hidden_sketch_copies: v.hidden_sketch_copies.clone(),
             shown_sketches: v.shown_sketches.clone(),
             joints: v.hidden_joints.clone(),
             joint_origins: v.hidden_joint_origins.clone(),
@@ -1668,12 +1675,18 @@ impl OwnStates {
             let (before, after): (HashSet<&T>, HashSet<&T>) = (before.iter().collect(), after.iter().collect());
             before.symmetric_difference(&after).copied().collect()
         }
-        // A sketch has two settings (hidden, shown although a feature uses it) but one state.
-        let sketches = moved(&self.hidden_sketches, &v.hidden_sketches).union(&moved(&self.shown_sketches, &v.shown_sketches)).count();
+        // Count each sketch once even if both its shared eye and its copy settings changed.
+        let mut sketches = moved(&self.hidden_sketches, &v.hidden_sketches);
+        sketches.extend(moved(&self.shown_sketches, &v.shown_sketches));
+        for id in self.hidden_sketch_copies.keys().chain(v.hidden_sketch_copies.keys()) {
+            if self.hidden_sketch_copies.get(id) != v.hidden_sketch_copies.get(id) {
+                sketches.insert(id);
+            }
+        }
         moved(&self.bodies, &v.hidden_bodies).len()
             + moved(&self.occurrences, &v.hidden_occurrences).len()
             + moved(&self.origin, &v.hidden_origin).len()
-            + sketches
+            + sketches.len()
             + moved(&self.joints, &v.hidden_joints).len()
             + moved(&self.joint_origins, &v.hidden_joint_origins).len()
             + moved(&self.folders, &v.hidden_folders).len()
@@ -1716,6 +1729,7 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
         // change at all (no undo step, no unsaved changes).
         match it {
             Shown::Sketch(id) => {
+                v.hidden_sketch_copies.remove(id);
                 if visible {
                     v.hidden_sketches.retain(|x| x != id);
                     if used.contains(id) && !v.shown_sketches.contains(id) {
@@ -2057,6 +2071,7 @@ fn toggle_category(s: &mut Session, cmd: &str, names: &[String], sketches: bool)
         }
     }
     for id in &sketch_ids {
+        v.hidden_sketch_copies.remove(id);
         if visible {
             v.hidden_sketches.retain(|x| x != id);
         } else if !v.hidden_sketches.contains(id) {
@@ -2331,7 +2346,7 @@ fn sketch_row_visible(s: &Session, prefix: &str, component: u64, path: Option<&[
         return false;
     }
     !s.item_folder_hidden(prefix, component, "sketches", &id.to_string())
-        && !s.visibility.hidden_sketches.contains(&id)
+        && !s.sketch_hidden(id, path)
         && (s.active_sketch == Some(id)
             || s.feature_edit_sketch == Some(id)
             || s.visibility.shown_sketches.contains(&id)
@@ -2533,6 +2548,16 @@ fn collect_component_keys(
             keys.add_closed("namedviews".into())?;
             keys.add_closed("origin".into())?;
         }
+        // Named Selections and Exploded Views start open: Expand All and Collapse All fold them
+        // like the other root folders (#35493). Expand All Visible leaves them as they are.
+        if !visible_only {
+            if !s.doc.named_selections.is_empty() {
+                keys.open.insert("namedselections".into());
+            }
+            if !s.doc.assembly.exploded.is_empty() || !s.exploded.is_empty() {
+                keys.open.insert("explodedviews".into());
+            }
+        }
         if !s.doc.canvases.is_empty() {
             keys.add_open_or_close("canvases".into(), !visible_only || !s.folder_hidden("c0/canvases"))?;
         }
@@ -2720,6 +2745,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     let matched_configuration = s.doc.configuration_matches().then(|| s.doc.configs.active.clone()).flatten();
     let before = s.doc.length_inputs();
     let solved = s.solved_sketches();
+    let was = s.doc.clone();
     s.doc_mut().units = u.to_string();
     // Unit-less user parameters holding a bare number read it in the design's units where they
     // stand for lengths. If any input moved, those numbers keep the old unit, written out.
@@ -2768,6 +2794,10 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     s.doc_mut().preserve_configuration_units(&old, &kept);
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
+    }
+    // The open Edit Face is no feature yet: its moves keep their size too.
+    if let Some(form) = s.forms_prototype.as_deref_mut() {
+        form.keep_driven_units(&was, &s.doc)?;
     }
     s.settle_value_edit(&solved)?;
     reply(kept)
@@ -3982,12 +4012,23 @@ fn apply_feature_body_renames(
         f.body_names.clear();
     } else if let Some((names, slots)) = f.pattern_pins(&siblings, &own_left_out, own_layout.as_ref()) {
         // A body Pattern keeps the names of the skipped copies and left-out sources in their places.
+        f.pattern_names_by_place = f.stores_by_place(siblings.len(), own_layout.as_ref());
         f.body_names = names;
         for &(_, k, target) in &indexed {
             if let Some(slot) = slots.get(k) {
                 f.set_requested_body_name(*slot, target);
             }
             if let Some(stored) = slots.get(k).and_then(|slot| f.body_names.get_mut(*slot)) {
+                *stored = target.to_string();
+            }
+        }
+    } else if let Some(places) = f.pin_touching_names(&siblings, own_layout.as_ref()) {
+        // While some of a Join's copies touch, a piece has the place of one of them, and the names
+        // of the others wait in theirs.
+        for &(_, k, target) in &indexed {
+            let Some(place) = places.get(k) else { continue };
+            f.set_requested_body_name(*place, target);
+            if let Some(stored) = f.body_names.get_mut(*place) {
                 *stored = target.to_string();
             }
         }
@@ -4525,6 +4566,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     }
     if let Some(FeatureKind::Sketch { plane: slot, sketch }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
         *slot = plane;
+        sketch.plane_translation = None;
         // Somebody has picked this plane: a sketch started by 3D Sketch now draws on it.
         sketch.view.no_plane_chosen = false;
     }
@@ -4926,6 +4968,96 @@ mod tests {
         assert!(other.model.result(other_id).unwrap().warning.as_deref().is_some_and(|w| w.contains(needs_repair)));
         assert!(s.model.result(id).unwrap().warning.as_deref().is_some_and(|w| w.contains(needs_repair)));
         assert!(!s.model.checking_imports());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #38276: `doc.open` answers with the parts of a STEP file as their check healed them, so a
+    /// join right after the first open of a file builds as it does once the checked import is kept.
+    /// So does a design holding the file, saved without its model.
+    ///
+    /// The part is the prism 10 high over the region between y = 0 and the wavy curve from (40, 20)
+    /// to (0, 20), two cubic Béziers. With h the height over y = 20, a Bézier's area is the sum
+    /// over i = 0..3, j = 0..2 of 3 h_i (x_j - x_(j+1)) C(3,i) C(2,j) / (6 C(5,i+j)):
+    /// h (0, 6, 0, 1/4), x (40, 33, 26.5, 20.25) gives 4979/160, and h (1/4, 1/2, 7, 0),
+    /// x (20.25, 14, 8, 0) gives 6333/160, 70.7 together. Volume 10 (40 * 20 + 70.7) = 8707 mm3.
+    /// The box adds the half of it outside the part, 5 * 5 * 5 = 125 mm3. The file's wall lies
+    /// within 1.24e-3 mm of the curve over less than 440 mm2, which moves either by under 0.55 mm3.
+    #[test]
+    fn a_join_right_after_the_first_open_of_a_step_file_works_on_the_part_its_check_healed() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-38276-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
+        let step = dir.join("part.step");
+        std::fs::write(&step, text).unwrap();
+        let mut doc = solidcraft_doc::Document::new("Holder");
+        doc.add_feature(solidcraft_io::step_import_feature(text.as_bytes(), "part.step").unwrap().kind, None).unwrap();
+        let design = dir.join("holder.sc");
+        std::fs::write(&design, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        let volume = |s: &Session| {
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            solidcraft_kernel::measure_mass(&state.bodies[0].body).unwrap().volume
+        };
+        for path in [&step, &design] {
+            // Neither this process's last read nor a kept import: the check is this open's own.
+            solidcraft_kernel::forget_recent_step_imports();
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "reuse_import": false}));
+            assert!(!s.model.has_pending_import_checks(), "{}: the check ended and what it healed is in", path.display());
+            assert!((volume(&s) - 8707.0).abs() < 0.55, "{}: {}", path.display(), volume(&s));
+            let part = s.model.state().bodies[0].name.clone();
+            let corner = json!({"length": 10, "width": 5, "height": 5, "corner": [-5, 5, 2], "operation": "join", "targets": [part]});
+            run(&mut s, "solid.box", corner);
+            assert!((volume(&s) - 8832.0).abs() < 0.55, "{}: {}", path.display(), volume(&s));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `doc.open` waits for the check of the parts only where the session answers with it (a
+    /// window's own open shows at the speed of the read), and a stop ends the wait: the design
+    /// opens, says the check still runs, and leaves it running.
+    #[test]
+    fn a_step_file_opens_at_once_when_the_session_does_not_wait_or_is_stopped() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-stop-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A name of its own, so no other test's ended check is taken.
+        let text = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoOpened'");
+        let step = dir.join("block.step");
+        std::fs::write(&step, &text).unwrap();
+        let mut doc = solidcraft_doc::Document::new("Holder");
+        doc.add_feature(solidcraft_io::step_import_feature(text.as_bytes(), "block.step").unwrap().kind, None).unwrap();
+        let design = dir.join("holder.sc");
+        std::fs::write(&design, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        let note = "stopped waiting for SMLib's check of the imported parts; the check is still running";
+        let noted = |r: &Value| r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str() == Some(note)));
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        for path in [&step, &design] {
+            solidcraft_kernel::forget_recent_step_imports();
+            let params = json!({"path": path.to_string_lossy(), "reuse_import": false});
+            let mut shown = Session::default();
+            shown.set_answers_import_checks(false);
+            let r = run(&mut shown, "doc.open", params.clone());
+            assert!(shown.model.checking_imports() && !noted(&r), "{r}");
+            let mut s = Session::default();
+            let stop = s.stop_token();
+            let stopper = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                stop.stop();
+            });
+            let r = run(&mut s, "doc.open", params);
+            stopper.join().unwrap();
+            assert!(noted(&r), "{r}");
+            assert!(s.model.checking_imports(), "the check is left running");
+        }
+        drop(open);
+        // With the check free to end, the reply names the part it finds needs repair.
+        solidcraft_kernel::forget_recent_step_imports();
+        let mut s = Session::default();
+        let r = run(&mut s, "doc.open", json!({"path": step.to_string_lossy(), "reuse_import": false}));
+        let named = "solid 'BlocoOpened': needs repair before it can be modelled: SMLib's check fails it: ";
+        assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with(named)))), "{r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10062,6 +10194,79 @@ mod tests {
         assert!(!crate::view::sketch_shown(&s, sketch), "the copy that showed is hidden");
         assert!(crate::view::sketch_shown_at(&s, sketch, &[copy]), "the hidden copy shows");
         assert_eq!(r["changed"].as_u64(), Some(crate::cmd::browser::OwnStates::of(&before).changed(&s.visibility) as u64), "{r}");
+    }
+
+    #[test]
+    fn swap_visibility_moving_a_sketch_path_preserves_a_concurrent_hide() {
+        let mut start = solidcraft_doc::Visibility::default();
+        start.hidden_sketch_copies.entry(3).or_default().insert(vec![1, 2]);
+        let mut worker = start.clone();
+        worker.hidden_sketch_copies.insert(3, [vec![4, 2]].into());
+        let mut live = start.clone();
+        crate::merge_view(&mut live, &start, worker.clone());
+        assert_eq!(live, worker);
+        live.hidden_sketches.push(3);
+        live.hidden_sketch_copies.clear();
+        crate::merge_view(&mut live, &start, worker);
+        assert!(live.hidden_sketches.contains(&3) && live.hidden_sketch_copies.is_empty());
+    }
+
+    /// Two placements of the same assembly share their child occurrence id. One placement
+    /// shows just the rectangle and the other is hidden whole (#36863).
+    #[test]
+    fn swap_visibility_flips_mixed_sketches_in_repeated_assemblies() {
+        let mut s = Session::default();
+        let parent = run(&mut s, "component.create", json!({"name": "Assembly"}))["occurrence"].as_u64().unwrap();
+        let child = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+        let rect = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-12, -8], "p1": [12, 8]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let circle = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence": parent, "translate": [36, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let shown = |s: &Session, id| [crate::view::sketch_shown(s, id), crate::view::sketch_shown_at(s, id, &[copy, child])];
+        run(&mut s, "browser.visibility", json!({"items": [circle], "visible": false}));
+        run(&mut s, "browser.visibility", json!({"paths": [[copy]], "visible": false}));
+        assert_eq!(shown(&s, rect), [true, false]);
+        assert_eq!(shown(&s, circle), [false, false]);
+        let before = s.visibility.clone();
+        let result = run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(shown(&s, rect), [false, true]);
+        assert_eq!(shown(&s, circle), [true, true]);
+        assert!(!crate::view::sketch_shown_at(&s, rect, &[parent, child]));
+        let swapped = s.visibility.clone();
+        assert_eq!(result["visibility"], json!(swapped));
+        // A build that knows only the shared eyes may omit the last visibility setting
+        // on save. It keeps unknown top-level fields, so the hidden rectangle must survive.
+        let mut file: serde_json::Value = serde_json::from_str(&s.design().to_json()).unwrap();
+        assert_eq!(file["hidden_sketch_copies"], json!(swapped.hidden_sketch_copies));
+        assert!(file["visibility"].get("hidden_sketch_copies").is_none());
+        file.as_object_mut().unwrap().remove("visibility");
+        let kept = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+        assert_eq!(shown(&kept, rect), [false, true]);
+        let mut opened = reopen(&s);
+        assert_eq!(opened.visibility, swapped);
+        assert_eq!(shown(&opened, rect), [false, true]);
+        run(&mut opened, "browser.swap_visibility", json!({}));
+        assert_eq!(shown(&opened, rect), [true, false]);
+        assert_eq!(shown(&opened, circle), [false, false]);
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(s.visibility, before);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, swapped);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.visibility, before);
+
+        run(&mut s, "browser.swap_visibility", json!({}));
+        let r = run(&mut s, "browser.visibility", json!({"items": [rect], "visible": true}));
+        assert_eq!(r["changed"], 1);
+        assert_eq!(shown(&s, rect), [true, true]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown(&s, rect), [false, true]);
+        run(&mut s, "browser.show_all", json!({}));
+        assert_eq!(shown(&s, rect), [true, true]);
     }
 
     #[test]
