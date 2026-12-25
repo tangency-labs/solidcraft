@@ -7452,6 +7452,9 @@ pub struct Feature {
     /// design opens; one that could not be stays here and is read the old way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub old_cap_names: Vec<String>,
+    /// New recognitions refuse unaccounted material; older saved steps rebuild with a warning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sheet_faces: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -10755,6 +10758,7 @@ impl Document {
             plain_face_names: false,
             piece_face_names: false,
             old_cap_names: Vec::new(),
+            require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,

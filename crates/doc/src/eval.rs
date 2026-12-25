@@ -5495,6 +5495,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // And those whose start face was chosen by a normal's rounding (a plate turned up on its
         // edge read from either face) rebuild once.
         "recognize-start-face-rounding".hash(&mut h);
+        "recognize-face-accounting-warning".hash(&mut h);
+        f.require_sheet_faces.hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. })
         && doc.features.iter().take_while(|g| g.id != f.id).any(|g| matches!(g.kind, FeatureKind::SheetCornerJoin { .. }))
@@ -6496,6 +6498,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         made_component,
         link_faces,
         link_threads,
+        require_sheet_faces,
         touching,
         keep_removed,
         kept_names,
@@ -6537,6 +6540,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
+        && *require_sheet_faces == b.require_sheet_faces
         && *touching == b.touching
         && *keep_removed == b.keep_removed
         && *kept_names == b.kept_names
