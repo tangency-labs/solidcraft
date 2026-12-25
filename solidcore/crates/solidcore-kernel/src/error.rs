@@ -29,7 +29,6 @@
 //! | [`nurbs::NurbsFailure`], [`nurbs::BSplineFailure`] | NLib error flag + `NL_ERROR.eno` (`N_ErrSet`): the `NL_*_ERR` numbers, in solidcore's terms |
 //! | [`defeature::DefeatureFailure`] | none: why a defeature keeps a feature (#3218) |
 //! | [`sweep::SweepFailure`]     | none: why a sweep or loft refuses, and the sweep routines' failures |
-//! | [`teeth::TeethFailure`], [`teeth::Why`], [`teeth::PlanRefusal`], [`teeth::ProfileWhy`], [`teeth::SplineQuantity`], [`teeth::RequiredUnit`] | none: why numbers give no teeth, and the shaft-spline planner's refusals with the number each is about |
 //! | [`threads::ThreadFailure`]  | none: why numbers give no screw thread (`crate::threads`) |
 //! | [`curve::CurveFailure`]     | none: why a curve query refuses, and the curve routines' failures |
 //! | [`datum::DatumFailure`]     | none: why a datum construction (a plane, line or point) refuses |
@@ -103,7 +102,6 @@ pub mod defeature;
 pub mod develop;
 pub mod dome;
 pub mod fill;
-pub mod frame_member;
 pub mod geom;
 pub mod heal;
 pub mod intersect;
@@ -120,7 +118,6 @@ mod site_scan;
 mod stage_sites;
 pub mod surface;
 pub mod sweep;
-pub mod teeth;
 pub mod threads;
 pub mod topology;
 
@@ -1083,8 +1080,6 @@ pub enum Reason {
     Blend(blend::BlendFailure),
     /// A channel fill cannot be built as asked (`prism::fill`; not upstream, #18500).
     Fill(fill::FillFailure),
-    /// A tooth outline, fit or shaft-spline plan refused (`solidcraft_feature_shaft_spline`).
-    Teeth(teeth::TeethFailure),
     /// A screw thread, its size, class or tap drill refused (`crate::threads`).
     Threads(threads::ThreadFailure),
     /// A blend certificate's feet box runs past a support's net in a direction the
@@ -1136,7 +1131,6 @@ impl Reason {
             | Self::Query(_)
             | Self::Topology(_)
             | Self::Surface(_)
-            | Self::Teeth(_)
             | Self::Threads(_)
             | Self::FootPastDomainEnd { .. }
             | Self::EdgeOffItsFaces { .. } => None,
@@ -1171,7 +1165,6 @@ impl Reason {
             Self::Surface(s) => s.comparison_status(),
             Self::Blend(b) => b.comparison_status(),
             Self::Fill(w) => w.comparison_status(),
-            Self::Teeth(t) => t.comparison_status(),
             Self::Threads(t) => t.comparison_status(),
         }
     }
@@ -1204,7 +1197,6 @@ impl Reason {
             Self::Surface(s) => s.kind(),
             Self::Blend(b) => b.class(),
             Self::Fill(w) => w.kind(),
-            Self::Teeth(t) => t.kind(),
             Self::Threads(t) => t.kind(),
         }
     }
@@ -1240,7 +1232,6 @@ impl core::fmt::Display for Reason {
             Self::Surface(s) => s.fmt(f),
             Self::Blend(b) => b.fmt(f),
             Self::Fill(w) => w.fmt(f),
-            Self::Teeth(t) => t.fmt(f),
             Self::Threads(t) => t.fmt(f),
             Self::FootPastDomainEnd {
                 support,
@@ -1361,12 +1352,6 @@ impl From<surface::SurfaceFailure> for Reason {
 impl From<blend::BlendFailure> for Reason {
     fn from(b: blend::BlendFailure) -> Self {
         Self::Blend(b)
-    }
-}
-
-impl From<teeth::TeethFailure> for Reason {
-    fn from(t: teeth::TeethFailure) -> Self {
-        Self::Teeth(t)
     }
 }
 
@@ -1580,7 +1565,6 @@ impl SolidError {
                 | Reason::Datum(_)
                 | Reason::Develop(_)
                 | Reason::Fill(_)
-                | Reason::Teeth(_)
                 | Reason::Threads(_)
                 | Reason::FootPastDomainEnd { .. }
                 | Reason::EdgeOffItsFaces { .. } => false,
@@ -3415,15 +3399,6 @@ mod tests {
             failed(datum::DatumFailure::ParallelPlanes.into()),
             failed(develop::DevelopFailure::NotExactClass.into()),
             failed(fill::FillFailure::NoTouchingLine.into()),
-            failed(
-                teeth::TeethFailure::OutOfRange {
-                    what: "module",
-                    value: -1.0,
-                    above: 0.0,
-                    up_to: 100.0,
-                }
-                .into(),
-            ),
             failed(threads::ThreadFailure::NotFinite { what: "diameter" }.into()),
             failed(Reason::FootPastDomainEnd {
                 support: 0,

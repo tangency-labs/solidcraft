@@ -3295,8 +3295,8 @@ mod no_answer_tests {
         defeature::DefeatureFailure, fill::FillFailure, geom::GeomFailure, heal::HealFailure,
         intersect::IntersectFailure, mass::MassFailure, nurbs::NurbsFailure, offset::OffsetFailure,
         primitive::PrimitiveFailure, query::QueryFailure, surface::SurfaceFailure,
-        sweep::SweepFailure, teeth::TeethFailure, threads::ThreadFailure,
-        topology::TopologyFailure, Failure, Reason, SM_ERR, SM_ERR_INVALID_INPUT,
+        sweep::SweepFailure, threads::ThreadFailure, topology::TopologyFailure, Failure, Reason,
+        SM_ERR, SM_ERR_INVALID_INPUT,
     };
     use solidcore::surface::extend::ExtendRefusal;
     use solidcore::topology::{EdgeId, FaceId, RegionId};
@@ -3432,12 +3432,6 @@ mod no_answer_tests {
                 stations: 64,
             })),
             typed(Reason::Fill(FillFailure::NoTouchingLine)),
-            typed(Reason::Teeth(TeethFailure::OutOfRange {
-                what: "x",
-                value: 0.0,
-                above: 0.0,
-                up_to: 1.0,
-            })),
             typed(Reason::Threads(ThreadFailure::NotFinite { what: "x" })),
             typed(Reason::FootPastDomainEnd {
                 support: 0,
