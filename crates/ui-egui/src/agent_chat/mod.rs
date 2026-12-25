@@ -391,6 +391,8 @@ impl UndoMark {
 
 /// The message being answered: what undo and the limits need.
 struct Turn {
+    /// One pre-edit copy per named document, even across several tool calls.
+    checkpointed: HashSet<String>,
     /// Deferred requests stop being valid when this turn ends or its tab is left.
     active: Arc<std::sync::atomic::AtomicBool>,
     /// In shared-session mode (`agent_shared_session`), the stable tab id (`Documents::active_tab` /
@@ -574,6 +576,7 @@ static NEXT_CONVERSATION_SCROLL_ID: std::sync::atomic::AtomicU64 = std::sync::at
 
 #[derive(Default)]
 pub struct AgentChat {
+    version_writer: Option<(std::sync::Weak<crate::recovery_ui::VersionWriter>, u32)>,
     /// The panel is shown (View menu, the application bar's chat button, Ctrl+Shift+A).
     pub open: bool,
     /// Only while dispatching this conversation's own admitted tool request. Window state:
@@ -2250,6 +2253,31 @@ pub fn shutdown(app: &mut SolveApp) {
     }
 }
 
+/// Take a shared reference before dispatch. Only a change to that same document
+/// commits the version, so read-only tool requests never rotate the history.
+fn before_edit(chat: &AgentChat, session: &solidcraft_engine::Session) -> Option<solidcraft_engine::recovery::versions::BeforeEdit> {
+    chat.version_writer.as_ref()?;
+    if chat.turn.as_ref()?.checkpointed.contains(&session.document_id) {
+        return None;
+    }
+    solidcraft_engine::recovery::versions::BeforeEdit::capture(session)
+}
+
+fn retain_edit(
+    turn: &mut Turn,
+    writer: &Option<(std::sync::Weak<crate::recovery_ui::VersionWriter>, u32)>,
+    before: Option<solidcraft_engine::recovery::versions::BeforeEdit>,
+    document: &str,
+) {
+    if let Some(before) = before
+        && let Some((weak, count)) = writer
+        && let Some(writer) = weak.upgrade()
+        && turn.checkpointed.insert(document.to_owned())
+    {
+        writer.enqueue(before, *count);
+    }
+}
+
 /// Mark the origin only for this synchronous dispatch on a specific conversation and session
 /// (used by background tabs executing per-tab tool calls without touching the foreground app).
 pub(crate) fn with_tool_request_on<T>(
@@ -2263,6 +2291,7 @@ pub(crate) fn with_tool_request_on<T>(
     });
     let before =
         chat.turn.as_ref().filter(|_| own).map(|t| (session.doc.clone(), session.document_id.clone(), t.start.clone(), t.start_undo.clone()));
+    let version = before.as_ref().and_then(|_| before_edit(chat, session));
     let result = run(session);
     if let Some((doc, document, start, start_undo)) = before
         && let Some(turn) = chat.turn.as_mut()
@@ -2272,6 +2301,7 @@ pub(crate) fn with_tool_request_on<T>(
             turn.start = start;
             turn.start_undo = start_undo;
         } else if document == session.document_id {
+            retain_edit(turn, &chat.version_writer, version, &document);
             record_feature_changes(turn, &document, &doc, &session.doc);
         } else if !turn.start.same(&start)
             && let Some(new_start) = turn.start.get::<solidcraft_engine::doc::Document>()
@@ -2325,6 +2355,7 @@ pub(crate) fn with_tool_request<T>(
         .as_ref()
         .filter(|_| own)
         .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone(), t.target_tab));
+    let version = before.as_ref().and_then(|_| before_edit(&app.agent_chat, &app.session));
     let previous_turn = std::mem::replace(&mut app.agent_chat.active_tool_turn, any_turn);
     let previous = std::mem::replace(&mut app.agent_chat.following_document, own);
     let result = run(app);
@@ -2340,6 +2371,7 @@ pub(crate) fn with_tool_request<T>(
                 turn.start_undo = start_undo;
             }
         } else if document == app.session.document_id {
+            retain_edit(turn, &app.agent_chat.version_writer, version, &document);
             record_feature_changes(turn, &document, &doc, &app.session.doc);
         } else if !turn.start.same(&start)
             && let Some(new_start) = turn.start.get::<solidcraft_engine::doc::Document>()
@@ -3576,6 +3608,7 @@ fn start_turn_with_on(
     chat.turn_warning = None;
     let now = crate::now_ms();
     chat.turn = Some(Turn {
+        checkpointed: HashSet::new(),
         active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         target_tab,
         start: Revision::of(&session.doc),
@@ -4838,6 +4871,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         let Some(slot) = app.docs.slot_mut(idx) else { continue };
+        slot.agent_chat.version_writer.clone_from(&app.agent_chat.version_writer);
         let slot_tab = slot.tab;
         let redirected = slot.agent_chat.target_tab().filter(|&t| t != slot_tab);
         if let Some(target) = redirected {
@@ -5070,6 +5104,8 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         connect_at_start(app, ctx);
         poll_model_probes(app, ctx);
     }
+    let (_, count) = crate::prefs::version_limits(app);
+    app.agent_chat.version_writer = app.autosave.as_ref().filter(|_| count > 0).map(|a| (Arc::downgrade(&a.versions), count));
     pump_tools(app);
     if !app.preferences.agent_shared_session {
         poll_background_chats(app, ctx);

@@ -523,6 +523,37 @@ fn boxed(x: f64) -> Value {
     json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}})
 }
 
+#[test]
+fn previous_versions_capture_only_the_first_edit_and_include_manual_work() {
+    let (mut app, tx) = app_in_a_turn();
+    let dir = std::env::temp_dir().join(format!("solidcraft-before-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::recovery_ui::start(&mut app, &dir, std::time::Duration::MAX);
+    app.preferences.previous_versions = true;
+    let path = "project/plate.sc";
+    app.session.path = Some(path.to_owned());
+    let folder = solidcraft_engine::recovery::versions::folder(&dir, path);
+    let info = ask(&tx, "engine.execute", json!({"command":"parameters.list","params":{}}));
+    frame(&mut app);
+    assert_eq!(info.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    assert!(!folder.exists());
+    app.run("parameters.add", json!({"name":"manual","expression":"10 mm"})).unwrap();
+    for name in ["width", "height"] {
+        let reply = ask(&tx, "engine.execute", json!({"command":"parameters.add","params":{"name":name,"expression":"20 mm"}}));
+        frame(&mut app);
+        assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    }
+    assert_eq!(app.session.doc.params.len(), 3);
+    drop(app.autosave.take());
+    let files: Vec<_> =
+        std::fs::read_dir(&folder).unwrap().map(|item| item.unwrap().path()).filter(|file| file.extension().is_some_and(|ext| ext == "sc")).collect();
+    assert_eq!(files.len(), 1);
+    let before = solidcraft_io::read_design(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(before.params.len(), 1);
+    assert_eq!(before.params[0].name, "manual");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The chat judges each request by the running agent's kind: an endpoint's model (or an agent not
 /// known) is asked about files, a file parameter or text that reads as a path; an agent program
 /// (ACP), which has the machine already, is not.
