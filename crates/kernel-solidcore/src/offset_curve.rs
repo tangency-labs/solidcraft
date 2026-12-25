@@ -1438,8 +1438,8 @@ fn part_sides(
         let mut told = None;
         let mut why = None;
         'asked: for (elsewhere, away, p, turned) in asked {
-            // a curve that slants over the whole face leaves it at one end on either side: then without
-            // its ends
+            // a point as far from the part's offset as from the part has no side of it: then without its
+            // ends
             let [a, b] = p.range;
             for less in [0.0, 0.01, 0.1] {
                 match by_point(p, [a + less * (b - a), b - less * (b - a)]) {
@@ -1530,30 +1530,58 @@ fn distance_to(curve: &brep::Curve, range: [f64; 2], toward: Vec3, size: f64) ->
 /// whether its nearest point to `toward` is nearer than the curve's (each the kernel's closest
 /// point). A point within `on` (the face's own tolerance) of the curve lies on it; the step is
 /// less than the point's distance, so a point near the curve still has its side.
+///
+/// A curve that slants from one side of the surface to another leaves it at one end on either side
+/// ((4, 0) to (3, 2) on a surface 4 x 2: below y = 0 to the left, past x = 4 to the right), and then
+/// neither step can be made of the whole of it: the side is told by the curve without its ends.
 fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: Vec3, distance: f64, size: f64, on: f64) -> Result<CurveSide> {
-    // a stop is passed on, here and from the trial offsets
-    let nearest = |c: &brep::Curve, r: [f64; 2]| distance_to(c, r, toward, size);
-    let here = nearest(curve, range)?.ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
     let on_curve = || KernelError::Invalid("offset curve: the side point lies on the curve; pick a point on the side to offset to".into());
-    if here <= on {
-        return Err(on_curve());
+    let [a, b] = range;
+    for less in [0.0, 0.01, 0.1, 0.25] {
+        let range = if less > 0.0 { [a + less * (b - a), b - less * (b - a)] } else { range };
+        let here = distance_to(curve, range, toward, size)?.ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
+        if here <= on {
+            return Err(on_curve());
+        }
+        match side_over(curve, range, sheet, toward, here, side_step(size, distance).min(0.5 * here), size)? {
+            Told::Side(side) => return Ok(side),
+            Told::Neither => return Err(on_curve()),
+            Told::NotMade => {}
+        }
     }
-    let step = side_step(size, distance).min(0.5 * here);
+    Err(KernelError::Invalid(
+        "offset curve: the side of the curve the point is on can't be told: no small offset of the curve can be made on either side".into(),
+    ))
+}
+
+/// What small offsets of a curve say of the side of it a point is on ([`side_over`]).
+enum Told {
+    Side(CurveSide),
+    /// The point is as far from the offset as from the curve.
+    Neither,
+    /// The offset can be made to neither side.
+    NotMade,
+}
+
+/// The side of `curve` over `range` that `toward`, `here` from it, is on, told by the first of its
+/// offsets by `step` to the left and to the right that can be made ([`curve_side`]).
+fn side_over(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: Vec3, here: f64, step: f64, size: f64) -> Result<Told> {
     for (probe, toward_is) in [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])] {
         let o = match solidcore_ops::curve::offset_on_surface_over(curve, range, sheet, step, probe, step * 1e-2) {
             Ok(o) => o,
+            // a stop is passed on, here and from the distances
             Err(e) if crate::body::ops_stopped(&e) => return Err(refused(e)),
             Err(_) => continue,
         };
         let Some(r) = curve_range(&o.curve) else { continue };
-        let Some(there) = nearest(&o.curve, r)? else { continue };
+        let Some(there) = distance_to(&o.curve, r, toward, size)? else { continue };
         if (there - here).abs() <= step * 1e-3 {
-            break;
+            return Ok(Told::Neither);
         }
         let [nearer, farther] = toward_is;
-        return Ok(if there < here { nearer } else { farther });
+        return Ok(Told::Side(if there < here { nearer } else { farther }));
     }
-    Err(on_curve())
+    Ok(Told::NotMade)
 }
 
 /// A record curve's own parameter range: a line's [0, 1], a spline's knots'.
