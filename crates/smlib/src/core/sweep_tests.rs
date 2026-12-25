@@ -531,23 +531,26 @@ fn sweep_placed_reports_the_motions() {
 }
 
 /// A path of two lines that turns by 5e-7 where they meet, as rounded coordinates leave a straight
-/// one: the disc of radius 1 sweeps one wall (3 faces with the caps) and ends where the path ends,
-/// 5e-6 off the first line. Every section square to x is the disc, so V = π · 20.
+/// one: a square of side 2 sweeps one wall a side (6 faces with the caps) and ends where the path
+/// ends, 5e-6 off the first line, by its motion and by the body's corners. Every section square to
+/// x is the square, so V = 4 · 20. (A disc would stay the exact cylinder about its own axis, which
+/// the kernel keeps to 1e-5.)
 #[test]
 fn a_sweep_along_two_nearly_collinear_lines_ends_where_its_path_does() {
-    let (placed, ends, got, size) = timed("nearly collinear", || {
-        let disc = [circle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0)];
+    let (placed, corners, got, size) = timed("nearly collinear", || {
+        let square = polygon(&[[0.0, -1.0, -1.0], [0.0, 1.0, -1.0], [0.0, 1.0, 1.0], [0.0, -1.0, 1.0]]);
         let path = [line([0.0; 3], [10.0, 0.0, 0.0]), line([10.0, 0.0, 0.0], [20.0, 5e-6, 0.0])];
-        let (b, placed) = sweep_placed(&disc, &path, SweepFrame::Follow, true).unwrap();
+        let (b, placed) = sweep_placed(&square, &path, SweepFrame::Follow, true).unwrap();
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap();
-        let ends: Vec<[f64; 3]> = rec.vertices.iter().map(|v| v.point).collect();
-        (placed, ends, counts(&b).unwrap(), volume(&b, 1e-8).unwrap())
+        let corners: Vec<[f64; 3]> = rec.vertices.iter().map(|v| v.point).collect();
+        (placed, corners, counts(&b).unwrap(), volume(&b, 1e-8).unwrap())
     });
     assert!(near(placed[2].t, [20.0, 5e-6, 0.0]), "{placed:?}");
-    // the body itself: the end cap's seam vertex is the disc's, (0, 1, 0), carried
-    assert!(ends.iter().any(|p| near(*p, [20.0, 1.0 + 5e-6, 0.0])), "{ends:?}");
-    assert_eq!(got, [3, 3, 2], "one wall with its seam, two caps");
-    assert!(rel(size, 20.0 * PI) < 1e-9, "{size}");
+    for (y, z) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        assert!(corners.iter().any(|p| near(*p, [20.0, y + 5e-6, z])), "{y}, {z}: {corners:?}");
+    }
+    assert_eq!(got, [6, 12, 8]);
+    assert!(rel(size, 80.0) < 1e-9, "{size}");
 }
 
 /// A line, then a quarter turn about z of radius 10, turning with the path: a disc of radius 1 is
