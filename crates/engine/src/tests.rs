@@ -6011,7 +6011,7 @@ fn a_thin_rings_cut_edges_are_not_mixed_up() {
     run(&mut s, "solid.cylinder", bore);
     run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10}));
     let on = |radius: f64, i: u32| {
-        let (sin, cos) = (f64::from(i) * 0.17 + 0.05).sin_cos();
+        let (sin, cos) = (f64::from(i) * 0.17 + 0.05).det_sin_cos();
         Vec3::new(radius * cos, radius * sin, 10.0)
     };
     let pick = |point: Vec3| Sel::CutEdge { body: "Tube".into(), plane: 1, point };
@@ -6020,7 +6020,7 @@ fn a_thin_rings_cut_edges_are_not_mixed_up() {
     let drawn = |at: Vec3| {
         let off = |line: &[Vec3]| line.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
         let line = mesh.edges.iter().min_by(|a, b| off(a).total_cmp(&off(b))).expect("a line");
-        line[0].x.hypot(line[0].y)
+        line[0].x.det_hypot(line[0].y)
     };
     let mut mixed_up = 0;
     for i in 0..36 {
@@ -6102,8 +6102,9 @@ fn a_cut_face_is_picked_beside_its_curved_border_by_the_exact_distance() {
     let (a, b) = (500.0 * 2f64.sqrt(), 500.0);
     let (along, across) = (Vec3::new(1.0, 0.0, -1.0) / 2f64.sqrt(), Vec3::Y);
     let picked = |t: f64, d: f64| {
-        let out = (along * (b * t.cos()) + across * (a * t.sin())).normalized().unwrap();
-        let point = Vec3::new(0.0, 0.0, 1500.0) + along * (a * t.cos()) + across * (b * t.sin()) + out * d;
+        let (sin, cos) = t.det_sin_cos();
+        let out = (along * (b * cos) + across * (a * sin)).normalized().unwrap();
+        let point = Vec3::new(0.0, 0.0, 1500.0) + along * (a * cos) + across * (b * sin) + out * d;
         s.cut_face(&Sel::CutFace { body: "Rod".into(), plane: 1, point }).is_ok()
     };
     for i in 0..40 {
