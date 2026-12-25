@@ -8,6 +8,7 @@ pub mod joint_plate;
 pub mod ops;
 pub mod prism_member;
 pub mod sweep_member;
+pub mod touch;
 pub mod tube_cope;
 
 pub mod frame_data;
