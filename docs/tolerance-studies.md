@@ -107,7 +107,9 @@ measuring each gap (`"find": "travel"`), they have to go from 0.24 to 0.26 mm.
   that has to go from 8 to 10 mm and has 8.5 to 10 mm lacks 0.5 mm at its low end. `missing_between`
   says that two sizes next to each other are too far apart for an assembly between them.
 - **`travel`** ends where the requirement is just met in the two extreme assemblies, and assumes a
-  perfect measurement. Add the uncertainty as a variable of its own.
+  perfect measurement. Add the uncertainty of the measurement to the limits of the variable to set,
+  divided by the size of its factor: a gap known to ±0.05 mm sets a shim of factor -2 to ±0.025 mm
+  at best. As a variable of its own it would count as a size that is measured and set right.
 - **`tolerance`** gives the remaining width and the nominal size that uses it best. In the example at
   the top 0 to 1 mm is allowed and the insert uses 0.8 mm, so 0.2 mm is left: a housing of
   30.1 ±0.1 mm.
