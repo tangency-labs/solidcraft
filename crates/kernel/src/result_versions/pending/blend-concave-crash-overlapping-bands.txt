@@ -1,0 +1,1 @@
+blend: overlapping bands on a shared face are refused before overflow-first splits a concave crash, so a step's top edge and foot with a small boss on the wall between them round convex-first instead of concave-first (#40038)

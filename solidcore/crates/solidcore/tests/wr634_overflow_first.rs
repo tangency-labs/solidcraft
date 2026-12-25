@@ -210,3 +210,96 @@ fn overflow_goes_first_on_a_cube_corner_matches_the_closed_form() {
         "volume {v} against {expected}"
     );
 }
+
+/// #40038: when a concave round crashes into a small boss on a step's riser wall (`concave_crash`),
+/// `set_overflow_first(true)` refuses `BandsOverlap` when the top and foot bands overlap (`2 r > h`)
+/// and still stops with `OverflowFirst` when the riser is tall enough that the bands clear (`2 r < h`).
+#[test]
+fn concave_crash_with_overlapping_bands_refuses_bands_overlap_before_overflow_first() {
+    use solidcore::blend::fillet_executive::p3::NoRoomReason;
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::math::Vec3;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::topology::proto_topology::p1::api_transform::{
+        api_rotate, api_translate, TransformObject,
+    };
+
+    let build_step_with_boss = |k: &mut Kernel, h: f64| {
+        let base = create_box(k, Point3::ZERO, 30.0, 20.0, 10.0).unwrap();
+        let step = create_box(k, Point3::new(0.0, 7.852, 10.0), 30.0, 20.0 - 7.852, h).unwrap();
+        let s = boolean_union(k, base, step).unwrap();
+        let mut boss = create_cylinder(k, Vec3::ZERO, 0.28, 4.86).unwrap();
+        api_rotate(
+            k,
+            Some(TransformObject::Brep(&mut boss)),
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            -90.0,
+        )
+        .unwrap();
+        api_translate(
+            k,
+            Some(TransformObject::Brep(&mut boss)),
+            Vec3::new(19.701, 6.992, 15.151),
+        )
+        .unwrap();
+        boolean_union(k, s, boss).unwrap()
+    };
+
+    // Low step (h = 6.161 < 2 * 5.399): bands overlap on the riser wall -> BandsOverlap.
+    {
+        let mut k = kernel();
+        let mut b = build_step_with_boss(&mut k, 6.161);
+        let top = find_edge(
+            &k,
+            &b,
+            Point3::new(0.0, 7.852, 16.161),
+            Point3::new(30.0, 7.852, 16.161),
+        )
+        .unwrap();
+        let foot = find_edge(
+            &k,
+            &b,
+            Point3::new(0.0, 7.852, 10.0),
+            Point3::new(30.0, 7.852, 10.0),
+        )
+        .unwrap();
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.set_overflow_first(true);
+        s.prepare_constant_radius_edges(&mut k, &[top, foot], 5.399, 1, 1, 0.5)
+            .unwrap();
+        assert!(s.do_fillet(&mut k).is_err());
+        assert_eq!(s.error_info().code, FilletErrorType::NoRoom as i32);
+        assert_eq!(
+            s.error_info().no_room_reason(),
+            Some(NoRoomReason::BandsOverlap)
+        );
+    }
+
+    // Tall step (h = 20 > 2 * 5.399): bands clear -> OverflowFirst still splits the foot crash.
+    {
+        let mut k = kernel();
+        let mut b = build_step_with_boss(&mut k, 20.0);
+        let top = find_edge(
+            &k,
+            &b,
+            Point3::new(0.0, 7.852, 30.0),
+            Point3::new(30.0, 7.852, 30.0),
+        )
+        .unwrap();
+        let foot = find_edge(
+            &k,
+            &b,
+            Point3::new(0.0, 7.852, 10.0),
+            Point3::new(30.0, 7.852, 10.0),
+        )
+        .unwrap();
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.set_overflow_first(true);
+        s.prepare_constant_radius_edges(&mut k, &[top, foot], 5.399, 1, 1, 0.5)
+            .unwrap();
+        assert!(s.do_fillet(&mut k).is_err());
+        assert_eq!(s.error_info().code, STOP);
+        assert_eq!(s.overflow_edges(), vec![foot]);
+    }
+}
