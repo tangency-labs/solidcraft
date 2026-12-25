@@ -2683,6 +2683,99 @@ fn rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball() {
     }
 }
 
+/// `rib_with_foot_rounds` with the back split along the rib's sides, x = 6 and x = -6, below the
+/// tops of the foot rounds' ends, as a part keeps it whose foot rounds were made before the
+/// back's end was: the strip of the back over each foot round is a face of its own, the plate's
+/// edge has a vertex at (6, 32, 20) and (-6, 32, 20), and the split runs from there up to where
+/// the foot round's end meets the rib's side. The plate's edge under the back in its three
+/// pieces, then on each side the plate's edge beside it, the foot round's end and the back's edge.
+fn rib_with_a_split_back(back: RibBack) -> (Body, [usize; 9]) {
+    use solidcore_ops::split::{split_faces, Tool};
+
+    let (b, _) = rib_with_foot_rounds(back);
+    let (_, order) = b.to_record().unwrap();
+    let on_back = b
+        .face_at(&order, [0.0, 22.0, back.height(22.0, 0.0)], 1e-6)
+        .unwrap()
+        .unwrap();
+    let side = |x: f64| Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [x, 32.0, 20.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-40.0, 10.0], [-10.0, 40.0]],
+    };
+    let (b, _) = split_faces(&b, &order, &[on_back], &[side(6.0), side(-6.0)])
+        .unwrap()
+        .unwrap();
+    let x = 8.0 - 3.0_f64.sqrt();
+    let at = |s: f64| {
+        [
+            edge_at(&b, [s * 7.0, 32.0, 20.0]),
+            edge_at(&b, [s * 14.0, 32.0, 20.0]),
+            nearest_edge(&b, [s * x, back.y_at(21.0), 21.0]),
+            edge_at(&b, [s * 6.0, 14.0, back.height(14.0, 0.0)]),
+        ]
+    };
+    let ([p, a0, a1, a2], [q, b0, b1, b2]) = (at(1.0), at(-1.0));
+    let middle = edge_at(&b, [0.0, 32.0, 20.0]);
+    (b, [middle, p, q, a0, a1, a2, b0, b1, b2])
+}
+
+/// The rounds of [`rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball`] on the same
+/// part with the rib's back split over each foot round, which leaves the plate's edge a piece 2
+/// long between the split and the corner. From a radius of 1.54 on (for the hollow back) the
+/// corner's ball lies past the split, so no length of the piece's round is left. The split only
+/// divides one surface: the body is the same point set, and so are its rounds. With the back's
+/// edges picked too the split stayed, and the fillet was refused as fitting at no size.
+#[test]
+fn rounds_take_a_short_edge_whole_beside_a_split_of_the_rib_s_back() {
+    all_fixes();
+    for (back, r, removed) in [
+        (RibBack::Curved, 0.5, 4.179_43),
+        (RibBack::Curved, 1.0, 16.614_24),
+        (RibBack::Curved, 1.6, 42.174_60),
+        (RibBack::Curved, 2.0, 65.514_27),
+        (RibBack::Curved, 4.5, 319.765_05),
+        (RibBack::Domed, 1.0, 13.783_32),
+        (RibBack::Domed, 1.6, 34.794_65),
+        (RibBack::Domed, 2.0, 53.797_16),
+        (RibBack::Ramp, 1.0, 13.779_86),
+        (RibBack::Ramp, 1.6, 34.618_02),
+        (RibBack::Ramp, 2.0, 53.388_75),
+    ] {
+        let what = format!("{back:?}, r {r}");
+        let (b, edges) = rib_with_a_split_back(back);
+        let before = volume(&b);
+        // the unsplit part's 12, 28 and 18 with two strips, their splits, and the plate's edge
+        // cut twice
+        assert_eq!(b.counts().unwrap(), [14, 32, 20], "{what}");
+        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        // the body the unsplit part's rounds make: seven rounds, two tori and two balls
+        assert_eq!(b.counts().unwrap(), [12 + 7 + 4, 53, 32], "{what}");
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
+        assert_eq!(made.dropped, vec![false; edges.len()], "{what}");
+        assert!(made.holes.is_empty(), "{what}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let got = before - volume(&b);
+        assert!((got - removed).abs() < 1e-4, "{what}: {got} removed");
+
+        let z = back.height(32.0 - r, r);
+        let x = 8.0 - ((2.0 + r).powi(2) - (22.0 - z).powi(2)).sqrt();
+        let balls = balls_past_tori(&b, 2.0 + r, r, &what);
+        assert_eq!(balls.len(), 2, "{what}");
+        for s in [1.0, -1.0] {
+            let want = Vec3::new(s * x, 32.0 - r, z);
+            assert!(
+                balls.iter().any(|c| c.distance(want) < 1e-6),
+                "{what}: balls at {balls:?}, one wanted at {want:?}"
+            );
+        }
+    }
+}
+
 /// The same corner on a convex cylinder: a bar whose flat top z = 0 runs at x = 0 into a round of
 /// radius 8, one end cut by a cylinder of radius 40, hollow or domed, askew to the bar, that
 /// passes through the end's corner (0, 0, 0) of the two and meets the top only there. The ball
