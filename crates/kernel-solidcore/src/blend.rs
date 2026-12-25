@@ -747,21 +747,21 @@ enum Sides {
 }
 
 impl Sides {
-    /// `c`, found for a blend reaching `reach`, as the carried face of this chamfer; `None` where the
+    /// `c` as the carried face of this chamfer; `None` where the
     /// chamfer never meets the edge's second face.
-    fn on(self, c: &solidcore_ops::CarriedFace, reach: f64) -> Option<solidcore_ops::CarriedFace> {
+    fn on(self, c: &solidcore_ops::CarriedFace) -> Option<solidcore_ops::CarriedFace> {
         let (first, distance, side) = match self {
-            Sides::Equal(d) => return Some(c.for_chamfer(reach, [d, d])),
+            Sides::Equal(d) => return Some(c.for_chamfer([d, d])),
             Sides::Unequal { first, distance, side } => (first, distance, side),
         };
         let second = match side {
             ChamferSide::Distance(d) => d,
-            ChamferSide::Angle(a) => c.chamfer_other_side(reach, distance, a)?,
+            ChamferSide::Angle(a) => c.chamfer_other_side(distance, a)?,
         };
         let normal = Vec3::from(c.along).cross(Vec3::from(c.across));
         // the edge is a sharp one: its other face's normal is well off this
         let own = if normal.dot(first) > 1.0 - 1e-9 { [distance, second] } else { [second, distance] };
-        Some(c.for_chamfer(reach, own))
+        Some(c.for_chamfer(own))
     }
 }
 
@@ -872,7 +872,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, rolls: RollsOn, blend: 
     // without the hole, less the hole (solidcraft#39498, #39580).
     let rolled = match rolls {
         RollsOn::Round => Some(found.clone()),
-        RollsOn::Chamfer(sides) => found.iter().map(|c| sides.on(c, reach)).collect(),
+        RollsOn::Chamfer(sides) => found.iter().map(|c| sides.on(c)).collect(),
         RollsOn::Unknown => None,
     };
     if let Some(rolled) = rolled {

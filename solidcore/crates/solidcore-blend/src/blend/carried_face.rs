@@ -83,6 +83,8 @@ pub struct CarriedFace {
     /// How far from the edge's line a round of the radius asked touches the face's plane, and how far
     /// from it the round stands less than [`LEDGE`] of its radius over that plane.
     pub contact: [f64; 2],
+    /// The tangent of half the angle between the two faces' outward normals at the edge.
+    pub half_tan: f64,
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane (`1.0` or `-1.0`): against the other face's outward normal, the edge being
     /// concave.
@@ -94,13 +96,6 @@ pub struct CarriedFace {
     /// plane (a round of the wall's top edge): how far from the edge's line the first such face
     /// starts, and how far behind the plane the furthest of them reaches.
     pub other_turns: Option<[f64; 2]>,
-}
-
-/// The tangent of half the angle between the normals of an edge's two faces, from the
-/// [`CarriedFace::contact`] of a round of `radius` between them.
-#[must_use]
-pub fn half_tan_of(round: [f64; 2], radius: f64) -> f64 {
-    round[0] / radius
 }
 
 /// The [`CarriedFace::contact`] of a chamfer that takes `own` along the carried face and `other` along
@@ -602,6 +597,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             depth: [-reach, 0.0],
             reach,
             contact: [contact, contact - radius * level_within()],
+            half_tan,
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
@@ -1494,6 +1490,7 @@ mod tests {
             depth: [-500.0, 0.0],
             reach: 500.0,
             contact: [5.0; 2],
+            half_tan: 1.0,
             other_side: -1.0,
             other: None,
             other_turns: None,

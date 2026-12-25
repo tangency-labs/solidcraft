@@ -9886,6 +9886,8 @@ pub struct CarriedFace {
     /// How far from the edge's line a round of the radius asked touches the face's plane, and how far
     /// from it the round is as good as level with that plane.
     pub contact: [f64; 2],
+    /// The tangent of half the angle between the two faces' outward normals at the edge.
+    pub half_tan: f64,
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane: `1.0` or `-1.0`.
     pub other_side: f64,
@@ -9898,30 +9900,24 @@ pub struct CarriedFace {
 }
 
 impl CarriedFace {
-    /// This face, found for a round of `radius` ([`carried_faces`]), as the one for a chamfer that
+    /// This face as the one for a chamfer that
     /// takes `sides` along it and along the other face: only its [`contact`](Self::contact)
     /// differs (the kernel's [`solidcore::blend::carried_face::chamfer_contact`]).
     #[must_use]
-    pub fn for_chamfer(self, radius: f64, sides: [f64; 2]) -> Self {
+    pub fn for_chamfer(self, sides: [f64; 2]) -> Self {
         CarriedFace {
-            contact: solidcore::blend::carried_face::chamfer_contact(self.half_tan(radius), sides),
+            contact: solidcore::blend::carried_face::chamfer_contact(self.half_tan, sides),
             ..self
         }
     }
 
     /// How far along the other face a chamfer reaches that takes `distance` along one of the edge's
-    /// two faces and stands at `angle` (in radians) to it, this face found for a round of `radius`
+    /// two faces and stands at `angle` (in radians) to it
     /// (the kernel's [`solidcore::blend::carried_face::chamfer_other_side`]). `None` where it never
     /// meets that face.
     #[must_use]
-    pub fn chamfer_other_side(&self, radius: f64, distance: f64, angle: f64) -> Option<f64> {
-        solidcore::blend::carried_face::chamfer_other_side(self.half_tan(radius), distance, angle)
-    }
-
-    /// The tangent of half the angle between the two faces' normals, this one found for a round of
-    /// `radius`: that round's contact line lies the radius times it from the edge.
-    fn half_tan(&self, radius: f64) -> f64 {
-        solidcore::blend::carried_face::half_tan_of(self.contact, radius)
+    pub fn chamfer_other_side(&self, distance: f64, angle: f64) -> Option<f64> {
+        solidcore::blend::carried_face::chamfer_other_side(self.half_tan, distance, angle)
     }
 
     /// The outline of the region past the edge's line on the other face's side of it, in
@@ -10061,6 +10057,7 @@ fn carried_face_indices(
             depth: c.depth,
             reach: c.reach,
             contact: c.contact,
+            half_tan: c.half_tan,
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
@@ -10125,6 +10122,7 @@ pub fn raised_ordered(
             depth: c.depth,
             reach: c.reach,
             contact: c.contact,
+            half_tan: c.half_tan,
             other_side: c.other_side,
             other: None,
             other_turns: None,
