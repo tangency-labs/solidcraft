@@ -391,6 +391,91 @@ fn locked_points_and_hostile_moves_are_refused() {
     assert_eq!(net(&mut s).1, before, "nothing changed");
 }
 
+/// A row, a column and a region move exactly the points that would be named one by one: the panel's
+/// net has 4 points along one way and 3 along the other, read here with the kernel's own indices.
+#[test]
+fn a_row_a_column_and_a_region_move_the_points_they_name() {
+    let mut s = Session::default();
+    panel(&mut s);
+    let r = run(&mut s, "model.control_net", json!({"body": "Panel", "face": {"index": 0}}));
+    let points = r["control_points"].as_array().unwrap();
+    let (rows, cols) = (points.len(), points[0].as_array().unwrap().len());
+    assert_eq!(rows * cols, 12);
+    let before = world_net(&s);
+    let features = s.doc.features.len();
+    let picks: [(Value, Vec<[usize; 2]>); 3] = [
+        (json!({"row": 1}), (0..cols).map(|j| [1, j]).collect()),
+        (json!({"column": 1}), (0..rows).map(|i| [i, 1]).collect()),
+        (json!({"region": [[2, 1], [1, 0]]}), vec![[1, 0], [1, 1], [2, 0], [2, 1]]),
+    ];
+    for by in [json!([0, 0, 2]), json!([0, 0, "1 mm + 1 mm"])] {
+        for (pick, named) in &picks {
+            let mut whole = pick.clone();
+            whole["by"] = by.clone();
+            let made = run(&mut s, "surface.edit_face", json!({"face": ON_PANEL, "moves": [whole]}));
+            assert_eq!(made["largest_move_mm"], 2.0, "{pick}: {made}");
+            let by_pick = world_net(&s);
+            run(&mut s, "edit.undo", json!({}));
+            let moves: Vec<Value> = named.iter().map(|at| json!({"at": at, "by": by})).collect();
+            run(&mut s, "surface.edit_face", json!({"face": ON_PANEL, "moves": moves}));
+            assert_eq!(by_pick, world_net(&s), "{pick} by {by}");
+            // Told apart by where they are: the rebuilt face can list its net the other way round.
+            let moved: Vec<_> = by_pick.iter().filter(|p| !before.iter().any(|q| near(**p, *q))).collect();
+            assert_eq!(moved.len(), named.len(), "{pick} by {by}");
+            assert!(moved.iter().all(|p| before.iter().any(|q| near(**p, [q[0], q[1], q[2] + 2.0]))), "{pick} by {by}: {moved:?}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+    for outside in [json!({"row": rows}), json!({"column": cols}), json!({"region": [[0, 0], [rows, 0]]})] {
+        let mut whole = outside.clone();
+        whole["by"] = json!([0, 0, 1]);
+        let said = refused(&mut s, json!({"face": ON_PANEL, "moves": [whole]}));
+        assert!(said.contains(&format!("{rows} rows and {cols} columns")), "{outside}: {said}");
+    }
+    for wrong in [json!({"row": 1, "at": [0, 0], "by": [0, 0, 1]}), json!({"row": -1, "by": [0, 0, 1]}), json!({"region": [[0, 0]], "by": [0, 0, 1]})]
+    {
+        assert!(refused(&mut s, json!({"face": ON_PANEL, "moves": [wrong]})).contains("`moves` must list"), "{wrong}");
+    }
+    assert_eq!((s.doc.features.len(), world_net(&s)), (features, before), "nothing was changed");
+}
+
+/// A net that closes to a point (a sphere, a cone with its tip) has a line of points tied into one,
+/// which lies on every column. Edit Face doesn't open it as a cage, so the window's Row, Column and
+/// Region never meet one.
+#[test]
+fn a_face_whose_net_closes_to_a_point_does_not_open_in_form_mode() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "body_name": "Ball"}));
+    run(&mut s, "solid.cone", json!({"base": [50, 0, 0], "radius": 10, "height": 10, "body_name": "Tip"}));
+    for (body, at) in [("Ball", [10.0, 0.0, 0.0]), ("Tip", [55.0, 0.0, 5.0])] {
+        let points = edit_points(&mut s, body, at);
+        let (_, tip) = points.iter().find(|(_, p)| points.iter().filter(|(_, q)| near(*p, *q)).count() > 2).unwrap();
+        assert!(near(*tip, [if body == "Tip" { 50.0 } else { 0.0 }, 0.0, tip[2]]) && (tip[2].abs() - 10.0).abs() < 1e-9, "{body}: {tip:?}");
+        let opened = s.execute("form.edit_face", &json!({"face": at, "body": body, "freeform": true}));
+        assert!(opened.is_err_and(|e| e.to_string().contains("closes to a point")) && s.forms_prototype.is_none(), "{body}");
+    }
+}
+
+/// The line round the top of a cylinder's side moves with one pick, its seam's two points as one:
+/// pushed 3 mm over, the volume stays pi r^2 h and the centroid goes over by half of that.
+#[test]
+fn a_line_round_a_closed_face_moves_as_one() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+    let points = edit_points(&mut s, "Can", [10.0, 0.0, 10.0]);
+    let top: Vec<[usize; 2]> = points.iter().filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9).map(|(at, _)| *at).collect();
+    let pick = if top.iter().all(|at| at[0] == top[0][0]) {
+        json!({"row": top[0][0], "by": [3, 0, 0]})
+    } else {
+        json!({"column": top[0][1], "by": [3, 0, 0]})
+    };
+    run(&mut s, "surface.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true, "moves": [pick]}));
+    let state = s.model.state();
+    let mass = solidcraft_kernel::measure(&state.body("Can").unwrap().body).unwrap();
+    let cylinder = std::f64::consts::PI * 100.0 * 20.0;
+    assert!((mass.volume - cylinder).abs() <= 1e-6 * cylinder && (mass.centroid.x - 1.5).abs() < 1e-5, "{} {}", mass.volume, mass.centroid.x);
+}
+
 /// Edit Face in Form mode: a box's top opens as a cage of its net; its points dragged up by 2
 /// with Form mode's own drag, Finish adds the Edit Face (the walls follow: 1200 mm^3) and closes
 /// the Form. The cage's topology stays the net's: a topology tool is refused. Cancel changes

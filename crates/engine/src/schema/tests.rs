@@ -2063,3 +2063,23 @@ fn units_recipes_name_listed_fields() {
     assert!(bad.is_empty(), "tests/units/recipes:\n{}", bad.join("\n"));
     assert!(covered.len() > 400, "only {} fields have a recipe", covered.len());
 }
+
+/// A handler's raw serde refusal is put in the contract's words about the key it names: the
+/// missing key the handler stops at, though the contract lists a stray key first; and from a key
+/// name cut at 64 bytes (two keys can share the cut text) no value is read.
+#[test]
+fn a_raw_serde_refusal_names_the_missing_key_and_reads_no_value_from_a_cut_key_name() {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct Tolerant {
+        #[allow(dead_code)]
+        mode: String,
+    }
+    let contract = check::TypedContract::<Tolerant>::new();
+    let said = check::reword_raw_serde(Some(&contract), &json!({"zzz": 1}), "missing field `mode`".to_string());
+    assert_eq!(said, "`mode` is required");
+    let mut p = serde_json::Map::new();
+    p.insert("a".repeat(70), json!(1));
+    p.insert(format!("{}…", "a".repeat(64)), json!(2));
+    let said = check::reword_raw_serde(Some(&contract), &Value::Object(p), "invalid type: integer `-1`, expected usize".to_string());
+    assert!(!said.contains("(got 2)") && !said.contains("(got 1)"), "a value was read from a cut key name: {said}");
+}
