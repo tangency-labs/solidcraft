@@ -93,10 +93,21 @@ impl std::fmt::Display for CheckFailure {
     }
 }
 
-/// Why a repair that found no gap, hole or face SMLib refuses does nothing
-/// (the application error's `Repair`): SMLib's full check of the part decides which.
+fn loose_face_numbers(faces: &[usize]) -> String {
+    match faces {
+        [] => String::new(),
+        [face] => format!(" (face {} before patching)", face.saturating_add(1)),
+        _ => format!(" (faces before patching: {})", faces.iter().map(|f| f.saturating_add(1).to_string()).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// Why Repair Part cannot make a usable part (the application error's `Repair`).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum RepairRefusal {
+    /// Patches would only double a loose flat sheet: its faces as the part given to the repair
+    /// numbers them (zero-based), those of them it can tell.
+    #[error("Patch holes would double a loose sheet{}. It encloses no volume. The part is unchanged.", loose_face_numbers(.faces))]
+    LooseFaces { faces: Vec<usize> },
     /// The check passes: the part needs no repair.
     #[error("nothing to repair: SMLib takes the part, its check passes and it has no gaps or holes")]
     NothingToRepair,
