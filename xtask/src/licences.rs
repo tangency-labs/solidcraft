@@ -6,7 +6,8 @@
 //! `--check` (part of `cargo xtask ci`) generates it without writing it: it fails when the
 //! dependency graph can't be read, and only reports a file that is out of date, since pull
 //! requests leave it to the Generated files workflow (`.github/workflows/generated.yml`), which
-//! rewrites it on main once a night.
+//! rewrites it on main once a night. A release does not wait for that: `release.yml` writes the list
+//! of the commit it builds and packages that one.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
