@@ -352,15 +352,17 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A construction pick on a sketch or a body this paste copied is on the copy.
         kind.remap_pasted_picks(&sketches, &bodies)?;
-        // A Point to Point Move's other picks were made in the world: one that is on a copy now goes
-        // as the copy went there.
-        if let (FeatureKind::Move { point_to_point: Some(points), .. }, FeatureKind::Move { point_to_point: Some(old), .. }) = (&mut kind, &f.kind) {
-            for (pick, old) in points.picks.iter_mut().zip(&old.picks) {
-                if *pick != *old && !matches!(pick.geo, GeoRef::Point { .. }) {
-                    pick.geo.map_points(&mut |at| *at = solidcraft_doc::apply_point(&world_shift, *at), &mut |_| {});
-                }
-            }
-        }
+        // A Point to Point Move's points were picked in the world, where a body can be shown again
+        // under another name for each placement of its part.
+        let copies = super::clipboard_move::Copies {
+            comp,
+            path: &author_path,
+            bodies: &bodies,
+            features: &sketches,
+            frames: &copied_frames,
+            frame_change: &frame_change,
+        };
+        let paired = super::clipboard_move::follow_copies(s, &f, &mut kind, &copies);
         // The bodies it makes, apart from the material a cut that keeps what it removes keeps: those
         // are named in its `kept_names`.
         let bodies_made = |kept: bool| -> Vec<String> {
@@ -449,6 +451,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             kind.transform_geometry_on_bodies(&m, copied_frames.get(&made).unwrap_or(&solidcraft_doc::IDENTITY));
         } else if moved {
             kind.transform_geometry(&m);
+        }
+        if !paired && let FeatureKind::Move { point_to_point, .. } = &mut kind {
+            *point_to_point = None;
+            notices.push(format!(
+                "{} was pasted as a Move by its last measured offset, without its points: they were picked in placements that the copies do not \
+                 tell apart",
+                f.name
+            ));
         }
         // A cylinder Emboss finds its face only by the persistent name recorded when it was made
         // (#1035): the copy keeps that name, pointed at the pasted features and bodies.
