@@ -430,10 +430,12 @@ pub struct Caches {
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
     /// Not upstream (tangency-labs/solidcraft#35333): the box searches of the faces with many
-    /// loops that points are classified on (`query::face::point_memo`). A [`RefCell`]: it is
-    /// never borrowed across a computation. Off when [`Kernel::memoize_curve_caches`] is false;
+    /// loops that points are classified on, typed by the layer that fills it
+    /// (`query::face::point_memo::FacePointMemo`, which this base layer cannot name). Its own
+    /// slot beside [`Self::layer_memo`], which holds one value. A [`RefCell`]: it is never
+    /// borrowed across a computation. Off when [`Kernel::memoize_curve_caches`] is false;
     /// clearing it changes no result, only speed.
-    pub(crate) face_point_memo: RefCell<crate::query::face::point_memo::FacePointMemo>,
+    pub(crate) face_point_memo: RefCell<Option<Box<dyn std::any::Any + Send>>>,
     /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.

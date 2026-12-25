@@ -12,6 +12,7 @@
 //! [`Kernel::memoize_curve_caches`].
 
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use super::p2::FacePointCache;
@@ -90,6 +91,21 @@ impl FacePointMemo {
     }
 }
 
+/// `f` on the kernel's [`FacePointMemo`], made empty where the kernel holds none yet. The memo is
+/// borrowed while `f` runs, so `f` computes nothing on the kernel.
+fn with_memo<R>(k: &Kernel, f: impl FnOnce(&mut FacePointMemo) -> R) -> R {
+    let mut slot = k.caches.face_point_memo.borrow_mut();
+    if !slot.as_ref().is_some_and(|m| m.is::<FacePointMemo>()) {
+        *slot = Some(Box::new(FacePointMemo::default()));
+    }
+    let mut fresh = FacePointMemo::default();
+    let memo = slot
+        .as_mut()
+        .and_then(|m| m.downcast_mut::<FacePointMemo>())
+        .unwrap_or(&mut fresh);
+    f(memo)
+}
+
 /// The box searches of `face` as `b` is now, or `None` where the caller scans the face directly:
 /// it has few loops, this is the first point asked on it, or they cannot be made.
 pub(crate) fn searches(k: &Kernel, b: &Brep, face: FaceId) -> Option<Arc<FacePointCache>> {
@@ -101,39 +117,43 @@ pub(crate) fn searches(k: &Kernel, b: &Brep, face: FaceId) -> Option<Arc<FacePoi
         return None;
     }
     let found = kept_or_built(k, b, face);
-    let mut memo = k.caches.face_point_memo.borrow_mut();
-    let count = if found.is_some() {
-        &mut memo.searched
-    } else {
-        &mut memo.scanned
-    };
-    *count = count.saturating_add(1);
+    with_memo(k, |memo| {
+        let count = if found.is_some() {
+            &mut memo.searched
+        } else {
+            &mut memo.scanned
+        };
+        *count = count.saturating_add(1);
+    });
     found
 }
 
 fn kept_or_built(k: &Kernel, b: &Brep, face: FaceId) -> Option<Arc<FacePointCache>> {
-    {
-        let mut memo = k.caches.face_point_memo.borrow_mut();
+    let kept = with_memo(k, |memo| {
         let Some(at) = memo.position(b, face) else {
             memo.keep(b, face, Searches::AskedOnce);
-            return None;
+            return ControlFlow::Break(None);
         };
         match memo.kept.get(at).map(|kept| &kept.searches) {
-            Some(Searches::Built(built)) => return Some(Arc::clone(built)),
-            Some(Searches::AskedOnce) => {}
-            Some(Searches::Unavailable) | None => return None,
+            Some(Searches::Built(built)) => ControlFlow::Break(Some(Arc::clone(built))),
+            Some(Searches::AskedOnce) => ControlFlow::Continue(()),
+            Some(Searches::Unavailable) | None => ControlFlow::Break(None),
         }
+    });
+    if let ControlFlow::Break(answer) = kept {
+        return answer;
     }
     // (the memo is not borrowed while they are made)
     let built = FacePointCache::of_loops_and_vertices(k, b, face).map(Arc::new);
-    let mut memo = k.caches.face_point_memo.borrow_mut();
-    if let Some(at) = memo.position(b, face) {
-        if let Some(kept) = memo.kept.get_mut(at) {
-            kept.searches = built
-                .as_ref()
-                .map_or(Searches::Unavailable, |c| Searches::Built(Arc::clone(c)));
+    with_memo(k, |memo| {
+        if let Some(at) = memo.position(b, face) {
+            if let Some(kept) = memo.kept.get_mut(at) {
+                kept.searches = built
+                    .as_ref()
+                    .map_or(Searches::Unavailable, |c| Searches::Built(Arc::clone(c)));
+            }
         }
-    }
+    });
     built
 }
 
@@ -149,20 +169,20 @@ pub(super) fn check_face_coordinates(
     face: FaceId,
     operation: &'static str,
 ) -> Result<()> {
-    let checked = {
-        let memo = k.caches.face_point_memo.borrow();
+    let checked = with_memo(k, |memo| {
         memo.position(b, face)
             .and_then(|at| memo.kept.get(at))
             .is_some_and(|kept| kept.coordinates_checked)
-    };
+    });
     super::p3::check_face_coordinates_checked(k, b, face, checked, operation)?;
     if !checked {
-        let mut memo = k.caches.face_point_memo.borrow_mut();
-        if let Some(at) = memo.position(b, face) {
-            if let Some(kept) = memo.kept.get_mut(at) {
-                kept.coordinates_checked = true;
+        with_memo(k, |memo| {
+            if let Some(at) = memo.position(b, face) {
+                if let Some(kept) = memo.kept.get_mut(at) {
+                    kept.coordinates_checked = true;
+                }
             }
-        }
+        });
     }
     Ok(())
 }
@@ -231,11 +251,12 @@ mod tests {
                 }
             }
         }
-        let memo = kept.caches.face_point_memo.borrow();
-        assert!(
-            memo.scanned <= 2 && memo.searched > memo.scanned,
-            "{memo:?}"
-        );
+        with_memo(&kept, |memo| {
+            assert!(
+                memo.scanned <= 2 && memo.searched > memo.scanned,
+                "{memo:?}"
+            );
+        });
         assert!(classes.len() > 10, "the points lie on many things");
     }
 
@@ -269,16 +290,15 @@ mod tests {
         let first = pins(&mut k, 0..4, 8);
         let holed = boolean_difference(&mut k, plate, first).unwrap();
         let second = pins(&mut k, 4..8, 8);
-        *k.caches.face_point_memo.borrow_mut() = FacePointMemo::default();
+        *k.caches.face_point_memo.borrow_mut() = None;
         let mut cut = boolean_difference(&mut k, holed, second).unwrap();
         assert_eq!(cut.face_list().len(), 6 + 64);
-        {
-            let memo = k.caches.face_point_memo.borrow();
+        with_memo(&k, |memo| {
             // the imprint asks once for each of the 64 new rims just after the one before it
             // changed the plate; every other point finds the searches kept
             assert!(memo.scanned <= 64 + 8, "{memo:?}");
             assert!(memo.searched >= 5 * 64, "{memo:?}");
-        }
+        });
         let f = busiest_face(&cut);
         assert_same_classes(&mut cut, f);
     }
