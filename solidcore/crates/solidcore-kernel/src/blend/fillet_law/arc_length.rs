@@ -21,7 +21,7 @@
 //! polynomials), as the round's run-on reads the law there; past the table `s` continues
 //! linearly with its end slope.
 
-use super::{FilletLaw, FilletLawKind, PastFit};
+use super::{FilletLaw, FilletLawKind};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::Point3;
@@ -468,7 +468,7 @@ impl FilletLaw {
     /// map is `[0, 1]`, and its curve runs on past the edge's ends, `run_on` of the interval
     /// at each, as the law continued along the curve's own continuation (the trace's run-on
     /// reads it there); further out it continues as its end pieces' polynomials, as any
-    /// B-spline law does, or straight on ([`PastFit`]).
+    /// B-spline law does, or straight on ([`super::PastFit`]).
     ///
     /// # Errors
     ///
@@ -563,7 +563,7 @@ impl FilletLaw {
         // Further out the end pieces' polynomials go on. Such a piece can be a few millionths of
         // the edge long, and continued by a share of the edge its quintic is only its own rounding,
         // enlarged: one from 0.473 to 0.245 came to -5e13 (solidcraft#38863). Told so
-        // ([`PastFit::straight`]), a straight piece one edge long at each end goes on with the law's
+        // ([`super::PastFit::straight`]), a straight piece one edge long at each end goes on with the law's
         // value and slope there instead.
         let (start, end) = (at(first, false)?, at(last, true)?);
         let straight =
@@ -646,7 +646,7 @@ impl FilletLaw {
 }
 
 /// The share of the radius by which an end piece's polynomial may be off the straight line one edge
-/// length out before the law counts as run away ([`PastFit::ran_away`]).
+/// length out before the law counts as run away ([`super::PastFit::ran_away`]).
 const RAN_AWAY: f64 = 0.01;
 
 /// The quintic with the Bezier points `piece` over `[0, 1]`, at `x`, inside or not.
@@ -819,6 +819,7 @@ fn hermite(n0: Node, n1: Node, t: f64) -> (f64, f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::PastFit;
     use super::*;
 
     fn node(t: f64) -> Node {
@@ -1015,7 +1016,7 @@ mod tests {
         let (t0, length) = (ivl.min(), ivl.length());
         for run_on in [0.5, 0.500_003, 0.1] {
             for reverse in [false, true] {
-                let mut law = |r0: f64, r1: f64| {
+                let law = |r0: f64, r1: f64| {
                     let law = FilletLaw::linear(r0, r1, None).with_past_fit(&PastFit::straight());
                     law.along_arc_length(&k, &curve, &ivl, reverse, run_on)
                         .unwrap()
