@@ -249,6 +249,21 @@ fn turn_of_section(k: &Kernel, s: &Surface, rail_dir: SurfParamType) -> Result<T
     Ok(Turn::by_cosine(dp.dot(dq)))
 }
 
+/// The radius of a round's section that [`identify_fillet_u_or_v`] read, the largest where it
+/// varies; `None` where the section is no round's.
+fn measured_radius(id: &FilletIdentification, turn: Turn) -> Option<f64> {
+    // 0 and 1 are arcs, 3 to 5 the G1 to G3 blends; 2 is straight, 6 none of them
+    if turn == Turn::None || !matches!(id.cross_section, 0 | 1 | 3..=5) {
+        return None;
+    }
+    let radius = if id.radius > 0.0 {
+        id.radius
+    } else {
+        id.min_max_radii.map_or(0.0, |r| r.max())
+    };
+    (radius.is_finite() && radius > 0.0).then_some(radius)
+}
+
 /// Face `f`, on no quadric, as a round's section: read by [`identify_fillet_u_or_v`], and where
 /// its surface runs on past it, again with the surface trimmed to it. The radius is the blend
 /// definition's where it has one.
@@ -304,20 +319,11 @@ fn blend_section(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Section>>
     // the radius measured across the rails so far, how far it turns, and those rails
     let mut best: Option<(f64, Turn, [Vec<EdgeId>; 2])> = None;
     for (id, turn) in found {
-        // 0 and 1 are arcs, 3 to 5 the G1 to G3 blends; 2 is straight, 6 none of them
-        if turn == Turn::None || !matches!(id.cross_section, 0 | 1 | 3..=5) {
+        let Some(measured) = measured_radius(&id, turn) else {
             continue;
-        }
-        let measured = if id.radius > 0.0 {
-            id.radius
-        } else {
-            id.min_max_radii.map_or(0.0, |r| r.max())
         };
         // a surface round both ways (a piece of a tube) rolls with its smaller radius
-        if measured.is_finite()
-            && measured > 0.0
-            && best.as_ref().is_none_or(|(r, ..)| measured < *r)
-        {
+        if best.as_ref().is_none_or(|(r, ..)| measured < *r) {
             best = Some((measured, turn, [id.rail_edges_min, id.rail_edges_max]));
         }
     }
@@ -331,7 +337,24 @@ fn blend_section(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Section>>
     };
     let (radius, radius_tol) = match known {
         Some(r) if r > 0.0 => (r, 0.0),
-        _ => (measured, radius_tol(measured)),
+        _ => {
+            // the surface may be a longer round's, wider past the face: its radius over the face
+            let own = unless_stopped(b.with_rollback(
+                |b| {
+                    trim_to_face(k, b, f)?;
+                    let mut least = f64::INFINITY;
+                    for rail_dir in [SurfParamType::U, SurfParamType::V] {
+                        if let Some((id, turn)) = unless_stopped(read(b, rail_dir))?.flatten() {
+                            least = measured_radius(&id, turn).unwrap_or(least).min(least);
+                        }
+                    }
+                    Ok(least)
+                },
+                |_| false,
+            ))?;
+            let radius = own.unwrap_or(measured).min(measured);
+            (radius, radius_tol(radius))
+        }
     };
     Ok(Some(Section::Blend {
         radius,

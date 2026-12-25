@@ -36,7 +36,11 @@ fn found(b: &Body, limit: f64) -> Vec<(usize, usize, [f64; 2])> {
 fn block(upright: f64, rim: f64) -> Body {
     let b = box_solid(Vec3::ZERO, v(100.0, 60.0, 20.0)).unwrap();
     let b = fillet(&b, &[v(0.0, 0.0, 10.0), v(100.0, 0.0, 10.0), v(0.0, 60.0, 10.0), v(100.0, 60.0, 10.0)], upright).unwrap();
-    fillet(&b, &[v(50.0, 0.0, 20.0)], rim).unwrap()
+    // The top edge's middles: of its four lines, and of the four arcs `upright` from its corners.
+    let (near, far) = (upright * (1.0 - 0.5f64.sqrt()), |side: f64| side - upright * (1.0 - 0.5f64.sqrt()));
+    let lines = [v(50.0, 0.0, 20.0), v(100.0, 30.0, 20.0), v(50.0, 60.0, 20.0), v(0.0, 30.0, 20.0)];
+    let arcs = [v(near, near, 20.0), v(far(100.0), near, 20.0), v(far(100.0), far(60.0), 20.0), v(near, far(60.0), 20.0)];
+    fillet(&b, &[lines, arcs].concat(), rim).unwrap()
 }
 
 /// The rim is four straight rounds and four round the corners, 8 faces; the uprights are 4 more.
@@ -125,8 +129,9 @@ fn a_varying_round_cut_short_counts_by_what_is_left_of_it() {
     let b = cut(&b, &box_solid(v(15.0, -1.0, -1.0), v(61.0, 31.0, 21.0)).unwrap());
     assert_eq!(found(&b, 2.9), []);
     let sets = rounds_up_to(&b, 3.1).unwrap().sets;
-    assert_eq!((sets.len(), sets[0].rounds), (1, 1), "{sets:?}");
-    assert!((sets[0].radii[1] - 3.0).abs() < 5e-3, "{sets:?}");
+    let [set] = sets.as_slice() else { panic!("up to 3.1: {sets:?}; up to 6: {:?}", rounds_up_to(&b, 6.0)) };
+    assert_eq!(set.rounds, 1, "{sets:?}");
+    assert!((set.radii[1] - 3.0).abs() < 5e-3, "{sets:?}");
     near(delete_rounds(&b, 3.1, Vec::new()).unwrap().steps.last().unwrap(), 15.0 * 30.0 * 20.0);
 }
 
