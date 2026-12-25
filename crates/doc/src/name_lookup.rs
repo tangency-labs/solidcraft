@@ -143,6 +143,17 @@ impl BodyEdges {
 /// several edges whose faces now bound one edge elsewhere, or a name saved before format 14.
 /// It also reports an exact distance query that was stopped.
 pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    locate_edge_for(b, name, near, false)
+}
+
+/// [`locate_edge`] for a reference that uses the line a straight edge lies on, not which piece of
+/// it: a hole's reference edge, a construction plane or axis, a pattern's reference. A piece
+/// across a later cut lies on the same line, so it still does.
+pub(crate) fn locate_line_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    locate_edge_for(b, name, near, true)
+}
+
+fn locate_edge_for(b: &ModelBody, name: &str, near: Vec3, line_only: bool) -> Result<EdgeHit, String> {
     let today = with_own_cap_names(b, name, near);
     let name = today.as_deref().unwrap_or(name);
     if legacy_name(name).is_some() {
@@ -191,14 +202,14 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             return hit;
         }
         if loose {
-            return resuffixed_edge(b, lookup.faces(), &faces, wanted, near, !numbered)
+            return resuffixed_edge(b, lookup.faces(), &faces, wanted, near, !numbered, line_only)
                 .map(resuffixed)
                 .unwrap_or_else(|| Err(format!("edge `{name}` no longer exists")));
         }
         return renamed_edge(b, &faces, wanted, near)
             .map(at_pick)
             .map(Ok)
-            .or_else(|| resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false).map(resuffixed))
+            .or_else(|| resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false, line_only).map(resuffixed))
             .unwrap_or_else(|| Err(format!("edge `{name}` no longer exists")));
     };
     // When the faces of several numbered edges bound one edge now, every one of their names
@@ -211,7 +222,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             }
             exact(*i, on)
         }
-        _ => resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false)
+        _ => resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false, line_only)
             .map(resuffixed)
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
             .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
@@ -904,12 +915,12 @@ fn recover_old_copied_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
 /// A former half-rim may become a full circle; this must never be used by blends or paths.
 pub(crate) fn locate_supporting_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
     let mut recovered = false;
-    let hit = locate_edge(b, name, near).or_else(|miss| {
+    let hit = locate_line_edge(b, name, near).or_else(|miss| {
         let whole = numbered_edge_whole_faces(name).ok_or_else(|| miss.clone())?;
         if !whole.iter().all(|face| faces_with_stem(b, face).len() == 1) {
             return Err(miss);
         }
-        let hit = locate_edge(b, &whole.join("|"), near)?;
+        let hit = locate_line_edge(b, &whole.join("|"), near)?;
         if !hit.verified {
             return Err(miss);
         }
@@ -2033,7 +2044,15 @@ fn beside_listed_walls(faces: &Names, edge_faces: &[Vec<u32>], x: &str) -> std::
 /// on none and `allow_moved` is set, a single unique candidate backed by surviving qualifier
 /// context is taken so upstream edits that shift the edge also preserve it. None or several, and
 /// the name finds nothing.
-fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted: &str, near: Vec3, allow_moved: bool) -> Option<(usize, bool)> {
+fn resuffixed_edge(
+    b: &ModelBody,
+    edge_faces: &[Vec<u32>],
+    faces: &Names,
+    wanted: &str,
+    near: Vec3,
+    allow_moved: bool,
+    line_only: bool,
+) -> Option<(usize, bool)> {
     if b.body.is_mesh() || (!allow_moved && !near.is_finite()) {
         return None;
     }
@@ -2109,7 +2128,7 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
     // `Some((resuffixed, context_supported))`, where `resuffixed` is true when `f` answered by a
     // qualifier that is not its own, and `context_supported` is true when surviving qualifier
     // neighbours (or an exact/descending match) back it even if the edge moved.
-    let side = |f: usize, x: &str, other_face: &str| -> Option<(bool, bool)> {
+    let side = |f: usize, x: &str, other_face: &str, any_piece: bool| -> Option<(bool, bool)> {
         let Some(level) = crate::history_names::matches(faces, f, x) else {
             // A copy's wall split after it was copied (`F2:side@F3.1#[…]`) has its copy before the
             // piece, so the whole wall (`F2:side@F3.1`) doesn't answer to it at all.
@@ -2135,7 +2154,7 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
             // would cross to the far side. One that borders no such wall is a middle piece
             // that later cuts left on the picked side.
             let across = bordered.get(&(x, other_face)).is_some_and(|beside| beside.contains(&f));
-            let elsewhere = status.as_ref().is_some_and(|s| s.matched == 0) && across;
+            let elsewhere = !any_piece && across && status.as_ref().is_some_and(|s| s.matched == 0);
             return (!elsewhere).then_some((true, has_overlap));
         }
         if qualified(own) || resuffixed_cache.get(x).copied().flatten() == Some(f) {
@@ -2150,10 +2169,12 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
     for (i, fs) in edge_faces.iter().enumerate() {
         let [fa, fb] = fs.as_slice() else { continue };
         let mut matched: Option<bool> = None;
+        // A caller that only needs the line takes a straight piece wherever it lies.
+        let any_piece = line_only && b.body.edge_line(i).is_some();
         for (k, _) in wanted.match_indices('|') {
             let (Some(x), Some(y)) = (wanted.get(..k), wanted.get(k + 1..)) else { continue };
             for (p, q) in [(*fa, *fb), (*fb, *fa)] {
-                if let Some(((sx, cx), (sy, cy))) = side(p as usize, x, y).zip(side(q as usize, y, x))
+                if let Some(((sx, cx), (sy, cy))) = side(p as usize, x, y, any_piece).zip(side(q as usize, y, x, any_piece))
                     && (sx || sy)
                 {
                     let supported = cx && cy;

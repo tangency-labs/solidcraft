@@ -3952,3 +3952,33 @@ fn a_blend_stays_on_a_middle_piece_between_slots_of_the_same_cut() {
     let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((v - (12_000.0 - 360.0 - 360.0 - 16.0)).abs() < 1e-3, "{v}");
 }
+
+/// A hole measured from the back edge, a plane through it and an axis along it use only the
+/// edge's line, which every piece lies on: they keep finding it where a chamfer is asked again.
+#[test]
+fn a_hole_and_a_plane_keep_a_split_edge_that_moved_past_their_pick() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "name": "Plate"}));
+    let slot = |s: &mut Session, name: &str, x: f64, width: f64| {
+        let p = json!({"length": width, "width": 30, "height": 3, "corner": [x, 0, 7], "operation": "cut", "name": name});
+        run(s, "solid.box", p);
+    };
+    slot(&mut s, "Slot", 18.0, 4.0);
+    let edge = json!({"edge": [25, 30, 10]});
+    let references = json!([{"edge": [25, 30, 10], "distance": 6}]);
+    run(&mut s, "solid.hole", json!({"position": [25, 24, 10], "diameter": 4, "depth": 4, "references": references, "name": "H"}));
+    run(&mut s, "construct.plane.axis_point", json!({"axis": edge, "point": {"point": [0, 0, 0]}, "name": "Through"}));
+    run(&mut s, "construct.axis.edge", json!({"edge": edge, "name": "Along"}));
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    slot(&mut s, "Second", 36.0, 2.0);
+    run(&mut s, "timeline.roll_to", json!({}));
+    run(&mut s, "timeline.edit", json!({"feature": "Slot", "set": {"corner": [30, 0, 7]}}));
+    for name in ["H", "Through", "Along"] {
+        assert_eq!(error(&s, name), None, "{name}");
+    }
+    // The hole stays 6 mm from the back edge: the slots and a 4 mm bore 4 mm deep.
+    let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let bore = std::f64::consts::PI * 4.0 * 4.0;
+    assert!((v - (18_000.0 - 360.0 - 180.0 - bore)).abs() < 1e-3, "{v}");
+    assert!(!solid_at(&s, [25.0, 24.0, 8.0]), "the hole is where it was");
+}
