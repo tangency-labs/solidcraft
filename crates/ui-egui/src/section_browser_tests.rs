@@ -411,9 +411,11 @@ fn a_hidden_model_is_not_lit_beside_its_cut_face() {
     let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
     let edge = Sel::Edge { body: body.clone(), index: 0, point: h.app.session.world_state().unwrap().bodies[0].mesh().edges[0][0] };
     let lit = |h: &Harness| {
-        let sc = crate::viewport::build_highlight(&h.app);
-        let drawn = [&sc.tris, &sc.open_tris, &sc.glass, &sc.lines, &sc.hidden, &sc.overlay, &sc.hover_faces].map(|x| x.len());
-        (drawn, [sc.hover_blocks.len(), sc.selected_blocks.len(), sc.hover_instanced.len(), sc.selected_instanced.len(), sc.lit_edges.len()])
+        let sc = crate::viewport::build_highlight(&h.app).merged();
+        let drawn = [&sc.tris, &sc.trans, &sc.glass, &sc.lines, &sc.hidden, &sc.overlay, &sc.xray, &sc.hover_faces].map(|x| x.len());
+        let whole = [sc.hover_blocks.len(), sc.selected_blocks.len(), sc.recoloured.len(), sc.lit_edges.len(), sc.planned.len()];
+        let shared = [&sc.hover_instanced, &sc.selected_instanced, &sc.lit_instanced_edges, &sc.lit_instanced_hidden].map(|x| x.len());
+        (drawn, whole, shared, [sc.hover_planned.len(), sc.selected_planned.len()], sc.hover_body.is_some())
     };
     let feedback = |h: &mut Harness, show: &str| {
         h.app.run("inspect.section", json!({"show_as": show})).unwrap();
