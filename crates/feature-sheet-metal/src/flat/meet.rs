@@ -161,6 +161,41 @@ pub fn join_stretches(stretches: Vec<[Vec2; 2]>) -> Vec<[Vec2; 2]> {
     loop_lines::join_stretches(stretches, ON_LINE)
 }
 
+/// Parts of a flange side still to cut, in order from `a` to `b`. An earlier slit (for
+/// instance a tear extending past the bend tangent) can cover all or part of the side.
+#[must_use]
+pub fn uncut_stretches([a, b]: [Vec2; 2], slits: &[[Vec2; 2]]) -> Vec<[Vec2; 2]> {
+    let side = Seg2::Line { a, b };
+    if !side.length().is_finite() || a == b {
+        return Vec::new();
+    }
+    // Measure across the side's normal so shared_sides clips each collinear slit to
+    // the finite side and returns both ends in the side's direction.
+    let others: Vec<_> = slits.iter().filter_map(|&[p, q]| (p.is_finite() && q.is_finite()).then_some((p, q))).collect();
+    let mut covered = loop_lines::shared_sides(&[(a, b)], &others, side.start_tangent().perp(), ON_LINE, SQUARE);
+    if covered.is_empty() {
+        return vec![[a, b]];
+    }
+    // Keep the clipped ends themselves. Seg2Geom::uncovered_by splits curves with a
+    // minimum parameter step, which can lengthen a short gap on a long straight side.
+    covered.sort_by(|[p, _], [q, _]| a.dist(*p).total_cmp(&a.dist(*q)));
+    let mut left = Vec::new();
+    let mut at = a;
+    for [from, to] in covered {
+        let along = a.dist(at);
+        if a.dist(from) > along && at.dist(from) > ON_LINE {
+            left.push([at, from]);
+        }
+        if a.dist(to) > along {
+            at = to;
+        }
+    }
+    if at.dist(b) > ON_LINE {
+        left.push([at, b]);
+    }
+    left
+}
+
 /// Widest mitre gap (mm) that a rip joint closing two straight-sided flanges can take without
 /// cutting either flange back past its existing outline before the corner closed.
 ///
@@ -206,6 +241,53 @@ mod tests {
     use super::*;
     use crate::flat::prune::{self, sample};
     use cad_values::Loop2;
+
+    #[test]
+    fn uncut_stretches_follow_the_side_through_overlapping_slits() {
+        let cut = |a, b| [Vec2::new(4.0, a), Vec2::new(4.0, b)];
+        let side = cut(0.0, 10.0);
+        assert!(uncut_stretches(side, &[cut(11.0, -1.0)]).is_empty());
+        assert!(uncut_stretches(side, &[cut(0.0, 4.0), cut(10.0, 4.0)]).is_empty());
+        assert_eq!(uncut_stretches(side, &[cut(3.0, -1.0)]), [cut(3.0, 10.0)]);
+        assert_eq!(uncut_stretches(side, &[cut(7.0, 11.0)]), [cut(0.0, 7.0)]);
+        assert_eq!(uncut_stretches(side, &[cut(8.0, 2.0)]), [cut(0.0, 2.0), cut(8.0, 10.0)]);
+        let slits = [cut(4.0, 2.0), cut(7.0, 9.0), cut(3.0, 5.0), cut(8.0, 7.0)];
+        assert_eq!(uncut_stretches(cut(10.0, 0.0), &slits), [cut(10.0, 9.0), cut(7.0, 5.0), cut(2.0, 0.0)]);
+    }
+
+    #[test]
+    fn uncut_stretches_ignore_crossings_contacts_and_separate_lines() {
+        let p = Vec2::new;
+        let side = [p(0.0, 0.0), p(8.0, 0.0)];
+        let slits = [
+            [p(3.0, -1.0), p(3.0, 1.0)],
+            [p(8.0, 0.0), p(10.0, 0.0)],
+            [p(-4.0, 0.0), p(-2.0, 0.0)],
+            [p(2.0, 2.0 * ON_LINE), p(6.0, 2.0 * ON_LINE)],
+            [p(4.0, 0.0), p(4.0, 0.0)],
+            [p(f64::NAN, 0.0), p(5.0, 0.0)],
+        ];
+        assert_eq!(uncut_stretches(side, &slits), [side]);
+        assert!(uncut_stretches([p(1.0, 0.0), p(1.0, 0.0)], &[]).is_empty());
+    }
+
+    #[test]
+    fn uncut_stretches_clip_a_reversed_slit_on_a_sloping_side() {
+        let p = Vec2::new;
+        // Two 3-4-5 triangles along the side, the second covered by a longer slit.
+        let left = uncut_stretches([p(1.0, 2.0), p(7.0, 10.0)], &[[p(10.0, 14.0), p(4.0, 6.0)]]);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0][0], p(1.0, 2.0));
+        assert!(left[0][1].dist(p(4.0, 6.0)) < ON_LINE);
+    }
+
+    #[test]
+    fn uncut_stretches_keep_short_gaps_on_long_sides() {
+        // A gap five times ON_LINE on a 1 m side is below the curve splitter's 1e-9 parameter step.
+        let tip = Vec2::new(5e-7, 0.0);
+        let end = Vec2::new(1000.0, 0.0);
+        assert_eq!(uncut_stretches([Vec2::ZERO, end], &[[end, tip]]), [[Vec2::ZERO, tip]]);
+    }
 
     /// [`shared_edge_ways`] as it was written before the sweep, kept as it stood.
     fn shared_edge_ways_old(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {

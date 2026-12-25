@@ -6140,11 +6140,13 @@ impl SurfaceSheet {
         out
     }
 
-    /// Adds `cuts`, each with no width, to [`SurfaceSheet::slits`], as far as they run through
-    /// the flat's material.
+    /// Cuts the sides of flanges free only where material remains and no earlier slit
+    /// (including a tear made by `laid_out`) already parts it.
     fn cut_along(&mut self, cuts: Vec<[Vec2; 2]>) {
-        let cuts: Vec<[Vec2; 2]> = cuts.into_iter().flat_map(|s| in_material(&self.regions, s)).collect();
-        self.slits.extend(cuts);
+        for side in cuts.into_iter().flat_map(|s| in_material(&self.regions, s)) {
+            let left = solidcraft_feature_sheet_metal::flat::uncut_stretches(side, &self.slits);
+            self.slits.extend(left);
+        }
     }
 
     /// Keeps the flat `regions` of the development `dev` (joined from its `pieces`), with its
@@ -6512,6 +6514,21 @@ mod tests {
         let region =
             Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)]), holes: Vec::new() };
         crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region, &[], 1).unwrap().0
+    }
+
+    #[test]
+    fn side_cuts_keep_earlier_slits_and_skip_the_hole() {
+        let mut sheet = review_source_plate();
+        let p = Vec2::new;
+        sheet.regions = vec![Region2 {
+            outer: Loop2::polygon(&[p(0.0, 0.0), p(16.0, 0.0), p(16.0, 8.0), p(0.0, 8.0)]),
+            holes: vec![Loop2::polygon(&[p(8.0, 2.0), p(8.0, 6.0), p(12.0, 6.0), p(12.0, 2.0)])],
+        }];
+        let cut = |x, y| [p(x, 4.0), p(y, 4.0)];
+        sheet.slits = vec![cut(16.0, 14.0), cut(4.0, 2.0)];
+        // Only x = 0..8 and 12..16 are material. The last cut retraces part of the first.
+        sheet.cut_along(vec![cut(-8.0, 24.0), cut(7.0, 5.0)]);
+        assert_eq!(sheet.slits, [cut(16.0, 14.0), cut(4.0, 2.0), cut(0.0, 2.0), cut(4.0, 8.0), cut(12.0, 14.0)]);
     }
 
     #[test]
