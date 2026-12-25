@@ -2605,6 +2605,17 @@ impl OffsetExecutive {
         })
     }
 
+    /// The refusal of an offset whose collapsed face `face` the faces beside it could not be
+    /// mated across (not upstream, WR-346): built on, it would leave the offset open there.
+    fn unbridged(&self, kernel: &Kernel, original: &Brep, face: FaceId) -> SolidError {
+        let displacement = self
+            .collapsed_displacements
+            .iter()
+            .find(|&&(f, _)| f == face)
+            .map(|&(_, d)| d);
+        collapses(kernel, original, face, self.offset_distance(), displacement)
+    }
+
     /// Builds an extended-offset prefix with the original's face-selection order.
     ///
     /// Unlike rounded offset, this does not set `doing_boolean`. Empty inputs still
@@ -2712,8 +2723,6 @@ impl OffsetExecutive {
             // Not upstream (WR-346): mate the faces beside each collapsed face across it,
             // the round's rails becoming one sharp edge (their ends are trimmed by
             // TrimExtendedEdge, which also looks across collapsed faces).
-            // the first collapsed face the mating could not bridge
-            let mut unbridged: Option<FaceId> = None;
             let mut squeezed_extras: BTreeSet<EdgeuseId> = BTreeSet::new();
             if !self.eliminated_strip_extras.is_empty() {
                 self.squeeze_eliminated_strip_extras(
@@ -2749,8 +2758,9 @@ impl OffsetExecutive {
                     let (Some(across), Some(offset_edgeuse), Some(offset_across)) =
                         (across, offset_edgeuse, offset_across)
                     else {
-                        unbridged = unbridged.or(Some(collapsed));
-                        continue;
+                        // no later step bridges it: refused before the other faces'
+                        // intersections are worked out
+                        return Err(self.unbridged(kernel, original, collapsed));
                     };
                     let mut stores = NotificationStores {
                         records: &mut *notifications.records,
@@ -2771,8 +2781,8 @@ impl OffsetExecutive {
                             notifications.result_key_of,
                         ))?;
                     if mated.is_none() {
-                        unbridged = unbridged.or(Some(collapsed));
-                        continue;
+                        kernel.check_cancelled(OP_EXTENDED)?;
+                        return Err(self.unbridged(kernel, original, collapsed));
                     }
                     marked.insert(edgeuse);
                     marked.insert(input_edgeuse_mate(original, edgeuse, OP_EXTENDED)?);
@@ -3020,17 +3030,8 @@ impl OffsetExecutive {
                         continue;
                     }
                     if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
-                        unbridged = unbridged.or(Some(collapsed));
+                        return Err(self.unbridged(kernel, original, collapsed));
                     }
-                }
-                if let Some(face) = unbridged {
-                    let distance = self.offset_distance();
-                    let displacement = self
-                        .collapsed_displacements
-                        .iter()
-                        .find(|&&(f, _)| f == face)
-                        .map(|&(_, d)| d);
-                    return Err(collapses(kernel, original, face, distance, displacement));
                 }
             }
 
