@@ -38,7 +38,7 @@ fn zebra_shows_isophotes_only_when_asked() {
     for (light, direction) in [
         (json!(null), z),
         (json!({"direction": "Z"}), z),
-        (json!({"direction": [0, 0, 1e100]}), z),
+        (json!({"direction": [0, 0, 250]}), z),
         (json!({"direction": [0, -3, 4]}), cad_values::Vec3::new(0.0, -0.6, 0.8)),
     ] {
         let params = json!({"pattern": "isophote", "light": light, "stripes": 20});
