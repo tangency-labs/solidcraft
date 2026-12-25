@@ -631,6 +631,8 @@ fn meets_elsewhere<O: ClassObject>(
     edgeuse: O,
     operation: &'static str,
 ) -> Result<SolidError> {
+    dg_log(&format!("only elsewhere, {operation}")); // DIAG
+    if dg_off('d') { return Ok(failed(operation, OffsetFailure::ExtendedEdgeUntrimmed)); } // DIAG
     let face = brep
         .edgeuse_face(edgeuse)?
         .and_then(|face| brep.topology_entity(face));
@@ -1678,6 +1680,8 @@ fn bends_the_other_way<O: ClassObject + Copy>(
     Ok(false)
 }
 
+fn dg_off(c: char) -> bool { std::env::var("SC39008_OFF").is_ok_and(|v| v.contains(c)) } // DIAG
+fn dg_log(m: &str) { if std::env::var("SC39008_LOG").is_ok() { eprintln!("SC39008 {m}"); } } // DIAG
 /// (not upstream, solidcraft#39008) The sign that turns the natural normal of `edgeuse`'s face
 /// into the normal on the side of the face the edge use lies on; `None` without a face use. An
 /// offset edge use lies on the side that corresponds to its original's
@@ -1873,6 +1877,7 @@ fn crosses_the_other_way<O: ClassObject + SolutionObject>(
         return Ok(false);
     };
     let now = crossing.dot(new) * along.signum() * along_use;
+    if turned_over(was, now, sine) { dg_log(&format!("curve was {was:.4} now {now:.4}")); if dg_off('a') { return Ok(false); } } // DIAG
     Ok(turned_over(was, now, sine))
 }
 
@@ -7684,6 +7689,8 @@ impl OffsetGeometryCreation {
                             let t = sol.start.param(0)?;
                             let now = crossing_on(k, brep, executive, *uses, *uvs, t)?
                                 .map(|crossing| crossing.dot(normal) * side);
+                            if now.is_some_and(|now| turned_over(was, now, sine)) { dg_log(&format!("corner {i} was {was:.4} now {now:?} t {t}")); } // DIAG
+                            let now = if dg_off('b') { None } else { now }; // DIAG
                             if now.is_some_and(|now| turned_over(was, now, sine)) {
                                 turned_away = true;
                                 continue;
@@ -8124,6 +8131,8 @@ impl OffsetGeometryCreation {
                     )?,
                     _ => None,
                 };
+                if onward.is_some_and(|o| (o != (ends[0] <= ends[1])) != (distance(out_mid, base_mid) < distance(in_mid, base_mid))) { dg_log(&format!("arc other_arc {other_arc} ends {ends:?} onward {onward:?} period {}", nat_ivl.length())); } // DIAG
+                let onward = if dg_off('c') { None } else { onward }; // DIAG
                 let outside = match onward {
                     Some(onward) => onward != (ends[0] <= ends[1]),
                     None => distance(out_mid, base_mid) < distance(in_mid, base_mid),
@@ -11014,6 +11023,7 @@ impl OffsetGeometryCreation {
         // (#22792) no branch was cut because a seam end waits for the boundaries at the
         // edge's far corner: the edge is mated again once every other edge is
         let pending = claim.is_none() && min_curve.is_none() && executive.take_periodic_pending();
+        if pending { dg_log("mate pending"); } // DIAG
         if pending {
             executive.note_pending_periodic_mate(edgeuse, other_edgeuse);
         }

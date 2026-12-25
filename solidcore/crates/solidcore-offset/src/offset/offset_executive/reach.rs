@@ -5325,6 +5325,7 @@ pub fn local_extension_reach_across(
             Some(s) => exact_class_reading(k, s, tolerance, tori)?,
             None => None,
         };
+        let class = if std::env::var("SC39008_OFF").is_ok_and(|v| v.contains('e')) { None } else { class }; // DIAG
         let was = match class {
             Some(Exact::Plane(t)) => Some(crossing::plane_of(&t)),
             Some(Exact::Quadric(q) | Exact::Torus(q)) => Some(q),
