@@ -1758,7 +1758,7 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("buffered_field", |ui, _| {
         let mut draft = String::from("width / 2");
-        crate::fields::buffered_field(ui, ui.make_persistent_id("gallery_buffered_field"), &mut draft, true);
+        crate::fields::buffered_field(ui, ui.make_persistent_id("gallery_buffered_field"), &mut draft, true, false);
     }),
     element!("slider_with_clamping", |ui, _| {
         crate::fields::slider_with_clamping(ui, &mut 0.6, 0.0..=1.0, Default::default(), false);

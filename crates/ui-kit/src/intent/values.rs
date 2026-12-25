@@ -141,7 +141,7 @@ impl Presenter<'_> {
         let escape = was_focused && ui.input(|i| i.key_pressed(egui::Key::Escape));
         let r = value_row(ui, id, title, |ui| match &v.ty {
             ValueType::Search => crate::search_field(ui, id, &mut edit.buffer, ""),
-            ty => crate::fields::buffered_field(ui, id, &mut edit.buffer, *ty == ValueType::Expression),
+            ty => crate::fields::buffered_field(ui, id, &mut edit.buffer, *ty == ValueType::Expression, *ty != ValueType::Text),
         });
         edit.editor = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
         edit.focused = r.has_focus();

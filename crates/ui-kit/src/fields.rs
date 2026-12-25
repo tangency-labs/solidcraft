@@ -7,7 +7,7 @@ use super::{
 use crate::BackingTooltipExt as _;
 use crate::{Container, Surface};
 use egui::{Response, RichText, Ui, vec2};
-use solidcraft_display_units::typed;
+use solidcraft_display_units::{shown, typed};
 use solidcraft_theme::Tokens;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -605,7 +605,8 @@ pub fn date_field(
 /// Plain single-line field that also accepts horizontal wheel and trackpad input.
 /// Returns (Enter, changed). Tokens: `same as field`.
 pub fn scrollable_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
-    let (enter, changed, _) = editor_with(ui, value, hint, false, 0.0, |ui, edit| scroll_text_edit(ui, row_height(), false, edit.clip_text(false)));
+    let (enter, changed, _) =
+        editor_with(ui, value, hint, false, None, 0.0, |ui, edit| scroll_text_edit(ui, row_height(), false, edit.clip_text(false)));
     (enter, changed)
 }
 
@@ -1485,15 +1486,19 @@ fn editor(ui: &mut Ui, value: &mut String, hint: &str, completion: bool) -> (boo
 
 /// `editor` whose text stops `reserve` points short of its right edge, for controls drawn there.
 fn editor_reserving(ui: &mut Ui, value: &mut String, hint: &str, completion: bool, reserve: f32) -> (bool, bool, Response) {
-    editor_with(ui, value, hint, completion, reserve, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit))
+    let value_font = completion.then(|| egui::FontId::monospace(Tokens::get().font_label));
+    editor_with(ui, value, hint, completion, value_font, reserve, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit))
 }
 
-/// The form editor with a caller-owned draft and widget identity.
-pub(crate) fn buffered_field(ui: &mut Ui, id: egui::Id, value: &mut String, expression: bool) -> Response {
+/// The form editor with a caller-owned draft and widget identity. `number` is a draft that is a
+/// number and no expression, which has no completion; without either flag the draft is words.
+pub(crate) fn buffered_field(ui: &mut Ui, id: egui::Id, value: &mut String, expression: bool, number: bool) -> Response {
     let before = value.clone();
-    let mut response = editor_with(ui, value, "", expression, 0.0, |ui, edit| {
-        let edit = if expression { edit } else { edit.font(egui::FontId::proportional(Tokens::get().font_label)) };
-        ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.id(id))
+    let size = Tokens::get().font_label;
+    let font = if expression { egui::FontId::monospace(size) } else { egui::FontId::proportional(size) };
+    let value_font = (expression || number).then(|| font.clone());
+    let mut response = editor_with(ui, value, "", expression, value_font, 0.0, |ui, edit| {
+        ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.font(font).id(id))
     })
     .2;
     // An accepted completion rewrites the text after the editor answered: report it as a change.
@@ -1503,11 +1508,14 @@ pub(crate) fn buffered_field(ui: &mut Ui, id: egui::Id, value: &mut String, expr
     response
 }
 
+/// `value_font` is the font of a text that holds a value, not words: its negative numbers are
+/// painted with a real minus sign ([`super::value_galley`]).
 fn editor_with(
     ui: &mut Ui,
     value: &mut String,
     hint: &str,
     completion: bool,
+    value_font: Option<egui::FontId>,
     reserve: f32,
     show: impl FnOnce(&mut Ui, egui::TextEdit<'_>) -> Response,
 ) -> (bool, bool, Response) {
@@ -1517,7 +1525,11 @@ fn editor_with(
     let own_arrows = reserve > 0.0;
     let reserve = if !own_arrows && completion { expressions(ui.ctx()).map_or(0.0, |e| e.step_column(ui.ctx())) } else { reserve };
     let font = egui::FontId::monospace(t.font_label);
+    let mut layouter = value_font.map(|font| move |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| super::value_galley(ui, text.as_str(), &font, None));
     let mut edit = text_input(egui::TextEdit::singleline(value)).hint_text(hint).font(font).background_color(t.input_fill()).clip_text(true);
+    if let Some(layouter) = &mut layouter {
+        edit = edit.layouter(layouter);
+    }
     if reserve > 0.0 {
         let inset = t.form_inset.round() as i8;
         edit = edit.margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 });
@@ -1976,7 +1988,7 @@ pub fn text_pair(ui: &mut Ui, label: &str, values: [&mut String; 2], captions: [
     // The enclosing field owns the pair. Display names may change when a preceding item is removed.
     let ids = [0, 1].map(|index| ui.make_persistent_id(("text_pair", index)));
     let editor = |ui: &mut Ui, value: &mut String, index: usize| {
-        editor_with(ui, value, hints[index], false, 0.0, |ui, edit| {
+        editor_with(ui, value, hints[index], false, None, 0.0, |ui, edit| {
             ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.id(ids[index]))
         })
         .0
@@ -2070,7 +2082,7 @@ pub fn cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, in
 /// into it becomes the `-` its readers know. A name, a comment and any other words belong in
 /// [`cell_editor`], which keeps them as typed. Tokens: cell_editor tokens.
 pub fn value_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, invalid: bool) -> Response {
-    let response = cell_editor(ui, id, value, hint, invalid);
+    let response = cell_editor_frame(ui, id, value, hint, invalid, usize::MAX, EditorSurface::Value, 0.0);
     super::fold_typed_minus(&response, value);
     response
 }
@@ -2082,6 +2094,8 @@ pub fn bounded_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: 
 
 enum EditorSurface {
     Form,
+    /// The form's, for a value: its negative numbers are painted with a real minus sign.
+    Value,
     Frameless,
     Shell,
 }
@@ -2120,21 +2134,25 @@ fn cell_editor_frame(
     let height = super::table::cell_control_height(ui);
     let cell_inset = super::table::cell_inset(ui);
     let invalid = invalid || cell_invalid(ui);
-    let cell_frame = matches!(surface, EditorSurface::Form);
+    let value_text = matches!(surface, EditorSurface::Value);
+    let cell_frame = value_text || matches!(surface, EditorSurface::Form);
     let frame = !matches!(surface, EditorSurface::Frameless);
     if matches!(surface, EditorSurface::Shell) {
         t.control_fill = t.field;
         t.form_ink = t.text;
     }
+    let font = if frame { egui::FontId::monospace(t.font_label) } else { egui::FontId::proportional(t.font_label) };
+    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| super::value_galley(ui, text.as_str(), &font, None);
     let editor = text_input(egui::TextEdit::singleline(value))
         .min_size(vec2(0.0, height))
         .char_limit(limit)
         .id(id)
         .hint_text(solidcraft_ui_text::tr_label(hint))
-        .font(if frame { egui::FontId::monospace(t.font_label) } else { egui::FontId::proportional(t.font_label) })
+        .font(font.clone())
         .background_color(if invalid { t.form_error_fill } else { t.input_fill() })
         .text_color(if invalid { t.form_error } else { t.form_ink })
         .clip_text(true);
+    let editor = if value_text { editor.layouter(&mut layouter) } else { editor };
     let editor = if reserve > 0.0 {
         let inset = cell_inset.round() as i8;
         editor.margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 })
@@ -2245,7 +2263,8 @@ pub fn wide_cell_editor(
     let cell = egui::Rect::from_min_size(ui.cursor().min, vec2(dimension(ui.available_width()), height));
     let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
     let font = egui::FontId::monospace(t.font_label);
-    let text_width = ui.fonts_mut(|f| f.layout_no_wrap(value.clone(), font.clone(), t.form_ink)).size().x;
+    let measured = if words { value.clone() } else { shown(value).into_owned() };
+    let text_width = ui.fonts_mut(|f| f.layout_no_wrap(measured, font.clone(), t.form_ink)).size().x;
     let fits = text_width + 2.0 * inset <= cell.width();
     // Closed by `close_larger_cell_editor`, it stays in its cell for the rest of that edit only:
     // the mark is the frame it was last drawn compact in, and it holds while the editor is
@@ -2280,6 +2299,7 @@ pub fn wide_cell_editor(
             .inner_margin(0.0)
             .show(ui, |ui| {
                 ui.set_width(width);
+                let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap: f32| super::value_galley(ui, text.as_str(), &font, Some(wrap));
                 let editor = text_input(egui::TextEdit::multiline(value))
                     .min_size(vec2(0.0, height))
                     .id(id)
@@ -2287,7 +2307,7 @@ pub fn wide_cell_editor(
                     .desired_rows(1)
                     .desired_width(width)
                     .hint_text(solidcraft_ui_text::tr_label(hint))
-                    .font(font)
+                    .font(font.clone())
                     .frame(
                         egui::Frame::NONE
                             .inner_margin(egui::Margin::symmetric(inset as i8, 0))
@@ -2296,6 +2316,7 @@ pub fn wide_cell_editor(
                     )
                     .background_color(if invalid { t.form_error_fill } else { t.input_fill() })
                     .text_color(if invalid { t.form_error } else { t.form_ink });
+                let editor = if words { editor } else { editor.layouter(&mut layouter) };
                 let mut response = ui.add(editor);
                 // The area's first frame is a sizing pass that disables its widgets, and egui
                 // takes the focus from a disabled one: hand it straight back.
@@ -2730,7 +2751,13 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
             let font = egui::TextStyle::Monospace.resolve(ui.style());
             let text_width = [limits.0, limits.1, value.to_f64()]
                 .into_iter()
-                .map(|v| ui.painter().layout_no_wrap((options.format)(v), font.clone(), t.form_ink).size().x.ceil())
+                .map(|v| {
+                    ui.painter()
+                        .layout_no_wrap(shown(&super::number_text(&(options.format)(v))).into_owned(), font.clone(), t.form_ink)
+                        .size()
+                        .x
+                        .ceil()
+                })
                 .fold(0.0, f32::max);
             let editor_width = (text_width + ui.spacing().button_padding.x * 2.0).max(ui.spacing().interact_size.x);
             (editor_width + ui.spacing().item_spacing.x).max(t.space_24 * 2.0 + t.space_4)
@@ -2749,9 +2776,12 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
         // The value box reads its text back when it loses the keyboard, and that text is the
         // value rounded for display: text nobody edited must not replace the value.
         let edited = ui.next_auto_id().with("sc_slider_edited");
-        let shown = Rc::new(RefCell::new(String::new()));
+        let value_box = edited.with("value_box");
+        let current = Rc::new(RefCell::new(String::new()));
         if options.show_value {
-            let (current, ctx) = (Rc::clone(&shown), ui.ctx().clone());
+            let (text_now, ctx) = (Rc::clone(&current), ui.ctx().clone());
+            let (format_ctx, box_rect) = (ui.ctx().clone(), ui.data(|data| data.get_temp::<egui::Rect>(value_box)));
+            let slider_layer = ui.layer_id();
             let suffix = format_suffix(options.format);
             // Match egui's effective step and integer mode: `Slider::new` enables integer
             // mode (`step = 1.0`) for integral `T`, `step_by` overrides that unless
@@ -2760,15 +2790,21 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
             let step = if options.integer { Some(1.0) } else { options.step.or(T::INTEGRAL.then_some(1.0)) };
             widget = widget
                 .custom_formatter(move |v, _| {
-                    let text = (options.format)(v);
-                    current.borrow_mut().clone_from(&text);
-                    text
+                    let text = super::number_text(&(options.format)(v));
+                    text_now.borrow_mut().clone_from(&text);
+                    // As in `add_number`: `-` while the value box has the keyboard, a real minus sign
+                    // otherwise. egui gives the box an id of its own, so it is known by its place.
+                    let editing = format_ctx
+                        .memory(|memory| memory.focused())
+                        .and_then(|id| format_ctx.read_response(id))
+                        .is_some_and(|focused| focused.layer_id == slider_layer && box_rect.is_some_and(|rect| rect.contains(focused.rect.center())));
+                    if editing { text } else { shown(&text).into_owned() }
                 })
                 .custom_parser(move |text| {
                     // Text that matches what is shown counts only when keys made it so: one more
                     // edit of edited text, or several in this frame. Without one it is the shown
                     // text itself (also regenerated, as after an `f32` round trip).
-                    if *shown.borrow() == text {
+                    if *current.borrow() == text {
                         let keys = ctx.input(|i| i.events.iter().filter(|event| edits_text(event)).count());
                         let was_edited = ctx.data(|data| data.get_temp::<bool>(edited).unwrap_or(false));
                         if keys == 0 || (keys == 1 && !was_edited) {
@@ -2808,6 +2844,10 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
             ui.data_mut(|data| data.remove::<bool>(edited));
         }
         let slider = egui::Rect::from_min_size(response.rect.min, vec2(ui.spacing().slider_width, response.rect.height()));
+        if options.show_value {
+            let rect = egui::Rect::from_min_max(slider.right_top(), response.rect.max);
+            ui.data_mut(|data| data.insert_temp(value_box, rect));
+        }
         // egui 0.36.2 paints the rail, then the circular handle, then the value editor.
         // Suppress only a positively identified pair added by this widget. A backing
         // rectangle would flatten translucent/blurred parents. Unexpected painting
@@ -3323,9 +3363,17 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
     let t = Tokens::get();
     // Its frame's side margins are the theme's text-edit padding.
     let margins = 2.0 * ui.spacing().button_padding.x;
-    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0, margins);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = grown_width(ui, value, &font, t.space_24 * 3.0, margins);
+    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| super::value_galley(ui, text.as_str(), &font, None);
     // At least that wide: in an area the space left is last frame's width, which can't grow.
-    let mut edit = egui::TextEdit::singleline(value).id(id).desired_width(width).min_size(vec2(width, 0.0)).background_color(t.input_fill());
+    let mut edit = egui::TextEdit::singleline(value)
+        .id(id)
+        .desired_width(width)
+        .min_size(vec2(width, 0.0))
+        .background_color(t.input_fill())
+        .font(font.clone())
+        .layouter(&mut layouter);
     if !hint.is_empty() {
         edit = edit.hint_text(solidcraft_ui_text::tr_label(hint).to_owned());
     }
@@ -3357,7 +3405,7 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
 /// last character. Narrower, the field slides its text left while it is edited and cuts off its
 /// first character (#21922).
 fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32, room: f32) -> f32 {
-    let text = ui.fonts_mut(|fonts| fonts.layout_no_wrap(value.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
+    let text = ui.fonts_mut(|fonts| fonts.layout_no_wrap(shown(value).into_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
     (text + room).clamp(base, base * 3.0)
 }
 
@@ -3371,6 +3419,7 @@ pub fn placement_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str
     let size = vec2(grown_width(ui, value, &font, placement_base(), 2.0 * t.form_inset), placement_field_content_size(ui, value).y);
     // egui 0.37 floors a text edit's height at the theme's interact height: lower it for this one.
     let interact = std::mem::replace(&mut ui.spacing_mut().interact_size.y, size.y);
+    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| super::value_galley(ui, text.as_str(), &font, None);
     let mut response = ui.add(
         text_input(egui::TextEdit::singleline(value))
             .id(id)
@@ -3378,7 +3427,8 @@ pub fn placement_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str
             .desired_width(size.x)
             .return_key(None)
             .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, ..Default::default() })
-            .font(font)
+            .font(font.clone())
+            .layouter(&mut layouter)
             .background_color(t.input_fill())
             .text_color(t.form_ink)
             .clip_text(true),

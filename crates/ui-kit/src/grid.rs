@@ -24,7 +24,7 @@ use std::borrow::Cow;
 
 use crate::BackingTooltipExt as _;
 use egui::{Event, Key, Response, Ui, vec2};
-use solidcraft_display_units::typed;
+use solidcraft_display_units::{shown as with_minus, typed};
 use solidcraft_theme::Tokens;
 
 use super::grid_tsv::{read_tsv, write_tsv};
@@ -281,7 +281,8 @@ pub trait GridSource {
     fn editor(&mut self, ui: &mut Ui, row: usize, col: usize, id: egui::Id, text: &mut String) -> CellEditor {
         let invalid = self.message(row, col).is_some_and(|(_, error)| error);
         let expression = matches!(self.kind(row, col), Some(CellKind::Expression));
-        let response = crate::cell_editor(ui, id, text, "", invalid);
+        let value = self.kind(row, col).or_else(|| self.columns().get(col).map(|column| column.kind.clone())).is_some_and(|kind| kind.is_value());
+        let response = if value { crate::value_cell_editor(ui, id, text, "", invalid) } else { crate::cell_editor(ui, id, text, "", invalid) };
         let taken = expression && crate::expressions(ui.ctx()).is_some_and(|e| e.complete(ui, &response, text));
         CellEditor { response, taken }
     }
@@ -905,12 +906,13 @@ fn draw_cell<S: GridSource>(
         };
         let font = cell_font();
         let text_rect = rect.shrink2(vec2(inset, 0.0));
+        let painted = painted(&kind, &text);
         if matches!(kind, CellKind::Number { .. }) {
-            let width = ui.painter().layout_no_wrap(text.clone(), font.clone(), ink).size().x.min(text_rect.width());
+            let width = ui.painter().layout_no_wrap(painted.to_string(), font.clone(), ink).size().x.min(text_rect.width());
             let right = egui::Rect::from_min_max(egui::pos2(text_rect.right() - width, text_rect.top()), text_rect.max);
-            super::text::paint_text(ui, right, &text, font, ink, false);
+            super::text::paint_text(ui, right, &painted, font, ink, false);
         } else {
-            super::text::paint_text(ui, text_rect, &text, font, ink, false);
+            super::text::paint_text(ui, text_rect, &painted, font, ink, false);
         }
     }
     if let Some(drawn) = &drawn {
@@ -952,7 +954,7 @@ fn draw_cell<S: GridSource>(
         if response.double_clicked() {
             clicks.push(Click::Edit { row, col, caret: Caret::All });
         } else if response.clicked() && cell.column.edit_on_click {
-            let caret = response.interact_pointer_pos().map_or(Caret::End, |pos| Caret::At(caret_at(ui, &text, rect, pos)));
+            let caret = response.interact_pointer_pos().map_or(Caret::End, |pos| Caret::At(caret_at(ui, &painted(&kind, &text), rect, pos)));
             clicks.push(Click::Edit { row, col, caret });
         }
     }
@@ -963,6 +965,12 @@ fn draw_cell<S: GridSource>(
 fn cell_name(cell: &Cell<'_>) -> String {
     let column = if cell.column.label.is_empty() { cell.column.key.as_str() } else { solidcraft_ui_text::tr_label(&cell.column.label) };
     format!("{column}, {}", cell.key)
+}
+
+/// What a cell of `kind` paints for its `text`: a value has a real minus sign on its negative
+/// numbers. The cell still copies and edits `text`.
+fn painted<'a>(kind: &CellKind, text: &'a str) -> Cow<'a, str> {
+    if kind.is_value() { with_minus(text) } else { Cow::Borrowed(text) }
 }
 
 /// The font a text cell is drawn, hit-tested and measured (`ContentWidth::cell_text`) in.
