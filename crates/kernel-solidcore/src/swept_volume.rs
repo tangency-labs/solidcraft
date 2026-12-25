@@ -18,12 +18,13 @@ pub fn swept_volume(b: &Body, motion: &SolidMotion) -> Result<Body> {
 }
 
 /// [`swept_volume`] where the kernel joins it directly (`solidcore_ops`' `swept_volume_direct`):
-/// refused where only a slower way round would join it.
+/// refused where only a slower way round would join it, and so not tried a second time either: its
+/// caller goes on with [`swept_parts`].
 ///
 /// # Errors
 /// As [`swept_volume`].
 pub fn swept_volume_direct(b: &Body, motion: &SolidMotion) -> Result<Body> {
-    swept(b, motion, solidcore_ops::swept_volume::swept_volume_direct).and_then(|s| held(&s))
+    swept_once(b, motion, solidcore_ops::swept_volume::swept_volume_direct).and_then(|s| held(&s))
 }
 
 /// The parts of [`swept_volume`], apart (`solidcore_ops`' `swept_parts`): `b` where it starts and
@@ -35,10 +36,16 @@ pub fn swept_parts(b: &Body, motion: &SolidMotion) -> Result<Vec<Body>> {
     swept(b, motion, solidcore_ops::swept_volume::swept_parts)?.iter().map(held).collect()
 }
 
+/// [`swept_once`], and once more without its intersections' steps past a side where it is refused
+/// after one was taken ([`crate::steps_past_sides::settled_at_once`], #39512).
+fn swept<T>(b: &Body, motion: &SolidMotion, sweep: fn(&solidcore_ops::Body, &Motion) -> solidcore_ops::Result<T>) -> Result<T> {
+    crate::steps_past_sides::settled_at_once(|| swept_once(b, motion, sweep), |r| r.as_ref().err())
+}
+
 /// `sweep` of `b` under `motion`, its refusals made the kernel's own error. Refused with a crossing
 /// the kernel added, it is done once more without ([`solidcore_ops::session::settling_crossings`]):
 /// these calls do not go through `solidcraft_smlib`, which does so for the others (#39214).
-fn swept<T>(b: &Body, motion: &SolidMotion, sweep: fn(&solidcore_ops::Body, &Motion) -> solidcore_ops::Result<T>) -> Result<T> {
+fn swept_once<T>(b: &Body, motion: &SolidMotion, sweep: fn(&solidcore_ops::Body, &Motion) -> solidcore_ops::Result<T>) -> Result<T> {
     b.require_brep("swept volume")?;
     let form = b.ops_body().ok_or_else(|| KernelError::Failed("swept volume: the kernel could not take the body".into()))?;
     let (ops, _) = &*form;
@@ -63,7 +70,8 @@ fn held(swept: &solidcore_ops::Body) -> Result<Body> {
 /// The swept volume of `b` carried along `path` without turning (`solidcore_ops`'
 /// `swept_volume_along_curve`: a ball's canal, a solid of revolution upright along a planar
 /// path), each span handed over as solidcore's exact curve. solidcore certifies the path first:
-/// one that bends tighter than the body or comes back within its size of itself is refused.
+/// one that bends tighter than the body or comes back within its size of itself is refused. A
+/// refusal is tried once more as [`swept_volume`]'s is ([`crate::steps_past_sides::settled_at_once`]).
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a body, a path or a span solidcore refuses by name (its reason
@@ -74,13 +82,16 @@ pub fn swept_volume_along(b: &Body, path: &[crate::PathSeg]) -> Result<Body> {
     let (ops, _) = &*form;
     let curves = path.iter().map(crate::smlib_sweeps::path_curve).collect::<Result<Vec<_>>>()?;
     let along = || solidcore_ops::swept_volume::swept_volume_along_curve(ops, &curves);
-    let swept = solidcore_ops::session::settling_crossings(along).map_err(|e| match e {
-        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(why.into()),
-        solidcore_ops::Error::Argument => {
-            KernelError::Invalid("swept volume along a path: an empty path, or one whose start gives no direction".into())
-        }
-        e => KernelError::Failed(format!("swept volume: {e}")),
-    })?;
+    let once = || {
+        solidcore_ops::session::settling_crossings(along).map_err(|e| match e {
+            solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(why.into()),
+            solidcore_ops::Error::Argument => {
+                KernelError::Invalid("swept volume along a path: an empty path, or one whose start gives no direction".into())
+            }
+            e => KernelError::Failed(format!("swept volume: {e}")),
+        })
+    };
+    let swept = crate::steps_past_sides::settled_at_once(once, |r| r.as_ref().err())?;
     let (record, _) = swept.to_record().map_err(|e| KernelError::Failed(format!("swept volume: {e}")))?;
     Body::from_record(record)
 }

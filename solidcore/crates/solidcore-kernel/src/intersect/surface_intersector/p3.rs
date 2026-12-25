@@ -1798,7 +1798,8 @@ impl SurfaceIntersector<'_> {
     /// back, and the step would run past the part outside.
     ///
     /// Only on surfaces with `C0` knot lines, whose stops leave the short steps that run into
-    /// this; every other trace keeps its steps.
+    /// this; every other trace keeps its steps. It is noted, and an operation refused with it
+    /// is done again without ([`crate::kernel::StepsPastSides`], tangency-labs/solidcraft#39614).
     fn step_past_clip(
         &mut self,
         k: &Kernel,
@@ -1808,6 +1809,9 @@ impl SurfaceIntersector<'_> {
         lines: &[KnotLines; 2],
         res: NextPoint,
     ) -> Result<NextPoint> {
+        if k.steps_past_sides().are_left_out() {
+            return Ok(res);
+        }
         let near = self.point(next)?.clone();
         let reached = if res.clipped && res.found_good_point {
             if Self::on_knot_line(lines, &near) {
@@ -1858,6 +1862,7 @@ impl SurfaceIntersector<'_> {
                 && far.curve_parameter > reached + self.this_approx_tol_3d
             {
                 full.clipped |= surfaces.into_iter().any(|s| far.is_on_domain_side(s));
+                k.steps_past_sides().note();
                 return Ok(full);
             }
         }
@@ -1878,7 +1883,10 @@ impl SurfaceIntersector<'_> {
         lines: &[KnotLines; 2],
         res: NextPoint,
     ) -> Result<NextPoint> {
-        if !res.found_good_point || self.knot_departure.is_some() {
+        if !res.found_good_point
+            || self.knot_departure.is_some()
+            || k.steps_past_sides().moves_are_left_out()
+        {
             return Ok(res);
         }
         let near = self.point(next)?.clone();
@@ -1928,6 +1936,7 @@ impl SurfaceIntersector<'_> {
             };
             let tested = self.check_next_span(k, prev, next, &prev_tsp, on_line, to_line);
             if let Some(tested) = ignored(tested)?.filter(|t| t.found_good_point) {
+                k.steps_past_sides().note_move();
                 return Ok(tested);
             }
             *self.point_mut(next)? = near.clone();
@@ -1961,6 +1970,9 @@ impl SurfaceIntersector<'_> {
     /// the curve would end twice within the tolerance (tangency-labs/solidcraft#38881).
     pub(crate) fn put_starts_on_knot_lines(&mut self, k: &Kernel) -> Result<()> {
         self.knot_line_starts.clear();
+        if k.steps_past_sides().moves_are_left_out() {
+            return Ok(());
+        }
         let lines = self.trace_knot_lines(k)?;
         if lines.iter().all(KnotLines::is_empty) {
             return Ok(());
@@ -2039,6 +2051,7 @@ impl SurfaceIntersector<'_> {
             let placed = self.compute_point_values(k, uvs, &mut on_line, Some(&start), None);
             if ignored(placed)?.is_some() && on_line.point_type == IntersectionPointType::Crossing {
                 *self.point_mut(id)? = on_line;
+                k.steps_past_sides().note_move();
                 if knot {
                     self.knot_line_starts.push(id);
                 }

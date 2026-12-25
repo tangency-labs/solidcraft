@@ -1,0 +1,1 @@
+blend: a fillet that is refused after a traced curve went on past a surface's side or on to a crease is done again without that (#38881, #39512)

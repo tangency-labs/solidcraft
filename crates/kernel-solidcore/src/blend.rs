@@ -351,8 +351,14 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     fillet_turning(body, edges, radius, FilletTurn::Mitre)
 }
 
-/// [`fillet`], its rounds turning at side edges as `turn` says.
+/// [`fillet`], its rounds turning at side edges as `turn` says. Refused after an intersection was
+/// moved on past a side or on to a crease, it is done once more without that
+/// ([`crate::steps_past_sides::settled`], #38881).
 pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Body> {
+    crate::steps_past_sides::settled(|| fillet_turning_once(body, edges, radius, turn), |r| r.as_ref().err())
+}
+
+fn fillet_turning_once(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
     let out = crate::blend_smlib::fillet(body, edges, radius, turn).and_then(|b| closed(body, b));
@@ -367,8 +373,13 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// face on ([`concave_overflow_round`]), and the round of a closed loop of edges round a boss's
 /// foot by carrying the foot's face on ([`concave_loop_round`]). Where SMLib refuses several
 /// edges together, the picks whose round carries a face on are rounded one at a time, after the
-/// others ([`lone_rounds_in_turn`]). Where none of that applies, SMLib's error.
+/// others ([`lone_rounds_in_turn`]). Where none of that applies, all of it once more as
+/// [`fillet_turning`] does, and then SMLib's error.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    crate::steps_past_sides::settled(|| fillet_removing_once(body, edges, radius, turn), |r| r.as_ref().err())
+}
+
+fn fillet_removing_once(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
     let mut op = attempts::begin("app.fillet");

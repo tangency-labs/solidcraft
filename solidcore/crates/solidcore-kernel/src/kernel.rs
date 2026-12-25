@@ -217,6 +217,82 @@ pub struct ContactReadings {
     crossings: AddedCrossings,
 }
 
+/// Whether an operation's intersections step past the place where a surface's side cuts a step off
+/// (`SurfaceIntersector::step_past_clip`), and whether one did (not upstream,
+/// tangency-labs/solidcraft#39614). A curve that only touches the side has to go on past it. One
+/// that runs along the side, on a boundary two bodies share, may end there or go on, and no test at
+/// the place tells which: some booleans close only with the step and others only without. A clone
+/// notes into the same record, so what an operation's worker threads did is known to the caller
+/// that made it.
+///
+/// The same holds of the other ways a traced curve is moved on to a place a few tolerances ahead
+/// (its moves): a step or a start point put on a `C0` knot line (`step_onto_knot_line`,
+/// `put_starts_on_knot_lines`), and an end run on to where two surfaces touch on a side
+/// (`node_ends::settled_end`); tangency-labs/solidcraft#38881, #39512. They are noted apart. An
+/// operation of many booleans that is refused is done again without either
+/// (`session::settling_moved_curves` in solidcore-ops).
+#[derive(Clone, Debug, Default)]
+pub struct StepsPastSides {
+    left_out: bool,
+    moves_left_out: bool,
+    taken: Arc<AtomicBool>,
+    moved: Arc<AtomicBool>,
+}
+
+impl StepsPastSides {
+    /// No such step is taken.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// No such step is taken, and no other move made.
+    #[must_use]
+    pub fn moves_left_out() -> Self {
+        Self {
+            moves_left_out: true,
+            ..Self::left_out()
+        }
+    }
+
+    /// Whether the other moves are left out.
+    #[must_use]
+    pub const fn moves_are_left_out(&self) -> bool {
+        self.moves_left_out
+    }
+
+    /// Notes that one of the other moves was made.
+    pub fn note_move(&self) {
+        self.moved.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether one of the other moves was made.
+    #[must_use]
+    pub fn any_move(&self) -> bool {
+        self.moved.load(Ordering::Relaxed)
+    }
+
+    /// Whether such steps are left out.
+    #[must_use]
+    pub const fn are_left_out(&self) -> bool {
+        self.left_out
+    }
+
+    /// Notes that such a step was taken.
+    pub fn note(&self) {
+        self.taken.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some such step was taken.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.taken.load(Ordering::Relaxed)
+    }
+}
+
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
 /// control points instead (`surface::surface::plane_crossings`, not upstream,
 /// tangency-labs/solidcraft#36862): whether an operation's intersections add them, and whether
@@ -590,6 +666,9 @@ pub struct Caches {
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
     pub(crate) contacts: ContactReadings,
+    /// Not upstream (tangency-labs/solidcraft#39614): whether intersections step past a side that
+    /// cuts a step off, and whether one did ([`Kernel::set_steps_past_sides`]).
+    pub(crate) past_sides: StepsPastSides,
 }
 
 impl Default for Caches {
@@ -615,6 +694,7 @@ impl Default for Caches {
             took_rim_reach: Cell::new(false),
             trace_ends: TraceEnds::default(),
             contacts: ContactReadings::default(),
+            past_sides: StepsPastSides::default(),
         }
     }
 }
@@ -640,6 +720,7 @@ impl Caches {
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
             contacts: self.contacts.clone(),
+            past_sides: self.past_sides.clone(),
             ..Self::default()
         };
     }
@@ -3285,6 +3366,7 @@ impl Kernel {
                 trace_ends: k.caches.trace_ends.clone(),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
+                past_sides: k.caches.past_sides.clone(),
                 ..Caches::default()
             },
             context: context.metadata_copy(),
@@ -3603,6 +3685,18 @@ impl Kernel {
     /// Reads such contacts by `readings` from now on ([`Kernel::contact_readings`]).
     pub fn set_contact_readings(&mut self, readings: ContactReadings) {
         self.caches.contacts = readings;
+    }
+
+    /// Whether this kernel's intersections step past a side that cuts a step off, and where they
+    /// note that one did ([`StepsPastSides`]).
+    #[must_use]
+    pub const fn steps_past_sides(&self) -> &StepsPastSides {
+        &self.caches.past_sides
+    }
+
+    /// Takes such steps as `steps` says from now on ([`Kernel::steps_past_sides`]).
+    pub fn set_steps_past_sides(&mut self, steps: StepsPastSides) {
+        self.caches.past_sides = steps;
     }
 
     /// Not upstream (tangency-labs/solidcraft#38397): with `always`, two UV trims that miss each
