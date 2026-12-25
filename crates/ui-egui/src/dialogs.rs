@@ -1023,6 +1023,8 @@ pub struct Dialog {
     pub focus: bool,
     /// Last focused value editor, shared by the form and its on-canvas value box.
     value_focus: Option<egui::Id>,
+    /// The form's value field last in use, there or in its box in the view.
+    value_in_use: Option<egui::Id>,
     /// Whether any widget held keyboard focus at the end of the previous frame.
     pub(crate) had_keyboard_focus: bool,
     /// A viewport press or click returns the keyboard after selection and canvas updates.
@@ -1568,6 +1570,7 @@ impl Dialog {
             default_material: Default::default(),
             focus: true,
             value_focus: None,
+            value_in_use: None,
             had_keyboard_focus: false,
             restore_value_focus: false,
             awaiting_pick: false,
@@ -7136,10 +7139,26 @@ fn value_field_in_use(d: &Dialog, fields: &[(egui::Id, usize)]) -> Option<(egui:
 }
 
 /// The value field a message under the form leaves in view: the one that had the keyboard, else the
-/// one whose value the box in the view shows.
-fn value_field_to_keep(d: &Dialog, fields: &[(egui::Id, usize)]) -> Option<egui::Id> {
-    let typed = fields.iter().find(|(id, _)| Some(*id) == d.value_focus);
-    typed.or_else(|| fields.get(crate::dialogs_move::value_editor(d, fields.len()))).map(|(id, _)| *id)
+/// one whose value is typed in its box in the view. While neither is, as when a click in the view
+/// took the keyboard, the last one that was, else the first.
+fn value_field_to_keep(ctx: &egui::Context, d: &mut Dialog, fields: &[(egui::Id, usize)]) -> Option<egui::Id> {
+    let drawn = |id: Option<egui::Id>| id.filter(|id| fields.iter().any(|(field, _)| field == id));
+    let boxed = match crate::dialogs_move::value_editor(d, fields.len()) {
+        Some(at) => fields.get(at).map(|(id, _)| *id),
+        None => value_field_of_box(ctx, fields),
+    };
+    if let Some(id) = drawn(d.value_focus).or(boxed) {
+        d.value_in_use = Some(id);
+    }
+    drawn(d.value_in_use).or_else(|| fields.first().map(|(id, _)| *id))
+}
+
+/// The form's field for the value box in the view that has the keyboard, by the label both have:
+/// Distance 2 of an Extrude to two sides has a box of its own.
+fn value_field_of_box(ctx: &egui::Context, fields: &[(egui::Id, usize)]) -> Option<egui::Id> {
+    let label = crate::canvas::typed_box(ctx)?;
+    let row = crate::scenario::rect_of(&format!("dialog:widget:{label}"))?;
+    fields.iter().map(|(id, _)| *id).find(|id| ctx.read_response(*id).is_some_and(|field| row.contains(field.rect.center())))
 }
 
 fn refusal_shown_id() -> egui::Id {
@@ -8932,7 +8951,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 };
                 let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
-                if let Some(field) = value_field_to_keep(d, &fields).filter(|_| keeps_value_in_view(app, d, ui)) {
+                if let Some(field) = value_field_to_keep(ctx, d, &fields).filter(|_| keeps_value_in_view(app, d, ui)) {
                     crate::ui_kit::note_field_in_use(ctx, field);
                 }
                 value_fields = fields;

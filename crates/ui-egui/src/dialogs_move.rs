@@ -2056,12 +2056,15 @@ fn fields(d: &Dialog) -> &'static [usize] {
     }
 }
 
-/// Which of the form's `editors` value fields, in the order they are drawn, holds the value the box
-/// shows: a move's rows stand in the box's Tab order. The first where a joint holds some of them, as
-/// those take no text and are not counted.
-pub(crate) fn value_editor(d: &Dialog, editors: usize) -> usize {
+/// Which of the form's `editors` value fields, in the order they are drawn, holds the value a move's
+/// box shows: its rows stand in the box's Tab order. None where a joint holds some of them, as those
+/// take no text and are not counted, and for any other command.
+pub(crate) fn value_editor(d: &Dialog, editors: usize) -> Option<usize> {
     let fields = fields(d);
-    if editors < fields.len() { 0 } else { fields.iter().position(|f| *f == value_field(d)).unwrap_or(0) }
+    if fields.len() < 2 || editors < fields.len() {
+        return None;
+    }
+    fields.iter().position(|f| *f == value_field(d))
 }
 
 /// Show the next (`step` 1) or previous (`step` -1) value in the box, round the type's values.

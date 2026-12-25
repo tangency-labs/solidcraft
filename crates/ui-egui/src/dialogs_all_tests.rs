@@ -6025,9 +6025,19 @@ fn extrude_two_sides_canvas_tab_moves_directly_from_distance_to_distance_2() {
     h.ctx.memory_mut(|m| m.request_focus(first));
     h.frames(1);
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(first));
+    // The field of the form that a message under it leaves in view (#39149): the box's own.
+    let keeps = |h: &mut Harness, label: &str| {
+        h.frames(2);
+        let (_, kept) = h.ctx.data(|d| d.get_temp::<(u64, egui::Id)>(egui::Id::unique("sc_field_in_use"))).expect("the field to keep");
+        let kept = h.ctx.read_response(kept).expect("a field of the form").rect;
+        let row = scenario::rect_of(&format!("dialog:widget:{label}")).expect("the value's field");
+        assert!(row.expand(1.0).contains(kept.center()), "{label} at {row:?}, not {kept:?}");
+    };
+    keeps(&mut h, "Distance");
 
     h.step(&json!({"key": "Tab"})).unwrap();
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(second), "Tab from canvas Distance should focus canvas Distance 2");
+    keeps(&mut h, "Distance 2");
     h.step(&json!({"key": "A", "cmd": true})).unwrap();
     h.step(&json!({"text": "25"})).unwrap();
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Extrude { distance2, .. } if distance2 == "25"));
