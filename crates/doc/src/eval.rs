@@ -21665,7 +21665,8 @@ fn hole_spots_before_moves<'a>(
     // The origin and axes a reference names stay where they are while its edges move with the
     // body, so they are resolved as carried with it: the spot then moves with the body as a
     // whole, and taking it back gives the spot as drawn (#34880 review).
-    let carry = if hole_references(f).is_empty() { None } else { moves_since(doc, st, f, own, copier) };
+    // All of it is in the frame the hole is kept in, as its edges are ([`moves_where_kept`]).
+    let carry = if hole_references(f).is_empty() { None } else { moves_where_kept(doc, st, f, own, copier) };
     let (mut spots, mut dir) = hole_spots_raw(doc, vals, st, f, None, carry.as_ref())?;
     if let Some(back) = carry.as_ref().and_then(crate::mat_inverse) {
         for spot in &mut spots {
@@ -21680,6 +21681,25 @@ fn hole_spots_before_moves<'a>(
         }
     }
     Ok((spots, dir))
+}
+
+/// The frame a source placed by references is kept in, in the copies' component `own`'s frame
+/// ([`kept_in`]): its edges are found there, and its base or spot is resolved there. `None` where
+/// that is `own`'s frame, and for a source without references.
+fn references_kept_in(doc: &Document, st: &ModelState, src: &Feature, own: u64) -> Option<Mat> {
+    if hole_references(src).is_empty() { None } else { kept_in(doc, st, own, src) }
+}
+
+/// The motion of [`moves_since`] as it acts where a source placed by references is kept: taken as
+/// it is in `own`'s frame, a pattern made in the root of a boss in a component placed 100 mm away
+/// turned the boss about the wrong point, and its copy stood beside the part (#34880 review).
+/// Pinned by `copies_of_a_source_in_a_placed_component_follow_a_move_of_its_body`.
+fn moves_where_kept(doc: &Document, st: &ModelState, src: &Feature, own: u64, within: Option<usize>) -> Option<Mat> {
+    let motion = moves_since(doc, st, src, own, within)?;
+    match references_kept_in(doc, st, src, own) {
+        Some(at) => moved_in(&motion, &at).ok(),
+        None => Some(motion),
+    }
 }
 
 /// Whether [`hole_spots_raw`] gives a hole's drill direction carried by the Moves it is given: a
@@ -21703,10 +21723,19 @@ fn hole_dir_was_mirrored(vals: &BTreeMap<String, Value>, f: &Feature, dir: Vec3)
 /// The carry of `src`'s copies (`carried`, from [`moves_since`]), moving them once: a Cylinder
 /// or Cone placed by reference edges is rebuilt where its edges are now, so its base is first
 /// taken back to where the Moves found it ([`referenced_base_back`]). Replay and the pattern
-/// seed take it alike (#32379 review).
-fn carried_once(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature, carried: Option<Mat>) -> Option<Mat> {
+/// seed take it alike (#32379 review). `carried` and the result are in `own`'s frame; the base is
+/// resolved where the source is kept ([`references_kept_in`]).
+fn carried_once(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature, own: u64, carried: Option<Mat>) -> Option<Mat> {
     let c = carried?;
-    Some(referenced_base_back(vals, st, src, &c).map_or(c, |back| crate::mat_mul(&c, &back)))
+    let back = match references_kept_in(doc, st, src, own) {
+        Some(at) => moved_in(&c, &at)
+            .ok()
+            .and_then(|there| referenced_base_back(vals, st, src, &there))
+            .zip(crate::mat_inverse(&at))
+            .map(|(back, inverse)| crate::mat_mul(&crate::mat_mul(&at, &back), &inverse)),
+        None => referenced_base_back(vals, st, src, &c),
+    };
+    Some(back.map_or(c, |back| crate::mat_mul(&c, &back)))
 }
 
 /// A Cylinder or Cone placed by reference edges is rebuilt where its edges are now, so the Moves
@@ -28342,13 +28371,20 @@ pub fn pattern_marker_info_within(
         if copies.is_empty() {
             continue;
         }
+        // The spots and tools of a source placed by references are in the frame it is kept in, and
+        // so are the faces its markers go on: each copy is made there, and its marker brought back
+        // (#34880 review).
+        let kept = references_kept_in(doc, st, src, component);
+        let placed_there = |m: &Mat| kept.as_ref().map_or(Ok(*m), |at| moved_in(m, at));
+        let shown = |ends: [Vec3; 2]| kept.as_ref().map_or(ends, |at| ends.map(|p| crate::apply_point(at, p)));
         if matches!(src.kind, FeatureKind::Hole { .. }) {
             let keys = pattern_members::hole_keys(st, src);
             budget(copies.len().checked_mul(keys.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
             let (spots, dir) = hole_spots_before_moves(doc, &vals, st, src, component, copier)?;
             let side = pattern_hole_side(st, src);
             for copy in &copies {
-                let d = pattern_hole_direction(st, src, &copy.transform, &spots, dir, side)?;
+                let transform = placed_there(&copy.transform)?;
+                let d = pattern_hole_direction(st, src, &transform, &spots, dir, side)?;
                 for (index, spot) in spots.iter().enumerate() {
                     let Some(key) = keys.get(index).and_then(Option::as_ref) else {
                         unavailable_members += 1;
@@ -28357,8 +28393,8 @@ pub fn pattern_marker_info_within(
                     if !copy.keeps(Some(key)) {
                         continue;
                     }
-                    let moved = crate::apply_point(&copy.transform, spot.at);
-                    let positions = pattern_markers::hole_positions(st, src, moved, d);
+                    let moved = crate::apply_point(&transform, spot.at);
+                    let positions = shown(pattern_markers::hole_positions(st, src, moved, d));
                     markers.push(copy.slot.marker(FeatureId(src.id), index, key.clone(), positions));
                 }
             }
@@ -28367,6 +28403,7 @@ pub fn pattern_marker_info_within(
             let seed = pattern_tool_positions(doc, &vals, st, component, src, body_undo_from, copier)?;
             budget(copies.len().checked_mul(seed.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
             for copy in &copies {
+                let transform = placed_there(&copy.transform)?;
                 for (index, (key, anchors)) in seed.iter().enumerate() {
                     let Some(key) = key else {
                         unavailable_members += 1;
@@ -28375,8 +28412,8 @@ pub fn pattern_marker_info_within(
                     if !copy.keeps(Some(key)) {
                         continue;
                     }
-                    let positions = anchors.map(|point| crate::apply_point(&copy.transform, point));
-                    let positions = pattern_markers::clip_cut_positions(st, src, positions);
+                    let positions = anchors.map(|point| crate::apply_point(&transform, point));
+                    let positions = shown(pattern_markers::clip_cut_positions(st, src, positions));
                     markers.push(copy.slot.marker(FeatureId(src.id), index, key.clone(), positions));
                 }
             }
@@ -28434,7 +28471,12 @@ fn pattern_seed_center(
             }
             // Where the Moves after it carried it, as its copies are (#32379 review): a seed
             // drawn at X = 20 and moved by -50 is measured from X = -30.
-            let carry = carried_once(vals, st, src, moves_since(doc, st, src, component, copier));
+            let carry = carried_once(doc, vals, st, src, component, moves_since(doc, st, src, component, copier));
+            // from where a source placed by references is kept to the authoring frame, then carried
+            let carry = match (carry, references_kept_in(doc, st, src, component)) {
+                (Some(carry), Some(at)) => Some(crate::mat_mul(&carry, &at)),
+                (carry, at) => carry.or(at),
+            };
             let mut seed = solidcraft_geom::Aabb3::EMPTY;
             if matches!(src.kind, FeatureKind::Hole { .. }) {
                 // each spot where the Moves took it: the image of their box under a rotation
@@ -30858,7 +30900,7 @@ fn copy_plan<'a>(
             } else {
                 (moves_since(doc, st, src, own, within), None)
             };
-            let carried = carried_once(vals, st, src, carried);
+            let carried = carried_once(doc, vals, st, src, own, carried);
             let carry = |m: Mat| carried.map_or(m, |c| crate::mat_mul(&m, &c));
             let Some((inner, inner_mats, excluded)) = copied_features(doc, vals, st, src)? else {
                 if let Some(left) = remaining {
@@ -31009,8 +31051,10 @@ fn pattern_total_extent(
             if tools.is_empty() {
                 return Err(DocError::Invalid(format!("total length has no replayed geometry for feature `{}`; use Quantity and Pitch", src.name)));
             }
-            let frame = tools_component(doc, src).map_or(crate::IDENTITY, |c| component_in(doc, component, c).unwrap_or(crate::IDENTITY));
-            let frame = placed.map_or(frame, |(_, carry)| crate::mat_mul(&carry, &frame));
+            let frame = match placed {
+                Some((_, carry)) => references_kept_in(doc, st, src, component).map_or(carry, |at| crate::mat_mul(&carry, &at)),
+                None => tools_component(doc, src).and_then(|c| component_in(doc, component, c)).unwrap_or(crate::IDENTITY),
+            };
             seeds.extend(tools.into_iter().map(|tool| (tool.body, frame)));
         }
     }
@@ -31623,8 +31667,8 @@ fn pattern_tool_positions(
 /// the copies are given ([`carried_once`]), which carries it again: so its markers, its centre and
 /// its measured length are where the copies go. On the model as it is now, a base the Moves took
 /// off its face finds no face at the drawn point and is refused, which failed the whole pattern's
-/// markers. `None` for any other source, and where no Move carries it (the seed is then built as
-/// before).
+/// markers. It is given in the source's own component's frame, as its base is. `None` for any other
+/// source, and where no Move carries it (the seed is then built as before).
 fn base_as_drawn(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -31639,14 +31683,14 @@ fn base_as_drawn(
     if references.is_empty() {
         return Ok(None);
     }
-    let Some(carry) = moves_since(doc, st, src, own, copier) else { return Ok(None) };
+    let Some(carry) = moves_where_kept(doc, st, src, own, copier) else { return Ok(None) };
     let axis = direction(vals, axis, "axis")?;
     let centre = with_references(vals, st, src, point(vals, base)?, -axis, true, Some(&carry))?;
     // taken back through the carry the copies are given ([`carried_once`]), so that carrying it
     // again puts it at `centre`: from the axes alone that is the Moves; with edges as well it
     // also holds the shift back to where they found the base, so a Move across the body is not
     // taken twice (#34880 review)
-    let carried = carried_once(vals, st, src, Some(carry)).unwrap_or(carry);
+    let carried = carried_once(doc, vals, st, src, src.component, Some(carry)).unwrap_or(carry);
     let Some(back) = crate::mat_inverse(&carried) else { return Ok(None) };
     let mut drawn = src.clone();
     if let FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } = &mut drawn.kind {
@@ -31672,7 +31716,7 @@ fn referenced_source_as_drawn(
     if hole_references(src).is_empty() {
         return Ok(None);
     }
-    let Some(carry) = carried_once(vals, st, src, moves_since(doc, st, src, own, copier)) else { return Ok(None) };
+    let Some(carry) = carried_once(doc, vals, st, src, own, moves_since(doc, st, src, own, copier)) else { return Ok(None) };
     if !matches!(src.kind, FeatureKind::Hole { .. }) {
         return Ok(base_as_drawn(doc, vals, st, src, own, copier)?.map(|drawn| (drawn, carry)));
     }

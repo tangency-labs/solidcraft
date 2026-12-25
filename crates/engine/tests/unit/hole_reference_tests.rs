@@ -855,6 +855,78 @@ fn a_total_length_measures_a_referenced_source_where_a_move_took_it() {
     }
 }
 
+/// #34880 review: a boss or a hole placed by references on a plate in a component, which is then
+/// placed 100 mm along x and turned on its side, and the plate turned a quarter by a Move there. A
+/// pattern made in the root puts the copy on the plate, 8 mm along it from the boss, and so its
+/// marker, by a spacing and by a Total Length. Before, the Move was taken about the root's origin
+/// where the source is kept in its component: the copy of a boss measured from two edges stood
+/// 100 mm beside the plate (on `main` too), and the markers were refused or stood off the plate.
+#[test]
+fn copies_of_a_source_in_a_placed_component_follow_a_move_of_its_body() {
+    let sources = [
+        ("solid.cylinder", json!({"base": [25, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "C"}), true),
+        ("solid.hole", json!({"position": [25, 20, 10], "diameter": 4, "depth": 6, "name": "C"}), false),
+    ];
+    let references = [
+        json!([{"edge": [50, 20, 10], "distance": 25}, {"edge": [25, 0, 10], "distance": 20}]),
+        json!([{"edge": [50, 20, 10], "distance": 25}]),
+        json!([{"origin": true, "offset": [25, 20]}]),
+    ];
+    // the part placed 100 mm along x, and turned a quarter about x as well: where a point of the
+    // component is in the root
+    type Placed = fn(Vec3) -> Vec3;
+    let beside: Placed = |p| p + Vec3::new(100.0, 0.0, 0.0);
+    let on_its_side: Placed = |p| Vec3::new(p.x, -p.z, p.y) + Vec3::new(100.0, 0.0, 0.0);
+    for (command, source, adds) in &sources {
+        for refs in &references {
+            for (turned, placed) in [(false, beside), (true, on_its_side)] {
+                for layout in [json!({"count1": 2, "spacing1": 8}), json!({"count1": 2, "distance1": "count_total", "extent1": 12})] {
+                    let case = format!("{command} {refs}, on its side: {turned}, {layout}");
+                    let mut s = Session::default();
+                    run(&mut s, "component.create", json!({"name": "P", "grounded": false}));
+                    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+                    let mut source = source.clone();
+                    source["references"] = refs.clone();
+                    run(&mut s, command, source);
+                    // a quarter about the component's z: (25, 20) goes to (-20, 25)
+                    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [0, 0, 1], "angle": 90}));
+                    let occurrence = s.doc.occurrences[0].id;
+                    if turned {
+                        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [1, 0, 0], "angle": 90}));
+                    }
+                    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [100, 0, 0]}));
+                    run(&mut s, "component.activate", json!({"component": 0}));
+                    let mut pattern = json!({"features": ["C"], "dir1": [1, 0, 0], "name": "Pat"});
+                    for (key, value) in layout.as_object().unwrap() {
+                        pattern[key] = value.clone();
+                    }
+                    let markers = s.pattern_markers("solid.pattern.rectangular", &pattern);
+                    let made = s.execute("solid.pattern.rectangular", &pattern);
+                    assert!(made.is_ok(), "{case}: {made:?}");
+                    for f in &s.doc.features {
+                        let error = s.model.result(f.id).map(|r| &r.error);
+                        assert!(error.is_some_and(Option::is_none), "{case}: {}: {error:?}", f.name);
+                    }
+                    // the bodies are kept in the component's frame: 1 mm above the face for a boss, 1 mm below it for a hole
+                    let z = if *adds { 11.0 } else { 9.0 };
+                    for x in [-20.0, -12.0] {
+                        assert_eq!(solid_at(&s, Vec3::new(x, 25.0, z)), *adds, "{case}: a copy at ({x}, 25) on the plate");
+                    }
+                    assert_eq!(solid_at(&s, Vec3::new(-16.0, 25.0, z)), !*adds, "{case}: none between them");
+                    // a boss's marker is at its middle, a hole's at its mouth, in the root's frame
+                    let middle = placed(Vec3::new(-12.0, 25.0, if *adds { 12.5 } else { 10.0 }));
+                    let markers = markers.unwrap_or_else(|e| panic!("{case}: markers: {e}"));
+                    assert!(
+                        markers.iter().any(|m| m.positions.iter().any(|p| (*p - middle).len() < 1e-6)),
+                        "{case}: no marker at {middle:?}: {:?}",
+                        markers.iter().map(|m| m.positions).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// #34880 review: a cylinder, a cone or a hole at an offset from a circle keeps that offset on its
 /// body when a Move turns it, and so do its copies and their markers. A boss 8 mm in radius stands
 /// on a plate about (20, 15), its top at z = 15. The source stands on that top 4 mm from the centre
