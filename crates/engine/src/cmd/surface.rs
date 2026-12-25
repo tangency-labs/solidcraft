@@ -5286,10 +5286,12 @@ mod tests {
             }
             let counts = |s: &Session| (s.doc.features.len(), s.world_state().unwrap().bodies.len());
             let before = counts(&s);
-            let e = s.execute("surface.stitch", &json!({"bodies": bodies})).expect_err(what).to_string();
-            let named = format!("`{}` and `{}` are solids that overlap", pair[0], pair[1]);
-            assert!(e.contains(&named) && e.contains("use Combine with Join"), "{what}: {e}");
-            assert_eq!(counts(&s), before, "{what}: left as it was");
+            for stays_surface in [false, true] {
+                let e = s.execute("surface.stitch", &json!({"bodies": bodies, "stays_surface": stays_surface})).expect_err(what).to_string();
+                let named = format!("`{}` and `{}` are solids that overlap", pair[0], pair[1]);
+                assert!(e.contains(&named) && e.contains("use Combine with Join"), "{what}: {e}");
+                assert_eq!(counts(&s), before, "{what}: left as it was");
+            }
         }
     }
 
@@ -5458,6 +5460,36 @@ mod tests {
             let got = volume(&s, "Sewn");
             assert!((got - want).abs() < 1e-6, "at {x}: {got} against {want}");
         }
+    }
+
+    /// The faces of two boxes that cross close into two shells, kept one surface body when asked: it
+    /// holds no material, so nothing is counted twice. 12 faces, of 2 (600 + 300 + 200) = 2200 and
+    /// 2 (300 + 180 + 60) = 1080 mm². Without the option, then or by a later Stitch, they would be
+    /// solids that overlap.
+    #[test]
+    fn stitch_keeps_crossing_closed_shells_as_a_surface_body() {
+        let mut s = Session::default();
+        for (command, params) in [block_a(), block("B", [20.0, 5.0, 2.0], [30.0, 10.0, 6.0])] {
+            run(&mut s, command, params);
+        }
+        for name in ["A", "B"] {
+            run(&mut s, "surface.unstitch", json!({"body": name}));
+        }
+        let faces: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        let refused = |s: &mut Session, bodies: &[String]| {
+            let e = s.execute("surface.stitch", &json!({"bodies": bodies})).expect_err("overlapping").to_string();
+            assert!(e.contains("the surfaces close into solids that overlap"), "{e}");
+        };
+        refused(&mut s, &faces);
+        run(&mut s, "surface.stitch", json!({"bodies": faces, "stays_surface": true, "body_name": "Sewn"}));
+        {
+            let st = s.world_state().unwrap();
+            let b = st.body("Sewn").unwrap();
+            assert_eq!((st.bodies.len(), b.is_closed_sheet(), b.body.face_count(), b.body.shell_count()), (1, true, 12, 2));
+        }
+        let got = area(&s, "Sewn");
+        assert!((got - 3280.0).abs() < 1e-6, "{got}");
+        refused(&mut s, &["Sewn".to_string()]);
     }
 
     /// A pattern of a Stitch sews a copy of its second body in too, and is refused where the copy

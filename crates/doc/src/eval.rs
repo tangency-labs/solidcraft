@@ -33693,7 +33693,7 @@ fn replay_planned(
                 let names: Vec<crate::BodyName> = std::iter::once(crate::BodyName(name.clone())).chain(others.iter().cloned()).collect();
                 // A copy kept a surface is sewn by solidcore, as the Stitch's own result is (another
                 // kernel's stitch has no closed surface to keep: it makes the solid).
-                let made = surface::stitched(&names, &refs, |bodies| {
+                let made = surface::stitched(&names, &refs, *stays_surface, |bodies| {
                     if *stays_surface { kernel::stitch_as_surface(bodies, tol, false) } else { kernel::stitch(bodies, tol) }
                 })?;
                 let onto = mb.traced();
