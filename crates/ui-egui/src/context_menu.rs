@@ -1763,7 +1763,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
         let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
         let vis = &app.session.visibility;
-        // Swap Shown and Hidden can leave only Origin items or joints hidden; Show All shows them.
+        // Swap Shown and Hidden can leave only Origin items, joints or cable routes hidden; Show All shows them.
         let anything_hidden = can_unisolate
             || !vis.hidden_sketches.is_empty()
             || !vis.hidden_sketch_copies.is_empty()
@@ -1771,6 +1771,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             || !vis.hidden_origin.is_empty()
             || !vis.hidden_joints.is_empty()
             || !vis.hidden_weld_symbols.is_empty()
+            || !vis.hidden_routes.is_empty()
             || app.session.doc.welds.iter().any(|w| app.session.weld_hidden(w.id));
         let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
         v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
