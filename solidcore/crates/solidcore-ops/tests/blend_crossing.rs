@@ -2280,6 +2280,120 @@ fn near_ring_foot_and_bar_round_across_a_hole_in_both_pick_orders() {
     }
 }
 
+/// Exact closed-form volume of a straight low step (`L x W x H0` base with a step from `y0` to
+/// `W` of height `h`) rounded on both long edges (`r`, with `h < 2 r`) convex-first then concave,
+/// minus a vertical through-hole of radius `hole_r` at `y = hole_y` (evaluated by Simpson's rule
+/// over the disk).
+///
+/// The top convex cylinder centre sits at `(y0 + r, H0 + h - r)` and the foot concave cylinder
+/// rolls onto it at `(y0 + r - dy, H0 + r)` where `dy = sqrt((2 r)^2 - (2 r - h)^2)`. Because the
+/// S-curve is point-symmetric about its inflection point at `y_mid = y0 + r - dy / 2`, the net
+/// section change without the hole is `-h * (r - dy / 2)`. Concave-first instead shifts the
+/// inflection point to `y0 - r + dy / 2`, adding `+2 * L * h * (r - dy / 2)` too much volume.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops computing geometry
+fn low_step_s_curve_volume(
+    l: f64,
+    w: f64,
+    h0: f64,
+    y0: f64,
+    h: f64,
+    r: f64,
+    hole_y: f64,
+    hole_r: f64,
+) -> f64 {
+    let dz = 2.0 * r - h;
+    let dy = (4.0 * r * r - dz * dz).sqrt();
+    let base_vol = l * (w * h0 + (w - y0) * h);
+    let vol_no_hole = base_vol - l * h * (r - 0.5 * dy);
+    let y_top_c = y0 + r;
+    let y_bot_c = y_top_c - dy;
+    let y_tan = 0.5 * (y_top_c + y_bot_c);
+    let z_of = |y: f64| -> f64 {
+        if y <= y_bot_c {
+            h0
+        } else if y <= y_tan {
+            (h0 + r) - (r * r - (y - y_bot_c) * (y - y_bot_c)).max(0.0).sqrt()
+        } else if y <= y_top_c {
+            (h0 + h - r) + (r * r - (y - y_top_c) * (y - y_top_c)).max(0.0).sqrt()
+        } else {
+            h0 + h
+        }
+    };
+    let n = 4096_u32;
+    let mut hole_vol = 0.0;
+    for i in 0..n {
+        let t = -1.0 + 2.0 * (f64::from(i) + 0.5) / f64::from(n);
+        let y = hole_y + hole_r * t;
+        let chord = 2.0 * hole_r * (1.0 - t * t).max(0.0).sqrt();
+        hole_vol += chord * z_of(y) * (2.0 * hole_r / f64::from(n));
+    }
+    vol_no_hole - hole_vol
+}
+
+/// #40031: rounding both long edges of a low step beside a hole in one Fillet must build the
+/// outside (convex) round first and the foot (concave) round on it — matching two separate
+/// Fillets and the closed-form S-curve volume — rather than running concave-first and silently
+/// shifting the step outward.
+#[test]
+fn low_step_beside_a_hole_rounds_convex_first_in_both_pick_orders() {
+    all_fixes();
+    let cases = [
+        // Issue #40031: hole in upper step beside top round (`8164.684 mm³`, not `8317.328`)
+        (
+            6.141_f64, 5.402_f64, 4.767_f64, 17.0_f64, 10.59_f64, 0.321_f64,
+        ),
+        // Issue #40031 comment: hole in lower floor beside foot round (`7958.071 mm³`, not `+3.437`)
+        (8.0, 5.5, 3.0, 15.0, 5.4, 0.8),
+    ];
+    for (y0, h, r, hx, hy, hr) in cases {
+        let base = make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+        let step = make_box([0.0, y0, 10.0], [30.0, 20.0 - y0, h]).unwrap();
+        let stepped = boolean(base, step, BooleanOp::Union).unwrap().unwrap();
+        let hole = built(|k| create_cylinder(k, Vec3::new(hx, hy, -20.0), hr, 60.0));
+        let part = boolean(stepped, hole, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let foot = edge_at(&part, [5.0, y0, 10.0]);
+        let top = edge_at(&part, [5.0, y0, 10.0 + h]);
+        let want = low_step_s_curve_volume(30.0, 20.0, 10.0, y0, h, r, hy, hr);
+
+        let mut vols = Vec::new();
+        for edges in [[foot, top], [top, foot]] {
+            let out = part.copy().unwrap();
+            blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            assert!(
+                out.check(CheckLevel::All).unwrap().is_valid(),
+                "y0={y0} r={r}"
+            );
+            let got = volume(&out);
+            assert!(
+                rel(got, want) < 1e-6,
+                "y0={y0} r={r}: got {got:.6} vs want {want:.6}"
+            );
+            vols.push(got);
+        }
+        assert!(rel(vols[0], vols[1]) < 1e-10, "y0={y0} r={r}: {vols:?}");
+
+        // A radius taller than the step (`r > h`) must be refused as too large, never silently
+        // built concave-first or with lone-edge `KeepEdges` overflow.
+        let too_big = part.copy().unwrap();
+        let refused = blend(
+            &too_big,
+            Blend::Round,
+            &[foot, top],
+            &[h + 0.5],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(refused, Error::TooLarge { .. }),
+            "y0={y0}: {refused:?}"
+        );
+        assert!(rel(volume(&too_big), volume(&part)) < 1e-12);
+    }
+}
+
 /// A 60 x 60 x 5 plate with a round boss of radius 12 standing 1 high on it.
 fn plate_with_low_boss() -> Body {
     built(|k| {
@@ -2504,5 +2618,69 @@ fn a_slot_boss_with_a_pin_beside_its_foot_is_not_rounded_in_part() {
         let pin = std::f64::consts::PI * 0.3 * 0.3 * 4.0;
         assert!(out.check(CheckLevel::All).unwrap().is_valid());
         assert!(got > whole - 1e-3 && got < whole + pin + 1e-3, "{got}");
+    }
+}
+
+/// #40031: a low step whose top slopes along it, with a hole through the band of its top round.
+/// Neither order builds its two rounds in one blend: the top round first is refused, and the foot
+/// round first moves the step (the fifth: 17.3 mm³ too much of 11443.659, integrated over the
+/// section without the kernel). It is refused, the part left as it was.
+#[test]
+fn a_sloped_low_step_beside_a_hole_is_refused_not_built_foot_first() {
+    all_fixes();
+    // step width, wall height at y = 0 and y = 30, round radius, hole x, y and radius
+    let cases = [
+        (2.459, 6.35, 6.754, 5.623, 5.15, 17.49, 0.488),
+        (0.781, 2.134, 2.548, 1.647, 1.704, 12.372, 0.331),
+        (2.092, 2.803, 4.394, 2.364, 2.019, 23.465, 0.468),
+        (1.467, 2.946, 3.787, 2.005, 1.909, 17.996, 0.248),
+        (3.532, 7.229, 7.593, 5.216, 4.975, 4.16, 0.45),
+        (0.736, 2.333, 3.018, 1.836, 1.59, 7.925, 0.349),
+        (3.853, 5.853, 8.082, 4.766, 4.601, 7.989, 0.442),
+    ];
+    for (w, h0, h1, r, x, y, hole) in cases {
+        let base = make_box([-w, 0.0, 0.0], [20.0 + w, 30.0, 10.0]).unwrap();
+        let corners = [
+            [0.0, 10.0],
+            [30.0, 10.0],
+            [30.0, 10.0 + h1],
+            [0.0, 10.0 + h0],
+        ];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| {
+                let at = |i: usize| [0.0, corners[i % 4][0], corners[i % 4][1]];
+                Curve::Line {
+                    start: at(i),
+                    end: at(i + 1),
+                }
+            })
+            .collect();
+        let step = extrude(
+            &sides,
+            [1.0, 0.0, 0.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let stepped = boolean(base, step, BooleanOp::Union).unwrap().unwrap();
+        let bore = make_cylinder([x, y, -20.0], hole, 60.0).unwrap();
+        let part = boolean(stepped, bore, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let foot = edge_at(&part, [0.0, 5.0, 10.0]);
+        let top = edge_at(&part, [0.0, 5.0, 10.0 + h0 + (h1 - h0) / 6.0]);
+        for edges in [[foot, top], [top, foot]] {
+            let out = part.copy().unwrap();
+            let built = blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled);
+            assert!(
+                built.is_err(),
+                "w={w} r={r}: {} from {}",
+                volume(&out),
+                volume(&part)
+            );
+            assert!(rel(volume(&out), volume(&part)) < 1e-12, "w={w} r={r}");
+        }
     }
 }
