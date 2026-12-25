@@ -1394,3 +1394,31 @@ fn an_operation_a_late_step_told_in_is_done_again_without_them() {
     assert_eq!(run(false, &[2]), (1, vec![1]));
     assert!(!CONTACTS.with(|c| c.borrow().late_steps().told()));
 }
+
+/// Where no choice of the curves in doubt stands, the answer there was before there was a choice is
+/// returned, every shared run kept out, with its own failure's words; else the first of all.
+#[test]
+fn where_no_choice_of_doubtful_curves_stands_the_answer_is_the_one_before_the_choice() {
+    use DoubtfulCurves::{All, Measured, SharedRuns};
+    let run = |others: &[DoubtfulCurves], right: &[DoubtfulCurves]| {
+        let by = |c: &DoubtfulCurves| ContactReadings::default().with_doubtful_curves(*c);
+        DETAIL.with(|d| d.replace(Some(format!("{Measured:?}"))));
+        let attempt = || {
+            let curves = CONTACTS.with(|c| c.borrow().doubtful_curves());
+            DETAIL.with(|d| d.replace(Some(format!("{curves:?}"))));
+            curves
+        };
+        let others = others.iter().map(by).collect();
+        let (answer, stood) = settling(Measured, others, attempt, |r| right.contains(r));
+        (answer, stood, take_failure_detail())
+    };
+    let none = Some(false);
+    let said = |c: DoubtfulCurves| Some(format!("{c:?}"));
+    assert_eq!(
+        run(&[SharedRuns, All], &[]),
+        (SharedRuns, none, said(SharedRuns))
+    );
+    assert_eq!(run(&[All], &[]), (Measured, none, said(Measured)));
+    assert_eq!(run(&[SharedRuns, All], &[All]).0, All);
+    assert_eq!(run(&[SharedRuns, All], &[Measured]).0, Measured);
+}

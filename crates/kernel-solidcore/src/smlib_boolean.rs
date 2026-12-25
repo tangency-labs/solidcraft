@@ -348,29 +348,30 @@ mod smlib {
     /// 0.000017 mm³ and less in the pushes it was seen in.
     const CHIP: f64 = 1e-4;
 
-    /// `made`, what a boolean of `operands` gives, or its refusal where the boolean is done again a
-    /// way a first try never takes ([`solidcore_ops::session::done_again_another_way`]) and gives
-    /// what no boolean of solids does, though the feature's check may accept it: an open body, one
-    /// without a positive volume, one with a piece thinner than [`LEAF`] or smaller than [`CHIP`], or
-    /// one that does not pass the full check with every face's bound proved. A design whose faces are
-    /// only sampled (Certify Geometry off) takes a face that is off its definition, and the body then
-    /// has no volume. Such a try is rare, and the proof is made of its answer alone.
-    ///
-    /// Where the try only keeps every shared run out, as booleans did before there was a choice
-    /// ([`solidcore_ops::session::done_again_keeping_shared_runs_out`]), a solid with a volume is
-    /// enough: designs hold such bodies.
+    /// `made`, what a boolean of `operands` gives, or its refusal where the boolean is done in a way
+    /// it was not before there was a choice ([`solidcore_ops::session::done_again_another_way`]) and
+    /// gives what no boolean of solids does, though the feature's check may accept it: an open body,
+    /// one without a positive volume, one with a piece thinner than [`LEAF`] or smaller than [`CHIP`],
+    /// or one that does not pass the full check with every face's bound proved. A design whose faces
+    /// are only sampled (Certify Geometry off) takes a face that is off its definition, and the body
+    /// then has no volume. Such a try is rare, and the proof is made of its answer alone.
     ///
     /// Refused, the feature goes on as if there were no such way: Press Pull builds some of these
-    /// pushes by another (#39740). A first try's answer is left as it is where no curve was in doubt.
+    /// pushes by another (#39740). The answer there was before is left as it is, and nothing is asked
+    /// of it: a face in it can be right and its bound beyond proof, and a body keeps a proof that
+    /// failed ([`Body::smlib`]), so that it can't be measured after.
     fn sound(made: Result<Option<Body>>, operands: &[&Body]) -> Result<Option<Body>> {
         let Ok(Some(body)) = &made else { return made };
         if !solidcore_ops::session::done_again_another_way() || !operands.iter().all(|b| solid(b)) {
             return made;
         }
         let leaf = |piece: &Body| crate::measure_mass(piece).map(|m| m.volume < CHIP || 2.0 * m.volume < LEAF * m.area);
+        // (on a copy: the body keeps the form it is given here, which is to be the one its design's
+        // setting gives)
         let proved = || {
             let check = crate::validation::check_decoded("SMLib boolean", body.record());
-            matches!(check, Ok(crate::validation::DecodedCheck::Valid)) && crate::measure_mass(body).is_ok()
+            let measured = || Body::from_record(body.record().clone()).and_then(|copy| crate::measure_mass(&copy));
+            matches!(check, Ok(crate::validation::DecodedCheck::Valid)) && measured().is_ok()
         };
         let leaves = || -> Result<bool> {
             for piece in body.lumps()? {
@@ -382,12 +383,6 @@ mod smlib {
         };
         let what = if !solid(body) || !body.has_positive_volume() {
             "is not a closed solid"
-        } else if solidcore_ops::session::done_again_keeping_shared_runs_out() {
-            let measured = || crate::measure_mass(body).is_ok_and(|m| m.volume > 0.0);
-            if crate::rigor::with_rigor(crate::rigor::Rigor::Certified, measured) {
-                return made;
-            }
-            "has no volume"
         } else if body.material_region_count() > 1 && leaves().unwrap_or(true) {
             "has a piece with no thickness"
         } else if !crate::rigor::with_rigor(crate::rigor::Rigor::Certified, proved) {

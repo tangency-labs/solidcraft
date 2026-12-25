@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, CylinderLenses, Dip, HookTurns,
-    Kernel, KernelOptions, LateSteps, NodeEnds, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CylinderLenses, Dip,
+    DoubtfulCurves, HookTurns, Kernel, KernelOptions, LateSteps, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -244,34 +244,24 @@ fn reading_as_given<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Whether this thread's operation is done again in one of the ways a first try never takes:
-/// without the crossing cylinders' lenses ([`settling_lenses`]), without the late steps
-/// ([`settling_late_steps`]), or with the curves in doubt dropped otherwise
-/// ([`solidcore::kernel::DoubtfulCurves`]). What it answers then may be valid and still not what
-/// the operation makes, so a caller can ask more of it than of a first answer. Asked after a first
-/// try it is `true` as well where a curve was in doubt in it: dropping such curves by the angle is
-/// itself another way than every shared run kept out, and a wrong body it makes would hide the
-/// refusal a caller acts on.
+/// Whether this thread's operation is done in a way it was not before there was a choice: without
+/// the crossing cylinders' lenses ([`settling_lenses`]), without the late steps
+/// ([`settling_late_steps`]), or with curves in doubt dropped otherwise than by keeping every shared
+/// run out ([`DoubtfulCurves`]); of a first try, whether it dropped such curves otherwise is known
+/// once it is done. What it answers then may be valid and still not what the operation makes, so a
+/// caller can ask more of it than of the answer there was before.
 pub fn done_again_another_way() -> bool {
     CONTACTS.with(|c| {
         let c = c.borrow();
         c.lenses().are_left_out()
             || c.late_steps().are_left_out()
-            || c.doubtful_curves() != solidcore::kernel::DoubtfulCurves::default()
-            || c.other_curves().next().is_some()
-    })
-}
-
-/// Whether the way of [`done_again_another_way`] is only that every shared run was kept out
-/// ([`solidcore::kernel::DoubtfulCurves::SharedRuns`]), as booleans did before the curves in doubt
-/// had a choice: what it answers is what designs hold, so a caller asks no more of it than that it
-/// is a solid.
-pub fn done_again_keeping_shared_runs_out() -> bool {
-    CONTACTS.with(|c| {
-        let c = c.borrow();
-        !c.lenses().are_left_out()
-            && !c.late_steps().are_left_out()
-            && c.doubtful_curves() == solidcore::kernel::DoubtfulCurves::SharedRuns
+            || match c.doubtful_curves() {
+                DoubtfulCurves::Measured => {
+                    c.other_curves().any(|o| o == DoubtfulCurves::SharedRuns)
+                }
+                DoubtfulCurves::SharedRuns => false,
+                DoubtfulCurves::All => true,
+            }
     })
 }
 
@@ -295,7 +285,9 @@ pub fn done_again_keeping_shared_runs_out() -> bool {
 /// Where two faces are tangent, or all but, rounding decides which curves are found beside the
 /// contact (tangency-labs/solidcraft#39489). They are kept or dropped by the angle between the
 /// faces at first; where no answer above stands, the operation runs again by each other choice
-/// ([`solidcore::kernel::DoubtfulCurves`]).
+/// ([`solidcore::kernel::DoubtfulCurves`]). Where none stands, the answer by keeping every shared
+/// run out is returned, a refusal too: it is the one there was before the choice, which a caller may
+/// act on, and one that is right may not stand, where a bound of a face in it can't be proved.
 ///
 /// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
 /// to be `true` for stopped work, which is then passed on and not tried again.
@@ -432,7 +424,8 @@ fn settled_node_ends<T>(
 }
 
 /// `first`, or where it does not stand the first answer of `attempt` by the readings `others`
-/// that does ([`settling_contacts`]), and whether it stands where that was asked.
+/// that does ([`settling_contacts`]), and whether it stands where that was asked. Where none does,
+/// it is the answer by [`DoubtfulCurves::SharedRuns`] if that is among `others`, else `first`.
 fn settling<T>(
     first: T,
     others: Vec<ContactReadings>,
@@ -445,16 +438,23 @@ fn settling<T>(
     if stands(&first) {
         return (first, Some(true));
     }
-    let (words, code) = (take_failure_detail(), take_failure_code());
+    let mut kept = (first, take_failure_detail(), take_failure_code());
     for other in others {
+        let as_before = other.doubtful_curves() == DoubtfulCurves::SharedRuns;
         let answer = reading_contacts(other, &mut attempt);
+        // (whether it stands may be asked by work that fails in its own words)
+        let why = (take_failure_detail(), take_failure_code());
         if stands(&answer) {
             return (answer, Some(true));
         }
+        if as_before {
+            kept = (answer, why.0, why.1);
+        }
     }
+    let (answer, words, code) = kept;
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
-    (first, Some(false))
+    (answer, Some(false))
 }
 
 /// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once
