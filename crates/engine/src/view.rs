@@ -1800,6 +1800,18 @@ pub fn outline_part(a: Vec3, b: Vec3, planes: &[SectionPlane], own: usize) -> Op
             (false, true) => hi = hi.min(da / (da - db)),
         }
     }
+    // A wall facing this one can lie nearer behind it than the nudge goes, which would take the
+    // outline out of the slab between them: it goes no deeper than the slab's middle. The thinnest
+    // slab ([`crate::SLICE_MIN_MM`]) has one outline there, not one for each wall.
+    let mut beyond = 0.0f64;
+    for (i, d) in planes.iter().enumerate().filter(|(i, d)| *i != own && d.normal.dot(c.normal) < -1.0 + 1e-12) {
+        let room = -d.normal.dot(pa - d.origin);
+        if i < own && room < crate::SLICE_MIN_MM * 1.001 {
+            return None;
+        }
+        beyond = beyond.max(c.normal.dot(c.origin - a) - room / 2.0);
+    }
+    let (a, b) = (a + c.normal * beyond, b + c.normal * beyond);
     (lo < hi).then(|| (a + (b - a) * lo, a + (b - a) * hi))
 }
 
@@ -2530,7 +2542,8 @@ mod tests {
             (img.rgba.chunks(4).map(|p| f64::from(p[3]) / 255.0).sum::<f64>() * px * px, outlines)
         };
         // The length of the outlines on the plane itself (they are drawn a hair to its kept side,
-        // `section_nudge`: under 0.01 mm here), and whether each point has two ends.
+        // `section_nudge`: under 0.01 mm here), and whether each point has two ends. A cut face
+        // alone has one outline for its two walls.
         let round = |outlines: &[(Vec<Vec3>, bool)]| -> f64 {
             let on: Vec<[Vec3; 2]> = outlines
                 .iter()
@@ -2572,6 +2585,25 @@ mod tests {
         let (area, outlines) = picture(&s, Front);
         near(area, 1320.0, 20.0, "the block's cut faces");
         near(round(&outlines), 208.0, 0.3, "the block's cut faces' outlines");
+    }
+
+    /// The sliver behind a cut face shown alone, and a slice of no thickness, are thinner than the
+    /// hair a large body's outlines are set back by: they stay inside it, where neither wall clips
+    /// them, once for both walls. By hand: a cut of 2000 × 500 mm is 5000 mm round.
+    #[test]
+    fn the_show_choice_keeps_the_outlines_of_a_large_body() {
+        for cut in [json!({"plane": "XZ", "at": 500, "show_as": "face"}), json!({"plane": "XZ", "at": 500, "slice": 0})] {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 2000, "width": 1000, "height": 500})).unwrap();
+            s.execute("inspect.section", &cut).unwrap();
+            let walls = s.section_drawn();
+            assert_eq!(walls.len(), 2, "{cut}");
+            let sc = scene(&s, &home_camera(&s).unwrap()).unwrap();
+            let lines: Vec<&SceneLine> = sc.lines.iter().filter(|l| l.width == 1.6 && l.color == Palette::DEFAULT.edge).collect();
+            let round: f64 = lines.iter().map(|l| (l.points[1] - l.points[0]).len()).sum();
+            assert!((round - 5000.0).abs() < 0.01, "{cut}: {round}");
+            assert!(lines.iter().flat_map(|l| &l.points).all(|p| walls.iter().all(|w| w.keeps(*p, 0.0))), "{cut}");
+        }
     }
 
     /// Two planes, each with its own cut: a 40 × 30 × 20 box cut at Y 15 and X 20. As cut faces,
