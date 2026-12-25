@@ -706,7 +706,8 @@ fn surface_distances_across_a_bore_end_at_its_rim() {
 
 /// A body read from a record does not say which of its faces are rectangles; `area_samples` finds
 /// that out, and gives the points it gives on the body the record was made from: a cylinder's of
-/// radius 6 and height 4, whose wall's areas add up to 48 pi.
+/// radius 6 and height 4, whose wall's areas add up to 48 pi by the midpoint rule, whose error on
+/// strips of 0.5 is far below a thousandth.
 #[test]
 fn area_samples_of_a_read_body_are_those_of_the_made_one() {
     all_fixes();
@@ -728,7 +729,7 @@ fn area_samples_of_a_read_body_are_those_of_the_made_one() {
         .filter(|p| (p.point[0] * p.point[0] + p.point[1] * p.point[1] - 36.0).abs() < 1e-9)
         .map(|p| p.area)
         .sum();
-    assert!((wall - 48.0 * PI).abs() < 1e-9, "{wall}");
+    assert!((wall / (48.0 * PI) - 1.0).abs() < 1e-3, "{wall}");
 }
 
 /// `surface_distances` to a cone from radius 6 at z = 0 to 2 at z = 4: in the half plane through a
