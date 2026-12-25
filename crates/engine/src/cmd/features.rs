@@ -7364,7 +7364,11 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
     // Bare picks of the active component's own un-offset bodies target its definition directly
     // instead of pinning copies to its first placement (which would warn or lift copies out once
     // another occurrence is added).
-    if picked.iter().all(|(own, component, _, bare)| *bare && *component == s.active_component && !s.doc.body_offsets.contains_key(own)) {
+    // One saved with placements keeps them through an edit: later features use its copy there.
+    let pinned = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(
+        |f| matches!(&f.kind, FeatureKind::Pattern { placements, .. } | FeatureKind::Mirror { placements, .. } if !placements.is_empty()),
+    );
+    if !pinned && picked.iter().all(|(own, component, _, bare)| *bare && *component == s.active_component && !s.doc.body_offsets.contains_key(own)) {
         let bodies = picked.into_iter().map(|(own, ..)| own).collect();
         return Ok(ResolvedBodies { bodies, placements: Vec::new(), warning: None });
     }

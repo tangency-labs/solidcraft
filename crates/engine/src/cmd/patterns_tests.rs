@@ -14299,6 +14299,63 @@ fn top_level_consumers_on_saved_component_pattern_copy_and_new_component_pattern
     assert_box_near(placed_body_box(&s, "FreshPin_1", &[occ2]), ([22.0, 100.0, 0.0], [28.0, 106.0, 10.0]), "occ2 FreshPin_1");
 }
 
+/// Editing a pattern or mirror saved with a placement, with the bare body name its window refills,
+/// keeps that placement: the copy stays in the top level, where a later mirror still finds it.
+#[test]
+fn editing_a_saved_component_pattern_or_mirror_keeps_its_placement() {
+    for (command, saved, edited, copy_box, mirror_box) in [
+        (
+            "solid.pattern.rectangular",
+            json!({"bodies": ["BracketPin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}),
+            json!({"bodies": ["BracketPin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 25}),
+            ([10.0, 25.0, 0.0], [16.0, 31.0, 10.0]),
+            ([10.0, 25.0, -10.0], [16.0, 31.0, 0.0]),
+        ),
+        (
+            "solid.mirror",
+            json!({"bodies": ["BracketPin"], "plane": "YZ"}),
+            json!({"bodies": ["BracketPin"], "plane": "XZ"}),
+            ([10.0, -6.0, 0.0], [16.0, 0.0, 10.0]),
+            ([10.0, -6.0, -10.0], [16.0, 0.0, 0.0]),
+        ),
+    ] {
+        let mut s = Session::default();
+        let bracket = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}));
+        let (bracket_comp, occ1) = (bracket["component"].as_u64().unwrap(), bracket["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 6, "width": 6, "height": 10, "body_name": "BracketPin"}));
+        let made = run(&mut s, command, saved);
+        let id = made["feature"].as_u64().unwrap();
+        let copy = made["created_bodies"][0].as_str().unwrap().to_string();
+        match &mut Arc::make_mut(&mut s.doc).feature_mut(id).unwrap().kind {
+            solidcraft_doc::FeatureKind::Pattern { placements, .. } | solidcraft_doc::FeatureKind::Mirror { placements, .. } => {
+                *placements = vec![vec![occ1]];
+            }
+            other => panic!("unexpected feature {other:?}"),
+        }
+        s.refresh();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.copy", json!({"component": bracket_comp, "translate": [0, 100, 0]}));
+        let top = run(&mut s, "solid.mirror", json!({"bodies": [copy.clone()], "plane": "XY", "name": "TopMirror"}));
+        let top_copy = top["created_bodies"][0].as_str().unwrap().to_string();
+
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": command, "params": edited}));
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_no_timeline_errors(&s, command);
+        assert!(
+            matches!(
+                &s.doc.feature(id).unwrap().kind,
+                solidcraft_doc::FeatureKind::Pattern { placements, .. } | solidcraft_doc::FeatureKind::Mirror { placements, .. }
+                    if placements == &[vec![occ1]]
+            ),
+            "{command}: the edit keeps the saved placement"
+        );
+        for (name, expected) in [(&copy, copy_box), (&top_copy, mirror_box)] {
+            assert_eq!(s.doc.model_body_component(s.model.state().body(name).unwrap()), 0, "{command} {name} in the top level");
+            assert_box_near(placed_body_box(&s, name, &[]), expected, &format!("{command} {name}"));
+        }
+    }
+}
+
 /// In a nested sub-assembly `Sub` containing `Housing`, a cross-component pattern or mirror authored
 /// inside `Sub` lifts copies to `Sub` when `Housing` repeats inside a single-placed `Sub`, and
 /// lifts all the way to root once `Sub` itself is placed twice.
