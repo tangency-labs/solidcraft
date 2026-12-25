@@ -1,8 +1,8 @@
 //! Contracts and replies for the model annotation commands in `cmd/annotation.rs` (RFC 0025):
-//! annotation planes, and feature control frames and datum features on them. Surface textures take
-//! theirs from [`super::annotation_texture`] and reply with these. A frame's or a
+//! annotation planes, and feature control frames and datum features on them. A frame's or a
 //! datum's content takes the same parameters as `drawing.gdt.*` ([`super::drawing_gdt`]), with
-//! `plane` in place of `view` and a model face or edge in place of a view pick.
+//! `plane` in place of `view` and a model face or edge in place of a view pick. Surface textures
+//! take their parameters from [`super::annotation_texture`] and reply with the types here.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -426,7 +426,7 @@ pub enum CheckKind {
 }
 
 impl CheckKind {
-    pub const ALL: [CheckKind; 11] = [
+    pub const ALL: &[CheckKind] = &[
         CheckKind::Lost,
         CheckKind::Ambiguous,
         CheckKind::Suppressed,

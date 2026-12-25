@@ -421,9 +421,9 @@ fn every_kind_of_surface_texture_survives_saving() {
     assert_eq!(serde_json::to_string(&back).unwrap(), json);
     assert_eq!(back.annotations.texture(181).map(|(p, t)| (p.id, t.indication.all_round)), Some((10, true)));
     assert_eq!(back.next_item_id().unwrap(), 182);
-    // A design without one writes no list, so a release that doesn't know textures reads it.
+    // Annotations without one are written as before: a release that doesn't know textures reads them.
     doc.annotations.planes[0].textures.clear();
-    assert!(!serde_json::to_string(&doc).unwrap().contains("textures"));
+    assert!(!serde_json::to_string(&doc.annotations).unwrap().contains("textures"));
 }
 
 #[test]

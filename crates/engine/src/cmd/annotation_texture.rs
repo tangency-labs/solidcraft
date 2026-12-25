@@ -201,12 +201,16 @@ fn limits(indication: &Indication) -> Vec<Limit> {
     }
 }
 
+/// What a limit is on: a face of the model (its occurrence path, then its body's index and its own),
+/// a parameter, and whether it is the upper one.
+type LimitOn<'a> = (&'a [u64], (usize, usize), &'static str, bool);
+
 /// The surface textures that ask of a parameter something else than an earlier one, in plane order,
 /// on the same face of the model now does: by texture, why, once for each parameter. A texture whose
 /// face isn't found as one face is on none.
 pub(super) fn conflicts(s: &Session) -> BTreeMap<u64, Vec<String>> {
     // The first limit given on a face, for a parameter and a sense, and the texture that gives it.
-    let mut first: BTreeMap<(&[u64], (usize, usize), &'static str, bool), (u64, Limit)> = BTreeMap::new();
+    let mut first: BTreeMap<LimitOn<'_>, (u64, Limit)> = BTreeMap::new();
     let mut out: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for texture in s.doc.annotations.planes.iter().flat_map(|p| &p.textures) {
         let ModelControls::Face { face, .. } = &texture.controls else { continue };
@@ -214,8 +218,11 @@ pub(super) fn conflicts(s: &Session) -> BTreeMap<u64, Vec<String>> {
         let mut told: Vec<&str> = Vec::new();
         for limit in limits(&texture.indication) {
             let key = |upper| (face.path.as_slice(), found, limit.parameter, upper);
-            let earlier = [limit.upper, !limit.upper].into_iter().filter_map(|upper| first.get(&key(upper)));
-            if let Some((id, other)) = earlier.into_iter().find(|(id, other)| *id != texture.id && limit.conflicts(other)) {
+            let earlier = [limit.upper, !limit.upper]
+                .into_iter()
+                .filter_map(|upper| first.get(&key(upper)))
+                .find(|(id, other)| *id != texture.id && limit.conflicts(other));
+            if let Some((id, other)) = earlier {
                 if !told.contains(&limit.parameter) {
                     told.push(limit.parameter);
                     out.entry(texture.id).or_default().push(format!(
@@ -223,8 +230,8 @@ pub(super) fn conflicts(s: &Session) -> BTreeMap<u64, Vec<String>> {
                         limit.parameter, limit.text, other.text
                     ));
                 }
-            } else if !first.contains_key(&key(limit.upper)) {
-                first.insert(key(limit.upper), (texture.id, limit));
+            } else {
+                first.entry(key(limit.upper)).or_insert((texture.id, limit));
             }
         }
     }

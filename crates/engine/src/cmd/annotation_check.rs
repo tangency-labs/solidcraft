@@ -156,8 +156,8 @@ fn status_fix(kind: CheckKind, record: &str) -> String {
 }
 
 /// The findings of what `controls` names on `plane` (`now`, as [`plane_now`] finds it), for a
-/// record of kind `record` (`frame`, `datum` or `texture`): its reference's status, a face or edge of a body
-/// of another component, and a dimension that measures no feature of size.
+/// record of kind `record` (`frame`, `datum` or `texture`): its reference's status, a face or edge
+/// of a body of another component, and a dimension that measures no feature of size.
 fn reference_findings(
     s: &Session,
     plane: &AnnotationPlane,
