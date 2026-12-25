@@ -1747,9 +1747,10 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
-    /// As [`Self::mutual_trim`], except `b` is never extended (as when `b` is a copy of a solid's
-    /// faces): `Ok(None)` when `b` stops short of `a`, even after extending `a` when `extend_a` is
-    /// set. `None`: the router runs solidcore's.
+    /// As [`Self::mutual_trim`], except `b` is extended only when its gap all along the nearest
+    /// boundary edge(s) is at most `max_second_gap` mm (`0.0` never extends it). Returns
+    /// [`crate::op_values::SecondTrim::Short`] with the measured gap when `b` stops short beyond
+    /// that limit. `None`: the router runs solidcore's.
     fn mutual_trim_extending_first(
         &self,
         _a: &dyn HeldBody,
@@ -1757,7 +1758,8 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _keep_a: crate::TrimKeep<'_>,
         _keep_b: crate::TrimKeep<'_>,
         _extend_a: bool,
-    ) -> Option<Result<Option<(std::sync::Arc<dyn HeldBody>, std::sync::Arc<dyn HeldBody>)>, BackendError>> {
+        _max_second_gap: f64,
+    ) -> Option<Result<crate::op_values::SecondTrim<std::sync::Arc<dyn HeldBody>>, BackendError>> {
         None
     }
 

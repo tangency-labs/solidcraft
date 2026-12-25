@@ -688,9 +688,18 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         keep_a: solidcraft_kernel_api::TrimKeep<'_>,
         keep_b: solidcraft_kernel_api::TrimKeep<'_>,
         extend_a: bool,
-    ) -> Option<Result<Option<(Arc<dyn HeldBody>, Arc<dyn HeldBody>)>, BackendError>> {
-        let made = crate::mutual_trim_extending_first(Self::own(a)?, Self::own(b)?, keep_a, keep_b, extend_a);
-        Some(made.map(|opt| opt.map(|(ta, tb)| (Self::hold_made(ta), Self::hold_made(tb)))).map_err(BackendError::from))
+        max_second_gap: f64,
+    ) -> Option<Result<solidcraft_kernel_api::op_values::SecondTrim<Arc<dyn HeldBody>>, BackendError>> {
+        let made = crate::mutual_trim_extending_first(Self::own(a)?, Self::own(b)?, keep_a, keep_b, extend_a, max_second_gap);
+        Some(
+            made.map(|trim| match trim {
+                crate::SecondTrim::Trimmed { a, b, extended_second } => {
+                    solidcraft_kernel_api::op_values::SecondTrim::Trimmed { a: Self::hold_made(a), b: Self::hold_made(b), extended_second }
+                }
+                crate::SecondTrim::Short { gap } => solidcraft_kernel_api::op_values::SecondTrim::Short { gap },
+            })
+            .map_err(BackendError::from),
+        )
     }
 
     fn revolve_curves(

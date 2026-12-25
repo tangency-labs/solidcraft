@@ -2548,18 +2548,31 @@ fn round_to_faces(
             sheet.body, solid.body
         ))
     };
-    let Some((ts, tf)) = kernel::mutual_trim_extending_first(
+    /// Largest gap (mm) between a solid's face and a surface that `extend` may still bridge across
+    /// the solid's copied face (rounded dimensions and imported geometry), provided the round
+    /// itself lands on the solid's real face.
+    const MAX_SOLID_FACE_GAP_MM: f64 = 0.01;
+    let short_refusal = |gap: f64| {
+        let shown = if gap >= 0.001 { (gap * 1000.0).round() / 1000.0 } else { gap };
+        DocError::Invalid(format!(
+            "Surface Fillet and Chamfer: the face of `{}` ends {} mm before it reaches `{}`: a solid's face can't be extended to meet a \
+             surface. Close the gap between them first.",
+            solid.body,
+            super::show_mm(shown + 0.0),
+            sheet.body
+        ))
+    };
+    let max_gap = if extend { MAX_SOLID_FACE_GAP_MM } else { 0.0 };
+    let (ts, tf, extended_second) = match kernel::mutual_trim_extending_first(
         &sb.body,
         &faces.body,
         kernel::TrimKeep::Side(sheet.point.0),
         kernel::TrimKeep::Side(solid.point.0),
         extend,
-    )?
-    else {
-        return Err(DocError::Invalid(format!(
-            "Surface Fillet and Chamfer: the face of `{}` ends before it reaches `{}`: a solid's face can't be extended to meet a surface",
-            solid.body, sheet.body
-        )));
+        max_gap,
+    )? {
+        kernel::SecondTrim::Trimmed { a, b, extended_second } => (a, b, extended_second),
+        kernel::SecondTrim::Short { gap } => return Err(short_refusal(gap)),
     };
     let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
@@ -2582,6 +2595,11 @@ fn round_to_faces(
         Err(e) if whole || stopped(&e) => return Err(e),
         Err(_) => return Err(refused(", and its round can't end partway along the seam there")),
     };
+    if let Some(gap) = extended_second
+        && !kernel::rounded_parts_land_on_faces(&rounded.body, sheet.point.0, solid.point.0, &tf.body, &faces.body)?
+    {
+        return Err(short_refusal(gap));
+    }
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
     let piece = rounded.then(piece);
     if trim == FilletTrim::None {
