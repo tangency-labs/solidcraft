@@ -1384,6 +1384,37 @@ fn japanese_browser_shows_the_rule_and_joint_names_without_renaming_them() {
     assert!(painted(&h, "Mate1") && painted(&h, "Revolute Joint1"));
 }
 
+/// The Browser highlights the matching text in the name it paints. A number matches both
+/// spellings, so it can stay highlighted in Japanese. Wildcards have no highlighted span.
+#[test]
+fn a_joint_search_shows_the_stored_match_only_when_the_translation_lacks_it() {
+    use egui::epaint::text::ByteRangeExt;
+
+    let mut h = with_mate();
+    let mate = id(&h, "Mate1");
+    h.app.preferences.language = "ja".into();
+    for (query, label, expected) in
+        [("mAtE", "Mate1", Some("Mate")), ("1", "合致1", Some("1")), ("ing", "Hinge", Some("ing")), ("Mate*", "合致1", None), ("", "合致1", None)]
+    {
+        h.app.tree.search.show();
+        h.app.tree.search.text = query.to_owned();
+        h.frames(3);
+        let mut painted = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(t) = shape
+                    && t.galley.text() == label
+                {
+                    let strong = t.galley.job.sections.iter().find(|s| s.format.font_id == crate::ui_kit::type_face::semibold(s.format.font_id.size));
+                    painted |= strong.map(|s| s.byte_range.slice(label)) == expected;
+                }
+            });
+        }
+        assert!(painted, "{query:?} should show {label} with {expected:?} emphasized");
+        assert_eq!(id(&h, "Mate1"), mate);
+    }
+}
+
 /// Every rule has its own icon (two of them aliases of the sketch constraints' masters) and its own
 /// tooltip; a plain joint keeps the joint icon and names its kind.
 #[test]

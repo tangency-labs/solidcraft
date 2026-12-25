@@ -5495,8 +5495,17 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let selected = app.tree.picked_joints.contains(&id);
         let joint_key = format!("joint:{id}");
         let display = browser_joint_name(&name, kind, constraint);
-        let label = display.as_deref().unwrap_or(&name);
-        let emphasis = app.tree.search.hits().and_then(|h| h.span(label));
+        let hits = app.tree.search.hits();
+        let mut label = display.as_deref().unwrap_or(&name);
+        let mut emphasis = hits.and_then(|h| h.span(label));
+        // Search matches the stored name. Keep the translation when it can show the match too.
+        if display.is_some()
+            && emphasis.is_none()
+            && let Some(span) = hits.and_then(|h| h.span(&name))
+        {
+            label = &name;
+            emphasis = Some(span);
+        }
         let (icon, tip) = joint_look(kind, constraint);
         let status_tip = joint_status_tip(app, id, label, &tip, "");
         // The two placements it joins, as the placements' own folders name them.
