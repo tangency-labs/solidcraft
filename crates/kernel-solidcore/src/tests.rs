@@ -6314,6 +6314,12 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     assert!(!shell.to_string().contains("a smaller distance may work"), "{shell}");
     let draft = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftConeCloses));
     assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
+    // A drafted plane that would tip past square to the pull names the largest angle that fits (#29743).
+    let tipped = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftLeansPastSquare { largest: 0.5 }));
+    assert!(tipped.to_string().contains("a draft angle of at most 28.6478° keeps it below"), "{tipped}");
+    // Rounded toward zero, so a limit just under 85° is not shown as 85°, which is past it.
+    let just_under = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftBeyondHinge { largest: 85f64.to_radians() - 1e-12 }));
+    assert!(just_under.to_string().contains("the face can turn by at most 84.9999°"), "{just_under}");
     let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
     assert!(no_room.to_string().contains("the face may move in too far"), "{no_room}");
 }
