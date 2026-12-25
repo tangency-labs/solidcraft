@@ -663,17 +663,17 @@ now and is never saved: if the thing is lost, the note stays and has no leader.
 
 ### library entry
 
-One material or one appearance kept in a *material library*, known by an id that stays the same
+One material, appearance or frame profile kept in a *material library*, known by an id that stays the same
 when the entry is edited.
 
 Each edit gives the entry a new revision. A library folder holds one file per entry; the file's
 name is only a label.
 
 - **In SolidCraft:** `solidcraft_io::library::Listed` and the catalog's `Entry` (`id`, `revision`,
-  `provenance`, `definition`); the `materials/` and `appearances/` folders of a library folder, where a
+  `provenance`, `definition`); the `materials/`, `appearances/` and `profiles/` folders of a library folder, where a
   material can also be a card file (`id`, `look`, `card`).
 - **Don't use:** item, record, preset (a starter appearance's own word).
-- **Elsewhere:** library material, library appearance, asset.
+- **Elsewhere:** library material, library appearance, library profile, asset.
 - **For translators:** one thing kept in a library; not a line of a list or a table.
 
 ### library place
@@ -689,6 +689,24 @@ its provenance, not its place.
 - **Elsewhere:** library location, library path.
 - **For translators:** a place on a disk or a drive; not a place in a design.
 
+### library profile
+
+A named frame profile, which frame members are made from: a *library entry*, or a design's own,
+the copy of an entry or one made in the design.
+
+An entry holds its section (a built-in profile from dimensions, or a section copied from a
+sketch), its placement points, and stock data: material, description and stock length. Members
+refer to the design's own by id, so editing it changes every member made from it; a change in the
+library reaches a design only when its copy is updated.
+
+- **In SolidCraft:** `frame.library.list`, `frame.library.add`, `frame.library.edit`,
+  `frame.library.remove`, `frame.library.replace`; the `library` parameter of `frame.member`; the
+  `frame_profiles` design-file key; the Frame Member window's Type, Group and Size rows and Save to Library.
+- **Don't use:** profile preset, stock table, catalogue part.
+- **Elsewhere:** profile library, structural member library, stock profile.
+- **For translators:** a frame profile (see *Words with more than one meaning*, "Profile"), not a
+  sketch profile or a settings profile.
+
 ### library receipt
 
 What a design's copy of a *library entry* keeps about where it came from: the library, the entry,
@@ -699,7 +717,7 @@ revision or the copy was changed in the design, and update the copy. A copy from
 (`library.apply`) has no receipt.
 
 - **In SolidCraft:** `solidcraft_doc::library_origin::LibraryOrigin`, the `origin` key of a design
-  material and of a look; `library.entry.status`, `library.entry.update`.
+  material, of a look and of a design's frame profile; `library.entry.status`, `library.entry.update`.
 - **Don't use:** link (a design's link to another file is something else), reference, source.
 - **Elsewhere:** library link, catalog origin.
 - **For translators:** a note of where a copy came from; not a shop receipt or a payment.
@@ -1060,6 +1078,22 @@ design, which then keeps a copy of its own. It is an app setting, not part of a 
 - **Don't use:** preset, template, library rule.
 - **Elsewhere:** rule library, sheet metal style library.
 - **For translators:** "personal" as in the user's own, not private or confidential.
+
+### placement point
+
+A named point of a frame profile that sits on a frame member's line.
+
+Every profile has its origin, centre, centroid, and the corners and edge middles of its bounding
+box. Each built-in kind adds its own (an angle's `heel_inside`, a channel's `web_back`), and a
+library profile can name more.
+
+- **In SolidCraft:** the `point` parameter of `frame.member`; `frame.profile.points`; a library
+  profile's `points` and `default_point`; the Frame Member window's Point row.
+- **Don't use:** anchor (the older name of the bounding-box points, kept as `frame.member`'s
+  `anchor`).
+- **Elsewhere:** placement point, locating point, insertion point.
+- **For translators:** a point on the profile's cross-section, not a sketch point or a
+  construction point.
 
 ### pose (of a flexible occurrence)
 

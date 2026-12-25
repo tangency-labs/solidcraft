@@ -1127,6 +1127,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             continuous: _,
             profile,
             anchor: _,
+            point: _,
             locate: _,
             offset: _,
             corner: _,
@@ -1147,6 +1148,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         } => {
             let profile_ok = match profile {
                 crate::frame::MemberProfile::Library { profile: _ } => true,
+                // A profile library entry lives in the design, not in the component, so a
+                // member made from one is rebuilt rather than reused by placement.
+                crate::frame::MemberProfile::LibraryProfile { id: _ } => false,
                 crate::frame::MemberProfile::Sketch { sketch, profiles: _ } => own_sketch(doc, components, sketch.0, f.component),
             };
             let fit_ok = !*fit_ends || before.bodies.iter().all(|b| b.frame_member_line.is_none() || owned(doc, components, b, f.component));
@@ -1355,6 +1359,9 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         drawings: _,
         sheet,
         plastic,
+        frame_profiles,
+        // Only which id the next entry takes.
+        frame_profiles_issued: _,
         parts,
         gears,
         links,
@@ -1444,6 +1451,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))
         && *sheet == b.sheet
         && *plastic == b.plastic
+        && *frame_profiles == b.frame_profiles
         && *parts == b.parts
         && *gears == b.gears
         && *links == b.links

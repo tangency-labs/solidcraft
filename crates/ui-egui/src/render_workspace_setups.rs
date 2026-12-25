@@ -558,6 +558,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         cable_routes,
         sheet,
         plastic,
+        frame_profiles,
+        frame_profiles_issued,
         parts,
         gears,
         links,

@@ -93,6 +93,7 @@ fn v2_roundtrip_keeps_optics_cards_and_revisions_cover_richer_data() {
                 v["designation"] = json!("Changed synthetic designation");
                 m.physical_card = Some(ValidatedCard::from_value(&v).unwrap());
             }
+            Definition::Profile(p) => p.name.push_str(" changed"),
         }
         assert_ne!(entry.content_revision().unwrap(), entry.revision);
     }

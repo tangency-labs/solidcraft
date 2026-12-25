@@ -1683,7 +1683,7 @@ fn kept_library_look(cmd: &str, path: &str, name: &str) -> Result<Option<solidcr
     let looks = || {
         catalog.entries.iter().filter_map(|entry| match &entry.definition {
             Definition::Appearance(look) => Some((entry, look)),
-            Definition::Material(_) => None,
+            Definition::Material(_) | Definition::Profile(_) => None,
         })
     };
     if let Some((_, look)) = looks().find(|(entry, _)| entry.id == name) {

@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("library.export", "Export Design Library", crate::checked!("library.export", export)).icon("export").noundo().doc_only()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<LibraryExported>)
-        .params("path: .json; id? (default user.local), name?, provenance?, overwrite? false, format? solidcraft-library/2 (default) | solidcraft-library/1 (refuses PBR/cards). Copies assigned looks and design-local physical definitions; never changes the design"),
+        .params("path: .json; id? (default user.local), name?, provenance?, overwrite? false, format? solidcraft-library/2 (default) | solidcraft-library/1 (refuses PBR/cards/profiles). Copies assigned looks, design-local physical definitions and the design's frame profiles (a size that reads a parameter as the number it is now); never changes the design"),
     CommandSpec::new("library.apply", "Apply Local Library Entry", crate::checked!("library.apply", apply)).icon("import").enabled(super::not_in_sketch)
         .contract(&APPLY_CONTRACT)
         .output(output_schema_for::<LibraryApplied>)
@@ -82,7 +82,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("library.entry.add", "Add Library Entry", crate::checked!("library.entry.add", entry_add)).icon("plus").noundo().doc_only()
         .contract(&ENTRY_ADD_CONTRACT)
         .output(output_schema_for::<LibraryWritten>)
-        .params("library: id, definition: {kind: material | appearance, value}, provenance?; a new file under a new id; never in a read-only place or the built-in library"),
+        .params("library: id, definition: {kind: material | appearance | profile, value}, provenance?; a new file under a new id; never in a read-only place or the built-in library"),
     CommandSpec::new("library.entry.edit", "Change Library Entry", crate::checked!("library.entry.edit", entry_edit)).icon("edit").noundo().doc_only()
         .contract(&ENTRY_EDIT_CONTRACT)
         .output(output_schema_for::<LibraryWritten>)
@@ -98,11 +98,11 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("library.entry.status", "Check Library Copies", crate::checked!("library.entry.status", super::library_copy::status)).icon("inspect").noundo().doc_only()
         .contract(&ENTRY_STATUS_CONTRACT)
         .output(output_schema_for::<LibraryCopiesStatus>)
-        .params("materials?: [design material names], looks? (default: true without materials) → copies: [{kind, name, targets?, entry, revision, state, changed_here_too?, current_revision?, why?}], each design material and look copied from a library (material.assign / appearance.assign with entry); state up_to_date | changed_here | out_of_date | entry_missing | library_unavailable | library_not_listed | receipt_damaged; reads no files"),
+        .params("materials?: [design material names], profiles?: [design frame profiles, by id or name], looks? (default: true without materials and profiles) → copies: [{kind, name, targets?, entry, revision, state, changed_here_too?, current_revision?, why?}], each design material, frame profile and look copied from a library (material.assign / appearance.assign with entry, frame.member with library); state up_to_date | changed_here | out_of_date | entry_missing | library_unavailable | library_not_listed | receipt_damaged; reads no files"),
     CommandSpec::new("library.entry.update", "Update from Library", crate::checked!("library.entry.update", super::library_copy::update)).icon("update").enabled(super::not_in_sketch)
         .contract(&ENTRY_UPDATE_CONTRACT)
         .output(output_schema_for::<LibraryCopiesUpdated>)
-        .params("materials?: [design material names], looks?: [entry ids], all?: bool, discard_changes? false: each copy takes its entry's current values and receipt in one undo step; names, bodies and uses stay; a copy changed in this design needs discard_changes; one whose entry can't be used is refused with why"),
+        .params("materials?: [design material names], looks?: [entry ids], profiles?: [design frame profiles, by id or name; their members are rebuilt], all?: bool, discard_changes? false: each copy takes its entry's current values and receipt in one undo step; names, bodies and uses stay; a copy changed in this design needs discard_changes; one whose entry can't be used is refused with why"),
     CommandSpec::new("library.entry.favorite", "Star Library Entry", crate::checked!("library.entry.favorite", entry_favorite)).icon("star").noundo().doc_only()
         .contract(&ENTRY_FAVORITE_CONTRACT)
         .output(output_schema_for::<LibraryEntryFavorited>)
@@ -219,6 +219,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                 nested(s, "material.assign", &json!({"bodies":request.targets.bodies,"material":name}))?;
             }
             json!({"material":name,"reused":reused,"bodies":request.targets.bodies})
+        }
+        Definition::Profile(_) => {
+            if request.name.is_some() || !request.targets.empty() {
+                return Err(bad(cmd, "a profile entry takes no targets or name: frame.member uses the design's copy"));
+            }
+            let (copy, reused) = super::frame_library::copy_entry(s, cmd, entry, None)?;
+            json!({"profile":copy.id,"name":copy.name,"reused":reused})
         }
     };
     reply(cmd, LibraryApplied { entry: entry.id.clone(), revision: entry.revision.clone(), copied: true, result, param_warnings: Vec::new() })

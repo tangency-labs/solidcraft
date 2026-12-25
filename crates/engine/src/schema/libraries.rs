@@ -15,7 +15,8 @@ pub struct LibraryInspectParams {
     pub path: String,
 }
 
-/// Write the looks assigned in this design and its own physical materials to a library file.
+/// Write the looks assigned in this design, its own physical materials and its frame profiles to a
+/// library file.
 /// The design is never changed.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -36,7 +37,7 @@ pub struct LibraryExportParams {
     /// Replace the file if it exists. Without it, an existing file is refused and left as it is.
     #[serde(default)]
     pub overwrite: bool,
-    /// The file format. `solidcraft-library/1` refuses a design whose looks or materials have
+    /// The file format. `solidcraft-library/1` refuses a design with frame profiles, or whose looks or materials have
     /// PBR or physical cards, before writing anything.
     #[serde(default = "default_format")]
     #[schemars(schema_with = "format_schema")]
@@ -187,7 +188,7 @@ fn look() -> Value {
     })
 }
 
-/// What a library entry holds: an appearance or a physical material.
+/// What a library entry holds: an appearance, a physical material or a frame profile.
 fn definition() -> Value {
     let kind = |kind: &str, value: Value| {
         json!({
@@ -207,7 +208,22 @@ fn definition() -> Value {
         },
         "required": ["name", "density_g_cm3"]
     });
-    json!({"anyOf": [kind("appearance", look()), kind("material", material)]})
+    let profile = json!({
+        "description": "A frame profile, as frame.library.list shows one without its design id: its name, category levels (up to 3, outermost first), section ({source: built_in, profile: a built-in profile as frame.member takes it} or {source: drawn, regions}), named placement points, default point, material, description and stock length. Sizes are numbers: a library has no design parameters.",
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "category": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+            "section": {"type": "object"},
+            "points": {"type": "array", "items": {"type": "object"}},
+            "default_point": {"type": "string"},
+            "material": {"type": "string"},
+            "description": {"type": "string"},
+            "stock_length": {}
+        },
+        "required": ["name", "section"]
+    });
+    json!({"anyOf": [kind("appearance", look()), kind("material", material), kind("profile", profile)]})
 }
 
 fn definition_schema(_: &mut SchemaGenerator) -> Schema {
@@ -535,7 +551,7 @@ pub struct ListedEntry {
     pub id: Option<String>,
     /// Its revision, as `library.entry.edit` and `.remove` take it.
     pub revision: Option<String>,
-    /// `material` or `appearance`: the folder it is in.
+    /// `material`, `appearance` or `profile`: the folder it is in.
     pub kind: String,
     pub name: Option<String>,
     /// Its file, from the library's folder.
@@ -554,11 +570,15 @@ pub struct ListedEntry {
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryStatusParams {
     /// Only these design materials, by name (at most 1000), each one copied from a library.
-    /// Default: every design material copied from a library.
+    /// Default: every design material copied from a library, or none when only `profiles` is given.
     #[serde(default)]
     pub materials: Option<Vec<String>>,
+    /// Only these frame profiles of the design, by id or name (at most 1000), each one copied from a
+    /// library. Default: every one, or none when only `materials` is given.
+    #[serde(default)]
+    pub profiles: Option<Vec<String>>,
     /// Also the looks on bodies, faces and components copied from a library. Default: true, or
-    /// false when `materials` is given.
+    /// false when `materials` or `profiles` is given.
     #[serde(default)]
     pub looks: Option<bool>,
 }
@@ -566,7 +586,7 @@ pub struct LibraryEntryStatusParams {
 /// What `library.entry.status` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LibraryCopiesStatus {
-    /// Every copy asked about: the design materials, then each look copied from a library once
+    /// Every copy asked about: the design materials, the design's frame profiles, then each look copied from a library once
     /// with the number of bodies, faces and components that show it.
     pub copies: Vec<LibraryCopy>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -577,9 +597,10 @@ pub struct LibraryCopiesStatus {
 /// One copy of a library entry in the design, and how it compares with the entry now.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LibraryCopy {
-    /// `material` (a design material) or `appearance` (a look on bodies, faces or components).
+    /// `material` (a design material), `profile` (a frame profile) or `appearance` (a look on bodies,
+    /// faces or components).
     pub kind: String,
-    /// The design material's name, or the look's.
+    /// The design material's name, the frame profile's, or the look's.
     pub name: String,
     /// How many bodies, faces and components show the look (looks only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -618,6 +639,10 @@ pub struct LibraryEntryUpdateParams {
     /// component that shows a copy of it gets the entry's look now.
     #[serde(default)]
     pub looks: Vec<String>,
+    /// Frame profiles copied from a library, by id or name (at most 1000). Their names and uses stay,
+    /// and the members made from them are rebuilt.
+    #[serde(default)]
+    pub profiles: Vec<String>,
     /// Every copy in the design. Default: false.
     #[serde(default)]
     pub all: bool,
@@ -639,9 +664,9 @@ pub struct LibraryCopiesUpdated {
 /// One copy `library.entry.update` looked at.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UpdatedCopy {
-    /// `material` or `appearance`.
+    /// `material`, `profile` or `appearance`.
     pub kind: String,
-    /// The design material's name, or the look's.
+    /// The design material's name, the frame profile's, or the look's.
     pub name: String,
     /// How many bodies, faces and components show the look (looks only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -707,7 +732,7 @@ pub struct LibraryPicksListed {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LibraryPick {
     pub entry: String,
-    /// `material` or `appearance`, when the entry can be used.
+    /// `material`, `appearance` or `profile`, when the entry can be used.
     pub kind: Option<String>,
     pub name: Option<String>,
     /// `usable`, `entry_missing`, `library_unavailable` or `library_not_listed`, as

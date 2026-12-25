@@ -13,8 +13,11 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::frame::{self, Anchor, CornerType, MemberProfile, SectionView, TrimEnd, TrimMemberRef, TrimTarget};
 use solidcraft_engine::doc::frame_corners::CORNER_TOL;
+use solidcraft_engine::doc::frame_library;
 use solidcraft_engine::doc::{FeatureKind, PlaneRef, ProfileSel};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::io::catalog::Definition;
+use solidcraft_engine::io::library::{PlaceRow, Status};
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::{Sel, Session};
 use std::collections::BTreeMap;
@@ -117,6 +120,7 @@ pub struct Group {
     /// The offset from its anchor the group is placed by (`frame.member`'s `offset`), sent in
     /// place of `locate`.
     pub from_anchor: Option<[f64; 2]>,
+    pub point: Option<String>,
     pub angle: String,
     pub mirror: bool,
     pub name: String,
@@ -158,6 +162,25 @@ pub struct Member {
     /// The parameters without `locate` (`base_params`) `locate` was last worked out for: other
     /// ones (a dimension, the Anchor, Mirror) work it out again from the offsets.
     params_applied: Option<String>,
+    /// A library profile, used when no section is picked: the design's own by its id, or a library
+    /// entry by its id (`<library id>/<entry id>`), which the design copies when the member is made.
+    pub library: Option<String>,
+    /// The library folder browsed (its category levels, outermost first); `None` is the built-in
+    /// profiles, an empty folder the profiles without a category.
+    pub folder: Option<Vec<String>>,
+    /// The name Save to Library gives the section; empty names it after the profile.
+    pub save_name: String,
+    /// The category Save to Library files the section under, levels split by `/`; empty files it
+    /// under the profile's kind.
+    pub save_category: String,
+    /// Save to Library was pressed: the section is added once the window can change the design
+    /// ([`save_requested`]).
+    pub save_requested: bool,
+    /// The Save as and Category rows are shown (Save to Library was pressed once).
+    pub save_open: bool,
+    /// A placement point by name beyond the anchors (a kind's own points, a library profile's), or
+    /// with a library profile any point the member names instead of the profile's default.
+    pub point: Option<String>,
     pub angle: String,
     pub mirror: bool,
     /// The world axis that is up for the profile (an index into `UP_AXES`; 0, Z, is the default).
@@ -588,6 +611,13 @@ impl Member {
             offset_applied: Default::default(),
             locate_written: None,
             params_applied: None,
+            library: None,
+            folder: None,
+            save_name: String::new(),
+            save_category: String::new(),
+            save_requested: false,
+            save_open: false,
+            point: None,
             angle: String::new(),
             mirror: false,
             up: 0,
@@ -669,6 +699,7 @@ impl Member {
             anchor: self.anchor,
             locate: self.locate,
             from_anchor: self.from_anchor,
+            point: self.point.clone(),
             angle: self.angle.clone(),
             mirror: self.mirror,
             name: self.name.clone(),
@@ -694,6 +725,7 @@ impl Member {
         self.anchor = g.anchor;
         self.locate = g.locate;
         self.from_anchor = g.from_anchor;
+        self.point = g.point;
         self.angle = g.angle;
         self.mirror = g.mirror;
         self.name = g.name;
@@ -1534,44 +1566,69 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
             m.whole = None;
         }
     } else if !picked {
-        let kinds = frame::profile_kinds();
-        let labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
-        let was = m.kind;
-        render(host, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
-        if m.kind != was {
-            carry_typed_dims(&kinds, &mut m.dims, was, m.kind);
-        }
-        if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
-            for (i, (name, v)) in k.required.iter().chain(k.optional).zip(values.iter_mut()).enumerate() {
-                let id = format!("profile:{}:{name}", k.kind);
-                let hint = if i < k.required.len() { "" } else { solidcraft_ui_text::tr_label("default") };
-                enter |= render(host, [Field::expr(&id, frame::dimension_label(name), v, hint)]);
+        enter |= library_rows(app, host, m);
+        if m.library.is_none() {
+            let kinds = frame::profile_kinds();
+            let labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
+            let before = m.kind;
+            render(host, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
+            if m.kind != before {
+                carry_typed_dims(&kinds, &mut m.dims, before, m.kind);
+                m.point = None;
+            }
+            if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
+                for (i, (name, v)) in k.required.iter().chain(k.optional).zip(values.iter_mut()).enumerate() {
+                    let id = format!("profile:{}:{name}", k.kind);
+                    let hint = if i < k.required.len() { "" } else { solidcraft_ui_text::tr_label("default") };
+                    enter |= render(host, [Field::expr(&id, frame::dimension_label(name), v, hint)]);
+                }
             }
         }
     }
-    let anchors: Vec<&str> = ANCHORS.iter().map(|a| a.1).collect();
+    if m.library.is_none() {
+        // Save to Library opens its name and category first; pressed again, it saves.
+        if m.save_open {
+            let (name, category) = save_defaults(app, m, inputs);
+            enter |= render(
+                host,
+                [
+                    Field::text("frame_save_name", "ui.frame_save_name", &mut m.save_name, &name),
+                    Field::text("frame_save_category", "ui.frame_category", &mut m.save_category, &category),
+                ],
+            );
+        }
+        let mut save = false;
+        render(host, [Field::action("frame_save_to_library", "ui.frame_save_to_library", true, &mut save)]);
+        if save {
+            if m.save_open {
+                m.save_requested = true;
+            }
+            m.save_open = !m.save_open;
+        }
+    }
+    // The Point row: which placement point sits on each line (the anchors, the profile kind's own
+    // points, a library profile's named points); a named point takes no Offset A or B.
+    let (names, offset, point_labels, mut point_index) = point_choices(app, m, picked || m.whole.is_some());
+    let point_before = point_index;
+    let shown: Vec<&str> = point_labels.iter().map(String::as_str).collect();
+    let named = m.point.is_some();
     let [a, b] = &mut m.offset;
     if let Some(group) = m.groups.get(m.current) {
         let title = tr!("ui.frame_member.group", number = &(m.current + 1).to_string());
         let id = group.card.key("frame_group");
-        enter |= render(
-            host,
-            [Field::reference_card(
-                &id,
-                &title,
-                "frame_member",
-                true,
-                vec![
-                    Field::choice("anchor", "Anchor", &mut m.anchor, &anchors),
-                    Field::expr("offset_a", "ui.frame_offset_a", a, "0 mm"),
-                    Field::expr("offset_b", "ui.frame_offset_b", b, "0 mm"),
-                    Field::expr("angle", "Angle", &mut m.angle, "0 deg"),
-                    Field::toggle("mirror", "Mirror", &mut m.mirror),
-                    Field::text("name", "Name", &mut m.name, solidcraft_ui_text::tr_label("from the profile")),
-                ],
-            )],
-        );
+        let mut fields = vec![Field::choice("frame_point", "Point", &mut point_index, &shown)];
+        if !named {
+            fields.push(Field::expr("offset_a", "ui.frame_offset_a", a, "0 mm"));
+            fields.push(Field::expr("offset_b", "ui.frame_offset_b", b, "0 mm"));
+        }
+        fields.extend([
+            Field::expr("angle", "Angle", &mut m.angle, "0 deg"),
+            Field::toggle("mirror", "Mirror", &mut m.mirror),
+            Field::text("name", "Name", &mut m.name, solidcraft_ui_text::tr_label("from the profile")),
+        ]);
+        enter |= render(host, [Field::reference_card(&id, &title, "frame_member", true, fields)]);
     }
+    choose_point(app, m, &names, offset, point_index, point_before);
     let ups: Vec<&str> = UP_AXES.iter().map(|a| a.1).collect();
     render(host, [Field::choice("frame_up", "Up Axis", &mut m.up, &ups)]);
     render(host, [Field::toggle("ghost_frame_members", "Ghost Frame Members", &mut m.ghost)]);
@@ -1732,15 +1789,418 @@ fn applied_locate(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<S
         .map_err(|e| format!("Offset A and Offset B cannot be applied: {e}"))?;
     locate_for(&view, m.anchor, off).ok_or_else(|| format!("Offset A and Offset B must be within {} mm", 2.0 * frame::MAX_PROFILE_SIZE))
 }
+/// A profile the library rows offer.
+#[derive(Clone, Copy)]
+struct Choice<'a> {
+    /// What the member names it by ([`Member::library`]).
+    id: &'a str,
+    profile: &'a frame_library::LibraryProfile,
+    /// The library an entry is in; none for a profile of the design.
+    library: Option<&'a str>,
+}
+
+/// The design's own profiles, then the profiles of every library in the library places. An entry
+/// the design has a copy of is offered as that copy, which its members follow.
+fn choices(app: &SolveApp) -> Vec<Choice<'_>> {
+    let own = &app.session.doc.frame_profiles;
+    let copied: std::collections::BTreeSet<&str> = own.iter().filter_map(|p| p.origin.as_ref()).map(|o| o.entry()).collect();
+    let entries = app.session.libraries.set().entries().filter_map(|(library, listed)| {
+        let entry = listed.entry().ok().filter(|e| !copied.contains(e.id.as_str()))?;
+        match &entry.definition {
+            Definition::Profile(profile) => Some(Choice { id: &entry.id, profile, library: library.name() }),
+            _ => None,
+        }
+    });
+    own.iter().map(|profile| Choice { id: &profile.id, profile, library: None }).chain(entries).collect()
+}
+
+/// The profile `id` names ([`Member::library`]): the design's, or a library entry's.
+fn library_profile<'a>(app: &'a SolveApp, id: &str) -> Option<&'a frame_library::LibraryProfile> {
+    app.session.doc.library_profile(id).or_else(|| match &app.session.libraries.set().get(id)?.definition {
+        Definition::Profile(profile) => Some(profile),
+        _ => None,
+    })
+}
+
+/// The Size row's names; one that several profiles share says which library each is in.
+fn size_labels(entries: &[Choice]) -> Vec<String> {
+    let mut count: BTreeMap<String, usize> = BTreeMap::new();
+    for e in entries {
+        *count.entry(e.profile.name.to_lowercase()).or_default() += 1;
+    }
+    let shared = |e: &Choice| count.get(&e.profile.name.to_lowercase()).is_some_and(|n| *n > 1);
+    entries
+        .iter()
+        .map(|e| match e.library {
+            Some(library) if shared(e) => format!("{} ({library})", e.profile.name),
+            _ => e.profile.name.clone(),
+        })
+        .collect()
+}
+
+/// The library's rows: Type (Built-in or a top-level category), a Group row for each level of
+/// subcategories, and Size (the profiles in the chosen folder and below). Choosing a folder picks
+/// its first profile, so a library profile is always chosen unless Type is Built-in.
+fn library_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member) -> bool {
+    let library = &choices(app);
+    if library.is_empty() {
+        (m.library, m.folder) = (None, None);
+        return false;
+    }
+    // A member edited or a profile just saved names its profile: open the profile's folder.
+    if m.folder.is_none()
+        && let Some(e) = m.library.as_ref().and_then(|id| library.iter().find(|e| e.id == id))
+    {
+        m.folder = Some(e.profile.category.clone());
+    }
+    let tops = subfolders(library, &[]);
+    let uncategorised = library.iter().any(|e| e.profile.category.is_empty());
+    let mut labels: Vec<&str> = vec![tr("Built-in")];
+    labels.extend(tops.iter().map(String::as_str));
+    if uncategorised {
+        labels.push(tr("ui.frame_uncategorised"));
+    }
+    let mut index = match &m.folder {
+        None => 0,
+        Some(f) => match f.first() {
+            Some(top) => tops.iter().position(|t| t == top).map_or(0, |i| i + 1),
+            None if uncategorised => tops.len() + 1,
+            None => 0,
+        },
+    };
+    let before = index;
+    render(host, [Field::choice("frame_library", "Type", &mut index, &labels)]);
+    if index != before {
+        m.folder = index.checked_sub(1).map(|i| tops.get(i).map(|t| vec![t.clone()]).unwrap_or_default());
+    }
+    let Some(mut folder) = m.folder.clone() else {
+        if m.library.take().is_some() {
+            (m.point, m.anchor) = (None, 0);
+        }
+        return false;
+    };
+    for level in 1..frame_library::MAX_CATEGORY_LEVELS {
+        if folder.len() < level {
+            break;
+        }
+        let subs = subfolders(library, &folder[..level]);
+        if subs.is_empty() {
+            break;
+        }
+        let mut labels: Vec<&str> = vec![tr("All")];
+        labels.extend(subs.iter().map(String::as_str));
+        let mut index = folder.get(level).and_then(|g| subs.iter().position(|s| s == g)).map_or(0, |i| i + 1);
+        let before = index;
+        let id = format!("frame_library_group_{level}");
+        render(host, [Field::choice(&id, "ui.frame_group", &mut index, &labels)]);
+        if index != before {
+            folder.truncate(level);
+            if let Some(g) = index.checked_sub(1).and_then(|i| subs.get(i)) {
+                folder.push(g.clone());
+            }
+        }
+    }
+    let entries = profiles_in(library, &folder);
+    let Some(first) = entries.first() else {
+        // The folder is gone (its profiles were removed or moved): back to the built-in profiles.
+        (m.library, m.folder) = (None, None);
+        return false;
+    };
+    let labels = size_labels(&entries);
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let mut index = m.library.as_ref().and_then(|id| entries.iter().position(|e| e.id == id)).unwrap_or(0);
+    render(host, [Field::choice("frame_library_size", "Size", &mut index, &labels)]);
+    let chosen = entries.get(index).unwrap_or(first).id.to_string();
+    if m.library.as_ref() != Some(&chosen) {
+        // Another profile has other points: start from its default again.
+        m.point = None;
+        m.anchor = 0;
+        m.library = Some(chosen);
+    }
+    m.folder = Some(folder);
+    false
+}
+
+/// The folders one level below `folder`, in natural order (`50x25` before `100x50`).
+fn subfolders(library: &[Choice], folder: &[String]) -> Vec<String> {
+    let mut subs: Vec<String> = library.iter().filter_map(|e| e.profile.category.strip_prefix(folder)?.first().cloned()).collect();
+    subs.sort_by(|a, b| natural(a, b));
+    subs.dedup();
+    subs
+}
+
+/// The profiles in `folder` and its subfolders, in natural order by name; an empty folder holds the
+/// profiles without a category.
+fn profiles_in<'a>(library: &[Choice<'a>], folder: &[String]) -> Vec<Choice<'a>> {
+    let within = |category: &[String]| if folder.is_empty() { category.is_empty() } else { category.starts_with(folder) };
+    let mut entries: Vec<Choice<'a>> = library.iter().copied().filter(|e| within(&e.profile.category)).collect();
+    entries.sort_by(|a, b| natural(&a.profile.name, &b.profile.name));
+    entries
+}
+
+/// Natural order: numbers compare by value (`63.5x38` after `50x25`, before `100x50`), the rest
+/// ignoring case.
+fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+    fn tokens(s: &str) -> Vec<Result<f64, char>> {
+        let mut out = Vec::new();
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while let Some(&c) = chars.get(i) {
+            if c.is_ascii_digit() {
+                let start = i;
+                while chars.get(i).is_some_and(|c| c.is_ascii_digit())
+                    || (chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(char::is_ascii_digit) && !chars[start..i].contains(&'.'))
+                {
+                    i += 1;
+                }
+                let number: String = chars[start..i].iter().collect();
+                out.push(number.parse::<f64>().map_err(|_| c));
+            } else {
+                out.extend(c.to_lowercase().map(Err));
+                i += 1;
+            }
+        }
+        out
+    }
+    let order = |x: &Result<f64, char>, y: &Result<f64, char>| match (x, y) {
+        (Ok(x), Ok(y)) => x.total_cmp(y),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(x), Err(y)) => x.cmp(y),
+    };
+    let (ta, tb) = (tokens(a), tokens(b));
+    ta.iter().zip(&tb).map(|(x, y)| order(x, y)).find(|o| o.is_ne()).unwrap_or_else(|| ta.len().cmp(&tb.len())).then_with(|| a.cmp(b))
+}
+
+/// What Save to Library names and files the section as when its name and category are empty: the
+/// built-in profile's description (`RHS 100 × 50 × 3`) under its kind, or the section sketch's name
+/// under Custom. The name gets ` (2)`… when the library has it already.
+fn save_defaults(app: &SolveApp, m: &Member, inputs: &[SelInput]) -> (String, String) {
+    let doc = &app.session.doc;
+    let section = crate::selection::items(inputs, 1).profiles();
+    let (base, category) = match section.first().map(|x| x.0).or(m.whole) {
+        Some(sketch) => (doc.feature(sketch).map(|f| f.name.clone()).unwrap_or_else(|| "Profile".into()), "Custom".to_string()),
+        None => {
+            let category = frame::profile_kinds().get(m.kind).map(|k| k.label.to_string()).unwrap_or_default();
+            let name = builtin_profile(m)
+                .ok()
+                .and_then(|p| serde_json::from_value::<frame::ProfileSpec>(p).ok())
+                .and_then(|spec| spec.resolve(|_, e, kind| doc.eval(&doc.with_design_unit(e, kind), kind)).ok())
+                .map(|p| p.description())
+                .unwrap_or_else(|| category.clone());
+            (name, category)
+        }
+    };
+    let offered = choices(app);
+    let taken = |n: &str| offered.iter().any(|e| e.profile.name.eq_ignore_ascii_case(n));
+    let name = std::iter::once(base.clone()).chain((2..1000).map(|i| format!("{base} ({i})"))).find(|n| !taken(n)).unwrap_or(base);
+    (name, category)
+}
+
+/// The library Save to Library writes to: the first in My Library that can be changed. None when
+/// there is none yet, and [`save_to_library`] makes it.
+fn own_library(app: &SolveApp, mine: &PlaceRow) -> Option<String> {
+    let set = app.session.libraries.set();
+    let scan = set.places().iter().find(|scan| *scan.place() == mine.place)?;
+    let usable = |id: &str| set.libraries().any(|(l, status)| l.id() == Some(id) && l.read_only().is_none() && *status == Status::Available);
+    scan.libraries().iter().filter_map(|l| l.id()).find(|id| usable(id)).map(str::to_string)
+}
+
+/// Saves the dialog's section as a profile of My Library (`library.entry.add`), so every design
+/// can use it: the built-in profile with its dimensions, or the section sketch (its picked
+/// profiles), named and filed as Save As and Category say (`Steel/RHS` is two levels), else as
+/// [`save_defaults`] does. A size that reads a parameter is saved as the number it is now. Without
+/// a My Library folder it goes in the design's own profiles (`frame.library.add`). Returns the new
+/// profile's id.
+fn save_to_library(app: &mut SolveApp, m: &Member, inputs: &[SelInput]) -> Result<String, String> {
+    let section = crate::selection::items(inputs, 1).profiles();
+    let sketch = section.first().map(|x| x.0).or(m.whole);
+    let picked: Vec<usize> = section.iter().map(|x| x.1).collect();
+    let (name, category) = save_defaults(app, m, inputs);
+    let name = Some(m.save_name.trim()).filter(|n| !n.is_empty()).map_or(name, str::to_string);
+    let category = Some(m.save_category.trim()).filter(|c| !c.is_empty()).map_or(category, str::to_string);
+    let category: Vec<String> = category.split('/').map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    let Some(mine) = app.session.libraries.my_library().cloned() else {
+        let mut p = match sketch {
+            Some(sketch) if picked.is_empty() => json!({"profile_sketch": sketch}),
+            Some(sketch) => json!({"profile_sketch": sketch, "profiles": picked}),
+            None => json!({"profile": builtin_profile(m)?}),
+        };
+        (p["name"], p["category"]) = (json!(name), json!(category));
+        let out = app.run("frame.library.add", p)?;
+        return out["profile"]["id"].as_str().map(str::to_string).ok_or_else(|| "the library profile has no id".to_string());
+    };
+    let section = match sketch {
+        Some(sketch) => {
+            let sel = if picked.is_empty() { ProfileSel::All } else { ProfileSel::Indices { indices: picked } };
+            let regions = frame::sketch_section(&app.session.doc, &app.session.model.state(), solidcraft_engine::doc::SketchId(sketch), &sel)
+                .map_err(|e| e.to_string())?;
+            frame_library::LibrarySection::Drawn { regions }
+        }
+        None => frame_library::LibrarySection::BuiltIn { profile: serde_json::from_value(builtin_profile(m)?).map_err(|e| e.to_string())? },
+    };
+    let profile = frame_library::LibraryProfile {
+        id: String::new(),
+        name,
+        category,
+        section,
+        points: Vec::new(),
+        default_point: None,
+        material: None,
+        description: None,
+        stock_length: None,
+        origin: None,
+    };
+    let doc = &app.session.doc;
+    let profile = profile.with_numbers(|e, kind| doc.eval(&doc.with_design_unit(e, kind), kind)).map_err(|e| e.to_string())?;
+    let library = match own_library(app, &mine) {
+        Some(library) => library,
+        None => {
+            let made = app.run("library.create", json!({"place": mine.place.path(), "name": tr("ui.frame_my_library")}))?;
+            made["library"].as_str().map(str::to_string).ok_or("the new library has no id")?
+        }
+    };
+    let has = |e: &Choice| e.id.split_once('/').is_some_and(|(l, _)| l == library) && e.profile.name.eq_ignore_ascii_case(&profile.name);
+    if choices(app).iter().any(has) {
+        return Err(tr("ui.frame_profile_taken").replace("{name}", &profile.name));
+    }
+    let out = app.run("library.entry.add", json!({"library": library, "definition": {"kind": "profile", "value": profile}}))?;
+    out["entry"].as_str().map(str::to_string).ok_or_else(|| "the library profile has no id".to_string())
+}
+
+/// The built-in profile the dialog's values describe, as `frame.member` takes it.
+fn builtin_profile(m: &Member) -> Result<Value, String> {
+    let kinds = frame::profile_kinds();
+    let (k, values) = kinds.get(m.kind).zip(m.dims.get(m.kind)).ok_or("choose a profile")?;
+    let mut profile = json!({"kind": k.kind});
+    for (name, v) in k.required.iter().chain(k.optional).zip(values) {
+        if !v.trim().is_empty() {
+            profile[*name] = json!(v);
+        }
+    }
+    Ok(profile)
+}
+
+/// The placement points the dialog offers, by name: the anchors, then the points the profile's kind
+/// generates, then the points a library profile names. A sketch section has the anchors only.
+fn point_names(app: &SolveApp, m: &Member, sketch_section: bool) -> Vec<String> {
+    let mut names: Vec<String> = ANCHORS.iter().map(|a| a.0.to_string()).collect();
+    if sketch_section {
+        return names;
+    }
+    let kinds = frame::profile_kinds();
+    let (kind, named) = match m.library.as_ref().and_then(|id| library_profile(app, id)) {
+        Some(e) => {
+            let kind = match &e.section {
+                frame_library::LibrarySection::BuiltIn { profile } => Some(profile.kind.as_str()),
+                frame_library::LibrarySection::Drawn { .. } => None,
+            };
+            (kind, e.points.iter().map(|p| p.name.clone()).collect())
+        }
+        None => (kinds.get(m.kind).map(|k| k.kind), Vec::new()),
+    };
+    if let Some(example) = kind.and_then(|kind| kinds.iter().find(|k| k.kind == kind)).map(|k| &k.example) {
+        names.extend(frame_library::generated_points(example).into_iter().map(|(n, _)| n.to_string()));
+    }
+    names.extend(named);
+    names
+}
+
+/// A placement point's label: an anchor's own, else its name with spaces (`heel_inside` → `Heel
+/// inside`).
+fn point_label(name: &str) -> String {
+    if let Some((_, label)) = ANCHORS.iter().find(|a| a.0 == name) {
+        return tr(label).to_string();
+    }
+    let spaced = name.replace(['_', '-'], " ");
+    let mut chars = spaced.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The Point row's choices: the point names, how many entries come before them (a library
+/// profile's Default), the labels, and the entry shown now. With a library profile the first choice
+/// is its default point; otherwise it is the origin.
+fn point_choices(app: &SolveApp, m: &Member, sketch_section: bool) -> (Vec<String>, usize, Vec<String>, usize) {
+    let names = point_names(app, m, sketch_section);
+    let mut labels: Vec<String> = Vec::new();
+    if let Some(e) = m.library.as_ref().and_then(|id| library_profile(app, id)) {
+        let default = e.default_point.as_deref().unwrap_or("origin");
+        labels.push(format!("{} ({})", tr("Default"), point_label(default)));
+    }
+    let offset = labels.len();
+    labels.extend(names.iter().map(|n| point_label(n)));
+    // A library member placed by an anchor (no named point) shows that anchor, not Default.
+    let anchor_entry = || ANCHORS.get(m.anchor).filter(|_| m.anchor != 0).and_then(|a| names.iter().position(|x| x == a.0)).map(|i| i + offset);
+    let index = match &m.point {
+        Some(n) => names.iter().position(|x| x == n).map_or(0, |i| i + offset),
+        None if offset > 0 => anchor_entry().unwrap_or(0),
+        None => m.anchor,
+    };
+    (names, offset, labels, index)
+}
+
+/// Takes the Point row's entry: only a choice the user makes moves the member (drawing the row
+/// changes nothing), and a named point the profile no longer has is let go, as before.
+fn choose_point(app: &SolveApp, m: &mut Member, names: &[String], offset: usize, index: usize, before: usize) {
+    let stale = m.point.as_ref().is_some_and(|n| !names.contains(n));
+    if index == before && !stale {
+        return;
+    }
+    let library = m.library.as_ref().and_then(|id| library_profile(app, id)).is_some();
+    match index.checked_sub(offset).and_then(|i| names.get(i)) {
+        // With a library profile, any point it names wins over its default.
+        Some(name) if library => (m.anchor, m.point) = (0, Some(name.clone())),
+        Some(name) => match ANCHORS.iter().position(|a| a.0 == name) {
+            Some(anchor) => (m.anchor, m.point) = (anchor, None),
+            None => (m.anchor, m.point) = (0, Some(name.clone())),
+        },
+        None => (m.anchor, m.point) = (0, None),
+    }
+}
+
+/// Save to Library, pressed while the window was drawn: saves the dialog's section to My Library and
+/// picks it.
+pub(crate) fn save_requested(app: &mut SolveApp) {
+    let Some(d) = app.dialog.as_mut() else { return };
+    let Kind::Frame(m) = &mut d.kind else { return };
+    if !std::mem::take(&mut m.save_requested) {
+        return;
+    }
+    let (m, inputs) = (m.clone(), d.inputs.clone());
+    let saved = save_to_library(app, &m, &inputs);
+    match saved {
+        Ok(id) => {
+            let folder = library_profile(app, &id).map(|e| e.category.clone());
+            if let Some(d) = app.dialog.as_mut()
+                && let Kind::Frame(m) = &mut d.kind
+            {
+                m.folder = folder;
+                m.library = Some(id);
+                m.whole = None;
+                m.save_name.clear();
+                m.save_category.clear();
+                // The picked section goes too, or OK would still make the member from the sketch
+                // instead of the library profile it was just saved as.
+                if let Some(section) = d.inputs.get_mut(1) {
+                    section.items.clear();
+                    section.from_face.clear();
+                }
+            }
+        }
+        Err(e) => app.set_status(e, true),
+    }
+}
 
 /// The command the dialog's OK runs (`extra`: parameters kept from the feature being edited).
 /// Group placement uses the same path/profile reader as an ordinary frame, one group at a time;
 /// the corners and finishing are read once over every group's lines, since a corner override can
 /// name a line of each of two groups.
 pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
-    // Offset A and B typed for the group shown are applied as the values are now.
+    // Offset A and B typed for the group shown are applied as the values are now; a named placement
+    // point hides them and takes none, so what they hold is neither read nor checked.
     let applied;
-    let m = match offset_mm(app, m)? {
+    let offsets = if m.point.is_some() { None } else { offset_mm(app, m)? };
+    let m = match offsets {
         Some(off) => {
             let at = applied_locate(app, m, inputs, extra, off)?;
             if m.locate.is_some_and(|h| same_locate(h, at)) {
@@ -1774,6 +2234,7 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
         shown.anchor = group.anchor;
         shown.locate = group.locate;
         shown.from_anchor = group.from_anchor;
+        shown.point = group.point;
         shown.angle = group.angle;
         shown.mirror = group.mirror;
         shown.name = group.name;
@@ -1796,7 +2257,7 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
         }
         let mut flat = flat_commands(app, &shown, &picks, &kept)?.into_iter().next().ok_or("select lines for the path first")?.1;
         let mut placement = Map::new();
-        for key in ["lines", "anchor", "locate", "offset", "angle", "mirror", "body_name"] {
+        for key in ["lines", "anchor", "locate", "offset", "point", "angle", "mirror", "body_name"] {
             if let Some(value) = flat.as_object_mut().and_then(|o| o.remove(key)) {
                 placement.insert(key.into(), value);
             }
@@ -1935,21 +2396,18 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
         if !section.is_empty() {
             p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
         }
+    } else if let Some(id) = &m.library {
+        p["library"] = json!(id);
     } else {
-        let kinds = frame::profile_kinds();
-        let (k, values) = kinds.get(m.kind).zip(m.dims.get(m.kind)).ok_or("choose a profile")?;
-        let mut profile = json!({"kind": k.kind});
-        for (name, v) in k.required.iter().chain(k.optional).zip(values) {
-            if !v.trim().is_empty() {
-                profile[*name] = json!(v);
-            }
-        }
-        p["profile"] = profile;
+        p["profile"] = builtin_profile(m)?;
     }
     if m.anchor != 0
         && let Some((anchor, _)) = ANCHORS.get(m.anchor)
     {
         p["anchor"] = json!(anchor);
+    }
+    if let Some(point) = &m.point {
+        p["point"] = json!(point);
     }
     put(&mut p, &[("angle", &m.angle), ("body_name", m.name.trim())]);
     if let Some(offset) = m.from_anchor {
@@ -2159,6 +2617,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
                 }
             }
         }
+        MemberProfile::LibraryProfile { id } => m.library = Some(id.clone()),
         MemberProfile::Sketch { sketch, profiles: ProfileSel::All } => m.whole = Some(sketch.0),
         MemberProfile::Sketch { sketch, profiles } => {
             let picks = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
@@ -2168,6 +2627,9 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         }
     }
     m.anchor = anchor_index(*anchor).unwrap_or(0);
+    if let FeatureKind::FrameMember { point, .. } = kind {
+        m.point = point.clone();
+    }
     m.angle = angle.as_deref().map(|a| shown_expr(a, ValueKind::Angle)).unwrap_or_default();
     m.mirror = *mirror;
     let up = serde_json::to_value(up).ok();
@@ -2240,6 +2702,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
                     anchor: anchor_index(g.anchor).unwrap_or(0),
                     locate: g.locate,
                     from_anchor: g.offset.filter(|_| g.locate.is_none()),
+                    point: g.point.clone(),
                     angle: g.angle.as_deref().map(|a| shown_expr(a, ValueKind::Angle)).unwrap_or_default(),
                     mirror: g.mirror,
                     name: g.body_name.clone().unwrap_or_default(),

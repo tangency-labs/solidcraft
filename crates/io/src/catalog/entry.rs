@@ -3,7 +3,7 @@
 use crate::{IoError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcraft_doc::{UserMaterial, appearance::Look, valid_density};
+use solidcraft_doc::{UserMaterial, appearance::Look, frame_library::LibraryProfile, valid_density};
 
 pub(crate) fn invalid(message: impl Into<String>) -> IoError {
     IoError::Invalid(message.into())
@@ -134,21 +134,27 @@ impl LibraryMaterial {
 pub enum Definition {
     Appearance(LibraryLook),
     Material(LibraryMaterial),
+    /// A frame profile: its section, placement points and stock data, sizes as plain numbers.
+    Profile(Box<LibraryProfile>),
 }
 impl Definition {
     pub(crate) fn requires_v2(&self) -> bool {
         match self {
             Self::Appearance(look) => look.pbr.is_some(),
             Self::Material(material) => material.physical_card.is_some() || material.appearance.as_ref().is_some_and(|l| l.pbr.is_some()),
+            // Version 1 readers know materials and appearances only.
+            Self::Profile(_) => true,
         }
     }
     pub fn name(&self) -> &str {
         match self {
             Self::Appearance(l) => &l.name,
             Self::Material(m) => &m.name,
+            Self::Profile(p) => &p.name,
         }
     }
-    /// The SHA-256 of the values alone, with every name left empty (a material's and its look's):
+    /// The SHA-256 of the values alone, with every name left empty (a material's and its look's, a
+    /// profile's):
     /// what a design's copy of the entry keeps in its receipt. A copy renamed in the design hashes
     /// the same; any other change to it doesn't. The bytes are the same compact JSON
     /// [`Entry::content_revision`] hashes, without the provenance.
@@ -162,6 +168,10 @@ impl Definition {
                     look.name.clear();
                 }
             }
+            Self::Profile(profile) => {
+                profile.name.clear();
+                **profile = profile.for_library();
+            }
         }
         let bytes = serde_json::to_vec(&unnamed).map_err(|e| invalid(e.to_string()))?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
@@ -174,16 +184,22 @@ impl Definition {
     pub fn look_values_hash(look: &Look) -> Result<String> {
         Self::Appearance(LibraryLook::of(look)).values_hash()
     }
+    /// [`Self::values_hash`] of a design's frame profile as it is now, to compare with its receipt.
+    pub fn profile_values_hash(profile: &LibraryProfile) -> Result<String> {
+        Self::Profile(Box::new(profile.for_library())).values_hash()
+    }
     fn validate(&self) -> Result<()> {
         match self {
             Self::Appearance(l) => l.validate(),
             Self::Material(m) => m.validate(),
+            Self::Profile(p) => p.check_library_entry().map_err(|e| invalid(e.to_string())),
         }
     }
     pub(crate) fn kind(&self) -> &str {
         match self {
             Self::Appearance(_) => "appearance",
             Self::Material(_) => "material",
+            Self::Profile(_) => "profile",
         }
     }
 }

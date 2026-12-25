@@ -44,8 +44,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<LibraryEntryEditParams>(), &["definition", "entry", "provenance", "revision"]);
     assert_keys(input_schema_for::<LibraryEntryRemoveParams>(), &["entry", "revision"]);
     assert_keys(input_schema_for::<LibraryEntryCopyParams>(), &["entry", "to"]);
-    assert_keys(input_schema_for::<LibraryEntryStatusParams>(), &["looks", "materials"]);
-    assert_keys(input_schema_for::<LibraryEntryUpdateParams>(), &["all", "discard_changes", "looks", "materials"]);
+    assert_keys(input_schema_for::<LibraryEntryStatusParams>(), &["looks", "materials", "profiles"]);
+    assert_keys(input_schema_for::<LibraryEntryUpdateParams>(), &["all", "discard_changes", "looks", "materials", "profiles"]);
     assert_keys(input_schema_for::<LibraryEntryFavoriteParams>(), &["entry", "favorite"]);
     assert_keys(input_schema_for::<LibraryEntryPicksParams>(), &[]);
 }

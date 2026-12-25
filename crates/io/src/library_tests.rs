@@ -587,7 +587,7 @@ fn the_built_in_library_has_fixed_ids_and_todays_values() {
         .filter(|e| e.provenance.source_url.as_deref() == Some(OLD_MATERIALS))
         .filter_map(|e| match &e.definition {
             Definition::Material(m) => Some((m.name.as_str(), m.density_g_cm3, m.appearance.as_ref().map(|a| (a.color, a.opacity)))),
-            Definition::Appearance(_) => None,
+            Definition::Appearance(_) | Definition::Profile(_) => None,
         })
         .collect();
     assert_eq!(
@@ -756,7 +756,7 @@ fn curated_cards(library: &Library) -> Vec<(&str, &LibraryMaterial, &solidcraft_
                 let local = e.id.split_once('/').map(|(_, local)| local).unwrap();
                 (local, m, m.physical_card.as_ref().unwrap_or_else(|| panic!("{} has no card", e.id)).card())
             }
-            Definition::Appearance(_) => panic!("{} is an appearance", e.id),
+            Definition::Appearance(_) | Definition::Profile(_) => panic!("{} is not a material", e.id),
         })
         .collect()
 }
@@ -1510,7 +1510,7 @@ fn a_card_file_looks_like_its_librarys_own_appearance_before_a_built_in_one() {
     let library = library_at(dir.path());
     let name = |label: &str| match &library.entries().iter().find(|l| l.label() == label).unwrap().entry().unwrap().definition {
         Definition::Material(m) => m.appearance.as_ref().unwrap().name.clone(),
-        Definition::Appearance(_) => panic!("a material"),
+        Definition::Appearance(_) | Definition::Profile(_) => panic!("a material"),
     };
     assert_eq!((name("Own.json").as_str(), name("Shadow.json").as_str()), ("Blue", "Shop satin"));
     assert!(matches!(refused(&library, "None.json"), Reason::Invalid(why) if why.contains("no-such-look")));

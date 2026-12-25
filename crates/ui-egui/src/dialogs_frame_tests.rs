@@ -2123,7 +2123,7 @@ fn an_edit_shows_the_corner_settings_and_overrides() {
 /// default one the card scrolls, and its OK and Cancel lie over the last rows.
 fn tall_harness() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
-    h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+    h.call("ui.resize", json!({"width": 1600, "height": 1600}));
     h.app.home.open = false;
     h
 }
@@ -3953,6 +3953,130 @@ fn mounting_plate_dialog_requires_a_face_and_whole_hole_count() {
     plate.count = "4.5".into();
     assert!(apply_commands(&app, &dialog).unwrap_err().contains("whole number"));
 }
+/// A library profile and a named placement point reach the command and come back when editing;
+/// the point names the dialog offers are the profile kind's own.
+#[test]
+fn a_library_profile_and_a_named_point() {
+    let mut app = frame_app();
+    app.run(
+        "frame.library.add",
+        json!({"name": "L50", "profile": {"kind": "angle", "width": 50, "height": 50, "thickness": 5}, "default_point": "heel"}),
+    )
+    .unwrap();
+    let lines = frame_lines(&app);
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    let m = member(&mut d);
+    m.library = Some("lp1".into());
+    m.point = Some("heel_inside".into());
+    // The named point hides Offset A and B: what they hold is not read, half typed or not.
+    m.offset = ["abc".into(), String::new()];
+    let c = apply_commands(&app, &d).unwrap();
+    let p = &c[0].1;
+    assert_eq!((&p["library"], &p["point"]), (&json!("lp1"), &json!("heel_inside")), "{p}");
+    assert!(p.get("profile").is_none() && p.get("anchor").is_none(), "{p}");
+    let names = point_names(&app, member(&mut d), false);
+    assert!(
+        names.starts_with(&["origin".to_string()]) && names.contains(&"heel_inside".to_string()) && names.contains(&"toe_y".to_string()),
+        "{names:?}"
+    );
+    run_all(&mut app, c);
+    assert_eq!(body_names(&app), ["L50"]);
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let m = member(&mut e);
+    assert_eq!((m.library.as_deref(), m.point.as_deref()), (Some("lp1"), Some("heel_inside")), "{m:?}");
+    assert_eq!(point_label("heel_inside"), "Heel inside");
+}
+
+/// Save to Library adds the dialog's built-in profile to the library, named after it and filed under
+/// its kind unless the dialog gives a name and a category (`/` between levels).
+#[test]
+fn save_to_library_adds_the_built_in_profile() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let d = dialog_on(&mut app, &lines[..1]);
+    let mut m = match &d.kind {
+        Kind::Frame(m) => m.clone(),
+        k => panic!("{k:?}"),
+    };
+    let id = save_to_library(&mut app, &m, &d.inputs).unwrap();
+    assert_eq!(id, "lp1");
+    assert_eq!(app.session.doc.frame_profiles[0].name, "Rect Tube 40x40x3");
+    // Saving the same profile again takes the next free name.
+    m.library = None;
+    save_to_library(&mut app, &m, &d.inputs).unwrap();
+    assert_eq!(app.session.doc.frame_profiles[1].name, "Rect Tube 40x40x3 (2)");
+    assert_eq!(app.session.doc.frame_profiles[1].category, ["Rectangular Tube"]);
+    m.save_name = " 40x40x3 SHS ".into();
+    m.save_category = "Steel / SHS (C350)/".into();
+    save_to_library(&mut app, &m, &d.inputs).unwrap();
+    let e = &app.session.doc.frame_profiles[2];
+    assert_eq!((e.name.as_str(), &e.category), ("40x40x3 SHS", &vec!["Steel".to_string(), "SHS (C350)".to_string()]));
+    // A name the library has already is refused, not renamed.
+    let err = save_to_library(&mut app, &m, &d.inputs).unwrap_err();
+    assert!(err.contains("already has a profile named"), "{err}");
+}
+
+/// Saving a picked section to the library lets go of the pick, so OK makes the member from the
+/// library profile it was saved as, not from the sketch.
+#[test]
+fn saving_a_picked_section_to_the_library_uses_the_library_profile() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let ring = sketch_id(&app, "Ring");
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    let ss = crate::open_meshing::session_world(&app.session).sketch(ring).unwrap().clone();
+    let index = ss.profiles.iter().position(|p| (p.region.interior_point().len() - 18.5).abs() < 1.5).unwrap();
+    d.inputs[1].items = vec![Sel::Profile { sketch: ring, index }];
+    member(&mut d).save_requested = true;
+    app.dialog = Some(d);
+    save_requested(&mut app);
+    let d = app.dialog.clone().unwrap();
+    assert!(d.inputs[1].items.is_empty(), "the picked section goes once it is in the library");
+    let c = apply_commands(&app, &d).unwrap();
+    let p = &c[0].1;
+    assert_eq!(p["library"], json!("lp1"), "{p}");
+    assert!(p.get("profile_sketch").is_none(), "{p}");
+}
+
+/// The library's Type, Group and Size choices: folders one level down, the profiles in a folder and
+/// below, sizes in natural order, and the profiles without a category on their own.
+#[test]
+fn library_folders_and_sizes() {
+    let entry = |name: &str, category: &[&str]| frame_library::LibraryProfile {
+        id: name.into(),
+        name: name.into(),
+        category: category.iter().map(|c| c.to_string()).collect(),
+        section: frame_library::LibrarySection::Drawn { regions: Vec::new() },
+        points: Vec::new(),
+        default_point: None,
+        material: None,
+        description: None,
+        stock_length: None,
+        origin: None,
+    };
+    let library = [
+        entry("100x50x3.0 RHS", &["Steel", "RHS"]),
+        entry("63.5x38x2.5 RHS", &["Steel", "RHS"]),
+        entry("50x20x1.6 RHS", &["Steel", "RHS"]),
+        entry("50x20x2.0 RHS", &["Steel", "RHS"]),
+        entry("100 PFC", &["Steel", "Channel"]),
+        entry("Flat 50x6", &["Aluminium"]),
+        entry("Odd one", &[]),
+    ];
+    let library: Vec<Choice> = library.iter().map(|profile| Choice { id: &profile.id, profile, library: None }).collect();
+    assert_eq!(subfolders(&library, &[]), ["Aluminium", "Steel"]);
+    assert_eq!(subfolders(&library, &["Steel".into()]), ["Channel", "RHS"]);
+    assert!(subfolders(&library, &["Aluminium".into()]).is_empty());
+    let names = |folder: &[&str]| -> Vec<String> {
+        let folder: Vec<String> = folder.iter().map(|f| f.to_string()).collect();
+        profiles_in(&library, &folder).iter().map(|e| e.profile.name.clone()).collect()
+    };
+    assert_eq!(names(&["Steel", "RHS"]), ["50x20x1.6 RHS", "50x20x2.0 RHS", "63.5x38x2.5 RHS", "100x50x3.0 RHS"]);
+    assert_eq!(names(&["Steel"]), ["50x20x1.6 RHS", "50x20x2.0 RHS", "63.5x38x2.5 RHS", "100 PFC", "100x50x3.0 RHS"]);
+    assert_eq!(names(&[]), ["Odd one"]);
+    assert!(names(&["Timber"]).is_empty());
+}
 
 /// A ladder of fourteen 300 mm lines along Y on XY, 60 mm apart, framed with the tube, and the
 /// Frame Member open for editing, its preview done; seen from straight above, and the Path's
@@ -4175,4 +4299,60 @@ fn a_profile_switch_keeps_a_dimension_typed_that_both_profiles_have() {
     h.frames(2);
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["profile"], json!({"kind": "angle", "width": "60 mm", "height": "50 mm", "thickness": "5 mm"}), "{:?}", c[0].1);
+}
+
+/// Save to Library with a My Library folder writes the profile there, in a library it makes, with a
+/// size that reads a parameter as its number, and picks it. The rows offer it in another design too;
+/// OK copies it into that design with its receipt, and the rows then offer the copy, once.
+#[test]
+fn a_profile_saved_to_my_library_is_offered_in_every_design() {
+    let folder = std::env::temp_dir().join(format!("sc-my-library-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let mut h = crate::scenario::Harness::new();
+    let set_up = |h: &mut crate::scenario::Harness| {
+        for (id, p) in frame_commands() {
+            h.app.run(id, p).unwrap();
+        }
+        frame_lines(&h.app)
+    };
+    crate::prefs::set(&mut h.app, &json!({"my_library_folder": folder.to_string_lossy()})).unwrap();
+    h.frame();
+    let ctx = h.ctx.clone();
+    crate::library_places::finish(&mut h.app, &ctx, std::time::Duration::from_secs(30));
+    let lines = set_up(&mut h);
+    h.app.run("parameters.add", json!({"name": "W", "expression": "50 mm"})).unwrap();
+    let mut d = dialog_on(&mut h.app, &lines[..1]);
+    let m = member(&mut d);
+    let width = frame::profile_kinds()[m.kind].required.iter().position(|n| *n == "width").unwrap();
+    m.dims[m.kind][width] = "W".into();
+    (m.save_name, m.save_category, m.save_requested) = ("Shop tube".into(), "Steel/RHS".into(), true);
+    h.app.dialog = Some(d);
+    save_requested(&mut h.app);
+    let picked = member(h.app.dialog.as_mut().unwrap()).library.clone().unwrap();
+    assert!(picked.starts_with("user."), "a library entry, not a design profile: {picked}");
+    assert!(h.app.session.doc.frame_profiles.is_empty(), "saving changes no design");
+    let saved = serde_json::to_value(library_profile(&h.app, &picked).unwrap()).unwrap();
+    assert_eq!(saved["section"]["profile"]["width"], "50 mm", "{saved}");
+    assert_eq!(saved["category"], json!(["Steel", "RHS"]));
+
+    // The same name again is refused; the profile saved is left as it was.
+    let mut d = dialog_on(&mut h.app, &lines[..1]);
+    member(&mut d).save_name = "shop TUBE".into();
+    let (m, inputs) = (member(&mut d).clone(), d.inputs.clone());
+    assert!(save_to_library(&mut h.app, &m, &inputs).unwrap_err().contains("shop TUBE"));
+
+    h.app.dialog = None;
+    h.app.run("file.new", json!({})).unwrap();
+    h.frame();
+    let lines = set_up(&mut h);
+    assert!(choices(&h.app).iter().any(|c| c.id == picked), "offered in a new design");
+    let mut d = dialog_on(&mut h.app, &lines[..1]);
+    (member(&mut d).library, member(&mut d).folder) = (Some(picked.clone()), Some(vec!["Steel".into(), "RHS".into()]));
+    let c = apply_commands(&h.app, &d).unwrap();
+    run_all(&mut h.app, c);
+    let copy = h.app.session.doc.frame_profiles[0].clone();
+    assert_eq!((copy.name.as_str(), copy.origin.unwrap().entry()), ("Shop tube", picked.as_str()));
+    let offered: Vec<String> = choices(&h.app).iter().filter(|c| c.profile.name == "Shop tube").map(|c| c.id.to_string()).collect();
+    assert_eq!(offered, [copy.id], "the copy, once");
+    let _ = std::fs::remove_dir_all(&folder);
 }

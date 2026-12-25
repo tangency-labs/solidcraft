@@ -36,9 +36,18 @@ pub(crate) fn sync(session: &mut solidcraft_engine::Session, prefs: &crate::pref
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// Whether an entry is the kind this panel lists: a physical material, or else an appearance.
+fn panel_kind(entry: &solidcraft_engine::io::catalog::Entry, materials: bool) -> bool {
+    match &entry.definition {
+        Definition::Material(_) => materials,
+        Definition::Appearance(_) => !materials,
+        Definition::Profile(_) => false,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn visible_entry(entry: &solidcraft_engine::io::catalog::Entry, materials: bool, query: &str) -> bool {
-    matches!(&entry.definition, Definition::Material(_)) == materials
-        && (entry.definition.name().to_lowercase().contains(query) || entry.id.to_lowercase().contains(query))
+    panel_kind(entry, materials) && (entry.definition.name().to_lowercase().contains(query) || entry.id.to_lowercase().contains(query))
 }
 
 fn display_order(mut catalog: Catalog) -> Catalog {
@@ -219,9 +228,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
     let entry = local
         .catalog
         .as_ref()
-        .and_then(|cat| {
-            cat.entries.iter().find(|e| Some(&e.id) == local.selected.as_ref() && matches!(&e.definition, Definition::Material(_)) == materials)
-        })
+        .and_then(|cat| cat.entries.iter().find(|e| Some(&e.id) == local.selected.as_ref() && panel_kind(e, materials)))
         .cloned();
     let (mut open, mut load_selected, mut apply, mut copy, mut save, mut keep) = (false, false, false, false, false, kept);
     let mut chosen = None;
@@ -258,6 +265,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
                 let appearance = match &entry.definition {
                     Definition::Appearance(look) => Some(look),
                     Definition::Material(m) => m.appearance.as_ref(),
+                    Definition::Profile(_) => None,
                 };
                 CatalogItem {
                     key: entry.id.clone(),

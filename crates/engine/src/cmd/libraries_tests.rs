@@ -979,7 +979,7 @@ fn library_entry_update_brings_copies_up_to_date_and_keeps_changes_made_here_unl
         (json!({"all": true}), "can't be updated"),
         (json!({"looks": ["user.shop/appearance-nothing"]}), "no look in the design was copied"),
         (json!({"materials": ["Nothing"]}), "defines no material"),
-        (json!({}), "give `materials`, `looks` or `all: true`"),
+        (json!({}), "give `materials`, `looks`, `profiles` or `all: true`"),
     ] {
         let e = s.execute("library.entry.update", &p).unwrap_err().to_string();
         assert!(e.contains(why), "{p}: {e}");
