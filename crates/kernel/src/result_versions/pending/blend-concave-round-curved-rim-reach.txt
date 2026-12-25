@@ -1,1 +1,0 @@
-blend: concave rounds ending on curved rims extend trace reach along curved side edges and check extended rail contacts before sharp-edge rollover

@@ -1,0 +1,46 @@
+{
+  "en": {
+    "refused_faces.freeform_less": "Freeform faces with too little draft",
+    "refused_faces.freeform_less_advice": "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into {feature}.",
+    "refused_faces.freeform_less_advice_many": "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into the features that made them."
+  },
+  "de": {
+    "refused_faces.freeform_less": "Freiformflächen mit zu wenig Formschräge",
+    "refused_faces.freeform_less_advice": "„Formschräge an Trennebene“ kann Freiformflächen nicht neigen. Lassen Sie sie ohne Formschräge, wenn sie sich aus der Form ziehen lässt; sonst bauen Sie die Formschräge in {feature} ein.",
+    "refused_faces.freeform_less_advice_many": "„Formschräge an Trennebene“ kann Freiformflächen nicht neigen. Lassen Sie sie ohne Formschräge, wenn sie sich aus der Form ziehen lässt; sonst bauen Sie die Formschräge in die Features ein, die sie erzeugt haben."
+  },
+  "ja": {
+    "refused_faces.freeform_less": "抜き勾配が足りない自由曲面",
+    "refused_faces.freeform_less_advice": "パーティング抜き勾配は自由曲面を傾けられません。型から抜ける場合は抜き勾配を付けずに残し、そうでない場合は{feature}で抜き勾配を付けてください。",
+    "refused_faces.freeform_less_advice_many": "パーティング抜き勾配は自由曲面を傾けられません。型から抜ける場合は抜き勾配を付けずに残し、そうでない場合はそれらの面を作ったフィーチャーで抜き勾配を付けてください。"
+  },
+  "zh": {
+    "refused_faces.freeform_less": "拔模不足的自由曲面",
+    "refused_faces.freeform_less_advice": "分型面拔模无法倾斜自由曲面。如果它能从模具中脱出，请保持不拔模；否则请在{feature}中加入拔模。",
+    "refused_faces.freeform_less_advice_many": "分型面拔模无法倾斜自由曲面。如果它能从模具中脱出，请保持不拔模；否则请在创建它们的特征中加入拔模。"
+  },
+  "ko": {
+    "refused_faces.freeform_less": "구배가 부족한 자유 곡면",
+    "refused_faces.freeform_less_advice": "파팅 구배는 자유 곡면을 기울일 수 없습니다. 금형에서 빠진다면 구배 없이 유지하고, 그렇지 않으면 {feature}에서 구배를 주세요.",
+    "refused_faces.freeform_less_advice_many": "파팅 구배는 자유 곡면을 기울일 수 없습니다. 금형에서 빠진다면 구배 없이 유지하고, 그렇지 않으면 해당 면을 만든 피처에서 구배를 주세요."
+  },
+  "vi": {
+    "refused_faces.freeform_less": "Mặt tự do có góc thoát quá nhỏ",
+    "refused_faces.freeform_less_advice": "Góc thoát theo mặt phân khuôn không thể nghiêng mặt tự do. Giữ không vát góc thoát nếu nó rút ra được khỏi khuôn; nếu không, hãy tạo góc thoát trong {feature}.",
+    "refused_faces.freeform_less_advice_many": "Góc thoát theo mặt phân khuôn không thể nghiêng mặt tự do. Giữ không vát góc thoát nếu nó rút ra được khỏi khuôn; nếu không, hãy tạo góc thoát trong các tính năng đã tạo ra chúng."
+  },
+  "ar": {
+    "refused_faces.freeform_less": "أوجه حرة الشكل بسحب غير كافٍ",
+    "refused_faces.freeform_less_advice": "لا يمكن لـ«سحب من مستوى الفصل» إمالة الأوجه حرة الشكل. أبقها دون سحب إن كانت تخرج من القالب؛ وإلا فأضف السحب في {feature}.",
+    "refused_faces.freeform_less_advice_many": "لا يمكن لـ«سحب من مستوى الفصل» إمالة الأوجه حرة الشكل. أبقها دون سحب إن كانت تخرج من القالب؛ وإلا فأضف السحب في الميزات التي صنعتها."
+  },
+  "he": {
+    "refused_faces.freeform_less": "פאות חופשיות עם שיפוע שליפה קטן מדי",
+    "refused_faces.freeform_less_advice": "„שיפוע ממישור חלוקה” לא יכול להטות פאות חופשיות. השאירו ללא שיפוע אם היא נשלפת מהתבנית; אחרת בנו את השיפוע לתוך {feature}.",
+    "refused_faces.freeform_less_advice_many": "„שיפוע ממישור חלוקה” לא יכול להטות פאות חופשיות. השאירו ללא שיפוע אם היא נשלפת מהתבנית; אחרת בנו את השיפוע לתוך התכונות שיצרו אותן."
+  },
+  "en-GB": {
+    "refused_faces.freeform_less_advice": "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mould; otherwise build draft into {feature}.",
+    "refused_faces.freeform_less_advice_many": "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mould; otherwise build draft into the features that made them."
+  }
+}
