@@ -8751,7 +8751,7 @@ fn wall_with_a_bulged_edge(degrees: f64, far: bool, lift: f64) -> Body {
                     .zip(ends)
                     .all(|(t, p)| (curve.evaluate_point(&k, t).unwrap() - p).length() < 1e-9)
             })
-            .expect("the edge along the spline");
+            .unwrap();
         b.edge_mut(e).unwrap().curve =
             Some(KCurve::from(BSplineCurve::from_nurb(bulged, 3, false)));
     }
