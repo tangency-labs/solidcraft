@@ -1464,6 +1464,48 @@ fn refuse_zero_spacing(s: &Session, cmd: &str, count: &str, spacing: &str, what:
     Ok(())
 }
 
+/// The spacings of a pattern that put its copies one step apart, as `timeline.edit` names them, each
+/// with its count: those [`refuse_zero_spacing`] is for. The extent and list forms refuse a zero
+/// where the pattern is built.
+fn counted_spacings(kind: &FeatureKind) -> Vec<(&'static str, &Expr, &Expr)> {
+    use solidcraft_doc::PatternKind;
+    let FeatureKind::Pattern { pattern, .. } = kind else { return Vec::new() };
+    let mut out = Vec::new();
+    match pattern {
+        PatternKind::Rectangular { count1, spacing1, reference1, distance1, dir2, count2, spacing2, reference2, distance2, .. } => {
+            if distance1.is_default() && reference1.is_none() {
+                out.push(("pattern.spacing1", count1, spacing1));
+            }
+            if dir2.is_some()
+                && distance2.is_default()
+                && reference2.is_none()
+                && let (Some(count), Some(spacing)) = (count2, spacing2)
+            {
+                out.push(("pattern.spacing2", count, spacing));
+            }
+        }
+        PatternKind::Path { count, spacing, .. } => out.push(("pattern.spacing", count, spacing)),
+        PatternKind::Circular { .. } => {}
+    }
+    out
+}
+
+/// Refuses an edit of a pattern from `old` to `new` that puts its copies on the original, by a
+/// spacing of zero or by a count that makes more than one copy at such a spacing (#9088). A pattern
+/// that already had them there can still have its other values edited.
+pub(super) fn refuse_edit_to_zero_spacing(s: &Session, old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
+    for (what, count, spacing) in counted_spacings(new) {
+        let had_it =
+            || counted_spacings(old).into_iter().any(|(at, count, spacing)| at == what && refuse_zero_spacing(s, cmd, count, spacing, at).is_err());
+        if let Err(why) = refuse_zero_spacing(s, cmd, count, spacing, what)
+            && !had_it()
+        {
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
 /// Transform of `consumer` relative to the lowest common ancestor of `consumer` and the profile
 /// sketch's component at authoring time, when the two components differ and `consumer` is not an
 /// ancestor of the sketch's component. For a Boundary Fill, the first tool or plane of another

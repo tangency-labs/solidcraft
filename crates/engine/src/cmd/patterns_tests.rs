@@ -2348,6 +2348,119 @@ fn a_pattern_spacing_of_zero_is_refused() {
     run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 1, "spacing": 0}));
 }
 
+/// A 10 mm cube, a parameter `gap` and the Rectangular Pattern `Row` of the cube with `extra`.
+fn row_of_cubes(gap: &str, extra: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Block", "body_name": "Cube"}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": gap}));
+    let mut p = json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "name": "Row"});
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    run(&mut s, "solid.pattern.rectangular", p);
+    s
+}
+
+/// #9088: `timeline.edit` sets a pattern's fields without its command's check, so it could still give
+/// a spacing of zero, or a count that makes copies at one, and every copy landed on the original. Each
+/// is refused as the command refuses it, and leaves the design as it was.
+#[test]
+fn an_edit_that_makes_a_pattern_spacing_zero_is_refused() {
+    let refused = |s: &mut Session, feature: &str, set: Value, field: &str| {
+        let (before, undo) = (s.doc.to_json(), s.undo.len());
+        let error = s.execute("timeline.edit", &json!({"feature": feature, "set": set.clone()})).err().map(|e| e.to_string());
+        let message = format!("`{field}` must not be zero: every copy would sit on the original");
+        assert!(error.as_deref().is_some_and(|e| e.contains(&message)), "{set}: {error:?}");
+        assert_eq!(s.doc.to_json(), before, "{set}");
+        assert_eq!(s.undo.len(), undo, "{set}");
+    };
+    let mut row = row_of_cubes("0 mm", json!({"count1": 3, "spacing1": 20}));
+    for set in [
+        json!({"pattern.spacing1": 0}),
+        json!({"pattern.spacing1": "0 mm"}),
+        json!({"pattern.spacing1": "gap"}),
+        json!({"pattern": {"count1": 5, "spacing1": "gap * 2"}}),
+    ] {
+        refused(&mut row, "Row", set, "pattern.spacing1");
+    }
+    // A negative spacing runs the other way, and one copy needs none.
+    run(&mut row, "timeline.edit", json!({"feature": "Row", "set": {"pattern.spacing1": -20}}));
+    run(&mut row, "timeline.edit", json!({"feature": "Row", "set": {"pattern.spacing1": 0, "pattern.count1": 1}}));
+    // The count alone makes the copies.
+    refused(&mut row, "Row", json!({"pattern.count1": 3}), "pattern.spacing1");
+
+    let mut grid = row_of_cubes("0 mm", json!({"count1": 2, "spacing1": 20, "dir2": [0, 1, 0], "count2": 2, "spacing2": 20}));
+    refused(&mut grid, "Row", json!({"pattern.spacing2": "gap"}), "pattern.spacing2");
+    // A kept spacing of zero that the distance type did not use is used after the edit.
+    let mut extent = row_of_cubes("0 mm", json!({"distance1": "count_extent", "count1": 3, "extent1": 40, "spacing1": 0}));
+    refused(&mut extent, "Row", json!({"pattern.distance1": "count_spacing"}), "pattern.spacing1");
+
+    for given in ["spacing", "distance"] {
+        let mut s = plate_with_hole();
+        let mut p = json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 3, "name": "Along"});
+        p[given] = json!(20);
+        run(&mut s, "solid.pattern.path", p);
+        refused(&mut s, "Along", json!({"pattern.spacing": "0 mm"}), "pattern.spacing");
+        run(&mut s, "timeline.edit", json!({"feature": "Along", "set": {"pattern.spacing": 0, "pattern.count": 1}}));
+        refused(&mut s, "Along", json!({"pattern.count": 2}), "pattern.spacing");
+    }
+}
+
+/// #9088: a saved pattern whose spacing is zero already opens as it did, its other values can be
+/// edited, and its spacing corrected; only an edit that brings a zero in again is refused.
+#[test]
+fn a_saved_pattern_with_a_zero_spacing_can_still_be_edited() {
+    let mut s = row_of_cubes("20 mm", json!({"count1": 3, "spacing1": "gap", "dir2": [0, 1, 0], "count2": 2, "spacing2": 30}));
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "0 mm"}));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let built = |s: &mut Session, bodies: usize| {
+        assert_eq!(errors(s), Vec::<String>::new());
+        assert_eq!(s.model.state().bodies.len(), bodies);
+        assert!(rel(volume(s), bodies as f64 * 1000.0) < 1e-9, "{}", volume(s));
+    };
+    built(&mut s, 6);
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": 4}}));
+    built(&mut s, 8);
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.reversed2": true, "pattern.spacing2": 25}}));
+    built(&mut s, 8);
+    // The other direction's spacing is not zero yet.
+    let error = s.execute("timeline.edit", &json!({"feature": "Row", "set": {"pattern.spacing2": 0}})).unwrap_err().to_string();
+    assert!(error.contains("`pattern.spacing2` must not be zero"), "{error}");
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.spacing1": "15 mm"}}));
+    built(&mut s, 8);
+    let error = s.execute("timeline.edit", &json!({"feature": "Row", "set": {"pattern.spacing1": "gap"}})).unwrap_err().to_string();
+    assert!(error.contains("`pattern.spacing1` must not be zero"), "{error}");
+}
+
+/// #9088: in a batch, a run of edits evaluates once, at its end. A pattern's edit reads the values
+/// the steps before it left, a parameter's too, so it is refused there and then, and the edit put
+/// off before it stands.
+#[test]
+fn a_zero_pattern_spacing_is_refused_in_a_batch_of_edits() {
+    let mut s = row_of_cubes("20 mm", json!({"count1": 3, "spacing1": 20}));
+    let edit = |feature: &str, set: Value| json!({"feature": feature, "set": set});
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", edit("Block", json!({"height": 12})));
+    let error = s.execute("timeline.edit", &edit("Row", json!({"pattern.spacing1": 0}))).unwrap_err().to_string();
+    s.set_defer_edit_refreshes(false);
+    assert!(error.contains("`pattern.spacing1` must not be zero"), "{error}");
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert!(rel(volume(&mut s), 3.0 * 1200.0) < 1e-9, "{}", volume(&mut s));
+
+    // The parameter as the step before changed it: 0 is refused, and 15 mm is not.
+    let steps = |gap: &str| {
+        json!([
+            {"command": "parameters.change", "params": {"name": "gap", "expression": gap}},
+            {"command": "timeline.edit", "params": edit("Row", json!({"pattern.spacing1": "gap"}))},
+        ])
+    };
+    let error = s.run_script(&steps("0 mm")).unwrap_err().to_string();
+    assert!(error.contains("`pattern.spacing1` must not be zero"), "{error}");
+    s.run_script(&steps("15 mm")).unwrap();
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert!(rel(volume(&mut s), 3.0 * 1200.0) < 1e-9, "{}", volume(&mut s));
+}
+
 /// A construction axis picked in the dialog comes as its name (#2885): the copies turn about it,
 /// and follow it when it is edited.
 #[test]
