@@ -683,11 +683,18 @@ const TAPER_CORNERS: [(&str, Option<DraftCorner>); 4] = [
     ("Round", Some(DraftCorner::Round)),
 ];
 
-/// Whether a taper's text leans the walls: an angle that is not zero, or one written with a
-/// parameter, whose value the row does not know.
+/// Whether a taper's text can lean the walls: an angle that is not zero, or one written with a
+/// parameter, whatever its value is now ([`taper_leans_now`]).
 fn taper_leans(taper: &str) -> bool {
     solidcraft_engine::doc::Document::eval_as_features(&Default::default(), taper, ValueKind::Angle)
         .map_or(!taper.trim().is_empty(), |angle| angle.abs() > 1e-12)
+}
+
+/// Whether a taper's text leans the walls with the design's parameters as they are now, as the
+/// command reads it: one written with a parameter that is zero does not. A text that is no angle
+/// counts as leaning, so the command gets it and says what is wrong.
+pub(crate) fn taper_leans_now(s: &solidcraft_engine::Session, taper: &str) -> bool {
+    s.doc.eval(taper, ValueKind::Angle).map_or(!taper.trim().is_empty(), |angle| angle.abs() > 1e-12)
 }
 
 /// The ways a ruled surface leaves its edges (labels, and the `mode` parameter).
@@ -1045,7 +1052,7 @@ pub(crate) fn rows(
             // saved with shows beside another extent too.
             let tapers = !*to_object && !*to_next && extrude_tapers(*direction);
             if tapered && !tapers {
-                *taper_kept = *taper_saved && *taper_present && !taper_leans(taper);
+                *taper_kept = *taper_saved && *taper_present && drafts.taper_is_zero;
             }
             if tapers || *taper_kept {
                 let before = taper.clone();
@@ -1680,9 +1687,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             }
             // As Extrude sends its taper: one the feature has, or one that is not zero (a text that
-            // is no angle goes too, so the command says so). Where no taper goes, only the zero one
-            // the feature was saved with there.
-            let tapered = app.session.doc.eval(taper, ValueKind::Angle).map(|v| v.abs() > 1e-12).unwrap_or(!taper.trim().is_empty());
+            // is no angle goes too, so the command says so). Where no taper goes, only the row kept
+            // for a saved zero one: another angle typed there goes too, and the command refuses it.
+            let tapered = taper_leans_now(&app.session, taper);
             let tapers = !*to_object && !*to_next && extrude_tapers(*direction);
             if (tapers && (*taper_present || tapered)) || (*taper_kept && *taper_present) {
                 p["taper"] = json!(taper);

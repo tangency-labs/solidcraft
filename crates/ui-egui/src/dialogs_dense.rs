@@ -2219,6 +2219,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let unresolved_axis = unresolved_coil_axis(d, &app.session);
     d.mode_drafts.one_way_object = matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Extrude { to_object: true, .. }))
         && crate::dialogs_surface::object_takes_one_side(&app.session, &d.inputs);
+    d.mode_drafts.taper_is_zero = matches!(&d.kind, Kind::Surface(crate::dialogs_surface::Surf::Extrude { taper, .. })
+        if !crate::dialogs_surface::taper_leans_now(&app.session, taper));
     match &mut d.kind {
         Kind::Revolve { angle, operation, .. } => {
             let cur = usize::from(to_object_on(&d.inputs));

@@ -11,7 +11,11 @@ use solidcraft_engine::kernel::DraftCorner;
 /// A 10 mm square on XY under a lid whose bottom is at z = 20, extruded as the feature "Wall"
 /// (the body "Sheet") with `params`.
 fn walls(params: Value) -> Harness {
-    let mut h = Harness::new();
+    walls_in(Harness::new(), params)
+}
+
+/// [`walls`] in the design of `h`.
+fn walls_in(mut h: Harness, params: Value) -> Harness {
     h.app.run("solid.box", json!({"corner":[-5,-5,20],"length":20,"width":20,"height":4,"body_name":"Lid"})).unwrap();
     h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
@@ -479,6 +483,53 @@ fn surface_extrude_saved_zero_taper_stays_when_the_direction_changes() {
         ok(&mut h);
         assert_eq!(extent(&h).taper, None, "{side}");
     }
+}
+
+/// A taper written with a parameter that is zero is a zero one too: it stays, as it was written,
+/// when Two Sides or Symmetric is chosen. With a parameter that leans the walls it goes.
+#[test]
+fn surface_extrude_saved_taper_of_a_zero_parameter_stays_when_the_direction_changes() {
+    for (angle, stays) in [("0 deg", true), ("5 deg", false)] {
+        for side in ["Two Sides", "Symmetric"] {
+            let mut h = Harness::new();
+            h.app.run("parameters.add", json!({"name":"Lean","expression":angle})).unwrap();
+            let mut h = walls_in(h, json!({"distance":"10 mm","taper":"Lean"}));
+            assert_eq!(extent(&h).taper.as_deref(), Some("Lean"));
+            open(&mut h);
+            choose(&mut h, "Direction", side);
+            assert_eq!(shown(&mut h, "Taper Angle"), stays, "{side}, {angle}");
+            ok(&mut h);
+            assert_eq!(extent(&h).taper.as_deref(), stays.then_some("Lean"), "{side}, {angle}");
+        }
+    }
+}
+
+/// An angle typed into the row a saved zero taper keeps beside Two Sides is not dropped in
+/// silence: the window stays open with the command's reason, and zero again is accepted.
+#[test]
+fn surface_extrude_angle_typed_beside_two_sides_is_refused_with_its_reason() {
+    let mut h = walls(json!({"distance":"10 mm","distance2":"4 mm","taper":"0 deg"}));
+    let before = values(&h);
+    open(&mut h);
+    type_in(&mut h, "Taper Angle", "5 deg");
+    let mut why = None;
+    for _ in 0..200 {
+        h.frames(1);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        let d = h.app.dialog.as_ref().expect("the window stays open");
+        why = d.error.clone().or_else(|| h.app.preview.error.clone());
+        if why.is_some() {
+            break;
+        }
+    }
+    let why = why.expect("the window says why");
+    assert!(why.contains("taper") && why.contains("two-sided"), "{why}");
+    assert!(shown(&mut h, "Taper Angle"), "the angle stays in view");
+    assert_eq!(values(&h), before, "nothing changed");
+    type_in(&mut h, "Taper Angle", "0 deg");
+    h.frames(8);
+    ok(&mut h);
+    assert_eq!(values(&h), before);
 }
 
 /// A curved face takes no second side, so To Object offers none there. Two Sides chosen before the

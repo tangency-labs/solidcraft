@@ -9849,6 +9849,8 @@ pub(crate) struct ModeDrafts {
     pub(crate) surface_directions: [Option<usize>; 2],
     /// Surface Extrude: the object picked takes no second side ([`crate::dialogs_surface::object_takes_one_side`]).
     pub(crate) one_way_object: bool,
+    /// Surface Extrude: the taper is zero with the parameters as they are now ([`crate::dialogs_surface::taper_leans_now`]).
+    pub(crate) taper_is_zero: bool,
     fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
 }
 
