@@ -119,7 +119,9 @@ impl Correlation {
     }
 
     /// The standard deviation of a weighted sum of the values. `spreads` has each value's weight
-    /// times its standard deviation, with the weight's sign: `[0.02, -0.01]` for `A - B`.
+    /// times its standard deviation, with the weight's sign: `[0.02, -0.01]` for `A - B`. A sum that
+    /// is constant only through correlations other than 0 and ±1 can come out at the size of
+    /// rounding, not at 0.
     pub fn sum_sigma(&self, spreads: &[f64]) -> Result<f64, CorrelationRefused> {
         if spreads.len() != self.size || !spreads.iter().all(|s| s.is_finite()) {
             return Err(CorrelationRefused::Numbers);
