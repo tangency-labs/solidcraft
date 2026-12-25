@@ -1531,7 +1531,15 @@ impl FilletSession<'_> {
             // with the sheet's boundary)
             let sectioned = session.executive.open_ends.iter().any(|end| end.section);
             if open_setback || sectioned || session.executive.cliff_overflow {
-                let result = session.trim_at_creases(k);
+                // (not the fork's, tangency-labs/solidcraft#29652) an overflow's creases may
+                // cross its radius law's corners, so the exact round is built there first: the
+                // joined surface is off it there, and a corner the trim cut could not be built
+                let result = if session.executive.cliff_overflow {
+                    session.build_law_corners_in_sheet(k)
+                } else {
+                    Ok(())
+                }
+                .and_then(|()| session.trim_at_creases(k));
                 // not the fork's (#27668): an overflow into the material at an end of mixed
                 // convexity that does not trim names the size that stays on its face
                 let result = session.refuse_end_overflow_not_trimmed(k, result);

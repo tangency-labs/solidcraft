@@ -1178,6 +1178,10 @@ certified. This replaces building a blend and subtracting the overflow afterward
 *Figure 7. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
+A variable round whose radius law has corners (§3.2) is built from its exact sides, with their
+crossing at a peak and the ball's zone at a dip, before it is trimmed: a crease may cross a corner.
+Test: `blend.rs` `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`.
+
 An overflowing blend can end on more than one face, where two chamfers meet in a mitre: there the End
 has no end rib. The blend then runs on past that End, its rails not trimmed there, and the same crease
 trim cuts it on each end face it meets. Tests: `round_over_a_cliff_beside_a_mitred_end.rs`.
