@@ -99,6 +99,7 @@ impl FeatureKind {
             | FeatureKind::SurfaceMatch { .. }
             | FeatureKind::SurfaceFair { .. }
             | FeatureKind::SurfaceRebuild { .. }
+            | FeatureKind::SurfaceConvertToNurbs { .. }
             | FeatureKind::SurfaceMorph { .. }
             | FeatureKind::Pattern { .. } => &["faces"],
             FeatureKind::PartingDraft { .. } => &["exclude"],
@@ -150,6 +151,7 @@ impl FeatureKind {
             | FeatureKind::SheetRecognize { body, .. }
             | FeatureKind::SurfaceRuled { body, .. }
             | FeatureKind::SurfaceRebuild { body, .. }
+            | FeatureKind::SurfaceConvertToNurbs { body, .. }
             | FeatureKind::EditFace { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),
             FeatureKind::Pattern { faces, faces_body, .. } if !faces.is_empty() => faces_body.as_deref(),

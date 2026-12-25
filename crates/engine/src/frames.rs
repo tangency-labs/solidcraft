@@ -256,8 +256,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
-        // Rebuild Surface refits its faces in their body's own frame, as Offset Faces does.
-        "surface.rebuild" => &[("faces", Picks), ("body", Body)],
+        // Rebuild Surface refits its faces, and Convert to NURBS converts them, in their body's own
+        // frame, as Offset Faces does.
+        "surface.rebuild" | "surface.convert_to_nurbs" => &[("faces", Picks), ("body", Body)],
         // Edit Face moves its face's points in their body's own frame, as Rebuild Surface does.
         "surface.edit_face" => &[("face", Pick), ("body", Body)],
         // Convert to Freeform opens its face's net in that body's frame, as Edit Face reads it.

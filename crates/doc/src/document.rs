@@ -4686,6 +4686,16 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
         continuity: NetContinuity,
     },
+    /// The faces at `faces` of `body` put on their exact NURBS forms (`surface.convert_to_nurbs`):
+    /// a plane, cylinder, cone, sphere or torus face becomes a face on the B-spline surface it is
+    /// (rational for the round ones), so its edges and names stay and every point is where it was.
+    /// Its net is the one a freeform `EditFace` moves, so such an edit after it holds. A face
+    /// already on a B-spline surface is left as it is, with a warning; a blend or sweep face is
+    /// refused.
+    SurfaceConvertToNurbs {
+        body: BodyName,
+        faces: Vec<FacePick>,
+    },
     /// A sheet body of one face on the B-spline surface `net` gives, over the surface's whole
     /// natural box (`surface.from_net`): the net as it was given, in the feature's component's
     /// frame. A polynomial net's knots and points are the face's exactly; a rational one's are
@@ -6767,6 +6777,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
+            FeatureKind::SurfaceConvertToNurbs { .. } => "ConvertToNurbsFeature",
             FeatureKind::SurfaceFromNet { .. } => "NetSurfaceFeature",
             FeatureKind::EditFace { .. } => "EditFaceFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
@@ -6894,6 +6905,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
+            FeatureKind::SurfaceConvertToNurbs { .. } => "surface_convert_to_nurbs",
             FeatureKind::SurfaceFromNet { .. } => "surface_from_net",
             FeatureKind::EditFace { .. } => "edit_face",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
@@ -7008,6 +7020,7 @@ impl FeatureKind {
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
             "RebuildFeature" => "surface_rebuild",
+            "ConvertToNurbsFeature" => "surface_convert_to_nurbs",
             "NetSurfaceFeature" => "surface_from_net",
             "EditFaceFeature" => "edit_face",
             "MorphFeature" => "surface_morph",
@@ -7142,6 +7155,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
+            FeatureKind::SurfaceConvertToNurbs { .. } => DefaultFeatureKind::ConvertToNurbs,
             FeatureKind::SurfaceFromNet { .. } => DefaultFeatureKind::NetSurface,
             FeatureKind::EditFace { .. } => DefaultFeatureKind::EditFace,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
@@ -7403,6 +7417,7 @@ define_default_feature_kinds!(
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
+    ConvertToNurbs => ("ConvertToNurbs", "feature_name.ConvertToNurbs", Some("cmd.surface_convert_to_nurbs")),
     NetSurface => ("NetSurface", "feature_name.NetSurface", Some("cmd.surface_from_net")),
     EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),

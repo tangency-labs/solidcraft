@@ -1,9 +1,11 @@
 //! `surface.rebuild`: B-spline faces refitted to a degree and a number of spans within a
-//! tolerance. Every expected value is worked out from the shapes built here, not read off a run.
+//! tolerance; `surface.convert_to_nurbs`: faces put on their exact NURBS forms. Every expected
+//! value is worked out from the shapes built here, not read off a run.
 
 use super::*;
 use crate::Session;
 use serde_json::json;
+use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, c: &str, p: Value) -> Value {
     s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"))
@@ -596,6 +598,326 @@ fn a_hidden_body_in_another_frame_does_not_move_a_pick() {
     }
 }
 
+fn convert(s: &mut Session, p: Value) -> Value {
+    run(s, "surface.convert_to_nurbs", p)
+}
+
+fn convert_refused(s: &mut Session, p: Value) -> String {
+    match s.execute("surface.convert_to_nurbs", &p) {
+        Ok(r) => panic!("surface.convert_to_nurbs {p} was not refused: {r}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Whether `a` is `b` to a relative 1e-6 (the kernel's areas are integrals at its accuracy).
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-6 * b.abs().max(1.0)
+}
+
+/// The issue's cylinder: an R 10 circle surface-extruded 20 mm.
+fn issue_cylinder(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "C"}));
+}
+
+/// `round` along the cylinder's round direction and `along` along its axis, as `{u, v}`: the net's
+/// degree 2 is the round one.
+fn round_and_along(net: &Value, round: u32, along: u32) -> Value {
+    if net["degree"] == json!({"u": 2, "v": 1}) { json!({"u": round, "v": along}) } else { json!({"u": along, "v": round}) }
+}
+
+/// #34062's repro: the cylinder face of an R 10 circle extruded 20 mm converts to a rational
+/// spline whose net reads (`surface: rational_spline`): four quarter arcs of degree 2 round the
+/// axis (4 spans, 4·2 + 1 = 9 points) and one straight span of degree 1 along it, which the reply
+/// gives with `exact`. Its area is 2π·10·20 = 1256.637 mm² before and after and its face name is
+/// kept. Undo gives the cylinder back (no net), redo and a cold reopen the spline.
+#[test]
+fn the_issue_s_cylinder_converts_to_a_rational_spline_whose_net_reads() {
+    let mut s = Session::default();
+    issue_cylinder(&mut s);
+    let at = json!({"face": [10, 0, 10], "body": "C"});
+    let named = names(&mut s, "C");
+    let why = s.execute("model.control_net", &at).unwrap_err().to_string();
+    assert!(why.contains("cylinder"), "{why}");
+    let r = convert(&mut s, json!({"faces": [[10, 0, 10]], "body": "C"}));
+    let want = 2.0 * std::f64::consts::PI * 10.0 * 20.0;
+    let f = &r["faces"][0];
+    assert_eq!((f["was"].as_str(), f["now"].as_str(), f["already"].as_bool()), (Some("cylinder"), Some("rational_spline"), Some(false)), "{r}");
+    assert!(near(f["area_mm2_before"].as_f64().unwrap(), want) && near(f["area_mm2_after"].as_f64().unwrap(), want), "{r}");
+    assert!(r["warning"].is_null(), "{r}");
+    let net = run(&mut s, "model.control_net", at.clone());
+    assert_eq!(net["surface"], json!("rational_spline"), "{net}");
+    assert_eq!(net["degree"], round_and_along(&net, 2, 1), "{net}");
+    assert_eq!(net["count"], round_and_along(&net, 9, 2), "{net}");
+    assert_eq!((&f["degree"], &f["spans"], &f["exact"]), (&net["degree"], &round_and_along(&net, 4, 1), &json!(true)), "{r}");
+    // the face is all of its net
+    assert_eq!((&f["trimmed"], &net["trimmed"]), (&json!(false), &json!(false)), "{r}");
+    assert!(near(area(&s, "C"), want));
+    assert_eq!(names(&mut s, "C"), named);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.execute("model.control_net", &at).is_err());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(run(&mut s, "model.control_net", at.clone())["surface"], json!("rational_spline"));
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(run(&mut cold, "model.control_net", at)["surface"], json!("rational_spline"));
+    assert_eq!(names(&mut cold, "C"), named);
+}
+
+/// Rebuild Surface takes the converted cylinder (#34756; before it a rational face was refused by
+/// its code) and refits it to a non-rational net within its certified bound. Along the axis the
+/// face is straight, so one span of degree 1 is exact; round it is the circle of radius 10 as four
+/// rational quarter arcs, whose cubic fit at the same parameters misses it by 0.11599 mm at 8
+/// uniform spans and 0.00520 mm at 32 (as at `the_issue_s_whole_turn_is_rebuilt_or_refused_with_its_bound`,
+/// whose boundary is this circle). So 8 spans at 0.01 mm are refused past the tolerance with a
+/// bound of at least 0.1159 mm, and the face stays the rational one; 32 spans at 0.05 mm give a
+/// net of 32 + 3 = 35 by 2 points without weights, its bound from 0.0051 mm to the tolerance.
+#[test]
+fn rebuild_takes_the_converted_cylinder_within_its_bound() {
+    let mut s = Session::default();
+    issue_cylinder(&mut s);
+    let at = json!({"face": [10, 0, 10], "body": "C"});
+    convert(&mut s, json!({"faces": [[10, 0, 10]], "body": "C"}));
+    let net = run(&mut s, "model.control_net", at.clone());
+    let ask = |spans: u32, tolerance: f64| json!({"faces": [[10, 0, 10]], "degree": round_and_along(&net, 3, 1), "spans": round_and_along(&net, spans, 1), "tolerance": tolerance});
+    let why = refused(&mut s, ask(8, 0.01));
+    assert!(why.contains("past_tolerance"), "{why}");
+    assert!(refused_bound(&why) >= 0.1159, "{why}");
+    assert_eq!(run(&mut s, "model.control_net", at.clone())["surface"], json!("rational_spline"));
+    let r = run(&mut s, "surface.rebuild", ask(32, 0.05));
+    let face = &r["faces"][0];
+    assert_eq!(face["after"]["count"], round_and_along(&net, 35, 2), "{r}");
+    let bound = face["bound_mm"].as_f64().unwrap();
+    assert!((0.0051..=0.05).contains(&bound), "{r}");
+    let rebuilt = run(&mut s, "model.control_net", at);
+    assert_eq!(rebuilt["surface"], json!("spline"), "{rebuilt}");
+    assert!(rebuilt["weights"].is_null(), "{rebuilt}");
+}
+
+/// The issue's cylinder in a component moved 10 mm along X and turned 30 degrees about Z, converted
+/// with the component or the root active: picked where it is shown, the face converts in the
+/// component's frame and stays where it is shown. Its area is 2π·10·20 mm², and the net read in the
+/// world has its points of weight 1 (the quarter arcs' ends, on the circle; the arcs' corners have
+/// weight √½) 10 mm from the moved axis: 5 round (the seam's twice) by 2 along, 10 in all. Undo
+/// takes the net away, redo and a cold reopen give it back.
+#[test]
+fn a_face_of_a_moved_component_converts_where_it_is_shown() {
+    for root in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        issue_cylinder(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let turn = json!({"occurrence": "Part:1", "space": "world", "translate": [10, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let frame = s.active_component_frame();
+        if root {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let p = solidcraft_doc::apply_point(&frame, Vec3::new(10.0, 0.0, 10.0));
+        let axis = solidcraft_doc::apply_point(&frame, Vec3::ZERO);
+        // the pick is not where the cylinder was made, so a pick read in the wrong frame misses it
+        assert!(p.dist(Vec3::new(10.0, 0.0, 10.0)) > 1.0, "{p:?}");
+        let at = json!({"face": [p.x, p.y, p.z], "body": "C"});
+        let r = convert(&mut s, json!({"faces": [[p.x, p.y, p.z]]}));
+        assert_eq!(r["body"], json!("C"), "root active {root}: {r}");
+        let f = &r["faces"][0];
+        assert_eq!((f["was"].as_str(), f["now"].as_str()), (Some("cylinder"), Some("rational_spline")), "root active {root}: {r}");
+        assert!(near(f["area_mm2_after"].as_f64().unwrap(), 400.0 * std::f64::consts::PI), "root active {root}: {r}");
+        let on_the_circle = |net: &Value| {
+            let rows = net["control_points"].as_array().unwrap().iter().zip(net["weights"].as_array().unwrap());
+            let mut seen = 0;
+            for (points, weights) in rows {
+                for (q, w) in points.as_array().unwrap().iter().zip(weights.as_array().unwrap()) {
+                    if (w.as_f64().unwrap() - 1.0).abs() < 1e-12 {
+                        let (x, y) = (q[0].as_f64().unwrap() - axis.x, q[1].as_f64().unwrap() - axis.y);
+                        assert!((x * x + y * y - 100.0).abs() < 1e-9, "root active {root}: {q}");
+                        seen += 1;
+                    }
+                }
+            }
+            seen
+        };
+        assert_eq!(on_the_circle(&run(&mut s, "model.control_net", at.clone())), 10, "root active {root}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.execute("model.control_net", &at).is_err(), "root active {root}");
+        run(&mut s, "edit.redo", json!({}));
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut cold] {
+            assert_eq!(on_the_circle(&run(s, "model.control_net", at.clone())), 10, "root active {root}");
+        }
+    }
+}
+
+/// A 10 mm cube (centred on the Z axis, 0 to 10 up) with an R 2 hole through it: its top is a
+/// plane with a hole, of area 10² − π·2² = 87.434 mm², and the hole's wall a cylinder of
+/// 2π·2·10 = 125.664 mm². Both convert (the top a polynomial spline on its own box, its hole
+/// kept; the wall a rational one) and the solid keeps its volume 1000 − π·2²·10 = 874.336 mm³ and
+/// its area 600 − 2·4π + 40π = 700.531 mm². Converted again, nothing changes and the warning says
+/// both were splines already.
+#[test]
+fn a_plane_with_a_hole_and_the_hole_s_wall_convert_and_the_solid_keeps_its_volume() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    let picks = json!({"faces": [[4, 4, 10], [2, 0, 5]], "body": "Block"});
+    let r = convert(&mut s, picks.clone());
+    let kinds: Vec<(Option<&str>, Option<&str>)> = r["faces"].as_array().unwrap().iter().map(|f| (f["was"].as_str(), f["now"].as_str())).collect();
+    assert_eq!(kinds, [(Some("plane"), Some("spline")), (Some("cylinder"), Some("rational_spline"))], "{r}");
+    for (f, want) in r["faces"].as_array().unwrap().iter().zip([100.0 - 4.0 * PI, 40.0 * PI]) {
+        assert!(near(f["area_mm2_after"].as_f64().unwrap(), want), "{r}");
+        assert_eq!(f["exact"], json!(true), "{r}");
+    }
+    // the plane with its hole is trimmed on its box, and the wall is a part of the cutting tool's
+    // cylinder, which ran past the cube both ways
+    assert_eq!((&r["faces"][0]["trimmed"], &r["faces"][1]["trimmed"]), (&json!(true), &json!(true)), "{r}");
+    // the plane is bilinear: one span each way
+    let one = json!({"u": 1, "v": 1});
+    assert_eq!((&r["faces"][0]["degree"], &r["faces"][0]["spans"]), (&one, &one), "{r}");
+    assert!(near(volume(&s, "Block"), 1000.0 - 40.0 * PI));
+    assert!(near(area(&s, "Block"), 600.0 - 8.0 * PI + 40.0 * PI));
+    let top = run(&mut s, "model.control_net", json!({"face": [4, 4, 10], "body": "Block"}));
+    assert_eq!((top["surface"].as_str(), top["degree"]["u"].as_u64(), top["degree"]["v"].as_u64()), (Some("spline"), Some(1), Some(1)), "{top}");
+    let again = convert(&mut s, picks);
+    assert!(again["faces"].as_array().unwrap().iter().all(|f| f["already"] == json!(true)), "{again}");
+    assert!(again["warning"].as_str().is_some_and(|w| w.contains("2 of 2")), "{again}");
+    assert!(near(volume(&s, "Block"), 1000.0 - 40.0 * PI));
+}
+
+/// A half cylinder (R 10, 20 tall, cut along its axis plane x = 0): its round side is half a
+/// turn, π·10·20 = 628.319 mm²; a hemisphere (R 5): 2π·5² = 157.080 mm²; a torus (R 10, r 2):
+/// 4π²·10·2 = 789.568 mm²; a cone (R 10, 10 tall, to its apex): π·10·√200 = 444.288 mm². Each
+/// converts to rational splines of the same area, the solid's volume kept.
+///
+/// The cut leaves the cylinder's seam inside the half, so the kernel splits the round side there
+/// into two faces (436.779 + 191.539 mm² on 0.66.0, the seam about 35° round from +x). The seam's
+/// place is the kernel's, so the side is picked at 0° and ±80°: with the seam anywhere between
+/// −80° and 80°, the picks hit every piece (picks on one face count once), the distinct faces
+/// converted make up the whole side, and their areas sum to π·10·20.
+#[test]
+fn a_half_cylinder_a_hemisphere_a_torus_and_a_cone_convert_with_their_areas() {
+    use cad_geom::det::DetMath;
+    use std::f64::consts::PI;
+    let (c80, s80) = (10.0 * 80.0_f64.to_radians().det_cos(), 10.0 * 80.0_f64.to_radians().det_sin());
+    let cases: [(&str, Value, Option<Value>, Value, f64); 4] = [
+        (
+            "solid.cylinder",
+            json!({"radius": 10, "height": 20, "body_name": "Half"}),
+            Some(json!({"length": 30, "width": 30, "height": 40, "center": [-15, 0, 10], "operation": "cut"})),
+            json!([[10, 0, 10], [c80, s80, 10], [c80, -s80, 10]]),
+            PI * 10.0 * 20.0,
+        ),
+        (
+            "solid.sphere",
+            json!({"radius": 5, "body_name": "Half"}),
+            Some(json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, -5], "operation": "cut"})),
+            json!([[3, 0, 4]]),
+            2.0 * PI * 25.0,
+        ),
+        ("solid.torus", json!({"major": 10, "minor": 2, "body_name": "Half"}), None, json!([[12, 0, 0]]), 4.0 * PI * PI * 20.0),
+        // √200 = 10√2, the cone's slant height.
+        ("solid.cone", json!({"radius": 10, "height": 10, "body_name": "Half"}), None, json!([[5, 0, 5]]), PI * 100.0 * std::f64::consts::SQRT_2),
+    ];
+    for (make, p, cut, at, want) in cases {
+        let mut s = Session::default();
+        run(&mut s, make, p);
+        if let Some(c) = cut {
+            run(&mut s, "solid.box", c);
+        }
+        let v = volume(&s, "Half");
+        let r = convert(&mut s, json!({"faces": at, "body": "Half"}));
+        let faces = r["faces"].as_array().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(faces.iter().all(|f| seen.insert(f["face"].as_u64().unwrap())), "{make}: a face twice: {r}");
+        assert!(faces.iter().all(|f| f["now"].as_str() == Some("rational_spline")), "{make}: {r}");
+        let sum = |key: &str| faces.iter().map(|f| f[key].as_f64().unwrap()).sum::<f64>();
+        assert!(near(sum("area_mm2_before"), want) && near(sum("area_mm2_after"), want), "{make}: {r}");
+        assert!(near(volume(&s, "Half"), v), "{make}");
+    }
+}
+
+/// Two planar sheets in the XY plane, `Low` 20 × 10 at the origin and `Next` 20 × 10 from x = 30,
+/// with `Next`'s face converted: a polynomial spline over its own box.
+fn converted_sheets(s: &mut Session) {
+    let sheet = |s: &mut Session, name: &str, p0: [f64; 2], p1: [f64; 2]| {
+        let sk = format!("{name} sketch");
+        run(s, "sketch.create", json!({"plane": "XY", "name": sk}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": sk, "body_name": name}));
+    };
+    sheet(s, "Low", [0.0, 0.0], [20.0, 10.0]);
+    sheet(s, "Next", [30.0, 0.0], [50.0, 10.0]);
+    let r = convert(s, json!({"faces": [[40, 5, 0]], "body": "Next"}));
+    assert_eq!(r["faces"][0]["now"].as_str(), Some("spline"), "{r}");
+}
+
+/// A converted planar sheet is a polynomial spline over its own box: Rebuild Surface takes it,
+/// to its own degree 1 and one span, so it stays the 20 × 10 sheet of 200 mm².
+#[test]
+fn rebuild_takes_a_converted_sheet() {
+    let mut s = Session::default();
+    converted_sheets(&mut s);
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [[40, 5, 0]], "degree": {"u": 1, "v": 1}, "spans": {"u": 1, "v": 1}, "tolerance": 0.001}));
+    assert!(near(r["faces"][0]["area_mm2_after"].as_f64().unwrap(), 200.0), "{r}");
+}
+
+/// Match Surface takes a converted sheet straight from the conversion (no Rebuild between): its
+/// boundary at x = 30 is moved onto `Low`'s edge at x = 20, its far edge kept at x = 50, so its
+/// outline runs 20 to 50 in x.
+#[test]
+fn match_takes_a_converted_sheet_without_a_rebuild() {
+    let mut s = Session::default();
+    converted_sheets(&mut s);
+    run(&mut s, "surface.match", json!({"body": "Next", "faces": [[40, 5, 0]], "target": "Low", "edges": [[20, 5, 0]], "order": "g1"}));
+    let b = s.world_state().unwrap().body("Next").unwrap().body.outline_bounds();
+    assert!((b.min.x - 20.0).abs() < 1e-3 && (b.max.x - 50.0).abs() < 1e-3, "{b:?}");
+}
+
+/// Hostile and impossible conversions are refused with their own message and leave the design
+/// as it was: no faces, a face that is not a list, a point on no face, faces on two bodies; and,
+/// with the contract check strict, an unknown key (with the check off, the session's default, a
+/// command ignores keys it does not take, as every command does).
+#[test]
+fn hostile_conversions_are_refused_and_change_nothing() {
+    let mut s = Session::default();
+    issue_cylinder(&mut s);
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "center": [50, 0, 2], "body_name": "Block"}));
+    let features = s.doc.features.len();
+    for (p, says) in [
+        (json!({"faces": []}), "faces"),
+        (json!({"faces": "C"}), "faces"),
+        (json!({"faces": [[500, 500, 500]]}), "no face"),
+        (json!({"faces": [[10, 0, 10], [50, 0, 4]]}), "one body"),
+    ] {
+        let why = convert_refused(&mut s, p.clone());
+        assert!(why.contains(says), "{p}: {why}");
+        assert_eq!(s.doc.features.len(), features, "{p}");
+    }
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let why = convert_refused(&mut s, json!({"faces": [[10, 0, 10]], "tolerance": 1}));
+    assert!(why.contains("unknown key `tolerance`"), "{why}");
+    assert_eq!(s.doc.features.len(), features);
+}
+
+/// CodeRabbit on #34892: a B-spline face whose net is too large to show (a rebuild to 256 × 256
+/// spans of degree 1 has 257² = 66 049 points, past the 65 536 shown) is still on a B-spline
+/// surface, so the conversion's reply says `already`; a plane (no net) and a face that does not
+/// read are not.
+#[test]
+fn a_spline_too_large_to_show_is_already_a_spline() {
+    use crate::kernel::nets::NetRefused;
+    assert!(on_spline::<()>(&Ok(())));
+    assert!(on_spline::<()>(&Err(NetRefused::TooLarge { count: 66_049, max: 65_536 })));
+    assert!(!on_spline::<()>(&Err(NetRefused::NotSpline { kind: "plane" })));
+    assert!(!on_spline::<()>(&Err(NetRefused::NoRecord)));
+}
+
 // ---- surface.from_net ------------------------------------------------------------------------
 
 fn from_net_refused(s: &mut Session, p: Value) -> String {
@@ -777,4 +1099,62 @@ fn a_sheet_from_a_net_is_redefined_in_place_where_it_is_shown() {
     run(&mut s, "edit.undo", json!({}));
     let back = shown(&s);
     assert!(near(back.min, moved.min) && near(back.max, moved.max), "{back:?} vs {moved:?}");
+}
+
+/// A converted flat face leaves a body the next features take (each volume by hand). 8 mm tall
+/// prisms, their top converted, then drilled through (radius 1), joined to a 2 mm square post 2 mm
+/// out of the top, and cut 3 mm deep by that square:
+/// - a 15 by 10 plate with a round end of radius 5, 150 + 25π/2 mm²: 1514.159 - 8π = 1489.0265 mm³
+///   after the hole. Its arc runs on smoothly from its sides, where the net of its edges fails the
+///   body check, so the reply says `trimmed: true`;
+/// - the slot with a round end on both sides, 150 + 25π mm², the same;
+/// - the triangle with two sides of 20 at 60°, 100√3 mm²: on the whole net of its edges
+///   (`trimmed: false`).
+///
+/// The hole goes in with every other face converted as well.
+#[test]
+fn a_body_with_a_converted_flat_face_takes_the_next_features() {
+    use std::f64::consts::PI;
+    let line = |points: Value| ("sketch.line", json!({"points": points}));
+    let arc = |start: Value, through: Value, end: Value| ("sketch.arc.three_point", json!({"start": start, "end": end, "through": through}));
+    let end = arc(json!([15, 0]), json!([20, 5]), json!([15, 10]));
+    let round = vec![line(json!([[0, 10], [0, 0], [15, 0]])), end.clone(), line(json!([[15, 10], [0, 10]]))];
+    let slot = vec![line(json!([[0, 0], [15, 0]])), end, line(json!([[15, 10], [0, 10]])), arc(json!([0, 10]), json!([-5, 5]), json!([0, 0]))];
+    let triangle = vec![("sketch.line", json!({"points": [[0, 0], [20, 0], ["20*cos(60)", "20*sin(60)"]], "closed": true}))];
+    let wall = |at: [f64; 3]| json!(at);
+    let (half, root) = (25.0 * PI / 2.0, 100.0 * 3.0_f64.sqrt());
+    let cases = [
+        ("round end", round, 150.0 + half, true, vec![wall([0.0, 5.0, 4.0]), wall([7.0, 0.0, 4.0]), wall([20.0, 5.0, 4.0])]),
+        ("slot", slot, 150.0 + 2.0 * half, true, vec![wall([-5.0, 5.0, 4.0]), wall([7.0, 0.0, 4.0]), wall([20.0, 5.0, 4.0])]),
+        ("triangle", triangle, root, false, vec![wall([10.0, 0.0, 4.0])]),
+    ];
+    let hole =
+        || ("solid.cylinder", json!({"base": [10, 5, -1], "radius": 1, "height": 20, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}));
+    let square =
+        |z: f64, op: &str| ("solid.box", json!({"corner": [9, 4, z], "length": 2, "width": 2, "height": 3, "operation": op, "targets": ["P"]}));
+    for (what, sides, area, trimmed, walls) in cases {
+        let top = json!([10, 5, 8]);
+        let mut all = vec![top.clone(), json!([10, 5, 0])];
+        all.extend(walls);
+        for (faces, (command, tool), more) in [
+            (vec![top.clone()], hole(), -8.0 * PI),
+            (all, hole(), -8.0 * PI),
+            (vec![top.clone()], square(7.0, "join"), 8.0),
+            (vec![top], square(5.0, "cut"), -12.0),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            for (draw, params) in &sides {
+                run(&mut s, draw, params.clone());
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 8, "body_name": "P"}));
+            let r = convert(&mut s, json!({"faces": faces, "body": "P"}));
+            assert_eq!(r["faces"][0]["trimmed"], json!(trimmed), "{what}: {r}");
+            assert!(near(volume(&s, "P"), 8.0 * area), "{what}: {}", volume(&s, "P"));
+            run(&mut s, command, tool);
+            let want = 8.0 * area + more;
+            assert!(near(volume(&s, "P"), want), "{what}, {command}: {}, not {want}", volume(&s, "P"));
+        }
+    }
 }

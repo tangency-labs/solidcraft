@@ -605,6 +605,28 @@ pub fn coons_patch_of_loop(sides: Vec<BSplineCurve>, tol: f64) -> Result<BSpline
     BSplineSurface::create_coons_patch(tol, true, &mut quad, &mut [])
 }
 
+/// `patch`, the Coons patch of a loop of three curves ([`coons_patch_of_loop`]), with every control
+/// point of its collapsed side (u min) at that side's first, each keeping its weight: one point. A face's edges meet at a corner only within their tolerance, so the third curve can
+/// end a hair (1e-9 mm in a sketch's outline, up to that tolerance in an import) from where the first starts and the side's two ends with it: a side nearly
+/// a point and not one, which the B-rep check refuses (`SmSurface::Test #5`, close to singular,
+/// should be tightened to exactly singular). The side moves by no more than that gap.
+///
+/// # Errors
+///
+/// `InvalidInput` for a patch with no net; those of the net's points.
+fn corner_side(patch: &BSplineSurface) -> Result<BSplineSurface> {
+    let mut net = patch
+        .gw_nurb()
+        .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a Coons patch without its net"))?
+        .clone();
+    let corner = net.cpt(0, 0)?.to_euclid();
+    for j in 0..=net.m() {
+        let point = net.cpt_mut(0, j)?;
+        *point = CPoint::weighted(corner, point.w);
+    }
+    Ok(BSplineSurface::from_gw_nurb(&net))
+}
+
 /// How far in from each corner of a Coons patch's box (a fraction of each side) its normal is
 /// read for a fold ([`face_spline_sheet`]).
 const CORNER_IN: f64 = 1e-4;
@@ -731,7 +753,7 @@ pub fn cylinder_patch(
 /// round the face's one loop as its upward use runs it, each as a B-spline copy of its curve
 /// over its interval (`CreateTrimmedNURBSCurve`), and bound the patch [`coons_patch_of_loop`]
 /// makes (three edges: its fourth side collapsed to the corner where the third meets the
-/// first). The patch's sides are the edges themselves,
+/// first, one point: [`corner_side`]). The patch's sides are the edges themselves,
 /// and each of its points is an affine combination of points of the edges, so it lies in their
 /// plane; its degrees are the edges' own (a skin of two cubic sections gives (3, 1), its wall).
 /// `None` for a face that is not on a plane.
@@ -762,7 +784,11 @@ pub fn face_spline_sheet(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Option<B
         ));
     }
     let tol = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
-    let patch = coons_patch_of_loop(sides, tol)?;
+    let three = sides.len() == 3;
+    let mut patch = coons_patch_of_loop(sides, tol)?;
+    if three {
+        patch = corner_side(&patch)?;
+    }
     let patch = Surface::from(patch);
     // no fold: the patch faces the face's way inside its box, on a 5 by 5 grid and next to
     // each corner (not upstream: a dart's Coons patch folds only near its reflex corner, where
