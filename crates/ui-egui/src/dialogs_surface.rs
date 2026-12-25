@@ -34,6 +34,12 @@ crate::dialog_descriptor::dialog_descriptors! {
             distance: String = "2 mm".into() => distance.to_string(),
             chain: bool = false => *chain,
         } => json!({"distance": distance});
+        // The face is trimmed back from its edges by the distance, measured along it; the keep
+        // points say which part stays where what is left comes apart (#34969).
+        Inset("surface.inset", "cmd.surface_inset", [("Surface", BODIES, false), ("Keep (points on it)", FACES, true)],
+            FeatureKind::SurfaceInset { distance, .. }) {
+            distance: String = "2 mm".into() => distance.to_string(),
+        } => json!({"distance": distance});
         Stitch("surface.stitch", "STITCH", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
             FeatureKind::Stitch { tolerance, .. }) {
             tolerance: String = String::new() => if tolerance.trim() == "0" { String::new() } else { tolerance.to_string() },
@@ -280,9 +286,11 @@ impl Surf {
             Surf::Extrude { to_object: true, to_offset, .. } => ("To Offset", ValueKind::Length, to_offset),
             // To Next has no length to type or drag: the bodies in the way end the walls.
             Surf::Extrude { to_next: true, .. } => return None,
-            Surf::Extend { distance, .. } | Surf::Extrude { distance, .. } | Surf::Offset { distance, .. } | Surf::Ruled { distance, .. } => {
-                ("Distance", ValueKind::Length, distance)
-            }
+            Surf::Extend { distance, .. }
+            | Surf::Extrude { distance, .. }
+            | Surf::Offset { distance, .. }
+            | Surf::Inset { distance }
+            | Surf::Ruled { distance, .. } => ("Distance", ValueKind::Length, distance),
             Surf::Revolve { angle, .. } => ("Angle", ValueKind::Angle, angle),
             Surf::OffsetCurve(o) => ("Distance", ValueKind::Length, &mut o.distance),
             _ => return None,
@@ -681,6 +689,8 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             SelInput::new("Keep of the other surface", FACES, true).places(),
         ],
         Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
+        // Each click on the face is a place to keep, as Trim's keep points are.
+        Surf::Inset { .. } => vec![SelInput::new("Surface", BODIES, false), SelInput::new("Keep (points on it)", FACES, true).places()],
         Surf::SplitFace { .. } => vec![
             SelInput::new("Faces to split", FACES, true),
             // A sketch's curves divide the faces, as the command does (#17555), and so do 3D
@@ -849,6 +859,9 @@ pub(crate) fn rows(
             let mut dir = usize::from(*symmetric);
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
+        }
+        Surf::Inset { distance } => {
+            enter |= render(host, [Field::positive("distance", "Distance", distance, "")]);
         }
         Surf::Offset { distance, chain } => {
             enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
@@ -1708,6 +1721,15 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 ("surface.patch", p)
             }
         }
+        Surf::Inset { .. } => {
+            let body = items(inputs, 0).body_names().into_iter().next().ok_or_else(|| tr!(app, "ui.trim_select_surface").to_string())?;
+            let keep: Vec<Value> =
+                items(inputs, 1).iter().filter_map(|x| if let Sel::Face { point, .. } = x { Some(pt(*point)) } else { None }).collect();
+            if keep.is_empty() {
+                return Err(tr!(app, "ui.trim_select_keep").to_string());
+            }
+            ("surface.inset", json!({"body": body, "keep": keep}))
+        }
         Surf::Offset { chain, .. } => {
             need(0, "the faces to offset")?;
             let (body, faces) = body_and_faces(items(inputs, 0))?;
@@ -2148,6 +2170,14 @@ fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     s.placed_document().body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
 }
 
+/// The name the sheet a feature calls `body` is shown under, and the frame it is shown in, with the
+/// moves not captured yet; `body` and the feature's own `frame` where the model has no such sheet.
+fn sheet_frame(s: &solidcraft_engine::Session, body: &str, frame: &Mat) -> (String, Mat) {
+    let frames = s.placed_document().body_frames_with_source(&s.model.state());
+    let sheet = frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
+    sheet.map_or_else(|| (body.to_string(), *frame), |(world, .., m)| (world.clone(), *m))
+}
+
 /// The dialog for editing a surface feature.
 /// `frame` maps the feature's component frame to the world, for an axis stored as a line.
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
@@ -2468,6 +2498,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             (Surf::simple_restore(kind)?, fill)
         }
+        FeatureKind::SurfaceInset { body, keep, .. } => {
+            // Each keep point comes back as a place on the inset sheet, as Trim's do: saved in that
+            // sheet's frame, it is looked up where the sheet is shown, and on no other body.
+            let (shown, placed) = sheet_frame(s, body, frame);
+            let places =
+                keep.iter().filter_map(|p| crate::dialogs::face_sel_shown_on(s, &shown, solidcraft_engine::doc::apply_point(&placed, p.0))).collect();
+            (Surf::simple_restore(kind)?, vec![vec![Sel::Body { name: body.to_string() }], places])
+        }
         FeatureKind::SurfaceFillet { a, b, picks_on_bodies, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies, .. } => {
             // Each face comes back at its saved point, on its own body: the point is also the
             // side that is kept. It is looked up where it is shown, a move not captured yet
@@ -2644,11 +2682,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             // The frame the trimmed sheet is shown in, with the moves not captured yet: Surface
             // Trim saves its fixed plane and its points to keep in the sheet's own frame (#32940),
             // and `surface.trim` takes what the dialog sends back out of this frame again.
-            let sheet_frame = || {
-                let frames = s.placed_document().body_frames_with_source(&s.model.state());
-                let sheet = frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
-                sheet.map_or(*frame, |(.., m)| *m)
-            };
+            let sheet_frame = || sheet_frame(s, body, frame).1;
             // The points to keep, of the trimmed sheet and of a mutual trim's other sheets, are
             // saved in the trimmed sheet's frame: they are looked up where that frame shows them,
             // a move not captured yet included. Placed by each body's saved frame instead, a point

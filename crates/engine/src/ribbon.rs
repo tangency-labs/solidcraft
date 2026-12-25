@@ -181,7 +181,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "SURFACE",
         panel: "EDIT",
         promoted: 4,
-        ids: &["surface.trim", "surface.untrim", "surface.extend", "surface.stitch", "solid.split_body"],
+        ids: &["surface.trim", "surface.untrim", "surface.extend", "surface.stitch", "solid.split_body", "surface.inset"],
     },
     Section {
         tab: "SURFACE",

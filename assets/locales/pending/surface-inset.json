@@ -1,29 +1,37 @@
 {
   "ar": {
-    "cmd.surface_inset": "إزاحة السطح للداخل"
+    "cmd.surface_inset": "إزاحة السطح للداخل",
+    "help.surface.inset": "يقص السطح إلى الداخل من حوافه بمسافة تُقاس على امتداده مع الحفاظ على شكله. استخدمه لتصغير السطح بالتساوي قبل الخياطة أو التسميك."
   },
   "de": {
-    "cmd.surface_inset": "Fläche einrücken"
+    "cmd.surface_inset": "Fläche einrücken",
+    "help.surface.inset": "Schneidet eine Fläche um einen entlang der Fläche gemessenen Abstand von ihren Rändern zurück, ohne ihre Form zu ändern. Damit verkleinern Sie eine Fläche gleichmäßig vor dem Vernähen oder Aufdicken."
   },
   "en": {
-    "cmd.surface_inset": "Inset Surface"
+    "cmd.surface_inset": "Inset Surface",
+    "help.surface.inset": "Trims a surface back from its edges by a distance measured along it, keeping its shape. Use it to shrink a sheet evenly before stitching or thickening."
   },
   "fr": {
     "cmd.surface_inset": "Décaler la surface vers l’intérieur"
   },
   "he": {
-    "cmd.surface_inset": "הסטת משטח פנימה"
+    "cmd.surface_inset": "הסטת משטח פנימה",
+    "help.surface.inset": "גוזם משטח פנימה מקצותיו במרחק הנמדד לאורכו, תוך שמירה על צורתו. השתמשו בו כדי להקטין משטח באופן אחיד לפני תפירה או עיבוי."
   },
   "ja": {
-    "cmd.surface_inset": "サーフェスの内側オフセット"
+    "cmd.surface_inset": "サーフェスの内側オフセット",
+    "help.surface.inset": "サーフェスに沿って測った距離だけエッジから内側にトリムし、形状はそのまま保ちます。ステッチや厚み付けの前にシートを均等に縮めるときに使います。"
   },
   "ko": {
-    "cmd.surface_inset": "곡면 안쪽 오프셋"
+    "cmd.surface_inset": "곡면 안쪽 오프셋",
+    "help.surface.inset": "곡면을 따라 잰 거리만큼 가장자리에서 안쪽으로 잘라내며 형상은 그대로 유지합니다. 스티치나 두께 주기 전에 시트를 고르게 줄일 때 사용합니다."
   },
   "vi": {
-    "cmd.surface_inset": "Thu bề mặt vào trong"
+    "cmd.surface_inset": "Thu bề mặt vào trong",
+    "help.surface.inset": "Cắt bề mặt vào trong từ các cạnh theo một khoảng đo dọc trên bề mặt, giữ nguyên hình dạng. Dùng để thu nhỏ đều một tấm trước khi khâu hoặc làm dày."
   },
   "zh": {
-    "cmd.surface_inset": "曲面内缩"
+    "cmd.surface_inset": "曲面内缩",
+    "help.surface.inset": "沿曲面测量的距离将曲面从边缘向内修剪，形状保持不变。用于在缝合或加厚前均匀缩小片体。"
   }
 }

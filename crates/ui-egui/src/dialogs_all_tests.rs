@@ -2507,6 +2507,76 @@ form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
 form_case!(surface_trim, "surface.trim", []);
 form_case!(surface_untrim, "surface.untrim", ["Holes"]);
+form_case!(surface_inset, "surface.inset", ["Distance"]);
+
+/// Inset Surface's dialog sends the surface, a keep point per pick on its face and the distance,
+/// and Edit Feature brings them back. The 40 x 30 sheet at z = 25 (the box's top face offset by 5)
+/// inset by 5 keeps (40 - 10) x (30 - 10) = 600 mm2; reopened unchanged it keeps 600, and with 3
+/// it keeps (40 - 6) x (30 - 6) = 816.
+#[test]
+fn inset_dialog_sends_the_surface_and_keep_points_and_edits_back() {
+    use crate::dialogs_surface::Surf;
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 5, "body_name": "Sheet"})).unwrap();
+    let area = |h: &mut Harness| {
+        let measured = h.app.run("inspect.measure", json!({})).unwrap();
+        let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
+        sheet["area_mm2"].as_f64().unwrap()
+    };
+    let apply = |h: &mut Harness| {
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        h.app.dialog = None;
+        commands
+    };
+
+    let mut d = Dialog::for_command(&h.app, "surface.inset").unwrap();
+    assert!(matches!(d.kind, Kind::Surface(Surf::Inset { .. })), "{:?}", d.kind);
+    assert_eq!(d.inputs.len(), 2);
+    assert!(d.inputs[1].places, "the keep input takes places on the face");
+    // Nothing picked: refused with the Trim message, never sent half made.
+    assert!(apply_commands(&h.app, &d).is_err());
+    d.inputs[0].items = vec![Sel::Body { name: "Sheet".into() }];
+    assert!(apply_commands(&h.app, &d).is_err(), "no keep point yet");
+    d.inputs[1].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 15.0, 25.0)).unwrap()];
+    if let Kind::Surface(Surf::Inset { distance }) = &mut d.kind {
+        *distance = "5 mm".into();
+    }
+    h.app.dialog = Some(d);
+    let commands = apply(&mut h);
+    assert_eq!(commands.len(), 1);
+    let (name, sent) = &commands[0];
+    assert_eq!(name, "surface.inset");
+    assert_eq!(sent["body"], "Sheet", "{sent}");
+    assert_eq!(sent["distance"], "5 mm", "{sent}");
+    let keep = sent["keep"].as_array().unwrap();
+    assert_eq!(keep.len(), 1, "{sent}");
+    assert!((keep[0][2].as_f64().unwrap() - 25.0).abs() < 1e-9, "{sent}");
+    let id = h.app.run(name, sent.clone()).unwrap()["feature"].as_u64().unwrap();
+    assert!((area(&mut h) - 600.0).abs() < 1e-6, "{}", area(&mut h));
+
+    // Edit Feature: the surface, the keep point and the distance come back; OK unchanged keeps it.
+    for (distance, expected) in [(None, 600.0), (Some("3 mm"), 816.0)] {
+        h.app.edit_feature(id);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Sheet".into() }]);
+            assert_eq!(d.inputs[1].items.len(), 1);
+            let Kind::Surface(Surf::Inset { distance: shown }) = &mut d.kind else { panic!("{:?}", d.kind) };
+            if let Some(new) = distance {
+                *shown = new.into();
+            }
+        }
+        let commands = apply(&mut h);
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+        }
+        let got = area(&mut h);
+        assert!((got - expected).abs() < 1e-6, "{distance:?}: {got} mm2, expected {expected}");
+    }
+}
 form_case!(split_face, "solid.split_face", []);
 form_case!(flange, "sheet.flange", ["Type", "Rule"]);
 form_case!(path_flange, "sheet.path_flange", ["Bend Radius"]);
@@ -3121,6 +3191,53 @@ fn trim_editor_keeps_a_fixed_plane_on_a_sheet_in_another_component() {
         }
         let after = area(&mut h);
         assert!((after - 1050.0).abs() < 1e-5, "turned {turned}, nudged {nudged}: {after} mm2 after OK");
+    }
+}
+
+/// Edit Feature, from the root, of an inset of a sheet in a moved part: the keep point comes back on
+/// the sheet, a move not captured yet included, also where a box in the root has its top face where
+/// the sheet lay before the move. OK without a change keeps the 40 x 30 sheet inset by 5, 600.
+#[test]
+fn inset_editor_keeps_its_point_on_a_sheet_in_a_moved_part() {
+    use solidcraft_engine::doc::apply_point;
+
+    for case in 0..8 {
+        let (turned, nudged, boxed) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let what = format!("turned {turned}, nudged {nudged}, a box where it lay {boxed}");
+        let mut h = Harness::new();
+        if boxed {
+            h.app.run("solid.box", json!({"length":40,"width":30,"height":25,"corner":[0,0,0],"body_name":"Other"})).unwrap();
+        }
+        h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces":[[20,15,20]],"body":"Block","distance":5,"body_name":"Sheet"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[50,0,0],"capture":true})).unwrap();
+        if turned {
+            h.app.run("occurrence.move", json!({"occurrence":"Part:1","axis":[0,0,1],"angle":"90 deg","capture":true})).unwrap();
+        }
+        if nudged {
+            h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[4,4,3],"capture":false})).unwrap();
+        }
+        let frame = h.app.session.active_component_frame();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        let keep = apply_point(&frame, Vec3::new(20.0, 15.0, 25.0));
+        let id = h.app.run("surface.inset", json!({"body":"Sheet","keep":[pt(keep)],"distance":5})).unwrap()["feature"].as_u64().unwrap();
+        let area = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
+            sheet["area_mm2"].as_f64().unwrap()
+        };
+        assert!((area(&mut h) - 600.0).abs() < 1e-5, "new inset: {what}");
+        h.app.edit_feature(id);
+        let picks = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+        assert!(matches!(picks.as_slice(), [Sel::Face { body, point, .. }] if body == "Sheet" && point.dist(keep) < 1e-6), "{what}: {picks:?}");
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{what}: {name} {sent}: {e:?}"));
+        }
+        let after = area(&mut h);
+        assert!((after - 600.0).abs() < 1e-5, "{what}: {after} mm2 after OK");
     }
 }
 
