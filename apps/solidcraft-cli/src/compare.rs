@@ -77,9 +77,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         crate::print_line(&line)?;
     }
     let changed = r.bodies.len() - unchanged;
+    // Every engine warning is about bodies left out, and past its limits it leaves some out or looks coarser.
+    let incomplete = r.limited || !r.warnings.is_empty();
+    let (none, note) =
+        if incomplete { ("no change in what was compared", "; the comparison is incomplete, see the warnings") } else { ("no change", "") };
     let summary = match (changed, unchanged) {
-        (0, n) => format!("no change: {n} {} the same", if n == 1 { "body is" } else { "bodies are" }),
+        (0, n) => format!("{none}: {n} {} the same", if n == 1 { "body is" } else { "bodies are" }),
         (_, n) => format!("{n} {} unchanged", if n == 1 { "body" } else { "bodies" }),
     };
-    crate::print_line(&format!("{summary} (tolerance {:.4} mm)", r.tolerance))
+    crate::print_line(&format!("{summary} (tolerance {:.4} mm){note}", r.tolerance))
 }

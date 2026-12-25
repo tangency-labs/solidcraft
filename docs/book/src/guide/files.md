@@ -890,9 +890,11 @@ solidcraft-cli compare old.sc bracket.sc
 
 It lists each body that was added, removed or changed, with its volume before and after, and counts
 the bodies that stayed the same. Bodies are matched by name, and a renamed body is matched by its
-shape. Both designs are rebuilt to compare them, whatever release saved them, and `--time-limit`
-(300 seconds by default) stops a comparison that would take too long. `--json` prints the same as
-JSON.
+shape. A design saved by any release compares: the model kept in its file is used when it still
+fits, and the design is rebuilt when it doesn't. If a body can't be compared, a warning says why and
+the last line says the comparison is incomplete. Once both files are read, `--time-limit` (300
+seconds by default) stops a comparison that would take too long. `--json` prints the same as JSON,
+with the warnings.
 
 ## Saving in the web app
 

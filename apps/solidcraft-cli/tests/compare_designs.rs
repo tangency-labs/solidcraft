@@ -74,6 +74,27 @@ fn compare_two_saves_of_the_sample_design() {
     assert!(v["bodies"][0]["volume_b"].as_f64().unwrap() > v["bodies"][0]["volume_a"].as_f64().unwrap(), "{v}");
 }
 
+/// A body that can't be compared is not called unchanged: the summary says the comparison is incomplete.
+#[test]
+fn compare_says_when_bodies_were_left_out() {
+    let dir = Scratch::new("left-out");
+    let (part, assembly) = (dir.path("part.sc"), dir.path("assembly.sc"));
+    save_sample(&part, "8 mm");
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"})).unwrap();
+    s.execute("component.insert_design", &json!({"path": part, "name": "Linked"})).unwrap();
+    s.execute("file.save_as", &json!({"path": assembly, "linked_bodies": false})).unwrap();
+    // The linked bodies are only in the part's file, and that is gone.
+    std::fs::remove_file(&part).unwrap();
+
+    let output = compare(&[&assembly, &assembly]);
+    assert!(output.status.success(), "{}", says(&output));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.starts_with("no change in what was compared: 1 body is the same"), "{}", says(&output));
+    assert!(text.trim_end().ends_with("the comparison is incomplete, see the warnings"), "{text}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Linked"), "{}", says(&output));
+}
+
 /// Wrong arguments are refused with a reason and nothing is compared.
 #[test]
 fn compare_refuses_wrong_arguments() {
