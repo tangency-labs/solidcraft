@@ -4527,7 +4527,7 @@ fn blend_across_join(old: &Document, next: &mut Document, after: &solidcraft_doc
         }
     }
     *body = Some(found?);
-    f.edge_refs = old.blend_references(&state, body, &solidcraft_doc::plain(edges)).0;
+    f.edge_refs = old.blend_references_named(&state, body, &f.edge_names, &solidcraft_doc::plain(edges));
     Some(())
 }
 

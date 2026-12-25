@@ -19150,12 +19150,44 @@ impl Document {
     /// without linked bodies can open directly on a different revision of the STEP file.
     pub fn blend_references(&self, st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> (Vec<EdgeRef>, Vec<String>) {
         let names = edge_names_for(st, body, pts);
-        let imports: std::collections::HashSet<_> =
-            self.features.iter().filter(|f| matches!(f.kind, FeatureKind::Import { .. }) && f.link_faces.is_empty()).map(|f| f.id).collect();
+        let imports = self.step_import_ids();
         let refs = edge_refs_for(st, body, pts, |i| {
             !imports.is_empty() && names.get(i).is_some_and(|name| edge_maker_ids(name).iter().any(|id| imports.contains(id)))
         });
         (refs, names)
+    }
+
+    /// Capture edge references from already-retained persistent `names` on `body` (for example
+    /// when transferring a blend across a join during timeline reorder), so each corner turn
+    /// comes from the retained named edge rather than stale pick coordinates.
+    pub fn blend_references_named(&self, st: &ModelState, body: &Option<crate::BodyName>, names: &[String], pts: &[Vec3]) -> Vec<EdgeRef> {
+        let Some(b) = body.as_ref().and_then(|n| st.body(n)) else {
+            return self.blend_references(st, body, pts).0;
+        };
+        let Ok(bb) = b.body.exact_bounds() else { return Vec::new() };
+        let imports = self.step_import_ids();
+        let query = std::cell::OnceCell::new();
+        pts.iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let name = names.get(i).map(String::as_str).unwrap_or_default();
+                let edge = if !name.is_empty() {
+                    crate::naming::locate_edge(b, name, p).ok().map(|h| h.edge)
+                } else {
+                    kernel::blend_edges(&b.body, std::slice::from_ref(&p)).ok().and_then(|e| e.first().copied())
+                };
+                let dir = edge.and_then(|e| kernel::datum::edge_line(&b.body, e).ok()).map_or(Vec3::ZERO, |(_, along)| along);
+                let on_import = !imports.is_empty() && edge_maker_ids(name).iter().any(|id| imports.contains(id));
+                let step_convex = edge
+                    .filter(|_| on_import)
+                    .and_then(|e| crate::name_lookup::corner_convex_with(query.get_or_init(|| kernel::query::Query::of(&b.body)), b, e));
+                EdgeRef { dir, min: bb.min, max: bb.max, step_convex }
+            })
+            .collect()
+    }
+
+    fn step_import_ids(&self) -> std::collections::HashSet<u64> {
+        self.features.iter().filter(|f| matches!(f.kind, FeatureKind::Import { .. }) && f.link_faces.is_empty()).map(|f| f.id).collect()
     }
 
     /// Backfill older picks before replacing a STEP source. A join can leave just one
@@ -19229,10 +19261,13 @@ fn edge_refs_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3], 
             // One pick with no edge refuses them all: each of the others still has its edge.
             Err(_) => at.iter().map(|p| kernel::blend_edges(&b.body, std::slice::from_ref(p)).ok().and_then(|e| e.first().copied())).collect(),
         };
+        let query = std::cell::OnceCell::new();
         for (i, e) in idx.into_iter().zip(edges) {
             let dir = e.and_then(|e| kernel::datum::edge_line(&b.body, e).ok()).map_or(Vec3::ZERO, |(_, along)| along);
             if let Some(slot) = out.get_mut(i) {
-                let step_convex = e.filter(|_| on_import(i)).and_then(|edge| crate::name_lookup::corner_convex(b, edge));
+                let step_convex = e
+                    .filter(|_| on_import(i))
+                    .and_then(|edge| crate::name_lookup::corner_convex_with(query.get_or_init(|| kernel::query::Query::of(&b.body)), b, edge));
                 *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max, step_convex });
             }
         }
@@ -19941,6 +19976,7 @@ pub(crate) fn blend_edges_on(
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
     let mut found_by_name: Option<Vec<Option<usize>>> = None;
+    let query = std::cell::OnceCell::new();
     for &i in idx {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
@@ -19982,14 +20018,14 @@ pub(crate) fn blend_edges_on(
         // not show the body unmoved where an earlier feature places it whole.
         let unmoved = moved_since == Some(false) && !placed;
         let dir = f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.dir);
-        let same_corner = |edge| f.edge_refs.get(i).is_none_or(|r| crate::name_lookup::same_step_corner(mb, edge, r, placed));
+        let same_corner = |edge| f.edge_refs.get(i).is_none_or(|r| crate::name_lookup::same_step_corner_with(&query, mb, edge, r, placed));
         let at_pick = |name: &str, found: Option<usize>| {
             let m = mb.mesh();
             crate::name_lookup::retied_edge(mb, &m, name, found, p)
                 .or_else(|| crate::name_lookup::renumbered_positional_edge(mb, &m, name, found, p, dir))
                 .filter(|&edge| same_corner(edge))
         };
-        let Some(hit) = named.and_then(|n| locate_blend_edge(mb, f, edges, i, n, p, placed)) else {
+        let Some(hit) = named.and_then(|n| locate_blend_edge(mb, f, edges, i, n, p, placed, &query)) else {
             // #21997, #25535: a saved whole edge can now exist as an open or closed chain of
             // pieces. Every piece is blended, as a pick made today stores one name per piece.
             let Some(pieces) =
@@ -20027,7 +20063,7 @@ pub(crate) fn blend_edges_on(
                     }
                 }
                 // Both faces are still there but no longer meet: the edge that took its place.
-                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced, &mut found_by_name, placed) {
+                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced, &mut found_by_name, placed, &query) {
                     replaced.push(hit.edge);
                     out.push((i, hit.point));
                     notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
@@ -20142,28 +20178,37 @@ fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a
     edges.iter().enumerate().filter_map(|(i, p)| trusted_edge_name(f, i, p.0)).collect()
 }
 
-fn locate_blend_edge(
-    mb: &ModelBody,
+#[allow(clippy::too_many_arguments)]
+fn locate_blend_edge<'a>(
+    mb: &'a ModelBody,
     f: &Feature,
     edges: &[crate::Position],
     i: usize,
     name: &str,
     p: Vec3,
     placed: bool,
+    query: &std::cell::OnceCell<kernel::query::Query<'a>>,
 ) -> Option<crate::naming::EdgeHit> {
     crate::name_lookup::locate_rounded_edge(mb, name, p)
         .or_else(|miss| crate::name_lookup::recover_complete_round_rim(mb, name, p, &trusted_blend_names(f, edges)).ok_or(miss))
         .ok()
-        .filter(|hit| f.edge_refs.get(i).is_none_or(|r| crate::name_lookup::same_step_corner(mb, hit.edge, r, placed)))
+        .filter(|hit| f.edge_refs.get(i).is_none_or(|r| crate::name_lookup::same_step_corner_with(query, mb, hit.edge, r, placed)))
 }
 
 /// The edge each of blend `f`'s edges `idx` (picked at `edges`) finds on body `mb` by its stored
 /// name, in the order of `idx`; `None` where the edge has no trusted name or its name finds nothing.
-fn named_blend_edges(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx: &[usize], placed: bool) -> Vec<Option<usize>> {
+fn named_blend_edges<'a>(
+    mb: &'a ModelBody,
+    f: &Feature,
+    edges: &[crate::Position],
+    idx: &[usize],
+    placed: bool,
+    query: &std::cell::OnceCell<kernel::query::Query<'a>>,
+) -> Vec<Option<usize>> {
     idx.iter()
         .map(|&j| {
             let q = edges.get(j)?.0;
-            locate_blend_edge(mb, f, edges, j, trusted_edge_name(f, j, q)?, q, placed).map(|h| h.edge)
+            locate_blend_edge(mb, f, edges, j, trusted_edge_name(f, j, q)?, q, placed, query).map(|h| h.edge)
         })
         .collect()
 }
@@ -20172,8 +20217,9 @@ fn named_blend_edges(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx
 /// on body `mb` when its stored name finds nothing although both its faces are still there (see
 /// [`crate::naming::successor_edge`]): never an edge another of the blend's names still finds,
 /// nor one in `replaced`, which earlier lost names took.
-fn replaced_blend_edge(
-    mb: &ModelBody,
+#[allow(clippy::too_many_arguments)]
+fn replaced_blend_edge<'a>(
+    mb: &'a ModelBody,
     f: &Feature,
     edges: &[crate::Position],
     idx: &[usize],
@@ -20181,6 +20227,7 @@ fn replaced_blend_edge(
     replaced: &[usize],
     named: &mut Option<Vec<Option<usize>>>,
     placed: bool,
+    query: &std::cell::OnceCell<kernel::query::Query<'a>>,
 ) -> Option<crate::naming::EdgeHit> {
     let p = edges.get(i)?.0;
     let name = trusted_edge_name(f, i, p)?;
@@ -20188,7 +20235,7 @@ fn replaced_blend_edge(
     // What the names find does not change while the lost ones take their places, so it is worked
     // out once per blend, not once per lost name. Edge `i` itself finds nothing, or this is not
     // called for it.
-    let found = named.get_or_insert_with(|| named_blend_edges(mb, f, edges, idx, placed));
+    let found = named.get_or_insert_with(|| named_blend_edges(mb, f, edges, idx, placed, query));
     let mut taken: Vec<usize> = found.iter().flatten().copied().collect();
     taken.extend_from_slice(replaced);
     crate::naming::successor_edge(mb, name, p, reference, &taken)
@@ -20202,26 +20249,28 @@ pub fn blend_edge_by_name(doc: &Document, mb: &ModelBody, f: &Feature, edges: &[
     let p = edges.get(i)?.0;
     let name = trusted_edge_name(f, i, p)?;
     let placed = bodies_placed_before(doc, f, mb);
-    if let Some(hit) = locate_blend_edge(mb, f, edges, i, name, p, placed) {
+    let query = std::cell::OnceCell::new();
+    if let Some(hit) = locate_blend_edge(mb, f, edges, i, name, p, placed, &query) {
         return Some(hit);
     }
     // Lost names before this one take their replacements first, as evaluating the blend does.
     let all: Vec<usize> = (0..edges.len()).collect();
     let mut replaced = Vec::new();
-    let found = named_blend_edges(mb, f, edges, &all, placed);
+    let found = named_blend_edges(mb, f, edges, &all, placed, &query);
     let mut named = Some(found.clone());
     for j in 0..i {
         // A name that is trusted and finds nothing.
         let lost = edges.get(j).is_some_and(|q| trusted_edge_name(f, j, q.0).is_some()) && found.get(j).is_some_and(Option::is_none);
-        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced, &mut named, placed) {
+        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced, &mut named, placed, &query) {
             replaced.push(hit.edge);
         }
     }
-    replaced_blend_edge(mb, f, edges, &all, i, &replaced, &mut named, placed)
+    replaced_blend_edge(mb, f, edges, &all, i, &replaced, &mut named, placed, &query)
 }
 
-/// Whether an earlier step places this body's definition or one of its source bodies whole.
-/// A half turn can preserve the saved box while moving the picked edge (#22230).
+/// Whether an earlier step places or scales this body's definition or one of its source bodies whole.
+/// A half turn can preserve the saved box while moving the picked edge (#22230), and non-uniform
+/// scaling can turn a diagonal edge's direction without changing its faces or corner convexity.
 /// Follow recorded output names back to their participants, never unrelated timeline bodies.
 pub(crate) fn bodies_placed_before(doc: &Document, f: &Feature, mb: &ModelBody) -> bool {
     let Some(end) = doc.feature_index(f.id) else { return true };
@@ -20229,9 +20278,9 @@ pub(crate) fn bodies_placed_before(doc: &Document, f: &Feature, mb: &ModelBody) 
     for g in doc.features.iter().take(end).rev().filter(|g| !g.suppressed) {
         let output = g.body_names.iter().any(|n| names.contains(n));
         let (bodies, has_dynamic) = match &g.kind {
-            FeatureKind::Move { bodies, body_features, .. } | FeatureKind::Align { bodies, body_features, .. } => {
-                (Some(bodies), !body_features.is_empty())
-            }
+            FeatureKind::Move { bodies, body_features, .. }
+            | FeatureKind::Align { bodies, body_features, .. }
+            | FeatureKind::Scale { bodies, body_features, .. } => (Some(bodies), !body_features.is_empty()),
             FeatureKind::BodyTransfer { bodies, .. } | FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } => {
                 (Some(bodies), false)
             }

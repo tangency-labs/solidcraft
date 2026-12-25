@@ -1887,17 +1887,36 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
     (bounds_face && !replaced).then_some(edge)
 }
 
+/// The turn of a sharp STEP edge using an already-built body query.
+pub(crate) fn corner_convex_with(query: &solidcraft_kernel::query::Query<'_>, b: &ModelBody, edge: usize) -> Option<bool> {
+    query.sharp_edge_side(edge, cad_geom::affine::PARALLEL_ANGLE, b.body.tolerance())
+}
+
 /// The turn of a sharp STEP edge, read from the exact faces and their uses.
 pub(crate) fn corner_convex(b: &ModelBody, edge: usize) -> Option<bool> {
-    solidcraft_kernel::query::Query::of(&b.body).sharp_edge_side(edge, cad_geom::affine::PARALLEL_ANGLE, b.body.tolerance())
+    corner_convex_with(&solidcraft_kernel::query::Query::of(&b.body), b, edge)
 }
 
 /// STEP face numbers can be reused even for a different pair of faces that meet.
 /// A change in length can move the edge, but cannot turn an outside corner inside out.
-/// Rigid placements rotate straight edge directions, so `placed` checks straightness and
-/// convexity without requiring the pre-rotation direction.
+/// Rigid placements and non-uniform scaling rotate straight edge directions, so `placed`
+/// checks straightness and convexity without requiring the pre-transform direction.
+pub(crate) fn same_step_corner_with<'a>(
+    query: &std::cell::OnceCell<solidcraft_kernel::query::Query<'a>>,
+    b: &'a ModelBody,
+    edge: usize,
+    reference: &crate::EdgeRef,
+    placed: bool,
+) -> bool {
+    reference.step_convex.is_none_or(|convex| {
+        matches_edge_direction(b, edge, reference.dir, placed)
+            && corner_convex_with(query.get_or_init(|| solidcraft_kernel::query::Query::of(&b.body)), b, edge) == Some(convex)
+    })
+}
+
+/// Single-edge convenience wrapper around [`same_step_corner_with`].
 pub(crate) fn same_step_corner(b: &ModelBody, edge: usize, reference: &crate::EdgeRef, placed: bool) -> bool {
-    reference.step_convex.is_none_or(|convex| matches_edge_direction(b, edge, reference.dir, placed) && corner_convex(b, edge) == Some(convex))
+    same_step_corner_with(&std::cell::OnceCell::new(), b, edge, reference, placed)
 }
 
 /// The edge that took the place of a stored edge name's edge once that edge is gone although

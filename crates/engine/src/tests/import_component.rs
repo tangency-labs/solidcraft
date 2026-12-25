@@ -2044,6 +2044,56 @@ fn step_link_rotated_move_keeps_chamfer_on_step_and_linked_design() {
 }
 
 #[test]
+fn step_link_non_uniform_scale_and_join_reorder_keep_named_step_chamfer() {
+    // Non-uniform solid.scale turns a diagonal straight STEP edge's direction without changing
+    // its named faces or convexity; downstream chamfer must keep rebinding cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = Session::default();
+    run(&mut src, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut src, "sketch.line", json!({"points": [[0, 0], [20, 0], [0, 20]], "closed": true}));
+    run(&mut src, "sketch.finish", json!({}));
+    run(&mut src, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new", "body_name": "Wedge"}));
+    let wedge_step = dir.path().join("wedge.step");
+    run(&mut src, "file.export_step", json!({"path": wedge_step}));
+
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_step", json!({"path": wedge_step}));
+    let body = inserted["bodies"][0].as_str().unwrap().to_string();
+    let sc = run(&mut s, "solid.scale", json!({"bodies": [body], "factors": [1.0, 1.0, 1.0]}))["feature"].as_u64().unwrap();
+    let chamfer = run(&mut s, "solid.chamfer", json!({"edges": [[10.0, 10.0, 10.0]], "distance": 1.0}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(chamfer).unwrap().edge_refs[0].step_convex, Some(true));
+    run(&mut s, "timeline.edit", json!({"feature": sc, "set": {"factors": [2.0, 1.0, 1.0]}}));
+    let res = s.model.result(chamfer).unwrap();
+    assert!(res.error.is_none(), "{:?}", res.error);
+    assert!(res.warning.is_none(), "{:?}", res.warning);
+
+    // Moving a chamfer before a Join on an imported L-prism after an upstream Move shifted the
+    // saved pick point onto the concave corner must capture step_convex from the retained name.
+    let mut lsrc = Session::default();
+    let xz_plus_y = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut lsrc, "sketch.create", json!({"plane": xz_plus_y, "name": "L"}));
+    run(&mut lsrc, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 10], [10, 10], [10, 20], [0, 20]], "closed": true}));
+    run(&mut lsrc, "sketch.finish", json!({}));
+    run(&mut lsrc, "solid.extrude", json!({"sketch": "L", "distance": -10, "operation": "new", "body_name": "LPrism"}));
+    let l_step = dir.path().join("lprism.step");
+    run(&mut lsrc, "file.export_step", json!({"path": l_step}));
+
+    let mut s2 = Session::default();
+    let ins2 = run(&mut s2, "file.insert_step", json!({"path": l_step}));
+    let lb = ins2["bodies"][0].as_str().unwrap().to_string();
+    let mv = run(&mut s2, "solid.move", json!({"bodies": [&lb], "translate": [0, 0, 0]}))["feature"].as_u64().unwrap();
+    run(&mut s2, "solid.box", json!({"corner": [-10, -2, -5], "length": 60, "width": 14, "height": 5, "operation": "new", "body_name": "Base"}));
+    let join = run(&mut s2, "solid.combine", json!({"target": "Base", "tools": [&lb], "operation": "join"}))["feature"].as_u64().unwrap();
+    let ch2 = run(&mut s2, "solid.chamfer", json!({"body": "Base", "edges": [[20.0, 5.0, 10.0]], "distance": 1.0}))["feature"].as_u64().unwrap();
+    assert_eq!(s2.doc.feature(ch2).unwrap().edge_refs[0].step_convex, Some(true));
+    run(&mut s2, "timeline.edit", json!({"feature": mv, "set": {"translate": [10, 0, 0]}}));
+    run(&mut s2, "timeline.reorder", json!({"feature": ch2, "before": join}));
+    let res2 = s2.model.result(ch2).unwrap();
+    assert!(res2.error.is_none(), "{:?}", res2.error);
+    assert_eq!(s2.doc.feature(ch2).unwrap().edge_refs[0].step_convex, Some(true));
+}
+
+#[test]
 fn step_source_link_update_rebuilds_downstream_features() {
     let dir = temp_dir("link-downstream");
     let path = part_file(&dir, "bracket");
