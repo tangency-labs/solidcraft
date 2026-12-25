@@ -527,16 +527,20 @@ fn assert_box_of_6000(s: &Session, case: &str) {
 
 /// #38555: the repair cuts a notch of 1/3 x (4.35 x 10 / 2) x 10 = 72.5 mm3 into this box and the
 /// repaired mesh is refused for its open edges, so the mesh is converted as it was given: the
-/// whole box, 30 x 20 x 10 = 6000 mm3, as without the repair, never 5927.5 mm3 on nine faces.
-/// Reopened, the saved step gives the same.
+/// whole box, 30 x 20 x 10 = 6000 mm3, as without the repair, never 5927.5 mm3 on nine faces, and
+/// the step says that the repair was not used (#40802). Reopened, the saved step gives the same.
 #[test]
 fn a_box_the_repair_would_notch_converts_whole_with_and_without_repair() {
     for repair in [false, true] {
         let mut s = mesh_of_facets(&BOX_THE_REPAIR_NOTCHES);
         run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
-        assert_box_of_6000(&s, &format!("repair {repair}"));
         let cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
-        assert_box_of_6000(&cold, &format!("repair {repair}, reopened"));
+        for (s, case) in [(&s, "converted"), (&cold, "reopened")] {
+            assert_box_of_6000(s, &format!("repair {repair}, {case}"));
+            let said = s.model.results.last().unwrap().warning.as_deref();
+            let without = "The repaired mesh still had open edges, so the mesh was converted as it is, without the repair.";
+            assert_eq!(said, repair.then_some(without), "repair {repair}, {case}");
+        }
     }
 }
 
@@ -572,6 +576,7 @@ fn a_repaired_mesh_that_converts_is_the_one_converted() {
     assert!(s.execute("mesh.convert", &json!({"body": "Mesh"})).is_err(), "the doubled facet is refused as given");
     run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
     assert_box_of_6000(&s, "repaired");
+    assert_eq!(s.model.results.last().unwrap().warning, None, "the repair was used");
 }
 
 /// The box the repair notches, with a facet of its bottom given twice. The repair drops the second
