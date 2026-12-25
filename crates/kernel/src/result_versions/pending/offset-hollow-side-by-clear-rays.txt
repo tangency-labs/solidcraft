@@ -1,0 +1,1 @@
+offset: a shell whose hollow has a sliver on its surface takes the hollow off instead of adding it (#39525)

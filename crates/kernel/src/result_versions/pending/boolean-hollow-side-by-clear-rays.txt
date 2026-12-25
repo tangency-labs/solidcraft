@@ -1,0 +1,1 @@
+boolean: a hollow whose surface has a sliver of two faces a hair apart is told from the solid by its other faces (#39525)

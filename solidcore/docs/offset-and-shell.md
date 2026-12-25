@@ -504,6 +504,12 @@ itself leaves a sliver of the zone and is still refused
 (`a_shell_with_a_dip_on_the_hollows_end_wall_is_not_left_solid`), as is a piece whose corners
 touch a further face.
 
+Where such a corner stands exactly on E', the hollow keeps a sliver: two faces with the same two
+corners, 0.02 µm apart and crossed over each other. A ray that starts on one of them leaves the
+hollow where it should enter it, and the difference took the hollow for material and the wall for
+empty. So the test for a shell's side (`topology_traverser::is_inner_shell`) asks the rays that
+start on a sliver last (`a_hollow_added_by_0_71_0_is_taken_off_when_its_design_is_opened`).
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
