@@ -1887,7 +1887,9 @@ fn apart_from_the_others(alone: [&Body; 2], in_turn: [&Body; 2]) -> Result<()> {
         Ok((crate::measure(after)?.volume - before, before.abs()))
     };
     let ((alone, size), (in_turn, _)) = (change(alone)?, change(in_turn)?);
-    if (alone - in_turn).abs() <= 1e-7 * size {
+    // Of the chamfer's own volume, so that a large part does not hide a cut; the body's share is
+    // what rounding leaves in the difference of two such volumes.
+    if (alone - in_turn).abs() <= 1e-6 * alone.abs() + 1e-12 * size {
         return Ok(());
     }
     Err(KernelError::Failed("a chamfer built after the others is cut off by one of them".into()))
@@ -3453,6 +3455,51 @@ mod tests {
         let want = 2.0 * 20.0 * section + turn + 15.0;
         let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
         assert!((added - want).abs() < 1e-9 * want, "added {added}, want {want}");
+    }
+
+    /// The same on larger blocks: whether the two chamfers cut each other off is told from what they
+    /// take and add, not from the size of the part. A pocket 5 x 14 x 4 in the middle of a block `s`
+    /// x `s` x `s / 2`, and a slot that leaves 4 of its floor along the walls. By hand, at 2 mm the
+    /// legs just meet on the wall and the foot adds what the rim takes (5 x 2 x 2 / 2 = 10 each); 0.05
+    /// more each and they overlap by 0.1, so one cuts 0.1 off the other. The block is flat all round,
+    /// or has a bore or a spline side away from the pocket, whose volume is integrated.
+    #[test]
+    fn a_walls_foot_and_rim_overlap_the_same_on_a_part_of_any_size() {
+        let cut = |b: &Body, tool: &Body| crate::ops::boolean(b, tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let mut wrong = Vec::new();
+        for s in [40.0, 100.0, 400.0, 1000.0] {
+            let (x, y, h) = (s / 2.0 - 2.5, s / 2.0 - 7.0, s / 2.0);
+            let flat = crate::box_solid(Vec3::ZERO, Vec3::new(s, s, h)).unwrap();
+            let bore = crate::cylinder(Vec3::new(s / 8.0, s / 8.0, -1.0), Vec3::Z, s / 16.0, h + 2.0).unwrap();
+            let [a, b, c, d] = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]].map(|[x, y]| Vec2::new(x, y));
+            let side = Seg2::Cubic { p0: b, p1: Vec2::new(1.2 * s, 0.3 * s), p2: Vec2::new(0.9 * s, 0.7 * s), p3: c };
+            let outer = Loop2 { segs: vec![Seg2::Line { a, b }, side, Seg2::Line { a: c, b: d }, Seg2::Line { a: d, b: a }] };
+            let spline = crate::build::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, h).unwrap().remove(0);
+            for (name, block) in [("bore", cut(&flat, &bore)), ("flat", flat), ("spline", spline)] {
+                let pocket = crate::box_solid(Vec3::new(x, y, h - 4.0), Vec3::new(x + 5.0, y + 14.0, h + 1.0)).unwrap();
+                let b = cut(&block, &pocket);
+                let slotted =
+                    |strip: f64| cut(&b, &crate::box_solid(Vec3::new(x, y + strip, -1.0), Vec3::new(x + 5.0, y + 14.0 - strip, h - 1.0)).unwrap());
+                let [foot, rim] = [Vec3::new(s / 2.0, y, h - 4.0), Vec3::new(s / 2.0, y, h)];
+                // a strip of 1: the two chamfers don't meet, and both are built
+                let (wide, narrow) = (slotted(4.0), slotted(1.0));
+                let before = crate::measure(&narrow).unwrap().volume;
+                for at in [[foot, rim], [rim, foot]] {
+                    for d in [2.05, 2.25] {
+                        let out = chamfer_carrying_face(&wide, &at, d);
+                        if !matches!(out, Err(KernelError::TooLarge(_))) {
+                            wrong.push(format!("{name} {s}, {at:?}, {d}: {:?}", out.map(|b| crate::measure(&b).unwrap().volume)));
+                        }
+                    }
+                    let got = chamfer_carrying_face(&narrow, &at, 1.5).map(|b| crate::measure(&b).unwrap().volume - before);
+                    // the foot adds 5 (1.125 - 0.125) and the rim takes 5 x 1.125
+                    if !got.as_ref().is_ok_and(|g| (g + 0.625).abs() < 1e-6 + 1e-12 * before) {
+                        wrong.push(format!("{name} {s}, {at:?}, strip: {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The foot and the rim of one wall, picked together with legs that overlap on it, stay refused:
