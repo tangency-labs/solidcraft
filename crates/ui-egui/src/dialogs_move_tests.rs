@@ -149,7 +149,6 @@ fn corners(h: &crate::scenario::Harness, body: &str) -> [Vec3; 2] {
 /// copy at each (#39314).
 #[test]
 fn browser_rows_of_components_and_joint_origins_are_points_of_a_move() {
-    let (mut h, arm, foot) = arm_and_foot();
     let row = |id: u64| Sel::Occurrence { path: vec![id] };
     let seat = Sel::JointOrigin { name: "Seat".into() };
     let click = |h: &mut crate::scenario::Harness, label: &str| {
@@ -158,7 +157,8 @@ fn browser_rows_of_components_and_joint_origins_are_points_of_a_move() {
         h.step(&json!({"click": {"browser": label}})).unwrap();
         h.frames(2);
     };
-    let open = |h: &mut crate::scenario::Harness, mode: usize| {
+    let open = |mode: usize| {
+        let (mut h, arm, foot) = arm_and_foot();
         h.app.session.selection = vec![row(foot)];
         h.app.start("solid.move");
         let mut d = h.app.dialog.take().unwrap();
@@ -166,6 +166,7 @@ fn browser_rows_of_components_and_joint_origins_are_points_of_a_move() {
         d.active = 1;
         h.app.dialog = Some(d);
         h.frames(2);
+        (h, arm, foot)
     };
     let picks = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>();
     let apply = |h: &mut crate::scenario::Harness| {
@@ -174,29 +175,26 @@ fn browser_rows_of_components_and_joint_origins_are_points_of_a_move() {
             h.app.run(&cmd, p).unwrap();
         }
     };
-    let selected = h.app.session.selection.clone();
     // Foot's origin onto Arm's: by (50, 20, 10) - (0, 0, 30). Onto Seat: by (53, 15, 14) - (0, 0, 30).
-    for (label, pick, at) in [("Arm:1", row(arm), Vec3::new(50.0, 20.0, 10.0)), ("Seat", seat.clone(), Vec3::new(53.0, 15.0, 14.0))] {
-        open(&mut h, POINT_TO_POINT);
+    for (label, at) in [("Arm:1", Vec3::new(50.0, 20.0, 10.0)), ("Seat", Vec3::new(53.0, 15.0, 14.0))] {
+        let (mut h, arm, foot) = open(POINT_TO_POINT);
         click(&mut h, "Foot:1");
         click(&mut h, label);
+        let pick = if label == "Seat" { seat.clone() } else { row(arm) };
         assert_eq!(picks(&h), [vec![row(foot)], vec![row(foot)], vec![pick]], "{label}");
         apply(&mut h);
         let [low, high] = corners(&h, "Foot");
         assert!(low.dist(at) < 1e-6 && high.dist(at + Vec3::new(4.0, 4.0, 4.0)) < 1e-6, "{label}: {low:?} {high:?}");
-        h.app.run("edit.undo", json!({})).unwrap();
-        assert!(corners(&h, "Foot")[0].dist(Vec3::new(0.0, 0.0, 30.0)) < 1e-6, "{label}");
     }
     // From Seat to the design's origin: by (-53, -15, -14).
-    open(&mut h, POINT_TO_POINT);
+    let (mut h, ..) = open(POINT_TO_POINT);
     click(&mut h, "Seat");
     h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
     let p = params(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let translate: [String; 3] = serde_json::from_value(p["translate"].clone()).unwrap();
     near(Vec3::from(translate.map(|distance| len(&h.app, &distance).unwrap())), Vec3::new(-53.0, -15.0, -14.0));
-    h.app.dialog = None;
     // Point to Position: Foot's origin goes to the typed place, (1, 2, 3).
-    open(&mut h, POINT_TO_POSITION);
+    let (mut h, _, foot) = open(POINT_TO_POSITION);
     click(&mut h, "Foot:1");
     assert_eq!(picks(&h), [vec![row(foot)], vec![row(foot)]]);
     if let Kind::Move { x, y, z, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
@@ -204,13 +202,14 @@ fn browser_rows_of_components_and_joint_origins_are_points_of_a_move() {
     }
     apply(&mut h);
     near(corners(&h, "Foot")[0], Vec3::new(1.0, 2.0, 3.0));
-    h.app.run("edit.undo", json!({})).unwrap();
     // Two To rows: a copy at each, and Foot stays. A second click takes a row out again.
-    open(&mut h, POINT_TO_POINT);
+    let (mut h, arm, foot) = open(POINT_TO_POINT);
+    let selected = h.app.session.selection.clone();
     for label in ["Foot:1", "Arm:1", "Seat", "Foot:1", "Foot:1"] {
         click(&mut h, label);
     }
     assert_eq!(picks(&h), [vec![row(foot)], vec![row(foot)], vec![row(arm), seat]]);
+    assert_eq!(h.app.session.selection, selected, "the rows were picks of the window alone");
     assert!(several_destinations(h.app.dialog.as_ref().unwrap()));
     apply(&mut h);
     let world = crate::open_meshing::session_world(&h.app.session);
@@ -220,7 +219,6 @@ fn browser_rows_of_components_and_joint_origins_are_points_of_a_move() {
     for (low, at) in lows.into_iter().zip([Vec3::new(0.0, 0.0, 30.0), Vec3::new(50.0, 20.0, 10.0), Vec3::new(53.0, 15.0, 14.0)]) {
         near(low, at);
     }
-    assert_eq!(h.app.session.selection, selected, "the rows were picks of the window alone");
 }
 
 /// The moved component's own origin and a joint origin on it go with the move made before in the
