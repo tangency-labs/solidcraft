@@ -658,7 +658,8 @@ fn hair_steps_on_ridges(step: f64, steps: usize, teeth: usize, tols: Tols) -> Re
         let (from, to) = if i % 2 == 0 { (0.0, step) } else { (step, 0.0) };
         top.extend([[y, 10.0 + from], [y, 10.0 + to]]);
     }
-    top.push([10.0, if steps % 2 == 0 { 10.0 } else { 10.0 + step }]);
+    let end = if steps.is_multiple_of(2) { 0.0 } else { step };
+    top.push([10.0, 10.0 + end]);
     let mut corners: Vec<[f64; 3]> = [0.0, 10.0]
         .iter()
         .flat_map(|&x| top.iter().map(move |&[y, z]| [x, y, z]))
