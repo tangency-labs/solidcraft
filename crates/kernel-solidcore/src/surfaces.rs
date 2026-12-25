@@ -1999,8 +1999,21 @@ fn stitch_using(bodies: &[&Body], tol: f64, requested: bool, stays_surface: bool
         let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, requested)?;
         (kept(body)?, h)
     };
+    let body = with_operands_fitted(body, bodies, &c, &offsets, h.as_ref());
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
     Ok(body.with_checked_history(h, &record::counts(bodies)))
+}
+
+/// `sewn`, the stitch of `bodies` joined into `c`, with each face `bodies` have fitted
+/// ([`Body::fitted_faces`]) named fitted in it: a stitch keeps the net and proves nothing of the
+/// fit (#32919). `h` is the stitch's own history, of `c`'s faces.
+fn with_operands_fitted(sewn: Body, bodies: &[&Body], c: &Canonical, offsets: &Offsets, h: Option<&History>) -> Body {
+    let marks: Vec<Vec<(usize, f64)>> = bodies.iter().map(|b| b.fitted_faces()).collect();
+    if marks.iter().all(Vec::is_empty) {
+        return sewn;
+    }
+    let fitted = fitted_after_stitch(&c.brep, sewn.record(), h, &fitted_of_parts(c, offsets, marks.iter().map(Vec::as_slice)));
+    sewn.with_fitted_faces(fitted)
 }
 
 /// [`stitch`] at `tol` exactly, taking a result whose SMLib check fails no more tests than the
@@ -2028,6 +2041,7 @@ pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, repair_gap: f64, exemp
     let parts = parts.with_unchecked(&offsets, &bodies.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());
     let c = without_t_junctions(parts.canonical()?, &offsets, tol)?;
     let (body, h, gap_repair) = imp::stitched_no_worse(&c, tol, repair_gap, exempt)?;
+    let body = with_operands_fitted(body, bodies, &c, &offsets, h.as_ref());
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
     Ok((body.with_checked_history(h, &record::counts(bodies)), gap_repair))
 }
@@ -2321,14 +2335,7 @@ fn offset_faces_sewn(
     let (parts, offsets) = Parts::joined(&moved.iter().map(|(m, _, _)| m).collect::<Vec<_>>())?;
     let unchecked: Vec<Vec<usize>> = moved.iter().map(|(_, unchecked, _)| unchecked.clone()).collect();
     let c = parts.with_unchecked(&offsets, &unchecked).canonical()?;
-    // each offset's fitted faces, as faces of the joined record
-    let joined = |part: usize| c.faces.iter().position(|p| *p == part);
-    let fitted: Vec<(usize, f64)> = moved
-        .iter()
-        .zip(&offsets)
-        .flat_map(|((_, _, fitted), o)| fitted.iter().map(move |&(f, tol)| (o[0] + f, tol)))
-        .filter_map(|(part, tol)| joined(part).map(|f| (f, tol)))
-        .collect();
+    let fitted = fitted_of_parts(&c, &offsets, moved.iter().map(|(_, _, fitted)| fitted.as_slice()));
     let tol = tolerance.max(c.brep.tolerance);
     let (result, h) = match imp::stitched_offsets(&c, tol) {
         Ok(stitched) => stitched,
@@ -2358,6 +2365,17 @@ fn offset_faces_sewn(
     let rec = result.record();
     let h = faces.map(|faces| record_history(rec, 1, faces, |_, between, faces| record::meeting(between, faces)));
     Ok(result.with_checked_history(h, &record::counts(&[body])))
+}
+
+/// The fitted faces of the bodies joined into `c` (`fitted`, each body's own list, in the order
+/// `offsets` gives them), as faces of the joined record.
+fn fitted_of_parts<'a>(c: &Canonical, offsets: &Offsets, fitted: impl Iterator<Item = &'a [(usize, f64)]>) -> Vec<(usize, f64)> {
+    let joined = |part: usize| c.faces.iter().position(|p| *p == part);
+    fitted
+        .zip(offsets)
+        .flat_map(|(fitted, o)| fitted.iter().map(move |&(f, tol)| (o[0] + f, tol)))
+        .filter_map(|(part, tol)| joined(part).map(|f| (f, tol)))
+        .collect()
 }
 
 /// The faces of `sewn`, the stitch of `joined`, that are faces `fitted` of `joined` (each with its

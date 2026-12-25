@@ -357,9 +357,11 @@ pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(
 
 /// The body of `record`, what an edit of `body`'s faces `edited` made of its record on its offset
 /// faces' nets ([`on_offset_nets`]), with [`body_from_smlib_ordered`]'s order. Each offset face the
-/// edit left on its net keeps its definition again, in `record` too; one `body` has unchecked goes
-/// in with its bound as stated and comes out unchecked, never refused for want of a proof
-/// (#32919). The record's faces and edges are in `body`'s order.
+/// edit left on its net keeps its definition again, in `record` too (one the edit never put on its
+/// net still has it); one `body` has unchecked goes in with its bound as stated and comes out
+/// unchecked, never refused for want of a proof (#32919). A face `body` has fitted stays named
+/// fitted, by the same tolerance, where the edit left its net as it was. The record's faces and
+/// edges are in `body`'s order.
 ///
 /// [`on_offset_nets`]: solidcore_ops::surface_cvs::on_offset_nets
 pub(crate) fn body_from_edited_record(
@@ -368,10 +370,19 @@ pub(crate) fn body_from_edited_record(
     edited: &[usize],
     what: &str,
 ) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
-    let kept = solidcore_ops::surface_cvs::keep_offset_definitions(body.record(), record, edited);
-    let unchecked: Vec<usize> = body.unchecked_faces().into_iter().filter(|f| kept.contains(f)).collect();
+    solidcore_ops::surface_cvs::keep_offset_definitions(body.record(), record, edited);
+    let keeps = |f: &usize| !edited.contains(f) && record.faces.get(*f).is_some_and(solidcore_ops::surface_cvs::keeps_offset);
+    let unchecked: Vec<usize> = body.unchecked_faces().into_iter().filter(keeps).collect();
+    let on_its_net = |f: usize| matches!((body.record().faces.get(f), record.faces.get(f)), (Some(was), Some(now)) if was.surface == now.surface);
+    let fitted: Vec<(usize, f64)> = body.fitted_faces().into_iter().filter(|&(f, _)| on_its_net(f)).collect();
     let smlib = solidcraft_smlib::Brep::from_record_unchecked(record, true, &unchecked).map_err(|e| crate::smlib_error(what, e))?;
     let (result, order) = body_from_smlib_ordered(&smlib)?;
+    // The fitted faces where SMLib's order put them: it knows them only as the plain splines they
+    // are in the record.
+    let placed = |f: usize| order.as_ref().and_then(|o| o.faces.get(f)).copied().unwrap_or(f);
+    let mut marks = result.fitted_faces();
+    marks.extend(fitted.into_iter().map(|(f, tol)| (placed(f), tol)));
+    let result = result.with_fitted_faces(marks);
     if unchecked.is_empty() {
         return Ok((result, order));
     }

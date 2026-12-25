@@ -328,14 +328,19 @@ fn from_net(s: &mut Session, p: &Value) -> Result<Value> {
         o.insert("area_mm2".into(), json(serde_json::to_value(area))?);
         o.insert("frame".into(), json(serde_json::to_value(net.frame))?);
         // What the net's description of its face says to tell the user, after the call's own.
-        if !net.warnings.is_empty() {
-            let list = o.entry("param_warnings").or_insert_with(|| Value::Array(Vec::new()));
-            if let Value::Array(list) = list {
-                list.extend(net.warnings.iter().cloned().map(Value::String));
-            }
-        }
+        add_warnings(o, &net.warnings);
     }
     Ok(out)
+}
+
+/// `warnings` after the reply `o`'s own `param_warnings`.
+pub(super) fn add_warnings(o: &mut serde_json::Map<String, Value>, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    if let Value::Array(list) = o.entry("param_warnings").or_insert_with(|| Value::Array(Vec::new())) {
+        list.extend(warnings.iter().cloned().map(Value::String));
+    }
 }
 
 #[cfg(test)]

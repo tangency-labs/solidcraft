@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              body?: name (narrows a point or a name to its faces); frame?: world (default: where the body is placed) | \
              component (the body's own component's frame). → the control net of the B-spline surface the face lies on: \
              version, body, face, face_name, frame, surface (spline|rational_spline|offset: the face keeps its offset as its \
-             definition, and this is the certified net that stands for it), trimmed (the face is less than its \
+             definition, and this is the net stored beside it, its bound certified only where inspect.face_kernel_info says proved), trimmed (the face is less than its \
              whole surface; the net is the whole surface's), same_sense (the face's outward normal is ∂S/∂u × ∂S/∂v), \
              degree {u,v}, count {u,v}, knots {u,v}, distinct_knots {u,v: [{value, multiplicity}]}, clamped {u,v}, \
              periodic {u,v}, domain {u,v: [start, end]}, control_points[i][j] (i the u index, j the v index; mm), \

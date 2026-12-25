@@ -233,7 +233,8 @@ pub struct RebuiltFace {
     pub face_name: Option<String>,
     pub before: RebuiltNet,
     pub after: RebuiltNet,
-    /// The kernel's certified bound of how far the face moved at any point, in mm.
+    /// The kernel's certified bound of how far the face moved at any point, in mm: for a face that
+    /// keeps its offset, from the net that stands for it.
     pub bound_mm: f64,
     /// The face's exact area before and after, in mm²; null where the kernel gives none.
     pub area_mm2_before: Option<f64>,
@@ -449,7 +450,7 @@ pub(crate) fn given_net(v: Option<&Value>) -> Result<GivenNet, NetProblem> {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) if s == "spline" && weights.is_none() => {}
         Some(Value::String(s)) if s == "rational_spline" && weights.is_some() => {}
-        // the certified net of a face that keeps its offset, weighted or not (#32919)
+        // the net of a face that keeps its offset, weighted or not (#32919)
         Some(Value::String(s)) if s == "offset" => {}
         Some(Value::String(s)) if s == "spline" || s == "rational_spline" => {
             return Err(NetProblem::new("knots_disagree", format!("`surface` {s:?} does not agree with `weights`")));
@@ -468,8 +469,10 @@ pub(crate) fn given_net(v: Option<&Value>) -> Result<GivenNet, NetProblem> {
         warnings.push("the net came from a trimmed face: the sheet is its surface's whole box, not the face".to_owned());
     }
     if o.get("surface").and_then(Value::as_str) == Some("offset") {
-        warnings
-            .push("the net came from a face that keeps its offset: the sheet is that net, a plain spline within its bound of the offset".to_owned());
+        warnings.push(
+            "the net came from a face that keeps its offset: the sheet is a plain spline on the net as given, and does not follow the offset"
+                .to_owned(),
+        );
     }
     if same_sense == Some(false) {
         warnings.push("the face the net came from faced the other way: run surface.reverse_normal on the new sheet to face it the same".to_owned());

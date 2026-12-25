@@ -392,6 +392,92 @@ fn a_kept_offset_is_edited_on_its_certified_net() {
     }
 }
 
+/// An edit of one face leaves what is said of the others' nets (#32919). The creased face of
+/// [`a_creased_spline_face_builds_as_before_reported_as_fitted`], fitted, beside a kept offset of a
+/// dome, each moved 2 in one body: a point of the dome's net lifted, or the dome's net faired,
+/// leaves the creased face's net, named fitted by the same tolerance; a point of the creased
+/// face's own net lifted ends its mark, and the dome's offset keeps its definition.
+#[test]
+fn an_edit_of_one_face_leaves_anothers_fitted_mark() {
+    use crate::backend::Solidcore;
+    use solidcraft_kernel_api::ControlNets;
+    use solidcraft_kernel_api::nets::{FieldLock, FieldLocks, PointMove};
+    let far = crate::transform_matrix(&dome(), [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [200., 0., 0., 1.]]).unwrap();
+    let base = crate::surfaces::stitch(&[&ridge(12.00002), &far], 0.01).unwrap();
+    // a small distance, for a net well inside Fair's size limit
+    let off = offset_surface(&base, &[0, 1], 0.05, 0.01).unwrap();
+    let fitted = off.fitted_faces();
+    let &[(creased, tol)] = fitted.as_slice() else { panic!("the creased face alone: {fitted:?}") };
+    let domed = 1 - creased;
+    assert!(face_debug(&off, domed).unwrap().offset.is_some(), "the dome's offset is kept");
+    let g0 = FieldLocks { u_min: FieldLock::G0, u_max: FieldLock::G0, v_min: FieldLock::G0, v_max: FieldLock::G0 };
+    let lifted = |face: usize| {
+        let field = Solidcore.face_field(&off, face, &[PointMove { at: [1, 1], by: [0.0, 0.0, 0.5] }], g0).unwrap();
+        Solidcore.field_face(&off, face, &field).unwrap()
+    };
+    let beside = lifted(domed);
+    assert!(face_debug(&beside, domed).unwrap().offset.is_none(), "the dome's was edited");
+    assert_eq!(beside.record().faces[creased].surface, off.record().faces[creased].surface, "the creased face's net is as it was");
+    assert_eq!(beside.fitted_faces(), [(creased, tol)], "and still named fitted");
+    let faired = crate::fair_faces(&off, &[domed], &crate::FairOptions::new(1.0, 1, true, 1.0).unwrap()).unwrap().0;
+    assert_eq!(faired.fitted_faces(), [(creased, tol)], "Fair of the dome's leaves it too");
+    let itself = lifted(creased);
+    assert!(itself.fitted_faces().is_empty(), "an edited net is no fit of the offset: {:?}", itself.fitted_faces());
+    assert!(face_debug(&itself, domed).unwrap().offset.is_some());
+}
+
+/// Fair of one face leaves a kept offset beside it as built (#32919): with "Certify geometry" off
+/// two domes moved 0.05 are two unchecked offsets; the first faired is a plain spline, and the
+/// second keeps its definition and is still unchecked, taken with its bound as stated and never
+/// proved on the way. Built certified, neither is unchecked.
+#[test]
+fn fair_leaves_an_untouched_offset_unchecked() {
+    let base = dome();
+    let far = crate::transform_matrix(&base, [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [100., 0., 0., 1.]]).unwrap();
+    let domes = crate::surfaces::stitch(&[&base, &far], 0.01).unwrap();
+    for (rigor, marks) in [(Rigor::Fast, &[0, 1][..]), (Rigor::Certified, &[][..])] {
+        with_rigor(rigor, || {
+            let two = offset_surface(&domes, &[0, 1], 0.05, 0.01).unwrap();
+            assert_eq!(two.unchecked_faces(), marks, "{rigor:?}");
+            let faired = crate::fair_faces(&two, &[0], &crate::FairOptions::new(1.0, 1, true, 1.0).unwrap()).unwrap().0;
+            assert_ne!(net(&faired), net(&two), "{rigor:?}: the first is faired");
+            assert!(face_debug(&faired, 1).unwrap().offset.is_some(), "{rigor:?}: the second is still the offset");
+            let still: Vec<usize> = marks.iter().copied().filter(|&f| f == 1).collect();
+            assert_eq!(faired.unchecked_faces(), still, "{rigor:?}");
+        });
+    }
+}
+
+/// A stitch keeps a fitted face's net and proves nothing of its fit, so the face is still named
+/// fitted, by the same tolerance, wherever the stitch put it (#32919): the creased face's offset
+/// stitched after a plane, as a solid's stitch and as a surface's, and beside a second fitted one.
+#[test]
+fn a_stitch_keeps_its_operands_fitted_marks() {
+    let off = offset_surface(&ridge(12.00002), &[0], 2.0, 0.01).unwrap();
+    let marked = off.fitted_faces();
+    let &[(0, tol)] = marked.as_slice() else { panic!("one fitted face: {marked:?}") };
+    let block = crate::box_solid(Vec3::new(200.0, 0.0, 0.0), Vec3::new(210.0, 10.0, 10.0)).unwrap();
+    let plane = crate::copy_faces(&block, &[Vec3::new(205.0, 5.0, 10.0)]).unwrap();
+    let creased = |b: &Body| {
+        (0..b.face_count()).filter(|&f| matches!(b.record().faces[f].surface, solidcore_record::brep::Surface::Spline { .. })).collect::<Vec<_>>()
+    };
+    let both = [&plane, &off];
+    for (what, sewn) in [
+        ("a stitch", crate::surfaces::stitch(&both, 0.01).unwrap()),
+        ("a stitch as a surface", crate::surfaces::stitch_as_surface(&both, 0.01, false).unwrap()),
+    ] {
+        let on = creased(&sewn);
+        let &[f] = on.as_slice() else { panic!("{what}: one spline face of two: {on:?}") };
+        assert_eq!((sewn.face_count(), sewn.fitted_faces()), (2, vec![(f, tol)]), "{what}");
+        let info = face_debug(&sewn, f).unwrap();
+        assert_eq!((info.bound, info.proved), (Some(tol), Some(false)), "{what}");
+    }
+    let far = crate::transform_matrix(&off, [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [400., 0., 0., 1.]]).unwrap();
+    let three = crate::surfaces::stitch(&[&off, &plane, &far], 0.01).unwrap();
+    let want: Vec<(usize, f64)> = creased(&three).into_iter().map(|f| (f, tol)).collect();
+    assert_eq!((want.len(), three.fitted_faces()), (2, want.clone()), "both, and not the plane");
+}
+
 /// Fair takes a kept offset as its net too, and leaves a definition to a face it does not change.
 #[test]
 fn a_kept_offset_is_faired_as_its_net() {

@@ -5006,12 +5006,20 @@ fn composed_sheet_reach(kernel: &Kernel, implicit: &OffsetSurface, net: &Surface
         .clone())
     };
     let refined = on_patches_of(&nurb_of(net)?, &nurb_of(sheet)?)?;
-    crate::surface::offset_definition::sheet_bound(
+    let reach = crate::surface::offset_definition::sheet_bound(
         kernel,
         sheet,
         &crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(refined, false),
         implicit.offset_distance(),
-    )
+    )?;
+    // the certificate's infinity proves nothing, and a tolerance is never raised by it
+    if !reach.is_finite() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a composed sheet's distance from the offset it replaces has no finite bound",
+        ));
+    }
+    Ok(reach)
 }
 
 /// `net` on `base`'s patches, the two on one parameter domain: cut to `base`'s domain where
@@ -8266,6 +8274,43 @@ mod tests {
             seen <= reach,
             "the shrunk sheet's reach {reach} holds the sampled {seen}"
         );
+    }
+
+    /// A composed sheet's reach that is not finite is an error, so the face goes on as one with no
+    /// certified sheet, never with its trims raised by nothing. The kept net's middle control
+    /// point is moved 100 across a dome 30 wide, so the sheet folds and its normal can't be
+    /// bounded away from zero there.
+    #[test]
+    fn a_composed_sheet_with_no_finite_reach_is_not_certified() {
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::surface::offset_surface::OffsetSurface;
+        let kernel = Kernel::default();
+        let bent = |across: f64| {
+            let rows: Vec<Vec<CPoint>> = (0..4)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| {
+                            let inner = (1..3).contains(&i) && (1..3).contains(&j);
+                            let z = if inner { 6.0 } else { 0.0 };
+                            let x = if (i, j) == (1, 1) { across } else { 0.0 };
+                            CPoint::new(10.0 * f64::from(i) + x, 10.0 * f64::from(j), z, NOW)
+                        })
+                        .collect()
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            Nurb::new(rows, 3, 3, knots.clone(), knots).unwrap()
+        };
+        let sheet = |net: Nurb| Surface::from(BSplineSurface::from_nurb(net, false));
+        let reach = |across: f64| {
+            let implicit = OffsetSurface::new(&kernel, 3.0, sheet(bent(across)), true, 0).unwrap();
+            composed_sheet_reach(&kernel, &implicit, &sheet(bent(0.0)))
+        };
+        let near = reach(0.0).expect("an unfolded sheet has a reach");
+        assert!(near.is_finite() && near >= 3.0 - 1.0e-9, "{near}");
+        let folded = reach(100.0);
+        assert!(folded.is_err(), "no reach is proved of a fold: {folded:?}");
     }
 
     #[test]

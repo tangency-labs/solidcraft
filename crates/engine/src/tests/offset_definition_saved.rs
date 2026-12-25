@@ -178,10 +178,11 @@ fn a_rebuild_surface_0_69_2_saved_on_an_offset_still_rebuilds_it() {
 }
 
 /// The skin offset now, by 2 ("Off"), and what edits its net. Its net reads, said to stand for an
-/// offset, untrimmed and open to an edit, and given back as it prints makes a plain sheet. An Edit Face and Form-mode Edit Face refuse it without
-/// Convert to freeform, naming that. With it the Edit Face is made and the face is a plain spline;
-/// Form mode gets to the net, too large for its mesh budget, as 0.69.2's fitted net of this offset
-/// is. A Rebuild Surface needs no such choice, and gives the 15 x 7 points it gives the
+/// offset, untrimmed and open to an edit, and given back as it prints makes a plain sheet, said to
+/// be that net and no more. An Edit Face takes it without Convert to freeform, as every release
+/// took an offset, and says the face is a spline of its own now; with that choice it makes the same
+/// shape and says nothing. Form mode gets to the net either way, too large for its mesh budget, as
+/// 0.69.2's fitted net of this offset is. A Rebuild Surface needs no such choice, and gives the 15 x 7 points it gives the
 /// net 0.69.2 fitted. Saved, opened and rebuilt, the offset before the edit gives bit for bit the
 /// same net, which the saved edit counts on, so the shape is the same. All of it with Certify
 /// geometry off, a new design's default, as with it on.
@@ -210,10 +211,13 @@ fn new_offset_read_and_edited(certify: bool) {
     let first = make(&mut s, "Edited");
     let second = make(&mut s, "Untouched");
     assert!(first["control_points"] == second["control_points"], "the same offset gives the same net");
+    make(&mut s, "Chosen");
     make(&mut s, "Refitted");
     // the read as it prints makes a sheet on that very net, a plain spline (Surface from Net)
     let copied = run(&mut s, "surface.from_net", json!({"net": first, "body_name": "Copied"}));
     assert_eq!(copied["surface"].as_str(), Some("spline"), "{copied}");
+    let said = copied["param_warnings"].to_string();
+    assert!(said.contains("on the net as given") && !said.contains("bound"), "no bound is claimed for it: {said}");
     let (kept, copy) = (area(&mut s, "Untouched"), area(&mut s, "Copied"));
     assert!(rel(copy, kept) < 1e-6, "{kept} kept, {copy} on its net");
 
@@ -223,18 +227,23 @@ fn new_offset_read_and_edited(certify: bool) {
     let moves: Vec<Value> = (0..cols).map(|j| json!({"at": [0, j], "by": [-2, 0, 0]})).collect();
     let edit = json!({"face": at, "body": "Edited", "moves": moves, "name": "Edit Side"});
     let mut asked = json!({"face": at, "body": "Edited"});
-    for (command, params) in [("surface.edit_face", &edit), ("form.edit_face", &asked)] {
-        let why = s.execute(command, params).unwrap_err().to_string();
-        assert!(why.contains("keeps its offset") && why.contains("Convert to freeform") && why.contains("not_spline"), "{command}: {why}");
+    for freeform in [false, true] {
+        asked["freeform"] = json!(freeform);
+        let why = s.execute("form.edit_face", &asked).unwrap_err().to_string();
+        assert!(why.contains("mesh budget"), "freeform {freeform}, past the choice, to the net's size: {why}");
     }
-    asked["freeform"] = json!(true);
-    let why = s.execute("form.edit_face", &asked).unwrap_err().to_string();
-    assert!(why.contains("mesh budget"), "past the choice, to the net's size: {why}");
-    let mut freeform = edit;
-    freeform["freeform"] = json!(true);
+    let mut chosen = edit.clone();
+    chosen["body"] = json!("Chosen");
+    chosen["name"] = json!("Edit Chosen");
+    chosen["freeform"] = json!(true);
     let before = area(&mut s, "Edited");
-    run(&mut s, "surface.edit_face", freeform);
+    let made = s.execute("surface.edit_face", &edit).unwrap_or_else(|e| panic!("taken without Convert to freeform: {e}"));
+    let said = made["param_warnings"].to_string();
+    assert!(said.contains("a spline of its own"), "{made}");
+    let quiet = run(&mut s, "surface.edit_face", chosen);
+    assert!(!quiet["param_warnings"].to_string().contains("a spline of its own"), "chosen, so not said: {quiet}");
     let edited = area(&mut s, "Edited");
+    assert!(edited == area(&mut s, "Chosen"), "the same edit either way");
     assert!(edited > before + 1.0, "a side 30 long moved out by 2: {before} before, {edited} after");
     assert_eq!(net(&mut s, "Edited")["surface"].as_str(), Some("spline"), "no longer the offset");
     let picked = json!([at]);

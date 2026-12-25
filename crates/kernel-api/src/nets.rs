@@ -424,7 +424,9 @@ pub enum Continuity {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EditLimits {
     /// The farthest (in the body's units) an edited face may move from its surface at any
-    /// parameter, by the kernel's certified bound: positive and finite.
+    /// parameter, by the kernel's certified bound: positive and finite. The surface of a face
+    /// kept as an offset is here the net that stands for it ([`FaceNet::offset`]), itself within
+    /// the bound its definition states of the offset.
     pub tolerance: f64,
     pub continuity: Continuity,
 }
@@ -437,7 +439,8 @@ pub struct NetShape {
 }
 
 /// One edited face: its net before and after, and the kernel's certified bound of how far its
-/// surface moved at any parameter.
+/// surface moved at any parameter: a kept offset's, from the net that stood for it
+/// ([`FaceNet::offset`]), not from the offset itself.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FaceEdited {
     pub face: usize,
@@ -759,7 +762,8 @@ pub trait ControlNets: Backend {
 
     /// `body` with the control nets of the faces `edits` names edited, each face at most once:
     /// the same faces, edges, vertices and loops in the same order, each edited face on its new
-    /// surface within `limits.tolerance` of its old one by the kernel's certified bound, and every
+    /// surface within `limits.tolerance` of its old one (a kept offset's: its net,
+    /// [`EditLimits::tolerance`]) by the kernel's certified bound, and every
     /// edge of an edited face either taken by its other face, held exactly where it was, or the
     /// edit refused ([`EdgeEdit`]). The faces that are not edited keep their surfaces; only the
     /// trims of those beside an edited face are made again. With the result, what was done to

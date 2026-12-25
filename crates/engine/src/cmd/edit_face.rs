@@ -51,8 +51,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          split, merged, reversed, trimmed, or its net changed under a moved side another face shares: net_changed). An analytic face \
          (plane, cylinder, cone, sphere, torus) needs freeform: true (Convert to freeform, the user's choice; else \
          refused not_spline) and is then edited on its exact NURBS form (model.control_net with edit: true reads its \
-         points), which the face keeps. So does a face that keeps its offset as its definition (surface: offset), which is \
-         edited on its certified net and is a plain spline after. A neighbour follows a moved \
+         points), which the face keeps. A face that keeps its offset (surface: offset) is edited on the net model.control_net \
+         reads and is a plain spline of its own after, no longer that offset; the reply says so in param_warnings unless \
+         freeform: true asked for it. A neighbour follows a moved \
          edge where it can (a spline on the edge's row, a plane the edge stays in); else refused naming it. Refuses a \
          face with no net (not_spline: a blend by its definition), a trimmed spline face (trimmed), a move outside the \
          net or held by a lock. → the feature's result, plus body, face, face_name, degree {u,v}, count {u,v} \
@@ -68,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<crate::schema::forms_prototype::Reply>)
         .params(
             "face: [x,y,z] a point on the face | {\"name\": face name}; body?: name; locks?: as surface.edit_face's; freeform?: true \
-             (Convert to freeform: needed for an analytic face or one that keeps its offset, else refused not_spline). Opens Form mode \
+             (Convert to freeform: needed for an analytic face, else refused not_spline). Opens Form mode \
              with the face's control net as the cage (an analytic face on its exact NURBS form; a closed face's seam points \
              one point): drag, Smooth and Freeze its points; the cage's topology stays the net's. Finish Form adds the Edit \
              Face (surface.edit_face) with each point's move, the neighbours following; Cancel Form changes nothing",
@@ -221,6 +222,7 @@ fn edit_picked(
         o.insert("degree".into(), json(serde_json::to_value(Uv::from(field.degree)))?);
         o.insert("count".into(), json(serde_json::to_value(Uv::from(field.count)))?);
         o.insert("largest_move_mm".into(), json(serde_json::to_value(largest_move_mm))?);
+        super::net_edits::add_warnings(o, &edit_notices(&net, freeform));
     }
     Ok(out)
 }
@@ -484,22 +486,27 @@ pub(super) fn picked_face(
     Ok(((model_name, at, mb, fi), shown))
 }
 
-/// An analytic face (plane, cylinder, cone, sphere, torus), and a face kept as an offset (which an
-/// edit makes a plain spline), is edited only after Convert to freeform (`freeform: true`), never
-/// converted behind the user's back.
+/// An analytic face (plane, cylinder, cone, sphere, torus) is edited only after Convert to
+/// freeform (`freeform: true`), never converted behind the user's back.
 fn needs_freeform(cmd: &str, mb: &solidcraft_doc::ModelBody, face: usize, freeform: bool) -> Result<()> {
     match crate::kernel::nets::face_net(&mb.body, face, usize::MAX) {
         Err(crate::kernel::nets::NetRefused::NotSpline { kind }) if !freeform => Err(bad(
             cmd,
             format!("the face is a {kind}, not a spline: pick Convert to freeform (freeform: true) to edit it on its exact NURBS form (not_spline)"),
         )),
-        Ok(net) if net.offset && !freeform => Err(bad(
-            cmd,
-            "the face keeps its offset as its definition: pick Convert to freeform (freeform: true) to edit it on the offset's certified net, \
-             as a spline that no longer follows the offset (not_spline)",
-        )),
         _ => Ok(()),
     }
+}
+
+/// What an edit of the face whose net is `net` says it does to it, where Convert to freeform was
+/// not picked: a face kept as an offset is a spline already, so its edit is taken without that
+/// choice, as it was when an offset was saved as its net alone (#32919), but it gives the
+/// definition up.
+fn edit_notices(net: &crate::kernel::nets::FaceNet, freeform: bool) -> Vec<String> {
+    if !net.offset || freeform {
+        return Vec::new();
+    }
+    vec!["the face was kept as an offset: it is now a spline of its own, and no longer follows the face it was offset from".to_owned()]
 }
 
 #[cfg(test)]
