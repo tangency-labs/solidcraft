@@ -45,7 +45,7 @@ use cad_geom::det::DetMath;
 use cad_geom::narrow_bump::{Along, FlatSide};
 use solidcraft_doc::display_quality::DisplayQuality;
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
-use solidcraft_geom::Vec3Geom as _;
+use solidcraft_geom::{Vec2Geom as _, Vec3Geom as _};
 
 use super::remove_history::{Frozen, FrozenPayload, freeze_as_saved, moved};
 use crate::{Session, Snapshot};
