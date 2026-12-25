@@ -1530,6 +1530,81 @@ mod worker_completion {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn queued_save_after_user_save(all: bool) {
+        let (mut app, ctx) = window();
+        let command = if all { "file.save_all" } else { "file.save" };
+        let dir = std::env::temp_dir().join(format!("solidcraft-worker-{command}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dirty_part = |app: &mut SolveApp, name: &str| {
+            app.run("file.save_as", json!({"path":dir.join(name)})).unwrap();
+            app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+            app.session.settle_feature_checks(true);
+            assert!(app.session.is_dirty());
+        };
+        if all {
+            dirty_part(&mut app, "Background.sc");
+            crate::documents::new_tab(&mut app);
+        }
+        dirty_part(&mut app, "Part.sc");
+        let shown = app.session.uid;
+        let queued = dir.join("Queued.sc");
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command":"file.save_as","params":{"path":queued,"cache":false}}));
+        let save = start_next_on_wake(&mut app, &ctx, &reply, |app| {
+            let (started, running) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            app.save_worker_gate = Some(Box::new(move || {
+                started.send(std::thread::current().id()).unwrap();
+                gate.recv_timeout(Duration::from_secs(30)).unwrap();
+            }));
+            if all {
+                crate::toolbar::save_all(app);
+            } else {
+                crate::toolbar::save(app);
+            }
+            assert_ne!(running.recv_timeout(Duration::from_secs(30)).unwrap(), std::thread::current().id());
+            // The request comes through the normal hold queue while the user's save is still pending.
+            let (tx, rx) = mpsc::channel();
+            app.control_rx = Some(rx);
+            let serial = req.serial;
+            tx.send(req).unwrap();
+            logic(app, &ctx);
+            assert_eq!(app.saving.as_ref().map(crate::save_job::Saving::command), Some(command));
+            assert_eq!(app.control_held.front().map(|r| r.serial), Some(serial));
+            assert_eq!(reply.try_recv(), Err(TryRecvError::Empty));
+            assert!(app.session.is_dirty());
+            release.send(()).unwrap();
+        });
+        assert!(app.control_held.is_empty());
+        assert_eq!(app.saving.as_ref().map(crate::save_job::Saving::command), Some("file.save_as"));
+        assert_eq!(app.docs.count(), if all { 2 } else { 1 });
+        assert_eq!(app.session.uid, shown);
+        assert_eq!(app.session.path.as_deref(), dir.join("Part.sc").to_str());
+        assert_eq!(app.session.doc.name, "Part");
+        for session in crate::documents::open_sessions(&app) {
+            assert!(!session.is_dirty());
+            let bytes = std::fs::read(session.path.as_ref().unwrap()).unwrap();
+            assert_eq!(solidcraft_engine::io::read_design(&bytes).unwrap().features.len(), 1);
+        }
+        let answer = finish(&mut app, &ctx, save, &reply);
+        let bytes = std::fs::metadata(&queued).unwrap().len();
+        assert_eq!(answer, json!({"ok":true,"result":{"path":queued,"name":"Queued","bytes":bytes,"print_faces_left_out":[]}}));
+        assert!(app.saving.is_none() && !app.session.is_dirty());
+        assert_eq!(app.session.path.as_deref(), queued.to_str());
+        assert_eq!(app.session.doc.name, "Queued");
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn user_save_wakes_the_queued_control_save() {
+        queued_save_after_user_save(false);
+    }
+
+    #[test]
+    fn user_save_all_wakes_the_queued_control_save() {
+        queued_save_after_user_save(true);
+    }
+
     #[test]
     fn a_batch_wakes_for_both_the_evaluation_and_the_final_save() {
         let (mut app, ctx) = window();

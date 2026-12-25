@@ -1121,6 +1121,9 @@ pub struct SolveApp {
     pub(crate) import_report: Option<import_report::Shown>,
     /// A Save or Save As being written on a worker (see [`save_job`]).
     saving: Option<save_job::Saving>,
+    /// Tests can hold the window's next Save or Save All while a program's request arrives.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    save_worker_gate: Option<Box<dyn FnOnce() + Send>>,
     /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
     /// written on the worker (`control::handle_saving_off_thread`).
     batch_save_caller: Option<save_job::BatchCaller>,
@@ -1729,6 +1732,8 @@ impl SolveApp {
             workshop: Default::default(),
             import_report: None,
             saving: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            save_worker_gate: None,
             batch_save_caller: None,
             also_exports: Vec::new(),
             host_saves: Vec::new(),
