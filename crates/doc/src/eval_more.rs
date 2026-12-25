@@ -121,7 +121,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
-            let tools = rib_tools(vals, &shown, f, None)?;
+            let tools = rib_tools(vals, &shown, f)?;
             apply_traced(doc, st, f, tools, feature_op(f).0, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
@@ -186,7 +186,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
             }
             st.bodies.retain(|b| !resolved_bodies.iter().any(|t| *t == b.name));
-            st.surface_sheets.retain(|s| !resolved_bodies.iter().any(|t| *t == s.body));
+            // A body kept as it was saved comes back in the next feature, and its sheet stays for it.
+            let saved = rebuilt_of_saved_body(doc, f);
+            st.surface_sheets.retain(|s| saved == Some(s.body.as_str()) || !resolved_bodies.iter().any(|t| *t == s.body));
             Ok(())
         }
         _ => Err(DocError::Invalid(format!("{} is not evaluated here", f.name))),
@@ -218,6 +220,20 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
         return Err(DocError::Invalid("not an Align".into()));
     };
     use solidcraft_kernel::affine;
+    let axes = match axes {
+        None => None,
+        Some(crate::AlignAxes::World(dirs)) => Some(dirs),
+        Some(crate::AlignAxes::Frame { match_axes }) => {
+            let (Some(a), Some(b)) = (from_frame, to_frame) else {
+                return Err(DocError::Invalid("Select a From frame and a To frame to match directions".into()));
+            };
+            if *coaxial || from_plane.is_some() || to_plane.is_some() {
+                return Err(DocError::Invalid("Frame alignment cannot be combined with a plane or coaxial placement".into()));
+            }
+            let turn = angle.as_ref().map_or(Ok(0.0), |e| val(vals, e, Kind::Angle))?;
+            return crate::AlignFrame::motion(&a.placement(doc, st)?, &b.placement(doc, st)?, *flip, turn, *match_axes);
+        }
+    };
     let unit = |v: Vec3| affine::directed_unit(v.into()).map(Vec3::from);
     // A plane on either side is worked out now, so the bodies follow it when it moves.
     let (mut from, mut from_normal) = (from.0, from_normal.and_then(|n| unit(n.0)));
@@ -312,6 +328,30 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
     Ok(m)
 }
 
+/// The body the Remove feature `f` takes away only for the next feature to bring it in as it was
+/// saved: opening a design adds the two for a body this version builds differently (the engine's
+/// `kept_as_saved` knows them the same way). `None` for any other Remove, `body.remove_history`'s
+/// included, whose body has no sheet metal features any more.
+pub(super) fn rebuilt_of_saved_body<'a>(doc: &'a Document, f: &'a Feature) -> Option<&'a str> {
+    let FeatureKind::Remove { bodies, .. } = &f.kind else { return None };
+    let base = doc.features.get(doc.feature_index(f.id)? + 1).filter(|g| !g.suppressed)?;
+    let FeatureKind::Import { file, step, components, records, body_index: None, .. } = &base.kind else { return None };
+    let [body] = base.body_names.as_slice() else { return None };
+    if !components.is_empty() || (records.is_none() && step.is_empty()) {
+        return None;
+    }
+    let base_called = |what: &str| base.name.strip_prefix(file.as_str()).is_some_and(|rest| rest.starts_with(what));
+    let called = base_called(" Saved Model");
+    // The base feature may have been renamed since; its Remove still says whose it is.
+    let named = f.name.strip_prefix("Remove ").is_some_and(|rest| rest.starts_with(file.as_str()));
+    if !called && (!named || base_called(" Base")) {
+        return None;
+    }
+    let names = || bodies.iter().map(|b| b.0.as_str());
+    let only = || names().next().filter(|_| called && bodies.len() == 1);
+    names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(only)
+}
+
 /// A separate rib or web makes one fitted tool. Each cut keeps its own face lineage,
 /// including the face of the supporting solid where a wall ends.
 fn fitted_rib_tool(st: &ModelState, walls: Vec<Traced>, curves: &[String]) -> Result<Traced> {
@@ -337,14 +377,12 @@ pub(super) fn rib_source_tools(vals: &BTreeMap<String, Value>, st: &ModelState, 
     if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
         shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }
-    rib_tools(vals, &shown, src, None)
+    rib_tools(vals, &shown, src)
 }
 
-/// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
-/// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
-/// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
-pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    Ok(rib_walls(vals, st, f, at, &[])?.into_iter().map(|(wall, _)| wall).collect())
+/// The walls of rib `f` where it is drawn ([`rib_walls`]).
+pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
+    rib_walls(vals, st, f, None, &[])?
 }
 
 /// What a copy keeps of one wall of a rib, whichever way the bodies lie at the copy.
@@ -376,23 +414,49 @@ pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
     )
 }
 
-/// [`rib_tools`], each wall with what a copy of it keeps. `own` is that of the rib's own walls,
-/// for a copy. A separate rib or web is one fitted tool, with no side of its own
-/// ([`rib_sides`] reads its walls').
+/// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
+/// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
+/// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
+/// `own` is what a copy keeps of the rib's own walls ([`rib_sides`]). A separate rib or web is one
+/// fitted tool, with no side of its own.
+///
+/// A separate rib or web whose every wall lies entirely inside the part has nothing to make:
+/// `Ok(Err(why))`, so that a copy of it can be left out. A web with only some of its walls
+/// buried is an error, wherever it is.
 pub(super) fn rib_walls(
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
-) -> Result<Vec<(Traced, Option<WallSide>)>> {
+) -> Result<std::result::Result<Vec<Traced>, DocError>> {
     let walls = walls_before_fitting(vals, st, f, at, own)?;
-    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(walls) };
+    let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
-    let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
+    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(Ok(walls)) };
     check_tool_budget(&walls)?;
-    Ok(vec![(fitted_rib_tool(st, walls, curves)?, None)])
+    match fitted_rib_tool(st, walls.clone(), curves) {
+        Ok(tool) => Ok(Ok(vec![tool])),
+        Err(why) => {
+            for wall in &walls {
+                if !wall_consumed(st, wall)? {
+                    return Err(why);
+                }
+            }
+            Ok(Err(why))
+        }
+    }
+}
+
+/// Whether the solids `wall` ends on cut all of it away, as [`fitted_rib_tool`] cuts it.
+fn wall_consumed(st: &ModelState, wall: &Traced) -> Result<bool> {
+    let mut rest = wall.body.clone();
+    for mb in st.bodies.iter().filter(|b| !b.body.is_mesh() && !b.body.is_surface()) {
+        let Some(next) = kernel::boolean(&rest, &mb.body, BoolOp::Cut)? else { return Ok(true) };
+        rest = next;
+    }
+    Ok(false)
 }
 
 /// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
@@ -1529,7 +1593,16 @@ fn convert_to_sheet(
     let to_world = doc.model_body_offset(&mb).map(|offset| crate::mat_mul(&placement, offset)).unwrap_or(placement);
     let plain = crate::sheet_plain_threads::plain_threads(&mb);
     let source = plain.as_ref().map_or(&mb, |(p, _)| p);
-    let conversion = crate::convert_surfaces(source, &values, &picks, faces, engrave, direction == "outside", &to_world)?;
+    let conversion = crate::sheet_surface_convert::convert_surfaces_checked(
+        source,
+        &values,
+        &picks,
+        faces,
+        engrave,
+        direction == "outside",
+        &to_world,
+        f.require_sheet_faces,
+    )?;
     for note in &conversion.notes {
         append_warning(warning, note.clone());
     }
@@ -2295,6 +2368,8 @@ struct SheetFront<'a> {
     at: usize,
     /// The sheet the feature edits: a copy of the model's, until [`Self::build`] puts it back.
     sheet: crate::SurfaceSheet,
+    /// How many joints the sheet had before the feature.
+    joints: usize,
 }
 
 impl<'a> SheetFront<'a> {
@@ -2306,7 +2381,8 @@ impl<'a> SheetFront<'a> {
         if let Some(why) = flat.filter(|_| sheet.unfolded) {
             return Err(DocError::Invalid(why.into()));
         }
-        Ok(Self { doc, vals, feature: f.id, at, sheet })
+        let joints = sheet.sheet.joints.len();
+        Ok(Self { doc, vals, feature: f.id, at, sheet, joints })
     }
 
     /// The sheet's rule, its values at the sheet's own thickness.
@@ -2330,6 +2406,20 @@ impl<'a> SheetFront<'a> {
         let out = edit(&mut self.sheet)?;
         tag_panels(&mut self.sheet, Some(&before), from, self.feature, by);
         Ok(out)
+    }
+
+    /// Says where a hem and a flange's bend now lie side by side and the hem runs on through the bend
+    /// (#36248), one of the two made by this feature. For the steps that make either.
+    fn warn_hem_overruns(&self, warning: &mut Option<String>) {
+        for (at, distance) in self.sheet.hem_bend_overruns_since(self.joints) {
+            append_warning(
+                warning,
+                format!(
+                    "the hem on the edge at ({:.3}, {:.3}, {:.3}) runs {distance:.3} mm past where the bend beside it starts: cut a notch in the sheet there before the hem",
+                    at.x, at.y, at.z
+                ),
+            );
+        }
     }
 
     /// The sheet put back among the model's, and built again.
@@ -2887,6 +2977,7 @@ pub(super) fn sheet_eval(
                 }
                 sk.parts = prev;
             }
+            front.warn_hem_overruns(warning);
             front.build(st)?;
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
                 append_warning(warning, note);
@@ -2915,6 +3006,7 @@ pub(super) fn sheet_eval(
             let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before adding flanges"))?;
             let rr = front.length_or(radius.as_ref(), |rule| rule.bend_radius)?;
             front.keyed(PanelsBy::Bends(&lines, 0.0), |sk| sk.add_path_flange(edge.0, &path, rr))?;
+            front.warn_hem_overruns(warning);
             front.build(st)
         }
         FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(doc, st, body, Some(edge.0), f.component)),
@@ -3020,6 +3112,7 @@ pub(super) fn sheet_eval(
                 }
                 Ok(())
             })?;
+            front.warn_hem_overruns(warning);
             front.build(st)
         }
         FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|p| p.0), f.component)),
@@ -4623,7 +4716,7 @@ enum PanelsBy<'a> {
 /// nothing says what made) are numbered in the order they stand along their bends' anchors. The
 /// keys are never names: the model names the panels' faces (see `lineage::sheet_lineage`).
 fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>, from: usize, feature: u64, by: PanelsBy<'_>) {
-    use crate::sheet_surface_convert::{PanelMade, SheetPart};
+    use crate::sheet_surface_convert::{PanelMade, RimEdge, SheetPart};
     use solidcraft_feature_sheet_metal::JointKind;
     let n = sk.sheet.panels.len();
     // The joints the feature made: those past the ones the sheet had.
@@ -4676,12 +4769,15 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
                     JointKind::Bend(bend) => 2.0 * (bend.radius + sk.thickness) + past,
                     _ => 0.0,
                 };
-                let on = before.and_then(|b| b.rim_part_along(j.a.panel, j.a.origin, j.a.dir, band));
+                let (on, edge) = match before.and_then(|b| b.rim_part_along(j.a.panel, j.a.origin, j.a.dir, band)) {
+                    Some(rim @ SheetPart::Rim { edge: RimEdge::Converted { .. }, .. }) => (None, Some(rim)),
+                    on => (on, None),
+                };
                 let key = match &on {
                     Some(SheetPart::Rim { panel, edge }) => format!("F{feature}/{panel}/{}", edge.role().replace(':', ".")),
                     _ => format!("F{feature}/{on_key}/?"),
                 };
-                made.push((p, PanelMade::Bend { feature, on }, key, stands));
+                made.push((p, PanelMade::Bend { feature, on, edge }, key, stands));
             }
         }
     }
@@ -4722,6 +4818,50 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
         sk.recipes.retain(|(k, _)| *k != key);
         sk.recipes.push((key, recipe));
     }
+}
+
+/// Why an Emboss is refused whose raised material stands apart from the bodies it joins
+/// (#34357): a plate raised from a sketch plane clear of the body, or over a body other than its
+/// targets. `name` is the body it would leave in `n` pieces; `None` for a raised piece that would
+/// be a body of its own. Unlike an Extrude Join, an Emboss has no New Body for a separate piece, so
+/// it is never what was meant.
+fn apart_message(name: Option<&str>, n: usize) -> String {
+    let what = match name {
+        Some(name) => format!("doesn't touch `{name}` and would leave it in {n} separate pieces"),
+        None => "doesn't touch any body and would be a body of its own".to_owned(),
+    };
+    format!("emboss: the raised profile {what}; draw the profile over the body, or pick a Target Face to raise it onto")
+}
+
+/// How many pieces `made` has, when one of them holds none of the material of `olds`, the bodies
+/// an Emboss joined into it: a piece raised clear of them. `None` when every piece holds some.
+/// Asked of each piece, not of the count of pieces before and after: a join that merges two bodies
+/// has one piece fewer, which would hide a piece apart. A piece the kernel cannot intersect counts
+/// as holding some, so the check never refuses an Emboss it cannot decide.
+fn pieces_apart(olds: &[&Body], made: &Body) -> Option<usize> {
+    let pieces = made.lumps().ok()?;
+    if pieces.len() < 2 && !olds.is_empty() {
+        // One piece joined onto the bodies holds them: a Join removes nothing.
+        return None;
+    }
+    let holds = |piece: &Body| olds.iter().any(|old| kernel::boolean(piece, old, BoolOp::Intersect).map_or(true, |hit| hit.is_some()));
+    (!pieces.iter().all(holds)).then_some(pieces.len())
+}
+
+/// Why an Emboss that took the bodies from `before` to `after` would be refused if it were made now
+/// (#34357): its raised profile leaves a piece clear of every body it changed or merged, or makes a
+/// body of its own. `None` when every piece holds material the bodies had. Asked by the commands that
+/// make or edit an Emboss, never by a rebuild: a saved design keeps such a piece, with a warning.
+pub fn emboss_apart(before: &ModelState, after: &ModelState) -> Option<String> {
+    let kept = |b: &ModelBody| after.body(&b.name).is_some_and(|now| now.body.same_shape(&b.body));
+    let olds: Vec<&Body> = before.bodies.iter().filter(|b| !kept(b)).map(|b| &b.body).collect();
+    after.bodies.iter().find_map(|now| {
+        let was = before.body(&now.name);
+        if was.is_some_and(|b| b.body.same_shape(&now.body)) {
+            return None;
+        }
+        pieces_apart(&olds, &now.body).map(|n| apart_message(was.map(|_| now.name.as_str()), n))
+    })
 }
 
 /// Join (`depth > 0`) or cut projected emboss pieces onto `body`, keeping kernel lineage across
