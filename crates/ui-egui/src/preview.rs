@@ -848,6 +848,15 @@ impl PreviewState {
         self.show(key, job);
     }
 
+    /// Schedule another frame for either an active placement animation or a pending worker.
+    fn request_frame(&self, ctx: &egui::Context) {
+        if self.align_ease.is_some() {
+            ctx.request_repaint();
+        } else if self.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+
     /// Whether Align's eased move is under way, and the move in the world its bodies are shown at.
     #[cfg(test)]
     pub(crate) fn align_ease(&self) -> (bool, Option<solidcraft_engine::doc::Mat>) {
@@ -1427,9 +1436,6 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     pv.typing = !ctx.input(|i| i.pointer.any_down());
     pv.note_inputs(key, now);
     pv.poll(key, stream_key);
-    if pv.align_ease.is_some() {
-        ctx.request_repaint();
-    }
     // The Join is in: a tool still building for these inputs (the window's operation turned to
     // Join as the check came in) is not waited for, the joined body being ready to show.
     if joined.is_some() && pv.running_tool && pv.running.as_ref().is_some_and(|(k, _)| *k != key) && pv.detached.len() < DETACHED {
@@ -1464,9 +1470,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(job) = job {
             app.preview.apply(key, job);
             app.preview.busy = false;
-            if app.preview.align_ease.is_some() {
-                ctx.request_repaint();
-            }
+            app.preview.request_frame(ctx);
             return;
         }
         let mut scratch = if opens_drawing { Session::default() } else { app.session.scratch() };
@@ -1494,9 +1498,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         let view = app.preview.plugin_view.take();
         crate::plugin_menu::preview_drawn(app, *id, view);
     }
-    if app.preview.busy {
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
-    }
+    // The web's synchronous spawn may have begun easing without a pending worker.
+    app.preview.request_frame(ctx);
     crate::dialogs_frame::settle_pick(app);
 }
 
@@ -1682,6 +1685,11 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
     let PreviewWork { progress: _progress, revision, fallback, joined, certify } = work;
     let outcome = with_revision(compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref()), revision);
+    finish_synchronous_preview(pv, key, outcome, certify);
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn finish_synchronous_preview(pv: &mut PreviewState, key: u64, outcome: WorkerResult, certify: bool) {
     if outcome.unretried && !certify {
         pv.certify_retry = Some(key);
     } else {
@@ -3392,6 +3400,30 @@ mod tests {
             update(app, ui.ctx());
             assert!(!app.preview.active, "the completed value reaches the scheduler immediately; no dialog clears this preview");
         });
+    }
+
+    #[test]
+    fn synchronous_placement_preview_requests_first_animation_repaint() {
+        let ctx = egui::Context::default();
+        for _ in 0..8 {
+            let _ = ctx.run_ui(Default::default(), |_| {});
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+        }
+        assert!(!ctx.has_requested_repaint());
+        let mut pv = PreviewState { ease_placement: true, ..Default::default() };
+        let mut result = pose();
+        let mut motion = solidcraft_engine::doc::IDENTITY;
+        motion[3][0] = 10.0;
+        result.align_motion = Some(motion);
+        // The web's synchronous spawn applies its result without starting a worker.
+        finish_synchronous_preview(&mut pv, 1, WorkerResult::settled(Ok(result)), false);
+        assert!(pv.align_ease.is_some());
+        assert!(!pv.busy && pv.running.is_none());
+        // This is the same final scheduler reached after synchronous spawn in update().
+        pv.request_frame(&ctx);
+        assert!(ctx.has_requested_repaint());
     }
 
     #[test]
