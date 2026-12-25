@@ -1,1 +1,1 @@
-offset: a round put back by a face move, as in the fillet: a boss that is closed on top is covered whole, with no shaft over a hole from below or a closed space (#40740)
+offset: none for Move or Offset Faces: their put-back rounds are not built with the floor carried on; added by the coupled-family rule for the blend change (#40740)
