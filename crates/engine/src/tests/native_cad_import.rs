@@ -334,6 +334,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         old_cap_names: Vec::new(),
         require_sheet_faces: false,
         participants: Vec::new(),
+        participant_features: Vec::new(),
         shell_piece_order: false,
         kernel_piece_order: false,
         least_face_piece_order: false,

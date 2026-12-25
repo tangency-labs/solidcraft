@@ -6514,6 +6514,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         piece_face_names,
         old_cap_names,
         participants,
+        participant_features,
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
@@ -6557,6 +6558,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *piece_face_names == b.piece_face_names
         && *old_cap_names == b.old_cap_names
         && *participants == b.participants
+        && *participant_features == b.participant_features
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
@@ -7783,7 +7785,7 @@ fn cache_key(f: &Feature, chain_fp: u64, local: u64, ctx: u64, state: u64) -> u6
         FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } => !features.is_empty(),
         _ => false,
     };
-    if replays || f.kind.has_feature_body_inputs() {
+    if replays || f.has_feature_body_inputs() {
         chain_fp.hash(&mut h);
     }
     h.finish()
@@ -7875,9 +7877,16 @@ impl PlacementReads {
         match st {
             Some(st) => {
                 let mut targets = feature_op(f).1;
-                let tf = f.kind.target_features();
+                if !f.participant_features.is_empty() {
+                    for name in &f.participants {
+                        if name != "*" && !name.starts_with(crate::PART_SCOPE) && !targets.iter().any(|n| n == name) {
+                            targets.push(name.clone());
+                        }
+                    }
+                }
+                let tf = f.all_target_features();
                 if !tf.is_empty() {
-                    for id in tf {
+                    for id in &tf {
                         for name in st.feature_body_names(id.0) {
                             if !targets.iter().any(|n| n == name) {
                                 targets.push(name.to_string());
@@ -8694,7 +8703,7 @@ impl Feature {
         // A sheet's record (its surfaces, bends, cuts and pockets) is not carried by a replayed
         // change, only its body: with sheets in the design, every feature is evaluated again
         // (#6748, as the flat model's sheets were).
-        if !st.surface_sheets.is_empty() || self.kind.has_feature_body_inputs() {
+        if !st.surface_sheets.is_empty() || self.has_feature_body_inputs() {
             return None;
         }
         let named = |names: &[String]| -> Option<Vec<usize>> {
@@ -8789,7 +8798,7 @@ impl Feature {
                     let src = source_feature(doc, *id).ok()?;
                     // A copy a Move carries (#32379) is placed by that Move's motion, which these
                     // reads do not hold: such a pattern is built in full.
-                    if src.kind.has_feature_body_inputs() || moves_since(doc, st, src, self.component, doc.feature_index(self.id)).is_some() {
+                    if src.has_feature_body_inputs() || moves_since(doc, st, src, self.component, doc.feature_index(self.id)).is_some() {
                         return None;
                     }
                     match &src.kind {
@@ -21357,7 +21366,7 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
     };
     // A start in the plane of a flat face, inside its outer loop, is on that face even over an
     // opening in it (a pocket's mouth): it starts there, not on the floor below (#23613).
-    if p.is_finite() && st.bodies.iter().enumerate().any(|(i, b)| is_hole_target(f, b) && over_a_mouth_of(b, p, || class(i, b))) {
+    if p.is_finite() && st.bodies.iter().enumerate().any(|(i, b)| is_hole_target(st, f, b) && over_a_mouth_of(b, p, || class(i, b))) {
         return (p, false);
     }
     let (anywhere, on_boundary) = hole_on_surface_hit_by(st, p, dir, &[], true, &mut class);
@@ -29974,7 +29983,7 @@ fn frame_to_frame(p0: Vec3, r0: &crate::Mat, pk: Vec3, rk: &crate::Mat) -> crate
 /// The bodies a hole cuts: those its feature names, else its component's and its own (as
 /// `apply_traced` picks a cut's targets).
 fn hole_targets<'a>(st: &'a ModelState, f: &Feature) -> Vec<&'a ModelBody> {
-    st.bodies.iter().filter(|b| is_hole_target(f, b)).collect()
+    st.bodies.iter().filter(|b| is_hole_target(st, f, b)).collect()
 }
 
 /// The names of the bodies a hole's cut takes material from, read as the cut reads them
@@ -29988,7 +29997,10 @@ fn hole_cut_names(doc: &Document, st: &ModelState, f: &Feature, targets: &[Strin
 }
 
 /// Whether hole `f` cuts body `b` ([`hole_targets`]).
-fn is_hole_target(f: &Feature, b: &ModelBody) -> bool {
+fn is_hole_target(st: &ModelState, f: &Feature, b: &ModelBody) -> bool {
+    if !f.participant_features.is_empty() {
+        return f.participants.contains(&b.name) || f.participant_features.iter().any(|id| st.feature_has_body(id.0, &b.name));
+    }
     if f.participants.len() == 1 && f.participants.first().is_some_and(|t| t == "*") {
         !b.envelope
     } else if f.participants.is_empty() {
@@ -33108,7 +33120,14 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
     // body's own bodies, not every body beside it, which a Move may leave where it is (#32379
     // review); else its participants.
     let (operation, mut targets) = feature_op(src);
-    for id in src.kind.target_features() {
+    if !src.participant_features.is_empty() {
+        for name in &src.participants {
+            if name != "*" && !name.starts_with(crate::PART_SCOPE) && !targets.iter().any(|t| t == name) {
+                targets.push(name.clone());
+            }
+        }
+    }
+    for id in src.all_target_features() {
         for name in st.feature_body_names(id.0) {
             if !targets.iter().any(|t| t == name) {
                 targets.push(name.to_string());
@@ -33797,7 +33816,7 @@ fn replay_planned(
             Some(ready) => ready,
             None => {
                 let (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
-                if !src.kind.target_features().is_empty()
+                if !src.all_target_features().is_empty()
                     && targets.is_empty()
                     && matches!(op, Operation::Cut | Operation::Join | Operation::Intersect)
                 {
@@ -33807,7 +33826,7 @@ fn replay_planned(
                 (op, targets, scoped.into_owned(), built)
             }
         };
-        if !src.kind.target_features().is_empty() && targets.is_empty() && matches!(op, Operation::Cut | Operation::Join | Operation::Intersect) {
+        if !src.all_target_features().is_empty() && targets.is_empty() && matches!(op, Operation::Cut | Operation::Join | Operation::Intersect) {
             return Ok(());
         }
         let _frames = ToolFrames::install(doc, src, st);
@@ -34743,7 +34762,7 @@ fn replay_planned(
         }
         let tools_comp = tools_component(doc, src);
         let (mut op, mut targets, mut scoped) = resolve_replay_targets(doc, st, f, src);
-        if !src.kind.target_features().is_empty() && targets.is_empty() && matches!(op, Operation::Cut | Operation::Join | Operation::Intersect) {
+        if !src.all_target_features().is_empty() && targets.is_empty() && matches!(op, Operation::Cut | Operation::Join | Operation::Intersect) {
             continue;
         }
         if op == Operation::Cut
@@ -35083,9 +35102,16 @@ fn copy_targets<'a>(doc: &Document, st: &ModelState, f: &'a Feature, src: &Featu
         }
         _ => feature_op(src),
     };
-    let tf = src.kind.target_features();
+    if !src.participant_features.is_empty() {
+        for name in &src.participants {
+            if name != "*" && !name.starts_with(crate::PART_SCOPE) && !targets.iter().any(|s| s == name) {
+                targets.push(name.clone());
+            }
+        }
+    }
+    let tf = src.all_target_features();
     if !tf.is_empty() {
-        for id in tf {
+        for id in &tf {
             for name in st.feature_body_names(id.0) {
                 if !targets.iter().any(|s| s == name) {
                     targets.push(name.to_string());
@@ -35132,7 +35158,7 @@ fn copy_targets<'a>(doc: &Document, st: &ModelState, f: &'a Feature, src: &Featu
 fn copies_may_use_source_component(f: &Feature, src: &Feature, op: Operation, targets: &[String]) -> bool {
     matches!(op, Operation::Join | Operation::Cut | Operation::Intersect)
         && targets.is_empty()
-        && src.kind.target_features().is_empty()
+        && src.all_target_features().is_empty()
         && f.participants.is_empty()
         && src.component != f.component
 }
@@ -38061,6 +38087,26 @@ fn eval_feature_kind(
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
 ) -> Result<()> {
+    let resolved_feature: std::borrow::Cow<'_, Feature> = if !f.participant_features.is_empty()
+        && !matches!(
+            &f.kind,
+            FeatureKind::Box { operation: Operation::NewBody, .. }
+                | FeatureKind::Cylinder { operation: Operation::NewBody, .. }
+                | FeatureKind::Sphere { operation: Operation::NewBody, .. }
+                | FeatureKind::Torus { operation: Operation::NewBody, .. }
+                | FeatureKind::Cone { operation: Operation::NewBody, .. }
+                | FeatureKind::Wedge { operation: Operation::NewBody, .. }
+        ) {
+        let explicit: Vec<crate::BodyName> =
+            f.participants.iter().filter(|n| n.as_str() != "*" && !n.starts_with(crate::PART_SCOPE)).cloned().map(crate::BodyName).collect();
+        let resolved = resolve_body_inputs(doc, st, f, &explicit, &f.participant_features, warning)?;
+        let mut cloned = f.clone();
+        cloned.participants = crate::plain(&resolved);
+        std::borrow::Cow::Owned(cloned)
+    } else {
+        std::borrow::Cow::Borrowed(f)
+    };
+    let f = resolved_feature.as_ref();
     // Its tools meet bodies in other placements where those are shown (#3383).
     let _frames = ToolFrames::install(doc, f, st);
     refuse_ambiguous_targets(doc, st, f, &f.participants)?;
