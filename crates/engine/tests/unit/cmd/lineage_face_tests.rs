@@ -1581,7 +1581,11 @@ fn copy_area(s: &Session) -> f64 {
 
 /// [`copy_beside_a_round`] opened from a file with no bodies, which an older build saved.
 fn opened_without_bodies(pick: [f64; 3], saved: &str) -> Session {
-    let mut doc = copy_beside_a_round(pick, saved);
+    open_as_older(copy_beside_a_round(pick, saved))
+}
+
+/// `doc` opened from a file with no bodies, which an older build saved.
+fn open_as_older(mut doc: Value) -> Session {
     doc["rounds_named_before"] = json!(true);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("block.json");
@@ -1589,11 +1593,6 @@ fn opened_without_bodies(pick: [f64; 3], saved: &str) -> Session {
     let mut s = crate::session();
     run(&mut s, "doc.open", json!({"path": path}));
     s
-}
-
-fn asks_again(s: &Session) -> bool {
-    let copied = s.doc.find_feature("Copied").unwrap().id;
-    s.model.result(copied).and_then(|r| r.error.as_ref()).is_some_and(|e| e.to_string().contains("reselect"))
 }
 
 /// #36528: 0.70.0 could name a face beside a round as a numbered piece of that round. With no saved
@@ -1612,8 +1611,11 @@ fn a_face_saved_as_a_piece_of_the_round_beside_it_is_found_at_its_saved_point() 
     no_errors(&s);
     // The slot stays at x = 35 to 65: it cuts the top from there to its round at x = 48.
     assert!((copy_area(&s) - (46.0 * 30.0 - 13.0 * 2.0)).abs() < 1e-6, "{}", copy_area(&s));
-    // A name that finds a piece of the round and a point on the top: either can be the one meant.
-    assert!(asks_again(&opened_without_bodies(top, "F2:blend(F1:+x|F1:+z)#[F1:+y]")));
+    // A name that finds a piece of the round keeps it, also at a point on the top: the piece from
+    // the slot to the end of the edge, a quarter circle of 2 mm, 14 mm long.
+    let kept = opened_without_bodies(top, "F2:blend(F1:+x|F1:+z)#[F1:+y]");
+    no_errors(&kept);
+    assert!((copy_area(&kept) - 14.0 * std::f64::consts::PI).abs() < 1e-3, "{}", copy_area(&kept));
     // A name that fits, at a point on no face: the name stands.
     let piece = "F2:blend(F1:+x|F1:+z)#[F1:+y,F3:+y]";
     let half = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
@@ -1671,28 +1673,64 @@ fn a_rim_rounds_piece_picked_in_0_70_0_is_still_that_piece() {
     }
 }
 
-/// `disc-chamfer-piece-0.70.0.sc` was saved by SolidCraft 0.70.0: a disc of radius 20 mm (`D`) and
-/// height 12 mm (`H`), its upper rim chamfered 2 mm and cut by a slot 2 mm wide, and `K`, an Offset of
-/// 0 mm of one piece of the chamfer, 133.052 mm². A disc of radius 22 mm and height 11 mm has its top at
-/// the point the piece was picked at, 588 mm²: the copy is still the chamfer's piece.
+/// The area of one piece of the chamfer of the disc of radius 20 mm in
+/// `disc-chamfer-piece-0.70.0.sc`, in mm².
+const CHAMFER_PIECE: f64 = 133.051_755_019;
+
+/// The area of that piece where the disc's radius is 22 mm.
 ///
 /// The piece runs from the slot's wall, 1 mm beside the axis, to the chamfer's seam, a plane through
 /// the axis that no edit turns. At radius r it is so r (`turn` - asin(1 / r)) long, and r asin(1 / r) is
 /// 1 + 1 / 6r² to within 1e-6. Over the chamfer, from radius R - 2 to R and sqrt 2 long per mm of that,
 /// its area is sqrt 2 ((2R - 2) `turn` - 2 - (1 / (R - 2) - 1 / R) / 6).
-#[test]
-fn a_chamfers_piece_picked_in_0_70_0_stays_it_when_the_top_comes_to_its_point() {
+fn chamfer_piece_of_the_larger_disc() -> f64 {
     let slope = std::f64::consts::SQRT_2;
     let slot = |radius: f64| 2.0 + (1.0 / (radius - 2.0) - 1.0 / radius) / 6.0;
-    let saved = 133.051_755_019;
-    let turn = (saved / slope + slot(20.0)) / 38.0;
-    let larger = slope * (42.0 * turn - slot(22.0));
+    let turn = (CHAMFER_PIECE / slope + slot(20.0)) / 38.0;
+    slope * (42.0 * turn - slot(22.0))
+}
+
+/// `disc-chamfer-piece-0.70.0.sc` was saved by SolidCraft 0.70.0: a disc of radius 20 mm (`D`) and
+/// height 12 mm (`H`), its upper rim chamfered 2 mm and cut by a slot 2 mm wide, and `K`, an Offset of
+/// 0 mm of one piece of the chamfer, 133.052 mm². A disc of radius 22 mm and height 11 mm has its top at
+/// the point the piece was picked at, 588 mm²: the copy is still the chamfer's piece.
+#[test]
+fn a_chamfers_piece_picked_in_0_70_0_stays_it_when_the_top_comes_to_its_point() {
+    let larger = chamfer_piece_of_the_larger_disc();
     let area = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("K").unwrap().body).unwrap().area;
     for mut s in both_opens("disc-chamfer-piece-0.70.0.sc") {
-        assert!((area(&s) - saved).abs() < 1e-3, "{} mm²", area(&s));
+        assert!((area(&s) - CHAMFER_PIECE).abs() < 1e-3, "{} mm²", area(&s));
         run(&mut s, "parameters.change", json!({"name": "D", "expression": "22 mm"}));
         run(&mut s, "parameters.change", json!({"name": "H", "expression": "11 mm"}));
         no_errors(&s);
         assert!((area(&s) - larger).abs() < 1e-3, "{} mm², not {larger}", area(&s));
     }
+}
+
+/// The same disc and copy, made larger before it was saved by an older build with no bodies. The top
+/// is at the picked point then, and the copy is still the chamfer's piece.
+#[test]
+fn a_chamfers_piece_keeps_its_name_where_the_top_came_to_its_point_before_the_save() {
+    let mut s = crate::session();
+    for (name, size) in [("D", "20 mm"), ("H", "12 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": size}));
+    }
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": "D", "height": "H", "body_name": "Body1"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[20, 0, 12]], "distance": 2}));
+    let slot = json!({"corner": [-60, -1, 7], "length": 120, "width": 2, "height": 50, "operation": "cut", "targets": ["Body1"]});
+    run(&mut s, "solid.box", slot);
+    let copy = json!({"faces": [[0, 19, 11]], "distance": 0, "body": "Body1", "body_name": "Copy", "name": "Copied"});
+    run(&mut s, "surface.offset", copy);
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "22 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "11 mm"}));
+    no_errors(&s);
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let copied = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Copied").unwrap();
+    // As 0.70.0 names the piece.
+    copied["face_names"] = json!(["F2:blend(F1:side|F1:top)#[F3:+y]#1"]);
+
+    let s = open_as_older(doc);
+    no_errors(&s);
+    let want = chamfer_piece_of_the_larger_disc();
+    assert!((copy_area(&s) - want).abs() < 1e-3, "{} mm², not {want}", copy_area(&s));
 }

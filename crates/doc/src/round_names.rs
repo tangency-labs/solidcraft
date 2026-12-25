@@ -137,8 +137,9 @@ impl Stored<'_> {
     /// The new name where the file doesn't hold the bodies the face was picked on. A point picked on
     /// a round is on no face the round was made between, for the round leaves such a face where it
     /// touches it. So where the point is on one face alone, which is no round and which only features
-    /// of the name made, that face was picked. If the name finds another face, either can be meant:
-    /// a step before may have been changed since the pick, and the step asks.
+    /// of the name made, that face was picked. This is only for a name that finds nothing: one that
+    /// finds a face keeps it, for a step before may have been changed since the pick, and then the
+    /// point can be on any face.
     fn at_its_point(self, now: &ModelState) -> Option<String> {
         let p = self.at?;
         let wanted = FaceName::parse(self.name).ok()?;
@@ -162,11 +163,8 @@ impl Stored<'_> {
         if round_of(&own).is_some() || !own.features().iter().all(|f| features.contains(f)) {
             return None;
         }
-        match naming::locate_face_on_body(now, self.on, self.name, p) {
-            None => Some(name.clone()),
-            Some(hit) if (hit.body, hit.face) == (*body, *face) => Some(name.clone()),
-            Some(_) => Some(format!("{}{}", naming::LEGACY_MARK, self.name)),
-        }
+        let elsewhere = naming::locate_face_on_body(now, self.on, self.name, p).is_some_and(|hit| (hit.body, hit.face) != (*body, *face));
+        (!elsewhere).then(|| name.clone())
     }
 }
 
