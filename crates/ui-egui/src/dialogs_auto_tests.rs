@@ -417,7 +417,7 @@ fn edit_feature_keeps_the_bodies_of_a_center_of_mass_through_another_method() {
     let corner = Sel::Vertex { body: "A".into(), point: Vec3::new(20.0, 20.0, 20.0) };
     d.pick(&h.app.session, corner.clone());
     sync(&h.app, &mut d);
-    assert_eq!(d.items(), [corner.clone()]);
+    assert_eq!(d.items(), std::slice::from_ref(&corner));
     set_method(&h.app, &mut d, "construct.point.mass_center");
     assert_eq!(d.items(), [body("A"), body("B")], "the bodies are back");
     let cmds = apply_commands(&h.app, &d).expect("it builds");
