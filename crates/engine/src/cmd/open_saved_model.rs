@@ -1268,20 +1268,14 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     // What the features the design opened with build now, against what they built before.
     let now = s.model.state();
     let refused = refused_steps(&s.model.results, &early.refused);
+    let used_before = all_used_up(&early.opened, early.refused.iter().copied(), &original, &early.rebuilt);
     let used = all_used_up(&s.doc, refused.iter().map(|step| step.feature), &saved, &now);
-    // The bodies a step refused before the edit had used up, and those they are now: an edit of
-    // one is no edit of a body that only has a face of it. That is so after a Cut. What any other
-    // step used up may be in the saved body: on its own now that the edit took the step away, it is
-    // an edit of that body.
-    let apart = all_used_up(&early.opened, early.refused.iter().copied(), &original, &early.rebuilt);
-    let cuts = |id: &u64| early.opened.feature(*id).is_some_and(solidcraft_doc::names_pieces_by_size);
-    let others = all_used_up(&early.opened, early.refused.iter().copied().filter(|id| !cuts(id)), &original, &early.rebuilt);
-    let mut apart_now: BTreeSet<String> = apart.difference(&others).map(|name| now_called(name)).collect();
-    add_split_pieces(&mut apart_now, &saved, &now);
-    apart_now.extend(used.iter().cloned());
+    // An edit of a body that a refused step used up is no edit of the saved body, which may only
+    // have a face of it. Once the edit took that step away, its bodies are there on their own: that
+    // is an edit of the saved body, which still shows what the step did.
     let edit_changed = |name: &str| {
-        let was = stands_for(&early.model, &original, &early.rebuilt, name, &apart);
-        let is = stands_for(&s.model, &saved, &now, &now_called(name), &apart_now);
+        let was = stands_for(&early.model, &original, &early.rebuilt, name, &used_before);
+        let is = stands_for(&s.model, &saved, &now, &now_called(name), &used);
         let new_piece = is.iter().any(|n| !was.iter().any(|w| now_called(w) == *n));
         new_piece
             || was.iter().any(|w| match (early.rebuilt.body(w), now.body(&now_called(w))) {
@@ -1295,10 +1289,9 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     };
     let bodies: Vec<(String, String)> = unchanged.iter().map(|(name, why)| (now_called(name), why.clone())).collect();
     // A body a refused step had used up stays when the edit changed it, or when one that came out
-    // differently is shown as edited: then not every such body is as it was saved. One that no
-    // refused step uses up any more, such as after the edit deleted that step, stays too.
+    // differently is shown as edited: then not every such body is as it was saved.
     let left_alone = |name: &String| early.rebuilt.bodies.iter().any(|b| now_called(&b.name) == *name && !edit_changed(&b.name));
-    let stay: BTreeSet<String> = apart_now.iter().filter(|name| !used.contains(*name) || !changed.is_empty() || !left_alone(name)).cloned().collect();
+    let stay: BTreeSet<String> = used.iter().filter(|name| !changed.is_empty() || !left_alone(name)).cloned().collect();
     // The hardware of a body the edit changed differs from the saved one by the edit.
     saved.surface_sheets.retain(|sheet| !changed.iter().any(|(name, _)| now_called(name) == sheet.body));
     let marked = s.doc.clone();

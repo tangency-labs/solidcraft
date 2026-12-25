@@ -1199,19 +1199,20 @@ fn refused_step(dir: &std::path::Path, corner: [i32; 3], add: impl Fn(&mut Sessi
 
 /// A `Tool` cut out of `Block` leaves its faces there, but the saved `Block` does not contain it.
 /// With the Combine refused now, the `Tool` is left out and named; edited before the rebuild ended,
-/// it is as the edit left it, and the `Block` is still kept as saved (#35653). The block is
-/// 10 x 20 x 30 mm and the tool a 5 mm cube inside it, 6 mm long once edited.
+/// it is as the edit left it, and the `Block` is still kept as saved (#35653). With the Combine
+/// deleted, the `Block` is there without the cut. The block is 10 x 20 x 30 mm and the tool a 5 mm
+/// cube inside it, 6 mm long once edited.
 #[test]
 fn an_edit_of_a_tool_a_refused_cut_used_up_is_no_edit_of_the_kept_body() {
     let dir = tempfile::tempdir().unwrap();
     let (path, s) = refused_combine(dir.path(), [2, 5, 5], "cut");
     let (tool, combine) = (s.doc.features[1].id, s.doc.features[2].id);
     let length = s.doc.features[1].param_names[0].clone();
-    for (command, params, left) in [
-        ("", json!({}), None),
-        ("parameters.change", json!({"name": length, "expression": "6 mm"}), Some(150.0)),
-        ("timeline.suppress", json!({"feature": tool, "suppressed": true}), None),
-        ("timeline.delete", json!({"feature": combine}), Some(125.0)),
+    for (command, params, block, left) in [
+        ("", json!({}), 5875.0, None),
+        ("parameters.change", json!({"name": length, "expression": "6 mm"}), 5875.0, Some(150.0)),
+        ("timeline.suppress", json!({"feature": tool, "suppressed": true}), 5875.0, None),
+        ("timeline.delete", json!({"feature": combine}), 6000.0, Some(125.0)),
     ] {
         let mut s = windowed();
         s.execute("doc.open", &json!({"path": path})).unwrap();
@@ -1223,9 +1224,9 @@ fn an_edit_of_a_tool_a_refused_cut_used_up_is_no_edit_of_the_kept_body() {
         assert_eq!(said.contains("Tool is left out: Combine1 had used it up"), command.is_empty(), "{command}: {said}");
         let now = volumes(&s);
         assert_eq!(now.len(), 1 + usize::from(left.is_some()), "{command}: {now:?} {said}");
-        assert!((volume(&s, "Block") - 5875.0).abs() < 1e-6, "{command}: {now:?} {said}");
+        assert!((volume(&s, "Block") - block).abs() < 1e-6, "{command}: {now:?} {said}");
         assert!(left.is_none_or(|left| (volume(&s, "Tool") - left).abs() < 1e-6), "{command}: {now:?} {said}");
-        assert_eq!(s.kept_as_saved().len(), 1, "{command}: {said}");
+        assert_eq!(s.kept_as_saved().len(), usize::from(block < 6000.0), "{command}: {said}");
     }
     crate::wait_for_kept_designs();
 }
