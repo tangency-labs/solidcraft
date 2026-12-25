@@ -1329,6 +1329,58 @@ fn a_query_by_step_finds_a_distance_taken_from_two_corners() {
     assert_eq!((ids(&gone), &gone["items"][0]["targets"][0]["kind"]), (height.to_vec(), &json!("vertex")), "{gone}");
 }
 
+/// #36555: the outline of a whole body has no face or edge to name, so a diameter on it and the
+/// tolerance on that are of the step that made the body. A section has the face each of its curves lies
+/// on, and a hole's diameter there is the hole's, not the block's. On a front plane through the middle of
+/// the block, along the axes of its hole, ⌀ 12, and of a pin beside it, ⌀ 20. With the step suppressed
+/// both are still its, and the list, the check and the query say the same of them.
+#[test]
+fn a_query_by_step_finds_a_diameter_on_the_outline_and_on_the_section_of_a_whole_body() {
+    for (command, body, maker, size) in [("sketch.project", "Pin", "Post", 20.0), ("sketch.intersect", "Box", "Hole", 12.0)] {
+        let mut s = Session::default();
+        let block = json!({"corner": [0, -20, 0], "length": 80, "width": 40, "height": 30, "body_name": "Box", "name": "Block"});
+        run(&mut s, "solid.box", block);
+        let bore = json!({"radius": 6, "height": 42, "base": [40, -21, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": "Hole"});
+        run(&mut s, "solid.cylinder", bore);
+        let pin = json!({"radius": 10, "height": 40, "base": [120, -20, 15], "axis": "Y", "operation": "new", "body_name": "Pin", "name": "Post"});
+        run(&mut s, "solid.cylinder", pin);
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        run(&mut s, command, json!({"sketch": plane, "refs": [{"body": body}]}));
+        let curves = &s.doc.annotations.planes[0].sketch.curves;
+        let circle = curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. }));
+        let circle = circle.unwrap_or_else(|| panic!("{command}: {curves:?}")).id.clone();
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [circle], "type": "diameter", "text_at": [60, 40]}));
+        let straight =
+            json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [60, 50], "characteristic": "straightness", "tolerance_mm": 0.05});
+        let frame = run(&mut s, "annotation.frame.add", straight)["id"].clone();
+        let both = vec![format!("dimension/{plane}/k1"), format!("frame/{frame}")];
+        let all = run(&mut s, "annotation.query", json!({}));
+        assert_eq!((ids(&all), all["items"][0]["nominal"].as_f64()), (both.clone(), Some(size)), "{command}: {all}");
+        assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]), "{command}");
+        for suppressed in [false, true] {
+            if suppressed {
+                run(&mut s, "timeline.suppress", json!({"feature": maker}));
+            }
+            for step in ["Block", "Hole", "Post"] {
+                let found = run(&mut s, "annotation.query", json!({"feature": step}));
+                let wanted = if step == maker { both.clone() } else { Vec::new() };
+                assert_eq!(ids(&found), wanted, "{command}, {step}, suppressed: {suppressed}");
+            }
+            let read = listed(&mut s);
+            let word = read[0].2.clone();
+            assert_eq!(word == "ok", !suppressed, "{command}: {read:?}");
+            assert!(read.len() == 2 && read.iter().all(|(.., status)| *status == word), "{command}: {read:?}");
+            assert_eq!(ids(&run(&mut s, "annotation.query", json!({"status": word}))), both, "{command}, {word}");
+            if suppressed {
+                let checked = run(&mut s, "annotation.check", json!({}));
+                assert_eq!(checked["counts"], json!([{"kind": word, "count": 2}]), "{command}: {checked}");
+                // The whole pin is away with its step, and comes back with it.
+                assert!(body != "Pin" || word == "suppressed", "{word}");
+            }
+        }
+    }
+}
+
 /// #36555: a point asked about is looked for where the part is shown. A block's top, a datum, and its
 /// top front edge, with a tolerance, are 200 further along X after a move by that much that isn't
 /// captured: each still answers with what is on it, and nothing is left where they were.

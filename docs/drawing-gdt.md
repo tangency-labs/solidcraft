@@ -213,7 +213,7 @@ datum feature once. Ask by a point on the model or a saved face or edge name (`o
 step that made it (`feature`), or by component, annotation plane, kind or state. Several
 conditions narrow the result. It reads the design and changes nothing. A name that doesn't say
 which step made a face, as in a design of more than 400 steps, counts for the step that made the
-body.
+body, and so does a dimension on the outline of a whole body, which names no face or edge.
 
 Asking for a hole's wall or its rim asks for the whole hole: its size on the rim, the
 tolerances on that size and on the wall, and every datum those name. A datum that comes in

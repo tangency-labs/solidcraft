@@ -979,7 +979,7 @@ pub(super) fn body_maker(s: &Session, name: &str) -> Option<u64> {
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.
-fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
+pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
     let (points, curves) = c.kind.indices();
     let mut ids: Vec<&str> = curves.iter().filter_map(|i| sketch.curves.get(*i).and_then(|cu| cu.link.as_deref())).collect();
     ids.extend(points.iter().chain(sketch.constraint_points(&c.kind).iter()).filter_map(|i| sketch.points.get(*i).and_then(|p| p.link.as_deref())));
@@ -1011,7 +1011,7 @@ fn measured_references<'a>(
 /// The curves of `link` that dimension `c` of `sketch` is taken from: those it names, and those with
 /// a point it names as their centre or an end. A corner is the end of two lines, and only one is
 /// meant where the dimension runs along it, or from it to a line parallel to it.
-fn measured_curves(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, c: &solidcraft_sketch::Constraint) -> Vec<usize> {
+pub(super) fn measured_curves(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, c: &solidcraft_sketch::Constraint) -> Vec<usize> {
     let (points, named) = c.kind.indices();
     let own = sketch.link_curves(&link.id);
     let uses = |curve: usize, point: usize| sketch.curves.get(curve).is_some_and(|of| of.kind.uses(point));
@@ -1029,6 +1029,13 @@ fn measured_curves(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch:
     own.into_iter().filter(|curve| named.contains(curve) || at_points.contains(curve)).collect()
 }
 
+/// The name that `link` has for its curve `curve` of `sketch`: of the edge it was projected from, or of the
+/// face that a section's curve lies on. The outline of a whole body has none.
+pub(super) fn curve_name<'a>(sketch: &solidcraft_sketch::Sketch, link: &'a solidcraft_sketch::Link, curve: usize) -> Option<&'a str> {
+    let at = sketch.link_curves(&link.id).iter().position(|c| *c == curve)?;
+    link.curve_edges.get(at).map(String::as_str).filter(|name| !name.is_empty())
+}
+
 /// The edge curve `curve` of `sketch` was projected from, when `link` projects a whole face and the
 /// curve is one of its outline.
 fn outline_edge(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, curve: usize) -> Option<ReferenceResult> {
@@ -1037,9 +1044,8 @@ fn outline_edge(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Li
     if link.kind != LinkKind::Project {
         return None;
     }
-    let at = sketch.link_curves(&link.id).iter().position(|c| *c == curve)?;
-    let name = link.curve_edges.get(at).filter(|name| !name.is_empty())?;
-    Some(ReferenceResult { kind: "edge".into(), body: body.clone(), name: name.clone(), path: link_path(link).to_vec() })
+    let name = curve_name(sketch, link, curve)?.to_owned();
+    Some(ReferenceResult { kind: "edge".into(), body: body.clone(), name, path: link_path(link).to_vec() })
 }
 
 /// The occurrences the part `link` was picked on is placed through: empty for a link that reads its
