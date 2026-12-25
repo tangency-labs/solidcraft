@@ -1095,7 +1095,7 @@ mod tests {
     #[track_caller]
     fn comes_back(solid: &Body, gone: &[[f64; 3]], holes: usize) {
         let want = measure(solid).unwrap();
-        let gone: std::collections::BTreeSet<usize> = gone.iter().map(|p| crate::surfaces::picked_face(solid, v3(*p)).unwrap()).collect();
+        let gone: std::collections::BTreeSet<usize> = gone.iter().map(|p| crate::surfaces::nearest_face(solid, v3(*p)).unwrap()).collect();
         let kept: Vec<Vec3> = (0..solid.face_count()).filter(|f| !gone.contains(f)).map(|f| on_face(solid, f)).collect();
         let open = copy_faces(solid, &kept).unwrap();
         assert_eq!(open.face_count() + gone.len(), solid.face_count());
@@ -1149,7 +1149,7 @@ mod tests {
     #[test]
     fn a_planar_rim_on_a_curved_wall_still_calls_for_a_tangent_patch() {
         let cylinder = bore(0.0, 0.0, 0.0, 5.0, 10.0);
-        let top = crate::surfaces::picked_face(&cylinder, Vec3::new(0.0, 0.0, 10.0)).unwrap();
+        let top = crate::surfaces::nearest_face(&cylinder, Vec3::new(0.0, 0.0, 10.0)).unwrap();
         let kept: Vec<_> = (0..cylinder.face_count()).filter(|&f| f != top).map(|f| on_face(&cylinder, f)).collect();
         let open = copy_faces(&cylinder, &kept).unwrap();
         let record = open.record();
