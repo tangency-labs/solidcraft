@@ -2350,9 +2350,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 let mut active = 0;
                 crate::dialogs::set_to_object(&mut ins, &mut active, true);
                 if let Some(input) = ins.iter_mut().find(|i| i.label == "To Object") {
-                    // With no face there, the point itself, where the part is shown.
+                    // The face where the part is shown; with none there, the point itself.
                     let point = solidcraft_engine::doc::apply_point(frame, to.0);
-                    input.items = vec![crate::dialogs::face_sel(s, to.0).unwrap_or(Sel::Vertex { body: String::new(), point })];
+                    input.items = vec![crate::dialogs::face_sel_shown(s, point).unwrap_or(Sel::Vertex { body: String::new(), point })];
                 }
             }
             // A symmetric extrude keeps the reading it was made with; a one-sided one made
